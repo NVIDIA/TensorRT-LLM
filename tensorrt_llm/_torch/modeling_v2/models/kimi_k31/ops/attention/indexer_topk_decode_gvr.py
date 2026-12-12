@@ -13,6 +13,12 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention import (
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.dsa_topk_order_remap import (  # noqa: E501
     dsa_topk_order_remap_into,
 )
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.fp4_paged_mqa_logits import (
+    enable_short_row_early_release as _enable_short_row_early_release,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.fp4_paged_mqa_logits import (
+    k31_short_row_topk as _k31_short_row_topk,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.gvr_topk_decode_host import (  # noqa: E501
     run_varlen as gvr_topk_run_varlen,
 )
@@ -93,6 +99,10 @@ class IndexerTopkDecodeGvr(OpWrapper):
         next_n: int,
         max_seq_len: int,
     ) -> None:
+        if max_seq_len <= indices.shape[1] and _k31_short_row_topk(
+            kv_lens, indices, next_n, max_seq_len, remap=None
+        ):
+            return
         gvr_topk_run_varlen(
             logits,
             kv_lens,
@@ -215,6 +225,10 @@ class IndexerTopkDecodeGvrPaged(OpWrapper):
         layer_id: int,
     ) -> None:
         remap = (block_table, block_size, stride_factor, layer_id)
+        if max_seq_len <= indices.shape[1] and _k31_short_row_topk(
+            kv_lens, indices, next_n, max_seq_len, remap=remap
+        ):
+            return
         if _split_launch(logits, indices.shape[1], max_seq_len) and gvr_topk_run_varlen(
             logits,
             kv_lens,
@@ -297,13 +311,14 @@ indexer_topk_decode_gvr_paged = IndexerTopkDecodeGvrPaged()
 
 
 def enable_gvr_early_release(mapping) -> None:
-    """Attention-TP 8 generation layouts on SM 10.3: the decode GVR launches that write the pool rows from their own
-    epilogue (the SPLIT launches of ``indexer_topk_decode_gvr_paged``) release their dependent right after their
+    """Attention-TP 8/16/32 generation layouts on SM 10.3: the decode GVR launches that write the pool rows from their
+    own epilogue (the SPLIT launches of ``indexer_topk_decode_gvr_paged``) release their dependent right after their
     grid-dependency wait, so the sparse MLA's launch and prologue overlap the GVR merge CTAs. The TRTLLM-Gen sparse
     MLA reads only the sequence lengths before its own wait and the pool rows after it, so no result changes.
     Process-wide; call before warmup and CUDA graph capture."""
-    if mapping.enable_attention_dp or mapping.tp_size != 8:
+    if mapping.enable_attention_dp or mapping.tp_size not in (8, 16, 32):
         return
     if torch.cuda.get_device_capability() != (10, 3):
         return
     _gvr_host.enable_early_release()
+    _enable_short_row_early_release()

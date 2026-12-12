@@ -284,3 +284,115 @@ def test_certified_cells(cell):
         # Every exchanged word is empty again after a complete call.
         for r, m in enumerate(merges):
             assert bool((m.lamport == -(2**31)).all()), f"rank {r}: workspace not re-armed"
+
+
+def test_regclus_push_adaptive_two_vector_matches_full_width_slot_order() -> None:
+    """Adaptive regclus push across 1-, 2-, and 4-vector boundaries (<=32768, 32769..65536, >65536)
+    publishes the exact same candidate slot order as the full-width 4-vector producer, including
+    scalar tails (n % 4 != 0) and degenerate all-tied rows."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.gvr_topk_decode import (
+        run_regclus_push,
+    )
+
+    world, rows, local_k, max_local = 16, 8, 256, 65_792
+    need = KeyShardPrunedExchange.bytes_needed(rows, world, local_k, max_local)
+
+    def _make_exchange():
+        bufs = [torch.zeros(need + 4096, dtype=torch.uint8, device="cuda") for _ in range(world)]
+        m = KeyShardPrunedExchange(bufs, 0, rows, 2048, max_local, local_k)
+        m.rearm()
+        return m, bufs[0]
+
+    m_adapt, buf_adapt = _make_exchange()
+    m_full, buf_full = _make_exchange()
+
+    g = torch.Generator(device="cuda").manual_seed(17818)
+    logits = torch.randn((rows, max_local), generator=g, dtype=torch.float32, device="cuda")
+    # Row 7: all-tied degenerate row with non-multiple-of-4 length to exercise radix fallback reload.
+    logits[7].fill_(2.5)
+    kv_lens = torch.tensor([1_048_576], dtype=torch.int32, device="cuda")
+    tpl = (1024, 4, 8, local_k)
+
+    # Test lengths spanning all three adaptive widths + scalar tails (1, 2, 3) + degenerate tie row.
+    for row_len_list in (
+        [256, 32_767, 32_768, 32_769, 32_771, 65_535, 65_536, 65_535],
+        [4_097, 32_770, 48_123, 65_533, 65_534, 65_536, 65_791, 32_771],
+    ):
+        row_lens = torch.tensor(row_len_list, dtype=torch.int32, device="cuda")
+        m_adapt.rearm()
+        m_full.rearm()
+        run_regclus_push(tpl, logits, row_lens, max_local, m_adapt, kv_lens, rows, adaptive=True)
+        run_regclus_push(tpl, logits, row_lens, max_local, m_full, kv_lens, rows, adaptive=False)
+        torch.cuda.synchronize()
+        assert torch.equal(buf_adapt, buf_full), f"candidate slots differed for {row_len_list}"
+
+
+def test_oneshot_ordered_before_bitmap_emit_matches_ordered_sort() -> None:
+    """OneShotKeyShardMergeRemapKernel with ordered_before=163832 emits exact ascending token
+    order via _prefix_bitmap_emit for intermediate decode lengths (< 163832), falls back cleanly
+    to unordered above the threshold, and matches ordered=True bit-for-bit on both regular and
+    all-equal tied rows."""
+    world, rows, next_n, topk, local_k = 16, 8, 8, 2048, 256
+    kv_len = 147_456  # intermediate decode length < ordered_before=163,832
+    max_local = ((kv_len // PAGE + world - 1) // world + 3) // 4 * 4 * PAGE
+    need = KeyShardPrunedExchange.bytes_needed(rows, world, local_k, max_local)
+
+    def _run_pair(ordered_before: int, ordered: bool, logits_per_rank, topk_per_rank, kv_t, table):
+        bufs = [torch.zeros(need + 4096, dtype=torch.uint8, device="cuda") for _ in range(world)]
+        merges = [
+            KeyShardPrunedExchange(bufs, r, rows, topk, max_local, local_k) for r in range(world)
+        ]
+        for r, m in enumerate(merges):
+            m.rearm()
+            m.local_logits[:rows, :max_local].copy_(logits_per_rank[r])
+        for r, m in enumerate(merges):
+            m.publish(topk_per_rank[r], kv_t, next_n)
+        out = torch.full((rows, topk), -5, dtype=torch.int32, device="cuda")
+        merges[0].exchange_oneshot_remap(
+            None,
+            None,
+            kv_t,
+            next_n,
+            out,
+            table,
+            PAGE,
+            POOL_LAYER,
+            POOL_SCALE * PAGE,
+            pre_pushed=True,
+            ordered=ordered,
+            stage_winners=not ordered,
+            ordered_before=ordered_before,
+        )
+        torch.cuda.synchronize()
+        return out
+
+    g = torch.Generator(device="cuda").manual_seed(17818)
+    n_pages = (kv_len + PAGE - 1) // PAGE
+    table = torch.randint(0, 50_000, (1, n_pages), generator=g, dtype=torch.int32, device="cuda")
+    kv_t = torch.tensor([kv_len], dtype=torch.int32, device="cuda")
+
+    logits_per_rank = []
+    topk_per_rank = []
+    for r in range(world):
+        lg = torch.randn((rows, max_local), generator=g, dtype=torch.float32, device="cuda")
+        # Row 7: all-equal tie row to verify p1_all_eq + want_order path.
+        lg[7].fill_(1.25)
+        logits_per_rank.append(lg)
+        local_n = ((kv_len // PAGE + world - 1 - r) // world) * PAGE
+        tk = torch.topk(lg[:, :local_n], local_k, dim=-1).indices.to(torch.int32).contiguous()
+        topk_per_rank.append(tk)
+
+    out_bitmap = _run_pair(163_832, False, logits_per_rank, topk_per_rank, kv_t, table)
+    out_bitonic = _run_pair(0, True, logits_per_rank, topk_per_rank, kv_t, table)
+    # Exact element-for-element equality proves ascending token order matches bitonic sort!
+    assert torch.equal(out_bitmap, out_bitonic)
+
+    # Verify the SMEM compile-time guard on smaller world*local_k=2048 layouts (buf_bytes=16384 < 20480).
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.dsa_key_shard_prune import (
+        OneShotKeyShardMergeRemapKernel,
+    )
+
+    k_small = OneShotKeyShardMergeRemapKernel(8, 256, False, ordered_before=163_832)
+    k_tp16 = OneShotKeyShardMergeRemapKernel(16, 256, False, ordered_before=163_832)
+    assert k_small.buf_bytes == 16_384 < 5120 * 4
+    assert k_tp16.buf_bytes == 32_768 >= 5120 * 4

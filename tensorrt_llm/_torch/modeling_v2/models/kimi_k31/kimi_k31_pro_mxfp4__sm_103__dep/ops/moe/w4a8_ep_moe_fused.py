@@ -36,7 +36,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.moe.w4a8_moe_gemm2 
 )
 from tensorrt_llm.logger import logger
 
-from ...kernels.comm import moe_a2a as _a2a
+from ....kernels.comm import moe_a2a as _a2a
 from ...kernels.moe.ep_moe_fused import run_ep_combine_reduce, run_ep_dispatch, run_ep_fc2_push
 
 NUM_EXPERTS = 896

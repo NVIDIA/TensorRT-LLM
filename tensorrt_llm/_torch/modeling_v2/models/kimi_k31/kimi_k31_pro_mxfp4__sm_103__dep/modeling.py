@@ -46,9 +46,10 @@ dropped before the V absorption; the KV cache, the index keys and the weights ar
 * the DSA indexer prefill of long-prefix chunks shared across the attention-DP ranks
   (`ops/attention/dsa_prefill_share`), on a server that runs context chunks: a disaggregated generation server
   (``TRTLLM_DISAGG_ROLE=generation``, as the serve launcher exports it) skips it;
-* KDA: the [q | k | v | g] projection split over pairs of ranks of a tray, each rank keeping one head half of the
-  weight, with the pair's rows exchanged in one persistent kernel (`ops/comm/group_exchange`, see
-  `_k31_kda_pair_group`);
+* KDA: the [q | k | v | g] weight split by head over 1 (local full-width), 2, 4, or 8 NVLink ranks
+  (`_k31_kda_projection_group`), with weight-first BF16 GEMM for 4-rank verify batches of 96–120 rows and
+  `TRTLLM_K31_CTX_LOCAL_KDA=1` opt-in for local full-width context projections; sharded exchanges use one
+  persistent kernel (`ops/comm/group_exchange`);
 * the MoE: up to the fused path's rows, dispatch, experts and combine as one op with the combine in the FC2 epilogue
   (`ops/moe/w4a8_ep_moe_fused`); above them the MoE prologue's routing and MXFP8 input (`ops/moe/moe_prologue`), the
   one-sided all-to-all (`ops/moe/ep_dispatch_combine`) and the CuTe DSL W4A8 grouped GEMMs or the TRTLLM-Gen
@@ -104,7 +105,6 @@ import json
 import math
 import os
 import weakref
-from collections import deque
 from dataclasses import replace
 from typing import (
     TYPE_CHECKING,
@@ -125,18 +125,21 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig, PreTrainedModel
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
+from tensorrt_llm._torch.attention.backends.fmha.phased import get_spec_decoding_position_offsets
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
     AttentionMetadata,
     PositionalEmbeddingParams,
     RopeParams,
 )
+from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import step_contract_enabled
 from tensorrt_llm._torch.modeling_v2.catalog.attention.mla_rope_generation import (
     mla_rope_generation,
 )
+from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out
 
 # Catalog entries the family routed-expert ops launch (the TRTLLM-Gen W4A8_MXFP4_MXFP8 runner, DeepSeek-V3 routing,
@@ -171,12 +174,16 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_graph_ops
     forward_sparse_attn_custom_op,
     initialize_sparse_attn,
 )
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_indexer import K31Indexer
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_packed_proj import (
     packed_output_gate,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_params import (
     K31DSAParams,
     k31_dsa_params,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_prefill_share import (
+    disagg_role,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.mla_outputs import (
     create_mla_outputs,
@@ -210,7 +217,10 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_linear impor
     low_m_choice,
     plan_choice,
 )
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_plans import k31_low_m_plan
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_plans import (
+    K31_LOW_M_PLAN_DEP_D1,
+    k31_low_m_plan,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.moe.ep_dispatch_combine import (
     K31EpAllToAll,
 )
@@ -245,16 +255,11 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.norm.attn_res_rmsnorm_f
     attn_res_rmsnorm_fwd,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.norm.rms_norm import K31RMSNorm
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.decode_draft_block_table import (
-    decode_draft_block_table,
-)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dflash2_draft_pages import (
     DFlash2DraftPagesWorkerMixin,
     dflash2_attention_mode,
     dflash2_context_kv_only,
-    dflash2_draft_pages_manager,
     dflash2_sliding_window,
-    dflash2_store_draft_pages,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dflash2_global_top32 import (
     TOP_K as K31_SELECTOR_TOP_K,
@@ -270,9 +275,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dflash2_grouped_co
     K31DFlash2BlockConv,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dflash2_ring import (
-    dflash2_ring_chunk_start,
     dflash2_ring_positions,
-    dflash2_ring_rows,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dflash2_sampling import (
     dflash2_sample_draft,
@@ -337,10 +340,11 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_graph_ops impor
     maybe_bcg_kda_core_inplace,
     register_kda_layer,
 )
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_metadata import KdaMetadata
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_metadata import KdaMidchunkMetadata
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_mtp_verify import kda_mtp_verify
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_prefill import kda_prefill
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_prefill_conv import (
+    kda_packed_prefill_conv,
     kda_prefill_conv,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.reset_recurrent_state_rows import (
@@ -366,7 +370,9 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.vision.moonvit_rope_2d 
     moonvit_rope_angles,
     moonvit_rope_table,
 )
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import K31_RUNTIME_HOOKS
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import (
+    K31_SM103_PERF_RUNTIME_HOOKS as K31_RUNTIME_HOOKS,
+)
 from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     find_input_mm_embeds,
     get_multimodal_embeddings,
@@ -374,8 +380,8 @@ from tensorrt_llm._torch.models.modeling_multimodal_utils import (
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.nccl_window_tensor_scope import nccl_window_tensor_scoped_module
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
-from tensorrt_llm._torch.pyexecutor.resource_manager import BaseResourceManager
 from tensorrt_llm._torch.pyexecutor.sampler.ops.flashinfer import resolve_advanced_sampling_filters
 from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 from tensorrt_llm._torch.route_capture import get_active_route_capture
@@ -385,13 +391,13 @@ from tensorrt_llm._torch.speculative.dflash import (
     VocabParallelDraftTokens,
     dflash_allocated_ctx_limit,
     dflash_noise_block_embedding,
-    dflash_position_ceiling,
 )
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker as _EngineDFlashWorker
+from tensorrt_llm._torch.speculative.dspark import DSparkWorker as _EngineDSparkWorker
 from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
 from tensorrt_llm._torch.speculative.vocab_parallel import VocabShardedLogits
 from tensorrt_llm._torch.utils import AuxStreamType
-from tensorrt_llm._utils import get_sm_version, maybe_pin_memory, prefer_pinned
+from tensorrt_llm._utils import get_sm_version, prefer_pinned
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.llmapi.llm_args import is_dflash2_checkpoint
@@ -401,16 +407,33 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
 
 from ..input_processor import MEDIA_PLACEHOLDER_TOKEN_ID, moonvit_max_image_grid
-from . import weights as target_weights
-from .ops.comm.adp_vocab_parallel_head import DEFAULT_MAX_ROWS as _ADP_EXCHANGE_ROWS
-from .ops.comm.adp_vocab_parallel_head import (
+from ..kernels.host_embedding import HostEmbedding
+from ..ops.attention.dep_mla_ctx_q_fp8 import dep_mla_ctx_q_fp8, dep_mla_ctx_q_fp8_and_pad_pe
+from ..ops.attention.dep_paged_topk import dep_paged_topk
+from ..ops.comm.adp_vocab_parallel_head import DEFAULT_MAX_ROWS as _ADP_EXCHANGE_ROWS
+from ..ops.comm.adp_vocab_parallel_head import (
     build_top32_kernels,
     exchange_supported,
     k31_adp_vocab_logits,
     k31_adp_vocab_top32,
     reserve_exchange,
+    reserve_tray_exchange,
 )
-from .ops.comm.group_exchange import group_workspace, lamport_group_exchange
+from ..ops.comm.group_exchange import group_workspace, lamport_group_exchange
+from ..ops.moe import fused_head
+from ..ops.moe.shared_gate_situ import ContextSharedMLP
+from ..ops.norm.attn_res_moe_add_rmsnorm import k31_attn_res_moe_add_rmsnorm
+from ..ops.spec import dflash2_ctx_methods as _dflash2_ctx_methods
+from ..ops.spec import exact_block_verify
+from . import weights as target_weights
+from .ops.gemm import tray_weights
+from .ops.moe.dep_mxfp4_megamoe import (
+    K31DepMxfp4MegaMoeExperts,
+    load_mega_mxfp4_expert,
+    publish_dspark_real_rows,
+    real_rows_buffer,
+    resolve_mxfp4_megamoe_quant_kind,
+)
 from .ops.moe.expert_placement import expert_slots, layer_slot_experts
 from .ops.moe.w4a8_ep_moe_fused import NUM_EXPERTS as _FUSED_MOE_NUM_EXPERTS
 from .ops.moe.w4a8_ep_moe_fused import TOP_K as _FUSED_MOE_TOP_K
@@ -421,8 +444,7 @@ from .ops.moe.w4a8_ep_moe_fused import (
     k31_w4a8_ep_moe_fused,
     publish_real_rows,
 )
-from .ops.norm.attn_res_moe_add_rmsnorm import k31_attn_res_moe_add_rmsnorm
-from .weights import PROJECTOR_PREFIX, VISION_TOWER_PREFIX, expert_ckpt_spec
+from .weights import PROJECTOR_PREFIX, VISION_TOWER_PREFIX, ExpertCkptSpec, expert_ckpt_spec
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -453,7 +475,7 @@ if TYPE_CHECKING:
 # After the weight load ``finalize_decode_weights`` fuses the [q | k | v | g] and [f_a | b] weights (the projections
 # keep row views of them) and builds the kernels' constant weights. ``K31KDALinearAttention`` below is the layer this
 # layout builds: it defines the [q | k | v | g] projections (``_prefill_qkvg``, ``_decode_qkvg``,
-# ``_project_verify_inputs``, by the rank pair) and overrides ``_project_output`` and the verify kernel's arguments
+# ``_project_verify_inputs``, by the projection group) and overrides ``_project_output`` and the verify parameters
 # (``VERIFY_KERNEL_KWARGS``); every rank keeps every KDA head (attention DP).
 
 
@@ -477,11 +499,314 @@ def _kda_decode_rows(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.contiguous()
 
 
-class K31KdaLayer(nn.Module):
-    """Kimi K3.1's KDA layer (see the module docstring); the targets subclass it for their layout's kernels."""
+# ---------------------------------------------------------------------------
+# K31KDALinearAttention: the KDA layer on this layout's kernels.
+# ---------------------------------------------------------------------------
 
-    #: Extra keyword arguments of the target's ``kda_mtp_verify`` call.
+
+def _k31_decode_plan(mapping) -> Optional[dict]:
+    """The measured low-M GEMM plan of this generation layout (``ops/gemm/low_m_plans``); None off SM 10.3."""
+    if mapping is None or get_sm_version() != 103:
+        return None
+    return k31_low_m_plan(mapping.tp_size, mapping.enable_attention_dp)
+
+
+def _k31_planned_linear(x: torch.Tensor, weight: torch.Tensor, plan) -> Optional[torch.Tensor]:
+    """``x @ weight.T`` on the layout's low-M plan where it names the shape and row count, else None."""
+    if plan is None or low_m_choice(plan, x, weight) is None:
+        return None
+    return k31_low_m_linear(x, weight, plan, True)
+
+
+# Row counts at which the local gates launch before the Q/K/V/G GEMM by default.
+# The tray-sharded verify path can issue its input exchange first.
+_K31_GATES_FIRST_ROWS = ((65, 256),)
+
+
+def _k31_gates_first(num_rows: int) -> bool:
+    """Whether the verify's gate pair is issued before its [q | k | v | g] GEMM (``_K31_GATES_FIRST_ROWS``)."""
+    return any(
+        lo <= num_rows and (hi is None or num_rows <= hi) for lo, hi in _K31_GATES_FIRST_ROWS
+    )
+
+
+def _k31_verify_projection_pair(
+    qkvg_fn,
+    gates_fn,
+    fork_event,
+    join_event,
+    aux_stream,
+    num_rows: int,
+    *,
+    qkvg_first: bool = False,
+):
+    """``(qkvg_fn(), gates_fn())``: the GEMM on the current stream and the gate pair on ``aux_stream``, issued in the
+    measured order for ``num_rows`` (``maybe_execute_in_parallel`` issues the GEMM first); one stream without
+    ``aux_stream``, outside multi-stream execution or under torch.compile."""
+    if aux_stream is None or num_rows <= 0:
+        return qkvg_fn(), gates_fn()
+    if (
+        qkvg_first
+        or not _k31_gates_first(num_rows)
+        or not do_multi_stream()
+        or torch.compiler.is_compiling()
+    ):
+        return maybe_execute_in_parallel(
+            qkvg_fn, gates_fn, fork_event, join_event, aux_stream, disable_on_compile=True
+        )
+    fork_event.record()
+    with torch.cuda.stream(aux_stream):
+        fork_event.wait()
+        gates = gates_fn()
+        join_event.record()
+    qkvg = qkvg_fn()
+    join_event.wait()
+    if not torch.cuda.is_current_stream_capturing():
+        # The gate outputs were allocated in aux-stream order and are read on this stream.
+        current = torch.cuda.current_stream()
+        for t in gates:
+            if t is not None:
+                t.record_stream(current)
+    return qkvg, gates
+
+
+# Keep the Q/K/V/gate weight on one tray. Each group rank stores an equal slice of each section.
+_K31_KDA_MAX_GROUP = 4
+# One ring stage holds 2,048 BF16 rows of the 24,576-column context projection shard.
+_K31_KDA_DEP16_CONTEXT_BUFFER_BYTES = 96 << 20
+# cuBLAS may change how it splits K when the output width changes at small M. Use the checkpoint's full N
+# for short context projections so each request gets the same BF16 values as its independent full projection.
+_K31_KDA_WIDE_CONTEXT_ROWS = 64
+
+
+def _k31_kda_projection_group(
+    mapping: Mapping, max_batch_size: Optional[int], num_drafts: Optional[int]
+) -> Mapping:
+    """The NVLink group that shares the KDA Q/K/V/gate projection (tp_size=1 for local full-width)."""
+    env_g = os.environ.get("TRTLLM_K31_KDA_GROUP_SIZE", "").strip()
+    max_gen_tokens = (
+        max_batch_size * ((num_drafts or 0) + 1) if max_batch_size is not None else None
+    )
+    if (
+        env_g == "8"
+        and disagg_role() == "generation"
+        and mapping.tp_size in (16, 24, 32)
+        and mapping.tp_size % 8 == 0
+    ):
+        group_size = 8
+    elif tray_weights.enabled(mapping):
+        group_size = tray_weights.GROUP_SIZE
+    elif env_g == "1" and disagg_role() == "generation":
+        group_size = 1
+    elif env_g == "2" and disagg_role() == "generation" and mapping.tp_size % 2 == 0:
+        group_size = 2
+    elif (
+        env_g == "4"
+        and disagg_role() == "generation"
+        and mapping.tp_size % _K31_KDA_MAX_GROUP == 0
+        and mapping.gpus_per_node % _K31_KDA_MAX_GROUP == 0
+    ):
+        group_size = _K31_KDA_MAX_GROUP
+    elif disagg_role() == "generation" and max_gen_tokens is not None and max_gen_tokens >= 210:
+        # At M >= 210 (e.g. B >= 35 at 5 drafts), local full-width BF16 GEMM beats 2-way Lamport exchange.
+        group_size = 1
+    elif (
+        disagg_role() == "generation"
+        and mapping.tp_size == 32
+        and max_batch_size is not None
+        and max_batch_size <= 8
+        and num_drafts in (4, 5, 6, 7)
+    ):
+        # At low batch sizes on DEP32 NVL72, 8-way KDA sharding cuts per-rank HBM weight read in half.
+        group_size = 8
+    else:
+        group_size = (
+            _K31_KDA_MAX_GROUP
+            if disagg_role() == "generation"
+            and max_batch_size is not None
+            and num_drafts in (4, 5, 6, 7)
+            and 1 <= max_batch_size <= 20
+            and max_gen_tokens <= 120
+            and mapping.tp_size % _K31_KDA_MAX_GROUP == 0
+            and mapping.gpus_per_node % _K31_KDA_MAX_GROUP == 0
+            else 2
+        )
+    assert (
+        mapping.enable_attention_dp
+        and mapping.tp_size % group_size == 0
+        and mapping.pp_size == 1
+        and mapping.cp_size == 1
+    ), "Kimi K3.1 KDA projection needs whole groups on each tray, without PP or CP"
+    return Mapping(
+        world_size=mapping.world_size,
+        rank=mapping.rank,
+        gpus_per_node=mapping.gpus_per_node,
+        tp_size=group_size,
+        pp_size=mapping.world_size // group_size,
+    )
+
+
+class _K31KdaProjectionGroup:
+    """Projection workspace, per-layer weight shards and the context and generation lengths of each group rank."""
+
+    def __init__(self, group: Mapping):
+        self._weight_first_projection = None
+        if group.world_size == 16 and group.tp_size == 2 and disagg_role() == "context":
+            self.ws = group_workspace(group, _K31_KDA_DEP16_CONTEXT_BUFFER_BYTES)
+        else:
+            self.ws = group_workspace(group)
+        self.rank = group.tp_rank
+        self.size = group.tp_size
+        self.first_layer: Optional[int] = None
+        self.counts: Optional[Tuple[Tuple[int, int], ...]] = None
+        self.pool: Optional[torch.Tensor] = None
+        self.slots = 0
+        logger.info(
+            f"Kimi K3.1 KDA Q/K/V/gate projection uses {self.size} ranks per group "
+            f"({self.ws.bytes_per_buffer} bytes per Lamport buffer)"
+        )
+
+    def weight_shard(
+        self, rows: int, like: torch.Tensor, num_layers: int, *, weight_first: bool = False
+    ):
+        """One layer's owned rows and a full-output-width view beginning at the same address.
+
+        Consecutive layer shards supply the unused rows of the full-width context GEMM. The trailing
+        zero shards allow the last layer to take that view.
+        """
+        padding = self.size - 1
+        if self.pool is None or self.slots + padding >= self.pool.shape[0] // rows:
+            self.pool = like.new_empty(((num_layers + padding) * rows, like.shape[1]))
+            self.pool[num_layers * rows :].zero_()
+            self.slots = 0
+            self._weight_first_projection = None
+            if (
+                weight_first
+                and IS_CUTLASS_DSL_AVAILABLE
+                and self.size == 4
+                and rows == 12288
+                and like.shape[1] == 7168
+                and like.dtype == torch.bfloat16
+                and like.is_cuda
+                and torch.cuda.get_device_capability(like.device) == (10, 3)
+            ):
+                from ..kernels.gemm.kda_weight_first import prepare_weight_first_projection
+
+                try:
+                    self._weight_first_projection = prepare_weight_first_projection(like.device)
+                except (RuntimeError, ValueError) as error:
+                    logger.warning_once(
+                        f"Kimi KDA is using its ordinary shard GEMM on {like.device} "
+                        f"after weight-first setup failed ({error}).",
+                        key=("kimi-kda-weight-first", like.device),
+                    )
+        begin = self.slots * rows
+        self.slots += 1
+        return self.pool[begin : begin + rows], self.pool[begin : begin + self.size * rows]
+
+    def step_counts(self, attn_metadata: AttentionMetadata, layer_idx: int):
+        """Group ranks' context and generation rows, exchanged once in the first KDA layer of an eager step."""
+        num_ctx = attn_metadata.num_ctx_tokens
+        own = (num_ctx, attn_metadata.num_tokens - num_ctx)
+        if torch.cuda.is_current_stream_capturing():
+            # Attention DP captures generation graphs only with a common padded batch on all ranks.
+            return (own,) * self.size
+        if layer_idx == self.first_layer or self.counts is None:
+            mine = torch.tensor([[own[0], own[1], 0, 0]], dtype=torch.int32, device="cuda")
+            counts = lamport_group_exchange(mine, self.ws, 1, True).view(self.size, 4)
+            self.counts = tuple(tuple(parts) for parts in counts[:, :2].tolist())
+        assert self.counts[self.rank] == own, (self.counts, own)
+        return self.counts
+
+    def project(self, x: torch.Tensor, rows: Tuple[int, ...], shard, wide, kinds, context: bool):
+        """Gather the input rows, project this rank's columns, and return each owner's complete Q/K/V/gate rows."""
+        n, m = x.shape[0], max(rows)
+        if n < m:
+            x = torch.cat([x, x.new_zeros((m - n, x.shape[1]))])
+        gathered = lamport_group_exchange(x.contiguous(), self.ws, 1, True).view(self.size * m, -1)
+        if (
+            self._weight_first_projection is not None
+            and not context
+            and not torch.compiler.is_compiling()
+            and 96 <= m <= 256
+            and rows == (m,) * 4
+            and kinds == (None,) * 4
+            and gathered.shape == (4 * m, 7168)
+            and shard.shape == (12288, 7168)
+            and gathered.dtype == shard.dtype == torch.bfloat16
+            and gathered.device == shard.device
+            and gathered.is_contiguous()
+            and gathered.data_ptr() % 16 == 0
+            and shard.is_contiguous()
+            and shard.data_ptr() % 16 == 0
+        ):
+            partial = self._weight_first_projection(gathered, shard)
+        else:
+            partial = _k31_kda_project_shard(gathered, shard, wide, kinds, rows, context)
+        return lamport_group_exchange(partial, self.ws, 4, False)[:n]
+
+
+def _k31_kda_project_shard(
+    gathered: torch.Tensor,
+    shard: torch.Tensor,
+    wide: torch.Tensor,
+    kinds,
+    rows: Tuple[int, ...],
+    context: bool,
+) -> torch.Tensor:
+    """Multiply each rank's rows by the Q/K/V/gate shard using its independent GEMM's accumulation order.
+
+    Generation ranks with the same tactic can group their interleaved rows into one GEMM. Context GEMMs keep
+    the owner's row count, and use the full output width at small row counts.
+    """
+    if not context and len(rows) > 4:
+        return F.linear(gathered, shard)
+    if not context and all(kind == kinds[0] for kind in kinds):
+        return k31_low_m_linear(gathered, shard, kinds[0], True)
+    world = len(rows)
+    m = gathered.shape[0] // world
+    out = gathered.new_empty((gathered.shape[0], shard.shape[0]))
+    by_rank, out_by_rank = gathered.view(m, world, -1), out.view(m, world, -1)
+    for rank, n in enumerate(rows):
+        if not n:
+            continue
+        x = by_rank[:n, rank]
+        if context and world == 2 and 1024 <= n <= 8192 and not torch.is_grad_enabled():
+            # cuBLAS accepts the interleaved leading dimensions of both matrices. Keep the
+            # owner's GEMM shape and write its BF16 result straight into the exchange buffer.
+            torch.mm(x, shard.T, out=out_by_rank[:n, rank])
+            continue
+        x = x.contiguous()
+        if context and n <= _K31_KDA_WIDE_CONTEXT_ROWS:
+            out_by_rank[:n, rank] = k31_low_m_linear(x, wide, None, True)[:, : shard.shape[0]]
+        else:
+            out_by_rank[:n, rank] = k31_low_m_linear(x, shard, kinds[rank], True)
+    return out
+
+
+def _k31_kda_projection_kinds(plan, rows: Tuple[int, ...], n_full: int, k: int, planned: bool):
+    """Each owner's GEMM tactic at its original row count and output width, applied to the shard."""
+    kinds = []
+    for n in rows:
+        choice = plan_choice(plan, n, n_full, k) if planned else None
+        kind = None if choice is None else {(n_full // len(rows), k): ((1 << 30, choice),)}
+        kinds.append(kind)
+    # Padding owners can use any live owner's tactic without changing a returned row.
+    live_kind = next((kind for kind, n in zip(kinds, rows) if n), None)
+    return tuple(kind if n else live_kind for kind, n in zip(kinds, rows))
+
+
+class K31KDALinearAttention(nn.Module):
+    """The KDA layer on the attention-DP layout's kernels.
+
+    The projection group owns the Q/K/V/gate weights and computes each rank's rows. With
+    tray weight reclamation, each GPU owns one of Q/K/V/gate and a quarter of the o_proj
+    output channels. An explicit eight-way group keeps its head slices of Q/K/V/gate.
+    Decode and verify use the layout's BF16 low-M plan and FP32 recurrent state."""
+
     VERIFY_KERNEL_KWARGS: dict = {}
+    _k31_local_kda_ctx = False
+    VERIFY_KERNEL_KWARGS = {"state_evict_last": True}
 
     def __init__(
         self,
@@ -490,10 +815,29 @@ class K31KdaLayer(nn.Module):
         mapping=None,
         aux_stream: Optional[torch.cuda.Stream] = None,
         extra_attrs: Optional[dict] = None,
+        max_batch_size: Optional[int] = None,
+        num_drafts: Optional[int] = None,
     ) -> None:
-        """``extra_attrs``: the model extra attributes the layer registers itself in (for the breakable CUDA graph's
-        core break); None builds an unregistered layer."""
+        # Attention DP only: the planned o_proj below runs without the TP all-reduce the family layer builds under
+        # attention TP.
+        assert mapping is None or mapping.enable_attention_dp, (
+            "the Kimi K3.1 DEP target's KDA layer runs attention DP"
+        )
+        # Group-sharded [q | k | v | g] projection, set up with the fused weights.
+        # Context workers can opt into local full-width KDA projections (TRTLLM_K31_CTX_LOCAL_KDA=1)
+        # to eliminate 2-way Lamport exchanges when all context ranks run full Q8192/Q12288 steps.
+        local_kda_ctx = (
+            disagg_role() == "context" and os.environ.get("TRTLLM_K31_CTX_LOCAL_KDA", "0") == "1"
+        )
+        proj_mapping = (
+            _k31_kda_projection_group(mapping, max_batch_size, num_drafts)
+            if mapping is not None and not local_kda_ctx
+            else None
+        )
+        tray_mapping = mapping if tray_weights.enabled(mapping) else None
         super().__init__()
+        tray_rank = tray_mapping.tp_rank % tray_weights.GROUP_SIZE if tray_mapping else None
+        qkvg_group_size = proj_mapping.tp_size if tray_mapping is not None else 1
         lin = cfg.linear_attn_config
         self.hidden_size = cfg.hidden_size
         self.layer_idx = layer_idx
@@ -520,9 +864,14 @@ class K31KdaLayer(nn.Module):
 
         # The checkpoint's projections and convolutions, under its parameter names; A_log and dt_bias keep the
         # checkpoint's FP32.
-        self.q_proj = K31Linear(self.hidden_size, d, dtype=bf16)
-        self.k_proj = K31Linear(self.hidden_size, d, dtype=bf16)
-        self.v_proj = K31Linear(self.hidden_size, d, dtype=bf16)
+        projection_rows = (
+            [d if rank == tray_rank else 0 for rank in range(tray_weights.GROUP_SIZE)]
+            if tray_rank is not None and qkvg_group_size == tray_weights.GROUP_SIZE
+            else [d // qkvg_group_size] * 4
+        )
+        self.q_proj = K31Linear(self.hidden_size, projection_rows[0], dtype=bf16)
+        self.k_proj = K31Linear(self.hidden_size, projection_rows[1], dtype=bf16)
+        self.v_proj = K31Linear(self.hidden_size, projection_rows[2], dtype=bf16)
         self.q_conv1d = _weight_holder(d, 1, self.conv_size, dtype=bf16)
         self.k_conv1d = _weight_holder(d, 1, self.conv_size, dtype=bf16)
         self.v_conv1d = _weight_holder(d, 1, self.conv_size, dtype=bf16)
@@ -536,9 +885,11 @@ class K31KdaLayer(nn.Module):
             torch.empty(d, dtype=torch.float32).uniform_(math.log(1e-3), math.log(1e-1))
         )
         self.b_proj = K31Linear(self.hidden_size, self.num_heads, dtype=bf16)
-        self.g_proj = K31Linear(self.hidden_size, d, dtype=bf16)
+        self.g_proj = K31Linear(self.hidden_size, projection_rows[3], dtype=bf16)
         self.o_norm = K31RMSNorm(self.head_dim, cfg.rms_norm_eps, dtype=bf16)
-        self.o_proj = K31Linear(d, self.hidden_size, dtype=bf16)
+        self.o_proj = K31Linear(
+            d, self.hidden_size if tray_rank is None else self.hidden_size // 4, dtype=bf16
+        )
 
         # Built after the weight load (finalize_decode_weights): the fused [q | k | v | g] and [f_a | b] weights
         # (the projections keep row views of them), the decode kernel's transposed BF16 convolution weights, the
@@ -562,6 +913,36 @@ class K31KdaLayer(nn.Module):
         if extra_attrs is not None:
             self.layer_idx_str = register_kda_layer(extra_attrs, self, layer_idx)
             self.register_to_config = True
+        # Decode / verify [q | k | v | g] projection on the low-M plan of the layout.
+        self._k31_low_m_plan = _k31_decode_plan(mapping)
+        self._k31_local_kda_ctx = local_kda_ctx
+        self._tray_free = tray_mapping is not None
+        self._tray_qkvg: tray_weights.TrayProjection | None = None
+        self._tray_o: tray_weights.TrayProjection | None = None
+        if proj_mapping is not None and proj_mapping.tp_size == 1:
+            logger.info_once(
+                "Kimi K3.1 KDA Q/K/V/gate projection uses 1-way local full-width GEMM",
+                key="k31_kda_local_1way",
+            )
+            proj_mapping = None
+        self._k31_projection_mapping = proj_mapping
+        self._k31_extra_attrs = extra_attrs if extra_attrs is not None else {}
+        self._k31_weight_first_projection = (
+            num_drafts in (4, 5, 6, 7)
+            and max_batch_size is not None
+            and max_batch_size * (num_drafts + 1) >= 96
+            and self._k31_projection_mapping is not None
+            and self._k31_projection_mapping.tp_size == 4
+        )
+        self._k31_verify_pdl = (
+            disagg_role() == "generation"
+            and get_env_enable_pdl()
+            and (self._k31_projection_mapping is None or self._k31_projection_mapping.tp_size >= 4)
+        )
+        self._k31_kda_registry = self._k31_extra_attrs.get(KDA_LAYERS)
+        self._k31_projection_group: Optional[_K31KdaProjectionGroup] = None
+        self._k31_projection_wide: Optional[torch.Tensor] = None
+        self._k31_projection_rows = None
 
     def validate_breakable_cuda_graph(self) -> None:
         """Check, before the breakable CUDA graph captures, what its KDA core break needs (ModelEngine calls it on
@@ -576,27 +957,6 @@ class K31KdaLayer(nn.Module):
     # ---------------------------------------------------------------------------------------------------------------
     # Weights
     # ---------------------------------------------------------------------------------------------------------------
-
-    def finalize_decode_weights(self) -> None:
-        """Fuse the [q | k | v | g] and [f_a | b] projection weights (the projections keep row views of the fused
-        buffers) and build the decode / verify kernels' constant weights, once the checkpoint values are in."""
-        if self.q_proj.weight.device.type != "cuda":
-            return
-        with torch.no_grad():
-            self._qkvg_proj_weight = self._merge_projection_weights(
-                (self.q_proj, self.k_proj, self.v_proj, self.g_proj)
-            )
-            self._bfa_proj_weight = self._merge_projection_weights(
-                (self.f_a_proj, self.b_proj), pad_rows_to=8
-            )
-            self._w_q_t, self._w_k_t, self._w_v_t = (
-                conv.weight.detach().squeeze(1).transpose(0, 1).to(torch.bfloat16).contiguous()
-                for conv in (self.q_conv1d, self.k_conv1d, self.v_conv1d)
-            )
-            self._A_log_f32 = self.A_log.detach().float().contiguous()
-            self._dt_bias_f32 = self.dt_bias.detach().float().contiguous()
-            self._onorm_w_f32 = self.o_norm.weight.detach().float().contiguous()
-            self._build_mtp_conv_weights()
 
     @staticmethod
     def _merge_projection_weights(modules, pad_rows_to: int = 1) -> torch.Tensor:
@@ -624,10 +984,6 @@ class K31KdaLayer(nn.Module):
         self._packed_conv_weight = torch.cat(conv_weights, dim=0).to(torch.bfloat16).contiguous()
         self._mtp_conv_weights = tuple(weight.float().contiguous() for weight in conv_weights)
 
-    # ---------------------------------------------------------------------------------------------------------------
-    # Projection and kernel hooks (the targets override these for their layout)
-    # ---------------------------------------------------------------------------------------------------------------
-
     def _project_gate_inputs(self, x: torch.Tensor):
         """``(beta, forget_gate)`` from the fused [f_a | b] GEMM and f_b."""
         hd, H = self.head_dim, self.num_heads
@@ -640,17 +996,9 @@ class K31KdaLayer(nn.Module):
         q_proj, k_proj, v_proj = qkvg[..., : 3 * d].split(d, dim=-1)
         return q_proj, k_proj, v_proj, forget_gate, beta, qkvg[..., 3 * d : 4 * d]
 
-    def _project_output(self, core: torch.Tensor) -> torch.Tensor:
-        """o_proj of the post-norm core."""
-        return bf16_linear(core.reshape(-1, self.proj_size), self.o_proj.weight, False)
-
     def _prefill_kernel(self, *args) -> torch.Tensor:
         """The chunked delta-rule prefill (``kda_prefill``'s arguments)."""
         return kda_prefill(*args)
-
-    # ---------------------------------------------------------------------------------------------------------------
-    # Forward
-    # ---------------------------------------------------------------------------------------------------------------
 
     def forward(
         self, hidden_states: torch.Tensor, attn_metadata: AttentionMetadata
@@ -670,78 +1018,6 @@ class K31KdaLayer(nn.Module):
                 # without a capture): the core covers the live rows, the padding rows are zero.
                 core = torch.cat([core, core.new_zeros((num_padding_rows,) + core.shape[1:])])
         return self._project_output(core)
-
-    def _forward_impl(
-        self,
-        hidden_states: torch.Tensor,
-        attn_metadata: AttentionMetadata,
-        output: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """The step's prefill rows, then its decode or verify rows; into ``output`` (the breakable graph's core
-        buffer) when given, else a new core."""
-        mamba_metadata = attn_metadata.mamba_metadata
-        num_prefills = attn_metadata.num_contexts
-        num_ctx_tokens = attn_metadata.num_ctx_tokens
-        num_tokens = attn_metadata.num_tokens
-        batch_size = attn_metadata.seq_lens.shape[0]
-        state_indices = mamba_metadata.state_indices[:batch_size]
-        cu_seqlens = mamba_metadata.query_start_loc_long[: num_prefills + 1]
-        num_decodes = batch_size - num_prefills
-
-        layer_cache = attn_metadata.kv_cache_manager.mamba_layer_cache(self.layer_idx)
-        conv_pool = layer_cache.conv  # [slots, 3D, W - 1] bf16
-        ssm_pool = layer_cache.temporal  # [slots, H, V, K] fp32
-        generation_state_indices = mamba_metadata.generation_state_indices
-        if generation_state_indices is None:
-            generation_state_indices = state_indices[num_prefills:]
-
-        cores: List[torch.Tensor] = []
-        if num_prefills > 0:
-            prefill_core = self.forward_prefill(
-                hidden_states[:num_ctx_tokens],
-                cu_seqlens,
-                mamba_metadata,
-                num_prefills,
-                conv_pool,
-                ssm_pool,
-                state_indices[:num_prefills],
-                layer_cache,
-                output=output[:num_ctx_tokens] if output is not None else None,
-            )
-            if output is None:
-                cores.append(prefill_core)
-        if num_decodes > 0:
-            decode_rows = num_tokens - num_ctx_tokens
-            gen_output = output[num_ctx_tokens:num_tokens] if output is not None else None
-            if decode_rows == num_decodes:
-                core = self.forward_decode(
-                    hidden_states[num_ctx_tokens:num_tokens],
-                    conv_pool,
-                    ssm_pool,
-                    generation_state_indices,
-                    mamba_metadata,
-                    layer_cache,
-                    output=gen_output,
-                )
-            else:
-                # Speculative verification: each generation request carries 1 + draft_len tokens (drafts are
-                # padded to the static max, so the count is uniform).
-                assert decode_rows % num_decodes == 0, (
-                    f"ragged generation batch: {decode_rows} tokens for {num_decodes} requests"
-                )
-                core = self.forward_verify(
-                    hidden_states[num_ctx_tokens:num_tokens],
-                    decode_rows // num_decodes,
-                    layer_cache,
-                    ssm_pool,
-                    generation_state_indices,
-                    output=gen_output,
-                )
-            if output is None:
-                cores.append(core)
-        if output is not None:
-            return output
-        return cores[0] if len(cores) == 1 else torch.cat(cores, dim=0)
 
     def _sync_kda_replay_conv_window(self, layer_cache, slot_indices, conv_pool) -> None:
         """Seed the fused verify's replay convolution windows from the live pool after it advanced."""
@@ -786,8 +1062,20 @@ class K31KdaLayer(nn.Module):
         slot_indices = mamba_metadata.state_indices[:num_prefills]
         packed_conv, onorm_g = self._prefill_qkvg(x, x2d)
         # Fresh requests start from zero recurrent state; the packed convolution clears their conv rows itself.
-        reset_recurrent_state_rows(ssm_pool, slot_indices, has_init)
-        q, k, v = kda_prefill_conv(
+        rows = x2d.shape[0]
+        large_context = (
+            self._k31_local_kda_ctx
+            and (rows in (4096, 12288) or 8160 <= rows <= 8192)
+            and self.num_heads == 96
+            and num_prefills <= 5
+        )
+        reset_recurrent_state_rows(ssm_pool, slot_indices, has_init, large_context=large_context)
+        packed = large_context and (rows in (4096, 12288) or (rows == 8192 and num_prefills >= 3))
+        conv = kda_packed_prefill_conv if packed else kda_prefill_conv
+        checkpoint = getattr(mamba_metadata, "kda_checkpoint", None)
+        if checkpoint is not None:
+            checkpoint.store_conv(packed_conv, conv_pool, slot_indices, has_init)
+        q, k, v = conv(
             packed_conv,
             self._packed_conv_weight,
             conv_pool,
@@ -797,7 +1085,8 @@ class K31KdaLayer(nn.Module):
             mamba_metadata.kda_max_seqlen,
         )
         beta, g = self._project_gate_inputs(x)
-        o = self._prefill_kernel(
+        prefill = self._prefill_kernel if checkpoint is None else checkpoint.prefill
+        o = prefill(
             q,
             k,
             v,
@@ -824,6 +1113,7 @@ class K31KdaLayer(nn.Module):
             self.o_norm.weight,
             self.o_norm.variance_epsilon,
             gate_activation="sigmoid",
+            large_context=large_context,
         )
         return self._store_core(core, output)
 
@@ -958,7 +1248,284 @@ class K31KdaLayer(nn.Module):
             onorm_eps=self.o_norm.variance_epsilon,
         )
 
-    def forward_verify(
+    def prepare_tray_weights(self, tray: tray_weights.TrayWeights) -> None:
+        if self._tray_o is not None:
+            return
+        self._tray_o = tray_weights.TrayProjection(
+            tray, self.hidden_size, self.proj_size, self.o_proj.weight
+        )
+        self.o_proj.weight.data = self._tray_o.owned
+        if self._k31_projection_mapping.tp_size == tray_weights.GROUP_SIZE:
+            self._tray_qkvg = tray_weights.TrayProjection(
+                tray, 4 * self.proj_size, self.hidden_size, self.q_proj.weight
+            )
+            owned = (self.q_proj, self.k_proj, self.v_proj, self.g_proj)[tray.rank]
+            owned.weight.data = self._tray_qkvg.owned
+        else:
+            # The eight-way exchange concatenates equal head slices of all four projections.
+            shard = self._allocate_projection_shard(self.q_proj.weight)
+            for module, rows in zip(
+                (self.q_proj, self.k_proj, self.v_proj, self.g_proj), shard.chunk(4), strict=True
+            ):
+                module.weight.data = rows
+            self._qkvg_proj_weight = shard
+
+    def _kda_core__fuse_qkvg_weights(self) -> torch.Tensor:
+        return self._merge_projection_weights((self.q_proj, self.k_proj, self.v_proj, self.g_proj))
+
+    def _fuse_qkvg_weights(self) -> torch.Tensor:
+        if self._tray_o is None:
+            return self._kda_core__fuse_qkvg_weights()
+        return self._tray_qkvg.owned if self._tray_qkvg is not None else self._qkvg_proj_weight
+
+    def _kda_core_finalize_decode_weights(self) -> None:
+        """Fuse the [q | k | v | g] and [f_a | b] projection weights (the projections keep row views of the fused
+        buffers) and build the decode / verify kernels' constant weights, once the checkpoint values are in."""
+        if self.q_proj.weight.device.type != "cuda":
+            return
+        with torch.no_grad():
+            self._qkvg_proj_weight = self._fuse_qkvg_weights()
+            self._bfa_proj_weight = self._merge_projection_weights(
+                (self.f_a_proj, self.b_proj), pad_rows_to=8
+            )
+            self._w_q_t, self._w_k_t, self._w_v_t = (
+                conv.weight.detach().squeeze(1).transpose(0, 1).to(torch.bfloat16).contiguous()
+                for conv in (self.q_conv1d, self.k_conv1d, self.v_conv1d)
+            )
+            self._A_log_f32 = self.A_log.detach().float().contiguous()
+            self._dt_bias_f32 = self.dt_bias.detach().float().contiguous()
+            self._onorm_w_f32 = self.o_norm.weight.detach().float().contiguous()
+            self._build_mtp_conv_weights()
+
+    def finalize_decode_weights(self) -> None:
+        """The family layer's fused weights; then this rank keeps only its head shard of the [q | k | v | g] weight
+        (``_k31_kda_projection_group``)."""
+        self._kda_core_finalize_decode_weights()
+        if (
+            self._tray_o is not None
+            or self._qkvg_proj_weight is None
+            or self._k31_projection_mapping is None
+        ):
+            return
+        group = self._k31_projection_mapping
+        w = self._qkvg_proj_weight
+        d = self.proj_size
+        columns = d // group.tp_size
+        r = group.tp_rank
+        shard = self._allocate_projection_shard(w)
+        with torch.no_grad():
+            for s, module in enumerate((self.q_proj, self.k_proj, self.v_proj, self.g_proj)):
+                shard[s * columns : (s + 1) * columns].copy_(
+                    w[s * d + r * columns : s * d + (r + 1) * columns]
+                )
+                # Point each projection at its shard slice so the temporary full-width buffer can be freed.
+                module.weight.data = shard[s * columns : (s + 1) * columns]
+        self._qkvg_proj_weight = shard
+
+    def _allocate_projection_shard(self, like: torch.Tensor) -> torch.Tensor:
+        group = self._k31_projection_mapping
+        projection = self._k31_extra_attrs.get("kimi_k31_kda_projection_group")
+        if projection is None:
+            projection = self._k31_extra_attrs["kimi_k31_kda_projection_group"] = (
+                _K31KdaProjectionGroup(group)
+            )
+        if projection.first_layer is None or self.layer_idx < projection.first_layer:
+            projection.first_layer = self.layer_idx
+        # Consecutive layer shards share the storage of the full-width context GEMM view.
+        num_layers = len(self._k31_kda_registry) if self._k31_kda_registry else 1
+        shard, wide = projection.weight_shard(
+            4 * (self.proj_size // group.tp_size),
+            like,
+            num_layers,
+            weight_first=self._k31_weight_first_projection,
+        )
+        self._k31_projection_wide = wide
+        self._k31_projection_group = projection
+        return shard
+
+    def _k31_group_qkvg(self, x2d: torch.Tensor, generation: bool) -> torch.Tensor:
+        """Project the Q/K/V/gate rows owned by this rank for the current step part."""
+        if self._tray_qkvg is not None:
+            rows = tuple(counts[int(generation)] for counts in self._k31_projection_rows)
+            return self._tray_qkvg.project(x2d, self._k31_low_m_plan if generation else None, rows)
+        if self._k31_projection_group is None:
+            if generation and x2d.shape[0] > 0:
+                planned = _k31_planned_linear(x2d, self._qkvg_proj_weight, self._k31_low_m_plan)
+                if planned is not None:
+                    return planned
+            return F.linear(x2d, self._qkvg_proj_weight)
+        part = 1 if generation else 0
+        rows = tuple(counts[part] for counts in self._k31_projection_rows)
+        kinds = _k31_kda_projection_kinds(
+            self._k31_low_m_plan, rows, 4 * self.proj_size, x2d.shape[-1], generation
+        )
+        return self._k31_projection_group.project(
+            x2d, rows, self._qkvg_proj_weight, self._k31_projection_wide, kinds, not generation
+        )
+
+    def _kda_core__forward_impl(
+        self,
+        hidden_states: torch.Tensor,
+        attn_metadata: AttentionMetadata,
+        output: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """The step's prefill rows, then its decode or verify rows; into ``output`` (the breakable graph's core
+        buffer) when given, else a new core."""
+        mamba_metadata = attn_metadata.mamba_metadata
+        num_prefills = attn_metadata.num_contexts
+        num_ctx_tokens = attn_metadata.num_ctx_tokens
+        num_tokens = attn_metadata.num_tokens
+        batch_size = attn_metadata.seq_lens.shape[0]
+        state_indices = mamba_metadata.state_indices[:batch_size]
+        cu_seqlens = mamba_metadata.query_start_loc_long[: num_prefills + 1]
+        num_decodes = batch_size - num_prefills
+
+        layer_cache = attn_metadata.kv_cache_manager.mamba_layer_cache(self.layer_idx)
+        conv_pool = layer_cache.conv  # [slots, 3D, W - 1] bf16
+        ssm_pool = layer_cache.temporal  # [slots, H, V, K] fp32
+        generation_state_indices = mamba_metadata.generation_state_indices
+        if generation_state_indices is None:
+            generation_state_indices = state_indices[num_prefills:]
+
+        cores: List[torch.Tensor] = []
+        if num_prefills > 0:
+            prefill_core = self.forward_prefill(
+                hidden_states[:num_ctx_tokens],
+                cu_seqlens,
+                mamba_metadata,
+                num_prefills,
+                conv_pool,
+                ssm_pool,
+                state_indices[:num_prefills],
+                layer_cache,
+                output=output[:num_ctx_tokens] if output is not None else None,
+            )
+            if output is None:
+                cores.append(prefill_core)
+        if num_decodes > 0:
+            decode_rows = num_tokens - num_ctx_tokens
+            gen_output = output[num_ctx_tokens:num_tokens] if output is not None else None
+            if decode_rows == num_decodes:
+                core = self.forward_decode(
+                    hidden_states[num_ctx_tokens:num_tokens],
+                    conv_pool,
+                    ssm_pool,
+                    generation_state_indices,
+                    mamba_metadata,
+                    layer_cache,
+                    output=gen_output,
+                )
+            else:
+                # Speculative verification: each generation request carries 1 + draft_len tokens (drafts are
+                # padded to the static max, so the count is uniform).
+                assert decode_rows % num_decodes == 0, (
+                    f"ragged generation batch: {decode_rows} tokens for {num_decodes} requests"
+                )
+                core = self.forward_verify(
+                    hidden_states[num_ctx_tokens:num_tokens],
+                    decode_rows // num_decodes,
+                    layer_cache,
+                    ssm_pool,
+                    generation_state_indices,
+                    output=gen_output,
+                )
+            if output is None:
+                cores.append(core)
+        if output is not None:
+            return output
+        return cores[0] if len(cores) == 1 else torch.cat(cores, dim=0)
+
+    def _forward_impl(
+        self,
+        hidden_states: torch.Tensor,
+        attn_metadata: AttentionMetadata,
+        output: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Run the context exchange and then the generation exchange when any group rank owns rows of that part."""
+        projection = (
+            self._tray_qkvg.tray if self._tray_qkvg is not None else self._k31_projection_group
+        )
+        if projection is None:
+            return self._kda_core__forward_impl(hidden_states, attn_metadata, output)
+        rows = (
+            projection.phase_counts(attn_metadata)
+            if self._tray_qkvg is not None
+            else projection.step_counts(attn_metadata, self.layer_idx)
+        )
+        self._k31_projection_rows = rows
+        own_ctx, own_gen = rows[projection.rank]
+        empty = hidden_states[:0]
+        try:
+            if own_ctx == 0 and max(n[0] for n in rows) > 0:
+                self._k31_group_qkvg(empty, generation=False)
+            if self._tray_o is not None and not attn_metadata.seq_lens.shape[0]:
+                core = (
+                    output.zero_()
+                    if output is not None
+                    else empty.view(0, self.num_heads, self.head_dim)
+                )
+            else:
+                core = self._kda_core__forward_impl(hidden_states, attn_metadata, output)
+            if own_gen == 0 and max(n[1] for n in rows) > 0:
+                self._k31_group_qkvg(empty, generation=True)
+        finally:
+            self._k31_projection_rows = None
+        return core
+
+    def _prefill_qkvg(self, x: torch.Tensor, x2d: torch.Tensor):
+        """``(packed [T, 4 * D] [q | k | v | g] rows, output gate [1, T, D] view)`` of a prefill."""
+        qkvg = self._k31_group_qkvg(x2d, generation=False)
+        d = self.proj_size
+        return qkvg, qkvg.unsqueeze(0)[..., 3 * d : 4 * d]
+
+    def _decode_qkvg(self, x2d: torch.Tensor) -> torch.Tensor:
+        """The [B, 4 * D] [q | k | v | g] rows of a one-token decode."""
+        return self._k31_group_qkvg(x2d, generation=True)
+
+    def _project_verify_inputs(self, x: torch.Tensor, num_rows: int):
+        """The verify's [q | k | v | g] GEMM (by the projection group) and the gate pair on two streams, in the measured
+        order for ``num_rows`` (``_k31_verify_projection_pair``)."""
+
+        def project_qkvg():
+            rows = x.reshape(-1, x.shape[-1])
+            return self._k31_group_qkvg(rows, generation=True).view(*x.shape[:-1], -1)
+
+        qkvg, (beta, forget_gate) = _k31_verify_projection_pair(
+            project_qkvg,
+            lambda: self._project_gate_inputs(x),
+            self._projection_fork_event,
+            self._projection_join_event,
+            self._projection_aux_stream,
+            num_rows,
+            # Start the tray input exchange while the other stream computes the local gates.
+            qkvg_first=(
+                self._tray_qkvg is not None
+                and self._tray_qkvg.tray.high_batch_kda
+                and num_rows in range(96, 192, 6)
+                and self._k31_projection_rows is not None
+                and all(gen == num_rows for _, gen in self._k31_projection_rows)
+            ),
+        )
+        return self._split_verify_qkvg(qkvg, forget_gate, beta)
+
+    def _kda_core__project_output(self, core: torch.Tensor) -> torch.Tensor:
+        """o_proj of the post-norm core."""
+        return bf16_linear(core.reshape(-1, self.proj_size), self.o_proj.weight, False)
+
+    def _project_output(self, core: torch.Tensor) -> torch.Tensor:
+        """o_proj on the layout's low-M plan where it plans it, else the family layer's (attention DP: no
+        all-reduce)."""
+        x = core.reshape(-1, self.proj_size)
+        if self._tray_o is not None:
+            return self._tray_o.project(x, self._k31_low_m_plan)
+        if (
+            self._k31_low_m_plan is not None
+            and low_m_choice(self._k31_low_m_plan, x, self.o_proj.weight) is not None
+        ):
+            return k31_low_m_linear(x, self.o_proj.weight, self._k31_low_m_plan, True)
+        return self._kda_core__project_output(core)
+
+    def _kda_core_forward_verify(
         self,
         x2d,
         num_steps,
@@ -984,360 +1551,29 @@ class K31KdaLayer(nn.Module):
         )
         return self._store_core(out, output)
 
-
-# ---------------------------------------------------------------------------
-# K31KDALinearAttention: the KDA layer on this layout's kernels.
-# ---------------------------------------------------------------------------
-
-
-def _k31_decode_plan(mapping) -> Optional[dict]:
-    """The measured low-M GEMM plan of this generation layout (``ops/gemm/low_m_plans``); None off SM 10.3."""
-    if mapping is None or get_sm_version() != 103:
-        return None
-    return k31_low_m_plan(mapping.tp_size, mapping.enable_attention_dp)
-
-
-def _k31_planned_linear(x: torch.Tensor, weight: torch.Tensor, plan) -> Optional[torch.Tensor]:
-    """``x @ weight.T`` on the layout's low-M plan where it names the shape and row count, else None."""
-    if plan is None or low_m_choice(plan, x, weight) is None:
-        return None
-    return k31_low_m_linear(x, weight, plan, True)
-
-
-# Verify projections, [q | k | v | g] GEMM (main stream) beside the gate pair [f_a | b] -> f_b (aux stream), by the
-# verify's row count (GB300 layer chain, cold weights, CUDA graph, us per layer, 96 heads). At 65-120 rows the gate
-# pair is issued before the GEMM: issued after it, the pair waits for SMs the GEMM's CTAs hold (-2 to -3); elsewhere
-# the GEMM goes first. The two run on two streams at every row count (above 128 rows: -4 to -8 against running them
-# one after the other).
-_K31_GATES_FIRST_ROWS = ((65, 120),)
-
-
-def _k31_gates_first(num_rows: int) -> bool:
-    """Whether the verify's gate pair is issued before its [q | k | v | g] GEMM (``_K31_GATES_FIRST_ROWS``)."""
-    return any(
-        lo <= num_rows and (hi is None or num_rows <= hi) for lo, hi in _K31_GATES_FIRST_ROWS
-    )
-
-
-def _k31_verify_projection_pair(
-    qkvg_fn, gates_fn, fork_event, join_event, aux_stream, num_rows: int
-):
-    """``(qkvg_fn(), gates_fn())``: the GEMM on the current stream and the gate pair on ``aux_stream``, issued in the
-    measured order for ``num_rows`` (``maybe_execute_in_parallel`` issues the GEMM first); one stream without
-    ``aux_stream``, outside multi-stream execution or under torch.compile."""
-    if aux_stream is None or num_rows <= 0:
-        return qkvg_fn(), gates_fn()
-    if not _k31_gates_first(num_rows) or not do_multi_stream() or torch.compiler.is_compiling():
-        return maybe_execute_in_parallel(
-            qkvg_fn, gates_fn, fork_event, join_event, aux_stream, disable_on_compile=True
-        )
-    fork_event.record()
-    with torch.cuda.stream(aux_stream):
-        fork_event.wait()
-        gates = gates_fn()
-        join_event.record()
-    qkvg = qkvg_fn()
-    join_event.wait()
-    if not torch.cuda.is_current_stream_capturing():
-        # The gate outputs were allocated in aux-stream order and are read on this stream.
-        current = torch.cuda.current_stream()
-        for t in gates:
-            if t is not None:
-                t.record_stream(current)
-    return qkvg, gates
-
-
-# The KDA [q | k | v | g] projection, sharded over pairs of attention-DP ranks of a tray. Each rank of a pair keeps one
-# head half of each section ([q_r | k_r | v_r | g_r]: 352 of the 704 MB BF16 weight per layer, 24.3 GB per rank over
-# the 69 layers). Per projection the pair all-gathers its rows, each rank multiplies both ranks' rows by its half, and
-# an all-to-all hands every row's halves back to its owner (``kimi_k31_pro_mxfp4__sm_103__dep/ops/comm/group_exchange``,
-# one kernel each). The GEMM reads half the weight; the halves' columns are bitwise the full GEMM's
-# (``_k31_kda_pair_halves``). GB300, CUDA graph, KDA layer chain at DEP16 rows per rank (40 / 80 / 100 / 120), us per
-# layer: 181 -> 143, 218 -> 181, 234 -> 201, 248 -> 219. o_proj stays per rank: sharding it too needs two more exchanges
-# (~5 us of latency each), which cost more than the half GEMM saves at these rows.
-_K31_KDA_PAIR = 2
-# Context parts of at most this many rows per rank run their half GEMM through the full-width view of the half
-# (``_k31_kda_pair_halves``): cuBLAS splits K by the output width at low row counts (GB300: 4 ways for the full width
-# and 2 for the half at 5-8 rows), and only the full width gives the per-rank GEMM's bits.
-_K31_KDA_PAIR_WIDE_ROWS = 64
-
-
-def _k31_kda_pair_group(mapping) -> Mapping:
-    """The groups (consecutive attention-DP ranks of a tray, two per group) the KDA [q | k | v | g] projection is
-    sharded over, as the TP groups of a mapping."""
-    assert (
-        mapping.enable_attention_dp
-        and mapping.tp_size % _K31_KDA_PAIR == 0
-        and mapping.pp_size == 1
-        and mapping.cp_size == 1
-    ), "the KDA pair groups need attention DP over whole pairs of a tray, without PP or CP"
-    return Mapping(
-        world_size=mapping.world_size,
-        rank=mapping.rank,
-        gpus_per_node=mapping.gpus_per_node,
-        tp_size=_K31_KDA_PAIR,
-        pp_size=mapping.world_size // _K31_KDA_PAIR,
-    )
-
-
-class _K31KdaPair:
-    """A pair's shared state for the sharded KDA projection: the pair's Lamport workspace, the layers' weight halves
-    and the step's row counts (``((context rows, generation rows) of pair rank 0, ... of pair rank 1)``), exchanged by
-    the first KDA layer of every eager step."""
-
-    def __init__(self, group: Mapping):
-        self.ws = group_workspace(group)
-        self.rank = group.tp_rank
-        self.first_layer: Optional[int] = None
-        self.counts: Optional[Tuple[Tuple[int, int], Tuple[int, int]]] = None
-        self.pool: Optional[torch.Tensor] = None
-        self.slots = 0
-        logger.info(
-            f"Kimi K3.1 pair-sharded KDA [q | k | v | g] projection: rank {group.rank} is pair rank {self.rank}, "
-            f"Lamport buffer {self.ws.bytes_per_buffer} B"
-        )
-
-    def half_weight(self, rows: int, like: torch.Tensor, num_layers: int):
-        """A layer's half-weight buffer ``[rows, hidden]`` and its full-width view ``[2 * rows, hidden]`` (the half
-        followed by the next ``rows`` rows of one pool of ``num_layers + 1`` halves; the last one zeros)."""
-        if self.pool is None or self.slots >= self.pool.shape[0] // rows - 1:
-            self.pool = torch.empty(
-                ((num_layers + 1) * rows, like.shape[1]), dtype=like.dtype, device=like.device
-            )
-            self.pool[num_layers * rows :].zero_()
-            self.slots = 0
-        i = self.slots
-        self.slots += 1
-        return self.pool[i * rows : (i + 1) * rows], self.pool[i * rows : (i + 2) * rows]
-
-    def step_counts(self, attn_metadata: AttentionMetadata, layer_idx: int):
-        """Both pair ranks' (context rows, generation rows) of this step.
-
-        A captured step is generation only with every rank of the pair on the same batch (attention DP runs a decode
-        graph only when every rank's batch size is the same), so both are this rank's. An eager step's come from one
-        exchange (and one host read) in its first KDA layer.
-        """
-        num_ctx = attn_metadata.num_ctx_tokens
-        own = (num_ctx, attn_metadata.num_tokens - num_ctx)
-        if torch.cuda.is_current_stream_capturing():
-            return own, own
-        if layer_idx == self.first_layer or self.counts is None:
-            mine = torch.tensor([[own[0], own[1], 0, 0]], dtype=torch.int32, device="cuda")
-            both = (
-                lamport_group_exchange(mine, self.ws, 1, True)
-                .view(_K31_KDA_PAIR, 4)[:, :2]
-                .tolist()
-            )
-            self.counts = (tuple(both[0]), tuple(both[1]))
-        assert self.counts[self.rank] == own, (self.counts, own)
-        return self.counts
-
-    def project(
-        self, x: torch.Tensor, rows: Tuple[int, int], halves_of, kinds, context: bool
-    ) -> torch.Tensor:
-        """``x`` [n, hidden] (this rank's rows of a part) times the full [q | k | v | g] weight: [n, 4 * proj].
-        ``halves_of = (half, wide)``: this rank's half weight and its full-width view."""
-        n, m = x.shape[0], max(rows)
-        if n < m:
-            x = torch.cat([x, x.new_zeros((m - n, x.shape[1]))])
-        gathered = lamport_group_exchange(x.contiguous(), self.ws, 1, True).view(
-            _K31_KDA_PAIR * m, -1
-        )
-        halves = _k31_kda_pair_halves(gathered, halves_of[0], halves_of[1], kinds, rows, context)
-        return lamport_group_exchange(halves, self.ws, 4, False)[:n]
-
-
-def _k31_kda_pair_halves(
-    gathered: torch.Tensor,
-    half: torch.Tensor,
-    wide: torch.Tensor,
-    kinds,
-    rows: Tuple[int, int],
-    context: bool,
-) -> torch.Tensor:
-    """``gathered`` [pair * m, hidden] (pair rank r's row t at row ``t * pair + r``) times ``half``^T, every rank's
-    rows bitwise as that rank's full GEMM computes them.
-
-    A generation part runs rank r's rows on the one-row plan ``kinds[r]`` (``_k31_kda_pair_kinds``): the plan's
-    kernels and cuBLAS above the plan's rows sum every output element in an order independent of the row count and
-    width, so one GEMM over both ranks' rows serves when the kinds agree. A context part runs every rank's rows alone
-    at its own row count (cuBLAS's kernel choice follows the row count), through the full-width view up to
-    ``_K31_KDA_PAIR_WIDE_ROWS`` rows (where it also follows the width)."""
-    if not context and kinds[0] == kinds[1]:
-        return k31_low_m_linear(gathered, half, kinds[0], True)
-    m = gathered.shape[0] // _K31_KDA_PAIR
-    out = gathered.new_empty((gathered.shape[0], half.shape[0]))
-    by_rank, out_by_rank = gathered.view(m, _K31_KDA_PAIR, -1), out.view(m, _K31_KDA_PAIR, -1)
-    for r in range(_K31_KDA_PAIR):
-        n = rows[r]
-        if n == 0:
-            continue
-        x = by_rank[:n, r].contiguous()
-        if context and n <= _K31_KDA_PAIR_WIDE_ROWS:
-            out_by_rank[:n, r] = k31_low_m_linear(x, wide, None, True)[:, : half.shape[0]]
-        else:
-            out_by_rank[:n, r] = k31_low_m_linear(x, half, kinds[r], True)
-    return out
-
-
-def _k31_kda_pair_kinds(plan, rows: Tuple[int, int], n_full: int, k: int, planned: bool):
-    """Per pair rank, the one-row plan its rows' half GEMM runs on: the kernel the full GEMM would run for that rank's
-    row count (the plan's choice for a generation part, cuBLAS for a context part, as the per-rank path does)."""
-
-    def kind(n: int):
-        choice = plan_choice(plan, n, n_full, k) if planned else None
-        return None if choice is None else {(n_full // _K31_KDA_PAIR, k): ((1 << 30, choice),)}
-
-    kinds = [kind(n) if n else None for n in rows]
-    for r in range(_K31_KDA_PAIR):
-        if rows[r] == 0:
-            kinds[r] = kinds[1 - r]
-    return tuple(kinds)
-
-
-class K31KDALinearAttention(K31KdaLayer):
-    """The KDA layer (``K31KdaLayer``) on the attention-DP layout's kernels.
-
-    Each rank of a pair keeps one head half of the [q | k | v | g] weight (``_k31_kda_pair_group``) and the pair
-    projects every rank's rows (``_K31KdaPair``); the decode / verify projections and o_proj run on the layout's low-M
-    plan where it plans them; the two-CTA verify kernel loads the recurrent state evict-last.
-    """
-
-    # The two-CTA kernel loads the state evict-last: its lines then outlive the weight streams around the verify
-    # (GB300 DEP16 layer chain, 65-160 rows: -2.4 to -3.3 us per layer).
-    VERIFY_KERNEL_KWARGS = {"state_evict_last": True}
-
-    def __init__(
+    def forward_verify(
         self,
-        cfg,
-        layer_idx: int,
-        mapping=None,
-        aux_stream: Optional[torch.cuda.Stream] = None,
-        extra_attrs: Optional[dict] = None,
-    ) -> None:
-        # Attention DP only: the planned o_proj below runs without the TP all-reduce the family layer builds under
-        # attention TP.
-        assert mapping is None or mapping.enable_attention_dp, (
-            "the Kimi K3.1 DEP target's KDA layer runs attention DP"
-        )
-        super().__init__(
-            cfg,
-            layer_idx,
-            mapping=mapping,
-            aux_stream=aux_stream,
-            extra_attrs=extra_attrs,
-        )
-        # Decode / verify [q | k | v | g] projection on the low-M plan of the layout.
-        self._k31_low_m_plan = _k31_decode_plan(mapping)
-        # Pair-sharded [q | k | v | g] projection, set up with the fused weights.
-        self._k31_mapping = mapping
-        self._k31_extra_attrs = extra_attrs if extra_attrs is not None else {}
-        self._k31_kda_registry = self._k31_extra_attrs.get(KDA_LAYERS)
-        self._k31_pair: Optional[_K31KdaPair] = None
-        self._k31_pair_wide: Optional[torch.Tensor] = None
-        self._k31_pair_rows = None
-
-    def finalize_decode_weights(self) -> None:
-        """The family layer's fused weights; then this rank keeps only its pair half of the [q | k | v | g] weight
-        (``_k31_kda_pair_group``)."""
-        super().finalize_decode_weights()
-        group = _k31_kda_pair_group(self._k31_mapping)
-        if self._qkvg_proj_weight is None:
-            return
-        w = self._qkvg_proj_weight
-        d = self.proj_size
-        half = d // _K31_KDA_PAIR
-        r = group.tp_rank
-        pair = self._k31_extra_attrs.get("kimi_k31_kda_pair")
-        if pair is None:
-            pair = self._k31_extra_attrs["kimi_k31_kda_pair"] = _K31KdaPair(group)
-        if pair.first_layer is None or self.layer_idx < pair.first_layer:
-            pair.first_layer = self.layer_idx
-        # Every KDA layer's half lives in one pool, so each half has a full-width view (``_k31_kda_pair_halves``).
-        num_layers = len(self._k31_kda_registry) if self._k31_kda_registry else 1
-        shard, wide = pair.half_weight(4 * half, w, num_layers)
-        with torch.no_grad():
-            for s, module in enumerate((self.q_proj, self.k_proj, self.v_proj, self.g_proj)):
-                shard[s * half : (s + 1) * half].copy_(w[s * d + r * half : s * d + (r + 1) * half])
-                # The modules' weights are row views of the fused buffer; point them at the half so nothing keeps it.
-                module.weight.data = shard[s * half : (s + 1) * half]
-        self._qkvg_proj_weight = shard
-        self._k31_pair_wide = wide
-        self._k31_pair = pair
-
-    def _k31_pair_qkvg(self, x2d: torch.Tensor, generation: bool) -> torch.Tensor:
-        """This rank's [n, 4 * proj] [q | k | v | g] rows of the step's context (or generation) part, by the pair."""
-        part = 1 if generation else 0
-        rows = (self._k31_pair_rows[0][part], self._k31_pair_rows[1][part])
-        kinds = _k31_kda_pair_kinds(
-            self._k31_low_m_plan, rows, 4 * self.proj_size, x2d.shape[-1], generation
-        )
-        return self._k31_pair.project(
-            x2d, rows, (self._qkvg_proj_weight, self._k31_pair_wide), kinds, not generation
-        )
-
-    def _forward_impl(
-        self,
-        hidden_states: torch.Tensor,
-        attn_metadata: AttentionMetadata,
+        x2d,
+        num_steps,
+        layer_cache,
+        ssm_pool,
+        slot_indices,
         output: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """The family layer's step; with the pair-sharded projection, every step runs the pair's context exchange,
-        then its generation exchange, on both ranks of the pair (a rank without rows of a part still runs its
-        exchange for the other rank)."""
-        pair = self._k31_pair
-        rows = pair.step_counts(attn_metadata, self.layer_idx)
-        self._k31_pair_rows = rows
-        own_ctx, own_gen = rows[pair.rank]
-        empty = hidden_states[:0]
-        try:
-            if own_ctx == 0 and max(rows[0][0], rows[1][0]) > 0:
-                self._k31_pair_qkvg(empty, generation=False)
-            core = super()._forward_impl(hidden_states, attn_metadata, output)
-            if own_gen == 0 and max(rows[0][1], rows[1][1]) > 0:
-                self._k31_pair_qkvg(empty, generation=True)
-        finally:
-            self._k31_pair_rows = None
-        return core
-
-    def _prefill_qkvg(self, x: torch.Tensor, x2d: torch.Tensor):
-        """``(packed [T, 4 * D] [q | k | v | g] rows, output gate [1, T, D] view)`` of a prefill, by the pair."""
-        qkvg = self._k31_pair_qkvg(x2d, generation=False)
-        d = self.proj_size
-        return qkvg, qkvg.unsqueeze(0)[..., 3 * d : 4 * d]
-
-    def _decode_qkvg(self, x2d: torch.Tensor) -> torch.Tensor:
-        """The [B, 4 * D] [q | k | v | g] rows of a one-token decode, by the pair."""
-        return self._k31_pair_qkvg(x2d, generation=True)
-
-    def _project_verify_inputs(self, x: torch.Tensor, num_rows: int):
-        """The verify's [q | k | v | g] GEMM (by the pair) and the gate pair on two streams, in the order measured for
-        ``num_rows`` (``_k31_verify_projection_pair``)."""
-
-        def project_qkvg():
-            rows = x.reshape(-1, x.shape[-1])
-            return self._k31_pair_qkvg(rows, generation=True).view(*x.shape[:-1], -1)
-
-        qkvg, (beta, forget_gate) = _k31_verify_projection_pair(
-            project_qkvg,
-            lambda: self._project_gate_inputs(x),
-            self._projection_fork_event,
-            self._projection_join_event,
-            self._projection_aux_stream,
-            num_rows,
+        if not self._k31_verify_pdl:
+            return self._kda_core_forward_verify(
+                x2d, num_steps, layer_cache, ssm_pool, slot_indices, output
+            )
+        _, x, T_total = self._verify_rows(x2d, num_steps, layer_cache)
+        projections = self._project_verify_inputs(x, T_total)
+        out = kda_mtp_verify(
+            **self._verify_kwargs(
+                projections, T_total, num_steps, layer_cache, ssm_pool, slot_indices
+            ),
+            use_pdl=True,
+            **self.VERIFY_KERNEL_KWARGS,
         )
-        return self._split_verify_qkvg(qkvg, forget_gate, beta)
-
-    def _project_output(self, core: torch.Tensor) -> torch.Tensor:
-        """o_proj on the layout's low-M plan where it plans it, else the family layer's (attention DP: no
-        all-reduce)."""
-        x = core.reshape(-1, self.proj_size)
-        if (
-            self._k31_low_m_plan is not None
-            and low_m_choice(self._k31_low_m_plan, x, self.o_proj.weight) is not None
-        ):
-            return k31_low_m_linear(x, self.o_proj.weight, self._k31_low_m_plan, True)
-        return super()._project_output(core)
+        return self._store_core(out, output)
 
 
 # ====================================================================================================================
@@ -1358,61 +1594,326 @@ def padded_attention_heads(num_heads: int) -> int:
     return num_heads
 
 
-class K31MLA(nn.Module):
-    """Kimi K3.1 MLA attention with DSA: the fused q_a / kv_a projection and its norms, the query up projection and
-    absorption, the DSA indexer's top-2048 key selection and the sparse MLA attention (``mqa``, a
-    ``K31MLAAttention``) over the FP8 latent cache, the V absorption and the output projection. Every MLA layer of
-    K3.1 runs DSA; :class:`K31GatedMLA` adds K3.1's checkpoint layout and the output gate."""
+_MLA_MASK_CAUSAL = 1
 
-    #: The q_b deferral the DSA split ops read (``DeferredQB``; None: Op 1 projects q).
+
+class DepIndexer(K31Indexer):
+    paged_topk = dep_paged_topk
+
+
+class DepMLAAttention(K31MLAAttention):
+    """K31MLAAttention with DEP paged top-k and pre-quantized FP8 context queries (``quant_scale_qkv``)."""
+
+    indexer_cls = DepIndexer
+    paged_generation_topk = True
+    _k31_perf = True
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        metadata,
+        *,
+        attention_input_type: AttentionInputType,
+        latent_cache: torch.Tensor,
+        q_pe: torch.Tensor,
+        sparse_backend_args=None,
+        out_scale: Optional[torch.Tensor] = None,
+        cu_q_seqlens: Optional[torch.Tensor] = None,
+        cu_kv_seqlens: Optional[torch.Tensor] = None,
+        fmha_scheduler_counter: Optional[torch.Tensor] = None,
+        mla_bmm1_scale: Optional[torch.Tensor] = None,
+        mla_bmm2_scale: Optional[torch.Tensor] = None,
+        quant_q_buffer: Optional[torch.Tensor] = None,
+        quant_scale_qkv: Optional[torch.Tensor] = None,
+        sparse_attn_indices: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if quant_scale_qkv is None:
+            return super().forward(
+                q,
+                metadata,
+                attention_input_type=attention_input_type,
+                latent_cache=latent_cache,
+                q_pe=q_pe,
+                sparse_backend_args=sparse_backend_args,
+                out_scale=out_scale,
+                cu_q_seqlens=cu_q_seqlens,
+                cu_kv_seqlens=cu_kv_seqlens,
+                fmha_scheduler_counter=fmha_scheduler_counter,
+                mla_bmm1_scale=mla_bmm1_scale,
+                mla_bmm2_scale=mla_bmm2_scale,
+                quant_q_buffer=quant_q_buffer,
+                sparse_attn_indices=sparse_attn_indices,
+            )
+        if out_scale is not None:
+            raise ValueError("the Kimi K3.1 MLA attention output is not quantized")
+        if metadata.enable_flash_mla:
+            raise ValueError("the Kimi K3.1 MLA does not run FlashMLA")
+        is_generation = attention_input_type == AttentionInputType.generation_only
+        if not is_generation and attention_input_type != AttentionInputType.context_only:
+            raise ValueError("the MLA attention runs context-only or generation-only calls")
+        metadata.use_paged_context_fmha = False
+        output = q.new_empty((q.size(0), self.num_heads * self.kv_lora_rank))
+        if cu_q_seqlens is None:
+            cu_q_seqlens = metadata.cu_q_seqlens
+        if cu_kv_seqlens is None:
+            cu_kv_seqlens = metadata.cu_kv_seqlens
+
+        if sparse_attn_indices is None:
+            sparse_attn_indices = self.sparse_attn_predict(
+                q, metadata, is_generation, sparse_backend_args
+            )
+
+        local_layer_idx = self.get_local_layer_idx(metadata)
+        if local_layer_idx == 0 and (
+            metadata.spec_bl_tree_first_sparse_mask_offset_kv is not None
+            and metadata._seq_lens_cuda is not None
+        ):
+            metadata.update_blackwell_first_sparse_mask_offset()
+        self.ensure_rope_table_size(metadata.max_seq_len)
+        self.local_layer_idx = local_layer_idx
+        if metadata.spec_decoding_bl_tree_mask is not None and local_layer_idx == 0:
+            metadata.spec_decoding_bl_tree_mask.zero_()
+
+        attention_window_size = None
+        if metadata.kv_cache_manager is not None:
+            attention_window_size = metadata.kv_cache_manager.max_attention_window_vec[
+                local_layer_idx
+            ]
+        if attention_window_size is None:
+            attention_window_size = metadata.max_seq_len
+        if metadata.max_context_q_len_override is not None:
+            raise ValueError("the Kimi K3.1 MLA has no encoder CUDA graphs")
+
+        rope = self.rope_params
+        if metadata.is_cuda_graph:
+            metadata.workspace_reclaimable = False
+        thop_attention(
+            q=q,
+            k=None,
+            v=None,
+            output=output,
+            output_sf=None,
+            workspace=metadata.effective_workspace,
+            sequence_length=metadata.kv_lens_cuda_runtime,
+            host_past_key_value_lengths=metadata.kv_lens_runtime,
+            host_total_kv_lens=metadata.host_total_kv_lens,
+            context_lengths=metadata.prompt_lens_cuda_runtime,
+            host_context_lengths=metadata.prompt_lens_cpu_runtime,
+            host_request_types=metadata.host_request_types_runtime,
+            max_context_q_len_override=None,
+            kv_cache_block_offsets=metadata.kv_cache_block_offsets,
+            host_kv_cache_pool_pointers=metadata.host_kv_cache_pool_pointers,
+            host_kv_cache_pool_mapping=metadata.host_kv_cache_pool_mapping,
+            cache_indirection=metadata.cache_indirection,
+            kv_scale_orig_quant=self.kv_scale_orig_quant,
+            kv_scale_quant_orig=self.kv_scale_quant_orig,
+            out_scale=None,
+            rotary_inv_freq=self.rotary_inv_freq,
+            rotary_cos_sin=self.rotary_cos_sin,
+            latent_cache=latent_cache,
+            q_pe=q_pe,
+            block_ids_per_seq=metadata.block_ids_per_seq,
+            attention_sinks=None,
+            is_fused_qkv=False,
+            update_kv_cache=True,
+            predicted_tokens_per_seq=self.predicted_tokens_per_seq,
+            local_layer_idx=local_layer_idx,
+            num_heads=self.num_heads,
+            num_kv_heads=self.num_kv_heads,
+            head_size=self.head_dim,
+            tokens_per_block=metadata.tokens_per_block,
+            max_num_requests=metadata.max_num_requests,
+            max_context_length=metadata.max_context_length,
+            max_seq_len=metadata.max_seq_len,
+            attention_window_size=attention_window_size,
+            beam_width=metadata.effective_beam_width,
+            mask_type=_MLA_MASK_CAUSAL,
+            quant_mode=self.quant_mode,
+            q_scaling=self.q_scaling,
+            position_embedding_type=self.position_embedding_type,
+            rope_dim=rope.dim,
+            rope_base=rope.theta,
+            rope_scale_type=int(rope.scale_type),
+            rope_scale=rope.scale,
+            rope_short_m_scale=rope.short_m_scale,
+            rope_long_m_scale=rope.long_m_scale,
+            rope_max_positions=rope.max_positions,
+            rope_original_max_positions=rope.original_max_positions,
+            use_paged_context_fmha=metadata.use_paged_context_fmha,
+            attention_input_type=int(attention_input_type),
+            is_mla_enable=True,
+            chunked_prefill_buffer_batch_size=1,
+            q_lora_rank=self.q_lora_rank,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_nope_head_dim=self.qk_nope_head_dim,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            v_head_dim=self.v_head_dim,
+            rope_append=self.rope_append,
+            mrope_rotary_cos_sin=None,
+            mrope_position_deltas=None,
+            helix_position_offsets=metadata.helix_position_offsets,
+            helix_is_inactive_rank=metadata.helix_is_inactive_rank,
+            attention_chunk_size=None,
+            softmax_stats_tensor=None,
+            is_spec_decoding_enabled=metadata.is_spec_decoding_enabled,
+            use_spec_decoding=metadata.use_spec_decoding,
+            is_spec_dec_tree=metadata.is_spec_dec_tree,
+            spec_decoding_generation_lengths=metadata.spec_decoding_generation_lengths,
+            spec_decoding_position_offsets=get_spec_decoding_position_offsets(metadata),
+            spec_decoding_packed_mask=metadata.spec_decoding_packed_mask,
+            spec_decoding_bl_tree_mask_offset=metadata.spec_decoding_bl_tree_mask_offset,
+            spec_decoding_bl_tree_mask=metadata.spec_decoding_bl_tree_mask,
+            spec_bl_tree_first_sparse_mask_offset_kv=metadata.spec_bl_tree_first_sparse_mask_offset_kv,
+            sparse_kv_indices=None,
+            sparse_kv_offsets=None,
+            sparse_attn_indices=sparse_attn_indices,
+            sparse_attn_offsets=None,
+            sparse_attn_indices_block_size=self.sparse_params.indices_block_size,
+            num_sparse_topk=metadata.num_sparse_topk,
+            sparse_attn_kv_lens=None,
+            skip_softmax_threshold_scale_factor_prefill=0.0,
+            skip_softmax_threshold_scale_factor_decode=0.0,
+            skip_softmax_stat=self.skip_softmax_stat,
+            cu_q_seqlens=cu_q_seqlens,
+            cu_kv_seqlens=cu_kv_seqlens,
+            fmha_scheduler_counter=fmha_scheduler_counter,
+            mla_bmm1_scale=mla_bmm1_scale,
+            mla_bmm2_scale=mla_bmm2_scale,
+            quant_q_buffer=quant_q_buffer,
+            flash_mla_tile_scheduler_metadata=metadata.flash_mla_tile_scheduler_metadata,
+            flash_mla_num_splits=metadata.flash_mla_num_splits,
+            num_contexts=metadata.num_contexts,
+            num_ctx_tokens=metadata.num_ctx_tokens,
+            trtllm_gen_jit_warmup=metadata.trtllm_gen_jit_warmup,
+            aux_kv_cache_pool_ptr=None,
+            is_cross=metadata.is_cross,
+            cross_kv=None,
+            relative_attention_bias=None,
+            relative_attention_max_distance=0,
+            spec_decoding_target_max_draft_tokens=metadata.max_total_draft_tokens,
+            quant_scale_qkv=quant_scale_qkv,
+            dsv4_inv_rope_cos_sin_cache=None,
+            enable_dsv4_epilogue_fusion=False,
+            max_num_sequences=metadata.max_num_sequences,
+            force_prepare_spec_dec_tree_mask=metadata.force_prepare_spec_dec_tree_mask,
+            kv_norm_weight=None,
+            kv_norm_eps=1e-6,
+            skip_correction_threshold=self.skip_correction_threshold,
+        )
+        return output
+
+
+def _make_pos_embd_params(
+    *,
+    qk_rope_head_dim: int,
+    max_position_embeddings: int,
+) -> PositionalEmbeddingParams:
+    """Build a valid rope config so the backend allocates a real cache.
+
+    We use rope_gpt_neox with default theta=10000 and ``duplicate_data
+    =True`` (the same convention DeepSeek-V3-style MLA uses when
+    ``qk_rope_head_dim`` is present). The resulting ``rotary_cos_sin``
+    has the exact shape the C++ MLA rope kernel indexes. Immediately
+    after backend construction we overwrite the tensor values with
+    ``(cos=1, sin=0)`` — an identity rotation, matching K3's NoPE.
+    """
+    rope_params = RopeParams(
+        dim=qk_rope_head_dim,
+        theta=10000.0,
+        max_positions=max_position_embeddings,
+        original_max_positions=max_position_embeddings,
+        duplicate_data=True,
+    )
+    return PositionalEmbeddingParams(
+        type=PositionEmbeddingType.rope_gpt_neox,
+        rope=rope_params,
+        # Match the working DeepSeek-V3-style MLA reference test
+        # (tests/unittest/_torch/attention/test_attention_mla.py) which
+        # sets ``is_neox=False``. The MLA fused rope kernel is GPT-J
+        # style regardless of this flag, but the C++ FMHA reads this bit
+        # elsewhere and stability under identity-cos-sin depends on the
+        # standard non-neox layout.
+        is_neox=False,
+    )
+
+
+class K31MLA(nn.Module):
+    """Kimi K3.1 gated DSA sparse MLA layer (identity NoPE RoPE, grouped KV-B, output gate)."""
+
     dsa_deferred_q_b: Optional[DeferredQB] = None
 
     def __init__(
         self,
-        *,
-        hidden_size: int,
-        num_attention_heads: int,
-        num_key_value_heads: int,
-        qk_nope_head_dim: int,
-        qk_rope_head_dim: int,
-        v_head_dim: int,
-        q_lora_rank: int,
-        kv_lora_rank: int,
-        predicted_tokens_per_seq: int,
-        max_position_embeddings: int,
-        aux_stream_dict: Optional[Dict[AuxStreamType, torch.cuda.Stream]] = None,
-        pos_embd_params: Optional[PositionalEmbeddingParams] = None,
-        layer_idx: Optional[int] = None,
-        dtype: torch.dtype = None,
-        config: Optional[ModelConfig] = None,
-        reduce_output: bool = True,
-        rms_norm_eps: Optional[float] = None,
+        cfg: "PretrainedConfig",
+        layer_idx: int,
+        model_config: ModelConfig,
+        aux_stream_dict: Dict[AuxStreamType, torch.cuda.Stream],
     ) -> None:
-        """
-        Initialize the MLA module.
-
-        Args:
-            hidden_size (int): The size of the hidden dimension.
-            num_attention_heads (int): The number of attention heads.
-            num_key_value_heads (int): The number of key value heads.
-            qk_nope_head_dim (int): The dimension of the query and key without Rope.
-            qk_rope_head_dim (int): The dimension of the Rope of query and key.
-            v_head_dim (int): The dimension of the value.
-            q_lora_rank (int): The dimension of the compressed query.
-            kv_lora_rank (int): The dimension of the compressed key and value.
-            predicted_tokens_per_seq (int): The number of predicted tokens per sequence.
-            max_position_embeddings (int): The maximum position embeddings.
-            aux_stream_dict (Optional[Dict[AuxStreamType, torch.cuda.Stream]]): Auxiliary
-                CUDA streams by role.
-            pos_embd_params (PositionalEmbeddingParams): The positional embedding parameters.
-            layer_idx (int): The layer index.
-            dtype (torch.dtype): The data type.
-            config (ModelConfig): The model configuration.
-            rms_norm_eps (Optional[float]): Override the RMSNorm epsilon from
-                the pretrained config. If neither source provides a value
-                (e.g. config.pretrained_config is None), falls back to 1e-6.
-        """
         super().__init__()
+
+        # Identity-RoPE table positions for the MLA backends. K3 is NoPE (the table
+        # holds cos=1/sin=0), but the chunked-context path indexes the table by
+        # absolute position, so it must cover max_position_embeddings (~512MB per
+        # backend for the 1M-position checkpoint); a smaller table is read out of
+        # bounds.
+        max_positions = int(cfg.max_position_embeddings)
+        self.layer_idx = layer_idx
+        # K31MLA owns the MLA projection and head sharding. Keep only the
+        # final output reduction in this wrapper so the output gate remains
+        # between attention and the row-parallel o_proj.
+        mapping = model_config.mapping.mapping_for_full_rows()
+        reduce_output = not mapping.enable_attention_dp and mapping.tp_size > 1
+        self._o_allreduce = (
+            tp_allreduce(mapping, model_config.allreduce_strategy, torch.bfloat16)
+            if reduce_output
+            else None
+        )
+        attention_config = copy.copy(model_config)
+        attention_config._frozen = False
+        attention_config.quant_config_dict = {
+            name: resolve_attention_quant_config(model_config, layer_idx, name)
+            for name in (
+                "q_a_proj",
+                "kv_a_proj_with_mqa",
+                "q_b_proj",
+                "kv_b_proj",
+                "g_proj",
+                "o_proj",
+            )
+        }
+        kv_quant_algo = (
+            model_config.quant_config.kv_cache_quant_algo
+            if model_config.quant_config is not None
+            else None
+        )
+        attention_config.quant_config = QuantConfig(kv_cache_quant_algo=kv_quant_algo)
+        attention_config._frozen = model_config._frozen
+        hidden_size = cfg.hidden_size
+        num_heads = cfg.num_attention_heads
+        q_lora_rank = cfg.q_lora_rank
+        kv_lora_rank = cfg.kv_lora_rank
+        qk_nope_head_dim = cfg.qk_nope_head_dim
+        qk_rope_head_dim = cfg.qk_rope_head_dim
+        v_head_dim = cfg.v_head_dim
+        rms_norm_eps = cfg.rms_norm_eps
+        dtype = torch.bfloat16
+        use_output_gate = cfg.mla_use_output_gate
+        max_position_embeddings = max_positions
+        model_config = attention_config
+        # The base MLA defers its weights; this class creates them once, below.
+        deferred_config = copy.copy(model_config)
+        deferred_config._frozen = False
+        deferred_config.skip_create_weights_in_init = True
+        deferred_config._frozen = model_config._frozen
+        pos_embd_params = _make_pos_embd_params(
+            qk_rope_head_dim=qk_rope_head_dim,
+            max_position_embeddings=max_position_embeddings,
+        )
+        num_attention_heads = num_heads
+        num_key_value_heads = num_heads
+        predicted_tokens_per_seq = 1
+        config = deferred_config
+        reduce_output = False
         self.layer_idx = layer_idx
         self.layer_idx_str = str(layer_idx)
         self.dtype = dtype
@@ -1494,6 +1995,14 @@ class K31MLA(nn.Module):
         self.num_heads_tp = self.num_heads // tp_size
         # Query heads of the absorbed MQA backend (padded, see padded_attention_heads).
         self.num_heads_attn = padded_attention_heads(self.num_heads_tp)
+        self._prepare_fp8_ctx_q = (
+            dtype == torch.bfloat16
+            and self.mapping.enable_attention_dp
+            and self.mapping.tp_size in (16, 20, 24, 28, 32)
+            and disagg_role() != "generation"
+            and (self.num_heads_tp, self.num_heads_attn, self.kv_lora_rank, self.qk_rope_head_dim)
+            == (96, 128, 512, 64)
+        )
 
         if rms_norm_eps is None:
             rms_norm_eps = getattr(config.pretrained_config, "rms_norm_eps", None)
@@ -1559,7 +2068,7 @@ class K31MLA(nn.Module):
             ),
             requires_grad=False,
         )
-        self.mqa = K31MLAAttention(
+        self.mqa = DepMLAAttention(
             config.attn_backend,
             self.layer_idx,
             self.num_heads_attn,
@@ -1581,6 +2090,29 @@ class K31MLA(nn.Module):
             # The PDL native-tile logits lose at the DEP16 decode rows (224 per rank).
             logits_pdl=False,
         )
+        if self.mqa.indexer is not None:
+            self.mqa.indexer._k31_inline_main_order = config.mapping.tp_size in (16, 20, 24, 28, 32)
+            self.mqa.indexer._dep_fp4_prefill = (
+                self.mqa.indexer.use_fp4
+                and (self.mqa.indexer.n_heads, self.mqa.indexer.head_dim) == (32, 128)
+                and config.mapping.enable_attention_dp
+                and config.mapping.tp_size in (16, 20, 24, 28, 32)
+                and disagg_role() == "context"
+            )
+            if (
+                not self.mqa.indexer.use_fp4
+                and self.mqa.indexer.index_topk == 2048
+                and config.mapping.enable_attention_dp
+                and config.mapping.tp_size in (16, 20, 24, 28, 32)
+                and disagg_role() == "context"
+            ):
+                self.mqa.indexer.prefetch_long_topk_rows = True
+                self.mqa.indexer.prefill_topk_sfac128 = True
+                self.mqa.indexer.sort_partial_prefill = True
+            if self.aux_stream is not None:
+                self.dsa_deferred_q_b = DeferredQB(
+                    256, self._k31_q_b, self._overlap_generation_query
+                )
 
         initialize_sparse_attn(self)
         self.o_proj = K31Linear(
@@ -1597,6 +2129,30 @@ class K31MLA(nn.Module):
         self.softmax_scale = 1.0 / (math.sqrt(self.qk_head_dim) * q_scaling)
 
         if not config.skip_create_weights_in_init:
+            self.create_weights()
+        # Keep the base MLA registration enabled so breakable CUDA graphs use
+        # the shared custom op. The output gate is a base hook and runs on both
+        # the registered and eager paths before the row-parallel o_proj.
+        # Prefill-graph padding rows leave the core zero, so the gate, o_proj and
+        # the MoE router after them only ever see finite rows.
+        self.zero_padding_output_rows = True
+        # Low-M plan of the output projection (and of the packed DSA projections where they are packed).
+        self._k31_low_m_plan = _k31_decode_plan(model_config.mapping)
+
+        self.use_output_gate = use_output_gate
+
+        if use_output_gate:
+            # The gate matches o_proj's input sharding: q_b_proj's head sharding, replicated under
+            # attention DP.
+            self.g_proj = K31Linear(
+                hidden_size,
+                num_heads * v_head_dim,
+                dtype=dtype,
+                mapping=self.o_proj.mapping,
+                tp_mode="column",
+            )
+
+        if not model_config.skip_create_weights_in_init:
             self.create_weights()
 
     def create_weights(self):
@@ -1666,14 +2222,16 @@ class K31MLA(nn.Module):
         ):
             attn_output[0][attn_metadata.num_tokens :].zero_()
 
-    def _new_fused_q(self, q: torch.Tensor, num_tokens: int) -> torch.Tensor:
-        """``[num_tokens, num_heads_attn, kv_lora_rank + qk_rope_head_dim]``; the padding heads are zero."""
+    def _new_fused_q(
+        self, q: torch.Tensor, num_tokens: int, *, zero_padding: bool = True
+    ) -> torch.Tensor:
+        """Allocate the absorbed query, optionally clearing the padding heads."""
         fused_q = torch.empty(
             [num_tokens, self.num_heads_attn, self.kv_lora_rank + self.qk_rope_head_dim],
             dtype=q.dtype,
             device=q.device,
         )
-        if self.num_heads_attn != self.num_heads_tp:
+        if zero_padding and self.num_heads_attn != self.num_heads_tp:
             fused_q[:, self.num_heads_tp :].zero_()
         return fused_q
 
@@ -1764,6 +2322,27 @@ class K31MLA(nn.Module):
         """BF16 absorption BMM (cuBLAS): ``output = a @ b_transposed`` per head."""
         bmm_out(a, b_transposed, output)
 
+    def _k31_q_b(self, q_normed: torch.Tensor) -> torch.Tensor:
+        """Project normalized q_a -> q_b on the layout's low-M plan (matches Op 1 bit for bit)."""
+        return k31_low_m_linear(
+            q_normed, self.q_b_proj.weight, getattr(self, "_k31_low_m_plan", None), True
+        )
+
+    def _overlap_generation_query(self, q: torch.Tensor, attn_metadata: AttentionMetadata) -> bool:
+        """Whether this generation call runs its query chain (deferred q_b + W_UK + RoPE) on aux_stream
+        in parallel with the DSA indexer."""
+        return (
+            self.mqa.indexer is not None
+            and getattr(self.mqa, "has_fp8_kv_cache", False)
+            and getattr(attn_metadata, "shared_topk_indices", None) is None
+            and not getattr(attn_metadata, "is_ragged_verify", False)
+            and attn_metadata.num_contexts == 0
+            and 0 < q.shape[0] <= 256
+            and self.aux_stream is not None
+            and do_multi_stream()
+            and not torch.compiler.is_compiling()
+        )
+
     def forward_absorption_generation(
         self,
         q: torch.Tensor,
@@ -1776,9 +2355,6 @@ class K31MLA(nn.Module):
         **kwargs,
     ) -> torch.Tensor:
         num_tokens = q.shape[0]
-        q_nope, q_pe = q.view([-1, self.num_heads_tp, self.qk_head_dim]).split(
-            [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
-        )
 
         # fused_q contains 1) the result of the following bmm with shape [num_tokens, num_heads, kv_lora_rank]
         # 2) rope(q_pe) with shape [num_tokens, num_heads, qk_rope_head_dim]. rope is applied inside AttentionOp
@@ -1811,18 +2387,25 @@ class K31MLA(nn.Module):
             dtype=torch.uint8,
             device=q.device,
         )
-        if self.num_heads_attn != self.num_heads_tp:
-            quant_q_buffer[:, self.num_heads_tp :].zero_()
-        q_pe_attn = self._padded_q_pe(q_pe)
+        if not hasattr(self, "k_b_proj_trans"):
+            raise RuntimeError("MLA absorption requires k_b_proj_trans")
 
-        if hasattr(self, "k_b_proj_trans"):
-            fused_q = self._new_fused_q(q, num_tokens)
+        def prepare_query():
+            nonlocal quant_q_buffer
+            q_full = self._k31_q_b(q) if q.shape[-1] == self.q_lora_rank else q
+            q_nope, q_pe = q_full.view([-1, self.num_heads_tp, self.qk_head_dim]).split(
+                [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+            )
+            if self.num_heads_attn != self.num_heads_tp:
+                quant_q_buffer[:, self.num_heads_tp :].zero_()
+            fused_q_local = self._new_fused_q(q_full, num_tokens)
+            q_pe_local = self._padded_q_pe(q_pe)
 
             def _mla_gen_rope():
                 # RoPE, latent-cache append and the trtllm-gen scheduler buffers are all produced in-kernel.
                 self._rope_generation(
-                    fused_q,
-                    q_pe_attn,
+                    fused_q_local,
+                    q_pe_local,
                     latent_cache,
                     attn_metadata,
                     cu_q_seqlens,
@@ -1833,42 +2416,42 @@ class K31MLA(nn.Module):
                     quant_q_buffer,
                 )
 
-            rope_stream = None
-            if self.k_b_proj_trans.dtype == torch.bfloat16:
-                # [num_heads, num_tokens, self.qk_nope_head_dim]
-                q_nope_t = q_nope.transpose(0, 1)
-                # [num_heads, num_tokens, self.kv_lora_rank]
-                q_nope_out = fused_q[:, : self.num_heads_tp, : self.kv_lora_rank].transpose(0, 1)
-
-                # [num_heads, num_tokens, self.qk_nope_head_dim] x [num_heads, kv_lora_rank, qk_nope_head_dim]
-                # -> [num_heads, num_tokens, kv_lora_rank] -> [num_tokens, num_heads, kv_lora_rank]
-                # The output of bmm is written directly into fused_q
-                maybe_execute_in_parallel(
-                    lambda: self._bmm_bf16_out(
-                        q_nope_t,
-                        self.k_b_proj_trans,
-                        self.k_b_proj_trans.transpose(1, 2),
-                        q_nope_out,
-                    ),
-                    _mla_gen_rope,
-                    self.ln_events[0],
-                    self.ln_events[1],
-                    rope_stream,
-                )
-            else:
+            if self.k_b_proj_trans.dtype != torch.bfloat16:
                 raise NotImplementedError(
                     f"Missing bmm impl for dtype: {self.k_b_proj_trans.dtype}."
                 )
-
-            fused_q = fused_q.view(
-                [
-                    num_tokens,
-                    self.num_heads_attn * (self.kv_lora_rank + self.qk_rope_head_dim),
-                ]
+            q_nope_t = q_nope.transpose(0, 1)
+            q_nope_out = fused_q_local[:, : self.num_heads_tp, : self.kv_lora_rank].transpose(0, 1)
+            self._bmm_bf16_out(
+                q_nope_t,
+                self.k_b_proj_trans,
+                self.k_b_proj_trans.transpose(1, 2),
+                q_nope_out,
             )
-        else:
-            raise RuntimeError("MLA absorption requires k_b_proj_trans")
+            _mla_gen_rope()
+            return fused_q_local, q_pe_local
 
+        overlap_query = self._overlap_generation_query(q, attn_metadata)
+        if overlap_query:
+            topk, (fused_q, q_pe_attn) = maybe_execute_in_parallel(
+                lambda: self.mqa.sparse_attn_predict(
+                    q, attn_metadata, True, kwargs.get("sparse_backend_args")
+                ),
+                prepare_query,
+                self.ln_events[0],
+                self.ln_events[1],
+                self.aux_stream,
+            )
+            kwargs["sparse_attn_indices"] = topk
+        else:
+            fused_q, q_pe_attn = prepare_query()
+
+        fused_q = fused_q.view(
+            [
+                num_tokens,
+                self.num_heads_attn * (self.kv_lora_rank + self.qk_rope_head_dim),
+            ]
+        )
         attn_out_latent = self.mqa.forward(
             fused_q,
             attn_metadata,
@@ -1927,9 +2510,12 @@ class K31MLA(nn.Module):
 
         # fused_q contains 1) the result of the following bmm with shape [num_tokens, num_heads, kv_lora_rank]
         # 2) rope(q_pe) with shape [num_tokens, num_heads, qk_rope_head_dim]. rope is applied inside AttentionOp
-        fused_q = self._new_fused_q(q, num_tokens)
-        q_pe_attn = self._padded_q_pe(q_pe)
-
+        quantize_query = (
+            self._prepare_fp8_ctx_q and latent_cache is not None and self.mqa.has_fp8_kv_cache
+        )
+        pack_pe = quantize_query and 4096 <= num_tokens <= 12288
+        # The FP8 pack writes zeros for the 32 padding heads without reading their BF16 rows.
+        fused_q = self._new_fused_q(q, num_tokens, zero_padding=not pack_pe)
         if self.k_b_proj_trans.dtype == torch.bfloat16:
             # [num_heads, num_tokens, self.qk_nope_head_dim]
             q_nope_t = q_nope.transpose(0, 1)
@@ -1948,6 +2534,19 @@ class K31MLA(nn.Module):
         else:
             raise NotImplementedError(f"Missing bmm impl for dtype: {self.k_b_proj_trans.dtype}.")
 
+        if num_tokens and quantize_query:
+            # The context RoPE kernel fills the remaining FP8 query columns while appending KV.
+            quant_q = torch.empty_like(fused_q, dtype=torch.float8_e4m3fn)
+            if pack_pe:
+                q_pe_attn = dep_mla_ctx_q_fp8_and_pad_pe(quant_q, fused_q, q_pe)
+            else:
+                q_pe_attn = self._padded_q_pe(q_pe)
+                dep_mla_ctx_q_fp8(quant_q, fused_q)
+            kwargs["quant_q_buffer"] = quant_q
+            kwargs["quant_scale_qkv"] = self.mqa.kv_scale_orig_quant
+        else:
+            q_pe_attn = self._padded_q_pe(q_pe)
+
         fused_q = fused_q.view(
             [
                 num_tokens,
@@ -1963,7 +2562,7 @@ class K31MLA(nn.Module):
             q_pe=q_pe_attn,  # used by applyMLARopeAndAssignQKVKernelOptContext
             **kwargs,
         )
-        fused_q = None
+        del fused_q, q_pe_attn
 
         assert attn_out_latent.shape[0] == q.shape[0]
         # [seq, num_heads, kv_lora_rank]
@@ -1999,22 +2598,6 @@ class K31MLA(nn.Module):
             attn_output,
         )
 
-    def _apply_output_gate(
-        self,
-        hidden_states: torch.Tensor,
-        attn_output: torch.Tensor,
-    ) -> torch.Tensor:
-        """Transform the attention output before the output projection.
-
-        ``attn_output`` is the row-parallel ``o_proj``'s input and
-        ``hidden_states`` is the unquantized module input, so an override that
-        derives a gate from ``hidden_states`` must match ``o_proj``'s input
-        sharding. Runs on both the ``register_to_config`` and eager branches.
-
-        The base is the identity.
-        """
-        return attn_output
-
     def _project_output(
         self,
         attn_output: list[torch.Tensor],
@@ -2042,7 +2625,7 @@ class K31MLA(nn.Module):
             return k31_low_m_linear(attn_output, o_proj.weight, plan, True)
         return self.o_proj(attn_output)
 
-    def forward(
+    def _forward_attention(
         self,
         position_ids: Optional[torch.Tensor],
         hidden_states: torch.Tensor,
@@ -2067,6 +2650,16 @@ class K31MLA(nn.Module):
         attn_output[0] = self._apply_output_gate(hidden_states, attn_output[0])
         return self._project_output(attn_output, position_ids, attn_metadata)
 
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attn_metadata: AttentionMetadata,
+    ) -> torch.Tensor:
+        out = self._forward_attention(None, hidden_states, attn_metadata)
+        if self._o_allreduce is not None:
+            out = allreduce_module(out, self._o_allreduce, FUSION_NONE, None, None)
+        return out
+
     def transform_weights(self) -> None:
         if self._weights_transformed:
             return
@@ -2078,126 +2671,6 @@ class K31MLA(nn.Module):
     def post_load_weights(self) -> None:
         self.transform_weights()
         self.cache_derived_state()
-
-
-# ====================================================================================================================
-# Kimi K3.1 MLA (NoPE, output gate)
-# ====================================================================================================================
-
-
-def _make_pos_embd_params(
-    *,
-    qk_rope_head_dim: int,
-    max_position_embeddings: int,
-) -> PositionalEmbeddingParams:
-    """Build a valid rope config so the backend allocates a real cache.
-
-    We use rope_gpt_neox with default theta=10000 and ``duplicate_data
-    =True`` (the same convention DeepSeek-V3-style MLA uses when
-    ``qk_rope_head_dim`` is present). The resulting ``rotary_cos_sin``
-    has the exact shape the C++ MLA rope kernel indexes. Immediately
-    after backend construction we overwrite the tensor values with
-    ``(cos=1, sin=0)`` — an identity rotation, matching K3's NoPE.
-    """
-    rope_params = RopeParams(
-        dim=qk_rope_head_dim,
-        theta=10000.0,
-        max_positions=max_position_embeddings,
-        original_max_positions=max_position_embeddings,
-        duplicate_data=True,
-    )
-    return PositionalEmbeddingParams(
-        type=PositionEmbeddingType.rope_gpt_neox,
-        rope=rope_params,
-        # Match the working DeepSeek-V3-style MLA reference test
-        # (tests/unittest/_torch/attention/test_attention_mla.py) which
-        # sets ``is_neox=False``. The MLA fused rope kernel is GPT-J
-        # style regardless of this flag, but the C++ FMHA reads this bit
-        # elsewhere and stability under identity-cos-sin depends on the
-        # standard non-neox layout.
-        is_neox=False,
-    )
-
-
-# ---------------------------------------------------------------------------
-# K31GatedMLA.
-# ---------------------------------------------------------------------------
-
-
-class K31GatedMLA(K31MLA):
-    """The Kimi K3.1 MLA layer: :class:`K31MLA` with K3.1's checkpoint projection layout, the identity (NoPE)
-    RoPE, the KV-B runtime layout and the gated output projection. Every K3.1 MLA layer runs DSA sparse attention."""
-
-    def __init__(
-        self,
-        *,
-        hidden_size: int,
-        num_heads: int,
-        q_lora_rank: int,
-        kv_lora_rank: int,
-        qk_nope_head_dim: int,
-        qk_rope_head_dim: int,
-        v_head_dim: int,
-        rms_norm_eps: Optional[float] = None,
-        dtype: Optional[torch.dtype] = None,
-        layer_idx: int = 0,
-        use_output_gate: bool = True,
-        max_position_embeddings: int = 8192,
-        model_config: ModelConfig,
-        aux_stream_dict: dict[AuxStreamType, torch.cuda.Stream],
-    ) -> None:
-        # The base MLA defers its weights; this class creates them once, below.
-        deferred_config = copy.copy(model_config)
-        deferred_config._frozen = False
-        deferred_config.skip_create_weights_in_init = True
-        deferred_config._frozen = model_config._frozen
-        pos_embd_params = _make_pos_embd_params(
-            qk_rope_head_dim=qk_rope_head_dim,
-            max_position_embeddings=max_position_embeddings,
-        )
-        super().__init__(
-            hidden_size=hidden_size,
-            num_attention_heads=num_heads,
-            num_key_value_heads=num_heads,
-            qk_nope_head_dim=qk_nope_head_dim,
-            qk_rope_head_dim=qk_rope_head_dim,
-            v_head_dim=v_head_dim,
-            q_lora_rank=q_lora_rank,
-            kv_lora_rank=kv_lora_rank,
-            predicted_tokens_per_seq=1,
-            max_position_embeddings=max_position_embeddings,
-            pos_embd_params=pos_embd_params,
-            layer_idx=layer_idx,
-            dtype=dtype,
-            config=deferred_config,
-            aux_stream_dict=aux_stream_dict,
-            reduce_output=False,
-            rms_norm_eps=rms_norm_eps,
-        )
-        # Keep the base MLA registration enabled so breakable CUDA graphs use
-        # the shared custom op. The output gate is a base hook and runs on both
-        # the registered and eager paths before the row-parallel o_proj.
-        # Prefill-graph padding rows leave the core zero, so the gate, o_proj and
-        # the MoE router after them only ever see finite rows.
-        self.zero_padding_output_rows = True
-        # Low-M plan of the output projection (and of the packed DSA projections where they are packed).
-        self._k31_low_m_plan = _k31_decode_plan(model_config.mapping)
-
-        self.use_output_gate = use_output_gate
-
-        if use_output_gate:
-            # The gate matches o_proj's input sharding: q_b_proj's head sharding, replicated under
-            # attention DP.
-            self.g_proj = K31Linear(
-                hidden_size,
-                num_heads * v_head_dim,
-                dtype=dtype,
-                mapping=self.o_proj.mapping,
-                tp_mode="column",
-            )
-
-        if not model_config.skip_create_weights_in_init:
-            self.create_weights()
 
     def _apply_output_gate(
         self,
@@ -2244,9 +2717,10 @@ class K31MoEGate(nn.Module):
         self.routed_scaling_factor = config.routed_scaling_factor
         self.gating_dim = config.hidden_size
 
-        # FP32 router weight: the router GEMM runs in FP32 (see K31MoE).
+        # The native BF16 GEMM and the promoted reference both return FP32 routing scores.
+        gate_dtype = torch.bfloat16 if os.getenv("TLLM_K31_BF16_ROUTER") == "1" else torch.float32
         self.weight = nn.Parameter(
-            torch.empty((self.num_experts, self.gating_dim), dtype=torch.float32, device=device)
+            torch.empty((self.num_experts, self.gating_dim), dtype=gate_dtype, device=device)
         )
         self.e_score_correction_bias = nn.Parameter(
             torch.empty(self.num_experts, dtype=torch.float32, device=device)
@@ -2255,6 +2729,8 @@ class K31MoEGate(nn.Module):
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Compute fp32 routing logits shaped ``[num_tokens, num_experts]``."""
         hidden_2d = hidden_states.reshape(-1, self.gating_dim)
+        if self.weight.dtype == torch.bfloat16 and hidden_2d.is_cuda:
+            return torch.mm(hidden_2d.to(torch.bfloat16), self.weight.t(), out_dtype=torch.float32)
         return torch.nn.functional.linear(
             hidden_2d.to(torch.float32),
             self.weight.type(torch.float32),
@@ -2728,21 +3204,52 @@ class K31MoE(nn.Module):
         self.gate = K31MoEGate(cfg)
 
         routed_quant_config = self._resolve_routed_quant_config(model_config, layer_idx)
-        # Resolved here so ``load_weights`` reads the checkpoint layout off the
-        # module instead of re-deriving it at each of its three call sites.
-        self.expert_ckpt_spec = expert_ckpt_spec(routed_quant_config.quant_algo)
-        self.routed_experts = K31TargetRoutedExperts(
-            model_config,
-            self._routed_mapping(model_config),
-            num_experts=self.num_experts,
-            hidden_size=self.moe_hidden_size,
-            intermediate_size=cfg.moe_intermediate_size,
-            gate_cap=situ_beta,
-            linear_cap=situ_linear_beta,
-            layer_idx=layer_idx,
-            e_score_correction_bias=lambda: self.gate.e_score_correction_bias,
-            routed_scaling_factor=self.gate.routed_scaling_factor,
-            aux_stream_dict=aux_stream_dict,
+        routed_mapping = self._routed_mapping(model_config)
+        megamoe_qk = resolve_mxfp4_megamoe_quant_kind(model_config, routed_mapping)
+        if routed_mapping.moe_ep_size in (20, 24, 28) and megamoe_qk is None:
+            raise ValueError(f"DEP{routed_mapping.moe_ep_size} requires W4A8 MEGAMOE_CUTEDSL")
+        if megamoe_qk is not None:
+            self.expert_ckpt_spec = ExpertCkptSpec(
+                kinds=("weight_packed", "weight_scale"),
+                loader=load_mega_mxfp4_expert,
+                loaded_slots_attr="_mega_mxfp4_loaded_slots",
+            )
+            self.routed_experts = K31DepMxfp4MegaMoeExperts(
+                model_config,
+                routed_mapping,
+                num_experts=self.num_experts,
+                top_k=self.top_k,
+                hidden_size=self.moe_hidden_size,
+                intermediate_size=cfg.moe_intermediate_size,
+                gate_cap=situ_beta,
+                linear_cap=situ_linear_beta,
+                layer_idx=layer_idx,
+                e_score_correction_bias=lambda gate=self.gate: gate.e_score_correction_bias,
+                routed_scaling_factor=self.gate.routed_scaling_factor,
+                quant_kind=megamoe_qk,
+            )
+            self._use_megamoe = True
+        else:
+            # Resolved here so ``load_weights`` reads the checkpoint layout off the
+            # module instead of re-deriving it at each of its three call sites.
+            self.expert_ckpt_spec = expert_ckpt_spec(routed_quant_config.quant_algo)
+            self.routed_experts = K31TargetRoutedExperts(
+                model_config,
+                routed_mapping,
+                num_experts=self.num_experts,
+                hidden_size=self.moe_hidden_size,
+                intermediate_size=cfg.moe_intermediate_size,
+                gate_cap=situ_beta,
+                linear_cap=situ_linear_beta,
+                layer_idx=layer_idx,
+                e_score_correction_bias=lambda: self.gate.e_score_correction_bias,
+                routed_scaling_factor=self.gate.routed_scaling_factor,
+                aux_stream_dict=aux_stream_dict,
+            )
+            self._use_megamoe = False
+        self._route_stream = aux_stream_dict.get(AuxStreamType.MoeChunkingOverlap)
+        self._route_events = (
+            (torch.cuda.Event(), torch.cuda.Event()) if self._route_stream is not None else None
         )
         # Attention-DP decode: the routed MoE as one fused op (dispatch, CTA-pair FC1, FC2 with the combine in
         # its epilogue, token-side reduce), bitwise to the separate path it replaces. The decision per call depends
@@ -2763,7 +3270,9 @@ class K31MoE(nn.Module):
         # ``slot_experts[p]``, so slot ``s`` of this rank loads ``slot_experts[lo + s]``. The fused path dispatches each
         # routed expert to its slot (``_expert_place``: expert -> slot) and sums by the identity placement's owner
         # ranks, so the layer's output is the same bits.
-        slot_experts = self._k31_expert_placement(model_config, layer_idx)
+        slot_experts = (
+            None if self._use_megamoe else self._k31_expert_placement(model_config, layer_idx)
+        )
         self._expert_place = None if slot_experts is None else expert_slots(slot_experts)
         self._expert_place_t = None
         if slot_experts is not None:
@@ -2785,7 +3294,17 @@ class K31MoE(nn.Module):
         # Direct MoE-TP leaves both branches as partials for one concatenated
         # all-reduce.
         use_shared_tp = not attention_dp and model_config.mapping.tp_size > 1
-        self.shared_experts = K31SituMLP(
+        shared_mlp = (
+            ContextSharedMLP
+            if attention_dp
+            and model_config.max_num_tokens > 256
+            and cfg.hidden_size == 7168
+            and shared_intermediate == 6144
+            and situ_beta == 4.0
+            and situ_linear_beta == 25.0
+            else K31SituMLP
+        )
+        self.shared_experts = shared_mlp(
             cfg.hidden_size,
             shared_intermediate,
             dtype=dtype,
@@ -2817,6 +3336,31 @@ class K31MoE(nn.Module):
         )
         # Latent down / up projections on the low-M plan of the layout.
         self._k31_low_m_plan = _k31_decode_plan(model_config.mapping)
+        if (
+            self._k31_low_m_plan is not None
+            and megamoe_qk == "mxfp4_mxfp8"
+            and disagg_role() == "generation"
+            and os.environ.get("TRTLLM_K31_D1_LATENT_DOWN", "1").strip().lower()
+            not in ("0", "off", "false", "no")
+        ):
+            self._k31_low_m_plan = K31_LOW_M_PLAN_DEP_D1
+        # Opt-in one-launch router + latent down head at the rows where it gives both GEMMs' bits.
+        self._fused_head = (
+            self._use_megamoe
+            and fused_head.enabled()
+            and disagg_role() == "generation"
+            and model_config.mapping.enable_attention_dp
+            and self.hidden_size == fused_head.HIDDEN
+            and self.moe_hidden_size == fused_head.LATENT_ROWS
+            and self.num_experts == fused_head.ROUTER_ROWS
+            and self.gate.weight.dtype == torch.bfloat16
+        )
+        if self._fused_head:
+            logger.info_once(
+                f"Kimi K3.1 MXFP4 DEP MoE head: router + latent down in one launch "
+                f"at supported row counts ({fused_head.ENV})",
+                key="k31_mxfp4_fused_moe_head",
+            )
 
     def _k31_expert_placement(self, model_config: ModelConfig, layer_idx: int) -> Optional[tuple]:
         """The layer's physical slot -> expert table from moe_config.load_balancer, or ``None`` (identity placement:
@@ -2951,9 +3495,8 @@ class K31MoE(nn.Module):
         mapping_dict["moe_cluster_size"] = 1
         mapping_dict["moe_tp_size"] = moe_tp
         mapping_dict["moe_ep_size"] = moe_ep
-        # moe_config.load_balancer is a static expert placement the target applies itself (``_k31_expert_placement``:
-        # the fused routed MoE dispatches to the placed slots, the loader fills each slot with its checkpoint
-        # expert); the routed experts keep the contiguous identity partition.
+        # The mapping partitions physical slots. The routed expert module owns the logical
+        # expert assignments, including any online migrations.
         return Mapping.from_dict(mapping_dict)
 
     def forward(
@@ -2962,6 +3505,72 @@ class K31MoE(nn.Module):
         """``hidden_states``: ``[num_tokens, hidden_size]`` bf16; returns the MoE output, or with ``return_parts``
         the routed and shared outputs it sums."""
         identity = hidden_states
+
+        if self._use_megamoe:
+            parallel_route = (
+                self._route_events is not None
+                and 0 < hidden_states.shape[0] <= 512
+                and do_multi_stream()
+                and not torch.compiler.is_compiling()
+            )
+
+            def _megamoe_routed():
+                if (
+                    self._fused_head
+                    and not torch.compiler.is_compiling()
+                    and fused_head.serves(
+                        hidden_states,
+                        self.gate.weight,
+                        self.routed_expert_down_proj.weight,
+                        profile="mxfp4",
+                    )
+                ):
+                    logger.info_once(
+                        f"Kimi K3.1 MXFP4 DEP MoE head runs fused (first: {hidden_states.shape[0]} rows)",
+                        key="k31_mxfp4_fused_moe_head_ran",
+                    )
+                    logits, routed_in = fused_head.run(
+                        hidden_states,
+                        self.gate.weight,
+                        self.routed_expert_down_proj.weight,
+                        get_env_enable_pdl(),
+                        profile="mxfp4",
+                    )
+                elif parallel_route:
+                    routed_in, logits = maybe_execute_in_parallel(
+                        lambda: self._routed_projection(
+                            hidden_states, self.routed_expert_down_proj
+                        ),
+                        lambda: self._router_logits(hidden_states),
+                        *self._route_events,
+                        self._route_stream,
+                        disable_on_compile=True,
+                    )
+                else:
+                    logits = self._router_logits(hidden_states)
+                    routed_in = self._routed_projection(hidden_states, self.routed_expert_down_proj)
+                y = self.routed_experts(routed_in, logits, all_rank_num_tokens=all_rank_num_tokens)
+                y = flashinfer_rmsnorm(
+                    y, self.routed_expert_norm.weight, self.routed_expert_norm.variance_epsilon
+                )
+                return self._routed_projection(y, self.routed_expert_up_proj)
+
+            if hidden_states.shape[0] > 512:
+                shared_out = self.shared_experts.low_m_forward(identity)
+                routed_out = _megamoe_routed()
+            else:
+                routed_out, shared_out = maybe_execute_in_parallel(
+                    _megamoe_routed,
+                    lambda: self.shared_experts.low_m_forward(identity),
+                    self.moe_main_event,
+                    self.moe_shared_event,
+                    self.shared_expert_stream,
+                    disable_on_compile=True,
+                )
+            if return_parts:
+                return routed_out, shared_out
+            return routed_out + shared_out
+
         router_logits = self._router_logits(hidden_states)
 
         def _routed_output():
@@ -3081,91 +3690,6 @@ def resolve_attention_quant_config(
 
 
 # ---------------------------------------------------------------------------
-# MLA runtime.
-# ---------------------------------------------------------------------------
-
-
-class K31MLARuntime(nn.Module):
-    """Wraps K3 MLA and applies its external TP output reduction."""
-
-    def __init__(
-        self,
-        cfg: "PretrainedConfig",
-        layer_idx: int,
-        model_config: ModelConfig,
-        aux_stream_dict: Dict[AuxStreamType, torch.cuda.Stream],
-    ) -> None:
-        super().__init__()
-
-        # Identity-RoPE table positions for the MLA backends. K3 is NoPE (the table
-        # holds cos=1/sin=0), but the chunked-context path indexes the table by
-        # absolute position, so it must cover max_position_embeddings (~512MB per
-        # backend for the 1M-position checkpoint); a smaller table is read out of
-        # bounds.
-        max_positions = int(cfg.max_position_embeddings)
-        self.layer_idx = layer_idx
-        # K31GatedMLA owns the MLA projection and head sharding. Keep only the
-        # final output reduction in this wrapper so the output gate remains
-        # between attention and the row-parallel o_proj.
-        mapping = model_config.mapping.mapping_for_full_rows()
-        reduce_output = not mapping.enable_attention_dp and mapping.tp_size > 1
-        self._o_allreduce = (
-            tp_allreduce(mapping, model_config.allreduce_strategy, torch.bfloat16)
-            if reduce_output
-            else None
-        )
-        attention_config = copy.copy(model_config)
-        attention_config._frozen = False
-        attention_config.quant_config_dict = {
-            name: resolve_attention_quant_config(model_config, layer_idx, name)
-            for name in (
-                "q_a_proj",
-                "kv_a_proj_with_mqa",
-                "q_b_proj",
-                "kv_b_proj",
-                "g_proj",
-                "o_proj",
-            )
-        }
-        kv_quant_algo = (
-            model_config.quant_config.kv_cache_quant_algo
-            if model_config.quant_config is not None
-            else None
-        )
-        attention_config.quant_config = QuantConfig(kv_cache_quant_algo=kv_quant_algo)
-        attention_config._frozen = model_config._frozen
-        self.mixer = K31GatedMLA(
-            hidden_size=cfg.hidden_size,
-            num_heads=cfg.num_attention_heads,
-            q_lora_rank=cfg.q_lora_rank,
-            kv_lora_rank=cfg.kv_lora_rank,
-            qk_nope_head_dim=cfg.qk_nope_head_dim,
-            qk_rope_head_dim=cfg.qk_rope_head_dim,
-            v_head_dim=cfg.v_head_dim,
-            rms_norm_eps=cfg.rms_norm_eps,
-            dtype=torch.bfloat16,
-            layer_idx=layer_idx,
-            use_output_gate=cfg.mla_use_output_gate,
-            max_position_embeddings=max_positions,
-            model_config=attention_config,
-            aux_stream_dict=aux_stream_dict,
-        )
-
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        attn_metadata: AttentionMetadata,
-    ) -> torch.Tensor:
-        # K31MLA.forward takes position_ids first; K3.1 is NoPE, so pass None.
-        out = self.mixer(None, hidden_states, attn_metadata)
-        if self._o_allreduce is not None:
-            # Head-sharded TP: sum the row-sharded o_proj partials across
-            # the head-shard group.
-            out = allreduce_module(out, self._o_allreduce, FUSION_NONE, None, None)
-        return out
-
-
-# ---------------------------------------------------------------------------
 # Decoder layer.
 # ---------------------------------------------------------------------------
 
@@ -3222,9 +3746,13 @@ class K31DecoderLayer(nn.Module):
                 mapping=model_config.mapping.mapping_for_full_rows(),
                 aux_stream=aux_stream_dict[AuxStreamType.Attention],
                 extra_attrs=model_config.extra_attrs,
+                max_batch_size=model_config.max_batch_size,
+                num_drafts=model_config.spec_config.max_draft_len
+                if model_config.spec_config
+                else None,
             )
         else:
-            self.self_attn = K31MLARuntime(
+            self.self_attn = K31MLA(
                 cfg,
                 layer_idx,
                 model_config=model_config,
@@ -3247,9 +3775,13 @@ class K31DecoderLayer(nn.Module):
             # subgroup selection as DeepSeek-V3. Attention DP replicates the
             # MLP because ranks own different tokens; otherwise the subgroup
             # is block-aligned and stays within one node.
-            self.mlp = K31SituMLP(
+            self._tray_dense_width = (
+                cfg.intermediate_size if tray_weights.enabled(mlp_mapping) else 0
+            )
+            mlp_cls = tray_weights.TrayDenseMLP if self._tray_dense_width else K31SituMLP
+            self.mlp = mlp_cls(
                 cfg.hidden_size,
-                cfg.intermediate_size,
+                0 if self._tray_dense_width else cfg.intermediate_size,
                 dtype=dtype,
                 mapping=mlp_mapping,
                 beta=situ_beta,
@@ -3286,147 +3818,37 @@ class K31DecoderLayer(nn.Module):
         """The drafter's hidden-state tap of ``capture[1]``."""
         capture[0].maybe_capture_hidden_states(capture[1], value, None)
 
+    def _k31_pre_attn_moe_mix(self, pending, valid_block_residual, operands):
+        """The previous layer's MoE residual update, this layer's pre-attention mix and its RMSNorm in one
+        launch (``k31_attn_res_moe_add_rmsnorm``): ``(prefix_sum, normalized)``. A hook for targets whose
+        attention also takes the normalized rows in another format."""
+        return k31_attn_res_moe_add_rmsnorm(
+            pending.prefix, pending.routed, pending.shared, valid_block_residual, *operands
+        )
+
     def forward(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states,
         block_residual: torch.Tensor,
         num_snapshots: int,
         attn_metadata: AttentionMetadata,
-        capture: Optional[Tuple[Any, int]] = None,
-    ) -> Tuple[torch.Tensor, int]:
-        """Port of HF ``KimiDecoderLayer._forward_attn_residual`` (per token).
-
-        ``block_residual`` is a preallocated snapshot bank in kernel-native
-        ``[K_max, M, H]`` layout. Returns the running prefix sum and the
-        number of valid bank rows.
-
-        ``capture`` is ``(spec_metadata, layer_id)`` and taps the drafter's aux
-        stream for the layer BEFORE this one: the aggregated stream for layer j
-        is by definition what its next consumer sees, so the mixture computed
-        below already is it. Reading it here beats recomputing it, and is only
-        possible because K3 asserts pp_size == 1 -- layer j+1 is always local.
-        PP support would need a recompute at the rank boundary.
-        """
-        valid_block_residual = block_residual[:num_snapshots]
-        mixed = None
-        if isinstance(hidden_states, _K31PendingMoEParts):
-            pending = hidden_states
-            operands = (
-                _k31_mix_operands(
-                    pending.prefix,
-                    valid_block_residual,
-                    self.self_attention_res_proj,
-                    self.self_attention_res_norm,
-                    self.input_layernorm,
-                )
-                if capture is None and num_snapshots > 0
-                else None
-            )
-            if operands is not None and not _k31_mix_persistent(
-                pending.prefix.shape[0], num_snapshots + 1
-            ):
-                mixed = k31_attn_res_moe_add_rmsnorm(
-                    pending.prefix, pending.routed, pending.shared, valid_block_residual, *operands
-                )
-            else:
-                hidden_states = _k31_settle_moe_parts(pending)
-        prefix_sum = hidden_states
-
-        if mixed is not None:
-            prefix_sum, hidden_states = mixed
-        elif capture is not None:
-            # The mixture tap needs the PRE-norm value, so the two steps split on captured layers.
-            if num_snapshots > 0:
-                hidden_states = _apply_attn_res(
-                    prefix_sum,
-                    valid_block_residual,
-                    self.self_attention_res_proj,
-                    self.self_attention_res_norm,
-                )
-            # The DFlash2 drafter is distilled on the pre-norm attn_res mixture (hidden_states);
-            # a tap of the running prefix would only lower acceptance, silently.
-            self._capture_hidden_states(capture, hidden_states)
-            hidden_states = flashinfer_rmsnorm(
-                hidden_states, self.input_layernorm.weight, self.input_layernorm.variance_epsilon
-            )
-        elif num_snapshots > 0:
-            hidden_states = _apply_attn_res_and_rmsnorm(
-                prefix_sum,
-                valid_block_residual,
-                self.self_attention_res_proj,
-                self.self_attention_res_norm,
-                self.input_layernorm,
-            )
-        else:
-            hidden_states = flashinfer_rmsnorm(
-                hidden_states, self.input_layernorm.weight, self.input_layernorm.variance_epsilon
-            )
-
-        if self.layer_idx % self.attn_res_block_size == 0:
-            block_residual[num_snapshots].copy_(prefix_sum)
-            num_snapshots += 1
-            valid_block_residual = block_residual[:num_snapshots]
-            prefix_sum = None
-
-        if self.is_kda:
-            hidden_states = self.linear_attn(hidden_states, attn_metadata)
-        else:
-            hidden_states = self.self_attn(hidden_states, attn_metadata)
-
-        if prefix_sum is None:
-            prefix_sum = hidden_states
-            hidden_states = _apply_attn_res_and_rmsnorm(
-                prefix_sum,
-                valid_block_residual,
-                self.mlp_res_proj,
-                self.mlp_res_norm,
-                self.post_attention_layernorm,
-            )
-        else:
-            prefix_sum, hidden_states = _apply_attn_res_add_and_rmsnorm(
-                prefix_sum,
-                hidden_states,
-                valid_block_residual,
-                self.mlp_res_proj,
-                self.mlp_res_norm,
-                self.post_attention_layernorm,
-            )
-        if self.is_moe:
-            routed_out, shared_out = self.block_sparse_moe(
-                hidden_states,
-                getattr(attn_metadata, "all_rank_num_tokens", None),
-                return_parts=True,
-            )
-            if (
-                self._k31_pending_out
-                and _k31_residual_add_fits(prefix_sum, routed_out, shared_out)
-                and not _k31_mix_persistent(prefix_sum.shape[0], 2)
-            ):
-                # The next layer's pre-attention mix adds the MoE output to the residual.
-                return _K31PendingMoEParts(prefix_sum, routed_out, shared_out), num_snapshots
-            if _k31_residual_add_fits(prefix_sum, routed_out, shared_out):
-                # prefix + (routed + shared) in one kernel, bitwise to the two adds.
-                return k31_moe_residual_add(prefix_sum, routed_out, shared_out), num_snapshots
-            hidden_states = routed_out + shared_out
-        else:
-            hidden_states = self.mlp.low_m_forward(hidden_states)
-
-        prefix_sum = prefix_sum + hidden_states
-        return prefix_sum, num_snapshots
+        capture=None,
+    ):
+        """Delegate to the flattened target layer body ``_run_dep_layer``."""
+        return _run_dep_layer(
+            self, hidden_states, block_residual, num_snapshots, attn_metadata, capture
+        )
 
     def skip_forward(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states,
         block_residual: torch.Tensor,
+        num_snapshots: int,
         attn_metadata: AttentionMetadata,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """No-op stand-in for ``forward``, matching ``DecoderLayer.skip_forward``.
-
-        ``modeling_utils.skip_forward()`` only drops a module's weights when it
-        finds this attribute, so without it the layer-wise benchmarks would
-        allocate all 93 layers instead of the profiled slice.
-        """
-        return hidden_states, block_residual
+        capture=None,
+    ):
+        """No-op stand-in for ``forward``, matching ``DecoderLayer.skip_forward``."""
+        return hidden_states, num_snapshots
 
 
 # ---------------------------------------------------------------------------
@@ -3437,6 +3859,8 @@ class K31DecoderLayer(nn.Module):
 class K31TextModel(DecoderModel):
     """The Kimi K3.1 text model: the token embedding, the decoder layers with their attention-residual bank, and the
     final RMSNorm. Under DFlash2 it hands the drafter the hidden states of the layers the drafter reads."""
+
+    _tray_weights: tray_weights.TrayWeights | None = None
 
     def __init__(self, model_config: ModelConfig):
         super().__init__(model_config)
@@ -3452,7 +3876,11 @@ class K31TextModel(DecoderModel):
             AuxStreamType.MoeChunkingOverlap: aux_stream_list[1],
         }
 
-        self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size, dtype=dtype)
+        self.embed_tokens = (
+            HostEmbedding(cfg.vocab_size, cfg.hidden_size)
+            if os.environ.get("TRTLLM_K31_EMBED_HOST") == "1" and disagg_role() == "generation"
+            else nn.Embedding(cfg.vocab_size, cfg.hidden_size, dtype=dtype)
+        )
         self.layers = nn.ModuleList(
             [
                 K31DecoderLayer(model_config, cfg, layer_idx, self.aux_stream_dict)
@@ -3486,6 +3914,9 @@ class K31TextModel(DecoderModel):
             inputs_embeds = self.embed_tokens(input_ids)
         hidden_states = inputs_embeds
 
+        if self._tray_weights is not None:
+            with self._tray_weights.step(attn_metadata, hidden_states.shape[0]):
+                return self._forward_layers(attn_metadata, hidden_states, spec_metadata)
         return self._forward_layers(attn_metadata, hidden_states, spec_metadata)
 
     def _forward_layers(
@@ -3494,67 +3925,8 @@ class K31TextModel(DecoderModel):
         hidden_states: torch.Tensor,
         spec_metadata,
     ) -> torch.Tensor:
-        """``forward`` past the embedding."""
-        block_residual = hidden_states.new_empty(
-            self.num_attn_res_snapshots,
-            hidden_states.shape[0],
-            hidden_states.shape[1],
-        )
-        num_snapshots = 0
-        capture_set = (
-            getattr(spec_metadata, "_capture_layer_set", None)
-            if spec_metadata is not None
-            else None
-        )
-        for i, layer in enumerate(self.layers):
-            # Drafter hidden-state capture. The drafter is distilled on the
-            # aggregated stream value -- the pre-norm softmax mixture its next
-            # consumer sees -- not on the raw prefix sum a layer returns. The
-            # tap fires inside layer i+1, which computes that tensor anyway;
-            # see its forward docstring.
-            capture = None
-            if (
-                spec_metadata is not None
-                and i > 0
-                and (capture_set is None or self.layers[i - 1].layer_idx in capture_set)
-            ):
-                capture = (spec_metadata, self.layers[i - 1].layer_idx)
-            hidden_states, num_snapshots = layer(
-                hidden_states,
-                block_residual,
-                num_snapshots,
-                attn_metadata,
-                capture=capture,
-            )
-
-        # The last layer has no successor, so this one recompute is
-        # unavoidable -- output-side score weights, matching SGLang's
-        # layer_idx + 1 >= end_layer branch. Unreachable for K3's capture set
-        # against 93 layers; kept so a set that does include the final layer
-        # gets the right tensor rather than the raw prefix sum.
-        if spec_metadata is not None and len(self.layers) > 0:
-            last = self.layers[-1]
-            if capture_set is None or last.layer_idx in capture_set:
-                tail = (
-                    _apply_attn_res(
-                        hidden_states,
-                        block_residual[:num_snapshots],
-                        self.output_attn_res_proj,
-                        self.output_attn_res_norm,
-                    )
-                    if num_snapshots > 0
-                    else hidden_states
-                )
-                spec_metadata.maybe_capture_hidden_states(last.layer_idx, tail, None)
-
-        hidden_states = _apply_attn_res_and_rmsnorm(
-            hidden_states,
-            block_residual[:num_snapshots],
-            self.output_attn_res_proj,
-            self.output_attn_res_norm,
-            self.norm,
-        )
-        return hidden_states
+        """Delegate to the flattened backbone ``_run_dep_backbone``."""
+        return _run_dep_backbone(self, attn_metadata, hidden_states, spec_metadata)
 
 
 # ---------------------------------------------------------------------------
@@ -3569,7 +3941,7 @@ class K31ForCausalLM(DecoderModelForCausalLM[K31TextModel, Any]):
     Under one-engine DFlash it also holds the DFlash2 drafter (:class:`DraftModel`) and the DFlash worker that
     verifies the drafted block and drafts the next one after the target forward."""
 
-    mamba_metadata_cls = KdaMetadata
+    mamba_metadata_cls = KdaMidchunkMetadata
 
     def __init__(self, model_config: ModelConfig):
         cfg = text_config_of(model_config.pretrained_config)
@@ -3578,12 +3950,12 @@ class K31ForCausalLM(DecoderModelForCausalLM[K31TextModel, Any]):
             "Kimi K3.1 does not support context parallelism"
         )
         spec_config = getattr(model_config, "spec_config", None)
-        # Speculative decoding: one-engine DFlash with the DFlash2 MLA drafter. The target only
-        # exposes per-layer hidden states via maybe_capture_hidden_states (K31TextModel.forward)
-        # and verifies the drafted block (KDA and MLA multi-token verify).
-        assert spec_config is None or spec_config.spec_dec_mode.is_dflash(), (
-            "Kimi K3.1 supports speculative decoding only with DFlash (DFlash2 MLA drafter)"
-        )
+        # Speculative decoding: one-engine DFlash (DFlash2 MLA) or standalone DSpark (GQA + Markov).
+        assert (
+            spec_config is None
+            or spec_config.spec_dec_mode.is_dflash()
+            or spec_config.spec_dec_mode.is_dspark()
+        ), "Kimi K3.1 supports speculative decoding with DFlash2 or standalone DSpark"
         super().__init__(
             K31TextModel(model_config),
             config=model_config,
@@ -3597,8 +3969,64 @@ class K31ForCausalLM(DecoderModelForCausalLM[K31TextModel, Any]):
         self.use_separate_draft_kv_cache = False
         # The capture slot of the final hidden states in the spec metadata.
         self.layer_idx = -1
+        # Opt-in DEP attn_res register cap for large decode batches (e.g. 96 rows on DEP24/32,
+        # 80 regs keeps 7-9 candidate 4-CTA clusters resident in one wave with identical bits).
+        _cap_rows = int(os.environ.get("TRTLLM_K31_DEP_MIX_REG_CAP_ROWS", "0") or 0)
+        if _cap_rows > 0:
+            from ..ops.norm.attn_res_rmsnorm import set_reg_cap_min_rows
+
+            _cap_cands = max(2, int(os.environ.get("TRTLLM_K31_DEP_MIX_REG_CAP_CANDS", "7") or 7))
+            _cap_regs = int(os.environ.get("TRTLLM_K31_DEP_MIX_REG_CAP", "80") or 80)
+            set_reg_cap_min_rows(_cap_rows, min_candidates=_cap_cands, max_regs=_cap_regs)
+            logger.info_once(
+                f"K3.1 DEP attn_res mix register cap: rows>={_cap_rows}, cands>={_cap_cands}, regs={_cap_regs}",
+                key="k31_dep_mix_reg_cap",
+            )
         if spec_config is not None:
-            self._build_dflash2(model_config, spec_config)
+            if spec_config.spec_dec_mode.is_dspark():
+                self._build_dspark(model_config, spec_config)
+            else:
+                self._build_dflash2(model_config, spec_config)
+
+    def _build_dspark(self, model_config: ModelConfig, spec_config) -> None:
+        """Build standalone GQA DSpark drafter (e.g. Inferact/Kimi-K3.1-Pro-DSpark) and K31DSparkWorker."""
+        from tensorrt_llm._torch.models.modeling_dspark import GQADSparkForCausalLM
+
+        from ..ops.spec import dep_fused_dspark
+
+        draft_config = dflash2_draft_config(model_config, spec_config)
+        draft_config.quant_config.kv_cache_quant_algo = None
+        self.draft_config = draft_config
+        self.use_separate_draft_kv_cache = should_use_separate_draft_kv_cache(spec_config)
+        drafter_cls = (
+            dep_fused_dspark.K31DepGqaDSparkForCausalLM
+            if dep_fused_dspark.dep_fused_dspark_enabled()
+            and issubclass(dep_fused_dspark.K31DepGqaDSparkForCausalLM, GQADSparkForCausalLM)
+            else GQADSparkForCausalLM
+        )
+        draft_model = drafter_cls(
+            draft_config,
+            dflash_attention_backend=spec_config.attention_backend,
+            spec_mask_token_id=spec_config.mask_token_id,
+        )
+        draft_model.logits_processor = self.logits_processor
+        self.draft_model = draft_model
+        self.epilogue.append(draft_model)
+        spec_worker = K31DSparkWorker(
+            spec_config,
+            model_config.mapping.mapping_for_full_rows(),
+            self.use_separate_draft_kv_cache,
+            moe_attrs=model_config.extra_attrs,
+            online_eplb=model_config.moe_load_balancer is not None,
+        )
+        spec_worker.set_draft_model(draft_model)
+        spec_worker.set_target_model(self)
+        self.spec_worker = spec_worker
+        self.epilogue.append(spec_worker)
+        logger.info(
+            f"K3.1 DSpark: drafter {type(draft_model).__name__} (block {draft_model.block_size}) and worker "
+            f"{type(spec_worker).__name__}"
+        )
 
     def _build_dflash2(self, model_config: ModelConfig, spec_config) -> None:
         """The drafter's config (its checkpoint under the target's execution layout and KV dtype), the DFlash2
@@ -3785,12 +4213,23 @@ def _drafter_mlp(mlp: nn.Module, x: torch.Tensor) -> torch.Tensor:
 _SELECTOR_RANK_BLOCK = 256
 
 
-def dflash2_draft_config(model_config: ModelConfig, spec_config) -> ModelConfig:
+def dflash2_draft_config(
+    model_config: ModelConfig,
+    spec_config,
+    *,
+    trust_remote_code: Optional[bool] = None,
+) -> ModelConfig:
     """The drafter's ``ModelConfig``: its checkpoint under the target's execution layout (every row of the TP
     group), the target's KV-cache dtype and the target's shared ``extra_attrs``."""
+    if trust_remote_code is None:
+        trust_remote_code = getattr(model_config, "trust_remote_code", None)
+    if trust_remote_code is None:
+        trust_remote_code = bool(
+            (getattr(model_config, "extra_attrs", None) or {}).get("trust_remote_code", False)
+        )
     draft_config = ModelConfig.from_pretrained(
         spec_config.speculative_model,
-        trust_remote_code=True,
+        trust_remote_code=trust_remote_code,
         attn_backend=model_config.attn_backend,
         moe_backend=(
             model_config.moe_backend
@@ -3963,32 +4402,14 @@ class DraftBackbone(nn.Module):
         )
 
 
-class DraftModelBase(nn.Module):
-    """The DFlash2 drafter of Kimi K3.1, less the parts a target runs its own way.
+class DraftModel(nn.Module):
+    """Kimi K3.1 DFlash2 MLA drafter (weights, checkpoint loading, and block forward)."""
 
-    The worker (the target's ``K31DFlashWorker``) stores the context latents (``precompute_context_kv``) in a paged
-    pool, runs ``dflash_forward`` and picks the draft tokens through the candidate selector; the attributes below are
-    the ones it and the engine ``DFlashWorker`` it subclasses read. A target's ``DraftModel`` adds
-    ``precompute_context_kv`` and ``dflash_forward``, and may replace :meth:`project_target_hidden` and
-    :meth:`_k31_pack_block_projections`.
-    """
-
-    # The block's draft tokens sit in slots 1..K, not 0..K-1 (no DSpark label shift).
     shift_label = False
-
-    # One latent per token and layer (no V) in the worker's context cache.
     _kv_factor = 1
     _num_kv_heads = 1
-    # Rows per slot of the worker's context ring (ops/spec/dflash2_ring), which it sets when it sizes
-    # its private arena by _ctx_ring_window; None reads the table densely by position.
     _ctx_ring_rows = None
-    # The context latents of each request's last window also live in the KV cache manager's draft
-    # pages (the unified draft cache): the carrier between disaggregated servers and the store reused
-    # with a conversation (ops/spec/dflash2_draft_pages). The block decode reads the worker's ring.
-
-    # The positions the worker serves, published before the first forward; None keeps the config's table length.
     _runtime_position_ceiling = None
-    # Checkpoint tensors the drafter builds outside its backbone, and requires.
     WRAPPER_OWNED_WEIGHTS = ("fc.weight", "hidden_norm.weight")
 
     def __init__(
@@ -4093,6 +4514,8 @@ class DraftModelBase(nn.Module):
             f"rank, block {self.block_size}, window {self._window}, softmax scale "
             f"{self.softmax_scale:.8f}, rope theta {rope['theta']}"
         )
+        # The layout's low-M GEMM plan for the block decode and context projections (shared with the target).
+        self._k31_low_m_plan = _k31_decode_plan(getattr(draft_config, "mapping", None))
 
     @property
     def is_dflash2(self) -> bool:
@@ -4101,8 +4524,6 @@ class DraftModelBase(nn.Module):
     @property
     def has_candidate_selector(self) -> bool:
         return self.candidate_selector is not None
-
-    # -- weights -----------------------------------------------------------
 
     def load_weights(self, weights: Dict, weight_mapper=None, **kwargs) -> None:
         """The drafter checkpoint: the DFlash2 convolutions and selector, ``fc`` / ``hidden_norm``, and this rank's
@@ -4206,8 +4627,6 @@ class DraftModelBase(nn.Module):
         self.model.embed_tokens = target_model.model.embed_tokens
         self.lm_head = target_model.lm_head
 
-    # -- target features ---------------------------------------------------
-
     def project_target_hidden(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """``hidden_norm(fc(hidden_states))``: the captured target features in the drafter's hidden space."""
         return self.hidden_norm(self.fc(hidden_states.to(self.fc.weight.dtype)))
@@ -4233,8 +4652,6 @@ class DraftModelBase(nn.Module):
             anchor_token_ids,
             block_logits,
         )
-
-    # -- shape / buffers ---------------------------------------------------
 
     def _mla_rope_kwargs(self) -> dict:
         """``build_mla_yarn_freqs_cis`` arguments of the YaRN table, sized from the worker's ceiling."""
@@ -4280,10 +4697,6 @@ class DraftModelBase(nn.Module):
             a._v_b_proj = w[:, self.qk_nope_head_dim :].contiguous()  # [H, v, latent]
         self._k31_pack_block_projections()
 
-    def _k31_pack_block_projections(self) -> None:
-        """A target's packing of its block projections for its low-M GEMM plan, after the latent buffers are built;
-        none by default."""
-
     def _block_attention(self, query, pool, rows, lengths):
         """``[N, H, kv_lora_rank]``: the window decode of ``query`` over ``pool``'s ``rows``
         (the TRTLLM-Gen sparse MLA kernel, ``ops/spec/dflash2_window_attention``)."""
@@ -4306,22 +4719,6 @@ class DraftModelBase(nn.Module):
             workspace,
             counter,
         )
-
-
-# ---------------------------------------------------------------------------
-# DraftModel: the drafter as this target runs it.
-# ---------------------------------------------------------------------------
-
-
-class DraftModel(DraftModelBase):
-    """The Kimi K3.1 DFlash2 drafter (over ``DraftModelBase``) as this target runs it: the layout's low-M GEMM
-    plan (packed ``[q_a | kv_a]``), the context-latent projection and the block decode with the planned projections
-    of attention DP."""
-
-    def __init__(self, draft_config: ModelConfig, **kwargs):
-        super().__init__(draft_config, **kwargs)
-        # The layout's low-M GEMM plan for the block decode and context projections (shared with the target).
-        self._k31_low_m_plan = _k31_decode_plan(getattr(draft_config, "mapping", None))
 
     def _k31_pack_block_projections(self) -> None:
         """With a low-M plan: one ``[q_a | kv_a]`` weight per layer (the modules keep row views of it), and the
@@ -4504,14 +4901,6 @@ class DraftModel(DraftModelBase):
 # ====================================================================================================================
 
 
-def dflash_context_dtype(draft_model: nn.Module) -> torch.dtype:
-    """Use projection activations for the context cache, not packed weight storage."""
-    projection = getattr(draft_model, "fc", None)
-    if projection is None:
-        return torch.bfloat16
-    return getattr(projection, "dtype", projection.weight.dtype)
-
-
 def _is_engine_type(obj, module: str, name: str) -> bool:
     """Whether ``obj``'s class is exactly the engine class ``module.name`` (not a subclass), checked by name."""
     return type(obj).__module__ == module and type(obj).__qualname__ == name
@@ -4547,6 +4936,396 @@ def _k31_plain_lm_head(lm_head) -> bool:
     )
 
 
+class _DSparkPrefillProjections:
+    """Project cacheable BF16 rows with the same reductions as a long DEP prefill."""
+
+    def __init__(self, model):
+        self.model = model
+        self.fc = model.fc
+        self.hidden_norm = model.hidden_norm
+
+    def project_target_hidden(self, hidden):
+        # The 35840 -> 7168 projection takes a different cuBLAS reduction for
+        # small M. Padding rows keeps a token's KV independent of the cache hit.
+        rows = hidden.shape[0]
+        if rows >= 640:
+            return self.model.project_target_hidden(hidden)
+        return self.model.project_target_hidden(F.pad(hidden, (0, 0, 0, 640 - rows)))[:rows]
+
+    def precompute_context_kv(self, hidden, positions):
+        rows = hidden.shape[0]
+        if rows >= 32:
+            return self.model.precompute_context_kv(hidden, positions)
+        keys, values = self.model.precompute_context_kv(
+            F.pad(hidden, (0, 0, 0, 32 - rows)), F.pad(positions, (0, 32 - rows))
+        )
+        return keys[:rows], values[:rows]
+
+
+#: Opt-out switch (default on): publish each step's real routed-MoE row count so MegaMoE skips
+#: CUDA-graph padding rows. Read once per worker; set to ``0`` to fall back to unpruned rows.
+_DSPARK_REAL_ROWS_ENV = "TRTLLM_K31_DSPARK_REAL_ROWS"
+
+
+def dspark_real_rows_enabled() -> bool:
+    """Return True unless ``TRTLLM_K31_DSPARK_REAL_ROWS`` is explicitly disabled."""
+    return os.environ.get(_DSPARK_REAL_ROWS_ENV, "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
+    """Standalone DSpark worker on SM103 DEP with an NVLink-sharded vocab head."""
+
+    _draft_reads_no_attn_metadata = True
+
+    def _store_prefill_context(
+        self, draft_model, spec_metadata, attn_metadata, position_ids, total_target_tokens
+    ):
+        if (
+            self._has_unified_draft_cache()
+            and self._ctx_kv_manager._optional_draft_group is not None
+            and draft_model.fc.weight.dtype == torch.bfloat16
+            and draft_model.fc.weight.shape == (7168, 35840)
+        ):
+            draft_model = _DSparkPrefillProjections(draft_model)
+        manager = getattr(attn_metadata, "draft_kv_cache_manager", None)
+        counts = self._ctx_block_counts
+        if (
+            attn_metadata.num_contexts
+            and counts is not None
+            and self._ctx_block_tables is not None
+            and not self._ctx_unified_cache
+            and manager is self._ctx_kv_manager
+            and isinstance(manager, KVCacheManagerV2)
+            and type(manager).copy_batch_block_offsets is KVCacheManagerV2.copy_batch_block_offsets
+            and not manager._use_per_layer_page_tables
+            and self._ctx_block_offset == 0
+            and disagg_role() == "context"
+        ):
+            # The native base-table expansion maps every missing K page to zero.
+            # With zero layer offset, decode_draft_block_table therefore reports
+            # the full row width for every request, even across holes and padding.
+            self._ctx_block_counts = torch.full(
+                (attn_metadata.num_contexts,),
+                self._ctx_block_tables.size(1),
+                dtype=torch.long,
+                device="cpu",
+            )
+        try:
+            return super()._store_prefill_context(
+                draft_model, spec_metadata, attn_metadata, position_ids, total_target_tokens
+            )
+        finally:
+            self._ctx_block_counts = counts
+
+    def write_context_onehot_draft_probs(
+        self, spec_metadata, num_contexts, num_gens, draft_len, gen_vocab=None
+    ):
+        """Write context one-hot draft probabilities via ``index_fill_`` to avoid the host-device
+        scalar copy and ``cudaStreamSynchronize`` of advanced-index scalar assignment."""
+        probs = getattr(spec_metadata, "draft_probs", None)
+        slot_ids = getattr(spec_metadata, "batch_slot_ids", None)
+        if probs is None or slot_ids is None or slot_ids.device != probs.device:
+            return super().write_context_onehot_draft_probs(
+                spec_metadata, num_contexts, num_gens, draft_len, gen_vocab
+            )
+        if num_contexts <= 0 or not getattr(spec_metadata, "use_rejection_sampling", False):
+            return
+        ctx_slot_ids = slot_ids[:num_contexts]
+        if ctx_slot_ids.dtype != torch.long:
+            ctx_slot_ids = ctx_slot_ids.to(torch.long)
+        if num_gens > 0:
+            onehot_vocab = gen_vocab
+        else:
+            onehot_vocab = spec_metadata.draft_probs_vocab_size
+            spec_metadata.draft_probs_last_dim = onehot_vocab
+        probs[:, :draft_len, :onehot_vocab].index_fill_(0, ctx_slot_ids, 0.0)
+        probs[:, :draft_len, 0].index_fill_(0, ctx_slot_ids, 1.0)
+
+    def _prepare_kv_for_draft_forward(
+        self,
+        attn_metadata,
+        num_accepted_tokens: torch.Tensor,
+        num_contexts: int,
+        batch_size: int,
+    ):
+        if hasattr(attn_metadata, "kv_lens_cuda"):
+            self._kv_rewind_nc = num_contexts
+            self._kv_rewind_bs = batch_size
+            self._kv_rewind_amount = 1 - num_accepted_tokens[num_contexts:batch_size]
+            if batch_size > num_contexts:
+                attn_metadata.kv_lens_cuda[num_contexts:batch_size] += 1
+            self._kv_rewind_pending = True
+            self._update_metadata_for_draft(attn_metadata)
+
+    def _update_metadata_for_draft(self, attn_metadata) -> None:
+        if hasattr(attn_metadata, "on_update_kv_lens"):
+            attn_metadata.update_for_spec_dec(refresh_device_metadata=False)
+            return
+        attn_metadata.update_for_spec_dec()
+
+    _k31_tray_draft_head_enabled: bool = True
+
+    def __init__(
+        self,
+        spec_config,
+        mapping: Mapping,
+        use_separate_draft_kv_cache: bool = False,
+        moe_attrs: Optional[dict] = None,
+        *,
+        online_eplb: bool = False,
+    ):
+        super().__init__(spec_config, mapping, use_separate_draft_kv_cache)
+        from ..ops.spec import dep_fused_dspark
+
+        self._k31_allow_tray_head = not online_eplb or mapping.tp_size in (16, 32)
+        self._k31_tray_head_group: Optional[Mapping] = None
+        # Load-time switch (CODE_RULES ModelCore): default on; set TRTLLM_K31_DEP_DRAFT_HEAD_VP=0
+        # to disable tray-sharded vocab-parallel drafter LM head on DEP16/32.
+        self._k31_tray_draft_head_enabled = dep_fused_dspark.dspark_tray_draft_head_enabled()
+        self._k31_ctx_kv_ptrs: Optional[torch.Tensor] = None
+        self._k31_ctx_kv_ptrs_key: Optional[tuple[torch.device, tuple[int, ...]]] = None
+        self._k31_moe_attrs = moe_attrs
+        self._k31_real_rows_enabled = dspark_real_rows_enabled()
+        self._k31_real_rows_logged = False
+        # Opt-in: block verification in four fused launches, bit-identical to the torch path.
+        self._k31_fused_verify = exact_block_verify.enabled()
+        self._k31_fused_verify_logged = False
+        if self._k31_fused_verify:
+            logger.info(
+                "Kimi K3.1 MXFP4 DEP DSpark: block verification fused and bit-identical "
+                f"({exact_block_verify.ENV})"
+            )
+
+    def _k31_real_rows_attrs(self, draft_model) -> dict:
+        if self._k31_moe_attrs is not None:
+            return self._k31_moe_attrs
+        return draft_model.model_config.extra_attrs
+
+    def _block_verify(self, spec_metadata, draft_tokens, draft_probs, target_probs, seed, offset):
+        """``SpecWorkerBase._block_verify``, fused (``TRTLLM_K31_DEP_FUSED_VERIFY``) where it
+        serves the inputs: the same accepted tokens, emitted token and RNG draws, bit for bit."""
+        if self._k31_fused_verify:
+            out = exact_block_verify.dep_block_verify(
+                self, spec_metadata, draft_tokens, draft_probs, target_probs, seed, offset
+            )
+            if out is not None:
+                if not self._k31_fused_verify_logged:
+                    self._k31_fused_verify_logged = True
+                    logger.info(
+                        "Kimi K3.1 MXFP4 DEP DSpark: fused block verify runs (first: "
+                        f"{draft_tokens.shape[0]} requests, K={draft_tokens.shape[1]}, "
+                        f"vocab {target_probs.shape[-1]})"
+                    )
+                return out
+        return super()._block_verify(
+            spec_metadata, draft_tokens, draft_probs, target_probs, seed, offset
+        )
+
+    def prepare_managed_draft_cache(
+        self, draft_model, spec_metadata, attn_metadata, resource_manager
+    ) -> None:
+        """Publish this step's real row count before running unified draft cache preparation."""
+        if self._k31_real_rows_enabled:
+            rows = publish_dspark_real_rows(
+                self._k31_real_rows_attrs(draft_model), attn_metadata, spec_metadata
+            )
+            if not self._k31_real_rows_logged:
+                self._k31_real_rows_logged = True
+                logger.info(
+                    f"Kimi K3.1 MXFP4 DEP DSpark: {_DSPARK_REAL_ROWS_ENV} enabled, routed MoE skips "
+                    f"CUDA-graph padding rows (first step: {int(attn_metadata.num_tokens)} rows, "
+                    f"{rows} real)"
+                )
+        super().prepare_managed_draft_cache(
+            draft_model, spec_metadata, attn_metadata, resource_manager
+        )
+
+    def _lazy_init_ctx_buffers(
+        self, draft_model, spec_metadata, attn_metadata, draft_kv_cache_manager=None
+    ):
+        super()._lazy_init_ctx_buffers(
+            draft_model, spec_metadata, attn_metadata, draft_kv_cache_manager
+        )
+        from ..ops.spec import dep_fused_dspark
+        from ..ops.spec.k31_dspark_gqa_ops import build_layer_pool_ptrs
+
+        if self._ctx_paged and self._ctx_kv_buf is not None:
+            caches = dep_fused_dspark.normalize_hnd_layer_caches(self._ctx_kv_buf)
+            if caches is not None and all(
+                c.is_cuda and c.ndim == 5 and c.shape[1] == 2 for c in caches
+            ):
+                key = (caches[0].device, tuple(int(c.data_ptr()) for c in caches))
+                if self._k31_ctx_kv_ptrs is None or self._k31_ctx_kv_ptrs_key != key:
+                    if not torch.cuda.is_current_stream_capturing():
+                        self._k31_ctx_kv_ptrs = build_layer_pool_ptrs(caches)
+                        self._k31_ctx_kv_ptrs_key = key
+                    else:
+                        self._k31_ctx_kv_ptrs = None
+                        self._k31_ctx_kv_ptrs_key = None
+                if not torch.cuda.is_current_stream_capturing():
+                    if (
+                        getattr(draft_model, "_cos_sin_cache_fp32", None) is None
+                        and hasattr(draft_model, "_get_cos_sin_cache")
+                        and getattr(getattr(draft_model, "model", None), "layers", None)
+                    ):
+                        draft_model._get_cos_sin_cache()
+                return
+        self._k31_ctx_kv_ptrs = None
+        self._k31_ctx_kv_ptrs_key = None
+
+    def prepare_1st_drafter_inputs(
+        self,
+        input_ids: torch.LongTensor,
+        position_ids: torch.LongTensor,
+        hidden_states: torch.Tensor,
+        accepted_tokens: torch.Tensor,
+        num_accepted_tokens: torch.Tensor,
+        attn_metadata,
+        spec_metadata,
+        draft_model: nn.Module,
+        total_target_tokens: int = 0,
+    ):
+        from ..ops.spec import dep_fused_dspark
+
+        fused = dep_fused_dspark.prepare_dep_dspark_fused_inputs(
+            self,
+            accepted_tokens=accepted_tokens,
+            num_accepted_tokens=num_accepted_tokens,
+            attn_metadata=attn_metadata,
+            spec_metadata=spec_metadata,
+            draft_model=draft_model,
+            total_target_tokens=total_target_tokens,
+        )
+        if fused is not None:
+            return fused
+        return super().prepare_1st_drafter_inputs(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            hidden_states=hidden_states,
+            accepted_tokens=accepted_tokens,
+            num_accepted_tokens=num_accepted_tokens,
+            attn_metadata=attn_metadata,
+            spec_metadata=spec_metadata,
+            draft_model=draft_model,
+            total_target_tokens=total_target_tokens,
+        )
+
+    def _forward_impl(
+        self,
+        input_ids,
+        position_ids,
+        hidden_states,
+        logits,
+        attn_metadata,
+        spec_metadata,
+        draft_model,
+        resource_manager=None,
+    ):
+        from ..ops.spec import dep_fused_dspark
+
+        use_tray_draft = (
+            self._k31_tray_head_group is not None
+            and draft_model is not None
+            and spec_metadata is not None
+            and self._k31_tray_draft_head_enabled
+        )
+        if not use_tray_draft:
+            return super()._forward_impl(
+                input_ids,
+                position_ids,
+                hidden_states,
+                logits,
+                attn_metadata,
+                spec_metadata,
+                draft_model,
+                resource_manager=resource_manager,
+            )
+        inner_proc = draft_model.logits_processor
+        draft_model.logits_processor = dep_fused_dspark._K31TrayDraftLogitsProcessor(
+            inner_proc, self, draft_model, spec_metadata
+        )
+        try:
+            return super()._forward_impl(
+                input_ids,
+                position_ids,
+                hidden_states,
+                logits,
+                attn_metadata,
+                spec_metadata,
+                draft_model,
+                resource_manager=resource_manager,
+            )
+        finally:
+            draft_model.logits_processor = inner_proc
+
+    def post_load_weights(self) -> None:
+        super().post_load_weights()
+        # Allocate the real-row device word before warmup or CUDA-graph capture so every captured
+        # staging kernel binds its address.
+        if (
+            self._k31_real_rows_enabled
+            and self._k31_moe_attrs is not None
+            and torch.cuda.is_available()
+        ):
+            real_rows_buffer(self._k31_moe_attrs)
+        draft_ref = getattr(self, "_draft_model_ref", None)
+        draft_model = draft_ref() if draft_ref is not None else None
+        if (
+            os.environ.get("TRTLLM_DISAGG_ROLE", "") == "generation"
+            and self._k31_allow_tray_head
+            and draft_model is not None
+            and os.environ.get("TRTLLM_K31_TRAY_VOCAB_HEAD", "1") != "0"
+        ):
+            target = self._target_model_ref() if self._target_model_ref is not None else None
+            serves = (
+                target is not None
+                and self.mapping.enable_attention_dp
+                and self.mapping.tp_size >= 4
+                and self.mapping.gpus_per_node >= 4
+                and self.mapping.pp_size == 1
+                and not self.mapping.has_cp_helix()
+                and self._vocab_parallel is None
+                and self.guided_decoder is None
+                and draft_model.lm_head is target.lm_head
+                and _k31_plain_lm_head(target.lm_head)
+                and target.lm_head.weight.shape == (163840, 7168)
+            )
+            self._k31_tray_head_group = reserve_tray_exchange(
+                self.mapping, serves, max_rows=_ADP_EXCHANGE_ROWS
+            )
+
+    def _k31_tray_head_logits(self, hidden, head, processor, draft, spec, width):
+        return K31DFlashWorker._k31_tray_head_logits(
+            self, hidden, head, processor, draft, spec, width
+        )
+
+    def target_logits(
+        self, hidden_states, lm_head, logits_processor, attn_metadata, spec_metadata, draft_model
+    ):
+        tray_logits = (
+            self._k31_tray_head_logits(
+                hidden_states,
+                lm_head,
+                logits_processor,
+                draft_model,
+                spec_metadata,
+                spec_metadata.runtime_draft_len + 1,
+            )
+            if spec_metadata is not None
+            else None
+        )
+        if tray_logits is not None:
+            return tray_logits
+        return super().target_logits(
+            hidden_states, lm_head, logits_processor, attn_metadata, spec_metadata, draft_model
+        )
+
+
 class K31DFlashWorker(
     DFlash2DraftPagesWorkerMixin, UnifiedDraftCacheWorkerMixin, _EngineDFlashWorker
 ):
@@ -4567,6 +5346,8 @@ class K31DFlashWorker(
         use_separate_draft_kv_cache: bool = False,
     ):
         super().__init__(spec_config, mapping, use_separate_draft_kv_cache)
+        self._k31_tray_head_group: Optional[Mapping] = None
+        self._proposal_row_ids: dict[tuple[int, int, int, int], torch.Tensor] = {}
         # Rows per slot when the private paged arena is a context ring bounded by the drafter's
         # window (ops/spec/dflash2_ring): position p lives at slot row p mod _ctx_ring_rows. None when
         # the arena is dense in position or the pages are the manager's.
@@ -4586,10 +5367,27 @@ class K31DFlashWorker(
         drafter's CuTe DSL selector kernels (``_k31_build_draft_kernels``) and of the vocab-parallel drafter head's
         (``_k31_build_adp_draft_kernels``)."""
         super().post_load_weights()
+        self._k31_adp_exchange_ready = False
         if self._k31_adp_enabled() and exchange_supported(self.mapping):
             reserve_exchange(self.mapping, _ADP_EXCHANGE_ROWS)
+            self._k31_adp_exchange_ready = True
         draft_ref = getattr(self, "_draft_model_ref", None)
         draft_model = draft_ref() if draft_ref is not None else None
+        if (
+            os.environ.get("TRTLLM_DISAGG_ROLE", "") == "generation"
+            and self.mapping is not None
+            and (
+                self.mapping.tp_size == 32
+                or (self.mapping.tp_size == 16 and not self._k31_adp_enabled())
+            )
+            and os.environ.get("TRTLLM_K31_TRAY_VOCAB_HEAD", "1") != "0"
+        ):
+            target = self._target_model_ref() if self._target_model_ref is not None else None
+            self._k31_tray_head_group = reserve_tray_exchange(
+                self.mapping,
+                self._k31_tray_head_serves(target, draft_model),
+                max_rows=_ADP_EXCHANGE_ROWS,
+            )
         if draft_model is not None:
             self._k31_build_draft_kernels(draft_model)
             if self._k31_adp_draft_head_serves(draft_model):
@@ -4665,168 +5463,11 @@ class K31DFlashWorker(
             draft_model, spec_metadata, attn_metadata, resource_manager
         )
 
-    def _managed_ctx_pool(
-        self,
-        draft_kv_cache_manager: BaseResourceManager | None,
-        L: int,
-        nkv: int,
-        hd: int,
-        dtype: torch.dtype,
-        kv_factor: int = 2,
-    ) -> list[torch.Tensor] | None:
-        """Per-layer views of the draft KV cache manager's pool, or None.
+    _managed_ctx_pool = _dflash2_ctx_methods._managed_ctx_pool
 
-        The manager's buffer accessor supplies the same per-layer HND shape
-        as the private arena. Unified storage uses ``get_draft_buffers`` and
-        requires the pool to match the drafter and the manager's page size;
-        legacy storage uses ``get_buffers`` and may fall back to the arena.
+    _init_ctx_block_offsets = _dflash2_ctx_methods._init_ctx_block_offsets
 
-        A list, not one stacked tensor: only the two consumers that index it by
-        layer need it, and the two managers disagree on what a stack would mean.
-        V1 slices one page-major allocation, so the layers are strided views of
-        a shared storage; V2 wraps each layer's pool base address in its own
-        tensor. Everything downstream indexes ``[layer_idx]`` first anyway.
-
-        Note the page count is not the drafter's to interpret: a V2 view spans
-        the whole interleaved pool, not this layer's slice, so only shape[1:] is
-        checked here. Legacy offsets are settled in _init_ctx_block_offsets;
-        unified storage supplies draft block indices directly.
-        """
-        if draft_kv_cache_manager is None:
-            # No separate draft KV cache. Attention DP alone does NOT disable
-            # it: _util.py skips that bail for an external drafter, which is
-            # what the DFlash2 drafter is, so it does get a manager under DP.
-            return None
-        unified = bool(getattr(draft_kv_cache_manager, "draft_layer_ids", ()))
-        get_buffers = (
-            draft_kv_cache_manager.get_draft_buffers
-            if unified
-            else draft_kv_cache_manager.get_buffers
-        )
-        layers = [get_buffers(i, kv_layout="HND") for i in range(L)]
-        base = layers[0]
-        page_size = draft_kv_cache_manager.tokens_per_block if unified else base.size(-2)
-        # kv_factor 1 is the MLA drafter's SELFKONLY pool: one latent, no V.
-        expected = (kv_factor, nkv, page_size, hd)
-        for i, layer in enumerate(layers):
-            if tuple(layer.shape[1:]) != expected or layer.dtype != dtype:
-                if unified:
-                    raise ValueError(
-                        "Unified DFlash2 draft pool does not match the drafter KV layout"
-                    )
-                # Fall back rather than fail: the private arena is what every
-                # DFlash model shipped with, so an unrecognized pool costs the
-                # old memory footprint, not the run.
-                logger.warning(
-                    f"DFlash: draft KV pool layer {i} is {tuple(layer.shape)} / {layer.dtype}, "
-                    f"not {('pages',) + expected} / {dtype}; using the private ctx arena."
-                )
-                return None
-        logger.info(
-            f"DFlash: binding the drafter ctx cache to the draft KV cache manager pool: "
-            f"{L} x {tuple(base.shape)} {base.dtype}, page_size={base.size(-2)}"
-        )
-        return layers
-
-    def _init_ctx_block_offsets(self, draft_kv_cache_manager, pool, L, nkv, hd, page_size) -> bool:
-        """Validate the legacy pool layout and resolve its offset decode constant.
-
-        ``kv_cache_block_offsets`` entries are ``pool_block_index *
-        num_pool_layers * kv_factor`` plus the K/V field index. What that has to
-        be divided by to index a ``get_buffers`` view depends on the manager --
-        see the stride check below; attention_backend/utils.py hardcodes the V1
-        divisor and is not a general contract.
-        """
-        mgr = draft_kv_cache_manager
-        pool_mapping = mgr.kv_cache_pool_mapping
-        layer_offset = mgr.layer_offsets[0]
-        self._ctx_pool_idx = int(pool_mapping[layer_offset, 0])
-        num_pool_layers = int((pool_mapping[:, 0] == self._ctx_pool_idx).sum())
-        if num_pool_layers != L:
-            logger.warning(
-                f"DFlash: draft KV pool {self._ctx_pool_idx} spans {num_pool_layers} layers but "
-                f"the drafter has {L}; using the private ctx arena."
-            )
-            return False
-        # V1 slices a page-major pool, so stride(0) spans every layer; V2 wraps
-        # the layer base in a dense view over interleaved pages, so stride(0) is
-        # one layer slot. Guessing wrong is silent: acceptance quietly drops.
-        layer_block_elems = mgr.kv_factor * nkv * page_size * hd
-        stride0 = pool[0].stride(0)
-        if stride0 == layer_block_elems:
-            self._ctx_block_divisor = mgr.kv_factor
-        elif stride0 == num_pool_layers * layer_block_elems:
-            self._ctx_block_divisor = num_pool_layers * mgr.kv_factor
-        else:
-            logger.warning(
-                f"DFlash: draft KV pool layer stride {stride0} matches neither V1's "
-                f"page-major slice ({num_pool_layers * layer_block_elems}) nor V2's "
-                f"interleaved view ({layer_block_elems}); using the private ctx arena "
-                f"rather than guessing block indices."
-            )
-            return False
-        logger.info(
-            f"DFlash: ctx block offsets pool_idx={self._ctx_pool_idx}, "
-            f"divisor={self._ctx_block_divisor}, view_pages={pool[0].size(0)}"
-        )
-        return True
-
-    def _refresh_ctx_block_tables(
-        self, attn_metadata, num_seqs: int, request_ids: list[int] | None = None
-    ) -> bool:
-        """Decode this iteration's draft block table into the persistent buffer.
-
-        In place and fixed-shape so a captured graph keeps reading the same
-        tensor. Returns False when there is no table to fill, i.e. every path
-        that stayed on the private arena.
-        """
-        self._ctx_block_counts_host = None
-        if self._ctx_block_tables is None or num_seqs <= 0:
-            return False
-        if self._has_unified_draft_cache():
-            if self._device_draft_tables and self._refresh_unified_block_tables(
-                attn_metadata, num_seqs, request_ids
-            ):
-                return True
-            table = self._ctx_kv_manager.get_draft_block_table(request_ids[:num_seqs])
-            # Pinned: a pageable upload would wait for the step in flight.
-            table = maybe_pin_memory(table)
-            self._ctx_block_tables[:num_seqs].copy_(table, non_blocking=True)
-            counts = [
-                self._ctx_kv_manager.get_draft_num_blocks(rid) for rid in request_ids[:num_seqs]
-            ]
-            self._ctx_block_counts_host = counts
-            self._ctx_block_counts[:num_seqs].copy_(
-                torch.tensor(
-                    counts,
-                    dtype=torch.long,
-                    device="cpu",
-                    pin_memory=prefer_pinned(),
-                ),
-                non_blocking=True,
-            )
-            return True
-        src = getattr(attn_metadata, "draft_kv_cache_block_offsets", None)
-        if src is None:
-            # The table is bound but unfillable. Leaving it at zeros would send
-            # every request's every layer to pool block 0 -- silently.
-            raise RuntimeError(
-                "DFlash: bound to the draft KV pool but "
-                f"{type(attn_metadata).__name__} carries no "
-                "draft_kv_cache_block_offsets this iteration."
-            )
-        # Field 0 of the K/V pair: both name the same block for a kv_factor=2
-        # pool, and the drafter addresses blocks, not planes. The block count
-        # is taken before the clamp erases the placeholders; it is informative
-        # only on the python V2 backend, the cpp one already mapped
-        # BAD_PAGE_INDEX to 0.
-        decode_draft_block_table(
-            src[self._ctx_pool_idx, :num_seqs, 0],
-            self._ctx_block_divisor,
-            self._ctx_block_tables,
-            self._ctx_block_counts,
-        )
-        return True
+    _refresh_ctx_block_tables = _dflash2_ctx_methods._refresh_ctx_block_tables
 
     def _init_unified_draft_tables(self, manager) -> None:
         """Choose how the unified pool's block table is built each iteration."""
@@ -4850,37 +5491,7 @@ class K31DFlashWorker(
             f"(divisor {self._ctx_block_divisor})"
         )
 
-    def _refresh_unified_block_tables(
-        self, attn_metadata, num_seqs: int, request_ids: list[int]
-    ) -> bool:
-        """Decode the draft pool's rows of the target's device block offsets.
-
-        The target metadata already uploads every pool's offsets for this
-        batch, so the draft rows need one device divide plus the per-request
-        block counts, rather than a host table rebuilt from page lists.
-        Returns False when the host path must build this iteration's table.
-        """
-        src = getattr(attn_metadata, "kv_cache_block_offsets", None)
-        if src is None or src.size(0) <= self._ctx_pool_idx:
-            return False
-        width = min(src.size(-1), self._ctx_block_tables.size(1))
-        encoded = src[self._ctx_pool_idx, :num_seqs, 0, :width]
-        decoded = torch.div(encoded.clamp(min=0), self._ctx_block_divisor, rounding_mode="floor")
-        self._ctx_block_tables[:num_seqs, :width].copy_(decoded)
-        cache_map = self._ctx_kv_manager.kv_cache_map
-        counts = []
-        for request_id in request_ids[:num_seqs]:
-            cache = cache_map.get(request_id)
-            counts.append(cache.num_blocks if cache is not None else 0)
-        self._ctx_block_counts[:num_seqs].copy_(
-            torch.tensor(counts, dtype=torch.long, pin_memory=prefer_pinned()), non_blocking=True
-        )
-        if self._draft_table_checks_left > 0 and not torch.cuda.is_current_stream_capturing():
-            self._draft_table_checks_left -= 1
-            if not self._check_device_block_tables(num_seqs, request_ids, counts):
-                return False
-        self._ctx_block_counts_host = counts
-        return True
+    _refresh_unified_block_tables = _dflash2_ctx_methods._refresh_unified_block_tables
 
     def _check_device_block_tables(
         self, num_seqs: int, request_ids: list[int], counts: list[int]
@@ -4910,279 +5521,7 @@ class K31DFlashWorker(
                 return False
         return True
 
-    def _lazy_init_ctx_buffers(
-        self, draft_model, spec_metadata, attn_metadata, draft_kv_cache_manager=None
-    ):
-        self._validate_draft_attention_backend(draft_model)
-        unified = bool(getattr(draft_kv_cache_manager, "draft_layer_ids", ()))
-        # Only TrtllmAttentionMetadata builds draft_kv_cache_block_offsets.
-        # Without it the table stays all-zero and every request would read and
-        # write pool block 0 -- silently, at acceptance 1.0. Unified storage
-        # builds its table from the manager's draft block indices instead.
-        if (
-            not unified
-            and draft_kv_cache_manager is not None
-            and not hasattr(attn_metadata, "draft_kv_cache_block_offsets")
-        ):
-            logger.warning(
-                f"DFlash: {type(attn_metadata).__name__} carries no draft KV block offsets; "
-                "using the private ctx arena."
-            )
-            draft_kv_cache_manager = None
-        # The arena is sized below from the served length of the KV cache manager. KV cache
-        # estimation runs a probe manager, whose length its small quota can clamp, before the real
-        # one: rebuild for the real one.
-        cache_manager = getattr(attn_metadata, "kv_cache_manager", None)
-        if self._ctx_buf_inited:
-            if (
-                self._ctx_kv_manager is draft_kv_cache_manager
-                and getattr(self, "_ctx_sized_by", None) is cache_manager
-            ):
-                return
-            # KV cache estimation swaps a probe manager for the real one.
-            # Holding the old pool's tensors across that writes freed memory.
-            logger.info("DFlash: KV cache manager replaced, rebinding the ctx cache.")
-            self._ctx_buf_inited = False
-        self._ctx_sized_by = cache_manager
-
-        # Recorded even when the buffers stay private, so that the estimation
-        # pass falling back to the arena still rebinds once the real pool lands.
-        self._ctx_kv_manager = draft_kv_cache_manager
-        self._ctx_ring_rows = None
-        if hasattr(draft_model, "_ctx_ring_rows"):
-            draft_model._ctx_ring_rows = None
-        self._ctx_block_tables = None
-        self._ctx_block_counts = None
-        self._ctx_block_tables_read = None
-        self._ctx_block_counts_host = None
-        self._paged_latent_prepare = False
-        self._ctx_block_counts_host = None
-        # Slots span the executor's whole seq-slot pool (requests paused in place by GEN slot
-        # preemption, more than one micro-batch); max_num_requests is the captured graph bucket.
-        max_batch = int(spec_metadata.num_seq_slots or spec_metadata.max_num_requests)
-
-        # ctx_len is 1:1 with the target's positions, so max_seq_len bounds it.
-        # max_position_embeddings does not: K3's drafter advertises 1048576,
-        # which sizes the arena at hundreds of GiB.
-        config = getattr(draft_model, "config", None)
-        max_pos = getattr(config, "max_position_embeddings", None) if config else None
-        # Take the served length from the KV cache manager, which every backend
-        # carries on the metadata base class. A `max_seq_len` attribute is only
-        # declared by some metadata classes (TrtllmAttentionMetadata has one --
-        # a wrapper returning this same manager value; the base class and
-        # FlashInferAttentionMetadata do not), so reading the attribute alone
-        # lets max_position_embeddings win the min() below and sizes the arena
-        # for the advertised positions instead of the served length. The
-        # attribute stays as the fallback for no-cache attention, where it is
-        # set by hand and there is no manager to ask.
-        if (
-            getattr(cache_manager, "is_disagg", False)
-            and not getattr(cache_manager, "kda_context_only", False)
-            and dflash2_draft_pages_manager(cache_manager) is None
-        ):
-            # A disaggregated generation server without draft pages: no drafter context arrives
-            # with the prompt, so every request's drafter context starts empty.
-            logger.warning_once(
-                "DFlash2 drafter has no prompt context on this disaggregated generation server "
-                "(the KV cache manager holds no draft pages): acceptance is reduced.",
-                key="k31_dflash2_no_drafter_context",
-            )
-        runtime_max = getattr(cache_manager, "max_seq_len", None)
-        if runtime_max is None:
-            runtime_max = getattr(attn_metadata, "max_seq_len", None)
-        candidates = [c for c in (runtime_max, max_pos) if c is not None]
-        self._max_ctx = min(candidates) if candidates else 8192
-        # py_executor_creator inflates max_seq_len by at most this much for spec
-        # dec (one term is overlap-only), so compare against what is served.
-        from tensorrt_llm._torch.speculative.utils import get_num_extra_kv_tokens
-
-        spec_slack = 2 * (self.spec_config.tokens_per_gen_step - 1) + get_num_extra_kv_tokens(
-            self.spec_config
-        )
-        if runtime_max is not None and self._max_ctx < runtime_max - spec_slack:
-            # Warn, not raise: the per-request skip in _store_prefill_context
-            # keeps an oversized request from taking the executor down.
-            logger.warning(
-                f"DFlash drafter covers {self._max_ctx} positions but the engine serves "
-                f"up to {runtime_max - spec_slack}. max_position_embeddings={max_pos} is "
-                "the binding constraint, so requests past it will draft nothing."
-            )
-
-        dtype = dflash_context_dtype(draft_model)
-
-        # Reserve slot index max_batch as a scratch slot for padding/unknown
-        # dummies; real requests only draw slots 0..max_batch-1, so dummy
-        # writes land here and can't corrupt a real request's context.
-        self._dummy_slot = max_batch
-        num_slots = max_batch + 1
-        # CUDA-graph padding uses ids counting down from
-        # CUDA_GRAPH_DUMMY_REQUEST_ID; a floor of one draft block separates them
-        # from real ids. Imported lazily to avoid an import cycle.
-        from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDA_GRAPH_DUMMY_REQUEST_ID
-
-        self._graph_dummy_id_floor = CUDA_GRAPH_DUMMY_REQUEST_ID - self.max_draft_len
-
-        self._ctx_len = torch.zeros(num_slots, dtype=torch.long, device="cuda")
-        self._ctx_position_offset = torch.zeros_like(self._ctx_len)
-        self._ctx_len_host = [0] * num_slots
-        self._batch_to_slot_buffer = DeviceCopyBuffer(
-            torch.zeros(max_batch, dtype=torch.long, device="cuda"),
-            pin_memory=prefer_pinned(),
-        )
-        self._managed_snapshot_slots = (
-            torch.empty(max_batch, dtype=torch.long, device="cuda") if unified else None
-        )
-
-        self._free_slots = deque(range(max_batch))
-        self._req_to_slot = {}
-        self._req_ctx_pos = {}
-        self._managed_cache_bindings = {}
-        self._managed_request_ids = ()
-
-        # checkpoint's trained block width
-        self._resolved_block_size = getattr(draft_model, "block_size", None) or (
-            self.max_draft_len + 1
-        )
-        # what the draft forward actually computes
-        self._compute_block_size = self._draft_block_width(draft_model)
-        if hasattr(draft_model, "_max_block_rows"):
-            draft_model._max_block_rows = max_batch * self._compute_block_size
-        if self._compute_block_size > self._resolved_block_size:
-            slack = self._compute_block_size - self.max_draft_len
-            raise ValueError(
-                f"DFlash checkpoint was trained with block_size={self._resolved_block_size}."
-                f"Lower max_draft_len to at most {self._resolved_block_size - slack}."
-                f"Current max_draft_len={self.max_draft_len}."
-            )
-
-        # +block_size slack lets each backend append the per-iteration noise
-        # K/V after the accumulated request context.
-        assert hasattr(draft_model, "_build_fused_kv_buffers"), (
-            "DFlash draft model must define _build_fused_kv_buffers."
-        )
-        draft_model._build_fused_kv_buffers()
-        L = draft_model._num_attn_layers
-        nkv = draft_model._num_kv_heads
-        hd = draft_model._head_dim
-        kv_factor = getattr(draft_model, "_kv_factor", 2)
-        capacity = self._max_ctx + self._compute_block_size
-        # Published before any drafter table is built, so a drafter may read it
-        # instead of its config cap. _max_ctx is attn_metadata.max_seq_len, which
-        # py_executor_creator raises past model_config.max_seq_len and never
-        # writes back. _compute_block_size: the block decode's j runs over it.
-        draft_model._runtime_position_ceiling = dflash_position_ceiling(
-            self._max_ctx, self._compute_block_size, self.max_draft_len
-        )
-        # The MLA drafter pages its context (to get its footprint under
-        # free_gpu_memory_fraction) and reads the pages itself.
-        self._ctx_paged = True
-        pool = self._managed_ctx_pool(draft_kv_cache_manager, L, nkv, hd, dtype, kv_factor)
-        # The manager's page size wins when bound to it: its pool is already
-        # carved, so the drafter adopts the geometry rather than imposing one.
-        page_size = self._ctx_page_size if pool is None else pool[0].size(-2)
-        self._ctx_page_size = page_size
-        # Settle the block table before committing to the pool: it is the
-        # last thing that can rule the pool out, and falling back after
-        # taking the pool branch would leave no buffer allocated at all.
-        if (
-            not unified
-            and pool is not None
-            and not self._init_ctx_block_offsets(
-                draft_kv_cache_manager, pool, L, nkv, hd, page_size
-            )
-        ):
-            pool = None
-        if pool is None:
-            # --- DFlash2 context ring (ops/spec/dflash2_ring) ---
-            # A drafter that reads only a sliding window keeps W + verify + block rows per
-            # slot instead of max_seq_len + block.
-            ring_window = getattr(draft_model, "_ctx_ring_window", None)
-            if ring_window:
-                ring_rows = dflash2_ring_rows(
-                    int(ring_window),
-                    self.max_draft_len + 1,
-                    self._compute_block_size,
-                    page_size,
-                )
-                if ring_rows < capacity:
-                    self._ctx_ring_rows = ring_rows
-                    draft_model._ctx_ring_rows = ring_rows
-                    capacity = ring_rows
-                    logger.info(
-                        f"DFlash: drafter ctx arena is a ring of {ring_rows} rows per slot "
-                        f"(window {ring_window}, verify {self.max_draft_len + 1}, block "
-                        f"{self._compute_block_size}, page {page_size}) for max_ctx {self._max_ctx}"
-                    )
-            # --- end DFlash2 context ring ---
-            # Per-slot reservation is an arena-only notion; the pool path
-            # takes its pages from the manager one iteration at a time.
-            self._ctx_pages_per_slot = (capacity + page_size - 1) // page_size
-            total_pages = num_slots * self._ctx_pages_per_slot
-            self._check_ctx_arena_fits(capacity, num_slots, L, nkv, hd, dtype, kv_factor)
-            # HND layout consumed by both FlashInfer's paged append and the
-            # TRTLLM-Gen launcher: [L, pages, K/V, Hkv, page, D].
-            self._ctx_kv_buf = torch.zeros(
-                (L, total_pages, kv_factor, nkv, page_size, hd),
-                dtype=dtype,
-                device="cuda",
-            )
-            self._ctx_page_table = torch.arange(total_pages, dtype=torch.int32, device="cuda").view(
-                num_slots, self._ctx_pages_per_slot
-            )
-            self._ctx_kv_indptr = torch.arange(
-                0,
-                total_pages + 1,
-                self._ctx_pages_per_slot,
-                dtype=torch.int32,
-                device="cuda",
-            )
-        else:
-            # Nothing reserved: pages come from the manager's per-request
-            # block table one iteration at a time, so the footprint follows
-            # the sequences served rather than max_batch x max_seq_len.
-            self._ctx_kv_buf = pool
-            max_blocks = (
-                draft_kv_cache_manager.draft_max_blocks_per_seq
-                if unified
-                else draft_kv_cache_manager.max_blocks_per_seq
-            )
-            self._alloc_ctx_block_tables(num_slots, max_blocks)
-            if unified:
-                self._init_unified_draft_tables(draft_kv_cache_manager)
-            # Only a manager that publishes and matches its own blocks can
-            # hand back a reused prefix's drafter K/V; the private arena and
-            # an unpaired draft pool both start every request at 0.
-            if not unified:
-                self._ctx_reuse_addressable = bool(
-                    getattr(draft_kv_cache_manager, "enable_joint_kv_cache_reuse", False)
-                )
-        self._ctx_kv_last_page_len = torch.full(
-            (num_slots,), page_size, dtype=torch.int32, device="cuda"
-        )
-        self._ctx_buf_inited = True
-
-        if (
-            not unified
-            and not self._ctx_reuse_addressable
-            and getattr(draft_kv_cache_manager, "enable_joint_kv_cache_reuse", False)
-        ):
-            # Every fallback above (shape mismatch, stride mismatch, pool layer
-            # count) logs its own reason and then costs only memory -- except
-            # this one, where the scheduler goes on matching prefixes the
-            # drafter can no longer read. Silent, and it looks exactly like the
-            # unpaired build in every metric but acceptance length.
-            logger.warning(
-                "DFlash: the draft KV cache manager joins block reuse but the drafter "
-                "fell back to a private ctx arena, so a reused prefix's drafter K/V "
-                "stays unreachable and acceptance length drops as if unpaired."
-            )
-
-        logger.info(
-            f"DFlash: allocated ctx buffers: max_batch={max_batch}, "
-            f"max_ctx={self._max_ctx}, dtype={dtype}, "
-            f"dflash_attention_backend={self._dflash_attention_backend}, "
-            f"reuse_addressable={self._ctx_reuse_addressable}"
-        )
+    _lazy_init_ctx_buffers = _dflash2_ctx_methods._lazy_init_ctx_buffers
 
     def _assign_slot(self, req_id: int, reset: bool = False, updates: Optional[dict] = None):
         """Get (or refresh) this request's context slot; None when none is free.
@@ -5349,6 +5688,7 @@ class K31DFlashWorker(
         if advanced_sampling_mode.is_fused:
             return fused_compute_probs_from_logits(logits, temperatures, top_ks, top_ps, min_ps)
         top_ks, top_ps = resolve_advanced_sampling_filters(advanced_sampling_mode, top_ks, top_ps)
+
         return flashinfer_compute_probs_from_logits(logits, temperatures, top_ks, top_ps)
 
     def _dflash2_global_top_k(self, gen_logits, spec_metadata, top_k: int, full_vocab: int):
@@ -5486,6 +5826,107 @@ class K31DFlashWorker(
             "DFlash2 drafter LM head under attention DP: vocab-parallel head kernels compiled at load."
         )
 
+    def _k31_tray_head_serves(self, target, draft) -> bool:
+        """Both normal full-logits calls must use the target's unmodified, replicated BF16 head."""
+        selector = getattr(draft, "candidate_selector", None)
+        return (
+            target is not None
+            and draft is not None
+            and 4 <= self.spec_config.max_draft_len <= 7
+            and self.spec_config.use_rejection_sampling
+            and self.spec_config.rejection_sample_method == "block"
+            and self._d2t is None
+            and self._vocab_parallel is None
+            and self.guided_decoder is None
+            and not draft.context_kv_only
+            and draft.has_candidate_selector
+            and selector is not None
+            and selector.top_k == K31_SELECTOR_TOP_K
+            and selector.predecessor_codebook.shape[0] == 163840
+            and type(self)._local_draft_tokens is K31DFlashWorker._local_draft_tokens
+            and draft.logits_processor is target.logits_processor
+            and _k31_stock_logits_processor(target.logits_processor)
+            and draft.lm_head is target.lm_head
+            and _is_engine_type(target.lm_head, "tensorrt_llm._torch.modules.embedding", "LMHead")
+            and _k31_plain_lm_head(target.lm_head)
+            and target.lm_head.weight.shape == (163840, 7168)
+            and target.lm_head.context_logits_workspace is None
+        )
+
+    def _k31_tray_head_logits(self, hidden, head, processor, draft, spec, width):
+        group = getattr(self, "_k31_tray_head_group", None)
+        if (
+            group is None
+            and getattr(self, "_k31_adp_enabled", lambda: False)()
+            and self.mapping is not None
+            and getattr(self, "_k31_adp_exchange_ready", False)
+        ):
+            group = self.mapping
+        draft_proc = (
+            getattr(draft.logits_processor, "_inner", draft.logits_processor)
+            if draft is not None
+            else None
+        )
+        if (
+            group is None
+            or self.guided_decoder is not None
+            or self._vocab_parallel is not None
+            or draft is None
+            or head is not draft.lm_head
+            or processor is not draft_proc
+            or not _is_engine_type(head, "tensorrt_llm._torch.modules.embedding", "LMHead")
+            or not _k31_stock_logits_processor(processor)
+            or not _k31_plain_lm_head(head)
+            or head.weight.shape != (163840, 7168)
+            or head.context_logits_workspace is not None
+            or spec is None
+            or spec.is_ragged_verify
+            or not (4 <= spec.runtime_draft_len <= 7)
+            or not spec.use_rejection_sampling
+            or width not in (spec.runtime_draft_len, spec.runtime_draft_len + 1)
+            or hidden.dtype != torch.bfloat16
+            or not hidden.is_cuda
+            or hidden.device != head.weight.device
+        ):
+            return None
+        all_seqs = getattr(spec, "all_rank_num_seqs", None)
+        all_gens = getattr(spec, "all_rank_num_gens", None)
+        all_dlen = getattr(spec, "all_rank_draft_lens", None)
+        all_toks = getattr(spec, "all_rank_num_tokens", None)
+        world = self.mapping.tp_size
+        if not (
+            all_seqs
+            and len(all_seqs) == world
+            and all_gens == all_seqs
+            and all_dlen == [spec.runtime_draft_len] * world
+        ):
+            return None
+        # Check uniformity within this vocab-head group (4-way tray or 16-way NVL72 subgroup).
+        gsize = group.tp_size
+        group_base = (self.mapping.tp_rank // gsize) * gsize
+        group_seqs = all_seqs[group_base : group_base + gsize]
+        if len(set(group_seqs)) != 1:
+            return None
+        b = group_seqs[0]
+        rows = b * width
+        if b < 1 or rows < 2 or rows > _ADP_EXCHANGE_ROWS or hidden.shape != (rows, 7168):
+            return None
+        if (
+            all_toks is None
+            or all_toks[group_base : group_base + gsize]
+            != [b * (spec.runtime_draft_len + 1)] * gsize
+        ):
+            return None
+        return k31_adp_vocab_logits(hidden, head.weight, group, [rows] * gsize)
+
+    def _draft_full_logits(self, hidden, draft, attn_metadata, spec):
+        logits = self._k31_tray_head_logits(
+            hidden, draft.lm_head, draft.logits_processor, draft, spec, spec.runtime_draft_len
+        )
+        if logits is not None:
+            return logits
+        return draft.logits_processor(hidden, draft.lm_head, attn_metadata, True)
+
     def target_logits(
         self, hidden_states, lm_head, logits_processor, attn_metadata, spec_metadata, draft_model
     ):
@@ -5493,9 +5934,25 @@ class K31DFlashWorker(
         the replicated head's logits computed vocab-parallel over the group
         (``kimi_k31_pro_mxfp4__sm_103__dep/ops/comm/adp_vocab_parallel_head``, bitwise ``lm_head(rows).float()``), so
         the sampling reads the same values."""
+        tray_logits = (
+            self._k31_tray_head_logits(
+                hidden_states,
+                lm_head,
+                logits_processor,
+                draft_model,
+                spec_metadata,
+                spec_metadata.runtime_draft_len + 1,
+            )
+            if spec_metadata is not None
+            else None
+        )
+        if tray_logits is not None:
+            return tray_logits
         rows = (
             self._k31_adp_rows(spec_metadata, spec_metadata.runtime_draft_len + 1)
-            if _k31_stock_logits_processor(logits_processor) and _k31_plain_lm_head(lm_head)
+            if spec_metadata is not None
+            and _k31_stock_logits_processor(logits_processor)
+            and _k31_plain_lm_head(lm_head)
             else None
         )
         if rows is not None:
@@ -5602,229 +6059,7 @@ class K31DFlashWorker(
             vals_pinned.to("cuda", non_blocking=True),
         )
 
-    def _store_prefill_context(
-        self,
-        draft_model,
-        spec_metadata: "DFlashSpecMetadata",
-        attn_metadata,
-        position_ids: torch.Tensor,
-        total_target_tokens: int,
-    ):
-        """Capture prefill hidden states and store as initial accumulated context.
-
-        During prefill (context requests), the target model processes all prompt
-        tokens.  We project their captured hidden states through fc + hidden_norm
-        and store them per-request so the draft model can use the full prompt
-        as cross-attention context on subsequent gen steps.
-        """
-        if not hasattr(draft_model, "fc") or not hasattr(draft_model, "hidden_norm"):
-            return
-
-        num_ctx_tokens = attn_metadata.num_ctx_tokens
-        if num_ctx_tokens == 0:
-            return
-
-        # The KV cache manager's draft pages (unified draft cache): each chunk's tail is stored there
-        # too, so the request's window travels with its KV and stays with its reusable blocks.
-        pages_manager = dflash2_draft_pages_manager(
-            getattr(attn_metadata, "kv_cache_manager", None)
-        )
-        if self._context_only_server(draft_model, attn_metadata):
-            captured_hs = spec_metadata.get_hidden_states(total_target_tokens)
-            if captured_hs is not None:
-                self._store_context_window(
-                    draft_model,
-                    spec_metadata,
-                    attn_metadata,
-                    captured_hs,
-                    pages_manager,
-                    position_ids,
-                )
-            return
-        planner = (
-            self._draft_page_planner(pages_manager, draft_model._window)
-            if pages_manager is not None and not self._has_unified_draft_cache()
-            else None
-        )
-        page_latents = []
-        captured_hs = spec_metadata.get_hidden_states(total_target_tokens)
-        if captured_hs is None:
-            return
-        # Project context tokens through fc + hidden_norm
-        ctx_proj = draft_model.project_target_hidden(captured_hs[:num_ctx_tokens])
-
-        # Split by request and store/append accumulated context.
-        # Context requests may arrive in chunks (chunked prefill), so we must
-        # APPEND successive chunks for the same request rather than overwriting.
-        # A chunk is only an append if it starts where the last one ended
-
-        # Scalar (non-rope) token indices on the host. The device tensor holds
-        # the same values, but reading it costs a D2H sync per request.
-        host_pos = spec_metadata.host_position_ids
-        # Without them (callers that build the metadata themselves), a context
-        # chunk starts at the request's cached-token count, also on the host.
-        kv_params = getattr(attn_metadata, "kv_cache_params", None)
-        cached_tokens = getattr(kv_params, "num_cached_tokens_per_seq", None)
-        ctx_len_updates = {}
-        # Uploaded once after the loop, like ctx_len_updates (no per-request sync).
-        position_offset_updates = {}
-        offset = 0
-        num_contexts = attn_metadata.num_contexts
-        # A context write addresses pages through row i of the block table, so
-        # it must fit that row's allocation as well as the arena's length.
-        # The unified draft cache builds the counts on the host; only the
-        # device-decoded table of a non-unified pool needs one tolist() for the
-        # whole loop. The lengths come from _ctx_len_host, so the loop body
-        # below stays sync-free.
-        counts_host = self._ctx_block_counts_host
-        if self._ctx_block_tables is None:
-            ctx_alloc = None
-        elif counts_host is not None and len(counts_host) >= num_contexts:
-            ctx_alloc = [count * self._ctx_page_size for count in counts_host[:num_contexts]]
-        else:
-            ctx_alloc = (self._ctx_block_counts[:num_contexts] * self._ctx_page_size).tolist()
-        for i in range(num_contexts):
-            req_id = spec_metadata.request_ids[i]
-            slen = int(attn_metadata._seq_lens[i])
-            chunk_proj = ctx_proj[offset : offset + slen].detach()
-            chunk_pos = position_ids[offset : offset + slen].long().detach()
-
-            if slen == 0:
-                first_pos = 0
-            elif host_pos is not None:
-                first_pos = int(host_pos[offset])
-            elif cached_tokens is not None and i < len(cached_tokens):
-                first_pos = int(cached_tokens[i])
-            else:
-                first_pos = chunk_pos[0].item()
-
-            # A chunk continues what we already stored only if it starts exactly
-            # where the previous one ended. Everything else -- a fresh request, a
-            # request id reused after completion, a prefill restarted after
-            # preemption -- has to start from a clean slot. Managed (unified)
-            # preparation already binds fresh histories and records their
-            # snapshot slots; keep those slots stable through the forward pass.
-            reset = (
-                not self._has_unified_draft_cache() and self._req_ctx_pos.get(req_id) != first_pos
-            )
-            if self._assign_slot(req_id, reset=reset, updates=ctx_len_updates) is None:
-                logger.warning("DFlash: no free slots, skipping context store")
-                self._req_ctx_pos.pop(req_id, None)
-                self._plan_page_tail(
-                    planner, page_latents, draft_model, req_id, first_pos, chunk_proj, None
-                )
-                offset += slen
-                continue
-
-            slot = self._req_to_slot[req_id]
-            if (
-                planner is not None
-                and first_pos > 0
-                and ctx_len_updates.get(slot, self._ctx_len_host[slot]) == 0
-                and self._seed_ring_at(draft_model, pages_manager, req_id, slot, first_pos)
-            ):
-                # A reused prefix brought its window in the draft pages: the ring holds it now,
-                # and this chunk continues at its absolute position.
-                ctx_len_updates[slot] = first_pos
-            cur = ctx_len_updates.get(slot, self._ctx_len_host[slot])
-            cap = self._max_ctx if ctx_alloc is None else min(self._max_ctx, ctx_alloc[i])
-            if cur == 0 and first_pos > 0 and self._ctx_reuse_addressable:
-                # Reuse let the target skip [0, first_pos), so only the tail
-                # reaches the capture buffer. The prefix K/V are still in the
-                # paired pool: precompute_context_kv is per-token in (hidden, p).
-                cur = first_pos
-            if cur + slen > cap:
-                if self._has_unified_draft_cache():
-                    # The managed history cannot hold this chunk: drop it and
-                    # keep the absolute position so later chunks stay aligned.
-                    ctx_len_updates[slot] = 0
-                    self._req_ctx_pos.pop(req_id, None)
-                    position_offset_updates[slot] = first_pos + slen
-                    self._managed_cache_bindings[req_id] = self._ctx_kv_manager.kv_cache_map[req_id]
-                    offset += slen
-                    continue
-                # Request-level, like the no-free-slots path above: truncating
-                # would silently draft from a stale prefix, but killing the
-                # forward would take every other in-flight request with it.
-                logger.warning(
-                    f"DFlash: ctx overflow on slot {slot} "
-                    f"({cur} + {slen} > {cap}); skipping its context "
-                    "store, so this request drafts nothing."
-                )
-                self._req_to_slot.pop(req_id, None)
-                self._req_ctx_pos.pop(req_id, None)
-                ctx_len_updates[slot] = 0
-                self._free_slots.append(slot)
-                self._plan_page_tail(
-                    planner, page_latents, draft_model, req_id, first_pos, chunk_proj, None
-                )
-                offset += slen
-                continue
-            end = cur + slen
-            actual = end - cur
-            ring_k = None
-            # Anchor to the true position rather than accumulating, and advance
-            # even when the slot is full so the next chunk still reads as a
-            # continuation.
-            self._req_ctx_pos[req_id] = first_pos + slen
-            if actual > 0:
-                cache_dtype = self._ctx_kv_buf[0].dtype
-                chunk_proj_cast = chunk_proj[:actual].to(cache_dtype)
-                ctx_len_updates[slot] = end
-                # Precompute post-norm/post-RoPE K,V for this prefill chunk
-                # so decode iters can read without re-projecting.
-                #
-                # RoPE positions must be slot-local (cur..end), NOT the
-                # target-forward positions in chunk_pos: gen-time appends and
-                # draft queries number positions from _ctx_len, so the stored
-                # keys must share that numbering. Without KV-block reuse the
-                # two coincide, but on a prefix-cache hit chunk_pos starts at
-                # the reused-token count, which would offset every stored key
-                # from the numbering the queries use (RoPE attention depends
-                # only on position differences, so the uniform slot-local
-                # renumbering is exact).
-                local_pos = torch.arange(cur, end, dtype=torch.long, device="cuda")
-                chunk_k, chunk_v = draft_model.precompute_context_kv(chunk_proj_cast, local_pos)
-                if cur == first_pos:
-                    # Absolute positions: the draft pages take these latents as they are.
-                    ring_k = chunk_k
-                # chunk_k/v: [actual, L, nkv, hd] → [L, actual, nkv, hd]
-                # Manager block tables are keyed by batch position, the
-                # private arena's by slot. See _ctx_paged_index_args.
-                row = i if self._ctx_block_tables is not None else slot
-                positions = local_pos
-                store_k, store_v = chunk_k, chunk_v
-                if self._ctx_ring_rows and self._ctx_block_tables is None:
-                    # DFlash2 context ring: a chunk longer than the ring wraps onto itself;
-                    # only its last _ctx_ring_rows positions can still be read.
-                    keep = dflash2_ring_chunk_start(actual, self._ctx_ring_rows)
-                    positions, store_k = positions[keep:], store_k[keep:]
-                    store_v = None if store_v is None else store_v[keep:]
-                self._store_context_kv_paged(
-                    store_k,
-                    store_v,
-                    torch.full((positions.numel(),), row, dtype=torch.long, device="cuda"),
-                    positions,
-                )
-            if self._has_unified_draft_cache():
-                position_offset_updates[slot] = self._req_ctx_pos[req_id] - end
-                self._managed_cache_bindings[req_id] = self._ctx_kv_manager.kv_cache_map[req_id]
-            self._plan_page_tail(
-                planner, page_latents, draft_model, req_id, first_pos, chunk_proj, ring_k
-            )
-            offset += slen
-        self._write_ctx_len(ctx_len_updates)
-        self._write_slot_values(self._ctx_position_offset, position_offset_updates)
-        if planner is not None:
-            writes = planner.writes(ctx_proj.device)
-            if writes is not None:
-                dflash2_store_draft_pages(
-                    self._draft_page_pools(draft_model, pages_manager),
-                    torch.cat(page_latents),
-                    writes.pages,
-                    writes.offsets,
-                )
-            self._draft_page_update = planner.history_update()
+    _store_prefill_context = _dflash2_ctx_methods._store_prefill_context
 
     def _forward_impl(
         self,
@@ -6035,8 +6270,8 @@ class K31DFlashWorker(
                 ) is not None:
                     gen_draft_tokens, vocab_size = adp_tokens
                 else:
-                    gen_logits = draft_model.logits_processor(
-                        gen_hidden_states, draft_model.lm_head, attn_metadata, True
+                    gen_logits = self._draft_full_logits(
+                        gen_hidden_states, draft_model, attn_metadata, spec_metadata
                     )
 
                     vocab_size = gen_logits.shape[-1]
@@ -6891,30 +7126,386 @@ def splice_image_rows(
 # ---------------------------------------------------------------------------
 
 
-class K31VLWrapper(PreTrainedModel):
-    """Kimi K3.1 vision-language model: the MoonViT tower (``K31VisionTower``) over the K3.1 text model.
+def _is_skipped_layer(layer: Any) -> bool:
+    """Whether ``layer.forward`` has been replaced by ``skip_forward`` (even under ``@wraps``)."""
+    skip = getattr(layer, "skip_forward", None)
+    if skip is None:
+        return False
+    fwd = getattr(layer, "forward", None)
+    while fwd is not None:
+        if fwd == skip:
+            return True
+        fwd = getattr(fwd, "__wrapped__", None)
+    return False
 
-    The text backbone is ``self.llm``. The wrapper states what the engine reads off the outer model for it
-    (``draft_config``, ``draft_model``, ``spec_worker``, ``model``, ``lm_head``, ``vocab_size_padded``,
-    ``load_draft_weights``, ``set_guided_decoder``, ``infer_max_seq_len``) and the KV-manager preferences, the
-    multimodal surface (``multimodal_token_ids``, ``multimodal_data_device_paths`` and the request check
-    ``validate_request``), the forward (the step's image rows spliced over the media placeholders, the prompt ids
-    kept for the speculative drafter) and the weight loader of ``weights.py``, which builds the tower.
-    Images are encoded inline, in the first context step that covers them; there is no local tower under
-    ``disable_mm_encoder`` or encoder disaggregation.
+
+def _needs_module_call(layer: Any) -> bool:
+    """Whether ``layer`` has PyTorch hooks or an instance-wrapped ``forward`` (e.g. NCCL scope)."""
+    return bool(
+        "forward" in getattr(layer, "__dict__", ())
+        or getattr(layer, "_forward_pre_hooks", None)
+        or getattr(layer, "_forward_hooks", None)
+        or nn.modules.module._global_forward_pre_hooks
+        or nn.modules.module._global_forward_hooks
+    )
+
+
+def _run_dep_layer(
+    layer: K31DecoderLayer,
+    hidden_states: torch.Tensor | _K31PendingMoEParts,
+    block_residual: torch.Tensor,
+    num_snapshots: int,
+    attn_metadata: AttentionMetadata,
+    capture: Optional[Tuple[Any, int]],
+) -> Tuple[torch.Tensor | _K31PendingMoEParts, int]:
+    """Run one SM103 MXFP4 DEP decoder layer in execution order (pre-attention mix + norm,
+    KDA or MLA attention, post-attention mix + norm, MXFP4 MegaMoE or dense MLP).
     """
+    valid_block_residual = block_residual[:num_snapshots]
+    mixed = None
+    if isinstance(hidden_states, _K31PendingMoEParts):
+        pending = hidden_states
+        operands = (
+            _k31_mix_operands(
+                pending.prefix,
+                valid_block_residual,
+                layer.self_attention_res_proj,
+                layer.self_attention_res_norm,
+                layer.input_layernorm,
+            )
+            if capture is None and num_snapshots > 0
+            else None
+        )
+        if operands is not None and not _k31_mix_persistent(
+            pending.prefix.shape[0], num_snapshots + 1
+        ):
+            mixed = layer._k31_pre_attn_moe_mix(pending, valid_block_residual, operands)
+        else:
+            hidden_states = _k31_settle_moe_parts(pending)
+    prefix_sum = hidden_states
+
+    if mixed is not None:
+        prefix_sum, hidden_states = mixed
+    elif capture is not None:
+        if num_snapshots > 0:
+            hidden_states = _apply_attn_res(
+                prefix_sum,
+                valid_block_residual,
+                layer.self_attention_res_proj,
+                layer.self_attention_res_norm,
+            )
+        layer._capture_hidden_states(capture, hidden_states)
+        hidden_states = flashinfer_rmsnorm(
+            hidden_states, layer.input_layernorm.weight, layer.input_layernorm.variance_epsilon
+        )
+    elif num_snapshots > 0:
+        hidden_states = _apply_attn_res_and_rmsnorm(
+            prefix_sum,
+            valid_block_residual,
+            layer.self_attention_res_proj,
+            layer.self_attention_res_norm,
+            layer.input_layernorm,
+        )
+    else:
+        hidden_states = flashinfer_rmsnorm(
+            hidden_states, layer.input_layernorm.weight, layer.input_layernorm.variance_epsilon
+        )
+
+    if layer.layer_idx % layer.attn_res_block_size == 0:
+        block_residual[num_snapshots].copy_(prefix_sum)
+        num_snapshots += 1
+        valid_block_residual = block_residual[:num_snapshots]
+        prefix_sum = None
+
+    if layer.is_kda:
+        hidden_states = layer.linear_attn(hidden_states, attn_metadata)
+    else:
+        hidden_states = layer.self_attn(hidden_states, attn_metadata)
+
+    if prefix_sum is None:
+        prefix_sum = hidden_states
+        hidden_states = _apply_attn_res_and_rmsnorm(
+            prefix_sum,
+            valid_block_residual,
+            layer.mlp_res_proj,
+            layer.mlp_res_norm,
+            layer.post_attention_layernorm,
+        )
+    else:
+        prefix_sum, hidden_states = _apply_attn_res_add_and_rmsnorm(
+            prefix_sum,
+            hidden_states,
+            valid_block_residual,
+            layer.mlp_res_proj,
+            layer.mlp_res_norm,
+            layer.post_attention_layernorm,
+        )
+
+    if layer.is_moe:
+        routed_out, shared_out = layer.block_sparse_moe(
+            hidden_states,
+            getattr(attn_metadata, "all_rank_num_tokens", None),
+            return_parts=True,
+        )
+        if (
+            layer._k31_pending_out
+            and _k31_residual_add_fits(prefix_sum, routed_out, shared_out)
+            and not _k31_mix_persistent(prefix_sum.shape[0], 2)
+        ):
+            return _K31PendingMoEParts(prefix_sum, routed_out, shared_out), num_snapshots
+        if _k31_residual_add_fits(prefix_sum, routed_out, shared_out):
+            return k31_moe_residual_add(prefix_sum, routed_out, shared_out), num_snapshots
+        hidden_states = routed_out + shared_out
+    else:
+        hidden_states = layer.mlp.low_m_forward(hidden_states)
+
+    return prefix_sum + hidden_states, num_snapshots
+
+
+def _run_dep_backbone(
+    text_model: K31TextModel,
+    attn_metadata: AttentionMetadata,
+    hidden_states: torch.Tensor,
+    spec_metadata: Any,
+) -> torch.Tensor:
+    """Run all 93 layers of ``text_model`` in execution order and apply the final attn_res + norm."""
+    layers = text_model.layers
+    block_residual = hidden_states.new_empty(
+        text_model.num_attn_res_snapshots,
+        hidden_states.shape[0],
+        hidden_states.shape[1],
+    )
+    num_snapshots = 0
+    capture_set = (
+        getattr(spec_metadata, "_capture_layer_set", None) if spec_metadata is not None else None
+    )
+    prev_layer_idx: Optional[int] = None
+    for layer in layers:
+        if _is_skipped_layer(layer):
+            continue
+        capture = (
+            (spec_metadata, prev_layer_idx)
+            if (
+                spec_metadata is not None
+                and prev_layer_idx is not None
+                and (capture_set is None or prev_layer_idx in capture_set)
+            )
+            else None
+        )
+        if _needs_module_call(layer):
+            hidden_states, num_snapshots = layer(
+                hidden_states, block_residual, num_snapshots, attn_metadata, capture=capture
+            )
+        else:
+            hidden_states, num_snapshots = _run_dep_layer(
+                layer, hidden_states, block_residual, num_snapshots, attn_metadata, capture
+            )
+        prev_layer_idx = layer.layer_idx
+
+    if isinstance(hidden_states, _K31PendingMoEParts):
+        hidden_states = _k31_settle_moe_parts(hidden_states)
+
+    if spec_metadata is not None and prev_layer_idx is not None:
+        if capture_set is None or prev_layer_idx in capture_set:
+            tail = (
+                _apply_attn_res(
+                    hidden_states,
+                    block_residual[:num_snapshots],
+                    text_model.output_attn_res_proj,
+                    text_model.output_attn_res_norm,
+                )
+                if num_snapshots > 0
+                else hidden_states
+            )
+            spec_metadata.maybe_capture_hidden_states(prev_layer_idx, tail, None)
+
+    return _apply_attn_res_and_rmsnorm(
+        hidden_states,
+        block_residual[:num_snapshots],
+        text_model.output_attn_res_proj,
+        text_model.output_attn_res_norm,
+        text_model.norm,
+    )
+
+
+def _run_dep_head_and_spec(
+    llm: K31ForCausalLM,
+    hidden_states: torch.Tensor,
+    attn_metadata: AttentionMetadata,
+    input_ids: Optional[torch.IntTensor],
+    position_ids: Optional[torch.IntTensor],
+    return_context_logits: bool,
+    spec_metadata: Any,
+    resource_manager: Any,
+    orig_input_ids: Optional[torch.IntTensor],
+) -> torch.Tensor:
+    """Apply final capture, unpad, LM head, and speculative verification/drafting."""
+    if spec_metadata is not None and spec_metadata.is_layer_capture(llm.layer_idx):
+        spec_metadata.maybe_capture_hidden_states(llm.layer_idx, hidden_states)
+    if attn_metadata.padded_num_tokens is not None:
+        hidden_states = hidden_states[: attn_metadata.num_tokens]
+    if llm.spec_worker is None:
+        return llm.logits_processor.forward(
+            hidden_states, llm.lm_head, attn_metadata, return_context_logits
+        )
+    logits = llm.spec_worker.target_logits(
+        hidden_states[spec_metadata.gather_ids],
+        llm.lm_head,
+        llm.logits_processor,
+        attn_metadata,
+        spec_metadata,
+        llm.draft_model,
+    )
+    spec_input_ids = input_ids if input_ids is not None else orig_input_ids
+    spec_position_ids = position_ids
+    if attn_metadata.padded_num_tokens is not None:
+        if spec_input_ids is not None:
+            spec_input_ids = spec_input_ids[: attn_metadata.num_tokens]
+        if position_ids is not None:
+            spec_position_ids = position_ids[..., : attn_metadata.num_tokens]
+    return llm.spec_worker.forward(
+        input_ids=spec_input_ids,
+        position_ids=spec_position_ids,
+        hidden_states=hidden_states,
+        logits=logits,
+        attn_metadata=attn_metadata,
+        spec_metadata=spec_metadata,
+        draft_model=llm.draft_model,
+        resource_manager=resource_manager,
+    )
+
+
+class PrefillTarget:
+    """SM103 MXFP4 DEP prefill / mixed-step target: vision fusion -> embed -> 93 layers -> head/spec."""
+
+    def __init__(self, model: "ModelingV2KimiK31ProMxfp4Sm103Dep"):
+        self.model = model
+        self._contract_pending = step_contract_enabled()
+
+    def _check_step_contract(self, attn_metadata: AttentionMetadata) -> None:
+        if not self._contract_pending:
+            return
+        check_step_contract(attn_metadata)
+        self._contract_pending = False
+
+    @torch.inference_mode()
+    def forward(
+        self,
+        attn_metadata: AttentionMetadata,
+        input_ids: Optional[torch.IntTensor],
+        position_ids: Optional[torch.IntTensor],
+        inputs_embeds: Optional[torch.FloatTensor],
+        return_context_logits: bool,
+        multimodal_params: Optional[List[MultimodalParams]],
+        **kwargs,
+    ) -> torch.Tensor:
+        self._check_step_contract(attn_metadata)
+        llm = self.model.llm
+        text_model = llm.model
+        spec_metadata = kwargs.get("spec_metadata")
+        resource_manager = kwargs.get("resource_manager")
+        orig_input_ids = kwargs.get("orig_input_ids")
+        if orig_input_ids is None:
+            orig_input_ids = input_ids
+
+        tower = self.model._local_tower
+        image_rows = image_embeddings(tower, multimodal_params or [], attn_metadata.num_contexts)
+        if image_rows:
+            inputs_embeds = splice_image_rows(
+                text_model.embed_tokens, input_ids, image_rows, kwargs.get("mm_token_indices")
+            )
+            input_ids = None
+
+        with profiling_image_rows(tower, attn_metadata, bool(image_rows)):
+            hidden_states = text_model(
+                attn_metadata=attn_metadata,
+                input_ids=input_ids,
+                position_ids=position_ids,
+                inputs_embeds=inputs_embeds,
+                spec_metadata=spec_metadata,
+            )
+
+            return _run_dep_head_and_spec(
+                llm,
+                hidden_states,
+                attn_metadata,
+                input_ids,
+                position_ids,
+                bool(return_context_logits),
+                spec_metadata,
+                resource_manager,
+                orig_input_ids,
+            )
+
+
+class DecodeTarget:
+    """SM103 MXFP4 DEP decode-only target: embed -> 93 layers (tray-sharded KDA/MegaMoE) -> head/spec."""
+
+    def __init__(self, model: "ModelingV2KimiK31ProMxfp4Sm103Dep"):
+        self.model = model
+        self._contract_pending = step_contract_enabled()
+
+    def _check_step_contract(self, attn_metadata: AttentionMetadata) -> None:
+        if not self._contract_pending:
+            return
+        check_step_contract(attn_metadata)
+        self._contract_pending = False
+
+    @torch.inference_mode()
+    def forward(
+        self,
+        attn_metadata: AttentionMetadata,
+        input_ids: Optional[torch.IntTensor],
+        position_ids: Optional[torch.IntTensor],
+        inputs_embeds: Optional[torch.FloatTensor],
+        return_context_logits: bool,
+        multimodal_params: Optional[List[MultimodalParams]],
+        **kwargs,
+    ) -> torch.Tensor:
+        self._check_step_contract(attn_metadata)
+        llm = self.model.llm
+        text_model = llm.model
+        spec_metadata = kwargs.get("spec_metadata")
+        resource_manager = kwargs.get("resource_manager")
+        orig_input_ids = kwargs.get("orig_input_ids", input_ids)
+
+        if (input_ids is None) ^ (inputs_embeds is not None):
+            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+        hidden_states = (
+            text_model.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
+        )
+
+        if text_model._tray_weights is not None:
+            with text_model._tray_weights.step(attn_metadata, hidden_states.shape[0]):
+                hidden_states = _run_dep_backbone(
+                    text_model, attn_metadata, hidden_states, spec_metadata
+                )
+        else:
+            hidden_states = _run_dep_backbone(
+                text_model, attn_metadata, hidden_states, spec_metadata
+            )
+
+        return _run_dep_head_and_spec(
+            llm,
+            hidden_states,
+            attn_metadata,
+            input_ids,
+            position_ids,
+            bool(return_context_logits),
+            spec_metadata,
+            resource_manager,
+            orig_input_ids,
+        )
+
+
+class ModelingV2KimiK31ProMxfp4Sm103Dep(PreTrainedModel):
+    """Kimi K3.1 Pro MXFP4, sm_103, attention DP perf layout (DEP16/DEP32)."""
 
     _LANG_PREFIX = "language_model."
     mamba_metadata_cls = K31ForCausalLM.mamba_metadata_cls
-
-    @classmethod
-    def get_preferred_kv_cache_manager_version(cls, pretrained_config: Any = None) -> Literal["V2"]:
-        return "V2"
-
-    @classmethod
-    def requires_kv_cache_manager_v2(cls, pretrained_config=None) -> bool:
-        """Follow the text backbone: Kimi K3.1 DSA requires KV cache manager V2."""
-        return K31ForCausalLM.requires_kv_cache_manager_v2(pretrained_config)
+    kda_midchunk_snapshots = True
+    supports_periodic_conversation_snapshots = True
+    runtime_hooks = replace(K31_RUNTIME_HOOKS, attention_backend_cls=K31PerfDSABackend)
 
     def __init__(
         self,
@@ -6947,7 +7538,8 @@ class K31VLWrapper(PreTrainedModel):
         self._skip_mm_encoder = multimodal_disaggregated() or model_config.disable_mm_encoder
 
         text_model_config = copy.copy(model_config)
-        assert hasattr(config, "text_config"), "Kimi K3.1 config must have text_config"
+        if not hasattr(config, "text_config"):
+            raise ValueError("Kimi K3.1 config must have text_config")
         text_model_config._frozen = False
         text_model_config.pretrained_config = config.text_config
 
@@ -6983,8 +7575,18 @@ class K31VLWrapper(PreTrainedModel):
         model_config._frozen = False
         model_config.pretrained_config = self.llm.config
         model_config._frozen = True
+        self._prefill = PrefillTarget(self)
+        self._decode = DecodeTarget(self)
 
-    # What the spec-dec and weight-loading paths read off the outer model, from the text backbone.
+    @classmethod
+    def get_preferred_kv_cache_manager_version(cls, pretrained_config: Any = None) -> Literal["V2"]:
+        return "V2"
+
+    @classmethod
+    def requires_kv_cache_manager_v2(cls, pretrained_config=None) -> bool:
+        """Follow the text backbone: Kimi K3.1 DSA requires KV cache manager V2."""
+        return K31ForCausalLM.requires_kv_cache_manager_v2(pretrained_config)
+
     @property
     def draft_config(self):
         return self.llm.draft_config
@@ -7051,56 +7653,6 @@ class K31VLWrapper(PreTrainedModel):
         mapper applies."""
         target_weights.load(self, weights)
 
-    @torch.inference_mode()
-    def forward(
-        self,
-        attn_metadata: AttentionMetadata,
-        input_ids: Optional[torch.IntTensor] = None,
-        position_ids: Optional[torch.IntTensor] = None,
-        inputs_embeds: Optional[torch.FloatTensor] = None,
-        return_context_logits: Optional[bool] = False,
-        multimodal_params: Optional[List[MultimodalParams]] = None,
-        **kwargs,
-    ) -> torch.Tensor:
-        tower = self._local_tower
-        image_rows = image_embeddings(tower, multimodal_params or [], attn_metadata.num_contexts)
-        raw_input_ids = input_ids
-        if image_rows:
-            inputs_embeds = splice_image_rows(
-                self.llm.model.embed_tokens, input_ids, image_rows, kwargs.get("mm_token_indices")
-            )
-            input_ids = None
-        else:
-            inputs_embeds = None
-
-        # With image rows input_ids is None; the speculative drafter reads the
-        # prompt token IDs from orig_input_ids instead. A KV-capacity profiling
-        # step also holds one largest image's encoding (profiling_image_rows).
-        with profiling_image_rows(tower, attn_metadata, bool(image_rows)):
-            return self.llm.forward(
-                attn_metadata,
-                input_ids,
-                position_ids,
-                inputs_embeds,
-                return_context_logits,
-                orig_input_ids=raw_input_ids,
-                **kwargs,
-            )
-
-
-class KimiK31ForConditionalGeneration(K31VLWrapper):
-    """Kimi K3.1 vision-language model: the K3 wrapper over the package's text backbone, which
-    reads the K3.1 ``dsa_config`` (a DSA indexer on every MLA layer) from its own config.
-
-    Besides the model it states what the engine asks a model class for before and while it is
-    built: model defaults, KV cache manager / transceiver preferences, the hybrid KDA + MLA + DSA
-    cache manager (``runtime_hooks.kv_cache_manager_cls``), the DSA attention backend
-    (``runtime_hooks.attention_backend_cls``) and the engine hooks
-    (``runtime_hooks``, ``runtime.py``).
-    """
-
-    runtime_hooks = replace(K31_RUNTIME_HOOKS, attention_backend_cls=K31PerfDSABackend)
-
     @classmethod
     def get_model_defaults(cls, llm_args) -> dict:
         return K31ForCausalLM.get_model_defaults(llm_args)
@@ -7108,94 +7660,6 @@ class KimiK31ForConditionalGeneration(K31VLWrapper):
     @classmethod
     def get_preferred_transceiver_runtime(cls, pretrained_config=None):
         return K31ForCausalLM.get_preferred_transceiver_runtime(pretrained_config)
-
-
-class PrefillTarget:
-    """Steps with context rows: multimodal fusion, then the text model."""
-
-    def __init__(self, model: "ModelingV2KimiK31ProMxfp4Sm103Dep"):
-        self.model = model
-        # Off unless TRTLLM_MODELING_V2_VALIDATE asks for it; read once here rather than per forward.
-        self._contract_pending = step_contract_enabled()
-
-    def _check_step_contract(self, attn_metadata: AttentionMetadata) -> None:
-        """Opt-in first-forward fail-fast: the engine metadata names the target reads exist
-        (``ops/common/step_contract.py``). Fixed at engine construction, so once per path, and off in a
-        served engine."""
-        if not self._contract_pending:
-            return
-        check_step_contract(attn_metadata)
-        self._contract_pending = False
-
-    def forward(
-        self,
-        attn_metadata: AttentionMetadata,
-        input_ids: Optional[torch.IntTensor],
-        position_ids: Optional[torch.IntTensor],
-        inputs_embeds: Optional[torch.FloatTensor],
-        return_context_logits: bool,
-        multimodal_params: Optional[List[MultimodalParams]],
-        **kwargs,
-    ) -> torch.Tensor:
-        self._check_step_contract(attn_metadata)
-        return KimiK31ForConditionalGeneration.forward(
-            self.model,
-            attn_metadata,
-            input_ids,
-            position_ids,
-            inputs_embeds,
-            return_context_logits,
-            multimodal_params,
-            **kwargs,
-        )
-
-
-class DecodeTarget:
-    """Generation-only steps: the token ids go straight to the text model (no image rows)."""
-
-    def __init__(self, model: "ModelingV2KimiK31ProMxfp4Sm103Dep"):
-        self.model = model
-        # Off unless TRTLLM_MODELING_V2_VALIDATE asks for it; read once here rather than per forward.
-        self._contract_pending = step_contract_enabled()
-
-    def _check_step_contract(self, attn_metadata: AttentionMetadata) -> None:
-        """Opt-in first-forward fail-fast: the engine metadata names the target reads exist
-        (``ops/common/step_contract.py``). Fixed at engine construction, so once per path, and off in a
-        served engine."""
-        if not self._contract_pending:
-            return
-        check_step_contract(attn_metadata)
-        self._contract_pending = False
-
-    def forward(
-        self,
-        attn_metadata: AttentionMetadata,
-        input_ids: Optional[torch.IntTensor],
-        position_ids: Optional[torch.IntTensor],
-        inputs_embeds: Optional[torch.FloatTensor],
-        return_context_logits: bool,
-        multimodal_params: Optional[List[MultimodalParams]],
-        **kwargs,
-    ) -> torch.Tensor:
-        self._check_step_contract(attn_metadata)
-        return self.model.llm.forward(
-            attn_metadata,
-            input_ids,
-            position_ids,
-            inputs_embeds,
-            return_context_logits,
-            orig_input_ids=input_ids,
-            **kwargs,
-        )
-
-
-class ModelingV2KimiK31ProMxfp4Sm103Dep(KimiK31ForConditionalGeneration):
-    """Kimi K3.1 Pro MXFP4, sm_103, attention DP perf layout (DEP16, experts EP16)."""
-
-    def __init__(self, model_config, *args, **kwargs) -> None:
-        super().__init__(model_config, *args, **kwargs)
-        self._prefill = PrefillTarget(self)
-        self._decode = DecodeTarget(self)
 
     def forward(
         self,

@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The unified standalone draft cache of the Kimi K3.1 family's KV cache managers.
 
-A standalone DFlash2 drafter keeps one context-KV entry per target token. ``UnifiedDraftCacheMixin`` stores those
-entries as extra layers of the target's KV cache manager V2, so they share each request's allocation, reuse match and
+A standalone DFlash2 or DSpark drafter keeps one context-KV entry per target token. ``UnifiedDraftCacheMixin`` stores
+these entries as extra layers of the target's KV cache manager V2, sharing each request's allocation, reuse match and
 disaggregated transfer. The draft layers keep the drafter's sliding window, which no target layer has, so they never
 share a lifecycle or a pool with target layers; the manager checks this when it is built. The drafter's history (how
 many entries are valid, and the next position) is tracked here because it advances independently of the target's
@@ -25,20 +25,30 @@ target's (they share the target's page and helix layout) and checks both peers k
 
 from __future__ import annotations
 
-from collections import deque
+import hashlib
+import os
+from collections import OrderedDict, deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from threading import Lock
 from typing import TYPE_CHECKING, Any, Collection, Iterable, List, Optional, Sequence
 
+import numpy as np
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_config import (
     is_standalone_dspark,
 )
+from tensorrt_llm._torch.pyexecutor.conversation_activity import request_conversation_key
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    ConversationManager,
     KVCacheLayerOwner,
     KVCacheLayerSpec,
     Role,
+    _ConversationState,
     _estimate_cache_size_components,
+    _RetainedTurn,
 )
 from tensorrt_llm._utils import (
     TensorWrapper,
@@ -51,6 +61,7 @@ from tensorrt_llm.bindings import DataType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     BAD_PAGE_INDEX,
+    DEFAULT_BEAM_INDEX,
     AttentionLayerConfig,
     BatchDesc,
     BufferConfig,
@@ -58,6 +69,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     KVCacheDesc,
     LayerId,
     PageIndexMode,
+    ReusePolicy,
 )
 
 if TYPE_CHECKING:
@@ -65,7 +77,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.runtime.kv_cache_manager_v2 import (
         KVCacheManagerConfig as KVCacheManagerConfigPy,
     )
-    from tensorrt_llm.runtime.kv_cache_manager_v2 import _KVCache
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import PlannedDropHandle, TokenIdExt, _KVCache
 
 
 @dataclass(frozen=True)
@@ -85,6 +97,185 @@ class StandaloneDraftHistory:
             raise ValueError("Standalone draft history requires integer length and position")
         if self.valid_length < 0 or self.position < self.valid_length:
             raise ValueError("Invalid standalone draft history length or position")
+
+
+@contextmanager
+def _draft_window_candidates(kv_cache: _KVCache, input_tokens, backtrack: int):
+    """Hold native OPTIONAL candidates without onboarding their pages."""
+    candidate = kv_cache.manager.create_kv_cache(
+        reuse_scope=kv_cache.reuse_scope,
+        input_tokens=input_tokens,
+        optional_reuse_max_backtrack=backtrack,
+        locality_domain_id=kv_cache.locality_domain_id,
+    )
+    try:
+        yield candidate
+    finally:
+        candidate.discard_pending_stats()
+        candidate.close()
+
+
+def _committed_text_view(request: LlmRequest, end: int) -> np.ndarray | None:
+    # Text context commits use beam zero. The native match consumes this
+    # contiguous int32 view synchronously. Multimodal commits can contain
+    # content digests in place of the prompt IDs.
+    if request.multimodal_hashes is None and end <= request.prompt_len:
+        prompt = request.get_tokens_view(DEFAULT_BEAM_INDEX)
+        if end <= len(prompt):
+            return prompt[:end]
+    return None
+
+
+def _draft_window_match_tokens(
+    request: LlmRequest, kv_cache: _KVCache, end: int
+) -> Sequence[TokenIdExt]:
+    text = _committed_text_view(request, end)
+    return text if text is not None else kv_cache.committed_tokens
+
+
+_ConversationKey = tuple[str, int | None, str | None]
+_retiring_request: ContextVar[tuple[_KVCache, _ConversationKey, LlmRequest] | None] = ContextVar(
+    "kimi_retiring_request", default=None
+)
+
+
+class _TextPrefixDigests:
+    """BLAKE2b over native signed 64-bit token words, as in ConversationManager."""
+
+    _ENTRY_OVERHEAD_BYTES = 128
+
+    def __init__(self, max_bytes: int = 128 << 20) -> None:
+        self._max_bytes = max_bytes
+        self._bytes = 0
+        self._recent: OrderedDict[_ConversationKey, tuple[bytes, hashlib.blake2b, int]] = (
+            OrderedDict()
+        )
+        self._lock = Lock()
+
+    @classmethod
+    def _entry_bytes(cls, key: _ConversationKey, prefix_len: int) -> int:
+        conv_bytes = len(key[0].encode("utf-8")) if isinstance(key[0], str) else 0
+        salt_bytes = len(key[2].encode("utf-8")) if isinstance(key[2], str) else 0
+        return prefix_len + conv_bytes + salt_bytes + cls._ENTRY_OVERHEAD_BYTES
+
+    def clear(self) -> None:
+        with self._lock:
+            self._recent.clear()
+            self._bytes = 0
+
+    def digests(
+        self, key: _ConversationKey, tokens: np.ndarray, lengths: set[int]
+    ) -> dict[int, bytes]:
+        # Own the bytes before hashing: the request's view can be invalidated by its next update.
+        raw = tokens.tobytes()
+        words = np.frombuffer(raw, dtype=np.int32)
+        with self._lock:
+            saved = self._recent.get(key)
+            if saved is not None:
+                self._recent.move_to_end(key)
+        # Keep a complete block behind the last turn so short forks and retained earlier
+        # endpoints can share a checkpoint. Compare the entire prefix before resuming it.
+        block = 4096
+        anchor = max(0, len(words) // block - 1) * block
+        if saved is not None and not raw.startswith(saved[0]):
+            saved = None
+        saved_length = len(saved[0]) // words.itemsize if saved is not None else 0
+        hasher = hashlib.blake2b(digest_size=16)
+        position = 0
+        result = {}
+        anchor_bytes = anchor * words.itemsize
+        charge = self._entry_bytes(key, anchor_bytes)
+        keep = anchor > 0 and charge <= self._max_bytes
+        for length in sorted(lengths | {anchor} if keep else lengths):
+            if saved is not None and saved_length <= length:
+                hasher = saved[1].copy()
+                position = saved_length
+                saved = None
+            if position < length:
+                hasher.update(words[position:length].astype(np.int64))
+            if length in lengths:
+                result[length] = hasher.digest()
+            if keep and length == anchor and length != saved_length:
+                prefix = raw[:anchor_bytes]
+                with self._lock:
+                    old = self._recent.pop(key, None)
+                    if old is not None:
+                        self._bytes -= old[2]
+                    self._recent[key] = (prefix, hasher.copy(), charge)
+                    self._bytes += charge
+                    while self._bytes > self._max_bytes:
+                        _, (_, _, evicted_charge) = self._recent.popitem(last=False)
+                        self._bytes -= evicted_charge
+            position = length
+        return result
+
+
+class _DraftWindowConversationManager(ConversationManager):
+    """Keep the newest turn's near-end KDA windows through a superseded turn's drop."""
+
+    def __init__(self, max_num_turns: int, window: int, end_offset: int):
+        super().__init__(max_num_turns, drop_extended_turns=True)
+        self._window = window
+        self._end_offset = end_offset
+        self._text_digests = _TextPrefixDigests()
+
+    def clear(self) -> None:
+        super().clear()
+        self._text_digests.clear()
+
+    def _retain_and_drop_extended(
+        self, state: _ConversationState, drop_handle: PlannedDropHandle, kv_cache: _KVCache
+    ) -> _RetainedTurn:
+        active = _retiring_request.get()
+        end = kv_cache.num_committed_tokens
+        if active is None or active[0] is not kv_cache:
+            return super()._retain_and_drop_extended(state, drop_handle, kv_cache)
+        _, key, request = active
+        tokens = _committed_text_view(request, end)
+        if not isinstance(tokens, np.ndarray) or tokens.ndim != 1 or tokens.dtype != np.int32:
+            return super()._retain_and_drop_extended(state, drop_handle, kv_cache)
+        scope = kv_cache.reuse_scope
+        lengths = {
+            turn.num_committed_tokens
+            for turn in state.retained_turns
+            if turn.reuse_scope == scope and turn.num_committed_tokens <= end
+        }
+        digests = self._text_digests.digests(key, tokens, lengths | {end})
+        if lengths:
+            kept = deque()
+            for turn in state.retained_turns:
+                if (
+                    turn.reuse_scope == scope
+                    and digests.get(turn.num_committed_tokens) == turn.committed_digest
+                ):
+                    turn.drop_handle.drop()
+                else:
+                    kept.append(turn)
+            state.retained_turns = kept
+        return _RetainedTurn(
+            drop_handle, num_committed_tokens=end, reuse_scope=scope, committed_digest=digests[end]
+        )
+
+    def save_drop_plan(self, request: LlmRequest, kv_cache: _KVCache) -> None:
+        end = kv_cache.num_committed_tokens
+        key = request_conversation_key(request)
+        state = self._conversation_states.get(key)
+        if key is None or state is None or state.current_request_id != request.py_request_id:
+            return super().save_drop_plan(request, kv_cache)
+
+        context = _retiring_request.set((kv_cache, key, request))
+        try:
+            if any(
+                0 < end - turn.num_committed_tokens < self._window + self._end_offset
+                for turn in state.retained_turns
+            ):
+                # Hold complete windows for earlier checkpoints across the superseded plan's drop.
+                tokens = _draft_window_match_tokens(request, kv_cache, end)
+                with _draft_window_candidates(kv_cache, tokens, self._end_offset):
+                    return super().save_drop_plan(request, kv_cache)
+            return super().save_drop_plan(request, kv_cache)
+        finally:
+            _retiring_request.reset(context)
 
 
 @dataclass(frozen=True)
@@ -353,9 +544,12 @@ class UnifiedDraftCacheMixin:
     _standalone_draft_layer_ids: tuple[int, ...] = ()
     _standalone_draft_reserve: int = 0
     _draft_registered_as_model_layers: bool = False
+    _pp_draft_reservations_only: bool = False
     _unified_draft_layer_specs: dict = {}
     _pending_draft_history: Sequence[DraftHistoryUpdate] = ()
     _engine_generation_kv_capacity_headroom: int = 0
+    _optional_draft_group: Optional[int] = None
+    _draft_reuse_policy = ReusePolicy.REQUIRED
     draft_window_size: Optional[int] = None
 
     def __init__(
@@ -370,8 +564,10 @@ class UnifiedDraftCacheMixin:
         draft_total_num_kv_heads: Optional[int] = None,
         draft_scratch_tokens: int = 0,
         draft_window_size: Optional[int] = None,
+        pp_draft_reservations_only: bool = False,
         **kwargs,
     ) -> None:
+        self._pp_draft_reservations_only = pp_draft_reservations_only
         self._init_standalone_draft_cache(
             draft_num_layers=draft_num_layers,
             draft_num_kv_heads=draft_num_kv_heads,
@@ -386,6 +582,21 @@ class UnifiedDraftCacheMixin:
         )
         super().__init__(*args, **kwargs)
         self._check_standalone_draft_isolation()
+        if self._draft_reuse_policy == ReusePolicy.OPTIONAL:
+            layer = self.layer_offsets[self._standalone_draft_layer_ids[0]]
+            self._optional_draft_group = self.impl.get_buffer_group_id(layer, Role.KEY)
+            config = self.kv_cache_config
+            if (
+                self.conversation_manager is not None
+                and config.block_reuse_config.drop_extended_turns
+            ):
+                assert draft_window_size is not None
+                offsets = config.mamba_state_config.additional_snapshot_offsets_from_end
+                offset = max((n for n in offsets if 0 < n < draft_window_size), default=0)
+                if offset:
+                    self.conversation_manager = _DraftWindowConversationManager(
+                        config.block_reuse_config.max_num_turns, draft_window_size, offset
+                    )
         if self._standalone_draft_layer_ids and draft_cp_size != self._helix_cp_size:
             # Disaggregated transfer moves the draft pages as it moves the target's: one
             # physical page per rank and ledger block, [cp_rank::cp_size] under helix.
@@ -408,12 +619,53 @@ class UnifiedDraftCacheMixin:
     ) -> dict:
         """The ``draft_*`` constructor arguments of this deployment's unified draft cache, or ``{}`` for none.
 
-        A DFlash drafter keeps its context KV here under disaggregated serving, where it travels between the
-        servers, and an MLA drafter also under helix and, when it sets ``unified_draft_cache_when_aggregated``, in
-        every deployment (routing refuses the speculative and KV cache settings it cannot serve). Raises ``ValueError``
-        when the target model has no ``draft_model`` to keep there.
+        A windowed GQA DSpark drafter sends its paged context with the target in disaggregated
+        serving. DFlash also uses this cache under Helix or an MLA drafter's aggregated opt-in.
         """
+        if spec_config is None:
+            return {}
         draft_model = getattr(model_engine.model, "draft_model", None)
+        if not spec_config.spec_dec_mode.is_dflash():
+            # Main's general-target K31DSparkDraftModel declares _kv_factor == 1 and owns its
+            # context through the MLA/single-latent unified path below; SM103 perf targets run
+            # GQA DSpark (_kv_factor == 2, TRTLLM backend) with a windowed unified draft cache.
+            if getattr(draft_model, "_kv_factor", 2) != 1:
+                if (
+                    not is_disagg
+                    or not spec_config.spec_dec_mode.is_dspark()
+                    or spec_config.draft_is_embedded_in_target
+                    or spec_config.draft_len_schedule is not None
+                    or os.environ.get("TRTLLM_DISAGG_SHARED_DRAFT_KV", "auto") not in ("1", "auto")
+                    or draft_config is None
+                    or draft_model is None
+                    or getattr(draft_model, "_kv_factor", 2) != 2
+                    or draft_model.dflash_attention_backend != "TRTLLM"
+                ):
+                    return {}
+                # The loaded backbone resolves transformer_layer_config and per-layer mask overrides.
+                # Block attention counts leftward distance inclusively; the cache counts tokens.
+                left_bounds = {
+                    draft_model._resolve_block_attention(layer)[1][0]
+                    for layer in range(draft_config.pretrained_config.num_hidden_layers)
+                }
+                if len(left_bounds) != 1 or -1 in left_bounds:
+                    return {}
+                declaration = _draft_cache_kwargs(draft_model, draft_config, spec_config)
+                if (
+                    getattr(draft_model, "pp_draft_reservations_only", False) is True
+                    and mapping.pp_size > 1
+                    and not mapping.is_last_pp_rank()
+                ):
+                    # The non-owner keeps window pages for prefix admission. Half-width
+                    # rows retain the native physical slot counts at the allocation grain.
+                    heads = declaration["draft_num_kv_heads"]
+                    if heads >= 2 and heads % 2 == 0:
+                        declaration.update(
+                            pp_draft_reservations_only=True,
+                            draft_num_kv_heads=heads // 2,
+                            draft_total_num_kv_heads=heads // 2,
+                        )
+                return dict(declaration, draft_window_size=left_bounds.pop() + 1)
         needs_mla = _needs_unified_mla_dflash(
             spec_config, draft_config, mapping, is_disagg, draft_model
         )
@@ -587,12 +839,98 @@ class UnifiedDraftCacheMixin:
             layer for layer in local_layer_ids if layer not in self._unified_draft_layer_specs
         )
 
-    def _resume_context_cache(self, req: LlmRequest, kv_cache: _KVCache) -> bool:
-        """The engine's resume; once a request's first context chunk resumed, its draft history starts."""
-        if not super()._resume_context_cache(req, kv_cache):
+    def _first_draft_snapshot(self, prefix: int) -> int:
+        """First endpoint that can publish after an empty, partially filled first page."""
+        assert self.draft_window_size is not None
+        block = self.tokens_per_block
+        window_blocks = (self.draft_window_size + block - 1) // block
+        return (prefix // block + 1 + window_blocks) * block
+
+    def _needs_cached_draft(self, req: LlmRequest, kv_cache: _KVCache) -> bool:
+        assert self.draft_window_size is not None
+        prefix = kv_cache.num_committed_tokens
+        if prefix > max(0, req.prompt_len - self.draft_window_size):
+            return True
+        if prefix % self.tokens_per_block == 0:
             return False
-        if req.is_first_context_chunk:
-            self._init_draft_history_after_resume(req, kv_cache)
+        # A native page advertises coverage from its first token. If an intermediate
+        # snapshot could publish the page straddling the hit, its leading KV must
+        # also be restored. Once that page is stale, only fresh pages reach the tree.
+        first = self._first_draft_snapshot(prefix)
+        if req.prompt_len < first or any(
+            prefix < point < first for point in req.expect_snapshot_points
+        ):
+            return True
+        if self.kv_cache_config.block_reuse_config.enable_branch_snapshot:
+            # Branch planning runs after the admission rematch loop.
+            return any(
+                prefix < fork // self.tokens_per_block * self.tokens_per_block < first
+                for fork in (
+                    kv_cache._get_num_reusable_tokens_before_pruning(),
+                    self._context_fork_hints.get(req.py_request_id, 0),
+                )
+            )
+        return False
+
+    def request_prefix_snapshot(self, owner: LlmRequest, num_tokens: int) -> bool:
+        # The scheduler can ask for another block-aligned checkpoint between chunks.
+        if self._optional_draft_group is not None and num_tokens < getattr(
+            owner, "py_draft_first_snapshot", 0
+        ):
+            return False
+        return super().request_prefix_snapshot(owner, num_tokens)
+
+    def _mixed_precision_reuse_limit(
+        self, req: LlmRequest, kv_cache: _KVCache, back_off: int = 0
+    ) -> Optional[int]:
+        """Cap the native match before first resume if prefill needs missing draft KV."""
+        group = self._optional_draft_group
+        if group is None or req.is_disagg_generation_init_state:
+            return super()._mixed_precision_reuse_limit(req, kv_cache, back_off)
+        prefix = kv_cache.num_committed_tokens
+        if self._needs_cached_draft(req, kv_cache) and not kv_cache.reuse_status[group].complete:
+            assert self.draft_window_size is not None
+            first_read = max(0, req.prompt_len - self.draft_window_size)
+            if prefix > first_read:
+                # A window ending at E < P cannot supply [E, P). Rematch the
+                # recurrent state at or below E before prefill writes that gap.
+                tokens = self._context_reuse_tokens(req, prefix)
+                with _draft_window_candidates(kv_cache, tokens, prefix - first_read) as match:
+                    endpoint = match.reuse_status[group].endpoint
+                return max(first_read, min(endpoint, prefix - 1))
+            return prefix // self.tokens_per_block * self.tokens_per_block
+        return None
+
+    def _resume_context_cache(self, req: LlmRequest, kv_cache: _KVCache) -> bool:
+        """Select the GQA draft window on the first admission of a context request."""
+        rid = req.py_request_id
+        if (
+            not self._standalone_draft_layer_ids
+            or not req.is_first_context_chunk
+            or rid in self.draft_history
+        ):
+            return super()._resume_context_cache(req, kv_cache)
+        prefix = kv_cache.num_committed_tokens
+        group = self._optional_draft_group
+        if group is None:
+            if not super()._resume_context_cache(req, kv_cache):
+                return False
+            valid_length = prefix
+        else:
+            use_window = not req.is_disagg_generation_init_state and self._needs_cached_draft(
+                req, kv_cache
+            )
+            req.py_draft_first_snapshot = (
+                self._first_draft_snapshot(prefix)
+                if not use_window and prefix % self.tokens_per_block
+                else 0
+            )
+            if not self._resume_and_restore(rid, kv_cache, (group,) if use_window else ()):
+                return False
+            valid_length = prefix if use_window else 0
+        if self.draft_window_size is not None:
+            valid_length = min(valid_length, self.draft_window_size)
+        self.set_draft_history(rid, valid_length, prefix)
         return True
 
     def _create_kv_cache(
@@ -614,6 +952,8 @@ class UnifiedDraftCacheMixin:
 
     def free_resources(self, request: LlmRequest, pin_on_release: bool = False) -> None:
         super().free_resources(request, pin_on_release)
+        if self._optional_draft_group is not None:
+            request.py_draft_first_snapshot = 0
         if self._standalone_draft_layer_ids:
             self.draft_history.pop(request.py_request_id, None)
             self._draft_dummy_request_ids.discard(request.py_request_id)
@@ -738,6 +1078,9 @@ class UnifiedDraftCacheMixin:
         Disaggregated serving publishes the draft layers' count and dtype from it
         (``RankInfo.num_draft_layers`` / ``draft_kv_dtype``), so a peer that keeps the
         drafter's context differently, or not at all, is refused at registration.
+        Compact non-owner PP stages (``pp_draft_reservations_only``) offset their
+        local draft layer transfer IDs intentionally so they never collide with the
+        owner stage's live transfer IDs.
         """
         if self._standalone_draft_layer_ids:
             return self
@@ -773,24 +1116,47 @@ class UnifiedDraftCacheMixin:
             return 0
         return sum(self._draft_layer_sizes)
 
+    def get_disagg_global_layer_ids(self, layer_group_id: int) -> list[int]:
+        """Return global layer ids for disaggregated transfer, including non-model unified draft layers."""
+        local_layer_ids = list(
+            dict.fromkeys(int(buf.layer_id) for buf in self.impl.buffer_grouping[layer_group_id])
+        )
+        if local_layer_ids and all(
+            lid in self._unified_draft_layer_specs for lid in local_layer_ids
+        ):
+            scale = 2 if getattr(self, "_attention_cache_layout_policy", None) is not None else 1
+            return [
+                scale * int(self._unified_draft_layer_specs[lid].global_layer_id)
+                for lid in local_layer_ids
+            ]
+        return super().get_disagg_global_layer_ids(layer_group_id)
+
     def _append_standalone_draft_layers(
         self, config: KVCacheManagerConfigPy
     ) -> KVCacheManagerConfigPy:
         """Append the draft layers after every target layer.
 
-        The draft layers get global ids after the last model layer. They are
-        registered as model layers of this manager only when no virtual
-        layers (FP4 MLA HP-tail rings, mixed-precision twins) precede them,
-        so ``pp_layers`` stays a prefix of the native layer list.
+        The draft layers get global ids after the last model layer. Under PP=1 they are
+        registered as model layers of this manager when no virtual layers (FP4 MLA HP-tail
+        rings, mixed-precision twins) precede them, so ``pp_layers`` stays a prefix of the
+        native layer list. Under PP>1 they stay off ``pp_layers`` (preserving each stage's
+        ``layer_num_per_pp``) while using global ids starting at ``self.num_layers`` so every
+        PP stage and any PP=1 peer agree on the draft layers' global transfer ids.
         """
         if not self._draft_layer_sizes:
             return config
         if self.mapping.pp_size > 1:
-            raise NotImplementedError("A unified standalone draft cache requires pp_size == 1")
-        first_global_id = max(self.pp_layers, default=-1) + 1
+            first_global_id = int(self.num_layers)
+            if self._pp_draft_reservations_only:
+                # Reservation layers have no corresponding payload on a decode peer.
+                # Give them their own virtual IDs beyond the actual draft layer IDs
+                # so neither direction builds a transfer mapper for their reservation rows.
+                first_global_id += len(self._draft_layer_sizes)
+        else:
+            first_global_id = max(self.pp_layers, default=-1) + 1
         first_local_id = len(config.layers)
         num_draft_layers = len(self._draft_layer_sizes)
-        register_model_layers = first_local_id == len(self.pp_layers)
+        register_model_layers = self.mapping.pp_size == 1 and first_local_id == len(self.pp_layers)
         self._draft_registered_as_model_layers = register_model_layers
         # Rank-local geometry, indexed by native layer id like every other layer.
         padding = first_local_id - len(self.num_kv_heads_per_layer)
@@ -807,6 +1173,13 @@ class UnifiedDraftCacheMixin:
             range(first_global_id, first_global_id + num_draft_layers)
         )
         layers = list(config.layers)
+        if (
+            self.draft_window_size is not None
+            and self._draft_kv_factor == 2
+            and self._helix_cp_size == 1
+            and self.mixed_precision_reuse == "strict"
+        ):
+            self._draft_reuse_policy = ReusePolicy.OPTIONAL
         for offset, global_id in enumerate(self._standalone_draft_layer_ids):
             local_id = first_local_id + offset
             self._unified_draft_layer_specs[local_id] = KVCacheLayerSpec(
@@ -829,6 +1202,7 @@ class UnifiedDraftCacheMixin:
                     ],
                     sliding_window_size=self.draft_retention_window_size,
                     num_sink_tokens=None,
+                    reuse_policy=self._draft_reuse_policy,
                 )
             )
             self.layer_offsets[global_id] = local_id
@@ -915,6 +1289,8 @@ class UnifiedDraftCacheMixin:
         for HND, in the draft storage dtype; index it with
         :meth:`get_draft_block_table`.
         """
+        if self._pp_draft_reservations_only:
+            raise RuntimeError("Only the last PP context stage stores the drafter's K/V payload")
         if not 0 <= draft_layer_idx < len(self._standalone_draft_layer_ids):
             raise ValueError("No standalone draft cache layer at this index")
         layer_idx = self._standalone_draft_layer_ids[draft_layer_idx]
@@ -1021,18 +1397,3 @@ class UnifiedDraftCacheMixin:
             valid_length = prompt_len if window is None else min(prompt_len, window)
             self.set_draft_history(req.py_request_id, valid_length, prompt_len)
         return True
-
-    def _init_draft_history_after_resume(self, req: LlmRequest, kv_cache: _KVCache) -> None:
-        """Start a fresh request's draft history at its reused prefix.
-
-        The reuse match covers every cache domain. This runs once, after the
-        first resume succeeds, so overlap and chunk retries cannot rewind a
-        history that has already advanced on the device.
-        """
-        if not self._standalone_draft_layer_ids or req.py_request_id in self.draft_history:
-            return
-        reused = kv_cache.num_committed_tokens
-        valid_length = reused
-        if self.draft_window_size is not None:
-            valid_length = min(valid_length, self.draft_window_size)
-        self.set_draft_history(req.py_request_id, valid_length, reused)

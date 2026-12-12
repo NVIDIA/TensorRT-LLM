@@ -1263,6 +1263,11 @@ class AttnResPersistentXKernel:
                 )
 
 
+AttnResPersistentXKernel.kernel.set_name_prefix(
+    AttnResPersistentXKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 # ---------------------------------------------------------------------------
 # Host side
 # ---------------------------------------------------------------------------
@@ -1287,14 +1292,11 @@ def supported(device: torch.device | int | None = None) -> bool:
 
 
 def flag_set_supported(addend: bool, addend2: bool, f32: bool, mx: bool) -> bool:
-    """The flag sets the kernel is built for (the C++ op's instantiations): none, addend, addend + addend2, FP32
-    copy with or without the addend, addend + addend2 + MXFP8 form."""
+    """The second addend requires the first. The FP32 copy excludes MXFP8 and the second addend."""
     if addend2 and not addend:
         return False
-    if mx:
-        return addend and addend2 and not f32
     if f32:
-        return not addend2
+        return not (addend2 or mx)
     return True
 
 

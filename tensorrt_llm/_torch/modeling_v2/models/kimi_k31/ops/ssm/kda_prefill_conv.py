@@ -105,6 +105,9 @@ class KdaPrefillConv(OpWrapper):
                 if init
                 else torch.zeros(channels, width - 1, device=src.device)
             )
+            if lo == hi:
+                conv_state[slot] = history.to(conv_state.dtype)
+                continue
             window = torch.cat((history, src[lo:hi, :channels].float().t()), dim=1)
             taps = window.unfold(1, width, 1)  # [3D, hi - lo, width]
             out[lo:hi] = torch.nn.functional.silu((taps * weight.float().unsqueeze(1)).sum(-1)).t()
@@ -132,4 +135,77 @@ class KdaPrefillConv(OpWrapper):
         assert all(0 <= slot < conv_state.shape[0] for slot in indices), "slot out of range"
 
 
+class KdaRetainedPrefillConv(KdaPrefillConv):
+    """Keep the FP32 convolution values until the group chooses its SiLU formula."""
+
+    ARCHS = frozenset({Arch.SM_103})
+    CELLS = tuple(
+        Cell(
+            why="Wide PP4 KDA context with indexed convolution history",
+            spec=dict(heads=96, seq_lens=lengths, has_init=flags, pool_slots=4),
+        )
+        for lengths, flags in [((8192,), (True,)), ((6145, 2047), (False, True))]
+    )
+
+    def __call__(
+        self,
+        src: torch.Tensor,
+        weight: torch.Tensor,
+        conv_state: torch.Tensor,
+        starts: torch.Tensor,
+        slots: torch.Tensor,
+        has_init: torch.Tensor,
+        max_seqlen: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        from ...kernels.ssm.rubin_kda_prefill_ops import kda_prefill_conv as family_conv
+
+        if (
+            src.is_cuda
+            and not torch.compiler.is_compiling()
+            and not torch.cuda.is_current_stream_capturing()
+            and src.shape == (8192, 49152)
+            and src.stride() == (49152, 1)
+            and weight.shape == (36864, 4)
+            and 1 <= slots.numel() <= 2
+            and weight.is_contiguous()
+            and conv_state.stride()[1:] == (3, 1)
+            and 0 <= conv_state.stride(0) <= (1 << 31) - 1
+            and conv_state.stride(0) % 8 == 0
+            and all(t.data_ptr() % 16 == 0 for t in (src, weight, conv_state))
+        ):
+            return family_conv(
+                src,
+                weight,
+                conv_state,
+                starts,
+                slots,
+                has_init,
+                max_seqlen,
+                retain_accumulators=True,
+            )
+        return kda_prefill_conv(src, weight, conv_state, starts, slots, has_init, max_seqlen)
+
+
 kda_prefill_conv = KdaPrefillConv()
+kda_retained_prefill_conv = KdaRetainedPrefillConv()
+
+
+def kda_packed_prefill_conv(
+    src: torch.Tensor,
+    weight: torch.Tensor,
+    conv_state: torch.Tensor,
+    starts: torch.Tensor,
+    slots: torch.Tensor,
+    has_init: torch.Tensor,
+    max_seqlen: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack full-width local DEP context tiles across requests, choosing the run length by skew."""
+    if not torch.compiler.is_compiling() and isinstance(max_seqlen, int):
+        from ...kernels.ssm.kda_packed_prefill_conv import try_packed_prefill_conv
+
+        result = try_packed_prefill_conv(
+            src, weight, conv_state, starts, slots, has_init, max_seqlen
+        )
+        if result is not None:
+            return result
+    return kda_prefill_conv(src, weight, conv_state, starts, slots, has_init, max_seqlen)

@@ -4793,6 +4793,24 @@ def is_speculators_dspark_config(config_dict: dict) -> bool:
             and isinstance(config_dict.get("transformer_layer_config"), dict))
 
 
+def _resolve_speculators_dspark_layer_types(layer: dict, num_layers: int,
+                                            causal_swa: bool) -> list[str]:
+    """Derive per-layer attention types for a translated speculators DSpark config."""
+    if not causal_swa:
+        return ["full_attention"] * num_layers
+    explicit = layer.get("layer_types")
+    if explicit:
+        return list(explicit)
+    max_window_layers = layer.get("max_window_layers")
+    if max_window_layers is not None:
+        boundary = int(max_window_layers)
+        return [
+            "full_attention" if i < boundary else "sliding_attention"
+            for i in range(num_layers)
+        ]
+    return ["sliding_attention"] * num_layers
+
+
 def translate_speculators_dspark_config(config_dict: dict) -> dict:
     """Translate a speculators-format DSpark ``config.json`` for TRT-LLM.
 
@@ -4803,9 +4821,12 @@ def translate_speculators_dspark_config(config_dict: dict) -> dict:
     - ``aux_hidden_state_layer_ids`` name the layer whose input is captured;
       ``target_layer_ids`` name the 0-indexed layer whose output is, so each id
       is one less.
-    - The sliding window is dropped, because the drafter attention backends
-      reject non-causal windows. That is exact while the context fits in the
-      trained window (2048 tokens for the Kimi K3 drafter).
+    - Non-causal sliding windows are dropped (the drafter attention backends
+      reject them); causal windows (explicit ``is_causal=True``, or
+      ``sliding_window_non_causal is False`` when ``is_causal`` is not set,
+      with ``use_sliding_window`` and ``sliding_window``) are preserved.
+      An explicit ``is_causal`` takes precedence over ``sliding_window_non_causal``
+      and is forwarded on the translated config.
     - The checkpoint's ``block_size`` is not carried over: the runtime block
       follows ``max_draft_len``.
 
@@ -4839,18 +4860,36 @@ def translate_speculators_dspark_config(config_dict: dict) -> dict:
         key: layer[key]
         for key in _SPECULATORS_BACKBONE_KEYS if key in layer
     }
+    explicit_is_causal = config_dict.get("is_causal")
+    if explicit_is_causal is None:
+        explicit_is_causal = layer.get("is_causal")
+    if explicit_is_causal is not None:
+        declares_causal_window = bool(explicit_is_causal)
+    else:
+        declares_causal_window = (config_dict.get("sliding_window_non_causal")
+                                  is False)
+    causal_swa = (declares_causal_window
+                  and bool(layer.get("use_sliding_window"))
+                  and layer.get("sliding_window") is not None)
     translated.update(
         architectures=["Qwen3ForCausalLM"],
         model_type="qwen3",
         tie_word_embeddings=bool(config_dict.get("tie_word_embeddings", False)),
         torch_dtype=(config_dict.get("dtype") or config_dict.get("torch_dtype")
                      or "bfloat16"),
-        use_sliding_window=False,
-        sliding_window=None,
-        max_window_layers=num_layers,
-        layer_types=["full_attention"] * num_layers,
+        use_sliding_window=causal_swa,
+        sliding_window=int(layer["sliding_window"]) if causal_swa else None,
+        max_window_layers=(int(layer["max_window_layers"]) if causal_swa
+                           and layer.get("max_window_layers") is not None else
+                           num_layers),
+        layer_types=_resolve_speculators_dspark_layer_types(
+            layer, num_layers, causal_swa),
         dflash_config=dflash_config,
     )
+    if explicit_is_causal is not None:
+        translated["is_causal"] = bool(explicit_is_causal)
+    if causal_swa:
+        translated["sliding_window_non_causal"] = False
     rope_theta = (layer.get("rope_parameters") or {}).get("rope_theta")
     if rope_theta is not None:
         translated["rope_theta"] = rope_theta
@@ -6873,8 +6912,7 @@ class BlockReuseConfig(StrictBaseModel):
         "'per_request' commits them only after the final context chunk; "
         "'per_conversation' uses 'per_request' commits and retains committed "
         "SWA-window blocks and Mamba stable-boundary state for up to "
-        "`max_num_turns` completed turns. Periodic Mamba state snapshots "
-        "are disabled with 'per_conversation'. All reusable blocks remain "
+        "`max_num_turns` completed turns. All reusable blocks remain "
         "subject to normal cache eviction. "
         "Requests without conversation params use 'per_request' behavior. When "
         "'all_reusable' and SWA scratch reuse are both enabled, only non-scratch "
@@ -7759,22 +7797,6 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
                 raise ValueError(
                     "block_reuse_config.enable_branch_snapshot requires "
                     "kv_cache_config.use_kv_cache_manager_v2=True.")
-        return self
-
-    @model_validator(mode='after')
-    def disable_periodic_mamba_snapshots_for_conversations(
-            self) -> 'KvCacheConfig':
-        """Use only explicit stable boundaries for conversation reuse."""
-        if (self.block_reuse_config.policy == "per_conversation"
-                and self.mamba_state_config.periodic_snapshot_interval != 0):
-            interval = self.mamba_state_config.periodic_snapshot_interval
-            logger.warning(
-                f"'kv_cache_config.mamba_state_config.periodic_snapshot_interval={interval}' "
-                "is ignored because "
-                "'kv_cache_config.block_reuse_config.policy=per_conversation' disables "
-                "periodic Mamba snapshots; setting it to 0.")
-            self.mamba_state_config = self.mamba_state_config.model_copy(
-                update={"periodic_snapshot_interval": 0})
         return self
 
     @model_validator(mode='after')

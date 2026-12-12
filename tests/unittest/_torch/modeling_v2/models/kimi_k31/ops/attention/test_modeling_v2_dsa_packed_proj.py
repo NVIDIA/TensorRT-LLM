@@ -200,12 +200,13 @@ def test_deferred_index_quant_matches_op1_quant_and_cache_update(heads, rows, to
         got, latent = dsa_graph_ops._fused_index_prologue(
             attn,
             deferred[4],
-            deferred[5],
+            kpe_tail[:, ROPE : ROPE + indexer.head_dim],
             index_weights,
             deferred[1][:tokens],
             k_pe[:tokens],
             md_b,
             tokens,
+            fuse_k_norm=True,
         )
     torch.cuda.synchronize()
     for i, (o, r) in enumerate(zip(got, [q_fp8, k_fp8, k_scale, weights])):

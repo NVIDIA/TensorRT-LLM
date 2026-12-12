@@ -7,6 +7,8 @@ in any order with the unused (-1) slots anywhere in the row. The entry must equa
 (a torch sort, then the pool rows) bit for bit.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -78,3 +80,83 @@ def test_certified_cells(cell, certifying):  # noqa: F811
     ref = op.reference(**args)
     torch.cuda.synchronize()
     assert torch.equal(out, ref)
+
+
+def test_fp8_prefill_sort_with_padding_and_missing_pages(monkeypatch):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention import (
+        dsa_topk_order_remap as kernel,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import dsa_indexer
+
+    rows, top_k, width, block_size = 12_288, 2048, 12_288, 64
+    columns = torch.arange(top_k, device="cuda", dtype=torch.int32)
+    templates = torch.stack((columns, columns.flip(0) * 383, torch.full_like(columns, -1)))
+    templates[1, ::13] = -7
+    templates[1, 1] = width * block_size
+    requests = (torch.arange(rows + 1, device="cuda", dtype=torch.int32) % 3)[1:]
+    tokens = torch.empty((rows, top_k + 4), device="cuda", dtype=torch.int32)[:, :top_k]
+    tokens.copy_(templates[requests.long()])
+    table = torch.arange(3 * (width + 3), dtype=torch.int32, device="cuda").view(3, -1)[
+        :, 1 : width + 1
+    ]
+    table[:, ::17] = -1
+    metadata = SimpleNamespace(
+        _k31_perf=True,
+        num_contexts=3,
+        num_ctx_cached_tokens=3 * (width * block_size - rows),
+        max_ctx_kv_len=width * block_size,
+        _ensure_pool_view_cached=lambda: None,
+        _cached_tokens_per_block=block_size,
+        _cached_block_table_ctx=table,
+        _cached_req_idx_ctx=requests,
+        _cached_pool_view=object(),
+        kv_cache_manager=SimpleNamespace(get_primary_pool_page_index_params=lambda _: (7, 3)),
+    )
+    monkeypatch.setattr(
+        dsa_indexer, "dsa_topk_order_remap", lambda *args: pytest.fail("unexpected bitmap remap")
+    )
+    kernel.prewarm_prefill_topk_sort(tokens.device)
+    compiled = kernel._sort_prefill_topk.device_caches[tokens.get_device()][0]
+    num_compiled = len(compiled)
+    with torch.cuda.device((torch.cuda.current_device() + 1) % torch.cuda.device_count()):
+        got, pool = dsa_indexer.transform_local_topk_and_prepare_pool_view(
+            tokens, metadata, 0, sort_prefill=True
+        )
+    template_requests = torch.arange(3, device="cuda", dtype=torch.int32)
+
+    def reference():
+        return op.reference(
+            template_requests, table, templates, block_size, top_k, 7 * block_size, 3
+        )
+
+    assert pool is metadata._cached_pool_view
+    assert torch.equal(got, reference()[requests.long()])
+    assert len(compiled) == num_compiled
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed, _ = dsa_indexer.transform_local_topk_and_prepare_pool_view(
+            tokens, metadata, 0, sort_prefill=True
+        )
+    table[:, 1::17] = -1
+    graph.replay()
+    assert torch.equal(replayed[:3], reference()[requests[:3].long()])
+    assert not torch.equal(replayed[:3], got[:3])
+
+    # A 196K prefix uses the vectorized bitmap. Some supplied positions span several segments.
+    metadata.num_ctx_cached_tokens = (metadata.num_contexts - 1) * metadata.max_ctx_kv_len + 196608
+    bitmap_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(bitmap_graph):
+        bitmap_result, _ = dsa_indexer.transform_local_topk_and_prepare_pool_view(
+            tokens, metadata, 0, sort_prefill=True
+        )
+    bitmap_graph.replay()
+    assert torch.equal(bitmap_result, replayed)
+
+    # A single long request does not qualify the short requests packed beside it.
+    metadata.num_ctx_cached_tokens = width * block_size
+    monkeypatch.setattr(dsa_indexer, "dsa_topk_order_remap", lambda *args: tokens)
+    fallback, _ = dsa_indexer.transform_local_topk_and_prepare_pool_view(
+        tokens, metadata, 0, sort_prefill=True
+    )
+    assert fallback is tokens

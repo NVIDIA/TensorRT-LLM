@@ -19,9 +19,9 @@ silu(x) = h + h*tanh.approx(h) has relative error <= 2^-11 * |tanh(h)| / (1 + ta
 which is <= 1.3% for h >= -2 but grows without bound as h -> -inf (cancellation).
 Each lane keeps the minimum h of the current 8-token group; one warp vote per group
 flags groups where some h < -2, and flagged groups use x*e/(1+e), e = exp(-|x|) (ex2/rcp,
-subnormal-preserving) instead. Each group is done in two passes over its inputs, which a
-lane keeps in registers: the convolution and the vote, then the convolution again with the
-SiLU form the vote selected, and one store.
+subnormal-preserving) instead. Lanes keep either the packed inputs or the FP32 convolution
+accumulators until the vote. The packed-input path reconstructs the accumulators. Both paths
+apply the selected formula to the entire group and store each output once.
 
 cp.async ring (aligned sources): per lane, the prologue packs ASYNC_GROUP adjacent
 tokens into each commit group (empty copies are omitted). Each token pack waits until
@@ -366,6 +366,7 @@ class KdaConv:
         depth=8,
         warps=4,
         st_vec=False,
+        retain_accumulators=False,
     ):
         self.W = warps
         self.MB = FORCE_MB
@@ -381,6 +382,7 @@ class KdaConv:
         self.SS = state_stride
         self.seq_loop = seq_loop
         self.st_vec = st_vec
+        self.retain_accumulators = retain_accumulators
         self.D = depth
         self.U = 8
         self.RUN = warps * tokens_per_warp  # tokens per CTA (power of two)
@@ -527,7 +529,7 @@ class KdaConv:
         lane = tid % 32
         warp = tid // 32
         state_slot = cute.make_tensor(
-            state.iterator + cutlass.Int64(slot) * self.SS[0],
+            state.iterator + cutlass.Int64(slot) * state.stride[0],
             cute.make_layout((C, WIDTH - 1), stride=(self.SS[1], self.SS[2])),
         )
         t0 = (bx * self.W + warp) * L
@@ -779,7 +781,9 @@ class KdaConv:
     @cute.jit
     def state_addr(self, state, slot, cc):
         """Byte address of state[slot, cc, 0] (vector path: 16-byte aligned by the host check)."""
-        return state.iterator.toint() + (cutlass.Int64(slot) * self.SS[0] + cc * self.SS[1]) * 2
+        return (
+            state.iterator.toint() + (cutlass.Int64(slot) * state.stride[0] + cc * self.SS[1]) * 2
+        )
 
     @cute.jit
     def conv8(
@@ -830,18 +834,26 @@ class KdaConv:
         grp: cute.Tensor,
         gg,
     ):
-        """Pass 1 for token first + u of a group: ring slot -> grp[4u:4u+4], convolution, running minimum of h,
-        refill of the slot (same order as step)."""
+        """Convolve one token, retain its inputs or accumulators, update the minimum and refill the ring."""
         D = self.D
         i = first + u
         sl = ring_lane + (i % D) * SLOT
+        if cutlass.const_expr(self.retain_accumulators):
+            raw = cute.make_rmem_tensor(cute.make_layout(4), cutlass.Int32)
+            offset = 0
+        else:
+            raw = grp
+            offset = 4 * u
         if cutlass.const_expr(self.src_vec):
             w4 = lds_v4(sl)
             for j in cutlass.range_constexpr(4):
-                grp[4 * u + j] = w4[j]
+                raw[offset + j] = w4[j]
         else:
-            self.loadw(src, src_base, row0 + i, cc, grp, 4 * u)
-        self.conv8(grp, 4 * u, wt, hist, hs)
+            self.loadw(src, src_base, row0 + i, cc, raw, offset)
+        self.conv8(raw, offset, wt, hist, hs)
+        if cutlass.const_expr(self.retain_accumulators):
+            for j in cutlass.range_constexpr(VEC):
+                grp[u * VEC + j] = hs[j]
         hm[0] = fmin3(
             fmin3(hs[0], hs[1], hs[2]), fmin3(hs[3], hs[4], hs[5]), fmin3(hs[6], hs[7], hm[0])
         )
@@ -873,18 +885,21 @@ class KdaConv:
         sbase,
     ):
         """Tokens [first, first + n) of this run (n == U when `full`): convolution and warp vote over the group,
-        then the convolution again from the inputs kept in registers with the SiLU form the vote selected, and
-        one store per token."""
+        then apply the selected SiLU to the retained accumulators or recompute them from the saved inputs."""
         U, D = self.U, self.D
-        grp = cute.make_rmem_tensor(cute.make_layout(4 * U), cutlass.Int32)
+        if cutlass.const_expr(self.retain_accumulators):
+            grp = cute.make_rmem_tensor(cute.make_layout(VEC * U), cutlass.Float32)
+        else:
+            grp = cute.make_rmem_tensor(cute.make_layout(4 * U), cutlass.Int32)
         hsave = cute.make_rmem_tensor(cute.make_layout(4 * (WIDTH - 1)), cutlass.Int32)
         hs = cute.make_rmem_tensor(cute.make_layout(VEC), cutlass.Float32)
         hm = cute.make_rmem_tensor(cute.make_layout(1), cutlass.Float32)
         yw = cute.make_rmem_tensor(cute.make_layout(4), cutlass.Int32)
-        # The history values are BF16 inputs (or zeros), so the packed copy is exact.
-        for j in cutlass.range_constexpr(WIDTH - 1):
-            for w in cutlass.range_constexpr(4):
-                hsave[4 * j + w] = pack_bf16x2(hist[j * VEC + 2 * w], hist[j * VEC + 2 * w + 1])
+        if cutlass.const_expr(not self.retain_accumulators):
+            # The history values are BF16 inputs (or zeros), so the packed copy is exact.
+            for j in cutlass.range_constexpr(WIDTH - 1):
+                for w in cutlass.range_constexpr(4):
+                    hsave[4 * j + w] = pack_bf16x2(hist[j * VEC + 2 * w], hist[j * VEC + 2 * w + 1])
         hm[0] = cutlass.Float32(H_INIT)
         gg = gbase + cutlass.Int64(first) * (self.SR * 2)
         sg = sbase + cutlass.Int64(first) * (self.P * 2)
@@ -936,12 +951,13 @@ class KdaConv:
                     if cutlass.const_expr(self.src_vec):
                         cute.arch.cp_async_commit_group()
         deep = cute.arch.vote_any_sync(hm[0] < FAST_MIN_H)
-        # Pass 2 from the group-start history; it ends at the same history as pass 1.
-        for j in cutlass.range_constexpr(WIDTH - 1):
-            for w in cutlass.range_constexpr(4):
-                xlo, xhi = unpack_bf16x2(hsave[4 * j + w])
-                hist[j * VEC + 2 * w] = xlo
-                hist[j * VEC + 2 * w + 1] = xhi
+        if cutlass.const_expr(not self.retain_accumulators):
+            # Pass 2 from the group-start history; it ends at the same history as pass 1.
+            for j in cutlass.range_constexpr(WIDTH - 1):
+                for w in cutlass.range_constexpr(4):
+                    xlo, xhi = unpack_bf16x2(hsave[4 * j + w])
+                    hist[j * VEC + 2 * w] = xlo
+                    hist[j * VEC + 2 * w + 1] = xhi
         for u in cutlass.range_constexpr(U):
             if cutlass.const_expr(full):
                 self.group_out(
@@ -973,8 +989,12 @@ class KdaConv:
         inner,
         sg,
     ):
-        """Pass 2 for token first + u: convolution from grp, the selected SiLU form, store."""
-        self.conv8(grp, 4 * u, wt, hist, hs)
+        """Apply the group-selected SiLU to this token and store its channels."""
+        if cutlass.const_expr(self.retain_accumulators):
+            for j in cutlass.range_constexpr(VEC):
+                hs[j] = grp[u * VEC + j]
+        else:
+            self.conv8(grp, 4 * u, wt, hist, hs)
         if deep:
             for j in cutlass.range_constexpr(4):
                 y0, y1 = silu2_exact(hs[2 * j], hs[2 * j + 1])
@@ -1059,6 +1079,11 @@ class KdaConv:
 
 
 MAX_GRID_YZ = 65535  # grid.y/z launch limit; the kernel grid-strides past it
+KdaConv.kernel.set_name_prefix(
+    KdaConv.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 FORCE_L = 32
 FORCE_D = 8
 FORCE_W = 1
@@ -1066,6 +1091,8 @@ FORCE_MB = 16
 # The two-pass groups keep 8 tokens of inputs per lane: an occupancy bound below FORCE_MB leaves them
 # the registers without spills.
 FORCE_MB_INLINE = 12
+# The retained FP32 tile uses more registers than the packed BF16 inputs.
+RETAINED_MIN_BLOCKS = 8
 
 
 def _align(t):
@@ -1093,6 +1120,7 @@ def compile_prefill_conv(
     out_vec: bool,
     st_vec: bool,
     seq_loop: bool,
+    retain_accumulators: bool = False,
 ) -> Callable:
     """Compile and cache a convolution layout without retaining caller-owned tensors."""
     with torch.cuda.device(device):
@@ -1128,6 +1156,7 @@ def compile_prefill_conv(
             depth,
             warps,
             st_vec,
+            retain_accumulators,
         )
         op.MB = min_blocks_per_mp
         stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
@@ -1135,7 +1164,20 @@ def compile_prefill_conv(
         return cute.compile(op, *args, cutlass.Int32(1), stream, options="--enable-tvm-ffi")
 
 
-def fused_prefill_conv(src, weight, conv_state, starts, slots, has_init, max_seqlen, q, k, v):
+def fused_prefill_conv(
+    src,
+    weight,
+    conv_state,
+    starts,
+    slots,
+    has_init,
+    max_seqlen,
+    q,
+    k,
+    v,
+    *,
+    retain_accumulators=False,
+):
     """Convolve raw packed QKV into contiguous, unnormalized BF16 Q/K/V.
 
     Starts must be monotone, with unique nonnegative slots in the pool. The
@@ -1224,7 +1266,7 @@ def fused_prefill_conv(src, weight, conv_state, starts, slots, has_init, max_seq
     layouts = (
         _layout_key(src, dynamic_dim=0),
         _layout_key(weight),
-        _layout_key(conv_state, dynamic_dim=0),
+        _layout_key(conv_state, dynamic_dim=0, dynamic_stride=0 if retain_accumulators else None),
         _layout_key(starts, dynamic_dim=0),
         _layout_key(slots, dynamic_dim=0),
         _layout_key(has_init, dynamic_dim=0),
@@ -1237,11 +1279,12 @@ def fused_prefill_conv(src, weight, conv_state, starts, slots, has_init, max_seq
         U,
         D,
         W,
-        FORCE_MB_INLINE,
+        RETAINED_MIN_BLOCKS if retain_accumulators else FORCE_MB_INLINE,
         src_vec,
         w_vec,
         out_vec,
         st_vec,
         seq_loop,
+        retain_accumulators,
     )
     fn(src, weight, conv_state, starts, slots, has_init, q, k, v, grid_y, stream)

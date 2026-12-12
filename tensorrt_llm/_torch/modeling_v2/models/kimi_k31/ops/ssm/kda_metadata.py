@@ -16,6 +16,8 @@ from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
 from tensorrt_llm._utils import prefer_pinned
 
+from .kda_midchunk import KdaCheckpointPlan
+
 
 class KdaMetadata(Mamba2Metadata):
     """Reuse stable int32 slots/starts and int64 offsets from Mamba metadata."""
@@ -151,3 +153,25 @@ class KdaMetadata(Mamba2Metadata):
         aligned_indices = aligned[: generation_indices.shape[0]]
         aligned_indices.copy_(generation_indices)
         return aligned_indices
+
+
+class KdaMidchunkMetadata(KdaMetadata):
+    """Packed KDA scheduling metadata for a target that writes in-step checkpoints."""
+
+    kda_checkpoint: KdaCheckpointPlan | None = None
+
+    def prepare(self, attn_metadata: AttentionMetadata) -> None:
+        super().prepare(attn_metadata)
+        self.kda_checkpoint = None
+        manager = attn_metadata.kv_cache_manager
+        n = attn_metadata.num_contexts
+        if (
+            n
+            and getattr(manager, "_midchunk_enabled", False) is True
+            and attn_metadata.request_ids is not None
+        ):
+            snapshots = manager.get_kda_midchunk_snapshots(attn_metadata.request_ids[:n])
+            if snapshots:
+                self.kda_checkpoint = KdaCheckpointPlan.build(
+                    snapshots, attn_metadata.seq_lens[:n].tolist(), self._kda_schedule.device
+                )

@@ -51,6 +51,7 @@ from tensorrt_llm.llmapi.llm_args import (
     KvCacheConfig,
     MoeConfig,
     MoeLoadBalancerConfig,
+    MoePerLayerDynamicLoadBalancerConfig,
     MoeWarmupPlacementConfig,
     RocketSparseAttentionConfig,
     TorchCompileConfig,
@@ -531,8 +532,6 @@ _NEAR_MISSES = {
         ),
         re.escape("algorithm 'dsa' (got 'rocket')"),
     ),
-    # Every target runs FP8 index keys and FP8 latents (checked before the layout and the GPU).
-    "fp4-index-keys": (dict(config_kwargs=dict(indexer_k_dtype="fp4")), "indexer_k_dtype 'fp4'"),
     "flashinfer-attention": (dict(attn_backend="FLASHINFER"), "attn_backend 'FLASHINFER'"),
     "nvfp4-kv": (dict(kv_dtype="nvfp4"), _FP8_KV_ONLY),
     "bfloat16-kda-state": (
@@ -825,77 +824,103 @@ def test_routing_rejects_unsupported_execution_settings(setting, options):
         modeling_v2_resolve(config, _llm_args(**options))
 
 
-# DSpark runs on the general target in every layout, the sm_103 perf layouts included (the perf targets draft with
-# DFlash2): (``_deployment`` changes).
+# On sm_103 with FP8 KV, TEP/DEP perf layouts route to the SM 10.3 perf targets (which run
+# standalone GQA DSpark); sm_107, BF16 latents, and Helix run on the general target.
 _DSPARK_ADMITTED = {
-    "tep8": dict(config_kwargs=dict(spec_config=_DSPARK)),
-    "tep16-moetp4ep4": dict(
-        config_kwargs=dict(mapping=_LAYOUTS["tep16-moetp4ep4"], spec_config=_DSPARK)
+    "tep8": (dict(config_kwargs=dict(spec_config=_DSPARK)), _TEP_TARGET),
+    "tep16-moetp4ep4": (
+        dict(config_kwargs=dict(mapping=_LAYOUTS["tep16-moetp4ep4"], spec_config=_DSPARK)),
+        _TEP_TARGET,
     ),
-    "dep16": dict(config_kwargs=dict(mapping=_DEP16, spec_config=_DSPARK)),
-    "sm107-tep8": dict(capability=(10, 7), config_kwargs=dict(spec_config=_DSPARK)),
-    "disagg-generation": dict(
-        config_kwargs=dict(spec_config=_DSPARK), cache_transceiver_config=_DISAGG
+    "dep16": (dict(config_kwargs=dict(mapping=_DEP16, spec_config=_DSPARK)), _DEP_TARGET),
+    "sm107-tep8": (dict(capability=(10, 7), config_kwargs=dict(spec_config=_DSPARK)), _TARGET),
+    "disagg-generation": (
+        dict(config_kwargs=dict(spec_config=_DSPARK), cache_transceiver_config=_DISAGG),
+        _TEP_TARGET,
     ),
-    "disagg-context": dict(
-        env=dict(TRTLLM_DISAGG_ROLE="context"),
-        config_kwargs=dict(spec_config=_DSPARK),
-        cache_transceiver_config=_DISAGG,
+    "disagg-context": (
+        dict(
+            env=dict(TRTLLM_DISAGG_ROLE="context"),
+            config_kwargs=dict(spec_config=_DSPARK),
+            cache_transceiver_config=_DISAGG,
+        ),
+        _TEP_TARGET,
     ),
-    "disagg-helix8-generation": dict(
-        config_kwargs=dict(mapping=_helix(8), spec_config=_DSPARK),
-        kv=dict(enable_block_reuse=False),
-        cache_transceiver_config=_DISAGG,
+    "disagg-helix8-generation": (
+        dict(
+            config_kwargs=dict(mapping=_helix(8), spec_config=_DSPARK),
+            kv=dict(enable_block_reuse=False),
+            cache_transceiver_config=_DISAGG,
+        ),
+        _TARGET,
     ),
     # Helix TP x CP: the drafter's query and KV heads split over the TP ranks, its pages over each CP group.
     **{
-        f"disagg-helix-tp{tp}xcp{cp}-generation": dict(
-            config_kwargs=dict(mapping=_helix(cp, tp=tp), spec_config=_DSPARK),
-            kv=dict(enable_block_reuse=False),
-            cache_transceiver_config=_DISAGG,
+        f"disagg-helix-tp{tp}xcp{cp}-generation": (
+            dict(
+                config_kwargs=dict(mapping=_helix(cp, tp=tp), spec_config=_DSPARK),
+                kv=dict(enable_block_reuse=False),
+                cache_transceiver_config=_DISAGG,
+            ),
+            _TARGET,
         )
         for tp, cp in ((2, 2), (2, 4), (4, 2), (2, 8), (4, 4), (8, 2), (16, 2))
     },
     # A hub drafter before download: its config is checked once it is a local directory.
-    "drafter-not-local": dict(
-        config_kwargs=dict(
-            spec_config=DSparkDecodingConfig(max_draft_len=5, speculative_model=_DUMMY_MODEL)
-        )
+    "drafter-not-local": (
+        dict(
+            config_kwargs=dict(
+                spec_config=DSparkDecodingConfig(max_draft_len=5, speculative_model=_DUMMY_MODEL)
+            )
+        ),
+        _TEP_TARGET,
     ),
     # An aggregated server drafted every block it verifies.
-    "aggregated-rejection-sampling": dict(
-        config_kwargs=dict(spec_config=_dspark(changes=dict(use_rejection_sampling=True)))
+    "aggregated-rejection-sampling": (
+        dict(config_kwargs=dict(spec_config=_dspark(changes=dict(use_rejection_sampling=True)))),
+        _TEP_TARGET,
     ),
     # A drafter whose config names no mask token takes the arguments'.
-    "mask-token-from-the-arguments": dict(
-        config_kwargs=dict(
-            spec_config=_dspark(mask_token_id=None, changes=dict(mask_token_id=163839))
-        )
+    "mask-token-from-the-arguments": (
+        dict(
+            config_kwargs=dict(
+                spec_config=_dspark(mask_token_id=None, changes=dict(mask_token_id=163839))
+            )
+        ),
+        _TEP_TARGET,
     ),
     # A context server's drafter builds no MLP, so its width need not split over the ranks.
-    "disagg-context-mlp-width": dict(
-        env=dict(TRTLLM_DISAGG_ROLE="context"),
-        config_kwargs=dict(spec_config=_dspark(layer=dict(intermediate_size=14340))),
-        cache_transceiver_config=_DISAGG,
+    "disagg-context-mlp-width": (
+        dict(
+            capability=(10, 7),
+            env=dict(TRTLLM_DISAGG_ROLE="context"),
+            config_kwargs=dict(spec_config=_dspark(layer=dict(intermediate_size=14340))),
+            cache_transceiver_config=_DISAGG,
+        ),
+        _TARGET,
     ),
 }
 
-# The batch size of the DSpark cases: the context ring of the default 2048 is refused
-# (``test_k31_dspark_bounds_the_context_ring``).
+# The batch size of the DSpark cases: the context ring of the default 2048 is refused on the
+# general target (``test_k31_dspark_bounds_the_context_ring``).
 _DSPARK_BATCH = dict(max_batch_size=8)
 
 
-@pytest.mark.parametrize("changes", list(_DSPARK_ADMITTED.values()), ids=list(_DSPARK_ADMITTED))
-def test_k31_dspark_runs_on_the_general_target(monkeypatch, changes):
+@pytest.mark.parametrize("case", list(_DSPARK_ADMITTED.values()), ids=list(_DSPARK_ADMITTED))
+def test_k31_dspark_runs_on_the_general_target(monkeypatch, case):
+    changes, expected = case
     config, args = _deployment(monkeypatch, changes)
     target = modeling_v2_resolve(config, _llm_args("require", **_DSPARK_BATCH, **args))
-    assert _qualified(target) == _TARGET
+    assert _qualified(target) == expected
 
 
 def test_k31_dspark_bounds_the_context_ring(monkeypatch):
-    """Outside Helix the worker keeps a ring of the drafter's window for every sequence slot, beside the KV
-    cache: 2080 rows of 5 layers' 4096-byte ``[K | V]`` rows here, 40.6 MiB a slot, within 16 GiB a rank."""
-    config, args = _deployment(monkeypatch, dict(config_kwargs=dict(spec_config=_DSPARK)))
+    """Outside Helix the general-target worker keeps a ring of the drafter's window for every
+    sequence slot, beside the KV cache: 2080 rows of 5 layers' 4096-byte ``[K | V]`` rows here,
+    40.6 MiB a slot, within 16 GiB a rank."""
+    config, args = _deployment(
+        monkeypatch, dict(capability=(10, 7), config_kwargs=dict(spec_config=_DSPARK))
+    )
     with pytest.raises(
         ValueError, match=re.escape("max_batch_size 2048 (the default; it is unset)")
     ):
@@ -905,7 +930,7 @@ def test_k31_dspark_bounds_the_context_ring(monkeypatch):
     target = modeling_v2_resolve(config, _llm_args("require", max_batch_size=402, **args))
     assert _qualified(target) == _TARGET
     # Under Helix the context lives in the unified draft cache: no ring to bound.
-    config, args = _deployment(monkeypatch, _DSPARK_ADMITTED["disagg-helix8-generation"])
+    config, args = _deployment(monkeypatch, _DSPARK_ADMITTED["disagg-helix8-generation"][0])
     assert _qualified(modeling_v2_resolve(config, _llm_args("require", **args))) == _TARGET
 
 
@@ -1062,6 +1087,14 @@ _DSPARK_REFUSED = {
 @pytest.mark.parametrize("case", list(_DSPARK_REFUSED.values()), ids=list(_DSPARK_REFUSED))
 def test_k31_dspark_refusals_name_the_setting(monkeypatch, case):
     changes, missed = case
+    # Test the general-target DSpark refusals on sm_107 (unless a Helix/non-perf case already
+    # targets the general target); SM 10.3 perf layouts route to the SM 10.3 GQA DSpark targets.
+    raw_mapping = changes.get("config_kwargs", {}).get("mapping")
+    is_helix = (isinstance(raw_mapping, Mapping) and raw_mapping.has_cp_helix()) or (
+        isinstance(raw_mapping, dict) and raw_mapping.get("cp_config", {}).get("cp_type") == "HELIX"
+    )
+    if "capability" not in changes and not is_helix:
+        changes = dict(changes, capability=(10, 7))
     config, args = _deployment(monkeypatch, changes)
     with pytest.raises(ValueError, match=re.escape(missed)):
         modeling_v2_resolve(config, _llm_args("require", **_DSPARK_BATCH, **args))
@@ -1136,6 +1169,14 @@ _SPECIALIZED = {
     "tep8": ("kimi_k31_pro_nvfp4__sm_107__tep8", "ModelingV2KimiK31ProNvfp4Sm107Tep8"),
 }
 _DEFAULT = ("kimi_k31_pro_nvfp4__sm_10x__default", "ModelingV2KimiK31ProNvfp4Sm10xDefault")
+_SM103_NVFP4_TEP = (
+    "kimi_k31_pro_nvfp4__sm_103__tep",
+    "ModelingV2KimiK31ProNvfp4Sm103Tep",
+)
+_SM103_NVFP4_DEP = (
+    "kimi_k31_pro_nvfp4__sm_103__dep",
+    "ModelingV2KimiK31ProNvfp4Sm103Dep",
+)
 # The real role reader; the ``rubin`` fixtures stand a fixed role in for it.
 _SERVER_ROLE = routing.server_role
 # The variable the runtime publishes the server role in.
@@ -1323,15 +1364,19 @@ def _as_loaded(config: ModelConfig, llm_args: TorchLlmArgs) -> ModelConfig:
 
 @pytest.fixture
 def rubin(monkeypatch):
-    """Route as on Rubin, with stand-ins for the four NVFP4 targets (importing one needs its GPU
+    """Route as on Rubin, with stand-ins for the NVFP4 targets (importing one needs its GPU
     kernels), on a generation server."""
     on_gpu(monkeypatch, (10, 7))
-    for directory, name in (*_SPECIALIZED.values(), _DEFAULT):
+    for directory, name in (*_SPECIALIZED.values(), _DEFAULT, _SM103_NVFP4_TEP, _SM103_NVFP4_DEP):
         module = types.ModuleType(f"{_FAMILY}.{directory}.modeling")
         declared = {attr: value for attr, (_, value) in _DECLARED.get(name, {}).items()}
         stand_in = type(name, (), declared)
         for _, decorator in _DECLARED_FEATURES.get(name, []):
             decorator(stand_in)
+        if (directory, name) == _SM103_NVFP4_DEP:
+            stand_in = MoeLoadBalancer.supported(when=lambda f: f.mode in ("static", "online"))(
+                stand_in
+            )
         setattr(module, name, stand_in)
         monkeypatch.setitem(sys.modules, module.__name__, module)
     monkeypatch.setattr(routing, "server_role", lambda: "generation")
@@ -1759,9 +1804,7 @@ _NVFP4_DEFAULT_CASES = {
         "tep8-aggregated",
         {},
         dict(backend="TRTLLM"),
-        (
-            f"the NVFP4 default target: moe_config.backend TRTLLM: {_ON_DEFAULT}, which runs CUTEDSL",
-        ),
+        "sm103_tep",
     ),
     "sm103-nvfp4-kv-cache": (
         SM103,
@@ -1827,12 +1870,247 @@ def test_the_nvfp4_default_target_takes_its_validated_cells_only(
     args = {"backend": "CUTEDSL", "disaggregated": kind != "aggregated", **args_changes}
     if isinstance(expected, str):
         config = _as_loaded(config, _export_args(**args))
-        target = _DEFAULT if expected == "default" else _SPECIALIZED[expected]
-        assert _resolves(config, **args) == target[1]
+        targets = {
+            "default": _DEFAULT,
+            "sm103_tep": _SM103_NVFP4_TEP,
+            "sm103_dep": _SM103_NVFP4_DEP,
+            **_SPECIALIZED,
+        }
+        assert _resolves(config, **args) == targets[expected][1]
         return
     reason = _refused(config, expected[0], **args)
     for named in expected[1:]:
         assert named in reason, (named, reason)
+
+
+_SM103_MODELOPT_CASES = {
+    "tep8-ep8-default-backend": (
+        dict(world_size=8, tp_size=8, moe_tp_size=1, moe_ep_size=8),
+        "dflash2",
+        None,
+        "fp8",
+        "fp8",
+        _SM103_NVFP4_TEP[1],
+    ),
+    "tep8-ep1-dspark-fp4idx": (
+        dict(world_size=8, tp_size=8, moe_tp_size=8, moe_ep_size=1),
+        "dspark",
+        "TRTLLM",
+        "fp4",
+        "fp8",
+        _SM103_NVFP4_TEP[1],
+    ),
+    "tep16-ep1-dspark": (
+        dict(world_size=16, tp_size=16, moe_tp_size=16, moe_ep_size=1),
+        "dspark",
+        "TRTLLM",
+        "fp4",
+        "fp8",
+        _SM103_NVFP4_TEP[1],
+    ),
+    "tep16-ep4-nospec": (
+        dict(world_size=16, tp_size=16, moe_tp_size=4, moe_ep_size=4),
+        None,
+        None,
+        "fp8",
+        "fp8",
+        _SM103_NVFP4_TEP[1],
+    ),
+    "tep32-ep8-dflash2": (
+        dict(world_size=32, tp_size=32, moe_tp_size=4, moe_ep_size=8),
+        "dflash2",
+        "TRTLLM",
+        "fp8",
+        "fp8",
+        _SM103_NVFP4_TEP[1],
+    ),
+    "tep32-ep4-dspark-fp4idx": (
+        dict(world_size=32, tp_size=32, moe_tp_size=8, moe_ep_size=4),
+        "dspark",
+        None,
+        "fp4",
+        "fp8",
+        _SM103_NVFP4_TEP[1],
+    ),
+    "dep8-megamoe-dflash2": (
+        dict(world_size=8, tp_size=8, enable_attention_dp=True),
+        "dflash2",
+        "MEGAMOE_CUTEDSL",
+        "fp8",
+        "fp8",
+        _SM103_NVFP4_DEP[1],
+    ),
+    "dep8-default-dspark-fp4idx": (
+        dict(world_size=8, tp_size=8, enable_attention_dp=True),
+        "dspark",
+        None,
+        "fp4",
+        "fp8",
+        _SM103_NVFP4_DEP[1],
+    ),
+    "dep16-default-backend": (
+        dict(world_size=16, tp_size=16, enable_attention_dp=True),
+        "dflash2",
+        None,
+        "fp8",
+        "fp8",
+        _SM103_NVFP4_DEP[1],
+    ),
+    "dep32-megamoe-dspark": (
+        dict(world_size=32, tp_size=32, enable_attention_dp=True),
+        "dspark",
+        "MEGAMOE_CUTEDSL",
+        "fp4",
+        "fp8",
+        _SM103_NVFP4_DEP[1],
+    ),
+    "tep8-pass1-unset-kv": (
+        dict(world_size=8, tp_size=8, moe_tp_size=1, moe_ep_size=8),
+        None,
+        None,
+        "fp8",
+        None,
+        _SM103_NVFP4_TEP[1],
+    ),
+    "dep16-pass1-unset-kv": (
+        dict(world_size=16, tp_size=16, enable_attention_dp=True),
+        None,
+        None,
+        "fp8",
+        None,
+        _SM103_NVFP4_DEP[1],
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "case", list(_SM103_MODELOPT_CASES.values()), ids=list(_SM103_MODELOPT_CASES)
+)
+def test_modelopt_nvfp4_routes_natively_to_sm103_tep_and_dep(rubin, monkeypatch, tmp_path, case):
+    """Stock ModelOpt NVFP4 on sm_103 routes directly to the SM103 TEP / DEP perf targets across
+    TP8/16/32, DEP8/16/32, DSpark/DFlash2/no-spec, and FP8/FP4 index keys."""
+    mapping_kwargs, spec_kind, backend, idx_dtype, kv_dtype, expected = case
+    on_gpu(monkeypatch, SM103)
+    spec_config = None
+    if spec_kind == "dflash2":
+        spec_config = _dflash2(5)
+    elif spec_kind == "dspark":
+        spec_config = DSparkDecodingConfig(max_draft_len=5, speculative_model=_DUMMY_MODEL)
+    config = _modelopt_config(tmp_path, mapping_kwargs, spec_config=spec_config)
+    kv_cfg = KvCacheConfig() if kv_dtype is None else KvCacheConfig(dtype=kv_dtype)
+    moe_cfg = MoeConfig() if backend is None else MoeConfig(backend=backend)
+    args = TorchLlmArgs(
+        model=_DUMMY_MODEL,
+        modeling_v2="require",
+        kv_cache_config=kv_cfg,
+        sparse_attention_config=DeepSeekSparseAttentionConfig(indexer_k_dtype=idx_dtype),
+        moe_config=moe_cfg,
+    )
+    assert modeling_v2_resolve(config, args).__name__ == expected
+
+
+@pytest.mark.parametrize(
+    "pp, ep, slots, changes, refusal",
+    [
+        (4, 8, None, {}, None),
+        (1, 24, None, {}, None),
+        (1, 20, None, {}, None),
+        (1, 28, None, {}, None),
+        (4, 8, 904, {}, "Zero-EPLB"),
+        (1, 24, 912, {}, "Zero-EPLB"),
+        (1, 20, 900, {"layer_updates_per_iter": 0}, "Zero-EPLB"),
+        (4, 8, 896, {"layer_updates_per_iter": 0}, "Zero-EPLB"),
+        (4, 9, None, {}, "attention DP over 9 ranks"),
+    ],
+)
+def test_sm103_nvfp4_pp_dep_eplb(rubin, monkeypatch, tmp_path, pp, ep, slots, changes, refusal):
+    on_gpu(monkeypatch, SM103)
+    _as_role(monkeypatch, "context" if pp > 1 else "generation")
+    mapping = dict(_dep(ep), world_size=pp * ep, pp_size=pp, moe_ep_size=ep, gpus_per_node=4)
+    config = _modelopt_config(tmp_path, mapping)
+    lb = None
+    if slots is not None:
+        lb = dict(num_slots=slots, **changes)
+        if lb.get("mode", "standard") == "standard":
+            lb.setdefault("layer_updates_per_iter", 1)
+    args = _llm_args(
+        mode="require",
+        indexer_k_dtype="fp8",
+        kv=dict(mamba_ssm_cache_dtype="float32"),
+        cuda_graph_config=None,
+        pipeline_parallel_size=pp,
+        tensor_parallel_size=ep,
+        moe_expert_parallel_size=ep,
+        enable_attention_dp=True,
+        moe_config=MoeConfig(backend="MEGAMOE_CUTEDSL", load_balancer=lb),
+    )
+    if pp > 1:
+        assert args.use_cute_dsl_bf16_gemm
+    if refusal is None:
+        assert modeling_v2_resolve(config, args).__name__ == _SM103_NVFP4_DEP[1]
+    else:
+        with pytest.raises(ValueError, match=refusal):
+            modeling_v2_resolve(config, args)
+
+
+@pytest.mark.parametrize(("ep", "slots"), [(20, 900), (24, 912), (28, 896)])
+def test_modelopt_nvfp4_dep_slot_partition(rubin, monkeypatch, tmp_path, ep, slots):
+    on_gpu(monkeypatch, SM103)
+    cfg = _modelopt_config(tmp_path, dict(_dep(ep), moe_tp_size=1, moe_ep_size=ep))
+    lb = MoeLoadBalancerConfig(num_slots=slots, layer_updates_per_iter=1)
+
+    def resolve(placement, index_dtype="fp8"):
+        cfg.moe_load_balancer = placement
+        args = _export_args(
+            backend="MEGAMOE_CUTEDSL",
+            indexer_k_dtype=index_dtype,
+            moe=dict(load_balancer=placement),
+        )
+        return modeling_v2_resolve(cfg, args).__name__
+
+    assert resolve(None) == _SM103_NVFP4_DEP[1]
+    # Explicit TRTLLM backend is refused on SM103 NVFP4 DEP (always constructs MegaMoE).
+    with pytest.raises(ValueError, match="does not implement explicit moe_config.backend='TRTLLM'"):
+        modeling_v2_resolve(
+            cfg,
+            _export_args(backend="TRTLLM", indexer_k_dtype="fp8"),
+        )
+    # Omitted/default backend and explicit MEGAMOE_CUTEDSL both select SM103 NVFP4 DEP.
+    assert (
+        modeling_v2_resolve(
+            cfg,
+            TorchLlmArgs(
+                model=_DUMMY_MODEL,
+                modeling_v2="require",
+                kv_cache_config=KvCacheConfig(dtype="fp8", mamba_ssm_cache_dtype="float32"),
+                sparse_attention_config=DeepSeekSparseAttentionConfig(indexer_k_dtype="fp8"),
+            ),
+        ).__name__
+        == _SM103_NVFP4_DEP[1]
+    )
+    for invalid in (
+        lb,
+        MoePerLayerDynamicLoadBalancerConfig(num_slots=slots + ep),
+        lb.model_copy(update={"layer_updates_per_iter": 0}),
+        lb.model_copy(update={"initial_global_assignments": {1: list(range(896))}}),
+    ):
+        with pytest.raises(ValueError, match="Zero-EPLB"):
+            resolve(invalid)
+    with pytest.raises(ValueError, match="indexer_k_dtype='fp8'"):
+        resolve(None, "fp4")
+
+
+def test_modelopt_nvfp4_sm103_refuses_explicit_bf16_kv_cache(rubin, monkeypatch, tmp_path):
+    on_gpu(monkeypatch, SM103)
+    config = _modelopt_config(tmp_path, _TEP8, spec_config=None)
+    args = TorchLlmArgs(
+        model=_DUMMY_MODEL,
+        modeling_v2="require",
+        kv_cache_config=KvCacheConfig(dtype="auto"),
+        sparse_attention_config=DeepSeekSparseAttentionConfig(indexer_k_dtype="fp8"),
+    )
+    with pytest.raises(ValueError, match="FP8 KV cache"):
+        modeling_v2_resolve(config, args)
 
 
 # --- the server role ---
@@ -2420,15 +2698,17 @@ _BLACKWELL_ASKS = {
 def test_blackwell_refuses_megamoe_and_adaptive_eplb_naming_sm107_dep16(
     rubin, monkeypatch, tmp_path, capability, case, server
 ):
-    """The NVFP4 export on sm_100 / sm_103 runs no MegaMoE routed experts and no adaptive EPLB: a
-    dep16 server that asks for either, by backend, by a tactic that pins MegaMoE or by the backend
-    adaptive EPLB resolves, is refused naming the sm_107 dep16 target as the one that runs them."""
+    """Adaptive EPLB is SM107 dep16 only; on sm_100 MEGAMOE_CUTEDSL is also refused, while on
+    sm_103 the NVFP4 DEP perf target runs MEGAMOE_CUTEDSL without adaptive EPLB."""
     on_gpu(monkeypatch, capability)
     changes, named = case
     gpu = f"sm_{capability[0]}{capability[1]}"
     config, _ = _export_deployment(monkeypatch, tmp_path, "dep16-generation", {"draft_len": 4})
     args = {"disaggregated": server == "dep16-generation", **changes}
     config = _as_loaded(config, _export_args(**args))
+    if capability == SM103 and changes == dict(backend="MEGAMOE_CUTEDSL"):
+        assert _resolves(config, **args) == _SM103_NVFP4_DEP[1]
+        return
     reason = _refused(config, named.format(gpu=gpu), **args)
     assert _RUBIN_DEP16_ONLY in reason, reason
 

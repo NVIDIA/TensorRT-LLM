@@ -1546,6 +1546,7 @@ def apply_chat_template(
     enable_tokenize: bool = False,
     injected_chat_template_kwargs: Optional[Collection[str]] = None,
     mm_data: Optional[Dict[str, Any]] = None,
+    allow_i32_array: bool = False,
 ) -> (str | List[str] | List[int]):
     """Apply chat template to the conversation.
 
@@ -1624,6 +1625,18 @@ def apply_chat_template(
                                              mm_placeholder_counts)
         else:
             messages = _strip_internal_message_keys(conversation)
+        if allow_i32_array and enable_tokenize:
+            i32_renderer = getattr(tokenizer, "_apply_chat_template_i32", None)
+            if callable(i32_renderer):
+                arr = i32_renderer(
+                    messages,
+                    tools=tools,
+                    tokenize=True,
+                    add_generation_prompt=add_generation_prompt,
+                    **native_kwargs,
+                )
+                if arr is not None:
+                    return arr
         return tokenizer.apply_chat_template(
             messages,
             tools=tools,
@@ -1696,6 +1709,7 @@ async def async_apply_chat_template(
     enable_tokenize: bool = False,
     injected_chat_template_kwargs: Optional[Collection[str]] = None,
     mm_data: Optional[Dict[str, Any]] = None,
+    allow_i32_array: bool = False,
 ) -> (str | List[str] | List[int]):
     """Apply chat template without blocking the event loop."""
     with _time_input_processing("chat_template"):
@@ -1714,6 +1728,7 @@ async def async_apply_chat_template(
             enable_tokenize=enable_tokenize,
             injected_chat_template_kwargs=injected_chat_template_kwargs,
             mm_data=mm_data,
+            allow_i32_array=allow_i32_array,
         )
 
 

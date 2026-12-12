@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
@@ -33,11 +35,20 @@ def set_early_trigger_max_rows(rows: int) -> None:
     _k3_attn_res._EARLY_TRIGGER_MAX_M = rows
 
 
-def set_reg_cap_min_rows(rows: int) -> None:
+def set_reg_cap_min_rows(
+    rows: int,
+    *,
+    min_candidates: Optional[int] = None,
+    max_regs: Optional[int] = None,
+) -> None:
     """Take the register-capped build of the PDL attn_res mixes with five or more candidates from ``rows`` rows on
     (process-wide; 0, the kernel's default, never; ``attn_res.reg_cap``). The cap changes the register allocation
     only, so the same results."""
     _require_cute_dsl("set_reg_cap_min_rows")
+    if max_regs is not None and max_regs > 0:
+        _k3_attn_res.REG_CAP = max_regs
+    if min_candidates is not None and min_candidates >= 2:
+        _k3_attn_res.REG_CAP_MIN_CANDIDATES = min_candidates
     _k3_attn_res.REG_CAP_MIN_TOKENS = rows
 
 
@@ -72,9 +83,18 @@ class K31AttnResRmsnorm(OpWrapper):
         out_weight: torch.Tensor,
         rms_eps: float,
         out_eps: float,
+        *,
+        pre_norm_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return _k3_attn_res.k31_attn_res_rmsnorm(
-            layer, block, res_weight, rms_weight, out_weight, rms_eps, out_eps
+            layer,
+            block,
+            res_weight,
+            rms_weight,
+            out_weight,
+            rms_eps,
+            out_eps,
+            pre_norm_out=pre_norm_out,
         )
 
     def reference(
@@ -98,8 +118,19 @@ class K31AttnResRmsnorm(OpWrapper):
         out_weight: torch.Tensor,
         rms_eps: float,
         out_eps: float,
+        *,
+        pre_norm_out: torch.Tensor | None = None,
     ) -> None:
         _c.check_operands(layer, block, res_weight, rms_weight, out_weight)
+        if pre_norm_out is not None:
+            assert (
+                pre_norm_out.shape == layer.shape
+                and pre_norm_out.dtype == torch.bfloat16
+                and pre_norm_out.device == layer.device
+                and pre_norm_out.stride(1) == 1
+                and pre_norm_out.data_ptr() % 16 == 0
+                and (pre_norm_out.stride(0) * 2) % 16 == 0
+            ), "pre_norm_out must be 16B-aligned row-strided BF16 [M, 7168] on layer device"
 
 
 k31_attn_res_rmsnorm = K31AttnResRmsnorm()

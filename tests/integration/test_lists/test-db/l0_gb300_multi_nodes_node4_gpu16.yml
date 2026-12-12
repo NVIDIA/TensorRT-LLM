@@ -26,5 +26,7 @@ l0_gb300_multi_nodes_node4_gpu16:
   - accuracy/modeling_v2/kimi_k31/kimi_k31_pro_mxfp4__sm_103__dep/test_accuracy.py::TestModelingV2KimiK31ProMxfp4Sm103Dep::test_gsm8k[dep16] TIMEOUT (90)
   - accuracy/modeling_v2/kimi_k31/kimi_k31_pro_mxfp4__sm_103__dep/test_accuracy.py::TestModelingV2KimiK31ProMxfp4Sm103Dep::test_gpqa_diamond[dep16] TIMEOUT (180)
   - accuracy/modeling_v2/kimi_k31/kimi_k31_pro_mxfp4__sm_103__dep/test_accuracy.py::TestModelingV2KimiK31ProMxfp4Sm103Dep::test_gsm8k_dflash2[dep16] TIMEOUT (90)
+  # Kimi K3.1 modeling_v2 sm_103 NVFP4 DEP target (DEP16, DSpark w5): GSM8K (four trays).
+  - accuracy/modeling_v2/kimi_k31/kimi_k31_pro_nvfp4__sm_103__dep/test_accuracy.py::TestModelingV2KimiK31ProNvfp4Sm103Dep::test_gsm8k_dspark_dep16 TIMEOUT (90)
   # Kimi K3.1 modeling_v2 NVFP4 default target (DEP16, DFlash2 w5): GSM8K and acceptance length.
   - accuracy/modeling_v2/kimi_k31/kimi_k31_pro_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2KimiK31ProNvfp4Sm10xDefault::test_gsm8k[dep16] TIMEOUT (90)

@@ -25,13 +25,18 @@ than SMs:
   committed-state TMA boxes. The raw conv inputs stay bf16 (the committed window and replay
   rows land through ``cp.async``; the new tokens are indexed by token, not position, so their
   placement does not wait for the accepted count), q is staged for the new tokens only, the
-  gate warps keep their token's raw gate, beta, dt_bias and A_log in registers (gate of four
+  gate warps keep their token's raw gate, dt_bias and A_log in registers (gate of four
   consecutive channels per lane), the epilogue keeps its output-norm operands in registers, and
   the GEMM3 result reuses the conv-weight words. Kbar and V' go straight into their swizzled
   tiles from the row-per-thread producers.
 * **Registers: 64 per thread** (``min_blocks_per_mp=2``); D1 is read from tensor memory in the
   16-column pieces each consumer needs. The tensor-memory allocation permit is released right
   after the allocation so that the SM's other CTA can allocate.
+The wide DEP24 k5 variant uses two warpgroups. Each warpgroup owns two 32-column K strips of the
+same state tile. The wide BF16 beta path stages aligned pairs in shared memory. Eight warps share the
+new-token and replay work, then each live token gets a warp
+for its output norm. Both variants preserve the order of all reductions.
+
 * **Named barriers: ids <= 4, all compile-time constants** (see ``BAR_WG0``), which SM107 needs
   to co-schedule two CTAs.
 
@@ -81,6 +86,7 @@ TMEM_COLS = 256
 # L2 cache policy of an evict-last load (the 64-bit value ``createpolicy.fractional.L2::evict_last`` makes for the
 # whole line range): the S0 lines then outlive the streaming weight reads of the kernels around this one.
 L2_EVICT_LAST_POLICY = 0x14F0000000000000
+L2_EVICT_FIRST_POLICY = 0x12F0000000000000
 # The 64 KB operand region (floats), used in turn as
 #   P0: the S0 TMA boxes (128 B swizzled rows: four 128 x 32 fp32 boxes),
 #       until S0 is in registers
@@ -113,6 +119,20 @@ BAR_WG0 = 1
 BAR_STORE_LO = 1  # committed-state boxes staged, threads 0..255
 BAR_STORE_HI = 2  # committed-state boxes staged, threads 256..511
 BAR_TMEM_FREE = 3  # last TMEM reads done -> warp 0 frees the columns
+
+
+@dsl_user_op
+def _cp_async_4(smem_addr, gmem_addr, *, loc=None, ip=None):
+    st_asm(
+        "cp.async.ca.shared.global [$0], [$1], 4;",
+        "r,l",
+        [
+            cutlass.Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Int64(gmem_addr).ir_value(loc=loc, ip=ip),
+        ],
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op
@@ -190,6 +210,88 @@ def _st_shared_b32x2(addr, a, b):
     )
 
 
+def _st_global_u8(addr, value):
+    st_asm(
+        "st.global.u8 [$0], $1;",
+        "l,r",
+        [Int64(addr).ir_value(), cutlass.Int32(value).ir_value()],
+    )
+
+
+@dsl_user_op
+def _absmax_bf16x2(a, b, *, loc=None, ip=None):
+    """``max.xorsign.abs.bf16x2``: the |x| max of the MXFP8 quantizer (``mxfp8_lowm_gemm``)."""
+    return cutlass.Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [cutlass.Int32(a).ir_value(loc=loc, ip=ip), cutlass.Int32(b).ir_value(loc=loc, ip=ip)],
+            "max.xorsign.abs.bf16x2 $0, $1, $2;",
+            "=r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _selp_b32(cond, a, b, *, loc=None, ip=None):
+    """32-bit ``a if cond != 0 else b``."""
+    return cutlass.Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [cutlass.Int32(x).ir_value(loc=loc, ip=ip) for x in (cond, a, b)],
+            "{\n.reg .pred p;\nsetp.ne.u32 p, $1, 0;\nselp.b32 $0, $2, $3, p;\n}",
+            "=r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+def _mx_sf_offset(row, i_hv, i, sf_blocks):
+    """Scale byte of row ``row``, 32-element group ``4 i_hv + i`` in the mid-M MXFP8 GEMM's
+    ``[K/128][sf_blocks][512 B]`` layout (``mxfp8_lowm_gemm.Mxfp8MidQuantKernel``)."""
+    rr = row & 127
+    return (i_hv * sf_blocks + (row >> 7)) * 512 + (rr & 31) * 16 + (rr >> 5) * 4 + i
+
+
+def _mx_mid_store(q_ptr, s_ptr, ys, row, i_hv, lane, sf_blocks, row_bytes):
+    """The mid-M MXFP8 GEMM's activation of one (row, head) of the BF16 output on one warp:
+    ``ys[i]`` (FP32, a BF16 value widened) is column ``128 i_hv + 32 i + lane``, so group ``i`` is
+    the warp's ``ys[i]``. ``Mxfp8MidQuantKernel`` takes the |x| max of a group's even and of its odd
+    elements (``max.xorsign.abs.bf16x2`` on packed pairs) and then ``_ue8m0_of_amax`` of the pair:
+    here the butterfly over lane offsets 16, 8, 4, 2 keeps the parities apart (the max is order-free)
+    and offset 1 brings the other one; the scale, the multiplier and the E4M3 conversion are the
+    quantizer's own instructions on the same BF16 value. Every lane stores its code byte and the
+    group's scale byte (one address, one value). Plain Python inlined at trace time."""
+    from ..gemm.mxfp8_lowm_gemm import _bf16x2_inv_scale, _quant_bf16x8_to_e4m3, _ue8m0_of_amax
+
+    odd = lane & cutlass.Int32(1)
+    q_row = q_ptr + Int64(row) * row_bytes + Int64(i_hv * 128 + lane)
+    for i in range(4):
+        b32 = ys[i].bitcast(cutlass.Int32)
+        word = b32 | ((b32 >> 16) & cutlass.Int32(0xFFFF))
+        m = word
+        for offset in [16, 8, 4, 2]:
+            m = _absmax_bf16x2(
+                m, cute.arch.shuffle_sync_bfly(m, offset=offset, mask=-1, mask_and_clamp=31)
+            )
+        other = cute.arch.shuffle_sync_bfly(m, offset=1, mask=-1, mask_and_clamp=31)
+        even_max = _selp_b32(odd, other, m)
+        odd_max = _selp_b32(odd, m, other)
+        packed = (even_max & cutlass.Int32(0xFFFF)) | (odd_max & cutlass.Int32(-65536))
+        e_a = _ue8m0_of_amax(packed)
+        p0, _ = _quant_bf16x8_to_e4m3(word, word, word, word, _bf16x2_inv_scale(e_a))
+        _st_global_u8(q_row + Int64(32 * i), p0 & cutlass.Int32(0xFF))
+        _st_global_u8(s_ptr + Int64(_mx_sf_offset(row, i_hv, i, sf_blocks)), e_a)
+
+
 def _load_new_token_qkv(
     x_q, x_k, x_v, tok_row, hk_off, hv_off, k4, r_new, use_flat_layout, i_h, i_hv
 ):
@@ -202,6 +304,47 @@ def _load_new_token_qkv(
         ld_row4(x_q, (0, tok_row, i_h, k4), r_new, 0)
         ld_row4(x_k, (0, tok_row, i_h, k4), r_new, 4)
         ld_row4(x_v, (0, tok_row, i_hv, k4), r_new, 8)
+
+
+@dsl_user_op
+def _store_state_f32x8(addr: Int64, values, *, loc=None, ip=None):
+    """Store one aligned 32-byte sector of committed FP32 state."""
+    st_asm(
+        "st.global.L1::no_allocate.v8.b32 [$0], {$1, $2, $3, $4, $5, $6, $7, $8};",
+        "l,f,f,f,f,f,f,f,f",
+        [Int64(addr).ir_value(loc=loc, ip=ip)]
+        + [values[i].ir_value(loc=loc, ip=ip) for i in range(8)],
+        loc=loc,
+        ip=ip,
+    )
+
+
+@cute.jit
+def _commit_state_half(
+    state,
+    slot,
+    head,
+    flat_head,
+    value_row,
+    warpgroup,
+    atom,
+    tile,
+    fragment,
+    half: cutlass.Constexpr[int],
+    flat: cutlass.Constexpr[bool],
+):
+    """Drain two 32-column strips after their producing MMA has completed."""
+    for strip in cutlass.range_constexpr(2 * half, 2 * half + 2):
+        if warpgroup == strip % 2:
+            for group in cutlass.range_constexpr(4):
+                cute.copy(atom, tile[(None, None, None, 4 * strip + group)], fragment)
+                cute.arch.fence_view_async_tmem_load()
+                col = 32 * strip + 8 * group
+                if cutlass.const_expr(flat):
+                    ptr = gaddr(state, (flat_head, value_row, col))
+                else:
+                    ptr = gaddr(state, (slot, head, value_row, col))
+                _store_state_f32x8(ptr, [fragment[i] for i in range(8)])
 
 
 @cute.kernel
@@ -247,6 +390,9 @@ def kda_decode_mtp_2cta_kernel(
     box_layout: cute.ComposedLayout,
     tma_atom_t: cute.CopyAtom,
     mT_tma: cute.Tensor,
+    mx_q_ptr: cutlass.Int64,
+    mx_s_ptr: cutlass.Int64,
+    mx_rows: cutlass.Int32,
     scale: cutlass.Constexpr[float],
     HV: cutlass.Constexpr[int],
     K: cutlass.Constexpr[int],
@@ -259,6 +405,13 @@ def kda_decode_mtp_2cta_kernel(
     PDL: cutlass.Constexpr[bool] = False,
     EARLY_TRIGGER: cutlass.Constexpr[bool] = False,
     S0_EVICT_LAST: cutlass.Constexpr[bool] = False,
+    ACCEPTED_REPLAY_ONLY: cutlass.Constexpr[bool] = False,
+    MX_OUT: cutlass.Constexpr[bool] = False,
+    MX_SF_BLOCKS: cutlass.Constexpr[int] = 1,
+    CTA_THREADS: cutlass.Constexpr[int] = NUM_THREADS,
+    ASYNC_BETA_PAIRS: cutlass.Constexpr[bool] = False,
+    S0_EVICT_FIRST: cutlass.Constexpr[bool] = False,
+    PIPELINED_STATE_STORE: cutlass.Constexpr[bool] = False,
 ):
     """See the module docstring. Grid ``(HV, N, 1)``, one (head, request) tile per CTA.
 
@@ -267,6 +420,22 @@ def kda_decode_mtp_2cta_kernel(
     (slot, accepted count, S0, replay entries, conv windows, weights) before it.
     ``EARLY_TRIGGER`` (with ``PDL``): release the dependent grid right after the wait.
     ``S0_EVICT_LAST``: the S0 TMA loads carry an L2 evict-last cache policy (same bits)."""
+    num_warpgroups = CTA_THREADS // 128
+    assert CTA_THREADS in (256, 512)
+    assert not PIPELINED_STATE_STORE or CTA_THREADS == 256
+    if cutlass.const_expr(CTA_THREADS == 256):
+        # These TF32 operands already have their mathematical signs. The issuer
+        # can form instruction descriptors with both input-negation bits constant.
+        tiled_mma1.set(tcgen05.Field.NEGATE_A, False)
+        tiled_mma1.set(tcgen05.Field.NEGATE_B, False)
+        tiled_mma1k.set(tcgen05.Field.NEGATE_A, False)
+        tiled_mma1k.set(tcgen05.Field.NEGATE_B, False)
+        tiled_mma2q.set(tcgen05.Field.NEGATE_A, False)
+        tiled_mma2q.set(tcgen05.Field.NEGATE_B, False)
+        tiled_mma2h.set(tcgen05.Field.NEGATE_A, False)
+        tiled_mma2h.set(tcgen05.Field.NEGATE_B, False)
+        tiled_mma3.set(tcgen05.Field.NEGATE_A, False)
+        tiled_mma3.set(tcgen05.Field.NEGATE_B, False)
     tidx, _, _ = cute.arch.thread_idx()
     in_warp_tid = tidx % 32
     warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
@@ -283,11 +452,11 @@ def kda_decode_mtp_2cta_kernel(
     NEW_TOK = 1 + NUM_SPEC
     NUM_OLD = KERNEL_WIDTH - 1 + NUM_SPEC  # committed window + replay rows of the raw staging
     vec_size = TILE_K // 32
-    REPLAY_WARP0 = NUM_THREADS // 64
-    TMA_WARP = NUM_THREADS // 32 - 1
+    REPLAY_WARP0 = 0 if CTA_THREADS == 256 else 8
+    TMA_WARP = CTA_THREADS // 32 - 1
     assert NUM_SPEC <= 7 and t_max <= T_PAD
-    assert NEW_TOK <= REPLAY_WARP0 and REPLAY_WARP0 + NUM_SPEC <= TMA_WARP
-    assert K == 128 and V == 128 and KERNEL_WIDTH == 4 and NUM_THREADS == 512
+    assert NEW_TOK <= 8 and REPLAY_WARP0 + NUM_SPEC <= TMA_WARP
+    assert K == 128 and V == 128 and KERNEL_WIDTH == 4
     STATE_DTYPE = h0.element_type
     assert STATE_DTYPE == cutlass.Float32, "fp32 recurrent state"
     BOX_COLS = 128 // (STATE_DTYPE.width // 8)  # state columns per 128 B swizzled box row
@@ -299,6 +468,10 @@ def kda_decode_mtp_2cta_kernel(
     conv_weight_elems = 2 * KERNEL_WIDTH * K + KERNEL_WIDTH * V
 
     smem = cutlass.utils.SmemAllocator()
+    if cutlass.const_expr(ASYNC_BETA_PAIRS):
+        # A four-byte async copy stages read-only new-token beta for this head and its aligned
+        # neighbor. Only this head's BF16 value is consumed after the placement barrier.
+        s_beta_pairs = smem.allocate_tensor(cutlass.BFloat16, cute.make_layout((2 * NEW_TOK,)), 16)
     sQn = smem.allocate_tensor(cutlass.Float32, cute.make_layout((NEW_TOK * K,)), 16)
     sK = smem.allocate_tensor(cutlass.Float32, cute.make_layout((t_max, K), stride=(K, 1)), 16)
     sG = smem.allocate_tensor(cutlass.Float32, cute.make_layout((t_max, K), stride=(K, 1)), 16)
@@ -363,7 +536,14 @@ def kda_decode_mtp_2cta_kernel(
         ld_row4(w_q, (hk_off + ch, 0), r_w, 0)
     if quad == 1:
         ld_row4(w_k, (hk_off + ch, 0), r_w, 0)
-    if quad == 2:
+    if cutlass.const_expr(CTA_THREADS == 256):
+        if quad == 0:
+            r_wv = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Int32)
+            ld_row4(w_v, (hv_off + ch, 0), r_wv, 0)
+            wv = unpack4(w_v.element_type, r_wv, 0)
+            for w in cutlass.range_constexpr(KERNEL_WIDTH):
+                sConvW[v_weight_base + w * K + ch] = wv[w]
+    elif quad == 2:
         ld_row4(w_v, (hv_off + ch, 0), r_w, 0)
     # gate warps (REPLAY_WARP0 + j): this lane's dt_bias channels [4 l, 4 l + 4) and A_log
     j_gate = warp_idx - REPLAY_WARP0
@@ -393,7 +573,15 @@ def kda_decode_mtp_2cta_kernel(
             )
         if (warp_idx >= REPLAY_WARP0) & (j_gate < NEW_TOK):
             ld_row4(g, (0, tok_row_g, i_hv, k4), r_gate, 0)
-            r_gb[0] = cutlass.Float32(beta[0, tok_row_g, i_hv])
+            if cutlass.const_expr(ASYNC_BETA_PAIRS):
+                if in_warp_tid == 0:
+                    _cp_async_4(
+                        saddr(s_beta_pairs, 2 * j_gate),
+                        gaddr(beta, (0, tok_row_g, i_hv & -2)),
+                    )
+                    _cp_async_commit()
+            else:
+                r_gb[0] = cutlass.Float32(beta[0, tok_row_g, i_hv])
     # The TMA warp, the first to use an mbarrier, initializes them; every other warp first touches
     # one after the placement barrier.
     if warp_idx == TMA_WARP:
@@ -407,16 +595,25 @@ def kda_decode_mtp_2cta_kernel(
         cute.arch.mbarrier_init_fence()
         cute.arch.fence_view_async_shared()
     slot = Int64(slot32)
+    commit_len = (
+        num_accepted_tokens[slot] if cutlass.const_expr(ACCEPTED_REPLAY_ONLY) else cutlass.Int32(0)
+    )
     h0_idx = slot * HV + i_hv
     # byte step between consecutive window positions (mode 2) of the conv states
     cs_step = [cute.crd2idx((0, 0, 1), t.layout) * 2 for t in (cs_q, cs_k, cs_v)]
     rep = warp_idx - REPLAY_WARP0
     r_rep = cute.make_rmem_tensor(cute.make_layout((2 * 4,)), cutlass.Int32)
     r_repb = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Float32)
-    if (warp_idx >= REPLAY_WARP0) & (rep < NUM_SPEC):
+    load_replay = (warp_idx >= REPLAY_WARP0) & (rep < NUM_SPEC)
+    if cutlass.const_expr(ACCEPTED_REPLAY_ONLY):
+        load_replay = load_replay & (rep < commit_len)
+    if load_replay:
         ld_row4(k_cache, (slot, rep, hk_off + k4), r_rep, 0)
         ld_row4(v_cache, (slot, rep, hv_off + k4), r_rep, 4)
-        r_repb[0] = cutlass.Float32(beta_cache[slot, rep, i_hv])
+        # Keep replay beta_cache scalar per head: neighboring heads live in independent CTAs that
+        # overwrite their own beta_cache[slot, p, i_hv] slot without inter-CTA ordering.
+        if cutlass.const_expr(not PIPELINED_STATE_STORE):
+            r_repb[0] = cutlass.Float32(beta_cache[slot, rep, i_hv])
         # every pending entry lands in its row; rows from the accepted count on are overwritten
         # by the new tokens' precompute before they are read
         _cp_async_16(saddr(sG, rep * K + k4), gaddr(g_cache, (slot, rep, hk_off + k4)))
@@ -435,7 +632,8 @@ def kda_decode_mtp_2cta_kernel(
             _cp_async_8(saddr(sXrk, w * K + k4), wk_base + w * cs_step[1])
             _cp_async_8(saddr(sXrv, w * V + k4), wv_base + w * cs_step[2])
         _cp_async_commit()
-    commit_len = num_accepted_tokens[slot]
+    if cutlass.const_expr(not ACCEPTED_REPLAY_ONLY):
+        commit_len = num_accepted_tokens[slot]
     # S0 into the region's boxes (consumed right after the precompute)
     if warp_idx == TMA_WARP:
         with cute.arch.elect_one():
@@ -460,13 +658,15 @@ def kda_decode_mtp_2cta_kernel(
             cute.group_modes(gS_h, 0, 2),
         )
         if warp_idx == TMA_WARP:
-            if cutlass.const_expr(S0_EVICT_LAST):
+            if cutlass.const_expr(S0_EVICT_LAST or S0_EVICT_FIRST):
                 cute.copy(
                     tma_atom_l,
                     tGl_h,
                     tSl_h,
                     tma_bar_ptr=mbar_ld,
-                    cache_policy=Int64(L2_EVICT_LAST_POLICY),
+                    cache_policy=Int64(
+                        L2_EVICT_FIRST_POLICY if S0_EVICT_FIRST else L2_EVICT_LAST_POLICY
+                    ),
                 )
             else:
                 cute.copy(tma_atom_l, tGl_h, tSl_h, tma_bar_ptr=mbar_ld)
@@ -490,7 +690,15 @@ def kda_decode_mtp_2cta_kernel(
             )
         if (warp_idx >= REPLAY_WARP0) & (j_gate < NEW_TOK):
             ld_row4(g, (0, tok_row_g, i_hv, k4), r_gate, 0)
-            r_gb[0] = cutlass.Float32(beta[0, tok_row_g, i_hv])
+            if cutlass.const_expr(ASYNC_BETA_PAIRS):
+                if in_warp_tid == 0:
+                    _cp_async_4(
+                        saddr(s_beta_pairs, 2 * j_gate),
+                        gaddr(beta, (0, tok_row_g, i_hv & -2)),
+                    )
+                    _cp_async_commit()
+            else:
+                r_gb[0] = cutlass.Float32(beta[0, tok_row_g, i_hv])
     if warp_idx == 0:
         cute.arch.alloc_tmem(TMEM_COLS, tmem_holder)
         # the SM's other CTA allocates its 256 columns as soon as we hold ours
@@ -511,9 +719,16 @@ def kda_decode_mtp_2cta_kernel(
     if (warp_idx >= REPLAY_WARP0) & (rep < commit_len):
         st_shared_f32x4(saddr(sK, rep * K + k4), *unpack4(K_CACHE_DTYPE, r_rep, 0))
         st_shared_f32x4(saddr(sVall, rep * V + k4), *unpack4(V_CACHE_DTYPE, r_rep, 4))
-        if in_warp_tid == 0:
-            sBeta[rep] = r_repb[0]
-    if ((warp_idx >= REPLAY_WARP0) & (rep < NUM_SPEC)) | (warp_idx == TMA_WARP):
+        if cutlass.const_expr(not PIPELINED_STATE_STORE):
+            if in_warp_tid == 0:
+                sBeta[rep] = r_repb[0]
+    if cutlass.const_expr(PIPELINED_STATE_STORE):
+        # One free warp stages the accepted scalars while the token warps place their vectors.
+        if (warp_idx == NEW_TOK) & (in_warp_tid < commit_len):
+            sBeta[in_warp_tid] = cutlass.Float32(beta_cache[slot, in_warp_tid, i_hv])
+    if cutlass.const_expr(ASYNC_BETA_PAIRS):
+        _cp_async_wait_all()
+    elif ((warp_idx >= REPLAY_WARP0) & (rep < NUM_SPEC)) | (warp_idx == TMA_WARP):
         _cp_async_wait_all()
     if tidx < K:
         for _z in cutlass.range(T_loop, t_max, 1):
@@ -530,7 +745,7 @@ def kda_decode_mtp_2cta_kernel(
     # ---- precompute (v2's arithmetic; raw rows read as bf16 from the split staging)
     half = NUM_THREADS // 64
     role = warp_idx // half
-    j = warp_idx % half
+    j = warp_idx if cutlass.const_expr(CTA_THREADS == 256) else warp_idx % half
     if j < NEW_TOK:
         t = commit_len + j
         # raw row of tap w of token j: j + w - 3 >= 0 -> new token row, else window / replay row
@@ -540,7 +755,7 @@ def kda_decode_mtp_2cta_kernel(
             old_row = commit_len + j + w
             is_new = cutlass.Int32(r_new_idx >= 0)
             x_row.append(old_row + is_new * (NUM_OLD + r_new_idx - old_row))
-        if role == 0:
+        if (role == 0) | cutlass.const_expr(CTA_THREADS == 256):
             for i in cutlass.range(vec_size, unroll_full=True):
                 k_idx = i * 32 + in_warp_tid
                 r_conv_0 = cutlass.Float32(0.0)
@@ -579,7 +794,7 @@ def kda_decode_mtp_2cta_kernel(
                 k_idx = i * 32 + in_warp_tid
                 sQn[j * K + k_idx] = r_q[i] * rnorm_q_scaled
                 sK[t, k_idx] = r_k[i] * rnorm_k
-        else:
+        if (role != 0) | cutlass.const_expr(CTA_THREADS == 256):
             # gate of channels [4 l, 4 l + 4) from this warp's registers (v2's per-channel math)
             r_exp_A = cute.math.exp(r_gb[1], fastmath=True)
             g_raw = unpack4(g.element_type, r_gate, 0)
@@ -594,8 +809,12 @@ def kda_decode_mtp_2cta_kernel(
                 )
                 gates.append(lower_bound * sigmoid_val)
             st_shared_f32x4(saddr(sG, t * K + k4), *gates)
+            if cutlass.const_expr(ASYNC_BETA_PAIRS):
+                raw_beta = cutlass.Float32(s_beta_pairs[2 * j_gate + (i_hv & 1)])
+            else:
+                raw_beta = r_gb[0]
             r_beta_t = cute.arch.rcp_approx(
-                cutlass.Float32(1.0) + cute.math.exp(-r_gb[0], fastmath=True)
+                cutlass.Float32(1.0) + cute.math.exp(-raw_beta, fastmath=True)
             )
             if in_warp_tid == 0:
                 sBeta[t] = r_beta_t
@@ -669,17 +888,19 @@ def kda_decode_mtp_2cta_kernel(
     #      also publishes the precompute
     v_row = wg_tidx
     vx = 4 * (wg_tidx % 8)
-    r_state = cute.make_rmem_tensor(cute.make_layout((32,)), cutlass.Float32)
+    r_state = cute.make_rmem_tensor(cute.make_layout((128 // num_warpgroups,)), cutlass.Float32)
     cute.arch.mbarrier_wait(mbar_ld, 0)
-    for c in cutlass.range(8, unroll_full=True):
-        off_l = wg * (V * 32) + 32 * wg_tidx + ((4 * c) ^ vx)
-        for i in cutlass.range(4, unroll_full=True):
-            r_state[4 * c + i] = sBoxf[off_l + i]
+    # A warpgroup covers all V rows and owns one or two 32-column strips of K.
+    for strip in cutlass.range_constexpr(4 // num_warpgroups):
+        for c in cutlass.range(8, unroll_full=True):
+            off_l = (wg + num_warpgroups * strip) * (V * 32) + 32 * wg_tidx + ((4 * c) ^ vx)
+            for i in cutlass.range(4, unroll_full=True):
+                r_state[32 * strip + 4 * c + i] = sBoxf[off_l + i]
     for jj in cutlass.range_constexpr(4):
-        if wg == jj:
+        if wg == jj % num_warpgroups:
             for c in cutlass.range_constexpr(4):
                 for i in cutlass.range_constexpr(8):
-                    r8[i] = round_tf32(r_state[8 * c + i])
+                    r8[i] = round_tf32(r_state[(jj // num_warpgroups) * 32 + 8 * c + i])
                 cute.copy(st8, r8, tX_st8[(None, None, None, 4 * jj + c)])
     cute.arch.fence_view_async_tmem_store()
     cute.arch.barrier()
@@ -705,9 +926,11 @@ def kda_decode_mtp_2cta_kernel(
     a3_base = ka * (4 * T_PAD * 32)
     b3_base = ka * (T_PAD * 32)
     b1k_base = ka * (T_PAD * 32)
-    r_b1 = cute.make_rmem_tensor(cute.make_layout((3 * (T_PAD // 4),)), cutlass.Float32)
+    r_b1 = cute.make_rmem_tensor(
+        cute.make_layout((3 * (T_PAD // num_warpgroups),)), cutlass.Float32
+    )
     for t in cutlass.range(T_PAD, unroll_full=True):
-        if quarter == t % 4:
+        if quarter == t % num_warpgroups:
             kt_hi = cutlass.Float32(0.0)
             kt_lo = cutlass.Float32(0.0)
             qt_r = cutlass.Float32(0.0)
@@ -745,9 +968,9 @@ def kda_decode_mtp_2cta_kernel(
             sA3f[a3_base + 32 * (2 * T_PAD + t) + xc] = qf_lo
             sB3hif[b3_base + 32 * t + xc] = kb_hi
             sB3lof[b3_base + 32 * t + xc] = kb_lo
-            r_b1[3 * (t // 4)] = kt_hi
-            r_b1[3 * (t // 4) + 1] = qt_r
-            r_b1[3 * (t // 4) + 2] = kt_lo
+            r_b1[3 * (t // num_warpgroups)] = kt_hi
+            r_b1[3 * (t // num_warpgroups) + 1] = qt_r
+            r_b1[3 * (t // num_warpgroups) + 2] = kt_lo
     cute.arch.fence_view_async_shared()
     tcgen05_fence_before_thread_sync()
     cute.arch.barrier()
@@ -795,12 +1018,12 @@ def kda_decode_mtp_2cta_kernel(
             cute.arch.barrier(barrier_id=BAR_WG0 + jj, number_of_threads=128)
     tcgen05_fence_after_thread_sync()
     for t in cutlass.range(T_PAD, unroll_full=True):
-        if quarter == t % 4:
+        if quarter == t % num_warpgroups:
             xc = kc ^ (4 * (t % 8))
-            sB1f[b1_base + 32 * t + xc] = r_b1[3 * (t // 4)]
-            sB1kf[b1k_base + 32 * t + xc] = r_b1[3 * (t // 4)]
-            sB1f[b1_base + 32 * (T_PAD + t) + xc] = r_b1[3 * (t // 4) + 1]
-            sB1f[b1_base + 32 * (2 * T_PAD + t) + xc] = r_b1[3 * (t // 4) + 2]
+            sB1f[b1_base + 32 * t + xc] = r_b1[3 * (t // num_warpgroups)]
+            sB1kf[b1k_base + 32 * t + xc] = r_b1[3 * (t // num_warpgroups)]
+            sB1f[b1_base + 32 * (T_PAD + t) + xc] = r_b1[3 * (t // num_warpgroups) + 1]
+            sB1f[b1_base + 32 * (2 * T_PAD + t) + xc] = r_b1[3 * (t // num_warpgroups) + 2]
     ld3 = cute.make_copy_atom(
         tcgen05.Ld16x128bOp(tcgen05.Repetition(T_PAD * 32 // 128)), cutlass.Float32
     )
@@ -854,9 +1077,10 @@ def kda_decode_mtp_2cta_kernel(
         r_zero[i] = cutlass.Float32(0.0)
     if wg == 0:
         cute.copy(st16, r_zero, tD4_st)
-    if (tidx >= 128) & (tidx < 128 + T_PAD * T_PAD):
-        t4 = (tidx - 128) // T_PAD
-        s4 = (tidx - 128) % T_PAD
+    coef_start = 0 if CTA_THREADS == 256 else 128
+    if (tidx >= coef_start) & (tidx < coef_start + T_PAD * T_PAD):
+        t4 = (tidx - coef_start) // T_PAD
+        s4 = (tidx - coef_start) % T_PAD
         bc = cutlass.Float32(0.0)
         if (t4 < T_loop) & (s4 <= t4):
             bc = sLB[T_PAD + t4, s4] + sLB[2 * T_PAD + t4, s4]
@@ -888,6 +1112,12 @@ def kda_decode_mtp_2cta_kernel(
     o_b2 = swz64_k16(kq, 4 * quarter)
     st_shared_f32x4(sB2hi_row + 4 * o_b2, *kb_his)
     st_shared_f32x4(sB2lo_row + 4 * o_b2, *[kb_vals[i] - kb_his[i] for i in range(4)])
+    if cutlass.const_expr(CTA_THREADS == 256):
+        # Columns 8..15 are beyond every supported accepted count.
+        upper_b2 = swz64_k16(kq, 4 * quarter + 8)
+        zero = cutlass.Float32(0.0)
+        st_shared_f32x4(sB2hi_row + 4 * upper_b2, zero, zero, zero, zero)
+        st_shared_f32x4(sB2lo_row + 4 * upper_b2, zero, zero, zero, zero)
     if (warp_idx >= 1) & (warp_idx <= NUM_SPEC):
         p = warp_idx - 1
         t_c = commit_len + 1 + p
@@ -922,11 +1152,11 @@ def kda_decode_mtp_2cta_kernel(
     cute.arch.mbarrier_wait(mbar1a, 0)
     tcgen05_fence_after_thread_sync()
     for jj in cutlass.range_constexpr(4):
-        if wg == jj:
+        if wg == jj % num_warpgroups:
             for c in cutlass.range_constexpr(4):
                 for i in cutlass.range_constexpr(8):
-                    s_hi = round_tf32(r_state[8 * c + i])
-                    r8[i] = r_state[8 * c + i] - s_hi
+                    s_hi = round_tf32(r_state[(jj // num_warpgroups) * 32 + 8 * c + i])
+                    r8[i] = r_state[(jj // num_warpgroups) * 32 + 8 * c + i] - s_hi
                 cute.copy(st8, r8, tX_st8[(None, None, None, 4 * jj + c)])
     cute.arch.fence_view_async_tmem_store()
     cute.arch.fence_view_async_shared()
@@ -949,10 +1179,12 @@ def kda_decode_mtp_2cta_kernel(
     cute.arch.mbarrier_wait(mbar1, 0)
     tcgen05_fence_after_thread_sync()
     for jj in cutlass.range_constexpr(4):
-        if wg == jj:
+        if wg == jj % num_warpgroups:
             for c in cutlass.range_constexpr(4):
                 for i in cutlass.range_constexpr(8):
-                    r8[i] = r_state[8 * c + i] * sEc[jj * 32 + 8 * c + i]
+                    r8[i] = (
+                        r_state[(jj // num_warpgroups) * 32 + 8 * c + i] * sEc[jj * 32 + 8 * c + i]
+                    )
                 cute.copy(st8, r8, tX_st8[(None, None, None, 4 * jj + c)])
     cute.arch.fence_view_async_tmem_store()
     # ---- warpgroup 0: V' by forward substitution (row v per thread) straight into the A2 tiles
@@ -1107,10 +1339,15 @@ def kda_decode_mtp_2cta_kernel(
         with cute.arch.elect_one():
             tcgen05.commit(mbar2b)
     # output-gate operand of the epilogue (warps 2, 3 of each warpgroup: one token each)
-    token_idx = (warp_idx // 4) * 2 + (warp_idx % 4 - 2)
+    if cutlass.const_expr(CTA_THREADS == 256):
+        token_idx = warp_idx
+        norm_warp = token_idx < NEW_TOK
+    else:
+        token_idx = (warp_idx // 4) * 2 + (warp_idx % 4 - 2)
+        norm_warp = ((warp_idx % 4) // 2 == 1) & (token_idx < NEW_TOK)
     r_og = cute.make_rmem_tensor(cute.make_layout((V // 32,)), cutlass.Float32)
     r_ow = cute.make_rmem_tensor(cute.make_layout((V // 32,)), cutlass.Float32)
-    if ((warp_idx % 4) // 2 == 1) & (token_idx < NEW_TOK):
+    if norm_warp:
         for i in cutlass.range(V // 32, unroll_full=True):
             r_og[i] = cutlass.Float32(
                 onorm_g[0, i_n * NEW_TOK + token_idx, i_hv, i * 32 + in_warp_tid]
@@ -1120,54 +1357,76 @@ def kda_decode_mtp_2cta_kernel(
     #      warpgroup wg reads column t of both for its tokens wg and wg + 4 (lane = row v)
     cute.arch.mbarrier_wait(mbar2, 0)
     tcgen05_fence_after_thread_sync()
+    if cutlass.const_expr(PIPELINED_STATE_STORE):
+        _commit_state_half(h0, slot, i_hv, h0_idx, v_row, wg, ld8, tX_ld8, r8, 0, USE_FLAT_LAYOUT)
     lane_hi = (warp_idx % 4) << 21
     d4_col = cutlass.Int32(tD4.iterator.toint()) + lane_hi
     d1q_col = cutlass.Int32(tD1.iterator.toint()) + lane_hi + T_PAD
-    for jw in cutlass.range_constexpr((NEW_TOK + 3) // 4):
-        j_out = wg + 4 * jw
+    for jw in cutlass.range_constexpr((NEW_TOK + num_warpgroups - 1) // num_warpgroups):
+        j_out = wg + num_warpgroups * jw
         if j_out < NEW_TOK:
             t_col = commit_len + j_out
             o_q = _tmem_ld_x1(d1q_col + t_col)
             o_d = _tmem_ld_x1(d4_col + t_col)
             cute.arch.fence_view_async_tmem_load()
             sVall[j_out * V + v_row] = cutlass.Float32(cutlass.BFloat16(o_q + o_d))
-    cute.arch.barrier()
-    # ---- committed state: warpgroup wg stages columns [32 wg, +32) into box wg of the region
+    # Direct state stores use TMEM and global memory. The deallocation barrier below
+    # publishes the output rows in sVall before the normalization warps read them.
+    if cutlass.const_expr(not PIPELINED_STATE_STORE):
+        cute.arch.barrier()
+    # ---- committed state: PIPELINED_STATE_STORE writes the second half directly to global memory;
+    #      otherwise warpgroup wg stages columns [32 wg, +32) into box wg of the region
     #      (free once GEMM2 is done), then one thread per half issues the TMA stores (v2)
     cute.arch.mbarrier_wait(mbar2b, 0)
     tcgen05_fence_after_thread_sync()
-    for jj in cutlass.range_constexpr(4):
-        if wg == jj:
-            for cc in cutlass.range_constexpr(4):
-                cute.copy(ld8, tX_ld8[(None, None, None, 4 * jj + cc)], r8)
-                cute.arch.fence_view_async_tmem_load()
-                for h in cutlass.range_constexpr(2):
-                    c = 2 * cc + h
-                    off_b = jj * (V * 32) + 32 * wg_tidx + ((4 * c) ^ vx)
-                    for i in cutlass.range_constexpr(4):
-                        sBoxf[off_b + i] = r8[4 * h + i]
-    tcgen05_fence_before_thread_sync()
-    if warp_idx > 0:
-        cute.arch.barrier_arrive(barrier_id=BAR_TMEM_FREE, number_of_threads=NUM_THREADS)
-    cute.arch.fence_view_async_shared()
-    if wg < 2:
-        cute.arch.barrier(barrier_id=BAR_STORE_LO, number_of_threads=256)
-        if tidx == 0:
-            for sl in cutlass.range_constexpr(NUM_SLABS // 2):
-                cute.copy(tma_atom_t, tS_list[sl], tG_list[sl])
-            cute.arch.cp_async_bulk_commit_group()
+    if cutlass.const_expr(PIPELINED_STATE_STORE):
+        _commit_state_half(h0, slot, i_hv, h0_idx, v_row, wg, ld8, tX_ld8, r8, 1, USE_FLAT_LAYOUT)
     else:
-        cute.arch.barrier(barrier_id=BAR_STORE_HI, number_of_threads=256)
-        if tidx == 256:
-            for sl in cutlass.range_constexpr(NUM_SLABS // 2, NUM_SLABS):
-                cute.copy(tma_atom_t, tS_list[sl], tG_list[sl])
-            cute.arch.cp_async_bulk_commit_group()
-    if warp_idx == 0:
-        cute.arch.barrier(barrier_id=BAR_TMEM_FREE, number_of_threads=NUM_THREADS)
+        for jj in cutlass.range_constexpr(4):
+            if wg == jj % num_warpgroups:
+                for cc in cutlass.range_constexpr(4):
+                    cute.copy(ld8, tX_ld8[(None, None, None, 4 * jj + cc)], r8)
+                    cute.arch.fence_view_async_tmem_load()
+                    for h in cutlass.range_constexpr(2):
+                        c = 2 * cc + h
+                        off_b = jj * (V * 32) + 32 * wg_tidx + ((4 * c) ^ vx)
+                        for i in cutlass.range_constexpr(4):
+                            sBoxf[off_b + i] = r8[4 * h + i]
+    tcgen05_fence_before_thread_sync()
+    if cutlass.const_expr(CTA_THREADS == 256):
+        if cutlass.const_expr(not PIPELINED_STATE_STORE):
+            cute.arch.fence_view_async_shared()
+        cute.arch.barrier()
         tcgen05_fence_after_thread_sync()
-        cute.arch.dealloc_tmem(tmem_ptr, TMEM_COLS)
+        if cutlass.const_expr(not PIPELINED_STATE_STORE):
+            if tidx == 0:
+                for sl in cutlass.range_constexpr(NUM_SLABS):
+                    cute.copy(tma_atom_t, tS_list[sl], tG_list[sl])
+                cute.arch.cp_async_bulk_commit_group()
+        if warp_idx == 0:
+            cute.arch.dealloc_tmem(tmem_ptr, TMEM_COLS)
+    else:
+        if warp_idx > 0:
+            cute.arch.barrier_arrive(barrier_id=BAR_TMEM_FREE, number_of_threads=NUM_THREADS)
+        cute.arch.fence_view_async_shared()
+        if wg < 2:
+            cute.arch.barrier(barrier_id=BAR_STORE_LO, number_of_threads=256)
+            if tidx == 0:
+                for sl in cutlass.range_constexpr(NUM_SLABS // 2):
+                    cute.copy(tma_atom_t, tS_list[sl], tG_list[sl])
+                cute.arch.cp_async_bulk_commit_group()
+        else:
+            cute.arch.barrier(barrier_id=BAR_STORE_HI, number_of_threads=256)
+            if tidx == 256:
+                for sl in cutlass.range_constexpr(NUM_SLABS // 2, NUM_SLABS):
+                    cute.copy(tma_atom_t, tS_list[sl], tG_list[sl])
+                cute.arch.cp_async_bulk_commit_group()
+        if warp_idx == 0:
+            cute.arch.barrier(barrier_id=BAR_TMEM_FREE, number_of_threads=NUM_THREADS)
+            tcgen05_fence_after_thread_sync()
+            cute.arch.dealloc_tmem(tmem_ptr, TMEM_COLS)
     # ---- gated RMSNorm epilogue (v2)
-    if ((warp_idx % 4) // 2 == 1) & (token_idx < NEW_TOK):
+    if norm_warp:
         pre_values = cute.make_rmem_tensor(cute.make_layout((V // 32,)), cutlass.Float32)
         rms_partial = cutlass.Float32(0.0)
         for i in cutlass.range(V // 32, unroll_full=True):
@@ -1188,12 +1447,41 @@ def kda_decode_mtp_2cta_kernel(
             rms_partial / cutlass.Float32(V) + cutlass.Float32(onorm_eps), fastmath=True
         )
         output_row = i_n * NEW_TOK + token_idx
-        for i in cutlass.range(V // 32, unroll_full=True):
-            v_idx = i * 32 + in_warp_tid
-            o[0, output_row, i_hv, v_idx] = cutlass.BFloat16(pre_values[i] * inv_rms)
+        if cutlass.const_expr(MX_OUT):
+            # ``MX_OUT``: also the MXFP8 activation of the o_proj mid-M GEMM (codes at ``mx_q_ptr``,
+            # ``[rows, HV * V]``; scales at ``mx_s_ptr``; ``mx_rows`` rows, the scale-atom padding to
+            # 128 * MX_SF_BLOCKS rows scaled 127), the bits of its Mxfp8MidQuantKernel on ``o``.
+            ys = []
+            for i in cutlass.range_constexpr(V // 32):
+                v_idx = i * 32 + in_warp_tid
+                y_bf16 = cutlass.BFloat16(pre_values[i] * inv_rms)
+                o[0, output_row, i_hv, v_idx] = y_bf16
+                ys.append(cutlass.Float32(y_bf16))
+            _mx_mid_store(
+                mx_q_ptr, mx_s_ptr, ys, output_row, i_hv, in_warp_tid, MX_SF_BLOCKS, HV * V
+            )
+            if (token_idx == 0) & (in_warp_tid < 4):
+                pad_row = mx_rows + i_n
+                n_req = mx_rows // NEW_TOK
+                while pad_row < MX_SF_BLOCKS * 128:
+                    _st_global_u8(
+                        mx_s_ptr + Int64(_mx_sf_offset(pad_row, i_hv, in_warp_tid, MX_SF_BLOCKS)),
+                        cutlass.Int32(127),
+                    )
+                    pad_row = pad_row + n_req
+        else:
+            for i in cutlass.range(V // 32, unroll_full=True):
+                v_idx = i * 32 + in_warp_tid
+                o[0, output_row, i_hv, v_idx] = cutlass.BFloat16(pre_values[i] * inv_rms)
     # the state stores must have read their smem boxes before the CTA exits
-    if (tidx == 0) | (tidx == 256):
-        cute.arch.cp_async_bulk_wait_group(0, read=True)
+    if cutlass.const_expr(not PIPELINED_STATE_STORE):
+        if (tidx == 0) | ((CTA_THREADS == 512) & (tidx == 256)):
+            cute.arch.cp_async_bulk_wait_group(0, read=True)
+
+
+kda_decode_mtp_2cta_kernel.set_name_prefix(
+    kda_decode_mtp_2cta_kernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1242,11 +1530,16 @@ def run_kda_decode_mtp_2cta(
     PDL: cutlass.Constexpr[bool],
     stream: cuda.CUstream,
     S0_EVICT_LAST: cutlass.Constexpr[bool] = False,
+    ACCEPTED_REPLAY_ONLY: cutlass.Constexpr[bool] = False,
+    CTA_THREADS: cutlass.Constexpr[int] = NUM_THREADS,
+    ASYNC_BETA_PAIRS: cutlass.Constexpr[bool] = False,
+    S0_EVICT_FIRST: cutlass.Constexpr[bool] = False,
+    PIPELINED_STATE_STORE: cutlass.Constexpr[bool] = False,
 ):
     """Host side of ``kda_decode_mtp_2cta_kernel`` with the BF16 output (fp32 state), launched for
-    two CTAs per SM (64 registers per thread). ``PDL``: a programmatic dependent launch that
-    releases its dependent right after ``griddepcontrol.wait``. ``S0_EVICT_LAST``: see the
-    kernel."""
+    two CTAs per SM (64 registers per thread for the 512-thread build; 122 registers per thread for
+    the 256-thread wide DEP24 build). ``PDL``: a programmatic dependent launch that releases its
+    dependent right after ``griddepcontrol.wait``. ``S0_EVICT_LAST``: see the kernel."""
     mma = _verify_mma_atoms(cutlass.Float32, V, K, 3 * T_PAD)
     state_tma = _state_tma_atoms(h0, h0, V, K, 1)
     launched = kda_decode_mtp_2cta_kernel(
@@ -1291,6 +1584,9 @@ def run_kda_decode_mtp_2cta(
         state_tma.box_layout,
         state_tma.tma_atom_t,
         state_tma.mT_tma,
+        Int64(0),
+        Int64(0),
+        cutlass.Int32(0),
         scale,
         HV,
         K,
@@ -1303,5 +1599,128 @@ def run_kda_decode_mtp_2cta(
         PDL,
         PDL,
         S0_EVICT_LAST,
+        ACCEPTED_REPLAY_ONLY,
+        CTA_THREADS=CTA_THREADS,
+        ASYNC_BETA_PAIRS=ASYNC_BETA_PAIRS,
+        S0_EVICT_FIRST=S0_EVICT_FIRST,
+        PIPELINED_STATE_STORE=PIPELINED_STATE_STORE,
+    )
+    launched.launch(
+        grid=(HV, N, 1),
+        block=[CTA_THREADS, 1, 1],
+        stream=stream,
+        use_pdl=PDL,
+        min_blocks_per_mp=TWO_CTA_BLOCKS_PER_SM,
+    )
+
+
+@cute.jit
+def run_kda_decode_mtp_2cta_mx(
+    h0: cute.Tensor,
+    x_q: cute.Tensor,
+    x_k: cute.Tensor,
+    x_v: cute.Tensor,
+    w_q: cute.Tensor,
+    w_k: cute.Tensor,
+    w_v: cute.Tensor,
+    cs_q: cute.Tensor,
+    cs_k: cute.Tensor,
+    cs_v: cute.Tensor,
+    A_log: cute.Tensor,
+    g: cute.Tensor,
+    dt_bias: cute.Tensor,
+    beta: cute.Tensor,
+    onorm_g: cute.Tensor,
+    onorm_weight: cute.Tensor,
+    o: cute.Tensor,
+    k_cache: cute.Tensor,
+    g_cache: cute.Tensor,
+    v_cache: cute.Tensor,
+    beta_cache: cute.Tensor,
+    ssm_state_indices: cute.Tensor,
+    num_accepted_tokens: cute.Tensor,
+    N: cutlass.Int32,
+    mx_q_ptr: cutlass.Int64,
+    mx_s_ptr: cutlass.Int64,
+    scale: cutlass.Constexpr[float],
+    HV: cutlass.Constexpr[int],
+    K: cutlass.Constexpr[int],
+    V: cutlass.Constexpr[int],
+    NUM_SPEC: cutlass.Constexpr[int],
+    KERNEL_WIDTH: cutlass.Constexpr[int],
+    lower_bound: cutlass.Constexpr[float],
+    onorm_eps: cutlass.Constexpr[float],
+    USE_FLAT_LAYOUT: cutlass.Constexpr[bool],
+    PDL: cutlass.Constexpr[bool],
+    stream: cuda.CUstream,
+    S0_EVICT_LAST: cutlass.Constexpr[bool] = False,
+    ACCEPTED_REPLAY_ONLY: cutlass.Constexpr[bool] = False,
+    MX_SF_BLOCKS: cutlass.Constexpr[int] = 1,
+):
+    """:func:`run_kda_decode_mtp_2cta` that also stores the o_proj mid-M MXFP8 GEMM's activation of the
+    BF16 output (the kernel's ``MX_OUT``): E4M3 codes ``[N * (NUM_SPEC + 1), HV * V]`` at ``mx_q_ptr``,
+    UE8M0 scales in the ``[HV * V / 128][MX_SF_BLOCKS][512 B]`` layout at ``mx_s_ptr``."""
+    mma = _verify_mma_atoms(cutlass.Float32, V, K, 3 * T_PAD)
+    state_tma = _state_tma_atoms(h0, h0, V, K, 1)
+    launched = kda_decode_mtp_2cta_kernel(
+        h0,
+        x_q,
+        x_k,
+        x_v,
+        w_q,
+        w_k,
+        w_v,
+        cs_q,
+        cs_k,
+        cs_v,
+        A_log,
+        g,
+        dt_bias,
+        beta,
+        onorm_g,
+        onorm_weight,
+        o,
+        k_cache,
+        g_cache,
+        v_cache,
+        beta_cache,
+        ssm_state_indices,
+        num_accepted_tokens,
+        mma.tiled_mma1,
+        mma.tiled_mma3,
+        mma.tiled_mma1k,
+        mma.smem_layout_b1,
+        mma.smem_layout_a2,
+        mma.smem_layout_a3,
+        mma.smem_layout_b3,
+        mma.smem_layout_b1k,
+        mma.tiled_mma4,
+        mma.tiled_mma2h,
+        mma.smem_layout_b2h,
+        mma.tiled_mma2q,
+        mma.smem_layout_b2q,
+        state_tma.tma_atom_l,
+        state_tma.mS_tma,
+        state_tma.box_layout,
+        state_tma.tma_atom_t,
+        state_tma.mT_tma,
+        mx_q_ptr,
+        mx_s_ptr,
+        N * (NUM_SPEC + 1),
+        scale,
+        HV,
+        K,
+        V,
+        NUM_SPEC,
+        KERNEL_WIDTH,
+        lower_bound,
+        onorm_eps,
+        USE_FLAT_LAYOUT,
+        PDL,
+        PDL,
+        S0_EVICT_LAST,
+        ACCEPTED_REPLAY_ONLY,
+        True,
+        MX_SF_BLOCKS,
     )
     _launch_verify(launched, HV, N, 1, stream, use_pdl=PDL, min_blocks_per_mp=TWO_CTA_BLOCKS_PER_SM)

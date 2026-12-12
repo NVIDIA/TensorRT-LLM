@@ -475,6 +475,11 @@ nvidia/Kimi-K3.1-Pro-NVFP4:
     kv_cache_quant_algo: FP8
     spec_dec_algo: DFlash
     accuracy: 97.57
+  # GB300 SM 10.3 DEP16/TEP8 standalone GQA DSpark w5 (lossless block rejection sampling).
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: FP8
+    spec_dec_algo: DSpark
+    accuracy: 97.57
 # TestMuseSparkOpen on the documented serving recipe (TP4/EP4, TRTLLM attention, FP8 KV cache),
 # all 1,319 samples on 4x GB300: 94.84 in each of three runs.
 meta-models/Muse-Spark-Open-816B-A42B-NVFP4:

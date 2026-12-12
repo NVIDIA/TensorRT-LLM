@@ -152,6 +152,7 @@ def _rms_norm_gated_fwd_multirow_kernel(
     SAVE_RSTD: tl.constexpr,
     OUTPUT_FP8: tl.constexpr,
     LAUNCH_WITH_PDL: tl.constexpr,
+    LARGE_CONTEXT: tl.constexpr = False,
 ):
     """Gated rmsnorm(x), several short rows per program.
 
@@ -170,7 +171,14 @@ def _rms_norm_gated_fwd_multirow_kernel(
         tl.extra.cuda.gdc_wait()
     x_off = rows[:, None].to(tl.int64) * stride_x_row + cols[None, :]
     x = tl.load(X + x_off, mask=mask2d, other=0.0).to(tl.float32)
-    var = tl.sum(x * x, axis=1) / N
+    if LARGE_CONTEXT:
+        # Preserve the four-column lane sums and descending shuffle tree of the four-row
+        # kernel when a warp loads two rows with eight contiguous columns per lane.
+        groups = tl.reshape(x * x, (ROWS, 16, 2, 4))
+        lanes = tl.sum(groups, axis=3)
+        var = tl.sum(tl.sum(lanes, axis=1), axis=1) / N
+    else:
+        var = tl.sum(x * x, axis=1) / N
     rstd = 1.0 / tl.sqrt(var + eps)
     if SAVE_RSTD:
         tl.store(Rstd + rows, rstd, mask=row_mask)
@@ -218,6 +226,8 @@ def rms_norm_gated_token_major(
     eps: float,
     fp8_scale: torch.Tensor | None = None,
     gate_activation: str = "silu",
+    *,
+    large_context: bool = False,
 ) -> torch.Tensor:
     """Gated rmsnorm(x) with z read from a 3D token-major view.
 
@@ -263,7 +273,9 @@ def rms_norm_gated_token_major(
         return y
     out_dtype = torch.float8_e4m3fn if fp8_scale is not None else x.dtype
     out = torch.empty_like(x, dtype=out_dtype)
-    grid_size = triton.cdiv(M, _MULTIROW_ROWS)
+    large_context = large_context and N == 128
+    rows = 16 if large_context else _MULTIROW_ROWS
+    grid_size = triton.cdiv(M, rows)
     device_index = x.device.index
     launch_with_pdl = _multirow_pdl(grid_size, device_index)
     with torch.cuda.device(device_index):
@@ -280,7 +292,8 @@ def rms_norm_gated_token_major(
             M,
             eps,
             N=N,
-            ROWS=_MULTIROW_ROWS,
+            ROWS=rows,
+            LARGE_CONTEXT=large_context,
             HEADS_PER_TOK=heads,
             GATE_SIGMOID=gate_sigmoid,
             WEIGHT_IS_DELTA=False,

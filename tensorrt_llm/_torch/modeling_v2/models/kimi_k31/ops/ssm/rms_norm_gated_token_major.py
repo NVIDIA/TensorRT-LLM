@@ -57,7 +57,8 @@ class RmsNormGatedTokenMajor(OpWrapper):
     the layer's rms_norm_eps, gate_activation "sigmoid", no fp8 scale. Norm,
     weight and gate only. Inputs are not mutated; the output is contiguous and
     new; one final rounding to x.dtype (within 1e-2 relative of fp32). The
-    target's shapes take the four-row token-major Triton kernel (power-of-two
+    DEP uses sixteen rows per CTA for large context chunks, preserving the four-row
+    reduction order. Other shapes take the four-row token-major Triton kernel (power-of-two
     N <= 256, dense per-token head blocks); it uses PDL when TRTLLM_ENABLE_PDL
     is unset or 1 and the grid is below one wave. Graph-capturable after the
     Triton specialization is warm. ARCHS lists only the architectures the cells
@@ -72,8 +73,12 @@ class RmsNormGatedTokenMajor(OpWrapper):
         eps: float,
         fp8_scale: Optional[torch.Tensor] = None,
         gate_activation: str = "silu",
+        *,
+        large_context: bool = False,
     ) -> torch.Tensor:
-        return _rms_norm_gated_token_major(x, z, weight, eps, fp8_scale, gate_activation)
+        return _rms_norm_gated_token_major(
+            x, z, weight, eps, fp8_scale, gate_activation, large_context=large_context
+        )
 
     def reference(
         self,
@@ -83,6 +88,8 @@ class RmsNormGatedTokenMajor(OpWrapper):
         eps: float,
         fp8_scale: Optional[torch.Tensor] = None,
         gate_activation: str = "silu",
+        *,
+        large_context: bool = False,
     ) -> torch.Tensor:
         """fp32 reference: norm before gate, the gate read token-major, one final rounding."""
         rows, n = x.shape
@@ -105,6 +112,8 @@ class RmsNormGatedTokenMajor(OpWrapper):
         eps: float,
         fp8_scale: Optional[torch.Tensor] = None,
         gate_activation: str = "silu",
+        *,
+        large_context: bool = False,
     ) -> None:
         if fp8_scale is not None:
             assert fp8_scale.numel() == 1, "fp8_scale must contain exactly one element"

@@ -120,6 +120,8 @@ l0_gb300:
   # (gpu2 / gpu4, an MPI pool each) run post-merge on l0_gb300_multi_gpus.
   - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_103__tep -m "not gpu2 and not gpu4"
   - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_103__dep -m "not gpu2 and not gpu4"
+  - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_nvfp4__sm_103__tep -m "not gpu2 and not gpu4"
+  - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_nvfp4__sm_103__dep -m "not gpu2 and not gpu4"
   # Kimi K3.1 family operations and borrowed kernels; multi-rank ones as above.
   - unittest/_torch/modeling_v2/models/kimi_k31/ops -m "not gpu2 and not gpu4"
   - unittest/_torch/modeling_v2/models/kimi_k31/kernels -m "not gpu2 and not gpu4"

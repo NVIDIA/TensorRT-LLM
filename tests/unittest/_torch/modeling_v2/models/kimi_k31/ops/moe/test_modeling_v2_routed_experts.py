@@ -195,3 +195,32 @@ def test_attention_tp_matches_engine(monkeypatch, split: str) -> None:
         got = family(x, logits)
         torch.cuda.synchronize()
         assert _same(got, expected), f"{split} rows {rows}"
+
+
+@pytest.mark.cpu_only
+def test_cute_serves_lean_prefill_cutoff_preserves_dep16() -> None:
+    """Padded lean TP16 (valid_inter=192 < inter=256) hands M > 128 to the pinned runner while
+    unpadded layouts (DEP16 valid_inter == inter == 3072, TP4xEP2 768) stay untouched up to MAX_ROWS."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.moe import routed_experts as routed_mod
+
+    assert routed_mod._ONE_CTA_MAX_ROWS == 128
+    assert routed_mod._WORKSPACE_ONE_CTA_MAX_ROWS == 511
+
+    w_lean = torch.empty((896, 2 * 256, HIDDEN // 2), dtype=torch.uint8)
+    for m in (1, 8, 64, 128):
+        x = torch.empty((m, HIDDEN), dtype=torch.float8_e4m3fn)
+        assert routed_mod._cute_serves(x, w_lean, 256, 192, 896)
+    for m in (129, 192, 256, 384, 511, 512):
+        x = torch.empty((m, HIDDEN), dtype=torch.float8_e4m3fn)
+        assert not routed_mod._cute_serves(x, w_lean, 256, 192, 896)
+
+    # DEP16 (valid_inter == inter == 3072) and unpadded TP-split (768) remain untouched through MAX_ROWS.
+    w_dep16 = torch.empty((56, 2 * 3072, HIDDEN // 2), dtype=torch.uint8)
+    for m in (1, 256, 257, 384, 512, 4096):
+        x = torch.empty((m, HIDDEN), dtype=torch.float8_e4m3fn)
+        assert routed_mod._cute_serves(x, w_dep16, 3072, 3072, 56)
+
+    w_tp4 = torch.empty((448, 2 * 768, HIDDEN // 2), dtype=torch.uint8)
+    for m in (1, 129, 256, 511, 512, 4096):
+        x = torch.empty((m, HIDDEN), dtype=torch.float8_e4m3fn)
+        assert routed_mod._cute_serves(x, w_tp4, 768, 768, 448)

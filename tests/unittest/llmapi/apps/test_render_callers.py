@@ -909,7 +909,11 @@ class TestKimiK3MessagesAndCountTokens:
 
         def generate_async(*, inputs, **kwargs):
             # Token ids run as given; text is tokenized the way kimi_k3's input processor does.
-            executed = inputs.get("prompt_token_ids") or tokenizer(inputs["prompt"]).input_ids
+            raw_ids = inputs.get("prompt_token_ids")
+            if raw_ids is not None:
+                executed = raw_ids.tolist() if hasattr(raw_ids, "tolist") else list(raw_ids)
+            else:
+                executed = tokenizer(inputs["prompt"]).input_ids
             engine["executed"] = executed
             return SimpleNamespace(request_id=1, prompt_token_ids=executed, finished=True)
 

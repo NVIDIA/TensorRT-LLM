@@ -59,6 +59,8 @@ l0_gb300_multi_nodes_node2_gpu8:
   # (two trays).
   - accuracy/modeling_v2/kimi_k31/kimi_k31_pro_mxfp4__sm_103__tep/test_accuracy.py::TestModelingV2KimiK31ProMxfp4Sm103Tep::test_gsm8k[tep8]
   - accuracy/modeling_v2/kimi_k31/kimi_k31_pro_mxfp4__sm_103__tep/test_accuracy.py::TestModelingV2KimiK31ProMxfp4Sm103Tep::test_gsm8k_dflash2[tep8]
+  # Kimi K3.1 modeling_v2 sm_103 NVFP4 TEP target (TEP8, DSpark w5) GSM8K (two trays).
+  - accuracy/modeling_v2/kimi_k31/kimi_k31_pro_nvfp4__sm_103__tep/test_accuracy.py::TestModelingV2KimiK31ProNvfp4Sm103Tep::test_gsm8k_dspark_tep8 TIMEOUT (90)
   # Kimi K3.1 modeling_v2 NVFP4 default target (TEP8, its validated recipe with DFlash2), GSM8K.
   - accuracy/modeling_v2/kimi_k31/kimi_k31_pro_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2KimiK31ProNvfp4Sm10xDefault::test_gsm8k[tep8]
   # ModelingV2 Mistral Large 4 sm_103 on 2x4 GB300: native DSpark quick coverage on dep8
