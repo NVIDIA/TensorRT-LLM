@@ -45,6 +45,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.encoder_decoder import Encode
 from tensorrt_llm._torch.pyexecutor.engine.runners.interface import ScheduledModelRunner
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
     SHUTDOWN_REQUEST_ID,
+    ExecutorRequestQueue,
     RequestQueueItem,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -86,7 +87,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler import (
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
     split_encoder_from_decoder_context_requests,
 )
-from tensorrt_llm.bindings.executor import KvCacheRetentionConfig, RequestType
+from tensorrt_llm.bindings.executor import KvCacheRetentionConfig, Request, RequestType
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
 from tensorrt_llm.llmapi import DisaggScheduleStyle
 from tensorrt_llm.llmapi.llm_args import (
@@ -2089,6 +2090,7 @@ def test_request_terminated_before_first_context_releases_packed_output(recorded
         _make_encoder_decoder_request(2, "token", 5),
     )
     executor = _make_encoder_step_executor()
+    executor.executor_request_queue = Mock()
     packed = StorageWeakRef(
         _run_encoder_step_and_poll(executor, [cancelled, sibling]).hidden_states.untyped_storage()
     )
@@ -2184,6 +2186,7 @@ def test_getter_methods(mock_executor):
 
 def _make_executor_with_kv_cache_manager(kv_cache_manager: object | None) -> PyExecutor:
     executor = PyExecutor.__new__(PyExecutor)
+    executor.dist = types.SimpleNamespace(rank=0, tp_size=1, cp_size=1, pp_size=1, world_size=1)
     executor.kv_cache_transceiver = None
     executor.kv_connector_manager = None
     executor.dense_dwdp_manager = None
@@ -2196,6 +2199,8 @@ def _make_executor_with_kv_cache_manager(kv_cache_manager: object | None) -> PyE
     executor._kv_connector_deadlines = {}
     executor.adp_router = Mock(exclude_retiring_requests=False)
     executor._fetch_hint_enabled = False
+    executor._overlap_request_id_holds = {}
+    executor._overlap_deferred_request_id_releases = {}
     executor._kv_cache_capacity = executor._read_kv_cache_capacity()
     executor._kv_load_tracker = KvLoadTracker(kv_cache_manager, rank=0, enabled=True)
     return executor
@@ -2369,7 +2374,11 @@ def test_adp_running_counts_update_without_a_new_block_sample():
     executor.enable_attention_dp = True
     executor.enable_iter_perf_stats = False
     executor._kv_load_tracker.idle_sampled = True
-    executor.dist = types.SimpleNamespace(rank=0, tp_rank=0)
+    executor.dist = types.SimpleNamespace(
+        rank=0, tp_rank=0, tp_size=2, cp_size=1, pp_size=1, world_size=2
+    )
+    executor._pending_request_id_releases = []
+    executor._cp_ready_request_id_releases = []
     states = [
         RankState(
             rank=rank,
@@ -4019,6 +4028,43 @@ class TestExecutorLoopCleanup:
         assert stub.is_shutdown is True
         assert "notify_all" in stub._events
 
+    def test_crashed_closed_queue_releases_reservations_after_notify(self):
+        stub = _CleanupStub()
+        stub.dist = types.SimpleNamespace(rank=0)
+        stub._event_loop_completed = False
+        request_queue = ExecutorRequestQueue(
+            dist=stub.dist,
+            max_batch_size=8,
+            enable_iter_perf_stats=False,
+            batch_wait_timeout_ms=0,
+        )
+        request_id = 1 << 40
+        request_queue.enqueue_request(
+            Request(
+                input_token_ids=[1],
+                max_tokens=2,
+                sampling_config=SamplingConfig(),
+                disagg_request_id=request_id,
+            )
+        )
+        stub._response_channel.register([request_id], Mock())
+        release = stub._response_channel.release
+
+        def record_release(released_id):
+            stub._events.append("release")
+            release(released_id)
+
+        stub._response_channel.release = record_release
+        stub.executor_request_queue = request_queue
+        request_queue.enqueue_shutdown_request()
+
+        stub._executor_loop_cleanup()
+
+        assert stub._events.index("notify_all") < stub._events.index("release")
+        assert stub.shutdown_event.is_set()
+        assert request_queue._inflight_request_ids == set()
+        assert request_id not in stub._response_channel.result_wait_queues
+
 
 _STATE_GENERATION_IN_PROGRESS = LlmRequestState.GENERATION_IN_PROGRESS
 _STATE_GENERATION_TO_COMPLETE = LlmRequestState.GENERATION_TO_COMPLETE
@@ -4499,9 +4545,11 @@ def _run_non_adp_fetch(active_requests, *, exclude_retiring_requests, max_num_ac
         canceled_req_ids=[],
         enable_iter_perf_stats=False,
         num_fetch_requests=0,
-        dist=Mock(cp_config={}, cp_rank=0, cp_size=1, rank=0),
+        dist=Mock(cp_config={}, cp_rank=0, cp_size=1, rank=0, world_size=1),
         kv_cache_transceiver=None,
         _should_exclude_last_generation_logits=lambda: False,
+        _overlap_request_id_holds={},
+        _overlap_deferred_request_id_releases={},
         _kv_load_tracker=KvLoadTracker(None, rank=0, enabled=False),
         _kv_cache_capacity={},
         track_unique_tokens=False,
@@ -4592,9 +4640,11 @@ def test_non_adp_fetch_pops_a_full_batch_beside_retiring_requests(
         canceled_req_ids=[],
         enable_iter_perf_stats=False,
         num_fetch_requests=0,
-        dist=Mock(cp_config={}, cp_rank=0, cp_size=1, rank=0, tp_size=1),
+        dist=Mock(cp_config={}, cp_rank=0, cp_size=1, rank=0, tp_size=1, world_size=1),
         kv_cache_transceiver=None,
         _should_exclude_last_generation_logits=lambda: False,
+        _overlap_request_id_holds={},
+        _overlap_deferred_request_id_releases={},
         _kv_load_tracker=KvLoadTracker(None, rank=0, enabled=False),
         _kv_cache_capacity={},
         track_unique_tokens=False,
@@ -5997,7 +6047,6 @@ class TestPendingTransferResponseFlush:
             side_effect=[(scheduled_batch, None), (None, None)]
         )
         executor._check_benchmark_disagg_gate = Mock(return_value=(True, False))
-        executor._terminate_requests = Mock()
         executor._pause_requests = Mock()
         executor._can_queue = Mock(return_value=(False, None))
         executor.kv_connector_manager = None
@@ -6343,6 +6392,8 @@ def test_non_last_pp_rank_drains_every_relay_send():
 @pytest.mark.parametrize("loop", ["overlap", "pp"])
 def test_v2_generation_update_runs_before_cancel_and_responses(loop):
     executor = object.__new__(PyExecutor)
+    executor._overlap_request_id_holds = {}
+    executor._overlap_deferred_request_id_releases = {}
     executor.kv_connector_manager = None
     executor.dense_dwdp_manager = None
     batch = ScheduledRequests()

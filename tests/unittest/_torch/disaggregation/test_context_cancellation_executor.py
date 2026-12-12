@@ -99,6 +99,8 @@ def _executor(dist: FakeDistRank | None = None) -> PyExecutor:
     engine.waiting_queue = FCFSWaitingQueue()
     engine._pending_transfer_responses = []
     engine._pending_response_terminations = []
+    engine._overlap_request_id_holds = {}
+    engine._overlap_deferred_request_id_releases = {}
     engine._response_channel = ResponseChannel()
     engine.gather_all_responses = False
     engine.enable_attention_dp = False
@@ -187,9 +189,31 @@ def _broadcast_rank(group: FakeDistGroup, rank: int) -> FakeDistRank:
     return dist
 
 
+def _reserve_request_admission(
+    engine: PyExecutor,
+    client_id: int,
+    request_id: int,
+    request_type: RequestType = RequestType.REQUEST_TYPE_CONTEXT_ONLY,
+) -> RequestQueueItem:
+    admitted = engine.executor_request_queue.enqueue_request(
+        ExecutorRequest(
+            input_token_ids=[1, 2, 3],
+            max_tokens=4,
+            client_id=client_id,
+            disagg_request_id=request_id,
+            type=request_type,
+            sampling_config=SamplingConfig(1),
+        )
+    )
+    assert admitted == request_id
+    return engine.executor_request_queue.request_queue.get_nowait()
+
+
 def _consume_abort(engine: PyExecutor, client_id: int, request_id: int | None) -> None:
     """Deliver the real worker abort through the executor control queue."""
     mapping = {} if request_id is None else {client_id: request_id}
+    if request_id is not None:
+        _reserve_request_admission(engine, client_id, request_id)
     worker = SimpleNamespace(engine=engine, _client_id_to_request_id=mapping)
     BaseWorker.abort_request(worker, client_id)
     item = engine.executor_request_queue.get_request_queue().get_nowait()
@@ -512,7 +536,9 @@ def test_fetch_preserves_admission_result_when_completing_queued_context_cancel(
     executor._kv_load_tracker = SimpleNamespace(begin_step=lambda *_args: None, enabled=False)
     executor._kv_cache_capacity = 0
     executor.adp_router = SimpleNamespace(exclude_retiring_requests=False)
-    executor.dist = SimpleNamespace(rank=0, tp_size=1, cp_config=None, cp_rank=0, cp_size=1)
+    executor.dist = SimpleNamespace(
+        rank=0, tp_size=1, cp_config=None, cp_rank=0, cp_size=1, world_size=1
+    )
     executor._fetch_and_enqueue_requests = Mock()
     executor._should_exclude_last_generation_logits = Mock(return_value=False)
     executor._num_embeddings = 1234
@@ -587,9 +613,15 @@ def test_retained_transfer_prevents_idle_wait_and_premature_shutdown(
     request_queue = executor.executor_request_queue
     request_queue.batch_wait_timeout_ms = 1000
     if cancel_queued:
-        request_queue.request_queue.put(
-            RequestQueueItem(request.py_request_id, is_canceled_request=True)
+        _reserve_request_admission(
+            executor,
+            request.py_client_id,
+            request.py_request_id,
+            RequestType.REQUEST_TYPE_CONTEXT_ONLY
+            if pending_kind == "context"
+            else RequestType.REQUEST_TYPE_GENERATION_ONLY,
         )
+        request_queue.enqueue_cancel_request(request.py_request_id)
     original_get = request_queue.request_queue.get
 
     def nonblocking_get(block: bool = True, timeout: float | None = None) -> RequestQueueItem:
@@ -712,14 +744,23 @@ def test_control_drain_delivers_accumulated_and_live_aborts_on_every_rank(
             request.py_client_id if late_abort else request.py_request_id,
             is_canceled_request=True,
             cancel_context_client_id=request.py_client_id if late_abort else None,
+            cancel_admission_id=None if late_abort else request.py_request_id,
         )
 
     future, later = [
-        RequestQueueItem(rid, SimpleNamespace(priority=0, py_conversation_params=None))
+        RequestQueueItem(
+            rid,
+            SimpleNamespace(priority=0, py_conversation_params=None),
+            admission_id=rid,
+        )
         for rid in (111, 112)
     ]
-    future_abort = RequestQueueItem(future.id, is_canceled_request=True)
-    later_abort = RequestQueueItem(later.id, is_canceled_request=True)
+    future_abort = RequestQueueItem(
+        future.id, is_canceled_request=True, cancel_admission_id=future.admission_id
+    )
+    later_abort = RequestQueueItem(
+        later.id, is_canceled_request=True, cancel_admission_id=later.admission_id
+    )
     control = RequestQueueItem(CONTROL_REQUEST_ID, control_id="drain")
     next_control = RequestQueueItem(CONTROL_REQUEST_ID, control_id="next")
     profile = RequestQueueItem(PROFILE_STOP_REQUEST_ID)
@@ -832,8 +873,15 @@ def test_adp_drain_delivers_parking_abort_to_the_owning_rank(
     monkeypatch.setattr("torch.cuda.synchronize", Mock())
 
     root = engines[0]
-    future = RequestQueueItem(111, SimpleNamespace(priority=0, py_conversation_params=None))
-    future_abort = RequestQueueItem(future.id, is_canceled_request=True)
+    _reserve_request_admission(
+        root, request.py_client_id, request.py_request_id, RequestType.REQUEST_TYPE_GENERATION_ONLY
+    )
+    future = RequestQueueItem(
+        111, SimpleNamespace(priority=0, py_conversation_params=None), admission_id=111
+    )
+    future_abort = RequestQueueItem(
+        future.id, is_canceled_request=True, cancel_admission_id=future.admission_id
+    )
     wrong_namespace = RequestQueueItem(
         request.py_request_id,
         is_canceled_request=True,
@@ -925,17 +973,7 @@ def test_control_drain_cancels_admitted_work_without_admitting_future_work(
 ) -> None:
     _prepare_fetch(executor)
     request = _request()
-    queued = RequestQueueItem(
-        request.py_request_id,
-        ExecutorRequest(
-            input_token_ids=[1, 2, 3],
-            max_tokens=4,
-            client_id=request.py_client_id,
-            type=RequestType.REQUEST_TYPE_CONTEXT_ONLY,
-            priority=0,
-            sampling_config=SamplingConfig(1),
-        ),
-    )
+    queued = _reserve_request_admission(executor, request.py_client_id, request.py_request_id)
     if target_location == "active":
         executor.active_requests.append(request)
     else:
@@ -949,8 +987,11 @@ def test_control_drain_cancels_admitted_work_without_admitting_future_work(
                 disagg_request_id=12, schedule_style=DisaggScheduleStyle.CONTEXT_FIRST
             ),
         ),
+        admission_id=12,
     )
-    future_abort = RequestQueueItem(future.id, is_canceled_request=True)
+    future_abort = RequestQueueItem(
+        future.id, is_canceled_request=True, cancel_admission_id=future.admission_id
+    )
     executor.control_requests = [RequestQueueItem(CONTROL_REQUEST_ID)]
     executor.request_accumulated = [future, future_abort]
     executor.cancel_request(request.py_request_id)
@@ -985,8 +1026,9 @@ def test_control_drain_uses_parent_ids_and_retained_client_namespace(executor: P
     unrelated.py_client_id = 909
     executor.active_requests.append(unrelated)
     executor.control_requests = [RequestQueueItem(CONTROL_REQUEST_ID)]
+    _reserve_request_admission(executor, parent.py_client_id, parent.py_request_id)
     deferred = [
-        RequestQueueItem(12, is_canceled_request=True),
+        RequestQueueItem(12, is_canceled_request=True, cancel_admission_id=parent.py_request_id),
         RequestQueueItem(909, is_canceled_request=True, cancel_context_client_id=909),
     ]
     executor.request_accumulated = deferred.copy()
@@ -1009,6 +1051,8 @@ def test_worker_cancellation_admission_does_not_reopen_requests(
 ) -> None:
     """PARKING accepts both abort namespaces; other closed states reject even direct ingress."""
     request_queue = executor.executor_request_queue
+    if not late_abort and state in (RequestAdmissionState.RUNNING, RequestAdmissionState.PARKING):
+        _reserve_request_admission(executor, 101, 11)
     if state is not RequestAdmissionState.RUNNING:
         request_queue.begin_sleep_transition(["model"])
         if state in (RequestAdmissionState.PARKED, RequestAdmissionState.WAKING):

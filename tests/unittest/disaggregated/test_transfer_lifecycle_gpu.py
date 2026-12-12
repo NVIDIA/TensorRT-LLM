@@ -629,12 +629,24 @@ def _worker(args: argparse.Namespace) -> None:
     )
     executor.dist = transceiver._dist
     executor.enable_attention_dp = not context_first
+    executor.control_requests = []
     executor._is_kv_manager_v2 = True
     executor.gather_all_responses = False
     executor._disagg_pp_termination_handler = None
     executor._pending_transfer_responses = []
     executor._pending_response_terminations = []
     executor._response_channel = ResponseChannel()
+    executor._pending_request_id_releases = []
+    executor._cp_ready_request_id_releases = []
+    executor._cp_retired_request_ids = {}
+    executor._overlap_request_id_holds = {}
+    executor._overlap_deferred_request_id_releases = {}
+    executor.canceled_req_ids = []
+    if rank == 0:
+        executor.executor_request_queue = Mock(
+            spec=["release_request_id", "has_dispatched_request_ids"]
+        )
+        executor.executor_request_queue.has_dispatched_request_ids.return_value = True
     world.Barrier()
     if rank == 1 and not context_first:
         _record(directory, f"{role}.1.blocked", state="MPI_Barrier")
@@ -1175,6 +1187,50 @@ def _exercise_live_session(
         assert executor._try_cancel_request(request)
         executor._terminate_request(request)
     executor.disagg._retire_cancelled_gen_receives()
+    if context_first and executor.dist.world_size > 1:
+        from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
+            REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID,
+            RequestQueueItem,
+        )
+        from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import FCFSWaitingQueue
+
+        assert executor._pending_request_id_releases == [(request.py_request_id, None)]
+        if transceiver._mapping.rank == 0:
+            executor.executor_request_queue.release_request_id.assert_not_called()
+            assert request.py_request_id in executor._response_channel.result_wait_queues
+        executor._kv_load_tracker = Mock(enabled=False, begin_step=Mock(return_value=None))
+        executor._kv_cache_capacity = 0
+        executor.enable_iter_perf_stats = False
+        executor.adp_router = Mock(exclude_retiring_requests=False)
+        executor._maybe_advance_benchmark_stage = Mock()
+
+        def deliver_retirement_vote(*_args, **kwargs):
+            root_vote = executor.dist.broadcast(
+                kwargs["request_id_vote_needed"] if executor.dist.rank == 0 else None,
+                root=0,
+            )
+            assert root_vote
+            executor._handle_special_queue_items(
+                [RequestQueueItem(REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID)]
+            )
+
+        executor._fetch_and_enqueue_requests = Mock(side_effect=deliver_retirement_vote)
+        executor._cancel_queued_requests = Mock()
+        executor._pop_from_waiting_queue = Mock(return_value=([], {}))
+        executor.should_exclude_last_generation_logits = False
+        executor.track_unique_tokens = False
+        executor._num_embeddings = None
+        executor.num_fetch_requests = 0
+        assert executor._fetch_new_requests(FCFSWaitingQueue(), []) == []
+        assert executor._pending_request_id_releases == []
+        assert executor._cp_ready_request_id_releases == []
+        assert executor._cp_retired_request_ids == {}
+    elif context_first:
+        assert executor._pending_request_id_releases == []
+    if (context_first or case == "baseline") and transceiver._mapping.rank == 0:
+        executor.executor_request_queue.release_request_id.assert_called_once_with(
+            request.py_request_id, None
+        )
     assert request.py_request_id not in executor._prefetched_request_ids
     assert request.py_request_id not in executor._response_channel.result_wait_queues
     retired_pool = _pool_state(manager)

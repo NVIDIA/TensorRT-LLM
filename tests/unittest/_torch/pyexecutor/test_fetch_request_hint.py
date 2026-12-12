@@ -47,7 +47,7 @@ def _make_stub_executor(rank=0, queued_items=None):
     stub.is_shutdown = False
     # Iteration stats off: the idle wait publishes no heartbeats.
     stub.enable_iter_perf_stats = False
-    stub.dist = Mock(rank=rank)
+    stub.dist = Mock(rank=rank, world_size=2)
     stub.hang_detector = MagicMock()
     stub.executor_request_queue = Mock()
     stub.executor_request_queue.get_from_request_queue = Mock(return_value=list(queued_items))
@@ -61,6 +61,7 @@ def _make_stub_executor(rank=0, queued_items=None):
     stub.async_transfer_manager = SimpleNamespace(requests_in_transfer=lambda: {})
     stub.enable_attention_dp = False
     stub._idle_kv_transfer_poll_timeout = lambda: PyExecutor._idle_kv_transfer_poll_timeout(stub)
+    stub._num_inflight_kv_transfers = MethodType(PyExecutor._num_inflight_kv_transfers, stub)
     # No KV connector attached.
     stub.kv_connector_manager = None
     stub._has_pending_connector_transfers = lambda: False
@@ -140,7 +141,7 @@ def test_busy_zero_hint_with_connector_still_fetches():
 def test_pending_control_with_draining_connector_ignores_hint():
     # A draining control request still receives prefix-load completions: the
     # fetch admits only existing-work cancellations, without trusting the hint.
-    cancel = RequestQueueItem(11, is_canceled_request=True)
+    cancel = RequestQueueItem(11, is_canceled_request=True, cancel_admission_id=11)
     future = RequestQueueItem(12, Mock())
     stub = _with_connector(_make_stub_executor(queued_items=[cancel, future]), draining_loads=True)
     stub.control_requests = [RequestQueueItem(CONTROL_REQUEST_ID)]
@@ -176,6 +177,7 @@ def test_idle_with_tracked_context_transfer_polls_instead_of_blocking():
     # the transfer is reaped when it completes and the transfer timeout
     # measures transfer time, not idle time.
     stub = _with_tracked_transfers(_make_stub_executor(), local_inflight=True)
+    stub.dist.world_size = 1
     waiting_queue = FCFSWaitingQueue()
 
     _fetch(stub, waiting_queue, total_num_active_requests=0, new_requests_hint=None)

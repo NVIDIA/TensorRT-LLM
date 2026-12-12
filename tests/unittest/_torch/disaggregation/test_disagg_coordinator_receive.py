@@ -33,6 +33,7 @@ from tensorrt_llm._torch.disaggregation.orchestration.coordinator import (
     NoopDisaggCoordinator,
 )
 from tensorrt_llm._torch.pyexecutor.adp_iter_stats import ADPIterStatsBuffer
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmResponse
 from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
@@ -1257,13 +1258,21 @@ def _flushing_executor(coordinator: DisaggTransferCoordinator, active) -> PyExec
     """``_closing_executor`` whose synchronized flush enqueues responses and
     terminates requests for real; only the sampler and resource release are mocks."""
     executor = _closing_executor(coordinator, active)
+    executor._overlap_request_id_holds = {}
+    executor._overlap_deferred_request_id_releases = {}
     del executor._enqueue_responses
     del executor._terminate_request
     executor.dist = SimpleNamespace(
-        rank=0, cp_size=1, mapping=SimpleNamespace(tp_group=[0], has_cp_helix=lambda: False)
+        rank=0,
+        cp_size=1,
+        world_size=1,
+        mapping=SimpleNamespace(tp_group=[0], has_cp_helix=lambda: False),
     )
     executor.gather_all_responses = False
     executor._response_channel = ResponseChannel()
+    executor.executor_request_queue = ExecutorRequestQueue(
+        dist=executor.dist, max_batch_size=1, enable_iter_perf_stats=False, batch_wait_timeout_ms=0
+    )
     executor._maybe_record_hang_diagnostic_phase = Mock()
     executor._disagg_pp_termination_handler = None
     executor._prefetched_request_ids = set()
@@ -1619,7 +1628,7 @@ def test_adp_idle_stats_exchanges_do_not_wait_for_helix_cp_peers() -> None:
     The other group has nothing pending and goes on to the idle wait, so the
     extra exchanges of rank 0's group must not enter a CP collective."""
     # Fake ranks 0-1 are rank 0's TP group, fake ranks 2-3 the other one.
-    group = FakeDistGroup(world_size=4, tp_size=2)
+    group = FakeDistGroup(world_size=4, tp_size=2, cp_size=2)
     executors = [
         _adp_stats_rank(group, rank, pending_iters=(7,) if rank == 0 else (), helix_cp=True)
         for rank in range(4)
@@ -1635,6 +1644,10 @@ def test_adp_idle_stats_exchanges_do_not_wait_for_helix_cp_peers() -> None:
     # Rank 0's group: one exchange to reach its peer, one to fan out, one that
     # shows rank 0 has nothing left.
     assert tp_exchanges == [3, 3, 1, 1]
+    assert all(
+        any(collective == "allreduce" for collective, _ in executor.dist.calls)
+        for executor in executors
+    )
 
 
 def test_close_out_rebuilds_derived_cache_state_before_committing_blocks() -> None:

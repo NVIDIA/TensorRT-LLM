@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from pydantic import ValidationError
 
 from tensorrt_llm.bindings import executor as tllm
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
@@ -145,6 +146,55 @@ def test_to_llm_disaggregated_params():
     assert llm_params.remote_tail_start == 256
     assert llm_params.ctx_usage["prompt_tokens"] == 10
     assert llm_params.ctx_usage["prompt_tokens_details"]["cached_tokens"] == 4
+
+
+@pytest.mark.parametrize(
+    "request_class,fields",
+    [
+        ("CompletionRequest", {"model": "test", "prompt": "hello"}),
+        (
+            "ChatCompletionRequest",
+            {"model": "test", "messages": [{"role": "user", "content": "hello"}]},
+        ),
+    ],
+)
+@pytest.mark.parametrize("supplied_id", [True, False, "12", 12.5, -1])
+def test_openai_disagg_request_id_rejects_invalid_type_before_conversion(
+    request_class: str, fields: dict, supplied_id: object
+) -> None:
+    from tensorrt_llm.serve import openai_protocol
+
+    request_model = getattr(openai_protocol, request_class)
+    with pytest.raises(ValidationError, match="disagg_request_id"):
+        request_model.model_validate(
+            {
+                **fields,
+                "disaggregated_params": {
+                    "request_type": "context_and_generation",
+                    "disagg_request_id": supplied_id,
+                },
+            }
+        )
+
+
+@pytest.mark.parametrize("supplied_id", [None, 0, 17, 2**63])
+def test_openai_disagg_request_id_preserves_valid_values(supplied_id: int | None) -> None:
+    from tensorrt_llm.serve.openai_protocol import CompletionRequest, to_llm_disaggregated_params
+
+    request = CompletionRequest.model_validate(
+        {
+            "model": "test",
+            "prompt": "hello",
+            "disaggregated_params": {
+                "request_type": "context_and_generation",
+                "disagg_request_id": supplied_id,
+            },
+        }
+    )
+    assert request.disaggregated_params.disagg_request_id == supplied_id
+    assert (
+        to_llm_disaggregated_params(request.disaggregated_params).disagg_request_id == supplied_id
+    )
 
 
 def test_opaque_state_round_trips_through_openai_protocol():

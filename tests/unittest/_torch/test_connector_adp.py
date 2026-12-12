@@ -135,6 +135,11 @@ def _configure_recovery_controls(executor: "PyExecutor") -> None:
     executor._shutdown_sleep_wakeup_listeners = MagicMock()
     executor._pending_transfer_responses = []
     executor._pending_response_terminations = []
+    executor._pending_request_id_releases = []
+    executor._cp_ready_request_id_releases = []
+    executor._cp_retired_request_ids = {}
+    executor._overlap_request_id_holds = {}
+    executor._overlap_deferred_request_id_releases = {}
     executor._enqueue_responses = MagicMock()
     executor._release_unused_connector_reservations = MagicMock()
     executor._maybe_record_hang_diagnostic_phase = MagicMock()
@@ -1420,9 +1425,12 @@ def test_rank_state_preserves_transfer_snapshot_and_old_payloads() -> None:
         connector_poll_failed=True,
     )
     assert RankState.deserialize(state.serialize()) == state
-    old_state = RankState.deserialize(state.serialize()[:-2])
+    old_state = RankState.deserialize(state.serialize()[:-3])
     assert old_state.iter_stats == stats
+    assert old_state.num_context_requests == 5
+    assert old_state.num_generation_requests == 7
     assert old_state.num_connector_transfers == 0
+    assert old_state.num_pending_request_id_releases == 0
     assert not old_state.connector_poll_failed
 
 

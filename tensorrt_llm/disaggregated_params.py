@@ -43,8 +43,9 @@ class DisaggregatedParams:
         ctx_request_id (int): The context request id
         opaque_state(bytes): Any additional state needing to be exchanged between context and gen instances
         draft_tokens (List[int]): The draft tokens of the generation request
-        disagg_request_id (int): The disaggregated request id, if set, both context and generation requests will use it
-         as underlying request id.
+        disagg_request_id (int): A positive disaggregated request id is shared by context and generation requests.
+         The PyTorch executor treats zero as unset and rejects a supplied ID that is still reserved, which may outlive
+         its final response while in-flight work and other replicas finish.
         first_gen_log_probs (List): The logprobs for first_gen_tokens, produced during prefill.
          Each entry is a list (one per beam) of either ``TokenLogprobs`` (``list[dict[int, Logprob]]``,
          default format) or ``SimpleTokenLogprobs`` (``list[float]``, simple format).

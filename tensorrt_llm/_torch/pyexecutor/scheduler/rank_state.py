@@ -246,7 +246,7 @@ class RankIterStatsPayload:
     moe_load_balancer_stats: RankMoeLoadBalancerStats | None = None
 
     def serialize(self, include_kv_cache_load: bool = False) -> list[int | float]:
-        """Serialize to a flat list for allgather transport."""
+        """Serialize iteration statistics, including optional activity fields."""
         values: list[int | float] = [
             self.has_iter_stats,
             self.iter_stats_iter,
@@ -438,13 +438,18 @@ class RankState:
     num_generation_requests: int = 0
     num_connector_transfers: int = 0
     connector_poll_failed: bool = False
+    num_pending_request_id_releases: int = 0
 
     def copy_iter_stats_from(self, iter_stats_payload: RankIterStatsPayload | None) -> None:
         if iter_stats_payload is not None:
             self.iter_stats = replace(iter_stats_payload)
 
     def serialize(self, include_kv_cache_load: bool = False) -> list[int | float]:
-        """Serialize to a flat list for allgather transport."""
+        """Serialize for allgather, with the negative pending-release count last.
+
+        The final value is ``-num_pending_request_id_releases - 1`` so older
+        payloads without that field remain distinguishable.
+        """
         return [
             self.rank,
             self.num_active_requests,
@@ -456,13 +461,20 @@ class RankState:
             self.num_generation_requests,
             self.num_connector_transfers,
             int(self.connector_poll_failed),
+            -self.num_pending_request_id_releases - 1,
         ]
 
     @classmethod
     def deserialize(cls, data: list[int | float]) -> RankState:
-        """Deserialize from a flat list received via allgather."""
+        """Deserialize allgather payloads with or without the final release count."""
         values = list(data)
         prefix_field_count = 5
+        pending_releases = 0
+        if (
+            len(values) > prefix_field_count + RankIterStatsPayload._ITER_STATS_FIELD_COUNT
+            and values[-1] < 0
+        ):
+            pending_releases = -int(values.pop()) - 1
         if not values:
             raise ValueError("RankState payload is missing required field rank")
         if len(values) > prefix_field_count and values[prefix_field_count] < 0:
@@ -517,4 +529,5 @@ class RankState:
             connector_poll_failed=bool(values[stats_end + 3])
             if len(values) > stats_end + 3
             else False,
+            num_pending_request_id_releases=pending_releases,
         )

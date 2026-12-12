@@ -557,6 +557,9 @@ class TestConsumePreviousBatch:
             exe._response_channel = ResponseChannel()
             exe._pending_transfer_responses = []
             exe._pending_response_terminations = []
+            exe._pending_request_id_releases = []
+            exe._cp_ready_request_id_releases = []
+            exe._cp_retired_request_ids = {}
             exe._merged_transfer_flush = None
             exe._stage_responses = False
             exe._is_preemption_pending.return_value = False
@@ -1201,6 +1204,8 @@ def _make_pp_loop_executor(monkeypatch, *, num_micro_batches=2, agreement=(True,
     *wants* to queue, so a slot left empty can only be the drain's doing.
     """
     exe = object.__new__(PyExecutor)
+    exe._overlap_request_id_holds = {}
+    exe._overlap_deferred_request_id_releases = {}
 
     profiler = MagicMock()
     profiler.__enter__.return_value = MagicMock()

@@ -190,10 +190,13 @@ class _StubQueueItem:
         )
         self.is_normal_request = is_normal_request
         self.is_canceled_request = False
+        self.cancel_context_client_id = None
+        self.cancel_admission_id = None
         # Stable id so the populate block's drift-warning log has a value
         # to reference even if a future branch exercises item.id.
         _StubQueueItem._next_id += 1
         self.id = _StubQueueItem._next_id
+        self.admission_id = self.id
 
 
 def _build_fake_self(
@@ -241,6 +244,13 @@ def _build_fake_self(
     fake.iter_counter = 1
     fake.executor_request_queue.get_request_queue_size.return_value = len(queued_items)
     fake.executor_request_queue.get_request_queue.return_value.queue = queued_items
+    current_items = [*queued_items, *waiting_items, *parked_items]
+    fake.executor_request_queue.matches_admission.side_effect = (
+        lambda request_id, admission_id: any(
+            item.is_normal_request and item.id == request_id and item.admission_id == admission_id
+            for item in current_items
+        )
+    )
     kv_cache_manager = MagicMock()
     kv_cache_manager.get_kv_cache_stats.return_value = KvCacheStats()
     kv_cache_manager.get_iteration_stats.return_value = None
@@ -283,6 +293,7 @@ def _invoke_update_iter_stats(
     inflight_ids=(),
     parked_items=(),
     current_batch=None,
+    executor_request_queue=None,
 ):
     """Call real ``PyExecutor._update_iter_stats`` unbound; return the stats.
 
@@ -326,6 +337,8 @@ def _invoke_update_iter_stats(
         inflight_ids=inflight_ids,
         parked_items=parked_items,
     )
+    if executor_request_queue is not None:
+        fake_self.executor_request_queue = executor_request_queue
 
     stats = IterationStats()
     # The method reads ``stats.inflight_batching_stats.*`` unconditionally;
@@ -497,6 +510,7 @@ def test_queued_includes_pre_admission_queue_once(enable_attention_dp):
     cancel = _StubQueueItem([0], is_normal_request=False)
     cancel.id = canceled.id
     cancel.is_canceled_request = True
+    cancel.cancel_admission_id = canceled.admission_id
     stats = _invoke_update_iter_stats(
         _StubScheduledBatch(),
         [ingress, canceled, cancel],
@@ -594,6 +608,7 @@ def test_queued_includes_requests_parked_behind_control_request(enable_attention
                 py_prompt_trimmed_prefix=0,
                 request_type=request_type,
             ),
+            admission_id=req_id,
         )
 
     envelope = [
@@ -601,12 +616,13 @@ def test_queued_includes_requests_parked_behind_control_request(enable_attention
         normal(1_000_001, 200),
         normal(1_000_002, 300, RequestType.REQUEST_TYPE_GENERATION_ONLY),
         normal(1_000_003, 400),
-        RequestQueueItem(1_000_003, is_canceled_request=True),
+        RequestQueueItem(1_000_003, is_canceled_request=True, cancel_admission_id=1_000_003),
         RequestQueueItem(CONTROL_REQUEST_ID),
     ]
     fetcher = types.SimpleNamespace(
         control_requests=[],
         request_accumulated=[],
+        canceled_req_ids=[],
         dist=types.SimpleNamespace(rank=0),
     )
     assert PyExecutor._handle_special_queue_items(fetcher, envelope) == []
@@ -627,6 +643,66 @@ def test_queued_includes_requests_parked_behind_control_request(enable_attention
     assert ifb.num_queued_gen_requests == 1
     assert ifb.num_queued_gen_kv_tokens == 300
     assert stats.num_queued_requests == 3
+
+
+def test_queued_stats_keep_replacement_after_earlier_admission_cancelled():
+    from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
+    from tensorrt_llm.bindings.executor import Request, SamplingConfig
+
+    request_id = 1 << 40
+    request_queue = ExecutorRequestQueue(
+        dist=types.SimpleNamespace(rank=0),
+        max_batch_size=4,
+        enable_iter_perf_stats=False,
+        batch_wait_timeout_ms=0,
+    )
+
+    def request(client_id: int, tokens: int) -> Request:
+        return Request(
+            input_token_ids=list(range(1, tokens + 1)),
+            max_tokens=1,
+            sampling_config=SamplingConfig(),
+            client_id=client_id,
+            disagg_request_id=request_id,
+        )
+
+    assert request_queue.enqueue_request(request(101, 3)) == request_id
+    request_queue.request_queue.get_nowait()
+    request_queue.enqueue_cancel_request(request_id)
+    request_queue.release_request_id(request_id)
+    assert request_queue.enqueue_request(request(202, 5)) == request_id
+
+    def snapshot(active_requests=()):
+        with request_queue.request_queue.mutex:
+            queued_items = list(request_queue.request_queue.queue)
+        return _invoke_update_iter_stats(
+            _StubScheduledBatch(),
+            queued_items,
+            num_ctx_tokens=0,
+            active_requests=active_requests,
+            executor_request_queue=request_queue,
+        )
+
+    before_cancel = snapshot()
+    assert before_cancel.inflight_batching_stats.num_queued_context_requests == 1
+    assert before_cancel.inflight_batching_stats.num_queued_ctx_tokens == 5
+    assert before_cancel.num_queued_requests == 1
+
+    stale_cancel = request_queue.request_queue.get_nowait()
+    assert stale_cancel.is_canceled_request
+    promoted_item = request_queue.request_queue.get_nowait()
+    assert promoted_item.id == request_id and promoted_item.is_normal_request
+    promoted = _StubRequest(is_context_init_state=True, context_remaining_length=5)
+    promoted.py_request_id = request_id
+    before_promoted_cancel = snapshot(active_requests=[promoted])
+    assert before_promoted_cancel.inflight_batching_stats.num_queued_context_requests == 1
+    assert before_promoted_cancel.inflight_batching_stats.num_queued_ctx_tokens == 5
+
+    request_queue.enqueue_cancel_request(request_id)
+    after_cancel = snapshot(active_requests=[promoted])
+    assert after_cancel.inflight_batching_stats.num_queued_context_requests == 0
+    assert after_cancel.inflight_batching_stats.num_queued_ctx_tokens == 0
+    assert after_cancel.num_queued_requests == 0
 
 
 def test_queued_excludes_current_overlap_batch():

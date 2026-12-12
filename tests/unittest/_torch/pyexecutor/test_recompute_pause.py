@@ -24,12 +24,20 @@ class _StubRequest:
         self.request_id = request_id
         self.py_request_id = request_id
         self.is_dummy_request = False
+        self.is_attention_dp_dummy = False
+        self.is_cuda_graph_dummy = False
         self.is_finished = False
+        self.is_child = False
+        self.py_request_id_release_notified = False
         self.py_request_termination_requested = False
         self.py_request_terminated = False
         self.py_request_resources_released = False
         self.py_request_pp_termination_agreed = False
         self.reset_for_recompute = Mock()
+
+    @property
+    def is_dummy(self) -> bool:
+        return self.is_attention_dp_dummy or self.is_cuda_graph_dummy or self.is_dummy_request
 
 
 def _make_executor(handler: Mock | None) -> PyExecutor:
@@ -48,8 +56,11 @@ def _make_executor(handler: Mock | None) -> PyExecutor:
     executor._prefetched_request_ids = set()
     executor._disagg_coordinator = NoopDisaggCoordinator()
     executor.gather_all_responses = False
-    executor.dist = types.SimpleNamespace(rank=0)
+    executor._overlap_request_id_holds = {}
+    executor._overlap_deferred_request_id_releases = {}
+    executor.dist = types.SimpleNamespace(rank=0, cp_size=1, pp_size=1, world_size=1)
     executor._response_channel = ResponseChannel()
+    executor.executor_request_queue = Mock()
     executor.active_requests = []
     return executor
 
@@ -159,6 +170,9 @@ def test_terminal_request_does_not_recompute_after_pp_consensus() -> None:
     assert request.py_request_id not in executor._pending_recompute_pause_ids
     assert request.py_request_id not in executor.inflight_req_ids
     assert request.py_request_id not in executor._response_channel.result_wait_queues
+    executor.executor_request_queue.release_request_id.assert_called_once_with(
+        request.py_request_id, None
+    )
 
 
 @pytest.mark.cpu_only

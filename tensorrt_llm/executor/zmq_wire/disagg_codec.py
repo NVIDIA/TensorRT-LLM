@@ -573,6 +573,12 @@ def encode_request_disagg(
     disagg_request_id = getattr(dp, "disagg_request_id", None)
     ctx_request_id = getattr(dp, "ctx_request_id", None)
     if disagg_request_id is not None:
+        if (
+            isinstance(disagg_request_id, bool)
+            or not isinstance(disagg_request_id, int)
+            or disagg_request_id < 0
+        ):
+            raise ValueError("disagg_request_id must be a non-negative integer")
         msg.request_id = int(disagg_request_id)
     effective_pairing_id = (
         disagg_request_id

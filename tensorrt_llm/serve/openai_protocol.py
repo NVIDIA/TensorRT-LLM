@@ -325,7 +325,7 @@ class DisaggregatedParams(OpenAIBaseModel):
     ctx_request_id: Optional[int] = None
     encoded_opaque_state: Optional[str] = None
     draft_tokens: Optional[List[int]] = None
-    disagg_request_id: Optional[int] = None
+    disagg_request_id: Optional[int] = Field(default=None, ge=0, strict=True)
     ctx_dp_rank: Optional[int] = None
     ctx_info_endpoint: Optional[str] = None
     schedule_style: Optional[DisaggScheduleStyle] = None

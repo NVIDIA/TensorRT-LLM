@@ -8,21 +8,45 @@ qualify in-flight transfer cancellation or GPU/NIXL retirement.
 """
 
 import datetime
+import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from types import SimpleNamespace
-from unittest.mock import Mock
+from queue import Empty
+from types import MethodType, SimpleNamespace
+from unittest.mock import Mock, patch
 
+import numpy as np
 import pytest
+from _torch.disaggregation.fake_dist import FakeDistGroup
 
+from tensorrt_llm._torch.disaggregation.orchestration.pp_termination import (
+    DisaggPPTerminationHandler,
+)
+from tensorrt_llm._torch.disaggregation.orchestration.transfer_manager import AsyncTransferManager
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
+    CONTROL_REQUEST_ID,
+    REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID,
     ExecutorRequestQueue,
     RequestQueueItem,
 )
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse, executor_request_to_llm_request
-from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.llm_request import (
+    ATTENTION_DP_DUMMY_REQUEST_ID,
+    LlmRequest,
+    LlmResponse,
+    executor_request_to_llm_request,
+)
+from tensorrt_llm._torch.pyexecutor.py_executor import BatchStatePP, PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest, PythonRequestInputs
-from tensorrt_llm._torch.pyexecutor.scheduler import FCFSWaitingQueue, WaitingQueue
+from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+from tensorrt_llm._torch.pyexecutor.scheduler import (
+    FCFSWaitingQueue,
+    ScheduledRequests,
+    WaitingQueue,
+)
+from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import DefaultADPRouter
+from tensorrt_llm._torch.pyexecutor.scheduler.rank_state import RankState
 from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import PriorityWaitingQueue
 from tensorrt_llm.bindings.executor import (
     FinishReason,
@@ -31,6 +55,8 @@ from tensorrt_llm.bindings.executor import (
     RequestType,
     SamplingConfig,
 )
+from tensorrt_llm.executor.base_worker import BaseWorker, pack_final_responses
+from tensorrt_llm.executor.utils import PackedResponses
 
 pytestmark = pytest.mark.cpu_only
 
@@ -49,8 +75,12 @@ def _request(
     sequences: int = 1,
     beams: int = 1,
     streaming: bool = False,
+    disagg_request_id: int | None = None,
 ) -> Request:
     """Create accepted input with native beam and sequence configuration."""
+    request_kwargs = {}
+    if disagg_request_id is not None:
+        request_kwargs["disagg_request_id"] = disagg_request_id
     return Request(
         input_token_ids=[1, 2, 3],
         max_tokens=4,
@@ -62,30 +92,40 @@ def _request(
         ),
         output_config=OutputConfig(exclude_input_from_output=True),
         streaming=streaming,
+        **request_kwargs,
     )
 
 
-@pytest.fixture
-def executor() -> PyExecutor:
+def _make_executor() -> PyExecutor:
     """Keep fetch and response methods real while isolating model and transport work."""
     engine = object.__new__(PyExecutor)
     engine.dist = SimpleNamespace(
         rank=0,
         tp_rank=0,
         tp_size=1,
+        pp_size=1,
         world_size=1,
         has_pp=False,
         cp_rank=0,
         cp_size=1,
         cp_config={},
+        has_cp_helix=False,
         mapping=SimpleNamespace(tp_group=[0]),
     )
     engine.active_requests = []
     engine.canceled_req_ids = []
     engine.waiting_queue = FCFSWaitingQueue()
     engine._pending_transfer_responses = []
+    engine._pending_request_id_releases = []
+    engine._pending_pp_request_id_releases = []
+    engine._pp_retired_request_ids = {}
+    engine._cp_ready_request_id_releases = []
+    engine._cp_retired_request_ids = {}
+    engine._overlap_request_id_holds = {}
+    engine._overlap_deferred_request_id_releases = {}
     engine._pending_response_terminations = []
     engine._response_channel = ResponseChannel()
+    engine._staged_responses = []
     engine.enable_attention_dp = False
     engine.gather_all_responses = False
     engine.kv_connector_manager = None
@@ -102,6 +142,7 @@ def executor() -> PyExecutor:
     engine.control_requests = []
     engine.request_accumulated = []
     engine.is_shutdown = False
+    engine._event_loop_error_delivered = threading.Event()
     engine._disable_mpi = False
     engine._has_pending_connector_transfers = Mock(return_value=False)
     engine.hang_detector = SimpleNamespace(pause=nullcontext)
@@ -117,6 +158,80 @@ def executor() -> PyExecutor:
     engine.sampler = Mock(spec=["release_request"])
     engine._num_embeddings = 1234
     return engine
+
+
+def _checked_broadcast(
+    group: FakeDistGroup, rank: int, requests: list[RequestQueueItem]
+) -> list[RequestQueueItem]:
+    return group.rank(rank)._gather(group.world_rendezvous(), "broadcast", requests)[0]
+
+
+def _checked_tp_fetch_pair(
+    root: PyExecutor, peer: PyExecutor
+) -> tuple[FakeDistGroup, Callable[[int], list[LlmRequest]]]:
+    group = FakeDistGroup(2, 2)
+    for rank, engine in enumerate((root, peer)):
+        engine.dist.rank = engine.dist.tp_rank = rank
+        engine.dist.tp_size = engine.dist.world_size = 2
+        engine.dist.mapping = SimpleNamespace(tp_group=[0, 1], pp_rank=0, cp_rank=0)
+        engine.dist.allgather = lambda releases, rank=rank: group.rank(rank)._gather(
+            group.world_rendezvous(), "allgather", releases
+        )
+        engine.request_broadcaster = Mock()
+        engine.request_broadcaster.broadcast.side_effect = (
+            lambda requests, rank=rank, **_kwargs: _checked_broadcast(group, rank, requests)
+        )
+        engine.executor_request_queue.get_from_request_queue = Mock(return_value=[])
+
+    def fetch(rank: int) -> list[LlmRequest]:
+        engine = (root, peer)[rank]
+        return engine._fetch_new_requests(engine.waiting_queue, [])
+
+    return group, fetch
+
+
+def _transfer_manager(request: LlmRequest | None = None) -> AsyncTransferManager:
+    manager = AsyncTransferManager(
+        SimpleNamespace(resource_managers={ResourceManagerType.KV_CACHE_MANAGER: Mock()}),
+        should_store_blocks=False,
+    )
+    if request is not None:
+        manager.start_transfer(request)
+    return manager
+
+
+@pytest.fixture
+def executor() -> PyExecutor:
+    return _make_executor()
+
+
+def _pp_completed_batch(engine: PyExecutor, request: LlmRequest) -> BatchStatePP:
+    batch = ScheduledRequests()
+    batch.append_context_request(request)
+    engine._hold_overlap_request_ids(batch)
+    engine._is_kv_manager_v2 = False
+    engine.speculation_gate = None
+    engine.kv_cache_transceiver = None
+    engine._disagg_coordinator = Mock()
+    engine._disagg_pp_termination_handler = None
+    engine.model_engine = SimpleNamespace(attn_metadata=None, kv_cache_dtype_byte_size=None)
+    engine._update_requests = Mock()
+    engine._flush_pending_transfer_responses = Mock()
+    engine._handle_capturable_guided_decoder_errors = Mock()
+    engine._handle_canceled_requests = Mock()
+    engine._remove_inflight_ids = Mock()
+    engine._commit_kv_cache_stats = Mock()
+    engine._flush_iter_stats_synced = Mock()
+    engine._free_request_resources = Mock()
+    engine._release_multimodal_resources = Mock()
+    engine.resource_manager = Mock()
+
+    def finish_request() -> list:
+        engine._do_terminate_request(request)
+        return []
+
+    engine._handle_responses = finish_request
+    return BatchStatePP(scheduled_requests=batch, sample_state=None)
 
 
 def _assert_no_resource_cleanup(executor: PyExecutor) -> None:
@@ -148,6 +263,7 @@ def test_fetch_completes_queued_context_cancel_without_admission(
     request_id = executor.executor_request_queue.enqueue_request(_request())
     if already_waiting:
         executor._fetch_and_enqueue_requests(executor.waiting_queue, 0)
+        assert not executor.executor_request_queue.has_dispatched_request_ids()
     executor.executor_request_queue.enqueue_cancel_request(request_id)
 
     def no_capacity(waiting_queue: WaitingQueue, *_: object) -> tuple[list, dict]:
@@ -245,6 +361,1648 @@ def test_cancel_delivers_all_sequences_before_removing_result_route(executor: Py
     assert [response.result.is_final for response in delivered] == [False, False, True]
     assert request_id not in executor._response_channel.result_wait_queues
     _assert_no_resource_cleanup(executor)
+
+
+def test_queued_cancellation_allows_request_id_reuse(executor: PyExecutor) -> None:
+    request_id = 1 << 40
+    assert (
+        executor.executor_request_queue.enqueue_request(
+            _request(disagg_request_id=request_id, sequences=2)
+        )
+        == request_id
+    )
+    executor.executor_request_queue.enqueue_cancel_request(request_id)
+    assert executor._fetch_new_requests(executor.waiting_queue, []) == []
+
+    assert len(_results(executor, request_id)) == 2
+    assert (
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+        == request_id
+    )
+    _assert_no_resource_cleanup(executor)
+
+
+@pytest.mark.parametrize("cancel_replacement", [False, True], ids=["prior-only", "replacement"])
+def test_queued_cancellation_keeps_reused_id_owners_separate(
+    executor: PyExecutor, cancel_replacement: bool
+) -> None:
+    request_id = 1 << 40
+    executor._free_request_resources = Mock()
+    executor._release_multimodal_resources = Mock()
+    assert (
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+        == request_id
+    )
+    prior_item = executor.executor_request_queue.request_queue.get_nowait()
+    prior = executor_request_to_llm_request(
+        prior_item.id,
+        prior_item.request,
+        prior_item.child_req_ids,
+        exclude_last_generation_logits=False,
+    )
+    executor.executor_request_queue.enqueue_cancel_request(request_id)
+    prior.finish_by_reason(FinishReason.LENGTH)
+    prior_result = prior.create_response()
+    assert prior_result is not None
+    executor._response_channel.publish([(request_id, prior_result)])
+    executor._do_terminate_request(prior)
+    (prior_response,) = _results(executor, request_id)
+    assert prior_response.result.finish_reasons == [FinishReason.LENGTH]
+    assert executor.await_responses(request_id, timeout=datetime.timedelta(0)) == [prior_response]
+
+    assert (
+        executor.executor_request_queue.enqueue_request(
+            _request(client_id=202, disagg_request_id=request_id)
+        )
+        == request_id
+    )
+    if cancel_replacement:
+        executor.executor_request_queue.enqueue_cancel_request(request_id)
+    assert executor._fetch_new_requests(executor.waiting_queue, []) == []
+
+    if cancel_replacement:
+        assert not executor.waiting_queue
+        (response,) = _results(executor, request_id)
+        assert response.result.finish_reasons == [FinishReason.CANCELLED]
+    else:
+        (replacement_item,) = list(executor.waiting_queue)
+        replacement = executor_request_to_llm_request(
+            replacement_item.id,
+            replacement_item.request,
+            replacement_item.child_req_ids,
+            exclude_last_generation_logits=False,
+        )
+        replacement.finish_by_reason(FinishReason.LENGTH)
+        replacement_result = replacement.create_response()
+        assert replacement_result is not None
+        executor._response_channel.publish([(request_id, replacement_result)])
+        executor._do_terminate_request(replacement)
+        (response,) = _results(executor, request_id)
+        assert response.result.finish_reasons == [FinishReason.LENGTH]
+    assert executor.await_responses(request_id, timeout=datetime.timedelta(0)) == [response]
+    assert response.client_id == 202
+    assert response.result.is_final
+
+
+def test_worker_abort_does_not_cancel_another_clients_reused_id(executor: PyExecutor) -> None:
+    request_id = 1 << 40
+    prior_client_id, replacement_client_id = 101, 202
+    worker = BaseWorker()
+    worker.engine = executor
+    try:
+        worker._client_id_to_request_id[prior_client_id] = request_id
+        executor._free_request_resources = Mock()
+        executor._release_multimodal_resources = Mock()
+        assert (
+            executor.executor_request_queue.enqueue_request(
+                _request(client_id=prior_client_id, disagg_request_id=request_id)
+            )
+            == request_id
+        )
+        prior_item = executor.executor_request_queue.request_queue.get_nowait()
+        prior = executor_request_to_llm_request(
+            prior_item.id,
+            prior_item.request,
+            prior_item.child_req_ids,
+            exclude_last_generation_logits=False,
+        )
+        prior.finish_by_reason(FinishReason.LENGTH)
+        prior_response = prior.create_response()
+        assert prior_response is not None
+        executor._response_channel.publish([(request_id, prior_response)])
+        executor._do_terminate_request(prior)
+        assert worker._client_id_to_request_id[prior_client_id] == request_id
+
+        assert (
+            executor.executor_request_queue.enqueue_request(
+                _request(client_id=replacement_client_id, disagg_request_id=request_id)
+            )
+            == request_id
+        )
+        worker._client_id_to_request_id[replacement_client_id] = request_id
+        worker.abort_request(prior_client_id)
+        assert executor._fetch_new_requests(executor.waiting_queue, []) == []
+        assert [item.id for item in executor.waiting_queue] == [request_id]
+        assert executor.executor_request_queue._inflight_request_ids == {request_id}
+
+        worker.abort_request(replacement_client_id)
+        assert executor._fetch_new_requests(executor.waiting_queue, []) == []
+        assert not executor.waiting_queue
+        assert _results(executor, request_id)[-1].result.finish_reasons == [FinishReason.CANCELLED]
+    finally:
+        worker.engine = None
+
+
+def test_request_id_reuse_waits_for_all_sequences(executor: PyExecutor) -> None:
+    request_id = 1 << 40
+    executor._free_request_resources = Mock()
+    executor._release_multimodal_resources = Mock()
+    assert (
+        executor.executor_request_queue.enqueue_request(
+            _request(disagg_request_id=request_id, sequences=2)
+        )
+        == request_id
+    )
+    (item,) = executor.executor_request_queue.get_from_request_queue(
+        datetime.timedelta(0), wait_for_batch=False
+    )
+    request = executor_request_to_llm_request(
+        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+    )
+
+    executor._do_terminate_request(request)
+    with pytest.raises(ValueError, match="already in use"):
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+
+    executor._do_terminate_request(request.child_requests[0])
+    assert (
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+        == request_id
+    )
+
+
+def test_response_route_is_removed_before_request_id_reuse(executor: PyExecutor) -> None:
+    request_id = 1 << 40
+    executor._free_request_resources = Mock()
+    executor._release_multimodal_resources = Mock()
+    executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+    item = executor.executor_request_queue.request_queue.get_nowait()
+    request = executor_request_to_llm_request(
+        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+    )
+    route = Mock()
+    executor._response_channel.register([request_id], route)
+    release_route = executor._response_channel.release
+
+    def check_release_order(finished_id: int) -> None:
+        assert finished_id in executor.executor_request_queue._inflight_request_ids
+        release_route(finished_id)
+
+    executor._response_channel.release = check_release_order
+    executor._do_terminate_request(request)
+    assert request_id not in executor._response_channel.result_wait_queues
+
+    executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+    new_route = Mock()
+    executor._response_channel.register([request_id], new_route)
+    assert executor._response_channel.result_wait_queues[request_id] is new_route
+    executor._do_terminate_request(request)
+    assert executor._response_channel.result_wait_queues[request_id] is new_route
+    with pytest.raises(ValueError, match="already in use"):
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+
+
+def test_late_termination_does_not_displace_reused_id(executor: PyExecutor) -> None:
+    request_id = 1 << 40
+    executor._terminate_request = PyExecutor._terminate_request.__get__(executor)
+    executor._free_request_resources = Mock()
+    executor._pending_recompute_pause_ids = set()
+    executor._disagg_coordinator = Mock()
+    executor._disagg_coordinator.defer_gen_termination.return_value = False
+    executor.kv_connector_manager = Mock()
+    executor.kv_connector_manager.defer_load_termination.return_value = False
+    executor.kv_connector_manager.has_pending_load.return_value = False
+    handler = DisaggPPTerminationHandler(executor.dist, executor._on_disagg_pp_termination)
+    executor._disagg_pp_termination_handler = handler
+
+    def new_request() -> LlmRequest:
+        assert (
+            executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+            == request_id
+        )
+        item = executor.executor_request_queue.request_queue.get_nowait()
+        return executor_request_to_llm_request(
+            item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+        )
+
+    retired = new_request()
+    retired.py_mm_encoder_event = Mock()
+    retired.py_encoder_output = object()
+    executor._response_channel.register([request_id], Mock())
+    executor._terminate_request(retired)
+    assert handler._pending_termination[request_id] is retired
+    handler._terminator_func(handler._pending_termination.pop(request_id))
+    assert retired.py_request_id_release_notified
+    assert retired.py_mm_encoder_event is None
+    assert retired.py_encoder_output is None
+
+    current = new_request()
+    current_route = Mock()
+    executor._response_channel.register([request_id], current_route)
+    executor._terminate_request(current)
+    assert handler._pending_termination[request_id] is current
+
+    executor._disagg_coordinator.reset_mock()
+    executor.kv_connector_manager.reset_mock()
+    executor._terminate_request(retired)
+    assert handler._pending_termination[request_id] is current
+    assert retired.py_mm_encoder_event is None
+    assert retired.py_encoder_output is None
+    assert executor._response_channel.result_wait_queues[request_id] is current_route
+    executor._disagg_coordinator.defer_gen_termination.assert_not_called()
+    executor.kv_connector_manager.release_unstarted_prefix_loads.assert_not_called()
+    executor.kv_connector_manager.defer_load_termination.assert_not_called()
+    executor._free_request_resources.assert_called_once_with(retired)
+    with pytest.raises(ValueError, match="already in use"):
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+
+    handler._terminator_func(handler._pending_termination.pop(request_id))
+    assert current.py_request_id_release_notified
+    assert executor._response_channel.result_wait_queues.get(request_id) is None
+    assert (
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+        == request_id
+    )
+
+
+def test_peer_retirement_reaches_admitting_rank_before_idle(
+    executor: PyExecutor,
+) -> None:
+    request_id = 1 << 40
+    executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+    item = executor.executor_request_queue.request_queue.get_nowait()
+    request = executor_request_to_llm_request(
+        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+    )
+    executor.enable_attention_dp = True
+    executor.dist.world_size = 2
+    executor.dist.mapping = SimpleNamespace(tp_group=[0, 1], pp_rank=0, cp_rank=0)
+    executor._stage_responses = False
+    executor._pending_request_id_releases = []
+    route = Mock()
+    executor._response_channel.register([request_id], route)
+    executor.dist.tp_gather = lambda responses: [responses, peer_payload]
+    peer_payload = []
+
+    peer = object.__new__(PyExecutor)
+    peer.enable_attention_dp = True
+    peer.gather_all_responses = False
+    peer.dist = SimpleNamespace(
+        rank=1, world_size=2, cp_size=1, pp_size=1, mapping=executor.dist.mapping
+    )
+    peer.dist.tp_gather = lambda responses: peer_payload.extend(responses)
+    peer._pending_transfer_responses = []
+    peer._pending_request_id_releases = []
+    peer._overlap_request_id_holds = {}
+    peer._overlap_deferred_request_id_releases = {}
+    peer._free_request_resources = Mock()
+    peer._release_multimodal_resources = Mock()
+    peer._maybe_record_hang_diagnostic_phase = Mock()
+    peer.peer_response_packer = pack_final_responses
+
+    peer._do_terminate_request(request)
+    assert len(peer._pending_request_id_releases) == 1
+    assert request_id in executor.executor_request_queue._inflight_request_ids
+
+    get_requests = Mock(return_value=[])
+    executor.executor_request_queue.get_from_request_queue = get_requests
+    executor.executor_request_queue.batch_wait_timeout_ms = 250
+    executor._fetch_and_enqueue_requests(
+        executor.waiting_queue, 0, pending_request_id_releases=True
+    )
+    assert get_requests.call_args.args[0] == datetime.timedelta(0)
+    assert get_requests.call_args.kwargs["wait_for_batch"] is False
+
+    packed_result = SimpleNamespace(
+        is_final=True,
+        ends_after_context=True,
+        return_perf_metrics=False,
+        context_logits=None,
+        context_prompt_logprob_rows=None,
+    )
+    packed_response = SimpleNamespace(result=packed_result, client_id=101)
+    peer._gather_and_publish_responses(
+        [
+            (request_id, LlmResponse(request_id=request_id, client_id=101)),
+            (request_id + 1, packed_response),
+        ]
+    )
+    assert isinstance(peer_payload[-2][1], PackedResponses)
+    assert peer_payload[-1][0] == request_id
+    assert peer_payload[-1][1].parent_request_id is None
+    executor._gather_and_publish_responses([])
+    route.put_response.remote.assert_called_once()
+    assert peer._pending_request_id_releases == []
+    assert request_id not in executor.executor_request_queue._inflight_request_ids
+    assert request_id not in executor._response_channel.result_wait_queues
+    assert (
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+        == request_id
+    )
+
+    padding = LlmRequest(
+        request_id=ATTENTION_DP_DUMMY_REQUEST_ID,
+        max_new_tokens=1,
+        input_tokens=[1],
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+    )
+    padding.is_attention_dp_dummy = True
+    peer._do_terminate_request(padding)
+    assert peer._pending_request_id_releases == []
+
+
+def test_retirement_does_not_skip_batch_wait_with_live_requests(
+    executor: PyExecutor,
+) -> None:
+    executor.executor_request_queue.batch_wait_timeout_ms = 250
+    get_requests = Mock(return_value=[])
+    executor.executor_request_queue.get_from_request_queue = get_requests
+
+    executor._fetch_and_enqueue_requests(
+        executor.waiting_queue, 1, pending_request_id_releases=True
+    )
+
+    assert get_requests.call_args.args[0] == datetime.timedelta(0)
+    assert get_requests.call_args.kwargs["wait_for_batch"] is True
+
+
+@pytest.mark.parametrize("world_size,pp_size", [(2, 1), (4, 4)])
+def test_parallel_fetch_does_not_vote_without_retirement(
+    executor: PyExecutor, world_size: int, pp_size: int
+) -> None:
+    executor.dist.world_size = world_size
+    executor.dist.pp_size = pp_size
+    executor.dist.tp_size = world_size // pp_size
+    executor.dist.allgather = Mock(side_effect=AssertionError("unexpected retirement vote"))
+    executor.executor_request_queue.get_from_request_queue = Mock(return_value=[])
+    executor.request_broadcaster = Mock()
+    executor.request_broadcaster.broadcast.return_value = []
+
+    assert executor._fetch_new_requests(executor.waiting_queue, []) == []
+    executor.dist.allgather.assert_not_called()
+    assert not executor.request_broadcaster.broadcast.call_args.args[0]
+
+
+@pytest.mark.parametrize("connector_pending", [False, True])
+def test_tracked_transfer_polls_before_dispatched_owner_vote(
+    executor: PyExecutor, connector_pending: bool
+) -> None:
+    request_id = 1 << 40
+    queue = executor.executor_request_queue
+    queue.enqueue_request(_request(disagg_request_id=request_id))
+    (item,) = queue.get_from_request_queue(datetime.timedelta(0), wait_for_batch=False)
+    executor.dist.world_size = executor.dist.tp_size = 2
+    queue.mark_dispatched_request_ids([item])
+    executor._disagg_coordinator = SimpleNamespace(
+        has_retiring_gen_receives=False,
+        supports_logical_context_cancellation=lambda _request: False,
+    )
+    executor.kv_cache_transceiver = SimpleNamespace(kv_transfer_poll_interval_ms=75)
+    retained = {
+        request_id: executor_request_to_llm_request(
+            item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+        )
+    }
+    executor.async_transfer_manager = SimpleNamespace(
+        has_any_inflight_requests=lambda: bool(retained), requests_in_transfer=lambda: retained
+    )
+    connector = Mock()
+    connector.has_pending_loads.return_value = connector_pending
+    connector.take_finished_prefix_loads.return_value = []
+    executor.kv_connector_manager = connector if connector_pending else None
+    executor._has_pending_connector_transfers = MethodType(
+        PyExecutor._has_pending_connector_transfers, executor
+    )
+    executor.executor_request_queue.get_from_request_queue = Mock(return_value=[])
+    executor.request_broadcaster = Mock()
+    executor.request_broadcaster.broadcast.return_value = []
+
+    assert executor._fetch_new_requests(executor.waiting_queue, []) == []
+    assert executor.executor_request_queue.get_from_request_queue.call_args.args[0] == (
+        datetime.timedelta(milliseconds=75)
+    )
+    assert executor.request_broadcaster.broadcast.call_args.args[0] == []
+    assert executor.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is False
+
+    retained.clear()
+    connector.has_pending_loads.return_value = False
+    executor.control_requests.append(RequestQueueItem(CONTROL_REQUEST_ID))
+    assert executor._fetch_new_requests(executor.waiting_queue, []) == []
+    assert executor.request_broadcaster.broadcast.call_args.args[0] == []
+    executor.control_requests.clear()
+    assert executor._fetch_new_requests(executor.waiting_queue, []) == []
+    assert [item.id for item in executor.request_broadcaster.broadcast.call_args.args[0]] == [
+        REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID
+    ]
+
+
+@pytest.mark.parametrize("peer_ready", [False, True])
+def test_multirank_transfer_poll_keeps_broadcast_transport_consistent(
+    executor: PyExecutor, peer_ready: bool
+) -> None:
+    root, peer = executor, _make_executor()
+    request_id = 1 << 40
+    queue = root.executor_request_queue
+    queue.enqueue_request(_request(disagg_request_id=request_id))
+    (item,) = queue.get_from_request_queue(datetime.timedelta(0), wait_for_batch=False)
+    retained_request = executor_request_to_llm_request(
+        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+    )
+
+    for rank, engine in enumerate((root, peer)):
+        engine.dist.rank = rank
+        engine.dist.world_size = engine.dist.tp_size = 2
+        engine._disagg_coordinator = SimpleNamespace(
+            has_retiring_gen_receives=False,
+            supports_logical_context_cancellation=lambda _request: False,
+        )
+        engine.kv_cache_transceiver = SimpleNamespace(kv_transfer_poll_interval_ms=75)
+        retained = {} if rank == 1 and peer_ready else {request_id: retained_request}
+        engine.async_transfer_manager = SimpleNamespace(
+            has_any_inflight_requests=lambda retained=retained: bool(retained),
+            requests_in_transfer=lambda retained=retained: retained,
+        )
+        engine.executor_request_queue.get_from_request_queue = Mock(return_value=[])
+        engine.request_broadcaster = Mock()
+        engine.request_broadcaster.broadcast.return_value = []
+
+    queue.mark_dispatched_request_ids([item])
+    if peer_ready:
+        peer._pending_request_id_releases.append((request_id, None))
+    for engine in (root, peer):
+        assert engine._fetch_new_requests(engine.waiting_queue, []) == []
+    for engine in (root, peer):
+        assert engine.request_broadcaster.broadcast.call_args.args[0] == []
+        assert engine.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is False
+    assert root.executor_request_queue.get_from_request_queue.call_args.args[0] == (
+        datetime.timedelta(milliseconds=75)
+    )
+    assert (
+        root.executor_request_queue.get_from_request_queue.call_args.kwargs["wait_for_batch"]
+        is False
+    )
+
+
+@pytest.mark.parametrize(
+    ("ready_ring", "connector_pending"),
+    [(False, False), (True, False), (True, True)],
+    ids=["idle-transfer", "ring-no-connector", "ring-with-connector"],
+)
+def test_pp_transfer_poll_does_not_delay_ready_termination(
+    executor: PyExecutor, ready_ring: bool, connector_pending: bool
+) -> None:
+    executor.dist.world_size = executor.dist.pp_size = 2
+    executor.dist.has_pp = True
+    executor.dist.is_first_pp_rank = True
+    executor.dist.is_last_pp_rank = False
+    executor.dist.next_pp_rank = 1
+    executor.dist.isend_object = Mock(return_value=Mock())
+    queue = executor.executor_request_queue
+    transfer_id = 1 << 40
+    queue.enqueue_request(_request(disagg_request_id=transfer_id))
+    if ready_ring:
+        queue.enqueue_request(_request(disagg_request_id=transfer_id + 1))
+    dispatched = queue.get_from_request_queue(datetime.timedelta(0), wait_for_batch=False)
+    queue.mark_dispatched_request_ids(dispatched)
+    assert queue.has_dispatched_request_ids()
+    queue.batch_wait_timeout_ms = 250
+    executor.kv_cache_transceiver = SimpleNamespace(kv_transfer_poll_interval_ms=5000)
+    executor._disagg_coordinator = Mock(has_retiring_gen_receives=False)
+    executor._disagg_coordinator.supports_logical_context_cancellation.return_value = False
+    executor._maybe_advance_benchmark_stage = Mock()
+    transfer = executor_request_to_llm_request(
+        dispatched[0].id,
+        dispatched[0].request,
+        dispatched[0].child_req_ids,
+        exclude_last_generation_logits=False,
+    )
+    executor.async_transfer_manager = SimpleNamespace(
+        has_any_inflight_requests=lambda: True,
+        requests_in_transfer=lambda: {transfer.py_request_id: transfer},
+    )
+    connector = Mock()
+    connector.capacity_only = False
+    connector.has_pending_loads.return_value = connector_pending
+    connector.take_finished_prefix_loads.return_value = []
+    executor.kv_connector_manager = connector if connector_pending else None
+    executor._has_pending_connector_transfers = MethodType(
+        PyExecutor._has_pending_connector_transfers, executor
+    )
+    handler = DisaggPPTerminationHandler(executor.dist, Mock())
+    executor._disagg_pp_termination_handler = handler
+    if ready_ring:
+        terminating = executor_request_to_llm_request(
+            dispatched[1].id,
+            dispatched[1].request,
+            dispatched[1].child_req_ids,
+            exclude_last_generation_logits=False,
+        )
+        handler.terminate(terminating)
+
+    blocking_get_timeouts = []
+    original_get = queue.request_queue.get
+
+    def get_without_blocking(*args, **kwargs):
+        timeout = kwargs.get("timeout")
+        if kwargs.get("block", True) and (timeout is None or timeout > 0):
+            if ready_ring:
+                raise AssertionError("pipeline termination blocked on admission queue")
+            blocking_get_timeouts.append(timeout)
+            raise Empty
+        return original_get(*args, **kwargs)
+
+    queue.request_queue.get = Mock(side_effect=get_without_blocking)
+    fetch = Mock(wraps=queue.get_from_request_queue)
+    queue.get_from_request_queue = fetch
+    executor.request_broadcaster = Mock()
+    executor.request_broadcaster.broadcast.return_value = []
+
+    assert executor._fetch_new_requests(executor.waiting_queue, []) == []
+    assert fetch.call_args.args[0] == datetime.timedelta(milliseconds=0 if ready_ring else 5000)
+    assert fetch.call_args.kwargs["wait_for_batch"] is not ready_ring
+    if not ready_ring:
+        assert len(blocking_get_timeouts) == 2
+        assert blocking_get_timeouts[0] == 5.0
+        assert 0 < blocking_get_timeouts[1] <= 0.25
+    if ready_ring:
+        assert (
+            executor.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"]
+            is not connector_pending
+        )
+        executor._flush_pending_transfer_responses = Mock()
+        executor._progress_idle_pp_iteration(0, False)
+        assert executor.dist.isend_object.call_args.args[0] == {
+            "ready": {transfer_id + 1: 1},
+            "term": [],
+        }
+
+
+@pytest.mark.parametrize("root_first", [False, True])
+@pytest.mark.parametrize("poll_interval_ms", [5, 75])
+def test_owner_retirement_poll_waits_for_both_transfer_orders(
+    executor: PyExecutor, root_first: bool, poll_interval_ms: int
+) -> None:
+    root, peer = executor, _make_executor()
+    request_id = 1 << 40
+    queue = root.executor_request_queue
+    queue.enqueue_request(_request(disagg_request_id=request_id))
+    (item,) = queue.get_from_request_queue(datetime.timedelta(0), wait_for_batch=False)
+    queue.batch_wait_timeout_ms = 250
+    root._response_channel.register([request_id], Mock())
+    request = executor_request_to_llm_request(
+        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+    )
+    transfer_by_rank = [{request_id: request}, {request_id: request}]
+    transfer_by_rank[0 if root_first else 1].clear()
+    group, fetch = _checked_tp_fetch_pair(root, peer)
+
+    for rank, engine in enumerate((root, peer)):
+        engine._disagg_coordinator = SimpleNamespace(
+            has_retiring_gen_receives=False,
+            supports_logical_context_cancellation=lambda _request: False,
+        )
+        engine.kv_cache_transceiver = SimpleNamespace(kv_transfer_poll_interval_ms=poll_interval_ms)
+        engine.async_transfer_manager = SimpleNamespace(
+            has_any_inflight_requests=lambda rank=rank: bool(transfer_by_rank[rank]),
+            requests_in_transfer=lambda rank=rank: transfer_by_rank[rank],
+        )
+
+    queue.mark_dispatched_request_ids([item])
+    if root_first:
+        root._pending_request_id_releases.append((request_id, None))
+    else:
+        peer._pending_request_id_releases.append((request_id, None))
+
+    assert group.run(fetch) == [[], []]
+    for engine in (root, peer):
+        assert engine.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is False
+    assert queue.has_dispatched_request_ids()
+    assert (
+        root.executor_request_queue.get_from_request_queue.call_args.kwargs["wait_for_batch"]
+        is False
+    )
+
+    if root_first:
+        assert root._cp_retired_request_ids == {(request_id, None): {0}}
+        root._next_request_id_vote_time = float("inf")
+        for _ in range(3):
+            assert group.run(fetch) == [[], []]
+            assert root.executor_request_queue.get_from_request_queue.call_args.args[0] == (
+                datetime.timedelta(milliseconds=min(50, poll_interval_ms))
+            )
+            assert (
+                root.executor_request_queue.get_from_request_queue.call_args.kwargs[
+                    "wait_for_batch"
+                ]
+                is False
+            )
+            assert sum(name == "allgather" for name, _ in group.rank(0).calls) == 1
+        transfer_by_rank[1].clear()
+        peer._pending_request_id_releases.append((request_id, None))
+        root._next_request_id_vote_time = 0.0
+    else:
+        assert root.executor_request_queue.get_from_request_queue.call_args.args[0] == (
+            datetime.timedelta(milliseconds=poll_interval_ms)
+        )
+        assert not any(name == "allgather" for name, _ in group.rank(0).calls)
+        transfer_by_rank[0].clear()
+        root._pending_request_id_releases.append((request_id, None))
+
+    assert group.run(fetch) == [[], []]
+    assert sum(name == "allgather" for name, _ in group.rank(0).calls) == (2 if root_first else 1)
+    assert not queue.has_dispatched_request_ids()
+    assert request_id not in root._response_channel.result_wait_queues
+
+
+def test_local_overlap_hold_does_not_wait_for_remote_retirement(executor: PyExecutor) -> None:
+    executor.dist.world_size = executor.dist.tp_size = 2
+    peer = _make_executor()
+    queue = executor.executor_request_queue
+    request_id = 1 << 40
+    queue.enqueue_request(_request(disagg_request_id=request_id))
+    (item,) = queue.get_from_request_queue(datetime.timedelta(0), wait_for_batch=False)
+    queue.mark_dispatched_request_ids([item])
+    held_request = executor_request_to_llm_request(
+        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+    )
+    peer_request = executor_request_to_llm_request(
+        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+    )
+    batch = ScheduledRequests()
+    batch.append_context_request(held_request)
+    executor._hold_overlap_request_ids(batch)
+    assert executor._overlap_request_id_holds == {id(held_request): 1}
+    group, fetch = _checked_tp_fetch_pair(executor, peer)
+    for engine in (executor, peer):
+        engine._free_request_resources = Mock()
+        engine._release_multimodal_resources = Mock()
+
+    peer._do_terminate_request(peer_request)
+    assert peer._pending_request_id_releases == [(request_id, None)]
+    group.run(lambda rank: (executor, peer)[rank]._exchange_cp_request_id_releases())
+    assert executor._cp_retired_request_ids == {(request_id, None): {1}}
+    executor._next_request_id_vote_time = float("inf")
+
+    assert group.run(fetch) == [[], []]
+    assert [payload for name, payload in group.rank(1).calls if name == "allgather"] == [
+        [(request_id, None)]
+    ]
+    assert queue.has_dispatched_request_ids()
+    assert queue.get_from_request_queue.call_args.args[0] == datetime.timedelta(0)
+    assert queue.get_from_request_queue.call_args.kwargs["wait_for_batch"] is False
+
+
+@pytest.mark.parametrize("transfer_rank", [None, 0, 1])
+def test_adp_pipeline_owner_wait_does_not_block_request_broadcast(
+    executor: PyExecutor, transfer_rank: int | None
+) -> None:
+    root, peer = executor, _make_executor()
+    queue = root.executor_request_queue
+    queue.enqueue_request(_request(disagg_request_id=1 << 40))
+    (item,) = queue.get_from_request_queue(datetime.timedelta(0), wait_for_batch=False)
+    request = executor_request_to_llm_request(
+        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+    )
+    root._next_request_id_vote_time = 10.19
+    shared_states = [RankState(rank=0, num_pending_request_id_releases=1), RankState(rank=1)]
+
+    for rank, engine in enumerate((root, peer)):
+        engine.enable_attention_dp = True
+        engine.dist.rank = engine.dist.tp_rank = rank
+        engine.dist.world_size = 4
+        engine.dist.tp_size = engine.dist.pp_size = 2
+        engine.dist.has_pp = True
+        engine.dist.mapping = SimpleNamespace(tp_group=[0, 1], pp_rank=0, cp_rank=0)
+        engine.dist.tp_allreduce = Mock(return_value=1)
+        engine.dist.pp_allgather = Mock(side_effect=AssertionError("early owner vote"))
+        engine.adp_router = Mock(exclude_retiring_requests=False)
+        engine.adp_router.gather_all_rank_states.return_value = shared_states
+        engine.adp_router.route_requests.return_value = ({0: [], 1: []}, 0)
+        engine.kv_cache_transceiver = SimpleNamespace(kv_transfer_poll_interval_ms=5)
+        transfers = {item.id: request} if rank == transfer_rank else {}
+        engine.async_transfer_manager = SimpleNamespace(
+            has_any_inflight_requests=lambda transfers=transfers: bool(transfers),
+            requests_in_transfer=lambda transfers=transfers: transfers,
+        )
+        engine._prefetched_rank_states = None
+        engine._fetch_hint_enabled = False
+        engine._kv_connector_deadlines = {}
+        engine._enable_non_overlap_adp_forward_intent = True
+        engine._disagg_coordinator = Mock(has_retiring_gen_receives=False)
+        engine._disagg_coordinator.supports_logical_context_cancellation.return_value = False
+        engine._maybe_advance_benchmark_stage = Mock()
+        engine.max_num_active_requests = 8
+        engine.num_fetch_requests_cur_rank = 0
+        engine.executor_request_queue.get_from_request_queue = Mock(return_value=[])
+        engine.request_broadcaster = Mock()
+        engine.request_broadcaster.broadcast.return_value = []
+
+    queue.mark_dispatched_request_ids([item])
+    with patch("tensorrt_llm._torch.pyexecutor.py_executor.time.monotonic", return_value=10.0):
+        for engine in (root, peer):
+            assert engine._fetch_new_requests(engine.waiting_queue, []) == []
+            engine.dist.tp_allreduce.assert_not_called()
+            engine.dist.pp_allgather.assert_not_called()
+            assert engine.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is False
+            assert engine.request_broadcaster.broadcast.call_args.args[0] == []
+    assert queue.get_from_request_queue.call_args.args[0] == datetime.timedelta(0)
+    assert queue.get_from_request_queue.call_args.kwargs["wait_for_batch"] is False
+
+
+def test_fresh_parallel_admission_keeps_batch_fill_wait(executor: PyExecutor) -> None:
+    executor.dist.world_size = executor.dist.tp_size = 2
+    executor.kv_cache_transceiver = None
+    executor.executor_request_queue.batch_wait_timeout_ms = 250
+    executor.executor_request_queue.enqueue_request(_request(disagg_request_id=1 << 40))
+    fetch = Mock(return_value=[])
+    executor.executor_request_queue.get_from_request_queue = fetch
+    executor.dist.allgather = Mock(side_effect=AssertionError("unexpected retirement vote"))
+    executor.request_broadcaster = Mock()
+    executor.request_broadcaster.broadcast.return_value = []
+
+    assert executor._fetch_new_requests(executor.waiting_queue, []) == []
+    assert fetch.call_args.kwargs["wait_for_batch"] is True
+    assert executor.request_broadcaster.broadcast.call_args.args[0] == []
+    executor.dist.allgather.assert_not_called()
+
+
+def test_adp_held_lane_shares_idle_decision_before_transfer_poll() -> None:
+    root, peer = _make_executor(), _make_executor()
+    held_request = LlmRequest(
+        request_id=42,
+        max_new_tokens=1,
+        input_tokens=[1],
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+    )
+    batch = ScheduledRequests()
+    batch.append_context_request(held_request)
+    peer._hold_overlap_request_ids(batch)
+
+    for rank, engine in enumerate((root, peer)):
+        engine.dist.rank = engine.dist.tp_rank = rank
+        engine.dist.world_size = 4
+        engine.dist.tp_size = engine.dist.pp_size = 2
+        engine.dist.has_pp = True
+        engine.dist.mapping = SimpleNamespace(tp_group=[0, 1], pp_rank=0, cp_rank=0)
+        engine.dist.pp_allgather = Mock(side_effect=lambda payload: [payload, (False, 0, 0)])
+        engine.dist.tp_allreduce = Mock(side_effect=AssertionError("unshared idle poll"))
+        engine.enable_attention_dp = True
+        engine._kv_connector_deadlines = {}
+        engine._fetch_hint_enabled = False
+        engine._prefetched_rank_states = None
+        engine._enable_non_overlap_adp_forward_intent = True
+        engine._disagg_coordinator = Mock(has_retiring_gen_receives=False)
+        engine._maybe_advance_benchmark_stage = Mock()
+        engine.async_transfer_manager = _transfer_manager(held_request if engine is peer else None)
+        engine.kv_cache_transceiver = SimpleNamespace(kv_transfer_poll_interval_ms=1000)
+        engine.adp_router = Mock(exclude_retiring_requests=False)
+        engine.adp_router.route_requests.return_value = ({0: [], 1: []}, 0)
+        engine.max_num_active_requests = 8
+        engine.num_fetch_requests_cur_rank = 0
+        engine.executor_request_queue.get_from_request_queue = Mock(return_value=[])
+        engine.request_broadcaster = Mock()
+        engine.request_broadcaster.broadcast.return_value = []
+
+    shared_states = [RankState(rank=0), RankState(rank=1, num_retiring_requests=1)]
+    root.adp_router.gather_all_rank_states.return_value = shared_states
+    peer.adp_router.gather_all_rank_states.return_value = shared_states
+    assert peer._fetch_new_requests(peer.waiting_queue, []) == []
+    peer_hint = peer.adp_router.gather_all_rank_states.call_args.kwargs[
+        "num_retiring_request_id_holds"
+    ]
+    assert peer_hint == 1
+    assert root._fetch_new_requests(root.waiting_queue, []) == []
+    root_hint = root.adp_router.gather_all_rank_states.call_args.kwargs[
+        "num_retiring_request_id_holds"
+    ]
+    assert root_hint == 0
+    for engine in (root, peer):
+        engine.dist.tp_allreduce.assert_not_called()
+        engine.dist.pp_allgather.assert_not_called()
+        assert (
+            engine.adp_router.gather_all_rank_states.call_args.kwargs[
+                "num_pending_request_id_releases"
+            ]
+            == 0
+        )
+        assert engine.request_broadcaster.broadcast.call_args.args[0] == []
+        assert engine.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is False
+
+
+@pytest.mark.parametrize("cp_size,pp_size", [(1, 2), (2, 1)])
+def test_adp_held_lane_skips_batch_fill_without_owner_vote(cp_size: int, pp_size: int) -> None:
+    _assert_adp_held_lane_batch_fill_choice(cp_size, pp_size, waiting_requests=False)
+
+
+@pytest.mark.parametrize("cp_size,pp_size", [(1, 2), (2, 1)])
+def test_adp_held_lane_waits_to_fill_with_queued_requests(cp_size: int, pp_size: int) -> None:
+    _assert_adp_held_lane_batch_fill_choice(cp_size, pp_size, waiting_requests=True)
+
+
+def _assert_adp_held_lane_batch_fill_choice(
+    cp_size: int, pp_size: int, waiting_requests: bool
+) -> None:
+    tp_size = 2
+    engines = [_make_executor() for _ in range(tp_size * cp_size)]
+    root = engines[0]
+    held_request = LlmRequest(
+        request_id=42,
+        max_new_tokens=1,
+        input_tokens=[1],
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+    )
+    batch = ScheduledRequests()
+    batch.append_context_request(held_request)
+    engines[-1]._hold_overlap_request_ids(batch)
+    group = FakeDistGroup(len(engines), tp_size=tp_size, cp_size=cp_size)
+    if waiting_requests:
+        for engine in engines:
+            engine.waiting_queue.add_requests([RequestQueueItem(88, request=_request())])
+
+    def gather_tp(rank: int, row: list[int], cp_rank: int) -> np.ndarray:
+        if cp_size == 1:
+            return group.rank(rank).tp_allgather_int64(row)
+        rows = group.rank(rank)._gather(group.world_rendezvous(), "tp_allgather_int64", row)
+        return np.asarray([rows[dp_rank * cp_size + cp_rank] for dp_rank in range(tp_size)])
+
+    for rank, engine in enumerate(engines):
+        dp_rank, cp_rank = divmod(rank, cp_size)
+        engine.dist.rank, engine.dist.tp_rank, engine.dist.cp_rank = rank, dp_rank, cp_rank
+        engine.dist.world_size = tp_size * cp_size * pp_size
+        engine.dist.tp_size, engine.dist.cp_size, engine.dist.pp_size = tp_size, cp_size, pp_size
+        engine.dist.has_cp_helix = cp_size > 1
+        engine.dist.has_pp = pp_size > 1
+        engine.dist.mapping = SimpleNamespace(
+            tp_group=[peer_rank * cp_size + cp_rank for peer_rank in range(tp_size)],
+            pp_rank=0,
+            cp_rank=cp_rank,
+        )
+        if cp_size > 1:
+            engine.dist.cp_allgather_int64 = lambda row, rank=rank: np.asarray(
+                group.rank(rank)._gather(group.tp_rendezvous(rank), "cp_allgather_int64", row)
+            )
+        else:
+            engine.dist.cp_allgather_int64 = lambda row: np.asarray([row])
+        engine.dist.tp_allgather_int64 = lambda row, rank=rank, cp_rank=cp_rank: gather_tp(
+            rank, row, cp_rank
+        )
+        engine.dist.pp_allgather = Mock(side_effect=lambda payload: [payload, (False, 0, 0)])
+        engine.dist.tp_allreduce = Mock(side_effect=AssertionError("unshared idle poll"))
+        engine.enable_attention_dp = True
+        engine._kv_connector_deadlines = {}
+        engine._fetch_hint_enabled = False
+        engine._prefetched_rank_states = None
+        engine._enable_non_overlap_adp_forward_intent = True
+        engine._disagg_coordinator = Mock(has_retiring_gen_receives=False)
+        engine._maybe_advance_benchmark_stage = Mock()
+        engine.async_transfer_manager = _transfer_manager(
+            held_request if engine is engines[-1] else None
+        )
+        engine.kv_cache_transceiver = SimpleNamespace(kv_transfer_poll_interval_ms=1000)
+        engine.adp_router = DefaultADPRouter(engine.dist)
+        engine.max_num_active_requests = 8
+        engine.num_fetch_requests_cur_rank = 0
+        engine.executor_request_queue.batch_wait_timeout_ms = 10_000
+        engine.request_broadcaster = SimpleNamespace(
+            broadcast=lambda requests, rank=rank, **_kwargs: _checked_broadcast(
+                group, rank, requests
+            ),
+            deliver_prompts=lambda _requests: None,
+        )
+
+    def fetch(rank: int) -> list[LlmRequest]:
+        engine = engines[rank]
+        return engine._fetch_new_requests(engine.waiting_queue, [])
+
+    root.executor_request_queue.max_batch_size = 1
+    request_queue = root.executor_request_queue.request_queue
+    original_get = request_queue.get
+    blocking_gets = []
+
+    def observe_get(block: bool = True, timeout: float | None = None) -> RequestQueueItem:
+        if block:
+            blocking_gets.append(timeout)
+            raise Empty
+        return original_get(block=block, timeout=timeout)
+
+    with patch.object(request_queue, "get", side_effect=observe_get):
+        assert group.run(fetch) == [[]] * len(engines)
+
+    assert bool(blocking_gets) is waiting_requests
+    assert all(timeout is not None and timeout > 0 for timeout in blocking_gets)
+    for engine in engines:
+        engine.dist.tp_allreduce.assert_not_called()
+        engine.dist.pp_allgather.assert_not_called()
+    assert all(
+        [payload for collective, payload in group.rank(rank).calls if collective == "broadcast"]
+        == [[]]
+        for rank in range(len(engines))
+    )
+
+
+def test_control_deferred_admission_waits_to_fill_batch_without_owner_vote(
+    executor: PyExecutor,
+) -> None:
+    root, peer = executor, _make_executor()
+    request_id = 1 << 40
+    root.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+    control = RequestQueueItem(CONTROL_REQUEST_ID, control_requires_drain=True)
+    group = FakeDistGroup(2, 2)
+
+    for rank, engine in enumerate((root, peer)):
+        engine.dist.rank = rank
+        engine.dist.world_size = engine.dist.tp_size = 2
+        engine.kv_cache_transceiver = None
+        engine.adp_router = DefaultADPRouter(engine.dist)
+        engine.async_transfer_manager = SimpleNamespace(requests_in_transfer=lambda: {})
+        engine._disagg_coordinator = Mock(has_retiring_gen_receives=False)
+        engine.control_requests = [control]
+        engine.dist.allgather = Mock(side_effect=AssertionError("premature owner vote"))
+        engine.request_broadcaster = SimpleNamespace(
+            broadcast=lambda requests, rank=rank, **_kwargs: _checked_broadcast(
+                group, rank, requests
+            )
+        )
+
+    def fetch(rank: int) -> list[LlmRequest]:
+        engine = (root, peer)[rank]
+        return engine._fetch_new_requests(engine.waiting_queue, [])
+
+    assert group.run(fetch) == [[], []]
+    assert [item.id for item in root.request_accumulated] == [request_id]
+    for engine in (root, peer):
+        engine.control_requests.clear()
+    root.executor_request_queue.max_batch_size = 2
+    root.executor_request_queue.batch_wait_timeout_ms = 250
+    followup_id = request_id + 1
+    request_queue = root.executor_request_queue.request_queue
+    original_get = request_queue.get
+    blocking_gets = []
+
+    def add_followup_when_blocking(
+        block: bool = True, timeout: float | None = None
+    ) -> RequestQueueItem:
+        if block:
+            blocking_gets.append(timeout)
+            if len(blocking_gets) == 1:
+                root.executor_request_queue.enqueue_request(_request(disagg_request_id=followup_id))
+        return original_get(block=block, timeout=timeout)
+
+    with patch.object(request_queue, "get", side_effect=add_followup_when_blocking):
+        assert group.run(fetch) == [[], []]
+    assert blocking_gets
+    root_broadcasts = [
+        payload for collective, payload in group.rank(0).calls if collective == "broadcast"
+    ]
+    assert [item.id for item in root_broadcasts[-1]] == [request_id, followup_id]
+    root.dist.allgather.assert_not_called()
+    peer.dist.allgather.assert_not_called()
+
+
+def test_ray_broadcast_transport_remains_shared_while_owner_is_busy() -> None:
+    root = _make_executor()
+    peer = _make_executor()
+    for rank, engine in enumerate((root, peer)):
+        engine.dist.rank = rank
+        engine.dist.world_size = engine.dist.tp_size = 2
+        engine.dist.supports_single_round_broadcast = True
+        engine._disable_mpi = True
+        engine.kv_cache_transceiver = None
+        engine.request_broadcaster = Mock(prefer_cpu_next=False)
+        engine.request_broadcaster.broadcast.return_value = []
+        engine.executor_request_queue.get_from_request_queue = Mock(return_value=[])
+    held_request = LlmRequest(
+        request_id=42,
+        max_new_tokens=1,
+        input_tokens=[1],
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+    )
+    batch = ScheduledRequests()
+    batch.append_context_request(held_request)
+    peer._hold_overlap_request_ids(batch)
+
+    for engine in (root, peer):
+        assert engine._fetch_new_requests(engine.waiting_queue, []) == []
+        assert engine.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is False
+    assert root.executor_request_queue.get_from_request_queue.call_args.args[
+        0
+    ] == datetime.timedelta(0)
+    assert root.request_broadcaster.broadcast.call_args.kwargs["idle_after_fetch"] is True
+    assert peer.request_broadcaster.broadcast.call_args.kwargs["idle_after_fetch"] is False
+
+    for engine in (root, peer):
+        engine.request_broadcaster.prefer_cpu_next = True
+        assert engine._fetch_new_requests(engine.waiting_queue, []) == []
+        assert engine.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is True
+    assert root.executor_request_queue.get_from_request_queue.call_args.args[
+        0
+    ] == datetime.timedelta(seconds=1200)
+
+
+@pytest.mark.parametrize("tp_size,cp_size", [(2, 1), (1, 2)])
+def test_plain_cp_retains_id_during_peer_resource_update(
+    executor: PyExecutor, tp_size: int, cp_size: int
+) -> None:
+    request_id = 1 << 40
+    queue = executor.executor_request_queue
+    assert queue.enqueue_request(_request(disagg_request_id=request_id)) == request_id
+    item = queue.request_queue.get_nowait()
+    root_request, peer_request = (
+        executor_request_to_llm_request(
+            item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+        )
+        for _ in range(2)
+    )
+    executor.dist.tp_size, executor.dist.cp_size = tp_size, cp_size
+    executor.dist.pp_size, executor.dist.world_size = 2, 4
+    executor.dist.has_pp = True
+    executor.dist.is_first_pp_rank = True
+    executor.dist.is_last_pp_rank = False
+    executor.dist.mapping = SimpleNamespace(
+        tp_group=list(range(0, tp_size * cp_size, cp_size)), pp_rank=0, cp_rank=0
+    )
+    executor._response_channel.register([request_id], Mock())
+    queue.get_from_request_queue = Mock(return_value=[])
+
+    peer = _make_executor()
+    peer.dist.rank = 1
+    peer.dist.tp_size, peer.dist.cp_size = tp_size, cp_size
+    peer.dist.tp_rank = int(tp_size > 1)
+    peer.dist.cp_rank = int(cp_size > 1)
+    peer.dist.pp_size, peer.dist.world_size = 2, 4
+    peer.dist.has_pp = True
+    peer.dist.is_first_pp_rank = True
+    peer.dist.is_last_pp_rank = False
+    peer.dist.mapping = SimpleNamespace(
+        tp_group=[peer.dist.cp_rank + cp_size * rank for rank in range(tp_size)],
+        pp_rank=0,
+        cp_rank=peer.dist.cp_rank,
+    )
+
+    root_batch = _pp_completed_batch(executor, root_request)
+    peer_batch = _pp_completed_batch(peer, peer_request)
+    other_releases = [[], []]
+    sent = []
+
+    def exchange(releases):
+        sent.append(releases)
+        peer_releases = list(peer._pending_request_id_releases)
+        peer._pending_request_id_releases.clear()
+        ready = [list(row) for row in other_releases]
+        for row in other_releases:
+            row.clear()
+        return [releases, peer_releases, *ready]
+
+    executor.dist.allgather = exchange
+
+    def reject_during_update(*_args, **_kwargs) -> None:
+        with pytest.raises(ValueError, match="already in use"):
+            queue.enqueue_request(_request(disagg_request_id=request_id))
+
+    executor.resource_manager.update_resources.side_effect = reject_during_update
+    executor._handle_executed_batch(root_batch)
+
+    with pytest.raises(ValueError, match="already in use"):
+        queue.enqueue_request(_request(disagg_request_id=request_id))
+    for other_owner in other_releases:
+        other_owner.append((request_id, None))
+        executor._next_request_id_vote_time = 0.0
+        assert executor._fetch_new_requests(executor.waiting_queue, []) == []
+        assert request_id in executor._response_channel.result_wait_queues
+        with pytest.raises(ValueError, match="already in use"):
+            queue.enqueue_request(_request(disagg_request_id=request_id))
+
+    def reject_during_peer_update(*args, **kwargs) -> None:
+        assert executor._fetch_new_requests(executor.waiting_queue, []) == []
+        reject_during_update(*args, **kwargs)
+        assert request_id in executor._response_channel.result_wait_queues
+
+    peer.resource_manager.update_resources.side_effect = reject_during_peer_update
+    peer._handle_executed_batch(peer_batch)
+    executor._next_request_id_vote_time = 0.0
+    assert executor._fetch_new_requests(executor.waiting_queue, []) == []
+    assert request_id not in executor._response_channel.result_wait_queues
+    assert queue.enqueue_request(_request(disagg_request_id=request_id)) == request_id
+    assert executor._fetch_new_requests(executor.waiting_queue, []) == []
+    assert sent[-1] == []
+
+
+def test_adp_pipeline_dispatch_keeps_stage_zero_tp_peer_awake() -> None:
+    root, peer = _make_executor(), _make_executor()
+    root_row = []
+
+    for rank, engine in enumerate((root, peer)):
+        engine.dist.rank = engine.dist.tp_rank = rank
+        engine.dist.tp_size = engine.dist.pp_size = 2
+        engine.dist.world_size = 4
+        engine.dist.has_pp = True
+        engine.dist.mapping = SimpleNamespace(tp_group=[0, 1], pp_rank=0, cp_rank=0)
+        engine.enable_attention_dp = True
+        engine._kv_connector_deadlines = {}
+        engine._fetch_hint_enabled = False
+        engine._prefetched_rank_states = None
+        engine._enable_non_overlap_adp_forward_intent = True
+        engine._disagg_coordinator = Mock(has_retiring_gen_receives=False)
+        engine._maybe_advance_benchmark_stage = Mock()
+        engine.adp_router = DefaultADPRouter(engine.dist)
+        engine.max_num_active_requests = 8
+        engine.num_fetch_requests_cur_rank = 0
+        engine.dist.pp_allgather = Mock(side_effect=AssertionError("busy PP exchange"))
+        engine.dist.tp_allreduce = Mock(side_effect=AssertionError("unshared transfer poll"))
+
+    request_id = 1 << 40
+    queue = root.executor_request_queue
+    queue.enqueue_request(_request(disagg_request_id=request_id))
+    root._fetch_and_enqueue_requests(root.waiting_queue, 0)
+    assert queue.has_dispatched_request_ids()
+    assert root._next_request_id_vote_time > 0.0
+    (item,) = list(root.waiting_queue)
+    transfer_request = executor_request_to_llm_request(
+        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+    )
+    root.waiting_queue = FCFSWaitingQueue()
+    root._next_request_id_vote_time = float("inf")
+    for engine in (root, peer):
+        engine.async_transfer_manager = _transfer_manager(
+            transfer_request if engine is root else None
+        )
+        engine.kv_cache_transceiver = SimpleNamespace(kv_transfer_poll_interval_ms=75)
+
+    def gather_root(row):
+        root_row[:] = row
+        other = np.asarray(row).copy()
+        other[0] = 1
+        other[-1] = -1
+        return np.asarray([row, other])
+
+    def gather_peer(row):
+        assert root_row
+        return np.asarray([root_row, row])
+
+    root.dist.tp_allgather_int64 = gather_root
+    peer.dist.tp_allgather_int64 = gather_peer
+    for engine in (root, peer):
+        engine.request_broadcaster = Mock()
+        engine.request_broadcaster.broadcast.return_value = []
+        engine.executor_request_queue.get_from_request_queue = Mock(return_value=[])
+        assert engine._fetch_new_requests(engine.waiting_queue, []) == []
+        engine.dist.tp_allreduce.assert_not_called()
+        engine.dist.pp_allgather.assert_not_called()
+        assert engine.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is False
+
+
+@pytest.mark.parametrize("downstream_first", [False, True])
+def test_adp_pipeline_waits_for_downstream_resource_update(
+    executor: PyExecutor, downstream_first: bool
+) -> None:
+    request_id = 1 << 40
+    queue = executor.executor_request_queue
+    assert queue.enqueue_request(_request(disagg_request_id=request_id)) == request_id
+    item = queue.request_queue.get_nowait()
+    root_request, downstream_request = (
+        executor_request_to_llm_request(
+            item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+        )
+        for _ in range(2)
+    )
+    downstream = _make_executor()
+    root_batch = _pp_completed_batch(executor, root_request)
+    downstream_batch = _pp_completed_batch(downstream, downstream_request)
+    executor._response_channel.register([request_id], Mock())
+    executor._stage_responses = False
+
+    def gather_tp(row):
+        other_rank = np.asarray(row).copy()
+        other_rank[0] = 1
+        other_rank[-1] = -1
+        return np.asarray([row, other_rank])
+
+    submissions = {}
+    barrier = threading.Barrier(2)
+    sent = []
+    broadcast_items = []
+    broadcast_ready = threading.Event()
+    for pp_rank, engine in enumerate((executor, downstream)):
+        engine.enable_attention_dp = True
+        engine.dist.rank = 2 * pp_rank
+        engine.dist.pp_rank = pp_rank
+        engine.dist.tp_size = engine.dist.pp_size = 2
+        engine.dist.world_size = 4
+        engine.dist.has_pp = True
+        engine.dist.is_first_pp_rank = pp_rank == 0
+        engine.dist.is_last_pp_rank = pp_rank == 1
+        engine.dist.mapping = SimpleNamespace(
+            tp_group=[2 * pp_rank, 2 * pp_rank + 1],
+            pp_group=[0, 2],
+            pp_rank=pp_rank,
+            cp_rank=0,
+        )
+
+        def pp_gather(payload, rank=pp_rank):
+            submissions[rank] = list(payload)
+            barrier.wait(timeout=5)
+            result = [list(submissions[index]) for index in (0, 1)]
+            barrier.wait(timeout=5)
+            sent.append((rank, list(payload)))
+            return result
+
+        engine.dist.pp_allgather = pp_gather
+        engine.dist.tp_allgather_int64 = gather_tp
+        engine.dist.tp_allreduce = Mock(
+            side_effect=AssertionError("idle TP vote before PP retirement")
+        )
+        engine.dist.tp_gather = lambda payload: [payload, []]
+        engine.adp_router = DefaultADPRouter(engine.dist)
+        engine._kv_connector_deadlines = {}
+        engine._fetch_hint_enabled = False
+        engine._prefetched_rank_states = None
+        engine._enable_non_overlap_adp_forward_intent = True
+        engine._disagg_coordinator = Mock(has_retiring_gen_receives=False)
+        engine.max_num_active_requests = 8
+        engine.num_fetch_requests_cur_rank = 0
+        engine.executor_request_queue.get_from_request_queue = Mock(return_value=[])
+
+        def broadcast(requests, rank=pp_rank, **_kwargs):
+            if rank == 0:
+                broadcast_items[:] = requests
+                broadcast_ready.set()
+            else:
+                assert broadcast_ready.wait(timeout=5)
+            return list(broadcast_items)
+
+        engine.request_broadcaster = Mock()
+        engine.request_broadcaster.broadcast.side_effect = broadcast
+
+    queue.mark_dispatched_request_ids([item])
+
+    def advance(expected_vote: bool, root_active: list[LlmRequest] | None = None) -> None:
+        broadcast_ready.clear()
+        sent.clear()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = [
+                pool.submit(
+                    executor._fetch_new_requests, executor.waiting_queue, root_active or []
+                ),
+                pool.submit(downstream._fetch_new_requests, downstream.waiting_queue, []),
+            ]
+            assert [result.result(timeout=8) for result in results] == [[], []]
+        assert len(sent) == (2 if expected_vote else 0)
+        assert (
+            REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID in [item.id for item in broadcast_items]
+        ) is expected_vote
+        for engine in (executor, downstream):
+            engine.dist.tp_allreduce.assert_not_called()
+            assert engine.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is False
+
+    executor._next_request_id_vote_time = float("inf")
+    for engine, active in ((executor, root_request), (downstream, downstream_request)):
+        assert engine._fetch_new_requests(engine.waiting_queue, [active]) == []
+        assert engine.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is False
+    assert sent == []
+
+    assert executor._fetch_new_requests(executor.waiting_queue, []) == []
+    assert downstream._fetch_new_requests(downstream.waiting_queue, [downstream_request]) == []
+    for engine in (executor, downstream):
+        assert engine.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is False
+    assert broadcast_items == []
+    assert sent == []
+
+    def reject_during_update(*_args, **_kwargs) -> None:
+        with pytest.raises(ValueError, match="already in use"):
+            queue.enqueue_request(_request(disagg_request_id=request_id))
+
+    first, second = (
+        ((downstream, downstream_batch), (executor, root_batch))
+        if downstream_first
+        else ((executor, root_batch), (downstream, downstream_batch))
+    )
+    first[0].resource_manager.update_resources.side_effect = reject_during_update
+    first[0]._handle_executed_batch(first[1])
+    with pytest.raises(ValueError, match="already in use"):
+        queue.enqueue_request(_request(disagg_request_id=request_id))
+    executor._next_request_id_vote_time = 0.0
+    advance(expected_vote=True, root_active=[root_request] if downstream_first else [])
+    assert {rank: payload for rank, payload in sent} == {
+        first[0].dist.mapping.pp_rank: [(request_id, None)],
+        second[0].dist.mapping.pp_rank: [],
+    }
+    assert executor._pp_retired_request_ids == {(request_id, None): {first[0].dist.mapping.pp_rank}}
+    assert downstream._pp_retired_request_ids == executor._pp_retired_request_ids
+    assert request_id in executor._response_channel.result_wait_queues
+
+    executor._next_request_id_vote_time = float("inf")
+    advance(expected_vote=False)
+    if not downstream_first:
+        assert executor.executor_request_queue.get_from_request_queue.call_args.args[0] == (
+            datetime.timedelta(0)
+        )
+
+    def reject_during_second_update(*args, **kwargs) -> None:
+        advance(expected_vote=False)
+        reject_during_update(*args, **kwargs)
+
+    second[0].resource_manager.update_resources.side_effect = reject_during_second_update
+    second[0]._handle_executed_batch(second[1])
+    executor._next_request_id_vote_time = 0.0
+    advance(expected_vote=True)
+    assert {rank: payload for rank, payload in sent} == {
+        first[0].dist.mapping.pp_rank: [],
+        second[0].dist.mapping.pp_rank: [(request_id, None)],
+    }
+    assert executor._pp_retired_request_ids == downstream._pp_retired_request_ids == {}
+    assert executor._pending_request_id_releases == [(request_id, None)]
+    assert any(payload == [] for _, payload in sent)
+    executor._gather_and_publish_responses([])
+    assert request_id not in executor._response_channel.result_wait_queues
+    assert queue.enqueue_request(_request(disagg_request_id=request_id)) == request_id
+
+
+def test_plain_tp_parked_owner_keeps_fetch_nonidle(executor: PyExecutor) -> None:
+    request_id = 1 << 40
+    executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+    (item,) = executor.executor_request_queue.get_from_request_queue(
+        datetime.timedelta(0), wait_for_batch=False
+    )
+    root_request, peer_request = (
+        executor_request_to_llm_request(
+            item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+        )
+        for _ in range(2)
+    )
+    peer = _make_executor()
+    group, fetch = _checked_tp_fetch_pair(executor, peer)
+    for engine in (executor, peer):
+        engine._free_request_resources = Mock()
+        engine._release_multimodal_resources = Mock()
+    executor.executor_request_queue.mark_dispatched_request_ids([item])
+    batch = ScheduledRequests()
+    batch.append_context_request(peer_request)
+    peer._hold_overlap_request_ids(batch)
+    peer._do_terminate_request(peer_request)
+    executor._do_terminate_request(root_request)
+    assert peer._overlap_deferred_request_id_releases == {id(peer_request): peer_request}
+
+    assert group.run(fetch) == [[], []]
+    for engine in (executor, peer):
+        assert engine.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is False
+    assert [
+        payload for collective, payload in group.rank(0).calls if collective == "allgather"
+    ] == [[(request_id, None)]]
+    assert [
+        payload for collective, payload in group.rank(1).calls if collective == "allgather"
+    ] == [[]]
+    assert executor._cp_retired_request_ids == {(request_id, None): {0}}
+    assert executor.executor_request_queue.has_dispatched_request_ids()
+    assert executor.executor_request_queue.get_from_request_queue.call_args.args[
+        0
+    ] == datetime.timedelta(0)
+
+    peer._release_overlap_request_id_holds(batch)
+    assert peer._pending_request_id_releases == [(request_id, None)]
+    executor._next_request_id_vote_time = 0.0
+    assert group.run(fetch) == [[], []]
+    assert not executor.executor_request_queue.has_dispatched_request_ids()
+    assert (
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+        == request_id
+    )
+
+
+def test_cp_partial_retirement_uses_the_same_fetch_on_both_ranks(executor: PyExecutor) -> None:
+    request_id = 1 << 40
+    peer = _make_executor()
+    transfer_requests = [
+        LlmRequest(
+            request_id=request_id,
+            max_new_tokens=1,
+            input_tokens=[1],
+            sampling_config=SamplingConfig(),
+            is_streaming=False,
+        )
+        for _ in range(2)
+    ]
+    leader_row = []
+
+    def gather_cp(row, cp_rank):
+        local_row = np.asarray(row)
+        if cp_rank == 0:
+            leader_row.append(local_row.copy())
+            other_row = local_row.copy()
+            other_row[3:5] = 0
+            return np.asarray([local_row, other_row])
+        assert leader_row
+        return np.asarray([leader_row[-1], local_row])
+
+    def gather_tp(row):
+        other_rank = np.asarray(row).copy()
+        other_rank[0] = 1
+        other_rank[-1] = -1
+        return np.asarray([row, other_rank])
+
+    for cp_rank, engine in enumerate((executor, peer)):
+        engine.enable_attention_dp = True
+        engine.dist.rank = cp_rank
+        engine.dist.tp_size = engine.dist.cp_size = 2
+        engine.dist.world_size = 4
+        engine.dist.cp_rank = cp_rank
+        engine.dist.has_cp_helix = True
+        engine.dist.mapping = SimpleNamespace(
+            tp_group=[cp_rank, cp_rank + 2], pp_rank=0, cp_rank=cp_rank
+        )
+        engine.dist.cp_allgather_int64 = lambda row, rank=cp_rank: gather_cp(row, rank)
+        engine.dist.tp_allgather_int64 = gather_tp
+        engine.dist.tp_allreduce = Mock(side_effect=AssertionError("idle vote diverged"))
+        engine.adp_router = DefaultADPRouter(engine.dist)
+        engine._kv_connector_deadlines = {}
+        engine._fetch_hint_enabled = False
+        engine._prefetched_rank_states = None
+        engine._enable_non_overlap_adp_forward_intent = True
+        engine._disagg_coordinator = Mock(has_retiring_gen_receives=False)
+        engine._disagg_coordinator.supports_logical_context_cancellation.return_value = False
+        engine.kv_cache_transceiver = Mock(kv_transfer_poll_interval_ms=1000)
+        engine.async_transfer_manager = _transfer_manager(transfer_requests[cp_rank])
+        engine._maybe_advance_benchmark_stage = Mock()
+        engine.max_num_active_requests = 8
+        engine.num_fetch_requests_cur_rank = 0
+        engine.executor_request_queue.get_from_request_queue = Mock(return_value=[])
+        engine.request_broadcaster = Mock()
+        engine.request_broadcaster.broadcast.return_value = []
+
+    assert executor.async_transfer_manager.end_transfer(transfer_requests[0])
+    executor._free_request_resources = Mock()
+    executor._release_multimodal_resources = Mock()
+    executor._do_terminate_request(transfer_requests[0])
+    assert executor._pending_request_id_releases == [(request_id, None)]
+    assert not executor.async_transfer_manager.has_any_inflight_requests()
+    assert peer.async_transfer_manager.requests_in_transfer() == {request_id: transfer_requests[1]}
+
+    for engine in (executor, peer):
+        assert engine._fetch_new_requests(engine.waiting_queue, []) == []
+        engine.dist.tp_allreduce.assert_not_called()
+        engine.request_broadcaster.broadcast.assert_called_once()
+        assert engine.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is False
+    assert executor._cp_retired_request_ids == {(request_id, None): {0}}
+    assert peer._cp_retired_request_ids == {}
+    assert executor.executor_request_queue.get_from_request_queue.call_args.args[
+        0
+    ] == datetime.timedelta(0)
+    assert executor._pending_request_id_releases == []
+    assert peer.async_transfer_manager.has_any_inflight_requests()
+
+    for engine in (executor, peer):
+        assert engine._fetch_new_requests(engine.waiting_queue, []) == []
+        engine.dist.tp_allreduce.assert_not_called()
+        assert engine.request_broadcaster.broadcast.call_count == 2
+        assert engine.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is False
+    assert executor._cp_retired_request_ids == {(request_id, None): {0}}
+    assert peer.async_transfer_manager.has_any_inflight_requests()
+    assert executor.executor_request_queue.get_from_request_queue.call_args.args[
+        0
+    ] == datetime.timedelta(0)
+
+
+@pytest.mark.parametrize("gather_all", [False, True])
+def test_cp_replicas_retire_before_admitting_id_reuse(
+    executor: PyExecutor, gather_all: bool
+) -> None:
+    request_id = 1 << 40
+    executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+    item = executor.executor_request_queue.request_queue.get_nowait()
+    route = Mock()
+    executor._response_channel.register([request_id], route)
+    executor.enable_attention_dp = True
+    executor.gather_all_responses = gather_all
+    executor.dist.world_size = 2
+    executor.dist.cp_size = 2
+    executor.dist.mapping = SimpleNamespace(tp_group=[0], pp_rank=0, cp_rank=0)
+    executor.adp_router = DefaultADPRouter(executor.dist)
+    executor._stage_responses = False
+    executor._free_request_resources = Mock()
+    executor._release_multimodal_resources = Mock()
+    executor.dist.tp_gather = lambda responses: [responses]
+    sent_responses = {}
+
+    def allgather_responses(responses):
+        sent_responses["root"] = responses
+        return [responses, []]
+
+    executor.dist.allgather = allgather_responses
+
+    other = object.__new__(PyExecutor)
+    other.dist = SimpleNamespace(
+        rank=1,
+        tp_rank=0,
+        cp_size=2,
+        pp_size=1,
+        world_size=2,
+        mapping=SimpleNamespace(tp_group=[1], pp_rank=0, cp_rank=1),
+    )
+    other.enable_attention_dp = True
+    other.gather_all_responses = gather_all
+    other._response_channel = ResponseChannel()
+    other._response_channel.register([request_id], Mock())
+    other._stage_responses = False
+    other._maybe_record_hang_diagnostic_phase = Mock()
+    other.dist.allgather = lambda responses: [sent_responses["root"], responses]
+    other._pending_transfer_responses = []
+    other._pending_request_id_releases = []
+    other._cp_ready_request_id_releases = []
+    other._cp_retired_request_ids = {}
+    other._overlap_request_id_holds = {}
+    other._overlap_deferred_request_id_releases = {}
+    other.adp_router = DefaultADPRouter(other.dist)
+    other._free_request_resources = Mock()
+    other._release_multimodal_resources = Mock()
+    other.dist.tp_rank = 0
+    other.dist.has_cp_helix = False
+    group = FakeDistGroup(2, 1, cp_size=2)
+    for rank, engine in enumerate((executor, other)):
+        engine.dist.cp_allgather_int64 = lambda row, rank=rank: np.asarray(
+            group.rank(rank)._gather(group.world_rendezvous(), "cp_allgather_int64", row),
+            dtype=np.int64,
+        )
+        engine.dist.tp_allgather_int64 = group.rank(rank).tp_allgather_int64
+        engine.dist.cp_allgather = Mock(side_effect=AssertionError("inline release used overflow"))
+
+    def exchange_releases() -> None:
+        def gather(rank: int) -> list[RankState]:
+            engine = (executor, other)[rank]
+            return engine.adp_router.gather_all_rank_states(
+                [],
+                num_pending_request_id_releases=len(engine._pending_request_id_releases),
+                local_request_id_releases=tuple(engine._pending_request_id_releases),
+            )
+
+        group.run(gather)
+        for engine in (executor, other):
+            engine._exchange_cp_request_id_releases()
+
+    first = executor_request_to_llm_request(
+        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+    )
+    second = executor_request_to_llm_request(
+        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+    )
+    executor._do_terminate_request(first)
+    with pytest.raises(ValueError, match="already in use"):
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+
+    exchange_releases()
+    executor._gather_and_publish_responses([])
+    if gather_all:
+        other._gather_and_publish_responses([])
+    assert executor._pending_request_id_releases == []
+    assert executor._cp_retired_request_ids == {(request_id, None): {0}}
+    assert request_id in executor._response_channel.result_wait_queues
+    with pytest.raises(ValueError, match="already in use"):
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+
+    other._do_terminate_request(second)
+    exchange_releases()
+    executor._gather_and_publish_responses([])
+    if gather_all:
+        other._gather_and_publish_responses([])
+        assert request_id not in other._response_channel.result_wait_queues
+    assert executor._cp_retired_request_ids == {}
+    assert request_id not in executor._response_channel.result_wait_queues
+    assert (
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+        == request_id
+    )
+
+    reused = executor.executor_request_queue.request_queue.get_nowait()
+    executor._response_channel.register([request_id], Mock())
+    other._response_channel.register([request_id], Mock())
+    next_first = executor_request_to_llm_request(
+        reused.id, reused.request, reused.child_req_ids, exclude_last_generation_logits=False
+    )
+    next_second = executor_request_to_llm_request(
+        reused.id, reused.request, reused.child_req_ids, exclude_last_generation_logits=False
+    )
+    other._do_terminate_request(second)
+    other._free_request_resources.assert_called_once_with(second)
+    executor._do_terminate_request(next_first)
+    exchange_releases()
+    executor._gather_and_publish_responses([])
+    if gather_all:
+        other._gather_and_publish_responses([])
+    assert request_id in executor._response_channel.result_wait_queues
+    with pytest.raises(ValueError, match="already in use"):
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+
+    other._do_terminate_request(next_second)
+    exchange_releases()
+    executor._gather_and_publish_responses([])
+    if gather_all:
+        other._gather_and_publish_responses([])
+        assert request_id not in other._response_channel.result_wait_queues
+    assert request_id not in executor._response_channel.result_wait_queues
+    assert (
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+        == request_id
+    )
+    assert executor._pending_request_id_releases == []
+    assert executor._cp_retired_request_ids == {}
+    for engine in (executor, other):
+        engine.dist.cp_allgather.assert_not_called()
+    assert [
+        [row[4] for name, row in group.rank(rank).calls if name == "cp_allgather_int64"]
+        for rank in (0, 1)
+    ] == [[1, 0, 1, 0], [0, 1, 0, 1]]
 
 
 def test_cancel_uses_request_id_when_client_id_is_absent(executor: PyExecutor) -> None:

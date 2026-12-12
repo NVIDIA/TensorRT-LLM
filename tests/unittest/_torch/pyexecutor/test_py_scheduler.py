@@ -3189,6 +3189,7 @@ class TestPyCapacitySchedulerContributionRegistration:
 
         # Before the fix: paused == [2], fitting == [] -- the pause bought nothing.
         assert [r.request_id for r in paused] == [2], "g should be paused to make room for a"
+        assert paused[0] is g
         # a is admitted on the retry; b correctly defers to a's contribution. The post-pause budget
         # leaves room for b (see above), so its absence is the beneficial-to-skip decision and
         # nothing else -- drop the skip check and this becomes [0, 1].

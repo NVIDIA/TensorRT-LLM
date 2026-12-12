@@ -28,6 +28,7 @@ PROFILE_STOP_REQUEST_ID = -4
 PREFIX_LOAD_COMPLETION_REQUEST_ID = -5
 # Rank 0 asks every rank to vote on draining the current benchmark stage.
 BENCHMARK_STAGE_VOTE_REQUEST_ID = -6
+REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID = -7
 # Shortest wait between two idle_tick calls in get_from_request_queue.
 _MIN_IDLE_TICK_WAIT_S = 0.001
 
@@ -48,8 +49,10 @@ class RequestQueueItem:
     request: Optional[ExecutorRequest] = None
     _ = dataclasses.KW_ONLY
     child_req_ids: Optional[list] = None
+    admission_id: Optional[int] = None
     locality_domain_id: Optional[int] = None
     is_canceled_request: bool = False
+    cancel_admission_id: Optional[int] = None
     # A completed frontend result may no longer map its client identity to an
     # engine request. Resolve this only against retained CTX transfers.
     cancel_context_client_id: Optional[int] = None
@@ -92,7 +95,8 @@ class RequestQueueItem:
                     or self.is_control_request or self.is_profile_start_request
                     or self.is_profile_stop_request
                     or self.is_prefix_load_completion_request
-                    or self.is_benchmark_stage_vote_request)
+                    or self.is_benchmark_stage_vote_request
+                    or self.is_request_id_retirement_vote_request)
 
     @property
     def is_prefix_load_completion_request(self):
@@ -114,9 +118,13 @@ class RequestQueueItem:
     def is_benchmark_stage_vote_request(self):
         return self.id == BENCHMARK_STAGE_VOTE_REQUEST_ID
 
+    @property
+    def is_request_id_retirement_vote_request(self):
+        return self.id == REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID
+
 
 class ExecutorRequestQueue:
-    """Handles basic queue operations for executor requests."""
+    """Admit requests and reserve their IDs until all sequences have retired."""
 
     def __init__(
         self,
@@ -139,6 +147,12 @@ class ExecutorRequestQueue:
         self.next_request_id = max_batch_size
         self.enable_iter_perf_stats = enable_iter_perf_stats
         self.start_times = {}
+        self._inflight_request_ids: set[int] = set()
+        self._dispatched_request_ids: set[int] = set()
+        self._remaining_request_ids: dict[int, set[int]] = {}
+        self._parent_request_ids: dict[int, int] = {}
+        self._next_admission_id = 0
+        self._admission_ids: dict[int, tuple[int, int | None]] = {}
         self.active = True
         self.admission_state = RequestAdmissionState.RUNNING
         self._admission_failure_reason: Literal["checkpoint",
@@ -347,34 +361,15 @@ class ExecutorRequestQueue:
         with self.enqueue_lock:
             return self.admission_state
 
-    def _get_request_id(self, request: Optional[ExecutorRequest] = None):
-        # if request has a disagg_request_id, use it as request id so that
-        # corresponding context and generation requests have the same request id
-        if request and request.disagg_request_id and isinstance(
-                request.disagg_request_id, int):
-            return request.disagg_request_id
-
-        current_id = self.next_request_id
-        self.next_request_id = get_local_request_id(current_id)
-        return current_id
-
     def _generate_child_request_ids(
-            self, request: ExecutorRequest) -> List[int] | None:
-        """ Generate child request IDs if needed. """
-        child_req_ids = None
+            self, request: ExecutorRequest,
+            reserve_local_id: Callable[[], int]) -> List[int] | None:
+        """Stage child IDs using the batch's local allocator."""
         num_children = get_num_child_requests(request)
-        if num_children > 0:
-            child_req_ids = []
-            for _ in range(num_children):
-                child_req_id = self._get_request_id()
-                if self.enable_iter_perf_stats:
-                    self.start_times[child_req_id] = time.time()
-                child_req_ids.append(child_req_id)
-
-        return child_req_ids
+        return ([reserve_local_id()
+                 for _ in range(num_children)] if num_children > 0 else None)
 
     def _enqueue_impl(self, requests: Iterable[ExecutorRequest]) -> List[int]:
-        req_ids = []
         with self.enqueue_lock:
             assert self.active, "PyExecutor has already been shutdown."
             if self.admission_state is not RequestAdmissionState.RUNNING:
@@ -393,22 +388,125 @@ class ExecutorRequestQueue:
                                        "public request admission.")
                 self._checkpoint_validation_token = None
             start_time = time.time()
+            requests = list(requests)
+            staged_ids: set[int] = set()
+            supplied_ids: list[Optional[int]] = []
             for request in requests:
-                req_id = self._get_request_id(request)
+                supplied_id = request.disagg_request_id if request else None
+                if supplied_id is not None:
+                    if (isinstance(supplied_id, bool)
+                            or not isinstance(supplied_id, int)
+                            or supplied_id < 0):
+                        raise ValueError(
+                            "disagg_request_id must be a non-negative integer")
+                    if supplied_id == 0:
+                        supplied_id = None
+                if supplied_id is not None:
+                    if (supplied_id in self._inflight_request_ids
+                            or supplied_id in staged_ids):
+                        raise ValueError("disagg_request_id is already in use")
+                    staged_ids.add(supplied_id)
+                supplied_ids.append(supplied_id)
+
+            next_request_id = self.next_request_id
+            next_admission_id = self._next_admission_id
+            staged_start_times = {}
+            items = []
+
+            def reserve_local_id() -> int:
+                nonlocal next_request_id
+                while (next_request_id in self._inflight_request_ids
+                       or next_request_id in staged_ids):
+                    next_request_id = get_local_request_id(next_request_id)
+                request_id = next_request_id
+                next_request_id = get_local_request_id(request_id)
+                staged_ids.add(request_id)
+                return request_id
+
+            for request, supplied_id in zip(requests, supplied_ids):
+                req_id = supplied_id if supplied_id is not None else reserve_local_id(
+                )
                 if self.enable_iter_perf_stats:
-                    self.start_times[req_id] = start_time
-                child_req_ids = self._generate_child_request_ids(request)
+                    staged_start_times[req_id] = start_time
+                child_req_ids = self._generate_child_request_ids(
+                    request, reserve_local_id)
+                if self.enable_iter_perf_stats:
+                    for child_id in child_req_ids or ():
+                        staged_start_times[child_id] = time.time()
 
                 item = RequestQueueItem(
                     req_id,
                     request,
                     child_req_ids=child_req_ids,
+                    admission_id=next_admission_id,
                     num_input_tokens=request.num_input_tokens)
+                next_admission_id += 1
                 if self._stamp_admission_times is not None:
                     self._stamp_admission_times(item, time.monotonic())
+                items.append(item)
+
+            self.next_request_id = next_request_id
+            self._next_admission_id = next_admission_id
+            self._inflight_request_ids.update(staged_ids)
+            self.start_times.update(staged_start_times)
+            for item in items:
+                self._admission_ids[item.id] = (item.admission_id,
+                                                item.request.client_id)
+                self._remaining_request_ids[item.id] = {
+                    item.id, *(item.child_req_ids or ())
+                }
+                for child_id in item.child_req_ids or ():
+                    self._parent_request_ids[child_id] = item.id
                 self.request_queue.put(item)
-                req_ids.append(req_id)
-        return req_ids
+        return [item.id for item in items]
+
+    def release_request_id(self,
+                           request_id: int,
+                           parent_request_id: Optional[int] = None) -> None:
+        """Retire one sequence ID on the admitting rank after its last use.
+
+        The parent remains reserved until all its children have retired.
+        Unknown IDs and repeated retirements for the same admission are ignored.
+        Callers must suppress stale retirements after an ID is reused; this
+        queue cannot distinguish two admissions by their numeric ID alone.
+
+        Args:
+            request_id: ID of the sequence that has finished.
+            parent_request_id: Parent ID when retiring a child from another
+                rank; omit it for a parent or when this queue knows the child.
+        """
+        with self.enqueue_lock:
+            parent_id = (self._parent_request_ids.get(request_id, request_id)
+                         if parent_request_id is None else parent_request_id)
+            remaining = self._remaining_request_ids.get(parent_id)
+            if remaining is None or request_id not in remaining:
+                return
+            remaining.remove(request_id)
+            if request_id != parent_id:
+                self._inflight_request_ids.discard(request_id)
+                self._parent_request_ids.pop(request_id, None)
+            if not remaining:
+                self._remaining_request_ids.pop(parent_id)
+                self._inflight_request_ids.discard(parent_id)
+                self._dispatched_request_ids.discard(parent_id)
+                self._admission_ids.pop(parent_id, None)
+
+    def release_remaining_request_ids_at_shutdown(self) -> set[int]:
+        """Discard outstanding reservations once the executor has stopped.
+
+        Returns:
+            IDs whose registered response routes also need to be released.
+        """
+        with self.enqueue_lock:
+            if self.active:
+                raise RuntimeError("Cannot release request IDs before shutdown")
+            remaining_ids = self._inflight_request_ids.copy()
+            self._inflight_request_ids.clear()
+            self._dispatched_request_ids.clear()
+            self._remaining_request_ids.clear()
+            self._parent_request_ids.clear()
+            self._admission_ids.clear()
+            return remaining_ids
 
     def enqueue_requests(self, requests: List[ExecutorRequest]) -> List[int]:
         """
@@ -422,12 +520,30 @@ class ExecutorRequestQueue:
         """
         return self._enqueue_impl([request])[0]
 
-    def enqueue_cancel_request(self, req_id: int):
+    def matches_admission(self, request_id: int, admission_id: int) -> bool:
+        with self.enqueue_lock:
+            owner = self._admission_ids.get(request_id)
+            return owner is not None and owner[0] == admission_id
+
+    def enqueue_cancel_request(
+            self,
+            req_id: int,
+            *,
+            expected_client_id: int | None = None) -> Optional[int]:
         with self.enqueue_lock:
             if not self._can_enqueue_cancellation():
-                return
+                return None
+            parent_id = self._parent_request_ids.get(req_id, req_id)
+            owner = self._admission_ids.get(parent_id)
+            if expected_client_id is not None and (owner is None or owner[1]
+                                                   != expected_client_id):
+                return None
+            admission_id = owner[0] if owner is not None else None
             self.request_queue.put(
-                RequestQueueItem(req_id, is_canceled_request=True))
+                RequestQueueItem(req_id,
+                                 is_canceled_request=True,
+                                 cancel_admission_id=admission_id))
+            return admission_id
 
     def enqueue_context_transfer_cancel(self, client_id: int) -> None:
         """Queue a late CTX cancellation in the client-ID namespace.
@@ -501,8 +617,8 @@ class ExecutorRequestQueue:
 
     def enqueue_shutdown_request(self):
         with self.enqueue_lock:
-            self.request_queue.put(RequestQueueItem(SHUTDOWN_REQUEST_ID))
             self.active = False
+            self.request_queue.put(RequestQueueItem(SHUTDOWN_REQUEST_ID))
 
     def can_enqueue_request(self) -> bool:
         with self.enqueue_lock:
@@ -620,6 +736,23 @@ class ExecutorRequestQueue:
 
     def get_request_queue_size(self) -> int:
         return self.request_queue.qsize()
+
+    def mark_dispatched_request_ids(self,
+                                    items: List[RequestQueueItem]) -> None:
+        """Record admissions accepted for distribution to execution ranks.
+
+        Args:
+            items: Intake items accepted before waiting-queue publication.
+        """
+        with self.enqueue_lock:
+            self._dispatched_request_ids.update(
+                item.id for item in items if item.is_normal_request
+                and item.id in self._remaining_request_ids)
+
+    def has_dispatched_request_ids(self) -> bool:
+        """Whether a dispatched admission still owns an ID."""
+        with self.enqueue_lock:
+            return bool(self._dispatched_request_ids)
 
     def get_request_queue(self) -> queue.Queue[RequestQueueItem]:
         return self.request_queue

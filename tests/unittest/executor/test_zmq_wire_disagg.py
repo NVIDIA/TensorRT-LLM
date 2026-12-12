@@ -241,6 +241,17 @@ def test_aggregated_request_without_params_carries_no_disagg() -> None:
     assert not encode_generation_requests([req]).submit_batch.requests[0].HasField("disagg")
 
 
+@pytest.mark.parametrize("supplied_id", [-7, -1, False, True, "12", 1.5])
+def test_wire_rejects_invalid_disagg_request_id_before_conversion(supplied_id: object) -> None:
+    request = _request(
+        [1, 2, 3],
+        types.SimpleNamespace(request_type="context_only", disagg_request_id=supplied_id),
+    )
+
+    with pytest.raises(ValueError, match="disagg_request_id must be a non-negative integer"):
+        encode_generation_requests([request])
+
+
 @pytest.mark.parametrize("ctx_dp_rank", [0, None])
 @pytest.mark.parametrize("style", list(_ScheduleStyle))
 def test_generation_only_request_handoff_roundtrip(

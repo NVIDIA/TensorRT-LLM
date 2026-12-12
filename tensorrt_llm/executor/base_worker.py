@@ -367,7 +367,12 @@ class BaseWorker(GenerationExecutor):
                     f"Request of client_id {client_id} is finished, cannot abort it."
                 )
                 return
-            self.engine.cancel_request(request_id)
+            cancel_for_client = getattr(self.engine,
+                                        "cancel_request_for_client", None)
+            if cancel_for_client is not None:
+                cancel_for_client(request_id, client_id)
+            else:
+                self.engine.cancel_request(request_id)
 
     def _has_background_error(self) -> bool:
         return not self._error_queue.empty()
@@ -694,6 +699,12 @@ class BaseWorker(GenerationExecutor):
                         "'cache_transceiver_config: backend:<backend_type>` in "
                         "config file for disaggregated serving")
                 disagg_request_id = request.disaggregated_params.disagg_request_id
+                if (disagg_request_id is not None
+                        and (isinstance(disagg_request_id, bool)
+                             or not isinstance(disagg_request_id, int)
+                             or disagg_request_id < 0)):
+                    raise RequestError(
+                        "disagg_request_id must be a non-negative integer")
                 if request_type == tllm.RequestType.REQUEST_TYPE_GENERATION_ONLY:
                     context_phase_params = request.disaggregated_params.get_context_phase_params(
                     )

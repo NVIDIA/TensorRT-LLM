@@ -20,8 +20,8 @@ from unittest.mock import Mock, patch
 import pytest
 
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
-    SHUTDOWN_REQUEST_ID, ExecutorRequestQueue, RequestAdmissionState,
-    RequestQueueItem)
+    REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID, SHUTDOWN_REQUEST_ID,
+    ExecutorRequestQueue, RequestAdmissionState, RequestQueueItem)
 from tensorrt_llm._torch.pyexecutor.request_inputs import (ExecutorRequest,
                                                            PythonRequestInputs)
 from tensorrt_llm.bindings.executor import Request, SamplingConfig
@@ -65,6 +65,137 @@ def integration_queue(mock_dist):
                                 max_batch_size=4,
                                 enable_iter_perf_stats=True,
                                 batch_wait_timeout_ms=0.0)
+
+
+def _native_request(disagg_request_id: int = 0,
+                    num_return_sequences: int = 1) -> Request:
+    return Request(
+        input_token_ids=[1, 2, 3],
+        max_tokens=4,
+        sampling_config=SamplingConfig(
+            num_return_sequences=num_return_sequences),
+        disagg_request_id=disagg_request_id,
+    )
+
+
+def test_active_request_id_cannot_be_enqueued_twice(
+        integration_queue: ExecutorRequestQueue) -> None:
+    request_id = 1 << 40
+    assert integration_queue.enqueue_request(
+        _native_request(request_id)) == request_id
+
+    with pytest.raises(ValueError, match="already in use"):
+        integration_queue.enqueue_request(_native_request(request_id))
+
+    queued = integration_queue.request_queue.get_nowait()
+    assert queued.id == request_id
+    assert integration_queue.request_queue.empty()
+    assert integration_queue.enqueue_request(
+        _native_request(request_id + 1)) == request_id + 1
+
+
+def test_batch_rejects_duplicate_request_id_without_partial_enqueue(
+        integration_queue: ExecutorRequestQueue) -> None:
+    request_id = 1 << 40
+    requests = [_native_request(request_id), _native_request(request_id)]
+
+    with pytest.raises(ValueError, match="already in use"):
+        integration_queue.enqueue_requests(requests)
+
+    assert integration_queue.request_queue.empty()
+    assert integration_queue.enqueue_request(
+        _native_request(request_id)) == request_id
+
+
+@pytest.mark.parametrize("supplied_id", [-1, -7, False, True])
+def test_invalid_supplied_request_id_is_rejected_before_reservation(
+        integration_queue: ExecutorRequestQueue, supplied_id: int) -> None:
+    native = _native_request()
+    request = types.SimpleNamespace(
+        disagg_request_id=supplied_id,
+        sampling_config=native.sampling_config,
+        num_input_tokens=native.num_input_tokens,
+        client_id=native.client_id,
+    )
+    with pytest.raises(ValueError, match="non-negative integer"):
+        integration_queue.enqueue_request(request)
+    assert integration_queue._inflight_request_ids == set()
+    assert integration_queue.request_queue.empty()
+    assert integration_queue.enqueue_request(_native_request(0)) >= 0
+
+
+def test_supplied_request_id_does_not_collide_with_allocated_ids(
+        integration_queue: ExecutorRequestQueue) -> None:
+    supplied_id = integration_queue.next_request_id
+    assert integration_queue.enqueue_request(
+        _native_request(supplied_id)) == supplied_id
+    assert integration_queue.enqueue_request(
+        _native_request()) == supplied_id + 1
+
+    item = integration_queue.request_queue.get_nowait()
+    assert item.id == supplied_id
+    assert integration_queue.request_queue.get_nowait().id == supplied_id + 1
+
+
+def test_supplied_request_id_does_not_collide_with_child_id(
+        integration_queue: ExecutorRequestQueue) -> None:
+    integration_queue.enqueue_request(_native_request(num_return_sequences=2))
+    item = integration_queue.request_queue.get_nowait()
+    assert len(item.child_req_ids) == 1
+
+    with pytest.raises(ValueError, match="already in use"):
+        integration_queue.enqueue_request(_native_request(
+            item.child_req_ids[0]))
+
+
+@pytest.mark.parametrize("supplied_first", [True, False])
+def test_batch_reserves_supplied_ids_before_allocating_local_and_child_ids(
+        integration_queue: ExecutorRequestQueue, supplied_first: bool) -> None:
+    supplied_id = integration_queue.next_request_id
+    supplied = _native_request(supplied_id)
+    allocated = _native_request(num_return_sequences=2)
+    requests = [supplied, allocated
+                ] if supplied_first else [allocated, supplied]
+
+    request_ids = integration_queue.enqueue_requests(requests)
+    items = [integration_queue.request_queue.get_nowait() for _ in requests]
+
+    assert request_ids == [item.id for item in items]
+    assert {item.id for item in items} == {supplied_id, supplied_id + 1}
+    assert set(items[0].child_req_ids or ()) | set(items[1].child_req_ids or
+                                                   ()) == {supplied_id + 2}
+    assert integration_queue._inflight_request_ids == {
+        supplied_id, supplied_id + 1, supplied_id + 2
+    }
+
+
+def test_repeated_parent_retirement_keeps_child_reservation(
+        integration_queue: ExecutorRequestQueue) -> None:
+    parent_id = 1 << 40
+    assert not integration_queue.has_dispatched_request_ids()
+    integration_queue.enqueue_request(
+        _native_request(parent_id, num_return_sequences=2))
+    assert not integration_queue.has_dispatched_request_ids()
+    (item, ) = integration_queue.get_from_request_queue(datetime.timedelta(0),
+                                                        wait_for_batch=False)
+    (child_id, ) = item.child_req_ids
+    assert not integration_queue.has_dispatched_request_ids()
+    integration_queue.mark_dispatched_request_ids([item])
+    assert integration_queue.has_dispatched_request_ids()
+
+    integration_queue.release_request_id(parent_id)
+    integration_queue.release_request_id(parent_id)
+    assert integration_queue.has_dispatched_request_ids()
+    with pytest.raises(ValueError, match="already in use"):
+        integration_queue.enqueue_request(_native_request(parent_id))
+
+    integration_queue.release_request_id(child_id)
+    assert not integration_queue.has_dispatched_request_ids()
+    assert integration_queue._inflight_request_ids == set()
+    assert integration_queue._remaining_request_ids == {}
+    assert integration_queue._parent_request_ids == {}
+    assert integration_queue.enqueue_request(
+        _native_request(parent_id)) == parent_id
 
 
 def test_executor_queue_init(executor_queue, mock_dist):
@@ -174,7 +305,7 @@ def test_failure_reason_survives_repeated_cleanup(
 
 def test_enqueue_requests(executor_queue):
     """Test enqueuing multiple requests."""
-    mock_requests = [Mock(), Mock(), Mock()]
+    mock_requests = [Mock(disagg_request_id=0) for _ in range(3)]
 
     with (patch('time.time', return_value=1234.5),
           patch.object(executor_queue, '_generate_child_request_ids')):
@@ -192,7 +323,7 @@ def test_enqueue_requests(executor_queue):
 
 def test_enqueue_request_single(executor_queue):
     """Test enqueuing a single request."""
-    mock_request = Mock()
+    mock_request = Mock(disagg_request_id=0)
 
     with (patch('time.time', return_value=1234.5),
           patch.object(executor_queue, '_generate_child_request_ids')):
@@ -206,7 +337,7 @@ def test_enqueue_request_single(executor_queue):
 @pytest.mark.parametrize("n_children", [0, 1, 2])
 def test_enqueue_request_with_child_ids(executor_queue, n_children):
     """Test enqueuing a request with child request ids."""
-    mock_request = Mock()
+    mock_request = Mock(disagg_request_id=0)
     with patch(
             'tensorrt_llm._torch.pyexecutor.executor_request_queue.get_num_child_requests'
     ) as mock_children:
@@ -239,6 +370,34 @@ def test_enqueue_cancel_request(executor_queue):
     assert item.is_canceled_request
 
 
+def test_cancel_request_tracks_the_admission_after_id_reuse(
+        integration_queue: ExecutorRequestQueue) -> None:
+    request_id = 1 << 40
+    prior_request = _native_request(request_id)
+    prior_request.client_id = 101
+    integration_queue.enqueue_request(prior_request)
+    prior = integration_queue.request_queue.get_nowait()
+    integration_queue.enqueue_cancel_request(request_id)
+    prior_cancel = integration_queue.request_queue.get_nowait()
+    assert prior_cancel.cancel_admission_id == prior.admission_id
+
+    integration_queue.release_request_id(request_id)
+    replacement_request = _native_request(request_id)
+    replacement_request.client_id = 202
+    integration_queue.enqueue_request(replacement_request)
+    replacement = integration_queue.request_queue.get_nowait()
+    assert integration_queue.enqueue_cancel_request(
+        request_id, expected_client_id=101) is None
+    assert integration_queue.request_queue.empty()
+    assert (integration_queue.enqueue_cancel_request(
+        request_id, expected_client_id=202) == replacement.admission_id)
+    replacement_cancel = integration_queue.request_queue.get_nowait()
+
+    assert replacement.admission_id != prior.admission_id
+    assert replacement_cancel.cancel_admission_id == replacement.admission_id
+    assert prior_cancel.cancel_admission_id != replacement_cancel.cancel_admission_id
+
+
 def test_enqueue_shutdown_request(executor_queue):
     """Test enqueuing a shutdown request."""
     assert executor_queue.active
@@ -250,12 +409,67 @@ def test_enqueue_shutdown_request(executor_queue):
     assert item.is_shutdown_request
 
 
+def test_shutdown_closes_admission_before_fast_consumer_sees_sentinel(
+        executor_queue, monkeypatch):
+    observed = []
+    consumed = threading.Event()
+
+    def consume_shutdown():
+        item = executor_queue.request_queue.get(timeout=5)
+        observed.append((item.is_shutdown_request, executor_queue.active))
+        consumed.set()
+
+    consumer = threading.Thread(target=consume_shutdown)
+    consumer.start()
+    original_put = executor_queue.request_queue.put
+
+    def put_then_wait(item):
+        original_put(item)
+        assert consumed.wait(timeout=5)
+
+    monkeypatch.setattr(executor_queue.request_queue, "put", put_then_wait)
+    try:
+        executor_queue.enqueue_shutdown_request()
+    finally:
+        consumer.join(timeout=5)
+
+    assert not consumer.is_alive()
+    assert observed == [(True, False)]
+
+
 def test_enqueue_request_after_shutdown(executor_queue):
     """Test that enqueuing fails after shutdown."""
     executor_queue.enqueue_shutdown_request()
 
     with pytest.raises(AssertionError):
         executor_queue.enqueue_request(Mock())
+
+
+def test_shutdown_releases_parent_and_child_request_ids(integration_queue):
+    request_id = 1 << 40
+    integration_queue.enqueue_request(
+        _native_request(request_id, num_return_sequences=2))
+    (item, ) = integration_queue.get_from_request_queue(datetime.timedelta(0),
+                                                        wait_for_batch=False)
+    (child_id, ) = item.child_req_ids
+    integration_queue.mark_dispatched_request_ids([item])
+    assert integration_queue.has_dispatched_request_ids()
+
+    with pytest.raises(RuntimeError, match="before shutdown"):
+        integration_queue.release_remaining_request_ids_at_shutdown()
+    assert integration_queue._inflight_request_ids == {request_id, child_id}
+
+    integration_queue.enqueue_shutdown_request()
+    assert integration_queue.release_remaining_request_ids_at_shutdown() == {
+        request_id, child_id
+    }
+    assert integration_queue._inflight_request_ids == set()
+    assert not integration_queue.has_dispatched_request_ids()
+    assert integration_queue._remaining_request_ids == {}
+    assert integration_queue._parent_request_ids == {}
+    assert integration_queue._admission_ids == {}
+    with pytest.raises(AssertionError, match="already been shutdown"):
+        integration_queue.enqueue_request(_native_request(request_id))
 
 
 def test_sleep_wakeup_admission_state_rejects_direct_enqueue(executor_queue):
@@ -592,6 +806,7 @@ def test_request_queue_item_special_types():
     normal_req = RequestQueueItem(1, mock_request)
     cancel_req = RequestQueueItem(2, is_canceled_request=True)
     shutdown_req = RequestQueueItem(SHUTDOWN_REQUEST_ID)
+    retirement_vote = RequestQueueItem(REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID)
 
     # Test normal request
     assert normal_req.is_normal_request
@@ -607,6 +822,8 @@ def test_request_queue_item_special_types():
     assert shutdown_req.is_shutdown_request
     assert not shutdown_req.is_canceled_request
     assert not shutdown_req.is_normal_request
+    assert retirement_vote.is_request_id_retirement_vote_request
+    assert not retirement_vote.is_normal_request
 
 
 def test_queue_size_methods(executor_queue):

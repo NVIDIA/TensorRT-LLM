@@ -120,6 +120,7 @@ class FakeDistRank:
     """
 
     pp_size = 1
+    has_pp = False
 
     def __init__(self, group: "FakeDistGroup", rank: int) -> None:
         self._group = group

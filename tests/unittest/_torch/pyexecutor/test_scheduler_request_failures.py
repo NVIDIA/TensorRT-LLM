@@ -102,6 +102,8 @@ def test_asymmetric_admission_failure_uses_request_error_path(parallelism):
 
 def test_admission_failure_delivers_one_error_and_cleans_up_once():
     executor = object.__new__(PyExecutor)
+    executor._overlap_request_id_holds = {}
+    executor._overlap_deferred_request_id_releases = {}
     executor._reset_scheduler_failure_state()
     executor._is_kv_manager_v2 = True
     executor.dist = SimpleNamespace(
@@ -117,6 +119,9 @@ def test_admission_failure_delivers_one_error_and_cleans_up_once():
         request_id=7,
         py_client_id=17,
         is_finished=False,
+        is_dummy=False,
+        is_child=False,
+        py_request_id_release_notified=False,
         py_request_termination_requested=False,
         py_request_terminated=False,
         py_request_resources_released=False,
@@ -141,6 +146,7 @@ def test_admission_failure_delivers_one_error_and_cleans_up_once():
     result_queue = Mock()
     executor._response_channel = ResponseChannel()
     executor._response_channel.register([7], result_queue)
+    executor.executor_request_queue = Mock(spec=["release_request_id"])
     executor._merged_transfer_flush, executor._stage_responses = None, False
     executor._maybe_record_hang_diagnostic_phase = Mock()
 
