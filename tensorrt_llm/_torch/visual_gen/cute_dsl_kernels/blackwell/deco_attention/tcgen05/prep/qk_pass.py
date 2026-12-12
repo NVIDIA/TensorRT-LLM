@@ -462,6 +462,7 @@ def _load_warp(st, ut_addrs, scales):
       the copy of that tile, with one stage after it. The one stage is released by the projections of the tile
       before, and the MMA warp rotates the first tile ahead of them: its copy must be on the way.
     * A tile waits XEMPTY of its ring stage (the rotation that read the stage is done); its TMA copy completes XFULL.
+    * Without lengths K tile sblk of the operands is tile ktile[b, sblk] of k.
     """
     gQ = cute.local_tile(st.tma_q.tma_tensor, (128, 128), (None, 0, None))
     gK = cute.local_tile(st.tma_k.tma_tensor, (128, 128), (None, 0, None))
@@ -504,9 +505,12 @@ def _load_warp(st, ut_addrs, scales):
                 tma_bar_ptr=st.bars_p + (B_XFULL + xs),
             )
         else:
+            src = sblk
+            if cutlass.const_expr(st.lens is None):
+                src = Int32(load_invariant(Uint32, st.ktile + Int64(b * st.NB + sblk) * Int64(4)))
             cute.copy(
                 st.tma_k.atom,
-                tKg[(None, sblk, (h, b))],
+                tKg[(None, src, (h, b))],
                 tKs[(None, xs)],
                 tma_bar_ptr=st.bars_p + (B_XFULL + xs),
             )
@@ -1151,6 +1155,7 @@ def _qk_body(
     ntiles,
     RANK,
     lens,
+    ktile,
     QK_DTYPE="nvfp4",
     smoothing=None,
 ):
@@ -1161,6 +1166,8 @@ def _qk_body(
       Q-residual term and that of the K-residual term.
     * lens: None, or the global address of the valid prefix lengths: the block scales of the tokens past the length of
       their batch element are then zero and stay out of the maxima, and the CTAs share the live tiles (_live_tiles).
+    * ktile: the global address of the key tile order, int32 [B, NB], read without lens: the tile of k that every K
+      tile of the operands holds (fp8pv/v_pass.py).
     * smoothing: None, or (records, rotation_t) for fused Q/K smoothing.
     """
     tidx, _, _ = cute.arch.thread_idx()
@@ -1261,6 +1268,7 @@ def _qk_body(
         # with lengths: n counts the live tiles of the CTA from the tile `first`, (t0_all, n_all) is its range of
         # all tiles and B the batch size
         lens=lens,
+        ktile=ktile,
         first=first,
         t0_all=t0_all,
         n_all=n_all,
@@ -1385,6 +1393,7 @@ def qk_kernel(
     NB: Int32,
     ntiles: Int32,
     lens: Int64,
+    ktile: cute.Tensor,
     RANK: cutlass.Constexpr,
     LENS: cutlass.Constexpr,
     SEPARATE: cutlass.Constexpr,
@@ -1408,6 +1417,7 @@ def qk_kernel(
         ntiles,
         RANK,
         lens if LENS else None,
+        Int64(ktile.iterator.toint()),
         QK_DTYPE,
     )
 
@@ -1430,6 +1440,7 @@ def qk_smooth_kernel(
     NB: Int32,
     ntiles: Int32,
     lens: Int64,
+    ktile: cute.Tensor,
     records: Int64,
     rotation_t: Int64,
     RANK: cutlass.Constexpr,
@@ -1455,6 +1466,7 @@ def qk_smooth_kernel(
         ntiles,
         RANK,
         lens if LENS else None,
+        Int64(ktile.iterator.toint()),
         QK_DTYPE,
         (records, rotation_t),
     )

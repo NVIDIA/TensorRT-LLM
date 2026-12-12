@@ -19,22 +19,28 @@ One TVM-FFI host function per device and configuration launches the kernel chain
 chain captures into a CUDA graph; the first call of a configuration compiles its host function (the rule of a
 capture: api.py).
 
-    clear launch        zeroes the per-call words of gmax                                    basis.clear_kernel
+    clear launch        zeroes the per-call words of gmax; without lengths it also sums      basis.clear_kernel,
+                        the sampled rows of Q of the key scores                              v_pass.q_sum_kernel
+    score launch        without lengths: the weight of every key in the V means and the      v_pass.k_score_kernel
+                        best score of every key tile
     eigensolver launch  one CTA per basis of a (batch, head): the directions of the          basis.eig_kernel,
                         compensation terms and, with qk_smoothing, the smoothing records;    basis.eig_smooth_kernel
                         not launched with a caller's basis, or rank (0, 0) without
                         qk_smoothing
-    V scan              128-key means of V (v_mean) and their largest deviation, beside the   v_pass.v_scan_kernel
-                        eigensolver
-    V encode            E4M3 V minus its means (v8) and the scaled means (v_mean)            v_pass.v_encode_kernel
+    V scan              128-key means of V and their largest deviation, beside the           v_pass.v_scan_kernel
+                        eigensolver; without lengths the means weighted by the key weights
+    V encode            E4M3 V minus its means (v8) and the scaled means (v_mean); without   v_pass.v_encode_kernel
+                        lengths in the order of the key tiles, which it writes (ktile)
     Q/K pass            Hadamard rotation, NVFP4 or MXFP8 codes and compensation channels    qk_pass.qk_kernel,
-                        (q4, k4); with MXFP8 also the UE8M0 scale factors (q_sf, k_sf)       qk_pass.qk_smooth_kernel
+                        (q4, k4), K in the order of ktile; with MXFP8 also the UE8M0 scale   qk_pass.qk_smooth_kernel
+                        factors (q_sf, k_sf)
     encode launch       NVFP4: UE4M3 scale factors (q_sf, k_sf), score_scale and v8_scale    encode.encode_kernel,
                         MXFP8: score_scale and v8_scale                                      mxfp8_finalize_kernel
 
-The first three are chained by programmatic dependent launch: the eigensolver waits for the clear launch, and the V
-scan starts beside the eigensolver CTAs and ends with a wait for them, so the plain launches after it see the basis.
-Without an eigensolver launch the V scan is a plain launch after the clear launch.
+The launches up to the V scan are chained by programmatic dependent launch: the score launch waits for the clear launch,
+the eigensolver for the launch before it, and the V scan starts beside the eigensolver CTAs and ends with a wait for
+them, so the plain launches after it see the basis. Without an eigensolver launch the V scan is a plain launch after
+the launch before it.
 """
 
 from collections.abc import Callable
@@ -56,7 +62,7 @@ from ...constants import (
     qk_channels,
     qk_scale_atoms,
 )
-from ...inputs import Compensation, hadamard, hadamard_t
+from ...inputs import Compensation, hadamard, hadamard_t, sample_rows
 from ...runtime import Basis, Layout, compiled, num_sms, pdl_enabled, token_pitches
 from ..prep.basis import (
     EIG_THREADS,
@@ -69,7 +75,16 @@ from ..prep.basis import (
 from ..prep.encode import encode_kernel, encode_threads, mxfp8_finalize_kernel
 from ..prep.qk_pass import QK_THREADS, X_STAGES, qk_kernel, qk_smooth_kernel
 from .softmax import MIN_SCORE_LOG2
-from .v_pass import V_BLOCK, V_CTAS_PER_SM, V_THREADS, v_encode_kernel, v_scan_kernel
+from .v_pass import (
+    SCORE_PARTS,
+    V_BLOCK,
+    V_CTAS_PER_SM,
+    V_THREADS,
+    k_score_kernel,
+    q_sum_kernel,
+    v_encode_kernel,
+    v_scan_kernel,
+)
 
 
 def _gemm_view(t: cute.Tensor) -> cute.Tensor:
@@ -90,15 +105,18 @@ def _launch_chain(
     records: Int64,
     k_mean: Int64,
     rotation_t: Int64,
+    score: tuple,
     stream: cuda.CUstream,
     config: tuple,
 ) -> None:
-    """Issue the launches of the chain of a configuration (_make_host), on the tensors and sizes of a call."""
+    """Issue the launches of the chain of a configuration (_make_host), on the tensors and sizes of a call. score:
+    (address, count) of the sampled rows of Q of the key scores (run)."""
     q, k, v, rows_q, rows_k, NK, hadamard = inputs
     q4, k4, q_sf, k_sf, score_scale, v8, v_mean, v8_scale = operands
-    gmax, ut_q, ut_k, q_sfv, k_sfv = scratch
+    gmax, ut_q, ut_k, q_sfv, k_sfv, v_means, tile_best, ktile, q_sums, k_weight = scratch
     QP, KP, VP = pitches
     v_grid, qgrid, egrid, v_counted = grids
+    score_rows, nscore = score
     rank, separate, eig, two_row_sets, rows_mode, pdl, grams, qk_dtype, qk_smoothing = config
     # the shape of the call, and the sizes of its launches that follow from it
     B, S, H = (Int32(n) for n in q.shape[:3])
@@ -108,7 +126,15 @@ def _launch_chain(
     ntiles = BH * NB * 2
     min_prod = HEAD_DIM * 2.0**MIN_SCORE_LOG2
     with_lens = rows_mode is not None
-    clear_kernel(gmax).launch(grid=(1, 1, 1), block=(32, 1, 1), stream=stream)
+    if with_lens:
+        clear_kernel(gmax).launch(grid=(1, 1, 1), block=(32, 1, 1), stream=stream)
+    else:
+        q_sum_kernel(gmax, q, q_sums, S, QP, score_rows, nscore, B).launch(
+            grid=(SCORE_PARTS, B, 1), block=(128, 1, 1), stream=stream
+        )
+        k_score_kernel(q_sums, nscore, k, KP, S, NB, k_weight, tile_best).launch(
+            grid=(B * NB, 1, 1), block=(128, 1, 1), use_pdl=pdl, stream=stream
+        )
     if eig:
         NQ = Int32(rows_q.shape[-1])
         eig_args = (q, k, rows_q, rows_k, hadamard, ut_q, S, H, QP, KP, NQ, NK, gram_weight, lens)
@@ -123,8 +149,12 @@ def _launch_chain(
             use_pdl=pdl,
             stream=stream,
         )
-    vs = v_scan_kernel(v, v_mean, gmax, S, H, VP, NB, v_units, v_counted, lens, with_lens)
-    ve = v_encode_kernel(v, v8, v_mean, gmax, S, H, VP, NB, v_units, lens, with_lens)
+    vs = v_scan_kernel(
+        v, v_means, gmax, S, H, VP, NB, v_units, v_counted, lens, k_weight, with_lens
+    )
+    ve = v_encode_kernel(
+        v, v8, v_mean, gmax, S, H, VP, NB, v_units, lens, v_means, tile_best, ktile, with_lens
+    )
     vs.launch(
         grid=(v_grid, 1, 1),
         block=(V_THREADS, 1, 1),
@@ -164,6 +194,7 @@ def _launch_chain(
             NB,
             ntiles,
             lens,
+            ktile,
             records,
             rotation_t,
             rank,
@@ -172,7 +203,9 @@ def _launch_chain(
             qk_dtype,
         )
     else:
-        qkp = qk_kernel(*qk_args, S, H, NB, ntiles, lens, rank, with_lens, separate, qk_dtype)
+        qkp = qk_kernel(
+            *qk_args, S, H, NB, ntiles, lens, ktile, rank, with_lens, separate, qk_dtype
+        )
     qkp.launch(grid=(qgrid, 1, 1), block=(QK_THREADS, 1, 1), stream=stream)
     if qk_dtype == "mxfp8":
         mxfp8_finalize_kernel(gmax, score_scale, v8_scale).launch(
@@ -206,6 +239,11 @@ def _make_host(config: tuple) -> Callable:
         ut_q: cute.Tensor,
         q_sfv: cute.Tensor,
         k_sfv: cute.Tensor,
+        v_means: cute.Tensor,
+        tile_best: cute.Tensor,
+        ktile: cute.Tensor,
+        q_sums: cute.Tensor,
+        k_weight: cute.Tensor,
         QP: Int32,
         KP: Int32,
         VP: Int32,
@@ -214,6 +252,7 @@ def _make_host(config: tuple) -> Callable:
         egrid: Int32,
         v_counted: Int32,
         NK: Int32,
+        nscore: Int32,
         gram_weight: Float32,
         rows_k: Int64,
         ut_k: Int64,
@@ -221,12 +260,13 @@ def _make_host(config: tuple) -> Callable:
         records: Int64,
         k_mean: Int64,
         rotation_t: Int64,
+        score_rows: Int64,
         stream: cuda.CUstream,
     ):
         _launch_chain(
             (q, k, v, rows_q, rows_k, NK, hadamard),
             (q4, k4, q_sf, k_sf, score_scale, v8, v_mean, v8_scale),
-            (gmax, ut_q, ut_k, q_sfv, k_sfv),
+            (gmax, ut_q, ut_k, q_sfv, k_sfv, v_means, tile_best, ktile, q_sums, k_weight),
             (QP, KP, VP),
             (v_grid, qgrid, egrid, v_counted),
             gram_weight,
@@ -234,6 +274,7 @@ def _make_host(config: tuple) -> Callable:
             records,
             k_mean,
             rotation_t,
+            (score_rows, nscore),
             stream,
             config,
         )
@@ -274,6 +315,13 @@ def scratch(
     atoms = qk_scale_atoms(qk_channels(rank, qk), qk)
     directions = eig_directions(rank)
     out: Layout = {
+        # the V means of the scan by key tile of v, the best key score of every tile, the tile of k and v that
+        # every tile of the operands holds and the sums of the sampled rows of Q (v_pass.py)
+        "v_scan_mean": (torch.bfloat16, (B, H, NB, HEAD_DIM)),
+        "k_tile_best": (torch.float32, (B, NB)),
+        "k_tile": (torch.int32, (B, NB)),
+        "q_score_sum": (torch.float32, (B, SCORE_PARTS, HEAD_DIM)),
+        "k_weight": (torch.float32, (B, S)),
         "gmax": (torch.float32, (GMAX_WORDS,)),
         **(
             {
@@ -317,6 +365,9 @@ def run(
     * lens: None, or the int32 valid prefix lengths [B] on the device, which the kernels read in place.
     * comp: the compensation of the call (inputs.Compensation). The eigensolver reads supplied grams or samples
       rows. With a caller's basis it is not launched; with rank (0, 0) it runs only when qk_smoothing is enabled.
+    * Key scores (v_pass.py), in a call without lens. The mean query takes its rows from the default draw of
+      sample_rows, the rows the basis takes in a call without rows, grams or a basis of its own; the scores thus
+      do not depend on how the basis is given.
     """
     B, S, H, _ = q.shape
     NB = key_tiles(S)
@@ -367,7 +418,14 @@ def run(
     k_sfv = buffers["k_sfv"] if qk == "nvfp4" else gmax
     tensors = (q, k, v, rows_q, hadamard(dev), *(buffers[n] for n in _HOST_OPERANDS))
     tensors += (gmax, ut_q, q_sfv, k_sfv)
-    sizes = (*token_pitches(q, k, v), v_grid, qgrid, egrid, v_counted, nk)
+    tensors += tuple(
+        buffers[n] for n in ("v_scan_mean", "k_tile_best", "k_tile", "q_score_sum", "k_weight")
+    )
+    nscore, score_rows_addr = 0, 0
+    if lens is None:
+        score_rows = sample_rows(S, dev, rank, qk=qk)
+        nscore, score_rows_addr = score_rows.shape[0], score_rows.data_ptr()
+    sizes = (*token_pitches(q, k, v), v_grid, qgrid, egrid, v_counted, nk, nscore)
     lens_addr = 0 if lens is None else lens.data_ptr()
     records_addr = buffers["transform"].data_ptr() if qk_smoothing else 0
     k_mean_addr = k_mean.data_ptr() if (qk_smoothing and k_mean is not None) else 0
@@ -385,6 +443,7 @@ def run(
         qk_smoothing,
     )
     values = (gram_weight, rows_k_addr, ut_k_addr, lens_addr, records_addr, k_mean_addr, rot_t_addr)
+    values += (score_rows_addr,)
 
     # the chain compiles per device and configuration (_make_host)
     def make():

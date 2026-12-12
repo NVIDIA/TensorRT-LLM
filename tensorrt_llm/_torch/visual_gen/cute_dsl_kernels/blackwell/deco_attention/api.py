@@ -327,6 +327,9 @@ def prepare(
         k_mean: required when both qk_smoothing and grams are given: contiguous FP32 [B, H, 128] weighted mean of K
             on the input device, outside the workspace, matching the sample weights of grams (e.g. modality_k_mean).
         valid_seq_lens: None (every batch element is full), or int32 [B] on that device at a 16-byte aligned address.
+            * On tcgen05 a call without lengths weights the V means by key scores and writes the key tiles of the
+              highest scores last in the operands (README, Method). A call with lengths keeps the plain means and
+              the caller's key order, so lengths that are all S give other bits than None.
             * Batch element b has valid tokens on its first n = clamp(valid_seq_lens[b], 0, S) positions: it attends
               only its valid keys, its output rows from n on are zero, and q, k and v from n on have no influence.
             * The kernels read the tensor in place, also in the attention (it must hold until then); nothing reads it
