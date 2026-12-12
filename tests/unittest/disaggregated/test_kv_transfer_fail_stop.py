@@ -574,6 +574,7 @@ def _shutdown_transceiver() -> tuple[KvCacheTransceiverV2, transfer_mod.RxSessio
         aux_buffer=aux,
         timeout_s=5.0,
         retirement_watchdog=watchdog,
+        prompt_embeds_digest=None,
     )
     worker = transfer_mod.TransferWorker.__new__(transfer_mod.TransferWorker)
     worker._retirement_watchdog = watchdog

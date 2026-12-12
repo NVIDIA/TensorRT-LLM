@@ -511,9 +511,9 @@ class BaseWorker(GenerationExecutor):
         if isinstance(model_dtype, str):
             model_dtype = getattr(torch, model_dtype, None)
         # The overlay casts rows to the model dtype, where values beyond its
-        # range become inf. A generation-only request carries no rows to
-        # check. The extremes compare as Python floats: the float16 limit
-        # rounds up to 65536 as a bfloat16 scalar.
+        # range become inf. A context_first generation-only request carries
+        # no rows to check. The extremes compare as Python floats: the float16
+        # limit rounds up to 65536 as a bfloat16 scalar.
         if (model_dtype in (torch.float16, torch.bfloat16)
                 and prompt_embeds.embeds is not None
                 and prompt_embeds.dtype != model_dtype
@@ -528,14 +528,15 @@ class BaseWorker(GenerationExecutor):
                 "prompt_embeds positions exceed the prompt length.")
         if (request_type in ("context_only", "generation_only")
                 and request.disaggregated_params.schedule_style
-                == DisaggScheduleStyle.GENERATION_FIRST):
-            # The generation request arrives before any context result, so
-            # neither side can check that the other keys the KV by the same
-            # rows, and a generation worker could commit embedding KV under
-            # plain-token keys.
+                == DisaggScheduleStyle.GENERATION_FIRST and max([
+                    request.sampling_params.n, request.sampling_params.best_of
+                    or 1, *(request.sampling_params.beam_width_array or ())
+                ]) > 1):
+            # Child candidates share the parent's id and only it receives KV;
+            # the handoff carries no per-beam first-token log probs.
             raise RequestError(
-                "prompt_embeds is not supported with disaggregated "
-                "schedule_style generation_first.")
+                "prompt_embeds with disaggregated schedule_style "
+                "generation_first supports only n=1 and best_of=1.")
         if (request_type in ("context_only", "generation_only")
                 and not self._cache_manager_keys_rows()):
             # The V1 transceiver looks up transferred blocks without the
@@ -685,6 +686,17 @@ class BaseWorker(GenerationExecutor):
             disagg_request_id = 0
 
             if request.disaggregated_params is not None:
+                disagg_params = request.disaggregated_params
+                if (disagg_params.request_type
+                        in ("context_only", "generation_only")
+                        and disagg_params.schedule_style
+                        == DisaggScheduleStyle.GENERATION_FIRST
+                        and request.sampling_params.return_generation_logits):
+                    # The auxiliary transfer carries the first token's logprobs
+                    # but not its vocabulary-sized logits.
+                    raise RequestError(
+                        "return_generation_logits is not supported with "
+                        "disaggregated schedule_style generation_first.")
                 request_type = request.disaggregated_params.get_request_type()
                 if (getattr(self.engine, "kv_cache_transceiver", None) is None
                         and request_type !=
@@ -697,6 +709,12 @@ class BaseWorker(GenerationExecutor):
                 if request_type == tllm.RequestType.REQUEST_TYPE_GENERATION_ONLY:
                     context_phase_params = request.disaggregated_params.get_context_phase_params(
                     )
+                    if (request.prompt_embeds is not None
+                            and request.prompt_embeds.embeds is not None):
+                        # The generation worker needs only the identity (it never
+                        # prefills); the rows were range-checked above.
+                        request.prompt_embeds = request.prompt_embeds.identity_only(
+                        )
 
             # Dense embedding bias uses C++ path, sparse bias uses Python path
             embedding_bias = request.sampling_params.embedding_bias

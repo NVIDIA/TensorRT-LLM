@@ -1270,6 +1270,85 @@ def test_worker_enqueues_serializable_python_input_envelope(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
+@pytest.mark.parametrize("schedule_style",
+                         ["GENERATION_FIRST", "CONTEXT_FIRST"])
+def test_generation_first_rejects_generation_logits(
+        request_type: str, schedule_style: str) -> None:
+    # The auxiliary transfer carries no first-token logits, whatever the prompt.
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    captured = []
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.max_seq_len = 20
+    worker.engine = SimpleNamespace(
+        is_generation_model=True,
+        kv_cache_transceiver=object(),
+        enqueue_request=lambda request: captured.append(request) or 42)
+    request = GenerationRequest(
+        [1, 2, 3],
+        SamplingParams(max_tokens=2, return_generation_logits=True),
+        disaggregated_params=DisaggregatedParams(
+            request_type=request_type,
+            first_gen_tokens=[4],
+            ctx_request_id=5,
+            disagg_request_id=5,
+            schedule_style=getattr(base_worker.DisaggScheduleStyle,
+                                   schedule_style)),
+    ).set_id(11)
+
+    if schedule_style == "GENERATION_FIRST":
+        with pytest.raises(RequestError, match="return_generation_logits"):
+            worker._enqueue_request(request)
+        assert not captured
+    else:
+        assert worker._enqueue_request(request) == 42
+
+
+@pytest.mark.cpu_only
+def test_generation_only_request_keeps_only_prompt_embeds_identity() -> None:
+    # A generation_first generation-only request carries the rows; the worker
+    # enqueues only their identity.
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+
+    _, embeds = build_prompt_embeds([1, 2, 3], torch.ones(3, 4))
+    stub = _prompt_embeds_worker("float16")
+    captured = []
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.max_seq_len = 20
+    worker.llm_args = stub.llm_args
+    worker._cache_manager_keys_rows = stub._cache_manager_keys_rows
+    worker.engine = SimpleNamespace(
+        is_generation_model=True,
+        kv_cache_transceiver=object(),
+        model_engine=stub.engine.model_engine,
+        enqueue_request=lambda request: captured.append(request) or 42)
+    request = GenerationRequest(
+        [1, 2, 3],
+        SamplingParams(max_tokens=2),
+        prompt_embeds=embeds,
+        disaggregated_params=DisaggregatedParams(
+            request_type="generation_only",
+            first_gen_tokens=[4],
+            ctx_request_id=5,
+            disagg_request_id=5,
+            schedule_style=base_worker.DisaggScheduleStyle.GENERATION_FIRST),
+    ).set_id(11)
+
+    assert worker._enqueue_request(request) == 42
+    enqueued = captured[0].inputs.prompt_embeds
+    assert enqueued.embeds is None
+    assert enqueued.digest == embeds.digest
+    assert enqueued.row_digests == embeds.row_digests
+    assert request.prompt_embeds.embeds is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
 def test_first_postproc_params_carry_prompt_embeds_identity(
         request_type: str) -> None:
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
@@ -1387,8 +1466,8 @@ def test_prompt_embeds_admission(case: str, match: str | None) -> None:
                          [None, "CONTEXT_FIRST", "GENERATION_FIRST"])
 def test_prompt_embeds_disaggregated_deployment_checks(
         request_type: str, v2: bool, schedule_style: str | None) -> None:
-    # Both roles pass the full checks; the V1 transceiver cannot key blocks by rows,
-    # and with generation_first neither role can check the other's rows.
+    # Both roles pass the full checks under every schedule style; the V1
+    # transceiver cannot key blocks by rows.
     # The generation role holds only the identity of float32 rows for a float16 model.
     from tensorrt_llm.disaggregated_params import (DisaggregatedParams,
                                                    DisaggScheduleStyle)
@@ -1407,15 +1486,37 @@ def test_prompt_embeds_disaggregated_deployment_checks(
         ),
     )
     worker = _prompt_embeds_worker("float16", keys_rows=v2)
-    if schedule_style == "GENERATION_FIRST":
-        with pytest.raises(RequestError,
-                           match="schedule_style generation_first"):
-            BaseWorker._check_prompt_embeds(worker, request)
-    elif v2:
+    if v2:
         BaseWorker._check_prompt_embeds(worker, request)
     else:
         with pytest.raises(RequestError, match="use_kv_cache_manager_v2"):
             BaseWorker._check_prompt_embeds(worker, request)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
+@pytest.mark.parametrize("candidates", [
+    dict(n=2, top_k=4),
+    dict(n=1, best_of=2, top_k=4),
+    dict(n=2, use_beam_search=True),
+    dict(use_beam_search=True, beam_width_array=[1, 2])
+])
+def test_prompt_embeds_generation_first_rejects_candidates(
+        candidates: dict, request_type: str) -> None:
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+
+    _, pe = build_prompt_embeds([1, 2, 3], torch.ones(3, 4))
+    request = GenerationRequest(
+        [1, 2, 3],
+        SamplingParams(max_tokens=1, **candidates),
+        prompt_embeds=pe,
+        disaggregated_params=DisaggregatedParams(
+            request_type=request_type,
+            schedule_style=base_worker.DisaggScheduleStyle.GENERATION_FIRST))
+    worker = _prompt_embeds_worker("float16", keys_rows=True)
+    with pytest.raises(RequestError, match="only n=1 and best_of=1"):
+        BaseWorker._check_prompt_embeds(worker, request)
 
 
 @pytest.mark.cpu_only

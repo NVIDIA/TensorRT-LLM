@@ -105,6 +105,7 @@ def _receiving_from(
         params=DisaggregatedParams(disagg_request_id=rid),
         receiver=receiver,
         prompt_len=TOKENS,
+        prompt_embeds_digest=None,
     )
     session.receive(_sole_piece())
     task = session._kv_tasks[0]
@@ -459,6 +460,7 @@ def _unstarted_piece(rid: int) -> tuple[RxSession, TaskHandle]:
         params=DisaggregatedParams(disagg_request_id=rid),
         receiver=_stub_receiver(),
         prompt_len=TOKENS,
+        prompt_embeds_digest=None,
     )
     session.receive(_sole_piece())
     task = session._kv_tasks[0]
@@ -578,6 +580,7 @@ def _receiving_over(receiver: Receiver, rid: int) -> RxSession:
         params=DisaggregatedParams(disagg_request_id=rid),
         receiver=receiver,
         prompt_len=TOKENS,
+        prompt_embeds_digest=None,
     )
 
 
@@ -715,7 +718,10 @@ def test_a_send_session_reads_a_parked_cancel_as_the_peers_too():
     _cancel_off_the_wire(sender, 20)
 
     session = TxSession(
-        request_id=20, params=DisaggregatedParams(disagg_request_id=20), sender=sender
+        request_id=20,
+        params=DisaggregatedParams(disagg_request_id=20),
+        sender=sender,
+        prompt_embeds_digest=None,
     )
 
     assert session.status is SessionStatus.CANCELLED
@@ -794,6 +800,7 @@ def test_receive_aux_failure_precedes_late_kv_success() -> None:
         ),
         receiver=_stub_receiver(),
         prompt_len=TOKENS,
+        prompt_embeds_digest=None,
     )
     session.receive(_sole_piece())
     task = session._kv_tasks[0]
@@ -823,7 +830,10 @@ def _sending_pieces(count: int = 1) -> tuple[Sender, TxSession]:
     sender._get_result_dealer = MagicMock()
     sender._instance_rank = 0
     session = TxSession(
-        request_id=30, params=DisaggregatedParams(disagg_request_id=30), sender=sender
+        request_id=30,
+        params=DisaggregatedParams(disagg_request_id=30),
+        sender=sender,
+        prompt_embeds_digest=None,
     )
     for _ in range(count):
         session.send(_sole_piece())
