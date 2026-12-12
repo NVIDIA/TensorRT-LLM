@@ -522,6 +522,7 @@ def test_dspark_extended_turn_keeps_its_earlier_window(monkeypatch):
 
 
 @pytest.mark.high_cuda_memory
+@pytest.mark.no_xdist
 def test_dspark_dep_rank_gpu_budget(monkeypatch):
     """Compare a GB300 rank's native pool allocation to the separate manager's one-mirror floor."""
     gib = 1 << 30

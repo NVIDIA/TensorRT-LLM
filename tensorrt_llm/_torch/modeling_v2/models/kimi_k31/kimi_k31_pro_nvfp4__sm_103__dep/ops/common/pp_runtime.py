@@ -272,6 +272,8 @@ def _finish_pp_admissions(scheduler, scheduled_ids=()) -> None:
                 continue
         n = len(claims)
         has_flags = len(positions) == 2 * n
+        vote_had_ok = False
+        vote_had_refused = False
         for idx, (req, plan) in enumerate(claims):
             req._k31_pp_pending = False
             if not req.is_context_init_state:
@@ -286,13 +288,15 @@ def _finish_pp_admissions(scheduler, scheduled_ids=()) -> None:
                 common = raw_common
             if _settle_pp_claim(scheduler, req, plan, common, refused=any_refused):
                 req._k31_pp_reserved_chunk = plan
-                if hasattr(scheduler, "_stalled_schedules"):
-                    scheduler._stalled_schedules = 0
-                scheduler._k31_pp_refusal_stalls = 0
+                vote_had_ok = True
             elif any_refused:
-                scheduler._k31_pp_refusal_stalls = (
-                    getattr(scheduler, "_k31_pp_refusal_stalls", 0) + 1
-                )
+                vote_had_refused = True
+        if vote_had_ok:
+            if hasattr(scheduler, "_stalled_schedules"):
+                scheduler._stalled_schedules = 0
+            scheduler._k31_pp_refusal_stalls = 0
+        elif vote_had_refused:
+            scheduler._k31_pp_refusal_stalls = getattr(scheduler, "_k31_pp_refusal_stalls", 0) + 1
     scheduler._k31_pp_votes = remaining
 
 
@@ -680,6 +684,9 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
     )
     _PP_RUNTIME_CFG["pipeline_overlap"] = overlap_enabled
     if not overlap_enabled:
+        _PP_RUNTIME_CFG["context_role"] = False
+        _PP_RUNTIME_CFG["agree_pp_reuse"] = False
+        _PP_RUNTIME_CFG["merge_host"] = False
         return
     # Disable PyExecutor's multi-stream sampling on the last PP stage: `py_executor.py`
     # clones `batch_outputs` on `current_stream` and passes them to `_sample_async` on
@@ -765,8 +772,11 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
         )
 
     if not getattr(DisaggPPTerminationHandler, "_k31_pp_pipelined_ring_patched", False):
+        orig_terminate_pending = DisaggPPTerminationHandler.terminate_pending_requests
 
         def _k31_terminate_pending_requests(self):
+            if not _PP_RUNTIME_CFG["pipeline_overlap"]:
+                return orig_terminate_pending(self)
             ring_depth = max(8, int(self._dist.pp_size) * 2)
             handles = getattr(self, "_k31_send_handles", None)
             if handles is None:
@@ -860,15 +870,20 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             # whose `Distributed.get` may cache an earlier caller's mapping).
             exe = _CURRENT_PY_EXECUTOR.get()
             if exe is not None:
+                router = getattr(exe, "adp_router", None)
+                router_ok = not getattr(router, "reads_prompt_tokens", False) or bool(
+                    getattr(type(router), "_k31_pp_prefix_sync_patched", False)
+                )
                 adp_ok = (
                     bool(getattr(exe, "enable_attention_dp", False))
                     and not getattr(exe, "_disable_mpi", False)
-                    and not getattr(getattr(exe, "adp_router", None), "reads_prompt_tokens", False)
+                    and router_ok
                 )
             else:
                 adp_ok = bool(getattr(getattr(dist, "mapping", None), "enable_attention_dp", False))
             enable_pp_owners = (
-                isinstance(self, K31DeltaRequestBroadcaster)
+                _PP_RUNTIME_CFG["pipeline_overlap"]
+                and isinstance(self, K31DeltaRequestBroadcaster)
                 and adp_ok
                 and not prompts_to_owners
                 and _has_real_pp(dist)

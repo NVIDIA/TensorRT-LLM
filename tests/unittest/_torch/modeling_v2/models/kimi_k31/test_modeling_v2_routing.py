@@ -2012,27 +2012,15 @@ def test_modelopt_nvfp4_routes_natively_to_sm103_tep_and_dep(rubin, monkeypatch,
 @pytest.mark.parametrize(
     "pp, ep, slots, changes, refusal",
     [
-        (4, 9, 900, {}, None),
         (4, 8, None, {}, None),
-        (4, 8, 904, {}, None),
-        (1, 24, 912, {}, None),
-        (1, 20, 900, {}, None),
-        (4, 9, None, {}, "divide"),
         (1, 24, None, {}, None),
         (1, 20, None, {}, None),
-        (4, 9, 891, {}, "num_slots"),
-        (4, 9, 900, {"mode": "per_layer_dynamic"}, "standard online EPLB"),
-        (4, 8, 900, {}, "divide evenly over 8"),
-        (1, 24, 900, {}, "divide evenly over 24"),
-        (1, 20, 900, {"layer_updates_per_iter": 0}, None),
-        (
-            4,
-            9,
-            900,
-            {"initial_global_assignments": {1: [*range(896), 0, 1, 2, 3]}},
-            "initial_global_assignments",
-        ),
-        (4, 8, 896, {"layer_updates_per_iter": 0}, None),
+        (1, 28, None, {}, None),
+        (4, 8, 904, {}, "Zero-EPLB"),
+        (1, 24, 912, {}, "Zero-EPLB"),
+        (1, 20, 900, {"layer_updates_per_iter": 0}, "Zero-EPLB"),
+        (4, 8, 896, {"layer_updates_per_iter": 0}, "Zero-EPLB"),
+        (4, 9, None, {}, "attention DP over 9 ranks"),
     ],
 )
 def test_sm103_nvfp4_pp_dep_eplb(rubin, monkeypatch, tmp_path, pp, ep, slots, changes, refusal):
@@ -2069,10 +2057,6 @@ def test_sm103_nvfp4_pp_dep_eplb(rubin, monkeypatch, tmp_path, pp, ep, slots, ch
 def test_modelopt_nvfp4_dep_slot_partition(rubin, monkeypatch, tmp_path, ep, slots):
     on_gpu(monkeypatch, SM103)
     cfg = _modelopt_config(tmp_path, dict(_dep(ep), moe_tp_size=1, moe_ep_size=ep))
-    target = sys.modules[f"{_FAMILY}.{_SM103_NVFP4_DEP[0]}.modeling"]
-    monkeypatch.setattr(
-        getattr(target, _SM103_NVFP4_DEP[1]), "EPLB_MODES", {"online"}, raising=False
-    )
     lb = MoeLoadBalancerConfig(num_slots=slots, layer_updates_per_iter=1)
 
     def resolve(placement, index_dtype="fp8"):
@@ -2084,26 +2068,17 @@ def test_modelopt_nvfp4_dep_slot_partition(rubin, monkeypatch, tmp_path, ep, slo
         )
         return modeling_v2_resolve(cfg, args).__name__
 
-    assert resolve(None) == resolve(lb) == _SM103_NVFP4_DEP[1]
+    assert resolve(None) == _SM103_NVFP4_DEP[1]
     for invalid in (
+        lb,
         MoePerLayerDynamicLoadBalancerConfig(num_slots=slots + ep),
-        lb.model_copy(update={"num_slots": None}),
-        lb.model_copy(update={"layer_updates_per_iter": -1}),
-        lb.model_copy(update={"initial_global_assignments": {}}),
+        lb.model_copy(update={"layer_updates_per_iter": 0}),
         lb.model_copy(update={"initial_global_assignments": {1: list(range(896))}}),
     ):
-        with pytest.raises(ValueError, match="standard online EPLB"):
+        with pytest.raises(ValueError, match="Zero-EPLB"):
             resolve(invalid)
-    for count in (slots - ep, slots + 1):
-        with pytest.raises(ValueError, match=f"num_slots={count}"):
-            resolve(lb.model_copy(update={"num_slots": count}))
-    with pytest.raises(ValueError, match="indexer_k_dtype='fp8'"):
-        resolve(lb, "fp4")
     with pytest.raises(ValueError, match="indexer_k_dtype='fp8'"):
         resolve(None, "fp4")
-    cfg.mapping = Mapping(**_dep(ep))
-    with pytest.raises(ValueError, match="moe_expert_parallel_size equal to world_size"):
-        resolve(lb)
 
 
 def test_modelopt_nvfp4_sm103_refuses_explicit_bf16_kv_cache(rubin, monkeypatch, tmp_path):

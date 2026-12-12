@@ -106,16 +106,11 @@ def _eplb_mode(architecture: str, **balancer):
     """``moe_load_balancer_mode`` of ``architecture`` over 16 EP ranks with the load balancer
     config ``balancer``."""
     namespace = {"Optional": object}
-    names = [
-        "moe_model_arch_list",
-        "adaptive_only_moe_model_arch_list",
-        "_pretrained_num_experts",
-        "_balances_architecture",
-    ]
+    names = ["moe_model_arch_list", "adaptive_only_moe_model_arch_list", "_balances_architecture"]
     _load(LOAD_BALANCER, [*names, "moe_load_balancer_mode"], namespace)
     config = SimpleNamespace(
         moe_load_balancer=SimpleNamespace(**balancer),
-        pretrained_config=SimpleNamespace(architectures=[architecture], num_experts=896),
+        pretrained_config=SimpleNamespace(architectures=[architecture]),
     )
     mapping = SimpleNamespace(moe_ep_size=16, moe_cluster_size=1)
     return namespace["moe_load_balancer_mode"](config, mapping)
@@ -125,26 +120,13 @@ _STATIC = dict(mode="standard", layer_updates_per_iter=0)
 
 
 def test_the_engine_balances_kimi_k31_under_adaptive_eplb_only():
-    """Kimi K3.1 runs adaptive EPLB and default-slot online/redundant-slot standard EPLB through
-    the engine's balancer, while 1:1 static placements (with initial_global_assignments or
-    identity num_slots == num_experts and layer_updates_per_iter == 0) create no engine balancer."""
+    """Kimi K3.1 runs adaptive EPLB through the engine's balancer. Under the other modes the engine
+    creates none for it, as before adaptive EPLB: its targets read a static expert placement
+    themselves, and the targets' EPLB mode check sees no ``static`` mode to refuse."""
     k31 = "KimiK31ForConditionalGeneration"
     assert _eplb_mode(k31, mode="adaptive") == "adaptive"
     assert _eplb_mode(k31, **_STATIC) is None
-    assert _eplb_mode(k31, mode="standard", layer_updates_per_iter=0, num_slots=896) is None
-    assert (
-        _eplb_mode(
-            k31,
-            mode="standard",
-            layer_updates_per_iter=0,
-            num_slots=896,
-            initial_global_assignments={0: list(range(896))},
-        )
-        is None
-    )
-    assert _eplb_mode(k31, mode="standard", layer_updates_per_iter=1) == "online"
-    assert _eplb_mode(k31, mode="standard", layer_updates_per_iter=1, num_slots=896) == "online"
-    assert _eplb_mode(k31, mode="standard", layer_updates_per_iter=0, num_slots=900) == "static"
+    assert _eplb_mode(k31, mode="standard", layer_updates_per_iter=1) is None
     assert _eplb_mode(k31, mode="per_layer_dynamic") is None
     # Kimi K3, in moe_model_arch_list, is balanced under every mode.
     k3 = "KimiK3ForConditionalGeneration"

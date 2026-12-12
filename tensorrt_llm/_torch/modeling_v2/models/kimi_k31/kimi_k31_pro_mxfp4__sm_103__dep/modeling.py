@@ -135,7 +135,6 @@ from tensorrt_llm._torch.attention.backends.interface import (
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer
 from tensorrt_llm._torch.modeling_v2._router_index import step_contract_enabled
 from tensorrt_llm._torch.modeling_v2.catalog.attention.mla_rope_generation import (
     mla_rope_generation,
@@ -7488,7 +7487,6 @@ class DecodeTarget:
         )
 
 
-@MoeLoadBalancer.supported(when=lambda feature: feature.mode in ("static", "online"))
 class ModelingV2KimiK31ProMxfp4Sm103Dep(PreTrainedModel):
     """Kimi K3.1 Pro MXFP4, sm_103, attention DP perf layout (DEP16/DEP32)."""
 
@@ -7497,7 +7495,6 @@ class ModelingV2KimiK31ProMxfp4Sm103Dep(PreTrainedModel):
     kda_midchunk_snapshots = True
     supports_periodic_conversation_snapshots = True
     runtime_hooks = replace(K31_RUNTIME_HOOKS, attention_backend_cls=K31PerfDSABackend)
-    EPLB_MODES = frozenset({"static", "online"})
 
     def __init__(
         self,

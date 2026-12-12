@@ -46,7 +46,6 @@ from tensorrt_llm._torch.attention.backends.interface import (
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer
 from tensorrt_llm._torch.modeling_v2._router_index import step_contract_enabled
 from tensorrt_llm._torch.modeling_v2.catalog.attention.mla_rope_generation import (
     mla_rope_generation,
@@ -8944,7 +8943,6 @@ class DecodeTarget:
         )
 
 
-@MoeLoadBalancer.supported(when=lambda feature: feature.mode in ("static", "online"))
 class ModelingV2KimiK31ProNvfp4Sm103Dep(PreTrainedModel):
     """Kimi K3.1 Pro NVFP4, sm_103, attention DP with NVFP4 dispatch and BF16 combine."""
 
@@ -8952,7 +8950,6 @@ class ModelingV2KimiK31ProNvfp4Sm103Dep(PreTrainedModel):
     mamba_metadata_cls = K31ForCausalLM.mamba_metadata_cls
     kda_midchunk_snapshots = True
     supports_periodic_conversation_snapshots = True
-    EPLB_MODES = frozenset({"static", "online"})
     moe_impls_honored = frozenset({"trtllm.cutedsl_megamoe.nvfp4"})
     draft_moe_impls_honored = frozenset()
     runtime_hooks = jit_prewarm.late_compile_hooks(

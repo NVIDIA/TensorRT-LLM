@@ -713,7 +713,7 @@ def test_pp_draft_owner_filter_installed_when_overlap_disabled(monkeypatch):
     orig_patched = getattr(PeerRegistrar, "_k31_pp_draft_owner_patched", False)
     stub_calls: list[tuple[int, int]] = []
     try:
-        monkeypatch.setattr(PeerRegistrar, "_k31_pp_draft_owner_patched", False)
+        monkeypatch.setattr(PeerRegistrar, "_k31_pp_draft_owner_patched", False, raising=False)
         monkeypatch.setattr(
             PeerRegistrar,
             "should_send_pool",
@@ -1405,7 +1405,7 @@ def test_pp_pool_init_and_resize_exceptions_converge_across_stages(monkeypatch):
                 raise MemoryError("host tier OOM on stage 0")
             return _FakeCache()
 
-        monkeypatch.setattr(KVCacheManagerV2, "_k31_pp_pool_align_patched", False)
+        monkeypatch.setattr(KVCacheManagerV2, "_k31_pp_pool_align_patched", False, raising=False)
         monkeypatch.setattr(KVCacheManagerV2, "_allocate_cache_pools", _fake_orig_alloc)
         pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
         patched_alloc = KVCacheManagerV2._allocate_cache_pools
@@ -1451,7 +1451,10 @@ def test_pp_request_broadcaster_hook_does_not_corrupt_non_adp_executors(monkeypa
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
         pp_runtime,
     )
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import K31DeltaRequestBroadcaster
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import (
+        K31ConversationPrefixADPRouter,
+        K31DeltaRequestBroadcaster,
+    )
     from tensorrt_llm._torch.pyexecutor.request_utils import RequestBroadcaster
 
     monkeypatch.setenv("TRTLLM_K31_PP_PIPELINE_OVERLAP", "1")
@@ -1475,11 +1478,15 @@ def test_pp_request_broadcaster_hook_does_not_corrupt_non_adp_executors(monkeypa
     assert getattr(plain_rb, "_k31_pp_prompts_to_owners", False) is False
 
     # 2. Sequential executors inside PyExecutor.__init__ context: Kimi ADP enables owner-only
-    #    prompts, while a subsequent non-ADP executor sharing the same cached dist keeps full prompts.
+    #    prompts (including with prefix-aware K31ConversationPrefixADPRouter whose
+    #    `reads_prompt_tokens=True` is supported by `_install_pp_prefix_sync`), while a
+    #    subsequent non-ADP executor sharing the same cached dist keeps full prompts.
+    prefix_router = K31ConversationPrefixADPRouter.__new__(K31ConversationPrefixADPRouter)
+    prefix_router.reads_prompt_tokens = True
     adp_exec = SimpleNamespace(
         enable_attention_dp=True,
         _disable_mpi=False,
-        adp_router=SimpleNamespace(reads_prompt_tokens=False),
+        adp_router=prefix_router,
     )
     non_adp_exec = SimpleNamespace(
         enable_attention_dp=False,
@@ -1695,7 +1702,7 @@ def test_pp_pre_allocation_remote_tier_error_syncs_before_pp_pool_alloc(monkeypa
             alloc_calls.append(self.mapping.pp_rank)
             return SimpleNamespace(cache_tier_list=[0], shutdown=lambda: None)
 
-        monkeypatch.setattr(KVCacheManagerV2, "_k31_pp_pool_align_patched", False)
+        monkeypatch.setattr(KVCacheManagerV2, "_k31_pp_pool_align_patched", False, raising=False)
         monkeypatch.setattr(KVCacheManagerV2, "_allocate_cache_pools", _fake_alloc)
         monkeypatch.setattr(KVCacheManagerV2, "_report_unstarted_donation", lambda self, err: None)
         monkeypatch.setattr(
@@ -1781,7 +1788,9 @@ def test_pp_overlap_opt_out_honored_on_worker_reuse(monkeypatch):
             observed_sync_flags.append(bool(self._ctx_need_pp_sync))
             return []
 
-        monkeypatch.setattr(KvCacheTransceiverV2, "_k31_pp_async_reap_patched", False)
+        monkeypatch.setattr(
+            KvCacheTransceiverV2, "_k31_pp_async_reap_patched", False, raising=False
+        )
         monkeypatch.setattr(KvCacheTransceiverV2, "check_context_transfer_status", _recording_check)
 
         transceiver = SimpleNamespace(

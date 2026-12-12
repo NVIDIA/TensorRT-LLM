@@ -138,7 +138,6 @@ _SM103_TEP_LAYOUTS = frozenset(
 )
 _SM103_MEGAMOE_DEP_LAYOUTS = frozenset((True, ep, 1, ep) for ep in (20, 24, 28))
 _SM103_DEP_LAYOUTS = _SM103_MEGAMOE_DEP_LAYOUTS | {(True, 16, 1, 16)}
-_SM103_NVFP4_EPLB_LAYOUTS = frozenset({(True, 9, 1, 9)})
 _SM103_NVFP4_TRAY_LAYOUTS = _SM103_MEGAMOE_DEP_LAYOUTS
 _SM103_NVFP4_DEP_LAYOUTS = frozenset(
     {
@@ -147,7 +146,6 @@ _SM103_NVFP4_DEP_LAYOUTS = frozenset(
         (True, 8, 1, 8),
         (True, 16, 1, 16),
         (True, 32, 1, 32),
-        *_SM103_NVFP4_EPLB_LAYOUTS,
         *_SM103_NVFP4_TRAY_LAYOUTS,
     }
 )
@@ -829,7 +827,7 @@ def _mapping_mismatch(
     tp = mapping.tp_size * mapping.cp_size
     moe_tp, moe_ep = _moe_split(mapping)
     if mapping.enable_attention_dp:
-        if tp not in _ATTENTION_DP_SIZES and not nvfp4_tray and not (allow_nvfp4_pp and tp == 9):
+        if tp not in _ATTENTION_DP_SIZES and not nvfp4_tray:
             return f"attention DP over {tp} ranks: the target runs {_ATTENTION_DP_SIZES}"
         if moe_tp != 1:
             return f"attention DP runs the experts EP-only, got moe_tp={moe_tp}"
@@ -861,17 +859,6 @@ def _mapping_mismatch(
 def _layout(mapping) -> Tuple[bool, int, int, int]:
     """(attention DP, tp_size, moe_tp, moe_ep) of ``mapping``, as the target builds it."""
     return (bool(mapping.enable_attention_dp), mapping.tp_size, *_moe_split(mapping))
-
-
-def _nvfp4_online_eplb_ok(config, *, allow_zero_updates: bool = False) -> bool:
-    """True when ``config`` configures standard online EPLB without static initial assignments."""
-    min_updates = 0 if allow_zero_updates else 1
-    return (
-        config is not None
-        and getattr(config, "mode", None) == "standard"
-        and getattr(config, "layer_updates_per_iter", -1) >= min_updates
-        and getattr(config, "initial_global_assignments", None) is None
-    )
 
 
 def static_placement_mismatch(config, num_experts: int) -> Optional[str]:
@@ -1019,20 +1006,14 @@ def _bf16_projection_mismatch(llm_args: TorchLlmArgs) -> Optional[str]:
     return None
 
 
-def _engine_mismatch(
-    llm_args: TorchLlmArgs, dep_perf_layout: bool, nvfp4_dep_online_eplb: bool = False
-) -> Optional[str]:
+def _engine_mismatch(llm_args: TorchLlmArgs, dep_perf_layout: bool) -> Optional[str]:
     """Why the engine settings rule the target out, or None. ``dep_perf_layout``: the deployment has the
     layout, GPU and FP8 latent KV cache of the attention-DP perf target."""
     moe = llm_args.moe_config
     backend = str(moe.backend).upper()
     # An unset backend is AUTO until the target's model defaults name TRTLLM; an AUTO the arguments
     # set stays AUTO, which the engine resolves to another backend for Kimi K3.1.
-    megamoe_allowed = (
-        dep_perf_layout
-        and backend == "MEGAMOE_CUTEDSL"
-        and (moe.load_balancer is None or nvfp4_dep_online_eplb)
-    )
+    megamoe_allowed = dep_perf_layout and backend == "MEGAMOE_CUTEDSL" and moe.load_balancer is None
     if (
         not megamoe_allowed
         and backend != "TRTLLM"
@@ -1049,15 +1030,8 @@ def _engine_mismatch(
                 "expert placement (moe_config.load_balancer) runs on the sm_103 DEP16 perf target only (FP8 KV "
                 "cache); drop moe_config.load_balancer or serve DEP16 on sm_103 with kv_cache_config.dtype='fp8'"
             )
-        if nvfp4_dep_online_eplb:
-            if backend == "TRTLLM":
-                return (
-                    "online EPLB on SM 10.3 DEP requires MEGAMOE_CUTEDSL (or unset backend); "
-                    "got explicit moe_config.backend='TRTLLM'"
-                )
-        else:
-            if (mismatch := static_placement_mismatch(moe.load_balancer, _NUM_EXPERTS)) is not None:
-                return mismatch
+        if (mismatch := static_placement_mismatch(moe.load_balancer, _NUM_EXPERTS)) is not None:
+            return mismatch
     if (mismatch := _bf16_projection_mismatch(llm_args)) is not None:
         return mismatch
     kv = llm_args.kv_cache_config
@@ -1811,28 +1785,15 @@ def route(
             )
     layout = _layout(model_config.mapping)
     placement = llm_args.moe_config.load_balancer
-    dep_online_eplb = _nvfp4_online_eplb_ok(placement, allow_zero_updates=sm103_nvfp4)
     online_slots = None
     nvfp4_tray = sm103_nvfp4 and layout in _SM103_NVFP4_TRAY_LAYOUTS
     if sm103_nvfp4 and layout in _SM103_NVFP4_DEP_LAYOUTS:
         if placement is not None:
-            if not dep_online_eplb or placement.num_slots is None:
-                raise NoTarget(
-                    "SM103 NVFP4 DEP requires standard online EPLB with num_slots, non-negative "
-                    "layer_updates_per_iter and no initial_global_assignments for this layout"
-                )
-            if (
-                model_config.mapping.moe_ep_size
-                != model_config.mapping.tp_size * model_config.mapping.cp_size
-            ):
-                raise NoTarget(
-                    "SM103 NVFP4 online EPLB requires moe_expert_parallel_size equal to "
-                    f"{'tp_size * cp_size' if model_config.mapping.has_pp() else 'world_size'} "
-                    "so the model loader creates the balancer"
-                )
-            online_slots = placement.num_slots
-        if (nvfp4_tray or layout in _SM103_NVFP4_EPLB_LAYOUTS) and index_k != "fp8":
-            raise NoTarget("SM103 NVFP4 DEP9/DEP20/DEP24/DEP28 require indexer_k_dtype='fp8'")
+            raise NoTarget(
+                "SM103 NVFP4 DEP runs without an MoE load balancer (Zero-EPLB); drop moe_config.load_balancer"
+            )
+        if nvfp4_tray and index_k != "fp8":
+            raise NoTarget("SM103 NVFP4 DEP20/DEP24/DEP28 require indexer_k_dtype='fp8'")
     elif not sm103_nvfp4:
         reclaim = any(
             os.environ.get(flag) == "1"
@@ -1850,8 +1811,8 @@ def route(
                     raise NoTarget(
                         "MXFP4 DEP weight reclamation requires FP8 KV and FP8 or FP4 index keys"
                     )
-                if placement is not None and not dep_online_eplb:
-                    raise NoTarget("MXFP4 DEP weight reclamation refuses static expert placement")
+                if placement is not None:
+                    raise NoTarget("MXFP4 DEP weight reclamation refuses moe_config.load_balancer")
         if layout in _SM103_MEGAMOE_DEP_LAYOUTS:
             ep = layout[-1]
             megamoe_mode = (
@@ -1870,15 +1831,12 @@ def route(
                 raise NoTarget(
                     f"DEP{ep} requires SM103 pure-EP MEGAMOE_CUTEDSL W4A8, FP8 KV and FP8 or FP4 index keys"
                 )
-            if placement is None:
-                online_slots = _NUM_EXPERTS + (-_NUM_EXPERTS % ep)
-            elif ep == 28 or not dep_online_eplb or placement.num_slots is None:
+            if placement is not None:
                 raise NoTarget(
-                    f"DEP{ep} MEGAMOE_CUTEDSL requires no load_balancer, or on DEP20/DEP24 standard "
-                    "online EPLB with num_slots, positive updates and no initial_global_assignments"
+                    f"DEP{ep} MEGAMOE_CUTEDSL runs without an MoE load balancer (Zero-EPLB); "
+                    "drop moe_config.load_balancer"
                 )
-            else:
-                online_slots = placement.num_slots
+            online_slots = _NUM_EXPERTS + (-_NUM_EXPERTS % ep)
     if (
         mismatch := _mapping_mismatch(
             model_config.mapping,
@@ -1902,17 +1860,14 @@ def route(
         layout == (True, 32, 1, 32)
         and model_config.mapping.pp_size == 1
         and model_config.mapping.cp_size == 1
-        and (
-            llm_args.moe_config.load_balancer is None
-            or (str(llm_args.moe_config.backend).upper() == "MEGAMOE_CUTEDSL" and dep_online_eplb)
-        )
+        and llm_args.moe_config.load_balancer is None
     )
     nvfp4_dep_perf = (
         sm103_nvfp4
         and layout in _SM103_NVFP4_DEP_LAYOUTS
         and model_config.mapping.pp_size in _SM103_NVFP4_DEP_PP_SIZES
         and model_config.mapping.cp_size == 1
-        and (llm_args.moe_config.load_balancer is None or dep_online_eplb)
+        and llm_args.moe_config.load_balancer is None
         and sm103_nvfp4_kv_ok
     )
     dep_perf_layout = (
@@ -1959,9 +1914,7 @@ def route(
             raise NoTarget(mismatch)
         if (mismatch := _draft_cache_mismatch(llm_args, model_config.mapping)) is not None:
             raise NoTarget(mismatch)
-    if (
-        mismatch := _engine_mismatch(llm_args, dep_perf_layout, dep_perf_layout and dep_online_eplb)
-    ) is not None:
+    if (mismatch := _engine_mismatch(llm_args, dep_perf_layout)) is not None:
         raise NoTarget(mismatch)
     if (
         dep_perf_layout

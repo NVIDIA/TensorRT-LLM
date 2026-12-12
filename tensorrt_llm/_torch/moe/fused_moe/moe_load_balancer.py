@@ -1279,58 +1279,22 @@ moe_model_arch_list = [
     'Qwen3_5MoeForConditionalGeneration',
 ]
 
-# Architectures the engine balances under adaptive EPLB, or under standard
-# online/slot-replicated EPLB (without ``initial_global_assignments`` and with
-# either ``layer_updates_per_iter > 0`` or redundant ``num_slots > num_experts``).
-# Static 1-slot-per-expert placements (with ``initial_global_assignments`` or
-# identity ``num_slots == num_experts`` and ``layer_updates_per_iter == 0``)
-# create no engine balancer: the Kimi K3.1 targets read a static expert
-# placement from ``moe_config.load_balancer`` themselves (sm_107 dep16, sm_103
-# DEP16).
+# Architectures the engine balances under adaptive EPLB only. Under the other
+# modes it creates no balancer for them, as for an architecture outside
+# moe_model_arch_list: the Kimi K3.1 targets read a static expert placement from
+# moe_config.load_balancer themselves (sm_107 dep16, sm_103 DEP16).
 adaptive_only_moe_model_arch_list = [
     'KimiK31ForConditionalGeneration',
 ]
 
 
-def _pretrained_num_experts(pretrained_config) -> Optional[int]:
-    """Return routed expert count from ``pretrained_config`` (or its ``text_config``), or None."""
-    for cfg in (pretrained_config,
-                getattr(pretrained_config, "text_config", None)):
-        if cfg is None:
-            continue
-        for attr in ("num_experts", "n_routed_experts", "num_local_experts"):
-            val = getattr(cfg, attr, None)
-            if isinstance(val, int) and val > 0:
-                return val
-    return None
-
-
-def _balances_architecture(
-    architecture: Optional[str],
-    mode: str,
-    config: Optional[object] = None,
-    num_experts: Optional[int] = None,
-) -> bool:
+def _balances_architecture(architecture: Optional[str], mode: str) -> bool:
     """Whether the engine balances ``architecture`` under the EPLB config's
-    ``mode``: an architecture of ``moe_model_arch_list`` under any mode, or one
-    of ``adaptive_only_moe_model_arch_list`` under ``adaptive`` or standard
-    default-slot online/redundant-slot EPLB (never 1:1 static placement)."""
-    if architecture in moe_model_arch_list:
-        return True
-    if architecture not in adaptive_only_moe_model_arch_list:
-        return False
-    if mode == "adaptive":
-        return True
-    if mode == "standard" and config is not None:
-        if getattr(config, "initial_global_assignments", None) is not None:
-            return False
-        updates = getattr(config, "layer_updates_per_iter", 0) or 0
-        if updates > 0:
-            return True
-        num_slots = getattr(config, "num_slots", None)
-        if num_slots is not None and num_experts is not None:
-            return num_slots > num_experts
-    return False
+    ``mode``: an architecture of ``moe_model_arch_list`` under any mode, one of
+    ``adaptive_only_moe_model_arch_list`` under ``adaptive`` only."""
+    return architecture in moe_model_arch_list or (
+        mode == "adaptive"
+        and architecture in adaptive_only_moe_model_arch_list)
 
 
 #: The EPLB modes ``moe_load_balancer_mode`` reports.
@@ -1368,8 +1332,7 @@ def moe_load_balancer_mode(model_config,
     architectures = getattr(model_config.pretrained_config, "architectures",
                             None) or [None]
     mode = getattr(config, "mode", "standard")
-    num_experts = _pretrained_num_experts(model_config.pretrained_config)
-    if not _balances_architecture(architectures[0], mode, config, num_experts):
+    if not _balances_architecture(architectures[0], mode):
         return None
     if mapping.moe_ep_size <= 1 or mapping.moe_cluster_size > 1:
         return None
@@ -1387,9 +1350,7 @@ def maybe_create_moe_load_balancer(
     using_ep = mapping and mapping.moe_ep_size > 1
     config = model_config.moe_load_balancer
     mode = getattr(config, "mode", "standard")
-    num_experts = _pretrained_num_experts(model_config.pretrained_config)
-    in_supported_model_arch = _balances_architecture(model_arch, mode, config,
-                                                     num_experts)
+    in_supported_model_arch = _balances_architecture(model_arch, mode)
     using_smart_router = mapping and mapping.moe_cluster_size > 1
     moe_load_balancer: AbstractContextManager[BaseMoeLoadBalancer
                                               | None] = nullcontext()
