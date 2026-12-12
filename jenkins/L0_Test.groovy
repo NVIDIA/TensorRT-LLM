@@ -223,8 +223,10 @@ TESTER_CORES = "12"
 TESTER_MEMORY = "96Gi"
 
 // Whole-core budget shared by pod CPU limits and CPU-only pytest thread limits.
-TESTER_CPU_ONLY_CORES = "2"
-TESTER_CPU_ONLY_MEMORY = "12Gi"
+TESTER_CPU_ONLY_CORES = "8"
+// CPU the scheduler reserves for a CPU-only pod; the pod uses idle node CPU up to its limit.
+TESTER_CPU_ONLY_CORES_REQUEST = "4"
+TESTER_CPU_ONLY_MEMORY = "64Gi"
 
 CCACHE_DIR = env.targetArch == AARCH64_TRIPLE ?
     "/mnt/sw-tensorrt-pvc/scratch.trt_ccache/llm_ccache_aarch64" :
@@ -3993,6 +3995,11 @@ def CBTS_RESULT = "cbts_result"
 def CBTS_COVERAGE = "cbts_coverage"
 @Field
 def INFRA_DRY_RUN = "infra_dry_run"
+// Which package sanity check stages a run keeps: "only" keeps just them, "skip" drops them, and
+// null leaves the selection alone. L0_MergeRequest starts the SBSA sanity checks in a run of
+// their own, which needs no build artifact, alongside Build-SBSA.
+@Field
+def PACKAGE_SANITY_PHASE = "package_sanity_phase"
 // Suffix for CBTS-narrowed stages so they cannot be reused as whole non-CBTS stages.
 // Their individual passed testcases may still be reused through an OpenSearch query.
 // A suffix (not prefix) keeps the GPU type as the first '-' token for positional parsers.
@@ -4020,6 +4027,8 @@ def testFilter = [
     (CBTS_RESULT): null,
     (CBTS_COVERAGE): false,
     (INFRA_DRY_RUN): false,
+    // Pre-declared so updateMapWithJson() populates it from the parent.
+    (PACKAGE_SANITY_PHASE): null,
 ]
 
 @Field
@@ -4700,7 +4709,7 @@ def createKubernetesPodConfig(image, type, arch = "amd64", gpuCount = 1, modelEx
                     tty: true
                     resources:
                       requests:
-                        cpu: ${TESTER_CPU_ONLY_CORES}
+                        cpu: ${TESTER_CPU_ONLY_CORES_REQUEST}
                         memory: ${TESTER_CPU_ONLY_MEMORY}
                         ephemeral-storage: 300Gi
                       limits:
@@ -6009,7 +6018,7 @@ def runPytestStage(String stageName, Closure body) {
     }
 }
 
-def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, skipInstallWheel=false, String postTag="", boolean useClusterDurations=false, Map retryContext=null, String prefetchedPackage="", Map prefetchedReads=null)
+def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, skipInstallWheel=false, String postTag="", boolean useClusterDurations=false, Map retryContext=null, String prefetchedPackage="", Map prefetchedReads=null, String prefetchedSource="")
 {
     // Step 1: create LLM_ROOT dir and clean up the workspace
     def llmRootConfig = "${LLM_ROOT}${config}"
@@ -6046,7 +6055,11 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         // setup HF_HOME to cache model and datasets
         // init the huggingface cache from nfs, since the nfs is read-only, and HF_HOME needs to be writable, otherwise it will fail at creating file lock
         sh "mkdir -p ${HF_HOME} && ls -alh ${HF_HOME}"
-        trtllm_utils.llmExecStepWithRetry(pipeline, script: "rsync -r ${MODEL_CACHE_DIR}/hugging-face-cache/ ${HF_HOME}/ && ls -lh ${HF_HOME}")
+        // The package sanity tests load their models from LLM_MODELS_ROOT and read nothing
+        // from the Hugging Face cache, which holds datasets.
+        if (!stageName.contains("PackageSanityCheck")) {
+            trtllm_utils.llmExecStepWithRetry(pipeline, script: "rsync -r ${MODEL_CACHE_DIR}/hugging-face-cache/ ${HF_HOME}/ && ls -lh ${HF_HOME}")
+        }
         sh "df -h"
 
         // install package
@@ -6068,6 +6081,11 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         if (isFatSqsh) {
             sh "ln -sfn ${fatRoot}/TensorRT-LLM ${llmPath}/TensorRT-LLM"
             // Resolve to real path so pytest --rootdir doesn't produce ../../../ node IDs.
+            llmSrc = sh(script: "realpath ${llmPath}/TensorRT-LLM/src", returnStdout: true).trim()
+        } else if (prefetchedSource) {
+            // A TensorRT-LLM directory whose src is a checkout of the commit under test, kept
+            // outside the workspace that step 1 cleared. It needs the installs below.
+            sh "ln -sfn '${prefetchedSource}' ${llmPath}/TensorRT-LLM"
             llmSrc = sh(script: "realpath ${llmPath}/TensorRT-LLM/src", returnStdout: true).trim()
         } else if (prefetchedPackage) {
             // The caller read the package before code from a wheel ran on this node, while the
@@ -6455,7 +6473,7 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
 // composed with an attempt tag by the helper) and `isFinalAttempt` (so this
 // function's `cacheErrorAndUploadResult` can suppress synthetic stage-fail XML
 // and junit() for intermediate retryable failures).
-def runLLMTestlistOnPlatform(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, skipInstallWheel=false, postTag="", boolean isFinalAttempt=true, Map retryContext=null, boolean useClusterDurations=false, String prefetchedPackage="", Map prefetchedReads=null)
+def runLLMTestlistOnPlatform(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, skipInstallWheel=false, postTag="", boolean isFinalAttempt=true, Map retryContext=null, boolean useClusterDurations=false, String prefetchedPackage="", Map prefetchedReads=null, String prefetchedSource="")
 {
     cacheErrorAndUploadResult(pipeline, stageName, {
         // PMIx builds a singleton ID, singleton.{hostname}.{pid}, that must fit a
@@ -6470,7 +6488,7 @@ def runLLMTestlistOnPlatform(pipeline, platform, testList, config=VANILLA_CONFIG
             "PMIX_HOSTNAME=mpi-node0",
         ]
         withEnv(testEnv) {
-            runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config, stageName, splitId, splits, skipInstallWheel, postTag, useClusterDurations, retryContext, prefetchedPackage, prefetchedReads)
+            runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config, stageName, splitId, splits, skipInstallWheel, postTag, useClusterDurations, retryContext, prefetchedPackage, prefetchedReads, prefetchedSource)
         }
     }, {
         if (testFilter[(DEBUG_MODE)]) {
@@ -6509,6 +6527,17 @@ def runLLMTestlistOnPlatform(pipeline, platform, testList, config=VANILLA_CONFIG
         sh "cp ${llmSrc}/cpp/build_backup/*.xml ${stageName} || true"
         sh "ls -al ${stageName}/"
     }, false, postTag, isFinalAttempt, retryContext)
+}
+
+
+// Checks out the commit under test into dir without its Git LFS objects, which hold C++ kernels
+// and media. GIT_LFS_SKIP_SMUDGE keeps an LFS filter installed in the image from downloading them
+// during the checkout.
+def checkoutSourceWithoutLfs(String dir)
+{
+    withEnv(["GIT_LFS_SKIP_SMUDGE=1"]) {
+        trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, dir, true, false)
+    }
 }
 
 
@@ -6794,10 +6823,10 @@ def runLLMBuild(
     // unoptimized. Must run BEFORE the upload below, and before the local
     // pip install / DLFW repack, so every consumer sees the same bytes.
     //
-    // Gated on the pipeline's BOLT switch, not on the run mode: the wheel the
-    // release job publishes is the same artifact whether the run is nightly,
-    // weekly or GA, so the trigger has to be "is BOLT on", not "is this a
-    // nightly". aarch64 only -- x86_64 has no promoted bundle.
+    // The caller turns it on in every pipeline that can release this wheel while
+    // BOLT is on: the wheel the release job publishes is the same artifact
+    // whether the run is nightly, weekly or GA. aarch64 only -- x86_64 has no
+    // promoted bundle.
     //
     // Scoped to the wheel published at the root of <arch>/, which is the one the
     // release job picks up. An imageTest/ build is a throwaway wheel compiled
@@ -7674,9 +7703,10 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "GB200-4_GPUs-PyTorch-Post-Merge-1": ["auto:gb200-x4", "l0_gb200_multi_gpus", 1, 2, 4, 1, false, true],
         "GB200-4_GPUs-PyTorch-Post-Merge-2": ["auto:gb200-x4", "l0_gb200_multi_gpus", 2, 2, 4, 1, false, true],
         "GB10-PyTorch-Post-Merge-1": ["gb10x-single", "l0_gb10", 1, 1],
-        "GB300-4_GPUs-PyTorch-1": ["auto:gb300-x4", "l0_gb300", 1, 3, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-2": ["auto:gb300-x4", "l0_gb300", 2, 3, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-3": ["auto:gb300-x4", "l0_gb300", 3, 3, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-1": ["auto:gb300-x4", "l0_gb300", 1, 4, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-2": ["auto:gb300-x4", "l0_gb300", 2, 4, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-3": ["auto:gb300-x4", "l0_gb300", 3, 4, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-4": ["auto:gb300-x4", "l0_gb300", 4, 4, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-Post-Merge-1": ["auto:gb300-x4", "l0_gb300_multi_gpus", 1, 5, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-Post-Merge-2": ["auto:gb300-x4", "l0_gb300_multi_gpus", 2, 5, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-Post-Merge-3": ["auto:gb300-x4", "l0_gb300_multi_gpus", 3, 5, 4, 1, true, false],
@@ -7931,16 +7961,19 @@ def launchTestJobs(pipeline, testFilter, globalVars)
             def wheelPath = ""
             def cpver = cpverFromSanityCheckKey(key)
 
+            def kitmakerDryRun = testFilter[(IS_POST_MERGE)] ?: false
             // Same switch the build helpers use for the tarball, so the released
-            // wheel and the released tarball are never optimized differently.
-            def boltConsume = globalVars[BOLT_CONSUME_BUILD]?.toString() == "true"
+            // wheel and the released tarball are never optimized differently. Only
+            // post-merge (whose Kitmaker dry run checks the wheel) and nightly
+            // (which publishes it) can release this wheel; pre-merge never does.
+            def releasesWheel = kitmakerDryRun || globalVars[RUN_MODE] == "nightly_release"
+            def boltConsume = releasesWheel && globalVars[BOLT_CONSUME_BUILD]?.toString() == "true"
             // The bundle this pipeline pinned, so the released wheel is optimized
             // with the same profiles the tested build was. Empty means unpinned:
             // apply_latest.sh then takes whatever `latest` is, i.e. today's
             // behaviour.
             def boltProfileRef = globalVars[BOLT_PROFILE_REF]?.toString() ?: ""
             def boltProfileBranch = globalVars[BOLT_PROFILE_BRANCH]?.toString() ?: ""
-            def kitmakerDryRun = testFilter[(IS_POST_MERGE)] ?: false
 
             buildRunner("[${toStageName(values[1], key)}] Build") {
                 wheelPath = runLLMBuild(
@@ -7982,7 +8015,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
                             trtllm_utils.llmExecStepWithRetry(pipeline, script: 'rm -rf $(python3 -c "import site; print(site.getsitepackages()[0])")/nvidia_cutlass_dsl*')
                         }
                         trtllm_utils.llmExecStepWithRetry(pipeline, script: "apt-get update && apt-get install -y python3-pip python3-dev git rsync curl wget")
-                        trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
+                        checkoutSourceWithoutLfs(LLM_ROOT)
                         trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 config set global.break-system-packages true")
                         trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install 'requests>=2.32.4,<3'")
                         trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 uninstall -y tensorrt")
@@ -8011,11 +8044,13 @@ def launchTestJobs(pipeline, testFilter, globalVars)
                         // (CHECKPOINT_NETRC_WITHHELD), so no Artifactory credential is in this
                         // container once code from the wheel runs. The node's temporary directory
                         // is outside the checkout and outside the workspace that the sanity tests
-                        // clear.
+                        // clear. A run that starts the sanity checks alongside the build reads no
+                        // packaged build: its tests run from the checkout instead.
                         def config = VANILLA_CONFIG
                         if (cpu_arch == AARCH64_TRIPLE) {
                             config = LINUX_AARCH64_CONFIG
                         }
+                        def sanityOnly = testFilter[(PACKAGE_SANITY_PHASE)] == "only"
                         def readDir = "${pwd(tmp: true)}/llmapi-read-${UUID.randomUUID().toString()}"
                         sh "mkdir -p '${readDir}/wheel' '${readDir}/package'"
                         def wheelFile = "${readDir}/wheel/${wheelPath.tokenize('/').last()}"
@@ -8023,11 +8058,14 @@ def launchTestJobs(pipeline, testFilter, globalVars)
                         timeout(time: 40, unit: 'MINUTES') {
                             fetchBuildArtifact(pipeline, "${UPLOAD_PATH}/${wheelPath}", wheelFile)
                         }
-                        def packageName = BUILD_CONFIGS[config][TARNAME]
-                        def packageFile = "${readDir}/package/${packageName}"
-                        def packageArtifactPath = boltedTarArtifactPath(pipeline, config, packageName)
-                        timeout(time: 30, unit: 'MINUTES') {
-                            fetchBuildArtifact(pipeline, packageArtifactPath, packageFile)
+                        def packageFile = ""
+                        if (!sanityOnly) {
+                            def packageName = BUILD_CONFIGS[config][TARNAME]
+                            packageFile = "${readDir}/package/${packageName}"
+                            def packageArtifactPath = boltedTarArtifactPath(pipeline, config, packageName)
+                            timeout(time: 30, unit: 'MINUTES') {
+                                fetchBuildArtifact(pipeline, packageArtifactPath, packageFile)
+                            }
                         }
                         def sanityPostTag = "-SubJob-RunTest" + attemptTag
                         def sanityReads = prefetchTestlistReads(pipeline, toStageName(values[1], key), sanityPostTag, "${readDir}/reads")
@@ -8072,13 +8110,21 @@ def launchTestJobs(pipeline, testFilter, globalVars)
                         libEnv += ["LD_LIBRARY_PATH+trtllm_ucx=${trtllmLibsDir}/ucx"]
                         libEnv += ["LD_LIBRARY_PATH+trtllm_libs=${trtllmLibsDir}"]
 
+                        // Without the packaged build, the tests run from the checkout. It moves
+                        // out of the workspace, which the test runner clears first.
+                        def sourceDir = ""
+                        if (sanityOnly) {
+                            sourceDir = "${pwd(tmp: true)}/llmapi-src-${UUID.randomUUID().toString()}/TensorRT-LLM"
+                            sh "mkdir -p '${sourceDir}' && mv '${LLM_ROOT}' '${sourceDir}/src'"
+                        }
+
                         // The sanity tests run code from the wheel, so their checkpoint watcher
                         // uploads nothing. Their final archive goes through the Jenkins
                         // Artifactory plugin, which keeps its credential in the agent process.
                         CHECKPOINT_NETRC_WITHHELD << (toStageName(values[1], key) + sanityPostTag)
                         withEnv(libEnv) {
                             sh "env | sort"
-                            runLLMTestlistOnPlatform(pipeline, gpu_type, "l0_sanity_check", config, toStageName(values[1], key), 1, 1, true, sanityPostTag, isFinalAttempt, retryContext, false, packageFile, sanityReads)
+                            runLLMTestlistOnPlatform(pipeline, gpu_type, "l0_sanity_check", config, toStageName(values[1], key), 1, 1, true, sanityPostTag, isFinalAttempt, retryContext, false, packageFile, sanityReads, sourceDir)
                         }
                     })
                 }
@@ -8254,6 +8300,16 @@ def launchTestJobs(pipeline, testFilter, globalVars)
 
     if (globalVars[RUN_MODE] == "nightly_release") {
         parallelJobsFiltered = docBuildJobs + sanityCheckJobs
+    }
+
+    // The last selection step, so no earlier selector can bring a dropped stage back.
+    def sanityPhase = testFilter[(PACKAGE_SANITY_PHASE)]
+    if (sanityPhase == "only") {
+        parallelJobsFiltered = parallelJobsFiltered.findAll { key, _ -> key =~ /PackageSanityCheck/ }
+    } else if (sanityPhase == "skip") {
+        parallelJobsFiltered = parallelJobsFiltered.findAll { key, _ -> !(key =~ /PackageSanityCheck/) }
+    } else if (sanityPhase != null) {
+        error "Unknown ${PACKAGE_SANITY_PHASE} '${sanityPhase}': expected only, skip or null"
     }
 
     echo "Check the passed GitLab bot testFilter parameters."

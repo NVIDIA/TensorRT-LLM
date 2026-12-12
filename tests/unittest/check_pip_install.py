@@ -352,6 +352,13 @@ def create_link_for_models():
         # Qwen3-0.6B
         f"{models_root}/Qwen3/Qwen3-0.6B": f"{os.getcwd()}/Qwen3/Qwen3-0.6B",
     }
+    # quickstart_example.py loads TinyLlama by its Hugging Face name; this local
+    # copy, where the models root has one, keeps it from being downloaded.
+    tinyllama = f"{models_root}/llama-models-v2/TinyLlama-1.1B-Chat-v1.0"
+    if os.path.isdir(tinyllama):
+        link = os.path.join(os.getcwd(), "TinyLlama",
+                            "TinyLlama-1.1B-Chat-v1.0")
+        src_dst_dict[tinyllama] = link
 
     for src, dst in src_dst_dict.items():
         if not os.path.islink(dst):
