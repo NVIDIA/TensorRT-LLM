@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -23,6 +23,7 @@
 #include "ucxx/api.h"
 #include "ucxx/utils/sockaddr.h"
 #include "ucxx/utils/ucx.h"
+#include <chrono>
 #include <cstdint>
 #include <future>
 #if __linux__
@@ -48,7 +49,7 @@ private:
     std::vector<std::shared_ptr<ucxx::Worker>> mWorkersPool;
     std::string mWorkerAddress;
     std::map<UcxConnection::ConnectionIdType, std::shared_ptr<UcxConnection>> mConnections;
-    std::map<UcxConnection::ConnectionIdType, std::future<void>> mConnectionFutures;
+    std::map<UcxConnection::ConnectionIdType, std::shared_future<void>> mConnectionFutures;
     std::mutex mConnectionsMutex;
     std::mutex mConnectionFuturesMutex;
     std::unordered_map<std::string, uint64_t> mAddressToConnectionId;
@@ -63,9 +64,23 @@ private:
     std::string mZmqRepEndpoint;
     std::thread mZmqRepThread;
     std::atomic<bool> mIsRunning{true};
+    std::mutex mResponderHandshakeMutex;
+    bool mResponderShuttingDown{false};
+    std::unordered_map<UcxConnection::ConnectionIdType, std::shared_ptr<ucxx::Endpoint>> mPendingResponderEndpoints;
+
+    friend class UcxConnection;
+
+    template <typename SubmitFn>
+    std::shared_ptr<ucxx::Request> submitResponderHandshakeRequest(SubmitFn&& submitFn)
+    {
+        std::scoped_lock lock(mResponderHandshakeMutex);
+        TLLM_CHECK_WITH_INFO(!mResponderShuttingDown, "UCX connection manager is shutting down");
+        return submitFn();
+    }
 
     UcxConnection::ConnectionIdType getNewConnectionId(std::shared_ptr<ucxx::Endpoint> const& newEp);
     UcxConnection::ConnectionIdType addConnection(std::string const& ip, uint16_t port);
+    void scheduleResponderConnection(std::shared_ptr<ucxx::Endpoint> newEp, std::future<bool> startSignal);
 
 public:
     explicit UcxConnectionManager();
@@ -85,6 +100,23 @@ public:
     [[nodiscard]] int getRank() const
     {
         return mRank;
+    }
+
+    [[nodiscard]] bool waitForResponderFutureReady(
+        UcxConnection const& requesterConn, std::chrono::milliseconds timeout)
+    {
+        auto const connectionId = requesterConn.mConnectionIdInPeer;
+        std::shared_future<void> futureCopy;
+        {
+            std::scoped_lock lock(mConnectionFuturesMutex);
+            auto it = mConnectionFutures.find(connectionId);
+            if (it == mConnectionFutures.end() || !it->second.valid())
+            {
+                return false;
+            }
+            futureCopy = it->second;
+        }
+        return futureCopy.wait_for(timeout) == std::future_status::ready;
     }
 
     [[nodiscard]] bool isRunning() const override;

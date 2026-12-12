@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -33,50 +33,77 @@ using RequestErrorCode = tensorrt_llm::common::RequestErrorCode;
 UcxConnection::UcxConnection(ConnectionIdType connectionId, std::shared_ptr<ucxx::Endpoint> endpoint,
     UcxConnectionManager* manager, bool fromRequester)
     : mConnectionId(connectionId)
+    , mConnectionIdInPeer(0)
     , mEndpoint(std::move(endpoint))
     , mManager(manager)
     , mFromRequester(fromRequester)
 {
+    auto waitForHandshakeRequest = [this](auto&& submit, char const* opName)
+    {
+        std::promise<void> promise;
+        std::future<void> future = promise.get_future();
+        auto completionCallback = [&](ucs_status_t, ucxx::RequestCallbackUserData) -> void { promise.set_value(); };
+
+        auto submitWithCallback = [&]() { return submit(completionCallback); };
+        std::shared_ptr<ucxx::Request> req
+            = mFromRequester ? submitWithCallback() : mManager->submitResponderHandshakeRequest(submitWithCallback);
+        if (!req->isCompleted())
+        {
+            future.get();
+        }
+        TLLM_CHECK_WITH_INFO(req->isCompleted(), "%s should be completed", opName);
+        try
+        {
+            req->checkError();
+        }
+        catch (std::exception const& e)
+        {
+            TLLM_THROW("%s failed: %s", opName, e.what());
+        }
+    };
 
     try
     {
         if (mFromRequester)
         {
-
             // since the tag don't contain the information of the connection id or mConnectionIdInPeer, we need to
             // lock the mutex ,to ensure only one tagRecv is called in the same time.
-            std::shared_ptr<ucxx::Request> recvRequest
-                = mEndpoint->tagRecv(reinterpret_cast<void*>(&mConnectionIdInPeer), sizeof(mConnectionIdInPeer),
-                    ucxx::Tag(ResponserTag), ucxx::TagMaskFull);
-            while (!recvRequest->isCompleted())
-                ;
-
-            recvRequest->checkError();
+            waitForHandshakeRequest(
+                [this](auto&& cb)
+                {
+                    return mEndpoint->tagRecv(reinterpret_cast<void*>(&mConnectionIdInPeer),
+                        sizeof(mConnectionIdInPeer), ucxx::Tag(ResponserTag), ucxx::TagMaskFull, false, cb);
+                },
+                "requester tagRecv");
 
             auto sendTag = ucxx::Tag(mConnectionIdInPeer << 32 | (RequesterTag & 0xFFFFFFFF));
-            std::shared_ptr<ucxx::Request> sendRequest
-                = mEndpoint->tagSend(reinterpret_cast<void*>(&mConnectionId), sizeof(mConnectionId), sendTag);
-            while (!sendRequest->isCompleted())
-                ;
-            sendRequest->checkError();
+            waitForHandshakeRequest(
+                [this, sendTag](auto&& cb) {
+                    return mEndpoint->tagSend(
+                        reinterpret_cast<void*>(&mConnectionId), sizeof(mConnectionId), sendTag, false, cb);
+                },
+                "requester tagSend");
         }
         else
         {
-
             // Since Responder may recv from multiple Requesters, we need to send the mConnectionId to the Reqester
             // first and use ConnectionId as the tag to recv the mConnectionIdInPeer from the Requester
-            std::shared_ptr<ucxx::Request> sendRequest = mEndpoint->tagSend(
-                reinterpret_cast<void*>(&mConnectionId), sizeof(mConnectionId), ucxx::Tag(ResponserTag));
-            while (!sendRequest->isCompleted())
-                ;
-            sendRequest->checkError();
+            waitForHandshakeRequest(
+                [this](auto&& cb)
+                {
+                    return mEndpoint->tagSend(reinterpret_cast<void*>(&mConnectionId), sizeof(mConnectionId),
+                        ucxx::Tag(ResponserTag), false, cb);
+                },
+                "responder tagSend");
 
             auto recvTag = ucxx::Tag(mConnectionId << 32 | (RequesterTag & 0xFFFFFFFF));
-            std::shared_ptr<ucxx::Request> recvRequest = mEndpoint->tagRecv(
-                reinterpret_cast<void*>(&mConnectionIdInPeer), sizeof(mConnectionIdInPeer), recvTag, ucxx::TagMaskFull);
-            while (!recvRequest->isCompleted())
-                ;
-            recvRequest->checkError();
+            waitForHandshakeRequest(
+                [this, recvTag](auto&& cb)
+                {
+                    return mEndpoint->tagRecv(reinterpret_cast<void*>(&mConnectionIdInPeer),
+                        sizeof(mConnectionIdInPeer), recvTag, ucxx::TagMaskFull, false, cb);
+                },
+                "responder tagRecv");
         }
     }
     catch (std::exception const& e)
