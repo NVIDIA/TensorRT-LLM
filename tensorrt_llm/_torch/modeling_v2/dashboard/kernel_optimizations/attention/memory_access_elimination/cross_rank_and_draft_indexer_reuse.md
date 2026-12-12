@@ -5,6 +5,13 @@
 
 Eliminates redundant indexer/attention work across identical prefix chunks on attention-DP ranks or across consecutive speculative draft steps.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Sparse-indexer models (`sparse_idx`) with ADP prefix sharing or multi-step draft/history reuse.
+- **Eligible (Architecture / Config Conditions)**: **7/13** Models (**37/49** Targets)
+  - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **4/13** Models (**10/49** Targets) — **57.1%** of eligible models / **27.0%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

@@ -5,6 +5,13 @@
 
 Dispatches MoE routing GEMMs across precision and parallelism tiers (`M=1` FP32 CUDA-core GEMV, SIMT, TF32 tensor-core, split-K4 FP32 partials, or kernel-internal sigmoid) matched to batch size `M`.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: All MoE models (`moe`).
+- **Eligible (Architecture / Config Conditions)**: **12/13** Models (**48/49** Targets)
+  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **5/13** Models (**17/49** Targets) — **41.7%** of eligible models / **35.4%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

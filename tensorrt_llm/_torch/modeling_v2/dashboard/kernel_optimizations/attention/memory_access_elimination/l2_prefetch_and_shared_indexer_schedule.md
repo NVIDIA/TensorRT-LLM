@@ -5,6 +5,13 @@
 
 Boosts L2 cache hit rate on paged KV / index-K reads and computes DeepGEMM/sparse metadata schedules once per step across consumer layers.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Sparse-indexer or KDA models using explicit L2 weight/KV prefetch or shared DeepGEMM schedules.
+- **Eligible (Architecture / Config Conditions)**: **8/13** Models (**44/49** Targets)
+  - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **4/13** Models (**7/49** Targets) — **50.0%** of eligible models / **15.9%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

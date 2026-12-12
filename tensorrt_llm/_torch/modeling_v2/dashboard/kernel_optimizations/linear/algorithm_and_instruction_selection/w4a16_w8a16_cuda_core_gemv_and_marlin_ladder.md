@@ -5,6 +5,13 @@
 
 Uses custom CUDA-core or Marlin W4A16/W8A16 kernels at tiny `M` where activation quantization and tensor-core GEMMs are slower than streaming low-bit weights directly.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Targets with weight-bandwidth-bound FP4/FP8 quantized linear projections (`nvfp4_lin` or `fp8_lin`).
+- **Eligible (Architecture / Config Conditions)**: **8/13** Models (**38/49** Targets)
+  - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **3/13** Models (**10/49** Targets) — **37.5%** of eligible models / **26.3%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

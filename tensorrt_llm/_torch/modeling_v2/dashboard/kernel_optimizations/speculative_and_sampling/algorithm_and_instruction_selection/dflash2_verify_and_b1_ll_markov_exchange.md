@@ -5,6 +5,13 @@
 
 Executes DFlash2 candidate tree selection and verification via dedicated CuTe DSL kernels, or folds synchronization flags into the exchanged payload word at batch size 1 for DSpark Markov drafting.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Block-drafter targets running DFlash2 or DSpark Markov chains (`dflash_dspark`).
+- **Eligible (Architecture / Config Conditions)**: **5/13** Models (**28/49** Targets)
+  - *Eligible breakdown*: `deepseek_v41` (3), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (6), `mistral_large4` (6)
+- **Adopted (Actually Used)**: **2/13** Models (**9/49** Targets) — **40.0%** of eligible models / **32.1%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

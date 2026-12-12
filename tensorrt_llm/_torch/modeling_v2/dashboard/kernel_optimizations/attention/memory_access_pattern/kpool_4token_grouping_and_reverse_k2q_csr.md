@@ -5,6 +5,13 @@
 
 Organizes sparse indexer keys into 4-token pooled states (`kpool`) or ahead-of-time `q2k -> k2q` reverse CSR tables for coalesced block-sparse scoring.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Sparse-attention / indexer models (`sparse_idx`).
+- **Eligible (Architecture / Config Conditions)**: **7/13** Models (**37/49** Targets)
+  - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **2/13** Models (**15/49** Targets) — **28.6%** of eligible models / **40.5%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

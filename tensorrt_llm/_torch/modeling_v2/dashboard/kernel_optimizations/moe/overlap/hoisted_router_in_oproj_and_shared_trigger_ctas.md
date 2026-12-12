@@ -5,6 +5,13 @@
 
 Moves MoE routing earlier onto the `o_proj` grid, overlaps shared-expert CTAs as downstream triggers inside persistent MoE engines, or schedules cross-layer speculative routed-expert L2 prefetches.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: MoE models with an attention-TP/shared-expert stage ahead of MoE (`moe` & `shared_exp` & `has_decode`).
+- **Eligible (Architecture / Config Conditions)**: **8/13** Models (**35/49** Targets)
+  - *Eligible breakdown*: `deepseek_v3` (1), `deepseek_v41` (2), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (9), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **2/13** Models (**3/49** Targets) — **25.0%** of eligible models / **8.6%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

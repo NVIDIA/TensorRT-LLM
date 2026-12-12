@@ -5,6 +5,13 @@
 
 Parallelizes Top-2048 indexer selection across TP or Helix CP ranks when context KV is key-sharded, using threshold-pruned candidate exchanges, cluster merges, or MNNVL cross-rank radix histograms.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Sparse-indexer targets with key-sharded KV across TP or Helix CP ranks (`sparse_idx` & (`tp_gt1` or `helix`)).
+- **Eligible (Architecture / Config Conditions)**: **7/13** Models (**28/49** Targets)
+  - *Eligible breakdown*: `deepseek_v41` (1), `glm5_next` (4), `glm_moe_dsa` (3), `kimi_k31` (5), `minimax_m3` (9), `mistral_large4` (4), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **2/13** Models (**4/49** Targets) — **28.6%** of eligible models / **14.3%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

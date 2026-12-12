@@ -5,6 +5,13 @@
 
 Forks candidate-block publication onto a parallel stream concurrently with Top-K selection, or builds per-SM MQA logit schedules once per step off the critical path.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: All sparse-indexer models (`sparse_idx`).
+- **Eligible (Architecture / Config Conditions)**: **7/13** Models (**37/49** Targets)
+  - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **3/13** Models (**11/49** Targets) — **42.9%** of eligible models / **29.7%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

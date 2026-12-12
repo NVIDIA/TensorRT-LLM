@@ -5,6 +5,13 @@
 
 Outputs FP8/MXFP8/NVFP4 quantized operands directly from upstream norms, activations, or GEMMs, eliminating separate BF16->quantize HBM round-trips.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Targets with FP8/MXFP8/NVFP4 linear or MoE input quantization (`mxfp8_lin` or `fp8_lin` or `nvfp4_lin` or `nvfp4_moe`).
+- **Eligible (Architecture / Config Conditions)**: **13/13** Models (**49/49** Targets)
+  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **7/13** Models (**27/49** Targets) — **53.8%** of eligible models / **55.1%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

@@ -5,6 +5,13 @@
 
 Selects between one-shot Lamport, two-shot Lamport, 8-CTA multicast clusters (`multimem`), or stock collectives based on token rows `M` and byte payload thresholds.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Multi-rank TP or CP collective targets (`tp_gt1` or `helix`).
+- **Eligible (Architecture / Config Conditions)**: **12/13** Models (**37/49** Targets)
+  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (1), `glm5_next` (4), `glm_moe_dsa` (3), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (5), `kimi_k3_vl` (5), `minimax_m3` (9), `mistral_large4` (4), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **6/13** Models (**24/49** Targets) — **50.0%** of eligible models / **64.9%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

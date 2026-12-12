@@ -5,6 +5,13 @@
 
 Places routed experts alternatingly across SM107 Rubin dual-die HBM stacks or shards individual expert N-slices into die-local pools so each SM reads routed weights from its local die memory.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: SM107 Rubin dual-die MoE targets (`sm107` & `moe`).
+- **Eligible (Architecture / Config Conditions)**: **6/13** Models (**26/49** Targets)
+  - *Eligible breakdown*: `glm_moe_dsa` (2), `kimi_k31` (5), `kimi_k3_vl` (5), `minimax_m3` (9), `mistral_large4` (3), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **3/13** Models (**10/49** Targets) — **50.0%** of eligible models / **38.5%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

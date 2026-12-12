@@ -5,6 +5,13 @@
 
 Sizes symmetric NVLink MegaMoE buffers per token bucket, aligns FC1 k-blocks for grouped GEMMs, or keeps NVFP4 scales linear (`pre_moe_fp4_linear`) to match low-latency MoE consumers.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: NVFP4/MXFP4/FP8 MoE models using MegaMoE symmetric buckets or custom CuTe DSL MoE layouts (`moe`).
+- **Eligible (Architecture / Config Conditions)**: **12/13** Models (**48/49** Targets)
+  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **4/13** Models (**6/49** Targets) — **33.3%** of eligible models / **12.5%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

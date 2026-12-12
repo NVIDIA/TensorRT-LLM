@@ -5,6 +5,13 @@
 
 Runs persistent CuTe DSL MegaMoE (`MEGAMOE_CUTEDSL`) over NVLink symmetric memory with relaxed system-scope stores (`st_relaxed_sys_b64`) across DEP/EP ranks.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Attention-DP + EP MoE generation targets (`moe` & `dep` & `has_decode`).
+- **Eligible (Architecture / Config Conditions)**: **10/13** Models (**15/49** Targets)
+  - *Eligible breakdown*: `deepseek_v3` (1), `deepseek_v41` (1), `glm5_next` (1), `glm_moe_dsa` (1), `gpt_oss` (1), `kimi_k31` (4), `kimi_k3_vl` (1), `minimax_m3` (1), `mistral_large4` (2), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **5/13** Models (**6/49** Targets) — **50.0%** of eligible models / **40.0%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

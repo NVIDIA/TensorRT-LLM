@@ -5,6 +5,13 @@
 
 Executes lagged post-mapping, Sinkhorn normalization, pre-mapping collapse, and RMSNorm inside one DeepGEMM mega-kernel compiled across K buckets at warmup.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Models with 4-stream Sinkhorn mHC residual mixing (`mhc`) on SM100/SM103.
+- **Eligible (Architecture / Config Conditions)**: **3/13** Models (**9/49** Targets)
+  - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **1/13** Models (**3/49** Targets) — **33.3%** of eligible models / **33.3%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

@@ -5,6 +5,13 @@
 
 Eliminates `torch.distributed` / NCCL collective overhead via direct MPI/custom `IpcMemory` peer mappings, one-sided NVLink symmetric memory exchanges, and token-sparse Helix CP masking.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Multi-rank targets supporting pure IPC rings, NVLink one-sided EP A2A, Helix CP, or peer-memory exchange (`multi_rank`).
+- **Eligible (Architecture / Config Conditions)**: **12/13** Models (**47/49** Targets)
+  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **4/13** Models (**11/49** Targets) — **33.3%** of eligible models / **23.4%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

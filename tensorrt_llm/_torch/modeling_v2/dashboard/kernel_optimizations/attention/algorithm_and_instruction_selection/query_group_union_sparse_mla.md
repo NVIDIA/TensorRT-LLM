@@ -5,6 +5,13 @@
 
 Computes sparse MLA decode across the union of Top-K selections of a request's verification query rows (`1 + draft_len`), amortizing KV page loads across speculative verify tokens.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Sparse-indexer MLA decode targets with multi-token speculative verification (`mla` + `sparse_idx` + `spec_dec` + `has_decode`).
+- **Eligible (Architecture / Config Conditions)**: **5/13** Models (**23/49** Targets)
+  - *Eligible breakdown*: `deepseek_v41` (2), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `mistral_large4` (6)
+- **Adopted (Actually Used)**: **2/13** Models (**2/49** Targets) — **40.0%** of eligible models / **8.7%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

@@ -5,6 +5,13 @@
 
 Stores drafter context latents in sliding-window rings inside unified KV manager pools (`UnifiedDraftCacheMixin`), aligns Helix CP draft pages, or aliases the target output buffer directly as the drafter's layer-0 residual stream.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Standalone block-drafter targets managing draft KV pools or zero-copy layer-0 draft buffers (`dflash_dspark`).
+- **Eligible (Architecture / Config Conditions)**: **5/13** Models (**28/49** Targets)
+  - *Eligible breakdown*: `deepseek_v41` (3), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (6), `mistral_large4` (6)
+- **Adopted (Actually Used)**: **3/13** Models (**12/49** Targets) — **60.0%** of eligible models / **42.9%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

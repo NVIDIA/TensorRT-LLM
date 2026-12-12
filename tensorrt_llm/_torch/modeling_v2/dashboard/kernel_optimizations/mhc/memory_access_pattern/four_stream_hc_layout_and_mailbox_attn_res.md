@@ -5,6 +5,13 @@
 
 Aligns 4-stream hyper-connection buffers for vectorized collapse/expand, partitions 7168-dim AttnRes across 7 CTAs × 1024 columns, or consumes Lamport mailboxes directly in AttnRes.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Models with multi-stream residual mixing (`mhc` or `attn_res`).
+- **Eligible (Architecture / Config Conditions)**: **5/13** Models (**23/49** Targets)
+  - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `kimi_k31` (7), `kimi_k3_vl` (7), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **5/13** Models (**11/49** Targets) — **100.0%** of eligible models / **47.8%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

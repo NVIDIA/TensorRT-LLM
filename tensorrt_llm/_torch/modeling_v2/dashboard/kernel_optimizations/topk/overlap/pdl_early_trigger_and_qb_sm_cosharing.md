@@ -5,6 +5,13 @@
 
 Triggers `griddepcontrol.launch_dependents()` mid-kernel right after reading row scores (`trigger_phase=1`) or restricts Top-K CTA count so it executes on the same SMs concurrently with `q_b`.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Sparse-indexer decode targets on SM100/103/107 (`sparse_idx` & `has_decode`).
+- **Eligible (Architecture / Config Conditions)**: **7/13** Models (**34/49** Targets)
+  - *Eligible breakdown*: `deepseek_v41` (2), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `minimax_m3` (9), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **2/13** Models (**7/49** Targets) — **28.6%** of eligible models / **20.6%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

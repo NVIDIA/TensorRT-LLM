@@ -5,6 +5,13 @@
 
 Replaces or supplements DeepGEMM MQA scoring with custom Blackwell CuTe DSL, UMMA, or causal-max block-scoring kernels tailored to model-specific key formats (FP8, FP4, NVFP4, BF16 kpool).
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: All sparse-indexer models (`sparse_idx`).
+- **Eligible (Architecture / Config Conditions)**: **7/13** Models (**37/49** Targets)
+  - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **6/13** Models (**27/49** Targets) — **85.7%** of eligible models / **73.0%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

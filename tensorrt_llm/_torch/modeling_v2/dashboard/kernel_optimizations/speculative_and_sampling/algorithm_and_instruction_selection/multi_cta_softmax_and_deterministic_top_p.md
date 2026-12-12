@@ -5,6 +5,13 @@
 
 Splits softmax, top-p renormalization, and rejection sampling across multiple CTAs or thread-block clusters per row so vocabulary-wide reductions beat single-CTA FlashInfer latency.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Speculative decode targets supporting sampled verification (`spec_dec` & `has_decode`).
+- **Eligible (Architecture / Config Conditions)**: **9/13** Models (**40/49** Targets)
+  - *Eligible breakdown*: `deepseek_v3` (1), `deepseek_v41` (2), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `kimi_k3_vl` (5), `minimax_m3` (9), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **2/13** Models (**9/49** Targets) — **22.2%** of eligible models / **22.5%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

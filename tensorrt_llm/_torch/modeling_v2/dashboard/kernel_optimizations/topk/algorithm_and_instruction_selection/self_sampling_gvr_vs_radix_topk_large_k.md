@@ -5,6 +5,13 @@
 
 Routes `K=2048` / `K=512` Top-K across self-sampling GVR (deterministic or heuristic), multi-CTA/register-resident radix histogram select, or exact radix fallback based on row width, stride alignment, and ties.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Sparse-indexer models with large Top-K (`K = 512` pools or `2048` tokens: `deepseek_v41`, `glm5_next`, `glm_moe_dsa`, `kimi_k31`, `mistral_large4`, `qwen4_exp`).
+- **Eligible (Architecture / Config Conditions)**: **6/13** Models (**26/49** Targets)
+  - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **6/13** Models (**23/49** Targets) — **100.0%** of eligible models / **88.5%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

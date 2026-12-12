@@ -5,6 +5,13 @@
 
 Fuses residual add + RMSNorm/Gemma-RMSNorm with NVFP4/MXFP8 quantization, or evaluates KDA/GDN gated RMSNorm directly on `[tokens, heads, N]` without transposing.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: All targets combining residual+norm+quant or KDA/GDN token-major gated norm.
+- **Eligible (Architecture / Config Conditions)**: **13/13** Models (**49/49** Targets)
+  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **5/13** Models (**15/49** Targets) — **38.5%** of eligible models / **30.6%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

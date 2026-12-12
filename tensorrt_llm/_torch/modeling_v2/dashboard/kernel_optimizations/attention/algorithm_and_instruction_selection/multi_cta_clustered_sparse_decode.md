@@ -5,6 +5,13 @@
 
 Uses 16-CTA clusters (LC2 / CTM / packed FP4 CuTe DSL) to parallelize KV block reduction across SMs for long-context sparse decode and packed FP4 attention.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: SM100/SM107 decode targets running MLA or block-sparse decode (`has_decode` + (`mla` or `sparse_idx`) on SM100/SM107).
+- **Eligible (Architecture / Config Conditions)**: **8/13** Models (**30/49** Targets)
+  - *Eligible breakdown*: `deepseek_v3` (1), `glm5_next` (4), `glm_moe_dsa` (2), `kimi_k31` (5), `kimi_k3_vl` (6), `minimax_m3` (7), `mistral_large4` (3), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **2/13** Models (**10/49** Targets) — **25.0%** of eligible models / **33.3%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

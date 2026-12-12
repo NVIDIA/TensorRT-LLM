@@ -5,6 +5,13 @@
 
 Reorders selected Top-K positions into ascending key order (pushing `-1` padding slots to the tail) and translates them into physical KV pool row indices for coalesced downstream attention reads.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Sparse-indexer MLA models selecting physical KV token/pool rows (`mla` & `sparse_idx`).
+- **Eligible (Architecture / Config Conditions)**: **5/13** Models (**24/49** Targets)
+  - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `mistral_large4` (6)
+- **Adopted (Actually Used)**: **3/13** Models (**11/49** Targets) — **60.0%** of eligible models / **45.8%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

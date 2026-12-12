@@ -5,6 +5,13 @@
 
 Overlaps acceptance-independent drafter prep with verification via `aux_stream`, releases drafter `fc` via a device counter instead of a stream join, moves hidden-state capture copies off the target's PDL chain, and splits batch-2 draft FMHA.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Speculative decode targets with multi-layer hidden-state capture or standalone drafter inputs (`spec_dec`).
+- **Eligible (Architecture / Config Conditions)**: **9/13** Models (**44/49** Targets)
+  - *Eligible breakdown*: `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **1/13** Models (**9/49** Targets) — **11.1%** of eligible models / **20.5%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

@@ -5,6 +5,13 @@
 
 Applies instruction-level optimizations inside linear kernels: inline PTX NVFP4/MXFP8 packing, custom C++ TMA/pipelined GEMVs, FP32 CUDA-core FMA for narrow mixers, and C++ SwiGLU-OAI launches.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: SM100/103/107 Blackwell/Rubin targets with low-M decode linear/quantized projections (`!sm120`).
+- **Eligible (Architecture / Config Conditions)**: **12/13** Models (**48/49** Targets)
+  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **4/13** Models (**16/49** Targets) — **33.3%** of eligible models / **33.3%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

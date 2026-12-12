@@ -5,6 +5,13 @@
 
 Computes Sinkhorn/pre/post hyper-connection mixing coefficients concurrently on `aux_stream` alongside attention/Engram work before the main stream collapses the 4 residual streams.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Models with 4-stream hyper-connection residual mixing (`mhc`).
+- **Eligible (Architecture / Config Conditions)**: **3/13** Models (**9/49** Targets)
+  - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **2/13** Models (**4/49** Targets) — **66.7%** of eligible models / **44.4%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

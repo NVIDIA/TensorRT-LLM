@@ -5,6 +5,13 @@
 
 Zeroes only active rank/expert output slices prior to `scatter_add` (rather than `torch.zeros_like` over full output tensors) or assigns disjoint CTA-owned segments for contention-free prefill quantization.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: All MoE models using `scatter_add` expert outputs or quantized prefill MoE (`moe`).
+- **Eligible (Architecture / Config Conditions)**: **12/13** Models (**48/49** Targets)
+  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **2/13** Models (**4/49** Targets) — **16.7%** of eligible models / **8.3%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

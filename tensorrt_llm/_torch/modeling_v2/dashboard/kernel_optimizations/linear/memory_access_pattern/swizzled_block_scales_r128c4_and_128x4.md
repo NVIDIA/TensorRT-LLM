@@ -5,6 +5,13 @@
 
 Writes quantization scale factors directly in tensor-core MMA swizzled memory order (`R128c4` UE8M0, `128x4` NVFP4, replicated K32, or transposed 1x128 FP32) to avoid post-quantization scale repacking passes.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: All targets consuming block-scaled FP8/MXFP8/NVFP4 linear/MoE operands.
+- **Eligible (Architecture / Config Conditions)**: **13/13** Models (**49/49** Targets)
+  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **6/13** Models (**20/49** Targets) — **46.2%** of eligible models / **40.8%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

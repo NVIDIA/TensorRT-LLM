@@ -5,6 +5,13 @@
 
 Runs multi-step Markov draft loops in a single launch, fuses Eagle3 hidden-state capture + `fc_norm` + embedding + RMSNorms, or fuses DFlash2 block-conv + all-reduce + RMSNorm.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Speculative targets running Eagle3, DSpark Markov chains, or DFlash2 conv drafters (`spec_dec`).
+- **Eligible (Architecture / Config Conditions)**: **9/13** Models (**44/49** Targets)
+  - *Eligible breakdown*: `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **3/13** Models (**12/49** Targets) — **33.3%** of eligible models / **27.3%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

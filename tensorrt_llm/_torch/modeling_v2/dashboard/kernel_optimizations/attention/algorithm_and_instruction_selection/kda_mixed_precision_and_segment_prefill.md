@@ -5,6 +5,13 @@
 
 Applies specialized recurrent/attention algorithms: mixed FP32/BF16 64x64 `akk_inverse` and segment-parallel KDA prefill, cached-replay GDN verification on warp tensor cores, SSMax log-position scaling, and SM120 XQA decode.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Models with linear attention (`kda` / `gdn`), `index_rope_dim=0` DSA (`kimi_k31`), or log-scale SSMax (`mistral_large4`).
+- **Eligible (Architecture / Config Conditions)**: **6/13** Models (**27/49** Targets)
+  - *Eligible breakdown*: `glm5_next` (4), `kimi_k31` (7), `kimi_k3_vl` (7), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **5/13** Models (**18/49** Targets) — **83.3%** of eligible models / **66.7%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

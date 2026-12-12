@@ -5,6 +5,13 @@
 
 Selects FP32 CUDA-core FMAs for tall-skinny 4-stream mHC mixers, 7-CTA clusters or persistent grids for AttnRes, and 1-row-per-CTA Gemma RMSNorms.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Models with mHC (`mhc`), AttnRes (`attn_res`), or Gemma RMSNorm (`gemma_norm`).
+- **Eligible (Architecture / Config Conditions)**: **7/13** Models (**30/49** Targets)
+  - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (6), `qwen3_5` (1), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **5/13** Models (**14/49** Targets) — **71.4%** of eligible models / **46.7%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

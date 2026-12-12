@@ -5,6 +5,13 @@
 
 Releases `griddepcontrol.launch_dependents()` early on attention RMSNorms (`q_a`), `rope_kv_append`, or horizontal QKV producers while downstream GEMM/index-K readers prefetch weights/KV pages before `wait()`.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: All Blackwell/Rubin/SM120 targets supporting CUDA PDL (`sm_100`/`103`/`107`/`120`).
+- **Eligible (Architecture / Config Conditions)**: **13/13** Models (**49/49** Targets)
+  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **6/13** Models (**18/49** Targets) — **46.2%** of eligible models / **36.7%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

@@ -5,6 +5,13 @@
 
 Executes small-batch MoE (`FC1 + activation + FC2`, and often routing, shared expert, and combine) inside a single persistent weight-streaming CuTe DSL or CUDA launch without writing intermediate activations to HBM.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: All MoE decode targets on SM100/103/107 (`moe` & `has_decode` & `!sm120`).
+- **Eligible (Architecture / Config Conditions)**: **12/13** Models (**44/49** Targets)
+  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (2), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (9), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **6/13** Models (**21/49** Targets) — **50.0%** of eligible models / **47.7%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

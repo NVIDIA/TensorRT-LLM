@@ -5,6 +5,13 @@
 
 Runs Engram peer-memory exchanges or shared-expert MLPs concurrently on `aux_stream` while A2A transfers execute, or pipelines NVLink token dispatch/combine inside persistent MegaMoE and Helix tail kernels.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Multi-rank EP/DEP, Helix CP, or Engram exchange targets (`dep` or `helix` or `f == deepseek_v41`).
+- **Eligible (Architecture / Config Conditions)**: **10/13** Models (**22/49** Targets)
+  - *Eligible breakdown*: `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (1), `glm_moe_dsa` (1), `gpt_oss` (1), `kimi_k31` (5), `kimi_k3_vl` (4), `minimax_m3` (2), `mistral_large4` (2), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **5/13** Models (**10/49** Targets) — **50.0%** of eligible models / **45.5%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

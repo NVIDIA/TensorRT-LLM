@@ -5,6 +5,13 @@
 
 Combines layer-group softmax attention-residual mixing with incoming residual add, MNNVL/Lamport TP all-reduce or deferred MoE sums, RMSNorm, and MXFP8 epilogues in one kernel.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Models with Attention Residuals (`attn_res`).
+- **Eligible (Architecture / Config Conditions)**: **2/13** Models (**14/49** Targets)
+  - *Eligible breakdown*: `kimi_k31` (7), `kimi_k3_vl` (7)
+- **Adopted (Actually Used)**: **2/13** Models (**14/49** Targets) — **100.0%** of eligible models / **100.0%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

@@ -5,6 +5,13 @@
 
 Executes low-M MXFP8/FP8/NVFP4 linear projections on Blackwell `tcgen05` UMMA tensor cores, using swapped A/B tiles when `M` is smaller than the native MMA M-tile.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: SM100/103/107 targets with MXFP8/FP8 block-scaled dense projections (`mxfp8_lin` or `fp8_lin` on SM100/103/107).
+- **Eligible (Architecture / Config Conditions)**: **10/13** Models (**46/49** Targets)
+  - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **6/13** Models (**25/49** Targets) — **60.0%** of eligible models / **54.3%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

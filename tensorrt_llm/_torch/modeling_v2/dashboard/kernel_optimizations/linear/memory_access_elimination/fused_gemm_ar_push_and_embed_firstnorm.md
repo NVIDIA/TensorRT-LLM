@@ -5,6 +5,13 @@
 
 Eliminates local intermediate HBM buffers by pushing `o_proj`/shared-down GEMM outputs directly into peer all-reduce workspaces (`AR_PUSH`) or fusing layer-0 embedding lookup with the first RMSNorm.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Multi-rank TP targets (`tp_gt1` for `AR_PUSH`) or all targets (`Embed+FirstNorm`).
+- **Eligible (Architecture / Config Conditions)**: **13/13** Models (**49/49** Targets)
+  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **5/13** Models (**22/49** Targets) — **38.5%** of eligible models / **44.9%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

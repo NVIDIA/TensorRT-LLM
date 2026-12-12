@@ -5,6 +5,13 @@
 
 Executes context/prefill attention in non-absorbed multi-head form (`d=256` or expanded K/V) while keeping decode in absorbed latent MQA (`d=512+64`), avoiding unnecessary `k_b`/`v_b` expansion during generation.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: MLA models (`mla`, non-absorbed context MHA `d=256`/FP8 KV vs. absorbed decode).
+- **Eligible (Architecture / Config Conditions)**: **7/13** Models (**32/49** Targets)
+  - *Eligible breakdown*: `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `kimi_k3_vl` (7), `mistral_large4` (6)
+- **Adopted (Actually Used)**: **3/13** Models (**12/49** Targets) — **42.9%** of eligible models / **37.5%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

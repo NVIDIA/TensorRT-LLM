@@ -5,6 +5,13 @@
 
 Lags sublayer *i-1* post-mapping into sublayer *i* Sinkhorn + pre-mapping + RMSNorm (+ optional all-reduce and FP8/NVFP4 quantization) in one launch, eliminating multi-pass reads over 4 residual streams.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Models with 4-stream hyper-connection boundaries (`mhc`).
+- **Eligible (Architecture / Config Conditions)**: **3/13** Models (**9/49** Targets)
+  - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **3/13** Models (**7/49** Targets) — **100.0%** of eligible models / **77.8%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

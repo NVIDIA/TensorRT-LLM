@@ -5,6 +5,13 @@
 
 Selects ascending Top-16 block indices using a 384-thread CTA (`12` warps, multiple of `16`): computes 16 modulo group maxima in registers to bound the 16th-largest score, compacts `<=1024` survivors in SMEM as `int64 (key << 32 | block)` (with NaN > +inf bit-flip), and sorts in one pass.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Block-sparse attention models with small block Top-K (`K = 16` blocks: `minimax_m3` & `qwen4_exp`).
+- **Eligible (Architecture / Config Conditions)**: **2/13** Models (**13/49** Targets)
+  - *Eligible breakdown*: `minimax_m3` (11), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **1/13** Models (**7/49** Targets) — **50.0%** of eligible models / **53.8%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

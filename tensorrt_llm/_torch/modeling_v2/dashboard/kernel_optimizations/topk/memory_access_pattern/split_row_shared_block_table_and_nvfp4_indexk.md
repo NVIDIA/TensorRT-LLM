@@ -5,6 +5,13 @@
 
 Restructures verify/index key layouts to cut indexer HBM reads: sharing one block-table row across a request's `L` verify rows, quantizing index-K to NVFP4, grouping 4 tokens per `kpool`, or pruning shard workspaces.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: All sparse-indexer models (`sparse_idx`).
+- **Eligible (Architecture / Config Conditions)**: **7/13** Models (**37/49** Targets)
+  - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **5/13** Models (**16/49** Targets) — **71.4%** of eligible models / **43.2%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

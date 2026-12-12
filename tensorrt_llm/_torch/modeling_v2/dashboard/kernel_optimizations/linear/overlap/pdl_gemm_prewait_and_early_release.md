@@ -5,6 +5,13 @@
 
 Launches dependent linear GEMMs/GEMVs ahead of upstream norm/quant completion (`use_pdl=True`), streaming weights into registers/SMEM before `griddepcontrol.wait()`, or fires `launch_dependents()` early.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: All targets on PDL-capable GPUs (`sm_100`/`103`/`107`/`120`).
+- **Eligible (Architecture / Config Conditions)**: **13/13** Models (**49/49** Targets)
+  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **8/13** Models (**29/49** Targets) — **61.5%** of eligible models / **59.2%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

@@ -5,6 +5,13 @@
 
 Folds routed expert Top-K finalize, shared expert addition, TP/EP collective reduction, and next-layer residual + RMSNorm (+ MXFP8 pre-quantization) into single tail megakernels—or defers Top-K combine into the next norm.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: MoE models with shared-expert add + collective/norm tail (`moe` & `shared_exp`).
+- **Eligible (Architecture / Config Conditions)**: **8/13** Models (**39/49** Targets)
+  - *Eligible breakdown*: `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **5/13** Models (**23/49** Targets) — **62.5%** of eligible models / **59.0%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

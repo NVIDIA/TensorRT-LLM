@@ -5,6 +5,13 @@
 
 Fuses causal short convolution (`width=4`), SiLU, gated delta recurrence state updates, and output gated RMSNorm into single kernels without staging intermediate `[tokens, heads, D]` tensors in HBM.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Hybrid linear-attention (`kda` or `gdn`) or ShortConv (`inkling2`) models.
+- **Eligible (Architecture / Config Conditions)**: **6/13** Models (**22/49** Targets)
+  - *Eligible breakdown*: `glm5_next` (4), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `qwen3_5` (1), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **5/13** Models (**19/49** Targets) — **83.3%** of eligible models / **86.4%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

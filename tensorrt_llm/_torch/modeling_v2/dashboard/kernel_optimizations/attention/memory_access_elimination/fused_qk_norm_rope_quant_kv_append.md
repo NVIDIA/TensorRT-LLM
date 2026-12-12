@@ -5,6 +5,13 @@
 
 Eliminates intermediate HBM reads/writes between QKV projection, per-head QK RMSNorm, RoPE, FP8/NVFP4 quantization, and paged KV/index-K cache writes.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: All attention models performing QK-norm/RoPE/KV-append before FMHA/indexer.
+- **Eligible (Architecture / Config Conditions)**: **13/13** Models (**49/49** Targets)
+  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **9/13** Models (**40/49** Targets) — **69.2%** of eligible models / **81.6%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

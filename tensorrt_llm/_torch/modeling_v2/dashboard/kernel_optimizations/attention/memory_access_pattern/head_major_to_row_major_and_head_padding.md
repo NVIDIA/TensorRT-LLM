@@ -5,6 +5,13 @@
 
 Converts head-major BMM outputs (`[H, R, D]`) into contiguous row-major FP8/BF16 views (`[R, H*D]`) and pads per-rank query heads to `32`, `64`, or `128` for tensor-core / TMA alignment.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: MLA models with absorbed BMM or query-head count < 64/128 (`mla`).
+- **Eligible (Architecture / Config Conditions)**: **7/13** Models (**32/49** Targets)
+  - *Eligible breakdown*: `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `kimi_k3_vl` (7), `mistral_large4` (6)
+- **Adopted (Actually Used)**: **3/13** Models (**5/49** Targets) — **42.9%** of eligible models / **15.6%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

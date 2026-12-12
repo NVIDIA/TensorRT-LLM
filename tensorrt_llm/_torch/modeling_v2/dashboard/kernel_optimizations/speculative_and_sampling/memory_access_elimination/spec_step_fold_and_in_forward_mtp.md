@@ -5,6 +5,13 @@
 
 Eliminates inter-step host/kernel round-trips by folding sampler scatter + next-step gather into `RuntimeHooks.spec_step_fold`, or absorbing verify, accept, and draft loops into `ModelCore.forward`.
 
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Speculative decode targets supporting CUDA-graphed step tail folding or in-forward MTP (`spec_dec` & `has_decode`).
+- **Eligible (Architecture / Config Conditions)**: **9/13** Models (**40/49** Targets)
+  - *Eligible breakdown*: `deepseek_v3` (1), `deepseek_v41` (2), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `kimi_k3_vl` (5), `minimax_m3` (9), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **3/13** Models (**12/49** Targets) — **33.3%** of eligible models / **30.0%** of eligible targets
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |
