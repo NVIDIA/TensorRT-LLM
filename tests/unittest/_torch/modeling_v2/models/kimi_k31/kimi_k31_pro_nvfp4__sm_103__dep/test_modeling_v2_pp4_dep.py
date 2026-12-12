@@ -1324,7 +1324,18 @@ def test_pp_first_chunk_persistent_refusal_recovers_and_nominates_terminal_failu
     allow["ok"] = True
     proposals = []
     out = pp_runtime._schedule_pp_context(sched2, [req1], set(), _base_schedule, proposals)
-    assert proposals == [req1] and out.failed_requests == [] and sched2._stalled_schedules == 0
+    # Proposal preserves stall count until the downstream PP vote confirms (neither fails early nor clears).
+    assert proposals == [req1] and out.failed_requests == [] and sched2._stalled_schedules == 3
+    sched2._k31_pp_votes = [
+        (
+            SimpleNamespace(Test=lambda: True, Wait=lambda: None),
+            np.array([0, 1], dtype=np.int64),
+            [(req1, (0, 64))],
+        )
+    ]
+    pp_runtime._finish_pp_admissions(sched2)
+    assert sched2._stalled_schedules == 0
+    req1._k31_pp_reserved_chunk = None
 
     # 3. A later fresh request that fits runs even when an earlier request is skipped.
     req_big = _fresh_req(201)
@@ -1516,3 +1527,335 @@ def test_dspark_workers_accept_logits_refined_kwarg():
         sig = inspect.signature(cls._sample_block_draft_tokens)
         assert "logits_refined" in sig.parameters, f"{cls.__name__} missing logits_refined"
         assert sig.parameters["logits_refined"].default is False
+
+
+@pytest.mark.cpu_only
+def test_pp_first_chunk_downstream_follower_refusal_nominates_and_recovers(monkeypatch):
+    """Persistent downstream PP follower refusal of an async first-chunk proposal must not clear
+    `_stalled_schedules` forever: it must nominate a terminal failure within `_DEADLOCK_STALL_ITERS`,
+    while transient downstream refusals that later pass the vote recover cleanly."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        pp_runtime,
+    )
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import (
+        ScheduleAction,
+        SchedulerOutput,
+    )
+
+    class _FakeReq:
+        def __init__(self, rid):
+            self.request_id = rid
+            self.py_request_id = rid
+            self.is_context_init_state = True
+            self.is_first_context_chunk = True
+            self.is_last_context_chunk = False
+            self.py_served_prefix_end = 0
+            self.is_dummy_request = False
+            self.context_current_position = 0
+            self.context_chunk_size = 64
+            self.context_remaining_length = 128
+
+    class _FakeVote:
+        def Test(self):
+            return True
+
+        def Wait(self):
+            return None
+
+    class _FakeScheduler:
+        _DEADLOCK_STALL_ITERS = 5
+
+        def __init__(self):
+            self.max_num_tokens = 256
+            self.max_num_requests = 4
+            self.kv_cache_manager = SimpleNamespace(
+                mapping=SimpleNamespace(pp_size=2),
+                index_mapper=None,
+                kv_cache_map={},
+                count_prefix_waits=lambda n: None,
+            )
+            self._prefix_wait_planner = None
+            self._ctx_shortest_first = False
+            self._ctx_starvation_iterations = None
+            self._stalled_schedules = 0
+            self._failed_requests = []
+            self._k31_pp_votes = []
+            self.released = []
+
+        def is_request_in_schedulable_state(self, req):
+            return True
+
+        def _has_context_chunk_budget(self, budget):
+            return budget.remaining_tokens > 0
+
+        def _first_chunk_waits_for_budget(self, req, budget):
+            return False
+
+        def _starved_ctx_shares(self, starved, budget):
+            return []
+
+        def _try_schedule_context(self, req, budget, preempt_fn, cap):
+            # Stage 0 locally reserves the first chunk on every proposal attempt.
+            return ScheduleAction.SCHEDULED, 64, None
+
+        def release_context_admission(self, req):
+            self.released.append(req.request_id)
+
+        def _detect_deadlock(self, requests, inflight, fresh, skipped, has_gen):
+            if not fresh:
+                self._stalled_schedules = 0
+                return
+            self._stalled_schedules += 1
+            if self._stalled_schedules >= self._DEADLOCK_STALL_ITERS:
+                self._failed_requests.append(fresh[0])
+                self._stalled_schedules = 0
+
+    def _inner_schedule(scheduler, current, inflight):
+        scheduler._failed_requests = []
+        if not current:
+            scheduler._stalled_schedules = 0
+        reserved = [r for r in current if getattr(r, "_k31_pp_reserved_chunk", None)]
+        return SchedulerOutput(
+            encoder_requests=[],
+            context_requests=reserved,
+            generation_requests=[],
+            paused_requests=[],
+            recompute_paused_requests=[],
+            failed_requests=scheduler._failed_requests,
+            fitting_disagg_gen_init_requests=[],
+            num_fitting_requests=len(reserved),
+        )
+
+    # 1. Persistent downstream follower refusal: Stage 0 proposes on every pass, follower always
+    #    refuses (flag=0), and Stage 0 must nominate terminal failure after _DEADLOCK_STALL_ITERS
+    #    settled refusals (on pass _DEADLOCK_STALL_ITERS + 1).
+    sched = _FakeScheduler()
+    req = _FakeReq(42)
+    nominated_pass = None
+    for step in range(1, 20):
+        pp_runtime._finish_pp_admissions(sched)
+        proposals = []
+        out = pp_runtime._schedule_pp_context(sched, [req], set(), _inner_schedule, proposals)
+        if out.failed_requests:
+            nominated_pass = step
+            assert out.failed_requests == [req]
+            # Nominated request must be withdrawn from proposals and released on the same pass.
+            assert proposals == []
+            break
+        assert proposals == [req]
+        # Follower refuses admission (positions=[0, 0] -> common=0, flag=0 refused).
+        sched._k31_pp_votes.append(
+            (_FakeVote(), np.array([0, 0], dtype=np.int64), [(req, (0, 64))])
+        )
+    assert nominated_pass == sched._DEADLOCK_STALL_ITERS + 1
+
+    # 2. Transient follower refusal (2 refusals, 3rd vote passes): recovers and runs forward.
+    sched2 = _FakeScheduler()
+    req2 = _FakeReq(77)
+    ran_forward = False
+    for step in range(1, 10):
+        pp_runtime._finish_pp_admissions(sched2)
+        proposals = []
+        out = pp_runtime._schedule_pp_context(sched2, [req2], set(), _inner_schedule, proposals)
+        assert not out.failed_requests
+        if out.context_requests == [req2]:
+            ran_forward = True
+            assert sched2._stalled_schedules == 0
+            break
+        assert proposals == [req2]
+        vote_ok = 1 if step == 3 else 0
+        sched2._k31_pp_votes.append(
+            (_FakeVote(), np.array([0, vote_ok], dtype=np.int64), [(req2, (0, 64))])
+        )
+    assert ran_forward is True
+
+
+@pytest.mark.cpu_only
+def test_pp_pre_allocation_remote_tier_error_syncs_before_pp_pool_alloc(monkeypatch):
+    """When one PP stage fails remote-tier preparation (`remote_init_error`), `_lay_out_regions`
+    must synchronize PP peers before the healthy stage enters `_allocate_cache_pools`'s PP vote."""
+    from tensorrt_llm import _utils as utils_mod
+    from tensorrt_llm._torch import distributed as dist_mod
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        pp_runtime,
+    )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.setenv("TRTLLM_K31_PP_PIPELINE_OVERLAP", "1")
+    orig_patch_flag = getattr(KVCacheManagerV2, "_k31_pp_pool_align_patched", False)
+    orig_alloc = KVCacheManagerV2._allocate_cache_pools
+    orig_report = KVCacheManagerV2._report_unstarted_donation
+    orig_build = KVCacheManagerV2._build_manager_config
+    orig_layout = KVCacheManagerV2._lay_out_regions
+    try:
+        alloc_calls = []
+
+        def _fake_alloc(self, *args, **kwargs):
+            alloc_calls.append(self.mapping.pp_rank)
+            return SimpleNamespace(cache_tier_list=[0], shutdown=lambda: None)
+
+        monkeypatch.setattr(KVCacheManagerV2, "_k31_pp_pool_align_patched", False)
+        monkeypatch.setattr(KVCacheManagerV2, "_allocate_cache_pools", _fake_alloc)
+        monkeypatch.setattr(KVCacheManagerV2, "_report_unstarted_donation", lambda self, err: None)
+        monkeypatch.setattr(
+            KVCacheManagerV2,
+            "_build_manager_config",
+            lambda self, kv_cfg, *, tokens_per_block, cache_tiers: SimpleNamespace(
+                cache_tiers=cache_tiers
+            ),
+        )
+        monkeypatch.setattr(KVCacheManagerV2, "_lay_out_regions", lambda self, cfg: cfg)
+        pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+
+        pre_votes = []
+        stage_votes = [True, False]  # stage 0 failed remote tier, stage 1 healthy
+        monkeypatch.setattr(utils_mod, "mpi_world_size", lambda: 2)
+        monkeypatch.setattr(
+            dist_mod.Distributed,
+            "get",
+            staticmethod(
+                lambda m: SimpleNamespace(
+                    rank=m.rank,
+                    is_first_pp_rank=m.pp_rank == 0,
+                    pp_allgather=lambda v: (pre_votes.append((m.pp_rank, v)) or stage_votes),
+                )
+            ),
+        )
+        m0 = SimpleNamespace(
+            mapping=Mapping(world_size=2, rank=0, tp_size=1, pp_size=2),
+            is_estimating_kv_cache=False,
+            is_draft=False,
+        )
+        m1 = SimpleNamespace(
+            mapping=Mapping(world_size=2, rank=1, tp_size=1, pp_size=2),
+            is_estimating_kv_cache=False,
+            is_draft=False,
+        )
+
+        # Stage 0 records remote_init_error via _report_unstarted_donation; both stages then
+        # run _build_manager_config (donor-only or level remote_cache_config) and _lay_out_regions.
+        remote_kv_cfg = SimpleNamespace(remote_cache_config=SimpleNamespace(donor=object()))
+        KVCacheManagerV2._report_unstarted_donation(m0, RuntimeError("remote donor failed"))
+        cfg0 = KVCacheManagerV2._build_manager_config(
+            m0, remote_kv_cfg, tokens_per_block=64, cache_tiers=[]
+        )
+        cfg1 = KVCacheManagerV2._build_manager_config(
+            m1, remote_kv_cfg, tokens_per_block=64, cache_tiers=[]
+        )
+        KVCacheManagerV2._lay_out_regions(m0, cfg0)
+        KVCacheManagerV2._lay_out_regions(m1, cfg1)
+        assert pre_votes == [(0, True), (1, False)]
+
+        # Stage 0 skips _allocate_cache_pools (remote_init_error != None). Stage 1 enters
+        # _allocate_cache_pools and must immediately abort WITHOUT calling another pp_allgather.
+        with pytest.raises(RuntimeError, match="remote cache tier initialization failed"):
+            KVCacheManagerV2._allocate_cache_pools(
+                m1, SimpleNamespace(), event_manager=None, cold_page_codec=None
+            )
+        assert alloc_calls == []
+        assert len(pre_votes) == 2
+    finally:
+        KVCacheManagerV2._allocate_cache_pools = orig_alloc
+        KVCacheManagerV2._report_unstarted_donation = orig_report
+        KVCacheManagerV2._build_manager_config = orig_build
+        KVCacheManagerV2._lay_out_regions = orig_layout
+        KVCacheManagerV2._k31_pp_pool_align_patched = orig_patch_flag
+
+
+@pytest.mark.cpu_only
+def test_pp_overlap_opt_out_honored_on_worker_reuse(monkeypatch):
+    """After an overlap-enabled executor installs hooks, a subsequent executor on the same
+    shared worker pool with `TRTLLM_K31_PP_PIPELINE_OVERLAP=0` must preserve `_ctx_need_pp_sync`."""
+    from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        pp_runtime,
+    )
+
+    observed_sync_flags = []
+    orig_patch_flag = getattr(KvCacheTransceiverV2, "_k31_pp_async_reap_patched", False)
+    orig_check = KvCacheTransceiverV2.check_context_transfer_status
+    try:
+
+        def _recording_check(self, at_least_request_num, mark_complete=False):
+            observed_sync_flags.append(bool(self._ctx_need_pp_sync))
+            return []
+
+        monkeypatch.setattr(KvCacheTransceiverV2, "_k31_pp_async_reap_patched", False)
+        monkeypatch.setattr(KvCacheTransceiverV2, "check_context_transfer_status", _recording_check)
+
+        transceiver = SimpleNamespace(
+            _mapping=SimpleNamespace(pp_size=2, enable_attention_dp=True),
+            _ctx_need_pp_sync=True,
+        )
+
+        # Sequence 1: fresh disabled instance sees _ctx_need_pp_sync == True.
+        monkeypatch.setenv("TRTLLM_K31_PP_PIPELINE_OVERLAP", "0")
+        pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+        KvCacheTransceiverV2.check_context_transfer_status(transceiver, 0)
+
+        # Sequence 2: enabled instance clears _ctx_need_pp_sync to False during poll.
+        monkeypatch.setenv("TRTLLM_K31_PP_PIPELINE_OVERLAP", "1")
+        pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+        KvCacheTransceiverV2.check_context_transfer_status(transceiver, 0)
+
+        # Sequence 3: disabled instance reusing same worker pool sees _ctx_need_pp_sync == True.
+        monkeypatch.setenv("TRTLLM_K31_PP_PIPELINE_OVERLAP", "0")
+        pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+        KvCacheTransceiverV2.check_context_transfer_status(transceiver, 0)
+
+        assert observed_sync_flags == [True, False, True]
+    finally:
+        KvCacheTransceiverV2.check_context_transfer_status = orig_check
+        KvCacheTransceiverV2._k31_pp_async_reap_patched = orig_patch_flag
+        pp_runtime._PP_RUNTIME_CFG["pipeline_overlap"] = True
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("trust_remote_code", [False, True])
+def test_sm103_nvfp4_dflash2_draft_config_preserves_trust_remote_code(
+    monkeypatch, trust_remote_code
+):
+    """Both SM103 NVFP4 DEP and TEP `dflash2_draft_config` helpers must forward the operator's
+    `trust_remote_code` setting (explicit False and True) to `ModelConfig.from_pretrained`."""
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.modeling import (
+        dflash2_draft_config as dep_draft_config,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__tep.modeling import (
+        dflash2_draft_config as tep_draft_config,
+    )
+    from tensorrt_llm.mapping import Mapping
+
+    recorded = []
+
+    def _fake_from_pretrained(checkpoint_dir, *, trust_remote_code=False, **kwargs):
+        recorded.append((checkpoint_dir, trust_remote_code))
+        return SimpleNamespace(
+            quant_config=SimpleNamespace(kv_cache_quant_algo=None),
+            extra_attrs={},
+        )
+
+    monkeypatch.setattr(
+        ModelConfig,
+        "from_pretrained",
+        classmethod(lambda cls, *a, **kw: _fake_from_pretrained(*a, **kw)),
+    )
+    parent_cfg = SimpleNamespace(
+        attn_backend="TRTLLM",
+        moe_backend="MEGAMOE_CUTEDSL",
+        mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+        max_num_tokens=1024,
+        moe_max_num_tokens=1024,
+        max_seq_len=4096,
+        quant_config=SimpleNamespace(kv_cache_quant_algo="FP8"),
+        extra_attrs={"trust_remote_code": trust_remote_code},
+    )
+    spec_cfg = SimpleNamespace(speculative_model="/fake/drafter", moe_backend=None)
+
+    dep_draft_config(parent_cfg, spec_cfg)
+    tep_draft_config(parent_cfg, spec_cfg)
+    assert recorded == [
+        ("/fake/drafter", trust_remote_code),
+        ("/fake/drafter", trust_remote_code),
+    ]

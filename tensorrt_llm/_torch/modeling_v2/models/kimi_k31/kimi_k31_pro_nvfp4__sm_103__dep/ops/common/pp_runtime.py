@@ -35,6 +35,7 @@ from tensorrt_llm.logger import logger
 # call so hook closures never read `os.environ` per step while remaining isolated across
 # multi-engine runs and test fixtures.
 _PP_RUNTIME_CFG: dict[str, int | bool] = {
+    "pipeline_overlap": True,
     "context_role": False,
     "agree_pp_reuse": False,
     "merge_host": False,
@@ -285,6 +286,13 @@ def _finish_pp_admissions(scheduler, scheduled_ids=()) -> None:
                 common = raw_common
             if _settle_pp_claim(scheduler, req, plan, common, refused=any_refused):
                 req._k31_pp_reserved_chunk = plan
+                if hasattr(scheduler, "_stalled_schedules"):
+                    scheduler._stalled_schedules = 0
+                scheduler._k31_pp_refusal_stalls = 0
+            elif any_refused:
+                scheduler._k31_pp_refusal_stalls = (
+                    getattr(scheduler, "_k31_pp_refusal_stalls", 0) + 1
+                )
     scheduler._k31_pp_votes = remaining
 
 
@@ -407,32 +415,59 @@ def _schedule_pp_context(scheduler, requests, inflight, schedule, proposals):
     has_held_claims = bool(held)
 
     def _finalize_stall():
-        made_progress = bool(
-            actual.encoder_requests
-            or actual.context_requests
-            or actual.generation_requests
-            or proposals
+        forward_progress = bool(
+            actual.encoder_requests or actual.context_requests or actual.generation_requests
         )
-        if made_progress:
+        if forward_progress:
             if hasattr(scheduler, "_stalled_schedules"):
                 scheduler._stalled_schedules = 0
+            scheduler._k31_pp_refusal_stalls = 0
             return actual
-        # When `current` had no schedulable candidates (e.g. a queue of fresh
-        # requests whose first-chunk resize keeps failing), the inner `schedule`
-        # call saw `num_ctx_candidates == 0` and reset `_stalled_schedules` to 0.
-        # Run deadlock detection against the full queue so persistent first-chunk
-        # refusals still nominate a terminal failure within `_DEADLOCK_STALL_ITERS`.
+        # Only executed forward work (or a confirmed PP admission vote in
+        # `_finish_pp_admissions`) resets `_stalled_schedules`. Restore
+        # `prev_stalled` if the inner `schedule` call saw zero candidates in
+        # `current` and cleared `_stalled_schedules` to 0:
+        # - When no proposal was made (leader-local refusal), advance deadlock
+        #   detection once for this stalled pass.
+        # - When a previous proposal was refused by a downstream PP follower,
+        #   advance deadlock detection for that settled refusal before letting
+        #   Stage 0 re-propose the same request indefinitely.
+        # - When a fresh proposal was just made with no prior downstream refusal,
+        #   preserve `prev_stalled` without advancing it yet so a request that
+        #   recovers on pass `_DEADLOCK_STALL_ITERS` is not prematurely failed.
+        refusal_stalls = getattr(scheduler, "_k31_pp_refusal_stalls", 0)
+        inner_cleared = getattr(scheduler, "_stalled_schedules", None) == 0
+        if inner_cleared:
+            scheduler._stalled_schedules = prev_stalled
         if (
             not actual.failed_requests
             and not has_held_claims
-            and getattr(scheduler, "_stalled_schedules", None) == 0
             and hasattr(scheduler, "_detect_deadlock")
         ):
-            scheduler._stalled_schedules = prev_stalled
-            scheduler._detect_deadlock(requests, inflight, fresh, set(), False)
-            failed = getattr(scheduler, "_failed_requests", None)
-            if failed and actual.failed_requests is not failed:
-                actual.failed_requests.extend(failed)
+            ticks = (
+                refusal_stalls
+                if proposals
+                else (max(1, refusal_stalls) if inner_cleared else refusal_stalls)
+            )
+            if ticks > 0:
+                scheduler._k31_pp_refusal_stalls = 0
+                for _ in range(ticks):
+                    scheduler._detect_deadlock(requests, inflight, fresh, set(), False)
+                    failed = getattr(scheduler, "_failed_requests", None)
+                    if failed:
+                        if actual.failed_requests is not failed:
+                            actual.failed_requests.extend(failed)
+                        break
+        if actual.failed_requests and proposals:
+            failed_ids = {req.request_id for req in actual.failed_requests}
+            kept = []
+            for req in proposals:
+                if req.request_id in failed_ids:
+                    if hasattr(scheduler, "release_context_admission"):
+                        scheduler.release_context_admission(req)
+                else:
+                    kept.append(req)
+            proposals[:] = kept
         return actual
 
     # The leader may run several logical microbatches ahead of the last stage.
@@ -637,12 +672,14 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
         PeerRegistrar._k31_pp_draft_owner_patched = True
         logger.info("Kimi K3.1 PP hook: restricted unified draft KV sends to the last PP stage")
 
-    if os.environ.get("TRTLLM_K31_PP_PIPELINE_OVERLAP", "1").strip().lower() in (
+    overlap_enabled = os.environ.get("TRTLLM_K31_PP_PIPELINE_OVERLAP", "1").strip().lower() not in (
         "0",
         "false",
         "no",
         "off",
-    ):
+    )
+    _PP_RUNTIME_CFG["pipeline_overlap"] = overlap_enabled
+    if not overlap_enabled:
         return
     # Disable PyExecutor's multi-stream sampling on the last PP stage: `py_executor.py`
     # clones `batch_outputs` on `current_stream` and passes them to `_sample_async` on
@@ -679,7 +716,8 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
         def _k31_check_context_transfer_status(self, at_least_request_num, mark_complete=False):
             m = getattr(self, "_mapping", None)
             if (
-                m is not None
+                _PP_RUNTIME_CFG["pipeline_overlap"]
+                and m is not None
                 and m.pp_size > 1
                 and m.enable_attention_dp
                 and getattr(self, "_ctx_need_pp_sync", False)
@@ -706,7 +744,8 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
         def _k31_check_gen_transfer_status(self, at_least_request_num):
             m = getattr(self, "_mapping", None)
             if (
-                m is not None
+                _PP_RUNTIME_CFG["pipeline_overlap"]
+                and m is not None
                 and m.pp_size > 1
                 and _PP_RUNTIME_CFG["context_role"]
                 and not getattr(self, "_ever_had_recv_session", False)
@@ -1202,6 +1241,59 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
     if not getattr(KVCacheManagerV2, "_k31_pp_pool_align_patched", False):
         orig_alloc_pools = KVCacheManagerV2._allocate_cache_pools
         orig_reuse_limit = KVCacheManagerV2.context_reuse_claim_limit
+        orig_report_unstarted = getattr(KVCacheManagerV2, "_report_unstarted_donation", None)
+        orig_build_manager_cfg = getattr(KVCacheManagerV2, "_build_manager_config", None)
+        orig_lay_out_regions = getattr(KVCacheManagerV2, "_lay_out_regions", None)
+
+        def _k31_report_unstarted_donation(self, error):
+            # Record rank-local pre-allocation remote-tier failures so `_lay_out_regions`
+            # (which runs once per init right after remote-tier prep) can synchronize all
+            # PP stages before healthy peers enter `_allocate_cache_pools`.
+            self._k31_pre_alloc_init_error = error
+            return orig_report_unstarted(self, error)
+
+        def _k31_build_manager_config(
+            self,
+            kv_cache_config,
+            *,
+            tokens_per_block,
+            cache_tiers,
+        ):
+            self._k31_has_remote_cfg = (
+                getattr(kv_cache_config, "remote_cache_config", None) is not None
+            )
+            return orig_build_manager_cfg(
+                self,
+                kv_cache_config,
+                tokens_per_block=tokens_per_block,
+                cache_tiers=cache_tiers,
+            )
+
+        def _k31_lay_out_regions(self, config):
+            laid_out = orig_lay_out_regions(self, config)
+            self._k31_pp_peer_pre_alloc_failed = False
+            local_pre_err = getattr(self, "_k31_pre_alloc_init_error", None)
+            self._k31_pre_alloc_init_error = None
+            has_remote = getattr(self, "_k31_has_remote_cfg", False) or any(
+                "RemoteCacheTier" in type(t).__name__
+                for t in (getattr(laid_out, "cache_tiers", ()) or ())
+            )
+            self._k31_has_remote_cfg = False
+            mapping = getattr(self, "mapping", None)
+            if (
+                has_remote
+                and _has_real_pp(mapping)
+                and not getattr(self, "is_estimating_kv_cache", False)
+                and not getattr(self, "is_draft", False)
+            ):
+                from tensorrt_llm._torch.distributed import Distributed
+                from tensorrt_llm._utils import mpi_world_size
+
+                if mapping.world_size <= mpi_world_size():
+                    dist = Distributed.get(mapping)
+                    peer_errs = dist.pp_allgather(local_pre_err is not None)
+                    self._k31_pp_peer_pre_alloc_failed = any(peer_errs or ())
+            return laid_out
 
         def _k31_allocate_cache_pools(
             self,
@@ -1211,6 +1303,11 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             cold_page_codec,
             max_gpu_total_bytes=None,
         ):
+            if getattr(self, "_k31_pp_peer_pre_alloc_failed", False):
+                self._k31_pp_peer_pre_alloc_failed = False
+                raise RuntimeError(
+                    "Kimi PP remote cache tier initialization failed on another PP stage"
+                )
             mapping = getattr(self, "mapping", None)
             need_pp_align = (
                 _has_real_pp(mapping)
@@ -1448,6 +1545,12 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             return orig_context_reuse_tokens(self, req, _pp_reuse_limit(self, req, reuse_limit))
 
         KVCacheManagerV2._allocate_cache_pools = _k31_allocate_cache_pools
+        if orig_report_unstarted is not None:
+            KVCacheManagerV2._report_unstarted_donation = _k31_report_unstarted_donation
+        if orig_build_manager_cfg is not None:
+            KVCacheManagerV2._build_manager_config = _k31_build_manager_config
+        if orig_lay_out_regions is not None:
+            KVCacheManagerV2._lay_out_regions = _k31_lay_out_regions
         KVCacheManagerV2.context_reuse_claim_limit = _k31_context_reuse_claim_limit
         KVCacheManagerV2.prepare_context_cache = _k31_pp_prepare_context_cache
         KVCacheManagerV2._context_reuse_tokens = _k31_context_reuse_tokens

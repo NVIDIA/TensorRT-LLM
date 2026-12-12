@@ -1974,6 +1974,7 @@ def route(
     # fmt: off
     # isort: off
     if sm103_nvfp4:
+        model_config.extra_attrs["trust_remote_code"] = bool(llm_args.trust_remote_code)
         if sm103_nvfp4_kv_ok and layout in _SM103_TEP_LAYOUTS:
             from .kimi_k31_pro_nvfp4__sm_103__tep.modeling import ModelingV2KimiK31ProNvfp4Sm103Tep
             return ModelingV2KimiK31ProNvfp4Sm103Tep

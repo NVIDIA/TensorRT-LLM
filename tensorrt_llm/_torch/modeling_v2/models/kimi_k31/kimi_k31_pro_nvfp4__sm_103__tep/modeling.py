@@ -6530,13 +6530,24 @@ class K31BlockStore(NamedTuple):
 _SELECTOR_RANK_BLOCK = 256
 
 
-def dflash2_draft_config(model_config: ModelConfig, spec_config) -> ModelConfig:
+def dflash2_draft_config(
+    model_config: ModelConfig,
+    spec_config,
+    *,
+    trust_remote_code: Optional[bool] = None,
+) -> ModelConfig:
     """The drafter's ``ModelConfig``: its checkpoint under the target's execution layout (every row of the TP
     group), the target's KV-cache dtype and the target's shared ``extra_attrs``.
     """
+    if trust_remote_code is None:
+        trust_remote_code = getattr(model_config, "trust_remote_code", None)
+    if trust_remote_code is None:
+        trust_remote_code = bool(
+            (getattr(model_config, "extra_attrs", None) or {}).get("trust_remote_code", False)
+        )
     draft_config = ModelConfig.from_pretrained(
         spec_config.speculative_model,
-        trust_remote_code=True,
+        trust_remote_code=trust_remote_code,
         attn_backend=model_config.attn_backend,
         moe_backend=(
             model_config.moe_backend
