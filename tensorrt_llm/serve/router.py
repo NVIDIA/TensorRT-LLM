@@ -355,9 +355,9 @@ class LoadBalancingMixin:
         self._request_load_state[id(request)] = state
 
     async def _unregister_request(self, request: OpenAIRequest) -> str:
-        server = self._req_routing_table.pop(id(request), None)
-        if server is None:
-            return ""
+        # Removal may already have evicted the route. Settle the original
+        # load owner even if a new worker has since claimed the address.
+        server = self._req_routing_table.pop(id(request), "")
         state = self._request_load_state.pop(id(request), None)
         if state is not None:
             await state.decrement_load(request)
@@ -3406,6 +3406,9 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         weight = self._estimate_content_weight(request, block_hashes)
 
         async with self._lock:
+            if self._require_context_cancellation and not self.has_prepared_server:
+                raise ServerPreparationPending(
+                    "No admitted CTX worker is available")
             matched_id = self._find_matching_session(block_hashes,
                                                      exclude_server)
             if matched_id is not None:

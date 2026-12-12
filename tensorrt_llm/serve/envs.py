@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     TRTLLM_KVCACHE_TIME_OUTPUT_PATH: str
     TRTLLM_KIMI_PARAM_POLICY: bool
     TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR: bool
+    TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT: bool
     TRTLLM_DISAGG_NO_RETRY: bool
     TRTLLM_DISAGG_BENCHMARK_GEN_ONLY: bool
     TRTLLM_DISAGG_COORDINATOR_RESERVATION_TIMEOUT: float
@@ -267,6 +268,17 @@ _DEPLOY: tuple[EnvVar, ...] = (
             "Experimental: set to 1 to constrain Kimi K3 tool calls with the strict "
             "structural-tag grammar."
         ),
+    ),
+    EnvVar(
+        "TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT",
+        "deploy",
+        _flag("TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT", "0"),
+        default="0",
+        description=(
+            "Set to 1 to require protected KV transfers and enable context-first "
+            "cancellation on supported workers."
+        ),
+        also_read_by=("tensorrt_llm/_torch/disaggregation/kv_cache_transceiver.py",),
     ),
     EnvVar(
         "TRTLLM_DISAGG_NO_RETRY",

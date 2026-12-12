@@ -49,6 +49,7 @@ from tensorrt_llm.llmapi.disagg_utils import DisaggClusterConfig, ServerRole
 from tensorrt_llm.serve import _frontend_processes, openai_server
 from tensorrt_llm.serve._base.routing import ServerCapabilities, attach_routers
 from tensorrt_llm.serve._frontend_processes import _watch_attached_frontends
+from tensorrt_llm.serve.api.ops.context_cancellation.serving import ContextCancellationServing
 from tensorrt_llm.serve.api.ops.system.serving import SystemServing
 from tensorrt_llm.serve.multi_frontend import (
     FORWARDED_ROUTES,
@@ -135,10 +136,13 @@ def _attached_server(forwarder: LauncherForwarder) -> OpenAIServer:
     server._enable_runtime_control_endpoints = False
     server.resource_governor = None
     server._launcher_forwarder = forwarder
-    # The order OpenAIServer.__init__ registers them in: the system router
-    # (/health, /version, /v1/models) first, then the launcher forwarding
-    # routes, then the local table.
+    # As in OpenAIServer.__init__: role-matched routers, launcher forwarding, local table.
     server.app.state.ops_serving_system = SystemServing(model="m", health_probe=lambda: True)
+    server.app.state.ops_serving_context_cancellation = ContextCancellationServing(
+        get_auth_key=lambda: None,
+        get_executor=lambda: server.generator._executor,
+        accepts_context_controls=lambda: False,
+    )
     attach_routers(server.app, ServerCapabilities.for_role(None))
     server._register_launcher_forwarding_routes()
     server.register_routes()

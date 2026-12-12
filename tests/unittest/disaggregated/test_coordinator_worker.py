@@ -2721,6 +2721,8 @@ async def test_standalone_conversation_finish_after_removal(replace: bool) -> No
     try:
         assert await router.add_server(server, registration_id="old")
         await router.get_next_server(old)
+        original = router._server_state[server]
+        assert original._num_active_requests == 1
         assert router._server_content_load == {server: 10}
         if replace:
             assert await router.add_server(server, registration_id="new")
@@ -2730,8 +2732,12 @@ async def test_standalone_conversation_finish_after_removal(replace: bool) -> No
         expected = {server: 4} if replace else {}
         assert router._server_content_load == expected
         await router.finish_request(old, success=False)
+        await router.finish_request(old, success=False)
+        assert id(old) not in router._request_load_state
+        assert original._num_active_requests == 0
         assert router._server_content_load == expected
         if replace:
+            assert router._server_state[server]._num_active_requests == 1
             await router.finish_request(new)
             assert router._server_content_load == {server: 0}
         assert not router._req_content_entry

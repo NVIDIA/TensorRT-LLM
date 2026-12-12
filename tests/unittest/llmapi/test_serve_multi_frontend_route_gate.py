@@ -32,6 +32,7 @@ from test_common.serve.routes import effective_routes
 from tensorrt_llm._torch.memory.monitor import configure
 from tensorrt_llm.llmapi.llm_args import MemoryMonitorConfig
 from tensorrt_llm.serve._base.routing import ServerCapabilities, attach_routers
+from tensorrt_llm.serve.api.ops.context_cancellation.serving import ContextCancellationServing
 from tensorrt_llm.serve.api.ops.system.serving import SystemServing
 from tensorrt_llm.serve.multi_frontend import FORWARDED_ROUTES
 from tensorrt_llm.serve.openai_server import OpenAIServer
@@ -90,8 +91,13 @@ def _llm_server_routes() -> list[tuple[str, str]]:
     server._enable_runtime_control_endpoints = True
     server._runtime_control_api_key = "route-gate-key"
     server.resource_governor = None
-    # Attach the system router before the role's own routes, as in OpenAIServer.__init__.
+    # Attach role-matched routers before the local table, as in OpenAIServer.__init__.
     server.app.state.ops_serving_system = SystemServing(model="m", health_probe=lambda: True)
+    server.app.state.ops_serving_context_cancellation = ContextCancellationServing(
+        get_auth_key=lambda: None,
+        get_executor=lambda: server.generator._executor,
+        accepts_context_controls=lambda: False,
+    )
     attach_routers(server.app, ServerCapabilities.for_role(None))
     # The configuration decides, whatever TLLM_MEM_MONITOR the caller has.
     with mock.patch.dict(os.environ):
