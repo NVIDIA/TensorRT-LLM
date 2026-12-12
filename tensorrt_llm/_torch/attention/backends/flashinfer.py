@@ -34,7 +34,7 @@ import torch
 from flashinfer.jit.core import check_cuda_arch
 from typing_extensions import Self
 
-from tensorrt_llm._utils import nvtx_range
+from tensorrt_llm._utils import get_sm_version, nvtx_range
 from tensorrt_llm.functional import AttentionMaskType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -95,6 +95,45 @@ def _xqa_block_offsets(width: int, device: int) -> torch.Tensor:
 def _softmax_scale(head_dim: int, q_scaling: Optional[float]) -> float:
     return 1.0 / (math.sqrt(head_dim) *
                   (1.0 if q_scaling is None else q_scaling))
+
+
+_PRIMS_PREFILL_BACKEND = "cute-dsl-prims"
+# Head dims and page sizes FlashInfer 0.7.3's cute-dsl-prims plan accepts.
+_PRIMS_PREFILL_HEAD_DIMS = (32, 64, 128, 256)
+_PRIMS_PREFILL_PAGE_SIZES = (16, 32, 64, 128)
+
+
+def _is_sm120_prims_prefill_arch() -> bool:
+    """Whether this GPU is SM120, the only arch FlashInfer's ``cute-dsl-prims``
+    FP8 paged prefill (flashinfer-ai/flashinfer#6393, FlashInfer >= 0.7.3)
+    runs on: its plan rejects every capability but 12.0, SM121 included."""
+    return get_sm_version() == 120
+
+
+def _use_prims_fp8_prefill(plan_params: "PlanParams", flashinfer_backend: str,
+                           kv_layout: str, page_size: int,
+                           is_cuda_graph: bool) -> bool:
+    """Whether paged prefill runs on FlashInfer's ``cute-dsl-prims`` backend.
+
+    Only taken when the KV cache is already FP8: its dtype comes from
+    ``kv_cache_config.dtype`` or, with ``"auto"``, from the checkpoint's
+    ``kv_cache_quant_algo``; this function never changes it. On SM120 the
+    default FA2 prefill upcasts those FP8 K/V to BF16; ``cute-dsl-prims``
+    computes QK^T and PV in FP8 instead (Q is cast to the cache dtype in
+    ``forward``, output stays in Q's dtype). It replaces FA2 only where it
+    serves the same call: an HND cache, a head dim and page size prims
+    supports, a plain causal or full mask (no custom mask, no sliding window)
+    and an eager plan.
+    """
+    return (flashinfer_backend == "fa2" and not is_cuda_graph
+            and kv_layout == "HND"
+            and plan_params.kv_dtype == torch.float8_e4m3fn
+            and plan_params.q_dtype in (torch.bfloat16, torch.float16)
+            and plan_params.head_dim in _PRIMS_PREFILL_HEAD_DIMS
+            and page_size in _PRIMS_PREFILL_PAGE_SIZES
+            and plan_params.attention_mask_data is None
+            and (plan_params.window_left is None or plan_params.window_left < 0)
+            and _is_sm120_prims_prefill_arch())
 
 
 def _get_attention_layer_indices(kv_cache_manager: Any) -> list[int]:
@@ -2506,12 +2545,27 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             wrappers = FlashInferWrappers(is_planned=False)
             self._plan_params_to_wrappers[plan_params] = wrappers
 
+        # SM120 + FP8 KV: FP8 prefill on cute-dsl-prims (Q cast to FP8 in
+        # forward_impl), else the requested backend. Decided when the wrapper
+        # is built and read back from it afterwards: re-plans (e.g.
+        # _clean_cached_plans) pass the decode wrapper's backend, which need
+        # not be the one the layer requested.
+        if wrappers.prefill_wrapper is None:
+            use_prims_prefill = _use_prims_fp8_prefill(plan_params,
+                                                       flashinfer_backend,
+                                                       self.kv_layout,
+                                                       self.page_size,
+                                                       self.is_cuda_graph)
+        else:
+            use_prims_prefill = (
+                wrappers.prefill_wrapper._backend == _PRIMS_PREFILL_BACKEND)
         if wrappers.prefill_wrapper is None:
             wrappers.prefill_wrapper = \
                 flashinfer.BatchPrefillWithPagedKVCacheWrapper(
                     self.workspace_buffer,
                     self.kv_layout,
-                    backend=flashinfer_backend,
+                    backend=(_PRIMS_PREFILL_BACKEND if use_prims_prefill
+                             else flashinfer_backend),
                     qo_indptr_buf=self.qo_indptr,
                     paged_kv_indptr_buf=self.paged_kv_indptr_prefill,
                     paged_kv_indices_buf=self._paged_kv_indices,
@@ -2526,11 +2580,18 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         # QkvE4m3OBfloat16 cubins instead of QkvE4m3OE4m3.
         o_dtype = (torch.bfloat16 if plan_params.q_dtype
                    in (torch.float8_e4m3fn, torch.float8_e5m2) else None)
+        prefill_q_dtype = plan_params.q_dtype
+        if use_prims_prefill:
+            # The KV cache is already FP8 (_use_prims_fp8_prefill requires
+            # it). prims needs Q in that same dtype, so plan Q as the cache
+            # dtype (forward casts it) and O as the activation dtype.
+            prefill_q_dtype = plan_params.kv_dtype
+            o_dtype = plan_params.q_dtype
 
         def prefill_plan():
             # Setting `window_left` to -1 for custom attention mask is important.
             # Else, FlashInfer proceeds to use SWA regardless of attention_mask_data.
-            if plan_params.attention_mask_data is not None:
+            if plan_params.attention_mask_data is not None or use_prims_prefill:
                 window_left = -1
             else:
                 window_left = plan_params.window_left
@@ -2546,7 +2607,7 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 causal=is_causal,
                 sm_scale=plan_params.sm_scale,
                 window_left=window_left,
-                q_data_type=plan_params.q_dtype,
+                q_data_type=prefill_q_dtype,
                 kv_data_type=plan_params.kv_dtype,
                 o_data_type=o_dtype,
                 custom_mask=plan_params.attention_mask_data,
@@ -3155,7 +3216,13 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
 
         def prefill_forward(plan_params: PlanParams, out: torch.Tensor):
             wrapper = metadata.get_prefill_wrapper(plan_params)
-            wrapper.run(q[:num_ctx_tokens],
+            q_ctx = q[:num_ctx_tokens]
+            if wrapper._backend == _PRIMS_PREFILL_BACKEND:
+                # FP8 prefill: Q joins K/V in the cache's FP8 dtype (unit
+                # scale, as K/V are appended); O stays in the activation dtype.
+                assert kv_cache is not None
+                q_ctx = q_ctx.to(kv_cache.dtype)
+            wrapper.run(q_ctx,
                         kv_cache,
                         out=out.view(-1, self.num_heads, self.head_dim))
 

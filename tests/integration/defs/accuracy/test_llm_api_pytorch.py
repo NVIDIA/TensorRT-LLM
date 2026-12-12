@@ -3766,7 +3766,8 @@ class TestQwen3_6_35B_A3B(LlmapiAccuracyTestHarness):
 
     @skip_no_sm120
     def test_nvfp4_w4a16(self, mocker):
-        self._run_gsm8k(self.MODEL_PATH, "b12x", True, mocker)
+        # "b12x" alone also names the NVFP4 leaf, which runs the experts W4A4.
+        self._run_gsm8k(self.MODEL_PATH, "b12x.w4a16_nvfp4", True, mocker)
 
     @pytest.mark.parametrize("dflash_attention_backend", ["VANILLA", "TRTLLM"])
     def test_nvfp4_dflash(self, mocker, dflash_attention_backend):

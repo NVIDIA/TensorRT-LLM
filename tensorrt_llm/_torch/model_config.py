@@ -138,6 +138,15 @@ _MINIMAX_M3_ARCHITECTURES = {
     "MiniMaxM3SparseForConditionalGeneration",
 }
 
+# Qwen3.5 / Qwen3.6 MoE (e.g. Qwen3.6-35B-A3B: 256 experts, top-8,
+# intermediate 512). On SM120/121 their NVFP4 experts prefer the CUTEDSL family,
+# whose FlashinferCutedslNvfp4Impl runs FlashInfer's b12x fused MoE for decode
+# and CUTLASS NVFP4 grouped GEMM for prefill chunks.
+_QWEN3_5_MOE_ARCHITECTURES = {
+    "Qwen3_5MoeForCausalLM",
+    "Qwen3_5MoeForConditionalGeneration",
+}
+
 
 def _is_lock_infra_error(exc: BaseException) -> bool:
     """Whether exc indicates broken lock infrastructure (not mere contention)."""
@@ -904,6 +913,18 @@ class ModelConfig(Generic[TConfig]):
                 return "CUTEDSL"
             if 90 <= sm_version < 100:
                 return "MARLIN"
+
+        # Qwen3.5/3.6 MoE NVFP4 on SM120/121: b12x decode, CUTLASS prefill
+        # (FlashinferCutedslNvfp4Impl). A ModelOpt NVFP4 export declares
+        # MIXED_PRECISION globally with NVFP4 experts per layer; an expert
+        # format the CUTEDSL family cannot serve degrades to CUTLASS in
+        # resolve_moe_impl. The architecture-only hint (no quant_config) keeps
+        # CUTLASS, so quant-config parsing is unchanged.
+        if (architecture in _QWEN3_5_MOE_ARCHITECTURES
+                and quant_config is not None and quant_config.quant_algo
+                in (QuantAlgo.NVFP4, QuantAlgo.MIXED_PRECISION)
+                and is_sm_120f(get_sm_version())):
+            return "CUTEDSL"
 
         if architecture == "GptOssForCausalLM":
             sm_version = get_sm_version()
