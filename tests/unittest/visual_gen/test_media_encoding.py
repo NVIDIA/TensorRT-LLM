@@ -646,11 +646,49 @@ def test_chunked_pipe_kills_ffmpeg_when_a_write_fails(monkeypatch, tmp_path):
 
 @_needs_cuda
 def test_chunked_pipe_does_not_download_over_frames_that_are_being_written(monkeypatch, tmp_path):
-    """A CUDA clip is staged in two buffers: downloads run one group ahead of a slow pipe."""
+    """A CUDA clip is staged in two buffers: downloads run one group ahead of a slow pipe.
+
+    The first write is held until the calling thread waits for a free buffer. Two groups are
+    downloaded by then; a third would go over frames that are still being written.
+    """
     monkeypatch.setenv(_PIPE_ENV, "chunked")
     video = _clip("cuda")
     _fit_frames_in_a_group(monkeypatch, video, 1)
-    process = _FakeFfmpeg(seconds_per_write=0.02).encode(video, tmp_path / "out.mp4")
+    downloads: List[int] = []
+    downloads_stopped = threading.Event()
+    caller = threading.get_ident()
+
+    class _Slots(threading.Semaphore):
+        def acquire(self, blocking: bool = True, timeout: Optional[float] = None) -> bool:
+            if super().acquire(blocking=False):
+                return True
+            if threading.get_ident() == caller:
+                downloads_stopped.set()
+            return super().acquire(blocking, timeout)
+
+    copy_ = torch.Tensor.copy_
+
+    def download(buffer: torch.Tensor, group: torch.Tensor) -> torch.Tensor:
+        downloads.append(group.shape[0])
+        if len(downloads) > 2:
+            # Nothing waited for a buffer: end the first write now, not when its wait runs out.
+            downloads_stopped.set()
+        return copy_(buffer, group)
+
+    monkeypatch.setattr(encoding.threading, "Semaphore", _Slots)
+    monkeypatch.setattr(torch.Tensor, "copy_", download)
+    process = _FakeFfmpeg(seconds_per_write=0.02)
+    write = process.stdin.write
+    stopped_at: List[Optional[int]] = []
+
+    def hold_first_write(data: memoryview) -> int:
+        if not stopped_at:
+            stopped_at.append(len(downloads) if downloads_stopped.wait(60) else None)
+        return write(data)
+
+    process.stdin.write = hold_first_write
+    process.encode(video, tmp_path / "out.mp4")
+    assert stopped_at == [2]
     assert process.received == video.contiguous().cpu().numpy().tobytes()
 
 
