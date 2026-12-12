@@ -54,8 +54,8 @@ from cutlass.experimental.task_scheduling.schedule_builder import domain_loop, s
 from cutlass.experimental.task_scheduling.task import Task
 from cutlass.experimental.task_scheduling.task_manager import TaskManager
 
-from tensorrt_llm._torch.attention.backends.prims_ts.kernels.placeholder_helpers import (
-    _placeholder_smem_array,
+from tensorrt_llm._torch.attention.backends.prims_ts.device.placeholders import (
+    placeholder_smem_array,
 )
 
 io_dtype = cutlass.BFloat16
@@ -242,7 +242,7 @@ class SmemQResource(MemoryResource):
         self.rows_per_tile = rows_per_tile
         self.half_bytes = _q_stage_elems(rows_per_tile) * io_dtype.width // 8
         self.desc_q_base = TaskLocalVariable(dtype=cutlass.Int64, default=cutlass.Int64(0))
-        self.smem_q = _placeholder_smem_array(io_dtype, _q_elems(rows_per_tile))
+        self.smem_q = placeholder_smem_array(io_dtype, _q_elems(rows_per_tile))
         self._alloc_q = SmemAllocation(
             "smem_q", _q_elems(rows_per_tile) * io_dtype.width // 8, alignment=1024
         )
@@ -339,8 +339,8 @@ class SmemKResource(MemoryResource):
         self.desc_k_base = TaskLocalVariable(dtype=cutlass.Int64, default=cutlass.Int64(0))
         # Placeholders keep the field structure stable across the warp-gated
         # task dispatch; the real views are bound in init work.
-        self.smem_k = _placeholder_smem_array(io_dtype, _K_STAGE_ELEMS * num_stages)
-        self.smem_pages = _placeholder_smem_array(cutlass.Int32, PAGE_ID_CAPACITY)
+        self.smem_k = placeholder_smem_array(io_dtype, _K_STAGE_ELEMS * num_stages)
+        self.smem_pages = placeholder_smem_array(cutlass.Int32, PAGE_ID_CAPACITY)
         self._alloc_k = SmemAllocation("smem_k", _K_STAGE_BYTES * num_stages, alignment=1024)
         self._alloc_pages = SmemAllocation("smem_pages", PAGE_ID_CAPACITY * 4, alignment=16)
 
@@ -584,7 +584,7 @@ class GmemScoreResource(MemoryResource):
         # Each store warp keeps its own copy of the tile's visible bounds so
         # init needs only a warp sync.
         count = epilogue_warps(rows_per_tile) * 32
-        self.smem_visible = _placeholder_smem_array(cutlass.Int32, count)
+        self.smem_visible = placeholder_smem_array(cutlass.Int32, count)
         self._alloc_visible = SmemAllocation("smem_visible", count * 4, alignment=16)
 
     def get_smem_requirements(self):

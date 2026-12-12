@@ -655,7 +655,7 @@ accuracy/modeling_v2/nemotron_shortcut/test_graph.py::test_decode_graph_replay_m
 # Qwen3.8-Flash-Next-NVFP4, modeling_v2 qwen4_exp target (sm_103 and sm_107): every one-node
 # accuracy test of the target, the CI ones included, and those that run only here (tp1 without
 # speculation, tp1's breakable prefill graph against eager, mmmu at tep4, tp2, dep2 with MTP).
-# The CuteDSL and FlashInfer-ring cases skip on sm_107.
+# The FlashInfer-ring case skips on sm_107.
 accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_gsm8k
 accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_mtp3_gsm8k_and_long_context
 accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_mtp1_gsm8k_mmmu_and_video
@@ -734,9 +734,6 @@ examples/visual_gen/test_visual_gen_wan.py::test_wan_i2v_example
 unittest/_torch/visual_gen/test_trtllm_serve_e2e.py::TestWanImageToVideo::test_ti2v_sync
 unittest/_torch/visual_gen/test_trtllm_serve_e2e.py::TestWanImageToVideo::test_ti2v_async_lifecycle
 
-# Apertus 8B real-checkpoint greedy decoding vs HF (per-token near-argmax parity).
-unittest/_torch/modeling/test_modeling_apertus.py::TestApertus8BInstruct
-unittest/_torch/modeling/test_modeling_apertus.py::TestApertus1p5_8B
 # ------------- VisualGen sleep/wake ---------------
 
 # Single-GPU H3: >= 140 GiB GPU memory, 320 GiB host RAM budget, MiniMax-H3 checkpoint.

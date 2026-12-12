@@ -27,31 +27,33 @@ import torch
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
-from ...prims_ts._compile_cache import build_and_load_attention_kernel, is_attention_kernel_cached
-from ...prims_ts.decode import (
-    _append_workspace_section,
-    _resolve_cuda_device,
-    _validate_workspace_buffer,
-    _workspace_section_view,
-    _WorkspaceSection,
-)
-from ...prims_ts.kernels.mla_decode.helpers.nvfp4_kv import is_sm107_target
-from ...prims_ts.kernels.mla_decode.sparse_policy import SparseMlaProfile, select_sparse_mla_profile
-from ...prims_ts.kernels.mla_decode.throughput_latency_1cta.config import (
+from ...prims_ts._worktile_scope import with_scalar_work_tile_info
+from ...prims_ts.common.tensors import resolve_cuda_device as _resolve_cuda_device
+from ...prims_ts.common.workspace import WorkspaceSection as _WorkspaceSection
+from ...prims_ts.common.workspace import append_workspace_section as _append_workspace_section
+from ...prims_ts.common.workspace import validate_workspace_buffer as _validate_workspace_buffer
+from ...prims_ts.common.workspace import workspace_section_view as _workspace_section_view
+from ...prims_ts.compile_cache import build_and_load_attention_kernel, is_attention_kernel_cached
+from ...prims_ts.variants.mla_decode.kernel.device.nvfp4_kv import is_sm107_target
+from ...prims_ts.variants.mla_decode.kernel.latency_1cta.config import (
     MlaProfile,
     compute_workspace_size,
 )
-from ...prims_ts.kernels.mla_decode.throughput_latency_1cta.kernel import (
-    ThroughputLatencyMlaDecodeTs,
+from ...prims_ts.variants.mla_decode.kernel.latency_1cta.kernel import ThroughputLatencyMlaDecodeTs
+from ...prims_ts.variants.mla_decode.kernel.sparse_selection import (
+    SparseMlaProfile,
+    select_sparse_mla_profile,
 )
-from ...prims_ts.mla_decode import _COMPILE_OPTIONS as _MLA_DECODE_COMPILE_OPTIONS
-from ...prims_ts.mla_decode import (
-    _compile_mla_decode,
-    _fake_output_quant_args,
-    _get_compiled_mla_decode,
-    _make_mla_decode_compile_spec,
-    _MLADecodeCompileSpec,
-    _MLADecodeLaunchSpec,
+from ...prims_ts.variants.mla_decode.launch import COMPILE_OPTIONS as _MLA_DECODE_COMPILE_OPTIONS
+from ...prims_ts.variants.mla_decode.launch import MLADecodeCompileSpec as _MLADecodeCompileSpec
+from ...prims_ts.variants.mla_decode.launch import MLADecodeLaunchSpec as _MLADecodeLaunchSpec
+from ...prims_ts.variants.mla_decode.launch import compile_mla_decode as _compile_mla_decode
+from ...prims_ts.variants.mla_decode.launch import fake_output_quant_args as _fake_output_quant_args
+from ...prims_ts.variants.mla_decode.launch import (
+    get_compiled_mla_decode as _get_compiled_mla_decode,
+)
+from ...prims_ts.variants.mla_decode.launch import (
+    make_mla_decode_compile_spec as _make_mla_decode_compile_spec,
 )
 from ._prims_ts_output import MXFP8OutputQuant, mxfp8_output_args
 from ._prims_ts_producer import PackedKvProducer, main_row_bytes
@@ -258,9 +260,9 @@ def _launch_dependent(kernel: ThroughputLatencyMlaDecodeTs) -> None:
     grid then prepares its barriers and TMEM before waiting for that kernel, and
     every grid reads and writes global memory only after the wait.
     """
-    if get_env_enable_pdl():
-        kernel.use_pdl = True
-        kernel.pdl_wait_after_prologue = True
+    pdl = get_env_enable_pdl()
+    kernel.enable_pdl = pdl
+    kernel.pdl_wait_after_prologue = pdl
 
 
 @cache
@@ -430,6 +432,7 @@ def _gather_launch(
         out_dtype_key="bfloat16" if output_quant is None else "float8_e4m3fn",
         max_q_len=1,
         packed_query=False,
+        enable_pdl=kernel.enable_pdl,
     )
     return _GatherLaunch(profile, spec, core_bytes)
 
@@ -603,6 +606,7 @@ def _nvfp4_launch(
         out_dtype_key="bfloat16" if output_quant is None else "float8_e4m3fn",
         max_q_len=1,
         packed_query=False,
+        enable_pdl=kernel.enable_pdl,
     )
     return _GatherLaunch(profile, spec, core_bytes)
 
@@ -1154,6 +1158,7 @@ def _packed_kernel(spec: _CompileSpec) -> tuple[Callable[[], object], tuple[str,
 
 
 @cache
+@with_scalar_work_tile_info
 def _compile_packed(spec: _CompileSpec) -> Callable[..., object]:
     """Build the packed kernel of ``spec``, or load it from the persistent cache."""
     compile_kernel, source_keys = _packed_kernel(spec)

@@ -28,7 +28,7 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
-from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.py_executor import BatchStatePP, PyExecutor
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
 
 _ERROR = "Guided decoding error: matcher compile error"
@@ -315,23 +315,33 @@ def test_executor_loop_fails_the_request_once_its_batch_is_synchronized(monkeypa
 
 
 def test_pp_executed_batch_fails_the_request_once_its_batch_is_synchronized(monkeypatch):
-    """With pipeline parallelism, the last rank handles an executed batch's
-    failure after synchronizing on that batch and before its responses."""
+    """With pipeline parallelism, the last rank relays a synchronized batch's
+    failures with its sample state, so every rank fails the request when it
+    handles the batch, before its responses."""
     log = []
     decoder = _FakeCapturableDecoder({1: [(7, _ERROR)]})
     batch = _batch(_request(7), _request(8), batch_no=1)
     executor = _loop_executor(monkeypatch, decoder, [batch], log)
     executor._handle_responses = lambda **kwargs: log.append(("responses", 1)) or []
-    executed_batch = SimpleNamespace(
+    executor.dist = Mock(is_last_pp_rank=True, is_second_last_pp_rank=False)
+    executor.send_handles = [None]
+    executor.wait_on_pp_send_handles = Mock()
+    executor.executed_batch_response_queue = Mock()
+    executed_batch = BatchStatePP(
         scheduled_requests=batch,
-        sample_state=SimpleNamespace(batch_no=1, device=None),
+        sample_state=SimpleNamespace(batch_no=1, device=None, requests=[], host=None),
         guided_batch_id=1,
         microbatch_id=0,
+        guided_decoder_failures=[(8, _ERROR)],
     )
 
+    PyExecutor._ring_broadcast_sample_state(executor, executed_batch)
     PyExecutor._handle_executed_batch(executor, executed_batch)
 
+    # The eager decoder's failures stay alongside the capturable one.
+    assert executor.dist.isend_object.call_args.args[0][2] == [(8, _ERROR), (7, _ERROR)]
     _between(log, ("fail", (7,), False), after=("synchronize", 1), before=("responses", 1))
+    _between(log, ("fail", (8,), False), after=("synchronize", 1), before=("responses", 1))
     assert decoder.completed_batch_ids == [1]
 
 

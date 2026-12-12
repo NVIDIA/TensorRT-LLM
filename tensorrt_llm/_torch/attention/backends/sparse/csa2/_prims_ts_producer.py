@@ -25,27 +25,33 @@ from cutlass.experimental import primitives as prims
 from cutlass.experimental.task_scheduling.enums import SignalingThreads
 from cutlass.experimental.task_scheduling.resources import PipelineConfig, StageInfo
 
-from ...prims_ts.kernels.fmha_decode.fmha_decode_resources.smem_transformed_kv import (
-    _cvt_e2m1_word_to_e4m3_words,
-    _cvt_e2m1x2_byte_to_bf16x2,
-    _cvt_e4m3x2_byte_to_bf16x2,
-    _cvt_e4m3x2_word_to_bf16x2,
+from ...prims_ts.device.packing import cvt_e2m1_word_to_e4m3_words as _cvt_e2m1_word_to_e4m3_words
+from ...prims_ts.device.packing import pack_float4_to_fp8_e4m3
+from ...prims_ts.device.stage import WorkStage as MlaStage
+from ...prims_ts.variants.decode.kernel.resources.smem_transformed_kv import (
+    cvt_e2m1x2_byte_to_bf16x2 as _cvt_e2m1x2_byte_to_bf16x2,
 )
-from ...prims_ts.kernels.mla_decode.helpers.layout import head_dim_cta_offset_v
-from ...prims_ts.kernels.mla_decode.helpers.math import fmul2
-from ...prims_ts.kernels.mla_decode.helpers.ops import pack_float4_to_fp8_e4m3
-from ...prims_ts.kernels.mla_decode.helpers.sparse_indices import (
+from ...prims_ts.variants.decode.kernel.resources.smem_transformed_kv import (
+    cvt_e4m3x2_byte_to_bf16x2 as _cvt_e4m3x2_byte_to_bf16x2,
+)
+from ...prims_ts.variants.decode.kernel.resources.smem_transformed_kv import (
+    cvt_e4m3x2_word_to_bf16x2 as _cvt_e4m3x2_word_to_bf16x2,
+)
+from ...prims_ts.variants.mla_decode.kernel.device.layout import head_dim_cta_offset_v
+from ...prims_ts.variants.mla_decode.kernel.device.math import fmul2
+from ...prims_ts.variants.mla_decode.kernel.device.sparse_indices import (
     SparseKVIndices,
     SparseKVLengths,
     SparseSourceTile,
-    _sparse_execution_length,
 )
-from ...prims_ts.kernels.mla_decode.helpers.stage import MlaStage
-from ...prims_ts.kernels.mla_decode.helpers.tile import (
+from ...prims_ts.variants.mla_decode.kernel.device.sparse_indices import (
+    sparse_execution_length as _sparse_execution_length,
+)
+from ...prims_ts.variants.mla_decode.kernel.device.tile import (
     cta_idx_head_dim_v_for_stage,
     staged_kv_head_dim_call_idx,
 )
-from ...prims_ts.kernels.mla_decode.throughput_latency_1cta.resources.smem_resources import (
+from ...prims_ts.variants.mla_decode.kernel.latency_1cta.resources.smem_resources import (
     SmemKvResource,
 )
 from ._fp8_codec import e4m3_f16x2, f16x2_pow2, scaled_e2m1x4

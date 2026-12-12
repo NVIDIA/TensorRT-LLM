@@ -332,6 +332,9 @@ def test_prims_ts_fp8_attention_matches_native(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from tensorrt_llm._torch.attention.backends.prims_ts import mla_decode as native
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.mla_decode import (
+        sparse_plan as native_sparse_plan,
+    )
     from tensorrt_llm._torch.attention.backends.sparse.csa2._prims_ts_packed import (
         PackedSparseMLA,
         _resolve_launch,
@@ -368,7 +371,7 @@ def test_prims_ts_fp8_attention_matches_native(
     # The native wrapper's heuristic otherwise chooses a different schedule.
     # Use exactly the packed profile, including split count and native KV8/Q2
     # defaults (no explicit reuse_kv_stages override), without changing native code.
-    monkeypatch.setattr(native, "select_sparse_mla_profile", lambda **_: launch.profile)
+    monkeypatch.setattr(native_sparse_plan, "select_sparse_mla_profile", lambda **_: launch.profile)
     baseline = native.BatchSparseMLADecodePagedTSWrapper()
     baseline.plan(
         device,
@@ -713,7 +716,7 @@ def test_precompile_workers_compile_csa2_kernels(monkeypatch: pytest.MonkeyPatch
     # This process loads them without compiling.
     monkeypatch.setenv("FLASHINFER_DISABLE_JIT", "1")
     _prims_ts_packed._compile_packed.cache_clear()
-    mla_decode._get_compiled_mla_decode.cache_clear()
+    mla_decode.get_compiled_mla_decode.cache_clear()
     for rows, options in first:
         assert _prims_ts_packed.compile_packed_sparse_mla_rows(device, rows, 64, **options)
 

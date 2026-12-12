@@ -17,18 +17,17 @@ from types import ModuleType
 from typing import Any
 
 _BACKENDS = "tensorrt_llm._torch.attention.backends"
-_VENDOR = f"{_BACKENDS}.prims_ts"
 _ROOT = Path(__file__).resolve().parents[4]
 # Packages served from their directories without running their ``__init__`` (TensorRT-LLM's
-# initialization imports MPI): PrimTS, its JIT helper and the CSA2 PrimTS kernels' host code,
-# which imports ``tensorrt_llm.logger`` and ``tensorrt_llm._torch.flashinfer_utils``.
+# initialization imports MPI): the package parents of PrimTS and the CSA2 PrimTS kernels' host
+# code, which imports ``tensorrt_llm.logger`` and ``tensorrt_llm._torch.flashinfer_utils``.
+# PrimTS itself runs its ``__init__`` so ``_worktile_scope`` and public aliases initialize.
 _PACKAGES = {
     "tensorrt_llm": _ROOT,
     "tensorrt_llm._torch": _ROOT / "_torch",
     _BACKENDS: _ROOT / "_torch" / "attention" / "backends",
     f"{_BACKENDS}.sparse": _ROOT / "_torch" / "attention" / "backends" / "sparse",
     f"{_BACKENDS}.sparse.csa2": _ROOT / "_torch" / "attention" / "backends" / "sparse" / "csa2",
-    _VENDOR: _ROOT / "_torch" / "attention" / "backends" / "prims_ts",
 }
 
 
