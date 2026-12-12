@@ -2900,10 +2900,10 @@ class SmemKvResource(DecodeGenResourceBase):
                     and read_locators_from_smem
                     and pages_per_warp <= 32
                 ):
-                    # The Keeps NVFP4 raw ring issues its fragments
-                    # lane-parallel: lane l of each active load warp copies
-                    # fragment l of the warp's share (payload, then scales),
-                    # so one pass issues every copy instead of a serial
+                    # The Keeps raw ring (NVFP4 payload rows plus scales, or
+                    # one E4M3 band) issues its fragments lane-parallel: lane l
+                    # of each active load warp copies fragment l of the warp's
+                    # share, so one pass issues every copy instead of a serial
                     # locator-read-and-issue loop on one elected lane.
                     lane = cute.arch.lane_idx()
                     issue = lane < Int32(pages_per_warp)
@@ -2929,11 +2929,19 @@ class SmemKvResource(DecodeGenResourceBase):
                             cfg.nvfp4_interleaved_fragment_bytes
                         )
                         head_dim_coord = Int32(0)
-                    else:
+                    elif cutlass.const_expr(cfg.use_nvfp4_kv):
+                        # Packed E2M1: two channels per byte.
                         smem_page_offset = page_frag * Int32(
                             cfg.num_tokens_per_page * (head_dim_stage // 2)
                         )
                         head_dim_coord = Int32(head_dim_stage_offset // 2)
+                    else:
+                        # E4M3 bands: one byte per channel, one 128-channel
+                        # SW128 band per raw stage.
+                        smem_page_offset = page_frag * Int32(
+                            cfg.num_tokens_per_page * head_dim_stage
+                        )
+                        head_dim_coord = Int32(head_dim_stage_offset)
                     cp_async_bulk_tensor_4d_shared_cta_global_lane(
                         stage_base.subview(smem_page_offset),
                         tma_desc,

@@ -687,6 +687,14 @@ class PackedDecodeWorkQueue(WorkQueue):
         failed CLC cancel (drained queue) leaves the decoded coordinates
         undefined, so invalid tiles read entry 0 instead (no branch).
         """
+        if cutlass.const_expr(self.cfg.uses_descending_causal_q_tiles):
+            # Both the initial CTA and its CLC successors use this mapping.
+            # gridDim.x tracks the actual launch bound on graph replay.
+            q_idx, h_idx, b_idx = work_tile.tile_idx
+            last_q = cutlass.Int32(cute.arch.grid_dim()[0]) - cutlass.Int32(1)
+            return type(work_tile)(
+                (last_q - cutlass.Int32(q_idx), h_idx, b_idx), work_tile.is_valid_tile
+            )
         if cutlass.const_expr(self.cfg.uses_longest_first_route_order):
             q_group_idx, h_idx, route_idx = work_tile.tile_idx
             valid = cutlass.Int32(work_tile.is_valid_tile)

@@ -792,3 +792,81 @@ def create_load_task(
         name="LoadTask",
         **task_kwargs,
     )
+
+
+def create_kv_transform_task(
+    gmem_qkv: GmemQKVResource,
+    raw: SmemKVResource,
+    converted: SmemKVResource,
+    work_queue: WorkQueue | None,
+    task_class: type[Task] = Task,
+    **task_kwargs: Any,
+) -> Task:
+    """The four converter warps publish K and V slices in the load warp's order."""
+    cfg = raw.cfg
+    start, end, step = captured_loop_bounds(task_class, task_kwargs)
+    skip = packed_context_skip_predicate(work_queue)
+
+    @schedule
+    def transform(gqkv, raw, dst, wq=None):
+        dst.init_load_state()
+        with work_tile_schedule_loop(wq, skip_if=skip):
+            coords = gqkv.compute_coords()
+            seqlen_k, kv_tile_start = coords[9], coords[10]
+
+            def convert_slices(is_v, tile_offset):
+                stages = (
+                    cfg.num_head_dim_stages_v if is_v else cfg.num_head_dim_stages_k
+                )
+                for stage_id in range(stages):
+                    raw.wait()
+                    offset = raw.raw_stage_offset()
+                    dst.acquire()
+                    if cfg.is_fp8_q_nvfp4_kv:
+                        dst.convert_nvfp4(
+                            kv_tile_start=kv_tile_start,
+                            kv_page_idx_lb=coords[12],
+                            batch_coord=coords[4],
+                            kv_head_coord=coords[2],
+                            offset_bytes=offset,
+                            seqlen_k=seqlen_k,
+                            tile_offset=tile_offset,
+                            is_v=is_v,
+                            head_dim_stage_idx=stage_id,
+                        )
+                    else:
+                        dst.convert_fp8(
+                            head_dim_stage_idx=stage_id,
+                            is_v=is_v,
+                            offset_bytes=offset,
+                            seqlen_k=seqlen_k,
+                            kv_tile_start=kv_tile_start,
+                            tile_offset=tile_offset,
+                        )
+                    dst.commit()
+                    raw.release()
+
+            if cfg.has_tmem_p_pipeline:
+                # Load first K, then next K and previous V, then last V.
+                convert_slices(False, 0)
+                with domain_loop(start + 1, end, step):
+                    convert_slices(False, 0)
+                    convert_slices(True, -1)
+                convert_slices(True, 0)
+            else:
+                with domain_loop(start, end, step):
+                    convert_slices(False, 0)
+                    convert_slices(True, 0)
+
+    return task_class(
+        src_resources=src_resources(gmem_qkv, raw, work_queue=work_queue),
+        dst_resources=[converted],
+        warp_idx=cfg.block_warps - 4,
+        num_warps=4,
+        num_registers=cfg.num_regs_other,
+        schedule=schedule_with_work_queue(
+            transform, gmem_qkv, raw, converted, work_queue=work_queue
+        ),
+        name="TransformKvTask",
+        **task_kwargs,
+    )

@@ -668,6 +668,7 @@ def select_fmha_domain_policy(
             cum_seqlen_k=cum_seqlen_k,
             seq_lens_kv=seq_lens_kv,
             runtime_kv_tile_multiple=runtime_kv_tile_multiple,
+            window_size_left=cfg.kv_tile_start_window_size_left,
             offset=0,
             reverse_seq_tiles=reverse_seq_tiles,
         )
@@ -682,6 +683,7 @@ def select_fmha_domain_policy(
             cum_seqlen_k=cum_seqlen_k,
             seq_lens_kv=seq_lens_kv,
             runtime_kv_tile_multiple=runtime_kv_tile_multiple,
+            window_size_left=cfg.kv_tile_start_window_size_left,
             offset=1,
             reverse_seq_tiles=reverse_seq_tiles,
         )
@@ -696,6 +698,7 @@ def select_fmha_domain_policy(
             cum_seqlen_k=cum_seqlen_k,
             seq_lens_kv=seq_lens_kv,
             runtime_kv_tile_multiple=runtime_kv_tile_multiple,
+            window_size_left=cfg.kv_tile_start_window_size_left,
             offset=2,
             reverse_seq_tiles=reverse_seq_tiles,
         )
@@ -788,7 +791,7 @@ def uses_packed_dense_runtime_kv_bounds(cfg: FmhaConfig) -> bool:
         and cfg.vc_attention is None
         and not cfg.use_sage_attention
         and not cfg.use_mxfp8_qk
-        and cfg.q_dtype == cfg.k_dtype == cfg.v_dtype
+        and cfg.q_dtype == cfg.v_mma_dtype
         and cfg.q_dtype in (cutlass.Float16, cutlass.BFloat16, cutlass.Float8E4M3FN)
         and cfg.o_dtype in (cutlass.Float16, cutlass.BFloat16)
     )

@@ -27,6 +27,7 @@ from .kernel.device.kv_formats import validate_nvfp4_kv_formats
 from .kernel.sparse_selection import (
     prefer_sparse_d576_reload,
     select_sparse_mla_profile,
+    tune_native_fp8_2cta_schedule,
 )
 from .launch import (
     MLADecodeCompileSpec,
@@ -362,6 +363,7 @@ def resolve_sparse_mla_plan(
         ThroughputLatencyMlaDecodeTs,
     )
     from .kernel.throughput_2cta.config import (
+        SparseSchedule,
         compute_workspace_size as workspace_2cta,
     )
     from .kernel.throughput_2cta.kernel import (
@@ -440,6 +442,7 @@ def resolve_sparse_mla_plan(
         rope_dim=qk_rope_head_dim,
         kv_cache_format=kv_cache_format,
         compute_capability=compute_capability,
+        packed_query=packed_query,
     )
     if (
         output_quant is not None
@@ -448,6 +451,21 @@ def resolve_sparse_mla_plan(
     ):
         # The staged quantized-output tile takes the SMEM of a third V stage.
         profile = replace(profile, kv_pipeline_stages=0)
+    profile = tune_native_fp8_2cta_schedule(
+        profile,
+        compute_capability=compute_capability,
+        fused_output_quant=output_quant is not None,
+        q_is_fp8=q_dtype == torch.float8_e4m3fn,
+        native_kv=kv_cache_format == "native",
+        rope_dim=qk_rope_head_dim,
+        max_q_len=max_q_len,
+        capacity=capacity,
+        rows=max_rows,
+        packed_query=packed_query,
+        output_block_size=0 if output_quant is None else output_quant.block_size,
+        heads=num_qo_heads,
+        sm_count=sm_count,
+    )
     # Reloading V from L2 shortens native FP8 decode's producer lifetime.
     # Sustained grids amortize the retained-KV/CLC pipeline instead; packed
     # caches and two-source/sink plans retain their format-specific schedules.
@@ -510,13 +528,20 @@ def resolve_sparse_mla_plan(
             # Sparse MLA flattens Q rows into virtual batch items, so the
             # physical Q length stays compile-time.
             fixed_seqlen=True,
+            sparse_schedule=SparseSchedule(
+                gather_warps=profile.gather_issue_warps,
+                kv_stages=profile.kv_pipeline_stages,
+                k_stages=profile.k_pipeline_stages,
+                # The 2CTA profile leaves head_dim_ctas at 1 unless it splits Dv.
+                dv_panels=max(head_dim_ctas, 1),
+                quantized_output_from_registers=profile.quantized_output_from_registers,
+                fold_output_norm=profile.fold_output_norm,
+                uniform_pages=profile.uniform_offset_cache,
+                balanced_registers=profile.balanced_registers,
+            ),
         )
         kernel.kv_cache_format = kv_cache_format
         kernel.extra_kv_cache_format = extra_kv_cache_format
-        kernel.sparse_gather_warps = profile.gather_issue_warps
-        kernel.sparse_kv_stages = profile.kv_pipeline_stages
-        kernel.sparse_uniform_pages = profile.uniform_offset_cache
-        kernel.sparse_balanced_registers = profile.balanced_registers
         core_bytes = workspace_2cta(
             tile_size_q=128,
             num_q_tiles=1,
