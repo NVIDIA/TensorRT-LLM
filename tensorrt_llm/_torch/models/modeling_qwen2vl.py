@@ -218,12 +218,6 @@ def _pad_qwen_vl_mrope_deltas(inputs: Dict[str, Any]) -> Dict[str, Any]:
     return inputs
 
 
-# Attached embedding dtypes. Batching concatenates items before casting to the
-# model dtype, and float8 does not promote with other dtypes.
-_ATTACHED_EMBEDDING_DTYPES = (torch.float16, torch.bfloat16, torch.float32,
-                              torch.float64)
-
-
 @dataclass(frozen=True)
 class _AttachedItem:
     """One attached image or video, validated against its prompt placeholder."""
@@ -313,26 +307,14 @@ def _as_positive_float(value: Any, name: str) -> float:
     return value
 
 
-def _check_attached_embedding(embedding: Any, name: str) -> torch.Tensor:
-    """Check the dense floating rank-2 tensor contract of an attached embedding."""
-    if not isinstance(embedding, torch.Tensor):
-        raise TypeError(
-            f"{name} must be a torch.Tensor, got {type(embedding).__name__}")
-    if embedding.layout != torch.strided:
-        raise ValueError(
-            f"{name} must be a dense tensor, got layout {embedding.layout}")
-    if embedding.device.type not in ("cpu", "cuda"):
-        raise ValueError(
-            f"{name} must be on cpu or cuda, got {embedding.device.type}")
-    # A broadcast view (stride 0) claims more rows than its storage holds.
-    if (embedding.untyped_storage().nbytes()
-            < embedding.numel() * embedding.element_size()):
-        raise ValueError(f"{name} must not be a self-overlapping view; "
-                         "pass a contiguous copy")
-    if embedding.dtype not in _ATTACHED_EMBEDDING_DTYPES:
-        raise ValueError(
-            f"{name} must be a float16, bfloat16, float32 or float64 tensor, "
-            f"got {embedding.dtype}")
+def _check_attached_embedding(embedding: torch.Tensor,
+                              name: str) -> torch.Tensor:
+    """Check the rank-2 shape of an attached embedding.
+
+    `attach_multimodal_embeddings` has already checked its type, layout,
+    device, dtype and values, and that its logical size in bytes fits in its
+    backing storage.
+    """
     if embedding.dim() != 2:
         raise ValueError(
             f"{name} must be rank 2, got shape {tuple(embedding.shape)}")
@@ -1619,20 +1601,15 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             raise NotImplementedError(
                 f"{type(self).__name__} does not support external multimodal embeddings"
             )
-        if not isinstance(multimodal_embedding, dict):
-            raise ValueError("multimodal_embedding must be a dictionary")
         unsupported = set(multimodal_embedding) - {"image", "video"}
         if unsupported:
             raise ValueError(
                 f"Unsupported modalities {sorted(unsupported)} for external "
                 "multimodal embeddings; supported: ['image', 'video']")
-        given: Dict[str, Tuple[List[Any], List[Dict[str, Any]]]] = {}
-        for modality, entries in multimodal_embedding.items():
-            if not isinstance(entries, (torch.Tensor, dict, list, tuple)):
-                raise TypeError(
-                    f"multi_modal_embeddings['{modality}'] must be a tensor, "
-                    "dict, or a list of them")
-            given[modality] = split_multimodal_embedding_items(entries)
+        given: Dict[str, Tuple[List[Any], List[Dict[str, Any]]]] = {
+            modality: split_multimodal_embedding_items(entries)
+            for modality, entries in multimodal_embedding.items()
+        }
         if not any(tensors for tensors, _ in given.values()):
             raise ValueError("At least one multimodal embedding is required")
         text_prompt = inputs.get("prompt")

@@ -18,7 +18,8 @@ from tensorrt_llm.bindings import executor as tllm_executor
 from tensorrt_llm.executor.logprobs import SimpleTokenLogprobs, TokenLogprobs
 from tensorrt_llm.inputs.multimodal import (MultimodalEncoderRequestState,
                                             MultimodalParams,
-                                            get_multimodal_item_metadata)
+                                            get_multimodal_item_metadata,
+                                            own_storage)
 from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
 from tensorrt_llm.kv_hints.protocol import KvHintsSnapshot
 from tensorrt_llm.logger import logger
@@ -673,9 +674,13 @@ class PyResult:
                 mm_embedding_metadata) != len(mm_embedding_lengths):
             raise ValueError(
                 "Embedding metadata must have one entry per multimodal item")
-        split_embeddings = torch.split(mm_embeddings,
-                                       mm_embedding_lengths,
-                                       dim=0)
+        # Each handle carries only its item: a handle to a view of the
+        # forward's whole output would map, and serialize, all of it. Copy
+        # every item before exporting any, so a failed copy exports nothing.
+        split_embeddings = [
+            own_storage(emb)
+            for emb in torch.split(mm_embeddings, mm_embedding_lengths, dim=0)
+        ]
 
         self._mm_embeddings = [
             SharedTensorContainer.from_tensor(emb).dump_to_dict()

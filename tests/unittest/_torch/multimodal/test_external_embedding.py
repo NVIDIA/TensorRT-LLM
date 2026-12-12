@@ -151,7 +151,8 @@ def test_qwen3_vl_attach_multimodal_embeddings_builds_mrope_config():
         return_tensors="pt")
 
     multimodal_data = extra_processed_inputs["multimodal_data"]
-    assert multimodal_data["multimodal_embedding"] == [image_embedding]
+    torch.testing.assert_close(multimodal_data["multimodal_embedding"],
+                               [image_embedding])
 
     mrope_config = multimodal_data["mrope_config"]
     expected_position_ids = torch.tensor(
@@ -371,25 +372,53 @@ def test_llava_next_attached_embeddings_are_keyed_per_image() -> None:
     assert uneven.multimodal_positions == [1, 4]
     assert uneven.multimodal_lengths == [2, 3]
 
+    error = r"^multi_modal_embeddings\['image'\] item 1.*'mm_embeddings'"
+    with pytest.raises(ValueError, match=error):
+        _attach(processor, inputs, [first, {}])
 
-def test_llama4_attached_embeddings_are_keyed_per_image() -> None:
-    hidden_size = 8
-    patch_token, image_start, tile_separator, image_end = 40, 41, 43, 42
+
+@pytest.mark.parametrize("prompt_token_ids,embeddings", [
+    pytest.param([9, 9], [torch.ones(2, 4), torch.ones(2, 3)], id="list"),
+    pytest.param([9], torch.ones(1, 2, 3), id="tensor"),
+])
+def test_llava_next_rejects_mismatched_embedding_width(
+        prompt_token_ids: list[int],
+        embeddings: torch.Tensor | list[torch.Tensor]) -> None:
+    processor = _make_llava_next_processor(hidden_size=4, image_token_index=9)
+    with pytest.raises(ValueError,
+                       match="width 3 must match model hidden size 4"):
+        _attach(processor, {"prompt_token_ids": prompt_token_ids}, embeddings)
+
+
+def test_llava_next_rejects_an_expanded_view() -> None:
+    processor = _make_llava_next_processor(hidden_size=4, image_token_index=9)
+    # 1024 embedding vectors that all share one vector's storage.
+    expanded = torch.ones(1, 4).expand(1024, 4)
+    with pytest.raises(ValueError,
+                       match="logical size larger than its backing storage"):
+        _attach(processor, {"prompt_token_ids": [1, 9]}, [expanded])
+
+
+_LLAMA4_PATCH, _LLAMA4_START, _LLAMA4_SEPARATOR, _LLAMA4_END = 40, 41, 43, 42
+# One image: four patches in two tiles, framed by special tokens.
+_LLAMA4_IMAGE_TOKENS = [
+    _LLAMA4_START, _LLAMA4_PATCH, _LLAMA4_PATCH, _LLAMA4_SEPARATOR,
+    _LLAMA4_PATCH, _LLAMA4_PATCH, _LLAMA4_END
+]
+
+
+def _make_llama4_processor(hidden_size: int,
+                           token_ids: list[int]) -> Llama4InputProcessor:
+    """Build a Llama 4 processor whose tokenizer returns `token_ids`."""
     config = SimpleNamespace(
         torch_dtype=torch.float32,
         text_config=SimpleNamespace(vocab_size=64, hidden_size=hidden_size),
-        image_token_index=patch_token,
-        boi_token_index=image_start,
-        eoi_token_index=image_end,
+        image_token_index=_LLAMA4_PATCH,
+        boi_token_index=_LLAMA4_START,
+        eoi_token_index=_LLAMA4_END,
     )
-    # Each image: four patches in two tiles, framed by special tokens.
-    image_tokens = [
-        image_start, patch_token, patch_token, tile_separator, patch_token,
-        patch_token, image_end
-    ]
     tokenizer = Mock(vocab_size=64)
-    tokenizer.return_value.input_ids = torch.tensor(
-        [[1, *image_tokens, 5, *image_tokens, 2]])
+    tokenizer.return_value.input_ids = torch.tensor([token_ids])
     tokenizer.decode.return_value = "<|special|>"
     with patch("tensorrt_llm._torch.models.modeling_llama.AutoProcessor"
                ) as mock_auto_processor:
@@ -397,17 +426,27 @@ def test_llama4_attached_embeddings_are_keyed_per_image() -> None:
             fake_image_token="<|image|>",
             img_patch_token="<|patch|>",
             mm_special_token_ids=None)
-        processor = Llama4InputProcessor(model_path="dummy_path",
-                                         config=config,
-                                         tokenizer=tokenizer)
+        return Llama4InputProcessor(model_path="dummy_path",
+                                    config=config,
+                                    tokenizer=tokenizer)
+
+
+def _llama4_item(embedding: torch.Tensor) -> dict[str, Any]:
+    """One image item with the special tokens of `_LLAMA4_IMAGE_TOKENS`."""
+    return {
+        "mm_embeddings": embedding,
+        "image_special_tokens": [_LLAMA4_START, _LLAMA4_SEPARATOR, _LLAMA4_END],
+        "image_special_token_offsets": [0, 3, len(embedding) + 2],
+    }
+
+
+def test_llama4_attached_embeddings_are_keyed_per_image() -> None:
+    hidden_size = 8
+    processor = _make_llama4_processor(
+        hidden_size, [1, *_LLAMA4_IMAGE_TOKENS, 5, *_LLAMA4_IMAGE_TOKENS, 2])
 
     def attach(*embeddings: torch.Tensor) -> MultimodalInput:
-        items = [{
-            "mm_embeddings":
-            embedding,
-            "image_special_tokens": [image_start, tile_separator, image_end],
-            "image_special_token_offsets": [0, 3, 6],
-        } for embedding in embeddings]
+        items = [_llama4_item(embedding) for embedding in embeddings]
         return _attach(processor, {"prompt": "<|image|>Compare.<|image|>"},
                        items)[1]["multimodal_input"]
 
@@ -425,6 +464,26 @@ def test_llama4_attached_embeddings_are_keyed_per_image() -> None:
     changed = attach(first, second + 1).multimodal_hashes
     assert changed[0] == hashes[0]
     assert changed[1] != hashes[1]
+
+
+@pytest.mark.parametrize(
+    "embedding,error",
+    [
+        pytest.param(torch.ones(4), "must have shape", id="rank-1"),
+        pytest.param(torch.ones(4, 2, 4), "must have shape", id="rank-3"),
+        # A ValueError rather than an assert, so `python -O` keeps the check.
+        pytest.param(torch.ones(3, 4), "4 embedding slots", id="count"),
+    ])
+@patch("tensorrt_llm.inputs.registry.attached_embedding_hasher")
+def test_llama4_rejects_malformed_attached_embedding(hasher: Mock,
+                                                     embedding: torch.Tensor,
+                                                     error: str) -> None:
+    # Llama 4 checks only the last dimension of what it is given.
+    processor = _make_llama4_processor(4, [1, *_LLAMA4_IMAGE_TOKENS, 2])
+    with pytest.raises(ValueError, match=error):
+        _attach(processor, {"prompt": "<|image|>Describe."},
+                [_llama4_item(embedding)])
+    hasher.assert_not_called()
 
 
 @pytest.mark.parametrize("with_grid", [False, True], ids=["tensor", "grid"])

@@ -127,7 +127,11 @@ def test_qwen3_video_prompt_has_per_frame_timestamps_and_runs() -> None:
     assert mm_input.multimodal_run_positions == [3, 8]
     assert mm_input.multimodal_run_lengths == [2, 2]
     assert params.get_item_layout() == ((("video", 0),), (4,))
-    assert params.multimodal_data["multimodal_embedding"][0] is video["mm_embeddings"]
+    sent = video["mm_embeddings"]
+    (accepted,) = params.multimodal_data["multimodal_embedding"]
+    torch.testing.assert_close(accepted, sent)
+    # A compact tensor is passed on without a copy.
+    assert accepted.untyped_storage().data_ptr() == sent.untyped_storage().data_ptr()
     # Qwen3 MRoPE: each frame is a (1, h=2, w=1) block placed after its timestamp
     # and vision-start text tokens; text resumes at the block maximum + 1.
     expected = [
@@ -189,7 +193,7 @@ def test_mixed_image_and_video_follow_prompt_order() -> None:
     assert params.multimodal_input is not None
     assert params.multimodal_input.multimodal_positions == [2, 6]
     embeddings = params.multimodal_data["multimodal_embedding"]
-    assert embeddings[0] is video["mm_embeddings"] and embeddings[1] is image["mm_embeddings"]
+    torch.testing.assert_close(embeddings, [video["mm_embeddings"], image["mm_embeddings"]])
 
 
 def test_qwen3_5_config_takes_hidden_size_rows() -> None:
@@ -260,11 +264,11 @@ _INVALID_QWEN3 = [
         "<|image_pad|>",
         "needs image placeholders framed",
     ),
-    ({"image": None}, "<|image_pad|>", "must be a tensor, dict, or a list of them"),
+    ({"image": None}, "<|image_pad|>", "tensor or a sequence of items"),
     (
         {"image": [torch.zeros(1, _HIDDEN).expand(64, _HIDDEN)]},
         "<|image_pad|>",
-        "self-overlapping view",
+        "logical size larger than its backing storage",
     ),
     ({"image": [torch.empty(4, _HIDDEN, device="meta")]}, "<|image_pad|>", "cpu or cuda"),
     (

@@ -47,7 +47,11 @@ from tensorrt_llm.inputs.utils import (
     uses_tokenizer_native_renderer,
 )
 from tensorrt_llm.sampling_params import SamplingParams
-from tensorrt_llm.serve.chat_utils import parse_chat_messages_coroutines
+from tensorrt_llm.serve.chat_utils import (
+    close_media_loads,
+    conversation_media,
+    parse_chat_messages_coroutines,
+)
 from tensorrt_llm.serve.prompt_embeds import has_prompt_embeds_parts
 from tensorrt_llm.serve.serving_extensions import ServingExtension
 
@@ -375,8 +379,9 @@ async def render_conversation_with_media(
     Returns ``(rendered, (mm_data, mm_embeddings))``. Rendering overlaps the media
     loading, unless the model's renderer needs the loaded media (see
     ``renders_from_loaded_media``); it then renders afterwards, from the
-    loaded media, which rules out precomputed embeddings. ``render_kwargs`` are
-    those of :func:`render_conversation`.
+    loaded media, which rules out precomputed embeddings: a conversation with
+    embedding parts is rejected before any media is loaded. ``render_kwargs``
+    are those of :func:`render_conversation`.
     """
     if not renders_from_loaded_media(res.model_type):
         # A render failure cancels the media loads still running.
@@ -384,12 +389,14 @@ async def render_conversation_with_media(
             render_conversation(res, **render_kwargs), mm_coroutines
         )
         return rendered, media
-    mm_data, mm_embeddings = await mm_coroutines
-    if mm_embeddings:
+    conversation = render_kwargs["conversation"]
+    if any(item["is_embedding"] for item in conversation_media(conversation)):
+        close_media_loads(conversation, mm_coroutines)
         raise ValueError(
             "This model renders its prompt from the loaded media, so it cannot take "
             "multimodal embeddings."
         )
+    mm_data, mm_embeddings = await mm_coroutines
     rendered = await render_conversation(res, mm_data=mm_data, **render_kwargs)
     return rendered, (mm_data, mm_embeddings)
 
