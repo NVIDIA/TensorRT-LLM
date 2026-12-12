@@ -2,10 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU tests of the adaptive EPLB calibration cache: its key and its eviction."""
 
+import errno
+import fcntl
 import json
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pynvml
@@ -110,16 +115,12 @@ def test_eviction_keeps_the_newest_and_never_touches_another_file(tmp_path):
         (tmp_path / f"{calibrate.digest(('bad', n))}.times.json").write_text(json.dumps(row))
     old.with_suffix(".times.json").write_text("{}")  # foreign even beside a recognizable model
     before = set(tmp_path.iterdir())
-    # The times beside the four files that are no calibration are entries of their own, and go.
     replays = {_entry_path(tmp_path, 10 + n).with_suffix(".times.json") for n in range(4)}
     assert calibrate.evict(written, 1) == [] and set(tmp_path.iterdir()) == before - {old} - replays
 
 
 @pytest.mark.parametrize("beside", ["nothing", "a_rejected_calibration"])
 def test_eviction_counts_times_without_their_calibration_by_their_own_write_time(tmp_path, beside):
-    """Times whose calibration is gone, or whose ``<key>.json`` is no calibration the loader takes (a
-    stale one, say, beside the replay of a new fit that held no bucket), count by their own write
-    time; such a ``<key>.json`` is never deleted."""
     written, old, orphan, kept, newest = [_entry(tmp_path, n) for n in range(5)]
     orphan.unlink()
     newest.unlink()
@@ -138,8 +139,6 @@ def test_eviction_counts_times_without_their_calibration_by_their_own_write_time
 
 
 def test_eviction_counts_a_calibration_whose_untrusted_bucket_the_loader_normalizes(tmp_path):
-    """A fit can leave a bucket a nonpositive scale (not held); the loader still takes the file for
-    its trusted bucket, so eviction counts it as an entry too."""
     old = _entry(tmp_path, 1)
     doc = json.loads(old.read_text())
     doc["buckets"][1].update(scale=-1.0, held=False)
@@ -166,3 +165,91 @@ def test_eviction_tolerates_a_concurrent_delete_and_reports_a_failed_one(tmp_pat
     assert str(old[1]) in failed and "PermissionError" in failed
     left = [written, written.with_suffix(".times.json"), old[1]]
     assert sorted(tmp_path.iterdir()) == sorted(left)
+
+
+def test_cache_key_is_stable_across_calls_and_order(cache_key, monkeypatch, tmp_path):
+    _, key, before = cache_key
+    reordered = dict(tactics={"16": "b", "8": "a"}, ep_size=4, device="GPU")
+    canonical = dict(device="GPU", ep_size=4, tactics={"8": "a", "16": "b"})
+    cfg = MoeAdaptiveLoadBalancerConfig(num_slots=16, calibration_cache_dir=str(tmp_path))
+    urls = ["https://x/commit/2", "https://x/commit/1", "https://x/commit/2"]
+    dist_a = [SimpleNamespace(metadata=SimpleNamespace(get_all=lambda k: urls))]
+    dist_b = [SimpleNamespace(metadata=SimpleNamespace(get_all=lambda k: list(reversed(urls))))]
+    assert key() == before
+    monkeypatch.setattr(calibrate.importlib.metadata, "distributions", lambda **kw: dist_a)
+    first = calibrate.cache_path(cfg, reordered)
+    monkeypatch.setattr(calibrate.importlib.metadata, "distributions", lambda **kw: dist_b)
+    second = calibrate.cache_path(cfg, canonical)
+    assert isinstance(first, Path) and first == second
+
+
+def test_eviction_spares_an_entry_refreshed_after_scan(tmp_path, monkeypatch):
+    victim, older, written = _entry(tmp_path, 1), _entry(tmp_path, 2), _entry(tmp_path, 9)
+    rates = {"hbm_bytes_per_s": 5e12, "fp4_dense_flops_per_s": 2e16}
+    refreshed = json.dumps(dict(json.loads(_calibration()), rates=rates))
+    stamp, seen = calibrate._file_stamp, []
+
+    def refresh_before_check(path: Path):
+        res = stamp(path)
+        if path == victim and path in seen:  # scan recorded victim; refresh before evict unlinks
+            seen.clear()
+            replay = json.dumps({"8": {"model_us": [3.0], "us": [[4.0]]}})
+            assert calibrate.write_cache(victim.with_suffix(".times.json"), replay) is None
+            assert calibrate.write_cache(victim, refreshed) is None
+            os.utime(victim, ns=(10**9, 10**9))  # same mtime_ns, new st_ino from os.replace
+            return stamp(path)
+        if path == victim:
+            seen.append(path)
+        return res
+
+    monkeypatch.setattr(calibrate, "_file_stamp", refresh_before_check)
+    assert calibrate.evict(written, 1) == []
+    assert victim.exists() and victim.with_suffix(".times.json").exists()
+    assert victim.read_text() == refreshed and not older.exists()
+
+
+def test_cache_lock_serializes_writers_and_degrades_when_unwritable(tmp_path, monkeypatch):
+    import time
+
+    target = _entry_path(tmp_path, 42)
+    times_path = target.with_suffix(".times.json")
+    entered, b_ready, release_a = threading.Event(), threading.Event(), threading.Event()
+    observed = []
+    times_of = lambda v: json.dumps({"8": {"model_us": [v], "us": [[v]]}})  # noqa: E731
+
+    def writer_a():
+        with calibrate.cache_lock(target) as err:
+            assert err is None and calibrate.write_cache(times_path, times_of(1.0)) is None
+            entered.set()
+            assert release_a.wait(5)
+            doc = dict(json.loads(_calibration()), measurement={"trtllm_version": "A"})
+            assert calibrate.write_cache(target, json.dumps(doc)) is None
+
+    def writer_b():
+        assert entered.wait(5)
+        b_ready.set()
+        with calibrate.cache_lock(target) as err:
+            assert err is None
+            ver = json.loads(target.read_text())["measurement"]["trtllm_version"]
+            observed.append((ver, json.loads(times_path.read_text())["8"]["model_us"]))
+            assert calibrate.write_cache(times_path, times_of(2.0)) is None
+            doc = dict(json.loads(_calibration()), measurement={"trtllm_version": "B"})
+            assert calibrate.write_cache(target, json.dumps(doc)) is None
+
+    with ThreadPoolExecutor(2) as pool:
+        fa, fb = pool.submit(writer_a), pool.submit(writer_b)
+        assert b_ready.wait(5)
+        time.sleep(0.05)  # writer_b is blocked in flock while writer_a holds LOCK_EX
+        release_a.set()
+        fa.result(timeout=5)
+        fb.result(timeout=5)
+    assert observed == [("A", [1.0])]
+    assert json.loads(target.read_text())["measurement"]["trtllm_version"] == "B"
+    assert json.loads(times_path.read_text())["8"]["model_us"] == [2.0]
+
+    def no_flock(fd, op):
+        raise OSError(errno.ENOLCK, "no record locks available")
+
+    monkeypatch.setattr(fcntl, "flock", no_flock)
+    with calibrate.cache_lock(target) as err:
+        assert err is not None and "not writable" in err and "no record locks" in err

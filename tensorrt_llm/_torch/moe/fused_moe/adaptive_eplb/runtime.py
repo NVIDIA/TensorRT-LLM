@@ -31,7 +31,6 @@ import sys
 import threading
 import time
 import traceback
-from bisect import bisect_left
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -53,7 +52,9 @@ from .policy import (
     build_route_tables,
     choose_layers_to_install,
     evaluate_gains,
+    evaluate_window_gains,
     plan_layout,
+    price_window_launches,
     slot_rows,
     solve_shares,
 )
@@ -67,37 +68,21 @@ if TYPE_CHECKING:
 
 _DECISION_MAIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "decision_main.py")
 CLOSE_WAIT_S = 30.0
-"""float: Seconds a close waits for the worker thread, again after telling it to leave."""
+"""float: Seconds a close waits for the worker thread and decision process to end."""
 GATHER_SLICE_S = 1.0
-"""float: Seconds of one wait in an all-gather between looks at whether to leave it."""
-PAD_WAIT_S = 2 * CLOSE_WAIT_S + 30.0
-"""float: Seconds a close's zero all-gathers wait for the peers' (each pads after its own worker's
-join): the statistics group's own timeout is longer than any idle period (``ep_gather``)."""
+"""float: Seconds of one poll slice in an all-gather or decision pipe wait."""
+DECISION_TIMEOUT_S = 60.0
+"""float: Seconds ``DecisionProcess.ask`` waits for an answer before closing and raising."""
 
 
-class _Deadline:
-    """Set once ``leave`` is set or ``seconds`` passed: what a close's zero all-gathers leave on.
-    ``seconds`` also bounds the all-gather itself (``balancer.ep_gather``), so none that a peer never
-    joins outlives the close under the group's timeout."""
-
-    def __init__(self, leave: threading.Event, seconds: float) -> None:
-        self.leave, self.seconds, self.until = leave, seconds, time.monotonic() + seconds
-
-    def is_set(self) -> bool:
-        return self.leave.is_set() or time.monotonic() > self.until
+class GatherStopped(RuntimeError):
+    """Raised when a statistics all-gather is cooperatively cancelled during shutdown."""
 
 
-class LeftAllGather(RuntimeError):
-    """An all-gather that its caller left (``leave`` set) while it was still pending in the group
-    (``balancer.ep_gather``). ``work`` completes once every peer posted it, or fails once its
-    timeout passed or the group's connection closed; until then the group must not be torn down."""
+LAUNCH_SLOTS = 64
+"""int: Distinct launch-row sizes a rank's window statistics carry exact forward counts for."""
 
-    def __init__(self, work) -> None:
-        super().__init__("left an all-gather that is still pending in its group")
-        self.work = work
-
-
-FIELDS = (
+_SCALAR_FIELDS = (
     "remaining",
     "requests",
     "accepted",
@@ -111,6 +96,11 @@ FIELDS = (
     "launch_rows_min",
     "launch_rows_max",
 )
+
+FIELDS = (
+    *_SCALAR_FIELDS,
+    *(f"launch_{kind}_{i}" for i in range(LAUNCH_SLOTS) for kind in ("rows", "count")),
+)
 """tuple: The values at the end of a rank's window statistics, the float32 array the ranks
 all-gather, which holds ``rows [L, E] | forwards [L] | applied window [L] | FIELDS``. The applied
 windows, ``applied`` and ``step_epoch`` are window numbers, sent as their :func:`window_code`.
@@ -121,7 +111,8 @@ copying the statistics; ``applied``, ``applied_layers`` and ``applied_ms`` are t
 count and GPU time of the last route tables applied. ``launch_rows_min`` and ``launch_rows_max``
 are the fewest and most rows a GPU's MoE launch took in the forwards the rank counted in the window
 (the busiest rank's tokens of each forward times top-k, which size its CUDA graph bucket), both 0
-when it recorded none (:meth:`AdaptiveRuntime.observe_launch`).
+when it recorded none (:meth:`AdaptiveRuntime.observe_launch`), followed by up to
+:data:`LAUNCH_SLOTS` ``(rows, count)`` pairs of the distinct launch sizes counted.
 """
 ROW = ("copied_call", "moved", "copy_ms", "digest")
 """tuple: The float64 values a rank all-gathers after its copies of an update ran: the call they
@@ -137,12 +128,14 @@ REASONS = (
     "rollback",
     "beyond_calibration",
     "mixed_buckets",
+    "no_kernel_calibration",
 )
 """tuple: Why a window installs or not: a rank counted no forward of some layer, the window only
-sized the next one, no calibrated time model at this batch or on the kernel its forwards launched,
-no layer repays its copy, new shares on the installed layouts (no copy), new layouts, a rollback
-after slower steps (``_Decider.verdict``), a counted forward's launch beyond the largest calibrated
-bucket, or counted forwards whose launches ran in different calibrated buckets."""
+sized the next one, a bucket's calibrated time model failed its hold-out check, no layer repays its
+copy, new shares on the installed layouts (no copy), new layouts, a rollback after slower steps
+(``_Decider.verdict``), a counted forward's launch beyond the largest calibrated bucket or kernel,
+counted forwards whose launches span buckets without forward counts, or a launch on a kernel that
+no bucket was calibrated on."""
 CHECK = ("window_rows", "window_forwards", "recent_rows", "recent_forwards")
 """tuple: The float64 values a rank all-gathers at a checkpoint of its open window, as many as a
 :data:`ROW`: the mean over the layers of the rows it counted since the window opened and its fewest
@@ -440,6 +433,27 @@ class _Check:
     counted: int = 0  # post steps of its earlier changes, at their last looks
 
 
+def _extract_window_launches(
+    stats: np.ndarray, tail: dict, at: int
+) -> tuple[list[tuple[float, float]], tuple[float, float] | None]:
+    """``((launch_rows, forwards), ...)`` summed across ranks, and ``(fewest, most)`` bounds."""
+    launched = tail["launch_rows_max"] > 0.0
+    if not launched.any():
+        return [], None
+    bounds = (
+        float(tail["launch_rows_min"][launched].min()),
+        float(tail["launch_rows_max"][launched].max()),
+    )
+    pairs = stats[:, at : at + 2 * LAUNCH_SLOTS].astype(np.float64).reshape(len(stats), -1, 2)
+    if (pairs[launched, 0, 1] <= 0.0).any():
+        return [], bounds
+    by_rows: dict[float, float] = {}
+    for rows, count in pairs[pairs[:, :, 1] > 0.0]:
+        if rows > 0.0:
+            by_rows[float(rows)] = by_rows.get(float(rows), 0.0) + float(count)
+    return sorted(by_rows.items()), bounds
+
+
 class _Decider:
     """State of the decision process: the committed layouts and every timing of the run, kept as
     each distinct value and its count (the install timings per layer count), not one entry each."""
@@ -462,8 +476,10 @@ class _Decider:
         self.penalties: dict[tuple[int, str], float] = {}
         # ms per replica of the timed copies; the start-up one always counts.
         self.copy_samples = ValueCounts([] if config.copy_ms is None else [config.copy_ms])
-        # Calls from a window's close to the call its update applied, of every update.
+        # Calls from a window's close to the call its update applied, of every update, and of
+        # those that copied fresh replicas (which shrink the payback horizon of fresh-slot copies).
         self.apply_lags = ValueCounts()
+        self.copy_lags = ValueCounts()
         self.forwards = 1
         self.next_forwards: int | None = None
         self.open_call = 0
@@ -505,6 +521,8 @@ class _Decider:
         # got: the replicas the update's busiest receiving GPU copied
         close, growth, steps_left, got = self.awaiting_copy.pop(window)
         self.apply_lags.add(apply_call - close)
+        if got:
+            self.copy_lags.add(apply_call - close)
         for _, n, ms in agreed_timings(per_rank):
             if n:
                 self.copy_samples.add(ms / got)
@@ -523,16 +541,7 @@ class _Decider:
         check = () if self.checkpoint is None else (self.checkpoint,)
         return ("schedule", window + 1, self.open_call, apply_call, plan, self.forwards, *check)
 
-    def decide(self, window: int, calls: int | None = None) -> LayoutUpdate:
-        """The decision of ``window``, which lasted ``calls`` (a checkpoint closed it), else the
-        forwards it was scheduled for."""
-        cfg = self.config
-        stats = self.stats
-        geometry = cfg.geometry
-        layers, slots = self.layout.shape
-        experts = geometry.num_experts
-        close = self.open_call + (self.forwards if calls is None else calls)
-        tail = {name: stats[:, layers * (experts + 2) + i] for i, name in enumerate(FIELDS)}
+    def _record_timings(self, tail: dict, window: int) -> None:
         for name in ("applied", "step_epoch"):
             tail[name] = window_of(tail[name], window)
         applied = [
@@ -546,8 +555,41 @@ class _Decider:
                 self.install_group = g
         if (tail["stats_copy_ms"] > 0).all():
             self.stats_copies.add(float(tail["stats_copy_ms"].max()))
+
+    def _size_next_window(self, per_forward: float, counted: float) -> None:
+        if per_forward <= 0.0:
+            return
+        cfg = self.config
+        experts = cfg.geometry.num_experts
+        self.next_forwards = window_forwards(per_forward, experts, cfg.rows_per_expert)
+        # A window longer than the most rows per forward of any window need counts on past
+        # checkpoints that many forwards apart, and closes at the first whose rows make a decision
+        # (checkpoint_verdict). Before any window had a decision's rows, the most a forward can
+        # route stands in for the most counted.
+        self.most_rows = max(self.most_rows, per_forward)
+        self.checkpoint = None
+        self.sampled |= counted + per_forward >= cfg.rows_per_expert * experts
+        most = self.most_rows if self.sampled else max(self.most_rows, self.largest_rows)
+        if per_forward < most:
+            every = window_forwards(most, experts, cfg.rows_per_expert)
+            if self.next_forwards > every:
+                self.checkpoint = (every, float(cfg.rows_per_expert * experts))
+
+    def decide(self, window: int, calls: int | None = None) -> LayoutUpdate:
+        """The decision of ``window``, which lasted ``calls`` (a checkpoint closed it), else the
+        forwards it was scheduled for."""
+        cfg = self.config
+        stats = self.stats
+        geometry = cfg.geometry
+        layers, slots = self.layout.shape
+        experts = geometry.num_experts
+        close = self.open_call + (self.forwards if calls is None else calls)
+        tail_at = layers * (experts + 2)
+        tail = {name: stats[:, tail_at + i] for i, name in enumerate(_SCALAR_FIELDS)}
+        self._record_timings(tail, window)
         update = LayoutUpdate(window, timing_values=self.timing_values())
         self.awaiting_copy[window] = (close, None, None, 0)  # until the window gives a decision
+        checked = self.check
         if self.verdict(tail, update) == "rollback":  # timed from this close, a checkpoint's too
             return update
         forwards = stats[:, layers * experts : layers * (experts + 1)].astype(np.float64)
@@ -558,25 +600,8 @@ class _Decider:
         rows = (routed / forwards[:, :, None]).sum(0)
         per_forward = float(rows.sum(1).mean())
         counted = float(routed.sum((0, 2)).mean())
-        sizing = self.next_forwards is None and counted < self.config.rows_per_expert * experts
-        if per_forward > 0.0:
-            self.next_forwards = window_forwards(per_forward, experts, self.config.rows_per_expert)
-            # A window lasts the forwards these rows per forward need, at a call fixed when it
-            # opens: one sized on the tail of a draining batch would last hundreds of forwards,
-            # all of a batch that fills again, without a decision. So a window longer than the
-            # most rows per forward of any window need counts on past checkpoints that many
-            # forwards apart, and closes at the first whose rows make a decision
-            # (checkpoint_verdict). At a steady batch none closes it: its decision is this one's.
-            # Before any window had a decision's rows, the first rows (a server's first requests) are
-            # no measure of its batch: the most a forward can route stands in for the most counted.
-            self.most_rows = max(self.most_rows, per_forward)
-            self.checkpoint = None
-            self.sampled |= counted + per_forward >= cfg.rows_per_expert * experts
-            most = self.most_rows if self.sampled else max(self.most_rows, self.largest_rows)
-            if per_forward < most:  # else no window needs fewer forwards than this one
-                every = window_forwards(most, experts, cfg.rows_per_expert)
-                if self.next_forwards > every:
-                    self.checkpoint = (every, float(cfg.rows_per_expert * experts))
+        sizing = self.next_forwards is None and counted < cfg.rows_per_expert * experts
+        self._size_next_window(per_forward, counted)
         gpu_rows = slot_rows(rows, self.layout, self.shares).reshape(layers, geometry.ep_size, -1)
         gpu_rows = gpu_rows.sum(2)
         busy = gpu_rows.mean(1) > 0.0
@@ -585,7 +610,10 @@ class _Decider:
         if sizing:
             update.reason = "sizing"
             return update
-        total = {name: float(values.astype(np.float64).sum()) for name, values in tail.items()}
+        total = {
+            name: float(tail[name].astype(np.float64).sum())
+            for name in ("remaining", "requests", "accepted")
+        }
         steps_left = None
         if min(total["accepted"], total["requests"]) > 0:
             per_step = total["accepted"] / total["requests"]  # tokens a request accepts per step
@@ -605,39 +633,15 @@ class _Decider:
         codes = stats[:, layers * (experts + 1) : layers * (experts + 2)]
         applied_window = window_of(codes, window).min(0)
         planned = np.flatnonzero(self.committed <= applied_window)
-        # The busiest rank's rows per forward size the CUDA graph bucket the steps pad to, on
-        # average. The launches the ranks recorded give the buckets the counted forwards ran in,
-        # which an average misses when the busiest rank changes from forward to forward: the window
-        # is priced at their bucket, and decides nothing past the largest calibrated bucket (a
-        # forward of more launches than one) or when they ran in different buckets. With the
-        # kernels of the buckets known, a bucket prices only launches of its own kernel: an eager
-        # forward between two calibrated buckets launches the kernel of its own rows, which may be
-        # the smaller bucket's or one no bucket was calibrated on (no model there).
-        bucket_rows = float((routed.sum(2) / forwards).mean(1).max())
-        launched = tail["launch_rows_max"] > 0.0
-        if launched.any():
-            sizes = [size for size, *_ in cfg.model.scales]
-            fewest = float(tail["launch_rows_min"][launched].min())
-            bucket_rows = float(tail["launch_rows_max"][launched].max())
-            if sizes and bucket_rows > sizes[-1]:
-                update.reason = "beyond_calibration"
-                return update
-            if cfg.model.launch_rows:
-                index = cfg.model.launch_bucket(bucket_rows)
-                if index is None:
-                    update.reason = "untrusted_calibration"
-                    return update
-                if cfg.model.launch_bucket(fewest) != index:
-                    update.reason = "mixed_buckets"
-                    return update
-                bucket_rows = sizes[index]  # the rows of the bucket that prices them
-            elif bisect_left(sizes, fewest) != bisect_left(sizes, bucket_rows):
-                update.reason = "mixed_buckets"
-                return update
-        model = cfg.model.at(bucket_rows)
-        if not model.trusted:  # a bucket without a calibrated model: no decision, the layouts stay
-            update.reason = "untrusted_calibration"
+        fallback_rows = float((routed.sum(2) / forwards).mean(1).max())
+        launches, launch_bounds = _extract_window_launches(
+            stats, tail, tail_at + len(_SCALAR_FIELDS)
+        )
+        pricing = price_window_launches(launches, launch_bounds, fallback_rows, cfg.model)
+        if pricing.reason is not None:
+            update.reason = pricing.reason
             return update
+        model, buckets = pricing.model, pricing.buckets
         self.evaluations.model = model
         # A decision takes rows_per_expert rows of every expert, to the forward the window was sized in. A
         # window short of them is no sample: it installs and refreshes nothing and is not kept, and it only
@@ -668,28 +672,31 @@ class _Decider:
         refresh = np.full(len(planned), True)
         for load in (rows[planned], previous_load):
             old = (load, installed, self.shares[planned])
-            refresh &= evaluate_gains(*old, installed, resolved, model, geometry) > 0.0
+            refresh &= evaluate_window_gains(*old, installed, resolved, buckets, geometry) > 0.0
         if back_to is not None:  # nor where they lose on the full batch, which comes back on them
             full = (back_to[0][planned], installed, self.shares[planned])
             refresh &= evaluate_gains(*full, installed, resolved, back_to[1], geometry) >= 0.0
         current = (rows[planned], installed, np.where(refresh[:, None], resolved, old[2]))
-        gains = evaluate_gains(*current, new_layout, new_shares, model, geometry)
+        gains = evaluate_window_gains(*current, new_layout, new_shares, buckets, geometry)
         # A layer's copy: its busiest receiving GPU's replicas times the lower median copy time per
         # replica over every timed copy, the start-up one included (one slow copy prices nothing out).
         fresh = (new_layout >= 0) & (new_layout != installed)
         copied = fresh.reshape(-1, geometry.ep_size, geometry.local_slots).sum(2)
         per_replica = self.copy_samples.lower_median()
-        # The home layout is a candidate too: retiring the replicas copies nothing, so the plan stays
-        # only where it gains more than the home layout, net of a layer's copy over the steps left.
+        # The home layout is a candidate too: retiring the replicas copies nothing, while a fresh-slot
+        # copy waits the copy apply lag before taking effect.
         home_shares = (home >= 0).astype(np.float64)
-        home_gains = evaluate_gains(*current, home, home_shares, model, geometry)
+        home_gains = evaluate_window_gains(*current, home, home_shares, buckets, geometry)
         left, copy = steps_left or 0.0, (per_replica or 0.0) * copied.max(1, initial=0)
-        to_home = (home_gains > 0.0) & (home_gains * left >= gains * left - copy)
+        copy_lag = self.copy_lags.lower_median() or 0.0
+        copy_left = max(0.0, left - copy_lag)
+        plan_left = np.where(copied.max(1, initial=0) > 0, copy_left, left)
+        to_home = (home_gains > 0.0) & (home_gains * left >= gains * plan_left - copy)
         # Both candidates must also gain on that window, and the plan beat the home layout there.
         earlier = (previous_load, *current[1:])
-        plan_gains = evaluate_gains(*earlier, new_layout, new_shares, model, geometry)
-        back_gains = evaluate_gains(*earlier, home, home_shares, model, geometry)
-        to_home |= (home_gains > 0.0) & (back_gains * left >= plan_gains * left - copy)
+        plan_gains = evaluate_window_gains(*earlier, new_layout, new_shares, buckets, geometry)
+        back_gains = evaluate_window_gains(*earlier, home, home_shares, buckets, geometry)
+        to_home |= (home_gains > 0.0) & (back_gains * left >= plan_gains * plan_left - copy)
         home_now = home_gains  # read only when short, which sets it to a copy below
         if short:  # its own rows only: the last sample is of another batch
             to_home, home_now = home_gains > 0.0, home_gains.copy()
@@ -699,28 +706,28 @@ class _Decider:
         new_layout[to_home], new_shares[to_home] = home[to_home], home_shares[to_home]
         gains[to_home] = home_gains[to_home]
         # A change of a kind rolled back at this bucket must gain more than that one missed by.
-        sizes = [size for size, *_ in cfg.model.scales]
-        bucket = min(bisect_left(sizes, bucket_rows), max(len(sizes) - 1, 0))  # TimeModel.at's
-        gains -= self.penalty(bucket, new_layout, installed)
+        bucket = pricing.primary_bucket
+        gains -= self.weighted_penalty(buckets, new_layout, installed)
         gain = dict(zip(planned.tolist(), gains.tolist()))
         # Retiring a layer that the full batch gains on must repay getting it back: the copy of its
         # replicas (its busiest GPU's, priced as an install's) plus that gain until an update applies.
         # The retirement is credited over the steps left, capped at how long the batch has drained so
         # far, since when the full batch returns is unknown (rent-to-buy).
+        lag = self.apply_lags.lower_median()
         back, span = np.zeros(len(planned)), left
         if back_to is not None:
             full = (back_to[0][planned], home, home_shares)
             kept = evaluate_gains(*full, *current[1:], back_to[1], geometry)
             held = (installed >= 0) & (installed != home)
             held = held.reshape(-1, geometry.ep_size, geometry.local_slots).sum(2)
-            lag = self.apply_lags.lower_median() or 0.0
-            back = (per_replica or 0.0) * held.max(1, initial=0) + kept * lag
+            back = (per_replica or 0.0) * held.max(1, initial=0) + kept * (lag or 0.0)
             back, span = np.where(kept > 0.0, back, 0.0), min(left, close - self.full_close)
         back = dict(zip(planned.tolist(), back.tolist()))
         retire = [
             layer for layer in planned[to_home].tolist() if gain.pop(layer) * span > back[layer]
         ]
-        chosen = choose_layers_to_install(gain, steps_left, dict(zip(planned.tolist(), copy)))
+        copy_steps = None if steps_left is None else copy_left
+        chosen = choose_layers_to_install(gain, copy_steps, dict(zip(planned.tolist(), copy)))
         if per_replica is None:
             # No copy has been timed yet: install the best layer alone to time one.
             chosen = chosen[:1]
@@ -729,7 +736,6 @@ class _Decider:
             chosen, refresh = retire if total["requests"] <= before else [], np.zeros_like(refresh)
         # A shrinking batch whose requests have no more steps left than an update takes to apply
         # ends before this one would: no change gains on the steps it was priced on.
-        lag = self.apply_lags.lower_median()
         if total["requests"] < before and lag is not None and (steps_left or 0.0) <= lag:
             chosen, refresh = [], np.zeros_like(refresh)
         growth = self.evaluations.read_cost(
@@ -737,6 +743,7 @@ class _Decider:
         )
         if not short:
             self.kept.append((window, rows, requests))
+            self.decay_penalties(checked, update.step_check)
         before = self.layout.copy(), self.shares.copy()
         moved, received = [], np.zeros(geometry.ep_size)
         for i, layer in enumerate(planned.tolist()):
@@ -775,6 +782,40 @@ class _Decider:
         copies = ((layouts >= 0) & (layouts != installed)).any(1)
         install = self.penalties.get((bucket, "install"), 0.0)
         return np.where(copies, install, self.penalties.get((bucket, "retire"), 0.0) * changes)
+
+    def weighted_penalty(
+        self,
+        buckets: Sequence[tuple[int, TimeModel, float]],
+        layouts: np.ndarray,
+        installed: np.ndarray,
+    ) -> np.ndarray:
+        if len(buckets) == 1:
+            return self.penalty(buckets[0][0], layouts, installed)
+        if not self.penalties:
+            return np.zeros(len(layouts))
+        total = np.zeros(len(layouts))
+        for bucket, _, weight in buckets:
+            total += weight * self.penalty(bucket, layouts, installed)
+        return total
+
+    def decay_penalties(
+        self, checked: _Check | None = None, step_check: tuple[str, float, float] | None = None
+    ) -> None:
+        """Halve penalties per full sample window without a new miss, dropping negligible ones."""
+        if not self.penalties:
+            return
+        keep = (
+            checked.kinds
+            if checked is not None and step_check is not None and step_check[0] == "kept_short"
+            else ()
+        )
+        for kind in list(self.penalties):
+            if kind not in keep:
+                value = 0.5 * self.penalties[kind]
+                if value < 1e-4:
+                    self.penalties.pop(kind)
+                else:
+                    self.penalties[kind] = value
 
     def watch(self, update: LayoutUpdate, before: tuple, bucket: int) -> None:
         """Check the steps after ``update`` applies against those before it, or before the first
@@ -821,7 +862,11 @@ class _Decider:
         baseline, not its steps, would decide), or with no more steps to compare, it ends
         (``kept``)."""
         check, z = self.check, self.config.step_z
-        steps = {name: tail[name].astype(np.float64) for name in FIELDS if name.startswith("step_")}
+        steps = {
+            name: tail[name].astype(np.float64)
+            for name in _SCALAR_FIELDS
+            if name.startswith("step_")
+        }
         if check is None or not (steps["step_epoch"] == self.tables_window).all():
             return None  # no check, or the latest tables did not apply on every rank yet
         compared, n_base, n_post = (
@@ -868,8 +913,11 @@ class _Decider:
 
     def price(self, check: _Check, miss: float) -> None:
         """Later changes of ``check``'s kinds must gain ``miss`` ms per step, over its layers,
-        beyond their prediction."""
+        beyond their prediction, capped at twice their mean predicted gain per layer so a host
+        stall cannot lock later windows out."""
         miss /= len(check.restore)
+        if check.gain_ms > 0.0:
+            miss = min(miss, 2.0 * check.gain_ms / len(check.restore))
         for kind in check.kinds:
             self.penalties[kind] = max(self.penalties.get(kind, 0.0), miss)
 
@@ -921,7 +969,8 @@ class DecisionProcess:
     ``tensorrt_llm``, and loads the torch op libraries this process loaded.
     """
 
-    def __init__(self, config: DecisionConfig) -> None:
+    def __init__(self, config: DecisionConfig, ask_timeout_s: float = DECISION_TIMEOUT_S) -> None:
+        self.ask_timeout_s = float(ask_timeout_s)
         size = window_stats_size(len(config.home_layouts), config.geometry.num_experts)
         nbytes = config.geometry.ep_size * size * 4
         fd = os.memfd_create("adaptive-eplb-windows")
@@ -959,25 +1008,39 @@ class DecisionProcess:
             os.close(fd)
 
     def ask(self, message: tuple) -> tuple:
-        """Send ``message`` and wait for the answer; ``RuntimeError`` once the process failed or exited."""
-        self._conn.send(message)
+        """Send ``message`` and wait up to ``ask_timeout_s`` for the answer."""
         try:
+            self._conn.send(message)
+            deadline = time.monotonic() + self.ask_timeout_s
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    self.close()
+                    raise RuntimeError(
+                        f"adaptive EPLB decision process timed out after {self.ask_timeout_s:g}s"
+                    )
+                if self._conn.poll(min(GATHER_SLICE_S, remaining)):
+                    break
             message = self._conn.recv()
-        except EOFError:
-            raise RuntimeError(f"adaptive EPLB decision process exited ({self.process.poll()})")
+        except (EOFError, OSError):
+            raise RuntimeError(
+                f"adaptive EPLB decision process exited ({self.process.poll()})"
+            ) from None
         if message[0] == "error":
             raise RuntimeError(f"adaptive EPLB decision process failed:\n{message[1]}")
         return message
 
     def close(self) -> None:
         """Close the pipe and end the process, killing it if it does not exit in time."""
-        self._conn.close()
-        self.process.terminate()
-        try:
-            self.process.wait(timeout=CLOSE_WAIT_S)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
+        if self._conn is not None:
+            self._conn.close()
+        if self.process is not None and self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=CLOSE_WAIT_S)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
 
 
 def _caused_by(error: BaseException) -> str:
@@ -1026,6 +1089,10 @@ class _WorkerThread(threading.Thread):
         for job in iter(self.jobs.get, None):
             try:
                 result = job()
+            except GatherStopped:
+                job = None
+                self.jobs.task_done()
+                return
             except BaseException as exc:  # raised on the main thread
                 job = None  # its traceback keeps no job, nor the requests a job reads
                 self.failure = exc
@@ -1087,11 +1154,6 @@ class AdaptiveRuntime:
         self.decision = decision
         self.gather = gather
         self.leave = threading.Event()
-        self.gathers_posted = self._gathers_run = 0  # all-gathers posted to / completed by worker
-        # The all-gathers left pending in the group (LeftAllGather): a close is complete once they end.
-        self._left: list = []
-        # What a close whose worker outlived it still owes its peers (gathers, owed records), or None.
-        self._unpadded: tuple[int, list[tuple[int, str]]] | None = None
         self._closed = False
         self.call = -1
         self.window = 0
@@ -1109,11 +1171,6 @@ class AdaptiveRuntime:
         self.checking = False
         self.checkpoints = 0
         self._previous: tuple[np.ndarray, np.ndarray] | None = None
-        # (index, kind) of the all-gathers the main thread posted that the worker had not completed
-        # at the latest post, kind "stats" or "row" (a ROW or a CHECK); and the statistics
-        # all-gather a checkpoint's worker reserved for its decision: what shutdown pads them by.
-        self._owed: deque[tuple[int, str]] = deque()
-        self._reserved: tuple[int, str] | None = None
         self.applied_window = np.full(len(layers), -1.0)
         self.wants_request_progress = False
         self._progress: tuple[int, GenerationProgress] | None = None
@@ -1157,11 +1214,11 @@ class AdaptiveRuntime:
         # The steps' wall times, which check the layouts' changes, and the requests of this step.
         self.steps = StepTimes()
         self._step_key: int | None = None
-        # This call's launch rows (observe_launch), and the fewest and most of the forwards counted
-        # since the window opened and since its latest checkpoint.
+        # This call's launch rows (observe_launch), and the launch-row forward counts since the
+        # window opened and since its latest checkpoint.
         self._launch: float | None = None
-        self._window_launch = [math.inf, 0.0]
-        self._recent_launch = [math.inf, 0.0]
+        self._window_launch: dict[float, int] = {}
+        self._recent_launch: dict[float, int] = {}
         # Last, so a construction that fails leaves no thread or exit hook behind. Closed before
         # the interpreter finalizes even without a shutdown: a daemon worker that returns from a
         # collective while the interpreter finalizes ends inside the C++ call, and that aborts the
@@ -1169,121 +1226,40 @@ class AdaptiveRuntime:
         self.worker = _WorkerThread()
         atexit.register(self.close)
 
-    def close(self, gathers: int = 0, owed: Sequence[tuple[int, str]] = ()) -> bool:
-        """End the worker thread after its jobs, then the decision process, from the balancer's
-        shutdown or at interpreter exit; whether the worker ended. ``gathers`` and ``owed`` are the
-        most all-gathers any EP rank owes and the ``(index, kind)`` records of every rank's
-        (:meth:`owed_gathers`). A worker alive after both joins, or an all-gather it left that is
-        still pending in the group, leaves it incomplete (False): the runtime keeps what it holds, the
-        group included, and a later close (``leave`` set) only joins and waits for them again."""
+    def close(self) -> bool:
+        """Stop the worker thread and the decision process, cooperatively cancelling any waiting
+        statistics gather. Returns ``False`` while the worker thread or an interrupted gloo
+        all-gather is still running, keeping the runtime and its process group alive for a retry."""
         from tensorrt_llm.logger import logger
 
-        if not self._closed and self.leave.is_set():
-            self.worker.join(timeout=CLOSE_WAIT_S)
-            if not self.worker.is_alive() and self._unpadded is not None:
-                count, records = self._unpadded  # the zeros its first close could not send yet
-                self._pad(count, records, logger)
-            if not self.worker.is_alive():
-                self._left_pending(CLOSE_WAIT_S)
-        elif not self._closed:
-            self._close(gathers, owed, logger)
-        if not self._closed and self.worker.is_alive():
-            logger.warning("adaptive EPLB: the worker thread did not end at its close")
-            return False
-        if not self._closed and self._left:
-            logger.warning(
-                "adaptive EPLB: an all-gather of its statistics group is still pending at its close "
-                "(no peer posted it); the group must stay until it ends"
-            )
-            return False
-        if not self._closed:
-            self._closed = True
-            atexit.unregister(self.close)
-        return True
-
-    def _close(self, gathers, owed, logger) -> None:
+        if self._closed:
+            return True
         try:
+            self.leave.set()
+            cancel = getattr(self.gather, "cancel", None)
+            if cancel is not None:
+                cancel()
             self.worker.jobs.put(None)
+            self.decision.close()
             self.worker.join(timeout=CLOSE_WAIT_S)
-            if self.worker.is_alive():
-                self.leave.set()  # an all-gather leaves, and closing the decision process ends
-                self.decision.close()  # a wait for its answer
-                self.worker.join(timeout=CLOSE_WAIT_S)
-            if self.worker.is_alive():  # it may still post: its zeros wait for a later close
-                self._unpadded = (gathers, list(owed))
-                return
-            self._pad(gathers, owed, logger)
-            # A peer's zeros complete what the worker left, after the peer's own join.
-            self._left_pending(PAD_WAIT_S)
         finally:
             self.decision.close()
-
-    def _pad(self, gathers, owed, logger) -> None:
-        """Zeros of its kind for every all-gather its stopped worker owes, its own and those only
-        peers posted: from the first it never posted (one it left is posted, and pending) to the
-        most any rank owes, whether the worker ended at the first join or once it left (a worker
-        that waited for its decision while a peer waits in the install's all-gather). One that fails
-        (no peer pads it within PAD_WAIT_S, or the group's connection closed) leaves the rest:
-        nothing waits for them on that group any more."""
-        self._unpadded = None
-        kinds = dict(self.owed_gathers()[1])
-        kinds.update(owed)
-        try:
-            for index in range(self._gathers_run, gathers):
-                if index not in kinds:  # no rank recorded it: no size to send
-                    raise RuntimeError(f"no EP rank recorded the kind of all-gather {index}")
-                send = (
-                    torch.zeros(len(ROW), dtype=torch.float64)
-                    if kinds[index] == "row"
-                    else torch.zeros_like(self._own_stats)
-                )
-                rows = [torch.empty_like(send) for _ in self._gathered]
-                try:
-                    self.gather(send, rows, _Deadline(threading.Event(), PAD_WAIT_S))
-                except LeftAllGather as left:  # its own timeout ends it in the group
-                    self._left.append(left.work)
-                    raise
-                self._gathers_run += 1
-        except Exception as error:  # noqa: BLE001 - shutdown goes on without the peers
-            logger.warning(f"adaptive EPLB: an all-gather of its close failed: {error!r}")
-
-    def _left_pending(self, seconds: float) -> bool:
-        """Wait up to ``seconds`` for the all-gathers left pending in the group to end; whether any
-        is still pending."""
-        until = time.monotonic() + seconds
-        while any(not work.is_completed() for work in self._left) and time.monotonic() < until:
-            time.sleep(0.01)
-        self._left = [work for work in self._left if not work.is_completed()]
-        return bool(self._left)
-
-    def owed_gathers(self) -> tuple[int, tuple[tuple[int, str], ...]]:
-        """What the balancer's shutdown vote carries: how many all-gathers this rank owes its EP
-        group (posted, or reserved by a checkpoint's worker for its decision) and the ``(index,
-        kind)`` of each its worker has not completed."""
-        done = self._gathers_run
-        owed = {index: kind for index, kind in list(self._owed) if index >= done}
-        reserved = self._reserved
-        if reserved is not None and reserved[0] >= done:
-            owed.setdefault(*reserved)
-        count = max([self.gathers_posted, *(index + 1 for index in owed)])
-        return count, tuple(sorted(owed.items()))
-
-    def _owe(self, kind: str) -> None:
-        """Main thread: record the kind of the all-gather just posted (``gathers_posted - 1``),
-        dropping the records of those the worker completed."""
-        owed = self._owed
-        owed.append((self.gathers_posted - 1, kind))
-        while owed and owed[0][0] < self._gathers_run:
-            owed.popleft()
+        if self.worker.is_alive():
+            logger.warning("adaptive EPLB: the worker thread did not end at its close")
+            return False
+        pending = getattr(self.gather, "pending_work", None)
+        if pending is not None and pending():
+            logger.warning(
+                "adaptive EPLB: an all-gather of its statistics group is still pending at its "
+                "close; the group must stay until it ends"
+            )
+            return False
+        self._closed = True
+        atexit.unregister(self.close)
+        return True
 
     def _gather(self, send: torch.Tensor, rows: list[torch.Tensor]) -> None:
-        try:
-            self.gather(send, rows, self.leave)
-        except LeftAllGather as left:  # posted and pending: its close waits for it, pads after it
-            self._left.append(left.work)
-            self._gathers_run += 1
-            raise
-        self._gathers_run += 1  # completed: a failed all-gather is one its close still owes
+        self.gather(send, rows, self.leave)
 
     def counters(self) -> dict[str, int | float]:
         """The windows closed, the installs applied (updates with new route tables), the layers they
@@ -1418,8 +1394,6 @@ class AdaptiveRuntime:
                 update = message[1]
                 if self.checking:  # a checkpoint's decision: the window closed at it
                     self._end_window()
-                    self.gathers_posted += 1  # the statistics all-gather of its decision
-                    self._owe("stats")
                 self._event(
                     "decision",
                     window=update.window,
@@ -1430,8 +1404,6 @@ class AdaptiveRuntime:
                 )
                 worker.post(lambda update=update: self._install(update))
                 self.steps.paused |= bool(update.moved)  # the copies' steps time nothing
-                self.gathers_posted += 1
-                self._owe("row")
         if self.pending_updates and self.pending_updates[0][0] <= call:
             self._apply_tables(call, self.pending_updates.popleft()[1])
         if self.close_at is None and self.open_at is not None and call >= self.open_at:
@@ -1458,7 +1430,7 @@ class AdaptiveRuntime:
             self.wants_request_progress = True
         if launch is not None and self.close_at is not None:  # this call's forward counts
             for seen in (self._window_launch, self._recent_launch):
-                seen[:] = min(seen[0], launch), max(seen[1], launch)
+                seen[launch] = seen.get(launch, 0) + 1
 
     def _event(self, event: str, **data: object) -> None:
         """Log an event of the windows, decisions and installs at debug level: its scalars and
@@ -1469,14 +1441,21 @@ class AdaptiveRuntime:
         logger.debug(f"adaptive EPLB {event}: {', '.join(f'{k}={v}' for k, v in shown.items())}")
 
     @staticmethod
-    def _launch_range(seen: list[float]) -> tuple[float, float]:
-        """``(fewest, most)`` launch rows of ``seen``, ``(0, 0)`` without any."""
-        return (seen[0], seen[1]) if seen[1] > 0.0 else (0.0, 0.0)
+    def _launch_range(seen: dict[float, int]) -> tuple[float, ...]:
+        """``(fewest, most, rows_0, count_0, ...)`` of ``seen``, ``(0, 0)`` without any."""
+        positive = [(r, c) for r, c in sorted(seen.items()) if r > 0.0 and c > 0]
+        if not positive:
+            return (0.0, 0.0)
+        bounds = (positive[0][0], positive[-1][0])
+        if len(positive) > LAUNCH_SLOTS:
+            return bounds
+        return (*bounds, *(float(x) for item in positive for x in item))
 
     def _open_window(self) -> None:
         """Zero the statistics and start counting."""
         self._storage.zero_()
-        self._window_launch[:] = self._recent_launch[:] = math.inf, 0.0
+        self._window_launch.clear()
+        self._recent_launch.clear()
         if self.on_window is not None:
             self.on_window(True)
 
@@ -1513,8 +1492,6 @@ class AdaptiveRuntime:
         launch = self._launch_range(self._window_launch)
         job = functools.partial(self._gather_window, totals, window, steps=steps, launch=launch)
         self.worker.post(job)
-        self.gathers_posted += 1
-        self._owe("stats")
 
     def _check_window(self, progress: tuple | None) -> None:
         """A checkpoint: copy the statistics as a close does but count on, and have the worker
@@ -1537,13 +1514,11 @@ class AdaptiveRuntime:
         steps = self.steps.summary()
         totals = self._progress_totals(progress)
         launch = (self._launch_range(self._window_launch), self._launch_range(self._recent_launch))
-        self._recent_launch[:] = math.inf, 0.0
+        self._recent_launch.clear()
         job = functools.partial(
             self._checkpoint, totals, window, calls, first, target, steps, launch
         )
         self.worker.post(job)  # a partial, as a close's
-        self.gathers_posted += 1
-        self._owe("row")
 
     def _end_window(self) -> None:
         """Close the open window at the checkpoint whose decision came in."""
@@ -1576,8 +1551,6 @@ class AdaptiveRuntime:
         gathered = torch.zeros(len(self._gathered), len(CHECK), dtype=torch.float64)
         self._gather(torch.tensor(own, dtype=torch.float64), list(gathered))
         verdict = checkpoint_verdict(gathered.numpy(), target)
-        if verdict is not None:  # every rank decides alike: each owes the statistics all-gather
-            self._reserved = (self._gathers_run, "stats")
         if self.log_decisions:
             from tensorrt_llm.logger import logger
 
@@ -1628,7 +1601,9 @@ class AdaptiveRuntime:
             stats_copy_ms = self._stats_copy_begin.elapsed_time(self._stats_copy_end)
             applied, *timing = self.last_applied
             epoch, *step_values = steps or (-1.0, 0.0, 0.0, 0, 0, 0, 0.0)
-            own[n * (experts + 2) :] = (
+            tail_at = n * (experts + 2)
+            own[tail_at:] = 0.0
+            values = (
                 *totals,
                 stats_copy_ms,
                 window_code(applied),
@@ -1637,6 +1612,7 @@ class AdaptiveRuntime:
                 *step_values,
                 *launch,
             )
+            own[tail_at : tail_at + len(values)] = values
         except Exception as exc:  # the peers wait in the all-gather: they learn of it there
             error = exc
             own[:] = 0.0

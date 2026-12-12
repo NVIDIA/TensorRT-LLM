@@ -1264,30 +1264,88 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 "hold the current plane addresses, so its planes can no longer move"
             )
 
+    @staticmethod
+    def _one_round_router_smem_bytes(ep_size: int, num_experts: int, num_slots: int) -> int:
+        table_bytes = pad_up(4 * (2 * num_experts + num_slots), 16)
+        return 4 * pad_up(ep_size, 4) + 12 * pad_up(num_slots // ep_size, 4) + 64 + table_bytes
+
+    def validate_adaptive_num_slots(self, num_slots: int) -> None:
+        """Refuse ``num_slots`` that exceed the MegaMoE dispatch routers' SMEM or grid bounds."""
+        ep_size, num_experts, slots = int(self.ep_size), int(self.num_experts), int(num_slots)
+        if ep_size <= 1 or not is_sm_100f(get_sm_version()):
+            return
+        local_slots = slots // ep_size
+        all_buckets = getattr(self, "_maxt_buckets", None) or getattr(
+            self, "_adaptive_router_buckets", ()
+        )
+        router_buckets = getattr(self, "_adaptive_router_buckets", None) or all_buckets
+        one_round_ok = (
+            16 <= ep_size <= 64
+            and bool(getattr(self, "apply_topk_in_fc1", True))
+            and getattr(self, "activation_type", None) is not ActivationType.SiTu
+        )
+        if one_round_ok and any(int(b) <= 256 for b in router_buckets):
+            smem_limit = 48 * 1024
+            smem_bytes = TrtllmCutedslMegaMoeNvfp4Impl._one_round_router_smem_bytes
+            max_local = max(
+                (
+                    m
+                    for m in range(1, 1025)
+                    if smem_bytes(ep_size, num_experts, m * ep_size) <= smem_limit
+                ),
+                default=0,
+            )
+            if slots > max_local * ep_size:
+                needed = smem_bytes(ep_size, num_experts, slots)
+                why = (
+                    f"local slots {local_slots} > 1024 (10-bit record limit)"
+                    if local_slots > 1024 and needed <= smem_limit
+                    else f"SMEM plan needs {needed} bytes > {smem_limit} bytes"
+                )
+                raise ValueError(
+                    f"adaptive EPLB num_slots={slots} ({local_slots} per rank) exceeds the "
+                    f"MegaMoE one-round router upper bound of {max_local * ep_size} "
+                    f"({max_local} per rank) for {num_experts} experts at ep_size={ep_size}: {why}"
+                )
+        if one_round_ok and all_buckets and all(int(b) <= 256 for b in all_buckets):
+            return
+        if slots > 16384:
+            raise ValueError(
+                f"adaptive EPLB num_slots={slots} exceeds the MegaMoE router global limit of 16384"
+            )
+        max_ctas = getattr(self, "_promised_launchable_sm_count", None)
+        if max_ctas is None:
+            try:
+                props = torch.cuda.get_device_properties(torch.cuda.current_device())
+                max_ctas = int(props.multi_processor_count)
+            except Exception:  # noqa: BLE001 - CPU-only probe without device properties
+                max_ctas = None
+        if max_ctas is not None and ceil_div(slots, 16) > max_ctas:
+            grid_cap = (16 * max_ctas // ep_size) * ep_size
+            raise ValueError(
+                f"adaptive EPLB num_slots={slots} needs {ceil_div(slots, 16)} router push CTAs, "
+                f"exceeding the plain router grid limit of {max_ctas} CTAs "
+                f"(at most {grid_cap} slots at ep_size={ep_size})"
+            )
+        helper_limit, helper_bytes = 227 * 1024, 80 + 4 * (ep_size + 2) * pad_up(slots, 4)
+        if helper_bytes > helper_limit:
+            smem_cap = (((helper_limit - 80) // (4 * (ep_size + 2)) // 4) * 4 // ep_size) * ep_size
+            raise ValueError(
+                f"adaptive EPLB num_slots={slots} exceeds the plain router helper SMEM limit "
+                f"of {smem_cap} slots at ep_size={ep_size} ({helper_bytes} > {helper_limit} bytes)"
+            )
+
     def decode_time_model(
         self, expert_bytes: int, rates: Tuple[float, float], *, tile_rows: int
     ) -> Dict[str, float]:
-        """Parameters of the decode kernels' time model at ``rates`` (``policy.TimeModel``).
+        """Parameters of the decode kernels' time model at ``rates`` (``policy.TimeModel``)."""
+        from ..adaptive_eplb.transport import AdaptiveEplbModule
 
-        A slot that receives rows streams its expert's ``expert_bytes`` once, at ``rates[0]``
-        bytes/s; a row costs its FC1 and FC2 FLOPs at ``rates[1]`` FLOP/s; every tile of
-        ``tile_rows`` rows (the token tile of the bucket's tactic, ``megamoe_token_tile_rows``) of a slot
-        beyond its first costs a tile of rows, and every such tile of the GPU's busiest slot half a
-        tile more, the serial tail of that slot. Only this structure is the backend's: the rates,
-        the scale and the read cost per slot come from a calibration on the GPU.
-        """
-        bandwidth, peak = rates
         inner = int(self.expand_intermediate_size_per_partition) + int(
             self.intermediate_size_per_partition
         )
-        row_us = 2.0 * self.hidden_size * inner / peak * 1e6
-        return dict(
-            per_active_slot_us=expert_bytes / bandwidth * 1e6,
-            per_extra_tile_us=tile_rows * row_us,
-            per_row_us=row_us,
-            hot_slot_extra_tile_us=tile_rows / 2 * row_us,
-            scale=1.0,
-            tile_rows=int(tile_rows),
+        return AdaptiveEplbModule.decode_time_model_from_geometry(
+            self.hidden_size, inner, expert_bytes, rates, tile_rows=tile_rows
         )
 
     def _decode_tactic(self, tokens: int) -> Optional[Tuple]:
@@ -1329,13 +1387,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         op.record_megamoe_launched_tactics(on)
 
     def decode_calibration_identity(self, tokens: List[int]) -> Dict[str, object]:
-        """What a calibration of :meth:`decode_time_model` holds for: the kernels' geometry and
-        combine format, and per decode step of each of ``tokens`` tokens per GPU its launch bucket,
-        its tactic (:meth:`_decode_tactic`; ``autotune`` while unresolved) and that tactic's token
-        tile rows (``megamoe_token_tile_rows``: the MMA tile's N times the cluster's N; None while
-        unresolved), and the launch buckets of the ladder (``launch_ladder``), which tell the kernel
-        of a launch of any size. A bucket of more tokens than the largest launch takes runs in no
-        single launch: it has none of them."""
+        """Calibration identity of :meth:`decode_time_model`: geometry, combine format, per-bucket
+        launch bucket / tactic / token tile rows, and ``launch_ladder``."""
         from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
 
         tactics, buckets, tiles = {}, {}, {}
@@ -1384,52 +1437,48 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
     def time_decode_steps(
         self, tokens: int, steps: List[Callable[[], torch.Tensor]], *, warmup: int, iters: int
     ) -> Tuple[List[float], float]:
-        """Microseconds per launch of a decode step of ``tokens`` tokens per GPU, per step of
-        ``steps``, and the host microseconds one launch takes to enqueue. Collective over EP.
-
-        A step returns the slot ids (``[tokens, top_k]``) of its launch once the bucket hint is set,
-        as forced routes or through a route op writing :meth:`route_staging`. Each step's launches
-        (hint, routes, ``quantize_input``, ``run_moe`` on a fixed activation) run eagerly: a device
-        sleep covering their enqueue, ``warmup`` launches, then ``iters`` launches between two
-        events. They read the weights and write only this layer's staging and workspaces, which every
-        forward rewrites; the caller times every rank in the same order.
-        """
+        """Microseconds per decode launch of ``tokens`` tokens per GPU, and host enqueue us."""
         time_steps = self.prepare_time_decode_steps(tokens, self.max_sm_clock_mhz())
         return time_steps(steps, warmup=warmup, iters=iters)
 
     @staticmethod
     def max_sm_clock_mhz() -> int:
-        import pynvml
+        from ..adaptive_eplb.transport import AdaptiveEplbModule
 
-        pynvml.nvmlInit()
-        try:
-            handle = pynvml.nvmlDeviceGetHandleByUUID(get_device_uuid(torch.cuda.current_device()))
-            return pynvml.nvmlDeviceGetMaxClockInfo(handle, pynvml.NVML_CLOCK_SM)
-        finally:
-            pynvml.nvmlShutdown()
+        return AdaptiveEplbModule.max_sm_clock_mhz(get_device_uuid)
 
-    def prepare_time_decode_steps(self, tokens: int, sm_clock_mhz: int) -> Callable:
-        """Prepare one phase's seeded activation and scales without launching a collective, and
-        return its ``time_steps(steps, *, warmup, iters, agree=None, probes=None)``."""
-        device = torch.device("cuda", torch.cuda.current_device())
-        top_k = int(self.routing_method.experts_per_token)
-        generator = torch.Generator(device=device)
-        generator.manual_seed(int(self.ep_rank))
-        x = torch.randn((tokens, self.hidden_size), generator=generator, device=device)
-        x = x.to(torch.bfloat16)
-        scales = torch.full((tokens, top_k), 1.0 / top_k, dtype=torch.float32, device=device)
-        dtype = self.dtype or torch.bfloat16
+    def _make_calibration_stage(
+        self, num_tokens: int, x: torch.Tensor, scales: torch.Tensor, dtype: torch.dtype
+    ) -> tuple:
+        shared_out: Optional[torch.Tensor] = None
 
-        def launch(step: Callable[[], torch.Tensor], agree: Optional[Callable] = None) -> None:
-            self._calibration_launch(tokens, x, scales, dtype, step, agree)
-
-        @torch.inference_mode()
-        def time_steps(steps, *, warmup, iters, agree=None, probes=None):
-            return self._time_decode_launches(
-                launch, steps, warmup, iters, sm_clock_mhz, agree=agree, probes=probes
+        def stage_step(step: Callable[[], torch.Tensor]) -> Callable[[], None]:
+            nonlocal shared_out
+            self.set_adaptive_launch_tokens(num_tokens, output_dtype=dtype)
+            ids = step()
+            x_fp4, x_sf = self.quantize_input(x)
+            if self._shared_expert is not None and num_tokens > 0:
+                if shared_out is None:
+                    bucket = self._select_launch_max_tokens(num_tokens)
+                    bufs = self._acquire_buffers(
+                        top_k=ids.shape[-1],
+                        hidden=self.hidden_size,
+                        device=x.device,
+                        output_dtype=dtype,
+                        launch_max_T=bucket,
+                    )
+                    shared_out = self._shared_expert_output(num_tokens, bucket, bufs.combine_output)
+                self._prepared_shared_output = shared_out
+            context = MoERunContext(
+                token_selected_experts=ids,
+                token_final_scales=scales,
+                x=x_fp4,
+                x_sf=x_sf,
+                output_dtype=dtype,
             )
+            return lambda: self.run_moe(context)
 
-        return time_steps
+        return stage_step, self._drop_launch_preparation
 
     def _calibration_launch(
         self,
@@ -1440,102 +1489,34 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         step: Callable[[], torch.Tensor],
         agree: Optional[Callable] = None,
     ) -> None:
-        """One launch of a calibration step: its host part (bucket hint, the step's routes,
-        ``quantize_input``), then ``run_moe``. With ``agree``, every rank votes once per launch,
-        which raises on every rank if any rank failed: a host part's error instead of launching;
-        else at the launch's last host step before the enqueue (``megamoe_before_enqueue``: after the
-        staging, conversions and allocations of ``run_moe`` and the op's runner build and compile),
-        or a launch's error before it, after the launch. None enters the collective kernel alone. A
-        launch that raises drops what its host part left."""
-        try:
-            self.set_adaptive_launch_tokens(tokens, output_dtype=dtype)
-            failure = None
-            try:
-                ids = step()
-                x_fp4, x_sf = self.quantize_input(x)
-                if self._shared_expert is not None and tokens > 0:  # the fused launch's output
-                    bucket = self._select_launch_max_tokens(tokens)
-                    bufs = self._acquire_buffers(
-                        top_k=ids.shape[-1],
-                        hidden=self.hidden_size,
-                        device=x.device,
-                        output_dtype=dtype,
-                        launch_max_T=bucket,
-                    )
-                    self._prepared_shared_output = self._shared_expert_output(
-                        tokens, bucket, bufs.combine_output
-                    )
-            except Exception as error:  # noqa: BLE001 - voted when agree is given
-                failure = error
-            if failure is not None:
-                if agree is not None:
-                    agree(failure)
-                raise failure
-            context = MoERunContext(
-                token_selected_experts=ids,
-                token_final_scales=scales,
-                x=x_fp4,
-                x_sf=x_sf,
-                output_dtype=dtype,
-            )
-            if agree is None:
-                self.run_moe(context)
-                return
-            voted = []
+        from ..adaptive_eplb.transport import AdaptiveEplbModule
 
-            def vote(error):  # once per launch, on every rank
-                if not voted:
-                    voted.append(error)
-                    agree(error)
+        stage_step, on_error = self._make_calibration_stage(tokens, x, scales, dtype)
+        AdaptiveEplbModule.run_calibration_launch(
+            stage_step,
+            step,
+            agree,
+            on_error=on_error,
+            before_enqueue=megamoe_before_enqueue,
+        )
 
-            try:
-                with megamoe_before_enqueue(lambda: vote(None)):
-                    self.run_moe(context)
-            except Exception as error:  # noqa: BLE001 - a failure before the enqueue is voted
-                vote(error)
-                raise
-            vote(None)  # a launch that enqueued no kernel
-        except BaseException:
-            self._drop_launch_preparation()
-            raise
+    def prepare_time_decode_steps(self, tokens: int, sm_clock_mhz: int) -> Callable:
+        """Prepare one phase's seeded activation and scales without launching a collective, and
+        return its ``time_steps(steps, *, warmup, iters, agree=None, probes=None)``."""
+        from ..adaptive_eplb.transport import AdaptiveEplbModule
 
-    @staticmethod
-    def _time_decode_launches(
-        launch: Callable,
-        steps: List[Callable],
-        warmup: int,
-        iters: int,
-        sm_clock_mhz: int,
-        *,
-        agree: Optional[Callable] = None,
-        probes: Optional[List[Callable]] = None,
-    ) -> Tuple[List[float], float]:
-        # Untimed launches that build the bucket's staging before the host time is taken: the
-        # first step, or the caller's probes, each with its host part voted by ``agree``.
-        for step in probes or steps[:1]:
-            launch(step, agree)
-        torch.cuda.synchronize()
-        start = time.perf_counter()
-        for _ in range(warmup + iters):  # these and the timed launches vote too, outside the events
-            launch(steps[0], agree)
-        host_us = (time.perf_counter() - start) * 1e6 / (warmup + iters)
-        torch.cuda.synchronize()
-        # Twice the enqueue time at the highest clock: the launches queue up behind the sleep.
-        cycles = int(2 * host_us * (warmup + iters) * sm_clock_mhz)
-        events = []
-        for step in steps:
-            start_event = torch.cuda.Event(enable_timing=True)
-            end_event = torch.cuda.Event(enable_timing=True)
-            torch.cuda._sleep(cycles)
-            for _ in range(warmup):
-                launch(step, agree)
-            start_event.record()
-            for _ in range(iters):
-                launch(step, agree)
-            end_event.record()
-            events.append((start_event, end_event))
-        torch.cuda.synchronize()
-        return [a.elapsed_time(b) * 1e3 / iters for a, b in events], host_us
+        top_k = int(self.routing_method.experts_per_token)
+        dtype = self.dtype or torch.bfloat16
+        return AdaptiveEplbModule.make_decode_step_timer(
+            tokens,
+            sm_clock_mhz,
+            self.hidden_size,
+            top_k,
+            self.ep_rank,
+            lambda n, x, s: self._make_calibration_stage(n, x, s, dtype),
+            before_enqueue=megamoe_before_enqueue,
+            perf_counter=time.perf_counter,
+        )
 
     def _supports_load_balancer(self) -> bool:
         # Both static and dynamic EPLB are supported: the four MegaMoE-

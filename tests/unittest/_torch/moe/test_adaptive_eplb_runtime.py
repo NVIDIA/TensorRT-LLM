@@ -8,6 +8,7 @@ import functools
 import gc
 import os
 import resource
+import signal
 import statistics
 import subprocess
 import sys
@@ -115,7 +116,13 @@ class FakeGroup:
 
     def __init__(self) -> None:
         self.posts, self.waiting = {}, {}
+        self.stopped = False
         self.ready = threading.Condition()
+
+    def cancel(self) -> None:
+        with self.ready:
+            self.stopped = True
+            self.ready.notify_all()
 
     def gather(self, rank: int):
         counts = [0]
@@ -128,12 +135,22 @@ class FakeGroup:
                 posts[rank] = send.clone()
                 self.ready.notify_all()
                 self.waiting[rank] = (posts, len(rows))
-                self.ready.wait_for(lambda: len(posts) == len(rows), timeout=30)
+                self.ready.wait_for(
+                    lambda: len(posts) == len(rows)
+                    or self.stopped
+                    or (leave is not None and leave.is_set()),
+                    timeout=30,
+                )
                 del self.waiting[rank]
+                if len(posts) < len(rows) and (
+                    self.stopped or (leave is not None and leave.is_set())
+                ):
+                    raise rt.GatherStopped("statistics gather stopped")
                 assert len(posts) == len(rows), f"gather {key}: {sorted(posts)} posted"
                 for r, row in enumerate(rows):
                     row.copy_(posts[r])
 
+        start.cancel = self.cancel
         return start
 
 
@@ -245,27 +262,16 @@ def make_ranks(decisions, clock, copy_delays=(1, 1)):
 _OPEN_RANKS: list[list] = []
 
 
-def shutdown_vote(ranks) -> tuple:
-    """What every rank's close takes after the balancer's shutdown vote: the most all-gathers any
-    rank owes, and every rank's records of their kinds."""
-    votes = [runtime.owed_gathers() for runtime in ranks]
-    return max(count for count, _ in votes), [record for _, records in votes for record in records]
-
-
-# A close ends its worker within two waits of rt.CLOSE_WAIT_S and its owed all-gathers, each bounded
-# by FakeGroup's 30 s: a closer still running after this many seconds is stuck.
 CLOSE_DEADLINE_S = 180
 
 
 def close_ranks(ranks) -> None:
-    """Close every rank's runtime as the balancer's shutdown does: concurrently, each owing the
-    all-gathers every rank owes, so that every worker thread ends."""
-    owed = shutdown_vote(ranks)
+    """Close every rank's runtime concurrently, as the balancer's shutdown does."""
     raised = []
 
     def close(runtime) -> None:
         try:
-            runtime.close(*owed)
+            runtime.close()
         except BaseException as error:  # noqa: BLE001 - raised in the test's thread below
             raised.append(error)
 
@@ -289,10 +295,7 @@ def test_close_ranks_raises_what_a_close_raised():
         def __init__(self, fails: bool) -> None:
             self.fails, self.worker = fails, worker
 
-        def owed_gathers(self):
-            return 0, ()
-
-        def close(self, gathers, owed) -> None:
+        def close(self) -> None:
             if self.fails:
                 raise RuntimeError("the decision process did not close")
 
@@ -899,89 +902,11 @@ def test_shutdown_agrees_over_the_ep_group_then_stops_the_process_and_the_copies
     calls = []
     for peer_safe, done in ((False, False), (True, True)):
         balancer = manager()
-        balancer.runtime = SimpleNamespace(
-            owed_gathers=lambda: (3, ((2, "row"),)), close=lambda *owed: calls.append(owed)
-        )
+        balancer.runtime = SimpleNamespace(close=lambda: calls.append("close") or True)
         balancer.copy_stream = SimpleNamespace(synchronize=lambda: calls.append("stream"))
-        peer = (peer_safe, (4, ((2, "row"), (3, "stats"))))
-        balancer.transport = SimpleNamespace(allgather=lambda vote, p=peer: [vote, p])
+        balancer.transport = SimpleNamespace(allgather=lambda vote, p=peer_safe: [vote, p])
         assert balancer.shutdown() is done and balancer.is_shutdown is done
-    # The runtime closes owing the most all-gathers any rank owes, with every rank's records.
-    assert calls == [(4, [(2, "row"), (2, "row"), (3, "stats")]), "stream"]
-
-
-@pytest.mark.parametrize("rank_0_failed", [False, True], ids=["rank_0_stopped", "rank_0_failed"])
-@closes_runtimes
-def test_shutdown_completes_an_all_gather_that_only_some_ranks_posted(host_cuda, rank_0_failed):
-    """Shutdown completes the all-gather where rank 1 waits for stopped rank 0. A rank 0 whose
-    decision failed posts that all-gather too, with its failure, and both stop on it."""
-    clock = [0]
-    decisions = [FakeDecision(rank) for rank in range(R)]
-    if rank_0_failed:
-        decisions[0].script = {}.__getitem__  # the decision of window 0 fails
-    ranks = make_ranks(decisions, clock)
-    run(ranks, clock, 1)  # window 0 opens at call 0
-    for runtime in ranks:  # call 1 closes it and posts its all-gather
-        runtime.boundary()
-    deadline = time.monotonic() + 30
-    while not (ranks[1].worker.inbox and (ranks[0].worker.inbox or ranks[0].worker.failure)):
-        assert time.monotonic() < deadline, "window 0 was not decided"
-    if rank_0_failed:  # call 2: both post the install's all-gather, rank 0 with its failure
-        for runtime in ranks:
-            runtime.boundary()
-        while not all(runtime.worker.failure for runtime in ranks):
-            assert time.monotonic() < deadline, "the failed decision did not stop every rank"
-        for runtime in ranks:
-            assert "decision of window 0 failed on EP ranks [0]" in str(runtime.worker.failure)
-        votes = [(True, runtime.owed_gathers()) for runtime in ranks]
-        assert [vote[1] for vote in votes] == [(2, ())] * R  # nothing owed: both completed it
-    else:
-        ranks[1].boundary()  # call 2: rank 1 posts the install's
-        votes = [(True, runtime.owed_gathers()) for runtime in ranks]  # 1 and 2 posted
-        assert [vote[1][0] for vote in votes] == [1, 2] and votes[1][1][1] == ((1, "row"),)
-    for rank, runtime in enumerate(ranks):
-        balancer = manager()
-        balancer.runtime, balancer.copy_stream = runtime, SimpleNamespace(synchronize=lambda: None)
-
-        def allgather(vote, r=rank):  # this rank's own vote among the others'
-            return votes[:r] + [vote] + votes[r + 1 :]
-
-        balancer.transport = SimpleNamespace(allgather=allgather)
-        assert balancer.shutdown() is True and not runtime.worker.is_alive()
-    if not rank_0_failed:
-        assert ranks[1].worker.failure is None and ranks[1].worker.inbox[-1][0] == "copied"
-
-
-def empty_update(window: int) -> rt.LayoutUpdate:
-    """A scripted decision that changes nothing."""
-    update = rt.LayoutUpdate(window)
-    update.digest = update.fingerprint()
-    return update
-
-
-class CheckpointDecision(FakeDecision):
-    """Scripted decisions that change nothing, each scheduling a window with checkpoints every
-    ``every`` forwards that close it at ``target`` rows."""
-
-    def __init__(self, rank: int, every: int = 2, target: float = 1e9) -> None:
-        super().__init__(rank, script=empty_update)
-        self.checkpoints = (every, target)
-
-    def ask(self, message):
-        answer = super().ask(message)
-        return answer + (self.checkpoints,) if answer[0] == "schedule" else answer
-
-
-def record_sends(runtime) -> list:
-    """What ``runtime`` sends in its all-gathers from now on (its worker idle or ended: its close's)."""
-    sent, gather = [], runtime.gather
-
-    def recording(send, rows, leave=None) -> None:
-        sent.append(send.clone())
-        gather(send, rows, leave)
-
-    runtime.gather = recording
-    return sent
+    assert calls == ["close", "stream"]
 
 
 def wait_for(condition, what: str) -> None:
@@ -989,63 +914,6 @@ def wait_for(condition, what: str) -> None:
     while not condition():
         assert time.monotonic() < deadline, what
         time.sleep(0.001)
-
-
-# Window 0 opens at call 0 and closes at call 1; its empty update settles on the workers and
-# schedules window 1 at call 7 (copied at call 2, apply call 3, open_after 4), whose checkpoints
-# every 2 forwards come at calls 9, 11, ...
-FIRST_CHECKPOINT = 9
-
-
-@closes_runtimes
-def test_shutdown_pads_a_second_check_only_a_peer_posted_with_a_check_row(host_cuda):
-    """After a carry, only rank 1 runs the call of the window's second checkpoint, and waits in its
-    CHECK all-gather. At shutdown rank 0 completes it with four float64 zeros (its kind, from rank
-    1's records in the vote), not with a window's statistics: there is no guessing by parity."""
-    clock = [0]
-    ranks = make_ranks([CheckpointDecision(rank) for rank in range(R)], clock)
-    run(ranks, clock, FIRST_CHECKPOINT + 2)  # the first checkpoint carries on; call 11 is due
-    assert all(runtime.next_checkpoint == FIRST_CHECKPOINT + 2 for runtime in ranks)
-    ranks[1].boundary()  # rank 1's second checkpoint
-    wait_for(lambda: ranks[1].waiting(), "rank 1 is not in its CHECK all-gather")
-    assert [runtime.owed_gathers() for runtime in ranks] == [(3, ()), (4, ((3, "row"),))]
-    sent = record_sends(ranks[0])
-    close_ranks(ranks)
-    assert ranks[1].worker.failure is None and ranks[1].worker.inbox[-1] == ("carry", 1)
-    assert len(sent) == 1 and sent[0].dtype == torch.float64 and sent[0].tolist() == [0.0] * 4
-
-
-@closes_runtimes
-def test_a_checkpoint_that_decides_owes_its_statistics_all_gather_at_shutdown(
-    host_cuda, monkeypatch
-):
-    """A checkpoint's verdict decides on every rank; rank 0's worker ends before the statistics
-    all-gather of the decision, rank 1's waits in it, and neither main thread has the decision.
-    The worker's reservation of that all-gather is in the shutdown vote: rank 0 completes it with
-    a window's statistics of zeros, and rank 1 gets its decision and ends."""
-    monkeypatch.setattr(rt, "CLOSE_WAIT_S", 2.0)
-    clock = [0]
-    ranks = make_ranks([CheckpointDecision(rank, target=1.0) for rank in range(R)], clock)
-    run(ranks, clock, FIRST_CHECKPOINT)
-    for runtime in ranks:
-        set_statistics(runtime, np.ones((L, E), dtype=np.float32), 1)
-
-    def gather_window(*args, **kwargs):
-        raise RuntimeError("the worker ended before the statistics all-gather")
-
-    ranks[0]._gather_window = gather_window
-    for runtime in ranks:  # the checkpoint call
-        runtime.add_request_progress(*executor_progress([]))
-        runtime.boundary()
-    wait_for(lambda: not ranks[0].worker.is_alive(), "rank 0's worker did not end")
-    wait_for(lambda: ranks[1].waiting(), "rank 1 is not in the statistics all-gather")
-    assert [runtime.owed_gathers() for runtime in ranks] == [(4, ((3, "stats"),))] * 2
-    sends = record_sends(ranks[0])
-    close_ranks(ranks)
-    assert ranks[1].worker.failure is None and ranks[1].worker.inbox[-1][0] == "update"
-    (sent,) = sends
-    assert sent.dtype == torch.float32 and sent.shape == ranks[0]._own_stats.shape
-    assert not sent.any()
 
 
 @closes_runtimes
@@ -1268,8 +1136,14 @@ from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.policy import ExpertGeometr
 rank, store, timeout_s = int(sys.argv[1]), sys.argv[2], float(sys.argv[3])
 torch.cuda.Event = lambda **kwargs: SimpleNamespace(
     record=lambda stream=None: None, query=lambda: True, synchronize=lambda: None, elapsed_time=lambda end: 0.0)
-dist.init_process_group("gloo", store=dist.FileStore(store, 2), rank=rank, world_size=2)
+file_store = dist.FileStore(store, 2)
+dist.init_process_group("gloo", store=file_store, rank=rank, world_size=2)
 group = dist.new_group([0, 1], backend="gloo", timeout=timedelta(seconds=timeout_s))
+if rank == 0:
+    stats_store = dist.TCPStore("127.0.0.1", 0, 2, is_master=True, wait_for_workers=False)
+    file_store.set("stats_port", str(stats_store.port))
+else:
+    stats_store = dist.TCPStore("127.0.0.1", int(file_store.get("stats_port")), 2, is_master=False)
 experts, layers, table = 8, 2, 2 * (8 + 12)
 home = ExpertGeometry(experts, 12, 2).home_layout().tolist()
 buffers = statistics_buffers(layers, experts, "cpu")
@@ -1293,7 +1167,7 @@ class Decision:  # rank 0's decision of window 0 fails; rank 1's publishes a tab
 
 
 decision = Decision()
-runtime = rt.AdaptiveRuntime(handles, None, None, decision, ep_gather(group), "cpu",
+runtime = rt.AdaptiveRuntime(handles, None, None, decision, ep_gather(group, stats_store, 2), "cpu",
                              torch.zeros(layers, table, dtype=torch.int32), buffers)
 runtime.boundary()  # window 0 opens
 runtime.boundary()  # it closes: both ranks all-gather its statistics
@@ -1306,11 +1180,9 @@ while runtime.worker.failure is None:
     assert time.monotonic() < deadline
     time.sleep(0.01)
 runtime.boundary()  # the main thread stops on it
-votes = [None, None]
-dist.all_gather_object(votes, runtime.owed_gathers())  # balancer.shutdown's vote
 error = None
 try:
-    runtime.close(max(v[0] for v in votes), [x for v in votes for x in v[1]])
+    assert runtime.close() is True
 except Exception as exc:
     error = type(exc).__name__
 print("failure", runtime.worker.failure, flush=True)
@@ -1339,13 +1211,15 @@ def test_a_failed_decision_stops_every_rank_in_the_installs_all_gather(tmp_path)
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
+                    start_new_session=True,
                 )
             )
         outputs = [rank.communicate(timeout=120) for rank in ranks]
-    finally:  # a launch failure or a timeout kills and reaps the ranks started
+    finally:  # kill and reap the process group of each rank
         for process in ranks:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
             if process.poll() is None:
-                process.kill()
                 process.communicate()
     for rank, (out, err) in enumerate(outputs):
         # Both stopped on rank 0's failed decision; no error, the decision process closed, and the
@@ -1357,7 +1231,7 @@ def test_a_failed_decision_stops_every_rank_in_the_installs_all_gather(tmp_path)
 
 
 _EXIT_SCRIPT = """
-import atexit, os, sys, time
+import atexit, contextlib, os, sys, threading, time
 from types import SimpleNamespace
 import numpy as np
 import torch
@@ -1368,13 +1242,21 @@ from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.policy import (
     ExpertGeometry, TimeModel, statistics_buffers)
 
 rank, store, exiting, peer_joins = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4] == "1"
-dist.init_process_group("gloo", store=dist.FileStore(store, 2), rank=rank, world_size=2)
+file_store = dist.FileStore(store, 2)
+dist.init_process_group("gloo", store=file_store, rank=rank, world_size=2)
+if rank == 0:
+    stats_store = dist.TCPStore("127.0.0.1", 0, 2, is_master=True, wait_for_workers=False)
+    file_store.set("stats_port", str(stats_store.port))
+else:
+    stats_store = dist.TCPStore("127.0.0.1", int(file_store.get("stats_port")), 2, is_master=False)
+gather = ep_gather(dist.group.WORLD, stats_store, 2)
 send, rows = torch.full((4,), float(rank)), [torch.empty(4) for _ in range(2)]
 if rank == 1:  # a peer that reaches the same all-gather while rank 0 exits, or never does
     while not os.path.exists(exiting + ".atexit"):  # rank 0 is in its exit handlers
         time.sleep(0.01)
     if peer_joins:
-        dist.all_gather(rows, send)
+        with contextlib.suppress(Exception):
+            gather(send, rows, threading.Event())
     while not os.path.exists(exiting + ".done"):  # rank 0 exited
         time.sleep(0.01)
     sys.exit(0)
@@ -1385,7 +1267,7 @@ homes = np.tile(geometry.home_layout(), (2, 1))
 config = rt.DecisionConfig(geometry, TimeModel(1, 1, 1, 0.5, 1, 128), homes, 0, 1, 512)
 decision = rt.DecisionProcess(config)
 runtime = rt.AdaptiveRuntime(
-    [None, None], None, None, decision, ep_gather(dist.group.WORLD),
+    [None, None], None, None, decision, gather,
     torch.device("cpu"), torch.zeros(2, 40, dtype=torch.int32), statistics_buffers(2, 8, "cpu"))
 runtime.worker.post(lambda: runtime.gather(send, rows, runtime.leave))  # it waits in the all-gather
 print("decision", decision.process.pid, flush=True)
@@ -1524,7 +1406,11 @@ def test_a_window_whose_forwards_launched_across_or_past_the_buckets_decides_not
     update = decider.decide(0)
     assert update.reason == reason and update.empty and not update.copy_items
     assert np.array_equal(decider.layout, layout) and np.array_equal(decider.shares, shares)
-    assert rt.REASONS[-2:] == ("beyond_calibration", "mixed_buckets")  # appended: indexes stay
+    assert rt.REASONS[7:] == (
+        "beyond_calibration",
+        "mixed_buckets",
+        "no_kernel_calibration",
+    )  # appended: indexes stay
 
 
 @pytest.mark.parametrize("case", ["untrusted_bucket", "no_bucket_on_the_kernel", "two_kernels"])
@@ -1546,7 +1432,7 @@ def test_a_window_is_priced_on_the_bucket_calibrated_on_the_kernel_its_forwards_
             "no_bucket_on_the_kernel": (
                 ((0.0, 120.0), (160.0, 400.0)),
                 (150.0, 150.0),
-                "untrusted_calibration",
+                "no_kernel_calibration",
             ),
             "two_kernels": (((0.0, 160.0), (160.0, 400.0)), (150.0, 170.0), "mixed_buckets"),
         }[case]
@@ -2001,41 +1887,13 @@ def test_a_failed_progress_read_stops_every_rank_and_keeps_no_request(host_cuda)
     assert "the progress read failed: AttributeError" in str(ranks[0].worker.failure.__cause__)
 
 
-@closes_runtimes
-def test_a_closes_zero_all_gathers_give_up_on_peers_that_never_pad(host_cuda, monkeypatch):
-    """The statistics group's all-gathers wait longer than any idle period, so a close's zero
-    all-gather for a peer that never pads it gives up after ``PAD_WAIT_S`` (before, the group's
-    30-minute timeout ended it), and the close completes."""
-    monkeypatch.setattr(rt, "PAD_WAIT_S", 0.3)
-    runtime = make_ranks([FakeDecision(rank) for rank in range(R)], [0])[0]
-    looked = []
-
-    def gather(send, rows, leave):  # a peer that never posts: wait while the close's leave is clear
-        start = time.monotonic()
-        while not leave.is_set():
-            assert time.monotonic() - start < 10, "the close's all-gather never gave up"
-            time.sleep(0.01)
-        looked.append(time.monotonic() - start)
-        raise RuntimeError("left the all-gather")
-
-    runtime.gather = gather
-    start = time.monotonic()
-    assert runtime.close(1, [(0, "row")]) is True
-    assert len(looked) == 1 and 0.2 < looked[0] < 5 and time.monotonic() - start < 10
-
-
 @pytest.mark.parametrize("pending", ["gpu_event", "all_gather"])
 @closes_runtimes
 def test_a_close_whose_worker_outlives_it_stays_incomplete_until_the_worker_ends(
     host_cuda, monkeypatch, pending
 ):
-    """A worker still waiting past both joins leaves the close incomplete (False, the exit hook
-    kept); a later close succeeds once the worker ended. ``gpu_event``: the worker waits on a GPU
-    event that never completes (here one the test holds). ``all_gather``: the worker left an
-    all-gather no peer posted (the gather raises ``LeftAllGather`` with its work), which stays
-    pending in the group, so the group is not torn down under it; no zeros are posted for it, and
-    the close stays incomplete until the work completes (a peer posted it, or the group's
-    connection closed)."""
+    """A worker still running past ``CLOSE_WAIT_S`` or an interrupted gloo work still pending in the
+    group leaves ``close()`` incomplete (False, exit hook kept) until it completes."""
     monkeypatch.setattr(rt, "CLOSE_WAIT_S", 0.2)
     ranks = make_ranks([FakeDecision(rank) for rank in range(R)], [0])
     runtime, unhooked = ranks[0], []
@@ -2044,37 +1902,35 @@ def test_a_close_whose_worker_outlives_it_stays_incomplete_until_the_worker_ends
         held = threading.Event()
         runtime.worker.post(lambda: held.wait(30))
     else:
-        monkeypatch.setattr(rt, "PAD_WAIT_S", 0.3)
         work = SimpleNamespace(done=False)
-        work.is_completed = lambda: work.done
 
-        def gather(send, rows, leave):  # a peer that never posts: pending until completed
-            while not leave.is_set():
-                time.sleep(0.01)
-            raise rt.LeftAllGather(work)
+        def gather(send, rows, leave):
+            leave.wait(10)
+            raise rt.GatherStopped("statistics gather stopped")
 
+        gather.pending_work = lambda: not work.done
         runtime.gather = gather
         runtime.worker.post(
             lambda: runtime._gather(torch.zeros(4), [torch.empty(4) for _ in range(R)])
         )
     assert runtime.close() is False and not runtime._closed and unhooked == []
     if pending == "all_gather":
-        # The worker ended on its posted gather, and no zeros were posted for it.
-        assert not runtime.worker.is_alive() and runtime._gathers_run == 1
-        assert runtime.close() is False  # still pending
-        work.done = True  # a peer posted it, or the group's connection closed
+        assert not runtime.worker.is_alive() and runtime.worker.failure is None
+        assert runtime.close() is False  # gloo work still pending
+        work.done = True
     else:
         held.set()
         runtime.worker.join(timeout=30)
     assert runtime.close() is True and unhooked == [runtime.close]
 
 
-_PEER_SCRIPT = """
-import contextlib, gc, os, sys, threading, time
+_FAULT_SCRIPT = """
+import contextlib, gc, os, signal, sys, threading, time
 from datetime import timedelta
+import numpy as np
 
-rank, store, files, unittest, late = sys.argv[1:6]
-rank, late = int(rank), late == "late"
+rank, store_path, files, unittest, scenario = sys.argv[1:6]
+rank = int(rank)
 sys.path.insert(0, unittest)
 import torch
 import torch.distributed as dist
@@ -2085,47 +1941,71 @@ torch.cuda.Event = t.fake_event
 torch.cuda.Stream = lambda *args, **kwargs: t.STREAM
 torch.cuda.stream = lambda stream: contextlib.nullcontext()
 torch.cuda.is_current_stream_capturing = lambda: False
-rt.CLOSE_WAIT_S = 1.0
-if late:
-    rt.PAD_WAIT_S = 3.0
+balancer.STATS_GROUP_TIMEOUT = timedelta(seconds=10)
+rt.CLOSE_WAIT_S = 0.5 if scenario == "ask_timeout_row_neg2" else 2.0
+rt.GATHER_SLICE_S = 0.05
 
 
-def touch(name):
-    open(os.path.join(files, name), "w").close()
+def touch(name, text=""):
+    with open(os.path.join(files, name), "w") as handle:
+        handle.write(text)
 
 
-def wait_file(name, seconds):
+def wait_file(name, seconds=20.0):
+    path = os.path.join(files, name)
     deadline = time.monotonic() + seconds
-    while not os.path.exists(os.path.join(files, name)):
-        assert time.monotonic() < deadline, f"rank {rank}: no {name}"
-        time.sleep(0.05)
+    while not os.path.exists(path):
+        assert time.monotonic() < deadline, f"rank {rank}: timed out waiting for {name}"
+        time.sleep(0.01)
+    with open(path) as handle:
+        return handle.read()
 
 
-class Hung(t.FakeDecision):  # its answer comes only when the close ends the decision process
-    def __init__(self, rank):
-        super().__init__(rank)
+class Hung(t.FakeDecision):
+    def __init__(self, r):
+        super().__init__(r)
         self.asked, self.closed = threading.Event(), threading.Event()
 
     def ask(self, message):
         self.asked.set()
-        self.closed.wait(120)
+        self.closed.wait(30)
         raise RuntimeError("adaptive EPLB decision process exited (-15)")
 
     def close(self):
         self.closed.set()
 
 
-dist.init_process_group("gloo", store=dist.FileStore(store, 2), rank=rank, world_size=2,
-                        timeout=timedelta(seconds=120))
+file_store = dist.FileStore(store_path, 2)
+dist.init_process_group("gloo", store=file_store, rank=rank, world_size=2,
+                        timeout=timedelta(seconds=30))
 group = balancer.statistics_group([0, 1])
+if rank == 0:
+    stats_store = dist.TCPStore("127.0.0.1", 0, 2, is_master=True,
+                                timeout=balancer.STATS_GROUP_TIMEOUT, wait_for_workers=False)
+    file_store.set("stats_port", str(stats_store.port))
+else:
+    stats_store = dist.TCPStore("127.0.0.1", int(file_store.get("stats_port")), 2,
+                                is_master=False, timeout=balancer.STATS_GROUP_TIMEOUT)
+warn_s = 0.05 if scenario == "stall_warning" else balancer.STATS_WARN_AFTER_S
+warnings = []
+orig_warn = balancer.logger.warning
+balancer.logger.warning = lambda msg, *a, **k: (warnings.append(str(msg)), orig_warn(msg, *a, **k))
+gather = balancer.ep_gather(group, stats_store, 2, warn_after_s=warn_s)
 clock = [0]
-decision = Hung(rank) if rank == 0 else t.FakeDecision(rank)
+if scenario == "ask_timeout_row_neg2":
+    homes = np.tile(t.HOME, (t.L, 1))
+    config = rt.DecisionConfig(t.GEOMETRY, t.MODEL, homes, rank, 1, t.PROCESS_ROWS)
+    decision = rt.DecisionProcess(config, ask_timeout_s=0.3 if rank == 0 else 30.0)
+elif scenario == "peer_alive_close" and rank == 0:
+    decision = Hung(rank)
+else:
+    decision = t.FakeDecision(rank)
 buffers = t.statistics_buffers(t.L, t.E, "cpu")
 layers = [t.FakeLayer(clock, buffers, index) for index in range(t.L)]
 transport = t.FakeTransport(clock)
 tables = torch.zeros(t.L, t.TABLE, dtype=torch.int32)
-runtime = rt.AdaptiveRuntime(layers, transport, t.STREAM, decision, balancer.ep_gather(group),
-                             "cpu", tables, buffers, None, rank == 0)
+runtime = rt.AdaptiveRuntime(layers, transport, t.STREAM, decision, gather, "cpu", tables, buffers,
+                             None, rank == 0)
 runtime._event = t.Events(rank)
 transport.runtime = runtime
 dist.barrier()
@@ -2138,62 +2018,150 @@ def call():
     clock[0] = runtime.call
 
 
-call()  # call 0 opens window 0
-call()  # call 1 closes it: the workers all-gather its statistics, then ask for their decisions
-if rank == 0:
-    assert decision.asked.wait(60), "rank 0 did not ask for its decision"
-else:
+if scenario == "peer_alive_close":
+    call()  # call 0 opens window 0
+    call()  # call 1 closes window 0
+    if rank == 0:
+        assert decision.asked.wait(15), "rank 0 did not ask"
+        wait_file("closed1")
+        assert runtime.close() is True and not runtime.worker.is_alive()
+        wait_file("done")
+        os._exit(0)
     t.wait_for(lambda: runtime.worker.inbox or runtime.worker.failure, "rank 1 did not decide")
-    transport.released.set()  # its copies end at once
-    call()  # call 2 posts the install's all-gather, which rank 0 never posts
-votes = [None, None]
-dist.all_gather_object(votes, runtime.owed_gathers())  # the balancer's shutdown vote
-print("vote", votes, flush=True)
-gathers, owed = max(c for c, _ in votes), [r for _, records in votes for r in records]
-if rank == 0:  # it keeps its group and stays alive until rank 1 is done
-    if late:
-        wait_file("closed1", 60)
-    print("close", runtime.close(gathers, owed), flush=True)
-    wait_file("done", 60)
-    os._exit(0)
-print("close", runtime.close(gathers, owed), flush=True)
-if late:
+    transport.released.set()
+    call()  # call 2 posts install ROW gather s=1 that rank 0 never joins
+    t.wait_for(lambda: stats_store.check(["a/1"]), "rank 1 did not arrive at s=1")
+    t0 = time.monotonic()
+    assert runtime.close() is True
+    assert time.monotonic() - t0 < 2.0 and runtime.worker.failure is None
     touch("closed1")
-    deadline = time.monotonic() + 60
-    while not runtime.close():  # retried, as the balancer's shutdown retries an incomplete close
-        assert time.monotonic() < deadline, "the close stayed incomplete"
-    print("close", True, flush=True)
-start = time.monotonic()  # the engine's teardown: destroy the group, then drop the runtime that holds it
-dist.destroy_process_group(group)
-transport.runtime = None
-del runtime, group
-gc.collect()
-print(f"teardown {time.monotonic() - start:.1f}", flush=True)
-touch("done")
+    t0 = time.monotonic()
+    dist.destroy_process_group(group)
+    transport.runtime = None
+    del runtime, group, gather, stats_store
+    gc.collect()
+    assert time.monotonic() - t0 < 5.0
+    print("OK peer_alive_close", flush=True)
+    touch("done")
+elif scenario in ("peer_sigkill_worker", "peer_sigkill_master"):
+    victim = 1 if scenario == "peer_sigkill_worker" else 0
+    call()  # call 0 opens window 0
+    if rank != victim:
+        call()  # survivor posts window 0 stats gather s=0 and blocks on TCPStore
+    if rank == victim:
+        t.wait_for(lambda: stats_store.check(["a/0"]), "survivor did not arrive at s=0")
+        touch("victim_pid", str(os.getpid()))
+        os.kill(os.getpid(), signal.SIGKILL)
+    pid = int(wait_file("victim_pid"))
+    deadline = time.monotonic() + 10.0
+    while os.path.exists(f"/proc/{pid}"):
+        with contextlib.suppress(OSError):
+            if "State:\\tZ" in open(f"/proc/{pid}/status").read():
+                break
+        assert time.monotonic() < deadline, "victim still alive"
+        time.sleep(0.01)
+    t0 = time.monotonic()
+    assert runtime.close() is True
+    assert time.monotonic() - t0 < 2.0
+    assert not runtime.worker.is_alive() and runtime.worker.failure is None
+    print(f"OK {scenario}", flush=True)
+elif scenario == "ask_timeout_row_neg2":
+    call()  # call 0 opens window 0
+    if rank == 0:
+        os.kill(decision.process.pid, signal.SIGSTOP)
+    call()  # call 1 closes window 0; rank 0's ask times out after 0.3s -> LayoutUpdate(failure=...)
+    t.wait_for(lambda: runtime.worker.inbox or runtime.worker.failure, "window 0 did not finish")
+    call()  # call 2 posts install ROW gather; rank 0 sends copied_call = -2
+    t.wait_for(lambda: runtime.worker.failure is not None, "worker did not stop on ROW -2")
+    call()  # call 3 transitions runtime into _stop
+    assert "the decision of window 0 failed on EP ranks [0]" in str(runtime.worker.failure)
+    if rank == 0:
+        assert "timed out after 0.3s" in str(runtime.worker.failure.__cause__)
+        assert decision.process.poll() is not None
+    assert runtime.failure is not None and runtime.counters()["enabled"] == 0
+    assert runtime.close() is True and not runtime.worker.is_alive()
+    dist.destroy_process_group(group)
+    print(f"OK ask_timeout_row_neg2 rank={rank}", flush=True)
+elif scenario == "slow_checkpoint_close":
+    call()  # call 0 opens window 0
+    runtime.checkpoint_every, runtime.checkpoint_target = 1, 1e9
+    runtime.next_checkpoint, runtime.close_at = 1, 4
+    if rank == 1:
+        entered = threading.Event()
+        runtime._stats_copy_end.synchronize = lambda: (entered.set(), time.sleep(0.3))
+    call()  # call 1 triggers _check_window -> _checkpoint
+    if rank == 0:
+        t.wait_for(lambda: stats_store.check(["a/0"]), "rank 0 did not enter checkpoint gather")
+        touch("r0_in_gather")
+        wait_file("r1_in_sync")
+    else:
+        assert entered.wait(10), "rank 1 did not enter slow checkpoint sync"
+        touch("r1_in_sync")
+        wait_file("r0_in_gather")
+    t0 = time.monotonic()
+    assert runtime.close() is True
+    assert time.monotonic() - t0 < 2.0
+    assert not runtime.worker.is_alive() and runtime.worker.failure is None
+    dist.destroy_process_group(group)
+    print(f"OK slow_checkpoint_close rank={rank}", flush=True)
+elif scenario == "stall_warning":
+    if rank == 0:
+        call()
+        call()  # rank 0 enters s=0 while rank 1 stalls
+    else:
+        t.wait_for(lambda: stats_store.check(["a/0"]), "rank 0 did not arrive at s=0")
+        time.sleep(0.22)
+        call()
+        call()
+    t.wait_for(lambda: runtime.worker.inbox or runtime.worker.failure, "window 0 did not decide")
+    assert runtime.worker.failure is None and len(runtime.worker.inbox) == 1
+    if rank == 0:
+        matched = [w for w in warnings if "statistics all-gather 0 has waited " in w]
+        assert len(matched) == 1, warnings
+    assert runtime.close() is True
+    dist.destroy_process_group(group)
+    print(f"OK stall_warning rank={rank}", flush=True)
+elif scenario == "staggered_multi_window":
+    t0 = time.monotonic()
+    for w in range(6):
+        if rank == 1:
+            time.sleep(0.015)
+        call()
+        call()
+        t.wait_for(lambda n=w + 1: runtime.closed_windows >= n or runtime.worker.failure, "window stuck")
+        assert runtime.worker.failure is None
+    assert time.monotonic() - t0 < 5.0
+    assert runtime.close() is True and runtime.worker.failure is None
+    dist.destroy_process_group(group)
+    print(f"OK staggered_multi_window rank={rank}", flush=True)
 os._exit(0)
 """
 
 
-@pytest.mark.parametrize("peer", ["at_once", "late"])
-def test_a_close_completes_the_all_gather_a_peer_waits_in_before_its_group_is_torn_down(
-    tmp_path, peer
-):
-    """Regression, in two processes on a gloo statistics group: at shutdown rank 0's worker still
-    waits for its decision while rank 1's waits in the install's all-gather, which rank 0 never
-    posts. Rank 0's close skipped its zeros because its worker outlived the first join, so rank 1's
-    close left that all-gather pending in gloo and reported success, and tearing rank 1's group down
-    waited for rank 0, which keeps its group and stays alive (here until rank 1 is done, at most
-    60 s). Rank 0 now sends its zeros once its worker left, and a close that left an all-gather
-    pending stays incomplete until a peer completes it: ``late`` closes rank 0 only after rank 1's
-    first close, which reports False and keeps the group, and a retry succeeds."""
-    script = tmp_path / "peer.py"
-    script.write_text(_PEER_SCRIPT)
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "peer_alive_close",
+        "peer_sigkill_worker",
+        "peer_sigkill_master",
+        "ask_timeout_row_neg2",
+        "slow_checkpoint_close",
+        "stall_warning",
+        "staggered_multi_window",
+    ],
+)
+def test_statistics_gather_and_shutdown_fault_scenarios(tmp_path, scenario):
+    """Real two-process gloo + TCPStore fault injection covering cooperative shutdown with a live
+    peer, SIGKILL of worker or master peer, bounded DecisionProcess.ask timeout propagating ROW -2,
+    slow _checkpoint cancellation before gloo all_gather, and single-rank stall warning."""
+    script = tmp_path / "fault.py"
+    script.write_text(_FAULT_SCRIPT)
     files = tmp_path / "files"
     files.mkdir()
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PMIX", "PMI_", "OMPI_"))}
     env["TLLM_DISABLE_MPI"] = "1"
     unittest = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    args = [str(tmp_path / "store"), str(files), unittest, peer]
+    args = [str(tmp_path / "store"), str(files), unittest, scenario]
     ranks = []
     try:
         for rank in range(2):
@@ -2204,21 +2172,33 @@ def test_a_close_completes_the_all_gather_a_peer_waits_in_before_its_group_is_to
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
+                    start_new_session=True,
                 )
             )
-        outputs = [rank.communicate(timeout=300) for rank in ranks]
-    finally:  # a launch failure or a timeout kills and reaps the ranks started
+        outputs = [rank.communicate(timeout=45) for rank in ranks]
+    finally:  # kill and reap the entire process group (including any child DecisionProcess)
         for process in ranks:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
             if process.poll() is None:
-                process.kill()
                 process.communicate()
     (out0, err0), (out1, err1) = outputs
-    closes = [line for line in out1.splitlines() if line.startswith("close")]
-    expected = ["close False", "close True"] if peer == "late" else ["close True"]
-    assert "close True" in out0, f"{out0[-2000:]} {err0[-4000:]}"
-    assert closes == expected and "teardown" in out1, f"{out1[-2000:]} {err1[-4000:]}"
-    teardown = float(out1.split("teardown", 1)[1].split()[0])
-    assert teardown < 20.0, f"rank 1's teardown waited {teardown} s for rank 0"
+    diag = (
+        f"r0=({ranks[0].returncode}) {out0[-1500:]} {err0[-2500:]}\n"
+        f"r1=({ranks[1].returncode}) {out1[-1500:]} {err1[-2500:]}"
+    )
+    if scenario == "peer_alive_close":
+        assert ranks[0].returncode == 0 and ranks[1].returncode == 0, diag
+        assert "OK peer_alive_close" in out1, diag
+    elif scenario == "peer_sigkill_worker":
+        assert ranks[1].returncode == -signal.SIGKILL and ranks[0].returncode == 0, diag
+        assert "OK peer_sigkill_worker" in out0, diag
+    elif scenario == "peer_sigkill_master":
+        assert ranks[0].returncode == -signal.SIGKILL and ranks[1].returncode == 0, diag
+        assert "OK peer_sigkill_master" in out1, diag
+    else:
+        assert ranks[0].returncode == 0 and ranks[1].returncode == 0, diag
+        assert f"OK {scenario} rank=0" in out0 and f"OK {scenario} rank=1" in out1, diag
 
 
 # ------ Window checkpoints on two ranks -----------------------------------------------------------
