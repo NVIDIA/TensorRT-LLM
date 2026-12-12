@@ -248,7 +248,10 @@ def test_overlap_record_excludes_the_batch_already_running():
         iter_id=0,
     )
     PyExecutor._process_iter_stats(fake, [], [], batch_state, current_batch=current_batch)
-    assert fake._update_iter_stats.call_args.kwargs == {"current_batch": current_batch}
+    assert fake._update_iter_stats.call_args.kwargs == {
+        "current_batch": current_batch,
+        "completed_before_update": batch_state.sample_state.completed_before_update,
+    }
 
 
 # ---------------------------------------------------------------------------

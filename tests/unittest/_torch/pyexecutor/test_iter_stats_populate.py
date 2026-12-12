@@ -44,6 +44,7 @@ import types
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 
 from tensorrt_llm._torch.pyexecutor.adp_iter_stats import (
     _ITERATION_STATS_OPTIONAL_FIELDS,
@@ -1027,6 +1028,166 @@ def test_specdec_aggregates_multiple_real_requests():
     assert sd.num_requests_with_draft_tokens == 2
     # (total_accepted + num_requests_with_draft) / num_requests_with_draft
     assert sd.acceptance_length == (4 + 2) / 2
+
+
+# ---------------------------------------------------------------------------
+# Speculative-decoding stats of a batch holding a request that was already
+# complete when the sampler updated that batch. With the overlap scheduler the
+# batch launched while a request's final step is processed still holds that
+# request; the sampler skips it, so its acceptance count is still the final
+# step's. These tests run the real PyExecutor._update_requests, with the real
+# SpecSampler.update_requests, and the real PyExecutor._process_iter_stats.
+# ---------------------------------------------------------------------------
+
+_SPEC_DRAFT_LEN = 3
+
+
+def _spec_request(seq_slot, *, max_new_tokens):
+    """A generation request of a one-model speculative batch."""
+    from tensorrt_llm import SamplingParams
+    from tensorrt_llm._torch.pyexecutor.llm_request import (
+        LlmRequest,
+        LlmRequestState,
+        SamplingConfig,
+    )
+
+    request = LlmRequest(
+        request_id=seq_slot + 1,
+        seq_slot=seq_slot,
+        max_new_tokens=max_new_tokens,
+        input_tokens=[10, 11, 12, 13],
+        sampling_config=SamplingConfig(SamplingParams()._get_sampling_config()),
+        is_streaming=False,
+    )
+    request.state = LlmRequestState.GENERATION_IN_PROGRESS
+    request.py_draft_tokens = [21, 22, 23]
+    return request
+
+
+def _spec_sample_state(requests, new_tokens_lens):
+    """One verify step of ``requests``; ``new_tokens_lens`` is indexed by slot."""
+    from tensorrt_llm._torch.speculative.spec_sampler_base import (
+        SampleStateSpec,
+        SampleStateTensorsSpec,
+    )
+
+    num_slots = len(new_tokens_lens)
+    # new_tokens: [accepted path position, slot, beam]
+    new_tokens = torch.arange(
+        100, 100 + (_SPEC_DRAFT_LEN + 1) * num_slots, dtype=torch.int
+    ).reshape(_SPEC_DRAFT_LEN + 1, num_slots, 1)
+    host = SampleStateTensorsSpec(
+        new_tokens=new_tokens,
+        new_tokens_lens=torch.tensor(new_tokens_lens, dtype=torch.int),
+        next_draft_tokens=torch.tensor([[31, 32, 33]] * num_slots, dtype=torch.int),
+    )
+    return SampleStateSpec(
+        requests=list(requests),
+        device=host,
+        host=host,
+        sampler_event=types.SimpleNamespace(synchronize=lambda: None),
+        runtime_draft_len=_SPEC_DRAFT_LEN,
+        draft_lens=[_SPEC_DRAFT_LEN] * len(requests),
+    )
+
+
+def _build_spec_executor():
+    """``self`` for the real sampler-update and iteration-stats chain."""
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.speculative.spec_sampler_base import SpecSampler
+
+    sampler = SpecSampler.__new__(SpecSampler)
+    sampler.max_seq_len = 2048
+    sampler.draft_len = _SPEC_DRAFT_LEN
+    sampler.max_accepted_path_len = _SPEC_DRAFT_LEN + 1
+
+    fake = _build_fake_self([], None)
+    fake.sampler = sampler
+    fake.max_draft_len = _SPEC_DRAFT_LEN
+    fake.model_engine.spec_config = types.SimpleNamespace()
+    fake.enable_iter_perf_stats = True
+    fake.enable_iter_req_stats = False
+    fake._pending_num_completed_requests = 0
+    for name in (
+        "_update_requests",
+        "_accumulate_spec_dec_stats",
+        "_process_iter_stats",
+        "_update_iter_stats",
+    ):
+        setattr(fake, name, types.MethodType(getattr(PyExecutor, name), fake))
+    return fake
+
+
+def _update_and_process_spec_batch(fake, requests, new_tokens_lens, *, finished, active):
+    """Update one batch from its sample state, then build its iteration stats."""
+    from tensorrt_llm._torch.pyexecutor.py_executor import BatchState
+
+    sample_state = _spec_sample_state(requests, new_tokens_lens)
+    fake._update_requests(sample_state)
+    fake._handle_errors.assert_not_called()
+
+    stats = IterationStats()
+    stats.inflight_batching_stats = InflightBatchingStats()
+    stats.specdec_stats = SpecDecodingStats()
+    with patch(
+        "tensorrt_llm._torch.pyexecutor.py_executor.torch.cuda.mem_get_info",
+        return_value=(1 << 30, 1 << 30),
+    ):
+        fake._process_iter_stats(
+            list(finished),
+            list(active),
+            BatchState(
+                scheduled_requests=_StubScheduledBatch(gen_reqs=requests),
+                sample_state=sample_state,
+                iter_stats=stats,
+            ),
+        )
+    return stats.specdec_stats
+
+
+def test_specdec_skips_request_completed_before_its_batch_update():
+    """A request is counted once for its final step, not again by the next batch.
+
+    Batch 2 was launched while batch 1 was processed, so it still holds
+    ``finishing``, which batch 1 completes. The sampler skips ``finishing``
+    when it updates batch 2, so batch 2's stats must count ``continuing``
+    alone. Batch 1's stats still count the final step of ``finishing``,
+    although it is already GENERATION_COMPLETE when they are built.
+    """
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+
+    finishing = _spec_request(0, max_new_tokens=2)
+    continuing = _spec_request(1, max_new_tokens=64)
+    requests = [finishing, continuing]
+    fake = _build_spec_executor()
+
+    # Batch 1: finishing takes 2 tokens (1 accepted draft), which reach its
+    # max_new_tokens; continuing takes 4 tokens (3 accepted drafts).
+    first = _update_and_process_spec_batch(
+        fake, requests, [2, 4], finished=[finishing], active=[continuing]
+    )
+    assert finishing.state == LlmRequestState.GENERATION_COMPLETE
+    assert first.num_requests_with_draft_tokens == 2
+    assert first.num_draft_tokens == 2 * _SPEC_DRAFT_LEN
+    assert first.num_accepted_tokens == 1 + 3
+
+    # Batch 2: the sampler skips finishing; continuing takes 3 tokens.
+    second = _update_and_process_spec_batch(
+        fake, requests, [2, 3], finished=[], active=[continuing]
+    )
+    assert second.num_requests_with_draft_tokens == 1
+    assert second.num_draft_tokens == _SPEC_DRAFT_LEN
+    assert second.num_accepted_tokens == 2
+    assert second.acceptance_length == (2 + 1) / 1
+
+    # The iteration stats count the same verify steps and accepted drafts as
+    # the per-request stats.
+    assert first.num_requests_with_draft_tokens + second.num_requests_with_draft_tokens == sum(
+        request.py_per_pos_drafted[0] for request in requests
+    )
+    assert first.num_accepted_tokens + second.num_accepted_tokens == sum(
+        request.py_total_accepted_draft_tokens for request in requests
+    )
 
 
 # ---------------------------------------------------------------------------
