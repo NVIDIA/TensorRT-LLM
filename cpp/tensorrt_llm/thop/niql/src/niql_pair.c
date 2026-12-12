@@ -361,7 +361,7 @@ read_int(const char *root, const char *path, long *v) {
 /* Packages, NUMA nodes, the single core, and the idle table over the allowed CPUs. */
 static void
 describe_cpus(const char *root, niql_endpoint_desc *d) {
-    int pkg_one = -2, core_one = -2, pkg_unknown = 0;
+    int pkg_one = -2, core_one = -2, pkg_unknown = 0, numa_unknown = 0;
     for (int cpu = 0; cpu < CPUS; ++cpu) {
         if (!bm_test(d->allowed_cpus, cpu)) {
             continue;
@@ -381,6 +381,8 @@ describe_cpus(const char *root, niql_endpoint_desc *d) {
         int node = niqlr_sys_cpu_numa(root, cpu);
         if (node >= 0 && node < 64) {
             d->numa |= (uint64_t)1 << node;
+        } else {
+            numa_unknown = 1;
         }
         if (pkg_one == -2) {
             pkg_one = (int)pkg;
@@ -394,6 +396,11 @@ describe_cpus(const char *root, niql_endpoint_desc *d) {
     if (pkg_unknown) {
         d->packages = 0;
     }
+    /* rc8.32 (#23525 N7): so is the NUMA span when an allowed CPU's node is unknown (no node link,
+     * or 64 and above): never one node it cannot show */
+    if (numa_unknown) {
+        d->numa = 0;
+    }
     d->core = pkg_one >= 0 && core_one >= 0 ? core_one : -1;
     /* niql_idle_deepest: the deepest state every allowed CPU has enabled; unknown (0, 0) if one
      * lacks a table. */
@@ -405,7 +412,8 @@ describe_cpus(const char *root, niql_endpoint_desc *d) {
 }
 
 /* The CPUs every completion vector of dev interrupts, into bm. The number of vectors read, or
- * -errno. */
+ * -errno (-ENOSPC: a vector's affinity list fills the read, so it may be cut; bm is then partial
+ * and the caller ignores it). */
 static int
 card_vectors(const char *root, const char *dev, uint64_t *bm) {
     int *irq = calloc(NIQLR_MAX_VECTORS, sizeof *irq),
@@ -422,11 +430,21 @@ card_vectors(const char *root, const char *dev, uint64_t *bm) {
         }
         char path[96], aff[1024];
         snprintf(path, sizeof path, "/proc/irq/%d/effective_affinity_list", irq[k]);
-        if (niqlr_sys_read(root, path, aff, sizeof aff) <= 0) {
+        int got = niqlr_sys_read(root, path, aff, sizeof aff);
+        if (got <= 0) {
             snprintf(path, sizeof path, "/proc/irq/%d/smp_affinity_list", irq[k]);
-            if (niqlr_sys_read(root, path, aff, sizeof aff) <= 0) {
+            got = niqlr_sys_read(root, path, aff, sizeof aff);
+            if (got <= 0) {
                 continue;
             }
+        }
+        /* rc8.32 (#23525 N8): a read that filled the buffer may have cut the list, its last CPU
+         * included ("514" read as "51"): the card's vectors are unknown, as for an unreadable
+         * directory (the trailing newline a whole list ends with is stripped, so a whole list of
+         * 1022 bytes reads shorter). */
+        if (got >= (int)sizeof aff - 1) {
+            n = -ENOSPC;
+            break;
         }
         if (cpulist_parse(aff, bm) >= 0) {
             ++found;

@@ -514,11 +514,16 @@ niql_remote_reason_name(int32_t reason);
  * Ethernet: a RoCE v2 GID on a netdev). It is never chosen when one of its netdevs carries a
  * default route, reaches a mounted network file system's server (the main table's route to each
  * Lustre NID and each NFS or CIFS addr=), or is one LNet's networks name: those are front-end,
- * management and storage paths, whatever any list says. A scan that can't hold every server (more
- * than 256 of them, or a mount table past 8 MiB or unreadable), that cannot read the whole main
- * route table (past 1 MiB, or unreadable), or whose list of netdevs dropped a name (more than 64
- * netdevs reach the servers, carry default routes, or are named by LNet), leaves each card it
- * didn't mark unchecked (NIQL_REMOTE_CF_UNCHECKED, NIQL_REMOTE_X_STORAGE_UNCHECKED), never clean. A
+ * management and storage paths, whatever any list says. A host list that is not whole leaves each
+ * card it didn't mark unchecked (NIQL_REMOTE_CF_UNCHECKED, NIQL_REMOTE_X_STORAGE_UNCHECKED), never
+ * clean, each list judged by its own mark: the storage scan's, when it can't hold every server
+ * (more than 256 of them, or a mount table past 8 MiB or unreadable) or, under the storage rule,
+ * list a storage class whole;
+ * the default routes', when the main route table or the IPv6 one is past 1 MiB or unreadable;
+ * LNet's, when a networks parameter is past 64 KiB or unreadable; and each, when more than 64
+ * netdevs reach the servers, carry default routes, or are named by LNet (rc8.32: a card one list
+ * marked is still unchecked by another list that is not whole). The main table not read whole
+ * leaves both the storage scan and the default routes incomplete. A
  * card is a fabric card when it also has fabric evidence: InfiniBand; a netdev enslaved to an L3
  * master (a VRF: a rail's plane); the job's own list names it (NCCL_IB_HCA, NCCL's syntax with ^
  * and =; else UCX_NET_DEVICES when it names an RDMA device); or it is some GPU's nearest card
@@ -766,7 +771,10 @@ niql_remote_why_name(int32_t why);
  * not run whole and the path isn't among those it found: the mounts name more file-system servers
  * than the scan holds, the mount table is unreadable or longer than 8 MiB, the main table is
  * unreadable or longer than 1 MiB, so a server's route or a default route may be in the part not
- * read, or more than 64 netdevs reach the servers, carry default routes, or are named by LNet).
+ * read, the IPv6 route table is unreadable or longer than 1 MiB (a default route), an LNet
+ * networks parameter is unreadable or cut (past 64 KiB or at the sysfs page), or more than 64
+ * netdevs reach the servers, carry default routes, or are named by LNet; each list judged by its
+ * own mark).
  * sys_root as niql_remote_topo_opts (NULL: ""). 0; -ENODEV when no device holds or routes the
  * address; -EAFNOSUPPORT (IPv6); -EINVAL; -ENOSPC when cap is too small; -ENOMEM; the address
  * list's -errno (getifaddrs, when no <sys_root>/niql-ifaddrs is read); -ENOTSUP off Linux. It
@@ -872,6 +880,21 @@ niql_remote_egress_route(const char *peer_ipv4,
                          uint16_t port,
                          const char *oif,
                          niql_remote_egress *out);
+/* rc8.32 (ABI 2.7, #21362 I2): niql_remote_egress_route for a socket bound to a source address:
+ * the route a TCP connection from src_ipv4 (this host's IPv4 address the socket is bound to; NULL,
+ * "" or "0.0.0.0": none, which is niql_remote_egress_route) to peer_ipv4 would take. The lookup
+ * carries the source (RTA_SRC), so the kernel's source rules (ip rule from) answer as they do for
+ * that socket's connection, a VRF's included; with oif, the device it is bound to as well. Where
+ * the kernel cannot take the TCP attributes, its route for any protocol carries the source and the
+ * device too. The same results as niql_remote_egress_route, and -EINVAL for a source that is not
+ * an IPv4 address (-EAFNOSUPPORT: IPv6). A source that is not this host's the kernel refuses as it
+ * does for a route it lacks (Linux: -ENETUNREACH). src is normally the source itself. */
+NIQL_API int32_t
+niql_remote_egress_route_from(const char *peer_ipv4,
+                              uint16_t port,
+                              const char *oif,
+                              const char *src_ipv4,
+                              niql_remote_egress *out);
 
 /* ------------------------------------------------- out-of-band helpers
  * For callers whose trusted channel is a connected stream socket: send our
@@ -1331,7 +1354,8 @@ typedef struct niql_endpoint_desc {
     uint64_t allowed_cpus[NIQL_PAIR_CPU_WORDS]; /* the thread's affinity, inside its cpuset */
     uint64_t packages; /* the packages the allowed CPUs span (bit per id below 64); 0 unknown: an
                           allowed CPU's package is unreadable or 64 and above */
-    uint64_t numa; /* the NUMA nodes they span */
+    uint64_t numa; /* the NUMA nodes they span (bit per node below 64); 0 unknown: an allowed
+                      CPU's node is unreadable or 64 and above (rc8.32) */
     int32_t core; /* the physical core every allowed CPU lies in, -1 several or unknown */
     int32_t cpu_now; /* where the describing thread ran, -1 unknown */
     int32_t node_now;

@@ -334,6 +334,15 @@ NIQL_API void
 niql_test_set_rtnl(int (*fn)(const void *req, size_t len, void *reply, size_t cap, void *arg),
                    void *arg,
                    int attrs);
+/* rc8.32 (#21362 O4): the first listing this thread opens whose path contains path_has fails, after
+ * `after` entries that do not begin with '.', with errno err; after -1: its open fails instead
+ * (once; NULL, after < -1 or err <= 0: none) (tests, Linux). */
+NIQL_API void
+niql_test_set_readdir_fail(const char *path_has, int after, int err);
+/* rc8.32: the PCI listing's first capacity in the topology's GPU scan (0: its own, 1024), so a
+ * test's few functions make the listing grow (tests, Linux). */
+NIQL_API void
+niql_test_set_gpu_list_start(size_t n);
 #else
 #define NIQL_HOOK(where) ((void)0)
 #define niql__calloc(n, size) calloc(n, size)

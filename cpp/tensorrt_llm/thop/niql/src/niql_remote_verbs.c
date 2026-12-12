@@ -227,11 +227,12 @@ pick(niql_remote_domain *d, struct niqlr_verbs_dom *v) {
     if ((d->o.flags & NIQL_REMOTE_F_FABRIC) && !d->o.device) {
         return pick_fabric(d, v);
     }
-    char(*names)[64] = calloc(256, 64);
-    if (!names) {
+    char(*names)[64] = NULL;
+    const int n = niqlr_sys_devices(d->o.sys_root, &names); /* rc8.32: every device, sorted */
+    if (n == -ENOMEM) {
         return NIQL_REMOTE_R_RESOURCES;
     }
-    int why = pick_from(d, v, names, niqlr_sys_devices(d->o.sys_root, names, 256));
+    int why = pick_from(d, v, names, n);
     free(names);
     return why;
 }
@@ -873,8 +874,12 @@ niqlr_verbs_live(niql_remote *ep, uint64_t now, uint64_t *wake) {
     if (e->live_marker && e->done_upto >= e->live_marker) { /* acknowledged: the peer is there */
         e->live_marker = 0;
         /* rc8.30: a restart after the marker was posted (a message, niql_remote_recv) set the
-         * schedule anew; it stands, and the backoff waits for a marker of its own. */
-        if (ep->live_restart <= e->live_posted) {
+         * schedule anew; it stands, and the backoff waits for a marker of its own. rc8.32 (#21362
+         * I1): a restart at the marker's own reading counts as after it. A marker is posted only
+         * once now >= live_next, and every restart sets live_next a whole idle gap (1 ms or more)
+         * ahead, so a marker never follows a restart within the same reading: equal readings mean
+         * the restart came second. */
+        if (ep->live_restart < e->live_posted) {
             uint64_t gap = ep->live_gap;
             ep->live_gap =
                 ep->live_gap < NIQLR_LIVE_MAX_GAP_NS / 2 ? ep->live_gap * 2 : NIQLR_LIVE_MAX_GAP_NS;
@@ -1286,7 +1291,13 @@ loop_post(niqlr_verbs_loop *lp, size_t src_off, size_t dst_off, uint32_t len, ui
                              .send_flags = IBV_SEND_SIGNALED},
                        *sbad = NULL;
     rc = ibv_post_send(lp->tx, &sw, &sbad);
-    return rc ? -rc : 0;
+    if (rc) {
+        /* rc8.32 (#23525 N5): the receive is posted and cannot be taken back, so the next copy's
+         * SEND would land in it: the loop is dead (the next copy refuses before posting). */
+        lp->dead = 1;
+        return -rc;
+    }
+    return 0;
 }
 
 /* The sends' completions, without blocking: 0, or -ECONNRESET on an error one. */
