@@ -1135,6 +1135,9 @@ class HelixDSAMetadataMixin:
             device="cpu",
         )
         kv_lens = self._helix_local_kv_lens(cached_token_lens)
+        # Context rows keep global lengths for planning; their table counts only this rank's pages.
+        ctx = slice(0, self.num_contexts)
+        kv_lens[ctx] = self.helix_local_len_vec(kv_lens[ctx]).to(kv_lens.dtype)
         tokens_per_block = self.kv_cache_manager.tokens_per_block
         num_blocks_per_seq = (kv_lens[: self.num_seqs] + tokens_per_block - 1) // tokens_per_block
         max_blocks_used = num_blocks_per_seq.max().item() if self.num_seqs > 0 else 1
@@ -1155,6 +1158,9 @@ class HelixDSAMetadataMixin:
         self.block_table[: self.num_seqs, :max_blocks_used].copy_(
             host_block_table, non_blocking=True
         )
+        # Context rows count only this rank's pages, so the table can be narrower than the global page count
+        # that Top-K conversion may still index; clear the columns past it rather than leave earlier steps' pages.
+        self.block_table[: self.num_seqs, max_blocks_used:].fill_(-1)
 
     def prepare_for_indexer_k_cache(self):
         if not self.enable_helix or self.kv_cache_manager is None:
@@ -1303,6 +1309,22 @@ class HelixDSAMetadataMixin:
         num_contexts = self.num_contexts
         self._helix_rows_set = True
         return self.helix_row_kv_lens_cuda[num_contexts : num_contexts + num_gen_rows]
+
+    def helix_agg_plan_summary(self) -> tuple:
+        """Per-step plan every aggregated Helix CP rank must derive identically.
+
+        A rank that skips the indexer, or plans a different indexer chunk count or history size than its peers,
+        would wait on them in a collective.
+        """
+        q_split = self.indexer_prefill_q_split
+        return (
+            self.skip_indexer_for_ctx_reqs,
+            self.skip_indexer_for_gen_reqs,
+            len(self.indexer_prefill_chunks or ()),
+            None if q_split is None else tuple(q_split[2]),
+            tuple(self.host_ctx_cached_token_indptr[: self.num_contexts + 1].tolist()),
+            self.max_ctx_kv_len,
+        )
 
     def helix_sparse_empty_rows(self, num_gen_tokens: int) -> Optional[torch.Tensor]:
         """Generation rows whose current Top-K kept nothing on this rank, or None.

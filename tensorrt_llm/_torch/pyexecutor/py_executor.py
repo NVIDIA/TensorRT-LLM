@@ -110,6 +110,7 @@ from ..speculative.drafter import Drafter
 from ..speculative.spec_sampler_base import SpecSampler
 from ..speculative.speculation_gate import SpeculationGate
 from ..speculative.utils import get_static_draft_len, update_draft_len
+from ..utils import helix_agg_schedule_check_requested
 from .adp_iter_stats import ADPIterStatsBuffer
 from .benchmark_request_stages import (BenchmarkRequestStage,
                                        parse_benchmark_request_stages)
@@ -1771,8 +1772,7 @@ class PyExecutor:
             "TRTLLM_PP_MULTI_STREAM_SAMPLE", "1") == "1"
         # Debug: compare each aggregated helix CP rank's schedule every
         # iteration; see _check_helix_schedule_consistency.
-        check_requested = os.environ.get("TLLM_HELIX_AGG_CHECK_SCHEDULE",
-                                         "0") == "1"
+        check_requested = helix_agg_schedule_check_requested()
         self._check_helix_schedule = (check_requested
                                       and self.dist.mapping.has_cp_helix()
                                       and self.dist.mapping.pp_size == 1

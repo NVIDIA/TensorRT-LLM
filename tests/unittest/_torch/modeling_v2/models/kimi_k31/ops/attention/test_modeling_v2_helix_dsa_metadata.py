@@ -83,13 +83,14 @@ def test_helix_local_kv_lens(spec, expected):
 # --- the preparation steps under Helix ---
 
 
-def _indexer_k_cache_step(cls, *, helix: bool, spec: bool = False):
+def _indexer_k_cache_step(cls, *, helix: bool, spec: bool = False, cp_rank: int = 0):
     pool = 100 + torch.arange(3 * 8, dtype=torch.int32).view(3, 8)
     md = _step(
         cls,
         helix=helix,
         spec=spec,
         kv_cache_manager=SimpleNamespace(tokens_per_block=_PAGE),
+        mapping=SimpleNamespace(cp_size=2, cp_rank=cp_rank),
         block_table=torch.full((4, 8), -9, dtype=torch.int32),
     )
     md._update_indexer_k_cache_block_offsets = lambda: pool.clone()
@@ -98,15 +99,23 @@ def _indexer_k_cache_step(cls, *, helix: bool, spec: bool = False):
 
 @cpu_only
 @pytest.mark.parametrize("spec", [False, True])
-def test_prepare_for_indexer_k_cache_under_helix_takes_the_local_lengths(spec):
-    md = _indexer_k_cache_step(K31HelixDSAMetadata, helix=True, spec=spec)
+@pytest.mark.parametrize("cp_rank, ctx_local_len", [(0, 5), (1, 4)])
+def test_prepare_for_indexer_k_cache_under_helix_takes_the_local_lengths(
+    spec, cp_rank, ctx_local_len
+):
+    """The context row's global length 9 spans pages 0..4 over CP 2 with 2-token pages: rank 0 owns pages 0, 2
+    and 4 (5 tokens), rank 1 pages 1 and 3 (4 tokens). Generation rows keep their rank-local lengths. The
+    columns past the table's width are cleared."""
+    md = _indexer_k_cache_step(K31HelixDSAMetadata, helix=True, spec=spec, cp_rank=cp_rank)
     md.prepare_for_indexer_k_cache()
-    pages = (_helix_kv_lens(spec) + _PAGE - 1) // _PAGE
+    kv_lens = _helix_kv_lens(spec)
+    kv_lens[0] = ctx_local_len
+    pages = (kv_lens + _PAGE - 1) // _PAGE
     width = int(pages.max())
     expected = 100 + torch.arange(3 * 8, dtype=torch.int32).view(3, 8)[:, :width]
     expected = expected.masked_fill(torch.arange(width)[None] >= pages[:, None], -1)
     assert torch.equal(md.block_table[:3, :width], expected)
-    assert bool((md.block_table[:3, width:] == -9).all())
+    assert bool((md.block_table[:3, width:] == -1).all())
 
 
 _PREPARE_STEPS = (

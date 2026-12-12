@@ -73,6 +73,7 @@ from tensorrt_llm._torch.speculative.utils import get_static_draft_len
 from tensorrt_llm._torch.utils import (
     MOE_TRIM_GRAPH_PADDING,
     get_per_request_prefill_cuda_graph_flag,
+    helix_agg_schedule_check_requested,
     helix_local_len,
     set_per_request_prefill_cuda_graph_flag,
 )
@@ -213,6 +214,20 @@ def _zero_fill_row_spans(buffer: torch.Tensor, spans: list[tuple[int, int]]) -> 
         buffer[merged_begin:merged_end].fill_(0)
         merged_begin, merged_end = row_begin, row_end
     buffer[merged_begin:merged_end].fill_(0)
+
+
+def check_helix_plan_consistency(attn_metadata, dist: Distributed) -> None:
+    """Raise unless every aggregated Helix CP rank planned the same attention step.
+
+    Runs only on steps with context rows.
+    """
+    summary_fn = getattr(attn_metadata, "helix_agg_plan_summary", None)
+    if summary_fn is None or attn_metadata.num_contexts == 0:
+        return
+    summaries = dist.cp_allgather(summary_fn())
+    if len(set(summaries)) > 1:
+        per_rank = "\n".join(f"  cp_rank {r}: {s}" for r, s in enumerate(summaries))
+        raise RuntimeError(f"Aggregated helix CP ranks disagree on the attention plan:\n{per_rank}")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -469,6 +484,9 @@ class DecoderInputPreparer:
         self._config = config
         self.mapping = mapping
         self.dist = dist
+        self._check_helix_plan = (
+            helix_agg_schedule_check_requested() and mapping.has_cp_helix() and mapping.pp_size == 1
+        )
         self.model = model
         self.runtime_hooks = runtime_hooks_of(model)
         self.get_runtime_tokens_per_gen_step = get_runtime_tokens_per_gen_step
@@ -3282,6 +3300,8 @@ class DecoderInputPreparer:
                 allow_final_window=self.replays_final_windows_only(),
             )
         attn_metadata.prepare()
+        if self._check_helix_plan:
+            check_helix_plan_consistency(attn_metadata, self.dist)
         host.num_cached_tokens_snapshot = num_cached_tokens_snapshot
         host.remote_tail_modes = remote_tail_modes
 

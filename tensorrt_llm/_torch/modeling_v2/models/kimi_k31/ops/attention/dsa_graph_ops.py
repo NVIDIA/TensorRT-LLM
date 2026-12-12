@@ -227,6 +227,15 @@ def forward_context_sparse_attn(
     position_ids: Optional[torch.Tensor] = None,
     indexer_intermediates: Optional[List[torch.Tensor]] = None,
 ) -> torch.Tensor:
+    if self.mapping.has_cp_helix():
+        # Owner-only KV writes; each rank attends with its own head shard, with no CP combine.
+        from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.helix_prefill import (
+            forward_context_sparse_attn_helix,
+        )
+
+        return forward_context_sparse_attn_helix(
+            self, q, latent_cache, attn_metadata, output, indexer_intermediates
+        )
     return self.forward_absorption_context(
         q,
         compressed_kv,
