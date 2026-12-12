@@ -1,0 +1,14 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# One-Launch Markov Chain, Eagle3 `capture_norm`/`draft_input` & DFlash2 Conv Fusions
+
+Runs multi-step Markov draft loops in a single launch, fuses Eagle3 hidden-state capture + `fc_norm` + embedding + RMSNorms, or fuses DFlash2 block-conv + all-reduce + RMSNorm.
+
+## Target Adoption & Active Shape Ranges
+
+| Family | Target | Active Shape / Row Range | Implementation & Notes |
+|---|---|---|---|
+| `minimax_m3` | `m3_1_flash_*` (`tp2`, `tp4`, `tp8`, `dep`, `dep2ctx`) | Markov `M <= 8`/`16` (`MARKOV16` on `tp2`); `capture_norm`/`chunk_norm`/`draft_input` `M <= 8` (`tp2`/`tp8`) or `<= 48`; `dspark_prefill_store` 1 call/chunk | `dspark_markov_chain.py`, `m31_markov_epilogue.py`, `m31_capture_norm.py`, `m31_chunk_norm.py`, `m31_draft_input.py`, `dflash_merge.py`, `dspark_prefill_store.py`, `tailGlueSm107.cu`, `s1bFoldSm107.cu` |
+| `kimi_k3_vl` | `kimi_k3_mxfp4__sm_100__tp16_moetp4ep4`, `sm_107` DSpark targets | DSpark Markov loop & `k3_spec_accept` (`M <= 16`), `k3_ctx_kv` | `k3_dspark_markov_chain.py`, `k3_markov.py`, `k3_spec_accept.py`, `k3_ctx_kv.py` |
+| `kimi_k31` | `kimi_k31_pro_mxfp4__sm_103__tep` | DFlash2 draft sublayers (`draft_len <= 7`) | `dflash2_ar_conv_add_rmsnorm.py`, `dflash2_conv_add_rmsnorm.py`, `dflash2_gen_prepare.py` |

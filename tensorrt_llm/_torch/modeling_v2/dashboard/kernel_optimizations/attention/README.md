@@ -6,8 +6,8 @@
 Covers MLA, Sparse MLA (DSA, MSA, CSA2, QSA), linear attention (KDA, GDN), RoPE, and FMHA/PrimTS kernels across Modeling V2.
 
 - [standard_ops.md](standard_ops.md) — Reusable `catalog/attention/` ops and shared `_torch/` attention kernels
-- [algorithm_and_instruction_selection.md](algorithm_and_instruction_selection.md) — Algorithm & instruction choices (PrimTS 2-CTA, 16-CTA cluster LC2, absorbed vs. non-absorbed MLA, UMMA/CuTe DSL vs. Triton)
-- [overlap.md](overlap.md) — Warp specialization and inter-kernel multi-stream / PDL / event overlap
-- [memory_access_pattern.md](memory_access_pattern.md) — Paged layouts, head-major vs. row-major staging, TMA 4-row gather, FP8/NVFP4/Q8KV4/int8 packed pools
-- [memory_access_elimination.md](memory_access_elimination.md) — Fused QK-norm+RoPE+append, fused KDA conv+recurrence+norm, query-projection fusion, cross-rank prefill sharing
-- [weight_preprocessing.md](weight_preprocessing.md) — Absorbed `k_b`/`v_b` layout transforms, precomputed RoPE tables, and scale pre-packing
+- [`algorithm_and_instruction_selection/`](algorithm_and_instruction_selection/README.md) — PrimTS 2-CTA, 16-CTA cluster LC2, query-union sparse MLA, non-absorbed context MHA, KDA/XQA selection
+- [`overlap/`](overlap/README.md) — Multi-stream QKV/KDA forks, PDL early triggers on norms/producers, warp-specialized KDA & producer phases
+- [`memory_access_pattern/`](memory_access_pattern/README.md) — 4-row TMA gather, head-major to row-major & head padding, compressed KV/SSM pools, `kpool` & `k2q` CSR
+- [`memory_access_elimination/`](memory_access_elimination/README.md) — Fused QK-norm+RoPE+append, fused KDA/GDN conv+recurrence+norm, folded `v_b`/metadata, cross-rank/draft reuse, L2 prefetch
+- [`weight_preprocessing/`](weight_preprocessing/README.md) — Absorbed `k_b`/`v_b` stride repacking, folded MLA+indexer projections, precomputed RoPE/NVFP4 recipes

@@ -1,0 +1,17 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# Single-Launch Router + Top-K + Quant + Sort
+
+Eliminates intermediate router-logit and quantized-activation round-trips by combining router/top-k selection, `moe_sort`, and NVFP4/MXFP8 input quantization into one launch (writing directly into MoE/MegaMoE dispatch buckets).
+
+## Target Adoption & Active Shape Ranges
+
+| Family | Target | Active Shape / Row Range | Implementation & Notes |
+|---|---|---|---|
+| `kimi_k31` | `sm_10x__default` (`mxfp4`/`nvfp4`), `dep16`, `tep8`, `helix8`, `sm_103__dep`, `tep` | `noaux_tc_mxfp8_quant` `M <= 64`; `rubin_route_tail` `1 <= M <= 256` (`_MOE_ROUTE_TAIL_MAX_M=256`); `dep16` `M <= _MOE_ROUTE_MAX_M` | `moe_prologue.py`, `rubin_route_tail.py`, `rubin_route_topk_out.py`, `noaux_tc_mxfp8_quant.py` |
+| `kimi_k3_vl` | All 7 `kimi_k3_vl` targets | `k3_route_quant`: decode/small-M (`<= _K3_ROUTE_TAIL_MAX_M=2048` on `tp1`, `M<=16/64` on `sm_107`) | `k3_route_quant_kernel.py`, `k3_route_tail.py`, `k3_route_quant_ag.py` |
+| `deepseek_v41` | `flash_nvfp4__sm_103__dep` | Generation DEP `M <= _MOE_MAX_T=8192` | `dsv4_route_nvfp4_quant.py` + `megamoe_stage_inputs.py` |
+| `glm_moe_dsa` | `glm_5_2_nvfp4__sm_107__high_throughput`, `low_latency` | `ht`: `M <= 64` direct stage; `ll`: `M <= 24` (`FUSED_ROUTER_MAX_TOKENS`) | `glmNoAuxTcFp4Quant`, `glmMoeFusedRouter` |
+| `minimax_m3` | `m3_*` (`sm_103`), `m3_1_flash_*` (`tp2`, `tp4`, `tp8`, `dep2ctx`) | `dep2ctx`: prefill/context; `tp2`: `ROUTE_IDS16` `9..48` (`m31_s1b_fold` `<=448`); `m3_router_gemv_fp4` `M=1`, `m3_router_tc` `9..16`/`48` | `routeStageOp.cpp`, `m31_route_ids16.py`, `m3_router_tc.py`, `m3_router_gemv_fp4.py` |
+| `qwen4_exp` | `qwen3_8_flash_next_fp8__sm_10x__default` | Decode `M <= 8` (`_MOE_FRONT_MAX_ROWS=8`) | `moe_front_router_quant__decode.py` (router BF16 logits + `1x128` e4m3 quant) |

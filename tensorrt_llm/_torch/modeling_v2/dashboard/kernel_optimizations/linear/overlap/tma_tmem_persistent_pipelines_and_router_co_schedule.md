@@ -1,0 +1,15 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# Persistent TMA/TMEM Pipelines & `o_proj` Router Co-Scheduling
+
+Overlaps asynchronous TMA weight transfers, Tensor Memory (TMEM) weight staging, MMA computation, and epilogue stores—or co-schedules MoE router CTAs inside the `o_proj` GEMV grid.
+
+## Target Adoption & Active Shape Ranges
+
+| Family | Target | Active Shape / Row Range | Implementation & Notes |
+|---|---|---|---|
+| `kimi_k3_vl` | `kimi_k3_nvfp4__sm_107__helix16_moetp16ep1` | Decode `B <= 32` (`splitk_tmem`) & verify `B = 64` (`splitk_tmem64`, `splitk_situ64`) | `ull/splitk_tmem.py`, `ull/splitk_tmem64.py` (weights staged in TMEM across TMA/MMA warps) |
+| `glm_moe_dsa` | `glm_5_2_nvfp4__sm_103__tep4` | Dense & block-scaled persistent projections (`M <= 64` & prefill) | `dense_gemm_persistent.py`, `dense_blockscaled_gemm_persistent.py` |
+| `minimax_m3` | `minimax_m3_1_flash_nvfp4__sm_107__tp4` | `TP4WC_HOIST_ROWS = 8` (`bucket 8` decode steps) | `hoist/tp4c1/kernels/moe/router/fused_o_proj/` (co-schedules MoE router CTAs inside `o_proj` MXFP8 GEMV grid) |
+| `minimax_m3` | All SM107 M3/M3.1 targets | Fused QKV producer GEMMs (`M <= 48` / context) | `kernels/qkv_fusion/plain_gemm.py` (persistent CLC mainloop) |

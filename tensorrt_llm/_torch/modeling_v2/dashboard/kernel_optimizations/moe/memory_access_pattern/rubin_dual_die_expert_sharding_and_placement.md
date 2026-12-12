@@ -1,0 +1,14 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# Rubin SM107 Dual-Die Expert Placement & Split-N Sharding
+
+Places routed experts alternatingly across SM107 Rubin dual-die HBM stacks or shards individual expert N-slices into die-local pools so each SM reads routed weights from its local die memory.
+
+## Target Adoption & Active Shape Ranges
+
+| Family | Target | Active Shape / Row Range | Implementation & Notes |
+|---|---|---|---|
+| `kimi_k31` | `kimi_k31_pro_nvfp4__sm_107__dep16`, `tep8`, `helix8` | All generation `FC12` / routed steps | `rubin_die_locality.py` (die-alternating expert placement + `SM -> die` lookup) |
+| `kimi_k3_vl` | `kimi_k3_nvfp4__sm_107__dep16`, `helix8*`, `helix16` | Generation `FC12` / routed steps | `k3r_moe/die_locality.py` |
+| `minimax_m3` | `minimax_m3_1_flash_nvfp4__sm_107__tp2`, `tp4`, `tp8` | `M <= 8` (`TP2WC_DIE_LOCAL_ROWS=8`, `LOCAL_MOE`, `TP4WC_HOIST_ROWS=8`) | `local_moe/local_plan.py` + `tp4c1/expert_shards.py` (split-N die-local pools) |
