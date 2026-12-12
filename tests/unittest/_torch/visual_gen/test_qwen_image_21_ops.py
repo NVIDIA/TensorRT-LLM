@@ -36,9 +36,26 @@ def test_qwen_image_21_shift_matches_reference_formula():
 def test_qwen_image_21_dimension_rounding_matches_32_pixel_grid():
     width, height, sentinel = calculate_dimensions(1024 * 1024, 16 / 9)
     assert sentinel is None
-    assert width % 32 == 0
-    assert height % 32 == 0
-    assert width >= height
+    assert (width, height) == (1376, 768)
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["use_karras_sigmas", "use_exponential_sigmas", "use_beta_sigmas", "stochastic_sampling"],
+)
+def test_scheduler_rejects_unsupported_modes(option):
+    with pytest.raises(NotImplementedError):
+        QwenImage21FlowMatchEulerScheduler(**{option: True})
+
+
+def test_scheduler_rejects_conflicting_sigma_modes():
+    with pytest.raises(ValueError, match="Only one sigma conversion"):
+        QwenImage21FlowMatchEulerScheduler(use_karras_sigmas=True, use_exponential_sigmas=True)
+
+
+def test_scheduler_rejects_invalid_time_shift():
+    with pytest.raises(ValueError, match="time_shift_type"):
+        QwenImage21FlowMatchEulerScheduler(time_shift_type="invalid")
 
 
 def test_qwen_image_21_pack_unpack_roundtrip_shape():

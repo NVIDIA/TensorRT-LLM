@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-FileCopyrightText: Copyright contributors to the TensorRT-LLM project
 """Qwen-Image 2.1 TRTLLM VisualGen pipeline.
 
@@ -6,7 +7,7 @@ The runtime entrypoint is TRTLLM-owned and does not import the upstream
 Diffusers pipeline, transformer, UNet/DiT or attention components.  The image
 VAE may use the exact Diffusers ``AutoencoderKLQwenImage21`` as a declared
 fallback until a native TRTLLM VAE port is available; the fallback is scoped to
-VAE encode/decode only and is recorded in ``design/external_component_reuse``.
+VAE encode/decode only.
 """
 
 from __future__ import annotations
@@ -549,12 +550,18 @@ class QwenImage21Pipeline(QwenImagePipeline):
             negative = [n for n in negative for _ in range(num_per)]
         extra_params = params.extra_params or {}
         refs = params.image_reference or []
+        height, width = params.height, params.width
+        if refs:
+            if "height" not in params.model_fields_set:
+                height = None
+            if "width" not in params.model_fields_set:
+                width = None
         return self.forward(
             prompt=prompts,
             negative_prompt=negative,
             image=[r.content for r in refs] if refs else None,
-            height=params.height,
-            width=params.width,
+            height=height,
+            width=width,
             num_inference_steps=params.num_inference_steps,
             negative_prompt_cfg_scale=params.guidance_scale,
             seed=params.seed,

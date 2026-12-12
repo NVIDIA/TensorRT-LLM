@@ -172,6 +172,19 @@ def test_infer_expands_and_forwards_negative_prompts():
     assert result["prompt"] == ["p0", "p0", "p1", "p1"]
     assert result["negative_prompt"] == ["n0", "n0", "n1", "n1"]
     assert result["negative_prompt_cfg_scale"] == 3
+    params.image_reference = [SimpleNamespace(content=b"reference")]
+    params.model_fields_set = set()
+    result = pipe.infer(SimpleNamespace(prompt=["p0", "p1"], params=params))
+    assert result["height"] is None
+    assert result["width"] is None
+    params.height = params.width = None
+    omitted = pipe.infer(SimpleNamespace(prompt=["p0", "p1"], params=params))
+    assert (result["height"], result["width"]) == (omitted["height"], omitted["width"])
+    params.height = 64
+    params.model_fields_set = {"height"}
+    explicit = pipe.infer(SimpleNamespace(prompt=["p0", "p1"], params=params))
+    assert explicit["height"] == 64
+    assert explicit["width"] is None
     params.negative_prompt = ["a", "b", "c"]
     with pytest.raises(ValueError, match="negative_prompt"):
         pipe.infer(SimpleNamespace(prompt=["p0", "p1"], params=params))
