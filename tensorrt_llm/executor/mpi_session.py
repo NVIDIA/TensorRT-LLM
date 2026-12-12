@@ -80,6 +80,30 @@ main()
 _FLASHINFER_WORKSPACE_ROOT = "~/.cache/tensorrt_llm/flashinfer"
 _FLASHINFER_WORKSPACE_ENV = "FLASHINFER_WORKSPACE_BASE"
 _FLASHINFER_WORKSPACE_MANAGED_ENV = "TRTLLM_FLASHINFER_WORKSPACE_MANAGED"
+
+
+def _resolve_flashinfer_workspace_isolation(
+    env: Mapping[str, str],
+    *,
+    workspace_managed: bool = False,
+    explicit_workspace_override: bool = False,
+) -> Optional[str]:
+    """Return the FlashInfer workspace root when workers should isolate, else None."""
+    workspace_root = _FLASHINFER_WORKSPACE_ROOT
+    if cache_root := env.get("TRTLLM_CACHE_DIR"):
+        workspace_root = os.path.join(os.path.expanduser(cache_root),
+                                      "flashinfer")
+        workspace_managed |= env.get(
+            _FLASHINFER_WORKSPACE_ENV) == workspace_root
+    # Every pool is isolated, a single-worker one included, so concurrent
+    # instances on one node never share a FlashInfer workspace.
+    isolate_workspace = (
+        env.get("TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS", "1") != "0"
+        and (_FLASHINFER_WORKSPACE_ENV not in env or
+             (workspace_managed and not explicit_workspace_override)))
+    return workspace_root if isolate_workspace else None
+
+
 _FLASHINFER_WORKER_BOOTSTRAP = """
 import fcntl
 import os
@@ -704,22 +728,15 @@ class MpiPoolSession(MpiSession):
         env.update(self._env_overrides)
         explicit_workspace_override = (_FLASHINFER_WORKSPACE_ENV
                                        in self._env_overrides)
-        workspace_root = _FLASHINFER_WORKSPACE_ROOT
-        if cache_root := env.get("TRTLLM_CACHE_DIR"):
-            workspace_root = os.path.join(os.path.expanduser(cache_root),
-                                          "flashinfer")
-            workspace_managed |= env.get(
-                _FLASHINFER_WORKSPACE_ENV) == workspace_root
-        # Every pool is isolated, a single-worker one included, so concurrent
-        # instances on one node never share a FlashInfer workspace.
-        isolate_workspace = (
-            env.get("TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS", "1") != "0"
-            and (_FLASHINFER_WORKSPACE_ENV not in env or
-                 (workspace_managed and not explicit_workspace_override)))
+        workspace_root = _resolve_flashinfer_workspace_isolation(
+            env,
+            workspace_managed=workspace_managed,
+            explicit_workspace_override=explicit_workspace_override,
+        )
         python_args = ["-c", _WORKER_ENV_BOOTSTRAP + _WORKER_SERVER_MAIN]
-        if isolate_workspace:
+        if workspace_root is not None:
             env.pop(_FLASHINFER_WORKSPACE_ENV, None)
-            if cache_root:
+            if env.get("TRTLLM_CACHE_DIR"):
                 logger.warning_once(
                     "TRTLLM_CACHE_DIR keeps FlashInfer isolation enabled; "
                     "set TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0 for better "
