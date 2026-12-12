@@ -26,12 +26,10 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata, RopeParams
-from tensorrt_llm._torch.distributed.ops import allgather
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import disable_v2_by_default
 from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
-from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.pyexecutor.config_utils import SSMStatePoolGeometry
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 
@@ -215,6 +213,7 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         self._binds = 0
         self._step: _Step | None = None
         self._spec_params = None
+        self._in_proj_cols: tuple[int, int, int] | None = None
         spec = self.spec_config
         self.draft_len = 0
         if spec is not None:
@@ -270,8 +269,33 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         for layer in draft_model.mtp_layers:
             layer.attach(services)
 
+    def _fuse_in_proj(self) -> None:
+        """One ``[qkvz | b | pad | a | pad]`` bf16 weight per Gated-DeltaNet layer for its two input projections.
+
+        The ``b`` and ``a`` gate rows start at 32-byte-aligned columns of the projection, so the GDN kernels read
+        them in place. The separate ``in_proj_qkvz`` / ``in_proj_ba`` tensors are dropped: ``in_proj_qkvz`` is not
+        kept as a view, as nothing reads it separately.
+        """
+        align = 16  # columns per 32 bytes of bf16
+        up = lambda n: -(-n // align) * align  # noqa: E731
+        n_gate = self.num_v_heads
+        for i in self.gdn_layers:
+            p = f"layers.{i}.linear_attn"
+            wq, wba = self.w.pop(f"{p}.in_proj_qkvz.weight"), self.w.pop(f"{p}.in_proj_ba.weight")
+            rows = wq.shape[0]
+            b_col = up(rows)
+            a_col = b_col + up(n_gate)
+            fused = torch.zeros(a_col + up(n_gate), wq.shape[1], dtype=wq.dtype, device=wq.device)
+            fused[:rows] = wq
+            fused[b_col : b_col + n_gate] = wba[:n_gate]
+            fused[a_col : a_col + n_gate] = wba[n_gate:]
+            self.w[f"{p}.in_proj.weight"] = fused
+            del wq, wba
+        self._in_proj_cols = (self.conv_dim + self.value_dim, b_col, a_col)
+
     def finalize_load(self) -> None:
         """Once, after the weights are loaded and before CUDA-graph capture."""
+        self._fuse_in_proj()
         device = self.w["embed_tokens.weight"].device
         self._cos_sin = (
             self._rope_params.create_rope_const_params(interleave=False)[1]
@@ -440,12 +464,12 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         cm, _, conv_pools, ssm_pools = self._bound
         conv, ssm = conv_pools[i], ssm_pools[i]
         rows = x.shape[0]
-        proj = F.linear(x, w[f"{p}.in_proj_qkvz.weight"])
-        ba = F.linear(x, w[f"{p}.in_proj_ba.weight"])
+        proj = F.linear(x, w[f"{p}.in_proj.weight"])
+        qkvz_cols, b_col, a_col = self._in_proj_cols
         mixed = proj[:, : self.conv_dim]
-        z = proj[:, self.conv_dim :].reshape(rows, self.num_v_heads, self.head_v_dim)
-        b = ba[:, : self.num_v_heads]
-        a = ba[:, self.num_v_heads :]
+        z = proj[:, self.conv_dim : qkvz_cols].reshape(rows, self.num_v_heads, self.head_v_dim)
+        b = proj[:, b_col : b_col + self.num_v_heads]
+        a = proj[:, a_col : a_col + self.num_v_heads]
         conv_w = w[f"{p}.conv1d.weight"].squeeze(1)
         A_log, dt_bias = w[f"{p}.A_log"], w[f"{p}.dt_bias"]
         P = st.num_ctx_tokens
@@ -611,21 +635,6 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         return x
 
 
-class _LMHead(nn.Module):
-    """The vocab-sharded LM head: local logits `[rows, vocab/tp]`, all-gathered on dim -1."""
-
-    def __init__(self, core: Qwen3527BTp4ModelingV2) -> None:
-        super().__init__()
-        self._core = (core,)  # not a submodule: the core is the shell's `model`
-        self.vocab_size_padded = core.vocab
-        self.num_embeddings = core.vocab
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        core = self._core[0]
-        local = F.linear(hidden_states, core.w["lm_head.weight"])
-        return allgather(local, core.mapping, dim=-1)
-
-
 class _Qwen3527BShell:
     """What both shells share: the cache and runtime declarations, the request checks and the weight entry."""
 
@@ -666,6 +675,19 @@ class _Qwen3527BShell:
         ):
             raise ValueError(_TEXT_ONLY)
 
+    def _release_head_storage(self) -> None:
+        """The engine's LM head allocates its own weight shard; this target's weights live in the core, so that
+        allocation is released until `_alias_head_weight` points the head at the core's shard."""
+        self.lm_head.weight = nn.Parameter(
+            torch.empty(0, self.lm_head.weight.shape[1], dtype=self.lm_head.weight.dtype, device="cuda"),
+            requires_grad=False,
+        )
+
+    def _alias_head_weight(self) -> None:
+        """Give the engine's LM head the core's vocab shard (no copy). The head stays the engine's `LMHead`, which
+        the spec workers' vocab-parallel selection (token selection on the shard, no logits all-gather) recognizes."""
+        self.lm_head.weight = nn.Parameter(self.model.w["lm_head.weight"], requires_grad=False)
+
     def load_weights(self, weights, *args, **kwargs):
         self.model.load_weights(weights)
 
@@ -687,10 +709,7 @@ class ModelingV2Qwen3527BFp8Sm120Tp4(
             hidden_size=text.hidden_size,
             vocab_size=text.vocab_size,
         )
-        # The target's own head (a vocab shard); the base class's head is replaced so it never
-        # holds storage.
-        self.lm_head = _LMHead(self.model)
-        self.logits_processor = LogitsProcessor()
+        self._release_head_storage()
 
     def forward(
         self,
@@ -716,6 +735,7 @@ class ModelingV2Qwen3527BFp8Sm120Tp4(
         )
 
     def post_load_weights(self):
+        self._alias_head_weight()
         super().post_load_weights()
         self.model.finalize_load()
         if self.spec_worker is not None:
@@ -742,8 +762,7 @@ class ModelingV2Qwen3527BFp8Sm120Tp4DFlash(
             hidden_size=text.hidden_size,
             vocab_size=text.vocab_size,
         )
-        self.lm_head = _LMHead(self.model)
-        self.logits_processor = LogitsProcessor()
+        self._release_head_storage()
         self.spec_config = spec_config
         self.draft_config = None
         self.use_separate_draft_kv_cache = False
@@ -821,5 +840,6 @@ class ModelingV2Qwen3527BFp8Sm120Tp4DFlash(
         self.draft_model.load_weights_from_target_model(self)
 
     def post_load_weights(self):
+        self._alias_head_weight()
         super().post_load_weights()
         self.model.finalize_load()
