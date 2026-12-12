@@ -1218,17 +1218,76 @@ class GenerationExecutorProxy(GenerationExecutor):
         still sees worker rejections.
         """
         if self._proto_admin_client is not None:
-            from ...contracts.engine.v1.bindings import control_pb2
-            from ...executor.zmq_wire.control import ControlMethod
+            from ...contracts.engine.v1.bindings import common_pb2, control_pb2
+            from ...executor.zmq_wire.control import (ControlMethod,
+                                                      ZmqControlError)
 
-            command = control_pb2.StartProfileCommand(output_dir=output_dir,
-                                                      num_steps=num_steps,
-                                                      start_step=start_step,
-                                                      activities=activities)
-            self._proto_admin_client.call(
-                ControlMethod.ADMIN,
-                control_pb2.AdminRequest(start_profile=command),
-                timeout=self._START_PROFILE_ACK_TIMEOUT_S)
+            if (isinstance(start_step, bool) or not isinstance(start_step, int)
+                    or start_step < 0 or start_step > 0xFFFFFFFF):
+                raise ValueError(
+                    "start_profile: start_step must be a non-negative uint32 integer."
+                )
+            if num_steps is not None and (isinstance(num_steps, bool)
+                                          or not isinstance(num_steps, int)
+                                          or num_steps < 1
+                                          or num_steps > 0xFFFFFFFF):
+                raise ValueError(
+                    "start_profile: num_steps must be >= 1 and a uint32 integer if provided."
+                )
+            resolved_dir = None
+            if output_dir is not None:
+                try:
+                    resolved_dir = os.fspath(output_dir)
+                except TypeError as exc:
+                    raise ValueError(
+                        "start_profile: output_dir must be a non-empty string or path."
+                    ) from exc
+                if not isinstance(resolved_dir, str) or not resolved_dir:
+                    raise ValueError(
+                        "start_profile: output_dir must be a non-empty string or path."
+                    )
+            resolved_activities = None
+            if activities is not None:
+                if (not isinstance(activities, (list, tuple))
+                        or not activities):
+                    raise ValueError(
+                        "start_profile: activities must be a non-empty list or tuple."
+                    )
+                if not all(isinstance(a, str) for a in activities):
+                    raise ValueError(
+                        "start_profile: activities entries must be strings.")
+                resolved_activities = list(activities)
+            if not isinstance(with_stack, bool):
+                raise ValueError("start_profile: with_stack must be a bool.")
+            if not isinstance(record_shapes, bool):
+                raise ValueError("start_profile: record_shapes must be a bool.")
+            if not isinstance(profile_memory, bool):
+                raise ValueError(
+                    "start_profile: profile_memory must be a bool.")
+            if profile_prefix is not None and not isinstance(
+                    profile_prefix, str):
+                raise ValueError(
+                    "start_profile: profile_prefix must be a string or None.")
+
+            command = control_pb2.StartProfileCommand(
+                output_dir=resolved_dir,
+                num_steps=num_steps,
+                start_step=start_step,
+                activities=resolved_activities,
+                with_stack=with_stack,
+                record_shapes=record_shapes,
+                profile_memory=profile_memory,
+                profile_prefix=profile_prefix,
+            )
+            try:
+                self._proto_admin_client.call(
+                    ControlMethod.ADMIN,
+                    control_pb2.AdminRequest(start_profile=command),
+                    timeout=self._START_PROFILE_ACK_TIMEOUT_S)
+            except ZmqControlError as exc:
+                if exc.error.code == common_pb2.ERROR_CODE_INVALID_ARGUMENT:
+                    raise ValueError(exc.error.message) from exc
+                raise
             return
         request = StartProfileRequest(output_dir=output_dir,
                                       num_steps=num_steps,

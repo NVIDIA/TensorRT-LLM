@@ -884,6 +884,10 @@ class ZmqControlServer:
                 num_steps=cmd.num_steps if cmd.HasField("num_steps") else None,
                 start_step=cmd.start_step,
                 activities=list(cmd.activities) or None,
+                with_stack=cmd.with_stack if cmd.HasField("with_stack") else False,
+                record_shapes=cmd.record_shapes if cmd.HasField("record_shapes") else True,
+                profile_memory=cmd.profile_memory if cmd.HasField("profile_memory") else False,
+                profile_prefix=cmd.profile_prefix if cmd.HasField("profile_prefix") else None,
             )
         elif command == "stop_profile":
             worker.stop_profile()
