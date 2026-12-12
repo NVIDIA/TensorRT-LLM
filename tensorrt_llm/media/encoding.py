@@ -92,7 +92,7 @@ _PIPE_CAPACITY_BYTES = 1024 * 1024
 
 
 def _pipe_mode() -> str:
-    """How the frames reach ffmpeg; ``TRTLLM_VIDEO_ENCODING_PIPE`` overrides the serial default.
+    """How the frames reach ffmpeg; ``TRTLLM_VIDEO_ENCODING_PIPE`` overrides the chunked default.
 
     ``serial`` lays the whole clip out in host memory, then starts ffmpeg and hands the clip
     over. ``chunked`` starts ffmpeg first and feeds it one group of frames at a time. A clip
@@ -100,6 +100,12 @@ def _pipe_mode() -> str:
     so ffmpeg encodes the first frames while the later ones are still on the GPU. A clip on
     the CPU is laid out while ffmpeg starts. Both modes give ffmpeg the same command, the same
     bytes on stdin and the same audio file, so the encoded file is the same.
+
+    Chunked mode feeds a dense, non-empty uint8 ``[T, H, W, 3]`` clip; any other clip takes
+    the serial path. Set ``serial`` where the process that encodes also runs a rank's worker
+    thread (a server under an external launcher such as torchrun or srun) and requests
+    overlap: every group download then waits behind that worker's GPU work, where the serial
+    path waits once.
 
     When ffmpeg itself stops reading the frames, for example because it cannot write the
     output, both modes leave the outcome to ffmpeg: it is not killed, and a non-zero exit
@@ -111,7 +117,7 @@ def _pipe_mode() -> str:
     unless ffmpeg had not opened the path yet. It does the same when a write to ffmpeg fails
     for a reason other than ffmpeg having stopped reading.
     """
-    mode = os.environ.get("TRTLLM_VIDEO_ENCODING_PIPE", "serial").strip().lower()
+    mode = os.environ.get("TRTLLM_VIDEO_ENCODING_PIPE", "chunked").strip().lower()
     if mode not in _PIPE_MODES:
         raise ValueError(
             f"TRTLLM_VIDEO_ENCODING_PIPE={mode!r} is not a pipe mode; expected one of {_PIPE_MODES}"
@@ -376,11 +382,6 @@ class _FfmpegCliEncoder(_VideoEncoder):
             # The frames stay where they are until ffmpeg runs; see _pipe_frames_chunked.
             num_frames, height, width, channels = video.shape
         else:
-            if pipe_mode == "chunked":
-                logger.warning(
-                    "TRTLLM_VIDEO_ENCODING_PIPE=chunked does not apply to a "
-                    f"{video.dtype} clip of shape {tuple(video.shape)}; using the serial path"
-                )
             # Pipeline frames are channels-last in shape but planar in memory. Make them contiguous
             # in torch (on the tensor's device; a CPU copy uses torch's intra-op threads), otherwise
             # the reshape that feeds ffmpeg below is a single-threaded NumPy strided copy of the

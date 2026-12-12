@@ -448,14 +448,14 @@ def _call_within(seconds: float, function: Callable[[], object]) -> None:
         raise errors[0]
 
 
-def test_pipe_mode_default_is_serial(monkeypatch):
+def test_pipe_mode_default_is_chunked(monkeypatch):
     monkeypatch.delenv(_PIPE_ENV, raising=False)
-    assert encoding._pipe_mode() == "serial"
+    assert encoding._pipe_mode() == "chunked"
 
 
 def test_pipe_mode_override_normalizes_case_and_whitespace(monkeypatch):
-    monkeypatch.setenv(_PIPE_ENV, "  Chunked ")
-    assert encoding._pipe_mode() == "chunked"
+    monkeypatch.setenv(_PIPE_ENV, "  Serial ")
+    assert encoding._pipe_mode() == "serial"
 
 
 @pytest.mark.parametrize("value", ["turbo", "", "chunked:5"], ids=["unknown", "empty", "count"])
@@ -503,34 +503,36 @@ def test_chunked_pipe_gives_ffmpeg_what_serial_gives_it(
 
 @pytest.mark.parametrize("device", _DEVICES)
 def test_chunked_pipe_writes_the_file_serial_writes(monkeypatch, tmp_path, device):
-    """The MP4 of a clip with audio, fed in several groups, is that of the serial path."""
+    """The MP4 of a clip with audio, fed in several groups, is that of the serial path.
+
+    The chunked encode runs with the switch unset, so it is the one the default selects.
+    """
     if not encoding._check_ffmpeg_available():
         pytest.skip("ffmpeg is required to compare encoded files")
     video, audio = _clip(device), _stereo_audio(device)
     _fit_frames_in_a_group(monkeypatch, video, 3)
     encoder = encoding._FfmpegCliEncoder()
-    encoded = {}
-    for pipe_mode in ("serial", "chunked"):
-        monkeypatch.setenv(_PIPE_ENV, pipe_mode)
-        saved = encoder.encode_video(video, str(tmp_path / f"{pipe_mode}.mp4"), _FRAME_RATE, audio)
-        encoded[pipe_mode] = Path(saved).read_bytes()
-    assert len(encoded["serial"]) > 0
-    assert encoded["chunked"] == encoded["serial"]
+    fed = mock.Mock(wraps=encoding._pipe_frames_chunked)
+    monkeypatch.setattr(encoding, "_pipe_frames_chunked", fed)
+    monkeypatch.setenv(_PIPE_ENV, "serial")
+    serial = encoder.encode_video(video, str(tmp_path / "serial.mp4"), _FRAME_RATE, audio)
+    monkeypatch.delenv(_PIPE_ENV)
+    default = encoder.encode_video(video, str(tmp_path / "default.mp4"), _FRAME_RATE, audio)
+    assert fed.call_count == 1
+    assert len(Path(serial).read_bytes()) > 0
+    assert Path(default).read_bytes() == Path(serial).read_bytes()
 
 
-@pytest.mark.parametrize(
-    "frames, dtype", [(4, torch.float32), (0, torch.uint8)], ids=["float-frames", "no-frames"]
-)
-def test_chunked_pipe_leaves_other_clips_to_the_serial_path(monkeypatch, tmp_path, frames, dtype):
-    """Such a clip takes the serial path, and the log says that the switch was not followed."""
-    monkeypatch.setenv(_PIPE_ENV, "chunked")
-    video = torch.ones((frames, 16, 16, 3), dtype=dtype)
-    with mock.patch.object(encoding.logger, "warning") as warning:
-        process = _FakeFfmpeg().encode(video, tmp_path / "out.mp4")
-    assert process.communicated
-    assert process.received == video.numpy().tobytes()
-    warning.assert_called_once()
-    assert "does not apply" in warning.call_args.args[0]
+def test_unset_switch_feeds_chunked_and_leaves_other_clips_to_the_serial_path(
+    monkeypatch, tmp_path
+):
+    monkeypatch.delenv(_PIPE_ENV, raising=False)
+    video = _clip()
+    fed = _FakeFfmpeg().encode(video, tmp_path / "out.mp4")
+    assert not fed.communicated and fed.received == video.contiguous().numpy().tobytes()
+    for other in (torch.ones((4, 16, 16, 3)), torch.ones((0, 16, 16, 3), dtype=torch.uint8)):
+        process = _FakeFfmpeg().encode(other, tmp_path / "out.mp4")
+        assert process.communicated and process.received == other.numpy().tobytes()
 
 
 @pytest.mark.parametrize("pipe_mode", ["serial", "chunked"])
