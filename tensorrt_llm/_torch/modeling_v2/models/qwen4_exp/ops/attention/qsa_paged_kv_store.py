@@ -7,12 +7,151 @@ from __future__ import annotations
 from typing import Tuple
 
 import torch
+import triton
+import triton.language as tl
 
 # Tier-2 sourcing: a vendored Triton callable reached as ordinary Python. QSA's
 # kernel plane has no torch.ops surface.
 from tensorrt_llm._torch.attention.backends.sparse.qsa import kernels as _qsa_kernels
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+
+#: Rows a program of the multi-row store, and the fewest rows it takes: more than a decode
+#: step's 1024, so decode steps keep QSA's one-row kernel.
+_ROWS = 16
+_ROWS_MIN = 2048
+
+
+@triton.jit(do_not_specialize=["num_rows"])
+def _kv_store_rows_kernel(
+    k,
+    v,
+    k_cache,
+    v_cache,
+    request_indices,
+    logical_positions,
+    block_table,
+    num_rows,
+    k_stride_row: tl.constexpr,
+    k_stride_head: tl.constexpr,
+    v_stride_row: tl.constexpr,
+    v_stride_head: tl.constexpr,
+    k_cache_stride_page: tl.constexpr,
+    k_cache_stride_head: tl.constexpr,
+    k_cache_stride_token: tl.constexpr,
+    v_cache_stride_page: tl.constexpr,
+    v_cache_stride_head: tl.constexpr,
+    v_cache_stride_token: tl.constexpr,
+    block_table_stride_request: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    TOKENS_PER_BLOCK: tl.constexpr,
+    NUM_PAGES: tl.constexpr,
+    NUM_REQUESTS: tl.constexpr,
+    PAGE_TABLE_WIDTH: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    """`_qsa_paged_kv_store_kernel`'s row and skip rules, `ROWS` rows of one KV head a program."""
+    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    head = tl.program_id(1)
+    dims = tl.arange(0, HEAD_DIM)
+    in_range = rows < num_rows
+    request = tl.load(request_indices + rows, mask=in_range, other=-1).to(tl.int32)
+    logical = tl.load(logical_positions + rows, mask=in_range, other=-1).to(tl.int32)
+    page_column = logical // TOKENS_PER_BLOCK
+    token_in_page = logical % TOKENS_PER_BLOCK
+    valid_page_lookup = (
+        in_range
+        & (request >= 0)
+        & (request < NUM_REQUESTS)
+        & (logical >= 0)
+        & (page_column < PAGE_TABLE_WIDTH)
+    )
+    page = tl.load(
+        block_table + request * block_table_stride_request + page_column,
+        mask=valid_page_lookup,
+        other=-1,
+    ).to(tl.int64)
+    valid = (valid_page_lookup & (page >= 0) & (page < NUM_PAGES))[:, None]
+    page = page[:, None]
+    rows64 = rows.to(tl.int64)[:, None]
+    slot = token_in_page[:, None]
+    k_values = tl.load(
+        k + rows64 * k_stride_row + head * k_stride_head + dims[None, :], mask=valid, other=0.0
+    )
+    v_values = tl.load(
+        v + rows64 * v_stride_row + head * v_stride_head + dims[None, :], mask=valid, other=0.0
+    )
+    tl.store(
+        k_cache
+        + page * k_cache_stride_page
+        + head * k_cache_stride_head
+        + slot * k_cache_stride_token
+        + dims[None, :],
+        k_values,
+        mask=valid,
+    )
+    tl.store(
+        v_cache
+        + page * v_cache_stride_page
+        + head * v_cache_stride_head
+        + slot * v_cache_stride_token
+        + dims[None, :],
+        v_values,
+        mask=valid,
+    )
+
+
+def _rows_layout(
+    k, v, k_cache, v_cache, request_indices, logical_positions, block_table, tokens_per_block
+):
+    """Whether `_kv_store_rows_kernel` takes the call: from `_ROWS_MIN` rows, inputs QSA's
+    launcher accepts, unit inner strides, a power-of-two head dim and contiguous row metadata.
+    Every other call goes to QSA's launcher (and its errors)."""
+    if k.ndim != 3 or k_cache.ndim != 4 or block_table.ndim != 2:
+        return False
+    rows, heads, dim = k.shape
+    tensors = (k, v, k_cache, v_cache, request_indices, logical_positions, block_table)
+    return (
+        rows >= _ROWS_MIN
+        and v.shape == k.shape
+        and v_cache.shape == k_cache.shape
+        and k_cache.shape[1:] == (heads, tokens_per_block, dim)
+        and min(heads, tokens_per_block, dim) > 0
+        and dim & (dim - 1) == 0
+        and k_cache.shape[0] > 0
+        and min(block_table.shape) > 0
+        and k.dtype == v.dtype
+        and k.dtype in (torch.bfloat16, torch.float16)
+        and k_cache.dtype == v_cache.dtype
+        and k_cache.dtype in (torch.bfloat16, torch.float16, torch.float8_e4m3fn)
+        and block_table.dtype == torch.int32
+        and request_indices.dtype in (torch.int32, torch.int64)
+        and logical_positions.dtype in (torch.int32, torch.int64)
+        and request_indices.shape == logical_positions.shape == (rows,)
+        and request_indices.is_contiguous()
+        and logical_positions.is_contiguous()
+        and k.stride(2) == v.stride(2) == k_cache.stride(3) == v_cache.stride(3) == 1
+        and block_table.stride(1) == 1
+        and all(t.is_cuda and t.device == k.device for t in tensors)
+    )
+
+
+def _store_rows(
+    k, v, k_cache, v_cache, request_indices, logical_positions, block_table, tokens_per_block
+):
+    """`_kv_store_rows_kernel` over every row of a call `_rows_layout` admits."""
+    rows, num_kv_heads, head_dim = k.shape
+    _kv_store_rows_kernel[(triton.cdiv(rows, _ROWS), num_kv_heads)](
+        k, v, k_cache, v_cache, request_indices, logical_positions, block_table, rows,
+        k.stride(0), k.stride(1), v.stride(0), v.stride(1),
+        k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
+        v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
+        block_table.stride(0),
+        HEAD_DIM=head_dim, TOKENS_PER_BLOCK=tokens_per_block, NUM_PAGES=k_cache.shape[0],
+        NUM_REQUESTS=block_table.shape[0], PAGE_TABLE_WIDTH=block_table.shape[1],
+        ROWS=_ROWS, num_warps=4,
+    )  # fmt: skip
+
 
 #: This checkpoint's main K/V geometry and the engine's QSA metadata. `heads_q`
 #: places k and v as head slices of the packed `[T, 24 + 2 + 2, 256]` QKV
@@ -113,7 +252,8 @@ class QsaPagedKvStore(OpWrapper):
     """Scatter every row's K and V into its request's page of the HND pool.
 
     Wraps `tensorrt_llm._torch.attention.backends.sparse.qsa.kernels.
-    triton_qsa_paged_kv_store`: one Triton launch over `(rows, Hkv)`. For row t::
+    triton_qsa_paged_kv_store`: one Triton launch over `(rows, Hkv)`, or from
+    2048 rows `_kv_store_rows_kernel` over `(cdiv(rows, 16), Hkv)`. For row t::
 
         page = block_table[request_indices[t], logical_positions[t] // tokens_per_block]
         slot = logical_positions[t] % tokens_per_block
@@ -198,11 +338,44 @@ class QsaPagedKvStore(OpWrapper):
             "171362-page e4m3 pool",
             spec=_engine(_DEP4_FP8, "dep4", _DECODE_32, PAGES_DEP4_FP8),
         ),
+        # The multi-row kernel over a contiguous pool and a 292-column table. Each cell adds
+        # rows that resolve to no slot: a negative and an out-of-table request, a negative and
+        # an out-of-table position, a page past the pool and an unallocated page.
+        Cell(
+            why="2048 rows, the multi-row kernel's first launch: hkv 2 off the fused "
+            "projection row, plus rows that resolve to no slot",
+            spec=_spec(((5, 2048),), pages=200, width=292, row_pad_heads=27, hole="no_slot_rows"),
+        ),
+        Cell(
+            why="8197 rows into an e4m3 pool: the multi-row kernel's last program masked, "
+            "plus rows that resolve to no slot",
+            spec=_spec(
+                ((2047, 7169), (0, 1028)),
+                pages=1200,
+                width=292,
+                row_pad_heads=27,
+                cache_dtype=_F8,
+                hole="no_slot_rows",
+            ),
+        ),
+        Cell(
+            why="65536 rows of one KV head on the multi-row kernel: 8 requests x 8192 off the "
+            "packed [6 + 1 + 1] row, plus rows that resolve to no slot",
+            spec=_spec(
+                ((0, 8192),) * 8, pages=2600, width=292, hkv=1, heads_q=6, hole="no_slot_rows"
+            ),
+        ),
     )
 
     note = """
-    Source: the in-tree Triton kernel `_qsa_paged_kv_store_kernel`, JIT-compiled
-    on its first call; `ARCHS` is the architecture it compiled for and ran on.
+    Source: the in-tree Triton kernel `_qsa_paged_kv_store_kernel`, and from
+    2048 rows this module's `_kv_store_rows_kernel` (16 rows of one KV head a
+    program, the same row and skip rules), JIT-compiled on first call; `ARCHS`
+    is the architecture they compiled for and ran on. The multi-row kernel
+    takes unit inner strides, a power-of-two head dim and contiguous row
+    metadata; every other call, decode steps among them, goes to QSA's
+    launcher. A store is a move with one conversion, so both kernels write the
+    same bits.
 
     Metadata consumed: none -- every input is an argument. The target passes
     `qsa_req_idx_per_token` (int32, the row's batch index) and
@@ -239,21 +412,22 @@ class QsaPagedKvStore(OpWrapper):
     engine's (`PAGES_TEP4`, `PAGES_DEP4_FP8`). The `pool="engine"` cells drive
     layer 47's view with the pool's last page among the touched ones, past
     2^32 elements of the view's base (byte 101099339776 at tep4, 67382247424
-    at dep4 kv_fp8). The kernel loads the page id as int64 before its stride
+    at dep4 kv_fp8). Both kernels load the page id as int64 before its stride
     product, and every such row lands bitwise.
 
-    Hard limits: both metadata values are cast to int32 inside the kernel
+    Hard limits: both metadata values are cast to int32 inside the kernels
     (`.to(tl.int32)`); an int64 position of `2^32 + 5` lands on slot 5 of page
     column 0 -- written, not skipped (not pinned by a test). The engine's
     positions stay below 2^14 at `max_seq_len` 16384 with MTP.
 
     Not certified: duplicate destinations, multiple devices, a scaled fp8
-    pool (there is no scale argument), fp8 conversion of values past 448, the
-    packed-QKV-row (MTP draft layer) layout over a bf16 pool,
+    pool (there is no scale argument), fp8 conversion of values past 448,
     fp16 rows, head geometry other than D 256 with Hkv 1 or 2 and 32-token
     pages, int32 positions or int64 request indices, head-major rows, sliced
-    or transposed tables, `rows == 0`, and of the rows that resolve to no slot
-    any but an unallocated (`-1`) table entry (the reference skips each).
+    or transposed tables, `rows == 0`, and below 2048 rows the packed-QKV-row
+    (MTP draft layer) layout over a bf16 pool and, of the rows that resolve
+    to no slot, any but an unallocated (`-1`) table entry (the reference
+    skips each).
     Pools at a page count not driven here: tp4's own engine (tep4's count
     stands in: a tp4 rank's pool has the same per-page shape), the MTP
     engine's at tep4 (its draft layer has a separate cache, so its trunk
@@ -272,6 +446,10 @@ class QsaPagedKvStore(OpWrapper):
         block_table: torch.Tensor,
         tokens_per_block: int,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        operands = (k, v, k_cache, v_cache, request_indices, logical_positions, block_table)
+        if _rows_layout(*operands, tokens_per_block):
+            _store_rows(*operands, tokens_per_block)
+            return k_cache, v_cache
         _qsa_kernels.triton_qsa_paged_kv_store(
             k=k,
             v=v,
