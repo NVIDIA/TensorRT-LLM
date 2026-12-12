@@ -365,6 +365,12 @@ def getShortenedJenkinsInstanceName() {
     return trtllm_utils.getShortenedInstanceName(env.JENKINS_URL ?: Jenkins.instance.rootUrl)
 }
 
+// A ModelExpress stage runs the donor/receiver tests with Redis and a ModelExpress server: as
+// pod sidecars on Kubernetes, and as job steps on Slurm, which only the sbatch runner starts.
+def isModelExpressStage(String stageName) {
+    return stageName.contains("-ModelExpress-")
+}
+
 def isCbtsStage(String stageName) {
     // The pipeline-level kill switch is propagated by L0_MergeRequest.groovy.
     if (!(testFilter[(CBTS_COVERAGE)] ?: false)) {
@@ -1024,7 +1030,7 @@ def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName
             // in sync. Drop the S3 spool and anything holding credentials right away: the launch
             // script embeds HF/GitHub tokens and OpenSearch credentials, and the
             // netrc files hold the Artifactory credentials.
-            "rm -rf ${s3SpoolRoot} ${jobWorkspace}/s3_secret_key ${jobWorkspace}/enroot-config ${jobWorkspace}/${jobUID}-slurm_launch.sh ${jobWorkspace}/artifactory-netrc ${jobWorkspace}/fat-artifactory-netrc || true",
+            "rm -rf ${s3SpoolRoot} ${jobWorkspace}/s3_secret_key ${jobWorkspace}/enroot-config ${jobWorkspace}/mx-enroot-config ${jobWorkspace}/${jobUID}-slurm_launch.sh ${jobWorkspace}/artifactory-netrc ${jobWorkspace}/fat-artifactory-netrc || true",
         ].join(" ; ")
         Utils.exec(
             pipeline,
@@ -2347,6 +2353,11 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
     def disaggMultiNodeMode = stageName.contains("Disagg-PerfSanity")
     def aggMultiNodeMode = !disaggMultiNodeMode && nodeCount > 1 && stageName.contains("PerfSanity")
     def singleNvlinkDomainMode = stageName.contains("SingleNvlinkDomain")
+    // ModelExpress stages run Redis and the ModelExpress server as job steps beside the tests.
+    def modelExpress = isModelExpressStage(stageName)
+    if (modelExpress && (nodeCount > 1 || disaggMultiNodeMode || aggMultiNodeMode)) {
+        error "ModelExpress stages support single-node Slurm jobs only: ${stageName}"
+    }
     def infraDryRun = isInfraDryRun()
     if (infraDryRun) {
         testList = INFRA_DRY_RUN_TEST_CONTEXT
@@ -2400,6 +2411,11 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             def scriptFetchHelperPathNode = "${jobWorkspace}/${jobUID}-fetch_build_artifact.sh"
             def scriptProfilerEnvLocalPath = "${llmSrcLocal}/jenkins/scripts/slurm_profiler_env.sh"
             def scriptProfilerEnvPathNode = "${jobWorkspace}/${jobUID}-slurm_profiler_env.sh"
+            def scriptMxServicesLocalPath = "${llmSrcLocal}/jenkins/scripts/slurm_model_express_services.sh"
+            def scriptMxServicesPathNode = "${jobWorkspace}/${jobUID}-slurm_model_express_services.sh"
+            // Registry credentials for the ModelExpress service images, kept apart from
+            // enrootConfigDirNode, which the srun prologue deletes for a fat sqsh.
+            def mxEnrootConfigDirNode = "${jobWorkspace}/mx-enroot-config"
             def testListPathNode = "${jobWorkspace}/${testList}.txt"
             def waivesListPathNode = "${jobWorkspace}/waives.txt"
             def waivesListPathLocal = infraDryRun
@@ -2481,6 +2497,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     [local: scriptInstallLocalPath, remote: scriptInstallPathNode, mode: "755", label: "Script to install TensorRT LLM dependencies"],
                     [local: scriptBashUtilsLocalPath, remote: scriptBashUtilsPathNode, mode: "755", label: "Script for Bash utilities"],
                 ]
+                if (modelExpress) {
+                    jobFiles += [[local: scriptMxServicesLocalPath, remote: scriptMxServicesPathNode, mode: "755", label: "Script for the ModelExpress services"]]
+                }
                 if (cluster.fatBuilderArgs != null) {
                     def containerDir = "${cluster.scratchPath}/users/svc_tensorrt/containers"
                     def fatBuildLogPath = SlurmConfig.getOutputFilePath("${cluster.homeDir}/slurm-logs", "${jobUID}-fat_build")
@@ -2837,6 +2856,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     export llmSrcNode=$llmSrcNode
                     export stageName=$stageName
                     ${infraDryRun ? "export infraDryRun=true" : ""}
+                    ${modelExpress ? "export MODEL_EXPRESS_VERSION=${MODEL_EXPRESS_VERSION}" : ""}
                     export resourcePathNode=$resourcePathNode
                     export pytestCommand="$pytestCommand"
                     export coverageConfigFile="$coverageConfigFile"
@@ -2905,8 +2925,29 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                         srunArgs.add("--mpi=pmix")
                     }
 
+                    // Redis and the ModelExpress server start as srun steps beside the test step.
+                    def mxServicesLaunch = ""
+                    if (modelExpress) {
+                        // The two service steps run with --overlap, so they do not count against the
+                        // job's allocation and the test step still gets all of its CPUs, GPUs and
+                        // memory. The test step stays a normal step: before Slurm 26.05.3, an
+                        // overlapping step can be given one GPU fewer than the job.
+                        def mxEnroot = cluster.containerRuntime.toString() == "ENROOT"
+                        // enroot addresses an image as host#path.
+                        def mxImage = { String image -> mxEnroot ? image.replaceFirst("/", "#") : image }
+                        mxServicesLaunch = """
+                            export MX_REDIS_IMAGE="${mxImage(MODEL_EXPRESS_REDIS_IMAGE.toString())}"
+                            export MX_SERVER_IMAGE="${mxImage(MODEL_EXPRESS_SERVER_IMAGE.toString())}"
+                            export MX_SERVICES_ENROOT=${mxEnroot ? 1 : 0}
+                            export MX_CONTAINER_DIR="${cluster.scratchPath}/users/svc_tensorrt/containers"
+                            export MX_ENROOT_CONFIG_PATH="${mxEnrootConfigDirNode}"
+                            source ${scriptMxServicesPathNode}
+                            mx_services_start
+                        """
+                    }
                     def scriptContent = """
                         ${scriptLaunchPrefix}
+                        ${mxServicesLaunch}
                         srun --kill-on-bad-exit=1 ${srunArgs.join(" ")} ${scriptRunPathNode}
                     """.replaceAll("(?m)^\\s*", "")
                     pipeline.writeFile(file: scriptLaunchPathLocal, text: scriptContent)
@@ -2924,6 +2965,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     scriptBashUtilsPathNode,
                     scriptFetchHelperPathNode,
                     scriptProfilerEnvPathNode,
+                    scriptMxServicesPathNode,
                     artifactoryNetrcPathNode,
                     fatArtifactoryNetrcPathNode,
                     scriptLaunchPathNode,
@@ -2944,7 +2986,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 }
                 if (cluster.containerRuntime.toString() == "ENROOT") {
                     filesToKeepWhenRetry += [
-                        enrootConfigDirNode
+                        enrootConfigDirNode,
+                        mxEnrootConfigDirNode
                     ]
                 }
                 def findKeepWhenRetryArgs = filesToKeepWhenRetry.collect { " ! -name \"\$(basename \"${it}\")\"" }.join("")
@@ -3106,6 +3149,14 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                             }
                         }
                         jobFiles += [[local: credsLocal, remote: "${enrootConfigDirNode}/.credentials", mode: "600"]]
+                        // The credential is valid on ARTIFACTORY_DOCKER_HOST only, and a registry that
+                        // rejects the credentials it is sent fails the pull, even one that allows
+                        // anonymous pulls. So the ModelExpress service images get it only when one of
+                        // them is on that host; enroot pulls the others anonymously.
+                        def mxImageHosts = [MODEL_EXPRESS_SERVER_IMAGE, MODEL_EXPRESS_REDIS_IMAGE].collect { it.toString().tokenize("/")[0] }
+                        if (modelExpress && ARTIFACTORY_DOCKER_HOST in mxImageHosts) {
+                            jobFiles += [[local: credsLocal, remote: "${mxEnrootConfigDirNode}/.credentials", mode: "600"]]
+                        }
                     }
                     uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, jobFiles)
                 } finally {
@@ -3353,7 +3404,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 def scpPhaseTimelineCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/phase_timeline.jsonl", "${stageName}/")
                 def scpCollectionCmd = useRunTests ? scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/collection", "${stageName}/") : ":"
                 def sshRefreshCacheCmd = Utils.sshUserCmd(remote, "\"ls '${remoteWorkspaceTrk}/' > /dev/null 2>&1; ls -la '${remoteWorkspaceTrk}/results.xml' > /dev/null 2>&1 || true\"")
-                def sshListPerfCmd = Utils.sshUserCmd(remote, "\"find '${remoteWorkspaceTrk}' -maxdepth 1 -type d \\( -name 'aggr*' -o -name 'disagg*' \\) -print 2>/dev/null || true\"")
+                def sshListPerfCmd = Utils.sshUserCmd(remote, "\"find '${remoteWorkspaceTrk}' -maxdepth 1 -type d \\( -name 'aggr*' -o -name 'disagg*' -o -name 'model_express*' \\) -print 2>/dev/null || true\"")
                 def scpPerfTemplate = scpFromRemoteCmd(remote, "PERF_FOLDER_PLACEHOLDER", "${stageName}/")
                 def timeoutLogCmd = Utils.sshUserCmd(remote, Utils.bashWrappedRemoteCmd(
                     "grep -aF -e 'TRTLLM_PYTEST_TIMEOUT ' -e 'TRTLLM_PYTEST_ATTEMPT ' -- '${slurmJobLogPath}' || true"))
@@ -3715,6 +3766,10 @@ boolean isDispatcherPodFailure(Throwable e) {
 def runLLMTestlistOnSlurm(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, gpuCount=1, nodeCount=1, runWithSbatch=false, skipInstallWheel=false, String outerAttemptTag="", boolean useClusterDurations=false, Integer infraRetryMax=null)
 {
   echo "Run Slurm job with native sbatch: $runWithSbatch"
+  if (isModelExpressStage(stageName) && !runWithSbatch) {
+    // Only the sbatch runner starts the ModelExpress services; without them every row would skip.
+    error "ModelExpress Slurm stages must run with sbatch (runWithSbatch=true): ${stageName}"
+  }
 
   // Capture the outer node before entering a nested SLURM compute agent.
   String dispatcherNodeName = env.NODE_NAME
@@ -6099,7 +6154,7 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
             if (!isFatSqsh && !skipInstallWheel) {
                 trtllm_utils.llmExecStepWithRetry(pipeline, script: "cd ${llmPath} && pip3 install --force-reinstall --no-deps TensorRT-LLM/tensorrt_llm-*.whl")
             }
-            if (stageName.contains("-ModelExpress-")) {
+            if (isModelExpressStage(stageName)) {
                 // The wheel goes in with --no-deps above, so its `mx` extra never
                 // applies. nixl comes from the image (install_nixl.sh).
                 trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install modelexpress==${MODEL_EXPRESS_VERSION}")
@@ -7495,7 +7550,8 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         // In this Kubernetes map only, an optional 6th element `true` attaches the Redis +
         // ModelExpress server sidecars and the CI ModelExpress env to the pod
         // (`createKubernetesPodConfig(..., values[5])`). The Slurm maps read slot 6 as the
-        // node count and slot 7 as `runWithSbatch` instead.
+        // node count and slot 7 as `runWithSbatch` instead. The Blackwell ModelExpress stage is in
+        // the Slurm map below, where the services run as job steps.
         "DGX_H100-2_GPUs-PyTorch-ModelExpress-1": ["dgx-h100-x4", "l0_model_express", 1, 1, 2, true],
         "DGX_H100-4_GPUs-PyTorch-ModelExpress-OnDemand-1": ["dgx-h100-x4", "l0_model_express", 1, 1, 4, true],
         // Post-merge only: the `stage: post_merge` rows of l0_model_express, i.e. the TP=1 smoke
@@ -7582,6 +7638,9 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "DGX_B200-PyTorch-Post-Merge-3": ["auto:dgx-b200-flex", "l0_b200", 3, 4, 1, 1, true],
         "DGX_B200-PyTorch-Post-Merge-4": ["auto:dgx-b200-flex", "l0_b200", 4, 4, 1, 1, true],
         "DGX_B200-2_GPUs-PyTorch-1": ["auto:dgx-b200-flex", "l0_dgx_b200", 1, 1, 2, 1, true],
+        // ModelExpress on Blackwell: Redis and the ModelExpress server run as extra steps of the
+        // Slurm job (see jenkins/scripts/slurm_model_express_services.sh); no Kubernetes sidecars.
+        "DGX_B200-2_GPUs-PyTorch-ModelExpress-OnDemand-1": ["auto:dgx-b200-flex", "l0_model_express", 1, 1, 2, 1, true],
         "DGX_B200-4_GPUs-PyTorch-1": ["auto:dgx-b200-flex", "l0_dgx_b200", 1, 4, 4, 1, true],
         "DGX_B200-4_GPUs-PyTorch-2": ["auto:dgx-b200-flex", "l0_dgx_b200", 2, 4, 4, 1, true],
         "DGX_B200-4_GPUs-PyTorch-3": ["auto:dgx-b200-flex", "l0_dgx_b200", 3, 4, 4, 1, true],

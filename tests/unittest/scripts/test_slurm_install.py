@@ -955,6 +955,7 @@ def test_l0_slurm_secrets_reach_the_job_workspace_only_with_mode_600() -> None:
         "fatArtifactoryNetrcPathNode",
         "s3SecretKeyPathNode",
         '"${enrootConfigDirNode}/.credentials"',
+        '"${mxEnrootConfigDirNode}/.credentials"',
     }
     assert {
         remote for remote, found in entries.items() if any('mode: "600"' in e for e in found)

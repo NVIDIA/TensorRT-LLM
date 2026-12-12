@@ -1485,25 +1485,42 @@ def _mx_e2e_cases() -> dict[str, dict[str, object]]:
     return rows
 
 
-def _l0_model_express_case_ids() -> dict[int, list[str]]:
-    """Map each `l0_model_express.yml` GPU count to its donor/receiver case IDs.
-
-    Blocks that share a GPU count, such as the pre-merge canary and the
-    post-merge TP=1 rows, are combined.
-    """
+def _l0_model_express_blocks() -> list[tuple[tuple[str, ...], int, list[str]]]:
+    """Return the GPU wildcards, GPU count and donor/receiver case IDs of each `l0_model_express.yml` block."""
     test_db = yaml.safe_load(
         _repository_text("tests/integration/test_lists/test-db/l0_model_express.yml")
     )
     prefix = "model_express/test_model_express.py::test_mx_donor_receiver["
-    case_ids: dict[int, list[str]] = {}
+    blocks = []
     for block in test_db["l0_model_express"]:
         gpu_count = block["condition"]["ranges"]["system_gpu_count"]
         assert gpu_count["gte"] == gpu_count["lte"]
-        case_ids.setdefault(gpu_count["gte"], []).extend(
-            test.removeprefix(prefix).removesuffix("]")
-            for test in block["tests"]
-            if test.startswith(prefix)
+        blocks.append(
+            (
+                tuple(block["condition"]["wildcards"]["gpu"]),
+                gpu_count["gte"],
+                [
+                    test.removeprefix(prefix).removesuffix("]")
+                    for test in block["tests"]
+                    if test.startswith(prefix)
+                ],
+            )
         )
+    return blocks
+
+
+def _l0_model_express_case_ids() -> dict[int, list[str]]:
+    """Map each `l0_model_express.yml` H100 GPU count to its donor/receiver case IDs.
+
+    Blocks that share a GPU count, such as the pre-merge canary and the
+    post-merge TP=1 rows, are combined. Only the H100 blocks count: every other
+    block repeats rows that an H100 block lists, which
+    `test_mx_e2e_rows_outside_h100_repeat_h100_rows` checks.
+    """
+    case_ids: dict[int, list[str]] = {}
+    for gpus, gpu_count, block_case_ids in _l0_model_express_blocks():
+        if gpus == ("*h100*",):
+            case_ids.setdefault(gpu_count, []).extend(block_case_ids)
     return case_ids
 
 
@@ -1614,6 +1631,44 @@ _MX_E2E_ROWS = {
         "TRTLLM_MX_QWEN3_TIED_MODEL",
     ),
 }
+
+
+# The SM version of the GPU of each `l0_model_express.yml` block other than the H100 blocks.
+_L0_MODEL_EXPRESS_BLOCK_SM_VERSIONS = {("*b200*",): 100}
+
+
+@pytest.mark.cpu_only
+def test_mx_e2e_rows_outside_h100_repeat_h100_rows() -> None:
+    """A row of a non-H100 block repeats an H100 row on GPUs that it fits and its profile admits.
+
+    Each such row must be a known donor/receiver case in a block with the GPU
+    count of its two TP groups, appear in an H100 block with that count, and
+    belong to a profile that admits the block's SM version, so that it runs on
+    that stage instead of skipping.
+    """
+    cases = _mx_e2e_cases()
+    h100_case_ids = _l0_model_express_case_ids()
+    sm_versions_by_stem = {
+        _MX_E2E_ROWS[profile.profile_id][0]: profile.runtime_constraints.sm_versions
+        for profile in mx_loading_mod.MX_POST_TRANSFORM_PROFILE_REGISTRY.profiles
+    }
+    for gpus, gpu_count, case_ids in _l0_model_express_blocks():
+        if gpus == ("*h100*",):
+            continue
+        assert gpus in _L0_MODEL_EXPRESS_BLOCK_SM_VERSIONS, f"No SM version for the {gpus} block"
+        sm_version = _L0_MODEL_EXPRESS_BLOCK_SM_VERSIONS[gpus]
+        for case_id in case_ids:
+            assert case_id in cases, f"The {gpus} block lists an unknown case {case_id}"
+            assert cases[case_id]["min_devices"] == gpu_count, (
+                f"{case_id} needs {cases[case_id]['min_devices']} GPUs, not {gpu_count}"
+            )
+            assert case_id in h100_case_ids.get(gpu_count, []), (
+                f"{case_id} of the {gpus} block is not in an H100 block with {gpu_count} GPUs"
+            )
+            sm_versions = sm_versions_by_stem[case_id.split("-tp", 1)[0]]
+            assert sm_versions is None or sm_version in sm_versions, (
+                f"{case_id} would skip on the {gpus} block: its profile admits SMs {sm_versions}"
+            )
 
 
 @pytest.mark.cpu_only

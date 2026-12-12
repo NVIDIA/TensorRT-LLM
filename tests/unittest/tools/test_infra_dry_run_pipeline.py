@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import re
 import unittest
 from pathlib import Path
 
@@ -67,6 +68,64 @@ class InfraDryRunPipelineTest(unittest.TestCase):
             'if [[ "${infraDryRun:-false}" == "true" || "$stageName" != *Disagg* ]]',
             SLURM_RUN,
         )
+
+    def test_model_express_sbatch_stage_starts_the_services_before_the_tests(self) -> None:
+        sbatch = _function_body(L0_TEST, "runLLMTestlistWithSbatch", "runLLMTestlistOnSlurm")
+        on_slurm = _function_body(L0_TEST, "runLLMTestlistOnSlurm", "trimForStageList")
+        services = (
+            REPO_ROOT / "jenkins" / "scripts" / "slurm_model_express_services.sh"
+        ).read_text()
+
+        self.assertIn("def modelExpress = isModelExpressStage(stageName)", sbatch)
+        # Only sbatch jobs start the services, so a ModelExpress stage without sbatch is refused.
+        self.assertRegex(
+            on_slurm, r"if \(isModelExpressStage\(stageName\) && !runWithSbatch\) \{[^}]*\berror "
+        )
+        # The script goes up with the other job files. Every credentials file that reaches the
+        # node is the Artifactory credential, and the service images get it only when one of them
+        # is on its host: a registry that rejects the credentials it is sent fails the pull.
+        self.assertIn(
+            "jobFiles += [[local: scriptMxServicesLocalPath, remote: scriptMxServicesPathNode,",
+            sbatch,
+        )
+        self.assertEqual(
+            set(
+                re.findall(r'jobFiles \+= \[\[local: (\w+), remote: "[^"]*/\.credentials"', sbatch)
+            ),
+            {"credsLocal"},
+        )
+        self.assertRegex(
+            sbatch,
+            r"if \(modelExpress && ARTIFACTORY_DOCKER_HOST in mxImageHosts\) \{\n\s*"
+            r'jobFiles \+= \[\[local: credsLocal, remote: "\$\{mxEnrootConfigDirNode\}/\.credentials"',
+        )
+        # Only the service steps overlap: the test step stays a normal step, so it gets every
+        # GPU of the job. No code from the test step's argument list to its srun line adds the
+        # option.
+        test_step = sbatch[sbatch.index("def srunArgs = [") :]
+        test_step = test_step[: test_step.index("\n", test_step.index("srun --kill-on-bad-exit=1"))]
+        test_step_code = re.sub(r"//[^\n]*", "", test_step)
+        self.assertIn('${srunArgs.join(" ")}', test_step_code)
+        self.assertNotIn("--overlap", test_step_code)
+        launch_definition = 'mxServicesLaunch = """'
+        launch_start = sbatch.index(launch_definition) + len(launch_definition)
+        launch = sbatch[launch_start : sbatch.index('"""', launch_start)]
+        # A bare call, so a failed start fails the job before the test step.
+        self.assertRegex(launch, r"(?m)^\s*mx_services_start\s*$")
+        self.assertLess(
+            sbatch.index("${mxServicesLaunch}"), sbatch.index("srun --kill-on-bad-exit=1")
+        )
+        self.assertIn("-name 'model_express*'", sbatch)
+        self.assertEqual(services.count("env -u BASH_ENV srun --overlap "), 2)
+        start = services.index("mx_services_start() {")
+        start_body = services[start : services.index("\n}\n", start)]
+        for name in (
+            "MODEL_EXPRESS_URL",
+            "TRTLLM_MX_E2E_REQUIRED",
+            "MX_METADATA_PORT",
+            "MX_WORKER_GRPC_PORT",
+        ):
+            self.assertIn(f"export {name}=", start_body)
 
     def test_parent_dry_run_is_opt_in_non_fail_fast_and_collects_results(self) -> None:
         helper = _function_body(L0_PARENT, "launchInfraDryRunTestJob", "launchStages")
