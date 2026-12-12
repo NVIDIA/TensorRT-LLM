@@ -4,7 +4,8 @@
 
 The matrix owns the hard parts -- one rank per device, its own process group, a deadline it enforces by killing
 every rank's session -- so this only selects the devices and starts it in a fresh interpreter, which must carry
-no CUDA or torch.distributed state of its own (a pytest process that imported tensorrt_llm does). Started by
+no CUDA context or process group of its own (a pytest process that imported tensorrt_llm does; the matrix holds
+only the ranks' rendezvous store). Started by
 file path: the ranks reach the target by absolute import, and this tree is not a package.
 """
 

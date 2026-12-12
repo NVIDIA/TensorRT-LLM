@@ -12,13 +12,17 @@ score (``anchor: relative``). ``anchors.json`` in the workspace keeps them.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Mapping
 
 from ...infra.files import write_text_atomic
 
 FILENAME = "anchors.json"
+#: Per benchmark: an anchor below this cannot tell a working target from a broken one.
+PLAUSIBLE_ANCHOR: dict[str, float] = {"gsm8k": 60.0}
 
 
 @dataclass(frozen=True)
@@ -28,8 +32,9 @@ class Anchor:
     tree: str
 
 
-def _key(unit: str, gate: str, member: str | None) -> str:
-    return f"{unit}:{gate}@{member or ''}"
+def _key(unit: str, gate: str, member: str | None, protocol: Mapping[str, Any] | None) -> str:
+    encoded = json.dumps(protocol or {}, sort_keys=True).encode()
+    return f"{unit}:{gate}@{member or ''}#{hashlib.sha256(encoded).hexdigest()[:16]}"
 
 
 def _read(workspace: Path) -> dict[str, dict]:
@@ -40,20 +45,34 @@ def _read(workspace: Path) -> dict[str, dict]:
     return data if isinstance(data, dict) else {}
 
 
-def measured(workspace: Path, unit: str, gate: str, member: str | None) -> Anchor | None:
+def measured(
+    workspace: Path,
+    unit: str,
+    gate: str,
+    member: str | None,
+    *,
+    protocol: Mapping[str, Any] | None = None,
+) -> Anchor | None:
     """The unit's measured anchor for ``gate`` at ``member``, if it has one."""
-    entry = _read(workspace).get(_key(unit, gate, member))
+    entry = _read(workspace).get(_key(unit, gate, member, protocol))
     if not isinstance(entry, dict) or not isinstance(entry.get("score"), (int, float)):
         return None
     return Anchor(float(entry["score"]), str(entry.get("tree") or ""))
 
 
 def record(
-    workspace: Path, unit: str, gate: str, member: str | None, score: float, tree: str
+    workspace: Path,
+    unit: str,
+    gate: str,
+    member: str | None,
+    score: float,
+    tree: str,
+    *,
+    protocol: Mapping[str, Any] | None = None,
 ) -> bool:
     """Keep ``score`` as the anchor, unless one is kept already; whether it was kept now."""
     data = _read(workspace)
-    key = _key(unit, gate, member)
+    key = _key(unit, gate, member, protocol)
     if key in data:
         return False
     data[key] = {"score": float(score), "tree": tree}

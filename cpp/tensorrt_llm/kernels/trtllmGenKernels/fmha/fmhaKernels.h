@@ -25,10 +25,12 @@
 #include <filesystem>
 #include <limits>
 #include <linux/limits.h>
+#include <map>
 #include <memory>
 #include <mutex>
-#include <regex>
+#include <optional>
 #include <sstream>
+#include <string_view>
 #include <tuple>
 #include <unistd.h>
 #include <unordered_map>
@@ -38,9 +40,11 @@
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/common/logger.h"
+#include "tensorrt_llm/common/packageLocation.h"
 #include "tensorrt_llm/kernels/multiHeadAttentionCommon.h"
 
 #include "cubin/kernelMetaInfo.h"
+#include "cubin/kernelMetaInfoStageKv.h"
 #include "fmhaReduction.h"
 #include "fmhaRunnerParams.h"
 #include "prepareCustomMask.h"
@@ -156,11 +160,21 @@ public:
     using FmhaConfig = fmha::FmhaConfig;
     using FmhaData = fmha::FmhaData;
     using KernelParams = fmha::KernelParams;
+    using StageKvKernelMeta = TllmGenFmhaStageKvKernelMetaInfo;
 
+private:
+    struct KernelInfo
+    {
+        KernelMeta const* mMeta;
+        CUfunction mDeviceFunction;
+    };
+
+public:
     // Ctor.
     TllmGenFmhaKernel(KernelMeta const* pMetaStart, unsigned int nMetaCount, Data_type dtypeQ, Data_type dtypeK,
         Data_type dtypeV, Data_type dtypeOut, unsigned int smArch, int numEltsPerSageAttnBlkQ = 0,
-        int numEltsPerSageAttnBlkK = 0, int numEltsPerSageAttnBlkP = 0, int numEltsPerSageAttnBlkV = 0)
+        int numEltsPerSageAttnBlkK = 0, int numEltsPerSageAttnBlkP = 0, int numEltsPerSageAttnBlkV = 0,
+        StageKvKernelMeta const* pStageKvMetaStart = nullptr, unsigned int nStageKvMetaCount = 0)
         : mDtypeQ(dtypeQ)
         , mDtypeK(dtypeK)
         , mDtypeV(dtypeV)
@@ -168,6 +182,8 @@ public:
         , mDriver(tensorrt_llm::common::CUDADriverWrapper::getInstance())
         , mKernelMeta(pMetaStart)
         , mKernelMetaCount(nMetaCount)
+        , mStageKvKernelMeta(pStageKvMetaStart)
+        , mStageKvKernelMetaCount(nStageKvMetaCount)
         , mSM(smArch)
         , mNumEltsPerSageAttnBlkQ(numEltsPerSageAttnBlkQ)
         , mNumEltsPerSageAttnBlkK(numEltsPerSageAttnBlkK)
@@ -182,77 +198,106 @@ public:
         for (unsigned int i = 0; i < mKernelMetaCount; ++i)
         {
             auto const& kernelMeta = mKernelMeta[i];
-            if (isSMCompatible(mSM, kernelMeta.mSM) && kernelMeta.mDataTypeQ == mDtypeQ
-                && kernelMeta.mDataTypeK == mDtypeK && kernelMeta.mDataTypeV == mDtypeV
-                && kernelMeta.mDataTypeO == mDtypeOut && kernelMeta.mNumEltsPerSageAttnBlkQ == mNumEltsPerSageAttnBlkQ
-                && kernelMeta.mNumEltsPerSageAttnBlkK == mNumEltsPerSageAttnBlkK
-                && kernelMeta.mNumEltsPerSageAttnBlkP == mNumEltsPerSageAttnBlkP
-                && kernelMeta.mNumEltsPerSageAttnBlkV == mNumEltsPerSageAttnBlkV)
+            KernelInfo funcInfo;
+            if (!loadKernel(kernelMeta, funcInfo))
             {
-                // Load CUmodules
-                CUmodule hmod{0};
-                auto findModuleIter = mModules.find(kernelMeta.mCubin);
-                if (findModuleIter != mModules.end())
+                continue;
+            }
+            // Make sure the hashIds are not duplicated.
+            // Except for the case where we have both family version and specific version of the same config.
+            auto const hash = hashID(kernelMeta);
+            auto& functions = getFunctions(kernelMeta.mFusesDsv4InvRopeFp8Quant, kernelMeta.mUsesDsv4Ue8m0ScaleO);
+            auto it = functions.find(hash);
+            if (it != functions.end())
+            {
+                auto const& existingKernelMeta = *it->second.mMeta;
+                TLLM_CHECK_WITH_INFO(isFamilySpecificSMPair(existingKernelMeta.mSM, kernelMeta.mSM),
+                    "The kernel's hashId conflicts with another kernel in the same variant: existing=%s, new=%s.",
+                    existingKernelMeta.mFuncName, kernelMeta.mFuncName);
+                // Prefer specific SM version over family version
+                if (existingKernelMeta.mSM == kSM_100f)
                 {
-                    hmod = findModuleIter->second;
-                }
-                else
-                {
-                    TLLM_CU_CHECK(mDriver->cuModuleLoadData(&hmod, kernelMeta.mCubin));
-                    mModules.insert(std::make_pair(kernelMeta.mCubin, hmod));
-                }
-                // Build a hash map, which maps from kernel meta info to kernel index
-                KernelInfo funcInfo;
-                funcInfo.mMetaInfoIndex = i;
-                TLLM_CU_CHECK(mDriver->cuModuleGetFunction(&funcInfo.mDeviceFunction, hmod, kernelMeta.mFuncName));
-#if defined(CUDA_VERSION) && CUDA_VERSION >= 13040
-                if (kernelMeta.mSharedMemBytes + 1024 > 228 * 1024)
-                {
-                    TLLM_CU_CHECK(mDriver->cuFuncSetAttribute(funcInfo.mDeviceFunction,
-                        CU_FUNC_ATTRIBUTE_SHARED_MEMORY_MODE, CU_SHARED_MEMORY_MODE_ALLOW_OVERSIZED_SHARED_MEMORY));
-                }
-                else
-#endif
-                    if (kernelMeta.mSharedMemBytes >= 48 * 1024)
-                {
-                    auto const result = mDriver->cuFuncSetAttribute(funcInfo.mDeviceFunction,
-                        CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, kernelMeta.mSharedMemBytes);
-                    if (result != CUDA_SUCCESS)
-                    {
-                        char const* errorName = nullptr;
-                        char const* errorString = nullptr;
-                        mDriver->cuGetErrorName(result, &errorName);
-                        mDriver->cuGetErrorString(result, &errorString);
-                        TLLM_LOG_WARNING("Skipping FMHA kernel due to cuFuncSetAttribute failure: "
-                            + std::string(kernelMeta.mFuncName) + ", smem=" + std::to_string(kernelMeta.mSharedMemBytes)
-                            + ", error=" + std::string(errorName != nullptr ? errorName : "unknown") + ": "
-                            + std::string(errorString != nullptr ? errorString : "unknown"));
-                        continue;
-                    }
-                }
-                // Make sure the hashIds are not duplicated.
-                // Except for the case where we have both family version and specific version of the same config.
-                auto const hash = hashID(kernelMeta);
-                auto& functions = getFunctions(kernelMeta.mFusesDsv4InvRopeFp8Quant, kernelMeta.mUsesDsv4Ue8m0ScaleO);
-                auto it = functions.find(hash);
-                if (it != functions.end())
-                {
-                    auto const& existingKernelMeta = mKernelMeta[it->second.mMetaInfoIndex];
-                    TLLM_CHECK_WITH_INFO(isFamilySpecificSMPair(existingKernelMeta.mSM, kernelMeta.mSM),
-                        "The kernel's hashId conflicts with another kernel in the same variant: existing=%s, new=%s.",
-                        existingKernelMeta.mFuncName, kernelMeta.mFuncName);
-                    // Prefer specific SM version over family version
-                    if (existingKernelMeta.mSM == kSM_100f)
-                    {
-                        it->second = funcInfo;
-                    }
-                }
-                else
-                {
-                    functions[hash] = funcInfo;
+                    it->second = funcInfo;
                 }
             }
+            else
+            {
+                functions[hash] = funcInfo;
+            }
         }
+    }
+
+    // Kernels generated for a caller-fixed head dim per K/V stage, keyed by (hash, stage): the hash does not cover
+    // the stage, so they are only found by callers that fix it (RunnerParams::mHeadDimPerStageKv). Loaded on the first
+    // such call; a kernel that fails to load is left to NVRTC.
+    void loadStageKvKernels()
+    {
+        std::call_once(mStageKvLoaded,
+            [this]
+            {
+                for (unsigned int i = 0; i < mStageKvKernelMetaCount; ++i)
+                {
+                    auto const& stageKvMeta = mStageKvKernelMeta[i];
+                    KernelInfo funcInfo;
+                    try
+                    {
+                        if (!loadKernel(stageKvMeta.mMeta, funcInfo))
+                        {
+                            continue;
+                        }
+                    }
+                    catch (std::exception const& e)
+                    {
+                        TLLM_LOG_WARNING(
+                            "Stage-KV FMHA kernel %s not loaded: %s", stageKvMeta.mMeta.mFuncName, e.what());
+                        continue;
+                    }
+                    auto const key = std::make_pair(hashID(stageKvMeta.mMeta), stageKvMeta.mHeadDimPerStageKv);
+                    TLLM_CHECK_WITH_INFO(mStageKvFunctions.emplace(key, funcInfo).second,
+                        "Two stage-KV FMHA kernels share a hashId and head dim per K/V stage: %s.",
+                        stageKvMeta.mMeta.mFuncName);
+                }
+            });
+    }
+
+    // Options the caller fixes, applied before the autotuner (marked as set, so it keeps them) and again after it.
+    static void applyCallerOptions(
+        RunnerParams const& params, FmhaOptions& options, FmhaOptionsFromArgs& optionsFromArgs)
+    {
+        if (params.mHeadDimPerStageKv > 0)
+        {
+            options.mHeadDimPerStageKv = params.mHeadDimPerStageKv;
+            optionsFromArgs.mIsHeadDimPerStageKvSet = true;
+        }
+    }
+
+    // NVRTC for the configurations shouldUseNvrtc picks and for caller-fixed options the cubin tables do not hold.
+    bool usesNvrtc(RunnerParams const& params, FmhaOptions const& options) const
+    {
+        if (shouldUseNvrtc(options))
+        {
+            return true;
+        }
+        return params.mHeadDimPerStageKv > 0 && findCubinKernel(options, params.mHeadDimPerStageKv) == nullptr;
+    }
+
+    // Whether run() would compile the kernel it selects for these params (their batch, lengths and SM count) with
+    // NVRTC instead of launching a precompiled one.
+    bool usesNvrtc(RunnerParams const& params)
+    {
+        if (params.mHeadDimPerStageKv > 0)
+        {
+            loadStageKvKernels();
+        }
+        auto const [options, ctaDim, grid] = selectOptions(params);
+        return usesNvrtc(params, options);
+    }
+
+    // The NVRTC configuration run() compiles for these params (also used offline to export the generated kernel).
+    FmhaConfig nvrtcConfig(RunnerParams const& params) const
+    {
+        auto const [options, ctaDim, grid] = selectOptions(params);
+        return makeNvrtcConfig(options, ctaDim, grid);
     }
 
     bool shouldUseNvrtc(FmhaOptions const& options) const
@@ -322,29 +367,10 @@ public:
             return std::make_pair(false, "Empty batch or zero sequence length");
         }
 
-        // The selectKernelParams that might be updated.
-        SelectKernelParams selectKernelParams{params};
+        // The options run() selects (its CTA counts included), so the check answers for the kernel it dispatches.
+        auto const [options, ctaDim, grid] = selectOptions(params);
 
-        int32_t ctaDim = 512;
-        FmhaOptions options;
-        FmhaOptionsFromArgs optionsFromArgs;
-        parseOptionsFromRunnerParams(params, options);
-        options.mCudaArch = intToCudaArch(mSM);
-
-        std::tie(options, optionsFromArgs, ctaDim)
-            = selectKernelAutotuned(options, optionsFromArgs, params.mMultiProcessorCount);
-
-        // Check if the options are valid or not.
-        checkFmhaOptions(options, optionsFromArgs);
-        // Update the options if needed.
-        updateFmhaOptions(options, optionsFromArgs);
-        checkTrtllmSkipCorrThreshold(options, params.mSkipCorrThreshold);
-
-        // The number of CtasQ and CtasKv per sequence, Ctas in the Y dimension, and Ctas in the Z
-        // dimension.
-        computeNumCtas(options, params.mMultiProcessorCount);
-
-        if (shouldUseNvrtc(options))
+        if (usesNvrtc(params, options))
         {
             // For the NVRTC path, we return supported as long as autotuner successfully selected a kernel config.
             return std::make_pair(true, "NVRTC path is supported");
@@ -352,11 +378,8 @@ public:
 
         // Check if a precompiled cubin exists for this configuration (same lookup as run()).
         // If not, return (false, info) so the dispatcher can fall back to unfused MHA like on main.
-        algoFilterForCubinPath(options);
-        auto [hashId, info] = hashFromFmhaOptions(options);
-
-        auto const& functions = getFunctions(options.mFusesDsv4InvRopeFp8Quant, options.mUsesDsv4Ue8m0ScaleO);
-        if (functions.find(hashId) == functions.end())
+        std::string info;
+        if (findCubinKernel(options, params.mHeadDimPerStageKv, &info) == nullptr)
         {
             TLLM_LOG_WARNING("Trtllm-gen kernels not found: " + info);
             return std::make_pair(false, info);
@@ -429,23 +452,21 @@ private:
         return candidateSizes;
     }
 
-    void warmupOneKernel(RunnerParams const& params)
+    // The options and CTA size run() selects for these params, before computeNumCtas.
+    std::pair<FmhaOptions, int32_t> selectKernelOptions(RunnerParams const& params) const
     {
-        if (params.mMaxSeqLenQ == 0 || params.mBatchSize == 0
-            || (!isContextKernel(params.mKernelType) && params.mMaxSeqLenKv == 0))
-        {
-            return;
-        }
-
         int32_t ctaDim = 512;
         FmhaOptions options;
         FmhaOptionsFromArgs optionsFromArgs;
         parseOptionsFromRunnerParams(params, options);
+        applyCallerOptions(params, options, optionsFromArgs);
         options.mCudaArch = intToCudaArch(mSM);
 
         std::tie(options, optionsFromArgs, ctaDim)
             = selectKernelAutotuned(options, optionsFromArgs, params.mMultiProcessorCount);
-        // Same override as run(), so the warmed config matches the dispatched one.
+        applyCallerOptions(params, options, optionsFromArgs);
+        // Overwrite AutoTuner decision: SageAttention with SfsPV is known to cause regression to persistent scheduler.
+        // Remove this overwritten once we refresh the cubin kernels that containing the related fix.
         if (mNumEltsPerSageAttnBlkP + mNumEltsPerSageAttnBlkV > 0)
         {
             options.mTileScheduler = TileScheduler::Static;
@@ -454,25 +475,33 @@ private:
         checkFmhaOptions(options, optionsFromArgs);
         updateFmhaOptions(options, optionsFromArgs);
         checkTrtllmSkipCorrThreshold(options, params.mSkipCorrThreshold);
+        return {options, ctaDim};
+    }
 
+    // The options, CTA size and grid run() selects for these params.
+    std::tuple<FmhaOptions, int32_t, tg::CudaRunner::Grid> selectOptions(RunnerParams const& params) const
+    {
+        auto selected = selectKernelOptions(params);
+        FmhaOptions& options = selected.first;
         auto [numCtasX, numCtasY, numCtasZ] = computeNumCtas(options, params.mMultiProcessorCount);
-        tg::CudaRunner::Grid grid{numCtasX, numCtasY, numCtasZ};
+        return {options, selected.second, tg::CudaRunner::Grid{numCtasX, numCtasY, numCtasZ}};
+    }
 
-        if (shouldUseNvrtc(options))
+    void warmupOneKernel(RunnerParams const& params)
+    {
+        if (params.mMaxSeqLenQ == 0 || params.mBatchSize == 0
+            || (!isContextKernel(params.mKernelType) && params.mMaxSeqLenKv == 0))
+        {
+            return;
+        }
+
+        auto const [options, ctaDim, grid] = selectOptions(params);
+        if (usesNvrtc(params, options))
         {
             // Compile exactly what run() compiles (same target arch), so the warmed kernel is the one run() hits.
-            FmhaOptions const nvrtcOptions = nvrtcCompileOptions(options);
-            FmhaConfig fmhaConfig;
-            fmhaConfig.mOptions = nvrtcOptions;
-            std::ostringstream sstream;
-            populateJsonConfig(nvrtcOptions, sstream);
-            fmhaConfig.mGenCfgJsonStr = sstream.str();
-
-            fmhaConfig.mExecPath = getExecPath().c_str();
-            fmhaConfig.mCtaDim = ctaDim;
-            fmhaConfig.mGrid = grid;
+            FmhaConfig fmhaConfig = makeNvrtcConfig(options, ctaDim, grid);
             auto const compileStart = std::chrono::steady_clock::now();
-            mFmhaInterface.generateAndCompileKernel(fmhaConfig);
+            getFmhaInterface().generateAndCompileKernel(fmhaConfig);
             auto const compileElapsed = std::chrono::steady_clock::now() - compileStart;
             auto const compileElapsedMs = std::chrono::duration<double, std::milli>(compileElapsed).count();
             if (compileElapsedMs > 1000.0) // FIXME: Change to return cache status from FmhaInterface
@@ -633,29 +662,15 @@ public:
             TLLM_CHECK_WITH_INFO(params.mDsv4EpilogueFusion.cosSinCache != nullptr,
                 "SM107 DSV4 FMHA epilogue fusion requires a non-null inverse-RoPE cos/sin cache.");
         }
+        if (params.mHeadDimPerStageKv > 0)
+        {
+            loadStageKvKernels();
+        }
         runJITWarmupGridIfRequested(params);
 
-        int32_t ctaDim = 512;
-        FmhaOptions options;
-        FmhaOptionsFromArgs optionsFromArgs;
-        parseOptionsFromRunnerParams(params, options);
-        options.mCudaArch = intToCudaArch(mSM);
-
-        std::tie(options, optionsFromArgs, ctaDim)
-            = selectKernelAutotuned(options, optionsFromArgs, params.mMultiProcessorCount);
-
-        // Overwrite AutoTuner decision: SageAttention with SfsPV is known to cause regression to persistent scheduler.
-        // Remove this overwritten once we refresh the cubin kernels that containing the related fix.
-        if (mNumEltsPerSageAttnBlkP + mNumEltsPerSageAttnBlkV > 0)
-        {
-            options.mTileScheduler = TileScheduler::Static;
-        }
-
-        // Check if the options are valid or not.
-        checkFmhaOptions(options, optionsFromArgs);
-        // Update the options if needed.
-        updateFmhaOptions(options, optionsFromArgs);
-        checkTrtllmSkipCorrThreshold(options, params.mSkipCorrThreshold);
+        auto selected = selectKernelOptions(params);
+        FmhaOptions& options = selected.first;
+        int32_t const ctaDim = selected.second;
 
         // Any caller that selects MultiCtasKvMode must supply the partial-reduction scratch pool
         // and per-CTA counter; fail fast here instead of silently falling back to Disabled.
@@ -692,22 +707,19 @@ public:
         setFmhaData(params, options, fmhaData);
         fmha::checkSkipCorrThreshold(options, fmhaData.mMetaData.skipCorrThreshold);
 
-        if (shouldUseNvrtc(options))
+        // WAR for unit-scale kernels. Clear the device scale so the separate reduction uses 1.
+        if (options.mSkipsSoftmaxScale)
+        {
+            fmhaData.mScales.scaleSoftmaxLog2D = nullptr;
+            fmhaData.mScales.softmaxScale = 1.0F;
+        }
+
+        if (usesNvrtc(params, options))
         {
             // nvrtc path - uses mFmhaInterface member for kernel caching
-            FmhaOptions const nvrtcOptions = nvrtcCompileOptions(options);
-
-            FmhaConfig fmhaConfig;
-            fmhaConfig.mOptions = nvrtcOptions;
-            std::ostringstream sstream;
-            populateJsonConfig(nvrtcOptions, sstream);
-            fmhaConfig.mGenCfgJsonStr = sstream.str();
-
-            fmhaConfig.mExecPath = getExecPath().c_str();
-            fmhaConfig.mCtaDim = ctaDim;
-            fmhaConfig.mGrid = grid;
+            FmhaConfig fmhaConfig = makeNvrtcConfig(options, ctaDim, grid);
             auto const compileStart = std::chrono::steady_clock::now();
-            mFmhaInterface.generateAndCompileKernel(fmhaConfig);
+            getFmhaInterface().generateAndCompileKernel(fmhaConfig);
             auto const compileElapsed = std::chrono::steady_clock::now() - compileStart;
             auto const compileElapsedMs = std::chrono::duration<double, std::milli>(compileElapsed).count();
             if (compileElapsedMs > 1000.0) // FIXME: Change to return cache status from FmhaInterface
@@ -718,21 +730,20 @@ public:
                     "batchSize=%d, maxSeqLenQ=%d, maxSeqLenKv=%d. This could affect performance measurement.",
                     compileElapsedMs, kernelName.c_str(), params.mBatchSize, params.mMaxSeqLenQ, params.mMaxSeqLenKv);
             }
-            mFmhaInterface.run(fmhaConfig, fmhaData, params.stream, params.mMultiProcessorCount, 0);
+            getFmhaInterface().run(fmhaConfig, fmhaData, params.stream, params.mMultiProcessorCount, 0);
         }
         else
         {
             algoFilterForCubinPath(options);
-            auto [hashId, info] = hashFromFmhaOptions(options);
 
             // load from cubin
-            auto const& functions = getFunctions(options.mFusesDsv4InvRopeFp8Quant, options.mUsesDsv4Ue8m0ScaleO);
-            auto const findIter = functions.find(hashId);
+            std::string info;
+            KernelInfo const* kernelInfo = findCubinKernel(options, params.mHeadDimPerStageKv, &info);
             // Add debug info when kernels are not found.
-            TLLM_CHECK_WITH_INFO(findIter != functions.end(), "Trtllm-gen kernels not found: " + info);
+            TLLM_CHECK_WITH_INFO(kernelInfo != nullptr, "Trtllm-gen kernels not found: " + info);
 
-            auto const& kernelMeta = mKernelMeta[findIter->second.mMetaInfoIndex];
-            const CUfunction func = findIter->second.mDeviceFunction;
+            auto const& kernelMeta = *kernelInfo->mMeta;
+            const CUfunction func = kernelInfo->mDeviceFunction;
 
             // mGroupsHeadsQ, mGroupsTokensHeadsQ, and mNumInsts{Q,Kv} are part of the hashID, so the
             // matched cubin already agrees with the AutoTuner decision. Re-assign from kernelMeta
@@ -800,6 +811,95 @@ private:
         }
 #endif // TLLM_RUBIN_FEATURES
         return nvrtcOptions;
+    }
+
+    // The NVRTC config for the selected options; shared by run() and warmupOneKernel() so both produce the same kernel.
+    FmhaConfig makeNvrtcConfig(FmhaOptions const& options, int32_t ctaDim, tg::CudaRunner::Grid const& grid) const
+    {
+        FmhaOptions const nvrtcOptions = nvrtcCompileOptions(options);
+        FmhaConfig fmhaConfig;
+        fmhaConfig.mOptions = nvrtcOptions;
+        std::ostringstream sstream;
+        populateJsonConfig(nvrtcOptions, sstream);
+        fmhaConfig.mGenCfgJsonStr = sstream.str();
+        fmhaConfig.mExecPath = getExecPath().c_str();
+        fmhaConfig.mCtaDim = ctaDim;
+        fmhaConfig.mGrid = grid;
+        return fmhaConfig;
+    }
+
+    // Loads the kernel of a table entry that matches this runner's SM and data types; false if it does not apply.
+    bool loadKernel(KernelMeta const& kernelMeta, KernelInfo& funcInfo)
+    {
+        if (!(isSMCompatible(mSM, kernelMeta.mSM) && kernelMeta.mDataTypeQ == mDtypeQ
+                && kernelMeta.mDataTypeK == mDtypeK && kernelMeta.mDataTypeV == mDtypeV
+                && kernelMeta.mDataTypeO == mDtypeOut && kernelMeta.mNumEltsPerSageAttnBlkQ == mNumEltsPerSageAttnBlkQ
+                && kernelMeta.mNumEltsPerSageAttnBlkK == mNumEltsPerSageAttnBlkK
+                && kernelMeta.mNumEltsPerSageAttnBlkP == mNumEltsPerSageAttnBlkP
+                && kernelMeta.mNumEltsPerSageAttnBlkV == mNumEltsPerSageAttnBlkV))
+        {
+            return false;
+        }
+        // Load CUmodules
+        CUmodule hmod{0};
+        auto findModuleIter = mModules.find(kernelMeta.mCubin);
+        if (findModuleIter != mModules.end())
+        {
+            hmod = findModuleIter->second;
+        }
+        else
+        {
+            TLLM_CU_CHECK(mDriver->cuModuleLoadData(&hmod, kernelMeta.mCubin));
+            mModules.insert(std::make_pair(kernelMeta.mCubin, hmod));
+        }
+        funcInfo.mMeta = &kernelMeta;
+        TLLM_CU_CHECK(mDriver->cuModuleGetFunction(&funcInfo.mDeviceFunction, hmod, kernelMeta.mFuncName));
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 13040
+        if (kernelMeta.mSharedMemBytes + 1024 > 228 * 1024)
+        {
+            TLLM_CU_CHECK(mDriver->cuFuncSetAttribute(funcInfo.mDeviceFunction, CU_FUNC_ATTRIBUTE_SHARED_MEMORY_MODE,
+                CU_SHARED_MEMORY_MODE_ALLOW_OVERSIZED_SHARED_MEMORY));
+        }
+        else
+#endif
+            if (kernelMeta.mSharedMemBytes >= 48 * 1024)
+        {
+            auto const result = mDriver->cuFuncSetAttribute(
+                funcInfo.mDeviceFunction, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, kernelMeta.mSharedMemBytes);
+            if (result != CUDA_SUCCESS)
+            {
+                char const* errorName = nullptr;
+                char const* errorString = nullptr;
+                mDriver->cuGetErrorName(result, &errorName);
+                mDriver->cuGetErrorString(result, &errorString);
+                TLLM_LOG_WARNING("Skipping FMHA kernel due to cuFuncSetAttribute failure: "
+                    + std::string(kernelMeta.mFuncName) + ", smem=" + std::to_string(kernelMeta.mSharedMemBytes)
+                    + ", error=" + std::string(errorName != nullptr ? errorName : "unknown") + ": "
+                    + std::string(errorString != nullptr ? errorString : "unknown"));
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // The precompiled kernel for the selected options, or nullptr. A caller-fixed head dim per K/V stage is only
+    // matched against the kernels generated for exactly that stage.
+    KernelInfo const* findCubinKernel(FmhaOptions options, int headDimPerStageKv, std::string* info = nullptr) const
+    {
+        algoFilterForCubinPath(options);
+        auto [hashId, hashInfo] = hashFromFmhaOptions(options);
+        if (info != nullptr)
+        {
+            *info = hashInfo + ", headDimPerStageKv=" + std::to_string(headDimPerStageKv);
+        }
+        if (headDimPerStageKv > 0)
+        {
+            auto const it = mStageKvFunctions.find(std::make_pair(hashId, headDimPerStageKv));
+            return it == mStageKvFunctions.end() ? nullptr : &it->second;
+        }
+        auto const& functions = getFunctions(options.mFusesDsv4InvRopeFp8Quant, options.mUsesDsv4Ue8m0ScaleO);
+        auto const it = functions.find(hashId);
+        return it == functions.end() ? nullptr : &it->second;
     }
 
     // Autotuner entry for checkIfKernelExist, warmupOneKernel, and run. SM107 may select
@@ -895,7 +995,7 @@ private:
         }
         // The split cap is only set by the static-scheduler pre-clamp above; the autotuner reads
         // but never sets it. The caller that reaches this clamp with an INT_MAX cap is the
-        // sparse-context FMHA branch of FmhaDispatcher::run(), which enables multiCtasKv so the
+        // sparse-context branch of TrtllmGenFmha::launchContext(), which enables multiCtasKv so the
         // autotuner can promote to CgaSmemReduction; it uses the persistent scheduler, so the
         // Static-only pre-clamp does not apply. Clamp silently: the cap is simply unset here, not
         // an explicitly configured value, so there is nothing actionable to report. Taking the min
@@ -1035,135 +1135,29 @@ private:
 
     std::string const& getExecPath() const
     {
-        static std::string execPathStr;
-        if (execPathStr.empty())
-        {
-            // Get build directory relative path from CMake macro
-            // This is the relative path from project root to build directory
-            std::string buildRelPath = "cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha";
+        static constexpr std::string_view kDefaultBuildRelPath = "cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha";
 #ifdef TRTLLM_FMHA_BUILD_DIR
-            // Try to extract relative path from absolute path
-            // TRTLLM_FMHA_BUILD_DIR is the absolute build directory path
-            std::string buildAbsDir = TRTLLM_FMHA_BUILD_DIR;
-            // Extract relative path by finding "cpp/build" in the absolute path
-            size_t pos = buildAbsDir.find("cpp/build");
-            if (pos != std::string::npos)
-            {
-                buildRelPath = buildAbsDir.substr(pos);
-            }
-#endif
-
-            // Always use pip show to find installation location at runtime
-            char const* cmd = "pip show tensorrt_llm 2>/dev/null";
-
-            // Buffer to store the output
-            std::array<char, 128> buffer;
-            std::string result;
-            // Open pipe to command
-#ifdef _MSC_VER
-            FILE* pipe = _popen(cmd, "r");
+        static constexpr std::string_view kBuildAbsDir = TRTLLM_FMHA_BUILD_DIR;
+        static constexpr std::size_t kPos = kBuildAbsDir.find("cpp/build");
+        static constexpr std::string_view kBuildRelPath
+            = (kPos != std::string_view::npos) ? kBuildAbsDir.substr(kPos) : kDefaultBuildRelPath;
 #else
-            FILE* pipe = popen(cmd, "r");
+        static constexpr std::string_view kBuildAbsDir{};
+        static constexpr std::string_view kBuildRelPath = kDefaultBuildRelPath;
 #endif
-            if (pipe)
+        return tensorrt_llm::common::getFmhaExecPath(kBuildRelPath, kBuildAbsDir);
+    }
+
+    FmhaInterface& getFmhaInterface() const
+    {
+        std::call_once(mFmhaInterfaceOnce,
+            [this]()
             {
-                // Read the output
-                while (fgets(buffer.data(), buffer.size(), pipe) != nullptr)
-                {
-                    result += buffer.data();
-                }
-// Close the pipe
-#ifdef _MSC_VER
-                _pclose(pipe);
-#else
-                pclose(pipe);
-#endif
-                // Parse the location using regex
-                // `pip show tensorrt_llm` will output something like:
-                // Location: /usr/local/lib/python3.12/dist-packages
-                // Editable project location: /code
-                std::regex locationRegex("(Location|Editable project location): (.+)");
-                // Find all matches
-                auto match_begin = std::sregex_iterator(result.begin(), result.end(), locationRegex);
-                auto match_end = std::sregex_iterator();
-
-                // Get the number of matches
-                auto match_count = std::distance(match_begin, match_end);
-
-                if (match_count > 0)
-                {
-                    std::string location;
-                    bool foundEditable = false;
-
-                    // First, try to find "Editable project location" (preferred)
-                    for (auto it = match_begin; it != match_end; ++it)
-                    {
-                        std::string matchType = it->str(1);
-                        if (matchType == "Editable project location")
-                        {
-                            location = it->str(2);
-                            foundEditable = true;
-                            break;
-                        }
-                    }
-
-                    // If not found, use "Location" as fallback
-                    if (!foundEditable)
-                    {
-                        for (auto it = match_begin; it != match_end; ++it)
-                        {
-                            std::string matchType = it->str(1);
-                            if (matchType == "Location")
-                            {
-                                location = it->str(2);
-                                break;
-                            }
-                        }
-                    }
-
-                    // If still not found, use the last match as fallback
-                    if (location.empty())
-                    {
-                        TLLM_LOG_WARNING("No location found, using the last match as fallback.");
-                        auto last_match_iter = match_begin;
-                        std::advance(last_match_iter, match_count - 1);
-                        location = last_match_iter->str(2);
-                    }
-
-                    // Trim whitespace
-                    location.erase(location.find_last_not_of(" \n\r\t") + 1);
-
-                    // Build the exec path: try candidate paths in order of priority.
-                    std::vector<std::filesystem::path> candidatePaths;
-                    if (foundEditable)
-                    {
-                        candidatePaths.push_back(std::filesystem::path(location) / buildRelPath);
-                    }
-                    auto fmhaIncludeSuffix
-                        = std::filesystem::path("tensorrt_llm") / "include" / "trtllm_gen_kernels" / "fmha";
-                    candidatePaths.push_back(std::filesystem::path(location) / fmhaIncludeSuffix);
-
-                    bool pathFound = false;
-                    for (auto const& candidate : candidatePaths)
-                    {
-                        if (std::filesystem::exists(candidate))
-                        {
-                            execPathStr = (candidate / "numb").string();
-                            pathFound = true;
-                            break;
-                        }
-                    }
-                    TLLM_CHECK_WITH_INFO(pathFound,
-                        "FMHA NVRTC kernel headers not found in any candidate path. "
-                        "FMHA JIT compilation may fail. Please check the installation of TensorRT-LLM.");
-                }
-            }
-            else
-            {
-                TLLM_LOG_WARNING("Failed to find TensorRT-LLM installation, NVRTC FMHA path will be unavailable.");
-            }
-        }
-        return execPathStr;
+                mFmhaInterface.emplace(std::filesystem::path(getExecPath()).parent_path().string(),
+                    /*exportsCubin=*/false, /*numRotations=*/1, /*verbose=*/false,
+                    /*enableDiskCache=*/tensorrt_llm::common::getIntEnv("TRTLLM_TG_JIT_CACHE_ENABLE").value_or(1) != 0);
+            });
+        return *mFmhaInterface;
     }
 
     // Prepare pointers for TMA descriptors.
@@ -1307,6 +1301,11 @@ private:
     {
         // Basic dimensions
         options.mBatchSize = params.mBatchSize;
+        // Existing dispatchers zero-initialize this carrier with memset.
+        if (params.mMaxNumCtasPerSeqKv > 0)
+        {
+            options.mMaxNumCtasPerSeqKv = params.mMaxNumCtasPerSeqKv;
+        }
         options.mMaxSeqLenQ = params.mMaxSeqLenQ;
         options.mMinSeqLenQ = params.mMaxSeqLenQ;
         // For context self-attention without prior KV cache, TRT-LLM passes
@@ -1648,18 +1647,14 @@ private:
     std::shared_ptr<tensorrt_llm::common::CUDADriverWrapper> mDriver;
     KernelMeta const* mKernelMeta;
     unsigned int mKernelMetaCount;
+    StageKvKernelMeta const* mStageKvKernelMeta;
+    unsigned int mStageKvKernelMetaCount;
     unsigned int mSM;
     int mNumEltsPerSageAttnBlkQ;
     int mNumEltsPerSageAttnBlkK;
     int mNumEltsPerSageAttnBlkP;
     int mNumEltsPerSageAttnBlkV;
     std::unordered_map<unsigned char const*, CUmodule> mModules;
-
-    struct KernelInfo
-    {
-        unsigned int mMetaInfoIndex;
-        CUfunction mDeviceFunction;
-    };
 
     using KernelMap = std::unordered_map<uint64_t, KernelInfo>;
 
@@ -1691,8 +1686,12 @@ private:
     KernelMap mFunctions;
     KernelMap mDsv4FusedFunctions;
     KernelMap mDsv4FusedUe8m0Functions;
+    // Kernels for a caller-fixed head dim per K/V stage, keyed by (hashId, headDimPerStageKv); see loadStageKvKernels.
+    std::map<std::pair<uint64_t, int>, KernelInfo> mStageKvFunctions;
+    std::once_flag mStageKvLoaded;
 
-    FmhaInterface mFmhaInterface{false, 1};
+    mutable std::once_flag mFmhaInterfaceOnce;
+    mutable std::optional<FmhaInterface> mFmhaInterface;
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1718,8 +1717,10 @@ public:
         auto const findIter = mKernels.find(id);
         if (findIter == mKernels.end())
         {
+            auto const& stageKvKernels = getTllmGenFmhaStageKvKernelMetaInfos();
             KernelType* newKernel = new KernelType{pKernelList, nbKernels, dtypeQ, dtypeK, dtypeV, dtypeOut, sm,
-                numEltsPerSageAttnBlkQ, numEltsPerSageAttnBlkK, numEltsPerSageAttnBlkP, numEltsPerSageAttnBlkV};
+                numEltsPerSageAttnBlkQ, numEltsPerSageAttnBlkK, numEltsPerSageAttnBlkP, numEltsPerSageAttnBlkV,
+                stageKvKernels.data(), static_cast<unsigned int>(stageKvKernels.size())};
             newKernel->loadKernels();
             mKernels.insert(std::make_pair(id, std::unique_ptr<KernelType>(newKernel)));
             return newKernel;

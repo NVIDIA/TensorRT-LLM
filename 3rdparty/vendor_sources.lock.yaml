@@ -10,28 +10,28 @@ vendors:
     - kda_chunked_bt16.py
     - kda_chunked_bt16_small_bh.py
     patch: 3rdparty/vendor_patches/flashinfer-kda-bt16.patch
-    patch_digest: sha256:42e8306de30fef448378066321977aeb7b42c3405dc883f9527e256590a58b46
-    digest: sha256-tree-v1:12eb5c011c3fef1831aeba02691df8e2f5bff323f9da9c58c0f31e80883a9f06
+    patch_digest: sha256:77729d1f7c3d29682d232e6128be8b1bfcb548cdcf54dd16995685d620a6eeea
+    digest: sha256-tree-v1:b5e8540bfd32251213a13d0aec255124a75606eb78cd1a9de5256a0062c9a9a9
   flashinfer-prims-ts:
     url: https://github.com/yuxianq/flashinfer.git
-    branch: trtllm-prims-ts-dev-20261107
-    commit: 911d6a9d62308b6c8a5249e8dc4aabc7518020f1
+    branch: trtllm-prims-ts-dev-20261208
+    commit: 63b7cff139844abde25199a501a6cbfc69bf7819
     source: flashinfer/attention/prims_ts
     destination: tensorrt_llm/_torch/attention/backends/prims_ts
     include:
     - '**/*.py'
     patch: 3rdparty/vendor_patches/flashinfer-prims-ts.patch
-    patch_digest: sha256:f35ef4d096314a21c710b849b0a1f731cf1edbf50d32cdee46b635f45fe6b47a
-    digest: sha256-tree-v1:bf74c7664256a1c7064163ca417a6c589f8ab8f47bb478444bb1b3c402c856ee
+    patch_digest: sha256:b2968609a7298f7a7b74dc3997fcedf025c51b2f78139ff160d231ee5fd2da27
+    digest: sha256-tree-v1:b20de2d0c11d227e5304baef23163773efe9ee05a900f850c41be4ddcc14ace4
   openengine-proto:
     url: https://github.com/ai-dynamo/openengine.git
-    tag: v0.1.0
-    commit: b5f2bd93721f7b888d3e2440679e0ae7012939d1
+    tag: v0.2.0
+    commit: 475dcf2e332c4f9975dcdf7f65838cbabd5acc31
     source: proto/openengine/v1
     destination: tensorrt_llm/grpc/openengine/proto/openengine/v1
     include:
     - '*.proto'
-    digest: sha256-tree-v1:54c95724673b50dee9f27ba72f98ed13b3009209f858f80e044ccd13974770f4
+    digest: sha256-tree-v1:c6093919c372399915634b7d96b94d569162f6c24b9d7ceccd0a17073440409a
   sana-sol-attn:
     url: https://github.com/NVlabs/Sana.git
     branch: sol-engine

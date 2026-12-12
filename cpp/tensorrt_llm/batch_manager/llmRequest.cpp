@@ -106,7 +106,14 @@ std::optional<executor::Result> LlmRequest::createResult()
         {
             firstGenTokens.push_back(getTokens().at(beam).back());
         }
-        if (!hasDraftTokens())
+        if (!mContextPhaseParams.has_value())
+        {
+            // A request cancelled before its KV transfer was set up has no params; its result carries no
+            // transfer state.
+            result.contextPhaseParams = executor::ContextPhaseParams{std::move(firstGenTokens), mRequestId,
+                hasDraftTokens() ? std::optional<VecTokens>(*getDraftTokens()) : std::nullopt};
+        }
+        else if (!hasDraftTokens())
         {
             result.contextPhaseParams = executor::ContextPhaseParams{std::move(firstGenTokens), mRequestId,
                 mContextPhaseParams.value().releaseState(), std::nullopt, mContextPhaseParams.value().getCtxDpRank(),
@@ -258,7 +265,7 @@ LlmRequest::LlmRequest(LlmRequest const& parent, RequestIdType requestId)
         parent.mReturnPerfMetrics ? std::make_optional(parent.mPerfMetrics.timingMetrics.arrivalTime) : std::nullopt,
         parent.mAgentHierarchy, copyOptionalInput(parent.mMultimodalItemRunCuOffsets),
         copyOptionalInput(parent.mMultimodalRunPositions), copyOptionalInput(parent.mMultimodalRunLengths),
-        parent.mCacheSalt)
+        parent.mCacheSalt, parent.mTrackUniqueTokens)
 {
     TLLM_CHECK_WITH_INFO(!parent.isChild(), "A child request cannot create its own child.");
     TLLM_CHECK_WITH_INFO(parent.mChildRequests.size() + 1 < static_cast<size_t>(parent.getNumSubRequests()),

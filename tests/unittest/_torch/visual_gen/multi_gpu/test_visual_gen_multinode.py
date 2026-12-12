@@ -230,23 +230,28 @@ class TestSingleNodeSpawnLocalRank:
             patch(
                 "tensorrt_llm._torch.visual_gen.executor._detect_external_launch", return_value=None
             ),
+            patch("tensorrt_llm._torch.visual_gen.executor.dist.TCPStore"),
             patch("tensorrt_llm._torch.visual_gen.executor._get_mp_context", return_value=mock_ctx),
             patch("tensorrt_llm._torch.visual_gen.executor._Thread") as mock_thread_cls,
             patch("tensorrt_llm._torch.visual_gen.executor._Event", side_effect=pre_set_event),
             patch.object(DiffusionRemoteClient, "_wait_ready"),
         ):
             mock_thread_cls.return_value = MagicMock()  # thread.start() is a no-op
-            DiffusionRemoteClient(args=args)
-
-        assert len(captured_kwargs) == n_workers, (
-            f"Expected {n_workers} spawned processes, got {len(captured_kwargs)}"
-        )
-        for i, kwargs in enumerate(captured_kwargs):
-            assert "local_rank" in kwargs, (
-                f"Worker {i}: 'local_rank' missing from spawn kwargs. "
-                "Workers would inherit LOCAL_RANK from the parent process env."
+            client = DiffusionRemoteClient(args=args)
+        try:
+            assert len(captured_kwargs) == n_workers, (
+                f"Expected {n_workers} spawned processes, got {len(captured_kwargs)}"
             )
-            assert kwargs["local_rank"] == i, (
-                f"Worker {i}: expected local_rank={i}, got {kwargs['local_rank']}. "
-                f"With LOCAL_RANK=0 in env, all workers would get device_id=0."
-            )
+            for i, kwargs in enumerate(captured_kwargs):
+                assert "local_rank" in kwargs, (
+                    f"Worker {i}: 'local_rank' missing from spawn kwargs. "
+                    "Workers would inherit LOCAL_RANK from the parent process env."
+                )
+                assert kwargs["local_rank"] == i, (
+                    f"Worker {i}: expected local_rank={i}, got {kwargs['local_rank']}. "
+                    f"With LOCAL_RANK=0 in env, all workers would get device_id=0."
+                )
+                assert kwargs["report_addr"] == client.report_addr_connect
+                assert kwargs["report_hmac_key"] == client.report_hmac_key
+        finally:
+            client._close_memory_report_gatherer()

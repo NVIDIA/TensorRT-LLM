@@ -25,9 +25,10 @@ launching, transfer evidence, and weight-manifest comparison.
 
 from __future__ import annotations
 
-import functools
+import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -36,7 +37,7 @@ import time
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NoReturn
 from urllib.parse import urlparse
@@ -56,12 +57,18 @@ from tensorrt_llm._torch.weight_sharing import (
     WEIGHT_MANIFEST_FILE_PATTERN,
     ArtifactIdentity,
     WeightManifest,
+    WeightManifestDiff,
     compare_weight_manifests,
     load_weight_manifest,
 )
 
 WORKER_PATH = Path(__file__).with_name("mx_e2e_worker.py")
 WEIGHT_SUFFIXES = frozenset({".bin", ".ckpt", ".gguf", ".pt", ".pth", ".safetensors"})
+SAFETENSORS_INDEX = "model.safetensors.index.json"
+# The decoder-layer number in a checkpoint tensor name such as `model.layers.3.mlp.gate.weight`.
+_DECODER_LAYER_PATTERN = re.compile(r"^model\.layers\.(\d+)\.")
+# A numbered layer of any stack, such as a vision encoder's `vision_tower.encoder.layers.20.`.
+_ANY_LAYER_PATTERN = re.compile(r"(?:^|\.)layers\.\d+\.")
 MINIMUM_MODELEXPRESS_VERSION = Version("0.5.1")
 _MODELEXPRESS_VERSION_PREFIX = "MODELEXPRESS_VERSION="
 MX_PREFLIGHT_SCRIPT = """
@@ -130,6 +137,10 @@ class MxE2ECase:
     MoE FC2+finalize fusion in every role, because the fused finalize is not
     deterministic for top-k greater than 2 and the roles must produce
     identical greedy tokens.
+
+    `model_kwargs` overrides checkpoint config values in every role, through
+    `LLM(model_kwargs=...)`. `{"num_hidden_layers": N}` loads only the first
+    `N` decoder layers of a checkpoint too large for the row's GPUs.
     """
 
     model_env: str
@@ -140,6 +151,7 @@ class MxE2ECase:
     probe: str = "text"
     moe_ep_size: int = 1
     moe_disable_finalize_fusion: bool = False
+    model_kwargs: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """Reject a probe that `mx_e2e_worker.py` does not implement, or an impossible MoE split."""
@@ -315,43 +327,139 @@ def checkpoint_files(model_path: Path) -> tuple[Path, ...]:
     return tuple(sorted(path for path in model_path.rglob("*") if path.is_file()))
 
 
-@functools.cache
-def _checkpoint_identity(
-    model_path: Path, file_stats: tuple[tuple[str, int, int], ...]
+# `ArtifactIdentity` of each snapshot file set this session hashed. See `_snapshot_identity`.
+_SNAPSHOT_IDENTITIES: dict[
+    tuple[Path, tuple[tuple[str, int, int | str], ...]], ArtifactIdentity
+] = {}
+
+
+def _snapshot_identity(
+    model_path: Path,
+    file_fingerprints: tuple[tuple[str, int, int | str], ...],
+    identity_source: Path,
 ) -> ArtifactIdentity:
-    """Hash a local checkpoint once per session.
+    """Hash the files of a donor snapshot once per session.
 
     `ArtifactIdentity.from_checkpoint` reads every byte of a local checkpoint,
     and several rows can share one, such as the Qwen3 MoE rows of one stage.
-    `file_stats` holds the relative path, size, and modification time of every
-    file, so the cached identity is reused only for unchanged files.
+    `identity_source` is the directory whose identity names the snapshot.
+    `file_fingerprints` holds the relative path, size, and modification time of
+    every linked checkpoint file, and the size and content digest of every
+    generated one, so a cached identity is reused only for an unchanged file set.
     """
-    del file_stats  # Only part of the cache key.
-    return ArtifactIdentity.from_checkpoint(model_path)
+    key = (model_path, file_fingerprints)
+    if key not in _SNAPSHOT_IDENTITIES:
+        _SNAPSHOT_IDENTITIES[key] = ArtifactIdentity.from_checkpoint(identity_source)
+    return _SNAPSHOT_IDENTITIES[key]
+
+
+def first_layers_checkpoint_files(
+    model_path: Path, files: tuple[Path, ...], num_hidden_layers: int
+) -> tuple[tuple[Path, ...], bytes]:
+    """Select the files of a sharded SafeTensors checkpoint that its first decoder layers need.
+
+    A load with `model_kwargs={"num_hidden_layers": N}` reads the tensors of
+    the decoder layers below `N` and every tensor outside the decoder layers.
+    The decoder layers are the tensors under `model.layers.`. The weight shards
+    that hold none of these are left out; a kept shard can still hold tensors
+    of later layers, which the load ignores.
+
+    Args:
+        model_path: Checkpoint directory with a `model.safetensors.index.json`.
+        files: Every file of the checkpoint.
+        num_hidden_layers: Number of leading decoder layers that the load builds.
+
+    Returns:
+        The files to keep, without the index, and the checkpoint's index
+        restricted to the kept shards.
+
+    Raises:
+        ValueError: If a tensor belongs to a numbered layer outside
+            `model.layers.`. Whether `num_hidden_layers` limits that stack is
+            not known here, so its shards cannot be selected safely.
+    """
+    index_path = model_path / SAFETENSORS_INDEX
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    weight_map = index["weight_map"]
+    kept_shards = set()
+    for tensor_name, shard in weight_map.items():
+        layer = _DECODER_LAYER_PATTERN.match(tensor_name)
+        if layer is None and _ANY_LAYER_PATTERN.search(tensor_name):
+            raise ValueError(
+                f"{index_path} maps {tensor_name!r}, a layer outside the `model.layers.` decoder "
+                "stack, so the first decoder layers' shards cannot be selected; load the full "
+                "checkpoint or teach `first_layers_checkpoint_files` that stack"
+            )
+        if layer is None or int(layer.group(1)) < num_hidden_layers:
+            kept_shards.add(shard)
+    kept_files = tuple(
+        path
+        for path in files
+        if path.relative_to(model_path).as_posix() != SAFETENSORS_INDEX
+        and (
+            path.suffix.lower() not in WEIGHT_SUFFIXES
+            or path.relative_to(model_path).as_posix() in kept_shards
+        )
+    )
+    restricted_index = {
+        **index,
+        "weight_map": {
+            tensor_name: shard for tensor_name, shard in weight_map.items() if shard in kept_shards
+        },
+    }
+    return kept_files, (json.dumps(restricted_index, indent=2) + "\n").encode()
 
 
 def build_canonical_snapshot(case: MxE2ECase, model_path: Path, run_dir: Path) -> Path:
-    """Symlink the checkpoint into an HF-cache-shaped snapshot keyed by its `ArtifactIdentity`."""
+    """Symlink the checkpoint into an HF-cache-shaped snapshot keyed by its `ArtifactIdentity`.
+
+    When the row's `model_kwargs` limit `num_hidden_layers` and the checkpoint
+    has a SafeTensors index, the snapshot holds only the files that those
+    layers need (see `first_layers_checkpoint_files`), so neither the identity
+    hash nor any role reads the other shards.
+    """
     files = checkpoint_files(model_path)
     if not files:
         pytest.fail(f"MX E2E model directory is empty: {model_path}")
     if not any(path.suffix.lower() in WEIGHT_SUFFIXES for path in files):
         pytest.fail(f"MX E2E donor checkpoint contains no recognized weight files: {model_path}")
 
-    file_stats = tuple(
+    generated_files: dict[str, bytes] = {}
+    num_hidden_layers = case.model_kwargs.get("num_hidden_layers")
+    if num_hidden_layers is not None and (model_path / SAFETENSORS_INDEX).is_file():
+        files, generated_files[SAFETENSORS_INDEX] = first_layers_checkpoint_files(
+            model_path, files, num_hidden_layers
+        )
+
+    run_id = uuid.uuid4().hex[:12]
+    # The files are linked under a staging name first, and the directory takes
+    # its identity as its name once that is known.
+    staging = run_dir / "donor-hf-cache" / f"staging-{run_id}"
+    for path in files:
+        destination = staging / path.relative_to(model_path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.symlink_to(path.resolve())
+    for relative_path, content in generated_files.items():
+        (staging / relative_path).write_bytes(content)
+    file_fingerprints = tuple(
         (str(path.relative_to(model_path)), path.stat().st_size, path.stat().st_mtime_ns)
         for path in files
+    ) + tuple(
+        (relative_path, len(content), hashlib.sha256(content).hexdigest())
+        for relative_path, content in generated_files.items()
     )
-    source_identity = _checkpoint_identity(model_path, file_stats)
-    run_id = uuid.uuid4().hex[:12]
+    # A snapshot of the whole checkpoint is named by the checkpoint directory's own
+    # identity, which keeps a Hugging Face hub revision and rejects what
+    # `ArtifactIdentity.from_checkpoint` rejects; a first-layers snapshot is named
+    # by the identity of exactly its files.
+    identity_source = staging if generated_files else model_path
+    source_identity = _snapshot_identity(model_path, file_fingerprints, identity_source)
     repository_cache_name = f"{case.repository_cache_prefix}-{run_id}"
     snapshot = (
         run_dir / "donor-hf-cache" / repository_cache_name / "snapshots" / source_identity.digest
     )
-    for path in files:
-        destination = snapshot / path.relative_to(model_path)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.symlink_to(path.resolve())
+    snapshot.parent.mkdir(parents=True)
+    staging.rename(snapshot)
     return snapshot
 
 
@@ -421,6 +529,13 @@ def worker_command(
         command.extend(("--max-serve-seconds", str(max_serve_seconds)))
     command.extend(extra_args)
     return command
+
+
+def model_worker_args(case: MxE2ECase) -> tuple[str, ...]:
+    """Worker flags that apply a row's checkpoint config overrides identically to every role."""
+    if not case.model_kwargs:
+        return ()
+    return ("--model-kwargs", json.dumps(dict(case.model_kwargs), sort_keys=True))
 
 
 def moe_worker_args(case: MxE2ECase) -> tuple[str, ...]:
@@ -826,6 +941,24 @@ def collect_available_manifests(manifest_dir: Path) -> dict[ManifestKey, WeightM
     return manifests
 
 
+def _manifest_diff(
+    expected: WeightManifest,
+    actual: WeightManifest,
+    expected_label: str,
+    actual_label: str,
+    *,
+    kinds: Sequence[str] = ("param", "buffer"),
+    exempt_patterns: Sequence[str] = (),
+) -> WeightManifestDiff:
+    diff = compare_weight_manifests(expected, actual, kinds=kinds, exempt_patterns=exempt_patterns)
+    if diff.exempted_digest_diffs:
+        print(
+            f"MX E2E manifest: exempted digest differences {expected_label} vs {actual_label}: "
+            f"{list(diff.exempted_digest_diffs)}"
+        )
+    return diff
+
+
 def _assert_manifests_equal(
     expected: WeightManifest,
     actual: WeightManifest,
@@ -835,14 +968,76 @@ def _assert_manifests_equal(
     kinds: Sequence[str] = ("param", "buffer"),
     exempt_patterns: Sequence[str] = (),
 ) -> None:
-    diff = compare_weight_manifests(expected, actual, kinds=kinds, exempt_patterns=exempt_patterns)
-    if diff.exempted_digest_diffs:
-        print(
-            f"MX E2E manifest: exempted digest differences {expected_label} vs {actual_label}: "
-            f"{list(diff.exempted_digest_diffs)}"
-        )
+    diff = _manifest_diff(
+        expected,
+        actual,
+        expected_label,
+        actual_label,
+        kinds=kinds,
+        exempt_patterns=exempt_patterns,
+    )
     if not diff.is_empty:
         pytest.fail(diff.describe(expected_label, actual_label))
+
+
+def _final_tier_disagreement(
+    diffs: Mapping[tuple[str, str], WeightManifestDiff],
+    roles: Sequence[str],
+    rank: int,
+    *,
+    limit: int = 20,
+) -> str:
+    """Name, per tensor, the final-tier role that differs from the two others.
+
+    A tensor differs between two roles when their diff lists it, so the
+    exemptions and the digest, metadata, and missing-tensor checks are those of
+    the comparison. With three roles, a tensor that only the two pairs of one
+    role list belongs to that role. Receiver parameters are the donor's
+    transferred bytes, so a baseline that differs from the donor and the receiver
+    on a parameter can mean a bad baseline load or a bad donor load; the line
+    says so. Returns an empty string with fewer than three roles or no differing
+    tensor.
+    """
+    if len(roles) < 3:
+        return ""
+    pairs_by_fqn: dict[str, set[tuple[str, str]]] = {}
+    kind_by_fqn: dict[str, str] = {}
+    for pair, diff in diffs.items():
+        differing = {
+            *diff.digest_diffs,
+            *diff.missing_in_actual,
+            *diff.unexpected_in_actual,
+            *(item[0] for item in diff.metadata_diffs),
+        }
+        for fqn in differing:
+            pairs_by_fqn.setdefault(fqn, set()).add(pair)
+            entry = diff.expected_entries.get(fqn) or diff.actual_entries.get(fqn)
+            if entry is not None:
+                kind_by_fqn[fqn] = entry.kind
+    lines: list[str] = []
+    for fqn in sorted(pairs_by_fqn):
+        pairs = pairs_by_fqn[fqn]
+        if len(pairs) == len(diffs):
+            lines.append(f"  {fqn}: no two roles agree")
+            continue
+        if len(pairs) == 1:
+            ((left, right),) = pairs
+            lines.append(f"  {fqn}: differs only between {left} and {right}")
+            continue
+        odd = next(role for role in roles if all(role in pair for pair in pairs))
+        others = " and ".join(role for role in roles if role != odd)
+        line = f"  {fqn}: {odd} differs from {others}"
+        if odd == "baseline" and kind_by_fqn.get(fqn) == "param":
+            line += (
+                " (receiver parameters are the donor's transferred bytes, so a bad donor "
+                "load reads the same)"
+            )
+        lines.append(line)
+    if not lines:
+        return ""
+    if len(lines) > limit:
+        lines = [*lines[:limit], f"  ... and {len(lines) - limit} more"]
+    return f"\n roles that disagree with the others on rank {rank}:\n" + "\n".join(lines)
 
 
 def assert_weight_manifests(
@@ -855,9 +1050,11 @@ def assert_weight_manifests(
     Transfer tier: donor-at-publish and receiver-at-receive parameters are
     byte-identical, never exempted. Final tier: every launched role is
     pairwise byte-identical after finalization, honoring only the row's
-    `final_manifest_exempt_patterns`. The per-role context checks (load path,
-    preloaded flag, transfer boundary) apply to every launched role; `roles`
-    must match the value given to `collect_weight_manifests`.
+    `final_manifest_exempt_patterns`; a failure reports every differing pair
+    and, with three roles, the role that differs from the two others. The
+    per-role context checks (load path, preloaded flag, transfer boundary)
+    apply to every launched role; `roles` must match the value given to
+    `collect_weight_manifests`.
     """
     roles = _validated_roles(roles)
 
@@ -890,19 +1087,48 @@ def assert_weight_manifests(
             f"receiver@receive rank{rank}",
             kinds=TRANSFER_TIER_KINDS,
         )
-        for expected_role, actual_role in final_pairs:
-            _assert_manifests_equal(
+        diffs = {
+            (expected_role, actual_role): _manifest_diff(
                 manifests[("final", expected_role, rank)],
                 manifests[("final", actual_role, rank)],
                 f"{expected_role}@final rank{rank}",
                 f"{actual_role}@final rank{rank}",
                 exempt_patterns=case.final_manifest_exempt_patterns,
             )
+            for expected_role, actual_role in final_pairs
+        }
+        failing = [
+            diff.describe(f"{expected_role}@final rank{rank}", f"{actual_role}@final rank{rank}")
+            for (expected_role, actual_role), diff in diffs.items()
+            if not diff.is_empty
+        ]
+        if failing:
+            pytest.fail("\n".join(failing) + _final_tier_disagreement(diffs, roles, rank))
 
 
-# Routed-expert tensors of the unquantized CUTLASS MoE backend, the only MoE
-# layout that `assert_moe_partition` knows: `[experts, rows, columns]`.
+# Routed-expert weights of the CUTLASS MoE backend: unquantized, or FP8 block-scale
+# on SM90, the MoE layouts that `assert_moe_partition` knows. Both are
+# `[experts, rows, columns]`; the FP8 block scales beside them are not checked.
 _ROUTED_EXPERT_SUFFIXES = (".w3_w1_weight", ".w2_weight")
+# Config keys that name the routed-expert count: Qwen MoE configs use
+# `num_experts`, and DeepSeek-style configs use `n_routed_experts`.
+_ROUTED_EXPERT_COUNT_KEYS = ("num_experts", "n_routed_experts")
+
+
+def _moe_config_section(config: Mapping[str, object]) -> tuple[Mapping[str, object], str] | None:
+    """Return the config section that names the routed-expert count, and that key.
+
+    A vision-language checkpoint keeps its language model's settings in a nested
+    `text_config`, so the count is looked up there after the top level. Returns
+    `None` when neither names a routed-expert count.
+    """
+    text_config = config.get("text_config")
+    sections = (config, text_config) if isinstance(text_config, Mapping) else (config,)
+    for section in sections:
+        for key in _ROUTED_EXPERT_COUNT_KEYS:
+            if key in section:
+                return section, key
+    return None
 
 
 def assert_moe_partition(
@@ -918,11 +1144,13 @@ def assert_moe_partition(
     pass them. With MoE EP size `ep` and MoE TP size `tp_size // ep`, each rank
     holds `num_experts // ep` routed experts; `w3_w1_weight` stacks
     `2 * moe_intermediate_size // (tp_size // ep)` rows of `hidden_size`, and
-    `w2_weight` holds `moe_intermediate_size // (tp_size // ep)` columns. A
-    checkpoint without `num_experts` whose manifests hold no routed-expert
-    tensors is dense and needs no check. Any other MoE config or routed-expert
-    layout fails with a request to extend this check rather than with a
-    partition mismatch.
+    `w2_weight` holds `moe_intermediate_size // (tp_size // ep)` columns. These
+    keys come from the config section that names the routed-expert count:
+    `num_experts` or DeepSeek's `n_routed_experts`, at the top level or in a
+    nested `text_config`. A checkpoint whose config names no routed-expert
+    count and whose manifests hold no routed-expert tensors is dense and needs
+    no check. Any other MoE config or routed-expert layout fails with a request
+    to extend this check rather than with a partition mismatch.
     """
     roles = _validated_roles(roles)
     realized = {
@@ -935,14 +1163,19 @@ def assert_moe_partition(
         for rank in range(case.tp_size)
     }
     config = json.loads((model_path / "config.json").read_text(encoding="utf-8"))
-    if "num_experts" not in config:
+    moe_section = _moe_config_section(config)
+    if moe_section is None:
         assert not any(realized.values()), (
-            "The final manifests hold routed-expert tensors, but the checkpoint config has no "
-            "`num_experts`; teach `assert_moe_partition` this MoE config"
+            "The final manifests hold routed-expert tensors, but the checkpoint config names no "
+            "routed-expert count (`num_experts` or `n_routed_experts`); teach "
+            "`assert_moe_partition` this MoE config"
         )
         return
-    # The expected shapes come from these Qwen3 MoE config keys.
-    missing_keys = [key for key in ("moe_intermediate_size", "hidden_size") if key not in config]
+    moe_config, expert_count_key = moe_section
+    # The expected shapes come from these keys, next to the routed-expert count.
+    missing_keys = [
+        key for key in ("moe_intermediate_size", "hidden_size") if key not in moe_config
+    ]
     assert not missing_keys, (
         f"The MoE checkpoint config has no {missing_keys}; teach `assert_moe_partition` this "
         "MoE config"
@@ -952,19 +1185,19 @@ def assert_moe_partition(
     )
     assert not unknown_layout, (
         f"`{unknown_layout[0]}` is not a 3-D `[experts, rows, columns]` tensor of the "
-        "unquantized CUTLASS MoE backend; teach `assert_moe_partition` this MoE layout"
+        "CUTLASS MoE backend; teach `assert_moe_partition` this MoE layout"
     )
 
     moe_tp_size = case.tp_size // case.moe_ep_size
-    num_experts = config["num_experts"]
-    intermediate_size = config["moe_intermediate_size"]
+    num_experts = moe_config[expert_count_key]
+    intermediate_size = moe_config["moe_intermediate_size"]
     assert num_experts % case.moe_ep_size == 0 and intermediate_size % moe_tp_size == 0, (
         f"MoE EP {case.moe_ep_size} x MoE TP {moe_tp_size} does not divide {num_experts} experts "
         f"of intermediate size {intermediate_size}"
     )
     local_experts = num_experts // case.moe_ep_size
     local_intermediate = intermediate_size // moe_tp_size
-    hidden_size = config["hidden_size"]
+    hidden_size = moe_config["hidden_size"]
     w3_w1_suffix, w2_suffix = _ROUTED_EXPERT_SUFFIXES
     expected_shapes = {
         w3_w1_suffix: (local_experts, 2 * local_intermediate, hidden_size),
@@ -1030,11 +1263,21 @@ def report_timings(
 def archive_run_artifacts(
     output_dir: str | Path | None, case_id: str, layout: MxRunLayout
 ) -> Path | None:
-    """Copy payloads, logs, manifests, and timing into the CI-archived output directory."""
+    """Copy payloads, logs, manifests, and timing into the CI-archived output directory.
+
+    A case archived again into the same output directory, as when CI reruns a
+    failed test, goes to `<case_id>.attempt-<n>`, so the earlier attempt's
+    artifacts are kept.
+    """
     if not output_dir:
         return None
-    destination = Path(output_dir) / "model_express" / case_id
-    destination.mkdir(parents=True, exist_ok=True)
+    root = Path(output_dir) / "model_express"
+    destination = root / case_id
+    attempt = 1
+    while destination.exists():
+        attempt += 1
+        destination = root / f"{case_id}.attempt-{attempt}"
+    destination.mkdir(parents=True)
     for pattern in ("*.json", "*.log"):
         for path in layout.root.glob(pattern):
             if path.is_file():
@@ -1063,6 +1306,7 @@ __all__ = [
     "MX_ROLES",
     "PROBES",
     "ROLES",
+    "SAFETENSORS_INDEX",
     "SELF_CHECK_FAILED_EXIT_CODE",
     "TRANSFER_TIER_KINDS",
     "WEIGHT_SUFFIXES",
@@ -1084,8 +1328,10 @@ __all__ = [
     "collect_available_payloads",
     "collect_weight_manifests",
     "donor_session",
+    "first_layers_checkpoint_files",
     "load_payload",
     "log_tail",
+    "model_worker_args",
     "models_root",
     "moe_worker_args",
     "mx_metadata_ports",

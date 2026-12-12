@@ -33,7 +33,7 @@ The PyTorch backend provides LoRA support, allowing you to:
 
 ```python
 from tensorrt_llm import LLM
-from tensorrt_llm._torch.peft.lora.config import LoraConfig
+from tensorrt_llm.llmapi import LoraConfig
 from tensorrt_llm.executor.request import LoRARequest
 from tensorrt_llm.sampling_params import SamplingParams
 
@@ -168,9 +168,7 @@ lora_config:
 ### Starting the Server
 
 ```bash
-python -m tensorrt_llm.commands.serve
-     /path/to/model \
-    --config config.yaml
+trtllm-serve /path/to/model --config config.yaml
 ```
 
 ### Client Usage

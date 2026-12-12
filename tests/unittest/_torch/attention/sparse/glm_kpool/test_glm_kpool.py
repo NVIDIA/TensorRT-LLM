@@ -40,7 +40,6 @@ pytestmark = pytest.mark.cpu_only
 
 
 @pytest.mark.parametrize("fp8", [False, True], ids=["bf16-kv", "fp8-kv"])
-@pytest.mark.parametrize("replay", [False, True], ids=["no-replay", "replay"])
 @pytest.mark.parametrize(
     "snapshot_options,retains_page",
     [
@@ -65,8 +64,18 @@ pytestmark = pytest.mark.cpu_only
     ],
 )
 @pytest.mark.parametrize(
-    "layout,expected_sparse_layers",
-    [("tp", 1), ("adp", 1), ("mtp", 2), ("pp-linear", 0), ("pp-mtp", 2), ("draft-only", 1)],
+    "layout,expected_sparse_layers,replay",
+    [
+        ("tp", 1, False),
+        ("adp", 1, False),
+        ("pp-linear", 0, False),
+        ("mtp", 2, False),
+        ("mtp", 2, True),
+        ("pp-mtp", 2, False),
+        ("pp-mtp", 2, True),
+        ("draft-only", 1, False),
+        ("draft-only", 1, True),
+    ],
 )
 def test_indexer_static_cache_cost(
     monkeypatch, fp8, replay, snapshot_options, retains_page, layout, expected_sparse_layers
@@ -85,6 +94,7 @@ def test_indexer_static_cache_cost(
         _kda_kernels, "kda_mtp_replay_num_spec", lambda num_spec: num_spec if replay else None
     )
     config = Glm5NextTextConfig(
+        architectures=["Glm5NextForCausalLM"],
         num_hidden_layers=2,
         layer_types=["linear_attention", "deepseek_sparse_attention"],
         kv_lora_rank=512,
@@ -176,6 +186,8 @@ def test_indexer_runtime_cache_cost_matches_registered_buffers(fp8, snapshot_int
         enable_block_reuse=bool(snapshot_interval),
         mamba_state_config=MambaStateConfig(periodic_snapshot_interval=snapshot_interval),
     )
+    # What __init__ declares before costing: the recurrent-state region of the KDA layer.
+    manager._declare_regions()
 
     buffers = manager._extra_buffers_per_layer(tokens_per_block=32)
     assert set(buffers) == {1}
@@ -424,6 +436,110 @@ def test_metadata_prepare_rejects_non_glm_cache_manager():
     manager.get_batch_slot_tables.assert_not_called()
 
 
+def _slot_table_manager(slots):
+    """A cache manager stand-in: the slots of every block of every request."""
+    from tensorrt_llm._torch.attention.backends.sparse.glm_kpool.cache_manager import (
+        Glm5NextCacheManager,
+    )
+
+    manager = Mock(spec=Glm5NextCacheManager)
+    manager.max_blocks_per_seq = 8
+    manager.kv_cache_map = {
+        request_id: SimpleNamespace(num_blocks=len(request_slots))
+        for request_id, request_slots in slots.items()
+    }
+    manager.get_batch_slot_tables = Mock(
+        side_effect=lambda request_ids: [list(slots[request_id]) for request_id in request_ids]
+    )
+    return manager
+
+
+def test_steady_gen_step_restages_slot_rows_of_requests_that_start_a_block():
+    from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import metadata as glm_metadata
+    from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
+
+    slots = {7: [20, 21], 9: [30]}
+    manager = _slot_table_manager(slots)
+    prepared = object.__new__(Glm5NextMamba2Metadata)
+    prepared.max_batch_size = 4
+    prepared.glm_block_tables = None
+    orig_zeros = torch.zeros
+    with (
+        patch.object(glm_metadata, "prefer_pinned", return_value=False),
+        patch.object(
+            torch,
+            "zeros",
+            side_effect=lambda *args, **kwargs: orig_zeros(*args, **{**kwargs, "device": "cpu"}),
+        ),
+    ):
+        prepared._glm_ensure_tables(8)
+    # _glm_block_tables_cpu must stay 2D [max_batch_size, width] for subclasses.
+    assert prepared._glm_block_tables_cpu.shape == (4, 8)
+    assert len(prepared._glm_staging_ring) == 3
+    assert prepared._glm_staging_ring[0] is prepared._glm_block_tables_cpu
+    metadata = SimpleNamespace(
+        kv_cache_manager=manager,
+        kv_cache_params=SimpleNamespace(num_cached_tokens_per_seq=[40, 31]),
+        request_ids=[7, 9],
+        seq_lens=torch.ones(2, dtype=torch.long),
+        num_contexts=0,
+    )
+    with (
+        patch.object(KimiK3MambaMetadata, "prepare"),
+        patch.object(KimiK3MambaMetadata, "prepare_steady_gen_step") as base_step,
+        patch("torch.tensor", side_effect=AssertionError("hot path must not allocate new tensors")),
+        patch.object(
+            glm_metadata,
+            "prefer_pinned",
+            side_effect=AssertionError("hot path must reuse pre-allocated staging buffer"),
+        ),
+    ):
+        prepared.prepare(metadata)
+        assert prepared.glm_block_tables[:2, :3].tolist() == [[20, 21, 0], [30, 0, 0]]
+        assert prepared._glm_staging_slot == 1
+
+        # No request started a block: nothing is staged again and ring slot stays put.
+        manager.get_batch_slot_tables.reset_mock()
+        prepared.prepare_steady_gen_step(metadata)
+        manager.get_batch_slot_tables.assert_not_called()
+        assert prepared._glm_staging_slot == 1
+
+        # Request 9 starts its second block in a steady decode step (rotates ring slot 1 -> 2).
+        slots[9].append(31)
+        manager.kv_cache_map[9].num_blocks = 2
+        metadata.kv_cache_params = SimpleNamespace(num_cached_tokens_per_seq=[42, 33])
+        prepared.prepare_steady_gen_step(metadata)
+        manager.get_batch_slot_tables.assert_called_once_with([9])
+        assert prepared.glm_block_tables[:2, :3].tolist() == [[20, 21, 0], [30, 31, 0]]
+        assert prepared.glm_cached_lens_host == [42, 33]
+        assert prepared._glm_staging_slot == 2
+
+        # The row is current again: the next step leaves it alone.
+        manager.get_batch_slot_tables.reset_mock()
+        prepared.prepare_steady_gen_step(metadata)
+        manager.get_batch_slot_tables.assert_not_called()
+
+        # Shrinking a row zeroes trailing slots and wraps ring slot 2 -> 0.
+        slots[9].pop()
+        manager.kv_cache_map[9].num_blocks = 1
+        prepared.prepare_steady_gen_step(metadata)
+        manager.get_batch_slot_tables.assert_called_once_with([9])
+        assert prepared.glm_block_tables[:2, :3].tolist() == [[20, 21, 0], [30, 0, 0]]
+        assert prepared._glm_staging_slot == 0
+        assert base_step.call_count == 4
+
+
+def test_steady_gen_step_is_a_no_op_before_the_tables_are_staged():
+    from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
+
+    prepared = object.__new__(Glm5NextMamba2Metadata)
+    manager = _slot_table_manager({7: [20]})
+    metadata = SimpleNamespace(kv_cache_manager=manager, request_ids=[7])
+    with patch.object(KimiK3MambaMetadata, "prepare_steady_gen_step"):
+        prepared.prepare_steady_gen_step(metadata)
+    manager.get_batch_slot_tables.assert_not_called()
+
+
 @pytest.mark.parametrize("heads", [16, 64])
 def test_backend_output_keeps_flat_contract_without_copy(heads):
     storage = torch.randn(3, 64, 512)
@@ -458,12 +574,14 @@ def test_derived_geometry_follows_the_checkpoint_defaults():
     assert params.select_k == 2048 // 4
     # topk positions plus the always-visible incomplete tail (kpool - 1 rows).
     assert params.output_width == 2048 + 3
-    # Padded to the FlashMLA top-k tile.
-    assert params.kernel_output_width == 2112
+    # Padded to the FlashMLA top-k tile (64), or to two tiles for its SM90 prefill.
+    assert params.kernel_output_width(64) == 2112
+    assert params.kernel_output_width(128) == 2176
     assert params.packed_state_dim == 2 * 128
     assert params.cache_row_dim == 3 * 128
     small = GlmKpoolSparseParams(index_topk=64, index_kpool=8)
-    assert (small.select_k, small.output_width, small.kernel_output_width) == (8, 71, 128)
+    assert (small.select_k, small.output_width) == (8, 71)
+    assert small.kernel_output_width(64) == small.kernel_output_width(128) == 128
 
 
 def test_paged_slot_indices_returns_page_and_offset_pairs():

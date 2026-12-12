@@ -30,7 +30,7 @@ from tensorrt_llm._torch.disaggregation.resource.page import (
     MapperKind,
     PoolView,
 )
-from tensorrt_llm._torch.disaggregation.resource.utils import find_replicated_role_mismatch
+from tensorrt_llm._torch.disaggregation.resource.utils import find_role_mismatch_sides
 from tensorrt_llm._utils import nvtx_range
 
 
@@ -475,10 +475,15 @@ class MambaPolicy:
     ) -> Optional[MambaLayerGroup]:
         if page_table is None:
             return None
-        return next(
-            (lg for lg in page_table.layer_groups if lg.kind == CacheKind.STATE),
-            None,
-        )
+        groups = [
+            lg for lg in page_table.layer_groups if lg.kind == CacheKind.STATE and lg.pool_views
+        ]
+        if len(groups) > 1:
+            raise ValueError(
+                "Mamba transfer requires one recurrent-state lifecycle; "
+                "multiple transferable state groups need separate slot indices"
+            )
+        return groups[0] if groups else None
 
     @staticmethod
     def validate_peer_compatible(
@@ -506,6 +511,10 @@ class MambaPolicy:
         under heterogeneous TP — exactly the configuration where the
         TP-mismatch mappers would compute shard offsets past the end of the
         slot, silently corrupting the state — and is rejected here.
+
+        It also rejects any transferable STATE role (after ignored-role
+        filtering) declared on only one side for shared global layers, while
+        allowing disjoint pipeline-parallel stages.
         """
         self_mlg = MambaPolicy._find_mamba_layer_group(self_page_table)
         peer_mlg = MambaPolicy._find_mamba_layer_group(peer_page_table)
@@ -540,10 +549,8 @@ class MambaPolicy:
                     "only with attention-DP enabled on both sides."
                 )
 
-        # Views pair up by pool_role, exactly as get_pool_mapping matches them.
-        # A role present on only one side is a peer-declaration mismatch for
-        # REPLICATED views (checked below); for sharded views it is left to
-        # pool matching, which skips it.
+        # Views pair up by pool_role, matching get_pool_mapping. Any role
+        # declared on only one side for a shared global layer is rejected below.
         peer_views = {pv.pool_role: pv for pv in peer_mlg.pool_views}
         for self_pv in self_mlg.pool_views:
             peer_pv = peer_views.get(self_pv.pool_role)
@@ -593,14 +600,34 @@ class MambaPolicy:
                     "check head_dim / d_state / mamba_ssm_cache_dtype"
                 )
 
-        # Replicated side state (e.g. PLE) is copied whole per layer, so both
-        # sides must declare the same roles on shared layers. A role missing
-        # on one side would otherwise be dropped silently by pool matching.
-        differing = find_replicated_role_mismatch(self_page_table, peer_page_table, CacheKind.STATE)
-        if differing:
+        # Every transferable STATE role (after ignored-role filtering) must be
+        # declared on both sides for shared global layers; a one-sided role
+        # would otherwise leave the receiver with stale or zeroed state.
+        local_only, peer_only = find_role_mismatch_sides(
+            self_page_table, peer_page_table, CacheKind.STATE
+        )
+        if local_only or peer_only:
+            max_layers = 8
+
+            def _fmt_side(side: dict[tuple[str, ...], list[int]]) -> str:
+                parts = []
+                for role, gids in side.items():
+                    shown = gids[:max_layers]
+                    suffix = f", ... ({len(gids)} total)" if len(gids) > max_layers else ""
+                    layer_str = ", ".join(str(g) for g in shown) + suffix
+                    parts.append(f"{list(role)} on layers [{layer_str}]")
+                return "; ".join(parts)
+
+            details = []
+            if local_only:
+                details.append(f"local_only={{{_fmt_side(local_only)}}}")
+            if peer_only:
+                details.append(f"peer_only={{{_fmt_side(peer_only)}}}")
             raise ValueError(
-                "MambaPolicy.validate_peer_compatible: replicated roles differ on "
-                f"overlapping layers: {differing}"
+                "MambaPolicy.validate_peer_compatible: roles differ on overlapping layers "
+                f"({', '.join(details)}); both workers must declare the same transferable "
+                "recurrent-state roles (list generation-only buffers in "
+                "get_disagg_ignored_roles())"
             )
 
     @staticmethod
