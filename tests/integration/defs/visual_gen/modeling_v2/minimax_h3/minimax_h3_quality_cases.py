@@ -601,15 +601,24 @@ def check_text_encoder_tp_lpips(tmp_path, monkeypatch, world_size):
 
 
 def check_ulysses_parallel_vae_lpips(tmp_path, ulysses_size, vae_size, backend):
-    """Compare real Ulysses + tiled VAE collectives with a fresh one-GPU baseline."""
+    """Compare native and eligible head-group CE Ulysses with a one-GPU baseline."""
     if torch.cuda.device_count() < ulysses_size:
         pytest.skip(f"Requires {ulysses_size} CUDA GPUs")
     prompt = "A woman smiles and waves in a sunlit park, with birds chirping."
+    configurations = [(1, 1, None), (ulysses_size, 1, None), (ulysses_size, vae_size, None)]
+    if (ulysses_size, vae_size, backend) == (2, 2, "VANILLA"):
+        configurations.append((ulysses_size, vae_size, "1,rest"))
     videos, audios = [], []
-    for size, decode_size in ((1, 1), (ulysses_size, 1), (ulysses_size, vae_size)):
+    for size, decode_size, head_plan in configurations:
+        parallel_config: dict[str, int | str] = {
+            "ulysses_size": size,
+            "parallel_vae_size": decode_size,
+        }
+        if head_plan is not None:
+            parallel_config["ulysses_head_plan"] = head_plan
         args = VisualGenArgs(
             model=_minimax_h3_checkpoint_path(),
-            parallel_config={"ulysses_size": size, "parallel_vae_size": decode_size},
+            parallel_config=parallel_config,
             attention_config={"backend": backend},
             torch_compile_config={"enable": True},
             cuda_graph_config={"enable": False},
@@ -636,7 +645,7 @@ def check_ulysses_parallel_vae_lpips(tmp_path, ulysses_size, vae_size, backend):
             assert torch.isfinite(torch.as_tensor(output.audio)).all()
             torch.save(
                 {"video": video, "audio": output.audio},
-                tmp_path / f"h3_ulysses{size}_vae{decode_size}.pt",
+                tmp_path / f"h3_ulysses{size}_vae{decode_size}{'_ce' if head_plan else ''}.pt",
             )
             videos.append(video)
             audios.append(torch.as_tensor(output.audio).cpu())
@@ -647,10 +656,11 @@ def check_ulysses_parallel_vae_lpips(tmp_path, ulysses_size, vae_size, backend):
     # level. Audio takes no tile batching and stays exact.
     torch.testing.assert_close(videos[2], videos[1], atol=1, rtol=0)
     torch.testing.assert_close(audios[2], audios[1])
-    for decode_size, audio in zip((1, vae_size), audios[1:]):
+    for (_, decode_size, head_plan), audio in zip(configurations[1:], audios[1:]):
         audio_score = _multi_resolution_log_stft_distance(audio, audios[0])
         print(
-            f"H3 Ulysses={ulysses_size} + parallel_vae_size={decode_size} vs single GPU: "
+            f"H3 Ulysses={ulysses_size} + parallel_vae_size={decode_size} "
+            f"+ head_plan={head_plan} vs single GPU: "
             f"audio log-STFT={audio_score:.6f}"
         )
         assert audio_score < MINIMAX_H3_AUDIO_LOG_STFT_THRESHOLD, (
@@ -658,14 +668,16 @@ def check_ulysses_parallel_vae_lpips(tmp_path, ulysses_size, vae_size, backend):
             f">= {MINIMAX_H3_AUDIO_LOG_STFT_THRESHOLD}"
         )
     reference = videos[0].permute(0, 1, 4, 2, 3).float().div(255)
-    score = _mean_lpips_distance(videos[2], reference)
-    print(
-        f"H3 Ulysses={ulysses_size} + parallel_vae_size={vae_size} vs single GPU: mean LPIPS={score:.6f}"
-    )
-    assert score < MINIMAX_H3_MULTI_GPU_LPIPS_THRESHOLD, (
-        f"H3 parallelism changed output: mean LPIPS={score:.6f} "
-        f">= {MINIMAX_H3_MULTI_GPU_LPIPS_THRESHOLD}"
-    )
+    for (_, _, head_plan), video in zip(configurations[2:], videos[2:]):
+        score = _mean_lpips_distance(video, reference)
+        print(
+            f"H3 Ulysses={ulysses_size} + parallel_vae_size={vae_size} "
+            f"+ head_plan={head_plan} vs single GPU: mean LPIPS={score:.6f}"
+        )
+        assert score < MINIMAX_H3_MULTI_GPU_LPIPS_THRESHOLD, (
+            f"H3 parallelism changed output: mean LPIPS={score:.6f} "
+            f">= {MINIMAX_H3_MULTI_GPU_LPIPS_THRESHOLD}"
+        )
 
 
 def check_tp2_example_lpips(tmp_path):
