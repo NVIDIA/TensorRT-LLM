@@ -398,6 +398,9 @@ _TP8 = dict(_TEP8, moe_ep_size=1, moe_tp_size=8)
 _TP8_BARE = dict(world_size=8, tp_size=8, gpus_per_node=4)
 # Eight ranks over two nodes of four with attention data parallel (dep8): dep4 over eight ranks.
 _DEP8 = dict(_DEP4, world_size=8, tp_size=8, moe_ep_size=8, gpus_per_node=4)
+# Sixteen ranks over four nodes of four with tensor-parallel experts (tp16): sm_107 tp target only.
+_TP16 = dict(_TP8, world_size=16, tp_size=16, moe_tp_size=16, gpus_per_node=4)
+_TP16_BARE = dict(world_size=16, tp_size=16, gpus_per_node=4)
 
 
 @pytest.mark.parametrize("builtin", [None, object])
@@ -2923,6 +2926,25 @@ def test_mistral_large4_nvfp4_with_a_vision_encoder_serves_images(monkeypatch, m
     )
     assert serves_images(pretrained_config)
     assert not serves_images(_mistral_large4_nvfp4_config())
+
+
+@pytest.mark.usefixtures("_mistral_large4_sm")
+@pytest.mark.parametrize("mode", ["auto", "require"])
+@pytest.mark.parametrize("mapping", [_TP16, _TP16_BARE], ids=["tp16", "tp16_bare"])
+def test_mistral_large4_nvfp4_sm107_tp16_routes_and_sm103_refuses(monkeypatch, mode, mapping):
+    """TP16 routes to the sm_107 tp target and is declined on sm_103."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))
+    config = _model_config(_mistral_large4_nvfp4_config(), **mapping)
+    assert (
+        _qualified(modeling_v2_resolve(config, _llm_args(mode)))
+        == _MISTRAL_LARGE4_NVFP4_SM107_TP_TARGET
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 3))
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(
+        ValueError, match=r"compute capability \(10, 3\).*world_size=16.*on sm107 tp also serves 16"
+    ):
+        modeling_v2_resolve(config, _llm_args("require"))
 
 
 @pytest.mark.usefixtures("_mistral_large4_sm")

@@ -105,11 +105,11 @@ l0_cpu:
   # Kimi K3 kernels: source parity with V1 / the reference.
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3r_situ/test_k3r_situ.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3r_rms_norm_gated/test_k3r_rms_norm_gated.py
-  # mistral_large4 targets' cpu_only tests (weight manifests, engine configs, tiny-config
-  # slicing and loading). Run with -m cpu_only, this entry collects only the marked files; the
-  # rest of unittest/_torch/modeling_v2 needs a GPU. Cases that read the checkpoint skip when it
-  # is not under LLM_MODELS_ROOT.
-  - unittest/_torch/modeling_v2/models/mistral_large4
+  # mistral_large4 targets' cpu_only tests (weight manifests, deployment checks, and host
+  # planning regressions). Run with -m cpu_only, this entry collects only the marked files;
+  # multi-rank sm_107 collective suites are ignored because they are registered in
+  # _NO_CI_STAGE pending multi-GPU GR100 stages.
+  - unittest/_torch/modeling_v2/models/mistral_large4 --ignore=unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__dep/ops/comm --ignore=unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/comm --ignore=unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/dsa/test_modeling_v2_hist_topk_op_matrix.py
   - unittest/_torch/models/test_minimax_m3.py
   # MiniMax-M3.1-Flash sm_107 tp8 target: its device-free (cpu_only) tests; the stage's -m cpu_only collects
   # only them. The comm tests run 2 to 8 ranks.

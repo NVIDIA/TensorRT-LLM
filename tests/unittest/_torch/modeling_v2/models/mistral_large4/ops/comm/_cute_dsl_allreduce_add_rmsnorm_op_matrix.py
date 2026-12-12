@@ -91,8 +91,8 @@ MPI_DEADLINE_S = 900
 
 #: The spawned job's world size: the world-4 cells, on the devices of one node.
 WORLD_SIZE = 4
-#: The MPI job's: the world-8 cells, over two nodes.
-MPI_WORLD_SIZE = 8
+#: The MPI job's world sizes: world-8 (two nodes) or world-16 (four nodes).
+MPI_WORLD_SIZES = (8, 16)
 HIDDEN = 6144
 #: Mistral Large 4's `rms_norm_eps`.
 EPS = 1e-5
@@ -128,6 +128,8 @@ NODES = 1
 COMM: Any = None
 TWOSHOT_ABOVE = 0
 op: Any = None
+nvfp4_op: Any = None
+add2_op: Any = None
 validating: Any = None
 assert_within_ulp: Any = None
 #: `max_rows` -> (the workspace, its slot-counter mirror).
@@ -434,7 +436,7 @@ def check_every_cell_names_this_configuration() -> None:
         assert _mine(), f"no cell is at world size {WORLD}"
         for cell in op.CELLS:
             spec = cell.spec
-            assert spec["world_size"] in (WORLD_SIZE, MPI_WORLD_SIZE), (cell.why, spec)
+            assert spec["world_size"] in (WORLD_SIZE, *MPI_WORLD_SIZES), (cell.why, spec)
             assert spec["hidden"] == HIDDEN and spec["eps"] == EPS, (cell.why, spec)
             assert 1 <= spec["rows"] <= spec["max_rows"], (cell.why, spec)
             if spec.get("graph"):
@@ -772,10 +774,112 @@ def check_guards_refuse_a_row_count_above_the_budget() -> None:
         dist.barrier()
 
 
+def check_nvfp4_and_add2_cells() -> None:
+    """Drive `allreduce_add_rmsnorm_nvfp4.CELLS` and `allreduce_add2_rmsnorm.CELLS` at `WORLD`."""
+    if torch.cuda.get_device_capability() != (10, 7):
+        return
+    # allreduce_add_rmsnorm_nvfp4.CELLS
+    for cell in nvfp4_op.CELLS:
+        spec = cell.spec
+        if spec["world_size"] != WORLD:
+            continue
+        rows = spec["rows"]
+        ws, mirror = WORKSPACES[spec["max_rows"]]
+        seed = _seed("nvfp4", cell.why)
+        partials = _partials(rows, seed)
+        residual = _residual(rows, seed)
+        weight = _weight(seed)
+        gscale = torch.tensor([134.4], dtype=torch.float32, device="cuda")
+        res_in = residual.clone()
+        with validating(nvfp4_op):
+            norm, codes, scales = nvfp4_op(partials[RANK], residual, weight, gscale, ws)
+        mirror.launched(rows)
+        with _rank_local(cell.why):
+            mirror.check(cell.why)
+            ref_norm, ref_codes, ref_scales, ref_res = nvfp4_op.reference(
+                partials, res_in, weight, gscale, ws
+            )
+            if rows <= TWOSHOT_ABOVE:
+                assert torch.equal(residual, ref_res), f"{cell.why}: residual mismatch"
+                _gate_norm_one_shot(norm, ref_norm, cell.why)
+            else:
+                assert_within_ulp(residual, ref_res, element_ulp=4.0, rms_ulp=2.0)
+                assert_within_ulp(norm, ref_norm, element_ulp=8.0, rms_ulp=2.0)
+            assert codes.shape == ref_codes.shape and scales.shape == ref_scales.shape
+        _assert_same_on_every_rank(norm, cell.why)
+        _assert_same_on_every_rank(codes, cell.why)
+        if spec.get("graph"):
+            p_buf, r_buf = partials[RANK].clone(), res_in.clone()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                g_norm, g_codes, _ = nvfp4_op(p_buf, r_buf, weight, gscale, ws)
+            p2 = _partials(rows, seed + 1)
+            r2 = _residual(rows, seed + 1)
+            p_buf.copy_(p2[RANK])
+            r_buf.copy_(r2)
+            g.replay()
+            mirror.launched(rows)
+            with _rank_local(f"{cell.why} (graph)"):
+                mirror.check(f"{cell.why} (graph)")
+                ref_norm2, _, _, ref_res2 = nvfp4_op.reference(p2, r2, weight, gscale, ws)
+                assert torch.equal(r_buf, ref_res2)
+                _gate_norm_one_shot(g_norm, ref_norm2, f"{cell.why} (graph)")
+            _assert_same_on_every_rank(g_codes, f"{cell.why} (graph)")
+
+    # allreduce_add2_rmsnorm.CELLS
+    for cell in add2_op.CELLS:
+        spec = cell.spec
+        if spec["world_size"] != WORLD:
+            continue
+        rows = spec["rows"]
+        ws, mirror = WORKSPACES[spec["max_rows"]]
+        seed = _seed("add2", cell.why)
+        p1 = _partials(rows, seed)
+        p2 = _partials(rows, seed + 17)
+        residual = _residual(rows, seed)
+        weight = _weight(seed)
+        out = torch.full((rows, HIDDEN), float("nan"), dtype=torch.bfloat16, device="cuda")
+        res_in = residual.clone()
+        with validating(add2_op):
+            got = add2_op(p1[RANK], p2[RANK], residual, weight, out, ws)
+        mirror.launched(rows)
+        with _rank_local(cell.why):
+            assert got is out
+            mirror.check(cell.why)
+            ref_norm, ref_res = add2_op.reference(p1, p2, res_in, weight, out, ws)
+            if rows <= TWOSHOT_ABOVE:
+                assert torch.equal(residual, ref_res), f"{cell.why}: residual mismatch"
+                _gate_norm_one_shot(out, ref_norm, cell.why)
+            else:
+                assert_within_ulp(residual, ref_res, element_ulp=4.0, rms_ulp=2.0)
+                assert_within_ulp(out, ref_norm, element_ulp=8.0, rms_ulp=2.0)
+        _assert_same_on_every_rank(out, cell.why)
+        if spec.get("graph"):
+            p1_buf, p2_buf, r_buf = p1[RANK].clone(), p2[RANK].clone(), res_in.clone()
+            g_out = torch.empty_like(out)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                add2_op(p1_buf, p2_buf, r_buf, weight, g_out, ws)
+            n_p1, n_p2 = _partials(rows, seed + 3), _partials(rows, seed + 23)
+            n_res = _residual(rows, seed + 3)
+            p1_buf.copy_(n_p1[RANK])
+            p2_buf.copy_(n_p2[RANK])
+            r_buf.copy_(n_res)
+            g.replay()
+            mirror.launched(rows)
+            with _rank_local(f"{cell.why} (graph)"):
+                mirror.check(f"{cell.why} (graph)")
+                ref_n, ref_r = add2_op.reference(n_p1, n_p2, n_res, weight, g_out, ws)
+                assert torch.equal(r_buf, ref_r)
+                _gate_norm_one_shot(g_out, ref_n, f"{cell.why} (graph)")
+            _assert_same_on_every_rank(g_out, f"{cell.why} (graph)")
+
+
 CHECKS = (
     check_every_cell_names_this_configuration,
     check_the_workspaces_agreed_and_launched_nothing,
     check_every_cell_on_its_workspace,
+    check_nvfp4_and_add2_cells,
     check_peer_buffer_offsets_past_2_31_land_in_place,
     check_the_workspace_eps_reaches_the_kernel,
     check_guards_refuse_a_row_count_above_the_budget,
@@ -790,7 +894,8 @@ def _run_one_rank(mpi: bool) -> int:
     exits nonzero, and the launcher reports it; a rank wedged past
     `MPI_DEADLINE_S` is ended by faulthandler.
     """
-    global RANK, WORLD, NODES, COMM, TWOSHOT_ABOVE, op, validating, assert_within_ulp
+    global RANK, WORLD, NODES, COMM, TWOSHOT_ABOVE, op, nvfp4_op, add2_op
+    global validating, assert_within_ulp
     if mpi:
         faulthandler.dump_traceback_later(MPI_DEADLINE_S, exit=True)
         # A node's environment can hold a rendezvous address of its own (container hooks
@@ -816,6 +921,8 @@ def _run_one_rank(mpi: bool) -> int:
 
     from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import _lamport
     from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm.cute_dsl_allreduce_add_rmsnorm import (  # noqa: E501
+        allreduce_add2_rmsnorm,
+        allreduce_add_rmsnorm_nvfp4,
         cute_dsl_allreduce_add_rmsnorm,
     )
 
@@ -828,8 +935,10 @@ def _run_one_rank(mpi: bool) -> int:
     from _validating import validating as _validating_cm
 
     RANK, WORLD = rank, world
-    want = MPI_WORLD_SIZE if mpi else WORLD_SIZE
-    assert WORLD == want, f"this job drives the world-{want} cells, got {WORLD} ranks"
+    expected_worlds = MPI_WORLD_SIZES if mpi else (WORLD_SIZE,)
+    assert WORLD in expected_worlds, (
+        f"this job drives world in {expected_worlds}, got {WORLD} ranks"
+    )
     if RANK == 0:
         dev = torch.cuda.current_device()
         print(
@@ -844,12 +953,21 @@ def _run_one_rank(mpi: bool) -> int:
     _lamport.ensure_process_group(rank, world)
     assert dist.is_initialized() and dist.get_world_size() == world
     op = cute_dsl_allreduce_add_rmsnorm
+    nvfp4_op = allreduce_add_rmsnorm_nvfp4
+    add2_op = allreduce_add2_rmsnorm
     TWOSHOT_ABOVE = _lamport.TWOSHOT_ABOVE
     validating, assert_within_ulp = _validating_cm, _within
     for max_rows in sorted({op.CELLS[i].spec["max_rows"] for i in _mine()}):
         t0 = time.monotonic()
         free = torch.cuda.mem_get_info()[0]
-        ws = _lamport.build_workspace(HIDDEN, EPS, max_rows, rank, world)
+        ws = _lamport.build_workspace(
+            HIDDEN,
+            EPS,
+            max_rows,
+            rank,
+            world,
+            add_second_input=(torch.cuda.get_device_capability() == (10, 7)),
+        )
         WORKSPACES[max_rows] = (ws, _Mirror(ws))
         torch.cuda.synchronize()
         if RANK == 0:
