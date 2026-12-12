@@ -627,3 +627,95 @@ def test_sm103_splitk_route_quant_is_bitwise_and_cuda_graph_safe(
                     weights_dtype,
                 )
                 _assert_equal(sl_got[:4], sl_want[:4])
+
+
+# Zero tokens compile and launch nothing, so one split count covers them.
+@pytest.mark.parametrize(
+    "num_tokens, splits",
+    [(0, 2)] + [(num_tokens, splits) for num_tokens in (65, 256, 1280) for splits in (2, 4, 8)],
+)
+@torch.inference_mode()
+def test_route_only_sums_router_partials_in_fixed_order(num_tokens, splits):
+    from tensorrt_llm._torch.custom_ops.router_logit_partials import RouterLogitPartials
+    from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import dsv4_route
+
+    _, bias, _, _ = _inputs(num_tokens)
+    parts = torch.randn((splits, num_tokens, NUM_EXPERTS), device="cuda")
+    expected_logits = parts[0].clone()
+    for part in parts[1:]:
+        expected_logits.add_(part)
+    expected = _routing(bias).apply(expected_logits)
+    ids, weights, tables = dsv4_route(
+        RouterLogitPartials(parts), bias, TOP_K, SCALING, torch.float32, HIDDEN
+    )
+    assert tables is None
+    _assert_equal((ids, weights), expected)
+
+
+@pytest.mark.parametrize("splits", [2, 4, 8])
+@torch.inference_mode()
+def test_route_only_sums_a_row_slice_of_router_partials(splits):
+    """A scheduler's row chunk: 1281 rows (past the CTA scoring) sliced out of a larger split tensor,
+    so each split keeps the parent's stride."""
+    from tensorrt_llm._torch.custom_ops.router_logit_partials import RouterLogitPartials
+    from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import dsv4_route
+
+    _, bias, _, _ = _inputs(1281)
+    parent = torch.randn((splits, 2048, NUM_EXPERTS), device="cuda")
+    parts = parent[:, 320 : 320 + 1281]
+    assert parts.stride(0) == 2048 * NUM_EXPERTS
+    expected_logits = parts[0].clone()
+    for part in parts[1:]:
+        expected_logits.add_(part)
+    expected = _routing(bias).apply(expected_logits)
+    ids, weights, tables = dsv4_route(
+        RouterLogitPartials(parts), bias, TOP_K, SCALING, torch.float32, HIDDEN
+    )
+    assert tables is None
+    _assert_equal((ids, weights), expected)
+
+
+@torch.inference_mode()
+def test_route_only_adds_router_partials_in_split_order():
+    """FP32 adds ``[2**24, 1, -2**24, 0]`` in split order to 0, and to 1 when the first and third
+    add first; that difference decides the last pick between the candidate and its rival."""
+    from tensorrt_llm._torch.custom_ops.router_logit_partials import RouterLogitPartials
+    from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import dsv4_route
+
+    hot, candidate, rival = list(range(TOP_K - 1)), TOP_K - 1, TOP_K
+    parts = torch.zeros((4, 1, NUM_EXPERTS), device="cuda")
+    parts[0, 0] = -5.0
+    parts[0, 0, hot] = 5.0
+    parts[0, 0, rival] = 0.5
+    parts[:, 0, candidate] = torch.tensor([2.0**24, 1.0, -(2.0**24), 0.0], device="cuda")
+    bias = torch.zeros(NUM_EXPERTS, device="cuda")
+    ids, weights, tables = dsv4_route(
+        RouterLogitPartials(parts), bias, TOP_K, SCALING, torch.float32, HIDDEN
+    )
+    assert tables is None
+    assert sorted(ids[0].tolist()) == [*hot, rival]
+    _assert_equal((ids, weights), _routing(bias).apply(parts[0] + parts[1] + parts[2] + parts[3]))
+
+
+@pytest.mark.parametrize("num_tokens", [0, 65, 1280])
+@torch.inference_mode()
+def test_route_only_runs_a_deferred_router_gemm(num_tokens):
+    """A ``DeferredRouterGemm`` (SM103 large batches) carries the BF16 router input, not logits:
+    the route-only launch (adaptive EPLB's fallback route) runs its router GEMM first."""
+    from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_fused_router_quant import DeferredRouterGemm
+    from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import dsv4_route
+
+    _, bias, x, _ = _inputs(num_tokens)
+    weight = (torch.randn(NUM_EXPERTS, HIDDEN, device="cuda") * 0.02).bfloat16()
+    deferred = DeferredRouterGemm(x, weight)
+    # The reference GEMM on the original operands, not the helper dsv4_route calls.
+    if num_tokens:
+        logits = torch.ops.trtllm.dsv3_router_gemm_op(
+            x, weight.t(), bias=None, out_dtype=torch.float32
+        )
+    else:
+        logits = torch.empty((0, NUM_EXPERTS), dtype=torch.float32, device="cuda")
+    expected = _routing(bias).apply(logits)
+    ids, weights, tables = dsv4_route(deferred, bias, TOP_K, SCALING, torch.float32, HIDDEN)
+    assert tables is None
+    _assert_equal((ids, weights), expected)

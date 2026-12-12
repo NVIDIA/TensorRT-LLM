@@ -279,10 +279,11 @@ def basis_kernel(
     *,
     rank: cutlass.Constexpr,
     separate: cutlass.Constexpr,
+    qk_smoothing: cutlass.Constexpr = False,
+    tr_p=None,
+    k_mean_p=None,
 ):
-    """The basis launch of the NVFP4-PV kernel: basis_cta with the scan and the pass of V'. ut_q_p, ut_k_p,
-    those from rows_q_p to weight_k, rows_mode, rank and separate: the arguments of its eigenproblems. lens_p,
-    rows_mode: None, or the global address of the valid prefix lengths and the rows mode of the eigensolver."""
+    """The basis launch of the NVFP4-PV kernel: basis_cta with the scan and the pass of V'."""
     basis_cta(
         q_p,
         k_p,
@@ -322,6 +323,7 @@ def basis_kernel(
         lens_p,
         rank,
         separate,
+        (tr_p, k_mean_p) if cutlass.const_expr(qk_smoothing) else None,
     )
 
 

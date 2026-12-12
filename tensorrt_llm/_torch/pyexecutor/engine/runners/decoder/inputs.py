@@ -95,6 +95,7 @@ from ...multimodal import MultimodalItemScheduler
 from ..common import (
     apply_position_id_offset,
     get_all_rank_num_tokens,
+    get_all_rank_num_tokens_and_contexts,
     get_position_id_offset,
     get_speculative_model,
     get_top_level_model,
@@ -426,6 +427,12 @@ class DecoderInputPreparer:
     # The model's decode prologue (RuntimeHooks.decode_prologue), set by the runner.
     decode_prologue: DecodePrologue | None = None
     _spec_overlap_staging = False
+    # Whether the token count exchange also carries every rank's context requests (set by the
+    # runner for an aggregated server's adaptive EPLB), and those of the step prepared last.
+    gathers_step_contexts = False
+    step_contexts: list[int] | None = None
+    # The final one-token context requests the step prepared last runs as decode-graph rows.
+    promoted_contexts = 0
 
     def __init__(
         self,
@@ -673,7 +680,10 @@ class DecoderInputPreparer:
         )
 
     def _get_all_rank_num_tokens_and_spec_counts(
-        self, attn_metadata: AttentionMetadata, spec_metadata: SpecMetadata
+        self,
+        attn_metadata: AttentionMetadata,
+        spec_metadata: SpecMetadata,
+        contexts: int | None = None,
     ) -> tuple[list[int] | None, list[list[int]] | None]:
         """Exchange the attention and speculative per-rank counts in a single
         collective instead of one collective each.
@@ -689,7 +699,9 @@ class DecoderInputPreparer:
 
         The step's draft length rides along: each rank picks it from its own
         batch, and a drafter that crosses a cross-rank barrier has to know
-        whether any peer drafts this step.
+        whether any peer drafts this step. With ``contexts`` (this rank's
+        context requests, ``_step_context_count``) one more column of the same
+        exchange gives every rank's, ``step_contexts``.
         """
         if not self._config.enable_attention_dp:
             return None, None
@@ -699,10 +711,14 @@ class DecoderInputPreparer:
             spec_metadata.num_generations,
             spec_metadata.runtime_draft_len,
         )
+        extra = () if contexts is None else (int(contexts),)
         if self.mapping.cp_size > 1 and not self.mapping.has_cp_helix():
             # attn counts span TP only while spec counts span TP*CP; keep the
             # two exchanges separate.
-            gathered = self.dist.tp_cp_allgather_int64(list(spec_counts))
+            gathered = self.dist.tp_cp_allgather_int64([*spec_counts, *extra])
+            cols = gathered.T.tolist()
+            if extra:
+                self.step_contexts = cols.pop()
             return (
                 get_all_rank_num_tokens(
                     attn_metadata,
@@ -710,7 +726,7 @@ class DecoderInputPreparer:
                     mapping=self.mapping,
                     dist=self.dist,
                 ),
-                gathered.T.tolist(),
+                cols,
             )
         counts = attn_metadata.get_adp_token_counts()
         if self.mapping.has_cp_helix():
@@ -722,7 +738,7 @@ class DecoderInputPreparer:
             else None
         )
         if replay_key is None:
-            gathered = self.dist.tp_cp_allgather_int64([*counts, *spec_counts])
+            gathered = self.dist.tp_cp_allgather_int64([*counts, *spec_counts, *extra])
             cols = gathered.T.tolist()
         else:
             # Every rank replays a graph of the agreed size, which fixes these counts.
@@ -737,7 +753,10 @@ class DecoderInputPreparer:
                     f"Attention-DP counts {counts}, {spec_counts} do not match the agreed "
                     f"CUDA graph {replay_key}"
                 )
-            cols = [[value] * self.mapping.tp_size for value in (*counts, *spec_counts)]
+            # No rank runs a context request in that graph, promoted or not.
+            cols = [[value] * self.mapping.tp_size for value in (*counts, *spec_counts, *extra)]
+        if extra:
+            self.step_contexts = cols.pop()
         return (attn_metadata.set_adp_token_counts(cols[: len(counts)]), cols[len(counts) :])
 
     def record_cached_kv_tokens_per_req(
@@ -801,12 +820,7 @@ class DecoderInputPreparer:
         Zeroes the padded input rows and returns the token count the model runs on.
         """
         if attn_all_rank_num_tokens is None:
-            attn_all_rank_num_tokens = get_all_rank_num_tokens(
-                attn_metadata,
-                enable_attention_dp=self._config.enable_attention_dp,
-                mapping=self.mapping,
-                dist=self.dist,
-            )
+            attn_all_rank_num_tokens = self._exchange_token_counts(attn_metadata, num_contexts)
         prefill_cuda_graph_num_tokens = self._config.prefill_cuda_graph_num_tokens
         breakable_runner = self.breakable_cuda_graph_runner
         if breakable_runner is not None and not (
@@ -831,6 +845,32 @@ class DecoderInputPreparer:
             ),
             prefill_cuda_graph_num_tokens=prefill_cuda_graph_num_tokens,
         )
+
+    def _exchange_token_counts(
+        self, attn_metadata: AttentionMetadata, num_contexts: int
+    ) -> list[int] | None:
+        """Every attention-DP rank's token counts (None without attention DP); with
+        ``gathers_step_contexts`` the same exchange gives every rank's context requests
+        (``step_contexts``), ``num_contexts`` being this rank's."""
+        counts, contexts = get_all_rank_num_tokens_and_contexts(
+            attn_metadata,
+            self._step_context_count(num_contexts),
+            enable_attention_dp=self._config.enable_attention_dp,
+            mapping=self.mapping,
+            dist=self.dist,
+        )
+        if contexts is not None:
+            self.step_contexts = contexts
+        return counts
+
+    def _step_context_count(self, num_contexts: int) -> int | None:
+        """This rank's context requests for the exchange that gives ``step_contexts``, or None
+        without it: the ``num_contexts`` of the batch the forward runs and the final one-token
+        contexts promoted into its decode graph, which run as decode rows but remain context
+        requests of the step."""
+        if not self.gathers_step_contexts:
+            return None
+        return int(num_contexts) + self.promoted_contexts
 
     def model_inputs(
         self,
@@ -1341,6 +1381,8 @@ class DecoderInputPreparer:
         every request is packed on the host, copied into the persistent
         buffers, and the attention and speculative metadata are prepared.
         """
+        self.step_contexts = None
+        self.promoted_contexts = len(promoted_context_request_ids)
         set_per_request_prefill_cuda_graph_flag(False)
         self.moe_graph_padding = None
         if spec_metadata is not None:
@@ -3338,16 +3380,17 @@ class DecoderInputPreparer:
         attn_all_rank_num_tokens = None
         if spec_metadata is not None and self._config.enable_attention_dp:
             (attn_all_rank_num_tokens, spec_all_rank_counts) = (
-                self._get_all_rank_num_tokens_and_spec_counts(attn_metadata, spec_metadata)
+                self._get_all_rank_num_tokens_and_spec_counts(
+                    attn_metadata,
+                    spec_metadata,
+                    self._step_context_count(host.num_ctx_requests),
+                )
             )
         breakable_eligible = True
         if breakable_prefill:
             if attn_all_rank_num_tokens is None:
-                attn_all_rank_num_tokens = get_all_rank_num_tokens(
-                    attn_metadata,
-                    enable_attention_dp=self._config.enable_attention_dp,
-                    mapping=self.mapping,
-                    dist=self.dist,
+                attn_all_rank_num_tokens = self._exchange_token_counts(
+                    attn_metadata, host.num_ctx_requests
                 )
             replay_plan = getattr(attn_metadata, "decoder_replay_plan", None)
             layer_model = get_top_level_model(self.model)

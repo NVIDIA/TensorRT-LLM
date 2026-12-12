@@ -34,8 +34,6 @@ l0_rtx_pro_6000:
   # DeepSeek-V4.1 on SM120: CSA2 FlashInfer helper, MXFP8 projections and model loading.
   - unittest/_torch/attention/sparse/csa2
   - unittest/_torch/modeling/test_modeling_deepseekv41.py
-  - unittest/_torch/visual_gen/test_attention_flashinfer.py
-  - unittest/_torch/visual_gen/test_attention_deco.py
   - unittest/_torch/visual_gen/test_attention_cudnn.py
   # FLUX 3 NVFP4 CuTe DSL kernels (SM120) and the blocks that dispatch to them.
   - unittest/_torch/visual_gen/test_flux3_sm120_nvfp4_kernel.py
@@ -55,7 +53,6 @@ l0_rtx_pro_6000:
   - unittest/_torch/modules/test_swiglu_nvfp4_quantize.py
   - unittest/_torch/modules/mamba/test_gdn_mixed_decode.py
   - unittest/_torch/modules/test_gemma4_fused_qkv_prep.py
-  - unittest/_torch/modeling/test_gemma4_fused_ops.py
   - unittest/_torch/kernels/parallel_hw_agnostic/test_cublas_mm.py::test_cublas_mm_lm_head
   # The Qwen3.8-27B modeling_v2 target's ops, certified on sm_120, and the catalog
   # entries it calls.
@@ -89,6 +86,8 @@ l0_rtx_pro_6000:
   - accuracy/test_llm_api_pytorch.py::TestQwen3_6_35B_A3B::test_nvfp4_w4a16
   - accuracy/modeling_v2/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_accuracy.py::TestModelingV2Qwen3827BNvfp4Sm120Tp1::test_gsm8k_and_shared_prefix_retrieval
   - accuracy/modeling_v2/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_accuracy.py::TestModelingV2Qwen3827BNvfp4Sm120Tp1::test_shared_prefix_retrieval_two_before_end
+  - unittest/_torch/visual_gen/test_attention_flashinfer.py
+  - unittest/_torch/visual_gen/test_attention_deco.py
 
 - condition:
     ranges:

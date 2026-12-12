@@ -446,6 +446,28 @@ class BaseWorker(GenerationExecutor):
         return getattr(getattr(self.engine, "kv_cache_manager", None),
                        "keys_prompt_embeds_rows", False)
 
+    def _check_generation_first_logprobs(self,
+                                         request: GenerationRequest) -> None:
+        """Reject logprobs for a generation-first request that one-model speculative decoding serves.
+
+        The generation request is scheduled before the context side finishes, so the first token's score
+        never reaches it: the request would return one logprob fewer than it has tokens.
+        """
+        params = getattr(request, "disaggregated_params", None)
+        if (params is None
+                or params.schedule_style != DisaggScheduleStyle.GENERATION_FIRST
+                or request.sampling_params.logprobs is None
+                or self.llm_args is None):
+            return
+        spec_config = getattr(self.llm_args, "speculative_config", None)
+        if spec_config is not None and spec_config.spec_dec_mode.use_one_engine(
+        ):
+            raise RequestError(
+                "logprobs are not supported with one-model speculative decoding and disaggregated "
+                "schedule_style generation_first: the first token's logprob is not handed to the "
+                "generation worker. Use schedule_style context_first, or drop logprobs."
+            )
+
     def _check_prompt_embeds(self, request: GenerationRequest) -> None:
         """Reject prompt embeddings this engine cannot place correctly."""
         prompt_embeds = request.prompt_embeds
@@ -544,6 +566,7 @@ class BaseWorker(GenerationExecutor):
             raise RequestError(
                 "Prompt adapters are not supported by the PyTorch executor.")
         self._check_prompt_embeds(request)
+        self._check_generation_first_logprobs(request)
         py_lora_path = None
         py_lora_ckpt_source = None
         if self._lora_manager is not None and request.lora_request is not None:

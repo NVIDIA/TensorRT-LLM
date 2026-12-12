@@ -24,6 +24,7 @@ from typing import (TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List,
 import torch
 from strenum import StrEnum
 
+from tensorrt_llm.executor.logprobs import Logprob
 from tensorrt_llm.llmapi import DisaggScheduleStyle
 
 try:
@@ -147,8 +148,9 @@ from .kv_cache_stats import (ConversationActivityStats,
 from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, REQUEST_TYPE_MAPPING,
                           ExecutorRequest, LlmRequest, LlmRequestState,
                           LlmResponse, MultimodalEncoderRequestError,
-                          get_draft_token_length, get_mm_context_chunk_start,
-                          get_mm_items_for_chunk, get_mm_pending_items,
+                          generation_progress, get_draft_token_length,
+                          get_mm_context_chunk_start, get_mm_items_for_chunk,
+                          get_mm_pending_items,
                           initialize_multimodal_encoder_request,
                           is_mm_context_chunk_ready,
                           needs_multimodal_item_encoding,
@@ -193,6 +195,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.bindings import MpiProgressThread
 
     from ..moe.fused_moe.communication.base import CheckpointableCommunication
+    from ..moe.fused_moe.moe_load_balancer import BaseMoeLoadBalancer
     from .checkpoint import NativeCheckpoint
     from .store_host_donor import StoreHostDonor
 
@@ -649,6 +652,38 @@ def _scheduled_context_tokens(requests: list[LlmRequest]) -> int:
     from .ced_replay import encoder_replay_tokens
     return sum(req.context_chunk_size + encoder_replay_tokens(req)
                for req in requests)
+
+
+def _generation_rows(requests: list[LlmRequest]) -> int:
+    """The token rows the decoder lays out for the generation ``requests``: a
+    request's token and its draft tokens, or one row per beam without drafts
+    (a beam search drafts nothing)."""
+    rows = 0
+    for request in requests:
+        draft = get_draft_token_length(request)
+        rows += 1 + draft if draft else request.py_beam_width
+    return rows
+
+
+def _observe_scheduled_batch(balancer: "BaseMoeLoadBalancer",
+                             scheduled_requests: ScheduledRequests,
+                             num_ctx_tokens: int, is_warmup: bool) -> None:
+    """Show the MoE load balancer the batch about to run. The forward lays out
+    the context tokens first, then the generation rows, which are summed only
+    for a batch with context requests on a balancer that counts them
+    (``counts_generation_rows``)."""
+    generation = scheduled_requests.generation_requests
+    generation_rows = None
+    if scheduled_requests.context_requests and getattr(
+            balancer, "counts_generation_rows", False):
+        generation_rows = (num_ctx_tokens,
+                           num_ctx_tokens + _generation_rows(generation))
+    balancer.observe_scheduled_batch(
+        len(generation),
+        not scheduled_requests.context_requests,
+        is_warmup,
+        lambda start, stop: generation_progress(generation, start, stop),
+        generation_rows=generation_rows)
 
 
 def _forward_workflow_metadata(
@@ -1167,6 +1202,9 @@ class PyExecutor:
         self._profile_manager = PyExecutorProfileManager(self)
 
         self.model_engine = model_engine
+        # The engine's load balancer (None for most models): the executor
+        # feeds it the scheduled batches and reports its iteration stats.
+        self._moe_load_balancer = model_engine.moe_load_balancer
         self._uses_torch_compile = model_engine.uses_torch_compile
 
         model = self.model_engine.model
@@ -3966,8 +4004,23 @@ class PyExecutor:
             tags: Normalized tags selected for release.
 
         Raises:
-            ValueError: A selected KV manager has unsupported ownership or tiers.
+            ValueError: A selected KV manager has unsupported ownership or
+                tiers, or a selected weights tag would not release the expert
+                weights adaptive EPLB moved into MNNVL memory.
         """
+        moved = [
+            tag.value for tag, engine in (
+                (ExecutorMemoryType.MODEL_WEIGHTS_MAIN, "model_engine"),
+                (ExecutorMemoryType.MODEL_WEIGHTS_DRAFT, "draft_model_engine"),
+            ) if tag in tags and self._has_adaptive_eplb_blocks(engine)
+        ]
+        if moved:
+            raise ValueError(
+                f"Invalid sleep configuration: {moved} cannot sleep with adaptive "
+                "EPLB, which moved the model's expert weights into MNNVL memory "
+                "outside the weights memory tag, so the sleep would not release "
+                "them. Exclude the weights tags or drop "
+                "moe_config.load_balancer.")
         if ExecutorMemoryType.KV_CACHE not in tags:
             return
         mode = self.llm_args.sleep_config.restore_modes[
@@ -3981,6 +4034,16 @@ class PyExecutor:
         if errors:
             raise ValueError("Invalid sleep configuration: " +
                              "; ".join(errors))
+
+    def _has_adaptive_eplb_blocks(self, engine: str) -> bool:
+        """Whether a module of the model of engine ``engine`` holds an adaptive
+        EPLB block (``adaptive_eplb_block``): its slot planes live there."""
+        model = getattr(getattr(self, engine, None), "model", None)
+        if model is None:
+            return False
+        return any(
+            getattr(module, "adaptive_eplb_block", None) is not None
+            for module in model.modules())
 
     def validate_memory_release(self, tags: list[ExecutorMemoryType]) -> None:
         """Run non-mutating capacity checks inside the drained control barrier.
@@ -5171,6 +5234,9 @@ class PyExecutor:
                 prev_device_step_time_ms = self._latest_prev_device_step_time_ms
 
         scheduler_mode = self._stats_scheduler_mode()
+        balancer = getattr(self, "_moe_load_balancer", None)
+        balancer_stats = (balancer.iteration_stats()
+                          if balancer is not None else None)
 
         # Legacy callers keep the historical tuple slot order: the saved stats
         # buffer used to carry attention_dp_rank on rank-local rows. Those rows
@@ -5191,7 +5257,8 @@ class PyExecutor:
             mm_encoder_stats=mm_encoder_stats,
             executor_loop=PyExecutor._latest_executor_loop_metrics(self),
             fmha_step_stats=(fmha_step_stats(self.kv_cache_manager)
-                             if self._fmha_step_stats_enabled else None))
+                             if self._fmha_step_stats_enabled else None),
+            moe_load_balancer_stats=balancer_stats)
 
         tp_size = getattr(self.dist, "tp_size", 1)
         gather_all_ranks = os.environ.get("TLLM_METRICS_ALL_RANKS", "0") == "1"
@@ -5367,6 +5434,7 @@ class PyExecutor:
                                         batch_state.scheduled_batch_stats,
                                         current_batch=current_batch)
         if self.enable_attention_dp:
+            balancer = getattr(self, "_moe_load_balancer", None)
             self._adp_iter_stats.queue(
                 stats,
                 req_stats,
@@ -5376,7 +5444,9 @@ class PyExecutor:
                 prev_device_step_time_ms=prev_device_step_time_ms,
                 gpu_forward_time_ms=gpu_forward_time_ms,
                 executor_loop=(PyExecutor._latest_executor_loop_metrics(self)
-                               if self.dist.rank == 0 else None))
+                               if self.dist.rank == 0 else None),
+                moe_load_balancer_stats=None
+                if balancer is None else balancer.iteration_stats())
         else:
             self._append_iter_stats(
                 stats,
@@ -14000,8 +14070,10 @@ class PyExecutor:
             if beam_width != 1:
                 pass
             else:
-                req.py_result.append_log_probs(
-                    [disagg_params.first_gen_log_probs])
+                req.py_result.append_log_probs([
+                    self._first_gen_log_probs_in_request_format(
+                        req, disagg_params)
+                ])
 
         if getattr(disagg_params, 'first_gen_logits', None) is not None:
             if beam_width != 1:
@@ -14014,6 +14086,30 @@ class PyExecutor:
                 for logits_tensor in disagg_params.first_gen_logits:
                     req.py_result.append_generation_logits(
                         logits_tensor.to(device))
+
+    @staticmethod
+    def _first_gen_log_probs_in_request_format(req, disagg_params) -> list:
+        """The first token's logprobs as the request returns every other token's.
+
+        The context worker may not share the generation worker's format: one-model speculative decoding
+        returns a flat float per token, the other samplers a ``{token: Logprob}`` dict. A request that mixes
+        the two would have entries of different types, and the dict form of the top logprobs a different
+        length.
+        """
+        entries = disagg_params.first_gen_log_probs
+        tokens = getattr(disagg_params, 'first_gen_tokens', None) or []
+        simple = bool(getattr(req, 'py_logprobs_simple_format', False))
+        converted = []
+        for i, entry in enumerate(entries):
+            token = tokens[i] if i < len(tokens) else None
+            if simple and isinstance(entry, dict) and token in entry:
+                entry = entry[token].logprob
+            elif not simple and isinstance(entry, (int, float)):
+                # A scalar score cannot give the token's vocabulary rank (the sampled token need not be the
+                # argmax), so the rank is left unknown rather than guessed.
+                entry = {token: Logprob(logprob=entry, rank=None)}
+            converted.append(entry)
+        return converted
 
     def _has_prepended_logits(self, req) -> bool:
         """Check whether the request has first-gen logits prepended from
@@ -14226,6 +14322,11 @@ class PyExecutor:
                         "(TLLM_TEST_INJECT_FORWARD_FAIL_STEPS)")
 
             cache_indirection_buffer = self.sampler.get_cache_indirection()
+
+            balancer = getattr(self, "_moe_load_balancer", None)
+            if balancer is not None:
+                _observe_scheduled_batch(balancer, scheduled_requests,
+                                         num_ctx_tokens, self.is_warmup)
 
             # Run model forward on the execution stream for proper synchronization
             # with KVCacheTransferManager's onboard/offload operations. With the
