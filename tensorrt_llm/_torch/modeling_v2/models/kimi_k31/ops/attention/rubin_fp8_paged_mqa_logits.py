@@ -17,10 +17,15 @@ No torch op is registered and nothing is allocated.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+
+if TYPE_CHECKING:
+    from .rubin_die_logits_plan import RubinDieLogitsPlan
 
 if IS_CUTLASS_DSL_AVAILABLE:
     from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.mqa_logits_util import (
@@ -70,6 +75,11 @@ class RubinFp8PagedMqaLogits(OpWrapper):
     ``out`` is an fp32 [>= B * n, max_context_len] view with unit column stride; the kernel writes
     its first B * n rows and returns it. Columns past a row's causal end hold unspecified values.
     ``kv_evict_first`` only sets the L2 policy of the K loads.
+
+    ``die_plan`` (``build_rubin_die_logits_plan`` over the same block table and context lengths)
+    runs the die-aware build: each die scores the pages held in its own HBM half and the launch
+    reads the plan's per-die tables instead of ``block_table`` / ``context_lens`` /
+    ``schedule_meta``. The logits are the same bit for bit.
     """
 
     ARCHS = frozenset({Arch.SM_107})
@@ -145,6 +155,7 @@ class RubinFp8PagedMqaLogits(OpWrapper):
         kv_evict_first: bool,
         out: torch.Tensor,
         pdl: bool = False,
+        die_plan: RubinDieLogitsPlan | None = None,
     ) -> torch.Tensor:
         runner = RubinPagedMQALogitsRunner
         batch, next_n, num_heads, head_dim = q.shape
@@ -179,23 +190,42 @@ class RubinFp8PagedMqaLogits(OpWrapper):
             f32,
         )
         key = key + (num_next_n_atoms, atom, bool(kv_evict_first))
+        base_key = key
         if pdl:  # its own cache entry; without it the key and the kernel are the runner's own
             key = key + (True,)
+        words = die_plan.die_sm_words if die_plan is not None else ()
+        if die_plan is not None:
+            key = key + ("die_aware", words)
         kernel = runner.kernel_cache.get(key)
         if kernel is None:
-            runner._compile(*key)
+            runner._compile(*base_key, pdl=pdl, die_aware=die_plan is not None, die_sm_words=words)
             kernel = runner.kernel_cache[key]
-        kernel(
-            kv_cache.reshape(num_pages, -1),
-            q_3d.view(torch.uint8),
-            w_2d,
-            out,
-            block_table,
-            context_lens,
-            schedule_meta,
-            num_pages,
-            atom_rows,
-        )
+        if die_plan is None:
+            kernel(
+                kv_cache.reshape(num_pages, -1),
+                q_3d.view(torch.uint8),
+                w_2d,
+                out,
+                block_table,
+                context_lens,
+                schedule_meta,
+                num_pages,
+                atom_rows,
+            )
+        else:
+            kernel(
+                kv_cache.reshape(num_pages, -1),
+                q_3d.view(torch.uint8),
+                w_2d,
+                out,
+                die_plan.block_table,
+                die_plan.context_lens,
+                die_plan.schedule_meta,
+                die_plan.page_pos,
+                die_plan.die_state,
+                num_pages,
+                atom_rows,
+            )
         return out
 
     def reference(
@@ -210,11 +240,13 @@ class RubinFp8PagedMqaLogits(OpWrapper):
         kv_evict_first: bool,
         out: torch.Tensor,
         pdl: bool = False,
+        die_plan: RubinDieLogitsPlan | None = None,
     ) -> torch.Tensor:
         """fp64 evaluation over each row's causal keys, -inf elsewhere, into a new tensor.
 
-        ``schedule_meta`` only partitions the work, ``kv_evict_first`` only sets a cache policy and
-        ``pdl`` the launch: all ignored. ``out`` is left untouched.
+        ``schedule_meta`` only partitions the work, ``kv_evict_first`` only sets a cache policy,
+        ``pdl`` the launch and ``die_plan`` which die reads a page: all ignored. ``out`` is left
+        untouched.
         """
         batch, next_n, num_heads, head_dim = q.shape
         page = kv_cache.shape[1]
@@ -250,7 +282,16 @@ class RubinFp8PagedMqaLogits(OpWrapper):
         kv_evict_first: bool,
         out: torch.Tensor,
         pdl: bool = False,
+        die_plan: RubinDieLogitsPlan | None = None,
     ) -> None:
+        if die_plan is not None:
+            # The plan's tables replace block_table / context_lens / schedule_meta: one row per
+            # request (one atom), and the schedule of each die is read at its SM count.
+            assert q.shape[1] * q.shape[2] <= MAX_N_TILE, "die_plan scores one atom per request"
+            assert die_plan.page_pos.shape[1] >= q.shape[0], "die_plan holds fewer requests"
+            assert kv_cache.shape[1] in (64, 128), "die_plan needs whole pages per 128-key tile"
+            assert die_plan.schedule_meta.shape[1] == max(die_plan.die_sms) + 1
+            assert sum(die_plan.die_sms) == _get_num_sms(), "die_plan built for another device"
         # The bytes of q are read as E4M3: any other dtype is reinterpreted, not converted.
         assert q.dtype == torch.float8_e4m3fn, f"q must be E4M3, got {q.dtype}"
         # The kernel takes the page bytes as one flat row per page; a page view whose 132-byte

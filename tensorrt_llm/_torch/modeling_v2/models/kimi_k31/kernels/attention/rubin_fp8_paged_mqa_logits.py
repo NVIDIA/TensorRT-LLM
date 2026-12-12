@@ -13,9 +13,9 @@ engine kernel's fused-weight-scale ABI (``FP8MQALogitsFusedWeightScaleKernel``) 
 launch still passes the Q-scale and scale-factor placeholders, so the kernel signature is the engine's. The
 never-read thread and warp counts ``num_specialized_threads`` / ``umma_warp_base`` are removed too.
 
-Three opt-in flags on ``FP8MQALogitsKernel`` (``RubinPagedMQALogitsRunner``
-exposes ``kv_evict_first`` only); with all three at their defaults the traced
-kernel body, the launch and the ABI are unchanged.
+Four opt-in flags on ``FP8MQALogitsKernel`` (``RubinPagedMQALogitsRunner``
+exposes ``kv_evict_first`` and ``die_aware``); with all four at their defaults
+the traced kernel body, the launch and the ABI are unchanged.
 
   pdl                 Programmatic Dependent Launch: the launch carries the
                       programmatic stream serialization attribute; the two TMA
@@ -54,6 +54,25 @@ kernel body, the launch and the ABI are unchanged.
                       byte is read once per call, so the hint leaves L2 to the
                       logits, which a Top-K kernel reads right after.  Only the
                       cache policy changes: the logits are bit-identical.
+
+  die_aware           Opt-in (default off; not with ``early_prologue`` or
+                      more than one atom): Rubin's two locality domains (dies)
+                      each score the index-K pages held in their own HBM half.
+                      The launch takes ``call_die_aware``'s per-die plan
+                      instead of one block table: for die d, block_table[d]
+                      and page_pos[d] list the physical and logical pages of
+                      each request that live on d (padded to whole 256-key
+                      splits with repeats of the last page, so no tile runs
+                      past its list), context_lens[d] counts their keys and
+                      schedule_meta[d] spreads them over d's SMs. Each CTA
+                      reads its die from ``%smid`` and takes a rank on that
+                      die from a ticket counter, so the work it walks does
+                      not depend on where the hardware placed it; a CTA that
+                      finds its die's ranks taken takes one of the other
+                      die. Keys are written to their logical columns through
+                      page_pos. Placement only steers which die reads a page:
+                      any page-to-die assignment gives the logits of the
+                      plain kernel bit for bit.
 
 Architecture:
   - 384 threads: 256 math (2 WGs) + 128 specialized (2 TMA + 2 UMMA)
@@ -321,6 +340,8 @@ class FP8MQALogitsKernel:
         pdl: bool = False,
         early_prologue: bool = False,
         kv_evict_first: bool = False,
+        die_aware: bool = False,
+        die_sm_words: tuple[int, ...] = (),
     ):
         if (acc_dtype, epi_dtype) not in (
             (cutlass.Float32, cutlass.Float32),
@@ -446,6 +467,20 @@ class FP8MQALogitsKernel:
                 f"num_next_n_atoms={num_next_n_atoms} > 1"
             )
         self.early_prologue = bool(early_prologue)
+        # die_aware reads its schedule only after the ticket, which the early
+        # prologue's pre-sync copies would precede; its per-die tables have one
+        # row per request, not per atom.
+        if die_aware and (early_prologue or num_next_n_atoms > 1 or not die_sm_words):
+            raise ValueError(
+                "die_aware takes the plain prologue, one atom per request and the SM -> die words; "
+                f"got early_prologue={early_prologue}, num_next_n_atoms={num_next_n_atoms}, "
+                f"{len(die_sm_words)} die words"
+            )
+        self.die_aware = bool(die_aware)
+        # Bit s % 32 of word s // 32 is the die of %smid s.
+        self.die_sm_words = tuple(die_sm_words)
+        die1_sms = sum(bin(w).count("1") for w in self.die_sm_words)
+        self.die_sms = (num_sms - die1_sms, die1_sms)
         self.qscale_bytes = 4
         self.qscale_stage_stride = (
             (self.N * self.qscale_bytes + 127) // 128 * 128
@@ -574,6 +609,24 @@ class FP8MQALogitsKernel:
             return self._atom_seq(qa) * self.next_n + atom_token_offset(
                 qa, self.num_next_n_atoms, self.atom_base, self.atom_rem
             )
+
+    def _tile_key_pos(self, page_cache, page_ptr, m_coord):
+        """Die-aware logits column of tile row ``m_coord``: its page is one of the current tile's
+        pages, which lane ``page_ptr`` of the warp holds in ``page_cache`` (all lanes shuffle)."""
+        page = cute.arch.shuffle_sync(page_cache[0], page_ptr)
+        if cutlass.const_expr(self.num_blocks_per_mma == 2):
+            page_1 = cute.arch.shuffle_sync(page_cache[1], page_ptr)
+            page = page + (m_coord // self.phys_block_kv) * (page_1 - page)
+        return page * self.phys_block_kv + m_coord % self.phys_block_kv
+
+    @cute.jit
+    def _sm_die(self, smid: cutlass.Int32) -> cutlass.Int32:
+        """Die of the SM with ``%smid`` ``smid`` from ``die_sm_words`` (0 beyond the table)."""
+        word = cutlass.Int32(0)
+        for i in cutlass.range_constexpr(len(self.die_sm_words)):
+            if (smid >> 5) == i:
+                word = cutlass.Int32(self.die_sm_words[i])
+        return (word >> (smid & 31)) & 1
 
     def _epi_tokens(self, n_valid, advance_umma, *ops):
         """Epilogue for one KV tile: token slots 0..n_valid-1 (see _epi_t_body)."""
@@ -860,6 +913,42 @@ class FP8MQALogitsKernel:
             batch_size,
             cutlass.Float32(1.0),
             stream,
+            None,
+            None,
+        )
+
+    @cute.jit
+    def call_die_aware(
+        self,
+        kv_fused: cute.Tensor,  # Fused KV: [num_phys_blocks, block_bytes] FP8
+        b: cute.Tensor,  # Q: [N, head_dim, batch_size]
+        weights: cute.Tensor,  # [N, batch_size] (transposed for TMA)
+        logits: cute.Tensor,  # [batch_size * next_n, max_context_len]
+        block_table: cute.Tensor,  # [2, batch_size, max_blocks_per_seq]: physical pages per die
+        context_lens: cute.Tensor,  # [2, batch_size]: keys of each request on each die
+        schedule_meta: cute.Tensor,  # [2, max_die_sms + 1, 2] int32
+        page_pos: cute.Tensor,  # [2, batch_size, max_blocks_per_seq]: logical page of each entry
+        die_state: cute.Tensor,  # [8] int32: ticket counters of die 0 / 1, finished CTAs
+        num_phys_blocks: cutlass.Int32,
+        batch_size: cutlass.Int32,
+        stream: cuda.CUstream,
+    ):
+        """``__call__`` with the per-die plan of the ``die_aware`` build (module docstring)."""
+        self._launch_body(
+            kv_fused,
+            b,
+            weights,
+            weights,
+            logits,
+            block_table,
+            context_lens,
+            schedule_meta,
+            num_phys_blocks,
+            batch_size,
+            cutlass.Float32(1.0),
+            stream,
+            page_pos,
+            die_state,
         )
 
     @cute.jit
@@ -877,6 +966,8 @@ class FP8MQALogitsKernel:
         batch_size: cutlass.Int32,
         weight_scale_factor: cutlass.Float32,  # placeholder (1.0), not read
         stream: cuda.CUstream,
+        page_pos: Optional[cute.Tensor],  # die_aware only (``call_die_aware``)
+        die_state: Optional[cute.Tensor],
     ):
         # Derive KV and Scale views from fused buffer using CuTE ops.
         # Fused layout per physical block: [KV data (phys_block_kv*head_dim)] [Scales (phys_block_kv*4)]
@@ -1040,6 +1131,18 @@ class FP8MQALogitsKernel:
             umma_mbar_1: cute.struct.MemRange[cutlass.Int64, self.num_umma_stages * 2]
             tmem_holding_buf: cutlass.Int32
 
+        if cutlass.const_expr(self.die_aware):
+            # die_rank: the CTA's ticketed die and rank (die_aware prologue).
+            @cute.struct
+            class SharedStorage:
+                kv_mbar_0: cute.struct.MemRange[cutlass.Int64, self.num_kv_stages * 2]
+                kv_mbar_1: cute.struct.MemRange[cutlass.Int64, self.num_kv_stages * 2]
+                q_mbar: cute.struct.MemRange[cutlass.Int64, self.num_q_stages * 2]
+                umma_mbar_0: cute.struct.MemRange[cutlass.Int64, self.num_umma_stages * 2]
+                umma_mbar_1: cute.struct.MemRange[cutlass.Int64, self.num_umma_stages * 2]
+                tmem_holding_buf: cutlass.Int32
+                die_rank: cute.struct.MemRange[cutlass.Int32, 2]
+
         self.kernel(
             tiled_mma,
             tma_atom_a,
@@ -1067,6 +1170,8 @@ class FP8MQALogitsKernel:
             self.a_tma_view_layout,
             self.epi_tile,
             SharedStorage,
+            page_pos,
+            die_state,
         ).launch(
             grid=(1, 1, num_ctas),
             block=[self.threads_per_cta, 1, 1],
@@ -1108,6 +1213,8 @@ class FP8MQALogitsKernel:
         a_tma_view_layout: cute.ComposedLayout,
         epi_tile: cute.Tile,
         SharedStorage: cutlass.Constexpr,
+        mPagePos: Optional[cute.Tensor],  # die_aware: [2, batch_size, max_blocks_per_seq]
+        mDieState: Optional[cute.Tensor],  # die_aware: [8] ticket counters, finished CTAs
     ):
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
@@ -1138,7 +1245,43 @@ class FP8MQALogitsKernel:
         # (identity when num_next_n_atoms == 1). qa is a q_atom_idx in
         # [0, batch*num_atoms): seq = qa//num_atoms is the native block_table /
         # context_lens row, atom = qa%num_atoms (0 = oldest, shortest context).
-        sm_idx = bidz
+        if cutlass.const_expr(self.die_aware):
+            # The per-die plan's slice is this CTA's die, and its schedule row
+            # its rank on that die: thread 0 takes a ticket on the die's
+            # counter and SMEM carries the pair to the CTA before any schedule
+            # load. A die whose ranks are all taken (more of this grid landed
+            # there than it has SMs) hands out a rank of the other die, so
+            # every (die, rank) slot gets exactly one CTA. The last CTA to
+            # finish rearms the counters (end of the math warps): the die and
+            # its SM count are compile-time, so entry costs one atomic.
+            smem = cutlass.memory.SmemAllocator()
+            storage = smem.allocate(SharedStorage)
+            sDieRank = storage.die_rank.get_tensor(cute.make_layout(2))
+            if tidx == 0:
+                die_state = mDieState.iterator
+                t_die = self._sm_die(cute.arch.smid())
+                t_rank = cute.arch.atomic_add(
+                    (die_state + t_die).llvm_ptr, Int32(1), sem="relaxed", scope="gpu"
+                )
+                die_sms = Int32(self.die_sms[0])
+                if t_die == 1:
+                    die_sms = Int32(self.die_sms[1])
+                if t_rank >= die_sms:
+                    t_die = 1 - t_die
+                    t_rank = cute.arch.atomic_add(
+                        (die_state + t_die).llvm_ptr, Int32(1), sem="relaxed", scope="gpu"
+                    )
+                sDieRank[0] = t_die
+                sDieRank[1] = t_rank
+            cute.arch.sync_threads()
+            die = sDieRank[0]
+            sm_idx = sDieRank[1]
+            mBlockTable = mBlockTable[(die, None, None)]
+            mContextLens = mContextLens[(die, None)]
+            mScheduleMeta = mScheduleMeta[(die, None, None)]
+            mPagePos = mPagePos[(die, None, None)]
+        else:
+            sm_idx = bidz
         start_q = mScheduleMeta[(sm_idx, 0)]
         start_kv_half = mScheduleMeta[(sm_idx, 1)]
         end_q_idx = mScheduleMeta[(sm_idx + 1, 0)]
@@ -1159,8 +1302,9 @@ class FP8MQALogitsKernel:
             cpasync.prefetch_descriptor(tma_atom_w)
             cpasync.prefetch_descriptor(tma_atom_s)
 
-        smem = cutlass.memory.SmemAllocator()
-        storage = smem.allocate(SharedStorage)
+        if cutlass.const_expr(not self.die_aware):
+            smem = cutlass.memory.SmemAllocator()
+            storage = smem.allocate(SharedStorage)
 
         block_kv_val = self.block_kv
         num_heads = self.num_heads
@@ -2221,6 +2365,13 @@ class FP8MQALogitsKernel:
                     mLogits_2d = mLogits
                     mLogits_flat = out_row_off = logits_stride0 = None
 
+                if cutlass.const_expr(self.die_aware):
+                    # Logical pages of this group's tiles: lane l caches the
+                    # pages of the l-th next tile (refilled after 32 tiles and
+                    # on a new request), like the TMA warps' block-table cache.
+                    page_cache = [cutlass.Int32(0) for _ in range(NUM_BLOCKS_PER_MMA)]
+                    page_ptr = cutlass.Int32(32)
+
                 while has_work:
                     # fetch_next_task: commit next → current
                     q_idx_old = q_idx
@@ -2235,6 +2386,8 @@ class FP8MQALogitsKernel:
                             q_cons_state.advance()
                         q_pipeline.consumer_wait(q_cons_state)
                         q_stage_local = q_cons_state.index
+                        if cutlass.const_expr(self.die_aware):
+                            page_ptr = cutlass.Int32(32)
                         if cutlass.const_expr(self.use_flat_logits_view):
                             out_row_off = (
                                 cutlass.Int64(self._atom_out_row_base(q_idx)) * logits_stride0
@@ -2272,7 +2425,25 @@ class FP8MQALogitsKernel:
                         # Process KV block for group 0 (kv_idx + 0)
                         # Unconditional Math: OOB results
                         # written to aligned padding region in logits buffer.
-                        kv_pos = kv_idx * block_kv_val + m_coord
+                        if cutlass.const_expr(self.die_aware):
+                            if page_ptr == 32:
+                                page_ptr = cutlass.Int32(0)
+                                lane_tile = kv_idx + (tidx % 32) * NUM_MATH_WG
+                                if lane_tile < num_kv:
+                                    for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
+                                        page_cache[i] = mPagePos[
+                                            (
+                                                self._atom_seq(q_idx),
+                                                lane_tile * NUM_BLOCKS_PER_MMA + i,
+                                            )
+                                        ]
+                                else:
+                                    for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
+                                        page_cache[i] = cutlass.Int32(0)
+                            kv_pos = self._tile_key_pos(page_cache, page_ptr, m_coord)
+                            page_ptr = page_ptr + 1
+                        else:
+                            kv_pos = kv_idx * block_kv_val + m_coord
 
                         if cutlass.const_expr(self.remove_kv_wait_in_epilogue):
                             # Skip KV wait, rely on UMMA barrier's
@@ -2475,6 +2646,13 @@ class FP8MQALogitsKernel:
                     mLogits_2d = mLogits
                     mLogits_flat = out_row_off = logits_stride0 = None
 
+                if cutlass.const_expr(self.die_aware):
+                    # Logical pages of this group's tiles: lane l caches the
+                    # pages of the l-th next tile (refilled after 32 tiles and
+                    # on a new request), like the TMA warps' block-table cache.
+                    page_cache = [cutlass.Int32(0) for _ in range(NUM_BLOCKS_PER_MMA)]
+                    page_ptr = cutlass.Int32(32)
+
                 while has_work:
                     # fetch_next_task: commit next → current
                     q_idx_old = q_idx
@@ -2489,6 +2667,8 @@ class FP8MQALogitsKernel:
                             q_cons_state.advance()
                         q_pipeline.consumer_wait(q_cons_state)
                         q_stage_local = q_cons_state.index
+                        if cutlass.const_expr(self.die_aware):
+                            page_ptr = cutlass.Int32(32)
                         if cutlass.const_expr(self.use_flat_logits_view):
                             out_row_off = (
                                 cutlass.Int64(self._atom_out_row_base(q_idx)) * logits_stride0
@@ -2527,7 +2707,25 @@ class FP8MQALogitsKernel:
                         # Unconditional Math
                         kv_idx_1 = kv_idx + 1
 
-                        kv_pos = kv_idx_1 * block_kv_val + m_coord
+                        if cutlass.const_expr(self.die_aware):
+                            if page_ptr == 32:
+                                page_ptr = cutlass.Int32(0)
+                                lane_tile = kv_idx_1 + (tidx % 32) * NUM_MATH_WG
+                                if lane_tile < num_kv:
+                                    for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
+                                        page_cache[i] = mPagePos[
+                                            (
+                                                self._atom_seq(q_idx),
+                                                lane_tile * NUM_BLOCKS_PER_MMA + i,
+                                            )
+                                        ]
+                                else:
+                                    for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
+                                        page_cache[i] = cutlass.Int32(0)
+                            kv_pos = self._tile_key_pos(page_cache, page_ptr, m_coord)
+                            page_ptr = page_ptr + 1
+                        else:
+                            kv_pos = kv_idx_1 * block_kv_val + m_coord
 
                         if cutlass.const_expr(self.remove_kv_wait_in_epilogue):
                             umma_pipeline_1.consumer_wait(umma_cons_state_1)
@@ -2676,6 +2874,19 @@ class FP8MQALogitsKernel:
             tmem.relinquish_alloc_permit()
             tmem.free(tmem_ptr)
 
+            if cutlass.const_expr(self.die_aware):
+                # Every CTA took its ticket at entry, so the last one to get
+                # here rearms the counters for the next launch (before the PDL
+                # trigger: a dependent grid never sees them armed).
+                if tidx == 0:
+                    finished = cute.arch.atomic_add(
+                        (mDieState.iterator + 2).llvm_ptr, Int32(1), sem="acq_rel", scope="gpu"
+                    )
+                    if finished == self.num_sms - 1:
+                        mDieState[0] = Int32(0)
+                        mDieState[1] = Int32(0)
+                        mDieState[2] = Int32(0)
+
             if cutlass.const_expr(self.pdl):
                 # PDL: the math warps own every logits store; they reach this
                 # point only after their last store and the TMEM release.  The
@@ -2732,9 +2943,12 @@ class RubinPagedMQALogitsRunner:
         atom=None,
         kv_evict_first=False,
         pdl=False,
+        die_aware=False,
+        die_sm_words=(),
     ):
         """Compile kernel using fake tensors + TVM FFI. ``pdl`` (the kernel's PDL launch) adds one
-        element to the cache key; without it the key is unchanged."""
+        element to the cache key and ``die_aware`` (``call_die_aware``'s per-die build, with the
+        device's SM -> die words compiled in) two; without them the key is unchanged."""
         key = (
             compute_block_kv,
             phys_block_kv,
@@ -2752,6 +2966,8 @@ class RubinPagedMQALogitsRunner:
         )
         if pdl:
             key = key + (True,)
+        if die_aware:
+            key = key + ("die_aware", tuple(die_sm_words))
         if key in cls.kernel_cache:
             return
 
@@ -2826,22 +3042,49 @@ class RubinPagedMQALogitsRunner:
             # Only when set: kernels without the argument keep working.
             **({"kv_evict_first": True} if kv_evict_first else {}),
             **({"pdl": True} if pdl else {}),
+            **({"die_aware": True, "die_sm_words": tuple(die_sm_words)} if die_aware else {}),
         )
 
-        compiled = cute.compile(
-            kernel,
-            kv_fake,
-            q_fake,
-            w_fake,
-            logits_fake,
-            bt_fake,
-            cl_fake,
-            sm_fake,
-            cutlass.Int32(1),
-            cutlass.Int32(1),
-            fake_stream,
-            options="--enable-tvm-ffi",
-        )
+        if die_aware:
+            # One slice per die of the block table, page positions, key counts and schedule.
+            die_bt_fake = cute.runtime.make_fake_compact_tensor(
+                cutlass.Int32, (2, sym_batch, max_blocks_per_seq), stride_order=(2, 1, 0)
+            )
+            compiled = cute.compile(
+                kernel.call_die_aware,
+                kv_fake,
+                q_fake,
+                w_fake,
+                logits_fake,
+                die_bt_fake,
+                cute.runtime.make_fake_compact_tensor(
+                    cutlass.Int32, (2, sym_batch), stride_order=(1, 0)
+                ),
+                cute.runtime.make_fake_compact_tensor(
+                    cutlass.Int32, (2, cute.sym_int(), 2), stride_order=(2, 1, 0)
+                ),
+                die_bt_fake,
+                cute.runtime.make_fake_compact_tensor(cutlass.Int32, (8,), stride_order=(0,)),
+                cutlass.Int32(1),
+                cutlass.Int32(1),
+                fake_stream,
+                options="--enable-tvm-ffi",
+            )
+        else:
+            compiled = cute.compile(
+                kernel,
+                kv_fake,
+                q_fake,
+                w_fake,
+                logits_fake,
+                bt_fake,
+                cl_fake,
+                sm_fake,
+                cutlass.Int32(1),
+                cutlass.Int32(1),
+                fake_stream,
+                options="--enable-tvm-ffi",
+            )
         cls.kernel_cache[key] = compiled
         logger.debug(
             f"[compile cute_dsl fp8_paged_mqa_logits] {key}"
