@@ -215,6 +215,7 @@ def test_git_image_lookup_reads_the_tag_file_at_a_commit(
             check=True,
             capture_output=True,
             text=True,
+            timeout=60,
         ).stdout.strip()
 
     git("init", "-q")

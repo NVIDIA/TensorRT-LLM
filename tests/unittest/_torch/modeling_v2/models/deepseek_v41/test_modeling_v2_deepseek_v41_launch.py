@@ -130,5 +130,7 @@ def test_moe_a2a_worker_adds_modeling_v2_root_for_fp4_helpers():
         "assert importlib.util.find_spec('_validating') is not None; "
         "assert importlib.util.find_spec('_fp4_moe_test_utils') is not None"
     )
-    done = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=60
+    )
     assert done.returncode == 0, done.stderr

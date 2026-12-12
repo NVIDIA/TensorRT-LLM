@@ -450,6 +450,7 @@ def test_generated_bindings_not_checked_in_and_manifest_check(tmp_path: Path) ->
             capture_output=True,
             text=True,
             check=True,
+            timeout=60,
         )
         assert tracked.stdout.strip() == "", f"_generated/ must not be tracked: {tracked.stdout}"
 
@@ -532,6 +533,7 @@ def test_generator_roundtrip_and_import_isolation(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert probe.returncode == 0, f"Fresh import of generated bindings failed:\n{probe.stderr}"
 

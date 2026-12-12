@@ -14,8 +14,11 @@
 # limitations under the License.
 
 import ast
+import importlib
+import json
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -123,3 +126,44 @@ def test_every_subprocess_run_call_in_test_code_must_set_timeout() -> None:
     assert not missing_timeouts, "subprocess.run calls without timeout:\n" + "\n".join(
         missing_timeouts
     )
+
+
+@pytest.mark.parametrize("git_available", [True, False], ids=["git-sha", "git-timeout"])
+def test_benchmark_results_survive_unavailable_git_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, git_available: bool
+) -> None:
+    monkeypatch.syspath_prepend(str(_TESTS_ROOT / "microbenchmarks"))
+    benchmark = importlib.import_module("bench_block_causal_attention")
+
+    def git_metadata(
+        command: list[str], *, timeout: float, **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        assert 0 < timeout < float("inf")
+        if not git_available:
+            raise subprocess.TimeoutExpired(command, timeout)
+        return subprocess.CompletedProcess(command, 0, stdout="a" * 40)
+
+    monkeypatch.setattr(benchmark.subprocess, "run", git_metadata)
+    monkeypatch.setattr(
+        benchmark.torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(name="test-device", major=10, minor=0),
+    )
+    geometry = benchmark.Geometry(
+        num_heads=2,
+        num_kv_heads=1,
+        head_dim=8,
+        tokens_per_frame=2,
+        frames_per_chunk=1,
+        window_frames=2,
+        sink_frames=0,
+        prompt_len=0,
+        tokens_per_page=2,
+        dtype="bf16",
+    )
+    records = [{"variant": "reference", "latency_ms": 1.0}]
+    destination = tmp_path / "results.json"
+    benchmark.write_json(str(destination), SimpleNamespace(preset="test"), geometry, records)
+    result = json.loads(destination.read_text())
+    assert result["records"] == records
+    assert result["env"]["git_sha"] == ("a" * 40 if git_available else None)

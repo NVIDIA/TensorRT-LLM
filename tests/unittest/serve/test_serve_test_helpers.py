@@ -17,12 +17,14 @@
 import asyncio
 import json
 import os
+import subprocess
 import threading
 from pathlib import Path
 
 import pytest
 from fastapi import APIRouter, FastAPI
 from prometheus_client import REGISTRY
+from test_common.serve import cpu_tests
 from test_common.serve.app_factory import AggConfig, isolated_serve_env
 from test_common.serve.cpu_tests import select_entries
 from test_common.serve.fakes import (
@@ -49,7 +51,6 @@ pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 _MISSING = object()
-
 
 # ---------------------------------------------------------------------------
 # effective_routes
@@ -303,6 +304,60 @@ def test_cpu_tests_selection_keeps_node_ids(tmp_path):
         assert "unittest/serve/test_agents_md.py" in targets
         assert not any(target.startswith("unittest/serve/api/visual_gen/") for target in targets)
         assert not notes, notes
+
+
+@pytest.mark.parametrize(
+    "outcomes, expected",
+    [((0, None, 5), 124), ((7, None, 0), 7), ((0, 0, 0), 0)],
+    ids=["timeout-continues", "first-failure", "success"],
+)
+def test_serve_cpu_runner_bounds_each_entry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    outcomes: tuple[int | None, ...],
+    expected: int,
+) -> None:
+    targets = [f"unittest/serve/test_{index}.py" for index in range(3)]
+    serve_directory = tmp_path / "tests" / "unittest" / "serve"
+    serve_directory.mkdir(parents=True)
+    for target in targets:
+        (tmp_path / "tests" / target).write_text(
+            "import pytest\npytestmark = pytest.mark.cpu_only\n"
+        )
+    cpu_list = tmp_path / "l0_cpu.yml"
+    cpu_list.write_text("tests:\n" + "".join(f"  - {target}\n" for target in targets))
+    read_text = Path.read_text
+
+    def read_cpu_list(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
+        return read_text(
+            cpu_list if path == cpu_tests.CPU_LIST else path, encoding=encoding, errors=errors
+        )
+
+    monkeypatch.setattr(cpu_tests, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(Path, "read_text", read_cpu_list)
+    monkeypatch.setenv("LLM_MODELS_ROOT", str(tmp_path))
+    calls = []
+
+    def run_entry(
+        command: list[str], *, cwd: Path, env: dict[str, str], timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        index = len(calls)
+        calls.append(command)
+        assert command[-2:] == [targets[index], "-q"]
+        assert cwd == tmp_path / "tests"
+        assert env["LLM_MODELS_ROOT"] == str(tmp_path)
+        assert env["PYTHONPATH"].split(os.pathsep)[0] == str(tmp_path / "tests" / "unittest")
+        assert timeout == 3600
+        returncode = outcomes[index]
+        if returncode is None:
+            raise subprocess.TimeoutExpired(command, timeout)
+        return subprocess.CompletedProcess(command, returncode)
+
+    monkeypatch.setattr(cpu_tests.subprocess, "run", run_entry)
+    assert cpu_tests.main(["-q"]) == expected
+    assert len(calls) == len(targets)
+    assert ("timed out after 3600 seconds" in capfd.readouterr().err) == (None in outcomes)
 
 
 # ---------------------------------------------------------------------------
