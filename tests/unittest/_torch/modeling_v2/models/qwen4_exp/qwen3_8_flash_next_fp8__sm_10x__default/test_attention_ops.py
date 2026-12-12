@@ -1591,6 +1591,53 @@ def test_stable_kernels_are_the_shared_launchers(check, cell) -> None:
     check(cell)
 
 
+def test_stable_split_k_reads_past_an_empty_first_tile() -> None:
+    """A split whose first tile selects no valid token still attends its later tiles."""
+    # MV2-EXCEPTION(unit-test): regression test; a split that began on an empty tile dropped
+    # its later tokens in #23534
+    gen = torch.Generator(device=DEV).manual_seed(41)
+    rows, d = 300, 256
+    cache = torch.randn(2, 7, 2, 32, d, generator=gen, device=DEV).to(torch.float8_e4m3fn)
+    # 600 programs over an e4m3 pool split 448 columns into two splits of two 128-token tiles,
+    # and every other row leaves the second split's first tile empty.
+    selected = torch.randint(-1, 128, (rows, 448), generator=gen, device=DEV, dtype=torch.int32)
+    selected[::2, 256:384] = -1
+    args = dict(
+        q=torch.randn(rows, 24, d, generator=gen, device=DEV, dtype=torch.bfloat16),
+        k_cache=cache[0],
+        v_cache=cache[1],
+        block_table=torch.tensor([[5, 0, 3, 1], [2, 6, 4, 0]], dtype=torch.int32, device=DEV),
+        selected_tokens=selected,
+        request_indices=torch.arange(rows, dtype=torch.int32, device=DEV) % 2,
+        tokens_per_block=32,
+        softmax_scale=d**-0.5,
+    )
+    got = _stable.qsa_paged_sparse_gqa(**args)
+    assert torch.equal(_bits(got), _bits(_stable.qsa_paged_sparse_gqa.reference(**args)))
+
+
+def test_stable_causal_prefix_launch_refuses_an_output_gate() -> None:
+    """Past 512 programs query positions take the causal-prefix kernel, which reads no gate, so
+    the stable entry refuses one instead of returning ungated rows."""
+    rows, d = 300, 256
+    q = torch.randn(rows, 24, d, device=DEV, dtype=torch.bfloat16)
+    cache = torch.zeros(2, 2, 32, d, device=DEV).to(torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match="causal-prefix launch cannot fuse an output gate"):
+        _stable.qsa_paged_sparse_gqa(
+            q=q,
+            k_cache=cache,
+            v_cache=cache,
+            block_table=torch.zeros(1, 2, dtype=torch.int32, device=DEV),
+            selected_tokens=torch.full((rows, 259), -1, dtype=torch.int32, device=DEV),
+            request_indices=torch.zeros(rows, dtype=torch.int32, device=DEV),
+            tokens_per_block=32,
+            softmax_scale=d**-0.5,
+            query_positions=torch.zeros(rows, dtype=torch.int32, device=DEV),
+            compress_ratio=4,
+            output_gate=torch.randn_like(q),
+        )
+
+
 # `DecodeTarget._attention_block` at the checkpoint's shapes for one rank of a layout.
 
 PRL_DEV, PRL_BF, PRL_F8 = "cuda", torch.bfloat16, torch.float8_e4m3fn

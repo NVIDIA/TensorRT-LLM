@@ -4188,7 +4188,7 @@ class PrefillTarget:
         self._layers = _layer_views(core)
         self._stack = _stack_views(core)
         self._step: _PrefillStep | None = None
-        # `_attn_dispatch` by (rows, score-table width).
+        # `_attn_dispatch` by (rows, score-table width, pool dtype).
         self._attn_dispatch_memo: dict = {}
         self._coords_buf: torch.Tensor | None = None
         # Keyed CUDA graphs on short buckets; a key without a graph runs the eager core.
@@ -4409,12 +4409,12 @@ class PrefillTarget:
             return self._reduce_overlapped(attn_out, L.o)
         return self._block_sum(cublas_mm(attn_out, L.o))
 
-    def _attn_dispatch(self, rows: int, width: int) -> tuple:
+    def _attn_dispatch(self, rows: int, width: int, kv_dtype: torch.dtype) -> tuple:
         """The sparse context path's launch choices that depend on its row count.
 
         A `T`-row graph is bitwise the eager break only where these match the `n` rows'."""
         memo = self._attn_dispatch_memo
-        hit = memo.get((rows, width))
+        hit = memo.get((rows, width, kv_dtype))
         if hit is not None:
             return hit
         core = self.core
@@ -4422,7 +4422,7 @@ class PrefillTarget:
         q = torch.empty((rows, core.index_heads, core.index_head_dim), device="meta")
         scores = torch.empty((rows, width), device="meta")
         heads_kv = core.heads_kv
-        gqa = "pair" if rows * heads_kv > 512 else _gqa_splitk_config(rows, heads_kv, sel)
+        gqa = "pair" if rows * heads_kv > 512 else _gqa_splitk_config(rows, heads_kv, sel, kv_dtype)
         topk = torch.empty((rows, core.block_topk), dtype=torch.int32, device="meta")
         hit = (
             _scores_take_visible_split(q, True, False),
@@ -4431,7 +4431,7 @@ class PrefillTarget:
             _topk_expand_supports(scores),
             gqa,
         )
-        memo[(rows, width)] = hit
+        memo[(rows, width, kv_dtype)] = hit
         return hit
 
     def _attn_graph_key(self, proj, proj_qkv, index_scratch, attn_out, i):
@@ -4456,8 +4456,8 @@ class PrefillTarget:
             return None
         block_table = step.qsa[6]
         width = block_table.shape[1] * step.qsa[7] // core.compress_ratio
-        dispatch = self._attn_dispatch(n, width)
-        if dispatch != self._attn_dispatch(rows, width):
+        dispatch = self._attn_dispatch(n, width, kv.k.dtype)
+        if dispatch != self._attn_dispatch(rows, width, kv.k.dtype):
             return None
         pools = core._bound.pools
         return (
