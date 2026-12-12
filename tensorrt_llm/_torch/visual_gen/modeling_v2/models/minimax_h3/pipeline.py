@@ -41,6 +41,7 @@ from .components.attention_adapters import resolve_h3_attention_cls
 from .components.attention_adapters.runtime import H3AttentionRuntime
 from .components.text_encoder import encode_text_tokens
 from .components.tiled_vae import TiledAutoencoderKLMiniMaxH3
+from .components.ulysses_peer_write_attention import H3UlyssesPeerWriteExchanges
 from .components.vae import (
     _prepare_audio_vae_decoder,
     _prepare_vae_decoder,
@@ -408,6 +409,13 @@ class H3PipelineBase(BasePipeline):
 
     def post_load_weights(self) -> None:
         super().post_load_weights()
+        # Collective: every rank decides here whether its attention layers use the peer-write
+        # Ulysses exchange, once the weights are on the GPU and before the blocks are compiled.
+        # wake_up() does not repeat it: sleep needs a single rank, which has no Ulysses exchange.
+        for runtime in self._iter_attention_runtimes():
+            exchanges = runtime.find_resource(H3UlyssesPeerWriteExchanges)
+            if exchanges is not None:
+                exchanges.prepare()
         self._configure_scheduler_shifts()
         if self.vae is not None and self.device.type == "cuda":
             offloaded = (

@@ -36,7 +36,7 @@ TP       project local heads -> attention on those heads -> output projection an
 Ulysses  local tokens -> exchange Q/K/V -> attention on all tokens for local heads -> return exchange
 ```
 
-For TP, attention assigns heads and [Linear](components/linear.py) owns the projection shards and output reduction. The [Ulysses component](components/ulysses_attention.py) coordinates both exchanges around attention; its async path starts transfers as each projection becomes ready.
+For TP, attention assigns heads and [Linear](components/linear.py) owns the projection shards and output reduction. The [Ulysses component](components/ulysses_attention.py) coordinates both exchanges around attention; its async path starts transfers as each projection becomes ready. Sync Ulysses selects the [peer-write exchange](components/ulysses_peer_write_attention.py) by rule, with no option: an FA4 layer whose Ulysses group is all 2, 4 or 8 ranks of one node of SM100 GPUs stores Q/K/V and the attention output straight into its peers' receive buffers, and every other layer, group or call keeps the all-to-all exchange.
 
 ## Key verification paths
 

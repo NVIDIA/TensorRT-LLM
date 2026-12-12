@@ -175,7 +175,8 @@ def wrap_parallel_attention(
         visual_gen_mapping: Optional parallel mapping providing ``ulysses_size`` and
             ``ulysses_group``.
         async_ulysses: Whether to enable overlapped async-Ulysses all-to-all transfers.
-        runtime: Optional shared ``H3AttentionRuntime`` owning the async-Ulysses CUDA stream.
+        runtime: Optional shared ``H3AttentionRuntime`` owning the async-Ulysses CUDA stream
+            and the peer-write exchange of sync Ulysses.
     """
     if visual_gen_mapping is None or visual_gen_mapping.ulysses_size == 1:
         return inner
@@ -188,4 +189,11 @@ def wrap_parallel_attention(
         return H3UlyssesAttention(
             inner, visual_gen_mapping.ulysses_group, stream=stream, async_ulysses=True
         )
+    if runtime is not None:
+        # Imported here: the peer-write wrapper subclasses H3UlyssesAttention.
+        from .ulysses_peer_write_attention import wrap_peer_write_attention
+
+        wrapper = wrap_peer_write_attention(inner, visual_gen_mapping.ulysses_group, runtime)
+        if wrapper is not None:
+            return wrapper
     return H3UlyssesAttention(inner, visual_gen_mapping.ulysses_group)
