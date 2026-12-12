@@ -1163,6 +1163,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         helix_position_offsets: List[int],
         helix_is_inactive_rank: List[bool],
         helix_owned_new_tokens: Optional[List[int]] = None,
+        helix_global_prompt_lens: Optional[List[int]] = None,
     ) -> None:
         """
         Update helix parameters by copying into static buffers for CUDA graph compatibility.
@@ -1174,6 +1175,8 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                 tokens owned by this rank (speculative verify groups; one
                 group may straddle a page boundary onto two ranks). None on
                 the single-token path, where the boolean flag carries it.
+            helix_global_prompt_lens: Optional global prompt lengths for
+                backend-specific ledger translation; unused by TRTLLM.
         """
         if helix_position_offsets is not None and self.helix_position_offsets is not None:
             num_tokens = len(helix_position_offsets)

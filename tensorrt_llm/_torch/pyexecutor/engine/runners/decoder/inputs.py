@@ -3139,6 +3139,15 @@ class DecoderInputPreparer:
                 helix_owned_new_tokens=(
                     host.lists.helix_owned_new_tokens if helix_spec_active else None
                 ),
+                helix_global_prompt_lens=(
+                    [
+                        request.total_input_len_cp
+                        for request in host.lists.generation_requests
+                        for _ in range(request.py_beam_width)
+                    ]
+                    if attn_metadata.needs_helix_global_prompt_lens
+                    else None
+                ),
             )
 
         # Attention sizes its generation rows by the static draft ceiling

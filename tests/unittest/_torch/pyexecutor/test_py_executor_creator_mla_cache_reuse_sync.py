@@ -47,6 +47,7 @@ from tensorrt_llm.llmapi.llm_args import (
     SleepConfig,
     TorchLlmArgs,
 )
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
 
@@ -288,7 +289,7 @@ def _make_llm_args():
             calibration_layer_indices=None,
         ),
         cuda_graph_config=None,
-        parallel_config=SimpleNamespace(to_mapping=lambda: SimpleNamespace(), world_size=1),
+        parallel_config=SimpleNamespace(to_mapping=Mapping, world_size=1),
         memory_monitor_config=None,
         get_runtime_sizes=lambda: (1, 128, 128, 4),
     )

@@ -18,6 +18,7 @@ l0_dgx_b200:
       backend: pytorch
       orchestrator: mpi
   tests:
+  - unittest/_torch/attention/multi_gpu/test_mha_helix.py::test_mha_helix_compiled_attention TIMEOUT (30)
   - unittest/disaggregated/test_transfer_lifecycle_tp1_gpu.py
   - unittest/_torch/visual_gen/multi_gpu/test_checkpoint_prefetch_distributed.py TIMEOUT (15)
   # Two-rank cases include uneven/empty attention-DP batches and bounded CSA2 replay.

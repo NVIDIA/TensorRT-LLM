@@ -34,7 +34,7 @@ import torch
 from flashinfer.jit.core import check_cuda_arch
 from typing_extensions import Self
 
-from tensorrt_llm._utils import nvtx_range
+from tensorrt_llm._utils import current_cuda_stream, nvtx_range, wait_event
 from tensorrt_llm.functional import AttentionMaskType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -42,8 +42,11 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX
 
 from ...memory_buffer_utils import Buffers
 from ...metadata import KVCacheParams
+from ...pyexecutor.device_copy import CopySite
+from ...pyexecutor.device_copy import copy as copy_to_device
 from ...pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from ...utils import get_global_attrs, get_model_extra_attrs, torch_multi_arange
+from ..kernels.helix_kv_cache import append_helix_kv_cache
 from .interface import (AttentionBackend, AttentionForwardArgs,
                         AttentionInputType, AttentionMetadata,
                         CustomAttentionMask, MLAParams, PredefinedAttentionMask,
@@ -315,6 +318,11 @@ class FlashInferWrappers:
     prefill_wrapper: Optional[
         flashinfer.BatchPrefillWithPagedKVCacheWrapper] = None
     ragged_prefill_wrapper: Optional[_RaggedPrefillWrapper] = None
+    helix_lse: Optional[torch.Tensor] = field(default=None, repr=False)
+    helix_window_wrapper: Optional[
+        flashinfer.BatchPrefillWithPagedKVCacheWrapper] = None
+    helix_window_plan_event: Optional[torch.cuda.Event] = field(default=None,
+                                                                repr=False)
     # Persistent trtllm-gen decode block tables, built on the host by
     # _build_decode_block_tables().  The device buffer must keep a stable
     # address across steps so graph-captured decode kernels keep reading
@@ -356,7 +364,19 @@ class FlashInferAttentionMetadata(AttentionMetadata):
     _page_table_check_budget = _PAGE_TABLE_CHECK_REPORTS
 
     workspace_buffer: Optional[torch.Tensor] = None
-
+    helix_global_prompt_lens: Optional[list[int]] = None
+    _helix_positions_host: Optional[list[int]] = field(init=False,
+                                                       default=None,
+                                                       repr=False)
+    _helix_inactive_host: Optional[list[bool]] = field(init=False,
+                                                       default=None,
+                                                       repr=False)
+    _helix_runtime_host: Optional[torch.Tensor] = field(init=False,
+                                                        default=None,
+                                                        repr=False)
+    _helix_runtime: Optional[torch.Tensor] = field(init=False,
+                                                   default=None,
+                                                   repr=False)
     paged_kv_indptr_decode: torch.Tensor = field(init=False)
     paged_kv_indptr_prefill: torch.Tensor = field(init=False)
     _paged_kv_indices: torch.Tensor = field(init=False, repr=False)
@@ -434,6 +454,13 @@ class FlashInferAttentionMetadata(AttentionMetadata):
 
         wrappers = self._plan_params_to_wrappers[plan_params]
         return not wrappers.is_planned
+
+    def is_cuda_graph_capture_ready(self) -> bool:
+        return (super().is_cuda_graph_capture_ready()
+                and (self._draft_metadata is None
+                     or self._draft_metadata.is_cuda_graph_capture_ready())
+                and all(wrappers.is_planned
+                        for wrappers in self._plan_params_to_wrappers.values()))
 
     def get_prefill_wrapper(
         self, plan_params: PlanParams
@@ -1190,6 +1217,12 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         if kv_lens_buffer is None or self.num_generations == 0:
             return
 
+        if self._helix_runtime_host is not None and self.num_contexts == 0:
+            copy_to_device(CopySite.ATTN_KV_LENS,
+                           kv_lens_buffer[:self.num_generations],
+                           self._helix_runtime_host[2, :self.num_generations])
+            return
+
         if self._is_shared_kv_draft_view or self._is_separate_kv_draft_view:
             kv_lens_buffer[:self.num_generations].copy_(
                 self._draft_kv_runtime_lens[:self.num_generations])
@@ -1330,6 +1363,30 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         self._prepare_full_draft_page_table()
         self._update_draft_kv_lengths()
 
+    @property
+    def needs_helix_global_prompt_lens(self) -> bool:
+        return (self.mapping is not None and self.mapping.has_cp_helix()
+                and not isinstance(self.kv_cache_manager, KVCacheManagerV2))
+
+    def update_helix_param(
+        self,
+        helix_position_offsets: list[int],
+        helix_is_inactive_rank: list[bool],
+        helix_owned_new_tokens: Optional[list[int]] = None,
+        helix_global_prompt_lens: Optional[list[int]] = None,
+    ) -> None:
+        """Store global query positions and inactive rows for HELIX generation."""
+        super().update_helix_param(helix_position_offsets,
+                                   helix_is_inactive_rank,
+                                   helix_owned_new_tokens,
+                                   helix_global_prompt_lens)
+        self._helix_positions_host = list(helix_position_offsets)
+        self._helix_inactive_host = list(helix_is_inactive_rank)
+        if helix_global_prompt_lens is not None:
+            if len(helix_global_prompt_lens) != len(helix_position_offsets):
+                raise ValueError("HELIX prompt lengths must match query rows")
+            self.helix_global_prompt_lens = list(helix_global_prompt_lens)
+
     def __post_init__(self) -> None:
         if (isinstance(self.kv_cache_manager, KVCacheManagerV2)
                 and self.kv_cache_manager.enable_swa_scratch_reuse):
@@ -1413,12 +1470,24 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             cache_name="_draft_kv_runtime_lens",
             capture_graph=capture_graph,
         )
-        self._batch_indices = torch.empty((self.max_num_tokens, ),
+        if (self.mapping is not None and self.mapping.has_cp_helix()
+                and not self.enable_context_mla_with_cached_kv):
+            self._helix_runtime = self.get_empty(
+                buffers,
+                (3, self.max_num_tokens),
+                dtype=torch.int32,
+                cache_name="_helix_runtime",
+                capture_graph=capture_graph,
+            )
+            self._batch_indices = self._helix_runtime[0]
+            self._positions = self._helix_runtime[1]
+        else:
+            self._batch_indices = torch.empty((self.max_num_tokens, ),
+                                              dtype=torch.int,
+                                              device='cuda')
+            self._positions = torch.empty((self.max_num_tokens, ),
                                           dtype=torch.int,
                                           device='cuda')
-        self._positions = torch.empty((self.max_num_tokens, ),
-                                      dtype=torch.int,
-                                      device='cuda')
         self._plan_params_to_wrappers = {}
 
         # Host-side state for sync-free trtllm-gen decode plans, retained by
@@ -1781,7 +1850,8 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         Returns None when the host data (or memory for the buffer) is
         unavailable; the caller then falls back to flashinfer's own
         rebuild — itself sync-free now that the plan indptr is a host
-        tensor.
+        tensor. Such a plan remains uncached under CUDA-graph metadata:
+        warmup may retry, but capture requires the full-capacity buffer.
         """
         if plan_params.attention_mask_data is not None:
             # Masked plans are flushed every step, taking their wrappers
@@ -1865,15 +1935,22 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             # subsequent forward calls.
             if plan_params.attention_mask_data is None and plan_params.multi_item_params is None:
                 wrappers = self._plan_params_to_wrappers[plan_params]
+                if (self._helix_runtime_host is not None
+                        and wrappers.helix_window_wrapper is not None):
+                    wrappers.is_planned = False
+                    self._plan_helix_window(plan_params)
+                    continue
                 if (wrappers.fa2_plan_num_blocks is not None
                         or plan_params in refreshed_plans):
                     continue
                 wrappers.is_planned = False
                 if not defer_plan:
-                    decode = wrappers.decode_wrapper
+                    decode_wrapper = wrappers.decode_wrapper
                     self._plan_with_params(
                         plan_params,
-                        decode._backend if decode is not None else "fa2")
+                        flashinfer_backend=(decode_wrapper._backend
+                                            if decode_wrapper is not None else
+                                            "fa2"))
             else:
                 del self._plan_params_to_wrappers[plan_params]
 
@@ -1905,6 +1982,13 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             """
             return maybe_pin_memory(
                 torch.from_numpy(arr.astype(np.int32, copy=False)))
+
+        helix_generation = self._helix_runtime is not None and self.num_contexts == 0
+        if helix_generation:
+            assert self.request_ids is not None
+            if self.num_seqs != len(self.request_ids):
+                raise NotImplementedError(
+                    "FlashInfer HELIX generation supports beam width one only.")
 
         super().prepare()
         extra_attrs = get_model_extra_attrs()
@@ -1960,13 +2044,31 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         # Kept on the host: every consumer below needs host values, so a device-side computation
         # would force a sync per step. These logical block counts describe committed history, not
         # all pages that the KV manager has reserved for fixed-width speculative appends.
-        kv_lens_host = np.asarray(num_cached_tokens_per_seq,
-                                  dtype=np.int64) + self.seq_lens_kv.numpy()
+        helix_runtime_host = None
+        if helix_generation:
+            assert self.seq_lens_kv is not None
+            if (self.kv_cache_manager.max_draft_len > 0
+                    or not np.all(self.seq_lens_kv.numpy() == 1)):
+                raise NotImplementedError(
+                    "FlashInfer HELIX generation supports single-beam, non-speculative single-token queries."
+                )
+            assert self._helix_inactive_host is not None
+            cached = np.asarray(num_cached_tokens_per_seq, dtype=np.int32)
+            inactive = np.asarray(self._helix_inactive_host, dtype=np.bool_)
+            kv_lens_host = cached + ~inactive
+            helix_runtime_host = _to_int32_tensor(
+                np.stack(
+                    (np.arange(self.num_seqs), np.where(inactive, -1,
+                                                        cached), kv_lens_host)))
+        else:
+            kv_lens_host = np.asarray(
+                num_cached_tokens_per_seq,
+                dtype=np.int64) + self.seq_lens_kv.numpy()
+        self._helix_runtime_host = helix_runtime_host
         logical_num_blocks = ((kv_lens_host + self.page_size - 1) //
                               self.page_size)
         num_blocks = logical_num_blocks
-        use_full_generation_page_table = (
-            self.kv_cache_params.use_full_generation_page_table)
+        use_full_generation_page_table = self.kv_cache_params.use_full_generation_page_table
         self._uses_full_generation_page_table = use_full_generation_page_table
         if use_full_generation_page_table:
             # Generation rows need every reserved page to keep a speculative append addressable
@@ -2106,7 +2208,13 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                                                             non_blocking=True)
 
         # For cross attention, num_tokens is 0 during decode, and we don't need to update kv cache.
-        if self.num_tokens > 0:
+        if helix_runtime_host is not None:
+            copy_to_device(
+                CopySite.FLASHINFER_HELIX_RUNTIME,
+                self._helix_runtime[:, :self.num_seqs],
+                helix_runtime_host,
+            )
+        elif self.num_tokens > 0:
             if use_full_generation_page_table:
                 # The page-table indptr now describes addressable capacity. Deriving positions from
                 # it would count reserved pages as committed KV and potentially shift appends beyond
@@ -2204,7 +2312,7 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 if plan_params.attention_mask_data is not None:
                     continue
                 decode_wrapper = wrappers.decode_wrapper
-                block_tables = getattr(decode_wrapper, '_block_tables', None)
+                block_tables = wrappers.decode_block_tables
                 if block_tables is None:
                     continue
                 pool_id = plan_params.kv_pool_id
@@ -2218,7 +2326,7 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 batch_size, table_width = block_tables.shape
                 rows = min(batch_size, self.num_generations)
                 num_blocks_per_row = decode_blocks[:rows]
-                active_width = min(int(num_blocks_per_row.max()), table_width)
+                active_width = int(num_blocks_per_row.max())
                 # Include the previous live extent once when the batch or its longest sequence
                 # shrinks. The zero-filled copy below clears entries that are no longer live; the
                 # next update can shrink.
@@ -2259,12 +2367,9 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 # until profiling identifies this as a CPU bottleneck.
                 for row, num_blocks_for_row in enumerate(num_blocks_per_row):
                     num_blocks_for_row = int(num_blocks_for_row)
-                    copy_width = min(num_blocks_for_row, table_width)
-                    host_table[row, :copy_width].copy_(
+                    host_table[row, :num_blocks_for_row].copy_(
                         host_pool_indices[source_offset:source_offset +
-                                          copy_width])
-                    # Advance by the uncropped count so the next request starts at the correct
-                    # offset even if this row hit `table_width`.
+                                          num_blocks_for_row])
                     source_offset += num_blocks_for_row
                 # Keep the graph-captured device address stable and transfer only the compact
                 # rectangle prepared in pinned host memory.
@@ -2430,6 +2535,133 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         return _PageSizeOnePrefillWrapper(
             flashinfer.BatchPrefillWithPagedKVCacheWrapper(*args, **kwargs))
 
+    def _plan_helix_window(self, plan_params: PlanParams) -> PlanParams:
+        wrappers = self._plan_params_to_wrappers.setdefault(
+            plan_params, FlashInferWrappers(is_planned=False))
+        if wrappers.helix_window_plan_event is not None:
+            wait_event(wrappers.helix_window_plan_event)
+        if wrappers.helix_window_wrapper is None:
+            wrapper_kwargs: Dict[str, Any] = {}
+            if self.is_cuda_graph:
+                window_pages = (plan_params.window_left +
+                                self.page_size) // self.page_size + 1
+                page_capacity = self.max_num_requests * window_pages
+                max_row_mask_bits = window_pages * self.page_size
+                mask_capacity = self.max_num_requests * (
+                    (max_row_mask_bits + 7) // 8) + 4
+                wrapper_kwargs = dict(
+                    qo_indptr_buf=self._qo_indptr[:self.max_num_requests + 1],
+                    paged_kv_indptr_buf=torch.empty(self.max_num_requests + 1,
+                                                    dtype=torch.int32,
+                                                    device='cuda'),
+                    paged_kv_indices_buf=torch.empty(page_capacity,
+                                                     dtype=torch.int32,
+                                                     device='cuda'),
+                    paged_kv_last_page_len_buf=torch.empty(
+                        self.max_num_requests, dtype=torch.int32,
+                        device='cuda'),
+                    custom_mask_buf=torch.empty(mask_capacity,
+                                                dtype=torch.uint8,
+                                                device='cuda'),
+                    mask_indptr_buf=torch.empty(self.max_num_requests + 1,
+                                                dtype=torch.int32,
+                                                device='cuda'),
+                )
+            wrappers.helix_window_wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+                self.workspace_buffer,
+                self.kv_layout,
+                use_cuda_graph=self.is_cuda_graph,
+                backend="fa2",
+                **wrapper_kwargs,
+            )
+        local_ends = self._helix_runtime_host[2].numpy()
+        full_indptr = self._host_paged_kv_indptr_decode.numpy()
+        full_indices = self._host_pool_indices.get(
+            plan_params.kv_pool_id, self._host_paged_kv_indices).numpy()
+        page_indices = []
+        window_lens = []
+        window_blocks = []
+        masks = []
+        for sequence, (position, local_end) in enumerate(
+                zip(self._helix_positions_host, local_ends)):
+            global_start = max(0, position - plan_params.window_left)
+            prompt_len = (self.helix_global_prompt_lens[sequence] if
+                          self.helix_global_prompt_lens is not None else None)
+            local_start = self.kv_cache_manager.helix_local_prefix_len(
+                global_start, prompt_len)
+            first_page = local_start // self.page_size
+            last_page = (local_end + self.page_size - 1) // self.page_size
+            if local_start == local_end:
+                last_page = first_page
+                window_len = 0
+            else:
+                window_len = local_end - first_page * self.page_size
+            page_start = full_indptr[sequence]
+            page_indices.append(full_indices[page_start +
+                                             first_page:page_start + last_page])
+            window_lens.append(window_len)
+            window_blocks.append(last_page - first_page)
+            masks.append(np.arange(window_len) >= local_start % self.page_size)
+        host_mask = maybe_pin_memory(
+            torch.from_numpy(
+                np.concatenate([
+                    np.packbits(row_mask, bitorder="little")
+                    for row_mask in masks
+                ])))
+        last_page_lens = maybe_pin_memory(
+            torch.from_numpy(((np.asarray(window_lens) - 1) % self.page_size +
+                              1).astype(np.int32)))
+        window_indptr = maybe_pin_memory(
+            torch.from_numpy(
+                np.concatenate(
+                    ([0], np.cumsum(window_blocks))).astype(np.int32)))
+        window_indices = maybe_pin_memory(
+            torch.from_numpy(np.concatenate(page_indices)))
+        query_indptr = maybe_pin_memory(
+            torch.arange(self.num_generations + 1, dtype=torch.int32))
+        mask_indptr = maybe_pin_memory(
+            torch.from_numpy(
+                np.concatenate(
+                    ([0],
+                     np.cumsum([(len(row_mask) + 7) // 8
+                                for row_mask in masks]))).astype(np.int32)))
+        window_wrapper = wrappers.helix_window_wrapper
+        packed_mask = host_mask
+        if self.is_cuda_graph:
+            device_indices = window_wrapper._paged_kv_indices_buf[:len(
+                window_indices)]
+            device_mask = window_wrapper._custom_mask_buf[:len(host_mask)]
+            copy_to_device(CopySite.FLASHINFER_HELIX_WINDOW_INDICES,
+                           device_indices, window_indices)
+            copy_to_device(CopySite.FLASHINFER_HELIX_WINDOW_MASK, device_mask,
+                           host_mask)
+            window_indices = device_indices
+            packed_mask = device_mask
+        window_wrapper.plan(
+            query_indptr,
+            window_indptr,
+            window_indices,
+            last_page_lens,
+            plan_params.num_heads,
+            plan_params.num_kv_heads,
+            plan_params.head_dim,
+            self.page_size,
+            causal=False,
+            packed_custom_mask=packed_mask,
+            non_blocking=True,
+            sm_scale=plan_params.sm_scale,
+            q_data_type=plan_params.q_dtype,
+            kv_data_type=plan_params.kv_dtype,
+            o_data_type=plan_params.q_dtype,
+        )
+        copy_to_device(CopySite.FLASHINFER_HELIX_WINDOW_MASK_INDPTR,
+                       window_wrapper._mask_indptr_buf, mask_indptr)
+        if wrappers.helix_window_plan_event is None:
+            wrappers.helix_window_plan_event = torch.cuda.Event()
+        wrappers.helix_window_plan_event.record(current_cuda_stream())
+        wrappers.is_planned = True
+        return plan_params
+
     def _plan_with_params(self,
                           plan_params: PlanParams,
                           flashinfer_backend: str = "fa2") -> PlanParams:
@@ -2441,6 +2673,11 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 "Cannot plan() for flashinfer kernels while stream is capturing. "
                 "Make sure you run a few warmup runs before capturing the graph!"
             )
+
+        if (self._helix_runtime_host is not None
+                and plan_params.window_left is not None
+                and plan_params.window_left >= 0):
+            return self._plan_helix_window(plan_params)
 
         if self.kv_cache_manager is None:
             if plan_params.multi_item_params is None:
@@ -2572,13 +2809,14 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                     use_tensor_cores=use_tensor_cores or use_graph_tensor_cores
                     or flashinfer_backend == "trtllm-gen",
                     backend=flashinfer_backend
-                    if flashinfer_backend != "fa2" else
+                    if (flashinfer_backend != "fa2"
+                        or self._helix_runtime_host is not None) else
                     ("fa2" if torch.cuda.get_device_capability() == (
                         9, 0) else "auto"),
                 )
         decode_wrapper = wrappers.decode_wrapper
 
-        def decode_plan():
+        def decode_plan() -> bool:
             assert decode_wrapper is not None
             if (self._uses_full_generation_page_table
                     and decode_wrapper._backend != "trtllm-gen"):
@@ -2631,6 +2869,9 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 wrappers.fa2_plan_num_blocks = tuple(
                     self.num_blocks[self.num_contexts:])
             self._publish_decode_wrapper_kv_lens(decode_wrapper)
+            return (not self.is_cuda_graph
+                    or decode_wrapper._backend != "trtllm-gen"
+                    or block_tables is not None)
 
         # Must sync after append_paged_kv_cache and before plan.
         torch.cuda.current_stream().synchronize()
@@ -2639,11 +2880,12 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             prefill_plan()
 
         # Generation rows that run XQA need no decode plan.
+        decode_plan_ready = True
         if (self.num_generations > 0
                 and not self.uses_xqa_target_decode(flashinfer_backend)):
-            decode_plan()
+            decode_plan_ready = decode_plan()
 
-        wrappers.is_planned = True
+        wrappers.is_planned = decode_plan_ready
 
         return plan_params
 
@@ -2973,6 +3215,7 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
         latent_cache: Optional[torch.Tensor] = None,
         attention_input_type: AttentionInputType = AttentionInputType.mixed,
         xqa_out_scale: float = 1.0,
+        softmax_stats_tensor: Optional[torch.Tensor] = None,
         variable_window_token_starts: Optional[torch.Tensor] = None,
         variable_window_token_ends: Optional[torch.Tensor] = None,
     ) -> None:
@@ -2989,6 +3232,12 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
             if attention_mask_data is not None:
                 raise ValueError(
                     "Variable windows and dense masks are mutually exclusive")
+
+        if (metadata._helix_runtime is not None and metadata.num_contexts == 0
+                and attention_mask_data is not None):
+            raise NotImplementedError(
+                "FlashInfer HELIX generation does not support custom attention masks."
+            )
 
         # MLA dispatch
         if self.is_mla_enable:
@@ -3020,6 +3269,13 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
                 "FlashInfer MLA received an unsupported input combination: "
                 f"k is None={k is None}, v is None={v is None}, "
                 f"latent_cache is None={latent_cache is None}.")
+
+        is_helix_generation = (metadata._helix_runtime is not None
+                               and metadata.num_contexts == 0)
+        if softmax_stats_tensor is not None and not is_helix_generation:
+            raise NotImplementedError(
+                "FlashInfer returns softmax statistics only for HELIX generation."
+            )
 
         # Query
         q = q.view(-1, self.num_heads, self.head_dim)
@@ -3113,17 +3369,66 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
                 f"KV cache dtype {kv_cache.dtype} does not match k/v dtype {append_k.dtype}/{append_v.dtype}"
             )
 
-            _append_paged_kv_cache(
-                append_key=append_k,
-                append_value=append_v,
-                batch_indices=metadata.batch_indices,
-                positions=metadata.positions,
-                paged_kv_cache=kv_cache,
-                kv_indices=metadata.get_paged_kv_indices_for_layer(
-                    self.layer_idx),
-                kv_indptr=metadata.paged_kv_indptr,
-                kv_last_page_len=metadata.paged_kv_last_page_len,
-                kv_layout=metadata.kv_layout)
+            if is_helix_generation:
+                append_helix_kv_cache(
+                    append_k, append_v, kv_cache, metadata.batch_indices,
+                    metadata.positions,
+                    metadata.get_paged_kv_indices_for_layer(self.layer_idx),
+                    metadata.paged_kv_indptr, metadata.kv_layout)
+            else:
+                _append_paged_kv_cache(
+                    append_key=append_k,
+                    append_value=append_v,
+                    batch_indices=metadata.batch_indices,
+                    positions=metadata.positions,
+                    paged_kv_cache=kv_cache,
+                    kv_indices=metadata.get_paged_kv_indices_for_layer(
+                        self.layer_idx),
+                    kv_indptr=metadata.paged_kv_indptr,
+                    kv_last_page_len=metadata.paged_kv_last_page_len,
+                    kv_layout=metadata.kv_layout)
+
+        if is_helix_generation:
+            plan = metadata.plan(
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                q_dtype=q.dtype,
+                kv_dtype=kv_cache.dtype,
+                q_scaling=self.q_scaling,
+                attention_window_size=attention_window_size,
+                attention_mask_type=attention_mask_type,
+                flashinfer_backend=self.flashinfer_backend,
+            )
+            wrappers = metadata._plan_params_to_wrappers[plan]
+            if softmax_stats_tensor is not None:
+                lse = softmax_stats_tensor[..., 0]
+            else:
+                if wrappers.helix_lse is None:
+                    wrappers.helix_lse = torch.empty(
+                        (metadata.max_num_requests, self.num_heads),
+                        dtype=torch.float32,
+                        device=q.device)
+                lse = wrappers.helix_lse[:metadata.num_generations]
+            wrapper = (wrappers.helix_window_wrapper
+                       if attention_window_size is not None
+                       and attention_window_size >= 0 else
+                       wrappers.decode_wrapper)
+            wrapper.run(q,
+                        kv_cache,
+                        out=output.view(-1, self.num_heads, self.head_dim),
+                        lse=lse,
+                        return_lse=True)
+            if attention_window_size is not None and attention_window_size >= 0:
+                empty = torch.isneginf(lse)
+            else:
+                empty = (metadata._helix_runtime[2, :metadata.num_generations]
+                         == 0)[:, None].expand(-1, self.num_heads)
+                if softmax_stats_tensor is not None:
+                    lse.masked_fill_(empty, float("-inf"))
+            output.view(-1, self.num_heads,
+                        self.head_dim).masked_fill_(empty[..., None], 0)
+            return
 
         # Triton prefill fallback: trtllm-gen cannot handle custom
         # (bidirectional) attention masks for head_dim>256 layers.  Use a
@@ -3412,6 +3717,10 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
                 forward_args: Optional[AttentionForwardArgs] = None,
                 **kwargs) -> torch.Tensor:
         forward_args = merge_attention_forward_args(forward_args, kwargs)
+        if (not self.is_mla_enable and metadata._helix_runtime is not None
+                and metadata.num_contexts == 0
+                and forward_args.softmax_stats_tensor is not None):
+            forward_args.softmax_stats_is_lse = True
 
         attention_mask_data = forward_args.attention_mask_data
         latent_cache = forward_args.latent_cache
@@ -3474,6 +3783,7 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
                 attention_input_type=forward_args.attention_input_type,
                 xqa_out_scale=(xqa_out_scale
                                if xqa_out_scale is not None else 1.0),
+                softmax_stats_tensor=forward_args.softmax_stats,
                 variable_window_token_starts=forward_args.
                 variable_window_token_starts,
                 variable_window_token_ends=forward_args.

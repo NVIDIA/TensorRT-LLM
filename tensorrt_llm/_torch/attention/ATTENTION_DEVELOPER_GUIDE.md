@@ -405,6 +405,10 @@ and the packed split decision), through `TrtllmAttention`.
 Sparse metadata subtypes consume only `SparseMetadataParams`, not
 backend-owned `SparseParams`.
 
+Distributed generation warmup agrees on both batch availability and the sparse
+short/long sequence family before capture. A family that rank-local dummy
+capacity makes inconsistent is not captured on any rank.
+
 Runner-created graph metadata can carry `forward_scratch_buffers`. These buffers
 are valid within one forward and shared by one runner's CUDA graphs, not across
 runners or concurrent forwards. Warmup must register enough capacity; capture
@@ -417,7 +421,7 @@ persistent decode plans remain metadata-local.
 **`TrtllmAttentionMetadata`** is the main metadata family. It adds paged-KV
 block information, TRTLLM runtime state, chunked-prefill/speculative-decode/Helix
 state, and MLA-specific state. If a source attention needs paged KV, chunked
-prefill, FlashMLA, speculative decoding, or Helix-aware execution, the fit
+prefill, FlashMLA, speculative decoding, or TRTLLM Helix-aware execution, the fit
 question is mostly a `TrtllmAttentionMetadata` fit question. Note that on
 metadata initialized as CUDA-graph metadata, `workspace` and
 `locality_domain_workspaces` are eager-only and set to `None` (CSA2 query tiles
@@ -432,6 +436,26 @@ the fused TRTLLM path is too restrictive.
 
 **`FlashInferAttentionMetadata`** adds a planning-oriented contract with
 workspace, page-table KV metadata, and prefill/decode wrapper state.
+Its dense HELIX generation path carries rank-local KV lengths and ownership,
+with manager-owned prefix translation for sliding windows. It admits one beam,
+one query token per request, and no speculative decoding or custom generation
+masks. FlashInfer publishes compact base-2 LSE through
+`AttentionForwardArgs.softmax_stats` only when the caller supplies the
+pair-capacity `softmax_stats_tensor`. Without that buffer, the backend may
+compute LSE internally, but `softmax_stats` returns `None`. HELIX
+postprocessing selects the compact format with `softmax_stats_is_lse`
+rather than constructing synthetic max/sum pairs.
+
+HELIX window wrappers fence their preceding plan's asynchronous copies before
+reusing its pinned host schedule. A completed copy only needs an event query;
+other queued attention work does not need to finish before replanning.
+
+Captured TRTLLM-Gen decode plans require metadata-owned, full-capacity block
+tables. If allocation falls back to FlashInfer's per-plan table, warmup can
+execute but the plan remains uncached; capture cannot proceed until the
+full-capacity table is available. Non-VSWA separate-KV draft views publish
+their final reservation tables during synchronization, with attention-visible
+lengths read from device buffers during replay.
 
 **Sparse metadata** families extend the base backend metadata with
 sparse-specific runtime state (indexer buffers, routing state, side-cache
