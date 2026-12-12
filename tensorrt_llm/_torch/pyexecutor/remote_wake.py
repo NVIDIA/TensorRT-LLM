@@ -1494,7 +1494,8 @@ class RdmaDomain(_Domain):
             host's.
 
     Raises:
-        RdmaUnavailable: VERBS cannot serve this rank, or the helper cannot be
+        RdmaUnavailable: VERBS cannot serve this rank (``reason`` NIQL's, or
+            ``unavailable`` where NIQL names none), or the helper cannot be
             loaded (``reason`` ``no-helper``).
         OSError: The domain cannot be opened.
     """
@@ -1548,8 +1549,11 @@ class RdmaDomain(_Domain):
             probe = ctypes.c_void_p()
             reason = "unavailable"
             if self._lib.domain_open(ctypes.byref(options), ctypes.byref(probe)) == 0:
-                reason = self._reason(probe)
+                found = self._reason(probe)
                 self._lib.domain_close(probe)
+                # VERBS opens this time, so NIQL has no name for the first open's failure.
+                if found != "ok":
+                    reason = found
             raise RdmaUnavailable(reason)
         _check(result, "niql_remote_domain_open")
         reason = self._reason(self._handle)

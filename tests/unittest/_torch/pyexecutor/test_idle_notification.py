@@ -5820,6 +5820,44 @@ def test_rdma_domain_opens_the_port_it_names(monkeypatch) -> None:
     assert len(opened) == 4
 
 
+@pytest.mark.parametrize(
+    "probe, reason",
+    [(b"not-numa", "not-numa"), (b"ok", "unavailable"), (None, "unavailable")],
+    ids=["named", "not_again", "probe_failed"],
+)
+def test_rdma_domain_says_why_its_verbs_open_failed(monkeypatch, probe, reason) -> None:
+    """A VERBS-only open that NIQL refuses for want of a transport (ENOTSUP) is opened once more,
+    with TCP allowed, only to read NIQL's reason for VERBS, and that domain is closed. The reason
+    is NIQL's; where the reopen finds VERBS ok (the first open's failure did not recur), or the
+    reopen fails, NIQL names none: "unavailable". Fail-before ("not_again"): the reason read
+    "ok"."""
+    from tensorrt_llm._torch.pyexecutor import remote_wake
+
+    opened, closed = [], []
+
+    def domain_open(options, handle):
+        opened.append(options._obj.transports)
+        if len(opened) == 1:
+            return -errno.ENOTSUP
+        if probe is None:
+            return -errno.ENOMEM
+        handle._obj.value = 0x5EED
+        return 0
+
+    helper = SimpleNamespace(
+        domain_open=domain_open,
+        domain_info=lambda handle, info: 0,
+        reason_name=lambda code: probe,
+        domain_close=lambda handle: closed.append(handle.value),
+    )
+    monkeypatch.setattr(remote_wake, "remote_library", lambda: helper)
+    with pytest.raises(remote_wake.RdmaUnavailable) as raised:
+        remote_wake.RdmaDomain("10.0.0.5", receiver=True, device="mlx5_0")
+    assert raised.value.reason == reason
+    assert opened == [remote_wake._VERBS, remote_wake._VERBS | remote_wake._TCP]
+    assert closed == ([] if probe is None else [0x5EED])
+
+
 def test_rdma_leader_that_cannot_read_its_cards_sends_from_none(monkeypatch) -> None:
     # The leader cannot read its cards, so it cannot tell a fabric card from a storage or
     # front-end card of the same name. It opens none for RDMA, not even mlx5_0, which
