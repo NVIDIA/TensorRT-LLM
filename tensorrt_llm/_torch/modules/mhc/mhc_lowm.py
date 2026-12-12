@@ -77,6 +77,14 @@ def split_max_tokens(mega_mhc: bool = True) -> int:
     return MMA_SYNC_MAX_TOKENS if mega_mhc else _SPLIT_MAX_TOKENS
 
 
+def force_mhc_deterministic() -> bool:
+    """Return True when deterministic single-tactic mHC dispatch is enabled."""
+    return (
+        os.getenv("FORCE_DETERMINISTIC", "0") == "1"
+        or os.getenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0") == "1"
+    )
+
+
 def mhc_split_enabled(num_tokens: int, hidden_size: int, mult: int, mega_mhc: bool = True) -> bool:
     """Whether a boundary of ``num_tokens`` rows can take the split (critical + coefficient) path
     (``mega_mhc``: see :func:`split_max_tokens`); above ``LOWM_MAX_TOKENS`` rows its coefficients
@@ -85,11 +93,8 @@ def mhc_split_enabled(num_tokens: int, hidden_size: int, mult: int, mega_mhc: bo
         return False
     if mult != 4 or hidden_size % 256 or hidden_size // 8 > 1024:
         return False
-    # FORCE_DETERMINISTIC keeps every boundary size on mhc_fused_hc's pinned tactic.
-    return (
-        0 < num_tokens <= split_max_tokens(mega_mhc)
-        and os.getenv("FORCE_DETERMINISTIC", "0") != "1"
-    )
+    # Deterministic mHC keeps every boundary size on mhc_fused_hc's pinned tactic.
+    return 0 < num_tokens <= split_max_tokens(mega_mhc) and not force_mhc_deterministic()
 
 
 @functools.lru_cache(maxsize=None)

@@ -1997,6 +1997,8 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
         self._share: Optional[NodeShare] = None
         # An importer's checkpoint rows until its owner marks the table ready.
         self._share_source: Optional[Dict] = None
+        if os.environ.get("TRTLLM_ENGRAM_DISABLE_NODE_SHARE", "0") == "1":
+            share_key = None
         if share_key is not None:
             self._share_spec = (
                 f"{share_key} heads {self.num_heads} rows {self.num_embeddings} "
@@ -2199,6 +2201,11 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
         return True
 
     def _load_rows(self, weights: Dict) -> None:
+        missing = [name for name in ("weight", "scale") if name not in weights]
+        if missing:
+            raise KeyError(
+                f"Engram table requires both 'weight' and 'scale' before writing; missing {missing}"
+            )
         start, end = self.vocab_start_idx, self.vocab_end_idx
         for name, param in (("weight", self.weight), ("scale", self.scale)):
             src = weights[name]

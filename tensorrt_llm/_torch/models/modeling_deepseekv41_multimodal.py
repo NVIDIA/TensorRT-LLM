@@ -3,7 +3,7 @@
 """DeepSeek-V4.1 image encoder and text-model integration."""
 
 import copy
-from typing import Sequence
+from typing import Any, Dict, Optional, Sequence
 
 import torch
 from torch import nn
@@ -158,11 +158,34 @@ class DeepseekV41ForConditionalGeneration(MultimodalModelMixin, PreTrainedModel)
     def load_draft_weights(self, weights, weight_mapper=None) -> None:
         self.llm.load_draft_weights(weights, weight_mapper=weight_mapper)
 
+    def pre_reload_weights(self) -> None:
+        self.llm.pre_reload_weights()
+
     def post_load_weights(self) -> None:
         self.llm.post_load_weights()
 
-    def load_weights(self, weights, weight_mapper=None) -> None:
-        if self.vision is not None:
+    def load_weights(
+        self,
+        weights: Dict[str, Any],
+        weight_mapper: Optional[Any] = None,
+        allow_partial_loading: bool = False,
+    ) -> None:
+        """Load vision/aligner/separator weights and delegate language weights to ``self.llm``.
+
+        Args:
+            weights: Mapping of checkpoint keys to tensors or lazy slices.
+            weight_mapper: Optional checkpoint weight mapper (unused; preserved for hook parity).
+            allow_partial_loading: Allow updating a subset of weights in place during refit
+                without requiring absent vision or language tensors.
+        """
+        if self.vision is not None and (
+            not allow_partial_loading
+            or any(
+                key.startswith(("vision.", "aligner."))
+                or key in ("image_start", "image_end", "image_newline")
+                for key in weights
+            )
+        ):
             device = self.text_embedding_layer.weight.device
             if device.type == "meta":
                 device = torch.device("cuda", torch.cuda.current_device())
@@ -180,16 +203,43 @@ class DeepseekV41ForConditionalGeneration(MultimodalModelMixin, PreTrainedModel)
                 return value.to(device=device, dtype=dtype)
 
             for prefix, module in (("vision", self.vision), ("aligner", self.aligner)):
+                sd = module.state_dict()
+                if allow_partial_loading:
+                    unknown = sorted(
+                        key
+                        for key in weights
+                        if key.startswith(f"{prefix}.") and key[len(prefix) + 1 :] not in sd
+                    )
+                    if unknown:
+                        raise ValueError(
+                            f"Unknown DeepSeek-V4.1 {prefix} checkpoint keys: {unknown[:8]}"
+                        )
                 state = {
                     name: load_image_weight(f"{prefix}.{name}", target.shape, target.dtype)
-                    for name, target in module.state_dict().items()
+                    for name, target in sd.items()
+                    if not allow_partial_loading or f"{prefix}.{name}" in weights
                 }
-                module.load_state_dict(state, strict=True, assign=True)
+                if state:
+                    module.load_state_dict(
+                        state,
+                        strict=not allow_partial_loading,
+                        assign=not allow_partial_loading,
+                    )
             for name in ("image_start", "image_end", "image_newline"):
+                if allow_partial_loading and name not in weights:
+                    continue
                 value = load_image_weight(name, (self.embedding_dim,), self.embedding_dtype)
-                setattr(self, name, nn.Parameter(value))
+                existing = getattr(self, name, None)
+                if (
+                    allow_partial_loading
+                    and isinstance(existing, nn.Parameter)
+                    and not existing.is_meta
+                ):
+                    existing.data.copy_(value)
+                else:
+                    setattr(self, name, nn.Parameter(value))
         # Preserve lazy checkpoint metadata and consumable-weight ownership.
-        self.llm.load_weights(weights)
+        self.llm.load_weights(weights, allow_partial_loading=allow_partial_loading)
 
     def _encode_images(self, pixel_values, image_grid_hw, llm_grid_hw):
         height, width = image_grid_hw

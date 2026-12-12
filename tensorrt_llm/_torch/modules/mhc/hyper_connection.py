@@ -4,7 +4,6 @@
 # Multi-Head Hyper-Connection (mHC) module
 # Based on: "Hyper-Connections" (https://arxiv.org/abs/2409.19606)
 import functools
-import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Optional, Union
 
@@ -344,7 +343,9 @@ class mHC(nn.Module):
     def prewarm_boundary(self, max_tokens: int) -> int:
         """Compile the CuTe DSL kernels of :meth:`_single_pass_boundary` for eager boundaries of up
         to ``max_tokens`` tokens; returns how many were not compiled yet."""
-        if self._boundary_weight is None or os.getenv("FORCE_DETERMINISTIC", "0") == "1":
+        from .mhc_lowm import force_mhc_deterministic
+
+        if self._boundary_weight is None or force_mhc_deterministic():
             return 0
         kernel = _boundary_kernel(self.fn.device, self.hidden_size)
         if kernel is None:
@@ -374,8 +375,10 @@ class mHC(nn.Module):
         """
         if self._boundary_weight is None or norm_weight is None:
             return None
-        # FORCE_DETERMINISTIC keeps every boundary size on mhc_fused_hc's pinned tactic.
-        if os.getenv("FORCE_DETERMINISTIC", "0") == "1":
+        from .mhc_lowm import force_mhc_deterministic
+
+        # Deterministic mHC keeps every boundary size on mhc_fused_hc's pinned tactic.
+        if force_mhc_deterministic():
             return None
         kernel = _boundary_kernel(residual.device, self.hidden_size)
         tokens = residual.shape[0]
@@ -744,14 +747,14 @@ class mHC(nn.Module):
         - Deterministic override disabled (``FORCE_DETERMINISTIC != "1"``).
         - CUDA FP32 mixer weights ``self.fn`` (split into 3 exact BF16 parts in registers).
         """
-        from .mhc_lowm import _sm103_mhc_supported
+        from .mhc_lowm import _sm103_mhc_supported, force_mhc_deterministic
 
         return (
             _sm103_mhc_supported()
             and self.mult == 4
             and 0 < num_tokens <= 128
             and self.hidden_size in (4096, 5120, 7168)
-            and os.getenv("FORCE_DETERMINISTIC", "0") != "1"
+            and not force_mhc_deterministic()
             and self.fn.is_cuda
             and self.fn.dtype == torch.float32
         )
