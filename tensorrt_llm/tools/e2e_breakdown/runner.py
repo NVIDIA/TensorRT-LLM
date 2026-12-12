@@ -12,11 +12,14 @@ time. Every case runs untimed forwards of its own before the timed ones. Prefill
 eagerly, once with a bracket recording and once with the probes. Then the decode graphs are
 captured again with the probes, and their replays give the decode cases' breakdowns. The probes
 time every decoder layer, and the modules of a few layers of each layer kind
-(``cases.module_layers``).
+(``cases.module_layers``). The ranks start every timed forward together after a barrier: a prefill
+forward once their GPUs are idle, a decode graph's replay already queued on every rank behind a
+hold of its GPU, which the ranks release together.
 
-Every case starts from the same cache contents (seeded random bytes in every cache pool) and
-feeds seeded random token ids, so that data-dependent kernels (MoE routing, sparse attention
-selection) see varied inputs, and the tool checks that each forward ran those ids. The ranks of a
+Every case starts from the same cache contents (seeded random bytes in every cache pool, then
+seeded Gaussian DSA index keys, quantized as the indexer quantizes its keys) and feeds seeded
+random token ids, so that data-dependent kernels (MoE routing, sparse attention selection) see
+varied inputs, and the tool checks that each forward ran those ids. The ranks of a
 tensor-parallel group run the same ids. Under attention DP every rank runs the case's batch as its
 own, with ids of its own, so the experts see the tokens of all ranks as in serving. A DFlash2
 drafter maps every dummy request to its dummy slot, whose history is zero: the drafter part of a
@@ -31,14 +34,17 @@ requests accepted a pinned count, and reports the tokens per step.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import gc
 import inspect
 import os
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import torch
+from cuda.bindings import driver
 
 from tensorrt_llm._torch.autotuner import AutoTuner, autotune
 from tensorrt_llm._torch.distributed.ops import warmup_named_allreduce_topologies
@@ -66,6 +72,7 @@ from tensorrt_llm.llmapi.llm_utils import ModelLoader
 from tensorrt_llm.llmapi.mpi_session import MpiPoolSession, set_mpi_session_cpp
 from tensorrt_llm.llmapi.utils import configure_cpu_affinity
 from tensorrt_llm.logger import logger
+from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.tools.layer_wise_benchmarks.engine_runner import cache_regions, fill_random_
 
 from .cases import (
@@ -318,12 +325,167 @@ def _without_gc() -> Iterator[None]:
 
 
 def _align_ranks() -> None:
-    """Start the ranks' next forward together, once their GPUs are idle.
+    """Start the ranks' next eager forward together, once their GPUs are idle.
 
     A rank that starts a forward late times as the other ranks' wait in its first collective.
     """
     torch.cuda.synchronize()
     mpi_barrier()
+
+
+#: How long a GPU stays held before it starts its queued work anyway (``_HeldStart``).
+_HOLD_TIMEOUT_S = 10.0
+
+
+def _check_cu(error: Any, call: str) -> None:
+    if error != driver.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"{call} failed: {error!r}")
+
+
+class _HeldStart:
+    """Starts the GPUs of the ranks together on work that each rank queued while its GPU was held.
+
+    ``hold`` makes the stream wait for a word in pinned, device-mapped host memory, so the work
+    queued on it next waits too, and ``release`` writes the word. The ranks hold their GPUs, queue
+    a decode graph's replay, meet at a barrier and release their GPUs: every GPU starts the replay
+    within the barrier's exit skew, with the whole replay queued. A rank whose host launches its
+    replay later therefore delays no collective of the replay.
+
+    A call that waits for the held stream's work blocks until the GPU starts. ``timeout_s`` after
+    ``hold`` the GPU starts anyway, and ``release`` reports the expiry.
+    """
+
+    def __init__(self, stream: torch.cuda.Stream, timeout_s: float = _HOLD_TIMEOUT_S) -> None:
+        self._stream = int(stream.cuda_stream)
+        self._timeout_s = timeout_s
+        error, self._host = driver.cuMemHostAlloc(
+            4, driver.CU_MEMHOSTALLOC_PORTABLE | driver.CU_MEMHOSTALLOC_DEVICEMAP
+        )
+        _check_cu(error, "cuMemHostAlloc")
+        error, self._device = driver.cuMemHostGetDevicePointer(self._host, 0)
+        _check_cu(error, "cuMemHostGetDevicePointer")
+        self._word = ctypes.c_uint32.from_address(self._host)
+        self._word.value = 0
+        self._generation = 0
+        self._timer: Optional[threading.Timer] = None
+        self._expired = False
+
+    def hold(self) -> None:
+        """Hold the work queued on the stream next, once the device is idle, until ``release``."""
+        torch.cuda.synchronize()
+        self._generation = (self._generation + 1) & 0xFFFFFFFF
+        (error,) = driver.cuStreamWaitValue32(
+            self._stream,
+            self._device,
+            self._generation,
+            driver.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_GEQ,
+        )
+        _check_cu(error, "cuStreamWaitValue32")
+        self._expired = False
+        self._timer = threading.Timer(self._timeout_s, self._expire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _expire(self) -> None:
+        self._expired = True
+        self._word.value = self._generation
+
+    def release(self) -> bool:
+        """Start the held work; False if ``timeout_s`` had started it already."""
+        self._word.value = self._generation
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer.join()
+            self._timer = None
+        return not self._expired
+
+    def close(self) -> None:
+        if self._host:
+            (error,) = driver.cuMemFreeHost(self._host)
+            self._host = 0
+            _check_cu(error, "cuMemFreeHost")
+
+
+#: fp32(1 / 448): E4M3's largest finite value is 448.
+_INV_E4M3_MAX = torch.tensor(1.0 / 448.0, dtype=torch.float32).item()
+#: Tokens of index keys generated at a time (``_IndexKeys.fill_``), bounding its temporaries.
+_INDEX_KEY_FILL_TOKENS = 1 << 16
+
+
+def _ue8m0(x: torch.Tensor) -> torch.Tensor:
+    """Positive fp32 ``x`` rounded up to a power of two."""
+    bits = x.view(torch.int32)
+    exponent = bits & 0x7F800000
+    exponent = torch.where((bits & 0x007FFFFF) != 0, exponent + 0x00800000, exponent)
+    return exponent.view(torch.float32)
+
+
+class _IndexKeys:
+    """The DSA indexer's FP8 key cache, filled with keys as the indexer's quantizer writes them.
+
+    Each page of an index-key pool holds ``tokens_per_block`` tokens' E4M3 keys, then their FP32
+    scales, one per ``quant_block_size`` elements; a layer's pages are every
+    ``indexer_k_cache_page_scale``-th page of its pool. ``fill_`` draws every key element from
+    N(0, 1) in BF16, the dtype of the keys the indexer quantizes, and quantizes each block as the
+    indexer does: E4M3 codes with a UE8M0 scale, ``max(amax, 1e-12) / 448`` rounded up to a power
+    of two. The indexer's logits and the cost of its top-k selection follow the keys'
+    distribution: random bytes would make the FP32 scales span dozens of decades.
+    """
+
+    def __init__(self, kv_cache_manager: Any) -> None:
+        pools = getattr(kv_cache_manager, "indexer_k_cache_pool_per_layer", None) or []
+        if isinstance(pools, dict):
+            pools = list(pools.values())
+        # A layer that owns no index keys has no pool (None).
+        pools = [pool for pool in pools if pool is not None]
+        self.pages: List[torch.Tensor] = []
+        self.tokens_per_block = self.head_dim = self.block = 0
+        if not pools:
+            return
+        if getattr(kv_cache_manager, "use_fp4", False) or (
+            getattr(kv_cache_manager, "indexer_k_dtype", "fp8") != "fp8"
+        ):
+            raise ValueError("the E2E breakdown fills FP8 DSA index keys only")
+        self.tokens_per_block = int(kv_cache_manager.tokens_per_block)
+        self.head_dim = int(kv_cache_manager.index_head_dim)
+        self.block = int(kv_cache_manager.quant_block_size)
+        if self.head_dim % self.block:
+            raise ValueError(f"index head dim {self.head_dim} is not a multiple of {self.block}")
+        page_bytes = self.tokens_per_block * (self.head_dim + self.head_dim // self.block * 4)
+        page_scale = int(getattr(kv_cache_manager, "indexer_k_cache_page_scale", 1))
+        for pool in pools:
+            pages = pool.view(pool.shape[0], -1)
+            if pages.dtype != torch.uint8 or pages.shape[1] != page_bytes:
+                raise ValueError(
+                    f"an index-key pool of {pages.dtype} pages of {pages.shape[1]} elements, not "
+                    f"of {page_bytes} bytes ({self.tokens_per_block} tokens' {self.head_dim} FP8 "
+                    "keys and their scales)"
+                )
+            self.pages.append(pages[::page_scale])
+
+    def fill_(self, seed: int) -> None:
+        """Fill every page with seeded keys, quantized as the indexer quantizes them."""
+        if not self.pages:
+            return
+        generator = torch.Generator(device="cuda").manual_seed(seed)
+        tokens, groups = self.tokens_per_block, self.head_dim // self.block
+        key_bytes = tokens * self.head_dim
+        pages_per_fill = max(1, _INDEX_KEY_FILL_TOKENS // tokens)
+        for pages in self.pages:
+            for start in range(0, pages.shape[0], pages_per_fill):
+                view = pages[start : start + pages_per_fill]
+                n = view.shape[0]
+                keys = torch.randn(
+                    (n, tokens, groups, self.block),
+                    dtype=torch.bfloat16,
+                    device=view.device,
+                    generator=generator,
+                ).float()
+                amax = keys.abs().amax(dim=-1, keepdim=True).clamp_min_(1e-12)
+                scale = _ue8m0(amax * _INV_E4M3_MAX)
+                codes = (keys / scale).to(torch.float8_e4m3fn).view(torch.uint8)
+                view[:, :key_bytes].copy_(codes.view(n, key_bytes))
+                view[:, key_bytes:].copy_(scale.view(n, tokens * groups).view(torch.uint8))
 
 
 def allocator_releases() -> Dict[str, int]:
@@ -354,6 +516,11 @@ def check_no_allocator_release(case: str, before: Mapping[str, int]) -> None:
             "synchronizations; leave the activations more memory beside the KV cache (a lower "
             "kv_cache_config.free_gpu_memory_fraction)"
         )
+
+
+def _sampling_params(case: BreakdownCase) -> Optional[SamplingParams]:
+    """The sampling params of ``case``'s requests; None when they decode greedily."""
+    return SamplingParams(**dict(case.sampling)) if case.sampling else None
 
 
 def _vocab_size(model: torch.nn.Module) -> int:
@@ -403,6 +570,7 @@ class BreakdownRunner:
             "startup warmup"
         )
         self.executor = executor
+        self._held_start = _HeldStart(executor.execution_stream)
         # The decode graphs replay into this recording's timestamp slots; it outlives them.
         self._graph_recording: Optional[breakdown.Recording] = None
         assert executor.model_engine is not None and executor.resource_manager is not None
@@ -415,6 +583,7 @@ class BreakdownRunner:
         # An attention-DP rank's own requests: the seed of its token ids is its own.
         self._ids_seed = seed + (mapping.tp_rank if mapping.enable_attention_dp else 0)
         runner: Any = self.model_engine._runner
+        self._decoder = runner
         self._factory = runner._dummy_requests
         self._graphs = runner._graphs
         self._config = self._factory._config
@@ -425,20 +594,25 @@ class BreakdownRunner:
         # rank's pinned acceptance (as its worker read it) and the token counts it allows.
         self.forced_acceptance: Optional[float] = None
         self._pinned_tokens: Optional[Tuple[int, ...]] = None
-        if spec_config is not None and spec_config.spec_dec_mode.use_one_engine():
+        # One-engine speculative decoding samples the step's tokens inside the forward.
+        self._samples_in_forward = (
+            spec_config is not None and spec_config.spec_dec_mode.use_one_engine()
+        )
+        if self._samples_in_forward:
             self.forced_acceptance = forced_acceptance(os.environ)
             if self.forced_acceptance > 0:
                 self._pinned_tokens = pinned_tokens_per_step(self.forced_acceptance, self.draft_len)
         self._vocab_size = _vocab_size(self.model_engine.model)
         self._cache_regions = cache_regions(self.kv_cache_manager)
+        self._index_keys = _IndexKeys(self.kv_cache_manager)
         self._batch_stack = contextlib.ExitStack()
         self._unchecked_input_ids = False
         # The decoder layers whose modules the probed forwards probe; the others are timed whole.
         self.module_layers = module_layers(self.layer_kinds(), module_layers_per_kind)
         logger.info(
             f"E2E breakdown: {len(self._cache_regions)} cache pools, "
-            f"{sum(r.numel() for r in self._cache_regions) / (1 << 30):.2f} GiB, seeded random fill; "
-            "module probes in "
+            f"{sum(r.numel() for r in self._cache_regions) / (1 << 30):.2f} GiB, seeded random fill, "
+            f"Gaussian index keys in {len(self._index_keys.pages)} DSA layers; module probes in "
             + (
                 "every layer"
                 if self.module_layers is None
@@ -574,19 +748,25 @@ class BreakdownRunner:
     ) -> Tuple[List[Forward], List[float]]:
         """Replay ``case``'s decode graph; the segments and the tokens per step of each timed replay.
 
-        The tokens per step (``_tokens_per_step``) are those of one-engine speculative decoding,
-        and none without it.
+        The GPUs of the ranks start every replay together (``_HeldStart``). The tokens per step
+        (``_tokens_per_step``) are those of one-engine speculative decoding, and none without it.
         """
         batch, fed_ids = self._decode_batch(case)
         expected = (case.batch_size, 0, case.num_tokens(self.tokens_per_decode_step))
         try:
             forwards: List[Forward] = []
             tokens: List[float] = []
+            expired = 0
             for iteration in range(warmup + iterations):
-                _align_ranks()
-                with torch.cuda.stream(self.executor.execution_stream):
-                    recording.reset()
-                    outputs = self._forward(batch)
+                self._held_start.hold()
+                try:
+                    with torch.cuda.stream(self.executor.execution_stream):
+                        recording.reset()
+                        outputs = self._forward(batch)
+                    # Every rank has queued its replay.
+                    mpi_barrier()
+                finally:
+                    expired += not self._held_start.release()
                 replayed = recording.stamped()
                 if len(replayed) != 1:
                     raise RuntimeError(
@@ -599,6 +779,18 @@ class BreakdownRunner:
                     forwards.append(recording.segments(replayed[0]))
                     if emitted is not None:
                         tokens.append(emitted)
+            held_late = [
+                rank
+                for rank, counts in enumerate(_gather_ranks({"expired": expired}))
+                if counts["expired"]
+            ]
+            if held_late:
+                raise RuntimeError(
+                    f"case {case.name}: on ranks {held_late} a replay started when its GPU hold "
+                    f"expired ({_HOLD_TIMEOUT_S:.0f} s), not when the ranks released their GPUs "
+                    "together: the replay waited for the held GPU, or a rank reached the barrier "
+                    "that late"
+                )
             return forwards, tokens
         finally:
             self.release_batch()
@@ -678,12 +870,22 @@ class BreakdownRunner:
         fed_ids: torch.Tensor,
         check_inputs: bool,
     ) -> None:
-        """The forward ran the case's batch, and (``check_inputs``) the token ids fed to it."""
+        """The forward ran the case's batch with its sampling, and (``check_inputs``) its token ids."""
         if forward.shape != expected_shape:
             raise RuntimeError(
                 f"case {case.name}: the forward ran (requests, context requests, tokens) "
                 f"{forward.shape}, not {expected_shape}"
             )
+        if self._samples_in_forward:
+            # The step's sampling as the forward resolved it, for its graph key among others.
+            greedy = self._decoder.spec_metadata.is_all_greedy_sample
+            if greedy != (not case.sampling):
+                raise RuntimeError(
+                    f"case {case.name}: the forward's requests "
+                    + ("decoded greedily" if greedy else "sampled")
+                    + ", not as the case's requests "
+                    + (f"sample ({dict(case.sampling)})" if case.sampling else "decode greedily")
+                )
         if not check_inputs:
             return
         input_ids = recording.input_ids(forward)
@@ -735,6 +937,7 @@ class BreakdownRunner:
             use_mrope=config.use_mrope,
             max_beam_width=config.max_beam_width,
             draft_kv_cache_manager=get_draft_kv_cache_manager(config.spec_config, rm),
+            capture_sampling_params=_sampling_params(case),
             **factory._dummy_request_kwargs(rm, size),
             **add_kwargs,
         )
@@ -776,6 +979,7 @@ class BreakdownRunner:
             kv_reserve_draft_tokens=config.max_draft_loop_tokens,
             use_mrope=config.use_mrope,
             draft_kv_cache_manager=get_draft_kv_cache_manager(config.spec_config, rm),
+            capture_sampling_params=_sampling_params(case),
         )
         if requests is None:
             raise RuntimeError(
@@ -806,15 +1010,17 @@ class BreakdownRunner:
         return batch, ids[:, case.kv_len :].reshape(-1)
 
     def _fill_caches(self) -> None:
-        """Seeded random KV cache and recurrent state, on the stream of the forwards that read them.
+        """Fill every cache pool with seeded random bytes, then the DSA index keys.
 
-        The execution stream first waits for the caller's stream, on which the batch's requests
-        set up their resources.
+        The index keys are seeded keys as the indexer writes them (``_IndexKeys``). Both fills run
+        on the stream of the forwards that read the caches; it first waits for the caller's stream,
+        on which the batch's requests set up their resources.
         """
         stream = self.executor.execution_stream
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             fill_random_(self._cache_regions, self.seed)
+            self._index_keys.fill_(self.seed)
 
     def _capture_decode_graphs(self, *, bracket: bool) -> breakdown.Recording:
         """Capture the decode cases' CUDA graphs in place of any captured before.
@@ -856,6 +1062,7 @@ class BreakdownRunner:
         self.release_batch()
         self.executor.shutdown()
         self._graph_recording = None
+        self._held_start.close()
 
 
 def _case_result(

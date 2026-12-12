@@ -153,6 +153,8 @@ def _aggregate_case(
         "batch_size": case.batch_size,
         "input_len": case.input_len,
         "kv_len": case.kv_len,
+        # The requests' sampling params; none when they decode greedily.
+        "sampling": dict(case.sampling),
         "num_tokens": case.num_tokens(tokens_per_decode_step),
         "iterations": len(measured[0]["probed_forward_ms"]),
         **tokens,
@@ -234,10 +236,16 @@ def format_table(result: Mapping[str, Any], case: Optional[str] = None) -> str:
         if case is not None and name != case:
             continue
         forward = case_result["forward_ms"]
+        sampling = case_result.get("sampling")
         lines.append(
             f"{name}: {case_result['phase']}, {case_result['batch_size']} requests x "
             f"{case_result['input_len']} new tokens on {case_result['kv_len']} cached, "
-            f"{case_result['iterations']} iterations x {result['world_size']} ranks"
+            + (
+                "sampling " + ", ".join(f"{key}={value}" for key, value in sampling.items())
+                if sampling
+                else "greedy"
+            )
+            + f", {case_result['iterations']} iterations x {result['world_size']} ranks"
         )
         lines.append(f"  {'forward (unprobed)':<28}{forward:>10.3f} ms")
         lines.append(

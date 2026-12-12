@@ -25,7 +25,9 @@
 # tool checks. The 8k1k cases decode at kv_len 8704 (8192 + 1024 / 2).
 # The AgentX lengths are medians of the semianalysis_cc_traces_weka_062126 trace replay at a 1M
 # context: decode KV 220160, the KV under an 8192-token prefill chunk 96256 and under a 16384-token
-# chunk 94208, and a 2048-token turn on its 137216 cached tokens.
+# chunk 94208, and a 2048-token turn on its 137216 cached tokens. The AgentX cases sample as the
+# AgentX requests do: those set no sampling params, so the server's chat defaults apply
+# (temperature 1, top_p 1). The 8k1k cases decode greedily, as their perf-sanity requests do.
 metadata:
   model_name: kimi_k3.1_pro_mxfp4
   supported_gpus:
@@ -128,10 +130,12 @@ server_configs:
     batch_size: 1
     input_len: 16384
     kv_len: 94208
+    sampling: {temperature: 1.0, top_p: 1.0}
   - name: prefill_b1_2k_on_137216
     batch_size: 1
     input_len: 2048
     kv_len: 137216
+    sampling: {temperature: 1.0, top_p: 1.0}
 
 # TEP8 disaggregated generation server with MoE TP4 x EP2 (kimi_k31_pro_mxfp4__sm_103__tep): of
 # the AgentX con56 case (about 18 sessions on each of its three servers).
@@ -174,6 +178,7 @@ server_configs:
     batch_size: 16
     input_len: 1
     kv_len: 220160
+    sampling: {temperature: 1.0, top_p: 1.0}
 
 # TEP32 disaggregated generation server with MoE TP4 x EP8 and DFlash2 verify width 8
 # (kimi_k31_pro_mxfp4__sm_103__tep): of the AgentX con1 case.
@@ -216,6 +221,7 @@ server_configs:
     batch_size: 1
     input_len: 1
     kv_len: 220160
+    sampling: {temperature: 1.0, top_p: 1.0}
 
 # DEP16 aggregated (kimi_k31_pro_mxfp4__sm_103__dep): the 8k1k con128/con16 (8 and 1 requests per
 # rank) and AgentX con64 (4 sessions per rank) servers, with the AgentX server's max_seq_len,
@@ -272,10 +278,12 @@ server_configs:
     batch_size: 4
     input_len: 1
     kv_len: 220160
+    sampling: {temperature: 1.0, top_p: 1.0}
   - name: prefill_b1_8k_on_96256
     batch_size: 1
     input_len: 8192
     kv_len: 96256
+    sampling: {temperature: 1.0, top_p: 1.0}
 
 # DEP16 disaggregated generation server (kimi_k31_pro_mxfp4__sm_103__dep): of the 8k1k con128
 # case (8 requests per rank) and of the AgentX con540 case, whose ranks hold about 20 requests of
@@ -324,6 +332,7 @@ server_configs:
     batch_size: 16
     input_len: 1
     kv_len: 220160
+    sampling: {temperature: 1.0, top_p: 1.0}
 
 # DEP16 disaggregated generation server of the AgentX con540 case (kimi_k31_pro_mxfp4__sm_103__dep),
 # with its static expert placement (the EPLB file of its perf-sanity case, 896 slots), its draft
@@ -372,6 +381,7 @@ server_configs:
     batch_size: 19
     input_len: 1
     kv_len: 172736
+    sampling: {temperature: 1.0, top_p: 1.0}
 
 # DEP16 disaggregated context server (kimi_k31_pro_mxfp4__sm_103__dep): of the AgentX con540 case.
 - name: kimi_k31_pro_mxfp4_dep16_ctx_dflash2w5_breakdown
@@ -412,7 +422,9 @@ server_configs:
     batch_size: 1
     input_len: 8192
     kv_len: 96256
+    sampling: {temperature: 1.0, top_p: 1.0}
   - name: prefill_b1_2k_on_137216
     batch_size: 1
     input_len: 2048
     kv_len: 137216
+    sampling: {temperature: 1.0, top_p: 1.0}

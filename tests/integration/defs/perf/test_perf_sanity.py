@@ -3243,7 +3243,9 @@ class BreakdownCaseConfig:
     tool's (``tensorrt_llm/tools/e2e_breakdown/cases.py``), which checks them:
     ``batch_size`` requests of ``input_len`` new tokens on ``kv_len`` cached ones (default 0). An
     ``input_len`` of 1 is a decode step, replayed from its CUDA graph; more is a prefill chunk,
-    run eagerly. ``iterations`` optionally overrides the tool's number of timed forwards.
+    run eagerly. ``iterations`` optionally overrides the tool's number of timed forwards. The
+    requests decode greedily, or sample with ``sampling``, a mapping of temperature, top_k,
+    top_p and min_p.
     """
 
     def __init__(self, case_data: dict):
@@ -3252,6 +3254,7 @@ class BreakdownCaseConfig:
         self.batch_size = case_data["batch_size"]
         self.input_len = case_data["input_len"]
         self.kv_len = case_data.get("kv_len", 0)
+        self.sampling = dict(case_data.get("sampling") or {})
 
     def to_db_data(self) -> dict:
         return {
@@ -3260,6 +3263,10 @@ class BreakdownCaseConfig:
             "l_breakdown_batch_size": self.batch_size,
             "l_breakdown_input_len": self.input_len,
             "l_breakdown_kv_len": self.kv_len,
+            "s_breakdown_sampling": ",".join(
+                f"{key}={value}" for key, value in sorted(self.sampling.items())
+            )
+            or "greedy",
         }
 
 

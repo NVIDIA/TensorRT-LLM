@@ -13,7 +13,9 @@ import yaml
 
 _NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 _REQUIRED = ("name", "batch_size", "input_len")
-_FIELDS = _REQUIRED + ("kv_len", "iterations")
+_FIELDS = _REQUIRED + ("kv_len", "iterations", "sampling")
+#: The sampling params a case's requests can set (``BreakdownCase.sampling``).
+SAMPLING_FIELDS = ("temperature", "top_k", "top_p", "min_p")
 
 #: The environment variable that pins the draft tokens a speculative decoding step accepts.
 FORCE_ACCEPTED_TOKENS_ENV = "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS"
@@ -55,7 +57,9 @@ class BreakdownCase:
     step riding along. ``input_len > 1`` is a prefill chunk, run eagerly; with ``kv_len > 0`` it
     continues a ``kv_len``-token prefix. Every cached token is synthesized: the cache pools hold
     seeded random bytes, not the KV of an earlier forward. ``iterations`` overrides the tool's
-    timed iterations for this case.
+    timed iterations for this case. The requests decode greedily, or sample with ``sampling``,
+    (name, value) pairs of :data:`SAMPLING_FIELDS`: those of the requests whose steps the case
+    stands for, as the server resolves them.
     """
 
     name: str
@@ -63,6 +67,7 @@ class BreakdownCase:
     input_len: int
     kv_len: int = 0
     iterations: Optional[int] = None
+    sampling: Tuple[Tuple[str, float], ...] = ()
 
     @property
     def is_decode(self) -> bool:
@@ -87,6 +92,29 @@ class BreakdownCase:
         It counts the cached tokens, this step's tokens and the draft tokens of the step after.
         """
         return self.kv_len + self.input_len + tokens_per_decode_step
+
+
+def _parse_sampling(case: str, sampling: Any) -> Tuple[Tuple[str, float], ...]:
+    """A case's ``sampling``, a mapping of :data:`SAMPLING_FIELDS` to numbers, as sorted pairs."""
+    if sampling is None:
+        return ()
+    if not isinstance(sampling, Mapping) or not sampling:
+        raise ValueError(
+            f"breakdown case {case}: sampling must be a non-empty mapping of {SAMPLING_FIELDS}"
+        )
+    unknown = sorted(set(sampling) - set(SAMPLING_FIELDS))
+    if unknown:
+        raise ValueError(
+            f"breakdown case {case}: unknown sampling params {unknown}; known: {SAMPLING_FIELDS}"
+        )
+    for key, value in sampling.items():
+        kind = int if key == "top_k" else (int, float)
+        if isinstance(value, bool) or not isinstance(value, kind) or value < 0:
+            raise ValueError(
+                f"breakdown case {case}: sampling {key} must be a non-negative "
+                f"{'integer' if key == 'top_k' else 'number'}"
+            )
+    return tuple(sorted(sampling.items()))
 
 
 def parse_cases(entries: Any) -> List[BreakdownCase]:
@@ -121,6 +149,7 @@ def parse_cases(entries: Any) -> List[BreakdownCase]:
                 kv_len=integer("kv_len", 0, 0),
                 # Without one, the case runs the tool's iteration count.
                 iterations=None if entry.get("iterations") is None else integer("iterations", 1),
+                sampling=_parse_sampling(name, entry.get("sampling")),
             )
         )
     names = [case.name for case in cases]
@@ -191,10 +220,11 @@ def engine_llm_args(
     The weights come in ``load_format``; the batch and token bounds just fit the cases; the decode
     CUDA graphs are those of the decode cases' batch sizes (none without a decode case) and
     prefill runs eagerly. ``max_seq_len`` keeps the serving value, which sizes the attention
-    workspaces of the decode graphs, unless a case needs more. The cases' requests decode
-    greedily: with ``greedy_graphs_only`` (one-engine speculative decoding, which captures a graph
-    per sampling variant) only the greedy graphs are captured, unless the serving configuration
-    lists sampling variants without them.
+    workspaces of the decode graphs, unless a case needs more. With ``greedy_graphs_only``
+    (one-engine speculative decoding, which captures a graph per sampling variant) only the greedy
+    graphs are captured when every decode case decodes greedily, unless the serving configuration
+    lists sampling variants without them; when a decode case samples, the graphs are those of the
+    serving configuration's variants.
     """
     args = dict(llm_args)
     args["load_format"] = load_format
@@ -213,7 +243,12 @@ def engine_llm_args(
         graphs = dict(args.get("cuda_graph_config") or {})
         graphs.pop("max_batch_size", None)
         graphs["batch_sizes"] = decode_batch_sizes
-        if greedy_graphs_only and "greedy" in (graphs.get("sampling_variants") or ["greedy"]):
+        decode_samples = any(case.sampling for case in cases if case.is_decode)
+        if (
+            greedy_graphs_only
+            and not decode_samples
+            and "greedy" in (graphs.get("sampling_variants") or ["greedy"])
+        ):
             graphs["sampling_variants"] = ["greedy"]
         args["cuda_graph_config"] = graphs
     else:

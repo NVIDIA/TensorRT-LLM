@@ -47,8 +47,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--cases",
         required=True,
-        help="YAML or JSON list of cases: name, batch_size, input_len, and optionally kv_len "
-        "and iterations",
+        help="YAML or JSON list of cases: name, batch_size, input_len, and optionally kv_len, "
+        "iterations and sampling",
     )
     parser.add_argument(
         "--iterations", type=int, default=10, help="timed forwards per case and probe mode"
