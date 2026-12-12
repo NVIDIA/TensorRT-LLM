@@ -27,6 +27,7 @@ from tensorrt_llm.llmapi.llm_args import (
     QSASparseAttentionConfig,
     SkipSoftmaxAttentionConfig,
 )
+from tensorrt_llm.mapping import Mapping
 
 
 def _sparse_params() -> QSASparseParams:
@@ -348,7 +349,7 @@ def test_qwen4_cache_manager_uses_only_qsa_index_geometry(
     manager = _create_kv_cache_manager(
         model_engine=model_engine,
         kv_cache_manager_cls=Qwen4ExpHybridCacheManager,
-        mapping=SimpleNamespace(enable_attention_dp=False),
+        mapping=Mapping(),
         kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=True),
         tokens_per_block=128,
         max_seq_len=4096,

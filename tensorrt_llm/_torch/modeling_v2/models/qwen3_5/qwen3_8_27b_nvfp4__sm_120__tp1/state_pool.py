@@ -2,9 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Storage geometry for the target's int16 row codes and fp32 row scales."""
 
-import torch
-
-from tensorrt_llm._torch.pyexecutor.config_utils import SSMStatePoolGeometry
+Q8_STATE_ENCODING = "gdn_int16_row_codes_fp32_scales"
 
 
 def q8_state_rows(v: int, k: int) -> int:
@@ -13,10 +11,6 @@ def q8_state_rows(v: int, k: int) -> int:
     return 2 * v + (v * 4) // k
 
 
-def state_pool_geometry(v: int, k: int) -> SSMStatePoolGeometry:
-    """Declare the byte tensor consumed by the target's recurrent kernels."""
-    return SSMStatePoolGeometry(
-        layout="gdn_int16_row_codes_fp32_scales",
-        dtype=torch.int8,
-        shape=(q8_state_rows(v, k), k),
-    )
+def q8_state_shape(v: int, k: int) -> tuple[int, int]:
+    """Per-head byte dimensions consumed by the target's quantized recurrent kernels."""
+    return (q8_state_rows(v, k), k)

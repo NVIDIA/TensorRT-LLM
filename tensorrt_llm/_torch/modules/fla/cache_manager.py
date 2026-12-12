@@ -9,7 +9,7 @@ import math
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 import torch
 
@@ -26,6 +26,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     _is_disagg_context_server,
     _mamba_effective_tp_size,
     _promote_intermediate_states,
+    _resolve_base_geometry_from_source,
     _stack_state_views,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2 import (
@@ -1256,13 +1257,13 @@ def validate_gdn_layout(
 
 
 def _estimated_gdn_replay_state(
-    model_config, mapping: Mapping, **kwargs
+    model_config: ModelConfig, mapping: Mapping, **kwargs: Any
 ) -> tuple[GDNReplayState, MambaStateLayout] | None:
     """The replay state and layout a GDN manager built from these arguments declares."""
     spec_config = kwargs.get("spec_config")
     if spec_config is None or _is_disagg_context_server(kwargs.get("is_disagg", False)):
         return None
-    params, local_layers, _ = _get_local_mamba_cache_layout(
+    source, local_layers, _ = _get_local_mamba_cache_layout(
         model_config,
         mapping,
         spec_config=spec_config,
@@ -1271,25 +1272,15 @@ def _estimated_gdn_replay_state(
     )
     if not local_layers:
         return None
-    ssm_cache_dtype = params.mamba_ssm_cache_dtype or params.dtype
-    use_replay, _ = _gdn_replay_gate(spec_config, ssm_cache_dtype)
+    geometry = _resolve_base_geometry_from_source(source, mapping, conv_state_layout="q_k_v")
+    if geometry.ssm_state_encoding is not None:
+        return None
+    use_replay, _ = _gdn_replay_gate(spec_config, geometry.ssm_state_dtype)
     if not use_replay:
         return None
-    tp_size = _mamba_effective_tp_size(mapping)
-    layer_ids = tuple(range(local_layers))
-    layout = MambaStateLayout(
-        layer_mask=(True,) * local_layers,
-        pp_layers=layer_ids,
-        mamba_pp_layers=layer_ids,
-        mapping=mapping,
-        conv_state_shape=(),
-        ssm_state_shape=(params.num_heads // tp_size, params.head_dim, params.state_size),
-        conv_state_dtype=params.dtype,
-        ssm_state_dtype=ssm_cache_dtype,
-        n_groups_per_rank=params.n_groups // tp_size,
-        max_batch_size=0,
-        state_index_capacity=0,
-        slot_capacity=None,
+    layout = geometry.to_estimation_layout(
+        local_layers,
+        mapping,
         spec_config=spec_config,
         conv_state_layout="q_k_v",
     )

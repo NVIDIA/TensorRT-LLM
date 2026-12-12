@@ -64,10 +64,10 @@ from ..modules.low_m_gemm import LOW_M_GEMM_ACTIVE, prepare_low_m_gemm
 from ..moe.fused_moe.moe_load_balancer import (BaseMoeLoadBalancer,
                                                maybe_create_moe_load_balancer)
 from ..virtual_memory import RestoreMode
-from .config_utils import (SSMStatePoolGeometry, is_hybrid_linear,
-                           is_minimax_m3, is_mla, resolve_auto_ssm_cache_dtype,
-                           supports_fp4_mla_attention, uses_fp4_mla_attention,
-                           validate_kimi_kda_state_dtype)
+from .config_utils import (is_hybrid_linear, is_minimax_m3, is_mla,
+                           normalize_kda_state_cache_dtype,
+                           resolve_auto_ssm_cache_dtype,
+                           supports_fp4_mla_attention, uses_fp4_mla_attention)
 from .runtime_hooks import RuntimeHooks
 
 _KV_CACHE_MAP = {
@@ -214,30 +214,36 @@ def validate_and_set_mamba_ssm_cache_dtype(
         mamba_ssm_cache_dtype: str,
         mamba_ssm_stochastic_rounding: bool = False,
         mamba_ssm_philox_rounds: int = 10) -> None:
-    mamba_ssm_cache_dtype = effective_mamba_ssm_cache_dtype(
-        config, mamba_ssm_cache_dtype)
-    target = getattr(config, "modeling_v2_target", None)
-    declare_geometry = getattr(target, "get_ssm_state_pool_geometry", None)
-    geometry = (declare_geometry(config.pretrained_config,
-                                 mamba_ssm_cache_dtype)
-                if declare_geometry is not None else None)
-    if geometry is not None:
-        if not isinstance(geometry, SSMStatePoolGeometry):
-            raise TypeError(
-                "get_ssm_state_pool_geometry must return SSMStatePoolGeometry or None"
-            )
-        if geometry.dtype != mamba_ssm_cache_dtype:
-            raise ValueError(
-                "Target SSM state geometry dtype differs from the requested cache dtype"
-            )
-    if mamba_ssm_cache_dtype == torch.int8 and geometry is None:
+    mamba_ssm_cache_dtype = normalize_kda_state_cache_dtype(
+        config.pretrained_config,
+        effective_mamba_ssm_cache_dtype(config, mamba_ssm_cache_dtype),
+        mamba_ssm_stochastic_rounding)
+
+    from ..models.modeling_utils import get_model_config_recurrent_state_spec
+    from .kv_cache.mamba_cache_manager.common import MambaRole
+
+    quant_config = config.quant_config
+    if hasattr(quant_config, "model_copy"):
+        candidate_quant = quant_config.model_copy(
+            update={"mamba_ssm_cache_dtype": mamba_ssm_cache_dtype})
+    else:
+        import copy
+        candidate_quant = copy.copy(quant_config)
+        candidate_quant.mamba_ssm_cache_dtype = mamba_ssm_cache_dtype
+
+    spec = get_model_config_recurrent_state_spec(config,
+                                                 quant_config=candidate_quant)
+    ssm_planes = (spec.planes_for_role(MambaRole.SSM_STATE)
+                  if spec is not None else ())
+    if any(plane.dtype != mamba_ssm_cache_dtype for plane in ssm_planes):
         raise ValueError(
-            "mamba_ssm_cache_dtype='int8' requires the selected target to declare "
-            "its state-pool geometry via get_ssm_state_pool_geometry")
-    config.ssm_state_pool_geometry = geometry
-    validate_kimi_kda_state_dtype(config.pretrained_config,
-                                  mamba_ssm_cache_dtype,
-                                  mamba_ssm_stochastic_rounding)
+            "SSM state plane dtype differs from the requested cache dtype")
+    if mamba_ssm_cache_dtype == torch.int8 and (not ssm_planes or any(
+            plane.encoding is None for plane in ssm_planes)):
+        raise ValueError(
+            "mamba_ssm_cache_dtype='int8' requires the model class to "
+            "declare an encoded recurrent-state plane via "
+            "get_recurrent_state_spec or transform_recurrent_state_spec")
 
     config.quant_config.mamba_ssm_cache_dtype = mamba_ssm_cache_dtype
     config.quant_config.mamba_ssm_stochastic_rounding = mamba_ssm_stochastic_rounding
@@ -2081,17 +2087,6 @@ class ModelLoader:
                 f"{type(config.pretrained_config).__name__}: {e}. "
                 f"AllReduce pre-allocation will be skipped.")
 
-        validate_encoder_decoder_tp_scope(config)
-        validate_encoder_decoder_kv_cache_config(config,
-                                                 self.llm_args.kv_cache_config)
-        validate_and_set_kv_cache_quant(config,
-                                        self.llm_args.kv_cache_config.dtype)
-        validate_fp4_mla_config(config, self.llm_args)
-        validate_and_set_mamba_ssm_cache_dtype(
-            config, self.llm_args.kv_cache_config.mamba_ssm_cache_dtype,
-            self.llm_args.kv_cache_config.mamba_ssm_stochastic_rounding,
-            self.llm_args.kv_cache_config.mamba_ssm_philox_rounds)
-
         # Allow overriding the number of layers via environment variable
         # Note: This is kept for backward compatibility, but model_kwargs is preferred
         num_layers_override = int(os.environ.get("TLLM_OVERRIDE_LAYER_NUM",
@@ -2105,6 +2100,17 @@ class ModelLoader:
                 if hasattr(config.pretrained_config, sub_config):
                     getattr(config.pretrained_config,
                             sub_config).num_hidden_layers = num_layers_override
+
+        validate_encoder_decoder_tp_scope(config)
+        validate_encoder_decoder_kv_cache_config(config,
+                                                 self.llm_args.kv_cache_config)
+        validate_and_set_kv_cache_quant(config,
+                                        self.llm_args.kv_cache_config.dtype)
+        validate_fp4_mla_config(config, self.llm_args)
+        validate_and_set_mamba_ssm_cache_dtype(
+            config, self.llm_args.kv_cache_config.mamba_ssm_cache_dtype,
+            self.llm_args.kv_cache_config.mamba_ssm_stochastic_rounding,
+            self.llm_args.kv_cache_config.mamba_ssm_philox_rounds)
 
         # Shared-weights vanilla MTP: build extra MTP layer instances beyond
         # what the checkpoint provides (one ckpt MTP layer, multiple draft
