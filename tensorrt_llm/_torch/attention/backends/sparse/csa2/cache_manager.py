@@ -1801,13 +1801,28 @@ class CSA2CacheManager(KVCacheManagerV2):
             return np.zeros((len(specs), count), dtype=np.int64)
         pools, inverse = self._batch_pools(specs)
         rows = self._batch_rows[:count]
+        inverse = inverse.reshape(-1)
+        # The executor serializes updates to these host rows with metadata preparation.
+        # The native scan reads the page table and batch indices while the GIL is released.
+        last = host_prep.batch_last_pages(
+            base,
+            self._scratch_pools,
+            pools,
+            rows,
+            inverse,
+            width,
+            BAD_PAGE_INDEX,
+            self._batch_scratch,
+        )
+        if last is not None:
+            return last
         mapped = base[self._scratch_pools[pools][:, None], rows[None], 0, :limit] != BAD_PAGE_INDEX
         last = np.where(mapped.any(axis=-1), limit - np.argmax(mapped[..., ::-1], axis=-1), 0)
         if self._batch_scratch is not None:
             begin, end = np.moveaxis(self._batch_scratch[pools, :count], -1, 0)
             scratch = np.where((begin < end) & (begin < width), np.minimum(end, width), 0)
             last = np.maximum(last, scratch)
-        return last[inverse.reshape(-1)]
+        return last[inverse]
 
     def _batch_pools(self, specs) -> tuple:
         """The distinct pools of ``specs`` and the index of each spec's pool among them."""

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -87,7 +88,7 @@ def _ref_page_check(
         g_begin, g_counts = groups[int(g_idx)]
         for r in range(starts.size):
             for c in range(int(g_begin[r]), int(g_begin[r] + g_counts[r])):
-                if c >= limit or host[int(pool), int(batch_rows[r]), 0, c] == bad:
+                if not 0 <= c < limit or host[int(pool), int(batch_rows[r]), 0, c] == bad:
                     return False
     return True
 
@@ -126,6 +127,9 @@ def test_page_check_parity_and_boundaries() -> None:
         BAD_PAGE,
     )
     assert host_prep.page_check(*args) == int(_ref_page_check(*args)) == 1
+    # A negative compressed start must floor to page -1 even at the ratio boundary.
+    negative = (*args[:4], [-1, 64, 100], [0, 320, 100], *args[6:])
+    assert host_prep.page_check(*negative) == int(_ref_page_check(*negative)) == 0
 
     # Unmapping one page in each group must flip result to 0.
     for pool, row, col in [(0, 4, 1), (1, 1, 1), (2, 4, 0), (3, 1, 2)]:
@@ -231,6 +235,250 @@ def test_page_check_parity_and_boundaries() -> None:
             BAD_PAGE,
         )
         == 0
+    )
+
+
+@pytest.mark.parametrize(
+    "lengths,owners,use_native",
+    [((), 2, False), ((5,), 1, False), ((5,), 2, True), ((0, 5, 1, 0, 257), 2, True)],
+)
+def test_ctx_shared_tables_bitwise(
+    monkeypatch: pytest.MonkeyPatch, lengths: tuple[int, ...], owners: int, use_native: bool
+) -> None:
+    native = _require_native()
+    meta = object.__new__(CSA2TrtllmMetadata)
+    meta.kv_cache_manager = SimpleNamespace(layout=SimpleNamespace(window_size=128))
+    meta.csa2_num_context_requests = len(lengths)
+    meta.csa2_request_lengths = lengths
+    counts = [(9, (11, 16, 17, 19, 22)), (2, (99, 0, 500, 1, 21))]
+    meta._csa2_main_domain_counts = {owner: row[: len(lengths)] for owner, row in counts[:owners]}
+    direct = native.shared_tables(
+        np.asarray(lengths, dtype=np.int64),
+        np.asarray(tuple(meta._csa2_main_domain_counts.values()), dtype=np.int64),
+        128,
+    )
+    assert direct is not None
+    calls = []
+    copied_rows: list[np.ndarray] = []
+    dispatched: list[np.ndarray] = []
+
+    def copy(key: str, array: np.ndarray) -> torch.Tensor:
+        calls.append(key)
+        copied_rows.append(array)
+        return torch.from_numpy(array)
+
+    def dispatch(
+        lengths: np.ndarray, counts: np.ndarray, window: int
+    ) -> tuple[np.ndarray, int, list[int]]:
+        result = native.shared_tables(lengths, counts, window)
+        assert result is not None
+        dispatched.append(result[0])
+        return result
+
+    monkeypatch.setattr(host_prep, "_module", SimpleNamespace(shared_tables=dispatch))
+    meta._prepare_shared_tables(copy)
+    native_tables = meta._csa2_shared_tables
+    assert len(dispatched) == int(use_native)
+    assert calls == ["shared_plan:None", *(f"shared_plan:{owner}" for owner, _ in counts[:owners])]
+    if use_native:
+        assert all(np.shares_memory(row, dispatched[0]) for row in copied_rows)
+    monkeypatch.setattr(host_prep, "_module", SimpleNamespace())
+    meta._prepare_shared_tables(copy)
+    for owner, expected in meta._csa2_shared_tables.items():
+        actual = native_tables[owner]
+        assert actual[3:] == expected[3:]
+        for data, reference in zip(actual[:3], expected[:3]):
+            assert data.dtype == reference.dtype == torch.int64
+            assert torch.equal(data, reference)
+    assert native.shared_tables(np.array([I64_MAX]), np.empty((0, 1), dtype=np.int64), 2) is None
+
+
+@pytest.mark.parametrize("owner_count", [2, 16])
+def test_ctx_shared_tables_bitwise_in_mixed_batch(
+    monkeypatch: pytest.MonkeyPatch, owner_count: int
+) -> None:
+    native = _require_native()
+    manager = object.__new__(CSA2CacheManager)
+    manager.tokens_per_block = 128
+    manager.max_seq_len = 509
+    owners = tuple(range(owner_count))
+    manager.layout = SimpleNamespace(
+        window_size=128, kv_source_layer_ids=owners, compress_ratios=(1,) * owner_count
+    )
+    # The target owners share a physical pool. The final batch row is generation.
+    pages = torch.tensor([[1, -1, -1, -1], [2, 3, 4, 5], [6, 7, 8, 9]], dtype=torch.int32)
+    host = torch.full((1, 3, 2, 4), BAD_PAGE_INDEX, dtype=torch.int32)
+    host[0, :, 0] = pages
+    manager.host_kv_cache_block_offsets = host
+    manager._batch_rows = np.array([2, 0, 1], dtype=np.int32)
+    manager._scratch_pools = np.zeros(1, dtype=np.int32)
+    manager._batch_scratch = None
+    manager._batch_page_index = {(owner, CSA2CacheRole.GLOBAL): owner for owner in owners}
+    manager._batch_page_params = np.zeros((owner_count, 5), dtype=np.int32)
+    manager._batch_page_pools = {}
+    manager._batch_page_tables = pages[manager._batch_rows].repeat(owner_count, 1, 1)
+    manager._table_live = np.array([4, 1, 4], dtype=np.int64)
+
+    meta = object.__new__(CSA2TrtllmMetadata)
+    meta.kv_cache_manager = manager
+    meta.num_contexts = meta.csa2_num_context_requests = 2
+    lengths = meta.csa2_request_lengths = (5, 9, 1)
+    meta.csa2_request_query_ranges = ((0, 5), (5, 14), (14, 15))
+    meta.csa2_replay_mode = None
+    meta._check_owner_pages = lambda *_: None
+    meta._get_csa2_buffer = lambda _, shape, dtype: torch.empty(shape, dtype=dtype)
+    meta._csa2_main_domain_counts = {}
+    meta._csa2_source_geometry = {}
+    meta.csa2_global_page_tables = {}
+    meta.csa2_global_page_sizes = {}
+    meta.csa2_global_max_positions = {}
+    meta.csa2_main_write_slots = {}
+    meta._csa2_compressed_positions = {}
+    meta._csa2_compression = {}
+    meta._csa2_query_lengths = torch.tensor(lengths, dtype=torch.int32)
+    meta._csa2_query_base = torch.zeros(3, dtype=torch.int32)
+    meta._csa2_query_offsets = torch.arange(sum(lengths), dtype=torch.int32)
+    meta.csa2_token_requests = torch.arange(3).repeat_interleave(torch.tensor(lengths))
+
+    def copy(
+        _name: str, value: np.ndarray | torch.Tensor, live: np.ndarray | None = None
+    ) -> torch.Tensor:
+        return torch.as_tensor(value).clone()
+
+    starts = np.zeros(3, dtype=np.int64)
+    ends = np.asarray(lengths, dtype=np.int64)
+    scan = Mock(wraps=native.batch_last_pages)
+    monkeypatch.setattr(host_prep, "_module", SimpleNamespace(batch_last_pages=scan))
+    meta._prepare_owner_tables(copy, starts, lengths, starts, lengths, ends, ends)
+    scan.assert_called_once()
+    assert scan.call_args is not None
+    np.testing.assert_array_equal(scan.call_args.args[3], [2, 0])
+    assert scan.call_args.args[-1] is None
+    meta._resolve_owner_slots(torch.from_numpy(ends))
+    for owner in owners:
+        np.testing.assert_array_equal(meta._csa2_main_domain_counts[owner], [509, 128])
+        assert torch.equal(meta.csa2_global_page_tables[owner][-1], pages[1])
+        assert meta.csa2_main_write_slots[owner].shape == (sum(lengths),)
+        assert meta.csa2_main_write_slots[owner][-1].item() == 256
+
+    dispatched = []
+
+    def dispatch(
+        ctx_lengths: np.ndarray, counts: np.ndarray, window: int
+    ) -> tuple[np.ndarray, int, list[int]]:
+        assert ctx_lengths.tolist() == [5, 9]
+        assert counts.tolist() == [[509, 128]] * owner_count
+        result = native.shared_tables(ctx_lengths, counts, window)
+        assert result is not None
+        dispatched.append(True)
+        return result
+
+    monkeypatch.setattr(host_prep, "_module", SimpleNamespace(shared_tables=dispatch))
+    meta._prepare_shared_tables(copy)
+    assert len(dispatched) == 1
+    native_tables = meta._csa2_shared_tables
+    monkeypatch.setattr(host_prep, "_module", SimpleNamespace())
+    meta._prepare_shared_tables(copy)
+    assert native_tables.keys() == meta._csa2_shared_tables.keys()
+    for owner, expected in meta._csa2_shared_tables.items():
+        actual = native_tables[owner]
+        assert actual[3:] == expected[3:]
+        for data, reference in zip(actual[:3], expected[:3], strict=True):
+            assert data.dtype == reference.dtype == torch.int64
+            assert torch.equal(data, reference)
+
+
+@pytest.mark.parametrize("width", [0, 4, 12, 257])
+def test_ctx_batch_last_pages_bitwise(monkeypatch: pytest.MonkeyPatch, width: int) -> None:
+    native = _require_native()
+    manager = object.__new__(CSA2CacheManager)
+    columns = 256 if width == 257 else 8
+    host = torch.full((4, 4, 2, columns), BAD_PAGE_INDEX, dtype=torch.int32)
+    host[:, :, 1, :] = 0
+    host[3, 3, 0, [0, 4]] = 31
+    host[1, 1, 0, 6] = 11
+    if width == 257:
+        host[3, 3, 0, 129] = 31
+        host[1, 1, 0, 255] = 11
+    # Physical pool 2 belongs to embedded DSpark and sits between the target pools.
+    host[2, :, 0, :] = 42
+    manager.host_kv_cache_block_offsets = host
+    manager._batch_rows = np.array([3, 1, 0], dtype=np.int32)
+    manager._scratch_pools = np.array([1, 2, 3], dtype=np.int32)
+    manager._batch_scratch = np.zeros((3, 3, 2), dtype=np.int32)
+    manager._batch_scratch[0, 2] = (3, 10)
+    manager._batch_scratch[2, 1] = (4, 4)
+    specs = [(layer, CSA2CacheRole.GLOBAL) for layer in (7, 0, 3)]
+    manager._batch_page_index = {spec: i for i, spec in enumerate(specs)}
+    manager._batch_page_params = np.array(
+        [[3, 0, 0, 2, 0], [1, 0, 0, 0, 0], [3, 0, 0, 2, 0]], dtype=np.int32
+    )
+    manager._batch_page_pools = {}
+    snapshot = host.clone()
+    dispatched: list[np.ndarray] = []
+
+    def dispatch(
+        host: np.ndarray,
+        host_pool_of: np.ndarray,
+        pools: np.ndarray,
+        rows: np.ndarray,
+        inverse: np.ndarray,
+        width: int,
+        bad: int,
+        scratch: np.ndarray | None,
+    ) -> np.ndarray:
+        result = native.batch_last_pages(
+            host, host_pool_of, pools, rows, inverse, width, bad, scratch
+        )
+        assert result is not None
+        dispatched.append(result)
+        return result
+
+    monkeypatch.setattr(host_prep, "_module", SimpleNamespace(batch_last_pages=dispatch))
+    actual = manager.batch_last_pages(specs, 3, width)
+    assert manager.batch_last_pages(specs, 0, width).shape == (3, 0)
+    assert len(dispatched) == int(width > 0)
+    if width > 0:
+        assert actual is dispatched[0]
+    monkeypatch.setattr(host_prep, "_module", SimpleNamespace())
+    expected = manager.batch_last_pages(specs, 3, width)
+    assert actual.dtype == expected.dtype == np.int64
+    np.testing.assert_array_equal(actual, expected)
+    assert torch.equal(host, snapshot)
+    if width == 12:
+        np.testing.assert_array_equal(actual, [[5, 0, 0], [0, 7, 10], [5, 0, 0]])
+        strided_rows = np.repeat(manager._batch_rows, 2)[::2]
+        pools, inverse = manager._batch_pools(specs)
+        args = (
+            host.numpy(),
+            manager._scratch_pools,
+            pools,
+            strided_rows,
+            inverse.reshape(-1),
+            width,
+            BAD_PAGE_INDEX,
+            manager._batch_scratch,
+        )
+        with pytest.raises(TypeError):
+            native.batch_last_pages(*args)
+        monkeypatch.setattr(host_prep, "_module", native)
+        assert host_prep.batch_last_pages(*args) is None
+        manager._batch_rows = strided_rows
+        np.testing.assert_array_equal(manager.batch_last_pages(specs, 3, width), expected)
+    if width == 257:
+        np.testing.assert_array_equal(actual, [[130, 0, 0], [0, 256, 10], [130, 0, 0]])
+    assert (
+        native.batch_last_pages(
+            host.numpy(),
+            manager._scratch_pools,
+            np.array([0], dtype=np.int32),
+            np.array([4], dtype=np.int32),
+            np.array([0], dtype=np.int64),
+            8,
+            BAD_PAGE_INDEX,
+            None,
+        )
+        is None
     )
 
 
@@ -885,7 +1133,6 @@ def test_csa2_metadata_native_page_wiring() -> None:
     ):
         meta._prepare_owner_tables(
             _replay_copy,
-            [10, 11],
             starts,
             lengths,
             starts,
@@ -896,7 +1143,6 @@ def test_csa2_metadata_native_page_wiring() -> None:
     host[3, 2, 0, 1] = 0
     meta._prepare_owner_tables(
         _replay_copy,
-        [10, 11],
         starts,
         lengths,
         starts,
