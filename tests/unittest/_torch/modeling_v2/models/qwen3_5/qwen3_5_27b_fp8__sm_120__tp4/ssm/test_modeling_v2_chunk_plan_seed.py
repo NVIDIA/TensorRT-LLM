@@ -30,6 +30,18 @@ def test_seeded_plan_equals_computed(lens, chunk_size, device):
     assert torch.equal(seeded.cpu(), computed.cpu())
 
 
+@pytest.mark.parametrize("lens", CASES)
+@pytest.mark.parametrize("chunk_size", [16, 64])
+@pytest.mark.parametrize("device", DEVICES)
+def test_seeded_offsets_equal_computed(lens, chunk_size, device):
+    computed = fla_index.prepare_chunk_offsets(_cu(lens, device), chunk_size)
+    cu = _cu(lens, device)
+    fla_index.seed_chunk_plan(cu, list(lens))
+    seeded = fla_index.prepare_chunk_offsets(cu, chunk_size)
+    assert seeded.dtype == computed.dtype and seeded.device == computed.device
+    assert torch.equal(seeded.cpu(), computed.cpu())
+
+
 def test_seed_applies_only_to_its_tensor_and_is_replaced():
     a, b = _cu((10, 20)), _cu((10, 20))
     fla_index.seed_chunk_plan(a, [10, 20])
