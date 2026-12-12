@@ -14,6 +14,7 @@
 # limitations under the License.
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from openai_harmony import Message
@@ -128,7 +129,15 @@ async def test_store_messages_trims_unfinished_user_history(
     prefix = [_message(role, role, use_harmony) for role in prefix_roles]
     inputs = [_message("user", str(i), use_harmony) for i in range(store.conversation_capacity + 1)]
 
-    await store.store_messages("resp_1", prefix + inputs, prev_resp_id=None)
+    # Instruction prefixes make the overflow larger than one. Avoid a full
+    # history scan for each message even when several have to be evicted.
+    with patch.object(
+        store,
+        "_pop_conversation_by_conversation_id",
+        wraps=store._pop_conversation_by_conversation_id,
+    ) as pop:
+        await store.store_messages("resp_1", prefix + inputs, prev_resp_id=None)
+    pop.assert_called_once()
 
     history = await store.get_conversation_history("resp_1")
     assert history == prefix + inputs[-(store.conversation_capacity - len(prefix)) :]
