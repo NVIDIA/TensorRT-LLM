@@ -271,10 +271,15 @@ def _validate_url(url: str) -> None:
     rejection (scheme, hostname, and multicast checks still apply); see
     ``_ALLOW_PRIVATE_URLS_ENV`` above for the security tradeoff.
 
+    Backslashes are always rejected because the validator and HTTP client can
+    interpret the URL authority differently.
+
     Async fetches repeat the address check in the resolver used by their TCP
     connector, so the address admitted here cannot be replaced with an unsafe
     one before connection.
     """
+    if "\\" in url:
+        raise RuntimeError("Backslashes are not allowed in media URLs")
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
         raise RuntimeError(f"Only http and https URLs are allowed, got: {parsed.scheme!r}")
