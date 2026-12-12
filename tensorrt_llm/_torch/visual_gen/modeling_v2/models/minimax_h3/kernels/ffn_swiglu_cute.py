@@ -1195,11 +1195,6 @@ _NARROW_SLOT_ROWS = 256
 _SLOT_N_TILES = I_DIM // 128 // 2  # 56
 _MAX_ROWS_PER_NARROW_LAUNCH = (65535 // _SLOT_N_TILES) * _NARROW_SLOT_ROWS  # 299,520
 _num_sms = {}
-if _CUTE_DSL_AVAILABLE:
-    # The slot constants and launch limits above restate CONFIG: retune them with it.
-    assert CONFIG["preferred_cluster_mn"] == (_WIDE_SLOT_ROWS // _CTA_ROWS, 1)
-    assert CONFIG["cluster_shape_mn"] == (_NARROW_SLOT_ROWS // _CTA_ROWS, 1)
-    assert _SLOT_N_TILES * 128 * CONFIG["nsub"] == I_DIM
 
 
 def _waves(rows: int, slot_rows: int, num_sms: int) -> int:
@@ -1267,38 +1262,48 @@ def _ensure_aligned_contiguous(tensor: torch.Tensor) -> torch.Tensor:
 
 def _get_compiled(device: torch.device, slot_rows: int = _WIDE_SLOT_ROWS) -> Callable[..., None]:
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    key = (dev_idx, slot_rows)
-    fn = _compiled.get(key)
+    fn = _compiled.get((dev_idx, slot_rows))
     if fn is None:
+        # The slot constants and launch limits above restate CONFIG: retune them with it.
+        assert CONFIG["preferred_cluster_mn"] == (_WIDE_SLOT_ROWS // _CTA_ROWS, 1)
+        assert CONFIG["cluster_shape_mn"] == (_NARROW_SLOT_ROWS // _CTA_ROWS, 1)
+        assert _SLOT_N_TILES * 128 * CONFIG["nsub"] == I_DIM
         # 256-row slots: no preferred cluster, so a slot is one plain (2, 1) cluster.
         configs = {
             _WIDE_SLOT_ROWS: CONFIG,
             _NARROW_SLOT_ROWS: dict(CONFIG, preferred_cluster_mn=None),
         }
+        if slot_rows not in configs:
+            raise ValueError(
+                f"gate_up has no {slot_rows}-row slots; expected one of {list(configs)}"
+            )
+        # A miss compiles both slot sizes, so that no later launch on the device compiles, and
+        # keeps neither unless both compile.
+        built = {}
         with torch.cuda.device(device):
-            gemm = GateUpSwiGLU(**configs[slot_rows])
-            s_sym = cute.sym_int()
-            x_fake = cute.runtime.make_fake_tensor(
-                cutlass.BFloat16, (s_sym, K_DIM), stride=(K_DIM, 1), assumed_align=16
-            )
-            w_fake = cute.runtime.make_fake_tensor(
-                cutlass.BFloat16, (N_DIM, K_DIM), stride=(K_DIM, 1), assumed_align=16
-            )
-            o_fake = cute.runtime.make_fake_tensor(
-                cutlass.BFloat16, (s_sym, I_DIM), stride=(I_DIM, 1), assumed_align=16
-            )
-            fn = cute.compile(
-                gemm,
-                x_fake,
-                w_fake,
-                o_fake,
-                cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-                options="--enable-tvm-ffi",
-            )
-            _compiled[key] = fn
-        # A miss compiles both slot sizes, so that no later launch on the device compiles.
-        for other in configs:
-            _get_compiled(device, other)
+            for rows, config in configs.items():
+                gemm = GateUpSwiGLU(**config)
+                s_sym = cute.sym_int()
+                x_fake = cute.runtime.make_fake_tensor(
+                    cutlass.BFloat16, (s_sym, K_DIM), stride=(K_DIM, 1), assumed_align=16
+                )
+                w_fake = cute.runtime.make_fake_tensor(
+                    cutlass.BFloat16, (N_DIM, K_DIM), stride=(K_DIM, 1), assumed_align=16
+                )
+                o_fake = cute.runtime.make_fake_tensor(
+                    cutlass.BFloat16, (s_sym, I_DIM), stride=(I_DIM, 1), assumed_align=16
+                )
+                built[rows] = cute.compile(
+                    gemm,
+                    x_fake,
+                    w_fake,
+                    o_fake,
+                    cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+                    options="--enable-tvm-ffi",
+                )
+        for rows, compiled in built.items():
+            _compiled[(dev_idx, rows)] = compiled
+        fn = built[slot_rows]
     return fn
 
 

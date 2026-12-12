@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+
 import pytest
 import torch
 
@@ -70,6 +72,7 @@ class _FakeCudaTensor:
 def b200(monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
 
+    monkeypatch.setattr(fa4, "_FA4_ONE_CTA", True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
     monkeypatch.setattr(
         torch.cuda,
@@ -164,8 +167,10 @@ def test_tail_split_assembles_both_calls(monkeypatch: pytest.MonkeyPatch) -> Non
 )
 def test_tail_split_matches_reference(rows: int, valid_keys: int | None) -> None:
     device = torch.device("cuda", torch.cuda.current_device())
-    if torch.cuda.get_device_capability(device) not in ((10, 0), (10, 3)):
-        pytest.skip("the tail split applies to SM100 and SM103")
+    capability = torch.cuda.get_device_capability(device)
+    # The environment, not fa4._FA4_ONE_CTA: the split asserted below checks how that flag is read.
+    if os.environ.get("FA_DISABLE_2CTA") != "1" or capability not in ((10, 0), (10, 3)):
+        pytest.skip("the tail split applies to FA4's one-CTA forward on SM100 and SM103")
     # A quarter of the SMs as heads and four full blocks per head: the tail call splits its keys.
     heads = torch.cuda.get_device_properties(device).multi_processor_count // 4
     generator = torch.Generator(device=device).manual_seed(41)
