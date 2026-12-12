@@ -398,6 +398,15 @@ request has a positive temperature below 1e-4, so tied maxima retain their
 sampling probabilities. With only `["greedy", "temperature_only"]` captured,
 such batches run eagerly because they need the `advanced` variant.
 
+For linear EAGLE3 with two tensor-parallel ranks, set
+`TLLM_SPEC_EAGLE3_EMBEDDING_EXCHANGE=1` to send each greedy draft token's
+embedding in the same NCCL all-gather that selects the token. This applies
+between draft passes for decode-only batches of up to 32 requests when the
+draft head and input embedding use matching, unpadded vocabulary shards
+and the low-latency TP key exchange is unavailable. Both TP ranks must
+enable the setting and agree on the packet format when loading the model.
+To change the setting, restart the TP group.
+
 ## Beam search
 
 Beam search is a decoding strategy that maintains multiple candidate sequences (beams) during text generation, exploring different possible continuations to find higher quality outputs. Unlike greedy decoding or sampling, beam search considers multiple hypotheses simultaneously.
