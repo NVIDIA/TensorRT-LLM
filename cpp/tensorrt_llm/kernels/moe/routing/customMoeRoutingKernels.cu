@@ -327,7 +327,8 @@ __global__ void gate_forward_kernel(
     int const* __restrict__ tid2eid,     // [vocab_size, topK] (only used when hash=true)
     float* __restrict__ out_weights,     // [batch_size, topK]
     int* __restrict__ out_indices,       // [batch_size, topK]
-    int batch_size, float route_scale, bool const* __restrict__ image_mask, float const* __restrict__ vision_bias)
+    int batch_size, int64_t vocab_size, float route_scale, bool const* __restrict__ image_mask,
+    float const* __restrict__ vision_bias)
 {
     // Compile-time constants
     constexpr int kExpertsPerThread = nExperts / WARP_SIZE;
@@ -371,12 +372,22 @@ __global__ void gate_forward_kernel(
     if constexpr (hash)
     {
         // Hash mode: directly read from shared memory
-        int token_id = input_ids[global_warp_id];
+        // Bound token_id into [0, vocab_size) in 64-bit arithmetic so negative,
+        // out-of-range, or large token ids cannot read past tid2eid or overflow
+        // token_id * topK.
+        int64_t token_id = static_cast<int64_t>(input_ids[global_warp_id]);
+        token_id = token_id < 0 ? 0 : (token_id >= vocab_size ? vocab_size - 1 : token_id);
         int const* expert_ids = tid2eid + token_id * topK;
 
         if (lane_id < topK)
         {
             int expert_id = expert_ids[lane_id];
+            // tid2eid is loaded from the checkpoint and its entries are never
+            // validated before this point, so clamp the id into [0, nExperts)
+            // before the shared-memory lookup: an out-of-range entry (padding,
+            // a corrupt or mismatched table) must not read past smem_scores
+            // nor emit an expert id that downstream MoE kernels cannot address.
+            expert_id = expert_id < 0 ? 0 : (expert_id >= nExperts ? nExperts - 1 : expert_id);
             my_topk_index = expert_id;
             my_topk_value = my_smem[expert_id]; // Direct lookup from shared memory
         }
@@ -427,15 +438,19 @@ __global__ void gate_forward_kernel(
 // All tensors are float32
 template <int nExperts, bool hash>
 void launch_gate_forward_kernel(float* scores_in, float* bias, int* input_ids, int* tid2eid, float* out_weights,
-    int* out_indices, int batch_size, float route_scale, bool const* image_mask, float const* vision_bias,
-    cudaStream_t stream)
+    int* out_indices, int batch_size, int64_t vocab_size, float route_scale, bool const* image_mask,
+    float const* vision_bias, cudaStream_t stream)
 {
+    if constexpr (hash)
+    {
+        TLLM_CHECK_WITH_INFO(vocab_size > 0, "gate_forward requires vocab_size > 0 in hash mode");
+    }
     constexpr int warps_per_block = 4;
     constexpr int threads_per_block = warps_per_block * WARP_SIZE;
     int const blocks = (batch_size + warps_per_block - 1) / warps_per_block;
 
     gate_forward_kernel<nExperts, kTOPK, hash><<<blocks, threads_per_block, 0, stream>>>(scores_in, bias, input_ids,
-        tid2eid, out_weights, out_indices, batch_size, route_scale, image_mask, vision_bias);
+        tid2eid, out_weights, out_indices, batch_size, vocab_size, route_scale, image_mask, vision_bias);
 }
 
 void gate_forward(void* scores_in, // [batch_size, nExperts] - pre-computed from linear(x, weight)
@@ -444,8 +459,8 @@ void gate_forward(void* scores_in, // [batch_size, nExperts] - pre-computed from
     void* tid2eid,                 // nullptr if non-hash mode
     void* out_weights,             // [batch_size, topK] - pre-allocated
     void* out_indices,             // [batch_size, topK] - pre-allocated
-    int batch_size, int n_experts, float route_scale, bool is_hash, bool const* image_mask, float const* vision_bias,
-    cudaStream_t stream)
+    int batch_size, int64_t vocab_size, int n_experts, float route_scale, bool is_hash, bool const* image_mask,
+    float const* vision_bias, cudaStream_t stream)
 {
     auto* scores = static_cast<float*>(scores_in);
     auto* bias_ptr = static_cast<float*>(bias);
@@ -465,11 +480,11 @@ void gate_forward(void* scores_in, // [batch_size, nExperts] - pre-computed from
         if (is_hash)
         {
             launch_gate_forward_kernel<256, true>(scores, nullptr, input_ids_ptr, tid2eid_ptr, weights, indices,
-                batch_size, route_scale, nullptr, nullptr, stream);
+                batch_size, vocab_size, route_scale, nullptr, nullptr, stream);
         }
         else
         {
-            launch_gate_forward_kernel<256, false>(scores, bias_ptr, nullptr, nullptr, weights, indices, batch_size,
+            launch_gate_forward_kernel<256, false>(scores, bias_ptr, nullptr, nullptr, weights, indices, batch_size, 0,
                 route_scale, image_mask, vision_bias, stream);
         }
         break;
@@ -477,11 +492,11 @@ void gate_forward(void* scores_in, // [batch_size, nExperts] - pre-computed from
         if (is_hash)
         {
             launch_gate_forward_kernel<384, true>(scores, nullptr, input_ids_ptr, tid2eid_ptr, weights, indices,
-                batch_size, route_scale, nullptr, nullptr, stream);
+                batch_size, vocab_size, route_scale, nullptr, nullptr, stream);
         }
         else
         {
-            launch_gate_forward_kernel<384, false>(scores, bias_ptr, nullptr, nullptr, weights, indices, batch_size,
+            launch_gate_forward_kernel<384, false>(scores, bias_ptr, nullptr, nullptr, weights, indices, batch_size, 0,
                 route_scale, image_mask, vision_bias, stream);
         }
         break;
