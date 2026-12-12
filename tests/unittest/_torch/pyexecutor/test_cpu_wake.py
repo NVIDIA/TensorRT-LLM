@@ -305,6 +305,12 @@ def test_futex_wake_holds_the_gil_and_futex_wait_releases_it(monkeypatch) -> Non
         return call
 
     monkeypatch.setattr(cpu_wake, "_syscall", recording)
+    # The wait's own clock: its deadline from 0.0, 10 ms left when it parks, then 1 s on. So it
+    # makes one real FUTEX_WAIT, which times out, and then raises, however long this thread
+    # stalls between its reads. Only this module's reference is replaced.
+    readings = [0.0, 0.0]
+    clock = SimpleNamespace(monotonic=lambda: readings.pop(0) if readings else 1.0)
+    monkeypatch.setattr(cpu_wake, "time", clock)
     group = NodeWakeGroup.create(impl="python")
     follower = None
     try:

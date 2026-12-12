@@ -1161,13 +1161,21 @@ def test_standalone_sa_join_rejects_unreviewed_or_mismatched_state(monkeypatch, 
         _validate_progress_modes(executor)
 
 
-@pytest.mark.parametrize("batch_wait_ms", [100, 0])
-@pytest.mark.parametrize("already_queued", [False, True])
-@pytest.mark.parametrize("item_id", [1, -1, -2])
-@pytest.mark.parametrize("live_requests", [0, 1])
-def test_real_fetch_has_one_original_batch_deadline_and_parks_only_if_idle(
-    batch_wait_ms, already_queued, item_id, live_requests
-) -> None:
+def _real_fetch(
+    batch_wait_ms, already_queued, item_id, live_requests, batch=(), readings=(100.0, 100.04)
+):
+    """The leader's real fetch (``PyExecutor._fetch_and_enqueue_requests``) on a stand-in queue.
+
+    The queue holds the request ``item_id``, already queued or for the blocking get, then
+    ``batch``, which the batch wait's timed gets return before the queue is empty; ``readings``
+    are the request queue's clock readings.
+
+    Returns:
+        ``(item, events, underlying, requests, waiting, broadcaster, dist, clock)``: the request;
+        the queue's emptiness checks, gets, notices and headers, in order; the stand-in queue; the
+        request queue, its fetch wrapped; the waiting queue; the broadcaster; the world; and the
+        clock's patch.
+    """
     from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
         ExecutorRequestQueue,
         RequestQueueItem,
@@ -1195,10 +1203,14 @@ def test_real_fetch_has_one_original_batch_deadline_and_parks_only_if_idle(
     underlying.queue = [object()] if already_queued else []  # what the length snapshot reads
     underlying.get_nowait.side_effect = [item, queue.Empty]
 
+    batched = list(batch)
+
     def get(timeout=None):
         events.append(("get", timeout))
         if timeout is None:
             return item
+        if batched:
+            return batched.pop(0)
         raise queue.Empty
 
     underlying.get.side_effect = get
@@ -1237,15 +1249,27 @@ def test_real_fetch_has_one_original_batch_deadline_and_parks_only_if_idle(
         _handle_special_queue_items=lambda items: items,
     )
     _validate_progress_modes(executor)
-    # The batch wait's remaining-time read comes 40 ms after its deadline was set.
+    # By default, the batch wait's remaining-time read comes 40 ms after its deadline was set.
     with patch(
         "tensorrt_llm._torch.pyexecutor.executor_request_queue.time.monotonic",
-        side_effect=[100.0, 100.04],
+        side_effect=list(readings),
     ) as clock:
         PyExecutor._fetch_and_enqueue_requests(
             executor, waiting, total_num_live_requests=live_requests
         )
+    return item, events, underlying, requests, waiting, broadcaster, dist, clock
 
+
+@pytest.mark.parametrize("batch_wait_ms", [100, 0])
+@pytest.mark.parametrize("already_queued", [False, True])
+@pytest.mark.parametrize("item_id", [1, -1, -2])
+@pytest.mark.parametrize("live_requests", [0, 1])
+def test_real_fetch_has_one_original_batch_deadline_and_parks_only_if_idle(
+    batch_wait_ms, already_queued, item_id, live_requests
+) -> None:
+    item, events, underlying, requests, waiting, broadcaster, dist, clock = _real_fetch(
+        batch_wait_ms, already_queued, item_id, live_requests
+    )
     requests.get_from_request_queue.assert_called_once_with(
         None if live_requests == 0 else datetime.timedelta(0), wait_for_batch=True
     )
@@ -1283,6 +1307,31 @@ def test_real_fetch_has_one_original_batch_deadline_and_parks_only_if_idle(
     # The vote follows the leader's proposal to wait, and only that.
     proposed_wait = live_requests == 0 and not (already_queued and batch_wait_ms == 0)
     assert dist.allgather.call_count == int(proposed_wait)
+
+
+def test_real_fetch_keeps_its_one_batch_deadline_after_a_timed_get_returns() -> None:
+    """The idle leader's fetch of an empty queue with a 100 ms batch wait, as above, whose first
+    timed get returns a second request: the next timed get asks for what is left of the same
+    deadline, 30 ms (the clock reads 70 ms past it), not for a new batch wait, so the followers
+    park no longer than one batch wait. Both requests reach the waiting queue and the followers,
+    and the count that follows the notice is two."""
+    from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
+
+    second = RequestQueueItem(2)
+    item, events, _, _, waiting, broadcaster, _, clock = _real_fetch(
+        100, False, 1, 0, batch=[second], readings=(100.0, 100.04, 100.07)
+    )
+    timed_gets = [
+        event[1]
+        for event in events
+        if isinstance(event, tuple) and event[0] == "get" and event[1] is not None
+    ]
+    assert timed_gets == [pytest.approx(0.06), pytest.approx(0.03)]
+    # One deadline creation, then one remaining-time read per timed get.
+    assert clock.call_count == 3
+    waiting.add_requests.assert_called_once_with([item, second])
+    broadcaster._broadcast_requests.assert_called_once_with([item, second])
+    assert events[-2:] == [("notice", (0, True, None)), ("header", [2])]
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -2326,7 +2375,7 @@ def test_last_notice_reaches_a_socket_follower_before_close(monkeypatch, complet
     comm.Free.assert_not_called()
 
 
-@pytest.mark.parametrize("notice", ["noticed", "fenced", "no_notice"])
+@pytest.mark.parametrize("notice", ["noticed", "fenced", "renoticed", "no_notice"])
 @pytest.mark.parametrize("met", [True, False], ids=["met", "unmet"])
 def test_a_zeromq_follower_that_misses_teardown_ends_the_world(monkeypatch, met, notice) -> None:
     """ZeroMqQueue reports no delivery, and its close sends a queued notice only within its linger:
@@ -2338,9 +2387,12 @@ def test_a_zeromq_follower_that_misses_teardown_ends_the_world(monkeypatch, met,
     left no follower waiting for one: the missed meeting is only logged. So did a loop whose last
     notice an idle vote followed ("fenced"): each rank enters the vote's allgather only after it
     took that notice, and here a busy rank ends the vote, so the shutdown request comes in an
-    ordinary count. Fail-before: a ZeroMqQueue group never met, and its leader's loop ended as
-    completed; then a missed meeting ended the world even when no notice had gone out, or when an
-    idle vote had followed the last one."""
+    ordinary count. A notice sent after such a vote leaves a follower waiting again
+    ("renoticed": the next vote finds every rank idle, and the notice that carries the shutdown
+    request is still queued), so a missed meeting then ends the world too. Fail-before: a
+    ZeroMqQueue group never met, and its leader's loop ended as completed; then a missed meeting
+    ended the world even when no notice had gone out, or when an idle vote had followed the last
+    one."""
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm.logger import logger
 
@@ -2350,7 +2402,7 @@ def test_a_zeromq_follower_that_misses_teardown_ends_the_world(monkeypatch, met,
     delivered, _, queues, comm, executor = _held_notice_group(monkeypatch, met=met)
     notifier = IdleNotificationRuntime(comm, None)
     worker = notifier.worker(executor)
-    escalates = notice == "noticed" and not met
+    escalates = notice in ("noticed", "renoticed") and not met
     with (
         pytest.raises(runtime.IdleNotificationUndelivered, match=r"followers \[1\]")
         if escalates
@@ -2361,28 +2413,46 @@ def test_a_zeromq_follower_that_misses_teardown_ends_the_world(monkeypatch, met,
             if notice == "noticed":
                 notification.count(0, [], Mock(side_effect=[-1]), lambda: ["shutdown"])
                 assert queues[0].pending == [(0, True, 1)]
-            elif notice == "fenced":
+            elif notice in ("fenced", "renoticed"):
                 notification.count(0, [], Mock(side_effect=[-1]), lambda: ["request"])
                 # The follower takes the notice, then reaches the next vote, which a busy rank
-                # ends; the leader takes the shutdown request without waiting.
+                # ends; the leader takes what is queued without waiting: the shutdown request,
+                # or for "renoticed" an ordinary one.
                 delivered.extend(queues[0].pending)
                 queues[0].pending.clear()
                 voter = _ordinary_executor()
                 voter._idle_notification_runtime = notifier
                 voter.dist.allgather = Mock(return_value=[False, True])
+                last = ["shutdown"] if notice == "fenced" else ["request"]
                 taken = notification.count(
                     0,
                     [],
                     Mock(side_effect=[-1, 1]),
                     lambda: pytest.fail("a busy vote's leader waited for a request"),
                     vote=lambda: can_park_idle_requests(voter),
-                    take=lambda: ["shutdown"],
+                    take=lambda: last,
                 )
-                assert taken == (["shutdown"], 1)
+                assert taken == (last, 1)
                 voter.dist.allgather.assert_called_once_with(False)
+                if notice == "renoticed":
+                    # The next vote finds every rank idle, so the leader waits again: the notice
+                    # of epoch 1 carries the shutdown request and is still queued at teardown.
+                    voter.dist.allgather = Mock(return_value=[False, False])
+                    taken = notification.count(
+                        0,
+                        [],
+                        Mock(side_effect=[-1]),
+                        lambda: ["shutdown"],
+                        vote=lambda: can_park_idle_requests(voter),
+                    )
+                    assert taken == (["shutdown"], 1)
+                    assert queues[0].pending == [(1, True, 1)]
             executor._event_loop_completed = True
     assert comm.Ibarrier.call_count == 1
     comm.Free.assert_not_called()
+    if notice == "renoticed" and met:
+        # The meeting comes once the follower has both notices.
+        assert delivered[1:] == [(0, True, 1), (1, True, 1)]
     assert len(runtime._UNMET_MEETINGS) == int(not met)
     missed = [call.args[0] for call in warning.call_args_list if "reached teardown" in call.args[0]]
     assert missed == (
@@ -3796,9 +3866,11 @@ def test_node_notice_count_crosses_a_real_node_group(impl) -> None:
     try:
         received = []
         # The waiter's own bound is far past the join's, so only the publish's wake ends it in
-        # time: a missed wake leaves it waiting, and the timeout's recheck cannot pass for it.
+        # time: a missed wake leaves it waiting, and the timeout's recheck cannot pass for it. A
+        # daemon: a waiter still parked when the test fails cannot hold the process's exit.
         waiter = threading.Thread(
-            target=lambda: received.append(runtime._node_notice_decode(follower.wait(0, 60), 0))
+            target=lambda: received.append(runtime._node_notice_decode(follower.wait(0, 60), 0)),
+            daemon=True,
         )
         waiter.start()
         assert _parked_on_word(waiter, follower._address)
@@ -8756,7 +8828,8 @@ def test_the_wake_group_notifies_every_tcp_follower_and_wakes_the_node(impl) -> 
         notice = remote_wake.notice_record(6, True, 2)
         fanout.prepare([notice])
         seen = []
-        waiter = threading.Thread(target=lambda: seen.append(group.wait(0, 60.0)))
+        # A daemon: a waiter still parked when the test fails cannot hold the process's exit.
+        waiter = threading.Thread(target=lambda: seen.append(group.wait(0, 60.0)), daemon=True)
         waiter.start()
         assert _parked_on_word(waiter, group._address)
         fanout.send(notice, runtime._node_notice(6, True, 2))
@@ -9420,14 +9493,14 @@ def test_cards_in_vrfs_are_pinned_by_their_vrfs(monkeypatch) -> None:
 
 
 def test_a_pair_with_a_vrf_at_one_end_tells_niql_at_both(monkeypatch) -> None:
-    """The verdict pins with no device for the source (its card is in a VRF) and the follower's
-    card's device for the destination. The leader still tells NIQL the pair pins, with no device
-    to bind, so NIQL pins the pair at both ends rather than at the follower's alone. Fail-before:
-    the leader's end passed neither a device nor the flag."""
-    choice = _pin_choice(
-        pin=1, dst="ib_p1r1", note="pinned: the source by its VRF, the destination to ib_p1r1"
-    )
-    run = _run_pin_pair(monkeypatch, choice)
+    """The leader's card is in a VRF and the follower's is not: the verdict pins with no device for
+    the source (its VRF pins it) and the follower's card's device for the destination. The leader
+    still tells NIQL the pair pins, with no device to bind, so NIQL pins the pair at both ends
+    rather than at the follower's alone, and it screens each route as it dials it, from its card's
+    address inside the VRF. Fail-before: the leader's end passed neither a device nor the flag."""
+    egress = Mock(return_value=None)
+    choice = _pin_choice(**_LEADER_VRF_PINNED)
+    run = _run_pin_pair(monkeypatch, choice, leader_vrf="vrf_r1", egress=egress)
     assert [transport for transport, _ in run.results] == ["tcp", "tcp"]
     assert run.binds == [(1, "ib_p1r1", "127.0.0.1"), (0, "", "127.0.0.1")]
     assert run.pinned == [(1, True), (0, True)]
@@ -9435,6 +9508,7 @@ def test_a_pair_with_a_vrf_at_one_end_tells_niql_at_both(monkeypatch) -> None:
         ("debug", f"MPI idle notification TCP pin at rank 1: pinned; {choice.line}"),
         ("debug", f"MPI idle notification TCP pin for rank 1: pinned; {choice.line}"),
     ]
+    assert [(call.args, call.kwargs) for call in egress.call_args_list] == _port_screens("vrf_r1")
 
 
 def test_each_rail_pair_takes_the_leaders_card_on_that_rail(monkeypatch) -> None:
