@@ -27,11 +27,15 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pi
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.packing import (
     MINIMAX_H3_AUDIO_TAG,
+    MINIMAX_H3_KEYFRAME_NOISE_AUG,
     MINIMAX_H3_TEXT_TAG,
     MINIMAX_H3_VIDEO_TAG,
+    MiniMaxH3PackedSequence,
     align_num_frames,
     audio_latent_num_frames,
     build_packed_sequence,
+    build_reference_sequence,
+    build_row_timestep_plan,
     build_row_timesteps,
     keyframe_condition_noise,
     patchify_video_latents,
@@ -281,6 +285,205 @@ def test_build_row_timesteps_keeps_conditions_pinned() -> None:
         expanded[layout.video_indices[layout.num_condition_video_rows :]],
         torch.tensor([0.1, 0.1]),
     )
+
+
+def _small_layout(keyframe_anchors: tuple[str, ...] = ()) -> MiniMaxH3PackedSequence:
+    return build_packed_sequence(
+        text_token_tags=torch.full((3,), MINIMAX_H3_TEXT_TAG),
+        num_latent_frames=2,
+        latent_height=4,
+        latent_width=4,
+        num_audio_latents=3,
+        patch_size=(1, 2, 2),
+        keyframe_anchors=keyframe_anchors,
+    )
+
+
+def _long_t2va_layout() -> MiniMaxH3PackedSequence:
+    # 40,960 video rows: above PyTorch's intra-op parallel grain size of 32,768.
+    return build_packed_sequence(
+        text_token_tags=torch.full((16,), MINIMAX_H3_TEXT_TAG),
+        num_latent_frames=40,
+        latent_height=64,
+        latent_width=64,
+        num_audio_latents=64,
+        patch_size=(1, 2, 2),
+    )
+
+
+def _reference_layout() -> MiniMaxH3PackedSequence:
+    # Condition video rows and condition audio rows in front of the targets.
+    return build_reference_sequence(
+        torch.full((3,), MINIMAX_H3_TEXT_TAG),
+        reference_kinds=[("image", False), ("video", True), ("audio", False)],
+        visual_shapes=[(1, 4, 4), (2, 4, 4)],
+        audio_row_counts=[4, 6],
+        num_latent_frames=2,
+        latent_height=4,
+        latent_width=4,
+        num_audio_latents=3,
+        patch_size=(1, 2, 2),
+    )
+
+
+def _overlapping_layout() -> MiniMaxH3PackedSequence:
+    # Not a layout the pipeline builds: rows named by more than one index set take the
+    # time that build_row_timesteps assigns last. Three condition video rows are also
+    # target audio rows, and the first condition audio row is also a target audio row.
+    layout = _small_layout(("first",))
+    layout.audio_indices = torch.cat(
+        [layout.audio_indices, layout.video_indices[:3], layout.audio_indices[:1]]
+    )
+    layout.num_condition_audio_rows = 2
+    return layout
+
+
+def _condition_only_layout() -> MiniMaxH3PackedSequence:
+    # No row keeps the default video time.
+    layout = build_packed_sequence(
+        text_token_tags=torch.empty(0, dtype=torch.long),
+        num_latent_frames=1,
+        latent_height=4,
+        latent_width=4,
+        num_audio_latents=2,
+        patch_size=(1, 2, 2),
+    )
+    layout.num_condition_video_rows = layout.video_indices.numel()
+    return layout
+
+
+_ROW_TIMESTEP_LAYOUTS = {
+    "t2va": _small_layout,
+    "first_keyframe": lambda: _small_layout(("first",)),
+    "first_and_last_keyframes": lambda: _small_layout(("first", "last")),
+    "long_t2va": _long_t2va_layout,
+    "references": _reference_layout,
+    "overlapping_indices": _overlapping_layout,
+    "condition_only": _condition_only_layout,
+}
+
+
+def _assert_identical(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    assert actual.dtype == expected.dtype
+    assert actual.shape == expected.shape
+    assert actual.is_contiguous()
+    # Bytes, not values: -0.0 == 0.0 and NaN != NaN would hide or invent a difference.
+    assert actual.numpy().tobytes() == expected.numpy().tobytes()
+
+
+def _assert_plan_matches_per_step_reference(
+    layout: MiniMaxH3PackedSequence,
+    video_times: list[float],
+    audio_times: list[float],
+    condition_video_times: list[float],
+    condition_audio_time: float,
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    plan = build_row_timestep_plan(
+        layout, video_times, audio_times, condition_video_times, condition_audio_time
+    )
+    assert len(plan) == len(video_times)
+    for (values, indices), video_time, audio_time, condition_video_time in zip(
+        plan, video_times, audio_times, condition_video_times, strict=True
+    ):
+        expected_values, expected_indices = build_row_timesteps(
+            layout, video_time, audio_time, condition_video_time, condition_audio_time
+        )
+        _assert_identical(values, expected_values)
+        _assert_identical(indices, expected_indices)
+    return plan
+
+
+@pytest.mark.parametrize("layout_name", sorted(_ROW_TIMESTEP_LAYOUTS))
+def test_row_timestep_plan_matches_per_step_reference_on_h3_schedules(layout_name: str) -> None:
+    layout = _ROW_TIMESTEP_LAYOUTS[layout_name]()
+    video_scheduler = MiniMaxH3Scheduler(shift=MiniMaxH3Pipeline.VIDEO_SCHEDULER_SHIFT)
+    audio_scheduler = MiniMaxH3Scheduler(shift=MiniMaxH3Pipeline.AUDIO_SCHEDULER_SHIFT)
+    video_scheduler.set_timesteps(50)
+    audio_scheduler.set_timesteps(50)
+    video_times = video_scheduler.timesteps.tolist()
+    audio_times = audio_scheduler.timesteps.tolist()
+    assert len(video_times) == len(audio_times)
+
+    # The values the pipeline passes for every denoising step of a request.
+    _assert_plan_matches_per_step_reference(
+        layout,
+        video_times,
+        audio_times,
+        [max(video_time, MINIMAX_H3_KEYFRAME_NOISE_AUG) for video_time in video_times],
+        1.0,
+    )
+
+
+# All four row classes, and rows that more than one index set names.
+@pytest.mark.parametrize("layout_name", ["references", "overlapping_indices"])
+@pytest.mark.parametrize(
+    ("video_times", "audio_times", "condition_video_times", "condition_audio_time"),
+    [
+        pytest.param([0.0, 0.5], [0.0, 0.5], [0.999, 0.999], 1.0, id="video_equals_audio"),
+        pytest.param([0.9995, 1.0], [0.5, 1.0], [0.9995, 1.0], 1.0, id="conditions_caught_up"),
+        pytest.param(
+            [0.1, 0.1 + 1e-10], [0.1 + 1e-10, 0.1], [0.999, 0.999], 1.0, id="equal_after_rounding"
+        ),
+        pytest.param([0.9, -0.3], [0.2, -0.7], [0.5, -0.1], 0.0, id="unordered_and_negative"),
+        pytest.param([0.0, -0.0], [-0.0, 0.0], [0.5, -0.0], 0.0, id="zeros_of_both_signs"),
+        pytest.param([1e-50], [-1e-50], [0.5], 1.0, id="rounds_to_zeros_of_both_signs"),
+        pytest.param(
+            [float("nan"), float("inf")],
+            [0.5, float("-inf")],
+            [float("nan"), 0.5],
+            1.0,
+            id="not_finite",
+        ),
+        pytest.param([0, 1], [1, 0], [1, 1], 1, id="integers"),
+    ],
+)
+def test_row_timestep_plan_matches_per_step_reference_on_irregular_values(
+    layout_name: str,
+    video_times: list[float],
+    audio_times: list[float],
+    condition_video_times: list[float],
+    condition_audio_time: float,
+) -> None:
+    _assert_plan_matches_per_step_reference(
+        _ROW_TIMESTEP_LAYOUTS[layout_name](),
+        video_times,
+        audio_times,
+        condition_video_times,
+        condition_audio_time,
+    )
+
+
+def test_row_timestep_plan_shares_indices_between_steps_that_sort_alike() -> None:
+    layout = _long_t2va_layout()
+    video_scheduler = MiniMaxH3Scheduler(shift=MiniMaxH3Pipeline.VIDEO_SCHEDULER_SHIFT)
+    audio_scheduler = MiniMaxH3Scheduler(shift=MiniMaxH3Pipeline.AUDIO_SCHEDULER_SHIFT)
+    video_scheduler.set_timesteps(50)
+    audio_scheduler.set_timesteps(50)
+    video_times = video_scheduler.timesteps.tolist()
+
+    plan = _assert_plan_matches_per_step_reference(
+        layout,
+        video_times,
+        audio_scheduler.timesteps.tolist(),
+        [max(video_time, MINIMAX_H3_KEYFRAME_NOISE_AUG) for video_time in video_times],
+        1.0,
+    )
+
+    # Both schedules start at 0, so step 0 has one time; afterwards video trails audio.
+    assert [values.numel() for values, _ in plan] == [1] + [2] * (len(plan) - 1)
+    assert all(indices is plan[1][1] for _, indices in plan[1:])
+    assert plan[0][1] is not plan[1][1]
+
+
+def test_row_timestep_plan_rejects_what_the_reference_rejects() -> None:
+    layout = _small_layout()
+
+    with pytest.raises(RuntimeError, match="overflow"):
+        build_row_timesteps(layout, 1e40, 0.5, 0.999, 1.0)
+    with pytest.raises(RuntimeError, match="overflow"):
+        build_row_timestep_plan(layout, [0.1, 1e40], [0.2, 0.5], [0.999, 0.999], 1.0)
+    with pytest.raises(ValueError, match="zip"):
+        build_row_timestep_plan(layout, [0.1, 0.2], [0.2], [0.999, 0.999], 1.0)
 
 
 def test_keyframe_condition_noise_is_seeded_and_patchified() -> None:

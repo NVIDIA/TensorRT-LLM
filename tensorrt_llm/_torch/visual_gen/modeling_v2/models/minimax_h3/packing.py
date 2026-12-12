@@ -37,6 +37,8 @@ all.
 
 from __future__ import annotations
 
+import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -391,6 +393,122 @@ def build_row_timesteps(
         condition_audio_timestep
     )
     return torch.unique(row_timesteps, sorted=True, return_inverse=True)
+
+
+# build_row_timesteps gives a row one of four times: 0 video (every row the other three do
+# not name), 1 condition video, 2 target audio, 3 condition audio.
+_ROW_TIMESTEP_CLASSES = 4
+_FLOAT32_MAX = float(np.finfo(np.float32).max)
+
+
+def _row_timestep_classes(layout: MiniMaxH3PackedSequence) -> tuple[torch.Tensor, list[bool]]:
+    """Group packed rows by the ``build_row_timesteps`` argument that sets their time.
+
+    Returns:
+        ``[sequence_length]`` int64 class ids, and for every class whether any row has it.
+    """
+    row_classes = torch.zeros(layout.sequence_length, dtype=torch.long)
+    # Same assignment order as build_row_timesteps, so overlapping indices resolve alike.
+    row_classes[layout.video_indices[: layout.num_condition_video_rows]] = 1
+    row_classes[layout.audio_indices[layout.num_condition_audio_rows :]] = 2
+    row_classes[layout.audio_indices[: layout.num_condition_audio_rows]] = 3
+    counts = torch.bincount(row_classes, minlength=_ROW_TIMESTEP_CLASSES).tolist()
+    return row_classes, [count > 0 for count in counts]
+
+
+def _is_plain_float32(value: float) -> bool:
+    """Whether ``value`` is finite and inside the float32 range.
+
+    ``build_row_timesteps`` raises on finite values outside that range, and
+    ``torch.unique`` keeps every NaN as a separate value.
+    """
+    return math.isfinite(value) and abs(value) <= _FLOAT32_MAX
+
+
+def _has_zeros_of_both_signs(values: Sequence[float]) -> bool:
+    """Whether ``values`` holds both +0.0 and -0.0.
+
+    ``torch.unique`` merges them and keeps the sign of whichever row comes first.
+    """
+    return len({math.copysign(1.0, value) for value in values if value == 0.0}) > 1
+
+
+def build_row_timestep_plan(
+    layout: MiniMaxH3PackedSequence,
+    video_timesteps: Sequence[float],
+    audio_timesteps: Sequence[float],
+    condition_video_timesteps: Sequence[float],
+    condition_audio_timestep: float,
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Build the ``build_row_timesteps`` result of every denoising step of one request.
+
+    Entry ``i`` is bitwise identical to ``build_row_timesteps(layout, video_timesteps[i],
+    audio_timesteps[i], condition_video_timesteps[i], condition_audio_timestep)``.
+
+    Which argument sets a row's time does not depend on the step, so rows are classified
+    once and a step only sorts its at most four values. Calling ``build_row_timesteps``
+    per step instead runs ``torch.full`` and ``torch.unique`` over the whole sequence for
+    every step; each of those enters an intra-op parallel region, which takes tens of
+    milliseconds when several worker processes share the same CPUs.
+
+    Steps whose values sort the same way share one index tensor: treat the returned
+    tensors as read-only.
+
+    Args:
+        layout: Packed sequence the rows belong to.
+        video_timesteps: Per-step time of every row that is not listed below.
+        audio_timesteps: Per-step time of the target audio rows.
+        condition_video_timesteps: Per-step time of the condition video rows.
+        condition_audio_timestep: Time of the condition audio rows, the same at every step.
+
+    Returns:
+        One ``(values, indices)`` pair per step. ``values`` is ``[num_values]`` float32,
+        ascending and distinct; ``indices`` is ``[sequence_length]`` int64 with
+        ``values[indices]`` being the per-row times.
+    """
+    steps = [
+        (float(video), float(condition_video), float(audio), float(condition_audio_timestep))
+        for video, audio, condition_video in zip(
+            video_timesteps, audio_timesteps, condition_video_timesteps, strict=True
+        )
+    ]
+    row_classes, class_used = _row_timestep_classes(layout)
+    plain_steps = [
+        index for index, values in enumerate(steps) if all(map(_is_plain_float32, values))
+    ]
+    # Round to float32 the way torch.full and index assignment store the values.
+    rounded_steps = dict(
+        zip(
+            plain_steps,
+            torch.tensor([steps[index] for index in plain_steps], dtype=torch.float32).tolist(),
+        )
+    )
+
+    indices_by_ranks: dict[tuple[int, ...], torch.Tensor] = {}
+    plan: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for index, values in enumerate(steps):
+        rounded = rounded_steps.get(index)
+        used = (
+            None
+            if rounded is None
+            else [value for value, is_used in zip(rounded, class_used) if is_used]
+        )
+        if used is None or _has_zeros_of_both_signs(used):
+            # Leave the cases Python sorting does not reproduce to the reference.
+            video, condition_video, audio, condition_audio = values
+            plan.append(build_row_timesteps(layout, video, audio, condition_video, condition_audio))
+            continue
+        distinct = sorted(set(used))
+        ranks = tuple(
+            distinct.index(value) if is_used else 0 for value, is_used in zip(rounded, class_used)
+        )
+        indices = indices_by_ranks.get(ranks)
+        if indices is None:
+            # index_select stays serial; indexing with a tensor would start a parallel region.
+            indices = torch.index_select(torch.tensor(ranks, dtype=torch.long), 0, row_classes)
+            indices_by_ranks[ranks] = indices
+        plan.append((torch.tensor(distinct, dtype=torch.float32), indices))
+    return plan
 
 
 def keyframe_condition_noise(

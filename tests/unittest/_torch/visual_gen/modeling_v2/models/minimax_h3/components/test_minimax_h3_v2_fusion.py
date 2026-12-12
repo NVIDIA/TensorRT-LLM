@@ -20,6 +20,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.tra
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.packing import (
     MINIMAX_H3_TEXT_TAG,
     build_packed_sequence,
+    build_row_timestep_plan,
     build_row_timesteps,
 )
 
@@ -151,6 +152,50 @@ def test_attach_layout_info_rejects_out_of_range_token_tags(monkeypatch):
             audio_indices=layout.audio_indices,
             text_indices=layout.text_indices,
         )
+
+
+@pytest.mark.cpu_only
+def test_attach_layout_info_validates_steps_that_share_an_index_tensor(monkeypatch):
+    _patch_cpu_ops(monkeypatch)
+    cfg = _make_model_config(num_layers=1, num_refiner_layers=0)
+    model = MiniMaxH3Transformer3DModel(cfg).eval()
+    layout = build_packed_sequence(
+        torch.full((2,), MINIMAX_H3_TEXT_TAG, dtype=torch.long),
+        num_latent_frames=1,
+        latent_height=2,
+        latent_width=2,
+        num_audio_latents=1,
+        patch_size=tuple(cfg.pretrained_config.patch_size),
+    )
+    prompt = torch.zeros((1, 2, cfg.pretrained_config.text_dim), dtype=torch.bfloat16)
+    ctx = model.prepare_static_context(prompt, layout.position_ids)
+    plan = build_row_timestep_plan(layout, [0.0, 0.25, 0.75], [0.0, 0.35, 0.85], [0.999] * 3, 1.0)
+    assert plan[1][1] is plan[2][1]
+
+    def attach(timestep_plan):
+        return model.attach_layout_info(
+            ctx,
+            token_tags=layout.token_tags,
+            video_indices=layout.video_indices,
+            audio_indices=layout.audio_indices,
+            text_indices=layout.text_indices,
+            num_condition_video_rows=layout.num_condition_video_rows,
+            timestep_plan=timestep_plan,
+            cpu_timestep_plan=timestep_plan,
+        )
+
+    info = attach(plan)
+    for values, indices in plan:
+        assert info.has_validated_timesteps(indices, values)
+        expected = (indices * transformer_module.MINIMAX_H3_MODALITY_NUM + layout.token_tags).to(
+            torch.int32
+        )
+        assert torch.equal(info.get_adaln_indices_i32(indices, values), expected)
+
+    # A shared index tensor is still checked against the timestep table of every step.
+    values, indices = plan[2]
+    with pytest.raises(ValueError, match="outside the timestep table"):
+        attach([plan[1], (values[:1], indices)])
 
 
 @pytest.mark.cpu_only

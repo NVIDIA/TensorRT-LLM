@@ -60,12 +60,46 @@ except (AttributeError, ImportError, OSError) as e:
     _flash_attn_fwd_import_error = e
 
 
-@torch.compiler.disable
-def _run_fa4(q, k, v, softmax_scale, causal, seqused_k):
-    if _flash_attn_fwd is None:
-        raise ImportError(
-            f"FlashAttention 4 is not available. Import error: {_flash_attn_fwd_import_error}"
-        ) from _flash_attn_fwd_import_error
+# Query rows one FA4 CTA owns on SM100-class GPUs for a non-causal call longer than one tile: two
+# 128-row tiles.
+_FA4_SM100_QUERY_ROWS_PER_CTA = 256
+# FA4 splits the keys of a call into ranges of whole 128-key tiles, and only beyond four tiles.
+_FA4_MIN_KEY_ROWS_TO_SPLIT = 4 * 128 + 1
+
+
+def _tail_split_rows(q: torch.Tensor, k: torch.Tensor, causal: bool) -> int:
+    """Return the query rows of the first of two FA4 calls, or 0 to keep a single call.
+
+    FA4 gives every (head, 256 query rows) block to one persistent CTA, so a call takes
+    ``ceil(heads * ceil(Sq / 256) / SMs)`` rounds. When the blocks of the partial last 256 rows
+    push the call into one more round, that round runs on at most ``heads`` of the SMs and costs
+    as much as a full one. Those few rows are cheaper as a second call when FA4 then splits the
+    keys over the idle SMs, which it does once the heads fill at most half of the SMs and the
+    keys span more than four 128-key tiles. Every row still attends to the same keys; the split
+    rows accumulate over key ranges in FP32 before the single rounding to the output dtype.
+    """
+    if causal or q.size(0) != 1 or q.size(2) != k.size(2) or not q.is_cuda:
+        return 0
+    # The FA4 kernels for head dimensions above 128 take neither key lengths nor key ranges.
+    if q.size(3) > 128 or torch.cuda.get_device_capability(q.device)[0] != 10:
+        return 0
+    rows = _FA4_SM100_QUERY_ROWS_PER_CTA
+    seq_q = q.size(1)
+    main_rows = seq_q - seq_q % rows
+    if main_rows == 0 or main_rows == seq_q:
+        return 0
+    num_sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+    heads = q.size(2)
+    # FA4 keeps the tail call in one piece unless every head can get two or more key ranges.
+    if 2 * heads > num_sms or k.size(1) < _FA4_MIN_KEY_ROWS_TO_SPLIT:
+        return 0
+    main_blocks = heads * (main_rows // rows)
+    rounds_main = -(-main_blocks // num_sms)
+    rounds_single = -(-(main_blocks + heads) // num_sms)
+    return main_rows if rounds_main < rounds_single else 0
+
+
+def _call_fa4(q, k, v, softmax_scale, causal, seqused_k, out=None):
     output, lse, *_ = _flash_attn_fwd(
         q,
         k,
@@ -82,8 +116,34 @@ def _run_fa4(q, k, v, softmax_scale, causal, seqused_k):
         block_sparse_tensors=None,
         return_lse=True,
         num_splits=0,
+        out=out,
     )
     return output, lse
+
+
+@torch.compiler.disable
+def _run_fa4(q, k, v, softmax_scale, causal, seqused_k):
+    if _flash_attn_fwd is None:
+        raise ImportError(
+            f"FlashAttention 4 is not available. Import error: {_flash_attn_fwd_import_error}"
+        ) from _flash_attn_fwd_import_error
+    main_rows = _tail_split_rows(q, k, causal)
+    if main_rows == 0:
+        return _call_fa4(q, k, v, softmax_scale, causal, seqused_k)
+    # Batch 1, so both row ranges of q and of the output are contiguous views.
+    output = q.new_empty(q.size(0), q.size(1), q.size(2), v.size(3))
+    _, lse_main = _call_fa4(
+        q[:, :main_rows], k, v, softmax_scale, causal, seqused_k, out=output[:, :main_rows]
+    )
+    # The tail always passes key lengths, so padded and pad-free prompts share one compiled
+    # split-KV variant instead of each paying for its own on first use.
+    tail_lengths = seqused_k
+    if tail_lengths is None:
+        tail_lengths = torch.full((q.size(0),), k.size(1), dtype=torch.int32, device=q.device)
+    _, lse_tail = _call_fa4(
+        q[:, main_rows:], k, v, softmax_scale, causal, tail_lengths, out=output[:, main_rows:]
+    )
+    return output, torch.cat((lse_main, lse_tail), dim=-1)
 
 
 class FlashAttention4(OpWrapper):

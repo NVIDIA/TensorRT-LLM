@@ -81,9 +81,11 @@ def test_h3_ffn_swiglu_cute_compile_failure_propagates_and_recovers(
         lambda shape, *, dtype, device: torch.zeros(shape, dtype=dtype),
     )
 
-    def _boom(_device: torch.device) -> Callable[..., None]:
+    def _boom(_device: torch.device, _slot_rows: int = 512) -> Callable[..., None]:
         raise RuntimeError("transient compile error")
 
+    # The slot size of a launch comes from the device's SM count; there is no device here.
+    monkeypatch.setattr(ffn_swiglu_cute_module, "_device_sms", lambda _device: 148)
     monkeypatch.setattr(ffn_swiglu_cute_module, "_get_compiled", _boom)
     with pytest.raises(RuntimeError, match="transient compile error"):
         ffn_swiglu_cute_module.ffn_swiglu_cute._init_fn(x, w)
@@ -96,7 +98,7 @@ def test_h3_ffn_swiglu_cute_compile_failure_propagates_and_recovers(
         out.fill_(3.0)
         run_calls.append(tuple(out.shape))
 
-    def _fake_get_compiled(_dev: torch.device) -> Callable[..., None]:
+    def _fake_get_compiled(_dev: torch.device, _slot_rows: int = 512) -> Callable[..., None]:
         nonlocal compile_calls
         compile_calls += 1
         return _fake_kernel
@@ -108,6 +110,74 @@ def test_h3_ffn_swiglu_cute_compile_failure_propagates_and_recovers(
     assert torch.equal(
         recovered, torch.full((4, ffn_swiglu_cute_module.I_DIM), 3.0, dtype=torch.bfloat16)
     )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "rows, wide_waves, narrow_waves, slot_rows",
+    [
+        # 148 SMs are 37 clusters for 512-row slots and 74 clusters for 256-row slots.
+        (1, 2, 1, 256),
+        (512, 2, 2, 512),
+        # 1,280 rows are 3 slots of 512 (4.54 waves) or 5 of 256 (3.78 waves).
+        (1280, 5, 4, 256),
+        (1290, 5, 5, 512),
+        (8448, 26, 25, 256),
+        (40960, 122, 122, 512),
+    ],
+)
+def test_gate_up_slot_rows_take_the_fewer_waves(
+    rows: int, wide_waves: int, narrow_waves: int, slot_rows: int
+) -> None:
+    """On a B200's 148 SMs: 512-row slots unless 256-row slots finish in fewer tile-times."""
+    module = ffn_swiglu_cute_module
+    assert module._waves(rows, 512, 148) == wide_waves
+    assert module._waves(rows, 256, 148) == narrow_waves
+    assert module._slot_rows(rows, 148) == slot_rows
+
+
+@pytest.mark.cpu_only
+def test_gate_up_slot_rows_limits() -> None:
+    module = ffn_swiglu_cute_module
+    limit = module._MAX_ROWS_PER_NARROW_LAUNCH
+    assert module._slot_rows(limit - 256, 148) == 256
+    # 256-row slots of a longer launch would not fit the grid: 512, though 256 has fewer waves.
+    too_long = limit + 3 * 256
+    assert module._waves(too_long, 256, 148) < module._waves(too_long, 512, 148)
+    assert module._slot_rows(too_long, 148) == 512
+    # The wave count never drops when rows are added, for either slot size.
+    for slot in (512, 256):
+        waves = [module._waves(rows, slot, 148) for rows in range(1, 40000, 97)]
+        assert waves == sorted(waves)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or get_sm_version() != 100,
+    reason="The MiniMax-H3 FFN SwiGLU CuTe kernel requires SM100",
+)
+@pytest.mark.parametrize("rows", [1280, 8448])
+def test_gate_up_slot_sizes_give_the_same_bits(monkeypatch: pytest.MonkeyPatch, rows: int) -> None:
+    """On the GPU: the slot size moves tiles between SMs and leaves every output bit alone."""
+    module = ffn_swiglu_cute_module
+    device_index = torch.cuda.current_device()
+    device = torch.device("cuda", device_index)
+    generator = torch.Generator(device=device).manual_seed(rows)
+    x = torch.randn(rows, module.K_DIM, device=device, generator=generator).to(torch.bfloat16)
+    weight = (
+        torch.randn(module.N_DIM, module.K_DIM, device=device, generator=generator) * 0.02
+    ).to(torch.bfloat16)
+    sms = torch.cuda.get_device_properties(device_index).multi_processor_count
+    chosen = module._slot_rows(rows, sms)
+    by_rule = module.ffn_swiglu_cute(x, weight)
+    assert (device_index, chosen) in module._compiled
+    outputs = {}
+    for slot_rows in (512, 256):
+        monkeypatch.setattr(module, "_slot_rows", lambda _rows, _sms, slot=slot_rows: slot)
+        outputs[slot_rows] = module.ffn_swiglu_cute(x, weight)
+    assert module._compiled[(device_index, 256)] is not module._compiled[(device_index, 512)]
+    assert torch.isfinite(outputs[512].float()).all()
+    assert torch.equal(outputs[256], outputs[512])
+    assert torch.equal(by_rule, outputs[512])
 
 
 @pytest.mark.skipif(
