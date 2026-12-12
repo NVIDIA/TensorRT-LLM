@@ -141,7 +141,7 @@ def test_fp8_quantize_1x128_vectorized_matches_elementwise(use_ue8m0):
 @pytest.mark.parametrize("m,k", [(4, 128), (37, 576), (256, 1024)])
 def test_fp8_quantize_1x128_fake_matches_real(m, k):
     # The fake must return the scale layout of the real op on this architecture:
-    # (k / 128, m) on the SM100 family, a flat buffer elsewhere (SM90, SM120).
+    # (ceil(k / 128), m) on the SM100 family, a flat buffer outside it.
     a = torch.randn((m, k), device='cuda', dtype=torch.bfloat16)
     torch.library.opcheck(torch.ops.trtllm.fp8_quantize_1x128.default, (a, ),
                           test_utils=("test_faketensor", ))

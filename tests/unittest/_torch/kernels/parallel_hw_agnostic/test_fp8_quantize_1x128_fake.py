@@ -53,8 +53,7 @@ def _pad_up(x: int, y: int) -> int:
 def test_fp8_quantize_1x128_fake_scale_layout(monkeypatch, sm_version, scale_is_matrix):
     # m is not a multiple of 4 and n not a multiple of 128, so the padding is observable.
     m, n = 37, 576
-    # is_sm_100f is cached for the device of the machine: evaluate it for the SM version under test.
-    monkeypatch.setattr(cpp_custom_ops, "is_sm_100f", lambda: is_sm_100f.__wrapped__(sm_version))
+    monkeypatch.setattr(cpp_custom_ops, "is_sm_100f", lambda: is_sm_100f(sm_version))
 
     with FakeTensorMode():
         act_fp8, act_sf = torch.ops.trtllm.fp8_quantize_1x128(
