@@ -35,7 +35,11 @@ instead of the trtllm-gen context FMHA, which serves every other tile. Staging
 is unchanged; the kernel reads FP8 Q, or quantizes BF16 Q with the staging scale
 on load to the bytes the context FP8 quantizer writes, and follows the trtllm-gen
 FP8 softmax (P rounded to E4M3 after scaling by 448, FP32 row sums, sink in the
-denominator).
+denominator). On SM103 with a compiled `sm_103a` image (`isSm103EngineSupported()`), SWA-128
+(`maxKeys <= 128`) FP8-Q context tiles with grouped FP8 output dispatch to the
+exact-softmax 2-epilogue-WG `csa2Sm103Swa2EpiKernel`; without the `sm_103a`
+image, or for larger / BF16-output context tiles, they keep the legacy
+overlapped-rescale / TMA-store kernel.
 
 Generation steps of at most 16 query rows per rank instead attend the
 selected rows straight from the persistent caches (`direct_decode.py`): one
@@ -70,17 +74,38 @@ BF16 (inverse RoPE and MXFP8 quantization as
 On SM103, a generation tile of a compression-ratio-2 layer with at least 1024
 query rows per rank (`_GEN_FMHA_MIN_ROWS`), 64 query heads, E4M3 staging and at
 most 640 staged rows per query (128 SWA rows plus up to 512 main rows) is staged
-instead and attended by the `gen_fmha` core (`gen_fmha.py`, the CuTe DSL kernel
-in `attention/kernels/blackwell/sparse_mla/`). Its independent-query staging
-allocates both pools as one bank (`CSA2TrtllmMetadata.gen_fmha_bank`) and
-publishes each query's indices as rows of that bank; the core, launched with PDL
-after the staging, reads the same FP8 query, BMM scales, sink and staged E4M3
-rows as the native generation kernel but uses its own softmax (lazy rescale,
-E4M3 P). With eight local o_a groups it writes the grouped MXFP8 o_a input
-instead of BF16, as the fused decode does. The module asks `gen_fmha_serves`
-before projecting and the backend decides per tile in `gen_fmha_applies`, from
-what a captured graph fixes; ratio-1 and SWA-only layers and smaller tiles keep
-the paths above.
+instead and attended by the `gen_fmha` core (`gen_fmha.py`). Its
+independent-query staging allocates both pools as one bank
+(`CSA2TrtllmMetadata.gen_fmha_bank`) and publishes each query's indices as rows
+of that bank; the core, optionally launched with PDL (`TRTLLM_ENABLE_PDL`)
+after staging, reads the same FP8 query, BMM scales, sink and staged E4M3 rows
+as the native generation kernel. When the precompiled SM103 (`sm_103a`) CUDA op
+`torch.ops.trtllm.csa2_sparse_gen_fmha`
+(`cpp/tensorrt_llm/kernels/csa2SparseContext`) is compiled into the binary and
+running on an SM103 GPU, `gen_fmha.py` dispatches to it when operands satisfy
+the native alignment and stride contract (requiring contiguous packed `q8` in
+the Python wrapper, while the direct C++ op also supports padded `q` and BF16
+output strides). It runs exact FP32 online softmax (`ex2.approx.ftz.f32`, E4M3
+P scaled by 448, no lazy rescaling or `f16x2` approximation) and writes
+canonical `+0.0` bytes for empty (`lens <= 0`) direct-op decode rows. In
+production one-bank staging, row 0 is the first SWA row and staging keeps all
+live-prefix indices in bounds (partial-tile padding repeats the block's first
+live key so an unselected `bank[0]` cannot inject NaN); direct callers relying
+on invalid-index clamping to row 0 keep row 0 zeroed, and out-of-range RoPE
+positions clamp to row 0. Short grouped-FP8 context tiles (`maxKeys <= 128`)
+also require the compiled `sm_103a` image to select the SM103 two-epilogue-WG
+kernel. When the `sm_103a` image is absent or an operand does not meet the
+native contract, `gen_fmha.py` falls back to the CuTe DSL kernel
+(`attention/kernels/blackwell/sparse_mla/`): BF16 fallback calls require a
+packed contiguous BF16 output, while calls with `output_mxfp8` enabled invoke
+CuTe with `epi="rope_mxfp8"` directly on the grouped MXFP8 buffers without a
+BF16 output buffer. When `module.py` enables `output_mxfp8` (eight local `o_a`
+groups, contiguous `int32` positions, a compatible `_o_a_mxfp8_scale`,
+non-small batch size, and non-NeoX RoPE), the core writes the grouped MXFP8
+`o_a` input directly; otherwise it writes BF16 (trading ~8–13% layer latency
+on SM103 vs. CuTe lazy rescaling for exact FP32 online softmax and zero JIT). The module asks `gen_fmha_serves` before projecting and the backend
+decides per tile in `gen_fmha_applies`, from what a captured graph fixes;
+ratio-1 and SWA-only layers and smaller tiles keep the paths above.
 
 Decode work of the indexer that does not depend on the layer's own projections runs on
 CSA2 side streams: a Full layer of a forward without context tokens projects its index

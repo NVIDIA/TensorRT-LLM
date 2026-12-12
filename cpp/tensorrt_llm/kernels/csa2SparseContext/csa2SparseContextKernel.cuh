@@ -139,7 +139,11 @@ struct KernelParams
     float const* attnSinks;
     int numTokens;
     int bankRows;
-    // kFp8Out only (see Csa2SparseContextParams).
+    // kBf16 direct store (SM103 engine).
+    uint16_t* out;
+    int64_t outTokenStride;
+    int64_t outHeadStride;
+    // kFp8Block128 only (see Csa2SparseContextParams).
     uint8_t* fp8Out;
     int64_t fp8GroupStride;
     int64_t fp8TokenStride;
@@ -151,6 +155,11 @@ struct KernelParams
     void const* positions;
     bool positions64;
     float const* ropeCosSin;
+    int64_t ropeCosSinRows;
+    // kMxfp8 only (see Csa2SparseContextParams).
+    uint8_t* mxfp8Out;
+    uint8_t* mxfp8Scale;
+    int mxfp8ScaleRows;
 };
 
 #if defined(CSA2_SPARSE_CONTEXT_ARCH_SUPPORTED)
@@ -470,21 +479,22 @@ __device__ __forceinline__ float2 bf16PairToFloat2(uint32_t w)
     return make_float2(__uint_as_float(w << 16), __uint_as_float(w & 0xFFFF0000U));
 }
 
-//! RoPE position of a token.
+//! RoPE position of a token, clamped to row 0 if out of [0, ropeCosSinRows) for graph-safe memory bounds.
 __device__ __forceinline__ int64_t ropePosition(KernelParams const& p, int token)
 {
-    return p.positions64 ? __ldg(static_cast<int64_t const*>(p.positions) + token)
-                         : __ldg(static_cast<int32_t const*>(p.positions) + token);
+    int64_t const pos = p.positions64 ? __ldg(static_cast<int64_t const*>(p.positions) + token)
+                                      : __ldg(static_cast<int32_t const*>(p.positions) + token);
+    return (pos < 0 || pos >= p.ropeCosSinRows) ? 0 : pos;
 }
 
-//! Writes 128-channel block 2 * kHalf + oHalf of `head` (BF16 pairs of an epilogue thread's TMEM columns
-//! 128 * kHalf to 128 * kHalf + 127 at packed + 64 * kHalf) as the o_a projection's E4M3 input, exactly as
-//! inverseRopeFp8Quant writes it from the BF16 output. Block 3 ends with the head's 64 RoPE channels, rotated back in
-//! GPT-J pairs with the token's cos/sin row (cosSin) first. A block's scale is max(amax, 1e-12) / 448, amax ignoring
-//! NaN; its values are multiplied by 448 / max(amax, 1e-12) (fast division) and rounded to E4M3 with saturation.
+//! Writes 128-channel block 2 * kHalf + oHalf of `head` (64 BF16 pairs in `v`) as the o_a projection's E4M3 input,
+//! exactly as inverseRopeFp8Quant writes it from the BF16 output. Block 3 ends with the head's 64 RoPE channels,
+//! rotated back in GPT-J pairs with the token's cos/sin row (cosSin) first. A block's scale is max(amax, 1e-12) / 448,
+//! amax ignoring NaN; its values are multiplied by 448 / max(amax, 1e-12) (fast division) and rounded to E4M3 with
+//! saturation.
 template <int kHalf>
-__device__ __forceinline__ void storeFp8Output(
-    KernelParams const& p, uint32_t const (&packed)[128], int head, int oHalf, int token, float const* cosSin)
+__device__ __forceinline__ void storeFp8Block128(
+    KernelParams const& p, uint32_t const* v, int head, int oHalf, int token, float const* cosSin)
 {
     int const group = head / p.headsPerGroup;
     int const headInGroup = head - group * p.headsPerGroup;
@@ -493,7 +503,6 @@ __device__ __forceinline__ void storeFp8Output(
     {
         constexpr int half = kHalf;
         int const block = 2 * half + oHalf;
-        uint32_t const* const v = packed + 64 * half;
         bool const rope = half == 1 && oHalf == 1;
         // BF16 maxima are exact and, like fmaxf, skip NaN; the RoPE block's last 32 pairs are rotated FP32 (zeroed so
         // they are defined on the other path too; undefined there, ptxas keeps them live across the token loop).
@@ -559,6 +568,13 @@ __device__ __forceinline__ void storeFp8Output(
                          : "memory");
         }
     }
+}
+
+template <int kHalf>
+__device__ __forceinline__ void storeFp8Output(
+    KernelParams const& p, uint32_t const (&packed)[128], int head, int oHalf, int token, float const* cosSin)
+{
+    storeFp8Block128<kHalf>(p, packed + 64 * kHalf, head, oHalf, token, cosSin);
 }
 
 //! Zeroes the scales of the padding rows numTokens .. fp8ScaleRows - 1, as inverseRopeFp8Quant does; t in [0, 128).
