@@ -3230,6 +3230,7 @@ def test_normalization_startup_follows_encoder_dtype(
         "float",
         "channel_first",
         "video",
+        "video_temporal",
         "mixed",
         "video_float",
         "custom_mean",
@@ -3292,10 +3293,10 @@ def test_normalization_processor_uses_config(
     elif input_kind == "channel_first":
         image = np.zeros((3, 32, 32), dtype=np.uint8)
     mm_data = {"image": [image]}
-    if input_kind in ("video", "mixed", "video_float"):
+    if input_kind in ("video", "video_temporal", "mixed", "video_float"):
         frame = np.zeros((32, 32, 3), dtype=np.float32) if input_kind == "video_float" else image
         mm_data["video"] = [SimpleNamespace(frames=[frame, frame], metadata={})]
-        if input_kind == "video":
+        if input_kind in ("video", "video_temporal"):
             mm_data.pop("image")
     overrides = {
         "custom_mean": {"image_mean": [0.4, 0.5, 0.6]},
@@ -3306,6 +3307,7 @@ def test_normalization_processor_uses_config(
         "disable_normalize": {"do_normalize": False},
         "rescale_factor": {"rescale_factor": 1 / 128},
         "convert_rgb": {"do_convert_rgb": False},
+        "video_temporal": {"do_sample_frames": False, "fps": 4.0},
     }.get(input_kind, {})
     if input_kind == "no_rescale":
         hf_processor.image_processor.do_rescale = False
@@ -3320,12 +3322,15 @@ def test_normalization_processor_uses_config(
         "rgb",
         "array",
         "video",
+        "video_temporal",
         "mixed",
         "no_normalize",
         "default_float64",
     )
     assert bool(processed.get("vision_normalization")) is expected
     call_kwargs = hf_processor.call_args.kwargs
+    if input_kind == "video_temporal":
+        assert call_kwargs["do_sample_frames"] is False
     rescale = call_kwargs.get("images_kwargs", {}).get("do_rescale", call_kwargs.get("do_rescale"))
     assert rescale is overrides.get("do_rescale", not expected and input_kind != "float")
     assert hf_processor.call_args.kwargs.get("do_normalize") is (

@@ -458,7 +458,13 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
     def _get_vision_normalization(
         self, mm_data: dict[str, Any], mm_processor_kwargs: dict[str, Any]
     ) -> dict[str, VisionNormalization]:
-        if not self._vision_gpu_normalize or mm_processor_kwargs:
+        # Frame selection changes which pixels reach the processor, but does
+        # not override the rescale or normalization parameters.
+        if not self._vision_gpu_normalize or mm_processor_kwargs.keys() - {
+            "do_sample_frames",
+            "fps",
+            "num_frames",
+        }:
             return {}
 
         normalization = {}
