@@ -56,6 +56,16 @@ def supported_v_dtypes() -> tuple[str, ...]:
         return ()
 
 
+def supported_qk_dtypes() -> tuple[str, ...]:
+    """Return the QK formats available on the current GPU."""
+    if deco_attention is None:
+        return ()
+    try:
+        return deco_attention.qk_formats()
+    except NotImplementedError:
+        return ()
+
+
 def _as_kernel_input(x: torch.Tensor) -> torch.Tensor:
     """Keep aligned contiguous tensors and strided views into fused QKV projections."""
     assert deco_attention is not None
@@ -100,6 +110,13 @@ class DeCoAttention(AttentionBackend):
                 f"DeCo-Attention has no kernel for v_dtype={v_dtype!r} on this GPU, whose "
                 f"kernels take v_dtype in {v_dtypes}."
             )
+        qk_dtypes = supported_qk_dtypes()
+        qk_dtype = quant_attention_config.qk_dtype
+        if qk_dtype not in qk_dtypes:
+            raise ValueError(
+                f"DeCo-Attention has no kernel for qk_dtype={qk_dtype!r} on this GPU, whose "
+                f"kernels take qk_dtype in {qk_dtypes}."
+            )
         self.layer_idx = layer_idx
         self.num_heads = num_heads
         self.head_dim = head_dim
@@ -107,7 +124,8 @@ class DeCoAttention(AttentionBackend):
         self.dtype = dtype
         self.quant_attention_config = quant_attention_config
         self._rank = deco_attention.rank_pair(
-            (quant_attention_config.q_channels, quant_attention_config.k_channels)
+            (quant_attention_config.q_channels, quant_attention_config.k_channels),
+            qk=qk_dtype,
         )
 
         kernel_head_dim = deco_attention.constants.HEAD_DIM
@@ -224,7 +242,7 @@ class DeCoAttention(AttentionBackend):
 
         q, k, v = map(_as_kernel_input, (q, k, v))
         config = self.quant_attention_config
-        rows, grams = kernels.basis_inputs(
+        rows, grams, k_mean = kernels.smoothing_basis_inputs(
             q,
             k,
             self._rank,
@@ -234,10 +252,20 @@ class DeCoAttention(AttentionBackend):
             q_rate=config.q_sample_rate,
             k_rate=config.k_sample_rate,
             min_rows=config.min_sample_rows,
+            qk=config.qk_dtype,
+            qk_smoothing=config.qk_smoothing,
         )
         with torch.cuda.device(q.device):
             num_bytes = kernels.workspace_size(
-                batch_size, seq_len, num_heads, q.device, config.v_dtype, self._rank
+                batch_size,
+                seq_len,
+                num_heads,
+                q.device,
+                config.v_dtype,
+                self._rank,
+                bases=config.basis,
+                qk=config.qk_dtype,
+                qk_smoothing=config.qk_smoothing,
             )
             workspace = torch.empty(num_bytes, dtype=torch.uint8, device=q.device)
             operands = kernels.prepare(
@@ -250,6 +278,10 @@ class DeCoAttention(AttentionBackend):
                 rows=rows,
                 grams=grams,
                 valid_seq_lens=valid_lengths,
+                bases=config.basis,
+                qk=config.qk_dtype,
+                qk_smoothing=config.qk_smoothing,
+                k_mean=k_mean,
             )
             return kernels.attention(operands, torch.empty_like(q))
 

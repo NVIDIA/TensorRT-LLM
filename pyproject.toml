@@ -491,6 +491,7 @@ exclude = [
     "tensorrt_llm/scaffolding/worker.py",
     "tensorrt_llm/scheduling_params.py",
     "tensorrt_llm/serve/__init__.py",
+    "tensorrt_llm/serve/_base/msgspec_route.py",
     "tensorrt_llm/serve/chat_utils.py",
     "tensorrt_llm/serve/cluster_storage.py",
     "tensorrt_llm/serve/disagg_auto_scaling.py",
@@ -625,19 +626,11 @@ exclude = [
     "tests/unittest/_torch/misc/test_autotuner.py",
     "tests/unittest/_torch/misc/test_share_tensor.py",
     "tests/unittest/_torch/misc/test_virtual_memory.py",
-    "tests/unittest/_torch/modeling/test_modeling_bert.py",
-    "tests/unittest/_torch/modeling/test_modeling_clip.py",
-    "tests/unittest/_torch/modeling/test_modeling_gemma3.py",
-    "tests/unittest/_torch/modeling/test_modeling_gpt_oss.py",
     "tests/unittest/_torch/modeling/test_modeling_llama.py",
-    "tests/unittest/_torch/modeling/test_modeling_llama_min_latency.py",
-    "tests/unittest/_torch/modeling/test_modeling_mixtral.py",
-    "tests/unittest/_torch/modeling/test_modeling_mllama.py",
     "tests/unittest/_torch/modeling/test_modeling_nemotron.py",
     "tests/unittest/_torch/modeling/test_modeling_nemotron_h.py",
     "tests/unittest/_torch/modeling/test_modeling_nemotron_nas.py",
     "tests/unittest/_torch/modeling/test_modeling_out_of_tree.py",
-    "tests/unittest/_torch/modeling/test_modeling_phi3.py",
     "tests/unittest/_torch/modeling/test_modeling_qwen.py",
     "tests/unittest/_torch/modeling/test_modeling_qwen2_5vl.py",
     "tests/unittest/_torch/modeling/test_modeling_qwen_moe.py",
@@ -848,7 +841,7 @@ convention = "google"
 
 [tool.ruff.lint.isort]
 known-first-party = ["tensorrt_llm"]
-known-third-party = ["triton_kernels"]
+known-third-party = ["nccl", "triton_kernels"]
 split-on-trailing-comma = false
 
 
@@ -880,6 +873,7 @@ infer-return-types = "never"
 # Tolerate unavailable optional modules while retaining types when installed.
 ignore-missing-imports = [
     "torch.*",
+    "nccl.bindings.nccl",
     "tensorrt_llm.bindings",
     "tensorrt_llm.bindings.*",
     "tensorrt_llm.llmapi.tracer",

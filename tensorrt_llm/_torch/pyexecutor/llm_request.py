@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Python extensions for executor requests."""
 
+import operator
 from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from typing import (TYPE_CHECKING, Any, Dict, Iterable, List, Literal, Optional,
@@ -1080,6 +1081,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
                 encoder_input_tokens, "tolist") else list(encoder_input_tokens))
             self.encoder_tokens = encoder_tokens
         self.py_return_encoder_output = return_encoder_output
+        self.reset_teardown_state(clear_terminal_intent=True)
         self.py_client_id = client_id
         self.py_request_id = self.request_id
         self.py_llm_request_type = self.llm_request_type
@@ -1182,6 +1184,8 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.py_uncached_prefill_tokens: int | None = None
         # Set once the V2 scheduler has checked that estimate against the prefix cache.
         self.py_uncached_prefill_probed = False
+        # Held batch-wait iterations; set past limit on release.
+        self.py_batch_wait_iters = 0
         self.py_original_end_id = self.py_end_id
         self.py_bad_words = None
         self.py_no_repeat_ngram_size = None
@@ -1300,11 +1304,26 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
             self._cached_tokens = value
             self._cached_tokens_set = True
 
+    def reset_teardown_state(self, *, clear_terminal_intent: bool) -> None:
+        """Start an allocation lifetime with fresh release and PP-vote state.
+
+        Resource release and PP agreement apply to one allocation and reset on
+        every replay. Terminal intent and completed teardown belong to the
+        request: recompute preserves them so a failed victim cannot replay.
+        Construction and legacy pause explicitly start a nonterminal lifetime.
+        """
+        self.py_request_resources_released = False
+        self.py_request_pp_termination_agreed = False
+        if clear_terminal_intent:
+            self.py_request_termination_requested = False
+            self.py_request_terminated = False
+
     def _initialize_execution_state(self,
                                     *,
                                     seq_slot: Optional[int],
                                     orig_prompt_len: int,
                                     clear_draft_tokens: bool = False) -> None:
+        self.reset_teardown_state(clear_terminal_intent=False)
         self.py_prompt_len = self.prompt_len
         self.py_orig_prompt_len = orig_prompt_len
         self.py_max_new_tokens = self.max_new_tokens
@@ -2219,3 +2238,37 @@ def get_request_tokens_per_gen_step(request: LlmRequest,
     if verify_len is None:
         return runtime_tokens_per_gen_step
     return 1 + int(verify_len)
+
+
+# The request fields generation_progress reads, fetched together.
+_GENERATION_PROGRESS_FIELDS = operator.attrgetter(
+    "is_attention_dp_dummy", "is_cuda_graph_dummy",
+    "py_num_accepted_draft_tokens", "py_max_new_tokens", "py_orig_prompt_len",
+    "max_beam_num_tokens")
+
+
+def generation_progress(requests: List[LlmRequest], start: int,
+                        stop: int) -> tuple[int, int, int]:
+    """Progress of the generation requests ``requests[start:stop]``.
+
+    Returns their unused max-new-token budget, the number of real requests
+    (the padding dummies left out) and the tokens they accept per
+    step (one plus the draft tokens accepted at their last step), each summed.
+    The budget remaining uses confirmed host token lengths, with the same
+    prompt boundary as the sampler's max-token stop condition. In overlap
+    execution this does not include an in-flight step not yet consumed on host.
+    """
+    remaining = 0
+    count = 0
+    accepted_tokens = 0
+    for dp_dummy, graph_dummy, drafts, max_new, prompt_len, num_tokens in map(
+            _GENERATION_PROGRESS_FIELDS, requests[start:stop]):
+        if dp_dummy or graph_dummy:
+            continue
+        accepted = 1 + drafts
+        left = max_new - (num_tokens - prompt_len)
+        if left > 0:
+            remaining += left
+        accepted_tokens += accepted
+        count += 1
+    return remaining, count, accepted_tokens

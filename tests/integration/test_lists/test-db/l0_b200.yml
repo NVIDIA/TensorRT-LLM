@@ -35,18 +35,13 @@ l0_b200:
       backend: pytorch
   tests:
   # ------------- PyTorch tests ---------------
+  - examples/serve/test_decision_endpoints.py::TestQwenDecisions::test_text_protocols
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default_mtp_fused/spec/test_modeling_v2_mtp_step.py
   - unittest/_torch/models/test_qwen3_5_int4_loading.py
   - unittest/_torch/modules/test_linear_uneven_tp.py::TestW4A16AWQMLP::test_optional_pre_quant_scale
   - unittest/_torch/modeling/test_gemma_swa_scratch.py
   - accuracy/test_gemma3_swa_scratch_default.py::TestGemma3SwaScratchDefault::test_default_scratch_matches_opt_out
-  - llmapi/test_llm_api_pytorch_t5.py::test_t5_v2_decode_beyond_encoder_length[False]
-  - llmapi/test_llm_api_pytorch_t5.py::test_t5_v2_decode_beyond_encoder_length[True]
-  - llmapi/test_llm_api_pytorch_t5.py::test_t5_pytorch_block_reuse_is_disabled_for_v2
-  - unittest/_torch/kernels/parallel_hw_agnostic/test_minimax_m3_fp8_horizontal_producer.py
   - unittest/_torch/kernels/parallel_hw_agnostic/test_minimax_m3_nvfp4_horizontal_producer.py
-  - unittest/_torch/kernels/parallel_hw_agnostic/test_minimax_m3_fp8_indexer.py
-  - unittest/_torch/kernels/parallel_hw_agnostic/test_minimax_m3_fp8_main_kv_insert.py
   - unittest/_torch/models/test_minimax_m3.py::test_minimax_m3_unfused_index_projection_tp_construction
   - unittest/_torch/models/test_minimax_m3.py::test_horizontal_producer_explicit_caches_match_manager
   - unittest/_torch/models/test_minimax_m3.py::test_horizontal_producer_plan_reuses_and_invalidates
@@ -88,11 +83,6 @@ l0_b200:
   - accuracy/test_llm_api_pytorch.py::TestQwen3_6_35B_A3B::test_nvfp4[trtllm_gen]
   - accuracy/test_llm_api_pytorch.py::TestQwen3_6_35B_A3B::test_nvfp4_dflash[TRTLLM]
   - accuracy/test_epd_disagg_multimodal.py::TestVideoMMEEPD::test_disaggregated_videomme[qwen3vl_2b_instruct]
-  - disaggregated/test_workers.py::test_workers_kv_cache_aware_router_eviction # nvbugs 5300551
-  - test_e2e.py::test_ptp_quickstart_advanced_mtp[DeepSeek-V3-Lite-BF16-DeepSeek-V3-Lite/bf16]
-  - test_e2e.py::test_ptp_quickstart_advanced_mtp_eagle[DeepSeek-V3-Lite-BF16-DeepSeek-V3-Lite/bf16]
-  - test_e2e.py::test_openai_chat_guided_decoding[openai/gpt-oss-120b]
-  - test_e2e.py::test_openai_multi_frontend
   # Four disjoint attention batches use the default per-entry timeout.
   # cpu_only cases run on CPU; distributed suites remain on the multi-GPU lists.
   # kernels/parallel_hw_agnostic GPU cases run on H100 and GB300.
@@ -106,10 +96,12 @@ l0_b200:
   - unittest/_torch/attention/sparse/msa/test_minimax_m3_sparse_attn_decode.py TIMEOUT (45)
   - unittest/_torch/attention/sparse/msa/test_msa_proxy_split.py
   - unittest/_torch/attention/sparse/test_cute_dsl_gvr_topk_decode.py TIMEOUT (120)
-  - unittest/_torch/compilation
   - unittest/_torch/debugger
   - unittest/_torch/peft/test_fp8_lora_grouped_gemm_regressions.py
   - unittest/_torch/kv_cache_compression
+  - unittest/_torch/pyexecutor/connectors/mooncake_store/test_mooncake_store_codec_gpu.py
+  - llmapi/test_llm_api_connector_mooncake.py::test_mooncake_e2e_cross_engine_prefix_reuse_with_compressed_cold_pages[nvfp4]
+  - llmapi/test_llm_api_connector_mooncake.py::test_mooncake_e2e_cross_engine_prefix_reuse_with_compressed_cold_pages[turboquant]
   - unittest/disaggregated/test_nixl_vmm_preflight.py
   # Blackwell KV page layout (auto dtype) across TP/PP/attention-DP layouts; H100 runs the
   # fp8_ds_mla layout. The native sparse host transfer case sets its own layout.
@@ -141,10 +133,15 @@ l0_b200:
   - unittest/_torch/modeling/test_deepseek_v41_snapshots.py
   - unittest/_torch/modeling/test_deepseek_v41_decoder_global.py
   # DSpark draft step, acceptance, argmax chain and sampling buffers vs. their eager paths.
+  - unittest/_torch/speculative/test_target_logprobs.py
   - unittest/_torch/speculative/test_dspark_fused_accept.py
   - unittest/_torch/speculative/test_dspark_compact_argmax.py
+  - unittest/_torch/speculative/test_dspark_stage0_table.py
+  - unittest/_torch/moe/test_dspark_draft_moe_tables.py
   - unittest/_torch/speculative/test_spec_sampling_param_cache.py
   - unittest/_torch/speculative/test_spec_store_scatter.py
+  - unittest/_torch/speculative/test_rng_upload_pack.py
+  - unittest/_torch/speculative/test_spec_sampler_step_fold.py
   - unittest/_torch/speculative/test_verify_logits_dtype.py
   # Fused DS-V4 routing and activation quantization for the TRTLLM and MegaMoE backends.
   - unittest/_torch/moe/test_moe_warmup_placement.py::test_count_routing_early_exit_mask_and_cuda_graph
@@ -169,6 +166,8 @@ l0_b200:
   - unittest/_torch/modeling_v2/attention/test_modeling_v2_mla_rope_generation.py
   - unittest/_torch/modeling_v2/attention/test_modeling_v2_mla_rope_append_paged_kv_assign_q.py
   - unittest/_torch/modeling_v2/attention/test_modeling_v2_load_paged_kv_cache_for_mla.py
+  # The family entry also covers its NVFP4 QSA operations.
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut
   - unittest/_torch/modeling_v2/graph/test_modeling_v2_eager_on_graph.py
   # Kimi K3 MLA tests that run on sm_100 only (the MLA kernels the generic path picks there).
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/attention/test_modeling_v2_k3_cute_dsl_mla_decode.py
@@ -178,6 +177,8 @@ l0_b200:
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/test_kimi_k3_mla_steps.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/test_modeling_v2_k3_dspark_mla_ops.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/test_modeling_v2_kimi_k3_mla_drafter.py
+  # The Kimi K3.1 family's deterministic GVR top-K kernels on tie-heavy rows (sm_100 / sm_103).
+  - unittest/_torch/modeling_v2/models/kimi_k31/kernels/attention/test_modeling_v2_gvr_topk_decode_tie_rows.py
   # The family's attention-residual CUDA against the built-in ops it was copied from, on the targets' SM.
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/norm/test_attn_res_v1_parity.py
   - unittest/_torch/modules/kimi_k3_attn_res/test_attn_res_op.py
@@ -209,7 +210,6 @@ l0_b200:
   - unittest/_torch/kernels/fused_ops/test_gelu_tanh_mul_fp8_quant.py
   - unittest/_torch/kernels/fused_ops/test_soft_cap_logits.py
   - unittest/_torch/modules/test_gemma4_fused_qkv_prep.py
-  - unittest/_torch/modeling/test_gemma4_fused_ops.py
   - unittest/_torch/modules/test_fused_rmsnorm_fp4_quantize.py
   - unittest/_torch/modules/test_swiglu_nvfp4_quantize.py
   - unittest/_torch/modules/test_fp4_num_tokens_slice.py
@@ -263,6 +263,7 @@ l0_b200:
   - unittest/_torch/moe/test_moe_impl.py::test_megamoe_cutedsl_quantizes_into_the_staging_of_a_hinted_run
   - unittest/_torch/moe/test_megamoe_stage_routes.py
   - unittest/_torch/moe/test_moe_impl.py::test_megamoe_kernel_properties_report_whether_the_reduce_masks_dropped_routes
+  - unittest/_torch/moe/test_moe_impl.py::test_megamoe_topk_reduce_fast_fp4_indexed_routes_beyond_31
   # Four of the 16 cases, covering every value of each parameter, in one entry like the
   # function entry they replace; the full set runs post-merge.
   - unittest/_torch/moe/test_moe_impl.py::test_trtllm_bf16_unquantized_moe[deepseekv3-relu2-8-fused_routing] unittest/_torch/moe/test_moe_impl.py::test_trtllm_bf16_unquantized_moe[deepseekv3-swiglu-256-separated_routing] unittest/_torch/moe/test_moe_impl.py::test_trtllm_bf16_unquantized_moe[renormalize-relu2-256-separated_routing] unittest/_torch/moe/test_moe_impl.py::test_trtllm_bf16_unquantized_moe[renormalize-swiglu-8-fused_routing]
@@ -287,15 +288,8 @@ l0_b200:
   # only, via fp8_block_scales_moe_config); dense bf16 variants are covered on Hopper.
   # The other 5 multimodal files are HW-agnostic Python plumbing and run on Hopper only.
   - unittest/_torch/multimodal/test_mm_encoder_standalone.py -k "qwen3_30b_a3b_fp8"
-  # test_speculative_d2h_parity_real_predictor (both no_stop_token and
-  # stop_token_15) is a HW-agnostic sampler D2H-parity invariant (plain CUDA
-  # stream/event, no SM gating), covered on A30 pre-merge; drop that whole
-  # function's leaves on Blackwell, keep the rest of the sampler dir. The real-model end-to-end
-  # feature tests (watermark, penalties, best-of-n) check sampling logic rather than kernels and run
-  # on DGX H100 with the whole directory.
-  - unittest/_torch/sampler --ignore=unittest/_torch/sampler/test_beam_search.py --ignore=unittest/_torch/sampler/test_watermark_qwen35.py --ignore=unittest/_torch/sampler/test_penalties_e2e.py --ignore=unittest/_torch/sampler/test_best_of_n.py -k "not test_speculative_d2h_parity_real_predictor"
-  - unittest/_torch/speculative/test_eagle3.py
-  - unittest/_torch/speculative/test_watermark_spec.py
+  # 150 GB+ large-model Eagle3 cases and the Blackwell dynamic-tree cases (other cases run on L40S).
+  - unittest/_torch/speculative/test_eagle3.py -k "test_deepseek_mla_eagle3 or test_multi_eagle3 or dl3_k4_dt12_bs1 or dl6_k10_dt30"
   - unittest/_torch/speculative/test_lilicorr_loading.py
   - unittest/_torch/speculative/test_dspark_slot_reset_no_sync.py
   # SM100 numerics of the DSpark attention kernel; B300 runs the file on its SM103 path.
@@ -331,21 +325,17 @@ l0_b200:
   # Vocab-parallel token selection kernels on a single shard.
   - unittest/_torch/speculative/test_vocab_parallel.py
   - unittest/_torch/speculative/test_vocab_parallel_argmax.py
-  - unittest/_torch/kernels/parallel TIMEOUT (90)
+  - unittest/_torch/kernels/parallel --ignore=unittest/_torch/kernels/parallel/test_noaux_tc_fp32_weight.py TIMEOUT (90)
   - unittest/_torch/visual_gen/kernels/parallel
   - unittest/_torch/misc/test_autotuner.py::test_nvmmh_tactics_compute_the_product
   - unittest/_torch/misc/test_autotuner.py::test_trtllm_gen_moe_tactics_file_keeps_routing_configurations_apart
   - unittest/_torch/moe/kernels/serial
   - unittest/_torch/kernels/serial
   - unittest/_torch/modeling/test_modeling_llama.py
-  - unittest/_torch/modeling/test_modeling_llama_min_latency.py
-  - unittest/_torch/modeling/test_modeling_gpt_oss.py
   - unittest/_torch/modeling/test_modeling_afmoe.py
   - unittest/_torch/modeling/test_modeling_deepseekv41_multimodal.py
   - unittest/_torch/modeling/test_modeling_exaone_moe.py
-  - unittest/_torch/modeling/test_modeling_gemma4.py
   - unittest/_torch/modeling/test_gemma4_multimodal.py
-  - unittest/_torch/modeling/test_gemma4_assistant.py
   - unittest/_torch/modeling/test_gemma4_e2e_dummy.py::test_e2e_text_26b_dummy
   - unittest/_torch/modeling/test_gemma4_e2e_dummy.py::test_e2e_text_e2b_dummy
   - unittest/_torch/modeling/test_gemma4_e2e_dummy.py::test_e2e_text_e2b_dummy_small_max_seq_len[256]
@@ -369,17 +359,8 @@ l0_b200:
   # session and its nsys capability check instead of paying for both per case.
   - unittest/tools/test_layer_wise_benchmarks.py::test_deepseek_r1_ctx_dep[1] unittest/tools/test_layer_wise_benchmarks.py::test_qwen3_next_gen_tep[1] unittest/tools/test_layer_wise_benchmarks.py::test_kimi_k3_gen_dep[1] unittest/tools/test_layer_wise_benchmarks.py::test_gpt_oss_gen_engine[1]
   - unittest/tools/test_layer_wise_benchmarks.py::test_performance_alignment[1]
-  - unittest/kv_cache_manager_v2_tests -k "not RemoteInPlaceOfDisk"
-  - llmapi/test_llm_api_connector.py::test_connector_priorities[kv_cache_manager_v1]
   - unittest/_torch/pyexecutor/kv_cache/test_mamba_cache_manager.py::test_v2_hybrid_retains_configured_number_of_conversation_turns
   - unittest/_torch/pyexecutor/kv_cache/test_kvcm2_integration.py::test_helix_retention_uses_rank_local_ranges
-  - llmapi/test_llm_api_connector.py::test_connector_priorities[kv_cache_manager_v2]
-  - llmapi/test_llm_api_connector.py::test_connector_vswa_reports_page_indices_per_layer_group[kv_cache_manager_v2]
-  - llmapi/test_llm_api_connector.py::test_capacity_only_connector_accepts_multigroup_retention[kv_cache_manager_v2]
-  - llmapi/test_llm_api_connector.py::test_connector_priorities_default[kv_cache_manager_v1]
-  - llmapi/test_llm_api_connector.py::test_connector_priorities_default[kv_cache_manager_v2]
-  - llmapi/test_llm_api_connector.py::test_connector_cancel_holds_pages_until_the_save_reads_them[True]
-  - llmapi/test_llm_api_connector.py::test_connector_cancel_holds_pages_until_the_save_reads_them[False]
   # ------------- KV Cache V2 Scheduler IT ---------------
   - kv_cache/test_kv_cache_v2_scheduler.py::TestKVCacheV2Llama::test_v2_vs_v1_basic
   - kv_cache/test_kv_cache_v2_scheduler.py::TestKVCacheV2Llama::test_token_budget_limited
@@ -408,14 +389,12 @@ l0_b200:
   - kv_cache/test_kv_cache_iteration_stats.py::TestKvCacheIterationStats::test_long_context
   - kv_cache/test_kv_cache_iteration_stats.py::TestKvCacheIterationStats::test_rapid_fire
   - kv_cache/test_kv_cache_iteration_stats.py::TestKvCacheIterationStats::test_field_completeness
-  # ------------- Prefix-aware scheduling E2E tests ---------------
-  - kv_cache/test_prefix_aware_scheduling.py::TestServePrefixAwareScheduling::test_multi_round_qa_shared_prefix_smoke
   # ------------- Visual Gen tests ---------------
   - unittest/_torch/visual_gen/kernels/test_nvfp4_conv3d.py
   - unittest/_torch/visual_gen/test_media_decode.py
   - unittest/_torch/visual_gen/test_warmup.py
   - unittest/_torch/visual_gen/test_cuda_graph_cache.py
-  - unittest/_torch/visual_gen/test_cache_dit.py
+  - unittest/_torch/visual_gen/test_cache_dit.py -k "test_qwen_image_cache_dit_skips_blocks_after_forward"
   - unittest/_torch/visual_gen/test_blockwise_cuda_graph.py
   - unittest/_torch/visual_gen/test_quant_ops.py
   - unittest/_torch/visual_gen/test_quant_ignore_runtime.py::test_execution_mode_preserves_quantization_routes
@@ -431,9 +410,7 @@ l0_b200:
   - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_cudnn_sdpa.py
   - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_sol_attention.py
   - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_deco_attention.py
-  - unittest/_torch/visual_gen/modeling_v2/catalog/quantization/test_fp8_block_weight_layout.py
-  - unittest/_torch/visual_gen/modeling_v2/catalog/quantization/test_fp8_quantize.py
-  - unittest/_torch/visual_gen/modeling_v2/catalog/quantization/test_fp8_static_quantize.py
+  - unittest/_torch/visual_gen/modeling_v2/catalog/quantization --ignore=unittest/_torch/visual_gen/modeling_v2/catalog/quantization/test_fp8_weight_quantize.py --ignore=unittest/_torch/visual_gen/modeling_v2/catalog/quantization/test_nvfp4_weight_quantize.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_cute_bf16_gemm.py
   - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_block_sparse_attention.py
   - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_cute_fmha.py
@@ -447,23 +424,17 @@ l0_b200:
   - unittest/_torch/visual_gen/modeling_v2/catalog/gemm/test_gate_up_swiglu_quack.py
   - unittest/_torch/visual_gen/modeling_v2/catalog/quantization/test_fp8_weight_quantize.py
   - unittest/_torch/visual_gen/modeling_v2/catalog/quantization/test_nvfp4_weight_quantize.py
-  - unittest/_torch/visual_gen/sparse_attention/vsa/test_vsa_attention.py
-  - unittest/_torch/visual_gen/sparse_attention/vsa/test_vsa_kernels.py
-  - unittest/_torch/visual_gen/sparse_attention/vsa/test_vsa_parity.py
+  - unittest/_torch/visual_gen/sparse_attention/vsa
   - unittest/_torch/visual_gen/sparse_attention/sol/test_sol_attention.py
-  - unittest/_torch/visual_gen/sparse_attention/sol/test_sol_parity.py
   - unittest/_torch/visual_gen/sparse_attention/sol/test_sol_predictor.py
-  - unittest/_torch/visual_gen/sparse_attention/sol/test_sol_predictor_kernels.py
+  - unittest/_torch/visual_gen/sparse_attention/sol --ignore=unittest/_torch/visual_gen/sparse_attention/sol/test_sol_attention.py --ignore=unittest/_torch/visual_gen/sparse_attention/sol/test_sol_predictor.py
   - unittest/_torch/visual_gen/sparse_attention/test_sage_block_sparse.py
   - unittest/_torch/visual_gen/test_attention_flashinfer.py
   - unittest/_torch/visual_gen/test_attention_trtllm_sage.py
   - unittest/_torch/visual_gen/test_attention_cudnn.py
   - unittest/_torch/visual_gen/test_wan_fp8.py
   - unittest/_torch/visual_gen/test_block_causal_attention.py
-  - unittest/_torch/kernels/parallel_hw_agnostic/test_block_causal_layout.py
-  - unittest/_torch/kernels/parallel_hw_agnostic/test_copy_kv_slots.py
-  - unittest/_torch/kernels/parallel_hw_agnostic/test_rotate_rows.py
-  - unittest/_torch/kernels/parallel_hw_agnostic/test_scatter_kv_slots.py
+  - unittest/_torch/visual_gen/test_session_result.py
   - unittest/_torch/visual_gen/test_attention_integration.py
   - unittest/_torch/visual_gen/test_wino_vae.py
   - unittest/_torch/visual_gen/test_wino_vae_kernels.py
@@ -472,24 +443,13 @@ l0_b200:
   - unittest/_torch/visual_gen/test_attention_perf.py
   - unittest/_torch/visual_gen/test_qwen_image_layered_registry.py
   - unittest/_torch/visual_gen/test_qwen_image_registry.py
-  - unittest/_torch/visual_gen/test_qwen_image_parity.py
-  - unittest/_torch/visual_gen/test_qwen_image_layered_parity.py
-  - unittest/_torch/visual_gen/test_trtllm_serve_e2e.py
   - unittest/_torch/visual_gen/test_model_loader.py
   - unittest/_torch/visual_gen/test_fp4_conv_autotuner.py
-  - unittest/_torch/visual_gen/test_flux_transformer.py
-  - unittest/_torch/visual_gen/test_flux_attention.py
-  - unittest/_torch/visual_gen/test_flux_pipeline.py
-  - unittest/_torch/visual_gen/test_flux2_image_conditioning.py
   - unittest/_torch/visual_gen/test_flux3_pipeline.py
   - unittest/_torch/visual_gen/test_flux3_quantization.py
   - unittest/_torch/visual_gen/test_flux3_transformer.py
   - unittest/_torch/visual_gen/test_ltx2_transformer.py
   - unittest/_torch/visual_gen/test_ltx2_attention.py
-  - unittest/_torch/visual_gen/test_ltx2_pipeline.py
-  - unittest/_torch/visual_gen/test_wan21_i2v_pipeline.py
-  - unittest/_torch/visual_gen/test_wan21_t2v_pipeline.py
-  - unittest/_torch/visual_gen/test_wan22_i2v_pipeline.py
   - unittest/_torch/visual_gen/test_wan22_t2v_pipeline.py
   - unittest/_torch/visual_gen/test_wan22_ti2v_5b_pipeline.py
   - unittest/_torch/visual_gen/test_wan_vsa_pipeline.py
@@ -499,10 +459,6 @@ l0_b200:
   - unittest/_torch/visual_gen/test_wan_vae_halo.py
   - unittest/_torch/visual_gen/test_fastwan_dmd_math.py
   - unittest/_torch/visual_gen/test_fastwan_pipeline.py
-  - unittest/_torch/visual_gen/test_wan21_i2v_teacache.py
-  - unittest/_torch/visual_gen/test_wan21_t2v_teacache.py
-  - unittest/_torch/visual_gen/test_wan21_t2v_teacache_user_coefficients.py
-  - unittest/_torch/visual_gen/test_wan22_i2v_teacache.py
   - unittest/_torch/visual_gen/test_wan22_t2v_teacache.py
   - unittest/_torch/visual_gen/test_offloading.py
   - unittest/_torch/visual_gen/test_wan_transformer.py
@@ -517,51 +473,26 @@ l0_b200:
   - unittest/_torch/visual_gen/test_cosmos3_step_precision_component.py
   - unittest/_torch/visual_gen/test_cosmos3_transfer.py
   - unittest/_torch/visual_gen/test_control_kernels.py
-  - unittest/_torch/visual_gen/test_hunyuan_video1_5_transformer.py
-  - unittest/_torch/visual_gen/test_hunyuan_video1_5_pipeline.py
   - examples/visual_gen/test_visual_gen_wan.py::test_wan_t2v_example
-  - examples/visual_gen/test_visual_gen_flux.py::test_flux1_example
-  - visual_gen/test_dynamic_batching.py::test_dynamic_batching_matches_singletons[flux1] TIMEOUT (10)
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_http TIMEOUT (15)
-  - examples/visual_gen/test_visual_gen_flux.py::test_flux2_example
-  - examples/visual_gen/test_visual_gen_flux.py::test_flux2_reference_image_example
   - examples/visual_gen/test_visual_gen_flux.py::test_flux3_example
   - examples/visual_gen/test_visual_gen_flux.py::test_flux3_fused_gemm_example[fp8r]
-  - examples/visual_gen/test_visual_gen_flux.py::test_flux3_reference_image_example
   - examples/visual_gen/test_visual_gen_flux.py::test_flux3_lpips_against_golden[klein]
-  - examples/visual_gen/test_visual_gen_flux.py::test_flux3_lpips_against_golden[klein-base]
-  - examples/visual_gen/test_visual_gen_ltx2.py::test_ltx2_example
-  - examples/visual_gen/test_visual_gen_wan.py::test_wan_i2v_example
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_example[nano-1gpu]
-  - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_example[super-1gpu]
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_edge_policy_droid_example TIMEOUT (20)
-  - examples/visual_gen/test_visual_gen_qwen_image.py::test_qwen_image_example
-  - examples/visual_gen/test_visual_gen_qwen_image.py::test_qwen_image_layered_example
-  - examples/visual_gen/test_visual_gen_qwen_image.py::test_qwen_image_edit_example
-  - examples/visual_gen/test_visual_gen_hunyuan.py::test_hunyuan_t2v_example TIMEOUT (30)
   - unittest/_torch/visual_gen/test_cosmos3_edge.py
-  - unittest/_torch/visual_gen/test_glm_image_transformer.py
-  - unittest/_torch/visual_gen/test_glm_image_pipeline.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_minimax_h3_transformer.py
+  # Directory-level VisualGen B200 batches (see tests/unittest/_torch/visual_gen/AGENTS.md):
+  # slow attention files, CBTS-keyed targets, and multi-GPU-only files stay separate via --ignore.
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_dense_attention.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_trtllm_attention.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_dense_attention.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_trtllm_attention.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_projection.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_low_m_mma_gemm.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_trtllm_attention.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_lora.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/ops/test_text_attention.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/ops/test_text_qk_norm_rope.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_minimax_h3_vsa.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_ffn_swiglu.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_qkv_qk_rope.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_vae.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_rope.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/kernels/test_minimax_h3_fused_rope.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/kernels/test_minimax_h3_fused_adaln.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_minimax_h3_vae_decode.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_cute_bf16_gemm.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_low_m_mma_gemm.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_projection.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_ulysses_qkv.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/ops
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/kernels
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_loading.py::test_minimax_h3_public_visual_gen_api_smoke TIMEOUT (60)
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[t2va] TIMEOUT (60)
-  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[fl2va] TIMEOUT (60)
-  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[ref2va] TIMEOUT (30)
 - condition:
     ranges:
       system_gpu_count:
@@ -738,6 +669,41 @@ l0_b200:
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_quantized_attention_fallback[trtllm-v-fp8] TIMEOUT (10)
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_quantized_attention_fallback[trtllm-qkv-fp8] TIMEOUT (10)
   - visual_gen/test_visual_gen_benchmark.py::test_online_benchmark[openai-videos]
+  - unittest/_torch/visual_gen/test_qwen_image_parity.py
+  - unittest/_torch/visual_gen/test_qwen_image_layered_parity.py
+  - unittest/_torch/visual_gen/test_trtllm_serve_e2e.py
+  - unittest/_torch/visual_gen/test_flux_pipeline.py
+  - unittest/_torch/visual_gen/test_wan21_i2v_pipeline.py
+  - unittest/_torch/visual_gen/test_wan21_t2v_pipeline.py
+  - unittest/_torch/visual_gen/test_wan22_i2v_pipeline.py
+  - unittest/_torch/visual_gen/test_wan21_i2v_teacache.py
+  - unittest/_torch/visual_gen/test_wan21_t2v_teacache.py
+  - unittest/_torch/visual_gen/test_wan21_t2v_teacache_user_coefficients.py
+  - unittest/_torch/visual_gen/test_wan22_i2v_teacache.py
+  - unittest/_torch/visual_gen/test_hunyuan_video1_5_transformer.py
+  - unittest/_torch/visual_gen/test_hunyuan_video1_5_pipeline.py
+  - unittest/_torch/visual_gen/test_glm_image_transformer.py
+  - unittest/_torch/visual_gen/test_glm_image_pipeline.py
+  - examples/visual_gen/test_visual_gen_flux.py::test_flux1_example
+  - visual_gen/test_dynamic_batching.py::test_dynamic_batching_matches_singletons[flux1] TIMEOUT (10)
+  - unittest/_torch/visual_gen/test_flux_transformer.py
+  - unittest/_torch/visual_gen/test_flux_attention.py
+  - unittest/_torch/visual_gen/test_flux2_image_conditioning.py
+  - examples/visual_gen/test_visual_gen_flux.py::test_flux2_example
+  - unittest/_torch/visual_gen/test_cache_dit.py -k "not test_qwen_image_cache_dit_skips_blocks_after_forward"
+  - unittest/_torch/visual_gen/test_ltx2_pipeline.py
+  - examples/visual_gen/test_visual_gen_ltx2.py::test_ltx2_example
+  - examples/visual_gen/test_visual_gen_flux.py::test_flux2_reference_image_example
+  - examples/visual_gen/test_visual_gen_flux.py::test_flux3_reference_image_example
+  - examples/visual_gen/test_visual_gen_flux.py::test_flux3_lpips_against_golden[klein-base]
+  - examples/visual_gen/test_visual_gen_wan.py::test_wan_i2v_example
+  - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_example[super-1gpu]
+  - examples/visual_gen/test_visual_gen_qwen_image.py::test_qwen_image_example
+  - examples/visual_gen/test_visual_gen_qwen_image.py::test_qwen_image_layered_example
+  - examples/visual_gen/test_visual_gen_qwen_image.py::test_qwen_image_edit_example
+  - examples/visual_gen/test_visual_gen_hunyuan.py::test_hunyuan_t2v_example TIMEOUT (30)
+  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[fl2va] TIMEOUT (60)
+  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[ref2va] TIMEOUT (30)
   # ---- moved to post-merge (MoE CI optimization) ----
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4[moe_tactic=cutlass-mtp_nextn=2-fp8kv=True-attention_dp=False-cuda_graph=True-overlap_scheduler=True-torch_compile=False]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4[moe_tactic=trtllm_gen-mtp_nextn=2-fp8kv=True-attention_dp=False-cuda_graph=True-overlap_scheduler=True-torch_compile=False]
@@ -759,10 +725,23 @@ l0_b200:
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "trtllm.cutedsl.dense_gemm."
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "deepgemm.cuda.mega_moe."
   - unittest/_torch/moe/kernels/parallel
+  - unittest/_torch/moe/test_trtllm_gen_nvfp4_core.py
   - unittest/_torch/moe/test_kimi_k3_situ_moe.py
   - unittest/_torch/moe/test_kimi_k3_mlp.py
   - unittest/_torch/moe/test_moe_routing.py
+  - unittest/_torch/modeling_v2/weight_layout/moe/test_moe_weight_pack_parity.py
   - unittest/_torch/moe/test_moe_impl.py::test_cutlass_moe_routing_round_trip
   - unittest/_torch/moe/test_moe_impl.py::test_cutlass_moe_public_activation_ids
   - unittest/_torch/moe/test_moe_impl.py::test_trtllm_bf16_unquantized_moe
   - unittest/_torch/flashinfer/test_trtllm_flashinfer_symbol_collision.py
+  - unittest/kv_cache_manager_v2_tests -k "not RemoteInPlaceOfDisk"
+  - unittest/_torch/compilation
+  - unittest/_torch/kernels/parallel_hw_agnostic/test_block_causal_layout.py
+  - unittest/_torch/kernels/parallel_hw_agnostic/test_copy_kv_slots.py
+  - unittest/_torch/kernels/parallel_hw_agnostic/test_minimax_m3_fp8_horizontal_producer.py
+  - unittest/_torch/kernels/parallel_hw_agnostic/test_minimax_m3_fp8_indexer.py
+  - unittest/_torch/kernels/parallel_hw_agnostic/test_minimax_m3_fp8_main_kv_insert.py
+  - unittest/_torch/kernels/parallel_hw_agnostic/test_rotate_rows.py
+  - unittest/_torch/kernels/parallel_hw_agnostic/test_scatter_kv_slots.py
+  - kv_cache/test_prefix_aware_scheduling.py::TestServePrefixAwareScheduling::test_multi_round_qa_shared_prefix_smoke
+  - disaggregated/test_workers.py::test_workers_kv_cache_aware_router_eviction

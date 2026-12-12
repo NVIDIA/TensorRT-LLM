@@ -472,7 +472,29 @@ class TestClassicFrontendProxyEndToEnd:
                     ],
                     "hmac_key": os.urandom(32).hex(),
                 }
-                with pytest.raises(ValueError, match="postprocess workers"):
+                # Strict mode supports frontend postprocessing directly; verify both
+                # clean startup/shutdown and control-negotiation init failure leave no
+                # unraisable GC exceptions.
+                proxy = GenerationExecutorFrontendProxy(
+                    attach_info,
+                    frontend_id=1,
+                    postproc_worker_config=PostprocWorkerConfig(num_postprocess_workers=2),
+                )
+                proxy.shutdown()
+                del proxy
+
+                from tensorrt_llm.llmapi.engine_client.zmq_wire import StrictProtoWireError
+
+                attach_info["control_addr"] = f"ipc://{os.path.join(tmpdir, 'control.sock')}"
+                attach_info["rpc_hmac_key"] = attach_info["hmac_key"]
+                monkeypatch.setattr(
+                    GenerationExecutorFrontendProxy,
+                    "_connect_control",
+                    lambda self, addr, key: (_ for _ in ()).throw(
+                        StrictProtoWireError("negotiation failed")
+                    ),
+                )
+                with pytest.raises(StrictProtoWireError, match="negotiation failed"):
                     GenerationExecutorFrontendProxy(
                         attach_info,
                         frontend_id=1,

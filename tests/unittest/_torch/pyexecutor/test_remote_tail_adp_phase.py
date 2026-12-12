@@ -53,7 +53,9 @@ def _make_executor() -> PyExecutor:
 def _phase_request(
     request_id: int, state: LlmRequestState, *, dummy: bool = False
 ) -> SimpleNamespace:
-    return SimpleNamespace(request_id=request_id, state=state, is_dummy=dummy)
+    return SimpleNamespace(
+        request_id=request_id, py_request_id=request_id, state=state, is_dummy=dummy
+    )
 
 
 def _make_generation_request(request_id: int) -> LlmRequest:
@@ -580,7 +582,11 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
     )
     scheduler = make_scheduler(make_kv_cache_manager())
     transceiver = (
-        SimpleNamespace(get_status_dump=Mock(), reads_unique_tokens=False)
+        SimpleNamespace(
+            get_status_dump=Mock(),
+            reads_unique_tokens=False,
+            set_execution_stream=lambda stream: False,
+        )
         if has_transceiver
         else None
     )
@@ -620,6 +626,7 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
         mm_encoder_item_scheduling_enabled=False,
         spec_decode_fast_paths=False,
         uses_torch_compile=False,
+        moe_load_balancer=None,
         cuda_graph_runner=runner,
         model=SimpleNamespace(
             model=SimpleNamespace(
