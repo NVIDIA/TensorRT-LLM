@@ -53,6 +53,10 @@ def connector_request(
     req.py_beam_width = 1
     req.is_child = False
     req.is_finished = False
+    req.py_request_termination_requested = False
+    req.py_request_terminated = False
+    req.py_request_resources_released = False
+    req.py_request_pp_termination_agreed = False
     req.state = (
         LlmRequestState.GENERATION_IN_PROGRESS
         if generation_only and not context_only

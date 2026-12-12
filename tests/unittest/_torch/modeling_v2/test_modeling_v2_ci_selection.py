@@ -242,7 +242,7 @@ def test_accuracy_directories_are_targets(repo: Path = _REPO):
 
 # Families that ship directly constructed components without a registered model.
 # An exemption is invalid as soon as routing or registry imports are introduced.
-_COMPONENT_ONLY_FAMILIES: set[str] = {"inkling2"}
+_COMPONENT_ONLY_FAMILIES: set[str] = set()
 
 # Routed targets waived from having accuracy tests, as ``<family>/<target>``, with why no accuracy
 # test can run them. An entry is invalid once its target gains accuracy tests or is no longer routed.

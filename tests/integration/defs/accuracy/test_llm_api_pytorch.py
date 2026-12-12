@@ -23,6 +23,7 @@ from unittest import mock
 import pytest
 import torch
 import torch._inductor.config as inductor_config
+from datasets import load_dataset
 from defs.conftest import get_sm_version, is_sm_100f
 from mpi4py.futures import MPIPoolExecutor
 from pytest_mock import MockerFixture
@@ -43,6 +44,7 @@ from tensorrt_llm.llmapi import (
     SamplingParams, SchedulerConfig, SkipSoftmaxAttentionConfig,
     SAEnhancerConfig, TorchCompileConfig)
 # isort: on
+from tensorrt_llm.llmapi.llm_args import MoeAdaptiveLoadBalancerConfig
 from tensorrt_llm.quantization import QuantAlgo
 
 from ..conftest import (llm_models_root, parametrize_with_ids, skip_no_hopper,
@@ -54,7 +56,8 @@ from ..deepseek_v41_gsm8k import GSM8K_TEST_TIMEOUT, evaluate_gsm8k
 # isort: off
 from .accuracy_core import (
     GSM8K, MMLU, CnnDailymail, GPQADiamond, JsonModeEval,
-    LlmapiAccuracyTestHarness, LongBenchV2, assert_acceptance_length,
+    LlmapiAccuracyTestHarness, LongBenchV2,
+    acceptance_length_from_iteration_stats, assert_acceptance_length,
     assert_acceptance_length_for_llm, assert_guided_decoding_regex,
     assert_kv_cache_reuse_for_llm, compute_acceptance_length)
 
@@ -2662,6 +2665,101 @@ class TestDeepSeekV4Flash(LlmapiAccuracyTestHarness):
         assert breakable_token_ids == eager_token_ids
 
 
+# Under speculative decoding a step advances by up to 1 + max_draft_len tokens
+# (6 on DSpark-5, 8 on DFlash2-7), while a DEP4 window needs 22-32 full-batch
+# forwards after the cold-start sizing window: 4 x MAX_OUTPUT_LEN (1024 tokens)
+# keeps every request in the full batch for at least 128-170 decode steps.
+_ADAPTIVE_EPLB_BURST_TOKENS = 4 * GSM8K.MAX_OUTPUT_LEN
+
+
+def _print_adaptive_eplb_trace(phase, stats):
+    trace, seen = [], None
+    for s in stats:
+        sample = s.get("moeLoadBalancerStats")
+        if sample and s.get("attentionDpRank") in (0, None):
+            key = (sample.get("decisionWindow"), sample.get("installs"))
+            if key != seen:
+                seen = key
+                trace.append(sample)
+    print(f"[adaptive_eplb] {phase}: {trace}")
+
+
+def _assert_adaptive_eplb_calibration_cached(cache_dir: Path):
+    # The start measured the decode time model and wrote it where the test
+    # pointed it: one calibration file (beside its times), whose identity
+    # names every launch bucket's tactic tile with rows, and a bucket held.
+    files = [
+        p for p in cache_dir.glob("*.json")
+        if not p.name.endswith(".times.json")
+    ]
+    assert len(files) == 1, files
+    cache = json.loads(files[0].read_text())
+    identity, measurement = cache["identity"], cache["measurement"]
+    tiles = identity["tile_rows"]
+    assert tiles and tiles.keys() == identity["launch_buckets"].keys()
+    assert all(rows and rows > 0 for rows in tiles.values()), tiles
+    assert any(bucket["held"] for bucket in cache["buckets"])
+    print(f"[calibration] buckets={len(cache['buckets'])} "
+          f"seconds={measurement['seconds']} "
+          f"host_us_per_launch={measurement['host_us_per_launch']}")
+
+
+def _adaptive_eplb_decode_burst(llm):
+    # Unscored decode-only burst: every rank's batch at once, no refill, full
+    # output budget; the evaluation reads its own stats. A deployment whose
+    # batches hold more requests than the test split repeats its questions.
+    batch = llm.args.tensor_parallel_size * llm.args.max_batch_size
+    # A column of a ``datasets`` split is a Column in recent versions, not a list.
+    questions = list(
+        load_dataset(GSM8K.DATASET_DIR, "main", split="test")["question"])
+    questions = (questions * -(-batch // len(questions)))[:batch]
+    llm.generate(
+        questions,
+        SamplingParams(max_tokens=_ADAPTIVE_EPLB_BURST_TOKENS, ignore_eos=True))
+    _print_adaptive_eplb_trace("burst", llm.get_stats(timeout=2))
+
+
+def _assert_adaptive_eplb_installed(test_name,
+                                    stats,
+                                    ranks,
+                                    *,
+                                    require_install: bool = False):
+    # The balancer reports its counters in the iteration statistics: on every
+    # attention-DP rank (``0..ranks-1``, as a rank can stop before its peers
+    # see it; idle rows carry no counters) the balancer must still run at the
+    # last iteration with completed windows and decisions. Below 32 rows per
+    # expert per decode step (see the README's "When to turn it on" table: DEP4
+    # at batch 64 routes 24 rows/expert on DSpark-5 and 16 on MTP-3; Kimi K3.1
+    # DEP16 at batch 12 routes 27.4), the calibrated time model can retain the
+    # home layout with ``no_payback`` on natural prompts (4-GPU skewed-load
+    # installation, routing and CUDA graph replay are gated by
+    # ``test_megamoe_adaptive_route_e2e.py``); wide-EP runs at >=64 rows/expert
+    # pass ``require_install=True``.
+    latest = {}
+    for s in stats:
+        sample = s.get("moeLoadBalancerStats")
+        if sample:
+            latest[s.get("attentionDpRank")] = sample
+    missing = sorted(set(range(ranks)) - set(latest))
+    assert not missing, (
+        f"{test_name}: no adaptive EPLB statistics from attention DP ranks"
+        f" {missing}")
+    for rank, last in sorted(latest.items(), key=lambda item: str(item[0])):
+        enabled = last.get("enabled")
+        windows = last.get("windows", 0)
+        decisions = last.get("decisions", 0)
+        installs = last.get("installs", 0)
+        assert enabled == 1, (
+            f"{test_name}: adaptive EPLB is not on (rank {rank}): {last}")
+        assert windows > 0, (
+            f"{test_name}: no statistics window closed (rank {rank}): {last}")
+        assert decisions > 0, (
+            f"{test_name}: no balancer decision recorded (rank {rank}): {last}")
+        if require_install:
+            assert installs > 0, (
+                f"{test_name}: no layout installed (rank {rank}): {last}")
+
+
 MEGAMOE_CUTEDSL_TACTIC = "cutedsl.mega_moe"
 
 
@@ -2670,15 +2768,24 @@ def _gsm8k_dep4_megamoe_cutedsl(model_name,
                                 extra_evaluator_kwargs,
                                 spec_config,
                                 acceptance_key,
-                                enable_nvmmh: bool = False):
+                                *,
+                                enable_nvmmh: bool = False,
+                                load_balancer=None,
+                                ep_size: int = 4):
     """Run GSM8K on a DeepSeek-V4-Pro NVFP4 export, MegaMoE CuTe DSL DEP4.
 
-    One node. DEP4 doubles the per-rank model footprint relative to DEP8, so
+    ``ep_size`` ranks of attention DP and MoE EP: DEP16 and DEP32 run over
+    several nodes. DEP4 on one node doubles the per-rank model footprint relative to DEP8, so
     the serving and the CUDA-graph batch are bounded to what fits without a
     warmup OOM. The acceptance length is gated as well as the score: a drafter
     regression costs speed only, which the score cannot see. The target is
     pinned by ``MEGAMOE_CUTEDSL_TACTIC``; a target tactic does not reach the
-    drafter, so ``spec_config`` carries the drafter's own selection.
+    drafter, so ``spec_config`` carries the drafter's own selection. With
+    ``load_balancer`` (adaptive EPLB) an unscored decode burst runs first,
+    every rank must keep the balancer on through completed windows and
+    decisions, and wide-EP runs (``ep_size >= 16``, >=64 rows/expert) must
+    install a layout; a replica is a copy of its expert, so the balanced run
+    keeps the same baselines.
     """
     kv_cache_config = KvCacheConfig(enable_block_reuse=False,
                                     free_gpu_memory_fraction=0.5)
@@ -2687,12 +2794,15 @@ def _gsm8k_dep4_megamoe_cutedsl(model_name,
     evaluator = task.create_evaluator(GSM8K.NUM_SAMPLES, extra_evaluator_kwargs)
     with LLM(model_path,
              attn_backend="TRTLLM",
-             tensor_parallel_size=4,
-             moe_expert_parallel_size=4,
+             tensor_parallel_size=ep_size,
+             moe_expert_parallel_size=ep_size,
              enable_attention_dp=True,
-             moe_config=MoeConfig(tactic=MEGAMOE_CUTEDSL_TACTIC),
+             moe_config=MoeConfig(tactic=MEGAMOE_CUTEDSL_TACTIC,
+                                  load_balancer=load_balancer),
              max_batch_size=64,
-             cuda_graph_config=CudaGraphConfig(max_batch_size=64),
+             cuda_graph_config=CudaGraphConfig(max_batch_size=64,
+                                               enable_padding=load_balancer
+                                               is not None),
              max_seq_len=4096,
              max_num_tokens=4096,
              kv_cache_config=kv_cache_config,
@@ -2710,12 +2820,24 @@ def _gsm8k_dep4_megamoe_cutedsl(model_name,
             kv_cache_quant_algo=llm.args.quant_config.kv_cache_quant_algo,
             spec_dec_algo=llm.args.speculative_config.decoding_type)
         assert acc_params.num_samples == GSM8K.NUM_SAMPLES
+        if load_balancer is not None:
+            if load_balancer.calibration_cache_dir:
+                _assert_adaptive_eplb_calibration_cached(
+                    Path(load_balancer.calibration_cache_dir))
+            _adaptive_eplb_decode_burst(llm)
         with mock.patch.dict(os.environ, {"INTEGRATION_TEST": "0"}):
             task.evaluate(llm, prepared_evaluator=evaluator)
-        acceptance_length = compute_acceptance_length(llm)
+        stats = llm.get_stats(timeout=2)
+        acceptance_length = acceptance_length_from_iteration_stats(stats)
         print(f"[AL] {acceptance_key} "
               f"acceptance_length = {acceptance_length:.3f}")
         assert_acceptance_length(acceptance_key, acceptance_length)
+        if load_balancer is not None:
+            _print_adaptive_eplb_trace("eval", stats)
+            _assert_adaptive_eplb_installed(acceptance_key,
+                                            stats,
+                                            ep_size,
+                                            require_install=ep_size >= 16)
 
 
 @pytest.mark.timeout(14400)
@@ -2764,6 +2886,50 @@ class TestDeepSeekV4Pro(LlmapiAccuracyTestHarness):
             self.MODEL_NAME, self.NVFP4_MODEL_PATH, self.EXTRA_EVALUATOR_KWARGS,
             MTPDecodingConfig(max_draft_len=3, moe_backend="AUTO"),
             "TestDeepSeekV4Pro::test_gsm8k_dep4_megamoe_cutedsl_mtp")
+
+    # Adaptive EPLB prices its installs with the MoE backend's decode time
+    # model, calibrated on the GPUs during the CUDA graph warmup.
+    @pytest.mark.skip_less_device_memory(DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MB)
+    @pytest.mark.skip_less_mpi_world_size(4)
+    def test_gsm8k_dep4_megamoe_cutedsl_mtp_adaptive_eplb(self):
+        # The same run with adaptive EPLB on the body. The MTP layer takes
+        # TRTLLM-Gen from moe_backend="AUTO", which does not support adaptive
+        # EPLB, so that layer runs as plain EP outside the balancer.
+        with open(f"{self.NVFP4_MODEL_PATH}/config.json") as f:
+            num_experts = json.load(f)["n_routed_experts"]
+        _gsm8k_dep4_megamoe_cutedsl(
+            self.MODEL_NAME,
+            self.NVFP4_MODEL_PATH,
+            self.EXTRA_EVALUATOR_KWARGS,
+            MTPDecodingConfig(max_draft_len=3, moe_backend="AUTO"),
+            "TestDeepSeekV4Pro::test_gsm8k_dep4_megamoe_cutedsl_mtp",
+            load_balancer=MoeAdaptiveLoadBalancerConfig(num_slots=num_experts +
+                                                        4 * 4))
+
+    # The same adaptive EPLB run on Blackwell DEP16 and DEP32 (GB200 / GB300,
+    # four GPUs per node: four and eight nodes), four slots per rank beyond
+    # the experts it homes. The QA multi-node list runs them.
+    @pytest.mark.timeout(10800)
+    @pytest.mark.skipif(get_sm_version() not in (100, 103),
+                        reason="Blackwell (SM100, SM103) DEP16 / DEP32")
+    @pytest.mark.parametrize("ep_size", [
+        pytest.param(
+            16, id="dep16", marks=pytest.mark.skip_less_mpi_world_size(16)),
+        pytest.param(
+            32, id="dep32", marks=pytest.mark.skip_less_mpi_world_size(32)),
+    ])
+    def test_gsm8k_megamoe_cutedsl_mtp_adaptive_eplb_multinode(self, ep_size):
+        with open(f"{self.NVFP4_MODEL_PATH}/config.json") as f:
+            num_experts = json.load(f)["n_routed_experts"]
+        _gsm8k_dep4_megamoe_cutedsl(
+            self.MODEL_NAME,
+            self.NVFP4_MODEL_PATH,
+            self.EXTRA_EVALUATOR_KWARGS,
+            MTPDecodingConfig(max_draft_len=3, moe_backend="AUTO"),
+            "TestDeepSeekV4Pro::test_gsm8k_dep4_megamoe_cutedsl_mtp",
+            load_balancer=MoeAdaptiveLoadBalancerConfig(num_slots=num_experts +
+                                                        4 * ep_size),
+            ep_size=ep_size)
 
 
 @pytest.mark.timeout(14400)
@@ -2893,6 +3059,30 @@ class TestDeepSeekV4ProDSpark(LlmapiAccuracyTestHarness):
                                  moe_tactic=MEGAMOE_CUTEDSL_TACTIC),
             "TestDeepSeekV4ProDSpark::test_gsm8k_dep4_megamoe_cutedsl",
             enable_nvmmh=True)
+
+    # Adaptive EPLB prices its installs with the MoE backend's decode time
+    # model, calibrated on the GPUs during the CUDA graph warmup.
+    @pytest.mark.skip_less_device_memory(DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MB)
+    @pytest.mark.skip_less_mpi_world_size(4)
+    def test_gsm8k_dep4_megamoe_cutedsl_adaptive_eplb(self, tmp_path: Path):
+        # The same run (nvMMH included) with adaptive EPLB enabled while the
+        # requests decode: four slots per rank beyond the experts it homes, half
+        # of them for replicas and half free for the next install. The
+        # calibration of the start is cached under tmp_path.
+        with open(f"{self.NVFP4_MODEL_PATH}/config.json") as f:
+            num_experts = json.load(f)["n_routed_experts"]
+        _gsm8k_dep4_megamoe_cutedsl(
+            self.MODEL_NAME,
+            self.NVFP4_MODEL_PATH,
+            self.EXTRA_EVALUATOR_KWARGS,
+            DSparkDecodingConfig(max_draft_len=5,
+                                 speculative_model=self.NVFP4_MODEL_PATH,
+                                 moe_tactic=MEGAMOE_CUTEDSL_TACTIC),
+            "TestDeepSeekV4ProDSpark::test_gsm8k_dep4_megamoe_cutedsl",
+            enable_nvmmh=True,
+            load_balancer=MoeAdaptiveLoadBalancerConfig(
+                num_slots=num_experts + 4 * 4,
+                calibration_cache_dir=str(tmp_path)))
 
 
 @pytest.mark.timeout(14400)

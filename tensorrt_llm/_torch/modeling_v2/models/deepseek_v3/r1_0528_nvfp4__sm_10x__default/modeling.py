@@ -94,16 +94,18 @@ from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import (
     eplb_call,
     rows_within,
 )
-from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (  # noqa: E501
-    fp4_block_scale_moe_runner,
-)
 from tensorrt_llm._torch.modeling_v2.catalog.moe.noaux_tc_op import noaux_tc_op
+from tensorrt_llm._torch.modeling_v2.catalog.moe.trtllm_gen_nvfp4_moe import trtllm_gen_nvfp4_moe
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm import (  # noqa: E501
     flashinfer_fused_add_rmsnorm,
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.trtllm_gen import (
+    assert_trtllm_gen_nvfp4_weights_match_layout,
+)
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.moe.core.trtllm_gen.nvfp4 import TrtllmGenNvfp4Weights
 from tensorrt_llm._torch.speculative import get_spec_worker, should_use_separate_draft_kv_cache
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -455,8 +457,9 @@ class DeepseekV3DefaultModelingV2(DecoderModel):
         self._residual_norm = _residual_norm(self)
         if self.dims.mtp_enabled:
             self._mtp = _mtp_views(self)
-        self._prefill = PrefillTarget(self)
-        self._decode = DecodeTarget(self)
+        layer_weights = _layer_views(self)
+        self._prefill = PrefillTarget(self, layer_weights)
+        self._decode = DecodeTarget(self, layer_weights)
 
     def _select_target(self, attn_metadata) -> "PrefillTarget | DecodeTarget":
         """Which target runs this step.
@@ -614,14 +617,7 @@ class _LayerWeights(NamedTuple):
     mlp_dn_alpha: torch.Tensor
     router: torch.Tensor | None
     router_bias: torch.Tensor | None
-    moe_gscale: torch.Tensor | None
-    fc1_w: torch.Tensor | None
-    fc1_s: torch.Tensor | None
-    fc2_w: torch.Tensor | None
-    fc2_s: torch.Tensor | None
-    out1_scale: torch.Tensor | None
-    out1_gate_scale: torch.Tensor | None
-    out2_scale: torch.Tensor | None
+    moe: TrtllmGenNvfp4Weights | None
     eplb: EplbLayer | None
 
 
@@ -631,7 +627,7 @@ def _layer_views(core: DeepseekV3DefaultModelingV2) -> list[_LayerWeights]:
     w = core.w
     hn = d.heads * d.nope
 
-    layers = []
+    layer_weights = []
     for i in range(d.num_layers):
         kvb = w[f"l{i}_kvb"]
         # The checkpoint stores reciprocals (`input_scale` = 1/g_act, `weight_scale_2` =
@@ -640,40 +636,20 @@ def _layer_views(core: DeepseekV3DefaultModelingV2) -> list[_LayerWeights]:
         # every rank whatever slice of the MLP it holds.
         isc1 = w[f"l{i}_mlp_isc1"]
         isc2 = w[f"l{i}_mlp_isc2"]
-        moe: dict = dict(
-            router=None,
-            router_bias=None,
-            moe_gscale=None,
-            fc1_w=None,
-            fc1_s=None,
-            fc2_w=None,
-            fc2_s=None,
-            out1_scale=None,
-            out1_gate_scale=None,
-            out2_scale=None,
-            eplb=None,
-        )
+        router = router_bias = moe = eplb = None
         if i >= d.dense_layers:
             # One quantization of the hidden states feeds every expert on every rank, so the
             # routed FC1 activation scale has to be a single value and the same value on all
             # ranks, or the expert slots and intermediate slices no longer sum to the whole
             # layer; the shared expert's `input_scale` is the max over all routed ones, so it
             # is the safe one. The three output scales are slot weights, each slot's from its
-            # expert's scalars (weights.py), so they move with the expert under online EPLB.
-            moe = dict(
-                router=w[f"l{i}_router"].t(),
-                router_bias=w[f"l{i}_router_bias"],
-                moe_gscale=(1.0 / isc1).contiguous(),
-                fc1_w=w[f"l{i}_fc1_w"],
-                fc1_s=w[f"l{i}_fc1_s"].view(torch.float8_e4m3fn),
-                fc2_w=w[f"l{i}_fc2_w"],
-                fc2_s=w[f"l{i}_fc2_s"].view(torch.float8_e4m3fn),
-                out1_scale=w[f"l{i}_out1_scale"],
-                out1_gate_scale=w[f"l{i}_out1_gate_scale"],
-                out2_scale=w[f"l{i}_out2_scale"],
-                eplb=core.eplb_layers.get(i),
-            )
-        layers.append(
+            # expert's scalars -- FC1's two from its gate and its up `weight_scale_2`
+            # (weights.py) -- so they move with the expert under online EPLB.
+            router = w[f"l{i}_router"].t()
+            router_bias = w[f"l{i}_router_bias"]
+            eplb = core.eplb_layers.get(i)
+            moe = _weights.MODEL_WEIGHTS.moe_weights(core, i)
+        layer_weights.append(
             _LayerWeights(
                 qa=w[f"l{i}_qa"].t(),
                 q_norm=w[f"l{i}_q_norm"],
@@ -694,10 +670,13 @@ def _layer_views(core: DeepseekV3DefaultModelingV2) -> list[_LayerWeights]:
                 mlp_dn_w=w[f"l{i}_mlp_dn_w"],
                 mlp_dn_s=w[f"l{i}_mlp_dn_s"],
                 mlp_dn_alpha=(isc2 * w[f"l{i}_mlp_ws2_2"]).contiguous(),
-                **moe,
+                router=router,
+                router_bias=router_bias,
+                moe=moe,
+                eplb=eplb,
             )
         )
-    return layers
+    return layer_weights
 
 
 def _dense_mlp(x: torch.Tensor, L: _LayerWeights, dt) -> torch.Tensor:
@@ -731,6 +710,8 @@ def _experts(
     forward's stream joins the balancer's at the end of the step."""
     cfg = core.model_config.pretrained_config
     d = core.dims
+    moe_weights = L.moe
+    assert moe_weights is not None and moe_weights.input_quant_scale is not None
     if L.eplb is not None:
         L.eplb.prepare()
     chunks = torch.split(x, _MOE_MAX_T, 0)
@@ -749,38 +730,19 @@ def _experts(
         rows = rows_within(tokens, start, start + chunk.shape[0])
         last = k == len(chunks) - 1
         with eplb_call(L.eplb, topk_ids, rows=rows, last=last) as (slot_ids, _):
-            xq, xsf = fp4_quantize(chunk, L.moe_gscale, _SF_VEC, False, _SF_LINEAR)
+            xq, xsf = fp4_quantize(chunk, moe_weights.input_quant_scale, _SF_VEC, False, _SF_LINEAR)
             parts.append(
-                fp4_block_scale_moe_runner(
-                    routing_logits=None,
-                    routing_bias=None,
-                    hidden_states=xq,
-                    hidden_states_scale=xsf.view(torch.float8_e4m3fn),
-                    gemm1_weights=L.fc1_w,
-                    gemm1_weights_scale=L.fc1_s,
-                    gemm1_bias=None,
-                    gemm1_alpha=None,
-                    gemm1_beta=None,
-                    gemm1_clamp_limit=None,
-                    gemm2_weights=L.fc2_w,
-                    gemm2_weights_scale=L.fc2_s,
-                    gemm2_bias=None,
-                    output1_scale_scalar=L.out1_scale,
-                    output1_scale_gate_scalar=L.out1_gate_scale,
-                    output2_scale_scalar=L.out2_scale,
-                    num_experts=d.num_slots,
-                    top_k=cfg.num_experts_per_tok,
-                    n_group=None,
-                    topk_group=None,
-                    intermediate_size=d.moe_inter,
-                    local_expert_offset=d.slot_offset,
-                    local_num_experts=d.local_slots,
-                    routed_scaling_factor=None,
-                    routing_method_type=_ROUTING_METHOD_INERT,
-                    do_finalize=True,
-                    act_type=_ACT_TYPE_SWIGLU,
-                    topk_weights=topk_w,
-                    topk_ids=slot_ids,
+                trtllm_gen_nvfp4_moe(
+                    xq,
+                    xsf.view(torch.float8_e4m3fn),
+                    moe_weights,
+                    d.num_slots,
+                    d.slot_offset,
+                    cfg.num_experts_per_tok,
+                    _ACT_TYPE_SWIGLU,
+                    _ROUTING_METHOD_INERT,
+                    slot_ids,
+                    topk_w,
                 )[0]
             )
     if L.eplb is not None:
@@ -985,7 +947,9 @@ def _static_or_online_eplb(feature: MoeLoadBalancer) -> bool:
 class PrefillTarget:
     """The general case: context rows, and possibly generation rows beside them."""
 
-    def __init__(self, core: DeepseekV3DefaultModelingV2) -> None:
+    def __init__(
+        self, core: DeepseekV3DefaultModelingV2, layer_weights: list[_LayerWeights]
+    ) -> None:
         """Take the per-layer weight views this target's forward reads, once, off the real
         weights, and the two layout-dependent blocks: the residual-norm op both slots call
         and the routed-expert block. The forward calls them and never asks which layout it
@@ -996,7 +960,7 @@ class PrefillTarget:
         # so probing one does not prove the other's fields exist.
         self._contract_pending = step_contract_enabled()
         self._norm0 = core.w["l0_norm1"]
-        self._layers = _layer_views(core)
+        self._layer_weights = layer_weights
         self._residual_norm = core._residual_norm
         self._routed = _routed_block(core)
 
@@ -1013,6 +977,11 @@ class PrefillTarget:
             self.step_args(md)
         except AttributeError as exc:
             raise AssertionError(f"attention metadata surface drifted: {exc}") from exc
+        for layer in self._layer_weights:
+            if layer.moe is not None:
+                assert_trtllm_gen_nvfp4_weights_match_layout(
+                    layer.moe, self.core.dims.moe_launch_layout
+                )
         self._contract_pending = False
 
     def step_args(self, md: TrtllmAttentionMetadata) -> dict:
@@ -1101,7 +1070,7 @@ class PrefillTarget:
 
         x = flashinfer_rmsnorm(h, self._norm0, eps)
         residual = h
-        for i, L in enumerate(self._layers):
+        for i, L in enumerate(self._layer_weights):
             q = cublas_mm(flashinfer_rmsnorm(cublas_mm(x, L.qa), L.q_norm, eps), L.qb)
             kva = cublas_mm(x, L.kva)
             ckv_raw, k_pe = torch.split(kva, [kv_lora, rope_dim], -1)
@@ -1556,7 +1525,9 @@ class DecodeTarget:
     guarantees never runs.
     """
 
-    def __init__(self, core: DeepseekV3DefaultModelingV2) -> None:
+    def __init__(
+        self, core: DeepseekV3DefaultModelingV2, layer_weights: list[_LayerWeights]
+    ) -> None:
         """Take the per-layer weight views this target's forward reads, once, off the real
         weights, and the two layout-dependent blocks: the residual-norm op both slots call
         and the routed-expert block. The forward calls them and never asks which layout it
@@ -1567,7 +1538,7 @@ class DecodeTarget:
         # so probing one does not prove the other's fields exist.
         self._contract_pending = step_contract_enabled()
         self._norm0 = core.w["l0_norm1"]
-        self._layers = _layer_views(core)
+        self._layer_weights = layer_weights
         self._residual_norm = core._residual_norm
         self._routed = _routed_block(core)
 
@@ -1584,6 +1555,11 @@ class DecodeTarget:
             self.step_args(md)
         except AttributeError as exc:
             raise AssertionError(f"attention metadata surface drifted: {exc}") from exc
+        for layer in self._layer_weights:
+            if layer.moe is not None:
+                assert_trtllm_gen_nvfp4_weights_match_layout(
+                    layer.moe, self.core.dims.moe_launch_layout
+                )
         self._contract_pending = False
 
     def step_args(self, md: TrtllmAttentionMetadata) -> dict:
@@ -1669,7 +1645,7 @@ class DecodeTarget:
 
         x = flashinfer_rmsnorm(h, self._norm0, eps)
         residual = h
-        for i, L in enumerate(self._layers):
+        for i, L in enumerate(self._layer_weights):
             q = cublas_mm(flashinfer_rmsnorm(cublas_mm(x, L.qa), L.q_norm, eps), L.qb)
             kva = cublas_mm(x, L.kva)
             ckv_raw, k_pe = torch.split(kva, [kv_lora, rope_dim], -1)

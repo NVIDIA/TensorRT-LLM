@@ -1853,7 +1853,7 @@ def test_generation_wrapper_plans_once_and_reads_live_fixed_metadata(
         )
     )
     wrapper = create_autospec(prims_decode_module.BatchDecodePagedTSWrapper, instance=True)
-    wrapper._plan_state = SimpleNamespace(
+    wrapper.plan_state = SimpleNamespace(
         policy=(
             ("use_split_kv", use_split_kv),
             ("use_separate_reduction_kernel", use_separate_reduction_kernel),
@@ -2193,11 +2193,22 @@ def test_workspace_grown_in_place_rebinds_the_cached_decode_plans(monkeypatch) -
     standard decode's at the tail its batch reserves and an MLA decode's on the whole workspace.
     This is safe inside a capture, which then finds each shape the warmup-only pass planned. A plan
     whose scratch no longer fits is dropped."""
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.decode import (
+        launch as decode_launch,
+    )
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.decode.plan import DecodePlanState
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.mla_decode import (
+        MLADecodePlanState,
+    )
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.mla_decode import (
+        launch as mla_launch,
+    )
+
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    decode_layout = prims_decode_module._make_decode_workspace_layout(
+    decode_layout = decode_launch.make_decode_workspace_layout(
         ((2, 4), (2,), (4,)), torch.bfloat16, use_separate_reduction_kernel=False
     )
-    mla_layout = prims_mla_module._make_mla_workspace_layout(64, 1, 1, include_lse=False)
+    mla_layout = mla_launch.make_mla_workspace_layout(64, 1, 1, include_lse=False)
     scratch = decode_layout.total_bytes
     # Sizes off the 32-byte grid, so the tail's offset rounds down to it.
     before, after = max(scratch, mla_layout.total_bytes) + 100, 3 * scratch + 1000
@@ -2207,20 +2218,20 @@ def test_workspace_grown_in_place_rebinds_the_cached_decode_plans(monkeypatch) -
     fmha._update_workspace_allocation(workspace)
     tail = workspace[(before - scratch) // 32 * 32 :][:scratch]
     decode = Mock()
-    decode._plan_state = _plan_state_with(
-        prims_decode_module._DecodePlanState,
+    decode.plan_state = _plan_state_with(
+        DecodePlanState,
         device=workspace.device,
         workspace_buffer=tail,
         workspace_layout=decode_layout,
-        workspace=prims_decode_module._bind_decode_workspace(tail, decode_layout),
+        workspace=decode_launch.bind_decode_workspace(tail, decode_layout),
     )
     mla = Mock()
-    mla._plan_state = _plan_state_with(
-        prims_mla_module._MLADecodePlanState,
+    mla.plan_state = _plan_state_with(
+        MLADecodePlanState,
         device=workspace.device,
         workspace_buffer=workspace,
         workspace_layout=mla_layout,
-        workspace_views=prims_mla_module._bind_mla_workspace(workspace, mla_layout),
+        workspace_views=mla_launch.bind_mla_workspace(workspace, mla_layout),
     )
     fmha._decode_wrappers[4] = decode
     fmha._mla_decode_wrappers[(4, 1)] = mla
@@ -2234,15 +2245,15 @@ def test_workspace_grown_in_place_rebinds_the_cached_decode_plans(monkeypatch) -
     assert fmha._mla_decode_wrappers == {(4, 1): mla}
     tail = workspace[(after - scratch) // 32 * 32 :][:scratch]
     assert tail.numel() == scratch
-    state = decode._plan_state
+    state = decode.plan_state
     assert (state.workspace_buffer.data_ptr(), state.workspace_buffer.numel()) == (
         tail.data_ptr(),
         scratch,
     )
-    views = prims_decode_module._bind_decode_workspace(tail, decode_layout)
+    views = decode_launch.bind_decode_workspace(tail, decode_layout)
     assert state.workspace.partial_o.data_ptr() == views.partial_o.data_ptr()
     assert state.workspace.split_kv_counter.data_ptr() == views.split_kv_counter.data_ptr()
-    state = mla._plan_state
+    state = mla.plan_state
     assert (state.workspace_buffer.data_ptr(), state.workspace_buffer.numel()) == (
         workspace.data_ptr(),
         after,
@@ -3510,11 +3521,11 @@ def test_prims_ts_decode_task_manager_builds_schedule_without_gpu(seq_len_kv: in
     pytest.importorskip("cutlass.experimental.task_scheduling")
     from cutlass.experimental.task_scheduling.task_manager import TaskManager
 
-    from tensorrt_llm._torch.attention.backends.prims_ts.kernels.fmha_decode.fmha_decode_config import (
-        make_decode_config,
-    )
-    from tensorrt_llm._torch.attention.backends.prims_ts.kernels.fmha_decode.fmha_decode_kernel import (
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.decode.kernel.kernel import (
         build_decode_task_manager,
+    )
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.decode.kernel.selection import (
+        make_decode_config,
     )
 
     cfg = make_decode_config(headdim=128)

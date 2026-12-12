@@ -31,8 +31,7 @@ FAST_PATHS: dict[FastPath, frozenset[tuple[int, int]]] = {
     "qsa_fp8_verify": frozenset({SM_103}),
     "qsa_index_scores": SERVED,
     "qsa_grouped_decode": SERVED,
-    # Its grouped-GEMM runners are built for sm_100 and sm_103 only.
-    "cute_dsl_moe": frozenset({SM_103}),
+    "cute_dsl_moe": SERVED,
 }
 
 
