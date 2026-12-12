@@ -250,7 +250,10 @@ participating MPI rank through the launcher's normal environment mechanism:
     first dot. A host's entry is one address for every rank on that host, and
     each rank uses it only when a card that the fabric-card rule admits for
     that rank's own GPU holds it: the card the rule chooses, or another fabric
-    card on the GPU's socket. It must also pass the same rules as any socket
+    card on the GPU's socket. A RoCE card holds the addresses of its GIDs; an
+    InfiniBand card holds its IPoIB interface's first IPv4 address, the one
+    NIQL describes the card with, and not the interface's other addresses.
+    The entry must also pass the same rules as any socket
     address (not loopback, unspecified or multicast; not on a front-end,
     management or storage path). Otherwise the rank refuses
     the entry, says why on its socket-address line, and uses its card's
