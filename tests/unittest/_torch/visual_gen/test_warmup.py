@@ -173,6 +173,7 @@ def test_ce_node_id_prefers_launcher_metadata(monkeypatch: pytest.MonkeyPatch) -
         (((10, 3), (10, 3)), (148, 148), (0, 0), True, None),
     ),
 )
+@pytest.mark.cpu_only
 def test_ce_preparation_checks_static_eligibility_before_forward(
     monkeypatch: pytest.MonkeyPatch,
     plan: str,
@@ -208,7 +209,7 @@ def test_ce_preparation_checks_static_eligibility_before_forward(
                 major=major, minor=minor, multi_processor_count=sm_counts[rank]
             ),
         )
-        exchange = ce_module.HeadChunkedUlysses(group, torch.device("cuda"), plan)
+        exchange = ce_module.HeadChunkedUlysses(group, torch.device("cuda", 0), plan)
         if reason is None or plan == "auto":
             exchange.prepare()
         else:
