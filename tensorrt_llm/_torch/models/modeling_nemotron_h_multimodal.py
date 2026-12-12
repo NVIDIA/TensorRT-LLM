@@ -2376,10 +2376,42 @@ class NemotronHMultimodalInputProcessor(
             and media.get("video") is not None
             and media.get("audio") is None
         ):
-            # Images and video frames share a feature token. Expand their distinct
-            # placeholders in the caller's prompt, keeping the IDs for tiling.
-            prompt = self.tokenizer.decode(inputs["prompt_token_ids"], skip_special_tokens=False)
-            return self.call_with_text_prompt({**inputs, "prompt": prompt}, sampling_params)
+            # Images and video frames share a feature token, so the two markers
+            # in the caller's IDs give the item order. They are expanded in
+            # place, and every other ID stays as supplied.
+            ids = inputs["prompt_token_ids"]
+            video_marker = self._video_placeholder_token_ids
+            if len(video_marker) != 1:
+                # The pieces of a split marker merge with the text next to it,
+                # so replacing it would encode the caller's text again.
+                raise ValueError(
+                    "Cannot keep the prompt token IDs of a request with images and "
+                    f"videos: {self.video_context_token} is not one token of this "
+                    "tokenizer. Send the prompt as text."
+                )
+            markers = {
+                self.img_context_token_id: self.img_context_token,
+                video_marker[0]: self.video_context_token,
+            }
+            # The markers alone give the processed media and the item order.
+            _, extra = self.call_with_text_prompt(
+                {**inputs, "prompt": "".join(markers[i] for i in ids if i in markers)},
+                sampling_params,
+            )
+            metadata = extra["multimodal_data"][MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
+            framing = len(self._img_start_token_ids) + len(self._img_end_token_ids)
+            image_sizes = [
+                framing + length
+                for (modality, _), length in zip(
+                    metadata.item_refs, metadata.output_embedding_lengths
+                )
+                if modality == "image"
+            ]
+            # Images first: a video expands to slots of the image feature token.
+            # A video is expanded from its frames and takes no size.
+            ids = self._expand_image_placeholders_in_token_ids(ids, image_sizes)
+            ids, _ = self._expand_video_placeholders_in_token_ids(ids, [], media)
+            return ids, extra
         return super().call_with_token_ids(inputs, sampling_params)
 
     @torch.inference_mode()
