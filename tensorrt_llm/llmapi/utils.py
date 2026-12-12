@@ -30,6 +30,7 @@ import huggingface_hub
 import psutil
 import torch
 from huggingface_hub import snapshot_download
+from huggingface_hub.errors import LocalEntryNotFoundError
 from pydantic import BaseModel
 from tqdm.auto import tqdm
 
@@ -255,15 +256,36 @@ def download_hf_model(model: str, revision: Optional[str] = None) -> Path:
         download_kwargs = {"ignore_patterns": ["original/**/*"]}
     else:
         download_kwargs = {"allow_patterns": [f"{subfolder}/*"]}
-    logger.info(f"Downloading model {model} from HuggingFace")
+    logger.info(f"Resolving model {model} from HuggingFace")
     with get_file_lock(model):
+        offline = huggingface_hub.constants.HF_HUB_OFFLINE
+        if not offline:
+            try:
+                snapshot_download(
+                    repo_id,
+                    local_files_only=True,
+                    revision=revision,
+                    tqdm_class=DisabledTqdm,
+                    **download_kwargs)
+            except LocalEntryNotFoundError:
+                revision_note = (f" at revision {revision!r}"
+                                 if revision is not None else "")
+                logger.warning(
+                    f"Hugging Face cache miss for {model}{revision_note} "
+                    f"(cache: {huggingface_hub.constants.HF_HUB_CACHE}). "
+                    "The model will be downloaded before generation. If "
+                    "this process is running in a GPU allocation, those GPUs "
+                    "will remain allocated while the download completes. "
+                    "You can download the model into this cache from a "
+                    "CPU-only job beforehand to perform the download outside "
+                    "the GPU allocation.")
         hf_folder = snapshot_download(
             repo_id,
-            local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+            local_files_only=offline,
             revision=revision,
             tqdm_class=DisabledTqdm,
             **download_kwargs)
-    logger.info(f"Finished downloading model {model} from HuggingFace")
+    logger.info(f"Resolved model {model} from HuggingFace")
     model_dir = Path(hf_folder)
     if subfolder is not None:
         model_dir = model_dir / subfolder
