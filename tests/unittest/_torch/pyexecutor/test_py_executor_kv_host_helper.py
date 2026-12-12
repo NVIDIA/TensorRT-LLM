@@ -42,6 +42,7 @@ def _request(
         is_dummy_request=dummy,
         is_generation_only_request=generation_only,
         is_finished=(state == LlmRequestState.GENERATION_COMPLETE),
+        py_request_terminated=False,
     )
 
 
@@ -213,6 +214,7 @@ def test_a_finished_generation_only_request_is_noted_for_the_scheduler() -> None
     """A generation-only request that completed normally (GENERATION_COMPLETE before it is
     terminated) is noted; a context request and a dummy are not."""
     ex = object.__new__(PyExecutor)
+    ex._can_release_request = Mock(return_value=True)
     ex._free_request_resources = Mock()
     ex._release_multimodal_resources = Mock()
     ex.gather_all_responses = False
