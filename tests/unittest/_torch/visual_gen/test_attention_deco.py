@@ -151,6 +151,7 @@ def _kernels(
         v_dtype,
         kwargs.get("rank"),
         bases=kwargs.get("bases", "shared"),
+        qk=kwargs.get("qk"),
         seq_len_kv=k.shape[1],
     )
     workspace = torch.empty(num_bytes, dtype=torch.uint8, device=q.device)
@@ -744,28 +745,38 @@ def test_deco_whole_units_and_split_tail_follow_the_scores(
         assert torch.equal(out, _kernels(q, k_repeated, v_repeated, v_dtype, valid_seq_lens=lens))
 
 
-@pytest.mark.parametrize("v_dtype", V_DTYPES)
+@pytest.mark.parametrize(
+    "v_dtype, qk_dtype", [("fp8", "nvfp4"), ("fp8", "mxfp8"), ("nvfp4", "nvfp4")]
+)
 @pytest.mark.parametrize(
     "seq_len, seq_len_kv", [(333, 2048), (2048, 333)], ids=["longer_keys", "shorter_keys"]
 )
 def test_deco_grouped_cross_attention_past_the_sm_count(
-    require_deco_kernels, deco_reference, v_dtype: str, seq_len: int, seq_len_kv: int
+    require_deco_kernels,
+    deco_reference,
+    v_dtype: str,
+    qk_dtype: str,
+    seq_len: int,
+    seq_len_kv: int,
 ) -> None:
     """Cross-attention with 64 Q heads on 8 K/V heads has more Q and K tiles than the GPU has SMs,
     so a CTA of the preparation walks tiles of both kinds and of several (batch, head) pairs. The
-    output follows the scores and equals that of the call on the repeated K/V heads."""
+    output follows the scores and equals that of the call on the repeated K/V heads, in each QK
+    format of the GPU."""
     device = require_deco_kernels(v_dtype)
+    if qk_dtype not in deco_backend.supported_qk_dtypes():
+        pytest.skip(f"{qk_dtype} QK has no kernel on this GPU.")
     num_heads, groups = 64, 8
     tiles = num_heads * (-(-seq_len // 128) - (-seq_len_kv // 128))
     assert tiles > num_sms(device), (tiles, num_sms(device))
     q, k, v = _random_qkv(1, seq_len, num_heads, device, q_scale=4.0, seq_len_kv=seq_len_kv)
     k, v = (x[:, :, ::groups].contiguous() for x in (k, v))
 
-    out = _kernels(q, k, v, v_dtype)
+    out = _kernels(q, k, v, v_dtype, qk=qk_dtype)
 
     deco_reference.assert_follows_the_scores(out, q, k, v)
     k_repeated, v_repeated = (x.repeat_interleave(groups, dim=2) for x in (k, v))
-    assert torch.equal(out, _kernels(q, k_repeated, v_repeated, v_dtype))
+    assert torch.equal(out, _kernels(q, k_repeated, v_repeated, v_dtype, qk=qk_dtype))
 
 
 @pytest.mark.parametrize("v_dtype", V_DTYPES)
@@ -2154,7 +2165,7 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
     # 4. Main-launch + cluster_m=2 multicast for MXFP8 (16, 16) and NVFP4 (64, 64).
     sm_count = torch.cuda.get_device_properties(device).multi_processor_count
     mc_b, mc_s, mc_h = 1, 512, max(2, ((sm_count + 3) // 4) * 2)
-    _, n_full, _ = fp8pv_launch.split_plan(mc_s, mc_h, mc_b, sm_count)
+    _, n_full, _ = fp8pv_launch.split_plan(mc_s, mc_s, mc_h, mc_b, sm_count)
     assert n_full > 0 and n_full % 2 == 0 and min(sm_count, n_full) % 2 == 0
     assert ((mc_s + 255) // 256) % 2 == 0
     q_mc, k_mc, v_mc = _random_qkv(mc_b, mc_s, mc_h, device, q_scale=4.0, seed=3)
