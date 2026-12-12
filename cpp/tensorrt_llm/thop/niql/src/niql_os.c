@@ -326,7 +326,17 @@ niql__timer_set(niql__timers *t, unsigned slot, uint64_t abs_ns) {
     memset(&v, 0, sizeof v);
     to_timespec(abs_ns, &v.it_value);
     SYS_COUNT(timer_set);
-    return timerfd_settime(t->fd[slot], TFD_TIMER_ABSTIME, &v, NULL) ? errno : 0;
+    if (timerfd_settime(t->fd[slot], TFD_TIMER_ABSTIME, &v, NULL)) {
+        const int e = errno;
+        /* rc8.31 (#21362 2): EBADF or EINVAL, the number is no longer the timerfd NIQL opened
+         * (the process closed it, or it names another file): drop it, never close it, so the
+         * next arm opens a new one. */
+        if (e == EBADF || e == EINVAL) {
+            t->fd[slot] = -1;
+        }
+        return e;
+    }
+    return 0;
 }
 
 int
@@ -344,6 +354,10 @@ niql__timers_clear(niql__timers *t, unsigned n, unsigned *fired) {
             if (!err) {
                 err = errno;
             }
+            /* rc8.31 (#21362 2): a zeroed settime on NIQL's own timerfd cannot fail, so the
+             * number is no longer that timer (closed, or another file's now), whose timer went
+             * with its last descriptor: drop it, never close it. */
+            t->fd[i] = -1;
             continue;
         }
         /* A one-shot's remaining time is 0 once it has expired. */

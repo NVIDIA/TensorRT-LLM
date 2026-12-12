@@ -302,6 +302,14 @@ niqlr_sys_netdev_ipv4(const char *root,
  * the netdev keeps its own address. */
 NIQL_HIDDEN int
 niqlr_sys_port_netdev(const char *root, const char *netdev, int port, char *upper, size_t cap);
+/* rc8.31 (#23525 16): the netdevs of RDMA device dev's function, read as the topology reads them
+ * for the rules (<root>/sys/class/infiniband/<dev>/device/net), into names: their count, at most
+ * max; -ENOSPC when it has more (or a name too long to hold), so the list is not whole; the
+ * directory's -errno when it can't be read; -ENOTSUP off Linux. NIQLR_CARD_NETDEVS is the rules'
+ * cap. */
+#define NIQLR_CARD_NETDEVS 64
+NIQL_HIDDEN int
+niqlr_sys_card_netdevs(const char *root, const char *dev, char (*names)[32], int max);
 /* NIQL_REMOTE_RULE_DEFAULT resolved: NIQL_REMOTE_RULE_EVIDENCE; any other rule as given. */
 NIQL_HIDDEN uint32_t
 niqlr_rule(uint32_t rule);
