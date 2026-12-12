@@ -61,6 +61,8 @@ class Exaone4Attention(QKNormRoPEAttention):
                  layer_idx: Optional[int] = None,
                  fuse_qk_norm_rope: bool = False,
                  disable_deep_gemm: bool = False):
+        if getattr(model_config, "lora_config", None) is not None:
+            raise ValueError("LoRA is not supported for Exaone4Attention.")
         config = model_config.pretrained_config
 
         self.attention_window_size = None

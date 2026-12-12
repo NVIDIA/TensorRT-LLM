@@ -158,7 +158,7 @@ def test_gated_mlp_respects_down_proj_quant_exclusion(monkeypatch: pytest.Monkey
     _patch_cpu_ops(monkeypatch)
     from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
-        linear as h3_linear_mod,
+        linear_strategies as h3_linear_strategies,
     )
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
         mlp as h3_mlp_mod,
@@ -166,9 +166,7 @@ def test_gated_mlp_respects_down_proj_quant_exclusion(monkeypatch: pytest.Monkey
     from tensorrt_llm.models.modeling_utils import QuantConfig
     from tensorrt_llm.quantization.mode import QuantAlgo
 
-    monkeypatch.setattr(h3_linear_mod.torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(h3_linear_mod, "is_sm_100f", lambda: True)
-    monkeypatch.setattr(h3_linear_mod, "get_sm_version", lambda: 100)
+    monkeypatch.setattr(h3_linear_strategies, "_cuda_sm_version", lambda: 100)
     monkeypatch.setattr(h3_mlp_mod, "get_sm_version", lambda: 100)
     monkeypatch.setattr(
         h3_mlp_mod,
@@ -221,7 +219,7 @@ def test_gated_mlp_caches_sm_version_in_init_for_fp8_block_swiglu(
     _patch_cpu_ops(monkeypatch)
     from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
-        linear as h3_linear_mod,
+        linear_strategies as h3_linear_strategies,
     )
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
         mlp as h3_mlp_mod,
@@ -229,14 +227,12 @@ def test_gated_mlp_caches_sm_version_in_init_for_fp8_block_swiglu(
     from tensorrt_llm.models.modeling_utils import QuantConfig
     from tensorrt_llm.quantization.mode import QuantAlgo
 
-    monkeypatch.setattr(h3_linear_mod.torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(h3_linear_mod, "is_sm_100f", lambda: True)
     cfg = DiffusionModelConfig(
         quant_config=QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES),
     )
 
     def _build_mlp(sm_version: int) -> mlp_module.GatedMLP:
-        monkeypatch.setattr(h3_linear_mod, "get_sm_version", lambda: sm_version)
+        monkeypatch.setattr(h3_linear_strategies, "_cuda_sm_version", lambda: sm_version)
         monkeypatch.setattr(h3_mlp_mod, "get_sm_version", lambda: sm_version)
         mlp = h3_mlp_mod.GatedMLP(
             hidden_size=128,

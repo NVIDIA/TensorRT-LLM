@@ -19,6 +19,8 @@ import datetime
 import struct
 import threading
 from collections.abc import Mapping, Sequence
+from copy import copy
+from dataclasses import fields, is_dataclass
 
 from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtoMessage
@@ -35,11 +37,13 @@ from tensorrt_llm.executor.request import (
 )
 from tensorrt_llm.executor.utils import ErrorResponse, ResponseWrapper
 from tensorrt_llm.executor.zmq_wire.codec import (
+    DENSE_BIAS_SIZE_SUB_TAG,
     ZmqFinishReason,
     ZmqStepResponse,
     ZmqStepResult,
     capture_encode_rollback,
     decode_step_server_message_bytes,
+    dense_embedding_bias_size,
     encode_cancel_batch,
     encode_generation_requests,
     shm_locations_in,
@@ -64,11 +68,15 @@ from tensorrt_llm.executor.zmq_wire.worker_bridge import (
 )
 from tensorrt_llm.logger import logger
 
+from ..thinking_budget import ThinkingBudgetLogitsProcessor
+from .thinking_budget import ThinkingBudget
+
 __all__ = [
     "ChannelTag",
     "DisaggNotSupportedError",
     "FrameAuthError",
     "FrameFormatError",
+    "ProxyThinkingBudget",
     "StrictProtoWireError",
     "cleanup_proxy_pending_shm",
     "clear_proxy_pending_shm_handle",
@@ -91,6 +99,258 @@ _PROXY_CONSUMED_SEQ: dict[int | tuple[object, int], int] = {}
 _PROXY_PENDING_SHM: dict[int | tuple[object, int], dict[int, list[ProtoMessage]]] = {}
 # Deduplication keys (exc_type_name, code_field) for auto-mode pickle fallback warnings.
 _AUTO_FALLBACK_LOGGED: set[tuple[str, str]] = set()
+
+
+def _is_plain_aggregated_disagg(dp: object) -> bool:
+    if dp is None:
+        return True
+    if getattr(dp, "request_type", None) not in (None, "aggregated", "context_and_generation"):
+        return False
+    if is_dataclass(dp):
+        return all(getattr(dp, f.name) is None for f in fields(dp) if f.name != "request_type")
+    return True
+
+
+def _match_synthesized_stop(
+    sp: object,
+    prompt_token_ids: Sequence[int],
+    generated_before_suffix: list[int],
+    suffix: list[int],
+    finish_cls: type,
+    *,
+    prefix_len: int = 0,
+    available_tokens: int | None = None,
+) -> tuple[list[int], object | None]:
+    ignore_eos = bool(getattr(sp, "ignore_eos", False))
+    end_id = None if ignore_eos else getattr(sp, "end_id", None)
+    stop_words: list[list[int]] = []
+    if not ignore_eos:
+        if getattr(sp, "stop_token_ids", None):
+            stop_words.extend([[int(t)] for t in sp.stop_token_ids])
+        stop_word_ids = getattr(sp, "_stop_word_ids", None)
+        if stop_word_ids:
+            stop_words.extend([list(seq) for seq in stop_word_ids if seq])
+    min_tokens = getattr(sp, "min_tokens", None) or 0
+    max_stop_len = max((len(seq) for seq in stop_words), default=1)
+    prompt_tail = list(prompt_token_ids[-(max_stop_len - 1) :]) if max_stop_len > 1 else []
+    history = prompt_tail + list(generated_before_suffix)
+    base_generated = prefix_len + len(generated_before_suffix)
+    for idx, tok in enumerate(suffix):
+        history.append(tok)
+        allow_single_stop = (base_generated + idx) >= min_tokens
+        if allow_single_stop and end_id is not None and tok == end_id:
+            return suffix[: idx + 1], finish_cls.END_ID
+        if available_tokens is not None and (idx + 1) >= available_tokens:
+            return suffix[: idx + 1], finish_cls.LENGTH
+        for stop_seq in stop_words:
+            if len(stop_seq) == 1 and not allow_single_stop:
+                continue
+            if len(history) >= len(stop_seq) and history[-len(stop_seq) :] == stop_seq:
+                return suffix[: idx + 1], finish_cls.STOP_WORDS
+    return suffix, None
+
+
+class ProxyThinkingBudget:
+    """Continue the classic proxy's wire requests under a stable GenerationResult."""
+
+    @staticmethod
+    def validate_request(request: GenerationRequest) -> None:
+        sp = request.sampling_params
+        if sp.return_generation_logits:
+            raise StrictProtoWireError(
+                "thinking_token_budget does not support return_generation_logits"
+            )
+        if sp.return_routed_experts or sp.additional_model_outputs:
+            raise StrictProtoWireError(
+                "thinking_token_budget does not support token-aligned generation outputs"
+            )
+        dp = request.disaggregated_params
+        if (
+            not _is_plain_aggregated_disagg(dp)
+            or (sp.best_of or 1) != 1
+            or sp.beam_width_array
+            or request.multimodal_params is not None
+            or request.encoder_input_token_ids is not None
+        ):
+            raise StrictProtoWireError(
+                "thinking_token_budget requires an aggregated decoder-only request with one "
+                "sequence and beam width 1"
+            )
+        if sp.params_imply_top_p_decay_active(sp.top_p_decay):
+            raise StrictProtoWireError("thinking_token_budget cannot continue top_p_decay state")
+        if sp.guided_decoding is not None:
+            raise StrictProtoWireError("thinking_token_budget does not support guided_decoding")
+
+    def __init__(
+        self,
+        request: GenerationRequest,
+        processor: ThinkingBudgetLogitsProcessor,
+        effective_max_tokens: int | None,
+    ) -> None:
+        self.validate_request(request)
+        sp = request.sampling_params
+        self.request = copy(request)
+        self.request.sampling_params = copy(sp)
+        self.request.sampling_params.logits_processor = None
+        self.request.streaming = True
+        assert request.id is not None
+        self.active_id = request.id
+        self.budget = ThinkingBudget(processor, request.prompt_token_ids)
+        self.aborted = False
+        self._generated: list[int] = []
+        self._pending_tokens: list[int] = []
+        self._pending_logprobs: list = []
+        self._prefix_len = len(sp._decoder_output_token_prefix)
+        self._user_max_tokens = (
+            sp.max_tokens - self._prefix_len if sp.max_tokens is not None else None
+        )
+        self._max_tokens = effective_max_tokens
+        self._phase_max_tokens: int | None = None
+        self._phase_offset = 0
+        self._phase_cum_logprob = 0.0
+        self._cum_logprob: float | None = None
+        self._cached_tokens = 0
+        self._cutoff: tuple[ZmqStepResponse | ResponseWrapper, int | None] | None = None
+
+    def _continue(
+        self, response: ZmqStepResponse | ResponseWrapper, remaining: int | None
+    ) -> GenerationRequest | None:
+        step = response.result
+        assert step is not None
+        if self.aborted:
+            step.finish_reasons = [type(step.finish_reasons[0]).CANCELLED]
+            step.is_final = step.is_request_done = True
+        if step.is_final:
+            return None
+        self._phase_offset = len(self._generated)
+        self._phase_cum_logprob = self._cum_logprob or 0.0
+        self._phase_max_tokens = remaining
+        request = copy(self.request)
+        request.id = None
+        request.prompt_token_ids = self.request.prompt_token_ids + self._generated
+        sp = request.sampling_params = copy(self.request.sampling_params)
+        sp.max_tokens = remaining
+        if sp.min_tokens is not None:
+            sp.min_tokens = max(0, sp.min_tokens - self._phase_offset - self._prefix_len)
+        if sp.prompt_ignore_length is not None and sp.prompt_ignore_length > 0:
+            sp.prompt_ignore_length = min(
+                sp.prompt_ignore_length, len(self.request.prompt_token_ids)
+            )
+        sp._decoder_output_token_prefix = ()
+        sp.prompt_logprobs = None
+        sp.return_context_logits = False
+        return request
+
+    def consume(
+        self, response: ZmqStepResponse | ResponseWrapper | ErrorResponse
+    ) -> tuple[
+        ZmqStepResponse | ResponseWrapper | ErrorResponse | None, bool, GenerationRequest | None
+    ]:
+        """Return the client response, whether to cancel, and any ready continuation."""
+        if isinstance(response, ErrorResponse) or response.has_error():
+            return response, False, None
+        step = response.result
+        if step is None or not step.finish_reasons or not step.output_token_ids:
+            return response, False, None
+        finish = step.finish_reasons[0]
+        if not self._phase_offset and (step.cached_tokens or step.is_request_done):
+            usage = step.usage
+            self._cached_tokens = usage["cached_tokens"] if usage else step.cached_tokens
+        step.cached_tokens = self._cached_tokens
+        if self._cutoff is not None:
+            if not step.is_request_done:
+                return None, False, None
+            cutoff, remaining = self._cutoff
+            self._cutoff = None
+            assert cutoff.result is not None
+            cutoff.result.cached_tokens = self._cached_tokens
+            return cutoff, False, self._continue(cutoff, remaining)
+
+        if step.effective_max_tokens:
+            self._phase_max_tokens = (
+                step.effective_max_tokens
+                if self._phase_max_tokens is None
+                else min(self._phase_max_tokens, step.effective_max_tokens)
+            )
+        new_tokens = step.output_token_ids[0]
+        tokens = self._pending_tokens + new_tokens
+        logprobs = self._pending_logprobs + (step.log_probs[0] if step.log_probs else [])
+        suffix = []
+        if self.aborted or finish.name in ("CANCELLED", "TIMED_OUT"):
+            keep = len(tokens)
+        else:
+            keep, suffix = self.budget.advance(
+                new_tokens,
+                final=step.is_request_done,
+                terminal=finish.name in ("END_ID", "STOP_WORDS", "LENGTH"),
+            )
+
+        cutoff = bool(suffix)
+        remaining = None
+        stop_finish = None
+        if cutoff:
+            if self._phase_max_tokens is not None:
+                phase_limit = self._phase_offset + self._phase_max_tokens
+                limit = (
+                    phase_limit
+                    if self._user_max_tokens is None
+                    else min(self._user_max_tokens, phase_limit)
+                )
+            else:
+                limit = self._max_tokens
+            available: int | None = None
+            if limit is not None:
+                available = max(0, limit - len(self._generated) - keep)
+                suffix = suffix[:available]
+            suffix, stop_finish = _match_synthesized_stop(
+                self.request.sampling_params,
+                self.request.prompt_token_ids,
+                self._generated + tokens[:keep],
+                suffix,
+                type(finish),
+                prefix_len=self._prefix_len,
+                available_tokens=available,
+            )
+            if available is not None:
+                remaining = available - len(suffix)
+
+        self._pending_tokens = [] if cutoff else tokens[keep:]
+        self._pending_logprobs = [] if cutoff else logprobs[keep:]
+        kept = tokens[:keep] + suffix
+        self._generated.extend(kept)
+        step.output_token_ids = [kept]
+        if step.cum_log_probs and step.cum_log_probs[0] is not None:
+            cumulative = self._phase_cum_logprob + step.cum_log_probs[0]
+            if cutoff and keep < len(tokens):
+                if len(logprobs) == len(tokens):
+                    cumulative -= sum(
+                        lp if isinstance(lp, float) else lp[tok].logprob
+                        for tok, lp in zip(tokens[keep:], logprobs[keep:])
+                    )
+                else:
+                    cumulative = self._cum_logprob
+            self._cum_logprob = cumulative
+            step.cum_log_probs = [cumulative] if cumulative is not None else None
+        if logprobs or self.request.sampling_params.logprobs is not None:
+            simple = self.request.sampling_params.logprobs_simple_format
+            step.log_probs = [
+                logprobs[:keep]
+                + [0.0 if simple else {tok: Logprob(logprob=0.0, rank=1)} for tok in suffix]
+            ]
+        if not cutoff:
+            return response, False, None
+
+        was_done = step.is_request_done
+        finished = stop_finish is not None or (remaining is not None and remaining <= 0)
+        step.is_final = step.is_request_done = finished
+        if stop_finish is not None:
+            step.finish_reasons = [stop_finish]
+        else:
+            step.finish_reasons = [type(finish).LENGTH if finished else type(finish).NOT_FINISHED]
+        if was_done:
+            return response, False, self._continue(response, remaining)
+        self._cutoff = (response, remaining)
+        return None, True, None
 
 
 def _seq_state_key(frontend_id: int, session_key: object = None) -> int | tuple[object, int]:
@@ -243,7 +503,7 @@ def merge_raw_submit_frames(
             tag, sub_tag, payload = unpack_raw_frame(frame.data, hmac_key, verify_hmac=False)
         except (FrameFormatError, FrameAuthError, ValueError):
             return None
-        if tag != ChannelTag.CLIENT_MESSAGE:
+        if tag != ChannelTag.CLIENT_MESSAGE or sub_tag & DENSE_BIAS_SIZE_SUB_TAG:
             return None
         if common_sub_tag is None:
             common_sub_tag = sub_tag
@@ -302,6 +562,8 @@ def proxy_send_request(
     frontend_id: int = 0,
     request_sender: object = None,
     session_key: object = None,
+    peer_protocol_minor: int | None = None,
+    original_request: GenerationRequest | None = None,
 ) -> bool:
     """Send ``request`` as a serve_engine.v1 frame.
 
@@ -314,6 +576,22 @@ def proxy_send_request(
     strict = mode == "strict"
 
     if isinstance(request, GenerationRequest):
+        original_request = original_request if original_request is not None else request
+        original_request._wire_generated_only = False
+        if peer_protocol_minor is not None and peer_protocol_minor < 2:
+            sp = request.sampling_params
+            if (
+                sp.watermarking is not None
+                or sp._decoder_output_token_prefix
+                or request._prompt_tail_tokens > 0
+            ):
+                if strict:
+                    raise StrictProtoWireError(
+                        f"Request {request.id} uses features that require protocol v1.2 "
+                        f"(engine supports v1.{peer_protocol_minor})"
+                    )
+                _bump_stat("pickle_fallbacks")
+                return False
         reason = unsupported_request_reason(request)
         if reason is not None:
             if strict:
@@ -342,6 +620,14 @@ def proxy_send_request(
         consumed_seq = _PROXY_CONSUMED_SEQ.get(state_key, 0)
     try:
         if isinstance(request, GenerationRequest):
+            dense_size = dense_embedding_bias_size(request.sampling_params)
+            if (
+                dense_size is not None
+                and peer_protocol_minor is not None
+                and peer_protocol_minor < 2
+            ):
+                raise StrictProtoWireError("Dense embedding_bias requires protocol v1.2")
+            sub_tag = frontend_id if dense_size is None else DENSE_BIAS_SIZE_SUB_TAG | dense_size
             with capture_encode_rollback() as rb_journal:
                 cmsg = encode_generation_requests(
                     [request], consumed_frame_seq=consumed_seq, strict=strict
@@ -378,10 +664,14 @@ def proxy_send_request(
                     # Register before sending so a fast worker response or concurrent on_drop
                     # cannot race ahead of tracking and leave a stale entry behind.
                     _track_pending_shm(state_key, req_handle, shm_locs)
+                # The response can arrive as soon as the request is sent, and a
+                # mixed batch can use pickle even for this protobuf submission.
+                assert original_request is not None
+                original_request._wire_generated_only = True
                 sent = send_raw_proto(
                     request_queue,
                     ChannelTag.CLIENT_MESSAGE,
-                    frontend_id,
+                    sub_tag,
                     cmsg,
                     strict=strict,
                     request_sender=request_sender,
@@ -397,6 +687,7 @@ def proxy_send_request(
                 # _cleanup_on_unsent once. Successfully sent SHM handles remain tracked until any
                 # response for the handle arrives, or until engine death / session reset.
                 if sent == 0:
+                    original_request._wire_generated_only = False
                     _cleanup_on_unsent()
             if sent == 0:
                 return _dropped_or_fallback()

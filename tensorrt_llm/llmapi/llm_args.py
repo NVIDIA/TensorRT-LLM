@@ -279,7 +279,7 @@ class DecodeCudaGraphConfig(BaseCudaGraphConfig):
         description=
         "Sampling variants captured as CUDA graphs with one-engine speculative "
         "decoding. 'greedy' serves decode batches whose requests all decode "
-        "greedily; 'advanced' serves batches with a sampled request, one whose "
+        "greedily and none asks for target logprobs; 'advanced' serves batches with a sampled request, one whose "
         "temperature, top-k, top-p or min-p does not resolve to greedy decoding "
         "(a seed or a penalty alone does not); 'temperature_only' serves sampled "
         "batches whose sampled requests are unseeded and set only a temperature of at least 1e-4, where the "
@@ -5609,6 +5609,12 @@ class ExecutorMemoryType(StrEnum):
     MODEL_ENGINE_DRAFT = "draft_model"
     MODEL_WEIGHTS_MAIN = "model_weights"
     MODEL_WEIGHTS_DRAFT = "draft_model_weights"
+
+
+_RUNTIME_MEMORY_TYPES = tuple(
+    memory_type for memory_type in ExecutorMemoryType
+    if memory_type not in (ExecutorMemoryType.INIT_KV_CACHE,
+                           ExecutorMemoryType.INIT_EXTRA_RESOURCES))
 
 
 class RuntimeMemoryStatus(StrictBaseModel):
