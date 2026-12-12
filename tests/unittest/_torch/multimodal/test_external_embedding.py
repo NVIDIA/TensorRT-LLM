@@ -449,5 +449,33 @@ def test_llava_next_embeddings_keep_tensor_list(with_grid):
                                torch.cat(embeddings))
 
 
+def test_llava_next_embeddings_accept_frame_dimension() -> None:
+    processor = _make_llava_next_processor(hidden_size=4, image_token_index=9)
+    embedding = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
+
+    ids, extra = _attach(processor, {"prompt_token_ids": [1, 9, 3]},
+                         [embedding])
+
+    assert ids == [1, *([9] * 6), 3]
+    assert extra is not None
+    torch.testing.assert_close(extra["multimodal_data"]["multimodal_embedding"],
+                               embedding.reshape(6, 4))
+
+
+@pytest.mark.parametrize("items", [
+    pytest.param([], id="empty"),
+    pytest.param([torch.zeros(4)], id="rank-one"),
+    pytest.param([torch.zeros(2, 4), torch.zeros(2, 2, 2, 4)],
+                 id="unsupported-rank-after-valid-item"),
+])
+def test_llava_next_embeddings_reject_unsupported_ranks(
+        items: list[torch.Tensor]) -> None:
+    processor = _make_llava_next_processor(hidden_size=4, image_token_index=9)
+    prompt = [1, *([9] * max(len(items), 1)), 3]
+
+    with pytest.raises(ValueError, match="2-D or 3-D"):
+        _attach(processor, {"prompt_token_ids": prompt}, items)
+
+
 if __name__ == "__main__":
     pytest.main([__file__])

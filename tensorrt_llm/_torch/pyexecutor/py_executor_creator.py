@@ -79,6 +79,7 @@ from .config_utils import (is_decode_only, is_minimax_m3,
 from .connectors.kv_cache_connector import KvCacheConnectorManager
 from .connectors.registry import uses_connector
 from .dwdp import DwdpManager, get_global_dwdp_manager
+from .engine.cuda_graph import decode_tokens_per_forward
 from .engine.runners.decoder.inputs import uses_full_generation_page_table
 from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
 from .hang_diagnostics import monitor_executor_initialization
@@ -1725,6 +1726,23 @@ def _create_py_executor(
                     kv_cache_config)
     else:
         kv_connector_manager = None
+
+    # A load balancer that moves weights (adaptive EPLB moves the MoE slot
+    # planes into peer-mapped memory) does so before the KV cache is sized.
+    # Its decode shapes are the token rows of the decoder's graph keys.
+    if model_engine.moe_load_balancer is not None:
+        spec = model_engine.spec_config
+        schedule = spec.draft_len_schedule if spec is not None and spec.draft_len_schedule and \
+            spec.spec_dec_mode.support_dynamic_draft_len() else None
+        cutoff = spec.max_concurrency if spec is not None and \
+            not spec.spec_dec_mode.use_one_engine() else None
+        model_engine.moe_load_balancer.prepare_runtime(
+            model_engine.model,
+            decode_tokens=decode_tokens_per_forward(
+                model_engine.decode_graph_token_rows, model_engine.batch_size,
+                model_engine.max_num_tokens,
+                1 + model_engine.original_max_total_draft_tokens, schedule,
+                model_engine.max_beam_width, cutoff))
 
     resources = {}
     estimating_kv_cache = False

@@ -134,6 +134,8 @@ class ModelingV2Glm52Nvfp4Sm107HighThroughput(
     """A GLM-owned decoder and MTP stack with DEP4/DEP16 checkpoint and KV layouts."""
 
     supports_nvfp4_kv_cache = True
+    # The owner-worklist gather consumes 320-byte residual KV rows.
+    prefers_nvfp4_mla_residual_layout = True
     #: The step targets ``_select_target`` hands the steps to.
     step_targets = (PrefillTarget, DecodeTarget)
 
