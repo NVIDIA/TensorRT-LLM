@@ -4,14 +4,16 @@
 
 import pytest
 
+from tensorrt_llm.media import encoding
+
 
 @pytest.fixture(autouse=True)
-def _video_pipe_switch_serial(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Start every test with ``TRTLLM_VIDEO_ENCODING_PIPE=serial``.
+def _video_pipe_switch_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start every test with ``TRTLLM_VIDEO_ENCODING_PIPE`` unset.
 
-    The MP4 encoder reads the switch on every encode. The tests that mock the ffmpeg process
-    expect the serial path's single ``communicate()`` call; unset, or with another value
-    exported in the shell that runs the tests, the switch would send them down the chunked
-    path. A test of that path, or of the default, sets or unsets the switch itself.
+    The MP4 encoder reads the switch on every encode. Unset, the tests run on the path the
+    default selects, whatever is exported in the shell that runs them. A test that mocks the
+    ffmpeg process and expects the serial path's single ``communicate()`` call sets ``serial``
+    itself.
     """
-    monkeypatch.setenv("TRTLLM_VIDEO_ENCODING_PIPE", "serial")
+    monkeypatch.delenv(encoding._PIPE_MODE_ENV, raising=False)

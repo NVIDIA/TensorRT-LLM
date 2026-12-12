@@ -81,13 +81,14 @@ def _x264_preset() -> str:
     return preset
 
 
+_PIPE_MODE_ENV = "TRTLLM_VIDEO_ENCODING_PIPE"
 _PIPE_MODES = ("serial", "chunked")
 
 # Chunked mode: bytes of frames per group, and the kernel buffer asked for on the pipe to
 # ffmpeg (Linux gives 64 KiB by default and allows 1 MiB). A group is one download, and a
 # download waits its turn when other work keeps the GPU busy, so small groups cost time on a
 # GPU that is shared.
-_PIPE_CHUNK_BYTES = 16 * 1024 * 1024
+_PIPE_GROUP_BYTES = 16 * 1024 * 1024
 _PIPE_CAPACITY_BYTES = 1024 * 1024
 
 
@@ -102,10 +103,10 @@ def _pipe_mode() -> str:
     bytes on stdin and the same audio file, so the encoded file is the same.
 
     Chunked mode feeds a dense, non-empty uint8 ``[T, H, W, 3]`` clip; any other clip takes
-    the serial path. Set ``serial`` where the process that encodes also runs a rank's worker
-    thread (a server under an external launcher such as torchrun or srun) and requests
-    overlap: every group download then waits behind that worker's GPU work, where the serial
-    path waits once.
+    the serial path. The VisualGen client selects ``serial`` in a process that also hosts a
+    rank's worker thread (a server under torchrun or srun) unless the variable is exported.
+    Exporting ``chunked`` there makes every group download wait behind that worker's GPU work
+    and, with CUDA graphs enabled, can fail a request whose shape is captured during an encode.
 
     When ffmpeg itself stops reading the frames, for example because it cannot write the
     output, both modes leave the outcome to ffmpeg: it is not killed, and a non-zero exit
@@ -117,10 +118,10 @@ def _pipe_mode() -> str:
     unless ffmpeg had not opened the path yet. It does the same when a write to ffmpeg fails
     for a reason other than ffmpeg having stopped reading.
     """
-    mode = os.environ.get("TRTLLM_VIDEO_ENCODING_PIPE", "chunked").strip().lower()
+    mode = os.environ.get(_PIPE_MODE_ENV, "chunked").strip().lower()
     if mode not in _PIPE_MODES:
         raise ValueError(
-            f"TRTLLM_VIDEO_ENCODING_PIPE={mode!r} is not a pipe mode; expected one of {_PIPE_MODES}"
+            f"{_PIPE_MODE_ENV}={mode!r} is not a pipe mode; expected one of {_PIPE_MODES}"
         )
     return mode
 
@@ -136,16 +137,16 @@ def _file_stamp(path: str) -> Optional[Tuple[int, int, int]]:
     return status.st_ino, status.st_size, status.st_mtime_ns
 
 
-def _drain_pipe(pipe: IO[bytes], chunks: List[bytes]) -> None:
-    """Read ``pipe`` to its end into ``chunks`` and close it."""
+def _drain_pipe(pipe: IO[bytes], data: List[bytes]) -> None:
+    """Read ``pipe`` to its end, append what it held to ``data`` and close it."""
     with pipe:
-        chunks.append(pipe.read())
+        data.append(pipe.read())
 
 
 def _pipe_frames_chunked(process: "subprocess.Popen[bytes]", video: torch.Tensor) -> bytes:
     """Feed ``video`` to ffmpeg's stdin one group of frames at a time, then wait for ffmpeg.
 
-    A group is as many frames as fit in ``_PIPE_CHUNK_BYTES``: at least one, at most the clip.
+    A group is as many frames as fit in ``_PIPE_GROUP_BYTES``: at least one, at most the clip.
     This thread gets the frames ready in host memory and a helper thread writes them to the
     pipe. A clip on a GPU is downloaded one group at a time, each while the group before it is
     being written, so at most two groups of it are on the host. A clip on the CPU is laid out
@@ -173,8 +174,8 @@ def _pipe_frames_chunked(process: "subprocess.Popen[bytes]", video: torch.Tensor
         raise ValueError("ffmpeg must be started with stdin, stdout and stderr as pipes")
 
     num_frames = video.shape[0]
-    chunk_frames = max(1, _PIPE_CHUNK_BYTES // math.prod(video.shape[1:]))
-    chunk_frames = min(chunk_frames, num_frames)
+    frames_per_group = max(1, _PIPE_GROUP_BYTES // math.prod(video.shape[1:]))
+    frames_per_group = min(frames_per_group, num_frames)
 
     # A larger pipe costs fewer writer/reader hand-overs per frame. Linux only; best effort.
     set_pipe_size = getattr(fcntl, "F_SETPIPE_SZ", None)
@@ -189,7 +190,7 @@ def _pipe_frames_chunked(process: "subprocess.Popen[bytes]", video: torch.Tensor
         buffer = buffers[slot]
         if buffer is None:
             buffer = buffers[slot] = torch.empty(
-                (chunk_frames, *video.shape[1:]), dtype=video.dtype, device="cpu"
+                (frames_per_group, *video.shape[1:]), dtype=video.dtype, device="cpu"
             )
         return buffer[: group.shape[0]].copy_(group)
 
@@ -219,11 +220,11 @@ def _pipe_frames_chunked(process: "subprocess.Popen[bytes]", video: torch.Tensor
             free_slots.release()
 
     # ffmpeg stops once a pipe it writes to is full, and then so would the writes to its stdin.
-    stdout_chunks: List[bytes] = []
-    stderr_chunks: List[bytes] = []
+    stdout_data: List[bytes] = []
+    stderr_data: List[bytes] = []
     readers = [
-        threading.Thread(target=_drain_pipe, args=(stdout, stdout_chunks), daemon=True),
-        threading.Thread(target=_drain_pipe, args=(stderr, stderr_chunks), daemon=True),
+        threading.Thread(target=_drain_pipe, args=(stdout, stdout_data), daemon=True),
+        threading.Thread(target=_drain_pipe, args=(stderr, stderr_data), daemon=True),
     ]
     writer = threading.Thread(target=write_groups, daemon=True)
     started: List[threading.Thread] = []
@@ -236,11 +237,11 @@ def _pipe_frames_chunked(process: "subprocess.Popen[bytes]", video: torch.Tensor
         frames = video
         if on_host:
             frames = video.contiguous()
-        for index, start in enumerate(range(0, num_frames, chunk_frames)):
+        for index, start in enumerate(range(0, num_frames, frames_per_group)):
             free_slots.acquire()
             if writer_ended.is_set():
                 break
-            group = frames[start : start + chunk_frames]
+            group = frames[start : start + frames_per_group]
             if not on_host:
                 group = download(group, index % len(buffers))
             staged.put(memoryview(group.numpy().reshape(-1)))
@@ -252,11 +253,7 @@ def _pipe_frames_chunked(process: "subprocess.Popen[bytes]", video: torch.Tensor
             if not write_errors:
                 raise RuntimeError("The thread that writes the frames to ffmpeg ended early")
             if not isinstance(write_errors[0], BrokenPipeError):
-                try:
-                    raise write_errors[0]
-                finally:
-                    # The raised error's traceback holds this frame: do not keep it in a local.
-                    write_errors.clear()
+                raise write_errors.pop()
         delivered = True
     finally:
         if not delivered:
@@ -282,9 +279,10 @@ def _pipe_frames_chunked(process: "subprocess.Popen[bytes]", video: torch.Tensor
 
     if all_written.is_set():
         logger.debug(
-            f"Piped {num_frames} frames from {video.device} to ffmpeg in groups of {chunk_frames}"
+            f"Piped {num_frames} frames from {video.device} to ffmpeg "
+            f"in groups of {frames_per_group}"
         )
-    return b"".join(stderr_chunks)
+    return b"".join(stderr_data)
 
 
 def _get_ffmpeg_path() -> str:
@@ -370,7 +368,7 @@ class _FfmpegCliEncoder(_VideoEncoder):
 
         pipe_mode = _pipe_mode()
         # Anything but a non-empty dense uint8 clip keeps to the serial path and its errors.
-        chunked = (
+        feed_in_groups = (
             pipe_mode == "chunked"
             and video.layout == torch.strided
             and video.dim() == 4
@@ -378,7 +376,7 @@ class _FfmpegCliEncoder(_VideoEncoder):
             and video.numel() > 0
         )
         raw_frames: Optional[memoryview] = None
-        if chunked:
+        if feed_in_groups:
             # The frames stay where they are until ffmpeg runs; see _pipe_frames_chunked.
             num_frames, height, width, channels = video.shape
         else:
@@ -437,7 +435,7 @@ class _FfmpegCliEncoder(_VideoEncoder):
 
             # Chunked mode can fail after ffmpeg has started; it then needs to tell what ffmpeg
             # wrote from a file that was at the output path before.
-            earlier_output = _file_stamp(output_path) if chunked else None
+            earlier_output = _file_stamp(output_path) if feed_in_groups else None
             try:
                 process = subprocess.Popen(
                     cmd,
@@ -445,13 +443,13 @@ class _FfmpegCliEncoder(_VideoEncoder):
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                 )
-                if chunked:
-                    fed = False
+                if feed_in_groups:
+                    pipe_returned = False
                     try:
                         stderr = _pipe_frames_chunked(process, video)
-                        fed = True
+                        pipe_returned = True
                     finally:
-                        if not fed:
+                        if not pipe_returned:
                             # ffmpeg was killed part-way: what it wrote is not a video.
                             unfinished = _file_stamp(output_path)
                             if unfinished is not None and unfinished != earlier_output:
