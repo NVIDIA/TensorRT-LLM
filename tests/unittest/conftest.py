@@ -236,7 +236,10 @@ def pytest_addoption(parser):
         action="store_true",
         default=False,
         help=
-        "Enable periodic JUnit XML reporter. Only used when invoked from integration test_unittests.",
+        "Enable periodic JUnit XML reporter. Only used when invoked from integration test_unittests. "
+        "The first SIGINT/SIGTERM requests cooperative stop and attempts to save progress; cleanup "
+        "may wait for another signal, SIGKILL or a test timeout. Already-caught different signals "
+        "may wait for Python dispatch. xdist workers keep pytest's default handling.",
     )
     parser.addoption(
         "--periodic-interval",

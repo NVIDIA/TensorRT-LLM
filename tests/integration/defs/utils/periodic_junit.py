@@ -30,11 +30,15 @@ import threading
 import time
 import traceback
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from datetime import datetime
-from typing import TYPE_CHECKING, Optional, TextIO
+from types import FrameType
+from typing import TYPE_CHECKING, Any, Optional, TextIO
 
 import pytest
+from _pytest._code.code import ExceptionRepr
+from pluggy import Result
 from pytest import Item
 from test_common.disagg_timeout import can_supervise, is_supervised
 
@@ -225,7 +229,12 @@ class PeriodicJUnitXML:
     - Fast test execution (minimal overhead during test runs)
     - Standard JUnit XML output (using pytest's LogXML for compatibility)
     - Periodic saves to prevent data loss
-    - Graceful shutdown on interruption (SIGINT/SIGTERM)
+    - Cooperative shutdown on interruption (SIGINT/SIGTERM)
+
+    The first handled signal requests stop and attempts to save progress without
+    cutting cleanup short. Cleanup can wait for a later signal, SIGKILL or the
+    test's timeout. An already-caught different signal may wait for Python
+    dispatch. xdist workers keep pytest's default signal handling.
 
     Usage:
         Add to conftest.py:
@@ -318,7 +327,16 @@ class PeriodicJUnitXML:
 
         # LogXML will be created only when generating reports
         self.logxml: Optional[LogXML] = None
+        self._report_dirty = False
+        self._report_generation_active = False
         self.config = None
+        self._termination_signals: list[int] = []
+        self._session: Optional[pytest.Session] = None
+        self._session_started = False
+        self._session_finishing = False
+        self._tearing_down = False
+        self._cancelled_setup_error: Optional[BaseException] = None
+        self._cancelled_setup_reports: dict[int, tuple["TestReport", str]] = {}
         self.finished_nodeids: set[str] = set()
         self.session_complete = False
 
@@ -330,19 +348,33 @@ class PeriodicJUnitXML:
             "unfinished_clear": 0.0,
         }
 
-    def _log_info(self, message):
-        """Log info message."""
-        if 'info' in self.logger:
-            self.logger['info'](message)
-        else:
-            print(f"INFO: {message}")
+    def _log_info(self, message: str) -> None:
+        """Log diagnostics without changing reporting or cancellation outcomes."""
+        try:
+            if 'info' in self.logger:
+                self.logger['info'](message)
+            else:
+                print(f"INFO: {message}")
+        except pytest.exit.Exception as error:
+            if self._termination_signals:
+                error.returncode = 128 + self._termination_signals[0]
+            raise
+        except Exception:
+            pass
 
-    def _log_warning(self, message):
-        """Log warning message."""
-        if 'warning' in self.logger:
-            self.logger['warning'](message)
-        else:
-            print(f"WARNING: {message}")
+    def _log_warning(self, message: str) -> None:
+        """Keep diagnostic failures from preventing publication or cleanup."""
+        try:
+            if 'warning' in self.logger:
+                self.logger['warning'](message)
+            else:
+                print(f"WARNING: {message}")
+        except pytest.exit.Exception as error:
+            if self._termination_signals:
+                error.returncode = 128 + self._termination_signals[0]
+            raise
+        except Exception:
+            pass
 
     def pytest_configure(self, config: Config):
         """Configure and initialize the reporter."""
@@ -357,6 +389,10 @@ class PeriodicJUnitXML:
         if not hasattr(config.option, 'junit_logging'):
             config.option.junit_logging = 'out-err'
 
+        config.add_cleanup(
+            config.pluginmanager.add_hookcall_monitoring(
+                self._before_pytest_hook, self._after_pytest_hook))
+
         # Register signal handlers for graceful shutdown
         self._register_signal_handlers()
 
@@ -367,6 +403,70 @@ class PeriodicJUnitXML:
 
         self._log_info(f"PeriodicJUnitXML: Initialized at {self.xmlpath} "
                        "(lightweight mode - fast collection, batch processing)")
+
+    def _before_pytest_hook(self, hook_name: str, hook_impls: Sequence[object],
+                            kwargs: Mapping[str, Any]) -> None:
+        """Track active startup and closing cleanup before enclosing wrappers."""
+        if hook_name == "pytest_sessionstart":
+            self._session_started = False
+            self._session = kwargs["session"]
+            self._session_finishing = False
+        elif hook_name in {"pytest_sessionfinish", "pytest_unconfigure"}:
+            self._session_finishing = True
+            if hook_name == "pytest_sessionfinish":
+                self._session_started = False
+
+    def _after_pytest_hook(self, outcome: Result[Any], hook_name: str,
+                           hook_impls: Sequence[object],
+                           kwargs: Mapping[str, Any]) -> None:
+        """Observe final startup, cleanup and setup-report outcomes."""
+        if hook_name == "pytest_sessionstart":
+            self._session_started = outcome.excinfo is None
+            if self._termination_signals:
+                outcome.force_exception(
+                    pytest.exit.Exception("Test session interrupted",
+                                          returncode=128 +
+                                          self._termination_signals[0]))
+        elif hook_name == "pytest_sessionfinish":
+            session = kwargs["session"]
+            if self._termination_signals:
+                session.exitstatus = 128 + self._termination_signals[0]
+                if outcome.excinfo is not None:
+                    exception = outcome.excinfo[1]
+                    if isinstance(exception, pytest.exit.Exception):
+                        exception.returncode = session.exitstatus
+            session_complete = (outcome.excinfo is None
+                                and not self._termination_signals
+                                and session.exitstatus in (0, 1)
+                                and session.testscollected > 0
+                                and len(self.finished_nodeids)
+                                == session.testscollected)
+            if self.session_complete != session_complete:
+                self.session_complete = session_complete
+                if os.environ.get("TRTLLM_UNITTEST_ENTRY"):
+                    self._report_dirty = True
+                    try:
+                        self._generate_report(is_final=True)
+                    except Exception as error:
+                        self._log_warning(
+                            f"Error generating final report: {error}")
+        elif (hook_name == "pytest_runtest_makereport"
+              and self._cancelled_setup_error is not None):
+            call = kwargs["call"]
+            if call.when == "setup":
+                cancelled_error = self._cancelled_setup_error
+                self._cancelled_setup_error = None
+                if (outcome.excinfo is None and call.excinfo is not None
+                        and call.excinfo.value is cancelled_error):
+                    report = outcome.get_result()
+                    self._cancelled_setup_reports[id(report)] = (
+                        report, str(cancelled_error))
+        elif hook_name == "pytest_unconfigure":
+            self.config = None
+            self._session = None
+            self._session_started = False
+            self._cancelled_setup_error = None
+            self._cancelled_setup_reports.clear()
 
     def _init_logxml(self):
         """Initialize or re-initialize the LogXML plugin."""
@@ -421,7 +521,7 @@ class PeriodicJUnitXML:
                                                           start)
 
     def pytest_runtest_logreport(self, report: "TestReport") -> None:
-        """Handle test reports and trigger periodic saving."""
+        """Collect reports; keep outcome filtering in the JUnit consumer."""
         # The teardown report lands after every fixture finalizer, so the item is
         # genuinely done. Disarm first: otherwise the timer stays armed until the
         # next test starts and a slow gap dumps a bogus hang for a passing test.
@@ -446,30 +546,66 @@ class PeriodicJUnitXML:
             should_flush_by_batch = self.completed_tests >= self.batch_size
 
             if should_flush_by_batch or should_flush_by_time:
-                if should_flush_by_batch:
-                    print()  # Add blank line before info message
-                    self._log_info(
-                        f"Completed {self.completed_tests} cases in the last "
-                        f"{current_time - self.last_save_time:.0f} seconds")
                 # Reset counters before generating
                 self.completed_tests = 0
                 self.last_save_time = current_time
                 try:
                     self._generate_report()
-                except Exception as e:
-                    self._log_warning(f"Error generating periodic report: {e}")
+                except Exception as error:
+                    if not self._termination_signals:
+                        self._log_warning(
+                            f"Error generating periodic report: {error}")
 
-    def pytest_sessionfinish(self, session, exitstatus):
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_runtest_teardown(self) -> Iterator[None]:
+        self._tearing_down = True
+        try:
+            yield
+        finally:
+            self._tearing_down = False
+
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
+    def pytest_unconfigure(self) -> Iterator[None]:
+        """Finish cancelled startup before plugins unconfigure, even on errors."""
+        try:
+            session = self._session
+            if (session is not None and self._session_started
+                    and self._termination_signals):
+                try:
+                    session.config.hook.pytest_sessionfinish(
+                        session=session,
+                        exitstatus=128 + self._termination_signals[0])
+                except pytest.exit.Exception:
+                    pass
+        finally:
+            yield
+
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_sessionfinish(self, session: pytest.Session,
+                             exitstatus: int) -> Iterator[None]:
         """Generate final report at session end."""
-        self.session_complete = (exitstatus in (0, 1)
-                                 and session.testscollected > 0
-                                 and len(self.finished_nodeids)
-                                 == session.testscollected)
+        self._session_finishing = True
+        self._cancelled_setup_error = None
+        initial_error = None
+        try:
+            self._generate_report(is_final=True)
+        except Exception as error:
+            initial_error = error
+        yield
         self._cancel_hang_timer()
         try:
             self._generate_report(is_final=True)
         except Exception as e:
             self._log_warning(f"Error generating final report: {e}")
+        if initial_error is not None:
+            self._log_warning(
+                f"Error generating report before session cleanup: {initial_error}"
+            )
+        if self._completed_unfinished_tests:
+            self._log_warning(
+                "Error clearing saved tests: "
+                f"{len(self._completed_unfinished_tests)} completed records remain"
+            )
         num_tests = len(
             self.logxml.node_reporters_ordered) if self.logxml else 0
         io_seconds = self._file_io_seconds
@@ -479,24 +615,41 @@ class PeriodicJUnitXML:
             f"report writes {io_seconds['report_write']:.1f}s "
             f"(XML serialization {io_seconds['report_serialize']:.1f}s), "
             f"unfinished-list clears {io_seconds['unfinished_clear']:.1f}s")
+        if self._termination_signals:
+            signal_name = signal.Signals(self._termination_signals[0]).name
+            self._log_warning(
+                f"Received {signal_name} signal. Progress publication was attempted "
+                "and pytest cleanup returned.")
 
     def _process_pending_reports(self):
         """Process all pending reports through LogXML (lightweight mode only)."""
         if not self.pending_reports:
             return
 
-        report_count = len(self.pending_reports)
-        self._log_info(
-            f"Processing {report_count} pending reports through LogXML...")
-
         # Initialize LogXML if not already done
         if self.logxml is None:
             self._init_logxml()
 
         # Process all collected reports
-        start_time = time.time()
         for report in self.pending_reports:
             if self.logxml:
+                cancelled_report = self._cancelled_setup_reports.get(id(report))
+                message = cancelled_report[
+                    1] if cancelled_report is not None else None
+                if (message is not None and report.when == "setup"
+                        and report.outcome in {"failed", "rerun", "skipped"}):
+                    longrepr = report.longrepr
+                    if ((isinstance(longrepr, str) and longrepr == message) or
+                        (isinstance(longrepr, ExceptionRepr)
+                         and longrepr.reprcrash is not None and
+                         longrepr.reprcrash.message == f"Failed: {message}")):
+                        continue
+                if (self._cancelled_setup_reports and report.when == "teardown"
+                        and report.passed
+                        and (report.nodeid, getattr(report, "node", None))
+                        not in self.logxml.node_reporters):
+                    continue
+                self._report_dirty = True
                 xml_report = report
                 if report.outcome == "rerun":
                     # A rerun is a failed attempt. Keep the shared report intact
@@ -508,12 +661,19 @@ class PeriodicJUnitXML:
         # Clear processed reports
         self.pending_reports.clear()
 
-        elapsed = (time.time() - start_time) * 1000
-        self._log_info(
-            f"Processed {report_count} reports in {elapsed:.1f}ms ({elapsed/report_count:.2f}ms per report)"
-        )
+    def _raise_if_cancelled(self):
+        """Unwind recorded cancellation outside reporter-owned operations."""
+        if (not self._termination_signals or self._session_finishing
+                or self._tearing_down):
+            return
+        if self._session is None:
+            signum = self._termination_signals[0]
+            pytest.exit(f"Received {signal.Signals(signum).name}",
+                        returncode=128 + signum)
+        if self._session_started:
+            raise KeyboardInterrupt
 
-    def _generate_report(self, is_final=False):
+    def _generate_report(self, is_final: bool = False) -> None:
         """
         Generate XML report with executed tests.
 
@@ -522,13 +682,44 @@ class PeriodicJUnitXML:
         Args:
             is_final: Kept for compatibility but not used (always writes to same file)
         """
-        # Process pending reports (batch processing for performance)
-        if self.pending_reports:
-            self._process_pending_reports()
-
-        if self.logxml is None or not self.logxml.node_reporters_ordered:
+        if self._report_generation_active:
             return
+        if self.session_complete and self._termination_signals:
+            self.session_complete = False
+            if os.environ.get("TRTLLM_UNITTEST_ENTRY"):
+                self._report_dirty = True
+        termination_count = len(self._termination_signals)
+        cleanup_warning = None
+        try:
+            self._report_generation_active = True
+            # Process pending reports (batch processing for performance)
+            if self.pending_reports:
+                self._process_pending_reports()
 
+            if self.logxml is None or not self.logxml.node_reporters_ordered:
+                return
+
+            if self._report_dirty:
+                self._write_report(self.logxml)
+
+            clear_start = time.perf_counter()
+            cleanup_warning = self._clear_saved_unfinished_tests()
+            self._file_io_seconds["unfinished_clear"] += (time.perf_counter() -
+                                                          clear_start)
+        finally:
+            self._report_generation_active = False
+            if len(self._termination_signals) != termination_count:
+                try:
+                    self._generate_report(is_final=True)
+                except Exception:
+                    pass
+                self._raise_if_cancelled()
+        if (cleanup_warning is not None and not self._session_finishing
+                and not self._termination_signals):
+            self._log_warning(cleanup_warning)
+
+    def _write_report(self, logxml: LogXML) -> None:
+        """Serialize and atomically publish changed report data."""
         temp_file = None
         write_start = time.perf_counter()
         try:
@@ -544,9 +735,9 @@ class PeriodicJUnitXML:
                 suite_stop_time = time.time()
                 suite_time_delta = suite_stop_time - self.suite_start_time
 
-                stats = self.logxml.stats
+                stats = logxml.stats
                 numtests = sum(stats.values()) - getattr(
-                    self.logxml, 'cnt_double_fail_tests', 0)
+                    logxml, 'cnt_double_fail_tests', 0)
 
                 # Build XML structure
                 logfile.write('<?xml version="1.0" encoding="utf-8"?>')
@@ -579,7 +770,7 @@ class PeriodicJUnitXML:
                                       "property",
                                       name=name,
                                       value=value)
-                for node_reporter in self.logxml.node_reporters_ordered:
+                for node_reporter in logxml.node_reporters_ordered:
                     suite_node.append(node_reporter.to_xml())
 
                 testsuites = ET.Element("testsuites")
@@ -591,15 +782,11 @@ class PeriodicJUnitXML:
 
             # Atomic rename to final location
             os.replace(temp_file, output_file)
+            self._report_dirty = False
             self._file_io_seconds["report_write"] += (time.perf_counter() -
                                                       write_start)
 
-            self._log_info(
-                f"{'Final report' if is_final else 'Periodic report'} generated with {numtests} tests: {output_file}"
-            )
-
-        except Exception as e:
-            self._log_warning(f"Error in report generation: {e}")
+        except Exception:
             # Clean up temporary file if it exists
             if temp_file and os.path.exists(temp_file):
                 try:
@@ -608,13 +795,8 @@ class PeriodicJUnitXML:
                     pass
             raise
 
-        clear_start = time.perf_counter()
-        self._clear_saved_unfinished_tests()
-        self._file_io_seconds["unfinished_clear"] += (time.perf_counter() -
-                                                      clear_start)
-
-    def _clear_saved_unfinished_tests(self) -> None:
-        """Clear completed records only after their XML has been published."""
+    def _clear_saved_unfinished_tests(self) -> str | None:
+        """Clear published records, returning any diagnostic without logging."""
         if not self.save_unfinished_test or not self._completed_unfinished_tests:
             return
         unfinished_test_path = self.unfinished_test_path or os.path.join(
@@ -632,9 +814,8 @@ class PeriodicJUnitXML:
                                            temp_suffix=".tmp")
             self._completed_unfinished_tests.clear()
         except (OSError, UnicodeDecodeError) as e:
-            self._log_warning(
-                f"Error clearing saved tests from {unfinished_test_path}: {e}")
             # Keep completed nodeids so the next successful save retries cleanup.
+            return f"Error clearing saved tests from {unfinished_test_path}: {e}"
 
     @staticmethod
     def _replace_unfinished_tests(path: str, content: bytes,
@@ -747,8 +928,9 @@ class PeriodicJUnitXML:
         if timer is not None:
             timer.cancel()
 
+    @pytest.hookimpl(tryfirst=True)
     def pytest_runtest_setup(self, item: "Item") -> None:
-        """Arm a watchdog that dumps all thread stacks just before a hang is killed.
+        """Reject cancelled reruns and arm a pre-timeout watchdog for active tests.
 
         The timer is armed once for the whole item at setup and cancelled when the
         teardown report arrives (see ``pytest_runtest_logreport``), so a hang
@@ -756,6 +938,12 @@ class PeriodicJUnitXML:
         completed test can never produce a dump. This also makes ``func_only``
         irrelevant: any phase overrunning the timeout dumps.
         """
+        if self._termination_signals:
+            self._cancelled_setup_error = pytest.fail.Exception(
+                "Session cancelled by "
+                f"{signal.Signals(self._termination_signals[0]).name}",
+                pytrace=False)
+            raise self._cancelled_setup_error
         # Armed even when the sidecar could not be opened: the dump still goes to
         # stderr.
         if not self.dump_hang_traceback:
@@ -782,15 +970,45 @@ class PeriodicJUnitXML:
             self._hang_timer = timer
         timer.start()
 
-    def _register_signal_handlers(self):
-        """Register signal handlers for graceful shutdown on interruption."""
+    def _register_signal_handlers(self) -> None:
+        """Register process-owned, cooperative interruption handlers.
 
-        def signal_handler(signum, frame):
-            """Handle interrupt signals by saving current progress before exit."""
+        Cleanup can wait for another callback, SIGKILL or a test timeout. A
+        different signal already caught by Python can remain pending during
+        cleanup. Resetting the delivered signal does not force dispatch of that
+        different signal. Already-nested callbacks use default delivery without
+        another publication attempt. Inherited children and callbacks after
+        unconfigure use the delivered default.
+
+        The handler does not log. A Received notice follows the finish hooks,
+        after report publication and pytest cleanup have returned.
+        """
+        getpid = os.getpid
+        owner_pid = getpid()
+
+        def signal_handler(signum: int, frame: FrameType | None) -> None:
+            """Record cancellation here; use default delivery in fork children."""
+            if getpid() != owner_pid:
+                signal.signal(signum, signal.SIG_DFL)
+                os.kill(getpid(), signum)
+                return
+            self._termination_signals.append(signum)
+            signal.signal(signum, signal.SIG_DFL)
+            if self.config is None or len(self._termination_signals) > 1:
+                os.kill(getpid(), signum)
+                return
+            caller = frame
+            while caller is not None:
+                if caller.f_code is signal_handler.__code__:
+                    os.kill(getpid(), signum)
+                    return
+                caller = caller.f_back
             signal_name = signal.Signals(signum).name
-            self._log_warning(
-                f"\n\nReceived {signal_name} signal. Saving test results before exit..."
-            )
+            if self._session is not None:
+                self._session.shouldstop = f"Received {signal_name}"
+                self._session.exitstatus = 128 + signum
+            if self._report_generation_active:
+                return
 
             # The stack dump for this signal is handled at C level by the
             # faulthandler.register(..., chain=True) installed in _setup_hang_dump
@@ -800,36 +1018,16 @@ class PeriodicJUnitXML:
                 self._cancel_hang_timer()
 
             try:
-                # Process any pending reports first
-                if self.pending_reports:
-                    self._log_info(
-                        f"Processing {len(self.pending_reports)} pending test reports before exit..."
-                    )
-                    self._process_pending_reports()
+                self._generate_report(is_final=True)
+            except Exception:
+                pass
 
-                # Save current progress with all completed tests
-                if self.logxml and self.logxml.node_reporters_ordered:
-                    self._log_info(
-                        f"Saving {len(self.logxml.node_reporters_ordered)} test results..."
-                    )
-                    self._generate_report(is_final=True)
-                    self._log_info(
-                        f"✅ Successfully saved test results to {self.xmlpath}")
-                else:
-                    self._log_warning("No test results to save")
-
-            except Exception as e:
-                self._log_warning(
-                    f"Failed to save results on interruption: {e}")
-
-            # Re-raise the signal to continue normal termination
-            signal.signal(signum, signal.SIG_DFL)
-            os.kill(os.getpid(), signum)
+            self._raise_if_cancelled()
 
         # Register handlers for common interrupt signals
         try:
-            signal.signal(signal.SIGINT, signal_handler)  # Ctrl+C
-            signal.signal(signal.SIGTERM, signal_handler)  # Termination signal
+            signal.signal(signal.SIGINT, signal_handler)
+            signal.signal(signal.SIGTERM, signal_handler)
             self._log_info(
                 "Registered signal handlers for graceful shutdown (SIGINT, SIGTERM)"
             )
