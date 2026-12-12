@@ -78,25 +78,46 @@ def home_table() -> np.ndarray:
     return np.array(build_route_tables(HOME, None, E, R * LOCAL).packed(), dtype=np.int32)
 
 
-def test_steps_after_an_install_slower_than_before_put_the_layouts_back_and_bar_it():
+@pytest.mark.parametrize("slower_ms", [0.5, 735.6805])
+def test_steps_after_an_install_slower_than_before_put_the_layouts_back_and_recover(slower_ms):
     d = decider()
     install = window(d, 0, -1)
     assert install.moved == [0, 1] and install.gain_ms > 0.0 and not install.keep_baseline
-    first = window(d, 1, 0, slow(0, 0.5, n=10))  # slower once: the next look decides
+    first = window(d, 1, 0, slow(0, slower_ms, n=10))  # slower once: the next look decides
     assert first.step_check[0] == "slower" and first.reason != "rollback" and d.check is not None
-    back = window(d, 2, 0, slow(0, 0.5))
+    back = window(d, 2, 0, slow(0, slower_ms))
     assert back.reason == "rollback" and back.moved == [] and not back.copy_items
     assert sorted(back.tables) == [0, 1]
     assert all((table == home_table()).all() for table in back.tables.values())
-    assert (d.layout == HOME).all() and back.gain_ms == pytest.approx(0.5)
-    assert back.step_check[0] == "rollback" and back.step_check[1] == pytest.approx(0.5)
+    assert (d.layout == HOME).all() and back.gain_ms == pytest.approx(slower_ms)
+    assert back.step_check[0] == "rollback" and back.step_check[1] == pytest.approx(slower_ms)
     (penalty,) = d.penalties.values()
-    assert penalty == pytest.approx((install.gain_ms + 0.5) / 2)
-    # The same rows plan the same install, which no longer repays: nothing changes, window after
-    # window (no install and rollback in turn).
-    for w in range(3, 7):
+    # Physical cap: even a 735.68 ms host stall caps at 2x mean predicted gain per layer.
+    assert penalty == pytest.approx(install.gain_ms)
+    # A short window (below rows_per_expert * E) neither installs nor decays the penalty.
+    d.stats[:] = 0
+    d.stats[:, : L * E] = 1.0
+    d.stats[:, L * E : L * (E + 1)] = 1
+    d.stats[:, L * (E + 1) : L * (E + 2)] = 2
+    d.stats[:, STEP["remaining"] : STEP["remaining"] + 3] = [1e5, 4, 8]
+    d.stats[:, STEP["applied"]] = -1
+    short_upd = d.decide(3)
+    d.schedule(3, np.array([[70, 0, 0.0, 0]] * R))
+    assert short_upd.reason == "no_payback" and list(d.penalties.values()) == [
+        pytest.approx(penalty)
+    ]
+    # Full windows bar immediate thrashing for two windows while decaying 0.5x, then recover on the third.
+    for w, expected_p in ((4, 0.5 * penalty), (5, 0.25 * penalty)):
         update = window(d, w, 2, (2, 40.5, 40.5, 20, 20, 20, 0.1))
         assert update.tables == {} and update.reason == "no_payback" and d.check is None
+        assert list(d.penalties.values()) == [pytest.approx(expected_p)]
+    recovered = window(d, 6, 2, (2, 40.5, 40.5, 20, 20, 20, 0.1))
+    assert recovered.reason == "install" and recovered.moved == [0, 1]
+    for w in range(7, 20):
+        window(d, w, 6, (6, 40.5, 40.5, 20, 20, 20, 0.1))
+        if not d.penalties:
+            break
+    assert d.penalties == {}
 
 
 def test_an_update_that_installs_one_layer_and_retires_another_checks_both_kinds():

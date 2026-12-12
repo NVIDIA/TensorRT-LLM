@@ -339,7 +339,9 @@ def test_dep4_speculative_burst_outlasts_cold_start_checkpoints():
     dep4 = ExpertGeometry(384, 400, 4)
     top_k, tokens_per_req, target = 6, 6, float(ROWS * dep4.num_experts)
 
-    def run_burst(max_tokens: int, enable_padding: bool) -> tuple[list[str], int, bool]:
+    def run_burst(
+        max_tokens: int, enable_padding: bool, with_counts: bool = False
+    ) -> tuple[list[str], int, bool]:
         cfg = CudaGraphConfig(max_batch_size=64, enable_padding=enable_padding)
         decode_tokens = [b * tokens_per_req for b in cfg.batch_sizes]
         identity = dict(
@@ -369,6 +371,7 @@ def test_dep4_speculative_burst_outlasts_cold_start_checkpoints():
             rows_per_fwd: float,
             launch: tuple[float, float],
             left: float,
+            hist: dict[float, int] | None = None,
         ) -> None:
             per_rank = skew * (rows_per_fwd / dep4.ep_size) * forwards
             stats.fill(0.0)
@@ -379,10 +382,14 @@ def test_dep4_speculative_burst_outlasts_cold_start_checkpoints():
             reqs = 64.0
             stats[:, totals : totals + 3] = [left * 4.5 * reqs, reqs, 4.5 * reqs]
             at = L * (dep4.num_experts + 2) + rt.FIELDS.index("launch_rows_min")
-            stats[:, at : at + 2] = launch
+            if with_counts and hist is not None:
+                packed = rt.AdaptiveRuntime._launch_range(hist)
+                stats[:, at : at + len(packed)] = packed
+            else:
+                stats[:, at : at + 2] = launch
 
         # Window 0: early 1-request decode forward (36 launch rows) before full prefill finishes.
-        fill(0, 1, 144.0, (36.0, 36.0), max_tokens / 4.5)
+        fill(0, 1, 144.0, (36.0, 36.0), max_tokens / 4.5, {36.0: 1})
         u0 = decider.decide(0)
         s0 = decider.schedule(0, np.array([[2, 0, 0.01, 0]] * dep4.ep_size))
         assert u0.reason == "sizing" and s0[6] == (22, target)
@@ -403,8 +410,9 @@ def test_dep4_speculative_burst_outlasts_cold_start_checkpoints():
         verdict = rt.checkpoint_verdict(check2, target)
         assert verdict == ("recent" if max_tokens >= 1024 else "window")
         cp2_launch = (2304.0, 2304.0) if verdict == "recent" else (36.0, 2304.0)
+        cp2_hist = {2304.0: 22} if verdict == "recent" else {36.0: 1, 2304.0: 40}
         steps_left = max(1.0, (max_tokens - 44 * 4.5) / 4.5)
-        fill(1, 22 if verdict == "recent" else 41, 9216.0, cp2_launch, steps_left)
+        fill(1, 22 if verdict == "recent" else 41, 9216.0, cp2_launch, steps_left, cp2_hist)
         u1 = decider.decide(1, calls=44)
         decider.schedule(1, np.array([[46, len(u1.moved), 0.08, 0]] * dep4.ep_size))
         reasons = [u0.reason, u1.reason]
@@ -413,19 +421,25 @@ def test_dep4_speculative_burst_outlasts_cold_start_checkpoints():
         # unpadded [1..32, 64] splits them into two buckets; padded [.., 24, 32, ..] pads 25 to 32.
         tail_launch = (144.0 * top_k, (32.0 if enable_padding else 25.0) * tokens_per_req * top_k)
         if not enable_padding:
-            fill(2, 22, 24.5 * 4 * 36.0, tail_launch, 15.0)
+            fill(
+                2, 22, 24.5 * 4 * 36.0, tail_launch, 15.0, {tail_launch[0]: 11, tail_launch[1]: 11}
+            )
             reasons.append(decider.decide(2).reason)
         else:
             # 58..64 requests all pad to the 64-request graph (2304 launch rows).
-            fill(2, 22, 60.0 * 4 * 36.0, (2304.0, 2304.0), 120.0)
+            fill(2, 22, 60.0 * 4 * 36.0, (2304.0, 2304.0), 120.0, {2304.0: 22})
             reasons.append(decider.decide(2).reason)
         installed = (decider.layout != homes).any()
         return reasons, len(decode_tokens), bool(installed)
 
-    # Negative control (#4714 PM-2): 256-token burst + unpadded 33 buckets installs nothing.
+    # Range-only stats without forward counts still reject cross-bucket spans as mixed_buckets.
     neg_reasons, neg_buckets, neg_installed = run_burst(max_tokens=256, enable_padding=False)
     assert neg_buckets == 33 and not neg_installed
     assert neg_reasons == ["sizing", "mixed_buckets", "mixed_buckets"]
+
+    # With per-forward counts (C3), the 33-bucket unpadded burst is priced instead of mixed_buckets.
+    c3_reasons, _, _ = run_burst(max_tokens=256, enable_padding=False, with_counts=True)
+    assert c3_reasons == ["sizing", "no_payback", "no_payback"]
 
     # Fix: 1024-token burst + padded 11 buckets installs at checkpoint 2 and holds across 57..64.
     pos_reasons, pos_buckets, pos_installed = run_burst(max_tokens=1024, enable_padding=True)
@@ -559,3 +573,143 @@ def test_assert_adaptive_eplb_installed_light_vs_wide_load():
         check("dspark_dep4", make_stats(**{"1": {"windows": 0}}), 4)
     with pytest.raises(AssertionError, match=r"no balancer decision recorded \(rank 3\)"):
         check("dspark_dep4", make_stats(**{"3": {"decisions": 0}}), 4)
+
+
+def test_copy_apply_lag_reduces_fresh_copy_payback_horizon():
+    """#23712 Pricing #1: fresh-slot copies only earn gains after their apply lag (from windows
+    that planned a copy), while zero-copy windows do not dilute ``copy_lags`` and retiring to
+    ``home`` needs no copy."""
+    stats = np.zeros((R, rt.window_stats_size(L, E)), dtype=np.float32)
+    homes = np.tile(HOME, (L, 1))
+    decider = rt._Decider(rt.DecisionConfig(GEOMETRY, MODEL, homes, 0, 1, ROWS, copy_ms=5.0), stats)
+
+    # Window 0: sizing (0 copies) does not enter copy_lags; Window 1: install records copy_lag=6.
+    def shift_window(
+        d: rt._Decider, idx: int, live: int, fwds: int, left: float, hot: int = 0
+    ) -> rt.LayoutUpdate:
+        rows = np.full(E, float(FULL))
+        rows[hot] *= 4.0
+        d.stats.fill(0.0)
+        d.stats[:, : L * E] = np.tile(rows * fwds, L)
+        d.stats[:, L * E : L * (E + 1)] = fwds
+        d.stats[:, L * (E + 1) : L * (E + 2)] = live
+        totals = L * (E + 2) + rt.FIELDS.index("remaining")
+        d.stats[:, totals : totals + 3] = [left * 3.0 * 240.0, 240.0, 3.0 * 240.0]
+        return d.decide(idx)
+
+    u0 = shift_window(decider, 0, -1, 1, 200.0, hot=0)
+    s0 = decider.schedule(0, np.array([[9, 0, 0.0, 0]] * R))
+    assert u0.reason == "sizing" and decider.copy_lags.total == 0
+    u1 = shift_window(decider, 1, 0, s0[5], 200.0, hot=0)
+    s1 = decider.schedule(1, np.array([[19, len(u1.moved), 5.0, 0]] * R))
+    assert u1.reason == "install" and decider.copy_lags.total == 1
+    assert decider.copy_lags.lower_median() == 6.0
+
+    # Prime hot=4 into decider.kept via zero-copy windows without diluting copy_lags.
+    for w, live in ((2, 1), (3, 2)):
+        assert shift_window(decider, w, live, s1[5], 1.0, hot=4).moved == []
+        decider.schedule(w, np.array([[10 * w + 9, 0, 0.0, 0]] * R))
+    assert decider.copy_lags.total == 1
+
+    # At 18 steps left, fresh copy repays without copy_lag (18 > ~15) but NOT after subtracting 6.
+    trial_mid = copy.deepcopy(decider)
+    assert shift_window(trial_mid, 4, 2, s1[5], 18.0, hot=4).moved == []
+
+    # At 25 steps left (25 - 6 = 19 > ~15), fresh copy repays even after waiting copy_lag.
+    trial_above = copy.deepcopy(decider)
+    u_above = shift_window(trial_above, 4, 2, s1[5], 25.0, hot=4)
+    assert u_above.reason == "install" and u_above.moved == [0, 1]
+
+
+def test_attention_tp_records_full_launch_bucket_and_reason_codes():
+    """#23712 Pricing #5 & C4: under attention TP (no cross-rank token counts), counted pure-decode
+    forwards record the backend's largest launch bucket times top-k, pricing on the kernel actually
+    launched; REASONS keeps indices 0..8 and appends ``no_kernel_calibration``."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.balancer import (
+        AdaptiveMoeLoadBalancer,
+        launch_kernel_rows,
+    )
+    from tensorrt_llm.llmapi.llm_args import MoeAdaptiveLoadBalancerConfig
+
+    assert rt.REASONS[:9] == (
+        "no_rows",
+        "sizing",
+        "untrusted_calibration",
+        "no_payback",
+        "shares_only",
+        "install",
+        "rollback",
+        "beyond_calibration",
+        "mixed_buckets",
+    )
+    assert rt.REASONS[9] == "no_kernel_calibration"
+
+    class _Backend:
+        _maxt_buckets = [256, 1024]
+
+        def route_staging(self, *args):
+            return None
+
+    cfg = MoeAdaptiveLoadBalancerConfig(num_slots=R * LOCAL)
+    cfg.setup(ep_rank=0, ep_size=R)
+    bal = AdaptiveMoeLoadBalancer(
+        ep_rank=0,
+        ep_size=R,
+        config=cfg,
+        mapping=SimpleNamespace(enable_attention_dp=False),
+    )
+    layer = bal.add_layer(E, 6, LOCAL)
+    layer.prepare_device_state(torch.int32, "cpu", route_staging=_Backend().route_staging)
+    launched: list[float] = []
+    bal.runtime = SimpleNamespace(
+        observe_step=lambda reqs: None,
+        observe_launch=launched.append,
+        wants_request_progress=False,
+        failure=None,
+    )
+    bal.observe_scheduled_batch(8, True, False, lambda a, b: (0, 0, 0))
+    bal.observe_step_contexts([0, 0], tokens=None)  # Attention TP: full bucket 1024 * 6
+    bal.observe_scheduled_batch(8, True, False, lambda a, b: (0, 0, 0))
+    bal.observe_step_contexts([0, 0], tokens=[32, 16])  # Explicit ADP tokens still take max(tokens)
+    assert launched == [1024 * 6, 32 * 6]
+
+    # Calibrated on 32 tokens (256-token kernel, scale 1.0) and 512 tokens (1024-token kernel, scale 4.0):
+    # Attention TP's 1024-token launch prices on the 1024-token kernel (scale 4.0), not 32-token's 1.0.
+    identity = dict(top_k=6, launch_ladder=[256, 1024], launch_buckets={"32": 256, "512": 1024})
+    kernels = launch_kernel_rows(identity, [32, 512])
+    tm = dataclasses.replace(
+        MODEL,
+        scales=(
+            (192.0, 1.0, 1.0, 0.0, False, 128, True),
+            (3072.0, 4.0, 1.0, 0.0, False, 128, True),
+        ),
+        launch_rows=kernels,
+    )
+    decider = make_decider(tm)
+    decider.next_forwards = 8
+    rows = np.full(E, float(FULL))
+    rows[0] *= 4.0
+    decider.stats[:, : L * E] = np.tile(rows * 8, L)
+    decider.stats[:, L * E : L * (E + 1)] = 8
+    decider.stats[:, L * (E + 1) : L * (E + 2)] = -1
+    totals = L * (E + 2) + rt.FIELDS.index("remaining")
+    decider.stats[:, totals : totals + 3] = [24000.0, 240.0, 720.0]
+    at = L * (E + 2) + rt.FIELDS.index("launch_rows_min")
+    packed = rt.AdaptiveRuntime._launch_range({float(launched[0]): 8})
+    decider.stats[:, at : at + len(packed)] = packed
+    upd = decider.decide(0)
+    assert upd.reason == "install" and decider.evaluations.model.scale == 4.0
+
+    # C4: launch in an uncalibrated kernel gap returns no_kernel_calibration, not untrusted_calibration.
+    gap_tm = dataclasses.replace(tm, launch_rows=((0.0, 1536.0), (3072.0, 6144.0)))
+    gap_dec = make_decider(gap_tm)
+    gap_dec.next_forwards = 8
+    gap_dec.stats[:] = decider.stats
+    gap_packed = rt.AdaptiveRuntime._launch_range({2048.0: 8})
+    gap_dec.stats[:, at:] = 0.0
+    gap_dec.stats[:, at : at + len(gap_packed)] = gap_packed
+    assert gap_dec.decide(0).reason == "no_kernel_calibration"

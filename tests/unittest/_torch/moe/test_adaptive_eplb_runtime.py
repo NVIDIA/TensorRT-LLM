@@ -1406,7 +1406,11 @@ def test_a_window_whose_forwards_launched_across_or_past_the_buckets_decides_not
     update = decider.decide(0)
     assert update.reason == reason and update.empty and not update.copy_items
     assert np.array_equal(decider.layout, layout) and np.array_equal(decider.shares, shares)
-    assert rt.REASONS[-2:] == ("beyond_calibration", "mixed_buckets")  # appended: indexes stay
+    assert rt.REASONS[7:] == (
+        "beyond_calibration",
+        "mixed_buckets",
+        "no_kernel_calibration",
+    )  # appended: indexes stay
 
 
 @pytest.mark.parametrize("case", ["untrusted_bucket", "no_bucket_on_the_kernel", "two_kernels"])
@@ -1428,7 +1432,7 @@ def test_a_window_is_priced_on_the_bucket_calibrated_on_the_kernel_its_forwards_
             "no_bucket_on_the_kernel": (
                 ((0.0, 120.0), (160.0, 400.0)),
                 (150.0, 150.0),
-                "untrusted_calibration",
+                "no_kernel_calibration",
             ),
             "two_kernels": (((0.0, 160.0), (160.0, 400.0)), (150.0, 170.0), "mixed_buckets"),
         }[case]

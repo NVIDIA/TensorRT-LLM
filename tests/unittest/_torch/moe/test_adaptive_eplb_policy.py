@@ -18,8 +18,10 @@ from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.policy import (
     agreed_timings,
     choose_layers_to_install,
     evaluate_gains,
+    evaluate_window_gains,
     fixed_install_ms,
     plan_layout,
+    price_window_launches,
     slot_rows,
     solve_shares,
 )
@@ -346,6 +348,61 @@ def test_a_step_takes_the_costs_of_the_bucket_it_pads_to():
         own.trusted
         and not TimeModel(1, 2, 3, 4, 1, 8, ((40, 1, 5, 0, True, 8, False),)).at(1).trusted
     )
+
+
+@pytest.mark.parametrize(
+    ("launches", "bounds", "launch_rows", "second_trusted", "want_reason"),
+    [
+        ([(40.0, 6.0), (160.0, 2.0)], (40.0, 160.0), ((0.0, 64.0), (64.0, 256.0)), True, None),
+        ([(72.0, 4.0)], (72.0, 72.0), ((0.0, 64.0), (96.0, 256.0)), True, "no_kernel_calibration"),
+        (
+            [(40.0, 3.0), (160.0, 1.0)],
+            (40.0, 160.0),
+            ((0.0, 64.0), (64.0, 256.0)),
+            False,
+            "untrusted_calibration",
+        ),
+        ([(300.0, 2.0)], (300.0, 300.0), ((0.0, 64.0), (64.0, 256.0)), True, "beyond_calibration"),
+        ([], (40.0, 160.0), ((0.0, 64.0), (64.0, 256.0)), True, "mixed_buckets"),
+        ([(256.0, 4.0)], (256.0, 256.0), ((0.0, 64.0), (64.0, 256.0)), True, None),
+    ],
+)
+def test_price_window_launches_and_weighted_gains(
+    launches, bounds, launch_rows, second_trusted, want_reason
+):
+    """Per-forward launch counts weight calibrated buckets when all active buckets are trusted,
+    distinguish an uncalibrated kernel from a failed hold-out check, and price a full-bucket launch
+    (attention TP) on the bucket calibrated on that kernel."""
+    scales = (
+        (40.0, 1.0, 5.0, 0.0, False, 256, True),
+        (160.0, 3.0, 5.0, 0.0, False, 256, second_trusted),
+    )
+    model = replace(MODEL, scales=scales, launch_rows=launch_rows)
+    pricing = price_window_launches(launches, bounds, 40.0, model)
+    assert pricing.reason == want_reason
+    if want_reason is not None:
+        assert pricing.buckets == ()
+        return
+    home = GEOMETRY.home_layout()[None]
+    replicated = home.copy()
+    replicated[0, [4, 10]] = 0
+    load = np.full((1, 16), 80.0)
+    load[0, 0] = 1600.0
+    sh_h, sh_r = even_shares(home), even_shares(replicated)
+    got = evaluate_window_gains(load, home, sh_h, replicated, sh_r, pricing.buckets, GEOMETRY)
+    if len(pricing.buckets) == 1:
+        b_idx = pricing.buckets[0][0]
+        ref = evaluate_gains(
+            load, home, sh_h, replicated, sh_r, model.bucket_model(b_idx), GEOMETRY
+        )
+        assert got.tobytes() == ref.tobytes()
+        assert pricing.primary_bucket == (1 if launches == [(256.0, 4.0)] else b_idx)
+    else:
+        assert [w for _, _, w in pricing.buckets] == pytest.approx([0.75, 0.25])
+        assert pricing.primary_bucket == 0
+        g0 = evaluate_gains(load, home, sh_h, replicated, sh_r, model.bucket_model(0), GEOMETRY)
+        g1 = evaluate_gains(load, home, sh_h, replicated, sh_r, model.bucket_model(1), GEOMETRY)
+        assert got == pytest.approx(0.75 * g0 + 0.25 * g1)
 
 
 # ------ Share solver (was test_adaptive_eplb_shares.py) -------------------------------------------

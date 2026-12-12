@@ -1273,7 +1273,9 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
 
         ``tokens`` are every rank's tokens in the forward's MoE launch (the decoder's
         ``all_rank_num_tokens``, padded as the launch takes them): a forward that counts gives the
-        runtime its busiest rank's tokens times top-k, the rows that size its launch bucket."""
+        runtime its busiest rank's tokens times top-k, the rows that size its launch bucket; under
+        attention TP (no token exchange), an un-hinted MegaMoE decode launch runs the backend's
+        largest launch bucket, so that full bucket is recorded instead."""
         generations, generation_only, is_warmup, rows = self._step
         if self.generation_steps_only:
             if contexts is not None:
@@ -1284,8 +1286,40 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
             self._step = (generations, generation_only, is_warmup, None)
             self._classify_step(True)
         observe = getattr(self.runtime, "observe_launch", None)
-        if tokens and self.recording and observe is not None and self.top_k is not None:
-            observe(max(int(count) for count in tokens) * self.top_k)
+        if self.recording and observe is not None and self.top_k is not None:
+            launch = None
+            if tokens:
+                launch = max(int(count) for count in tokens)
+            elif (
+                not getattr(self.mapping, "enable_attention_dp", False)
+                and self.counted_rows is None
+            ):
+                launch = self._full_launch_tokens()
+            if launch:
+                observe(launch * self.top_k)
+
+    def _full_launch_tokens(self) -> int | None:
+        """The largest launch bucket of the backend's ladder, which an un-hinted MegaMoE launch
+        runs under attention TP, or ``None`` when the backend names no ladder."""
+        cached = getattr(self, "_cached_full_launch_tokens", False)
+        if cached is not False:
+            return cached
+        full = None
+        layer = self.layers[0] if self.layers else None
+        for hook in (
+            getattr(layer, "_route_staging", None),
+            getattr(layer, "_route_live_row_word", None),
+        ):
+            backend = getattr(hook, "__self__", None)
+            if backend is not None:
+                ladder = getattr(backend, "_maxt_buckets", None)
+                if not ladder and hasattr(backend, "decode_calibration_identity"):
+                    ladder = backend.decode_calibration_identity([]).get("launch_ladder")
+                if ladder:
+                    full = max(int(rung) for rung in ladder)
+                break
+        self._cached_full_launch_tokens = full
+        return full
 
     def _classify_step(self, context: bool) -> None:
         """Set the recording, counted rows and step timing of the observed batch, whose step runs
