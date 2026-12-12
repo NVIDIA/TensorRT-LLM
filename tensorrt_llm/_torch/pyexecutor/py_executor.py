@@ -172,8 +172,8 @@ from .resource_manager import (BaseResourceManager, KVCacheManager,
                                request_context)
 from .response_utils import prepare_response, publish_execution_metadata
 from .runtime_hooks import ExecutorEvents, RuntimeHooks, runtime_hooks_of
-from .sampler import (AsyncWorkerMixin, Sampler, SamplerEvent, SampleState,
-                      SampleStateTensors)
+from .sampler import (NONFINITE_LOGITS_ERROR, AsyncWorkerMixin, Sampler,
+                      SamplerEvent, SampleState, SampleStateTensors)
 from .sampler.sampler_common import SampleType
 from .sampler.sampler_features import first_stop_reason
 from .scheduler import (RequestScheduler, ScheduledRequests,
@@ -2592,18 +2592,13 @@ class PyExecutor:
         ``merge`` under multi-rank attention DP, every rank defers the buffers
         to its next _enqueue_responses call instead of gathering here.
         """
+        if (merge and not self.gather_all_responses
+                and self._merge_pending_transfer_responses()):
+            return
         responses = self._pending_transfer_responses
         self._pending_transfer_responses = []
         requests_to_terminate = self._pending_response_terminations
         self._pending_response_terminations = []
-        if (merge and self.enable_attention_dp and self.dist.world_size != 1
-                and not self.gather_all_responses):
-            if self._merged_transfer_flush is None:
-                self._merged_transfer_flush = (responses, requests_to_terminate)
-            else:
-                self._merged_transfer_flush[0].extend(responses)
-                self._merged_transfer_flush[1].extend(requests_to_terminate)
-            return
         if responses or self.enable_attention_dp:
             # Even when this rank has no responses we must participate in the
             # collective when ADP is enabled so that the other rank's gather
@@ -2619,6 +2614,26 @@ class PyExecutor:
         """Publish at the caller's collective boundary before removing routing."""
         self._enqueue_responses(responses)
         self._terminate_requests(requests)
+
+    def _merge_pending_transfer_responses(self) -> bool:
+        """Defer the buffered responses to the next _enqueue_responses call.
+
+        Only under multi-rank attention DP, where that call's gather publishes
+        them; returns whether it deferred. Issues no collective, so any rank
+        may call it.
+        """
+        if not (self.enable_attention_dp and self.dist.world_size != 1):
+            return False
+        responses = self._pending_transfer_responses
+        self._pending_transfer_responses = []
+        requests_to_terminate = self._pending_response_terminations
+        self._pending_response_terminations = []
+        if self._merged_transfer_flush is None:
+            self._merged_transfer_flush = (responses, requests_to_terminate)
+        else:
+            self._merged_transfer_flush[0].extend(responses)
+            self._merged_transfer_flush[1].extend(requests_to_terminate)
+        return True
 
     def _flush_iter_stats_synced(self):
         """ADP-safe drain of the TLLM_METRICS_ALL_RANKS dict-gather collective.
@@ -6509,6 +6524,10 @@ class PyExecutor:
                     ]
                     self._send_kv_async(finished_ctx_reqs)
                 self._flush_pending_transfer_responses()
+                self._handle_nonfinite_logits(executed_batch.sample_state)
+                # Rides on _handle_responses' gather; see
+                # _process_previous_batch.
+                self._merge_pending_transfer_responses()
                 self._handle_canceled_requests()
 
                 finished_requests = self._handle_responses(
@@ -8904,8 +8923,12 @@ class PyExecutor:
                                 scheduled_batch)
                         self._send_kv_async(scheduled_batch.all_requests())
 
+                        self._handle_nonfinite_logits(sample_state)
                         self._handle_capturable_guided_decoder_errors(
                             scheduled_batch, guided_batch_id)
+                        # Rides on _handle_responses' gather; see
+                        # _process_previous_batch.
+                        self._merge_pending_transfer_responses()
                         self._handle_canceled_requests()
                         finished_requests = self._handle_responses()
                         # Complete ctx send sessions AFTER responses are created so
@@ -9062,11 +9085,7 @@ class PyExecutor:
             if batch is not None:
                 self._emit_first_token_responses(
                     batch.scheduled_requests,
-                    skip_request_ids={
-                        req_id
-                        for req_id, _ in self._take_capturable_guided_failures(
-                            batch)
-                    })
+                    skip_request_ids=self._failed_request_ids(batch))
             else:
                 self._enqueue_responses([])
         self._flush_pending_transfer_responses()
@@ -10121,17 +10140,14 @@ class PyExecutor:
                         # Early first-token emission. Must run after
                         # `_update_requests` (so `py_decoding_iter` is current)
                         # and `_send_kv_async` (so disagg ctx state has advanced).
-                        # The failed guided requests get their error from
-                        # _process_previous_batch instead of a first token.
+                        # The failed guided and non-finite logits requests get
+                        # their error from _process_previous_batch instead of
+                        # a first token.
                         self._stage_mark('send_kv')
                         self._emit_first_token_responses(
                             self.previous_batch.scheduled_requests,
-                            skip_request_ids={
-                                req_id
-                                for req_id, _ in
-                                self._take_capturable_guided_failures(
-                                    self.previous_batch)
-                            })
+                            skip_request_ids=self._failed_request_ids(
+                                self.previous_batch))
                     else:
                         # Pair the attention-DP gather invoked by
                         # `_emit_first_token_responses` on the active branch.
@@ -10321,11 +10337,17 @@ class PyExecutor:
         # records the page release that eviction and reuse wait on.
         self._update_v2_generation_resources(scheduled_requests)
         # The batch's sampler event was synchronized in _update_requests, so
-        # every guided decoding failure of the batch has been reported; fail
-        # those requests before their responses are built.
+        # every guided decoding failure and non-finite logits row of the batch
+        # has been reported; fail those requests before their responses are
+        # built.
+        self._handle_nonfinite_logits(self.previous_batch.sample_state)
         self._handle_guided_decoder_errors(
             scheduled_requests,
             self._take_capturable_guided_failures(self.previous_batch))
+        # Under multi-rank attention DP those failures are buffered; send them
+        # with this batch's response gather below rather than the next
+        # iteration's flush, which an idle request fetch may never reach.
+        self._merge_pending_transfer_responses()
         self._handle_canceled_requests()
         # Skip iter-1 emission when `_emit_first_token_responses` already
         # handled it.
@@ -14164,7 +14186,12 @@ class PyExecutor:
     def _send_kv_async(self, scheduled_requests: List[LlmRequest]):
         # Order matters: reaping before the connector registers its transfer
         # can release a request the connector still needs.
-        self.disagg.send_completed_context(scheduled_requests)
+        # A context failing for non-finite logits has no first token to hand
+        # off; _handle_nonfinite_logits fails it.
+        self.disagg.send_completed_context([
+            request for request in scheduled_requests
+            if not getattr(request, "py_nonfinite_logits", False)
+        ])
         self._save_kv_to_connector_async(scheduled_requests)
         self.disagg.reap_context_sends(0)
 
@@ -14221,8 +14248,11 @@ class PyExecutor:
             ) if self.previous_batch is not None else []
         else:
             requests = scheduled_requests
+        # A request failing for non-finite logits saves nothing, including
+        # from the overlap batch scheduled before it failed.
         for req in requests:
-            if req.is_finished:
+            if req.is_finished and not getattr(req, "py_nonfinite_logits",
+                                               False):
                 self._start_connector_async_save(req)
 
     def _maybe_prefetch_next_iter_mm_encoders(
@@ -14624,12 +14654,64 @@ class PyExecutor:
         """Apply sampled results and route sampling errors to the executor."""
         try:
             self.sampler.update_requests(sample_state, resource_manager)
+            failing = self._nonfinite_failing_ids(sample_state)
+            for request in sample_state.requests if failing else ():
+                if request.py_request_id in failing:
+                    request.py_nonfinite_logits = True
             self._accumulate_spec_dec_stats(sample_state)
         except Exception as e:
             traceback.print_exc()
             error_msg = str(e)
             logger.error(f"Encountered an error in sampling: {error_msg}")
             self._handle_errors(error_msg)
+
+    @staticmethod
+    def _nonfinite_failing_ids(sample_state: Optional[SampleState]) -> Set[int]:
+        """Ids of a batch's requests that _handle_nonfinite_logits fails.
+
+        The sequences of an n>1 request share one client result, so those
+        sampled in the batch with a flagged one fail with it; a sibling outside
+        the batch may still own a connector load, which must not be failed
+        from here. None after a sampling error, which failed the batch already.
+        """
+        if sample_state is None or not sample_state.nonfinite_requests:
+            return set()
+        group_ids = {
+            r.parent_request_id if r.is_child else r.py_request_id
+            for r in sample_state.nonfinite_requests
+        }
+        return {
+            r.py_request_id
+            for r in sample_state.requests
+            if (r.parent_request_id if r.is_child else r.py_request_id
+                ) in group_ids
+        }
+
+    def _handle_nonfinite_logits(self,
+                                 sample_state: Optional[SampleState]) -> None:
+        """Fail the requests whose logits held NaN or +inf in a completed batch.
+
+        Call it where the batch's guided decoding failures are handled: after
+        _update_requests and, with the overlap scheduler, after the next batch
+        was sampled, so no in-flight sampling still uses a failed request's
+        sampler resources.
+        """
+        failing = self._nonfinite_failing_ids(sample_state)
+        if not failing:
+            return
+        # Caused by one request's inputs, not by server health: fail only
+        # those requests and leave the error budget alone.
+        failed = [
+            r for r in sample_state.requests
+            if r.py_request_id in failing and r in self.active_requests
+        ]
+        if not failed:
+            return
+        logger.warning(
+            f"Failing request(s) {sorted(failing)}: non-finite logits")
+        self._handle_errors(NONFINITE_LOGITS_ERROR,
+                            requests=failed,
+                            charge_budget=False)
 
     def _accumulate_spec_dec_stats(self, sample_state: SampleState) -> None:
         """Accumulate per-request spec-decode acceptance stats for one step.
@@ -16626,6 +16708,17 @@ class PyExecutor:
             logger.warning(
                 f"Guided decoding failure of request {req_id} has no request in its batch: {error_msg}"
             )
+
+    def _failed_request_ids(self, batch_state: BatchState) -> Set[int]:
+        """Requests of a synchronized batch that get an error instead of a first token.
+
+        Those are its capturable guided decoding failures and its requests
+        with non-finite logits; _process_previous_batch fails them.
+        """
+        return {
+            req_id
+            for req_id, _ in self._take_capturable_guided_failures(batch_state)
+        } | self._nonfinite_failing_ids(batch_state.sample_state)
 
     def _capturable_guided_batch_id(self) -> Optional[int]:
         """Number of the batch last handed to the capturable guided decoder; None without one."""

@@ -65,6 +65,8 @@ def _request(request_id: int):
         py_batch_idx=None,
         is_attention_dp_dummy=False,
         is_cuda_graph_dummy=False,
+        is_child=False,
+        parent_request_id=None,
     )
 
 
@@ -203,7 +205,9 @@ def _loop_executor(monkeypatch, decoder, batches, log):
 
     def sample_async(scheduled_batch, batch_outputs):
         log.append(("sample", scheduled_batch.batch_no))
-        return SimpleNamespace(batch_no=scheduled_batch.batch_no, device=None)
+        return SimpleNamespace(
+            batch_no=scheduled_batch.batch_no, device=None, nonfinite_requests=[]
+        )
 
     def update_requests(sample_state, *args):
         log.append(("synchronize", sample_state.batch_no))
@@ -329,7 +333,9 @@ def test_pp_executed_batch_fails_the_request_once_its_batch_is_synchronized(monk
     executor.executed_batch_response_queue = Mock()
     executed_batch = BatchStatePP(
         scheduled_requests=batch,
-        sample_state=SimpleNamespace(batch_no=1, device=None, requests=[], host=None),
+        sample_state=SimpleNamespace(
+            batch_no=1, device=None, requests=[], host=None, nonfinite_requests=[]
+        ),
         guided_batch_id=1,
         microbatch_id=0,
         guided_decoder_failures=[(8, _ERROR)],
@@ -343,6 +349,51 @@ def test_pp_executed_batch_fails_the_request_once_its_batch_is_synchronized(monk
     _between(log, ("fail", (7,), False), after=("synchronize", 1), before=("responses", 1))
     _between(log, ("fail", (8,), False), after=("synchronize", 1), before=("responses", 1))
     assert decoder.completed_batch_ids == [1]
+
+
+@pytest.mark.parametrize("loop", ["overlap", "executor", "pp_executed_batch"])
+def test_each_loop_fails_a_nonfinite_logits_request_once_its_batch_is_synchronized(
+    monkeypatch, loop
+):
+    """A request with non-finite logits fails like a guided decoding failure:
+    after its batch's synchronization and before the batch's responses."""
+    log = []
+    batches = _three_batches()
+    executor = _loop_executor(monkeypatch, _FakeCapturableDecoder(), batches, log)
+    executor.active_requests = list(batches[0].generation_requests)
+
+    def sample_async(scheduled_batch, batch_outputs):
+        log.append(("sample", scheduled_batch.batch_no))
+        requests = scheduled_batch.generation_requests
+        return SimpleNamespace(
+            batch_no=scheduled_batch.batch_no,
+            device=None,
+            requests=requests,
+            nonfinite_requests=requests[:1] if scheduled_batch.batch_no == 1 else [],
+        )
+
+    executor._sample_async = sample_async
+
+    if loop == "overlap":
+        PyExecutor._executor_loop_overlap(executor)
+    elif loop == "executor":
+        PyExecutor._executor_loop(executor)
+    else:
+        executor._handle_responses = lambda **kwargs: log.append(("responses", 1)) or []
+        executed_batch = SimpleNamespace(
+            scheduled_requests=batches[0],
+            sample_state=sample_async(batches[0], None),
+            guided_batch_id=1,
+            microbatch_id=0,
+            guided_decoder_failures=[],
+        )
+        PyExecutor._handle_executed_batch(executor, executed_batch)
+
+    _between(log, ("fail", (7,), False), after=("synchronize", 1), before=("responses", 1))
+    if loop == "overlap":
+        # In-flight sampling of the next batch may still use the failed
+        # request's sampler resources.
+        _between(log, ("fail", (7,), False), after=("sample", 2), before=("responses", 1))
 
 
 def test_overlap_loop_withholds_the_first_token_of_a_failed_request(monkeypatch):

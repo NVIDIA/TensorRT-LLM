@@ -507,6 +507,7 @@ class WorkerExtension:
                 torch.cuda.ipc_collect()
                 torch.cuda.empty_cache()
                 self.finish_weight_update()
+                self.engine.sampler.fail_nonfinite_logits = True
 
         except Exception as e:
             self.engine.model_engine.model_loader.abort_update_weights()
