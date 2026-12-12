@@ -29,11 +29,22 @@ def _chunk_indices_from_lens(lens, chunk_size: int, like: torch.Tensor) -> torch
     return host.to(like.device, non_blocking=True).to(like.dtype)
 
 
+def _chunk_offsets_from_lens(lens, chunk_size: int, like: torch.Tensor) -> torch.Tensor:
+    host = torch.tensor([0] + [-(-n // chunk_size) for n in lens], dtype=torch.int64).cumsum(-1)
+    if like.is_cuda:
+        host = host.pin_memory()
+    return host.to(like.device, non_blocking=True).to(like.dtype)
+
+
 def seed_chunk_plan(cu_seqlens: torch.Tensor, lens, chunk_sizes=(16, 64)) -> None:
-    """Precompute ``prepare_chunk_indices(cu_seqlens, bt)`` for ``bt`` in ``chunk_sizes`` from the host lengths
-    ``lens`` (one int per sequence). Keeps only the latest step's plan."""
+    """Precompute ``prepare_chunk_indices`` and ``prepare_chunk_offsets`` of ``cu_seqlens`` for ``bt`` in
+    ``chunk_sizes`` from the host lengths ``lens`` (one int per sequence). Keeps only the latest step's plan."""
     _SEEDED.clear()
-    _SEEDED[id(cu_seqlens)] = (cu_seqlens, {bt: _chunk_indices_from_lens(lens, bt, cu_seqlens) for bt in chunk_sizes})
+    _SEEDED[id(cu_seqlens)] = (
+        cu_seqlens,
+        {bt: _chunk_indices_from_lens(lens, bt, cu_seqlens) for bt in chunk_sizes},
+        {bt: _chunk_offsets_from_lens(lens, bt, cu_seqlens) for bt in chunk_sizes},
+    )
 
 
 @tensor_cache
@@ -52,6 +63,9 @@ def prepare_chunk_indices(cu_seqlens: torch.LongTensor,
 @tensor_cache
 def prepare_chunk_offsets(cu_seqlens: torch.LongTensor,
                           chunk_size: int) -> torch.LongTensor:
+    seeded = _SEEDED.get(id(cu_seqlens))
+    if seeded is not None and seeded[0] is cu_seqlens and chunk_size in seeded[2]:
+        return seeded[2][chunk_size]
     return torch.cat([
         cu_seqlens.new_tensor([0]),
         triton.cdiv(prepare_lens(cu_seqlens), chunk_size)
