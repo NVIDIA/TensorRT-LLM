@@ -313,6 +313,23 @@ def test_exaone4_5_processor_rejects_media_it_cannot_read() -> None:
         processor.call_with_text_prompt(request, None)
 
 
+@pytest.mark.cpu_only
+def test_exaone4_5_processor_rejects_token_ids_with_media() -> None:
+    """Token IDs with an image are rejected before any decode; without media they are served."""
+    processor = object.__new__(Exaone4_5InputProcessor)
+    decoded = []
+    processor._tokenizer = SimpleNamespace(decode=lambda ids: decoded.append(ids) or "ab")
+    processor._processor = lambda **_: {"input_ids": torch.tensor([[7, 8]])}
+    image = {"prompt_token_ids": [7, 8], "multi_modal_data": {"image": [torch.zeros(3, 28, 28)]}}
+
+    with pytest.raises(ValueError, match="Cannot keep the prompt token IDs"):
+        processor(image, None)
+    assert not decoded
+
+    ids, _ = processor({"prompt_token_ids": [7, 8], "multi_modal_data": {"image": []}}, None)
+    assert ids == [7, 8] and decoded == [[7, 8]]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @torch.inference_mode()
 def test_exaone4_5_language_model_replays_breakable_prefill_graph() -> None:

@@ -143,6 +143,20 @@ class Exaone4_5InputProcessor(Qwen2VLInputProcessorBase):
             "EXAONE4.5-VL does not use M-RoPE."
         )
 
+    def _detokenize_to_text_prompt(
+        self, inputs: TextPrompt, sampling_params: SamplingParams
+    ) -> TextPrompt:
+        media = inputs.get("multi_modal_data") or {}
+        if media.get("image") or media.get("video"):
+            # Media is expanded in the prompt text, and encoding the decoded
+            # text again can merge tokens the caller sent apart.
+            raise ValueError(
+                "Cannot keep the prompt token IDs of a request with images or "
+                "videos: EXAONE 4.5 expands media in the prompt text. Send the "
+                "prompt as text."
+            )
+        return super()._detokenize_to_text_prompt(inputs, sampling_params)
+
     @torch.inference_mode()
     def call_with_text_prompt(
         self,
