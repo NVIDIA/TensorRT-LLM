@@ -480,13 +480,17 @@ class ReportUtility:
         }
 
         # World and runtime info
+        max_num_tokens = engine_config.get("max_num_tokens")
+        if max_num_tokens is None:
+            max_num_tokens = self.kwargs.get(
+                "max_num_tokens", self.rt_cfg.settings_config.max_num_tokens)
         stats_dict["world_info"] = {
             "tp_size": self.rt_cfg.mapping["tp_size"],
             "pp_size": self.rt_cfg.mapping["pp_size"],
             "ep_size": self.rt_cfg.mapping["moe_ep_size"],
             "world_size": self.rt_cfg.mapping["world_size"],
             "max_batch_size": self.rt_cfg.settings_config.max_batch_size,
-            "max_num_tokens": self.rt_cfg.settings_config.max_num_tokens,
+            "max_num_tokens": max_num_tokens,
             "scheduling_policy": self.rt_cfg.settings_config.scheduler_policy,
             "kv_cache_percentage": kv_cache_mem_percent,
             "issue_rate": self.convert_rate_to_s(self.statistics.issue_rate_ns)
