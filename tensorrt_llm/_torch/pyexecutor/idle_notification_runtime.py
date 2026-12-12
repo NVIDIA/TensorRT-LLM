@@ -924,6 +924,7 @@ def _port_refusal(
     vrf: str | None,
     ports: tuple[int, int],
     device: str | None,
+    pin_source: str | None,
     strict: bool,
     allow_frontend: bool,
 ) -> tuple[str | None, str | None, str | None]:
@@ -935,15 +936,16 @@ def _port_refusal(
     bound inside ``vrf`` where it has one, as the early screen) unless the pair
     is strict, and the pinned one where the pair pins. ``device`` is the pin's
     device: ``""`` where the leader's VRF pins its end, ``None`` where the
-    pair does not pin. The pinned listener is screened through that device,
-    or for a VRF's pin as NIQL dials it: from ``source``, bound inside
-    ``vrf``. A strict pair (always pinned by a device) whose follower offers
-    no pinned listener is left to NIQL, whose strict dial then refuses with no
-    connection at all. A pair that may fall back to its plain path is dialed
-    unpinned when only its pinned listener is refused: NIQL would otherwise
-    dial that listener first and fail. When only its plain listener is
-    refused, it is dialed on its pinned listener alone, strict, as the early
-    screen does for a refused main-table route.
+    pair does not pin. The pinned listener is screened as NIQL dials it: from
+    ``pin_source``, the card's address that the pinned socket binds, through
+    that device, or for a VRF's pin, inside ``vrf``. A strict pair (always
+    pinned by a device) whose follower offers no pinned listener is left to
+    NIQL, whose strict dial then refuses with no connection at all. A pair
+    that may fall back to its plain path is dialed unpinned when only its
+    pinned listener is refused: NIQL would otherwise dial that listener first
+    and fail. When only its plain listener is refused, it is dialed on its
+    pinned listener alone, strict, as the early screen does for a refused
+    main-table route.
 
     Returns:
         ``(refused, unpinned, plain_refused)``: why the pair may not be dialed
@@ -956,7 +958,9 @@ def _port_refusal(
     if strict:
         if not pinned:
             return None, None, None
-        why = remote_wake.refused_egress(address, None, allow_frontend, oif=device, port=pinned)
+        why = remote_wake.refused_egress(
+            address, pin_source, allow_frontend, oif=device, port=pinned
+        )
     elif not plain:
         return f"{_LEADER_PATH} (its listener's port is unknown)", None, None
     else:
@@ -965,9 +969,9 @@ def _port_refusal(
         else:
             why = remote_wake.refused_egress(address, source, allow_frontend, port=plain)
         if device is not None and pinned:
-            # Through the pin's device; for a VRF's pin, bound inside the VRF as the plain dial is.
+            # From the card's address, through the pin's device or inside the VRF that pins it.
             pin_why = remote_wake.refused_egress(
-                address, source, allow_frontend, oif=device or vrf, port=pinned
+                address, pin_source, allow_frontend, oif=device or vrf, port=pinned
             )
             if why is None:
                 unpinned = None if pin_why is None else f"the pinned listener's route: {pin_why}"
@@ -1667,10 +1671,10 @@ class IdleNotificationRuntime:
         routing table picks; that source, as the follower's address, must
         keep off NIQL's never paths. Where the main table's route does not,
         but NIQL's verdict pins the pair, the kernel's TCP route through the
-        pin's device is judged instead, and the pair is served only while it
-        stays pinned (:meth:`_link`): the leader dials it strict, so a pinned
-        connection that fails at setup fails the pair rather than take the
-        refused route. The port screen does the same where only the plain
+        pin's device from the card's address is judged instead, and the pair
+        is served only while it stays pinned (:meth:`_link`): the leader dials
+        it strict, so a pinned connection that fails at setup fails the pair
+        rather than take the refused route. The port screen does the same where only the plain
         listener's port is refused (:func:`_port_refusal`). It takes NIQL's verdict
         for the pair (:func:`_leader_choice`) and broadcasts whom it connects to, with its
         descriptor for each, so the follower takes the same verdict from the
@@ -1763,12 +1767,13 @@ class IdleNotificationRuntime:
                 device = choice.src_bind if choice is not None and choice.pin == 1 else ""
                 if refused is not None:
                     # The main table's route leaves from a never device. A pair that NIQL pins
-                    # leaves through its card's device instead: the kernel's TCP route through
-                    # that device is judged, and the pair may then use only its pinned path.
+                    # leaves through its card's device instead, from its card's address: the
+                    # kernel's TCP route through that device from that address is judged, and the
+                    # pair may then use only its pinned path.
                     if (
                         not device
                         or remote_wake.refused_egress(
-                            address, None, self._allow_frontend, oif=device
+                            address, local, self._allow_frontend, oif=device
                         )
                         is not None
                     ):
@@ -1852,7 +1857,12 @@ class IdleNotificationRuntime:
                     pin = choice.src_bind if choice is not None and choice.pin == 1 else None
                     strict = dialing[follower][3] is not None
                     refusal, unpinned, plain_refused = _port_refusal(
-                        *screens[follower], theirs[follower][2], pin, strict, self._allow_frontend
+                        *screens[follower],
+                        theirs[follower][2],
+                        pin,
+                        local,
+                        strict,
+                        self._allow_frontend,
                     )
                     if refusal is not None:
                         led[follower] = refusal
