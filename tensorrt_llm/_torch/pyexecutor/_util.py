@@ -4971,6 +4971,14 @@ class KvCacheCreator:
         if (remote_config is None or remote_config.donor is None
                 or self._remote_donor is not None):
             return
+        from .kv_cache.kv_cache_manager_v2 import (_donor_min_rank,
+                                                   _donor_skipped_for_rank)
+        if _donor_skipped_for_rank(self._mapping, remote_config):
+            logger.info(
+                f"KVCM2 remote donor: skipping early donation on rank "
+                f"{self._mapping.rank} (< min_rank={_donor_min_rank(remote_config)})"
+            )
+            return
         from .kv_cache.remote_donor import start_donation
         kv_config = self._kv_cache_config
         strict_host_tier = (kv_config.host_cache_bind_to_gpu_numa_node

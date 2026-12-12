@@ -234,10 +234,13 @@ void trimRetainedPageIndices(std::vector<PageIndexPair>& pageIndices)
 void sortFallenPagesByPriority(
     TypedVec<LifeCycleId, std::deque<SharedPtr<Page>, PoolAllocator<SharedPtr<Page>>>>& fallenPages)
 {
+    auto const byPriority = [](auto const& lhs, auto const& rhs) { return lhs->priority() < rhs->priority(); };
     for (auto& pages : fallenPages)
     {
-        std::stable_sort(pages.begin(), pages.end(),
-            [](auto const& lhs, auto const& rhs) { return lhs->priority() < rhs->priority(); });
+        if (!std::is_sorted(pages.begin(), pages.end(), byPriority))
+        {
+            std::stable_sort(pages.begin(), pages.end(), byPriority);
+        }
     }
 }
 

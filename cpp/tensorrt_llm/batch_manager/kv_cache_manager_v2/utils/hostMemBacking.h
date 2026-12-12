@@ -275,4 +275,25 @@ private:
     void* mContext = nullptr;
 };
 
+namespace detail
+{
+
+//! Outcome of applying a NUMA memory policy to a host mapping.
+enum class NumaPolicyOutcome
+{
+    kSkipped,
+    kBound,
+    kFallbackFirstTouch,
+};
+
+using MbindFn = long (*)(void*, unsigned long, int, unsigned long const*, unsigned long, unsigned);
+
+//! Apply MPOL_PREFERRED or MPOL_BIND to `[addr, addr + size)`.
+//! Passing nullptr for `mbindFn` invokes ::mbind directly.
+NumaPolicyOutcome bindRangeToNumaNode(MemAddress addr, size_t size, std::optional<int> numaNode,
+    bool allowRemoteFallback, int gpuNode, bool hasMultipleNumaNodes, bool libnumaAvailable, int maxNode,
+    MbindFn mbindFn = nullptr);
+
+} // namespace detail
+
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

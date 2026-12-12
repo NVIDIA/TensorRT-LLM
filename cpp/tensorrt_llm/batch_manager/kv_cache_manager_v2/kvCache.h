@@ -640,8 +640,14 @@ public:
         if (mCudaStream.has_value())
         {
             mFinishEvent = CachedCudaEvent(reinterpret_cast<CudaStream>(*mCudaStream));
+            mFinishEventStream = *mCudaStream;
         }
-        return FuncGuard([this]() { mFinishEvent.reset(); });
+        return FuncGuard(
+            [this]()
+            {
+                mFinishEvent.reset();
+                mFinishEventStream.reset();
+            });
     }
 
     // Priority for (blockOrdinal, lifeCycleId) based on the callback.
@@ -743,6 +749,7 @@ private:
     std::vector<TokenIdExt> _getMatchedTokens(BlockRadixTree::ReuseMatch const& match) const;
     // keepPageIndices leaves the released locks' page indices for the caller to invalidate.
     void _clearBlocks(bool keepPageIndices);
+    void _prefetchBlocksForRelease(size_t beg, size_t end) const noexcept;
     // Copy `srcPage` into a new committed page attached to `treeBlock` for lifecycle
     // `lcIdx`, recording `numTokensInBlock` as the page's token count. Returns the page
     // now in the slot, or nullptr on OOM in all levels. No-op (returning the existing
@@ -829,6 +836,10 @@ private:
     // snapshot from the pending SSM snapshot page instead of the live page.
     // Mirrors Python's _commit_block.
     void _commitBlock(int ord, bool isLast, bool commitSsm = false, bool moveSsm = false, bool ssmFromPending = false);
+
+    //! Lock a freshly committed page, skipping redundant same-stream event waits when its
+    //! readyEvent is the active recordEventScope()'s finish event on the same CUDA stream.
+    SharedPageLock _lockCommittedPage(SharedPtr<CommittedPage> const& committed, BlockOrdinal ordinal, LifeCycleId lc);
 
     // Body of commit(); `ssmFromPending` is forwarded to the SSM snapshot of this commit.
     // The caller holds the API lock.
@@ -952,6 +963,8 @@ private:
     bool mEnableRequestStats = false;
     int mNumCommittedBlocks;
     std::optional<CachedCudaEvent> mFinishEvent;
+    //! CUDA stream on which mFinishEvent was recorded; nullopt when no finish event is active.
+    std::optional<CUstream> mFinishEventStream;
     int mTokensPerBlock;
     Average mAvgHistoryLength;
     Average mAvgCapacity;

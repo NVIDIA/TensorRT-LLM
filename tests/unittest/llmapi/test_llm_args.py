@@ -2369,6 +2369,30 @@ class TestKvCacheManagerV2AutoResolution:
 
         assert llm_args.kv_cache_config.use_kv_cache_manager_v2 is False
 
+        for kwargs, match in (
+            ({
+                "defer_decode_resize": True
+            }, "defer_decode_resize requires"),
+            ({
+                "disagg_gen_prealloc_tokens": 96
+            }, "disagg_gen_prealloc_tokens requires"),
+        ):
+            v1_args = TorchLlmArgs(
+                model="/tmp/dummy_model",
+                kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2="auto",
+                                              **kwargs),
+            )
+            with pytest.raises(ValueError, match=match):
+                _resolve_kv_cache_manager_v2_auto(v1_args)
+
+            v2_args = TorchLlmArgs(
+                model="/tmp/dummy_model",
+                kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2="auto",
+                                              **kwargs),
+            )
+            _resolve_kv_cache_manager_v2_auto(v2_args, self._PreferV2)
+            assert v2_args.kv_cache_config.use_kv_cache_manager_v2 is True
+
     @pytest.mark.parametrize(
         ("backend", "runtime"),
         [

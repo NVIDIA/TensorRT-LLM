@@ -7072,6 +7072,16 @@ class RemoteDonorConfig(StrictBaseModel):
         "(a remainder below one chunk is not donated; the rank logs the size "
         "it donates).")
 
+    min_rank: NonNegativeInt = Field(
+        default=0,
+        status="prototype",
+        description=
+        "Lowest global rank that donates host memory to remote cache levels "
+        "(default 0: all ranks donate). Ranks below this value skip donation "
+        "and automatic host-tier sizing subtracts only donating co-located "
+        "ranks. When using `remote_cache_config.level.expected.num_donors`, "
+        "set it to the count of donating ranks (`>= min_rank`).")
+
 
 class RemoteExpectedDonorsConfig(StrictBaseModel):
     """The job's donors and claims, which only the launcher can count."""
@@ -7484,6 +7494,32 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "or in the same iteration when the server goes idle. Requires KV cache manager v2 and the overlap scheduler "
         "without pipeline parallelism.")
 
+    # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
+    defer_decode_resize: bool = Field(
+        default=False,
+        status="prototype",
+        description=
+        "Round decode KV cache capacity growth to block boundaries and defer "
+        "per-step history synchronization until the next block growth or exact "
+        "per-lifecycle SWA stale-block boundary (works for both full-attention "
+        "and SWA models). Only used by base KV cache manager v2 "
+        "(SELF/SELFKONLY, non-draft, max_beam_width=1, tokens_per_block>1, "
+        "non-Batch-seated) when enable_block_reuse=False, host_cache_size=0, "
+        "and enable_kv_pool_rebalance=False; ignored with a warning otherwise.")
+
+    # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
+    disagg_gen_prealloc_tokens: NonNegativeInt = Field(
+        default=0,
+        status="prototype",
+        description=
+        "Extra KV cache tokens preallocated on disaggregated generation "
+        "admission (default 0 disables preallocation). Consumed as credit "
+        "across early decode steps, returning speculative rewind tokens to "
+        "credit instead of shrinking preallocated blocks, and falls back to "
+        "the base target under tight GPU memory. Only used by KV cache "
+        "manager v2 (non-draft, without block reuse, helix CP, sparse KV "
+        "offload, or history-managing KV compression).")
+
     enable_kv_pool_rebalance: bool = Field(
         default=False,
         status="prototype",
@@ -7832,6 +7868,19 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
             raise ValueError(
                 "kv_cache_config.defer_generation_only_release requires "
                 "kv_cache_config.use_kv_cache_manager_v2=True.")
+        return self
+
+    @model_validator(mode='after')
+    def validate_v2_host_scheduling_options(self) -> 'KvCacheConfig':
+        if self.use_kv_cache_manager_v2 is False:
+            if self.defer_decode_resize:
+                raise ValueError(
+                    "kv_cache_config.defer_decode_resize requires "
+                    "kv_cache_config.use_kv_cache_manager_v2=True.")
+            if self.disagg_gen_prealloc_tokens > 0:
+                raise ValueError(
+                    "kv_cache_config.disagg_gen_prealloc_tokens requires "
+                    "kv_cache_config.use_kv_cache_manager_v2=True.")
         return self
 
     @model_validator(mode='after')

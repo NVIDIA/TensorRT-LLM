@@ -356,6 +356,17 @@ public:
     // Release the event back to pool. Visible to ALL copies sharing this event.
     void close() const noexcept;
 
+    // Prefetch hint for the shared payload; no state change.
+    void prefetch() const noexcept
+    {
+#if defined(__GNUC__) || defined(__clang__)
+        if (mEvent)
+        {
+            __builtin_prefetch(mEvent.get());
+        }
+#endif
+    }
+
     // Raw CUevent handle. Returns nullptr for NULL/closed events.
     // Also serves as identity key for deduplication.
     [[nodiscard]] CUevent handle() const noexcept

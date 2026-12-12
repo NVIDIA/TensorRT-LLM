@@ -3888,6 +3888,48 @@
         {
           "if": {
             "properties": {
+              "defer_decode_resize": {
+                "const": true
+              }
+            },
+            "required": [
+              "defer_decode_resize"
+            ]
+          },
+          "then": {
+            "properties": {
+              "use_kv_cache_manager_v2": {
+                "not": {
+                  "const": false
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "disagg_gen_prealloc_tokens": {
+                "exclusiveMinimum": 0
+              }
+            },
+            "required": [
+              "disagg_gen_prealloc_tokens"
+            ]
+          },
+          "then": {
+            "properties": {
+              "use_kv_cache_manager_v2": {
+                "not": {
+                  "const": false
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
               "remote_cache_config": {
                 "properties": {
                   "level": {
@@ -3980,12 +4022,27 @@
           "description": "The fraction of the KV Cache memory should be reserved for cross attention. If set to p, self attention will use 1-p of KV Cache memory and cross attention will use p of KV Cache memory. Defaults to None (unset); must be set when using an encoder-decoder model and must not be set otherwise.",
           "title": "Cross Kv Cache Fraction"
         },
+        "defer_decode_resize": {
+          "default": false,
+          "description": "Round decode KV cache capacity growth to block boundaries and defer per-step history synchronization until the next block growth or exact per-lifecycle SWA stale-block boundary (works for both full-attention and SWA models). Only used by base KV cache manager v2 (SELF/SELFKONLY, non-draft, max_beam_width=1, tokens_per_block>1, non-Batch-seated) when enable_block_reuse=False, host_cache_size=0, and enable_kv_pool_rebalance=False; ignored with a warning otherwise.",
+          "status": "prototype",
+          "title": "Defer Decode Resize",
+          "type": "boolean"
+        },
         "defer_generation_only_release": {
           "default": false,
           "description": "Release the KV cache of a finished generation-only request (disaggregated generation server) after the next forward is enqueued, so that the host-side release overlaps GPU work. The pages return one iteration later, or as soon as the scheduler runs out of pages, before it suspends or recompute-pauses a running request. Their KV cache events are published one iteration later too, or in the same iteration when the server goes idle. Requires KV cache manager v2 and the overlap scheduler without pipeline parallelism.",
           "status": "prototype",
           "title": "Defer Generation Only Release",
           "type": "boolean"
+        },
+        "disagg_gen_prealloc_tokens": {
+          "default": 0,
+          "description": "Extra KV cache tokens preallocated on disaggregated generation admission (default 0 disables preallocation). Consumed as credit across early decode steps, returning speculative rewind tokens to credit instead of shrinking preallocated blocks, and falls back to the base target under tight GPU memory. Only used by KV cache manager v2 (non-draft, without block reuse, helix CP, sparse KV offload, or history-managing KV compression).",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Disagg Gen Prealloc Tokens",
+          "type": "integer"
         },
         "disk_cache_path": {
           "anyOf": [
@@ -7389,6 +7446,14 @@
       "additionalProperties": false,
       "description": "Host memory this rank donates to remote cache levels.",
       "properties": {
+        "min_rank": {
+          "default": 0,
+          "description": "Lowest global rank that donates host memory to remote cache levels (default 0: all ranks donate). Ranks below this value skip donation and automatic host-tier sizing subtracts only donating co-located ranks. When using `remote_cache_config.level.expected.num_donors`, set it to the count of donating ranks (`>= min_rank`).",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Min Rank",
+          "type": "integer"
+        },
         "size": {
           "description": "Bytes donated for the lifetime of the process, in whole 1 GiB chunks (a remainder below one chunk is not donated; the rank logs the size it donates).",
           "minimum": 1073741824,

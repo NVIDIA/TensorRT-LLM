@@ -1692,6 +1692,8 @@ _GIB = 1 << 30
             for remote, valid in (
                 ({"level": {"size": _GIB}}, True),
                 ({"donor": {"size": _GIB}}, True),
+                ({"donor": {"size": _GIB, "min_rank": 2}}, True),
+                ({"donor": {"size": _GIB, "min_rank": -1}}, False),
                 ({}, False),
                 ({"donor": {"size": 1}}, False),
                 ({"level": {"size": 0}}, False),
@@ -1800,6 +1802,19 @@ _GIB = 1 << 30
         (
             "kv_cache_config",
             {"defer_generation_only_release": True, "use_kv_cache_manager_v2": False},
+            False,
+        ),
+        ("kv_cache_config", {"defer_decode_resize": True}, True),
+        (
+            "kv_cache_config",
+            {"defer_decode_resize": True, "use_kv_cache_manager_v2": False},
+            False,
+        ),
+        ("kv_cache_config", {"disagg_gen_prealloc_tokens": 96}, True),
+        ("kv_cache_config", {"disagg_gen_prealloc_tokens": -1}, False),
+        (
+            "kv_cache_config",
+            {"disagg_gen_prealloc_tokens": 96, "use_kv_cache_manager_v2": False},
             False,
         ),
         # BlockReuseConfig
