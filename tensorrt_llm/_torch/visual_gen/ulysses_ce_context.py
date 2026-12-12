@@ -15,7 +15,8 @@
 """Pipeline-owned preparation and capacity for the Ulysses copy-engine transport."""
 
 import os
-import socket
+from pathlib import Path
+from uuid import UUID
 
 import torch
 import torch.distributed as dist
@@ -25,6 +26,9 @@ from tensorrt_llm.visual_gen.args import _normalize_ulysses_head_plan
 
 from .parallel.ce_transport import CeTransport
 from .parallel.symm_mem_pool import SymmMemAllocationError
+
+
+_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 
 
 def log_ulysses_ce_fallback(plan: str, group: dist.ProcessGroup, reason: str) -> None:
@@ -41,13 +45,16 @@ def log_ulysses_ce_fallback(plan: str, group: dist.ProcessGroup, reason: str) ->
         )
 
 
-def _local_node_id() -> int | str:
-    """Use launcher node rank, with hostname as a conservative fallback."""
-    for name in ("GROUP_RANK", "SLURM_NODEID"):
-        value = os.environ.get(name)
-        if value is not None:
-            return int(value)
-    return socket.gethostname()
+def _local_node_id() -> str:
+    """Identify the physical host without relying on worker-group ranks or hostnames."""
+    job_id = os.environ.get("SLURM_JOB_ID")
+    node_id = os.environ.get("SLURM_NODEID")
+    if job_id and node_id:
+        return f"slurm:{job_id}:{node_id}"
+    try:
+        return f"boot:{UUID(_BOOT_ID_PATH.read_text().strip())}"
+    except (OSError, ValueError) as exc:
+        raise OSError("no Slurm node ID or Linux boot ID is available") from exc
 
 
 class HeadChunkedUlysses:
@@ -119,7 +126,7 @@ class HeadChunkedUlysses:
         # would otherwise choose different head groups or channels and wait forever.
         sm_count = 0
         local_error = ""
-        node_id: int | str = ""
+        node_id = ""
         try:
             node_id = _local_node_id()
         except (OSError, ValueError) as exc:

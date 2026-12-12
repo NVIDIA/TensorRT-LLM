@@ -4,6 +4,7 @@
 """Tests for VisualGen warmup configuration, plan resolution, and shape validation."""
 
 import contextlib
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -144,18 +145,27 @@ def test_post_load_weights_prepares_ce_after_transformer() -> None:
 
 
 @pytest.mark.cpu_only
-def test_ce_node_id_prefers_launcher_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ce_node_id_uses_physical_host_identity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     import tensorrt_llm._torch.visual_gen.ulysses_ce_context as ce_module
 
-    monkeypatch.setattr(ce_module.socket, "gethostname", lambda: "container")
-    monkeypatch.delenv("GROUP_RANK", raising=False)
+    boot_id = tmp_path / "boot_id"
+    boot_id.write_text("d8e8a004-1152-4cb0-a77f-4cd893640152\n")
+    monkeypatch.setattr(ce_module, "_BOOT_ID_PATH", boot_id)
+    monkeypatch.setenv("GROUP_RANK", "7")
+    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
     monkeypatch.delenv("SLURM_NODEID", raising=False)
-    assert ce_module._local_node_id() == "container"
+    assert ce_module._local_node_id() == "boot:d8e8a004-1152-4cb0-a77f-4cd893640152"
 
     monkeypatch.setenv("SLURM_NODEID", "3")
-    assert ce_module._local_node_id() == 3
-    monkeypatch.setenv("GROUP_RANK", "7")
-    assert ce_module._local_node_id() == 7
+    assert ce_module._local_node_id() == "boot:d8e8a004-1152-4cb0-a77f-4cd893640152"
+    monkeypatch.setenv("SLURM_JOB_ID", "42")
+    assert ce_module._local_node_id() == "slurm:42:3"
+    boot_id.unlink()
+    monkeypatch.delenv("SLURM_JOB_ID")
+    with pytest.raises(OSError, match="no Slurm node ID or Linux boot ID"):
+        ce_module._local_node_id()
 
 
 @pytest.mark.parametrize("plan", ("auto", "per_head"))
@@ -192,16 +202,17 @@ def test_ce_preparation_checks_static_eligibility_before_forward(
 
     def all_gather(members: list[object], local: object, group: object) -> None:
         members[:] = [
-            (node_ids[i], "cuda", *capabilities[i], sm_counts[i], plan, "") for i in range(2)
+            (f"slurm:42:{node_ids[i]}", "cuda", *capabilities[i], sm_counts[i], plan, "")
+            for i in range(2)
         ]
         assert local == members[rank]
 
     monkeypatch.setattr(ce_module.dist, "all_gather_object", all_gather)
+    monkeypatch.setenv("SLURM_JOB_ID", "42")
     for rank, (major, minor) in enumerate(capabilities):
         monkeypatch.setattr(ce_module.dist, "get_rank", lambda group: rank)
-        monkeypatch.setenv("GROUP_RANK", str(node_ids[rank]))
-        # Containers on one physical node can report different hostnames.
-        monkeypatch.setattr(ce_module.socket, "gethostname", lambda: f"container-{rank}")
+        monkeypatch.setenv("GROUP_RANK", str(rank + 7))
+        monkeypatch.setenv("SLURM_NODEID", str(node_ids[rank]))
         monkeypatch.setattr(
             ce_module.torch.cuda,
             "get_device_properties",
