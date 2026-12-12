@@ -308,6 +308,54 @@ def test_each_executors_waits_see_only_its_own_deadlines(doorbell):
     assert doorbell.next_deadline(first) == later + 2.0
 
 
+@pytest.mark.parametrize(
+    "deadline, polled_ms",
+    [(100.05, 0.0), (101.0, 900.0)],
+    ids=["passed_while_waiting_for_the_lock", "future"],
+)
+def test_the_wait_reads_the_clock_once_it_holds_the_deadline_lock(
+    doorbell, monkeypatch, deadline, polled_ms
+):
+    """The wait bounds its poll by the executor's deadlines from a clock read once it holds the
+    lock that guards them: time spent waiting for that lock (here 0.1 s, as while another
+    executor's thread starts its fence helper under it) is not waited again. A deadline 50 ms out
+    has passed once the lock is held, so the poll is 0 ms and the deadline is taken; one 1 s out
+    bounds the poll by the 0.9 s left. Fail-before: the clock was read before the lock, so the
+    passed deadline bounded the poll by 50 ms, and the later one by the whole second."""
+    clock = {"now": 100.0}
+    monkeypatch.setattr(
+        progress_module, "time", SimpleNamespace(monotonic=lambda: clock["now"], sleep=time.sleep)
+    )
+    owner = object()
+    doorbell.wake_by(deadline, owner, "clock")
+    asked = []
+
+    class Recorded:
+        def poll(self, timeout_ms):
+            asked.append(timeout_ms)
+            return []
+
+    class TakenLate:
+        """The deadline lock, which the wait gets 0.1 s after it asks for it."""
+
+        def __init__(self, lock):
+            self._lock = lock
+
+        def __enter__(self):
+            self._lock.acquire()
+            clock["now"] += 0.1
+            return self
+
+        def __exit__(self, *exc_info):
+            self._lock.release()
+
+    monkeypatch.setattr(doorbell, "_poller", Recorded())
+    monkeypatch.setattr(doorbell, "_lock", TakenLate(doorbell._lock))
+    assert doorbell.wait(doorbell.rings(), None, owner=owner) is False
+    assert asked == [pytest.approx(polled_ms)], f"polled for {asked} ms"
+    assert doorbell.next_deadline(owner) == (None if polled_ms == 0.0 else deadline)
+
+
 _OWNER = object()
 """The executor token (wake_by, ring_after) of the tests that pace one executor's fences."""
 

@@ -395,8 +395,9 @@ class TransferProgress:
             False. A deadline of ``owner``'s that has passed ends it at once.
         """
         if self._deadlines.get(owner):
-            now = time.monotonic()
             with self._lock:
+                # Read once the lock is held: time spent waiting for it is not waited again.
+                now = time.monotonic()
                 due = 0.0 if self._take_due(owner, now) else None
                 slots = self._deadlines.get(owner)
                 if due is None and slots:
