@@ -115,7 +115,7 @@ from .py_executor import PyExecutor, PyExecutorResources
 from .resource_manager import (BaseResourceManager, KVCacheCompressionManager,
                                KVCacheManager, PeftCacheManager,
                                ResourceManager, ResourceManagerType)
-from .runtime_hooks import runtime_hooks_of
+from .runtime_hooks import RuntimeHooks, runtime_hooks_of
 from .sampler import TorchSampler
 from .sampler.penalties import PenaltyStore
 from .scheduler import (BindCapacityScheduler, BindMicroBatchScheduler,
@@ -4789,6 +4789,20 @@ class KvCacheCreator:
         other managers are built per build, as the estimation one is shut down.
         """
         config = self._llm_args.kv_cache_compression_config
+        model = getattr(self._model_engine, "model", None)
+        hooks = getattr(model, "runtime_hooks",
+                        None) if model is not None else None
+        model_codec = (hooks.cold_page_codec
+                       if isinstance(hooks, RuntimeHooks) else None)
+        if config is None and model_codec is not None:
+            # The model's own codec (RuntimeHooks.cold_page_codec), built once like the
+            # configured cold-page provider against the unstripped config so estimation's
+            # stripped offload budgets do not suppress a tier-dependent codec factory.
+            if not self._cold_page_codec_provider_built:
+                self._cold_page_codec_provider = model_codec(
+                    getattr(self, "_kv_cache_config", None) or kv_cache_config)
+                self._cold_page_codec_provider_built = True
+            return self._cold_page_codec_provider
         if config is None or config.algorithm != "quantization_for_cold_page":
             return create_kv_cache_compression_manager(
                 config,

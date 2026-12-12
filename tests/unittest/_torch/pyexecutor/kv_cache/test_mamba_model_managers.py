@@ -2731,6 +2731,7 @@ def test_qwen4_inforward_snapshot_stages_and_restores_ple_state(monkeypatch):
     manager._inforward_snapshots = InforwardSnapshots()
     manager.all_ssm_states = [torch.empty(1, 2, 1)]
     manager._inforward_min_main_request = 65
+    manager._hot_compact_index = False
     manager._inforward_stage_ple = {}
     manager._ple_layer_ids = [5, 9]
     manager.layer_offsets = {5: 0}  # layer 9 lives on another PP rank
@@ -2753,3 +2754,107 @@ def test_qwen4_inforward_snapshot_stages_and_restores_ple_state(monkeypatch):
         (manager._ple_conv_states[5].data_ptr(), stage_conv.data_ptr()),
         (manager._ple_ngram_contexts[5].data_ptr(), stage_ngram.data_ptr()),
     ]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "offsets, cap, want",
+    [
+        ([0, 128], 64, 64),  # the final snapshot at the prompt end, one 128 tokens before it
+        ([128], 64, 64),
+        ([2, 128], 64, 64),
+        ([2], 64, 2),
+        ([0, 128], 0, 128),  # a model that names no limit
+    ],
+)
+def test_qwen4_inforward_snapshot_tail_is_capped_at_the_model_split(
+    monkeypatch, offsets, cap, want
+):
+    """The manager keeps its staging rows but plans in-forward tails no longer than the model's
+    split runs (`inforward_snapshot_max_tail`). A longer tail keeps the two-iteration path: the
+    scheduler ends the chunk at P (`_inforward_snapshot_point`), so the binding never sees a
+    tail it cannot serve."""
+    manager = object.__new__(Qwen4ExpHybridCacheManager)
+    manager._inforward_snapshots = InforwardSnapshots()
+    manager._supports_inforward_snapshot = True
+    manager._inforward_min_main_request = 1
+    manager._inforward_max_tail_request = cap
+    manager._hot_compact_index = False
+    manager._inforward_stage_ple = {}
+    manager._ple_layer_ids = []
+    manager.layer_offsets = {}
+    manager.local_num_mamba_layers = 1
+    manager._state_layout = SimpleNamespace(conv_state_layout="q_k_v")
+    manager.kv_cache_config = SimpleNamespace(
+        enable_block_reuse=True,
+        mamba_state_config=SimpleNamespace(additional_snapshot_offsets_from_end=offsets),
+    )
+    manager.enable_block_reuse = True
+    manager.is_draft = False
+    manager.mapping = SimpleNamespace(pp_size=1)
+    manager.max_batch_size = 4
+    manager.ssm_bytes, manager.conv_bytes = 128, 288
+    manager.all_ssm_states = [torch.empty(1, 2, 4, 4)]
+    manager.ssm_state_shape, manager.conv_state_shape = [2, 4, 4], [8, 3]
+    manager.ssm_state_dtype = manager.conv_state_dtype = torch.float32
+    manager._setup_inforward_snapshots()
+
+    assert manager.inforward_snapshot_rows == 4
+    assert manager.inforward_snapshot_max_tail == want
+    assert manager.inforward_snapshot_min_main == 3  # the conv window
+
+
+@pytest.mark.cpu_only
+def test_qwen4_inforward_snapshot_64_token_cap_end_to_end_scheduler(monkeypatch):
+    """A 64-token model tail cap carries through manager setup into scheduler gating."""
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+
+    monkeypatch.setenv("TRTLLM_INFORWARD_SNAPSHOT_MAX_ROWS", "4")
+    monkeypatch.setenv("TRTLLM_INFORWARD_SNAPSHOT_STAGING_MIB", "512")
+    model_max_tail, model_min_main = 64, 3
+
+    manager = object.__new__(Qwen4ExpHybridCacheManager)
+    manager._inforward_snapshots = InforwardSnapshots()
+    manager._supports_inforward_snapshot = True
+    manager._inforward_min_main_request = model_min_main
+    manager._inforward_max_tail_request = model_max_tail
+    manager._hot_compact_index = False
+    manager._inforward_stage_ple = {}
+    manager._ple_layer_ids = []
+    manager.layer_offsets = {}
+    manager.local_num_mamba_layers = 1
+    manager._state_layout = SimpleNamespace(conv_state_layout="q_k_v")
+    manager.kv_cache_config = SimpleNamespace(
+        enable_block_reuse=True,
+        mamba_state_config=SimpleNamespace(additional_snapshot_offsets_from_end=[0, 128]),
+    )
+    manager.enable_block_reuse = True
+    manager.is_draft = False
+    manager.mapping = SimpleNamespace(pp_size=1)
+    manager.max_batch_size = 4
+    manager.ssm_bytes, manager.conv_bytes = 128, 288
+    manager.all_ssm_states = [torch.empty(1, 2, 4, 4)]
+    manager.ssm_state_shape, manager.conv_state_shape = [2, 4, 4], [8, 3]
+    manager.ssm_state_dtype = manager.conv_state_dtype = torch.float32
+    manager._setup_inforward_snapshots()
+    assert manager.inforward_snapshot_max_tail == 64
+
+    scheduler = object.__new__(KVCacheV2Scheduler)
+    scheduler.kv_cache_manager = manager
+    scheduler.max_context_length = None
+
+    long_tail_req = SimpleNamespace(
+        context_current_position=0,
+        prompt_len=256,
+        context_remaining_length=256,
+        expect_snapshot_points=[128],
+    )
+    assert scheduler._inforward_snapshot_point(long_tail_req, 128, None) is None
+
+    short_tail_req = SimpleNamespace(
+        context_current_position=0,
+        prompt_len=256,
+        context_remaining_length=256,
+        expect_snapshot_points=[254],
+    )
+    assert scheduler._inforward_snapshot_point(short_tail_req, 254, None) == 254
