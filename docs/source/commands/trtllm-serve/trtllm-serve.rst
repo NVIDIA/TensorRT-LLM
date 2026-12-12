@@ -159,6 +159,12 @@ Another example uses ``curl``:
     :language: bash
     :linenos:
 
+A reply's ``id`` is ``resp_<request id>_<16 hex digits>``, streamed or not, so a reply can be matched with the server's records of its request: the request id is the ``request_id`` of the request's per-request perf metrics and of the chunks a ``--post_processor_hook`` receives, and the id the server logs when the client disconnects before the reply is finished. The hex digits keep reply ids unique across server restarts, which start the request ids over. A ``request_id`` set by the client is used as the reply id unchanged. On ``trtllm-serve disaggregated`` the request id is the disaggregated request id; see the Responses API section of :doc:`Disaggregated Serving <../../features/disagg-serving>`.
+
+A request that sets no ``max_output_tokens`` is uncapped and may generate until the context is full. ``TRTLLM_RESPONSES_DEFAULT_MAX_OUTPUT_TOKENS`` sets a server-wide cap (a positive integer) for such requests; a request's own ``max_output_tokens`` always wins, and the response reports the applied default. A value that is not a positive integer is reported with a warning at the first request and ignored. In disaggregated serving, set it on the generation (and context) workers; the frontend does not preprocess requests.
+
+A streamed response that stays silent (while the request waits for its first token, or while the model writes a tool call, which is sent only once complete) repeats its ``response.in_progress`` event every 15 seconds so that clients and proxies do not cut the connection. ``TRTLLM_RESPONSES_STREAM_KEEPALIVE_S`` sets how often, in seconds, that keepalive frame is sent while the stream is silent; ``0`` turns the keepalive off, and a negative value or one that is not a number is reported with a warning when the first stream starts and the default kept. In disaggregated serving, set it where the Responses stream is produced, which is on the generation workers. With the default ``context_first`` schedule, that stream starts only once the context phase is done, so no keepalive is sent while the context worker runs the prefill; client and proxy timeouts must allow for that wait.
+
 Precomputed Prompt Embeddings
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

@@ -24,6 +24,7 @@ an id it has not seen opened.
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import re
 from types import SimpleNamespace
@@ -31,24 +32,31 @@ from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
+from openai.types.responses import ResponseFailedEvent
 from openai.types.responses.tool import FunctionTool
 from starlette.requests import ClientDisconnect
 
 import tensorrt_llm.serve.responses_utils as responses_utils
 from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.executor import EngineDeadError, RequestError
+from tensorrt_llm.executor.utils import context_length_exceeded_message
+from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.openai_protocol import ResponsesRequest
 from tensorrt_llm.serve.responses_utils import (
+    RESPONSES_STREAM_KEEPALIVE_ENV,
     ClosingStreamingResponse,
     ResponsesStreamingEventsHelper,
     ResponsesStreamingProcessor,
     _create_output_content,
+    _format_sse_event,
     _generate_streaming_event,
     _stamp_sequence_number,
     classify_stream_termination,
     describe_stream_termination,
     guard_responses_stream,
     keep_responses_stream_alive,
+    rejected_responses_stream,
+    responses_stream_keepalive_interval,
     stream_error_event,
 )
 
@@ -304,12 +312,14 @@ def _event_data(frame):
     return json.loads(frame.split("data: ", 1)[1])
 
 
-def _processor(request=None):
-    request = request or ResponsesRequest(model="test-model", input="hi", stream=True)
+def _processor(request=None, create_time=None):
+    if request is None:
+        request = ResponsesRequest(model="test-model", input="hi", stream=True)
     return ResponsesStreamingProcessor(
         request=request,
         sampling_params=request.to_sampling_params(),
         model_name="test-model",
+        create_time=create_time,
         use_harmony=False,
     )
 
@@ -404,12 +414,18 @@ async def test_a_broken_reporter_does_not_replace_the_original_fault():
     assert isinstance(raised, ValueError)
 
 
+_OVER_LENGTH = context_length_exceeded_message(max_context_length=8, num_prompt_tokens=9)
+
+
 @pytest.mark.parametrize(
     "exc, cause, detail",
     [
         (RequestError("request failed"), "engine_error", "RequestError: request failed"),
+        (RequestError(_OVER_LENGTH), "context_length_exceeded", _OVER_LENGTH),
         (EngineDeadError(), "engine_error", "EngineDeadError: Engine has died"),
         (ValueError("at 10.0.0.7:8001"), "internal_error", "ValueError"),
+        (ValueError(_OVER_LENGTH), "context_length_exceeded", _OVER_LENGTH),
+        (RuntimeError(_OVER_LENGTH), "internal_error", "RuntimeError"),
         (aiohttp.ClientPayloadError("from 10.0.0.7:8001"), "upstream_error", "ClientPayloadError"),
     ],
 )
@@ -439,6 +455,124 @@ def test_the_failed_snapshot_says_failed_and_carries_no_content():
     )
     assert response["output"] == []
     assert response["id"] == processor.request.request_id
+
+
+@pytest.mark.parametrize(
+    "cause, code",
+    [
+        ("context_length_exceeded", "context_length_exceeded"),
+        ("engine_error", "server_error"),
+        ("upstream_error", "server_error"),
+        ("internal_error", "server_error"),
+    ],
+)
+def test_only_an_over_length_rejection_fails_with_its_own_code(cause, code):
+    """Clients act on the code of response.failed.
+
+    The Codex CLI reads context_length_exceeded as a full context window and
+    compacts its history before the next turn; it retries a server_error.
+    """
+    processor = _processor()
+    error, failed = processor.get_stream_failed_events(cause, "the detail", 2)
+
+    assert (_event_data(error)["code"], _event_data(error)["message"]) == (cause, "the detail")
+    response = _event_data(failed)["response"]
+    assert (response["status"], response["error"]["code"], response["error"]["message"]) == (
+        "failed",
+        code,
+        "the detail",
+    )
+
+
+@pytest.mark.parametrize(
+    "detail", ["ValueError", 'RequestError: a "quoted"\nline', "RequestError: ünïcødé ✓"]
+)
+def test_other_failures_are_serialized_as_any_other_frame(detail):
+    _, failed = _processor().get_stream_failed_events("engine_error", detail, 2)
+
+    event = ResponseFailedEvent.model_validate(_event_data(failed))
+    assert failed == _format_sse_event(event)
+
+
+@pytest.mark.asyncio
+async def test_an_over_length_rejection_fails_the_stream_and_ends_it_normally():
+    """The stream ends after response.failed rather than re-raising.
+
+    Re-raising aborts the connection, which a client reads as a transport
+    error. The Codex CLI settles on response.failed only once the stream has
+    ended, so it would never see the code.
+    """
+    processor = _processor()
+
+    seen, raised = await _drive(
+        processor.get_initial_responses(),
+        processor.get_stream_failed_events,
+        RequestError(_OVER_LENGTH),
+    )
+
+    assert [_event_type(frame) for frame in seen] == [
+        "response.created",
+        "response.in_progress",
+        "error",
+        "response.failed",
+    ]
+    assert [_event_data(frame)["sequence_number"] for frame in seen] == [0, 1, 2, 3]
+    error = _event_data(seen[-1])["response"]["error"]
+    assert (error["code"], error["message"]) == ("context_length_exceeded", _OVER_LENGTH)
+    assert raised is None
+
+
+@pytest.mark.asyncio
+async def test_other_engine_failures_still_fail_with_server_error_and_re_raise():
+    processor = _processor()
+
+    seen, raised = await _drive(
+        processor.get_initial_responses(),
+        processor.get_stream_failed_events,
+        RequestError("Insufficient KV cache"),
+    )
+
+    assert _event_data(seen[-1])["response"]["error"]["code"] == "server_error"
+    assert isinstance(raised, RequestError)
+
+
+@pytest.mark.asyncio
+async def test_a_rejection_before_generation_streams_what_one_during_it_does():
+    """An executor in this process rejects in generate_async, one in a worker mid-stream."""
+    request = ResponsesRequest(model="test-model", input="hi", stream=True)
+
+    before = [
+        frame
+        async for frame in rejected_responses_stream(
+            _processor(request, create_time=1), "context_length_exceeded", _OVER_LENGTH
+        )
+    ]
+    processor = _processor(request, create_time=1)
+    during, raised = await _drive(
+        processor.get_initial_responses(),
+        processor.get_stream_failed_events,
+        RequestError(_OVER_LENGTH),
+    )
+
+    assert raised is None
+    assert before == during
+
+
+def test_the_created_event_is_named_after_the_request_id():
+    """A worker opens its stream under the request_id it was sent, e.g. a disaggregated one."""
+    request_id = "resp_101_0123456789abcdef"
+    request = ResponsesRequest(model="test-model", input="hi", stream=True, request_id=request_id)
+    processor = ResponsesStreamingProcessor(
+        request=request,
+        sampling_params=request.to_sampling_params(),
+        model_name="test-model",
+        use_harmony=False,
+    )
+
+    created = processor.get_initial_responses()[0]
+
+    assert _event_type(created) == "response.created"
+    assert _event_data(created)["response"]["id"] == request_id
 
 
 @pytest.mark.asyncio
@@ -550,7 +684,7 @@ def _step(text, diff, done):
         disaggregated_params=None,
     )
     return SimpleNamespace(
-        outputs=[output], _done=done, prompt_token_ids=[1], cached_tokens=0, finished=done
+        id=1, outputs=[output], _done=done, prompt_token_ids=[1], cached_tokens=0, finished=done
     )
 
 
@@ -596,6 +730,12 @@ async def _collect(stream, sent=None, limit=500):
 
     await asyncio.wait_for(drain(), timeout=30)
     return sent
+
+
+@pytest.fixture(autouse=True)
+def _keepalive_interval_from_the_constant(monkeypatch):
+    """The tests below set the interval through the module constant; the environment would win over it."""
+    monkeypatch.delenv(RESPONSES_STREAM_KEEPALIVE_ENV, raising=False)
 
 
 async def _send(monkeypatch, frames, interval):
@@ -897,6 +1037,166 @@ async def test_a_source_cancelled_on_its_own_ends_the_stream(monkeypatch):
     assert _keepalive_positions(sent)
 
 
+# ---------------------------------------------------------------------------
+# The keepalive interval is configured through the environment
+# ---------------------------------------------------------------------------
+
+
+def _set_keepalive_env(monkeypatch, raw):
+    if raw is None:
+        monkeypatch.delenv(RESPONSES_STREAM_KEEPALIVE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(RESPONSES_STREAM_KEEPALIVE_ENV, raw)
+
+
+@pytest.fixture()
+def logged_warnings(monkeypatch):
+    """The warnings the TRT-LLM logger emits, with its one-shot warnings armed again.
+
+    A warning passes the logger's own severity gate and then the Python logger's
+    level, so both are opened for the test whatever TLLM_LOG_LEVEL says.
+    """
+    messages = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            messages.append(record.getMessage())
+
+    handler = Capture(level=logging.WARNING)
+    monkeypatch.setattr(logger, "_min_severity", "warning")
+    monkeypatch.setattr(logger, "_appeared_keys", set())
+    previous_level = logger._logger.level
+    logger._logger.setLevel(logging.WARNING)
+    logger._logger.addHandler(handler)
+    try:
+        yield messages
+    finally:
+        logger._logger.removeHandler(handler)
+        logger._logger.setLevel(previous_level)
+
+
+class TestKeepaliveInterval:
+    def test_the_variable_name(self):
+        assert RESPONSES_STREAM_KEEPALIVE_ENV == "TRTLLM_RESPONSES_STREAM_KEEPALIVE_S"
+
+    @pytest.mark.parametrize(
+        "raw, expected",
+        [
+            (None, 15.0),
+            ("", 15.0),
+            ("  ", 15.0),
+            ("2.5", 2.5),
+            (" 30 ", 30.0),
+            ("0", 0.0),
+            ("0.0", 0.0),
+        ],
+    )
+    def test_the_interval_is_read_from_the_environment(
+        self, monkeypatch, logged_warnings, raw, expected
+    ):
+        _set_keepalive_env(monkeypatch, raw)
+        assert responses_stream_keepalive_interval() == expected
+        assert logged_warnings == []
+
+    def test_the_module_constant_is_the_default_when_the_variable_is_unset(self, monkeypatch):
+        _set_keepalive_env(monkeypatch, None)
+        monkeypatch.setattr(responses_utils, "RESPONSES_STREAM_KEEPALIVE_INTERVAL_S", 0.25)
+        assert responses_stream_keepalive_interval() == 0.25
+
+    @pytest.mark.parametrize("raw", ["soon", "1s", "nan", "inf", "-3", "-0.5"])
+    def test_a_negative_value_or_one_that_is_not_a_number_keeps_the_default_and_warns_once(
+        self, monkeypatch, logged_warnings, raw
+    ):
+        _set_keepalive_env(monkeypatch, raw)
+        assert responses_stream_keepalive_interval() == 15.0
+        assert responses_stream_keepalive_interval() == 15.0
+        assert len(logged_warnings) == 1, logged_warnings
+        assert RESPONSES_STREAM_KEEPALIVE_ENV in logged_warnings[0]
+        assert repr(raw) in logged_warnings[0]
+
+    def test_an_invalid_value_falls_back_to_the_module_constant(self, monkeypatch, logged_warnings):
+        monkeypatch.setattr(responses_utils, "RESPONSES_STREAM_KEEPALIVE_INTERVAL_S", 0.25)
+        _set_keepalive_env(monkeypatch, "soon")
+        assert responses_stream_keepalive_interval() == 0.25
+        assert len(logged_warnings) == 1, logged_warnings
+
+
+@pytest.mark.asyncio
+async def test_the_environment_sets_the_interval_of_a_stream(monkeypatch):
+    """With the module constant at its default, the environment alone makes a short interval."""
+    _set_keepalive_env(monkeypatch, "0.05")
+    release_source = asyncio.Event()
+
+    async def gated_frames():
+        processor = _processor()
+        for frame in processor.get_initial_responses():
+            yield frame
+        await release_source.wait()
+        text = ""
+        for i, diff in enumerate(("Hello", " world")):
+            text += diff
+            result = _step(text, diff, done=i == 1)
+            for frame in processor.process_single_output(result):
+                yield frame
+            if result._done:
+                yield processor.get_final_response_non_store(result)
+
+    sent = []
+    stream = keep_responses_stream_alive(gated_frames())
+
+    async def drain():
+        async for frame in stream:
+            sent.append(frame)
+            if len(_keepalive_positions(sent)) >= 2:
+                release_source.set()
+            assert len(sent) < 500, "the stream does not end"
+
+    try:
+        await asyncio.wait_for(drain(), timeout=5)
+    finally:
+        release_source.set()
+        await stream.aclose()
+
+    assert len(_keepalive_positions(sent)) >= 2
+    assert _event_type(sent[-1]) == "response.completed"
+    assert [_event_data(f)["sequence_number"] for f in sent] == list(range(len(sent)))
+
+
+@pytest.mark.asyncio
+async def test_zero_turns_the_keepalive_off(monkeypatch):
+    """A silence that would otherwise draw several keepalives passes without one."""
+    monkeypatch.setattr(responses_utils, "RESPONSES_STREAM_KEEPALIVE_INTERVAL_S", 0.05)
+    _set_keepalive_env(monkeypatch, "0")
+    produced = []
+    sent = await _collect(
+        keep_responses_stream_alive(_server_frames([(0.3, "Hello")], produced=produced))
+    )
+
+    assert sent == produced
+    assert _event_type(sent[-1]) == "response.completed"
+
+
+@pytest.mark.asyncio
+async def test_an_interval_below_the_loop_resolution_still_delivers_the_frames(monkeypatch):
+    """A keepalive that is always due must not starve a frame already waiting to be sent.
+
+    With an interval shorter than one event-loop iteration every wait times out at
+    once; the frames the source has queued still have to go out, so the stream sends
+    its output and completes (chattily) instead of sending keepalives forever.
+    """
+    _set_keepalive_env(monkeypatch, "1e-9")
+    stream = keep_responses_stream_alive(_server_frames([(0.05, "Hi")]))
+    try:
+        sent = await _collect(stream, limit=50_000)
+    finally:
+        # Left open after a failure, the stream's reader task would block the
+        # event loop's teardown.
+        await stream.aclose()
+
+    assert any(_event_type(f) == "response.output_item.added" for f in sent)
+    assert _event_type(sent[-1]) == "response.completed"
+
+
 # Payloads as the server serializes them (compact, floats in exponent form,
 # non-ASCII text raw), each with the field's name elsewhere: nested in the
 # response, written by the model, or in a string ending in a backslash.
@@ -975,6 +1275,7 @@ def _server_streaming(monkeypatch, steps, yielded_at=None):
         there is no step.
         """
 
+        id = request_id = 1
         prompt_token_ids = [1, 2, 3]
         cached_tokens = 0
 
@@ -1100,20 +1401,46 @@ async def test_the_first_token_time_is_taken_at_the_first_result(monkeypatch):
 @pytest.mark.asyncio
 async def test_a_single_result_from_a_postprocessing_worker_is_streamed(monkeypatch):
     """With postprocessing workers the route streams the frames a worker made for the one result."""
+    from tensorrt_llm.serve.postprocess_handlers import (
+        ResponsesAPIPostprocArgs,
+        responses_api_streaming_post_processor,
+    )
+
     request = ResponsesRequest(model="test-model", input="hi", stream=True)
-    # The worker serves the route's own request.
-    worker = _processor(request)
+    # The worker serves a copy of the route's request and names it from the executor id.
+    worker_request = request.model_copy()
+    worker = _processor(worker_request)
     result = _step("Hello", "Hello", done=True)
-    frames = worker.process_single_output(result) + [worker.get_final_response_non_store(result)]
+    frames = responses_api_streaming_post_processor(
+        result,
+        ResponsesAPIPostprocArgs(
+            model="test-model",
+            request=worker_request,
+            sampling_params=worker_request.to_sampling_params(),
+            use_harmony=False,
+            streaming_processor=worker,
+        ),
+    )
     first = SimpleNamespace(outputs=[SimpleNamespace(_postprocess_result=frames)])
 
-    async def generation():
-        # Only the frames the worker made: the server must not post-process the result itself.
-        yield first
+    class Generation:
+        request_id = result.id
+
+        def __init__(self):
+            self._yielded = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self._yielded:
+                raise StopAsyncIteration
+            self._yielded = True
+            return first
 
     server = _server_streaming(monkeypatch, steps=[])
     server.generator.args.num_postprocess_workers = 1
-    server.generator.generate_async = lambda **kwargs: generation()
+    server.generator.generate_async = lambda **kwargs: Generation()
     raw_request = SimpleNamespace(state=SimpleNamespace(no_client_connection=True), headers={})
 
     response = await server.openai_responses(request, raw_request)

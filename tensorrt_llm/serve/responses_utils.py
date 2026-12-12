@@ -3,7 +3,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import base64
 import json
+import math
 import os
 import re
 import time
@@ -17,6 +19,7 @@ from typing import (Any, Callable, List, Literal, Optional, OrderedDict, Tuple,
                     Union)
 
 import anyio
+import pydantic_core
 from fastapi.responses import StreamingResponse
 from jinja2.exceptions import TemplateError
 from openai.types.responses import (ResponseCompletedEvent,
@@ -58,6 +61,8 @@ from tensorrt_llm._utils import \
     get_steady_clock_now_in_seconds  # noqa: F401  (re-export)
 from tensorrt_llm.executor import (EngineDeadError, GenerationResult,
                                    RequestError)
+from tensorrt_llm.executor.utils import (CONTEXT_LENGTH_EXCEEDED_CODE,
+                                         is_context_length_exceeded_message)
 from tensorrt_llm.inputs import PromptInputs, prompt_inputs
 from tensorrt_llm.inputs.chat_template_guard import \
     unreferenced_chat_template_kwargs
@@ -120,6 +125,72 @@ ENABLE_RESPONSES_DEBUG_MSG = os.environ.get("TRTLLM_RESPONSES_DEBUG") == "1"
 # _get_chat_completion_function_tools and _tool_call_output_item.
 CUSTOM_TOOL_INPUT_ARG = "input"
 
+# The `include` value that asks for `encrypted_content` on reasoning items.
+_REASONING_CARRIER_INCLUDE = "reasoning.encrypted_content"
+
+# The `encrypted_content` this server writes on a reasoning item: this prefix,
+# then the item's reasoning text as standard base64 of its UTF-8 bytes. It is
+# an encoding, not encryption, and holds nothing but the text the item's
+# `content` already shows. It exists for clients that replay reasoning by
+# `encrypted_content` alone (the Codex CLI asks for it with `include` and
+# sends reasoning items back without their content), so the text the model
+# generated comes back verbatim. The version in the prefix lets the format
+# change without misreading older values; a value without this prefix was
+# written by another server and is never decoded.
+_REASONING_CARRIER_PREFIX = "trtllm-reasoning-v1:"
+
+
+def _reasoning_carrier_requested(request: Any) -> bool:
+    """Whether the request asks for ``encrypted_content`` on reasoning items.
+
+    Read with getattr and checked by type, so a stand-in request object
+    without ``include`` reads as not asking.
+    """
+    include = getattr(request, "include", None)
+    return isinstance(include,
+                      (list, tuple)) and _REASONING_CARRIER_INCLUDE in include
+
+
+def _encode_reasoning_carrier(text: str) -> str:
+    """The ``encrypted_content`` for a reasoning item; see the prefix above."""
+    return _REASONING_CARRIER_PREFIX + base64.b64encode(
+        text.encode("utf-8")).decode("ascii")
+
+
+def _decode_reasoning_carrier(value: Any) -> Optional[str]:
+    """The reasoning text in an ``encrypted_content`` this server wrote.
+
+    None for any other value: absent, another server's opaque value, or one
+    that carries this server's prefix but does not decode.
+    """
+    if not isinstance(value,
+                      str) or not value.startswith(_REASONING_CARRIER_PREFIX):
+        return None
+    try:
+        return base64.b64decode(value[len(_REASONING_CARRIER_PREFIX):],
+                                validate=True).decode("utf-8")
+    except ValueError:
+        # Not base64 (binascii.Error), not ASCII, or not UTF-8
+        # (UnicodeDecodeError): all are ValueErrors.
+        return None
+
+
+def _reasoning_output_item(item_id: str, text: str, status: Optional[str],
+                           carrier: bool) -> ResponseReasoningItem:
+    """A reasoning output item; ``carrier`` adds its ``encrypted_content``."""
+    extra = {
+        "encrypted_content": _encode_reasoning_carrier(text)
+    } if carrier else {}
+    return ResponseReasoningItem(
+        id=item_id,
+        summary=[],
+        type="reasoning",
+        content=[Content(text=text, type="reasoning_text")],
+        status=status,
+        **extra,
+    )
+
+
 # Each spelling of a declared tool's name -> (namespace, bare name, custom);
 # see _tool_resolution.
 _ToolResolution = dict[str, Tuple[Optional[str], str, bool]]
@@ -150,6 +221,53 @@ def _is_context_only(request: ResponsesRequest) -> bool:
     """
     params = request.disaggregated_params
     return params is not None and params.request_type == "context_only"
+
+
+def name_responses_reply(request: ResponsesRequest, request_id: int) -> bool:
+    """Name the reply to ``request`` ``resp_<request_id>_<16 hex digits>``.
+
+    The reply keeps the server's id for the request, so it can be matched with
+    the server's records of the same request, as an Anthropic message can (see
+    ``anthropic_message_id``); the hex digits keep the id unique across server
+    restarts, which restart the count.
+
+    A single server passes the executor client id (``RequestOutput.request_id``),
+    which the perf metrics, the post-processor hook records and the disconnect
+    log carry; PyExecutor numbers its requests on its own, so its log lines
+    carry a different id. A disaggregated server passes its disaggregated
+    request id.
+
+    The hex digits are the first 16 of the random id a request has by default,
+    so every copy of a request gets the same name: a postprocessing worker
+    builds the reply from a copy of the request made before the executor gave
+    the request its id, and names that copy itself.
+
+    A ``request_id`` that is set, by the client or by a disaggregated server,
+    is kept. Naming a request sets it, so naming it again changes nothing.
+
+    Args:
+        request: The request whose ``request_id`` names its reply.
+        request_id: The server's id for the request.
+
+    Returns:
+        Whether ``request`` was named here.
+    """
+    if "request_id" in request.model_fields_set:
+        return False
+    # The default id is "resp_" and 32 random hex digits.
+    random_hex = request.request_id[len("resp_"):][:16]
+    request.request_id = f"resp_{request_id}_{random_hex}"
+    return True
+
+
+def rename_responses_reply(request: ResponsesRequest, request_id: int) -> None:
+    """Rename a reply ``name_responses_reply`` named after ``request_id``.
+
+    Only the id part of the name changes; the hex digits stay, so renaming a
+    reply after the id it already carries changes nothing.
+    """
+    random_hex = request.request_id.rsplit("_", 1)[1]
+    request.request_id = f"resp_{request_id}_{random_hex}"
 
 
 _harmony_encoding = None
@@ -371,6 +489,30 @@ class ConversationHistoryStore:
             self.conversation_to_response[conversation_id] = resp_id
             self._trim_conversation(conversation_id)
             self._update_visited_conversation(conversation_id)
+
+    async def rename_response(self, old_resp_id: str, new_resp_id: str) -> None:
+        """File the conversation stored under ``old_resp_id`` under ``new_resp_id``.
+
+        A request's input messages are stored under its ``request_id`` before
+        the server names its reply (see ``name_responses_reply``); the reply,
+        and a later request that continues from it, use the new name.
+
+        Args:
+            old_resp_id: str, the id the messages were stored under.
+            new_resp_id: str, the id of the reply.
+
+        Returns:
+            None
+        """
+        async with self.conversations_lock:
+            conversation_id = self.response_to_conversation.pop(
+                old_resp_id, None)
+            if conversation_id is None:
+                return
+            self.response_to_conversation[new_resp_id] = conversation_id
+            if self.conversation_to_response.get(
+                    conversation_id) == old_resp_id:
+                self.conversation_to_response[conversation_id] = new_resp_id
 
     async def get_conversation_history(
             self, resp_id: str
@@ -970,6 +1112,48 @@ def _template_renders(template: str, role: str) -> bool:
     return renders
 
 
+def _reasoning_item_to_chat_message(
+        item: dict) -> Optional[ChatCompletionMessageParam]:
+    """The assistant reasoning a replayed reasoning item holds, if any.
+
+    An ``encrypted_content`` this server wrote holds the reasoning exactly as
+    generated and is read first: clients replay the item by it alone, and a
+    template that renders earlier reasoning (DeepSeek-V4.1 does once tools
+    are declared) reproduces the prompt the model generated from only with
+    that exact text. Any other ``encrypted_content`` holds reasoning this
+    server cannot read, another model's, so the item is not replayed as this
+    model's reasoning, whatever readable text it also carries. Without one,
+    the item's content, else its summary, is the reasoning. An item with
+    nothing readable is skipped rather than rejected: its reasoning is
+    already absent from the payload, and failing here costs the whole
+    conversation.
+    """
+    carrier = item.get("encrypted_content")
+    if carrier:
+        text = _decode_reasoning_carrier(carrier)
+        if text is not None:
+            return {"role": "assistant", "reasoning": text}
+        if isinstance(carrier,
+                      str) and carrier.startswith(_REASONING_CARRIER_PREFIX):
+            _warn_once("Responses API: skipping a replayed reasoning item "
+                       "whose encrypted_content carries this server's prefix "
+                       "but does not decode.")
+        else:
+            _warn_once("Responses API: skipping a replayed reasoning item "
+                       "whose encrypted_content this server did not write; "
+                       "another model's reasoning is not replayed as this "
+                       "model's.")
+        return None
+    content = item.get("content")
+    if isinstance(content, str):
+        content = [{"text": content}]
+    content = content or item.get("summary")
+    if not content:
+        return None
+    # Reasoning is always the assistant's.
+    return {"role": "assistant", "reasoning": _content_text(content)}
+
+
 def _response_output_item_to_chat_completion_message(
     item: Union[dict, ResponseInputOutputItem],
     tool_resolution: Optional[_ToolResolution] = None,
@@ -1000,25 +1184,16 @@ def _response_output_item_to_chat_completion_message(
                     ]
                 }
             return item
-        case "message" | "reasoning":
+        case "reasoning":
+            return _reasoning_item_to_chat_message(item)
+        case "message":
             content = item.get("content")
             if isinstance(content, str):
                 content = [{"text": content}]
-            elif item_type == "reasoning" and not content:
-                # Reasoning may carry only a summary, or nothing readable.
-                content = item.get("summary")
-                if not content:
-                    return None
             if not content:
                 raise ValueError(
                     f"Input item of type {item_type!r} has empty or missing 'content'"
                 )
-            if item_type == "reasoning":
-                # Reasoning is always the assistant's.
-                return {
-                    "role": "assistant",
-                    "reasoning": _content_text(content)
-                }
             # Honour the item's own role. Hardcoding "assistant" here turned
             # the caller's user turn into an assistant turn, so the model was
             # asked to continue its own message with no user message in the
@@ -1118,35 +1293,51 @@ def _response_output_item_to_chat_completion_message(
             return None
 
 
-def _fold_tool_calls_into_open_assistant_turn(
-        messages: list[ChatCompletionMessageParam],
-        message: ChatCompletionMessageParam, turn_start: int) -> bool:
-    """Attach a converted tool-call item to the assistant message before it.
+def _fold_into_open_assistant_turn(messages: list[ChatCompletionMessageParam],
+                                   message: ChatCompletionMessageParam,
+                                   turn_start: int) -> bool:
+    """Fold a converted input item into the assistant message before it.
 
-    The N calls of one assistant turn arrive as N ``function_call`` items. Kept
-    in one assistant message, as chat completions does, they let the chat
-    template bind each tool result to its call by id; templates that align
-    results with the last assistant message only (GLM) lose that binding when
-    the calls are split across messages.
+    One assistant turn arrives as several items: its reasoning, then any
+    message text, then one item per call. The model generated it as one
+    assistant message, which is how chat completions carries it and how chat
+    templates render it, so the items are folded back into one message with
+    its reasoning, content and tool_calls. Split across messages, the turn
+    renders differently: templates that bind tool results to the last
+    assistant message only (GLM) lose the call-result binding, and templates
+    that render earlier reasoning (DeepSeek-V4.1 with tools) no longer
+    reproduce the prompt the model generated from.
 
-    Only messages from ``turn_start`` on, converted from this request's input,
-    are extended; a tool result or user message in between ends the turn.
+    Message text joins the open message until a call has joined it, and is
+    appended as is: one generation's text is split into items without adding
+    or dropping characters. A call joins it unless it has content of its own.
+    A reasoning item always opens a new message, and so does any item after a
+    message that is not the assistant's. Only messages from ``turn_start``
+    on, converted from this request's input, are extended; the caller moves
+    it past a reasoning item it skips.
     """
-    if message.get("role") != "assistant" or not message.get("tool_calls"):
-        return False
-    if message.get("content") is not None:
-        # A message with content of its own is a turn of its own.
-        return False
-    if len(messages) <= turn_start:
+    if message.get("role") != "assistant" or len(messages) <= turn_start:
         return False
     last = messages[-1]
     if last.get("role") != "assistant":
         return False
-    # Replaced, not updated: the target may be the caller's own input item.
-    messages[-1] = {
-        **last, "tool_calls":
-        [*(last.get("tool_calls") or []), *message["tool_calls"]]
-    }
+    # The target is replaced, not updated: it may be the caller's own item.
+    if message.get("tool_calls"):
+        if message.get("content") is not None:
+            # A message with content of its own is a turn of its own.
+            return False
+        messages[-1] = {
+            **last, "tool_calls":
+            [*(last.get("tool_calls") or []), *message["tool_calls"]]
+        }
+        return True
+    text = message.get("content")
+    if set(message) != {"role", "content"} or not isinstance(text, str):
+        return False
+    open_text = last.get("content") or ""
+    if last.get("tool_calls") or not isinstance(open_text, str):
+        return False
+    messages[-1] = {**last, "content": open_text + text}
     return True
 
 
@@ -1170,19 +1361,20 @@ def chat_messages_from_responses_input(
         })
 
     # Prepend the conversation history.
-    # Skip the reasoning output, but keep the tool calls a reasoning message
-    # carries: the tool results that follow answer them.
+    # Skip the reasoning output, but keep the text and tool calls a reasoning
+    # message carries: a turn folded from input items keeps its text there,
+    # and the tool results that follow answer the calls.
     for msg in prev_msgs:
         if "reasoning" not in msg:
             messages.append(msg)
             continue
-        tool_calls = msg.get("tool_calls")
+        content, tool_calls = msg.get("content"), msg.get("tool_calls")
+        if not content and not tool_calls:
+            continue
+        stripped = {"role": "assistant", "content": content}
         if tool_calls:
-            messages.append({
-                "role": "assistant",
-                "content": None,
-                "tool_calls": tool_calls,
-            })
+            stripped["tool_calls"] = tool_calls
+        messages.append(stripped)
 
     # Append the new input.
     # Responses API supports simple text inputs without chat format.
@@ -1195,9 +1387,15 @@ def chat_messages_from_responses_input(
             message = _response_output_item_to_chat_completion_message(
                 inp, tool_resolution)
             if message is None:
+                # A reasoning item opens a new message even when none of it
+                # is replayed, so the items after it are not folded into the
+                # turn before it.
+                item_type = (inp.get("type") if isinstance(inp, dict) else
+                             getattr(inp, "type", None))
+                if item_type == "reasoning":
+                    turn_start = len(messages)
                 continue
-            if _fold_tool_calls_into_open_assistant_turn(
-                    messages, message, turn_start):
+            if _fold_into_open_assistant_turn(messages, message, turn_start):
                 continue
             messages.append(message)
 
@@ -1708,6 +1906,35 @@ async def _create_input_tokens_harmony(
     return _render_for_completion(messages)
 
 
+RESPONSES_DEFAULT_MAX_OUTPUT_TOKENS_ENV = "TRTLLM_RESPONSES_DEFAULT_MAX_OUTPUT_TOKENS"
+
+
+def responses_default_max_output_tokens() -> Optional[int]:
+    """The ``max_output_tokens`` applied to a Responses request that sets none.
+
+    Read from ``TRTLLM_RESPONSES_DEFAULT_MAX_OUTPUT_TOKENS``. Unset or empty
+    leaves such a request uncapped, so it generates until the model stops or
+    the context is full. A value that is not a positive integer is reported
+    once and ignored. A request's own ``max_output_tokens`` always wins
+    (``ResponsesRequest.to_sampling_params``).
+    """
+    raw = os.environ.get(RESPONSES_DEFAULT_MAX_OUTPUT_TOKENS_ENV, "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value <= 0:
+        logger.warning_once(
+            f"{RESPONSES_DEFAULT_MAX_OUTPUT_TOKENS_ENV}={raw!r} is not a "
+            "positive integer; requests without max_output_tokens stay "
+            "uncapped.",
+            key="responses_default_max_output_tokens_env")
+        return None
+    return value
+
+
 async def request_preprocess(
     request: ResponsesRequest,
     prev_response: Optional[ResponsesResponse],
@@ -1729,7 +1956,9 @@ async def request_preprocess(
     sampling_params = request.to_sampling_params(
         default_sampling_params={
             "stop_token_ids":
-            get_harmony_adapter().get_stop_tokens() if use_harmony else []
+            get_harmony_adapter().get_stop_tokens() if use_harmony else [],
+            "max_tokens":
+            responses_default_max_output_tokens(),
         },
         reasoning_parser=reasoning_parser,
         chat_template_kwargs=(None if use_harmony else
@@ -2054,6 +2283,7 @@ def _create_output_content(
     chat_template_kwargs: Optional[dict[str, Any]] = None,
     streamed_tool_calls: Optional[list[ResponseOutputItem]] = None,
     streamed_item_ids: Optional[list[StreamedItem]] = None,
+    reasoning_carrier: bool = False,
 ) -> Tuple[list[ResponseOutputItem], list[ChatCompletionMessageParam],
            list[str]]:
     """Build the output items for a finished generation.
@@ -2062,7 +2292,10 @@ def _create_output_content(
     None) the snapshot repeats what the stream published: its reasoning and
     message items when they cover the re-parsed text, and its tool-call items
     as emitted. Otherwise items are derived from a whole-text parse, reusing
-    streamed ids positionally where a stream ran.
+    streamed ids positionally where a stream ran. ``reasoning_carrier`` gives
+    every reasoning item its ``encrypted_content``, encoded from the same
+    text as the item's content, so the stream and the snapshot carry the
+    same value whenever they carry the same text.
     """
     output_items: list[ResponseOutputItem] = []
     output_messages: list[ChatCompletionMessageParam] = []
@@ -2121,17 +2354,10 @@ def _create_output_content(
             for record in streamed_item_ids:
                 if record.item_type == "reasoning":
                     output_items.append(
-                        ResponseReasoningItem(
-                            id=record.item_id,
-                            summary=[],
-                            type="reasoning",
-                            content=[
-                                Content(text=record.text, type="reasoning_text")
-                            ],
-                            # The stream closed this item as completed; the
-                            # snapshot reports the same status.
-                            status="completed",
-                        ))
+                        # The stream closed this item as completed; the
+                        # snapshot reports the same status.
+                        _reasoning_output_item(record.item_id, record.text,
+                                               "completed", reasoning_carrier))
                 else:
                     output_items.append(
                         ResponseOutputMessage(
@@ -2156,15 +2382,9 @@ def _create_output_content(
         else:
             if reasoning_text:
                 output_items.append(
-                    ResponseReasoningItem(
-                        id=_streamed_or_fresh_id("reasoning"),
-                        summary=[],
-                        type="reasoning",
-                        content=[
-                            Content(text=reasoning_text, type="reasoning_text")
-                        ],
-                        status="completed",
-                    ))
+                    _reasoning_output_item(_streamed_or_fresh_id("reasoning"),
+                                           reasoning_text, "completed",
+                                           reasoning_carrier))
                 stored_reasoning = reasoning_text
 
             # Check again after tool parsing to avoid empty text
@@ -2472,7 +2692,8 @@ def _create_response(
             request.tools,
             chat_template_kwargs=reasoning_chat_template_kwargs(request),
             streamed_tool_calls=streamed_tool_calls,
-            streamed_item_ids=streamed_item_ids)
+            streamed_item_ids=streamed_item_ids,
+            reasoning_carrier=_reasoning_carrier_requested(request))
 
     finish_reason = final_res.outputs[0].finish_reason
     response = ResponsesResponse.from_request(
@@ -2932,7 +3153,7 @@ def _assembled_tool_calls(
     return calls
 
 
-def _close_open_item(helper):
+def _close_open_item(helper, reasoning_carrier: bool = False):
     """Close whichever output item is currently open, if any.
 
     Reasoning and text live in different item types, so a generation that
@@ -2940,18 +3161,16 @@ def _close_open_item(helper):
     the message item. Without this the message deltas are emitted while the
     reasoning item is still open - the client attributes the answer to the
     reasoning item and never receives a message item at all.
+
+    ``reasoning_carrier`` gives a closed reasoning item its
+    ``encrypted_content``; see ``_reasoning_output_item``.
     """
     if not helper.is_output_item_added_sent:
         return
     if helper.is_reasoning_sent:
         text = helper.take_reasoning()
-        item = ResponseReasoningItem(
-            id=helper.item_id,
-            summary=[],
-            type="reasoning",
-            content=[Content(text=text, type="reasoning_text")],
-            status="completed",
-        )
+        item = _reasoning_output_item(helper.item_id, text, "completed",
+                                      reasoning_carrier)
         yield helper.get_reasoning_text_done_event(text)
         yield helper.get_content_part_done_event(
             PartReasoningTextDone(type="reasoning_text", text=text))
@@ -2988,6 +3207,9 @@ def _generate_streaming_event(
 ):
     available_tools = _get_chat_completion_function_tools(request.tools)
     tool_parser_id = _effective_tool_parser(tool_parser_id, request)
+    # Closed reasoning items carry their encrypted_content when asked, as the
+    # final snapshot's do (see _create_response).
+    carrier = _reasoning_carrier_requested(request)
     output_idx = output.index
     delta_text = output.text_diff
     calls = []
@@ -3037,7 +3259,7 @@ def _generate_streaming_event(
     # to, and an item is opened before its first delta (whitespace included).
     if reasoning_delta_text:
         if streaming_events_helper.is_text_sent:
-            yield from _close_open_item(streaming_events_helper)
+            yield from _close_open_item(streaming_events_helper, carrier)
         streaming_events_helper.is_reasoning_sent = True
         yield from streaming_events_helper.get_reasoning_output_added_events()
         streaming_events_helper.append_reasoning(reasoning_delta_text)
@@ -3045,7 +3267,7 @@ def _generate_streaming_event(
             reasoning_delta_text)
     if delta_text:
         if streaming_events_helper.is_reasoning_sent:
-            yield from _close_open_item(streaming_events_helper)
+            yield from _close_open_item(streaming_events_helper, carrier)
         streaming_events_helper.is_text_sent = True
         yield from streaming_events_helper.get_message_output_added_events()
         streaming_events_helper.append_text(delta_text)
@@ -3054,7 +3276,7 @@ def _generate_streaming_event(
     # A call has started, so the open item ends here; only the incremental
     # parser knows this while the call is still being generated.
     if calls:
-        yield from _close_open_item(streaming_events_helper)
+        yield from _close_open_item(streaming_events_helper, carrier)
 
     if incremental_calls:
         call_fragments = streaming_events_helper.tool_call_fragments(output_idx)
@@ -3083,14 +3305,14 @@ def _generate_streaming_event(
     # Text the parser still held follows everything the last chunk carried.
     if released_text:
         if streaming_events_helper.is_reasoning_sent:
-            yield from _close_open_item(streaming_events_helper)
+            yield from _close_open_item(streaming_events_helper, carrier)
         streaming_events_helper.is_text_sent = True
         yield from streaming_events_helper.get_message_output_added_events()
         streaming_events_helper.append_text(released_text)
         yield streaming_events_helper.get_text_delta_event(released_text, [])
 
     # Nothing transitions after the last item, so it is closed here.
-    yield from _close_open_item(streaming_events_helper)
+    yield from _close_open_item(streaming_events_helper, carrier)
 
     # Calls go out once generation finishes, after every other item. Already
     # emitted calls are skipped, so a finished output seen twice is harmless.
@@ -3259,6 +3481,35 @@ def _stream_terminal_event(
     )
 
 
+def _response_failed_frame(snapshot: dict, code: str, message: str,
+                           sequence_number: int) -> str:
+    """A ``response.failed`` frame whose snapshot fails with ``code``.
+
+    ``snapshot`` is a ``ResponsesResponse`` dump, which has no ``error``; the
+    SDK's Response, which the event carries, does. The SDK's ``ResponseError``
+    does not list ``context_length_exceeded``, the code OpenAI fails an
+    over-length input with and the one clients act on. So the event is
+    validated with ``server_error`` in ``error.code``; any other code is then
+    written into its serialized form, with the serializer every frame uses.
+    """
+    event = ResponseFailedEvent(
+        type="response.failed",
+        sequence_number=sequence_number,
+        response={
+            **snapshot, "error": {
+                "code": "server_error",
+                "message": message
+            }
+        },
+    )
+    if code == "server_error":
+        return _format_sse_event(event)
+    payload = event.model_dump(mode="json", by_alias=True)
+    payload["response"]["error"]["code"] = code
+    return (f"event: {event.type}\n"
+            f"data: {pydantic_core.to_json(payload).decode()}\n\n")
+
+
 class ResponsesStreamingProcessor:
 
     def __init__(
@@ -3383,7 +3634,9 @@ class ResponsesStreamingProcessor:
 
         ``events_sent`` is the number of frames that reached the wire, which
         the terminal events are numbered after; without it they continue this
-        processor's own numbering.
+        processor's own numbering. The failed snapshot's ``error.code`` is
+        ``context_length_exceeded`` for an over-length rejection and
+        ``server_error`` for every other cause.
         """
         if events_sent is not None:
             self.sequence_number = events_sent
@@ -3404,15 +3657,12 @@ class ResponsesStreamingProcessor:
             status="failed",
             usage=None,
         ).model_dump(by_alias=True)
-        # Set on the dump: the SDK Response carries `error`, ResponsesResponse
-        # does not.
-        snapshot["error"] = {"code": "server_error", "message": detail}
-        failed_event = self._send_event(
-            ResponseFailedEvent(
-                type="response.failed",
-                sequence_number=-1,
-                response=snapshot,
-            ))
+        code = (CONTEXT_LENGTH_EXCEEDED_CODE
+                if cause == STREAM_TERMINATION_CONTEXT_LENGTH_EXCEEDED else
+                "server_error")
+        failed_event = _response_failed_frame(snapshot, code, detail,
+                                              self.sequence_number)
+        self.sequence_number += 1
         return [error_event, failed_event]
 
 
@@ -3424,6 +3674,11 @@ class ResponsesStreamingProcessor:
 STREAM_TERMINATION_ENGINE_ERROR = "engine_error"
 STREAM_TERMINATION_UPSTREAM_ERROR = "upstream_error"
 STREAM_TERMINATION_INTERNAL_ERROR = "internal_error"
+# The engine rejected an input longer than the context window. This answers
+# the request rather than breaking it: the stream fails with OpenAI's code for
+# it, which clients act on (the Codex CLI compacts its history), and then ends
+# normally.
+STREAM_TERMINATION_CONTEXT_LENGTH_EXCEEDED = CONTEXT_LENGTH_EXCEEDED_CODE
 
 _SSE_EVENT_DELIMITER = "\n\n"
 # A terminal event frame always follows another frame, and JSON payloads
@@ -3444,6 +3699,13 @@ def _sse_delimiter_and_markers(sample: Any) -> Tuple[Any, tuple]:
 
 def classify_stream_termination(exc: Exception) -> str:
     """Attribute a stream-ending exception to a cause."""
+    # An over-length rejection crosses the executor IPC boundary as message
+    # text, so it is recognized by that text.
+    if isinstance(
+            exc,
+        (RequestError, ValueError)) and is_context_length_exceeded_message(
+            str(exc)):
+        return STREAM_TERMINATION_CONTEXT_LENGTH_EXCEEDED
     if isinstance(exc, (RequestError, EngineDeadError)):
         return STREAM_TERMINATION_ENGINE_ERROR
     # By module, to keep the HTTP client library out of this layer.
@@ -3456,8 +3718,11 @@ def describe_stream_termination(exc: Exception, cause: str) -> str:
     """The client-facing detail of a stream-ending exception.
 
     Only engine errors carry their message; transport and internal errors can
-    name internal hosts.
+    name internal hosts. An over-length rejection is described by its message
+    alone, the text a non-streamed request is rejected with.
     """
+    if cause == STREAM_TERMINATION_CONTEXT_LENGTH_EXCEEDED:
+        return str(exc)
     if cause == STREAM_TERMINATION_ENGINE_ERROR and str(exc):
         return f"{type(exc).__name__}: {exc}"
     return type(exc).__name__
@@ -3484,8 +3749,11 @@ async def guard_responses_stream(
 ) -> AsyncGenerator[Any, None]:
     """End a stream that fails before its terminal event with events saying so.
 
-    The exception is re-raised and frames pass through untouched. A client hangup (CancelledError or
-    GeneratorExit) is not caught: there is nobody left to tell.
+    Frames pass through untouched, and the exception is re-raised after the
+    terminal events, except for an over-length rejection: those events answer
+    the request in full, so the stream ends normally. A client hangup
+    (CancelledError or GeneratorExit) is not caught: there is nobody left to
+    tell.
     """
     events_sent = 0
     tail = None
@@ -3534,11 +3802,31 @@ async def guard_responses_stream(
                 yield delimiter
         for frame in frames:
             yield frame
+        if frames and cause == STREAM_TERMINATION_CONTEXT_LENGTH_EXCEEDED:
+            # Re-raising would abort the connection, which a client reads as
+            # a transport error: one that settles on response.failed only
+            # when the stream ends (the Codex CLI does) never sees its code.
+            return
         raise
     finally:
         # Close the source here: a guard closed before it ever iterates would
         # otherwise leave it suspended until garbage collection.
         await stream.aclose()
+
+
+async def rejected_responses_stream(processor: ResponsesStreamingProcessor,
+                                    cause: str,
+                                    detail: str) -> AsyncGenerator[str, None]:
+    """The stream of a request rejected before generation started.
+
+    It opens as any other stream does and fails at once, so a client reads the
+    rejection exactly as it reads one that ``guard_responses_stream`` reports
+    while a stream runs.
+    """
+    opening = processor.get_initial_responses()
+    for frame in opening + processor.get_stream_failed_events(
+            cause, detail, events_sent=len(opening)):
+        yield frame
 
 
 # --------------------------------------------------------------------------
@@ -3549,8 +3837,36 @@ async def guard_responses_stream(
 # sent again. Clients and proxies cut a stream that sends nothing for long
 # enough, and a stream is silent until its first token (queueing and prefill)
 # and for as long as the model writes a tool call, which is sent only once
-# complete.
+# complete. TRTLLM_RESPONSES_STREAM_KEEPALIVE_S overrides it for a deployment;
+# 0 turns the keepalive off.
 RESPONSES_STREAM_KEEPALIVE_INTERVAL_S = 15.0
+RESPONSES_STREAM_KEEPALIVE_ENV = "TRTLLM_RESPONSES_STREAM_KEEPALIVE_S"
+
+
+def responses_stream_keepalive_interval() -> float:
+    """Seconds a stream may stay silent before a keepalive is sent; 0 means never.
+
+    ``TRTLLM_RESPONSES_STREAM_KEEPALIVE_S`` when it is set, else
+    ``RESPONSES_STREAM_KEEPALIVE_INTERVAL_S``. Zero turns the keepalive off.
+    A value that is negative or not a finite number is reported once and the
+    default kept.
+    """
+    raw = os.environ.get(RESPONSES_STREAM_KEEPALIVE_ENV, "").strip()
+    if not raw:
+        return RESPONSES_STREAM_KEEPALIVE_INTERVAL_S
+    try:
+        interval = float(raw)
+    except ValueError:
+        interval = math.nan
+    if not math.isfinite(interval) or interval < 0:
+        logger.warning_once(
+            f"{RESPONSES_STREAM_KEEPALIVE_ENV}={raw!r} is not a finite, "
+            f"non-negative number of seconds; keeping "
+            f"{RESPONSES_STREAM_KEEPALIVE_INTERVAL_S:g} s.",
+            key="responses_stream_keepalive_env")
+        return RESPONSES_STREAM_KEEPALIVE_INTERVAL_S
+    return interval
+
 
 _IN_PROGRESS_FRAME_START = "event: response.in_progress\n"
 # The response is over once one of these has gone out.
@@ -3609,7 +3925,8 @@ async def _with_ticks(
         timeout: Callable[[], Optional[float]]) -> AsyncGenerator[Any, None]:
     """Yield the items of ``source``, and None each time ``timeout()`` seconds pass first.
 
-    ``timeout()`` is asked before every wait; None waits for the next item. One
+    ``timeout()`` is asked before every wait; None waits for the next item. An
+    item that is already waiting is yielded before a tick that is due. One
     task reads ``source`` to its end, so a tick never interrupts a read and the
     source is never resumed from another task; that task is cancelled, and the
     source closed, when the consumer stops.
@@ -3642,11 +3959,16 @@ async def _with_ticks(
     reader = asyncio.create_task(read_all())
     try:
         while True:
-            try:
-                item = await asyncio.wait_for(items.get(), timeout())
-            except asyncio.TimeoutError:
-                yield None
-                continue
+            if not items.empty():
+                # An item already waiting goes out before a tick that is due:
+                # wait_for(..., 0) cancels the get before it can run.
+                item = items.get_nowait()
+            else:
+                try:
+                    item = await asyncio.wait_for(items.get(), timeout())
+                except asyncio.TimeoutError:
+                    yield None
+                    continue
             if item is end:
                 # Raises what reading the source raised.
                 await reader
@@ -3684,9 +4006,10 @@ async def keep_responses_stream_alive(
     ``frames`` yields one SSE event per item, numbered from 0, the first two
     being ``response.created`` and ``response.in_progress``. Until the response
     ends, the ``response.in_progress`` event is sent again whenever no event has
-    gone out for ``RESPONSES_STREAM_KEEPALIVE_INTERVAL_S`` seconds, before the
-    first token too. It is part of the stream format and carries the same
-    response as at the start, which clients already hold.
+    gone out for the keepalive interval (``responses_stream_keepalive_interval``,
+    read when the stream starts; 0 turns the keepalive off), before the first
+    token too. It is part of the stream format and carries the same response
+    as at the start, which clients already hold.
 
     Events are numbered here, where they leave the server. The processor that
     makes them cannot do it: postprocess workers each format events with their
@@ -3695,6 +4018,7 @@ async def keep_responses_stream_alive(
     after it is renumbered to its place in the stream. Until then each event
     already carries its place and goes out as it came.
     """
+    interval = responses_stream_keepalive_interval()
     in_progress: Optional[str] = None
     ended = False
     renumber = False
@@ -3703,11 +4027,9 @@ async def keep_responses_stream_alive(
     last_sent = loop.time()
 
     def until_keepalive() -> Optional[float]:
-        if in_progress is None or ended:
+        if in_progress is None or ended or interval <= 0:
             return None
-        return max(
-            0.0,
-            RESPONSES_STREAM_KEEPALIVE_INTERVAL_S - (loop.time() - last_sent))
+        return max(0.0, interval - (loop.time() - last_sent))
 
     items = _with_ticks(frames, until_keepalive)
     try:
