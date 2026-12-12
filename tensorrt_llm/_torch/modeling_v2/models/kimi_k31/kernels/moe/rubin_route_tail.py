@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import functools
 import struct
+from typing import Optional
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -44,6 +45,10 @@ import torch
 from cutlass import Float32, Int32, Int64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
+
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.communication.nvlink_domain.adaptive_route import (
+    AdaptiveRouteMixin,
+)
 
 from .rubin_fused_router import (
     NUM_EXPERTS,
@@ -590,7 +595,7 @@ def _bit(n, *, loc=None, ip=None):
 # ---------------------------------------------------------------------------
 
 
-class K3RouteTailKernel:
+class K3RouteTailKernel(AdaptiveRouteMixin):
     """Top-16 + ``moe_sort`` of up to 256 tokens on one cluster of ``num_ctas`` CTAs.
 
     The warps of a CTA form teams of ``warps_per_token`` warps; a team routes one token at a
@@ -604,6 +609,8 @@ class K3RouteTailKernel:
         warps_per_token: Warps routing one token (1, 2, 4 or 7).
         with_sort: Also produce the ``moe_sort`` outputs.
         local_cap: Largest number of local experts served.
+        num_slots: Slots of the layer when writing adaptive EPLB slot ids (``with_sort=False``);
+            0 writes expert ids.
 
     The launch is a programmatic dependent launch (the logits come from the previous kernel).
     """
@@ -615,6 +622,7 @@ class K3RouteTailKernel:
         warps_per_token: int,
         with_sort: bool,
         local_cap: int = 224,
+        num_slots: int = 0,
     ):
         if not 1 <= num_ctas <= MAX_CTAS:
             raise ValueError(f"num_ctas={num_ctas} must be in [1, {MAX_CTAS}]")
@@ -622,6 +630,8 @@ class K3RouteTailKernel:
             raise ValueError(f"warps_per_token={warps_per_token} must be 1, 2, 4 or 7")
         if num_warps // warps_per_token > 15 and warps_per_token > 1:
             raise ValueError("at most 15 multi-warp teams (named barriers 1..15)")
+        if num_slots < 0 or (num_slots > 0 and with_sort):
+            raise ValueError("slot mapping requires num_slots >= 0 and with_sort=False")
         self.num_ctas = num_ctas
         self.num_warps = num_warps
         self.threads = 32 * num_warps
@@ -635,6 +645,8 @@ class K3RouteTailKernel:
         self.region_slots = self.region_cap + 4
         self.local_cap = local_cap
         self.with_sort = with_sort
+        self.adaptive_route_experts = NUM_EXPERTS if num_slots > 0 else 0
+        self.expert_count = int(num_slots)
         # Local experts handled per thread in the sort scan (contiguous).
         self.experts_per_thread = (local_cap + self.threads - 1) // self.threads
         self.max_tiles_per_expert = (MAX_M + TILE - 1) // TILE
@@ -661,8 +673,18 @@ class K3RouteTailKernel:
         local_num: Int32,
         scale_bits: Int64,
         stream: cuda.CUstream,
+        tables: Optional[Int64] = None,
+        stats: Optional[Int64] = None,
+        forwards: Optional[Int64] = None,
+        stats_enabled: Optional[Int64] = None,
+        live_word: Optional[Int64] = None,
+        stats_tokens: Optional[Int32] = None,
+        stats_first: Optional[Int32] = None,
+        ep_rank: Optional[Int32] = None,
     ):
         teams = self.teams
+        if cutlass.const_expr((tables is not None) != (self.adaptive_route_experts > 0)):
+            raise ValueError("adaptive route operands must match num_slots > 0")
 
         @cute.struct
         class SharedStorage:
@@ -701,6 +723,14 @@ class K3RouteTailKernel:
             local_offset,
             local_num,
             scale_bits,
+            tables,
+            stats,
+            forwards,
+            stats_enabled,
+            live_word,
+            stats_tokens,
+            stats_first,
+            ep_rank,
         ).launch(
             grid=(self.num_ctas, 1, 1),
             block=(self.threads, 1, 1),
@@ -727,6 +757,14 @@ class K3RouteTailKernel:
         local_offset: Int32,
         local_num: Int32,
         scale_bits: Int64,
+        tables: Optional[Int64],
+        stats: Optional[Int64],
+        forwards: Optional[Int64],
+        stats_enabled: Optional[Int64],
+        live_word: Optional[Int64],
+        stats_tokens: Optional[Int32],
+        stats_first: Optional[Int32],
+        ep_rank: Optional[Int32],
     ):
         tidx, _, _ = cute.arch.thread_idx()
         rank, _, _ = cute.arch.block_idx()
@@ -766,6 +804,18 @@ class K3RouteTailKernel:
             _cluster_arrive_relaxed()
         _griddepcontrol_wait()
         cute.arch.barrier()
+        adaptive_state = None
+        if cutlass.const_expr(self.adaptive_route_experts > 0):
+            adaptive = (
+                tables,
+                stats,
+                forwards,
+                stats_enabled,
+                live_word,
+                stats_tokens,
+                stats_first,
+            )
+            adaptive_state = (adaptive, self._adaptive_counted_rows(adaptive, rank, tidx), ep_rank)
 
         for token in cutlass.range(t_begin + team, t_end, self.teams, unroll=1):
             self.topk_token(
@@ -786,6 +836,7 @@ class K3RouteTailKernel:
                 mask_smem,
                 local_offset,
                 local_num,
+                adaptive_state,
             )
         _griddepcontrol_launch_dependents()
 
@@ -845,6 +896,25 @@ class K3RouteTailKernel:
             _syncwarp()
 
     @cute.jit
+    def _store_topk_pick(
+        self,
+        token: Int32,
+        lane: Int32,
+        expert: Int32,
+        weight: Float32,
+        ids_addr: Int64,
+        vals_addr: Int64,
+        adaptive_state: Optional[tuple] = None,
+    ):
+        out = (token * TOP_K + lane) * 4
+        picked = expert
+        if cutlass.const_expr(adaptive_state is not None):
+            adaptive, counted_rows, ep_rank = adaptive_state
+            picked = self._adaptive_pick(adaptive, counted_rows, expert, token, ep_rank)
+        _st_global_b32(ids_addr + Int64(out), picked)
+        _st_global_f32(vals_addr + Int64(out), weight)
+
+    @cute.jit
     def topk_token(
         self,
         token: Int32,
@@ -864,6 +934,7 @@ class K3RouteTailKernel:
         mask_smem: Int32,
         local_offset: Int32,
         local_num: Int32,
+        adaptive_state: Optional[tuple] = None,
     ):
         """Top-16 of one token by one team; its first warp writes ids/weights and mask bits."""
         expert, weight = self.select_token(
@@ -880,9 +951,9 @@ class K3RouteTailKernel:
         )
         if team_warp == 0:
             if lane < TOP_K:
-                out = (token * TOP_K + lane) * 4
-                _st_global_b32(ids_addr + Int64(out), expert)
-                _st_global_f32(vals_addr + Int64(out), weight)
+                self._store_topk_pick(
+                    token, lane, expert, weight, ids_addr, vals_addr, adaptive_state
+                )
                 if cutlass.const_expr(self.with_sort):
                     _sts_b32(ids_smem + (token_local * TOP_K + lane) * 4, expert)
                     local = expert - local_offset
@@ -1184,12 +1255,13 @@ class K3RouteWideKernel(K3RouteTailKernel):
 
     CTA ``c`` routes tokens ``[T c, T c + T)`` (``T = 16``, one token per warp) with the teams of
     :class:`K3RouteTailKernel` (same selection code, so the same top-k), picking the candidates
-    on the exact scores. No CTA waits on another, so the grid needs no co-residency, and the
-    kernel keeps no state between launches.
+    on the exact scores. With ``num_slots > 0`` every pick is mapped to its adaptive EPLB slot id
+    and the live rows' picks are counted into the layer's statistics. No CTA waits on another, so
+    the grid needs no co-residency, and the kernel keeps no state between launches.
     """
 
-    def __init__(self):
-        super().__init__(1, _WIDE_TOKENS_PER_CTA, 1, False)
+    def __init__(self, num_slots: int = 0):
+        super().__init__(1, _WIDE_TOKENS_PER_CTA, 1, False, num_slots=num_slots)
         self.approx = False
         self.tokens = _WIDE_TOKENS_PER_CTA
         self.cand_words = self.num_warps * self.region_slots * 4
@@ -1208,7 +1280,18 @@ class K3RouteWideKernel(K3RouteTailKernel):
         vals_addr: Int64,
         scale_bits: Int64,
         stream: cuda.CUstream,
+        tables: Optional[Int64] = None,
+        stats: Optional[Int64] = None,
+        forwards: Optional[Int64] = None,
+        stats_enabled: Optional[Int64] = None,
+        live_word: Optional[Int64] = None,
+        stats_tokens: Optional[Int32] = None,
+        stats_first: Optional[Int32] = None,
+        ep_rank: Optional[Int32] = None,
     ):
+        if cutlass.const_expr((tables is not None) != (self.adaptive_route_experts > 0)):
+            raise ValueError("adaptive route operands must match num_slots > 0")
+
         @cute.struct
         class SharedStorage:
             # Bias, candidate regions, top-16 and exchange slots.
@@ -1224,6 +1307,14 @@ class K3RouteWideKernel(K3RouteTailKernel):
             ids_addr,
             vals_addr,
             scale_bits,
+            tables,
+            stats,
+            forwards,
+            stats_enabled,
+            live_word,
+            stats_tokens,
+            stats_first,
+            ep_rank,
         ).launch(
             grid=(num_ctas, 1, 1),
             block=(self.threads, 1, 1),
@@ -1241,6 +1332,14 @@ class K3RouteWideKernel(K3RouteTailKernel):
         ids_addr: Int64,
         vals_addr: Int64,
         scale_bits: Int64,
+        tables: Optional[Int64],
+        stats: Optional[Int64],
+        forwards: Optional[Int64],
+        stats_enabled: Optional[Int64],
+        live_word: Optional[Int64],
+        stats_tokens: Optional[Int32],
+        stats_first: Optional[Int32],
+        ep_rank: Optional[Int32],
     ):
         tidx, _, _ = cute.arch.thread_idx()
         cta, _, _ = cute.arch.block_idx()
@@ -1268,6 +1367,18 @@ class K3RouteWideKernel(K3RouteTailKernel):
             _sts_v4_f32(bias_smem + e4 * 16, v[0], v[1], v[2], v[3])
         _griddepcontrol_wait()
         cute.arch.barrier()
+        adaptive_state = None
+        if cutlass.const_expr(self.adaptive_route_experts > 0):
+            adaptive = (
+                tables,
+                stats,
+                forwards,
+                stats_enabled,
+                live_word,
+                stats_tokens,
+                stats_first,
+            )
+            adaptive_state = (adaptive, self._adaptive_counted_rows(adaptive, cta, tidx), ep_rank)
 
         for token in cutlass.range(t_begin + team, t_end, self.teams, unroll=1):
             expert, weight = self.select_token(
@@ -1284,9 +1395,9 @@ class K3RouteWideKernel(K3RouteTailKernel):
             )
             if team_warp == 0:
                 if lane < TOP_K:
-                    out = (token * TOP_K + lane) * 4
-                    _st_global_b32(ids_addr + Int64(out), expert)
-                    _st_global_f32(vals_addr + Int64(out), weight)
+                    self._store_topk_pick(
+                        token, lane, expert, weight, ids_addr, vals_addr, adaptive_state
+                    )
         _griddepcontrol_launch_dependents()
 
 
@@ -1333,6 +1444,21 @@ def tail_config(m: int, route_tail_bands: str = "") -> tuple[int, int, int]:
     return default_config(m)
 
 
+def _adaptive_launch_args(slot_map: object | None) -> tuple:
+    if slot_map is None:
+        return ()
+    return (
+        Int64(slot_map.tables.data_ptr()),
+        Int64(slot_map.stats.data_ptr()),
+        Int64(slot_map.forwards.data_ptr()),
+        Int64(slot_map.stats_enabled.data_ptr()),
+        Int64(slot_map.live_word.data_ptr()),
+        Int32(slot_map.stats_tokens),
+        Int32(1 if slot_map.stats_first else 0),
+        Int32(slot_map.ep_rank),
+    )
+
+
 @functools.cache
 def _compiled_tail(
     num_ctas: int,
@@ -1340,9 +1466,13 @@ def _compiled_tail(
     warps_per_token: int,
     with_sort: bool,
     local_cap: int,
+    num_slots: int = 0,
 ):
-    kernel = K3RouteTailKernel(num_ctas, num_warps, warps_per_token, with_sort, local_cap)
+    kernel = K3RouteTailKernel(
+        num_ctas, num_warps, warps_per_token, with_sort, local_cap, num_slots
+    )
     dummy = Int64(1 << 20)
+    adaptive = (*([dummy] * 5), Int32(0), Int32(0), Int32(0)) if num_slots > 0 else ()
     return cute.compile(
         kernel,
         Int32(num_ctas),
@@ -1351,6 +1481,7 @@ def _compiled_tail(
         Int32(NUM_EXPERTS),
         Int64(0),
         cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+        *adaptive,
     )
 
 
@@ -1381,6 +1512,7 @@ def run_k3_route_tail(
     local_num_experts: int,
     *,
     route_tail_bands: str = "",
+    slot_map: object | None = None,
 ) -> None:
     """Launch the routing tail on the current stream (inputs are not re-validated).
 
@@ -1398,18 +1530,27 @@ def run_k3_route_tail(
         local_num_experts: Experts of this rank.
         route_tail_bands: The launch configuration bands by token count, ``"helix8"`` or
             ``""`` (see :func:`tail_config`).
+        slot_map: Optional ``RouteSlotMap`` (top-k only: ``sort_outputs`` must be ``None``)
+            mapping picks to slot ids and counting the live rows' picks.
 
     The candidates are picked on ``tanh.approx`` scores and only they get ``noaux_tc``'s exact
     sigmoid (the accurate ``tanhf`` of all 896 experts dominates the top-k); the selection stays
     bit-identical: see :meth:`K3RouteTailKernel.select_token`.
     """
     m = logits.shape[0]
+    if not 1 <= m <= MAX_M:
+        raise ValueError(f"num_tokens={m} must be in [1, {MAX_M}]")
     num_ctas, warps_per_token, num_warps = tail_config(m, route_tail_bands)
     if (m + num_ctas - 1) // num_ctas > _MAX_TOKENS_PER_CTA:
         raise ValueError(f"M={m} needs more than {num_ctas} CTAs")
     with_sort = sort_outputs is not None
-    local_cap = _SMALL_LOCAL_CAP if local_num_experts <= _SMALL_LOCAL_CAP else NUM_EXPERTS
-    compiled = _compiled_tail(num_ctas, num_warps, warps_per_token, with_sort, local_cap)
+    num_slots = 0 if slot_map is None else int(slot_map.num_slots)
+    if slot_map is not None and (with_sort or num_slots <= 0):
+        raise ValueError("slot_map requires sort_outputs=None and positive num_slots")
+    local_cap = (
+        _SMALL_LOCAL_CAP if not with_sort or local_num_experts <= _SMALL_LOCAL_CAP else NUM_EXPERTS
+    )
+    compiled = _compiled_tail(num_ctas, num_warps, warps_per_token, with_sort, local_cap, num_slots)
     if with_sort:
         tile_expert, tile_limit, e2p, p2e, total, num_tiles = (t.data_ptr() for t in sort_outputs)
     else:
@@ -1431,18 +1572,21 @@ def run_k3_route_tail(
         Int32(local_num_experts),
         Int64(scale_bits),
         cuda.CUstream(torch.cuda.current_stream(logits.device).cuda_stream),
+        *_adaptive_launch_args(slot_map),
     )
 
 
 @functools.cache
-def _compiled_wide():
+def _compiled_wide(num_slots: int = 0):
     dummy = Int64(1 << 20)
+    adaptive = (*([dummy] * 5), Int32(0), Int32(0), Int32(0)) if num_slots > 0 else ()
     return cute.compile(
-        K3RouteWideKernel(),
+        K3RouteWideKernel(num_slots),
         Int32(MAX_M + 1),
         *([dummy] * 4),
         Int64(0),
         cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+        *adaptive,
     )
 
 
@@ -1452,15 +1596,20 @@ def run_k3_route_wide(
     routed_scaling_factor: float,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
+    *,
+    slot_map: object | None = None,
 ) -> None:
     """Launch the multi-CTA top-k on the current stream (inputs are not re-validated): the
     arguments and top-k outputs of :func:`run_k3_route_tail` without the sort, for
-    ``1 <= M <= WIDE_MAX_M``."""
+    ``1 <= M <= WIDE_MAX_M``, optionally writing slot ids through ``slot_map``."""
     m = logits.shape[0]
     if not 1 <= m <= WIDE_MAX_M:
         raise ValueError(f"num_tokens={m} must be in [1, {WIDE_MAX_M}]")
+    num_slots = 0 if slot_map is None else int(slot_map.num_slots)
+    if slot_map is not None and num_slots <= 0:
+        raise ValueError(f"num_slots={num_slots} must be positive")
     scale_bits = struct.unpack("<q", struct.pack("<d", float(routed_scaling_factor)))[0]
-    _compiled_wide()(
+    _compiled_wide(num_slots)(
         Int32(m),
         Int64(logits.data_ptr()),
         Int64(e_score_correction_bias.data_ptr()),
@@ -1468,7 +1617,18 @@ def run_k3_route_wide(
         Int64(topk_weights.data_ptr()),
         Int64(scale_bits),
         cuda.CUstream(torch.cuda.current_stream(logits.device).cuda_stream),
+        *_adaptive_launch_args(slot_map),
     )
+
+
+def precompile_k3_route_slot_map(num_slots: int) -> None:
+    """Compile the top-k routing variants (with and without ``num_slots``) across the cluster bands
+    and the multi-CTA grid, so serving hits no first-use compile."""
+    for slots in (0, int(num_slots)) if int(num_slots) > 0 else (0,):
+        for m in (32, 64, MAX_M):
+            num_ctas, warps_per_token, num_warps = default_config(m)
+            _compiled_tail(num_ctas, num_warps, warps_per_token, False, _SMALL_LOCAL_CAP, slots)
+        _compiled_wide(slots)
 
 
 def _route_tail_outputs(
@@ -1564,6 +1724,7 @@ __all__ = [
     "K3RouteWideKernel",
     "default_config",
     "k3_route_tail",
+    "precompile_k3_route_slot_map",
     "run_k3_route_tail",
     "run_k3_route_wide",
 ]

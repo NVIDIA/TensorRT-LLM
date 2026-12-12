@@ -27,11 +27,10 @@ writes are stream-ordered between the launches that read the table and never ove
 it through the non-coherent cache, and the gen-phase exchange and pusher CTAs each read it at different times, so a
 write during a launch could map one pick to two destinations); slot ``s``'s weights are complete on the rank that
 owns them before any rank's table names ``s``, and stay until no launch on any rank still reads a table naming ``s``;
-the row passes :func:`validate_adaptive_route_table`. tests/adaptive_route_reference.py is the plain-integer
-definition of the route.
+the row passes :func:`validate_adaptive_route_table`. :func:`slots_of` is the host definition of the route.
 """
 
-from typing import ClassVar, Optional
+from typing import ClassVar, Optional, Sequence
 
 import cutlass
 import cutlass.cute as cute
@@ -114,6 +113,13 @@ def _st_relaxed_sys_b64(address: Int64, value: Int64, *, loc=None, ip=None) -> N
     )
 
 
+K_EXPERT = 0x632BE5AB
+K_RANK = 0x85EBCA6B
+K_TOKEN = 0x9E3779B9
+_UINT32_MASK = 0xFFFFFFFF
+_UINT32_TOP = 1 << 32
+
+
 class AdaptiveRouteMixin:
     """Device code of the adaptive route, mixed into the MegaMoE dispatch routers.
 
@@ -124,9 +130,9 @@ class AdaptiveRouteMixin:
     """
 
     # The multipliers of the point that picks a replicated expert's copy (K_EXPERT, K_RANK, K_TOKEN above).
-    adaptive_expert_multiplier: ClassVar[int] = 0x632BE5AB
-    adaptive_rank_multiplier: ClassVar[int] = 0x85EBCA6B
-    adaptive_token_multiplier: ClassVar[int] = 0x9E3779B9
+    adaptive_expert_multiplier: ClassVar[int] = K_EXPERT
+    adaptive_rank_multiplier: ClassVar[int] = K_RANK
+    adaptive_token_multiplier: ClassVar[int] = K_TOKEN
 
     # Set by a TokenComm built with the adaptive route and a standalone top-k reduce on its router: (combine plane
     # region, its bytes per (token, top-k) cell, scale plane region or None, its bytes per cell). The reduce reads the
@@ -144,7 +150,9 @@ class AdaptiveRouteMixin:
         )
         if cutlass.const_expr(sf_region is not None):
             self._fill_dropped_pick_cell(
-                device_workspace.ptr(sf_region).toint() + Int64(pick) * Int64(sf_nbytes), sf_nbytes, Int64(0)
+                device_workspace.ptr(sf_region).toint() + Int64(pick) * Int64(sf_nbytes),
+                sf_nbytes,
+                Int64(0),
             )
 
     @cute.jit
@@ -155,7 +163,9 @@ class AdaptiveRouteMixin:
         ``hidden_size % 32 != 0``). A router calls this only in the branch of such a pick, so a well-formed table
         never runs it."""
         if cutlass.const_expr(nbytes <= 0 or nbytes % 8 != 0):
-            raise ValueError(f"Combine cell byte size must be a positive multiple of 8, got {nbytes}.")
+            raise ValueError(
+                f"Combine cell byte size must be a positive multiple of 8, got {nbytes}."
+            )
         # A rolled loop: the branch stays a few instructions wherever a router places it.
         if cutlass.const_expr(nbytes % 16 == 0):
             for chunk in cutlass.range(nbytes // 16, unroll=1):
@@ -235,7 +245,10 @@ class AdaptiveRouteMixin:
     def adaptive_table_entries(self) -> int:
         """Entries of the packed route table staged in shared memory: ``counts | starts | slots`` (plus
         ``cumulative_shares`` when :attr:`adaptive_stages_shares` is True)."""
-        return 2 * self.adaptive_route_experts + (2 if self.adaptive_stages_shares else 1) * self.expert_count
+        return (
+            2 * self.adaptive_route_experts
+            + (2 if self.adaptive_stages_shares else 1) * self.expert_count
+        )
 
     def _adaptive_table_rounds(self, threads: int) -> int:
         return (self.adaptive_table_entries + threads - 1) // threads
@@ -330,20 +343,118 @@ def validate_adaptive_route_table(row, experts: int, slots: int) -> None:
     so its expert contribution is silently missing from the output."""
     row = [int(value) for value in row]
     if len(row) != 2 * experts + 2 * slots:
-        raise ValueError(f"A route table row has 2 * {experts} + 2 * {slots} entries, got {len(row)}.")
-    counts, starts = row[:experts], row[experts:2 * experts]
-    slot_ids = row[2 * experts:2 * experts + slots]
-    bounds = [value & 0xFFFFFFFF for value in row[2 * experts + slots:]]
+        raise ValueError(
+            f"A route table row has 2 * {experts} + 2 * {slots} entries, got {len(row)}."
+        )
+    counts, starts = row[:experts], row[experts : 2 * experts]
+    slot_ids = row[2 * experts : 2 * experts + slots]
+    bounds = [value & 0xFFFFFFFF for value in row[2 * experts + slots :]]
     slot_owner = {}
     for expert, (copies, start) in enumerate(zip(counts, starts)):
         if copies <= 0 or start < 0 or start + copies > slots:
-            raise ValueError(f"Expert {expert}: {copies} copies from {start} is not a run inside the {slots} slots.")
-        for slot in slot_ids[start:start + copies]:
+            raise ValueError(
+                f"Expert {expert}: {copies} copies from {start} is not a run inside the {slots} slots."
+            )
+        for slot in slot_ids[start : start + copies]:
             if not 0 <= slot < slots:
                 raise ValueError(f"Expert {expert} routes to slot {slot}, outside [0, {slots}).")
             if slot in slot_owner:
                 raise ValueError(f"Slot {slot} is under experts {slot_owner[slot]} and {expert}.")
             slot_owner[slot] = expert
-        run = bounds[start:start + copies - 1]
+        run = bounds[start : start + copies - 1]
         if any(later < earlier for earlier, later in zip(run, run[1:])):
             raise ValueError(f"Expert {expert}: the cumulative shares decrease.")
+
+
+def unpack_adaptive_route_table(packed: Sequence[int], num_experts: int, num_slots: int):
+    """``(counts, starts, slots, cumulative_shares)`` of a packed table row; shares as uint32."""
+    e, s = int(num_experts), int(num_slots)
+    row = [int(v) for v in packed]
+    return (
+        row[:e],
+        row[e : 2 * e],
+        row[2 * e : 2 * e + s],
+        [v & _UINT32_MASK for v in row[2 * e + s : 2 * e + 2 * s]],
+    )
+
+
+def adaptive_route_bound(value: int) -> int:
+    """A cumulative share as the router compares it: ``2^32 - 1`` ends the range (``2^32``)."""
+    return _UINT32_TOP if value == _UINT32_MASK else value
+
+
+def adaptive_route_point(expert: int, token: int, ep_rank: int) -> int:
+    return (expert * K_EXPERT + ep_rank * K_RANK + token * K_TOKEN) & _UINT32_MASK
+
+
+def adaptive_route_copy_of(p: int, copies: int, cumulative: Sequence[int]) -> int:
+    """The copy (``0 .. copies - 1``) that takes point ``p``: the first whose bound exceeds it."""
+    k = 0
+    while k < copies - 1 and p >= adaptive_route_bound(cumulative[k]):
+        k += 1
+    return k
+
+
+def adaptive_route_slot(
+    expert: int, token: int, ep_rank: int, tables, num_experts: int, num_slots: int
+) -> int:
+    """The slot of one pick, or -1 for an id outside the experts or a malformed table entry."""
+    counts, starts, slots, cumulative = tables
+    if not 0 <= expert < num_experts:
+        return -1
+    copies, start = counts[expert], starts[expert]
+    if copies <= 0 or start < 0 or start + copies > num_slots:
+        return -1
+    if copies == 1:
+        return slots[start]
+    k = adaptive_route_copy_of(
+        adaptive_route_point(expert, token, ep_rank), copies, cumulative[start : start + copies]
+    )
+    return slots[start + k]
+
+
+def slots_of(ids, ep_rank: int, packed, num_experts: int, num_slots: int):
+    """``[rows, top_k]`` slots of ``ids`` expert picks (row index = token row of the bucket).
+
+    Returns a tensor on ``ids.device`` when ``ids`` is a ``torch.Tensor`` (preserving int32 / int64
+    dtype, else int32), and a nested Python list otherwise.
+    """
+    if hasattr(ids, "device") and hasattr(ids, "dtype"):
+        import torch
+
+        e, s = int(num_experts), int(num_slots)
+        out_dtype = ids.dtype if ids.dtype in (torch.int32, torch.int64) else torch.int32
+        experts = ids.to(torch.int64)
+        if experts.numel() == 0:
+            return torch.empty_like(experts, dtype=out_dtype)
+        table = (
+            packed.to(device=ids.device, dtype=torch.int64)
+            if isinstance(packed, torch.Tensor)
+            else torch.tensor([int(v) for v in packed], device=ids.device, dtype=torch.int64)
+        )
+        counts, starts = table[:e], table[e : 2 * e]
+        slot_ids = table[2 * e : 2 * e + s]
+        raw_bounds = table[2 * e + s : 2 * e + 2 * s] & _UINT32_MASK
+        bounds = torch.where(raw_bounds == _UINT32_MASK, _UINT32_TOP, raw_bounds)
+        in_range = (experts >= 0) & (experts < e)
+        safe_e = torch.where(in_range, experts, 0)
+        copies, start = counts[safe_e], starts[safe_e]
+        valid = in_range & (copies > 0) & (copies <= s) & (start >= 0) & (start <= s - copies)
+        safe_copies = torch.where(valid, copies, 1)
+        safe_start = torch.where(valid, start, 0)
+        tokens = torch.arange(experts.shape[0], device=ids.device, dtype=torch.int64).unsqueeze(1)
+        rank_term = (int(ep_rank) * K_RANK) & _UINT32_MASK
+        pts = (safe_e * K_EXPERT + rank_term + tokens * K_TOKEN) & _UINT32_MASK
+        k = torch.zeros_like(safe_e)
+        searching = safe_copies > 1
+        for _ in range(max(0, int(safe_copies.max().item()) - 1)):
+            idx = torch.where(searching, safe_start + k, 0)
+            advance = searching & (pts >= bounds[idx])
+            k = torch.where(advance, k + 1, k)
+            searching = advance & (k < safe_copies - 1)
+        return torch.where(valid, slot_ids[safe_start + k], -1).to(out_dtype)
+    tables = unpack_adaptive_route_table(packed, num_experts, num_slots)
+    return [
+        [adaptive_route_slot(int(e), t, ep_rank, tables, num_experts, num_slots) for e in row]
+        for t, row in enumerate(ids)
+    ]

@@ -399,7 +399,7 @@ rows per expert  =  EP * b * (1 + draft) * topk / E
    Kimi K3.1:   E = 896, topk = 16, draft = 4 (DFlash2 k4; the Kimi NVFP4 targets always run DFlash2)
 ```
 
-For any other deployment, `b = rows * E / (EP * (1 + draft) * topk)`. The entries below are measured points, not switches or fitted boundaries: "off" is where adaptive EPLB cost step time or did not pay, "on" is the range where it paid at every measured point, and nothing was measured between them. Each point is one run or a few (on Rubin, two runs at 146 rows per expert and one at the others), so read an entry as a direction, not a guarantee. The Rubin points ran with the routing launch's slot map (`route_slot_map`, above 256 rows per launch), the GB300 and VR200 points on earlier revisions.
+For any other deployment, `b = rows * E / (EP * (1 + draft) * topk)`. The entries below are measured points, not switches or fitted boundaries: "off" is where adaptive EPLB cost step time or did not pay, "on" is the range where it paid at every measured point, and nothing was measured between them. Each point is one run or a few (on Rubin, two runs at 146 rows per expert and one at the others), so read an entry as a direction, not a guarantee. The Rubin points ran with the routing launch's slot map (`route_slot_map`), the GB300 and VR200 points on earlier revisions.
 
 | Platform, model, speculative decoding | Off (rows per expert) | On (rows per expert) | Setting |
 |---|---|---|---|

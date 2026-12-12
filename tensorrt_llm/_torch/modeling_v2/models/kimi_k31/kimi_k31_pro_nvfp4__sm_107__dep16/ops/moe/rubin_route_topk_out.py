@@ -14,9 +14,12 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from ....ops.moe._rubin_moe_common import NUM_EXPERTS, TOP_K, noaux_topk
 
 if IS_CUTLASS_DSL_AVAILABLE:
+    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.communication.nvlink_domain.adaptive_route import (
+        slots_of as _slots_of,
+    )
+
     from ....kernels.moe.rubin_route_tail import run_k3_route_tail as _cluster
     from ....kernels.moe.rubin_route_tail import run_k3_route_wide as _wide
-    from ...kernels.moe.rubin_route_slots import run_k3_route_wide_adaptive as _wide_slots
 
 #: Rows one cluster routes; the multi-CTA grid takes up to ``MAX_M``.
 CLUSTER_MAX_M = 256
@@ -49,6 +52,18 @@ class RubinRouteTopkOut(OpWrapper):
         _cell("generation with context rows: 1024 rows on the multi-CTA grid", 1024, 1024),
         _cell("a scale other than 1: the FP64 renormalization", 32, 64, scale=2.5),
         _cell("tied scores: ties go to the lower expert", 16, 32, mode="ties"),
+        _cell(
+            "DEP16 adaptive EPLB on the cluster kernel: 96 rows mapped to replica slots",
+            96,
+            128,
+            slot_map=True,
+        ),
+        _cell(
+            "DEP16 adaptive EPLB on the multi-CTA grid: 257 rows mapped to replica slots",
+            257,
+            384,
+            slot_map=True,
+        ),
     )
 
     note = """
@@ -69,20 +84,13 @@ class RubinRouteTopkOut(OpWrapper):
         *,
         slot_map: Optional[object] = None,
     ) -> None:
-        """``slot_map`` (``adaptive_eplb.RouteSlotMap``, only for more than ``CLUSTER_MAX_M`` rows): write slot ids
-        through that adaptive EPLB route and count the live rows' picks into its statistics (``rubin_route_slots``)."""
+        """``slot_map`` (``adaptive_eplb.RouteSlotMap``): write slot ids through that adaptive
+        EPLB route and count the live rows' picks into its statistics."""
         args = (logits, e_score_correction_bias, routed_scaling_factor, topk_ids, topk_weights)
-        if slot_map is not None:
-            if logits.shape[0] <= CLUSTER_MAX_M:
-                raise ValueError(
-                    f"a slot map needs more than {CLUSTER_MAX_M} rows (the multi-CTA kernel)"
-                )
-            _wide_slots(*args, slot_map)
-            return
         if logits.shape[0] <= CLUSTER_MAX_M:
-            _cluster(*args, None, 0, NUM_EXPERTS)
+            _cluster(*args, None, 0, NUM_EXPERTS, slot_map=slot_map)
         else:
-            _wide(*args)
+            _wide(*args, slot_map=slot_map)
 
     def reference(
         self,
@@ -91,10 +99,18 @@ class RubinRouteTopkOut(OpWrapper):
         routed_scaling_factor: float,
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
+        *,
+        slot_map: Optional[object] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """``(ids int32 [M, 16], weights FP32 [M, 16])``: ``noaux_topk``, what rows ``[0, M)`` of
-        the outputs receive. ``topk_ids`` / ``topk_weights`` are not read."""
-        return noaux_topk(logits, e_score_correction_bias, routed_scaling_factor)
+        """``(ids int32 [M, 16], weights FP32 [M, 16])``: ``noaux_topk``, mapped to slot ids
+        through ``slot_map`` when given (the dispatch router's slot pick). ``topk_ids``,
+        ``topk_weights`` and ``slot_map``'s statistics operands are not read."""
+        ids, weights = noaux_topk(logits, e_score_correction_bias, routed_scaling_factor)
+        if slot_map is not None:
+            ids = _slots_of(
+                ids, int(slot_map.ep_rank), slot_map.tables, NUM_EXPERTS, int(slot_map.num_slots)
+            )
+        return ids, weights
 
     def is_valid(
         self,
@@ -107,8 +123,7 @@ class RubinRouteTopkOut(OpWrapper):
         slot_map: Optional[object] = None,
     ) -> None:
         """The launchers take raw pointers: a mistyped, strided, misaligned or short operand, or a
-        row count they do not serve, is read or written silently wrong. A ``slot_map`` is checked by
-        the call itself (more than ``CLUSTER_MAX_M`` rows)."""
+        row count they do not serve, is read or written silently wrong."""
         m = logits.shape[0] if logits.dim() == 2 else -1
         assert 1 <= m <= MAX_M and logits.shape[1] == NUM_EXPERTS, (
             f"logits must be [1 <= M <= {MAX_M}, {NUM_EXPERTS}], got {tuple(logits.shape)}"
@@ -126,6 +141,20 @@ class RubinRouteTopkOut(OpWrapper):
                 f"{name} must be dense and 16-byte aligned"
             )
             assert t.device == logits.device, f"{name} is on another device"
+        if slot_map is not None:
+            s = int(slot_map.num_slots)
+            assert s >= NUM_EXPERTS, f"num_slots={s} must be at least {NUM_EXPERTS}"
+            for name, t, dtype, length in (
+                ("tables", slot_map.tables, torch.int32, 2 * NUM_EXPERTS + 2 * s),
+                ("stats", slot_map.stats, torch.float32, NUM_EXPERTS),
+                ("forwards", slot_map.forwards, torch.int64, 1),
+                ("stats_enabled", slot_map.stats_enabled, torch.int32, 1),
+                ("live_word", slot_map.live_word, torch.int32, 1),
+            ):
+                assert t.dtype == dtype and t.numel() == length and t.is_contiguous(), (
+                    f"slot_map.{name} must be contiguous {dtype} [{length}]"
+                )
+                assert t.device == logits.device, f"slot_map.{name} is on another device"
 
 
 rubin_route_topk_out = RubinRouteTopkOut()

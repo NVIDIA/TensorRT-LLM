@@ -483,3 +483,89 @@ def test_an_sm107_generation_phase_bucket_takes_the_adaptive_route_in_its_kernel
     backend._adaptive_route_launch = None
     assert IMPL.try_fused_route_quant(backend, x, logits, adaptive_route=route) is None
     assert backend._adaptive_route_launch is None
+
+
+def test_prime_ladder_warms_adaptive_router_buckets_with_zero_rows_and_distinct_key():
+    """``_prime_ladder`` warms ``_adaptive_router_buckets`` with a 0-row, ``first=False`` route
+    (derived from a handed ``_adaptive_route_launch`` or ``layer_load_balancer.router_route``),
+    leaves buckets outside ``_adaptive_router_buckets`` unrouted, restores the live launch's route,
+    and keys ``primed_ladders`` separately from a non-adaptive layer of the same geometry."""
+    launches, route_calls, recorded = [], [], []
+
+    def make_backend(*, adaptive_buckets, balancer=None, live_route=None):
+        backend = SimpleNamespace(
+            _maxt_buckets=[128, 512, 2048],
+            ep_size=8,
+            ep_rank=0,
+            num_experts=384,
+            intermediate_size_per_partition=256,
+            compute_slot_count=50,
+            combine_format="bf16",
+            act_clamp=None,
+            act_alpha=None,
+            act_beta=None,
+            apply_topk_in_fc1=False,
+            _shared_expert=None,
+            _ugpu_weight_layout="none",
+            tactic_autotune=False,
+            _slot_of_expert=None,
+            _adaptive_router_buckets=set(adaptive_buckets),
+            _adaptive_route_launch=live_route,
+            layer_load_balancer=balancer,
+            _acquire_buffers=lambda **kw: SimpleNamespace(
+                activation="act",
+                activation_sf="sf",
+                topk_idx_local=torch.empty((kw["launch_max_T"], kw["top_k"]), dtype=torch.int32),
+                topk_weights=torch.empty((kw["launch_max_T"], kw["top_k"]), dtype=torch.float32),
+                combine_output="out",
+                shared_workspace="sw",
+                peer_offsets=[0],
+            ),
+            _stage_inputs=lambda **kw: None,
+        )
+        backend._launch_megamoe_kernel = lambda **kw: launches.append(
+            (kw["launch_max_T"], kw["num_tokens"], backend._adaptive_route_launch)
+        )
+        for name in ("_prime_ladder", "_prime_adaptive_route", "_prime_ladder_buckets"):
+            setattr(backend, name, getattr(IMPL, name).__get__(backend))
+        return backend
+
+    primed_ladders = set()
+    common = dict(
+        weight_view="w",
+        top_k=6,
+        hidden=64,
+        device=torch.device("cpu"),
+        output_dtype=torch.bfloat16,
+        primed_ladders=primed_ladders,
+    )
+    plain = make_backend(adaptive_buckets=())
+    plain._prime_ladder(live_T=128, **common)
+    assert launches == [(512, 0, None), (2048, 0, None)] and len(primed_ladders) == 1
+
+    launches.clear()
+    balancer = SimpleNamespace(
+        records_routed_rows=True,
+        router_route=lambda first, **kw: route_calls.append((first, kw))
+        or ("tbl", "rows", "fw", "off", first),
+        record_routed_rows=lambda ids: recorded.append(tuple(ids.shape)),
+    )
+    adaptive = make_backend(adaptive_buckets={128, 512}, balancer=balancer, live_route=None)
+    adaptive._prime_ladder(live_T=2048, **common)
+    assert route_calls == [(False, {"records_rows": True})] and recorded == [(0, 6)]
+    assert launches == [
+        (128, 0, ("tbl", "rows", "fw", "off", 0, False)),
+        (512, 0, ("tbl", "rows", "fw", "off", 0, False)),
+    ]
+    assert adaptive._adaptive_route_launch is None and len(primed_ladders) == 2
+    adaptive._prime_ladder(live_T=2048, **common)
+    assert len(launches) == 2  # adaptive_key hit
+
+    launches.clear()
+    route_calls.clear()
+    live_route = ("tbl", "rows", "fw", "on", 64, True)
+    handed = make_backend(adaptive_buckets={128, 512}, balancer=balancer, live_route=live_route)
+    handed._prime_ladder(live_T=128, **{**common, "primed_ladders": set()})
+    assert route_calls == []
+    assert launches == [(512, 0, ("tbl", "rows", "fw", "on", 0, False)), (2048, 0, None)]
+    assert handed._adaptive_route_launch == live_route
