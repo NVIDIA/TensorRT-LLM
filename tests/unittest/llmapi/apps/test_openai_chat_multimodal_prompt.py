@@ -341,7 +341,8 @@ def test_a_forced_tool_call_reaches_the_engine_as_text(tmp_path, test_vlm_placeh
     )
 
     begin = ToolParserFactory.parsers["qwen3"]().structure_info()("get_weather").begin
-    assert prompt["prompt"] == "describe" + begin
+    # The forced path sends the begin string without its trailing space.
+    assert prompt["prompt"] == "describe" + begin.rstrip(" ")
     assert "prompt_token_ids" not in prompt
     assert tokenizer.tokenize_requests == [False]
 
