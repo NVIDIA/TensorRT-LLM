@@ -69,6 +69,11 @@ def _rank1_dies(rank, world_size):
     time.sleep(60)
 
 
+def _rank1_dies_peer_returns(rank, world_size):
+    if rank == 1:
+        os._exit(7)
+
+
 def _hang_forever(rank, world_size):
     time.sleep(3600)
 
@@ -184,6 +189,12 @@ def test_dead_rank_is_detected():
     with pytest.raises(WorkerPoolError) as exc_info:
         run_distributed(2, _rank1_dies, dist_backend="gloo", timeout=_TIMEOUT)
     assert time.monotonic() - t0 < _TIMEOUT
+    assert "rank 1: exited with code 7 without reporting" in str(exc_info.value)
+
+
+def test_dead_rank_is_detected_when_peer_succeeds():
+    with pytest.raises(WorkerPoolError) as exc_info:
+        run_distributed(2, _rank1_dies_peer_returns, dist_backend="gloo", timeout=_TIMEOUT)
     assert "rank 1: exited with code 7 without reporting" in str(exc_info.value)
 
 

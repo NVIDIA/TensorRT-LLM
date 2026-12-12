@@ -30,8 +30,6 @@ os.environ["TLLM_DISABLE_MPI"] = "1"
 
 import pytest
 import torch
-import torch.distributed as dist
-import torch.multiprocessing as mp
 from utils.block_causal_reference import exact_reference
 
 from tensorrt_llm._torch.distributed import all_to_all_4d
@@ -68,23 +66,10 @@ def _cleanup_mpi_env():
     os.environ.pop("TLLM_DISABLE_MPI", None)
 
 
-def _worker(rank, world_size, test_fn, port):
-    os.environ["MASTER_ADDR"] = "localhost"
-    os.environ["MASTER_PORT"] = str(port)
-    torch.cuda.set_device(rank)
-    dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
-    try:
-        test_fn(rank, world_size)
-    finally:
-        dist.destroy_process_group()
-
-
 def run_distributed(test_fn):
-    from ._visual_gen_dist_utils import spawn_with_retry
+    from ._worker_pool import run_distributed as _run_distributed
 
-    spawn_with_retry(
-        lambda port: mp.spawn(_worker, args=(WORLD, test_fn, port), nprocs=WORLD, join=True)
-    )
+    _run_distributed(WORLD, test_fn, dist_backend="nccl", preload=("tensorrt_llm",))
 
 
 def make_backend(name, chunk, prompt=PROMPT, window=WINDOW):

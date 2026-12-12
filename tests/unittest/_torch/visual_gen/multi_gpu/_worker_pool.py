@@ -293,6 +293,10 @@ def _rank_main(
     except Exception:
         result_conn.send((_ERROR, traceback.format_exc()))
         return
+    try:
+        import test_common.magic_import  # noqa: F401
+    except ImportError:
+        pass
     env_snapshot = dict(os.environ)
     if "tensorrt_llm" in sys.modules:  # brought in by preload
         _try_start_native_watchdog(parent_pid)
@@ -498,6 +502,7 @@ class _Pool:
         """
         pending = {r.result_conn: i for i, r in enumerate(self._ranks)}
         reports: dict[int, tuple[str, Any]] = {}
+        eof_ranks: set[int] = set()
         first_failure_at: float | None = None
 
         def note_failure() -> None:
@@ -532,15 +537,23 @@ class _Pool:
                 try:
                     status, detail = obj.recv()
                 except EOFError:  # rank died before reporting
-                    del pending[obj]
+                    eof_ranks.add(pending.pop(obj))
                     note_failure()
                     continue
                 reports[pending.pop(obj)] = (status, detail)
                 if status != expect:
                     note_failure()
 
-        if not pending and all(s == expect for s, _ in reports.values()):
+        if len(reports) == self.world_size and all(s == expect for s, _ in reports.values()):
             return
+        for i in eof_ranks:
+            proc = self._ranks[i].proc
+            if proc.is_alive():
+                now = time.monotonic()
+                remaining = _GRACE_SECONDS - (now - (first_failure_at or now))
+                if deadline_at is not None:
+                    remaining = min(remaining, deadline_at - now)
+                proc.join(timeout=max(0.0, remaining))
         failed = [i for i, (s, _) in reports.items() if s != expect]
         dead = [i for i, r in enumerate(self._ranks) if i not in reports and not r.proc.is_alive()]
         parts = []

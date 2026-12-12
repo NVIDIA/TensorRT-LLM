@@ -114,9 +114,26 @@ def _worker(rank, world_size, backend, test_fn, port):
     dist.destroy_process_group()
 
 
+def _pool_worker(rank, world_size, test_fn):
+    device = torch.device("cuda", torch.cuda.current_device())
+    test_fn(rank, world_size, device)
+    dist.barrier()
+
+
 def _run(world_size, test_fn, backend):
-    if backend == "nccl" and torch.cuda.device_count() < world_size:
-        pytest.skip(f"Requires {world_size} GPUs, have {torch.cuda.device_count()}")
+    if backend == "nccl":
+        if torch.cuda.device_count() < world_size:
+            pytest.skip(f"Requires {world_size} GPUs, have {torch.cuda.device_count()}")
+        from ._worker_pool import run_distributed
+
+        run_distributed(
+            world_size,
+            _pool_worker,
+            test_fn,
+            dist_backend="nccl",
+            preload=("tensorrt_llm",),
+        )
+        return
     from ._visual_gen_dist_utils import spawn_with_retry
 
     spawn_with_retry(
