@@ -26,7 +26,7 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import (TYPE_CHECKING, Annotated, Any, AsyncGenerator,
                     AsyncIterator, Callable, Dict, List, Optional, Tuple,
-                    TypeVar, Union)
+                    TypeVar, Union, cast)
 
 import torch
 import uvicorn
@@ -145,11 +145,11 @@ from tensorrt_llm.serve.perf_metrics import (PerfMetricsJsonlWriter,
                                              build_request_metrics_record)
 from tensorrt_llm.serve.postprocess_handlers import (
     ChatCompletionPostprocArgs, ChatPostprocArgs, CompletionPostprocArgs,
-    ResponsesAPIPostprocArgs, chat_harmony_post_processor,
+    PostprocStrategy, ResponsesAPIPostprocArgs, chat_harmony_post_processor,
     chat_harmony_streaming_post_processor, chat_response_post_processor,
     chat_stream_post_processor, completion_response_post_processor,
     completion_stream_post_processor, responses_api_post_processor,
-    responses_api_streaming_post_processor)
+    responses_api_streaming_post_processor, select_postproc_strategy)
 from tensorrt_llm.serve.prompt_embeds import (DISABLED_MESSAGE,
                                               ChatPromptEmbedsPart,
                                               decode_prompt_embeds,
@@ -954,6 +954,7 @@ class OpenAIServer(_VideoRoutesMixin):
             self._init_visual_gen()
         else:
             self._init_llm(chat_template)
+        self._postproc = select_postproc_strategy(self.postproc_worker_enabled)
 
         @asynccontextmanager
         async def lifespan(app: FastAPI):
@@ -1466,6 +1467,13 @@ class OpenAIServer(_VideoRoutesMixin):
 
         return True if self.generator.args.num_postprocess_workers > 0 else False
 
+    @functools.cached_property
+    def _postproc(self) -> PostprocStrategy:
+        # __init__ pre-caches this; computing on demand keeps instances
+        # built without __init__ (unit tests use OpenAIServer.__new__)
+        # working.
+        return select_postproc_strategy(self.postproc_worker_enabled)
+
     _HTTP_ERROR_TYPES: Dict[HTTPStatus, str] = {
         HTTPStatus.BAD_REQUEST: "BadRequestError",
         HTTPStatus.CONFLICT: "ConflictError",
@@ -1564,9 +1572,12 @@ class OpenAIServer(_VideoRoutesMixin):
         batcher = self.encode_batcher
         if batcher is not None and not batcher.is_alive():
             return False
-        if hasattr(self.generator, '_check_health'):
-            return self.generator._check_health()
-        return True
+        if self._is_visual_gen:
+            # VisualGen has no check_health(), so its /health always
+            # answers 200.
+            return True
+        return cast(Union[LLM, MultimodalEncoder],
+                    self.generator).check_health()
 
     def register_routes(self):
         self.app.add_api_route("/health_generate",
@@ -2241,13 +2252,13 @@ class OpenAIServer(_VideoRoutesMixin):
             # its graceful shutdown sequence.  _signal_shutdown_once ensures we
             # only send SIGINT once across repeated health probes and concurrent
             # engine/launcher-loss callbacks.
-            executor = getattr(self.generator, '_executor', None)
-            if executor is not None and getattr(executor, '_fatal_error',
-                                                None) is not None:
-                if not getattr(executor, 'doing_shutdown', True):
-                    self._signal_shutdown_once(
-                        "Health check detected fatal engine error, initiating "
-                        f"server shutdown: {executor._fatal_error}")
+            generator = None if self._is_visual_gen else cast(
+                Union[LLM, MultimodalEncoder], self.generator)
+            fatal_error = (None if generator is None else generator.fatal_error)
+            if fatal_error is not None and generator is not None and not generator.shutdown_started:
+                self._signal_shutdown_once(
+                    "Health check detected fatal engine error, initiating "
+                    f"server shutdown: {fatal_error}")
             return False
 
     async def health_generate(self, raw_request: Request) -> Response:
@@ -2464,11 +2475,7 @@ class OpenAIServer(_VideoRoutesMixin):
         await promise.aresult()
         if promise.error is not None:
             raise RuntimeError(f"Generation failed: {promise.error}")
-        if self.postproc_worker_enabled:
-            chat_response = promise.outputs[0]._postprocess_result
-        else:
-            post_processor, args = postproc_params.post_processor, postproc_params.postproc_args
-            chat_response = post_processor(promise, args)
+        chat_response = self._postproc.apply(promise, postproc_params)
 
         if disaggregated_params is not None and disaggregated_params.request_type == "context_only":
             chat_response.prompt_token_ids = promise.prompt_token_ids
@@ -2659,22 +2666,17 @@ class OpenAIServer(_VideoRoutesMixin):
                 promise: RequestOutput,
                 postproc_params: PostprocParams) -> AsyncGenerator[str, None]:
             try:
-                if not self.postproc_worker_enabled:
-                    post_processor, args = postproc_params.post_processor, postproc_params.postproc_args
                 first_response = await anext(promise)
                 raw_request.state.server_first_token_time = self._adjusted_steady_clock.now(
                 )
-                pp_results = first_response.outputs[
-                    0]._postprocess_result if self.postproc_worker_enabled else post_processor(
-                        first_response, args)
+                pp_results = self._postproc.apply(first_response,
+                                                  postproc_params)
                 for pp_res in pp_results:
                     yield pp_res
                 # Making sure we can handle the situation where there is only one response
                 res = first_response
                 async for res in promise:
-                    pp_results = res.outputs[
-                        0]._postprocess_result if self.postproc_worker_enabled else post_processor(
-                            res, args)
+                    pp_results = self._postproc.apply(res, postproc_params)
                     for pp_res in pp_results:
                         yield pp_res
                 yield "data: [DONE]\n\n"
@@ -3734,11 +3736,7 @@ class OpenAIServer(_VideoRoutesMixin):
             response = await promise
             if response.error is not None:
                 raise RuntimeError(f"Generation failed: {response.error}")
-            if not self.postproc_worker_enabled:
-                post_processor, args = postproc_params.post_processor, postproc_params.postproc_args
-                pp_result = post_processor(response, args)
-            else:
-                pp_result = response.outputs[0]._postprocess_result
+            pp_result = self._postproc.apply(response, postproc_params)
             if disaggregated_params and disaggregated_params.request_type and disaggregated_params.request_type == "context_only":
                 # Include prompt token ids for context-only requests
                 pp_result.prompt_token_ids = response.prompt_token_ids
@@ -3779,11 +3777,7 @@ class OpenAIServer(_VideoRoutesMixin):
                                        params: Optional[PostprocParams]):
             try:
                 async for output in promise:
-                    if not self.postproc_worker_enabled:
-                        post_processor, args = params.post_processor, params.postproc_args
-                        pp_result = post_processor(output, args)
-                    else:
-                        pp_result = output.outputs[0]._postprocess_result
+                    pp_result = self._postproc.apply(output, params)
                     for pp_res in pp_result:
                         yield pp_res
                 await self._extract_metrics(output, raw_request)
@@ -3988,21 +3982,16 @@ class OpenAIServer(_VideoRoutesMixin):
         async def create_streaming_generator(promise: RequestOutput,
                                              postproc_params: PostprocParams):
             try:
-                if not self.postproc_worker_enabled:
-                    post_processor, args = postproc_params.post_processor, postproc_params.postproc_args
                 first_response = await anext(promise)
                 raw_request.state.server_first_token_time = (
                     self._adjusted_steady_clock.now())
-                pp_results = (first_response.outputs[0]._postprocess_result if
-                              self.postproc_worker_enabled else post_processor(
-                                  first_response, args))
+                pp_results = self._postproc.apply(first_response,
+                                                  postproc_params)
                 for pp_res in pp_results:
                     yield pp_res
                 res = first_response
                 async for res in promise:
-                    pp_results = (res.outputs[0]._postprocess_result
-                                  if self.postproc_worker_enabled else
-                                  post_processor(res, args))
+                    pp_results = self._postproc.apply(res, postproc_params)
                     for pp_res in pp_results:
                         yield pp_res
                 yield "data: [DONE]\n\n"
@@ -4186,11 +4175,10 @@ class OpenAIServer(_VideoRoutesMixin):
                 promise: RequestOutput,
                 postproc_params: PostprocParams) -> ResponsesResponse:
             await promise.aresult()
-            if self.postproc_worker_enabled:
-                response = promise.outputs[0]._postprocess_result
-            else:
-                args = postproc_params.postproc_args
-                response = await responses_api_create_response(
+            args = postproc_params.postproc_args
+            response = await self._postproc.apply_async(
+                promise,
+                lambda: responses_api_create_response(
                     generator=promise,
                     request=request,
                     sampling_params=args.sampling_params,
@@ -4204,7 +4192,7 @@ class OpenAIServer(_VideoRoutesMixin):
                     tool_parser=args.tool_parser,
                     num_prompt_tokens=args.usage_num_prompt_tokens(),
                     tokenizer=self.tokenizer,
-                )
+                ))
             # A postprocessing worker's result has no prompt token ids, and the
             # context-only handoff needs them, so take them from the promise as
             # the chat path does.
@@ -4218,7 +4206,7 @@ class OpenAIServer(_VideoRoutesMixin):
 
         async def create_streaming_generator(promise: RequestOutput,
                                              postproc_params: PostprocParams):
-            post_processor, args = postproc_params.post_processor, postproc_params.postproc_args
+            args = postproc_params.postproc_args
             streaming_processor = args.streaming_processor
             initial_responses = streaming_processor.get_initial_responses()
             for initial_response in initial_responses:
@@ -4230,17 +4218,13 @@ class OpenAIServer(_VideoRoutesMixin):
             first_response = await anext(promise, promise)
             raw_request.state.server_first_token_time = (
                 self._adjusted_steady_clock.now())
-            pp_results = first_response.outputs[
-                0]._postprocess_result if self.postproc_worker_enabled else post_processor(
-                    first_response, args)
+            pp_results = self._postproc.apply(first_response, postproc_params)
             for pp_res in pp_results:
                 yield pp_res
             # The loop below binds nothing when there is only one result.
             res = first_response
             async for res in promise:
-                pp_results = res.outputs[
-                    0]._postprocess_result if self.postproc_worker_enabled else post_processor(
-                        res, args)
+                pp_results = self._postproc.apply(res, postproc_params)
                 for pp_res in pp_results:
                     yield pp_res
             await self._extract_metrics(res, raw_request)

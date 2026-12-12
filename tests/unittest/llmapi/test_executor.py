@@ -109,10 +109,16 @@ def test_GenerationResultBase():
     )
     result._handle_response(create_rsp(2, finished=False))
     result._handle_response(create_rsp(3, finished=False))
+    assert not result.finished
     result._handle_response(create_rsp(4, finished=True))
     print(result.outputs[0])
     assert len(result.outputs[0].token_ids) == 3
     assert result._done
+    assert result.finished
+    # finished is a read-only view of the completion flag; only `_done` is
+    # ever written (by the response-handling paths), never the property.
+    with pytest.raises(AttributeError):
+        result.finished = False
 
 
 @pytest.mark.parametrize("pytorch", [False, True])
@@ -429,6 +435,7 @@ def test_handle_response_propagates_should_abort():
     result._handle_response(output)
     assert result.aborted()
     assert result._outputs[0]._postprocess_result == "mock_sse_data"
+    assert result._outputs[0].postprocess_result == "mock_sse_data"
 
 
 def test_PostprocWorker_Output_tracing_fields():

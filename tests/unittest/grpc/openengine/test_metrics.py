@@ -82,6 +82,7 @@ def _args() -> SimpleNamespace:
         enable_iter_perf_stats=True,
         guided_decoding_backend=None,
         reasoning_parser=None,
+        num_postprocess_workers=0,
         max_seq_len=100,
         max_batch_size=8,
         max_num_tokens=100,
@@ -153,7 +154,7 @@ async def _serving() -> None:
     llm = _FakeLlm([])
     llm.args = _args()
     llm.llm_id = "test-engine"
-    llm._check_health = lambda: True
+    llm.check_health = lambda: True
     reads = []
 
     def get_stats(timeout):
