@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.attention.kernels.blackwell.dspark.generation_prepare import (
+    dspark_accept_prepare,
     dspark_capture_mean,
     dspark_draft_block_inputs,
     dspark_next_new_tokens,
@@ -102,6 +103,153 @@ def test_next_new_tokens_matches_eager_path():
         )
         got = dspark_next_new_tokens(accepted, draft, batch_indices, num_accepted)
         assert got.dtype == want.dtype and torch.equal(got, want)
+
+
+def test_accept_prepare_keeps_bonus_after_64_requests() -> None:
+    gens, hops, eos = 65, 5, 2
+    rows = gens * (hops + 1)
+    target = torch.arange(4, rows + 4, dtype=torch.int32, device="cuda").view(gens, hops + 1)
+    draft = target[:, :hops].contiguous()
+    # The last request rejects a draft EOS and accepts the target bonus at position 1.
+    draft[-1, 1] = eos
+    target[-1, 2] = eos
+    positions = torch.arange(rows, device="cuda")
+    slots = torch.arange(gens, device="cuda")
+    ctx_len = torch.zeros(gens + 1, dtype=torch.int64, device="cuda")
+    valid_len = torch.zeros_like(ctx_len)
+    initialized = torch.zeros(gens + 1, dtype=torch.bool, device="cuda")
+    accepted, counts, bonus, main_rows, *_ = dspark_accept_prepare(
+        target.flatten(),
+        draft,
+        positions,
+        slots,
+        ctx_len,
+        valid_len,
+        initialized,
+        gen_start=0,
+        num_rows=rows,
+        scratch_slot=gens,
+        window=128,
+        position_cap=None,
+    )
+    assert torch.equal(accepted, target)
+    assert counts.tolist() == [hops + 1] * (gens - 1) + [2]
+    want_rows = positions[hops :: hops + 1].clone()
+    want_rows[-1] -= hops - 1
+    assert torch.equal(main_rows, want_rows)
+    assert torch.equal(bonus, target.flatten()[want_rows].long())
+    assert not torch.any(bonus == eos)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="requires one SM103 GPU",
+)
+@pytest.mark.skipif(
+    not hasattr(torch.ops.trtllm, "dspark_markov_chain_sm103"),
+    reason="requires the native SM103 Markov operator",
+)
+@torch.inference_mode()
+def test_markov_next_replay_advances_acceptance_rng() -> None:
+    from tensorrt_llm import SamplingParams
+    from tensorrt_llm._torch.pyexecutor.llm_request import (
+        LlmRequest,
+        LlmRequestState,
+        SamplingConfig,
+    )
+    from tensorrt_llm._torch.speculative.dspark_markov_chain import try_markov_chain_sm103
+    from tensorrt_llm._torch.speculative.spec_sampler_base import (
+        SampleStateSpec,
+        SampleStateTensorsSpec,
+        SpecSampler,
+    )
+
+    hops, vocab, eos = 2, 4096, 2
+    base = torch.zeros((1, hops, vocab), dtype=torch.bfloat16, device="cuda")
+    weights = torch.zeros((vocab, 256), dtype=torch.bfloat16, device="cuda")
+    target = torch.tensor([eos, 5, 6], device="cuda")
+    worker = _StubWorker(target, force=0.5)
+    eager = _StubWorker(target, force=0.5)
+    spec = SimpleNamespace(
+        runtime_draft_len=hops,
+        draft_tokens=target[:hops],
+        is_ragged_verify=False,
+        is_cuda_graph=False,
+        use_rejection_sampling=False,
+        is_all_greedy_sample=False,
+    )
+    attn = SimpleNamespace(num_seqs=1, num_contexts=0, num_ctx_tokens=0)
+    logits = torch.empty((hops + 1, 1), device="cuda")
+    worker._win = 16
+    worker._position_cap = None
+    worker._scratch_slot = 1
+    worker._batch_to_slot = torch.zeros(1, dtype=torch.int64, device="cuda")
+    worker._ctx_len = torch.zeros(2, dtype=torch.int64, device="cuda")
+    worker._valid_len = torch.zeros_like(worker._ctx_len)
+    worker._position_initialized = torch.zeros(2, dtype=torch.bool, device="cuda")
+    positions = torch.arange(hops + 1, device="cuda")
+
+    def step() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        accepted, counts, bonus, *_ = worker._fused_accept(
+            logits, attn, spec, prepare=(positions, hops + 1)
+        )
+        result = try_markov_chain_sm103(base, weights, weights, bonus, next_tokens=True)
+        assert result is not None and result[1] is not None
+        return accepted, counts, result[1]
+
+    expected_counts = [
+        eager.sample_and_accept_draft_tokens(logits, attn, spec)[1].item() for _ in range(8)
+    ]
+    assert set(expected_counts) == {1, 2}
+
+    # Compile the forced branch eagerly, then emulate a graph-eligible verify step.
+    step()
+    spec.is_cuda_graph = True
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        accepted, counts, next_inputs = step()
+    counter = worker._force_accept_rng_counter
+    assert counter is not None
+    counter.zero_()
+    eos_state = None
+    for replay, want_count in enumerate(expected_counts, start=1):
+        graph.replay()
+        assert counter.item() == replay
+        assert counts.item() == want_count
+        assert next_inputs.tolist() == [[target[want_count - 1].item(), 0, 0]]
+        if want_count == 2 and eos_state is None:
+            eos_state = SampleStateTensorsSpec(
+                new_tokens=accepted.cpu().view(hops + 1, 1, 1),
+                new_tokens_lens=counts.cpu(),
+                next_draft_tokens=next_inputs[:, 1:].cpu(),
+            )
+
+    assert eos_state is not None
+    request = LlmRequest(
+        request_id=0,
+        seq_slot=0,
+        max_new_tokens=8,
+        input_tokens=[7],
+        sampling_config=SamplingConfig(SamplingParams()._get_sampling_config()),
+        is_streaming=False,
+        end_id=eos,
+    )
+    request.state = LlmRequestState.GENERATION_IN_PROGRESS
+    sampler = SpecSampler.__new__(SpecSampler)
+    sampler.max_seq_len = 16
+    sampler.draft_len = hops
+    sampler.max_accepted_path_len = hops + 1
+    sampler.update_requests(
+        SampleStateSpec(
+            requests=[request],
+            device=eos_state,
+            host=eos_state,
+            sampler_event=SimpleNamespace(synchronize=lambda: None),
+            runtime_draft_len=hops,
+        )
+    )
+    assert request.get_tokens(0) == [7, eos]
+    assert request.state == LlmRequestState.GENERATION_COMPLETE
 
 
 def test_draft_block_inputs_match_eager_path():

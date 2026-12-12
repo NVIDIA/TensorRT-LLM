@@ -223,6 +223,124 @@ def _fabric_supported() -> bool:
 
 _SM107 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7)
 _TP_SIZE = 8 if _SM107 else 4
+_HAS_SM103_MARKOV_OP = hasattr(torch.ops.trtllm, "dspark_markov_chain_sm103")
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="requires one SM103 GPU",
+)
+@pytest.mark.skipif(not _HAS_SM103_MARKOV_OP, reason="requires the native SM103 Markov operator")
+@pytest.mark.parametrize("vocab,hops", [(4104, 2), (131072, 8)])
+@torch.inference_mode()
+def test_sm103_markov_hop_replay(vocab: int, hops: int) -> None:
+    from tensorrt_llm._torch.attention.kernels.blackwell.dspark import tp_argmax
+    from tensorrt_llm._torch.speculative.dspark_markov_chain import try_markov_chain_sm103
+
+    gen = torch.Generator(device="cuda").manual_seed(143)
+    options = dict(device="cuda", dtype=torch.bfloat16, generator=gen)
+    base = torch.randn(1, hops, vocab, **options)
+    w1 = torch.randn(vocab, RANK_DIM, **options)
+    w2 = torch.randn(vocab, RANK_DIM, **options)
+    bonus = torch.tensor([vocab - 1], device="cuda")
+    parts = (vocab + tp_argmax.WORDS_PER_PART - 1) // tp_argmax.WORDS_PER_PART
+
+    def reference() -> torch.Tensor:
+        latent = torch.empty((1, RANK_DIM), dtype=torch.bfloat16, device="cuda")
+        tp_argmax.masked_embedding(bonus, w1, latent)
+        tokens = []
+        for step in range(hops):
+            bias = torch.nn.functional.linear(latent, w2)
+            packet = torch.empty((1, parts, 2), dtype=torch.float32, device="cuda")
+            tp_argmax.local_candidates(base[:, step], bias, 0, vocab, packet)
+            token = torch.empty((1,), dtype=torch.int64, device="cuda")
+            tp_argmax.global_argmax(
+                packet, token, vocab, embedding_weight=w1, embedding_output=latent
+            )
+            tokens.append(token)
+        return torch.stack(tokens, dim=1)
+
+    output = try_markov_chain_sm103(base, w2, w1, bonus)
+    assert output is not None
+    assert torch.equal(output[0], reference()) and output[1] is None
+    assert (
+        try_markov_chain_sm103(base[:, :, :4088].contiguous(), w2[:4088], w1[:4088], bonus) is None
+    )
+    assert try_markov_chain_sm103(base.expand(2, -1, -1), w2, w1, bonus.expand(2)) is None
+    if vocab == 131072:
+        larger_base = torch.empty((1, hops, vocab + 8), dtype=base.dtype, device=base.device)
+        larger_weights = torch.empty((vocab + 8, RANK_DIM), dtype=w1.dtype, device=w1.device)
+        assert try_markov_chain_sm103(larger_base, larger_weights, larger_weights, bonus) is None
+
+    graphs = []
+    for _ in range(2):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = try_markov_chain_sm103(base, w2, w1, bonus, next_tokens=True)
+        assert output is not None
+        graphs.append((graph, output))
+
+    for step in range(32):
+        base.normal_(generator=gen)
+        if step % 4 == 0:
+            bonus.fill_(-1)
+            base[:, 0].fill_(-float("inf"))
+            base[:, 0, 7], base[:, 0, -1] = -0.0, 0.0
+        elif step % 4 == 1:
+            bonus.fill_(vocab)
+            base[:, 0, [9, vocab - 1]] = float("nan")
+        elif step % 4 == 2:
+            bonus.fill_(-1)
+            base[:, 0].zero_()
+            base[:, 0, -1] = torch.finfo(torch.bfloat16).tiny / 128
+        else:
+            bonus.fill_(step)
+        graph, (tokens, next_inputs) = graphs[step % 2]
+        graph.replay()
+        want = reference()
+        if step % 4 == 2:
+            assert want[0, 0].item() == vocab - 1
+        assert torch.equal(tokens, want)
+        assert next_inputs is not None and next_inputs.dtype == torch.int32
+        assert torch.equal(next_inputs, torch.cat((bonus.view(1, 1), want), dim=1).int())
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="requires one SM103 GPU",
+)
+@torch.inference_mode()
+def test_sm103_markov_hop_compact_proposal() -> None:
+    from tensorrt_llm._torch.models.modeling_dspark import CompactTPArgmax, VanillaMarkov
+    from tensorrt_llm._torch.modules.embedding import LMHead
+
+    vocab, hidden, hops = 4096, 16, 2
+    head = LMHead(vocab, hidden, dtype=torch.bfloat16).cuda()
+    markov = VanillaMarkov(vocab_size=vocab, markov_rank=RANK_DIM).cuda()
+    for parameter in (*head.parameters(), *markov.parameters()):
+        parameter.zero_()
+    states = torch.zeros(1, hops + 1, hidden, dtype=torch.bfloat16, device="cuda")
+    head.weight[17, 0] = 1.0
+    states[..., 0] = 1.0
+    bonus = torch.tensor([15], device="cuda")
+    state = CompactTPArgmax()
+    for inputs in (states[:, :hops], states):
+        tokens = state.try_propose(
+            head,
+            markov,
+            inputs,
+            bonus,
+            block_size=hops,
+            temperature=0.0,
+            return_logits=False,
+            next_tokens=True,
+        )
+        assert tokens is not None and tokens.tolist() == [[17, 17]]
+        if _HAS_SM103_MARKOV_OP and inputs.shape[1] == hops:
+            assert state.next_new_tokens is not None
+            assert state.next_new_tokens.tolist() == [[15, 17, 17]]
+        else:
+            assert state.next_new_tokens is None
 
 
 def test_markov_exchange_uses_only_nonempty_vocabulary_slices(

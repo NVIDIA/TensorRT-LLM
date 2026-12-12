@@ -31,6 +31,8 @@ from ..cute_dsl_utils import graph_safe_from_dlpack
 # The exchange's entries hold an 18-bit vocabulary id (the vocabulary size marks "no
 # candidate").
 _MAX_VOCAB = (1 << 18) - 1
+_SM103_MIN_VOCAB = 4096
+_SM103_MAX_VOCAB = 131072
 MAX_ROWS = 8
 MAX_POSITIONS = 8
 # One launch writes one 16-byte candidate per (position, row, source rank, CTA) into every rank's
@@ -278,6 +280,43 @@ def markov_chain_supported(
         and block * batch * workspace.nranks * num_ctas * _SLOT_VECTOR_BYTES <= workspace.slot_bytes
         and w1.shape[0] <= _MAX_VOCAB
     )
+
+
+def try_markov_chain_sm103(
+    base: torch.Tensor,
+    w2: torch.Tensor,
+    w1: torch.Tensor,
+    bonus: torch.Tensor,
+    next_tokens: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+    """Propose batch-one tokens over the full vocabulary on SM103, when supported.
+
+    Base logits are BF16 [1, K, vocab], BF16 weights are both [vocab, 256],
+    and the anchor is int64 [1]. Optional next inputs are int32 [1, K + 1].
+    """
+    if base.ndim != 3 or not base.is_cuda:
+        return None
+    batch, block, vocab = base.shape
+    if (
+        batch != 1
+        or not 1 < block <= MAX_POSITIONS
+        or not _SM103_MIN_VOCAB <= vocab <= _SM103_MAX_VOCAB
+        or vocab % 8 != 0
+        or base.dtype != torch.bfloat16
+        or base.data_ptr() % 16 != 0
+        or w1.shape != (vocab, 256)
+        or w2.shape != w1.shape
+        or w1.dtype != base.dtype
+        or w2.dtype != base.dtype
+        or bonus.shape != (1,)
+        or bonus.dtype != torch.int64
+        or any(t.device != base.device or not t.is_contiguous() for t in (base, w1, w2, bonus))
+        or torch.is_autocast_enabled("cuda")
+        or torch.cuda.get_device_capability(base.device) != (10, 3)
+        or not hasattr(torch.ops.trtllm, "dspark_markov_chain_sm103")
+    ):
+        return None
+    return torch.ops.trtllm.dspark_markov_chain_sm103(base, w2, w1, bonus, next_tokens)
 
 
 def markov_chain_fused(

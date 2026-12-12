@@ -536,6 +536,17 @@ use the checkpoint's MXFP8 attention and capture projections. Set `bf16` to
 disable these attention-DP MXFP8 projections. The sharded attention-TP fast
 path uses the attention modules' native FP8 weights separately.
 
+### DSpark Markov chain on GB300
+
+DeepSeek-V4.1 uses the native SM103 Markov hop for eligible batch-one greedy
+drafts with a local full-vocabulary head, 2–8 draft positions, and 4096 to
+131072 vocabulary entries. It uses the existing BF16 Markov projection and FP32 score
+addition. Each hop also writes the embedding for the following hop. When the
+worker requests next-step inputs, the chain writes the bonus and draft tokens
+in the same order as the standard preparation path. Other shapes,
+vocabulary-sharded heads, and builds that enable `FAST_MATH` use their
+existing paths.
+
 ### DSpark stage-0 token table
 
 Set `TRTLLM_DSPARK_STAGE0_TABLE=1` to enable the optional DeepSeek-V4.1 stage-0
