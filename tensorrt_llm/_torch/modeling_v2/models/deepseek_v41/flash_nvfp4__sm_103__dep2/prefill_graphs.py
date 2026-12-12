@@ -32,6 +32,7 @@ from typing import Callable, Optional, Sequence, Tuple
 import torch
 
 from tensorrt_llm._torch.autotuner import AutoTuner
+from tensorrt_llm._torch.configs.deepseek_v41 import decoder_pass_buckets
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
     BreakableCUDAGraph,
     BreakableCUDAGraphCapture,
@@ -55,15 +56,6 @@ def forks_in_capture() -> bool:
     """Whether the pass graph being captured keeps the eager side-stream forks (the shared expert beside the routed
     experts) as a fork and join inside the graph: the encoder pass, as stock's `eager_forks_in_capture`."""
     return getattr(_capture, "forks", False)
-
-
-def decoder_pass_buckets(window: int, max_rows: int) -> Tuple[int, ...]:
-    """Multiples of the replay window at most 1.5x apart, up to `max_rows` (stock's `decoder_pass_buckets`)."""
-    buckets, units = [], 1
-    while units * window < max_rows:
-        buckets.append(units * window)
-        units = units + 1 if units < 4 else units * 3 // 2
-    return (*buckets, max_rows)
 
 
 @dataclass

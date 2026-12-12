@@ -62,6 +62,7 @@ __all__ = [
     "DeepseekV41VisionConfig",
     "assert_weight_layout",
     "build_layer_descriptors",
+    "decoder_pass_buckets",
     "derive_block",
     "engram_table_is_mxfp4",
     "layout_for_role",
@@ -534,6 +535,25 @@ def bounded_replay_tokens(required_window: int) -> int:
             f"{required_window}"
         )
     return tokens
+
+
+def decoder_pass_buckets(window: int, max_rows: int) -> tuple[int, ...]:
+    """Return window-aligned decoder graph buckets and the exact row limit.
+
+    Small batches step by one window and midsize batches by two to limit
+    padding. Large batches use progressively wider gaps to limit captures.
+    """
+    if window <= 0:
+        raise ValueError("The decoder replay window must be positive")
+    limit = (max_rows - 1) // window
+    # Keep the coarse grid's exact fits at 28 and 42 windows to avoid extra replay work.
+    small_and_medium = (*range(1, 10), *range(11, 27, 2), 28, 29, 31, 33, 36, 42)
+    buckets = [units * window for units in small_and_medium if units <= limit]
+    units = 44
+    while units <= limit:
+        buckets.append(units * window)
+        units += (units + 5) // 6
+    return (*buckets, max_rows)
 
 
 def encoder_replay_enabled(
