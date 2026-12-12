@@ -454,3 +454,19 @@ def test_allocation_fence_is_the_cache_managers(manager):
     manager.build_scheduler_output(ScheduledRequests(), None)
     manager.handle_metadata()
     assert manager.worker.get_allocation_fence() is None
+
+
+def test_page_index_lookup_is_the_cache_managers(manager):
+    def page_indices_by_layer_group(request_id):
+        return [[request_id, 7]]
+
+    cache_manager = SimpleNamespace(page_indices_by_layer_group=page_indices_by_layer_group)
+    manager.build_scheduler_output(ScheduledRequests(), cache_manager)
+    assert manager.worker.get_page_index_lookup() is None
+    manager.handle_metadata()
+    assert manager.worker.get_page_index_lookup()(3) == [[3, 7]]
+
+    # A manager that offers no lookup leaves the worker none to resolve with.
+    manager.build_scheduler_output(ScheduledRequests(), None)
+    manager.handle_metadata()
+    assert manager.worker.get_page_index_lookup() is None

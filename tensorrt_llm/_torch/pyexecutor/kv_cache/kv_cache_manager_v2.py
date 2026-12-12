@@ -8961,7 +8961,16 @@ class KVCacheManagerV2(BaseResourceManager):
         slot for a block the window has passed, and the sibling KV transfer path
         drops the same range before sending.
         """
-        kv_cache = self.kv_cache_map.get(request.py_request_id)
+        return self.page_indices_by_layer_group(request.py_request_id)
+
+    def page_indices_by_layer_group(self, request_id: int) -> List[List[int]]:
+        """``get_page_indices_by_layer_group`` by request id.
+
+        For callers that hold only an id, such as a KV connector worker on a rank
+        that receives its work list from rank 0. They must look the indices up
+        when they use them: a KV pool rebalance moves pages and rewrites indices.
+        """
+        kv_cache = self.kv_cache_map.get(request_id)
         if kv_cache is None:
             return [[] for _ in range(len(self._layer_ids_by_group))]
         history_length = kv_cache.history_length
