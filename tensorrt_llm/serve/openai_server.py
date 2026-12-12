@@ -3873,6 +3873,8 @@ class OpenAIServer(_VideoRoutesMixin):
                 gather_generation_logits,
                 backend=self.generator.args.backend,
                 external_engine=self._is_external_grpc_engine(),
+                encoder_decoder=getattr(self.model_config, "is_encoder_decoder",
+                                        False) is True,
                 sampled_token_logprobs_only=self._one_model_spec_dec_enabled())
             add_thinking_budget_logits_processor(
                 sampling_params,

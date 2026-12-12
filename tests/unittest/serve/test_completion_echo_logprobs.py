@@ -25,7 +25,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from test_common.serve.app_factory import AggConfig
+from test_common.serve.app_factory import AggConfig, ServeTestEnv
 from test_common.serve.fakes import ScriptedOutput, ScriptedStep
 
 from tensorrt_llm.llmapi.engine_client.result import Logprob
@@ -50,6 +50,9 @@ _TEXT = {
     13: " cloud",
     20: " blue",
     21: " green",
+    # Byte tokens: both decode to U+FFFD.
+    30: "\ufffd",
+    31: "\ufffd",
 }
 
 # "<s>The sky is", as the model sees it.
@@ -115,6 +118,9 @@ def test_echo_with_logprobs_requests_prompt_logprobs(echo, logprobs, prompt_logp
         ("context_only", None),
         ("generation_only", None),
         ("context_and_generation", 1),
+        # The engine accepts the request type in any case.
+        ("CONTEXT_ONLY", None),
+        ("Generation_Only", None),
     ],
 )
 def test_echo_with_logprobs_skips_prompt_logprobs_on_disaggregated_workers(
@@ -144,6 +150,53 @@ def test_echo_with_logprobs_skips_prompt_logprobs_on_an_external_engine():
     assert params.logprobs == 1
     assert params.prompt_logprobs is None
     assert warning_once.call_count == 1
+
+
+def test_echo_with_logprobs_is_rejected_on_an_encoder_decoder_model():
+    # An encoder-decoder model (BART, T5) feeds the prompt to its encoder, which scores no prompt
+    # tokens; a response without their logprobs would give a scoring client a log-likelihood of 0.
+    request = CompletionRequest(model="m", prompt="The sky is", echo=True, logprobs=1)
+    with pytest.raises(ValueError, match="encoder-decoder"):
+        request.to_sampling_params(backend="pytorch", encoder_decoder=True)
+
+
+@pytest.mark.parametrize(
+    "fields, external_engine",
+    [
+        ({"echo": True}, False),
+        ({"logprobs": 1}, False),
+        # These skip prompt logprobs before the encoder-decoder check.
+        (
+            {
+                "echo": True,
+                "logprobs": 1,
+                "disaggregated_params": DisaggregatedParams(request_type="generation_only"),
+            },
+            False,
+        ),
+        ({"echo": True, "logprobs": 1}, True),
+    ],
+)
+def test_encoder_decoder_models_serve_requests_without_prompt_logprobs(fields, external_engine):
+    request = CompletionRequest(model="m", prompt="The sky is", **fields)
+    params = request.to_sampling_params(
+        backend="pytorch", external_engine=external_engine, encoder_decoder=True
+    )
+    assert params.prompt_logprobs is None
+
+
+@pytest.mark.parametrize("higher_first", [True, False])
+def test_tokens_that_decode_to_the_same_text_keep_the_highest_logprob(higher_first: bool) -> None:
+    # Byte tokens decode to U+FFFD, and SentencePiece tokens can differ only by a dropped
+    # leading space. An echoed prompt token comes last among its position's candidates, so a
+    # lower-ranked token sharing the top token's text must not replace its value: lm-eval
+    # would then count the prompt token as greedy.
+    candidates = [(30, Logprob(logprob=-0.5, rank=1)), (11, Logprob(logprob=-1.0, rank=2))]
+    actual = (31, Logprob(logprob=-3.0, rank=7))
+    entry = dict(candidates + [actual] if higher_first else [actual] + candidates)
+    result = create_completion_logprobs([31], _Tokenizer(), [entry])
+    assert result.token_logprobs == [-3.0]
+    assert result.top_logprobs == [{"\ufffd": -0.5, " sky": -1.0}]
 
 
 def test_echoed_requests_note_the_internal_context_logits_once():
@@ -514,6 +567,31 @@ def test_the_completion_route_gives_postprocessing_the_prompt_ids(serve_env):
     assert logprobs["tokens"] == ["hello", "hi", "ok"]
     assert logprobs["token_logprobs"] == [None, -1.0, -0.25]
     assert logprobs["text_offset"] == [0, 5, 7]
+
+
+@pytest.mark.threadleak(enabled=False)
+def test_the_completion_route_rejects_echo_logprobs_on_an_encoder_decoder_model(
+    serve_env: ServeTestEnv,
+) -> None:
+    # The route reads the model's config, and the request fails before it reaches the engine.
+    server = serve_env.build_openai_server(AggConfig())
+    server.model_config = SimpleNamespace(is_encoder_decoder=True)
+    client = serve_env.client(server.app)
+
+    response = client.post(
+        "/v1/completions",
+        json={
+            "model": "fake-model",
+            "prompt": "hello hi",
+            "echo": True,
+            "logprobs": 1,
+            "max_tokens": 1,
+        },
+    )
+
+    assert response.status_code == 400, response.text
+    assert "encoder-decoder" in response.text
+    assert server.generator.generate_calls == []
 
 
 @pytest.mark.threadleak(enabled=False)

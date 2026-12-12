@@ -939,11 +939,15 @@ def create_completion_logprobs(token_ids: List[int],
     for token_id, logprob in zip(token_ids, logprobs):
         if isinstance(logprob, dict):
             token_logprobs.append(max(logprob[token_id].logprob, -9999.0))
-            top_logprobs_list.append({
-                tokenizer.decode(tid):
-                max(lp.logprob, -9999.0)
-                for tid, lp in logprob.items()
-            })
+            # Different tokens can decode to the same text (byte tokens, a
+            # dropped leading space); keep the highest logprob for each text,
+            # so a lower-ranked token never replaces a higher one.
+            top_logprobs: dict[str, float] = {}
+            for tid, lp in logprob.items():
+                text = tokenizer.decode(tid)
+                value = max(lp.logprob, -9999.0)
+                top_logprobs[text] = max(top_logprobs.get(text, value), value)
+            top_logprobs_list.append(top_logprobs)
         else:
             token_logprobs.append(max(logprob, -9999.0))
 
@@ -1089,9 +1093,10 @@ def completion_stream_post_processor(rsp: DetokenizedGenerationResultBase,
                 offset = _token_text_length(prompt_logprobs)
             else:
                 # Offsets run on over the token strings already reported, as
-                # in the non-streamed response. The detokenized text can be
-                # shorter: it leaves out skipped special tokens and the bytes
-                # of an unfinished character.
+                # in the non-streamed response, so they can differ from
+                # positions in the detokenized text either way: skipped special
+                # tokens, characters split across tokens, and leading spaces a
+                # single-token decode drops.
                 offset = args.logprob_text_offsets.get(
                     i, _echoed_text_length(args))
             choice.logprobs = create_completion_logprobs(

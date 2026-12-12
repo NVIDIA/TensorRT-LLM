@@ -916,7 +916,28 @@ class CompletionRequest(OpenAIBaseModel):
             gather_generation_logits: bool = False,
             backend: Optional[str] = None,
             external_engine: bool = False,
+            encoder_decoder: bool = False,
             sampled_token_logprobs_only: bool = False) -> SamplingParams:
+        """Build the engine's sampling parameters for this completion request.
+
+        Args:
+            vocab_size: The model's vocabulary size, which ``logit_bias`` needs.
+            gather_generation_logits: Whether the engine gathers generation
+                logits; off the PyTorch backend, ``logprobs`` needs it, and a
+                value above 1 is rejected without it.
+            backend: The engine's backend; ``"pytorch"`` returns logprobs and,
+                for an echoed prompt, prompt logprobs.
+            external_engine: Whether the generator is an external engine; an
+                echoed prompt then gets no prompt logprobs.
+            encoder_decoder: Whether the model is an encoder-decoder (BART, T5),
+                whose prompt feeds the encoder; echo with logprobs is then
+                rejected, unless a disaggregated worker or an external engine
+                already skips prompt logprobs.
+            sampled_token_logprobs_only: Whether the engine scores only the
+                sampled token (one-model speculative decoding); ``logprobs=1``
+                without beam search then asks for that logprob alone, in the
+                simple format.
+        """
         sampling_logprobs = None
         if self.logprobs:
             if backend == "pytorch" or gather_generation_logits:
@@ -941,8 +962,9 @@ class CompletionRequest(OpenAIBaseModel):
         # prefill, and a context-only worker's logprobs are dropped when its
         # response is handed to the generation worker, so computing them would
         # only cost it its KV cache reuse.
+        # The engine accepts the request type in any case (DisaggregatedParams).
         is_disagg_worker = (self.disaggregated_params is not None
-                            and self.disaggregated_params.request_type
+                            and self.disaggregated_params.request_type.lower()
                             in ("context_only", "generation_only"))
         if echo_prompt_logprobs and is_disagg_worker:
             logger.warning_once(
@@ -961,6 +983,14 @@ class CompletionRequest(OpenAIBaseModel):
                 "returned.",
                 key="completion_echo_prompt_logprobs_external_engine")
             echo_prompt_logprobs = False
+        # An encoder-decoder model (BART, T5) feeds the prompt to its encoder,
+        # which scores no prompt tokens. A response without them would leave a
+        # scoring client summing logprobs that are not there, so refuse it.
+        if echo_prompt_logprobs and encoder_decoder:
+            raise ValueError(
+                "echo with logprobs is not supported for encoder-decoder "
+                "models: their prompt feeds the encoder, which scores no "
+                "prompt tokens")
         sampling_params = SamplingParams(
             best_of=self.best_of,
             frequency_penalty=self.frequency_penalty,

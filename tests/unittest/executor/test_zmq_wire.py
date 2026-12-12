@@ -163,6 +163,7 @@ class _MockSamplingParams:
     logprobs: Optional[int] = None
     logprob_rank: Optional[bool] = None
     prompt_logprobs: Optional[int] = None
+    exclude_input_from_output: bool = True
     return_context_logits: bool = False
     return_generation_logits: bool = False
     return_encoder_output: bool = False
@@ -6041,6 +6042,64 @@ def test_non_streaming_n2_prompt_logprobs_uses_per_sequence_first_token(
         assert math.isclose(decs_s[0].result.prompt_logprobs["entries"][-1], -0.3, rel_tol=1e-5)
         assert decs_s[1].result.prompt_logprobs["ids"] == [99, 100]
         assert math.isclose(decs_s[1].result.prompt_logprobs["entries"][-1], -2.7, rel_tol=1e-5)
+    finally:
+        worker_bridge.reset_worker_wire_state()
+
+
+def test_non_streaming_prompt_logprobs_skip_a_prompt_in_the_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With exclude_input_from_output=False, the last prompt entry scores the token after the prompt."""
+    from tensorrt_llm.executor import base_worker
+    from tensorrt_llm.executor.logprobs import Logprob
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client.result import LogProbsResult, ResponseWrapper
+
+    key = os.urandom(32)
+    monkeypatch.setattr(worker_bridge, "_PUBLISH_HELPERS", None)
+    monkeypatch.setattr(base_worker, "_maybe_wrap_response", lambda _w, r: r)
+
+    # The output repeats the prompt [5, 99] before the generated token 42, which the last
+    # entry ranks 7th, below the prompt's first token 5.
+    cap_q = _CapQueue(key)
+    cid = 962
+    gen_res = types.SimpleNamespace(
+        _streaming=False,
+        sampling_params=_MockSamplingParams(exclude_input_from_output=False),
+        _generation_request=types.SimpleNamespace(prompt_token_ids=[5, 99]),
+    )
+    worker = _fake_worker(result_queue=cap_q, _results={cid: gen_res})
+    plp = [
+        {99: Logprob(-1.2, 4), 5: Logprob(-0.1, 1)},
+        {5: Logprob(-0.1, 1), 6: Logprob(-0.5, 2), 42: Logprob(-3.0, 7)},
+    ]
+
+    worker_bridge.reset_worker_wire_state()
+    try:
+        rsp = ResponseWrapper(
+            ZmqStepResponse(
+                client_id=cid,
+                request_id=cid,
+                result=ZmqStepResult(
+                    sequence_index=0,
+                    is_final=True,
+                    is_request_done=True,
+                    output_token_ids=[[5, 99, 42]],
+                    finish_reasons=[ZmqFinishReason.END_ID],
+                ),
+            ),
+            LogProbsResult(prompt=plp),
+            None,
+        )
+        assert worker_bridge.worker_publish_responses(worker, [rsp], mode="auto") is True
+
+        _, _, payload = unpack_raw_frame(cap_q.sent[-1], key)
+        dec = decode_step_frame(pb.session_pb2.ServerMessage.FromString(payload))[0]
+        assert dec.result is not None and dec.result.prompt_logprobs is not None
+        assert dec.result.prompt_logprobs["ids"] == [99, 42]
+        last = dec.result.prompt_logprobs["entries"][-1]
+        assert last[42].rank == 7 and math.isclose(last[42].logprob, -3.0, rel_tol=1e-5)
+        assert last[5].rank == 1 and last[6].rank == 2
     finally:
         worker_bridge.reset_worker_wire_state()
 

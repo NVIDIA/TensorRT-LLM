@@ -1011,10 +1011,10 @@ class GenerationResultBase:
             if output.prompt_logprobs and prompt_token_ids:
                 try:
                     prompt_lps = []
-                    for i, entry in enumerate(output.prompt_logprobs):
-                        if i >= len(prompt_token_ids):
-                            break
-                        token_id = prompt_token_ids[i]
+                    # Entry i scores prompt token i + 1; an entry past the
+                    # prompt scores the first generated token, so it is left out.
+                    for entry, token_id in zip(output.prompt_logprobs,
+                                               prompt_token_ids[1:]):
                         if isinstance(entry, dict):
                             if token_id in entry:
                                 lp_obj = entry[token_id]

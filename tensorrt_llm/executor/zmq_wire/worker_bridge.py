@@ -2070,8 +2070,14 @@ def worker_publish_responses(
                         if inspected_res is None:
                             inspected_res = _inspect_result_no_mutate(inner_res)
                         out_toks = getattr(inspected_res, "output_token_ids", None)
-                        if out_toks and out_toks[0]:
-                            first_gen_token_by_client[(cid, seq_idx)] = int(out_toks[0][0])
+                        first = out_toks[0] if out_toks else []
+                        sampling_params = getattr(gen_res, "sampling_params", None)
+                        if not getattr(sampling_params, "exclude_input_from_output", True):
+                            # The output then starts with the prompt, as in
+                            # _compute_pytorch_prompt_logprobs.
+                            first = first[len(prompt_token_ids_by_client.get(cid, ())) :]
+                        if first:
+                            first_gen_token_by_client[(cid, seq_idx)] = int(first[0])
                 if is_streaming:
                     batch_prompt_lp_sent.add((cid, seq_idx))
                     prompt_lp_sent_by_lane.setdefault(fid, []).append((cid, seq_idx))

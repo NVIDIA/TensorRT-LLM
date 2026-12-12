@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 import pickle
 
 import numpy as np
@@ -108,6 +110,40 @@ def test_record_stats_counts_prompt_tokens(prompt_logprobs):
         # Prompt logprobs need the ids themselves, so here the list is built.
         assert MetricNames.PREFILL_PERPLEXITY in result.metrics_dict
         assert req.__dict__["_prompt_token_ids"] is not None
+
+
+@pytest.mark.parametrize("simple", [False, True])
+def test_prefill_perplexity_pairs_each_prompt_logprob_with_the_token_it_scores(
+    simple: bool,
+) -> None:
+    import math
+
+    from tensorrt_llm.llmapi.engine_client.result import CompletionOutput, GenerationResult, Logprob
+    from tensorrt_llm.metrics import MetricNames, RequestEventTiming
+
+    # Entry i scores prompt token i + 1; the last entry scores the first generated token.
+    if simple:
+        prompt_logprobs = [-1.0, -2.0, -4.0]
+    else:
+        prompt_logprobs = [
+            {30: Logprob(logprob=-0.5, rank=1), 11: Logprob(logprob=-1.0, rank=2)},
+            {12: Logprob(logprob=-2.0, rank=1)},
+            {5: Logprob(logprob=-4.0, rank=1)},
+        ]
+    req = GenerationRequest(
+        prompt_token_ids=[10, 11, 12], sampling_params=SamplingParams(max_tokens=4)
+    )
+    result = GenerationResult(req)
+    output = CompletionOutput(
+        index=0, token_ids=[5], finish_reason="stop", prompt_logprobs=prompt_logprobs
+    )
+    stats = {
+        RequestEventTiming.ARRIVAL_TIME: 1.0,
+        RequestEventTiming.FIRST_TOKEN_TIME: 1.5,
+        RequestEventTiming.LAST_TOKEN_TIME: 2.0,
+    }
+    result.record_stats(output, stats)
+    assert result.metrics_dict[MetricNames.PREFILL_PERPLEXITY] == pytest.approx(math.exp(1.5))
 
 
 def test_do_tracing_reports_prompt_tokens_without_building_the_list(monkeypatch):
