@@ -40,11 +40,13 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal, NoReturn, Optional
+from typing import BinaryIO, Literal, NoReturn, Optional
 
 import click
 
@@ -71,6 +73,7 @@ COVERAGE_BRANCH = "main"
 GITHUB_TOKEN_ENV = "GITHUB_API_TOKEN"
 # Authoritative source of the main-branch revisions represented by coverage DBs.
 COVERAGE_GIT_REPO = "https://github.com/NVIDIA/TensorRT-LLM.git"
+COVERAGE_GIT_REPO_ENV = "CBTS_COVERAGE_GIT_REPO"
 
 _GITHUB_COMPARE = "https://api.github.com/repos/NVIDIA/TensorRT-LLM/compare"
 _JENKINS_BASE = "https://prod.blsm.nvidia.com/sw-tensorrt-top-1/job/LLM/job/main/job/L0_PostMerge"
@@ -366,6 +369,7 @@ def resolve_pin(
             "status": "ready",
             "build": pin["coverage_db_build"],
             "commit": pin["coverage_db_commit"],
+            "base_commit": pr_base_commit,
             "pin_upload_required": False,
         }
 
@@ -400,6 +404,7 @@ def resolve_pin(
         "status": "ready",
         "build": build,
         "commit": commit,
+        "base_commit": pr_base_commit,
         "pin_upload_required": True,
         "pin_path": pin_path,
         "pin_target": target,
@@ -470,29 +475,92 @@ def drift(db_commit: str, base_commit: str) -> tuple[Optional[int], str]:
         return None, "unknown"
 
 
+def _git_stderr_tail(stderr: Optional[bytes]) -> str:
+    """Return bounded Git diagnostics without credentials or query strings in URLs."""
+    detail = (stderr or b"").decode("utf-8", "replace")
+    detail = re.sub(r"https?://[^\s\"'<>]+", "<redacted-url>", detail)
+    return detail[-2048:].strip()
+
+
 def _run_git(
     args: list[str],
     *,
     cwd: Path,
-    input_data: Optional[bytes] = None,
+    stdin: Optional[BinaryIO] = None,
     env: Optional[dict[str, str]] = None,
     timeout: int = _GIT_TIMEOUT,
 ) -> Optional[subprocess.CompletedProcess[bytes]]:
     try:
-        return subprocess.run(
+        result = subprocess.run(
             ["git", *args],
             cwd=cwd,
-            input=input_data,
+            stdin=stdin,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
             check=False,
             timeout=timeout,
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as error:
         command = args[0] if args else "command"
         print(f"[artifact] git {command} timed out after {timeout}s", file=sys.stderr)
+        if command == "fetch":
+            print(f"[artifact] git fetch stderr: {_git_stderr_tail(error.stderr)}", file=sys.stderr)
         return None
+    if args and args[0] == "fetch" and result.returncode != 0:
+        print(
+            f"[artifact] git fetch exited {result.returncode}: {_git_stderr_tail(result.stderr)}",
+            file=sys.stderr,
+        )
+    return result
+
+
+def _fetch_git(repo: Path, source: str, refspecs: list[str], stage: str) -> bool:
+    """Fetch exact revisions, reporting the source host and elapsed time."""
+    host = urllib.parse.urlsplit(source).hostname or "local"
+    print(f"[artifact] fetching {stage} from {host}: {', '.join(refspecs)}", file=sys.stderr)
+    started = time.monotonic()
+    result = _run_git(
+        [
+            "fetch",
+            "--no-tags",
+            "--depth=1",
+            "--no-recurse-submodules",
+            "--progress",
+            source,
+            *refspecs,
+        ],
+        cwd=repo,
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+    )
+    ok = result is not None and result.returncode == 0
+    print(
+        f"[artifact] fetch {stage} {'succeeded' if ok else 'failed'} "
+        f"after {time.monotonic() - started:.1f}s",
+        file=sys.stderr,
+    )
+    return ok
+
+
+def _import_revision_pack(repo: Path, pack_path: Path, revisions: list[str]) -> bool:
+    """Load the trusted fetch job's pack into the shallow patch-check repository."""
+    try:
+        with pack_path.open("rb") as pack:
+            result = _run_git(["index-pack", "--stdin"], cwd=repo, stdin=pack)
+        if result is None or result.returncode != 0:
+            return False
+        for revision in revisions:
+            result = _run_git(["cat-file", "-e", f"{revision}^{{commit}}"], cwd=repo)
+            if result is None or result.returncode != 0:
+                return False
+        shallow = repo / ".git" / "shallow"
+        existing = shallow.read_text().splitlines() if shallow.exists() else []
+        # The producer fetched each tip at depth 1. The pack itself carries no shallow markers.
+        shallow.write_text("\n".join(dict.fromkeys([*existing, *revisions])) + "\n")
+    except OSError as error:
+        print(f"[artifact] could not import the revision pack: {error}", file=sys.stderr)
+        return False
+    return True
 
 
 def _patch_apply_status(
@@ -502,10 +570,11 @@ def _patch_apply_status(
     repo_root: Path = Path("."),
     upstream_url: Optional[str] = None,
     relevant_paths: Optional[list[str]] = None,
+    revision_pack: Optional[Path] = None,
 ) -> _PatchApplyStatus:
     """Check the relevant paths of a squashed PR commit against the DB revision."""
     repo_source = repo_root.resolve()
-    main_repo = upstream_url or COVERAGE_GIT_REPO
+    main_repo = upstream_url or os.getenv(COVERAGE_GIT_REPO_ENV) or COVERAGE_GIT_REPO
     checked_out_head = _run_git(["rev-parse", "HEAD"], cwd=repo_source)
     if (
         checked_out_head is None
@@ -522,12 +591,8 @@ def _patch_apply_status(
             print("[artifact] could not initialize the patch-check repository", file=sys.stderr)
             return "unknown"
 
-        # The PR head is guaranteed to be the checked-out revision. The base and coverage
-        # commits come from the authoritative upstream repository.
-        fetched_head = _run_git(
-            ["fetch", "--no-tags", "--depth=1", str(repo_source), "HEAD"], cwd=repo
-        )
-        if fetched_head is None or fetched_head.returncode != 0:
+        # Keep the PR head reachable for fetch negotiation and revision-pack import.
+        if not _fetch_git(repo, str(repo_source), ["HEAD:refs/heads/cbts-pr-head"], "PR head"):
             print(
                 f"[artifact] could not load PR head {pr_head[:10]} for patch check",
                 file=sys.stderr,
@@ -535,10 +600,12 @@ def _patch_apply_status(
             return "unknown"
 
         revisions = list(dict.fromkeys((pr_base_commit, db_commit)))
-        fetched_revisions = _run_git(
-            ["fetch", "--no-tags", "--depth=1", main_repo, *revisions], cwd=repo
+        loaded = (
+            _import_revision_pack(repo, revision_pack, revisions)
+            if revision_pack is not None
+            else _fetch_git(repo, main_repo, revisions, "base/coverage revisions")
         )
-        if fetched_revisions is None or fetched_revisions.returncode != 0:
+        if not loaded:
             print(
                 "[artifact] could not load the base/coverage revisions for patch check",
                 file=sys.stderr,
@@ -604,12 +671,14 @@ def _selection_accepts_pr_diff(
     pr_base_commit: str,
     pr_head: str,
     relevant_paths: Optional[list[str]] = None,
+    revision_pack: Optional[Path] = None,
 ) -> bool:
     sel["patch_apply_status"] = _patch_apply_status(
         pr_base_commit,
         pr_head,
         sel["commit"],
         relevant_paths=relevant_paths,
+        revision_pack=revision_pack,
     )
     if sel["patch_apply_status"] == "clean":
         sel["coverage_decline_reason"] = ""
@@ -798,6 +867,9 @@ def prepare(
     relevant_paths: list[str],
     build: Optional[int] = None,
     expected_commit: Optional[str] = None,
+    *,
+    pr_base_commit: Optional[str] = None,
+    revision_pack: Optional[Path] = None,
 ) -> Optional[dict]:
     """Resolve and validate the final report's DB; `{path, meta}` or None on failure.
 
@@ -811,7 +883,7 @@ def prepare(
     if not pr_head:
         print("[artifact] PR head is required to select a coverage DB", file=sys.stderr)
         return None
-    pr_base_commit = merge_base(pr_head)
+    pr_base_commit = pr_base_commit or merge_base(pr_head)
     if not pr_base_commit:
         print("[artifact] could not resolve the PR base commit", file=sys.stderr)
         return None
@@ -827,6 +899,7 @@ def prepare(
         pr_base_commit,
         pr_head,
         relevant_paths,
+        revision_pack=revision_pack,
     )
     print(describe(sel), file=sys.stderr)
 
@@ -932,6 +1005,12 @@ def _load_paths_json(path: Optional[str]) -> Optional[list[str]]:
     default=None,
     help="JSON list of Tier-2 residual paths; required for the compatibility check",
 )
+@click.option("--pr-base", help="exact PR base used to fetch the revision pack")
+@click.option(
+    "--revision-pack",
+    type=click.Path(dir_okay=False, path_type=Path),
+    help="import the trusted CI job's Git pack in place of fetching revisions",
+)
 def main(
     resolve_pin_file,
     resolve_build,
@@ -942,6 +1021,8 @@ def main(
     pr_head,
     pr_number,
     paths_json,
+    pr_base,
+    revision_pack,
 ):
     """Resolve which post-merge CBTS touch DBs to use."""
     if (
@@ -954,6 +1035,16 @@ def main(
         )
     if expected_commit is not None and build is None:
         raise click.UsageError("--expected-commit requires --build")
+    if pr_base is not None or revision_pack is not None:
+        if (
+            prepare_dir is None
+            or revision_pack is None
+            or not _COMMIT_RE.fullmatch(pr_base or "")
+            or not _COMMIT_RE.fullmatch(expected_commit or "")
+        ):
+            raise click.UsageError(
+                "--revision-pack and --pr-base require --prepare and an exact --expected-commit"
+            )
     try:
         _run_entry_point(
             resolve_pin_file,
@@ -964,6 +1055,8 @@ def main(
             pr_head,
             pr_number,
             paths_json,
+            pr_base,
+            revision_pack,
         )
     except ArtifactError as e:
         # Reported like the other failures: a message on stderr, no JSON, exit status 1.
@@ -981,6 +1074,8 @@ def _run_entry_point(
     pr_head: Optional[str],
     pr_number: Optional[str],
     paths_json: Optional[str],
+    pr_base: Optional[str],
+    revision_pack: Optional[Path],
 ) -> NoReturn:
     """Run the entry point `main` selected and exit with its status."""
     if prepare_dir:
@@ -993,6 +1088,8 @@ def _run_entry_point(
             relevant_paths,
             build=build,
             expected_commit=expected_commit,
+            pr_base_commit=pr_base,
+            revision_pack=revision_pack,
         )
         if ready is None:
             sys.exit(1)

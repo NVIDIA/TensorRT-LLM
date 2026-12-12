@@ -311,7 +311,8 @@ when no pin:
    Python writes the build/commit pin locally
    Jenkins uploads that file                      → stable for this PR head
 compare <sha>...<PR base>                        → record topology and absolute distance
-fetch PR head locally; fetch base and selected DB from the normal CI Git mirror
+trusted Jenkins job fetches the three exact revisions from the CI Git mirror
+Jenkins copies its Git pack; artifact.py combines it with the local PR checkout
 create a squashed PR commit with `commit-tree`, parented at the PR base
 cherry-pick it onto the DB revision
    no unmerged residual path                       → continue
@@ -351,10 +352,8 @@ mean the revision is no longer on `main` at all (history rewritten).
 There is no local-git path for measuring lag. The CI checkout is `depth: 1, noTags: true` with a
 single-SHA refspec (`trtllm_utils.checkoutSpec`), so the coverage revision is not available there.
 The conflict check creates a temporary repository and fetches the checked-out PR head locally.
-The base and DB revisions come from the authoritative public
-`https://github.com/NVIDIA/TensorRT-LLM.git` repository. This avoids depending on the replication
-delay or commit availability of the internal checkout mirror. The temporary repository never
-changes the CI checkout or its index.
+The trusted mirror job supplies the base and DB objects as a Git pack. The temporary repository
+never changes the CI checkout or its index.
 
 The compare API answers unless the revision has not reached the public mirror yet (404) or the
 token is missing (403 — the 60/h anonymous quota is shared across NVIDIA's egress IP and is
@@ -380,6 +379,19 @@ cherry-pick reports conflicts, only unmerged paths in the Tier-2 residual count;
 Tier-1-owned files are ignored. This check is independent of whether the DB is older than, equal
 to, or newer than the PR base. A residual conflict or an unmeasurable check declines before the
 large DB artifacts are downloaded. If it passes, Tier 2 uses the original forge PR payload.
+
+The main PR job passes the exact PR head, resolved base, and pinned DB commit to
+`/LLM/trusted-cbts/CoverageMirrorFetch`, which runs from the protected infrastructure
+repository. That job binds its read-only GitLab credential only for fetching from the CI
+mirror. It publishes the base and DB objects absent from the PR head as a Git pack. The PR job
+copies the pack from that exact build and imports it without the GitLab credential. A failed
+mirror job or invalid or unavailable pack declines Tier 2 without a public Git fallback.
+
+Other jobs and standalone callers fetch from public upstream by default and can set
+`CBTS_COVERAGE_GIT_REPO`.
+Their fetch diagnostics include the stage, source host, exact revisions, elapsed time, and a
+bounded stderr tail with HTTP(S) URLs redacted. A failed or timed-out fetch leaves compatibility
+`unknown` and declines Tier 2.
 
 
 ### 8.3 What happens with the result

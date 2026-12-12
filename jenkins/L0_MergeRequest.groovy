@@ -1611,6 +1611,7 @@ def _cbtsCoverageAudit(pipeline, globalVars, String residualPath)
 {
     def pilotEligible = false
     def artifactoryNetrc = ""
+    def revisionPackDir = ""
     try {
         // artifact.py resolves, downloads and merges the x86/SBSA DBs; paths come back
         // ${LLM_ROOT}-relative, matching the main.py caller's `cd ${LLM_ROOT}`.
@@ -1676,6 +1677,13 @@ def _cbtsCoverageAudit(pipeline, globalVars, String residualPath)
             pipeline.echo("CBTS audit: ${pinPlan.decline_reason ?: 'coverage DB pin declined'}")
             return [db: pinPlan, pilotEligible: pilotEligible]
         }
+        def baseCommit = pinPlan.base_commit?.toString() ?: ""
+        def coverageCommit = pinPlan.commit?.toString() ?: ""
+        def coverageBuild = pinPlan.build?.toString() ?: ""
+        if (!(baseCommit ==~ /[0-9a-fA-F]{40}/) ||
+            !(coverageCommit ==~ /[0-9a-fA-F]{40}/) || !(coverageBuild ==~ /[1-9]\d*/)) {
+            return _cbtsCoverageDecline(pilotEligible, "invalid coverage DB pin plan")
+        }
 
         if (pinPlan.pin_upload_required) {
             try {
@@ -1693,11 +1701,45 @@ def _cbtsCoverageAudit(pipeline, globalVars, String residualPath)
             pipeline.echo("CBTS audit: reusing pinned coverage DB build ${pinPlan.build}")
         }
 
-        withCredentials([
-            usernamePassword(
-                credentialsId: 'github-cred-trtllm-ci',
-                usernameVariable: 'NOT_USED_YET',
-                passwordVariable: 'GITHUB_API_TOKEN'),
+        def revisionPackArgs = ""
+        // The mirror helper grants artifact access to the main PR job.
+        if (env.JOB_NAME == "LLM/main/L0_MergeRequest_PR") {
+            revisionPackDir = "${pwd(tmp: true)}/cbts-revisions-${UUID.randomUUID()}"
+            def mirrorJob = "/LLM/trusted-cbts/CoverageMirrorFetch"
+            try {
+                timeout(time: 3, unit: 'MINUTES') {
+                    def fetched = build(job: mirrorJob, wait: true, propagate: false, parameters: [
+                        string(name: 'PR_HEAD', value: prHead),
+                        string(name: 'PR_BASE', value: baseCommit),
+                        string(name: 'COVERAGE_COMMIT', value: coverageCommit),
+                    ])
+                    if (fetched.result != "SUCCESS") {
+                        error("Coverage mirror fetch build ${fetched.number} finished ${fetched.result}")
+                    }
+                    dir(revisionPackDir) {
+                        copyArtifacts(projectName: mirrorJob, selector: specific("${fetched.number}"),
+                                      filter: "cbts-revisions.pack")
+                    }
+                }
+            } catch (FlowInterruptedException e) {
+                if (e.isActualInterruption()) {
+                    throw e
+                }
+                return _cbtsCoverageDecline(pilotEligible, "trusted coverage mirror fetch timed out")
+            } catch (InterruptedException e) {
+                throw e
+            } catch (Exception e) {
+                pipeline.echo("CBTS audit: trusted coverage mirror fetch failed (${e.message})")
+                return _cbtsCoverageDecline(pilotEligible, "trusted coverage mirror fetch failed")
+            }
+            artifactEnv.add("CBTS_REVISION_PACK=${revisionPackDir}/cbts-revisions.pack")
+            revisionPackArgs = " --pr-base ${baseCommit} --revision-pack \"\${CBTS_REVISION_PACK}\""
+        }
+
+        withCredentials([usernamePassword(
+            credentialsId: 'github-cred-trtllm-ci',
+            usernameVariable: 'NOT_USED_YET',
+            passwordVariable: 'GITHUB_API_TOKEN'),
         ]) {
             withEnv(artifactEnv) {
                 readyJson = sh(
@@ -1705,8 +1747,8 @@ def _cbtsCoverageAudit(pipeline, globalVars, String residualPath)
                             "python3 -m cbts.command coverage selection artifact " +
                             "--prepare cbts_cov --paths-json cbts_coverage_residual.json" +
                             " --pr-head ${prHead}" +
-                            " --build ${pinPlan.build}" +
-                            " --expected-commit ${pinPlan.commit} || true",
+                            " --build ${coverageBuild} --expected-commit ${coverageCommit}" +
+                            revisionPackArgs + " || true",
                     returnStdout: true,
                 ).trim()
             }
@@ -1732,6 +1774,11 @@ def _cbtsCoverageAudit(pipeline, globalVars, String residualPath)
     } finally {
         if (artifactoryNetrc) {
             sh(label: "Remove Artifactory netrc", script: "rm -f '${artifactoryNetrc}'")
+        }
+        if (revisionPackDir) {
+            dir(revisionPackDir) {
+                deleteDir()
+            }
         }
     }
 }

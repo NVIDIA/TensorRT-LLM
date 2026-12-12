@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shlex
 import sqlite3
 import subprocess
@@ -98,11 +99,62 @@ class CoverageArtifactTest(unittest.TestCase):
             irrelevant_conflict_db = _git(repo, "rev-parse", "HEAD")
             _git(repo, "checkout", "pr")
 
-            self.assertEqual(
-                artifact._patch_apply_status(base, head, clean_db, repo, str(repo)), "clean"
+            checkout = Path(temp_dir) / "checkout"
+            _git(repo, "clone", "--depth=1", repo.as_uri(), str(checkout))
+            with (
+                mock.patch.dict(os.environ, {artifact.COVERAGE_GIT_REPO_ENV: repo.as_uri()}),
+                mock.patch.object(artifact, "_run_git", wraps=artifact._run_git) as run_git,
+            ):
+                self.assertEqual(
+                    artifact._patch_apply_status(base, head, clean_db, checkout), "clean"
+                )
+                fetches = [
+                    call.args[0] for call in run_git.call_args_list if call.args[0][0] == "fetch"
+                ]
+                self.assertIn("HEAD:refs/heads/cbts-pr-head", fetches[0])
+                self.assertEqual(fetches[1][-3:], [repo.as_uri(), base, clean_db])
+
+            # The mirror job sends only objects absent from the shallow PR head.
+            producer = Path(temp_dir) / "producer.git"
+            _git(repo, "init", "--bare", str(producer))
+            _git(producer, "fetch", "--depth=1", repo.as_uri(), head, base, clean_db)
+            head_objects = set(
+                _git(producer, "rev-list", "--objects", "--no-object-names", head).splitlines()
             )
+            coverage_objects = _git(
+                producer, "rev-list", "--objects", "--no-object-names", base, clean_db
+            ).splitlines()
+            pack = Path(temp_dir) / "cbts-revisions.pack"
+            with pack.open("wb") as output:
+                subprocess.run(
+                    ["git", "pack-objects", "--stdout"],
+                    cwd=producer,
+                    input="".join(
+                        f"{oid}\n" for oid in coverage_objects if oid not in head_objects
+                    ).encode(),
+                    stdout=output,
+                    check=True,
+                    timeout=120,
+                )
+            with mock.patch.object(artifact, "_fetch_git", wraps=artifact._fetch_git) as fetch:
+                self.assertEqual(
+                    artifact._patch_apply_status(
+                        base, head, clean_db, checkout, revision_pack=pack
+                    ),
+                    "clean",
+                )
+                self.assertEqual(
+                    artifact._patch_apply_status(
+                        base, head, conflicting_db, checkout, revision_pack=pack
+                    ),
+                    "unknown",
+                )
+                self.assertEqual(
+                    [call.args[-1] for call in fetch.call_args_list], ["PR head", "PR head"]
+                )
+
             self.assertEqual(
-                artifact._patch_apply_status(base, head, conflicting_db, repo, str(repo)),
+                artifact._patch_apply_status(base, head, conflicting_db, checkout, str(repo)),
                 "conflict",
             )
             self.assertEqual(
@@ -110,7 +162,7 @@ class CoverageArtifactTest(unittest.TestCase):
                     base,
                     head,
                     irrelevant_conflict_db,
-                    repo,
+                    checkout,
                     str(repo),
                     ["source.py"],
                 ),
@@ -121,18 +173,24 @@ class CoverageArtifactTest(unittest.TestCase):
                     base,
                     head,
                     irrelevant_conflict_db,
-                    repo,
+                    checkout,
                     str(repo),
                     ["waives.txt"],
                 ),
                 "conflict",
             )
+            with mock.patch.object(artifact, "_fetch_git", side_effect=[True, False]):
+                self.assertEqual(
+                    artifact._patch_apply_status(base, head, clean_db, checkout, str(repo)),
+                    "unknown",
+                )
 
     def test_resolve_pin_cli_prints_upload_plan(self) -> None:
         plan = {
             "status": "ready",
             "build": 42,
             "commit": "a" * 40,
+            "base_commit": "c" * 40,
             "pin_upload_required": True,
         }
         with (
@@ -210,6 +268,40 @@ class CoverageArtifactTest(unittest.TestCase):
             expected_commit="coverage-commit",
         )
         select_latest.assert_not_called()
+
+    def test_prepare_cli_passes_the_pinned_base_and_revision_pack(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            paths = Path(temp_dir) / "residual.json"
+            paths.write_text('["source.py"]')
+            pack = Path(temp_dir) / "cbts-revisions.pack"
+            arguments = [
+                "--prepare",
+                "out",
+                "--paths-json",
+                str(paths),
+                "--pr-head",
+                "a" * 40,
+                "--build",
+                "42",
+                "--expected-commit",
+                "b" * 40,
+                "--pr-base",
+                "c" * 40,
+                "--revision-pack",
+                str(pack),
+            ]
+            with mock.patch.object(artifact, "prepare", return_value={"path": "db"}) as prepare:
+                result = CliRunner().invoke(artifact.main, arguments)
+                self.assertEqual(result.exit_code, 0, result.output)
+                prepare.assert_called_once_with(
+                    "out",
+                    "a" * 40,
+                    ["source.py"],
+                    build=42,
+                    expected_commit="b" * 40,
+                    pr_base_commit="c" * 40,
+                    revision_pack=pack,
+                )
 
 
 # build_info.txt, the coverage archives, and the pins are read with
@@ -600,7 +692,7 @@ def _check_compatibility_offline(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         artifact,
         "_patch_apply_status",
-        lambda base, head, db_commit, relevant_paths=None: "clean",
+        lambda base, head, db_commit, relevant_paths=None, revision_pack=None: "clean",
     )
 
 
@@ -891,6 +983,7 @@ def test_resolve_pin_reuses_the_pin_read_through_the_helper(
         "status": "ready",
         "build": 42,
         "commit": _COMMIT,
+        "base_commit": "pr-base",
         "pin_upload_required": False,
     }
     [call] = helper_stub.calls
@@ -923,6 +1016,7 @@ def test_resolve_pin_creates_file_for_jenkins_upload_when_the_pin_is_absent(
         "status": "ready",
         "build": 42,
         "commit": _COMMIT,
+        "base_commit": "pr-base",
         "pin_upload_required": True,
         "pin_path": str(pin_path),
         "pin_target": _PIN_TARGET,
@@ -1203,6 +1297,7 @@ def test_prepare_preserves_final_report_architectures(
         "pr-head",
         "coverage-commit",
         relevant_paths=["tensorrt_llm/source.py"],
+        revision_pack=None,
     )
     # Each archive is downloaded with the helper, by its legacy path, into a temporary directory
     # under the output directory.
@@ -1471,6 +1566,36 @@ def test_prepare_reads_the_archive_with_the_real_helper(
     assert f"fetch_build_artifact: served-by=aws path={_LAYOUT_PATH}" in captured.err
     assert f"fetch_build_artifact: served-by=aws path={final_layout}" in captured.err
     assert "reader-token-value" not in captured.err
+
+
+@pytest.mark.parametrize("failure", ["timeout", "exit"])
+def test_fetch_failure_reports_progress_without_url_credentials(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], failure: str
+) -> None:
+    source = "https://reader:secret-token@mirror.example/repo.git?token=query-secret"
+    stderr = f"fatal: unable to access '{source}': connection reset".encode()
+    if failure == "timeout":
+        response = mock.patch.object(
+            artifact.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired("git", 120, stderr=stderr),
+        )
+    else:
+        response = mock.patch.object(
+            artifact.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["git"], 128, b"", stderr),
+        )
+    with response as run:
+        assert not artifact._fetch_git(tmp_path, source, ["a" * 40], "base/coverage revisions")
+    assert run.call_args.kwargs["env"]["GIT_TERMINAL_PROMPT"] == "0"
+    log = capsys.readouterr().err
+    assert "base/coverage revisions from mirror.example" in log
+    assert "connection reset" in log
+    assert "fetch base/coverage revisions failed after" in log
+    assert ("timed out after 120s" if failure == "timeout" else "exited 128") in log
+    assert "secret-token" not in log
+    assert "query-secret" not in log
 
 
 if __name__ == "__main__":
