@@ -209,9 +209,9 @@ participating MPI rank through the launcher's normal environment mechanism:
     address outside a VRF, so it takes that route; inside a VRF it binds its
     address there, the source its screen judged. Where that route leaves from
     such a device but NIQL's verdict pins the pair, the leader judges the
-    pinned route instead (the kernel's route through the pin's device, or,
-    where the leader's VRF pins its end, through the VRF from the address it
-    binds) and
+    pinned route instead (the kernel's route from the address the pinned
+    connection binds, its card's, through the pin's device or, where the
+    leader's VRF pins its end, through the VRF) and
     serves the pair only while it stays pinned. So it does where only the
     route by the plain listener's port leaves from such a device, and the
     route by the pinned listener's port does not. It dials such a pair strict,

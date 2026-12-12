@@ -8922,12 +8922,30 @@ def _run_pin_pair(
     )
 
 
+def _from_the_front_end(local, oif):
+    """The front end's refusal of a route through ``ib_p1r1`` asked without a source, else None.
+
+    That route names the front end's address as its preferred source, which a lookup without a
+    source takes; a socket bound to the card's address and ``ib_p1r1`` never sends from it.
+    """
+    return "default-route on front0" if oif == "ib_p1r1" and local is None else None
+
+
 def test_a_pinned_pair_takes_one_verdict_and_opens_both_ends_on_their_cards(monkeypatch) -> None:
     """Two planes of a rail in one subnet: each card's subnet routes out of the other plane's port
     first. Both ends describe their cards, take the same verdict from the same two descriptors, and
     open their TCP channels with their cards' devices to bind: the follower's, then the leader's,
-    which also binds its card's address. NIQL then reports the pair pinned at both ends."""
-    run = _run_pin_pair(monkeypatch, _pin_choice(**_PINNED))
+    which also binds its card's address. NIQL then reports the pair pinned at both ends. The
+    leader screens the pinned listener as its socket binds, from the card's address through the
+    pin's device, so a route there whose preferred source is the front end's address does not
+    unpin the pair. Fail-before (that route): the pinned listener was screened with no source, so
+    from the front end, and the pair was dialed unpinned."""
+    egress = Mock(
+        side_effect=lambda peer, local=None, allow_frontend=False, *, port=0, oif=None: (
+            _from_the_front_end(local, oif)
+        )
+    )
+    run = _run_pin_pair(monkeypatch, _pin_choice(**_PINNED), egress=egress)
     assert [transport for transport, _ in run.results] == ["tcp", "tcp"]
     assert run.results[0][1] == (["request"], 1)
     assert run.described == [(1, "mlx5_0"), (0, "mlx5_0")]
@@ -8943,6 +8961,8 @@ def test_a_pinned_pair_takes_one_verdict_and_opens_both_ends_on_their_cards(monk
         ("debug", f"MPI idle notification TCP pin at rank 1: pinned; {line}"),
         ("debug", f"MPI idle notification TCP pin for rank 1: pinned; {line}"),
     ]
+    # The early screen, then each listener by its port: the pinned one from the card's address.
+    assert [(call.args, call.kwargs) for call in egress.call_args_list] == _port_screens(None)
     # The setup's collectives are the same as without the pin.
     setup = ["gather", "bcast", "gather", "scatter", "allgather", "allgather"]
     assert all(kinds[: len(setup)] == setup for kinds in run.kinds)
@@ -8988,8 +9008,10 @@ def test_a_pin_that_fails_at_setup_leaves_the_pair_unpinned_and_says_why(
 
 def _plain_route_refused(peer, local=None, allow_frontend=False, *, port=0, oif=None):
     """The leader's screen where the main table's route to a follower leaves by the front end's
-    default route, while the route through ``ib_p1r1`` (the pinned card's device) does not."""
-    return None if oif == "ib_p1r1" else "default-route on front0"
+    default route, while the route through ``ib_p1r1`` (the pinned card's device) does not from
+    the card's address, which the pinned socket binds. That route names the front end's address
+    as its preferred source, so asked without a source, it is judged from front0."""
+    return None if oif == "ib_p1r1" and local is not None else "default-route on front0"
 
 
 @pytest.mark.parametrize(
@@ -9006,21 +9028,25 @@ def test_a_pinned_pair_whose_plain_route_is_refused_is_served_only_pinned(
 ) -> None:
     """The main table's route to the follower leaves by a never device, but NIQL's verdict pins the
     pair to its cards. The leader judges the pinned route instead (the kernel's TCP route through
-    the pin's device) and keeps the pair, which may then use only that path, so the leader dials
-    it strict: where the pinned connection fails, the connect fails and no plain dial is made.
-    Where NIQL reports the pair unpinned at the follower, the pair fails too. With no other
-    transport the group keeps the existing wait. Fail-before: the leader's dial fell back to the
-    refused plain route, and only the pin check after it failed the pair."""
+    the pin's device, from the card's address that the pinned socket binds, though the route
+    names the front end's address as its preferred source) and keeps the pair, which may then use
+    only that path, so the leader dials it strict: where the pinned connection fails, the connect
+    fails and no plain dial is made. Where NIQL reports the pair unpinned at the follower, the
+    pair fails too. With no other transport the group keeps the existing wait. Fail-before: the
+    leader's dial fell back to the refused plain route, and only the pin check after it failed
+    the pair; then the pinned route was asked with no source, judged from the front end, and the
+    pair was refused."""
     screen = Mock(side_effect=_plain_route_refused)
     run = _run_pin_pair(monkeypatch, _pin_choice(**_PINNED), pins=outcome, egress=screen)
     # Only the dialing end is strict, and no end ever dials the plain listener.
     assert run.strict == [(1, False), (0, True)]
     assert run.plain_dials == []
-    # The early screens, then the pinned listener's own port through the pin's device.
+    # The early screens, then the pinned listener's own port through the pin's device: the pinned
+    # route's from the card's address.
     assert [(call.args, call.kwargs) for call in screen.call_args_list] == [
         (("127.0.0.1", None, False), {}),
-        (("127.0.0.1", None, False), {"oif": "ib_p1r1"}),
-        (("127.0.0.1", None, False), {"oif": "ib_p1r1", "port": 50001}),
+        (("127.0.0.1", "127.0.0.1", False), {"oif": "ib_p1r1"}),
+        (("127.0.0.1", "127.0.0.1", False), {"oif": "ib_p1r1", "port": 50001}),
     ]
     # Both ends asked for the pin, the leader with its card's address.
     assert run.binds == [(1, "ib_p1r1", "127.0.0.1"), (0, "ib_p1r1", "127.0.0.1")]
@@ -9143,12 +9169,13 @@ def _port_screens(vrf):
     """The leader's route screens of one follower (``refused_egress``'s calls): the early one, then
     each listener by the port it took. Inside the leader's ``vrf`` each is bound to its card's
     address there, the pinned one too, as NIQL dials it; without one, the plain listener's leave
-    the source to the main table, and the pinned listener's takes the pin's device."""
+    the source to the main table, and the pinned listener's binds the card's address and the
+    pin's device."""
     if not vrf:
         return [
             (("127.0.0.1", None, False), {}),
             (("127.0.0.1", None, False), {"port": 40001}),
-            (("127.0.0.1", None, False), {"oif": "ib_p1r1", "port": 50001}),
+            (("127.0.0.1", "127.0.0.1", False), {"oif": "ib_p1r1", "port": 50001}),
         ]
     bound = ("127.0.0.1", "127.0.0.1", False)
     return [
@@ -9165,12 +9192,17 @@ def test_a_pinned_listener_refused_by_its_port_is_dialed_unpinned(monkeypatch, l
     plain listener alone, from the source that listener's screen judged: none, so the main table
     picks it, or the card's address inside its VRF where a VRF holds the leader's card (the VRF
     pins the leader's end, and the follower's end is pinned to its device). NIQL would otherwise
-    dial the pinned one first, and fail. Fail-before: the leader's channel bound its card's
-    address, a source no screen judged (a policy rule by source could steer it); with the leader's
-    VRF, the pinned listener was never screened, and the leader's channel stayed pinned."""
+    dial the pinned one first, and fail. A device pin's listener is screened from the card's
+    address that its socket binds, though the route through ``ib_p1r1`` names the front end's
+    address as its preferred source. Fail-before: the leader's channel bound its card's address,
+    a source no screen judged (a policy rule by source could steer it); with the leader's VRF, the
+    pinned listener was never screened, and the leader's channel stayed pinned; with a device
+    pin, the pinned listener was screened with no source, so from the front end."""
 
     def screen(peer, local=None, allow_frontend=False, *, port=0, oif=None):
-        return "storage on ib_p2r1" if oif is not None and port == 50001 else None
+        if oif is not None and port == 50001:
+            return "storage on ib_p2r1"
+        return _from_the_front_end(local, oif)
 
     egress = Mock(side_effect=screen)
     choice = _pin_choice(**(_LEADER_VRF_PINNED if leader_vrf else _PINNED))
@@ -9198,15 +9230,17 @@ def test_a_plain_listener_refused_by_its_port_is_dialed_pinned_only(
     monkeypatch, leader_vrf
 ) -> None:
     """The mirror of the case above: the plain listener's route is refused by the port it took (a
-    policy rule by destination port), and the pinned listener's route through the pin's device, or
-    inside the VRF that pins the leader's end, is not. As for a refused main-table route, the
-    leader dials the pinned listener alone, strict, and the pair is served only while it stays
-    pinned. Fail-before: the refused plain listener refused the whole pair, and with no other
-    transport the group kept the existing wait (with the leader's VRF too, whose pinned listener
-    was never screened)."""
+    policy rule by destination port), and the pinned listener's route through the pin's device,
+    from the card's address that its socket binds (the route's preferred source is the front
+    end's address), or inside the VRF that pins the leader's end, is not. As for a refused
+    main-table route, the leader dials the pinned listener alone, strict, and the pair is served
+    only while it stays pinned. Fail-before: the refused plain listener refused the whole pair, and
+    with no other transport the group kept the existing wait (with the leader's VRF too, whose
+    pinned listener was never screened, and with a device pin, whose pinned listener was screened
+    with no source, so from the front end)."""
 
     def screen(peer, local=None, allow_frontend=False, *, port=0, oif=None):
-        return "storage on ib_p2r1" if port == 40001 else None
+        return "storage on ib_p2r1" if port == 40001 else _from_the_front_end(local, oif)
 
     egress = Mock(side_effect=screen)
     choice = _pin_choice(**(_LEADER_VRF_PINNED if leader_vrf else _PINNED))

@@ -345,22 +345,26 @@ def refused_egress(
     """Why a connection to ``peer`` may not leave this host, or ``None`` if it may.
 
     It leaves from ``local`` when the socket binds that address (inside its
-    VRF), else from the source address the kernel picks for a TCP connection
-    to ``peer`` (:func:`egress_address`, by ``port`` and through ``oif`` when
-    given, policy routing included), through the device that route names. A
-    socket bound to ``local`` inside the VRF device ``oif`` routes by that
-    VRF's table, which can leave through any device of the VRF, and by any rule
-    that selects by its source: its route is the kernel's TCP route through
-    ``oif`` from ``local``. The device that holds the source
+    VRF, or with a pin's device), else from the source address the kernel
+    picks for a TCP connection to ``peer`` (:func:`egress_address`, by
+    ``port`` and through ``oif`` when given, policy routing included), through
+    the device that route names. A socket bound to ``local`` and to the device
+    ``oif`` routes by any rule that selects by its source, and inside the VRF
+    device ``oif`` by that VRF's table, which can leave through any device of
+    the VRF: its route is the kernel's TCP route through ``oif`` from
+    ``local``. The device that holds the source
     address is judged as in :func:`refused_path`, and so is the device the
     route leaves through where it is another one (:func:`netdev_rules`): a
     refusal of either refuses, naming its device. A peer this host has no path
     to is refused as ``no path to <peer> (<errno text>)``.
 
     Args:
-        oif: The device the socket binds: a pin's, or with ``local``, the VRF
-            device that holds it. Without one, a bound ``local`` is judged by
-            its own device alone.
+        oif: The device the socket binds: a pin's device, with the address the
+            pinned socket binds as ``local``, or with ``local``, the VRF device
+            that holds it. Without ``local``, the route through ``oif`` takes
+            the source the kernel picks, which a route's preferred source can
+            make another device's address. Without ``oif``, a bound ``local``
+            is judged by its own device alone.
         egress: Stands in for :func:`egress_address` (tests).
     """
     device = ""
