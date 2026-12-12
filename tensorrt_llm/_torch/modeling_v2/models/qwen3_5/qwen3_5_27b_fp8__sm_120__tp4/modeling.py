@@ -13,7 +13,7 @@ Each layer ends in a row-parallel projection (attention `o_proj`, Gated-DeltaNet
 `down`) whose partial sums are all-reduced across the TP group, then fused with the residual add
 and the next RMSNorm (`gemma_add_rmsnorm`, applied as `1 + w` in fp32).
 
-The weights are loaded per rank by `weights.py`.
+The weights are loaded per rank by `weights.py`; options (`options.py`) are all off by default.
 """
 
 from __future__ import annotations
@@ -26,12 +26,14 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata, RopeParams
+from tensorrt_llm._torch.distributed.ops import allgather
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import disable_v2_by_default
 from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.pyexecutor.config_utils import SSMStatePoolGeometry
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+from tensorrt_llm._utils import mpi_barrier, mpi_broadcast
 
 from . import weights as _weights
 from .cache_manager import Qwen3527BSm120Tp4CacheManager
@@ -47,6 +49,7 @@ from .ops.comm.tp_allreduce import NONE as _AR_NONE
 from .ops.comm.tp_allreduce import allreduce_group_args, tp_allreduce
 from .ops.embedding.masked_embedding_gather import masked_embedding_gather
 from .ops.gemm.fp8_block_scale_mm import fp8_block_scale_mm
+from .ops.gemm.sm120_inproj_ba import sm120_inproj_ba
 from .ops.norm.gemma_add_rmsnorm import gemma_add_rmsnorm
 from .ops.norm.rms_norm_gated import rms_norm_gated
 from .ops.ssm.causal_conv1d_fwd import causal_conv1d_fwd
@@ -64,7 +67,10 @@ from .mtp import (
     MtpHostServices,
     Qwen3527BMtpLayer,
     build_attention_step,
+    install_reduced_draft_head,
 )
+from .options import Sm120Tp4Options, options_of
+from .runtime_options import Sm120Tp4Runtime, build_runtime
 
 _TEXT_ONLY = (
     "the qwen3_5 modeling_v2 target serves text only; image and video requests need "
@@ -75,6 +81,8 @@ _RUNTIME_HOOKS = RuntimeHooks(kv_cache_manager_cls=Qwen3527BSm120Tp4CacheManager
 
 #: Recurrent-state slot id the conv kernels skip.
 _PAD_SLOT_ID = -1
+#: in_proj_ba runs the split-K kernel up to this many rows (when the option is on).
+_BA_MAX_ROWS = 64
 
 
 def _carries_media(data) -> bool:
@@ -174,6 +182,9 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         self.hidden = cfg.hidden_size
         self.vocab = cfg.vocab_size
         self.eps = cfg.rms_norm_eps
+        self.options: Sm120Tp4Options = options_of(cfg) or Sm120Tp4Options()
+        # The fused projection has no separate b/a or FP8 q/k/v/z weight, which these two options need.
+        self._fuse_projections = not (self.options.keep_fp8_qkvz or self.options.ba_kernel)
         self.spec_config = getattr(model_config, "spec_config", None)
         self.dims = _weights.Qwen35Dims.from_config(cfg, mapping.tp_size)
         d = self.dims
@@ -208,6 +219,7 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         # Placeholder so `parameters()` is non-empty; the weights live in `self.w`.
         self._anchor = nn.Parameter(torch.zeros(1), requires_grad=False)
         self.w: dict[str, torch.Tensor] = {}
+        self.runtime: Sm120Tp4Runtime | None = None
         self._cos_sin: torch.Tensor | None = None
         self._ar_args: dict | None = None
         self._bound = None
@@ -245,11 +257,12 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
             reader,
             self.dims,
             self.mapping.tp_rank,
+            self.options,
             device,
             include_mtp=include_mtp,
         )
 
-    def attach_drafter(self, draft_model) -> None:
+    def attach_drafter(self, draft_model, spec_worker) -> None:
         """Hand the drafter layer its services (once, after `finalize_load`)."""
         services = MtpHostServices(
             weights=self.w,
@@ -269,6 +282,7 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         )
         for layer in draft_model.mtp_layers:
             layer.attach(services)
+        install_reduced_draft_head(spec_worker, self.runtime.draft_head)
 
     def _fuse_in_proj(self) -> None:
         """One ``[qkvz | b | pad | a | pad]`` bf16 weight per Gated-DeltaNet layer for its two input projections.
@@ -294,9 +308,10 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
             del wq, wba
         self._in_proj_cols = (self.conv_dim + self.value_dim, b_col, a_col)
 
-    def finalize_load(self) -> None:
-        """Once, after the weights are loaded and before CUDA-graph capture."""
-        self._fuse_in_proj()
+    def finalize_load(self, *, broadcast=None, barrier=None, all_gather=None) -> None:
+        """Collective, once, after the weights are loaded and before CUDA-graph capture."""
+        if self._fuse_projections:
+            self._fuse_in_proj()
         device = self.w["embed_tokens.weight"].device
         self._cos_sin = (
             self._rope_params.create_rope_const_params(interleave=False)[1]
@@ -304,6 +319,19 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
             .to(device)
         )
         self._ar_args = allreduce_group_args(self.mapping)
+        self.runtime = build_runtime(
+            self.options,
+            mapping=self.mapping,
+            hidden_size=self.hidden,
+            vocab_size=self.vocab,
+            device=device,
+            lm_head_weight=self.w["lm_head.weight"],
+            speculative=self.spec_config is not None,
+            broadcast=broadcast,
+            barrier=barrier,
+            all_gather=all_gather,
+            enable_attention_dp=bool(getattr(self.model_config, "enable_attention_dp", False)),
+        )
 
     # ------------------------------------------------------------- binding ---
 
@@ -415,6 +443,9 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         return fp8_block_scale_mm(x, self.w[f"{name}.weight"], self.w[f"{name}.weight_scale"])
 
     def _allreduce(self, x: torch.Tensor) -> torch.Tensor:
+        rt = self.runtime
+        if rt is not None and rt.host_allreduce is not None and rt.host_allreduce.supports(x):
+            return rt.host_allreduce(x)
         return tp_allreduce(
             x,
             None,
@@ -463,18 +494,46 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         fused_sigmoid_mul_inplace(attn_out, gate)
         return self._fp8(attn_out, f"{p}.o_proj")
 
+    def _in_proj(self, x, i: int):
+        """The Gated-DeltaNet input projections of layer ``i``: ``(mixed, z, b, a)`` of ``x``.
+
+        Fused (the default): one GEMM, with ``b`` and ``a`` read in place. Unfused (``keep_fp8_qkvz`` or
+        ``ba_kernel``): the q/k/v/z projection (FP8 or bf16) and the b/a projection (split-K kernel for up to
+        ``_BA_MAX_ROWS`` rows with ``ba_kernel``, otherwise a bf16 GEMM).
+        """
+        p = f"layers.{i}.linear_attn"
+        rows = x.shape[0]
+        if self._fuse_projections:
+            proj = F.linear(x, self.w[f"{p}.in_proj.weight"])
+            qkvz_cols, b_col, a_col = self._in_proj_cols
+            z = proj[:, self.conv_dim : qkvz_cols]
+            b = proj[:, b_col : b_col + self.num_v_heads]
+            a = proj[:, a_col : a_col + self.num_v_heads]
+        else:
+            name = f"{p}.in_proj_qkvz"
+            if self.options.keep_fp8_qkvz:
+                proj = self._fp8(x, name)
+            else:
+                proj = F.linear(x, self.w[f"{name}.weight"])
+            w_ba = self.w[f"{p}.in_proj_ba.weight"]
+            rt = self.runtime
+            if rt.ba_workspace is not None and rows <= _BA_MAX_ROWS:
+                ba = sm120_inproj_ba(x, w_ba, rt.ba_workspace)
+            else:
+                ba = F.linear(x, w_ba)
+            z = proj[:, self.conv_dim :]
+            b = ba[:, : self.num_v_heads]
+            a = ba[:, self.num_v_heads :]
+        z = z.reshape(rows, self.num_v_heads, self.head_v_dim)
+        return proj[:, : self.conv_dim], z, b, a
+
     def _gdn(self, i: int, x, st: _Step):
         w = self.w
         p = f"layers.{i}.linear_attn"
         cm, _, conv_pools, ssm_pools = self._bound
         conv, ssm = conv_pools[i], ssm_pools[i]
         rows = x.shape[0]
-        proj = F.linear(x, w[f"{p}.in_proj.weight"])
-        qkvz_cols, b_col, a_col = self._in_proj_cols
-        mixed = proj[:, : self.conv_dim]
-        z = proj[:, self.conv_dim : qkvz_cols].reshape(rows, self.num_v_heads, self.head_v_dim)
-        b = proj[:, b_col : b_col + self.num_v_heads]
-        a = proj[:, a_col : a_col + self.num_v_heads]
+        mixed, z, b, a = self._in_proj(x, i)
         conv_w = w[f"{p}.conv1d.weight"].squeeze(1)
         A_log, dt_bias = w[f"{p}.A_log"], w[f"{p}.dt_bias"]
         P = st.num_ctx_tokens
@@ -569,6 +628,7 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
             lc.cache_buf_idx,
             lc.prev_num_accepted_tokens,
             st.replay_meta.replay_history_size,
+            replay_value_tile=self.options.replay_value_tile,
             A_log=A_log,
             dt_bias=dt_bias,
             use_qk_l2norm_in_kernel=True,
@@ -665,7 +725,12 @@ class _Qwen3527BShell:
             "this target is the text tower of the composite Qwen3.5 checkpoint; "
             "pretrained_config carries no text_config"
         )
+        # Options set by `model_kwargs` live on the composite config; keep them reachable
+        # once the engine's pretrained_config is swapped for the text tower.
+        raw = getattr(cfg, "sm120_tp4_options", None)
         model_config.pretrained_config = text
+        if raw is not None:
+            text.sm120_tp4_options = raw
         return text
 
     def validate_request(self, request) -> None:
@@ -692,6 +757,16 @@ class _Qwen3527BShell:
         """Give the engine's LM head the core's vocab shard (no copy). The head stays the engine's `LMHead`, which
         the spec workers' vocab-parallel selection (token selection on the shard, no logits all-gather) recognizes."""
         self.lm_head.weight = nn.Parameter(self.model.w["lm_head.weight"], requires_grad=False)
+
+    def _finalize_core(self) -> None:
+        """Build what the options need, collectively on every TP rank. The gating of the options keeps the TP
+        group the whole MPI world (TP4, one node), so the world-wide object collectives are the group's."""
+        mapping = self.model.mapping
+        self.model.finalize_load(
+            broadcast=mpi_broadcast,
+            barrier=mpi_barrier,
+            all_gather=lambda t: allgather(t, mapping, dim=0),
+        )
 
     def load_weights(self, weights, *args, **kwargs):
         self.model.load_weights(weights)
@@ -742,9 +817,9 @@ class ModelingV2Qwen3527BFp8Sm120Tp4(
     def post_load_weights(self):
         self._alias_head_weight()
         super().post_load_weights()
-        self.model.finalize_load()
+        self._finalize_core()
         if self.spec_worker is not None:
-            self.model.attach_drafter(self.draft_model)
+            self.model.attach_drafter(self.draft_model, self.spec_worker)
 
 
 @disable_v2_by_default
@@ -847,4 +922,5 @@ class ModelingV2Qwen3527BFp8Sm120Tp4DFlash(
     def post_load_weights(self):
         self._alias_head_weight()
         super().post_load_weights()
-        self.model.finalize_load()
+        self._finalize_core()
+        self.spec_worker.install_reduced_draft_head(self.model.runtime.draft_head)

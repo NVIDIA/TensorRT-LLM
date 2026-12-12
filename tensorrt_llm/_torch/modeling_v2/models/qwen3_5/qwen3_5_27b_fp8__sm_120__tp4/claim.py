@@ -15,6 +15,8 @@ import torch
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ...._router_index import NoTarget, engine_kv_cache_quant_algo
+from .head.reduced_draft_head import load_draft_vocab
+from .options import Sm120Tp4Options
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -95,3 +97,22 @@ def check_engine(model_config: ModelConfig, llm_args: TorchLlmArgs) -> None:
     backend = str(llm_args.prefill_cuda_graph_backend.value)
     if backend != "disabled":
         raise NoTarget(f"prefill_cuda_graph_backend={backend!r}; the target runs prefill eagerly")
+
+
+def check_options(options: Sm120Tp4Options | None, spec_config, vocab_size: int) -> None:
+    """Refuse an option the deployment cannot honor. Raises `ValueError` (never `NoTarget`): an option the user
+    asked for is not dropped by falling back."""
+    if options is None:
+        return
+    if spec_config is None:
+        for name, on in (
+            ("replay_value_tile", options.replay_value_tile is not None),
+            ("draft_vocab_file", options.draft_vocab_file is not None),
+        ):
+            if on:
+                raise ValueError(
+                    f"{name} needs speculative decoding (MTP or DFlash): it applies to the "
+                    "speculative-decoding step, and none runs"
+                )
+    if options.draft_vocab_file is not None:
+        load_draft_vocab(options.draft_vocab_file, vocab_size)
