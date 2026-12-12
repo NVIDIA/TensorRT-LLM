@@ -102,8 +102,11 @@ class _AccuracyConfig:
     threshold: float | None = None
     scores_filter: str | None = None
     min_acceptance_length: float | None = None
+    apply_chat_template: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.apply_chat_template) is not bool:
+            raise ValueError("Accuracy apply_chat_template must be boolean")
         for name, value in (("ref_accuracy", self.ref_accuracy), ("threshold", self.threshold)):
             if name == "threshold" and value is None:
                 continue
@@ -369,9 +372,12 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
         pool = ThreadPoolExecutor(max_workers=workload.concurrency)
         generation_stats: list[tuple[int, int]] = []
         non_speculative_stats: list[tuple[int, int]] = []
+        finish_reasons: list[str] = []
         submitted = 0
 
-        def complete(prompt: str, sampling_params: "SamplingParams") -> SimpleNamespace:
+        def complete(
+            prompt: str, sampling_params: "SamplingParams", prompt_tokens: int
+        ) -> SimpleNamespace:
             cluster.check()
             remaining = deadline - time.monotonic()
             if remaining <= 10:
@@ -395,10 +401,8 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
             assert len(response.choices) == 1
             choice = response.choices[0]
             assert choice.finish_reason in ("stop", "length"), choice
+            finish_reasons.append(choice.finish_reason)
             assert response.usage is not None
-            prompt_tokens = len(
-                tokenizer.encode(prompt, add_special_tokens=sampling_params.add_special_tokens)
-            )
             assert response.usage.prompt_tokens == min(prompt_tokens, workload.input_len_mean)
             assert 0 < response.usage.completion_tokens <= workload.output_len_mean
             if config.min_acceptance_length is not None:
@@ -424,7 +428,10 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
             nonlocal submitted
             assert not streaming
             submitted += 1
-            future = pool.submit(complete, prompt, sampling_params)
+            prompt_tokens = len(
+                tokenizer.encode(prompt, add_special_tokens=sampling_params.add_special_tokens)
+            )
+            future = pool.submit(complete, prompt, sampling_params, prompt_tokens)
 
             def result(timeout: float | None = None) -> SimpleNamespace:
                 remaining = deadline - time.monotonic()
@@ -438,7 +445,6 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
         try:
             task = GSM8K(config.model_name)
             task.NUM_SAMPLES = config.request_count
-            task.EVALUATE_KWARGS = {**task.EVALUATE_KWARGS, "scores_filter": config.scores_filter}
             hypothesis = HypothesisTestingParams(
                 ref_accuracy=config.ref_accuracy,
                 threshold=config.threshold,
@@ -449,6 +455,11 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
                 sigma=task.SIGMA,
                 higher_is_better=task.HIGHER_IS_BETTER,
             )
+            if config.scores_filter is not None:
+                task.EVALUATE_KWARGS = {
+                    **task.EVALUATE_KWARGS,
+                    "scores_filter": config.scores_filter,
+                }
             evaluator = cast(
                 "LmEvalEvaluator",
                 task.create_evaluator(
@@ -457,6 +468,7 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
                         num_fewshot=5,
                         log_samples=True,
                         output_path=str(cluster.artifacts / "gsm8k"),
+                        apply_chat_template=config.apply_chat_template,
                     ),
                 ),
             )
@@ -480,19 +492,19 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
                 **task.EVALUATE_KWARGS,
             )
             assert submitted == config.request_count, (submitted, config.request_count)
+            assert len(finish_reasons) == submitted
             if time.monotonic() >= deadline:
                 raise TimeoutError("GSM8K evaluation exceeded its configured timeout")
-            print(hypothesis.report(score), flush=True)
-            hypothesis.assert_passing(score)
             summary = dict(
                 score=score,
-                ref_accuracy=config.ref_accuracy,
-                threshold=hypothesis.threshold,
+                task="gsm8k",
+                apply_chat_template=config.apply_chat_template,
                 request_count=submitted,
                 concurrency=workload.concurrency,
                 max_batch_size=worker["max_batch_size"],
                 max_input_tokens=workload.input_len_mean,
                 max_output_tokens=workload.output_len_mean,
+                length_limited_requests=finish_reasons.count("length"),
             )
             if config.min_acceptance_length is not None:
                 evidence = generation_stats + non_speculative_stats
@@ -507,6 +519,9 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
                 assert acceptance_length >= config.min_acceptance_length, (
                     f"Acceptance length {acceptance_length:.3f} < {config.min_acceptance_length}"
                 )
+            print(hypothesis.report(score), flush=True)
+            hypothesis.assert_passing(score)
+            summary.update(ref_accuracy=config.ref_accuracy, threshold=hypothesis.threshold)
             (cluster.artifacts / "accuracy.json").write_text(json.dumps(summary, indent=2) + "\n")
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
@@ -720,5 +735,14 @@ def test_glm_53_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
 @pytest.mark.skip_less_device_memory(180000)
 def test_muse_spark_open_1p1d_tp4_ep4(disagg_cluster: _Cluster) -> None:
     """Stress attention-TP Muse workers with V2 KV transfer and post-load GSM8K."""
+    _run_stress_test(disagg_cluster)
+    disagg_cluster.succeeded = True
+
+
+@pytest.mark.timeout(12000)
+@pytest.mark.skip_less_device(4)
+@pytest.mark.skip_less_device_memory(180000)
+def test_minimax_m31_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
+    """Stress MiniMax M3.1 Flash attention-DP workers and post-load accuracy."""
     _run_stress_test(disagg_cluster)
     disagg_cluster.succeeded = True

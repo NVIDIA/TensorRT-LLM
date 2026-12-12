@@ -212,13 +212,12 @@ def test_accuracy_acceptance_gate(
     def sampling_params(**kwargs: object) -> SimpleNamespace:
         return SimpleNamespace(top_p=1, seed=0, stop=None, add_special_tokens=True, **kwargs)
 
+    hypothesis = SimpleNamespace(threshold=90.0, report=Mock(), assert_passing=Mock())
     for name, attributes in {
         "openai": {"OpenAI": openai},
         "defs.accuracy.accuracy_core": {
             "GSM8K": Mock(return_value=task),
-            "HypothesisTestingParams": Mock(
-                return_value=SimpleNamespace(threshold=90.0, report=Mock(), assert_passing=Mock())
-            ),
+            "HypothesisTestingParams": Mock(return_value=hypothesis),
         },
         "tensorrt_llm.llmapi": {"SamplingParams": sampling_params},
         "tensorrt_llm.llmapi.llm_args": {
@@ -253,6 +252,7 @@ def test_accuracy_acceptance_gate(
                 ref_accuracy=95.0,
                 threshold=90.0,
                 scores_filter=None,
+                apply_chat_template=True,
                 min_acceptance_length=minimum,
             ),
         ),
@@ -265,13 +265,19 @@ def test_accuracy_acceptance_gate(
         gates._check_accuracy(cluster, "http://unused")
         summary = json.loads((tmp_path / "accuracy.json").read_text())
         assert summary["score"] == 95.0
+        assert summary["task"] == "gsm8k"
+        assert summary["apply_chat_template"] is True
+        assert summary["length_limited_requests"] == 0
         if minimum is None:
             assert "acceptance_length" not in summary
         else:
             assert summary["acceptance_length"] == pytest.approx(expected)
             assert summary["acceptance_request_count"] == 2
             assert summary["non_speculative_request_count"] == 1
+    assert task.create_evaluator.call_args.args[1]["apply_chat_template"] is True
     openai.assert_called_once_with(api_key="unused", base_url="http://unused/v1", max_retries=0)
+    if failure is None:
+        hypothesis.assert_passing.assert_called_once_with(95.0)
 
 
 @pytest.mark.parametrize("path", sorted(_CONFIG_DIR.glob("*.yaml")), ids=lambda path: path.stem)
