@@ -47,6 +47,17 @@ def create_correction_task(
     loop_start, loop_end, loop_step = captured_loop_bounds(task_kwargs, 1)
     use_clc_dynamic = bool(work_queue is not None and work_queue.use_clc_dynamic)
     use_tma_output = bool(gmem_o.cfg.use_tma_output)
+    # Fused quantized output: load each row's RoPE position at the start of
+    # the epilogue, so the rotary slice's coefficient loads do not wait for a
+    # dependent position load between its TMEM loads.
+    preload_rope_position = bool(
+        per_n_o_pipeline
+        and gmem_o.output_quant is not None
+        and gmem_o.partial_output is None
+        and not gmem_o.cfg.stage_bf16_output
+    )
+    if preload_rope_position:
+        tmem_corr.gmem_o_ref = gmem_o
 
     def correction_prelude(tmem_corr):
         """Create correction and epilogue register state before skip guards."""
@@ -87,6 +98,8 @@ def create_correction_task(
         # already applied in LOOP and the last loop correction value would be
         # stale for a second application. epilogue_store also writes LSE.
         if per_n_o_pipeline:
+            if preload_rope_position:
+                rope_position = tmem_corr.load_epilogue_rope_position()
             epilogue_row_sum, epilogue_row_max = (
                 tmem_corr.prepare_epilogue_slice_store()
             )
@@ -94,11 +107,19 @@ def create_correction_task(
                 if use_tma_output:
                     gmem_o.acquire()
                 tmem_o.wait()
-                gmem_o.epilogue_store_slice(
-                    row_sum=epilogue_row_sum,
-                    row_max=epilogue_row_max,
-                    iter_n=iter_n,
-                )
+                if preload_rope_position:
+                    gmem_o.epilogue_store_rope_slice(
+                        row_sum=epilogue_row_sum,
+                        row_max=epilogue_row_max,
+                        rope_position=rope_position,
+                        iter_n=iter_n,
+                    )
+                else:
+                    gmem_o.epilogue_store_slice(
+                        row_sum=epilogue_row_sum,
+                        row_max=epilogue_row_max,
+                        iter_n=iter_n,
+                    )
                 if use_tma_output:
                     gmem_o.commit()
                 tmem_o.release()

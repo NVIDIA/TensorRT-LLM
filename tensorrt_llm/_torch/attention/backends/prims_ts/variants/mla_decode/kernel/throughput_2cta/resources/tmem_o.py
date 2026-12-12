@@ -254,9 +254,10 @@ class TmemOResource(HighThroughputMlaResource):
                     )
                     scaled = chunk * cutlass.full_like(chunk, correction_factor)
                     prims.tcgen05_st(t2r_shape, tmem_ptr, scaled)
-
-        prims.tcgen05_wait(kind=prims.Tcgen05Wait.STORE)
-        cute.arch.fence_view_async_tmem_store()
+            # Only a rescaled warp has TMEM stores for the O release to
+            # order; a skipping warp issued no O load/store since the last one.
+            prims.tcgen05_wait(kind=prims.Tcgen05Wait.STORE)
+            cute.arch.fence_view_async_tmem_store()
 
     @consumer_work
     @cute.jit
@@ -296,6 +297,6 @@ class TmemOResource(HighThroughputMlaResource):
                 )
                 scaled = chunk * cutlass.full_like(chunk, correction_factor)
                 prims.tcgen05_st(t2r_shape, tmem_ptr, scaled)
-
-        prims.tcgen05_wait(kind=prims.Tcgen05Wait.STORE)
-        cute.arch.fence_view_async_tmem_store()
+            # See rescale_o: a skipping warp has no O access to order.
+            prims.tcgen05_wait(kind=prims.Tcgen05Wait.STORE)
+            cute.arch.fence_view_async_tmem_store()

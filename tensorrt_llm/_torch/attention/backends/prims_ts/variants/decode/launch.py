@@ -125,6 +125,7 @@ class DecodeWorkspaceLayout:
     split_kv_counter: WorkspaceSection
     cu_seqlens_q: WorkspaceSection
     attention_sinks: WorkspaceSection
+    route_order_counter: WorkspaceSection
     uses_split_kv: bool
     total_bytes: int
 
@@ -138,6 +139,7 @@ class DecodeWorkspaceViews:
     split_kv_counter: torch.Tensor
     cu_seqlens_q: torch.Tensor
     attention_sinks: torch.Tensor
+    route_order_counter: torch.Tensor
 
 
 @dataclass(frozen=True)
@@ -183,6 +185,32 @@ class DecodeCompileSpec:
     q_token_sparse_block_size: int = 4
 
 
+def shared_split_kv_counter_reserve(max_active_clusters: int) -> int:
+    """Return the fixed per-device split-counter reserve in Int32 elements.
+
+    Every plan on one device reserves the same tail counter block (at least two
+    device waves of logical Q CTAs, and at least 64 entries for NVFP4 Tail-64
+    and adaptive water-filling), so plans sharing one workspace keep all
+    zero-at-rest control sections at identical byte offsets from the buffer end.
+    """
+    return max(2 * int(max_active_clusters), 64)
+
+
+def decode_workspace_state_slice(
+    workspace_buffer: torch.Tensor, layout: DecodeWorkspaceLayout
+) -> torch.Tensor:
+    """Return the contiguous tail-anchored zero-at-rest control bytes."""
+    shift = max(
+        workspace_buffer.numel() * workspace_buffer.element_size() - layout.total_bytes,
+        0,
+    )
+    shift -= shift % WORKSPACE_ALIGNMENT
+    workspace_bytes = workspace_buffer.reshape(-1).view(torch.uint8)
+    return workspace_bytes[
+        layout.cu_seqlens_q.byte_offset + shift : layout.total_bytes + shift
+    ]
+
+
 def bind_decode_workspace(
     workspace_buffer: torch.Tensor, layout: DecodeWorkspaceLayout
 ) -> DecodeWorkspaceViews:
@@ -207,6 +235,7 @@ def bind_decode_workspace(
         split_kv_counter=state_view(layout.split_kv_counter),
         cu_seqlens_q=state_view(layout.cu_seqlens_q),
         attention_sinks=state_view(layout.attention_sinks),
+        route_order_counter=state_view(layout.route_order_counter),
     )
 
 
@@ -235,11 +264,9 @@ def decode_launch_spec_from_config(
         requested_splits=requested_splits,
         wf_slot_floor=effective_wf_floor,
     )
-    # Every plan, split or not, reserves counters for two device-wide waves of
-    # logical Q CTAs, so plans sharing one buffer keep the same state bytes.
-    # Larger counts keep their exact size; outside the sparse route (own slice),
-    # only separate-reduction plans reach them, and those never read the counters.
-    scratch_reserve = max(2 * int(max_active_clusters), math.prod(scratch_shapes[2]))
+    # Reserve one fixed device-wide counter block at the buffer tail so every
+    # plan sharing a workspace keeps its control state at identical byte offsets.
+    scratch_reserve = shared_split_kv_counter_reserve(max_active_clusters)
 
     return DecodeLaunchSpec(
         config=cfg,
@@ -310,6 +337,21 @@ def uses_nvfp4_prims_scratch(cfg: "FmhaDecodeConfig", head_dim: int) -> bool:
         and head_dim == 256
         and has_direct_bf16_fp4_fp8_cvt()
     )
+
+
+def uses_split_kv_counter(cfg: "FmhaDecodeConfig", head_dim: int) -> bool:
+    """Return whether ``cfg`` reads or writes the global ``split_kv_counter``."""
+    if not cfg.use_split_kv:
+        return bool(
+            cfg.use_persistent_scheduler and uses_nvfp4_prims_scratch(cfg, head_dim)
+        )
+    if cfg.use_cluster_smem_reduction:
+        return False
+    if cfg.use_separate_reduction_kernel:
+        # Standalone TaskManager reducers never touch split_kv_counter; the
+        # direct NVFP4 prims backend still uses it for fused L2 / WF reduction.
+        return uses_nvfp4_prims_scratch(cfg, head_dim)
+    return True
 
 
 def decode_scratch_shapes(
@@ -401,10 +443,18 @@ def decode_scratch_shapes(
         if cfg.use_separate_reduction_kernel
         else partial_o_shape[:-1] + (2,)
     )
-    counter_batch = (
-        partial_o_shape[0] if not cfg.uses_compact_split_grid else batch_size
-    )
-    counter_shape = (counter_batch, num_kv_heads, num_q_groups)
+    if uses_split_kv_counter(cfg, head_dim):
+        if isinstance(batch_size, int):
+            counter_batch = batch_size
+        else:
+            import cutlass.cute as cute
+
+            # Keep split_kv_counter.shape[0] independent from partial_o.shape[0],
+            # which may be inflated at runtime to satisfy wf_slot_floor.
+            counter_batch = cute.sym_int()
+        counter_shape = (counter_batch, num_kv_heads, num_q_groups)
+    else:
+        counter_shape = (1, 1, 1)
     return partial_o_shape, partial_stats_shape, counter_shape
 
 
@@ -1216,8 +1266,8 @@ def make_decode_workspace_layout(
 ) -> DecodeWorkspaceLayout:
     """Lay out partials first, then zero-at-rest state.
 
-    The state (Q offsets, sinks, ``scratch_reserve`` split counters) comes
-    last; binding anchors it to the buffer end (see ``_bind_decode_workspace``).
+    The state (Q offsets, sinks, ``scratch_reserve`` split counters, route
+    counter) comes last; binding anchors it to the buffer end (see ``_bind_decode_workspace``).
     ``bf16_separate_partials`` is the config's ``use_bf16_separate_partial_o``
     for outputs whose dtype alone does not imply it (quantized outputs).
     """
@@ -1242,12 +1292,17 @@ def make_decode_workspace_layout(
     split_kv_counter, byte_end = append_workspace_section(
         byte_end, counter_shape, torch.int32, scratch_reserve
     )
+    # The QToken metadata grid's longest-first route counter.
+    route_order_counter, byte_end = append_workspace_section(
+        byte_end, (1,), torch.int32
+    )
     return DecodeWorkspaceLayout(
         partial_o=partial_o,
         partial_stats=partial_stats,
         split_kv_counter=split_kv_counter,
         cu_seqlens_q=cu_seqlens_q,
         attention_sinks=attention_sinks,
+        route_order_counter=route_order_counter,
         uses_split_kv=use_split_kv,
         total_bytes=align_up(byte_end),
     )
@@ -1785,15 +1840,13 @@ def resolve_decode_launch_spec(
         requested_splits=requested_splits if cfg.use_split_kv else None,
         wf_slot_floor=sm_count,
     )
-    # Fused GMEM split plans publish through the counters, so they must fit the
-    # shared reserve. Separate-reduction plans (e.g. FP8 page-4 encoded-subpage,
-    # which always splits) never touch the counters and may exceed it.
-    assert (
-        use_q_token_kv_block_sparse_route
-        or not cfg.use_split_kv
-        or cfg.use_separate_reduction_kernel
-        or resolved.scratch_reserve == 2 * int(max_active_clusters)
-    ), "fused GMEM split counters exceed the shared workspace reserve"
+    # Every plan reserves the same device-wide counter block at the buffer tail
+    # so plans sharing one workspace keep control state at identical bytes.
+    if math.prod(resolved.scratch_shapes[2]) > resolved.scratch_reserve:
+        raise RuntimeError(
+            "split-KV counters exceed the shared workspace reserve: "
+            f"{math.prod(resolved.scratch_shapes[2])} > {resolved.scratch_reserve}"
+        )
     # Report the runtime fanout separately from the SM-bound workspace capacity.
     policy = dict(resolved.policy)
     policy["splits_kv"] = requested_splits

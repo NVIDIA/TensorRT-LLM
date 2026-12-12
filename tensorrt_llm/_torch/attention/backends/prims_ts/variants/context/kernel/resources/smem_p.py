@@ -72,7 +72,7 @@ class SmemPResource(MemoryResource):
 
     @property
     def row_bytes(self) -> int:
-        return self.cfg.qk_mma_tiler[1] * self.cfg.v_dtype.width // 8
+        return self.cfg.qk_mma_tiler[1] * self.cfg.v_mma_dtype.width // 8
 
     @property
     def rowsum_tile_offset(self) -> int:

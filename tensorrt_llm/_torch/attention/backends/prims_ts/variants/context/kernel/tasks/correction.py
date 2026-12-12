@@ -18,6 +18,8 @@ from cutlass.experimental.task_scheduling.resources import WorkQueue
 from cutlass.experimental.task_scheduling.schedule_builder import domain_loop, schedule
 from cutlass.experimental.task_scheduling.task import Task
 from ..resources.gmem_o import GmemOResource
+from ..resources.gmem_qkv import GmemQKVResource
+from ..resources.smem_kv import SmemKVResource
 from ..resources.smem_o import SmemOResource
 from ..resources.sync import TmemStatsDoneResource
 from ..resources.tmem_o import TmemOResource
@@ -44,6 +46,8 @@ def create_correction_task(
     tmem_vec_done_0: TmemStatsDoneResource,
     tmem_vec_done_1: TmemStatsDoneResource | None,
     work_queue: WorkQueue | None,
+    nvfp4_operands: tuple[GmemQKVResource, SmemKVResource, SmemKVResource]
+    | None = None,
     task_class: type[Task] = ContextTask,
     **task_kwargs: Any,
 ) -> Task:
@@ -178,6 +182,7 @@ def create_correction_task(
         if release_stats_after_read and not tmem_vec0.cfg.stats_via_smem:
             raise ValueError("early stats release requires SMEM-staged stats")
 
+        qkv_src, raw_kv, converted_kv = nvfp4_operands or (None, None, None)
         src = src_resources(
             tmem_vec0,
             tmem_vec1,
@@ -187,11 +192,11 @@ def create_correction_task(
                 if tmem_vec0.cfg.stats_via_smem
                 else [tmem_vec_done_0, tmem_vec_done_1]
             ),
+            *([qkv_src, raw_kv] if nvfp4_operands is not None else []),
             work_queue=work_queue,
         )
 
-        @schedule
-        def correction_schedule(
+        def correction_body(
             v0: TmemStatsResource,
             v1: TmemStatsResource,
             to: TmemOResource,
@@ -199,7 +204,10 @@ def create_correction_task(
             so1: SmemOResource,
             vd0: TmemStatsDoneResource,
             vd1: TmemStatsDoneResource,
-            wq: WorkQueue | None = None,
+            wq: WorkQueue | None,
+            qkv: GmemQKVResource | None = None,
+            raw: SmemKVResource | None = None,
+            kv: SmemKVResource | None = None,
         ) -> None:
             """Captured schedule for O rescale and SMEM staging."""
             v0.init_read_state()
@@ -211,7 +219,32 @@ def create_correction_task(
             to.init_correction_state()
             so0.init_store_state()
             so1.init_store_state()
+            if raw_kv is not None:
+                kv.init_load_state()
+
+            def convert(is_v, first_tile, coords):
+                raw.wait()
+                offset = raw.raw_stage_offset()
+                kv.acquire()
+                kv.convert_nvfp4(
+                    offset_bytes=offset,
+                    seqlen_k=coords[9],
+                    kv_tile_start=coords[10],
+                    kv_page_idx_lb=coords[12],
+                    batch_coord=coords[4],
+                    kv_head_coord=coords[2],
+                    is_v=is_v,
+                    first_tile=first_tile,
+                    tile_offset=1,
+                )
+                kv.commit()
+                raw.release()
+
             with work_tile_schedule_loop(wq, skip_if=skip_work_tile_if):
+                if raw_kv is not None:
+                    coords = qkv.compute_coords()
+                    convert(False, True, coords)
+                    convert(True, True, coords)
                 # Per-tile TMEM/SMEM cached addresses are computed here.
                 v0.init_read_work_tile_state()
                 v1.init_read_work_tile_state()
@@ -229,6 +262,9 @@ def create_correction_task(
                 # each half can unblock the other half's next producer. With P in
                 # SMEM each stats slot is released right after read_vec instead.
                 with domain_loop(loop_start, loop_end, loop_step):
+                    if raw_kv is not None:
+                        # Both QK instances need the next K before they publish stats.
+                        convert(False, False, coords)
                     # Part 1: consume TmemStats0 + O0, release TmemStats1.
                     v0.wait()
                     vec_old_max, vec_new_max, _, vec_scale = v0.read_vec(
@@ -246,6 +282,9 @@ def create_correction_task(
                     if not release_stats_after_read:
                         v1.release()
                     to.release()
+                    if raw_kv is not None:
+                        # PV needs V after the first output correction has retired.
+                        convert(True, False, coords)
                     # Part 2: consume TmemStats1 + O1, release TmemStats0.
                     v1.wait()
                     vec_old_max, vec_new_max, _, vec_scale = v1.read_vec(
@@ -307,8 +346,18 @@ def create_correction_task(
                     so1.commit()
                 to.release()
 
+        @schedule
+        def correction_schedule(v0, v1, to, so0, so1, vd0, vd1, wq=None):
+            correction_body(v0, v1, to, so0, so1, vd0, vd1, wq)
+
+        @schedule
+        def correction_nvfp4_schedule(
+            v0, v1, to, so0, so1, vd0, vd1, qkv, raw, kv, wq=None
+        ):
+            correction_body(v0, v1, to, so0, so1, vd0, vd1, wq, qkv, raw, kv)
+
         captured_schedule = schedule_with_work_queue(
-            correction_schedule,
+            correction_nvfp4_schedule if nvfp4_operands else correction_schedule,
             tmem_vec0,
             tmem_vec1,
             tmem_o,
@@ -316,11 +365,16 @@ def create_correction_task(
             smem_o_1,
             tmem_vec_done_0,
             tmem_vec_done_1,
+            *(nvfp4_operands or ()),
             work_queue=work_queue,
         )
         return task_class(
             src_resources=src,
-            dst_resources=[smem_o_0, smem_o_1],
+            dst_resources=[
+                smem_o_0,
+                smem_o_1,
+                *([converted_kv] if converted_kv is not None else []),
+            ],
             warp_idx=8,
             num_warps=4,
             schedule=captured_schedule,

@@ -681,13 +681,34 @@ class QSASparseHooks(AttentionSparseHooks):
             )
         use_prims_ts = core_backend == "prims_ts"
         if use_prims_ts:
-            from .prims_ts_core import prims_ts_sparse_gqa
+            from .prims_ts_core import prims_ts_sparse_gqa, reserve_prims_ts_workspace
 
             logger.info_once(
                 "QSA PrimTS sparse core attention is active",
                 key="qsa_prims_ts_sparse_core_active",
             )
             max_seq_len_kv = attn_metadata.qsa_block_table.shape[1] * tokens_per_block
+            score_columns = max_seq_len_kv // params.compress_ratio
+            max_tokens = max(int(attn_metadata.max_num_tokens or 0), num_tokens)
+            max_requests = max(
+                int(attn_metadata.max_num_requests or 0),
+                int(attn_metadata.num_seqs or 1),
+            )
+            reserve_prims_ts_workspace(
+                max_num_tokens=max_tokens,
+                max_prefill_tokens=_query_chunk_size(max_tokens, score_columns),
+                max_num_requests=max_requests,
+                num_qo_heads=attention.num_heads,
+                num_kv_heads=attention.num_key_value_heads,
+                head_dim=attention.head_dim,
+                page_size=tokens_per_block,
+                block_topk=params.block_topk,
+                max_seq_len_kv=max_seq_len_kv,
+                device=q.device,
+                q_dtype=q.dtype,
+                kv_dtype=k_cache.dtype,
+                out_dtype=q.dtype,
+            )
 
         if is_decode:
             index_cache = attn_metadata.kv_cache_manager.get_index_k_buffer(attention.layer_idx)

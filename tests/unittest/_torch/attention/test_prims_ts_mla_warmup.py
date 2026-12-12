@@ -204,11 +204,11 @@ def planners(
     monkeypatch.setitem(sys.modules, decode.__name__, decode)
     package.context, package.mla_decode = context, decode
     workspace_size = create_autospec(
-        decode_api.get_prims_ts_batch_mla_decode_workspace_size,
-        side_effect=lambda **kwargs: (128 - kwargs["batch_size"]) * kwargs["max_q_len"]
+        decode_api.get_prims_ts_batch_mla_decode_max_workspace_size,
+        side_effect=lambda **kwargs: (128 - kwargs["max_batch_size"]) * kwargs["max_q_len"]
         + 1024 * (kwargs["cp_world"] > 1),
     )
-    package.get_prims_ts_batch_mla_decode_workspace_size = workspace_size
+    package.get_prims_ts_batch_mla_decode_max_workspace_size = workspace_size
     allocations = []
     empty, ones = torch.empty, torch.ones
 
@@ -385,9 +385,9 @@ def test_decode_all_batches_modes_and_devices_share_maximum_workspace(
         (8, 1),
         (8, 2),
     }
-    assert planners.workspace_size.call_count == 11
+    assert planners.workspace_size.call_count == 4
     assert len(planners.allocations) == 2
-    expected_sizes = {torch.device("cuda:0"): 127 * 6 + 1024, torch.device("cuda:1"): 127 * 6}
+    expected_sizes = {torch.device("cuda:0"): 125 * 6 + 1024, torch.device("cuda:1"): 125 * 6}
     workspaces = {}
     call = workspace = None
     for call in calls:

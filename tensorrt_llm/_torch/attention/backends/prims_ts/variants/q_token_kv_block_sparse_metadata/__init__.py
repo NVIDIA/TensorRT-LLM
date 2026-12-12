@@ -40,22 +40,27 @@ from __future__ import annotations
 
 import math
 import threading
+from collections.abc import Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, Literal, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional, overload
 
 import torch
-from flashinfer.api_logging import flashinfer_api as flashinfer_experimental_api
+from flashinfer.api_logging import flashinfer_api
 
 from ...common.hardware import resolve_enable_pdl
 from ...common.scales import GlobalScale, normalize_scale, resolve_scale, scale_types
 from .metadata import (
     PlanConfig,
     SparsePlan,
+    UNSET_ARG,
     describe_tensor,
     flatten_fixed_groups,
+    get_max_workspace_size,
     get_workspace_layout,
+    get_workspace_layout_from_scalars,
     get_workspace_layout_from_tensors,
     prepare_metadata_plan,
+    resolve_workspace_size_call,
     tensor_abi_key,
     validate_attention_workspace,
     validate_metadata_inputs,
@@ -76,9 +81,10 @@ class QTokenKvBlockSparsePagedTSWrapper:
 
     :meth:`plan` fixes query grouping, K/V capacity, dtypes, and the single
     caller-owned workspace. It must run outside CUDA Graph capture. The first
-    eager :meth:`run` binds the live tensor ABI, compiles the selected PrimTS
-    kernels, and initializes split-KV scratch. Later runs rebuild compact
-    routes from the current indexer output and are CUDA-graph capturable.
+    :meth:`run` binds the live tensor ABI and compiles the selected PrimTS
+    kernels; runs rebuild compact routes from the current indexer output and
+    are CUDA-graph capturable. K/V are launch arguments, so one wrapper serves
+    every layer.
 
     One wrapper revision owns mutable route and split-KV workspace. Runs must
     therefore be ordered on one stream or externally synchronized; unordered
@@ -90,13 +96,16 @@ class QTokenKvBlockSparsePagedTSWrapper:
     inputs and across CUDA-graph replays.
     """
 
+    @flashinfer_api
     def __init__(self) -> None:
+        """Initialize an unplanned QToken-KvBlock-Sparse-Attention wrapper."""
         self.config: Optional[PlanConfig] = None
         self.prepared_plan: Optional[SparsePlan] = None
         self.prepared_key: Optional[tuple[object, ...]] = None
         self.default_out: Optional[torch.Tensor] = None
         self.plan_lock = threading.Lock()
 
+    @flashinfer_api
     def plan(
         self,
         batch_size: int,
@@ -151,9 +160,11 @@ class QTokenKvBlockSparsePagedTSWrapper:
         22 both modes append the seven visible tokens of partial block 2.
 
         ``split_kv=True`` permits automatic useful split fanout; False forces
-        one KV partition and omits split scratch. Pass False for prefill and
-        True for decode, independently of ``packed_query``. Workspace sizing
-        must use the same value. Change it only by replanning outside capture.
+        one KV partition and omits ordinary split-KV reduction scratch (NVFP4
+        persistent Tail-64 wave balancing still reserves its bounded 64-route
+        tail scratch). Pass False for prefill and True for decode, independently
+        of ``packed_query``. Workspace sizing must use the same value. Change it
+        only by replanning outside capture.
 
         ``balanced_scheduler`` controls longest-first scheduling of grouped
         packed routes on the persistent (CLC) scheduler: the metadata kernel
@@ -174,6 +185,16 @@ class QTokenKvBlockSparsePagedTSWrapper:
         and default run values. Softmax scales are in natural units. Device
         values must remain finite and positive and may change during replay.
 
+        ``q_dtype``, ``kv_dtype`` and ``out_dtype`` select the kernel: matching
+        FP16 or BF16 with the same output dtype, FP8 E4M3 Q/K/V with FP16 or
+        BF16 output, BF16 or FP8 E4M3 Q over packed NVFP4 K/V (``torch.uint8``)
+        with BF16 output, or BF16 Q over FP8 E4M3 K/V with BF16 output, the
+        last two at ``head_dim=256`` only. NVFP4 and E4M3 K/V are converted
+        inside the kernel into Q's compute dtype: exactly into BF16 for BF16 Q,
+        rounded to E4M3 for FP8 Q over NVFP4. BF16 Q over FP8 E4M3 K/V is
+        admitted for fixed queries of at most 64 Q rows per KV head.
+        ``kv_dtype`` defaults to ``q_dtype`` and ``out_dtype`` to ``q_dtype``.
+
         ``enable_pdl`` launches the metadata kernel, attention and its reducer
         with programmatic dependent launch (PDL); each kernel waits in-kernel
         for the preceding grid before it reads its inputs. ``None`` (default)
@@ -181,6 +202,58 @@ class QTokenKvBlockSparsePagedTSWrapper:
         honoured where the selected attention launch supports PDL; split
         launches with fused or cluster reduction use plain stream ordering.
         It does not change the workspace size.
+
+        Parameters
+        ----------
+        batch_size : int
+            Number of query routes (``len(qo_indptr) - 1`` for packed Q or
+            ``B * Nq`` for fixed Q).
+        num_qo_heads : int
+            Number of query/output heads.
+        num_kv_heads : int
+            Number of key/value heads.
+        head_dim : int
+            Logical head dimension.
+        kv_block_size : int
+            Indexer sparse K/V block size in tokens (4, 8, 16, 32, 64, or 128).
+        page_size : int
+            Physical KV cache storage page size in tokens.
+        block_topk : int
+            Number of selected logical sparse blocks per query token.
+        max_seq_len_kv : int
+            Static maximum visible logical KV length in tokens.
+        device : torch.device, str, or int
+            Target CUDA device.
+        workspace_buffer : torch.Tensor
+            Caller-owned zero-initialized uint8/int8 workspace tensor.
+        group_size : int, optional
+            Maximum query tokens per sparse metadata route (default 1).
+        packed_query : bool, optional
+            Whether ``run()`` consumes packed 3D ``[total_q, Hq, D]`` Q with
+            ``qo_indptr`` (default False, fixed 5D ``[B, Nq, G, Hq, D]`` Q).
+        split_kv : bool, optional
+            Permit automatic split-KV fanout (default True).
+        share_pattern_across_kv_heads : bool, optional
+            Share one top-k selection per query across all KV heads (default True).
+        count_current_block_in_topk : bool, optional
+            Count the query's current block toward ``block_topk`` (default True).
+        balanced_scheduler : bool, optional
+            Enable longest-first CLC route scheduling on persistent launches
+            (default ``None`` for automatic heuristic).
+        mask_type : Literal["causal"], optional
+            Attention mask type; currently ``"causal"`` only.
+        q_dtype : torch.dtype, optional
+            Query tensor dtype (default ``torch.float16``).
+        kv_dtype : torch.dtype, optional
+            KV cache dtype (``torch.uint8`` for NVFP4); defaults to ``q_dtype``.
+        out_dtype : torch.dtype, optional
+            Output tensor dtype; defaults to ``q_dtype``.
+        sm_scale : float or torch.Tensor, optional
+            Softmax scale in natural units (host float or CUDA FP32 scalar tensor).
+        v_scale : float or torch.Tensor, optional
+            Value-cache dequantization scale (default 1.0).
+        enable_pdl : bool, optional
+            Enable programmatic dependent launch when supported (default ``None``).
         """
 
         from ...common.tensors import resolve_cuda_device, validate_runtime_device
@@ -295,7 +368,7 @@ class QTokenKvBlockSparsePagedTSWrapper:
             raise RuntimeError("plan() must be called before run()")
         return config
 
-    @flashinfer_experimental_api
+    @flashinfer_api
     def run(
         self,
         q: torch.Tensor,
@@ -332,6 +405,18 @@ class QTokenKvBlockSparsePagedTSWrapper:
         products are exact in BF16), FP8 Q runs FP8 MMA on K/V rounded to E4M3.
         The output is BF16 either way.
 
+        FP8 E4M3 K/V (``torch.float8_e4m3fn``, ``[pages, Hkv, page_size, D]``,
+        no ``kv_scale_factors``) with BF16 Q and BF16 output at ``head_dim=256``
+        is expanded exactly into BF16 inside the kernel, so QK and PV run BF16
+        MMAs with FP32 accumulation on the operands of the BF16 route over the
+        upcast cache (``k_cache.to(torch.bfloat16)``). The output matches that
+        route's to BF16 rounding: bit for bit where both launches take the
+        same kernel recipe, and otherwise, where the two recipes round
+        intermediate values differently, within two BF16 ulps of the largest
+        output value in the tested geometries; the two are about equally
+        close to the FP32 result. Its dequantization scales go to
+        ``sm_scale`` and ``v_scale`` as described there.
+
         The kernel transforms NVFP4 K/V once per KV tile of every route that
         loads it. Grouped routes overlap, so long packed query batches
         transform each selected token many times (about 90 times at 4K queries
@@ -340,7 +425,7 @@ class QTokenKvBlockSparsePagedTSWrapper:
         run this wrapper with BF16 K/V (``kv_dtype=torch.bfloat16`` and that
         cache's block table). Results are unchanged, since E2M1 x E4M3 products
         are exact in BF16. This does not apply to FP8 Q, which rounds K/V to
-        E4M3 and requires FP8 K/V otherwise. It needs no Prims-TS support; the
+        E4M3 and takes FP8 or NVFP4 K/V only. It needs no Prims-TS support; the
         trade-off is:
 
         - It pays only with TileQ128 groups (``group_size * Hq / Hkv > 64``,
@@ -388,9 +473,14 @@ class QTokenKvBlockSparsePagedTSWrapper:
         partial causal tail; score masking does not sanitize NaN/Inf padding
         in V. Attention does not clear cache padding itself.
 
-        Run once eagerly after :meth:`plan`; capture only subsequent calls with
-        stable tensor storage. A changed packed extent or retained K/V/offset
-        storage triggers a new preparation outside capture. ``sm_scale`` and
+        A run may be captured, a wrapper's first included, once the same
+        configuration has run eagerly on this workspace (for example a capture
+        warmup): that run compiled the kernels and zeroed the workspace state,
+        so preparation inside capture is host-only. K/V are launch arguments,
+        so one preparation serves every layer. A changed packed extent or
+        retained offset storage triggers a new preparation; K/V must keep the
+        prepared dtype, contiguity and HND/NHD storage (call ``plan()`` again to
+        change them). ``sm_scale`` and
         ``v_scale`` are live launch scalars, so frameworks may update Q/K and V
         dequantization scales without rebuilding the capacity plan. Each scale
         independently accepts a host float or a contiguous CUDA FP32 tensor
@@ -433,7 +523,7 @@ class QTokenKvBlockSparsePagedTSWrapper:
         sm_scale : float or torch.Tensor, optional
             Softmax scale. Omitted values inherit ``plan()``'s scale, which
             defaults to ``head_dim**-0.5``. Include Q/K dequantization scales
-            here when using FP8 inputs.
+            here when using FP8 Q or an FP8 E4M3 K/V cache.
         v_scale : float or torch.Tensor, optional
             Value-cache dequantization scale applied to the output,
             inheriting ``plan()``'s scale when omitted. The plan defaults to one.
@@ -441,15 +531,21 @@ class QTokenKvBlockSparsePagedTSWrapper:
             Caller-owned output with Q's logical shape and the planned output
             dtype. When omitted, the wrapper retains and reuses its output.
             Must not overlap any input or workspace storage; this is not checked.
-
+        kv_scale_factors : tuple[torch.Tensor, torch.Tensor], optional
+            Optional separate NVFP4 K/V block scale factors ``(k_sf, v_sf)``
+            for non-interleaved NVFP4 caches; omit for interleaved NVFP4 or
+            non-NVFP4 dtypes.
         validate : bool, optional
             Validate tensor metadata and prepare changed bindings (default True).
-            Set False only after a successful validated run with the same plan.
-            All tensors must preserve their validated shapes, strides, devices,
-            dtypes and alignment; K/V, kv_scale_factors and qo_indptr must also
-            retain their storage (unchecked runs reuse the validated bindings).
-            Contents may change, and Q, indexer, table, per-token metadata and out
-            may use replacement storage with the same ABI. Scale overrides are
+            False skips the checks on runs that reuse the prepared plan;
+            preparing a plan (e.g. the first run after plan()) always validates.
+            All tensors must keep the prepared run's shapes, strides, devices,
+            dtypes and alignment, except that K/V (and kv_scale_factors) may
+            change page count and strides but not contiguity, HND/NHD layout
+            or Int32 addressing; qo_indptr must also retain its storage
+            (unchecked runs reuse the validated binding). Contents may change,
+            and Q, K/V, kv_scale_factors, indexer, table, per-token metadata and
+            out may use replacement storage with the same ABI. Scale overrides are
             still checked. Revalidate after changing bindings or calling plan().
 
         Returns
@@ -461,11 +557,7 @@ class QTokenKvBlockSparsePagedTSWrapper:
         config = self.require_config()
         sm_scale = resolve_scale(sm_scale, config.sm_scale, "sm_scale", config.device)
         v_scale = resolve_scale(v_scale, config.v_scale, "v_scale", config.device)
-        if not validate:
-            if self.prepared_plan is None:
-                raise RuntimeError(
-                    "run with validate=True after plan() before validate=False"
-                )
+        if not validate and self.prepared_plan is not None:
             if out is None:
                 out = self.default_out
                 if out is None:
@@ -482,6 +574,7 @@ class QTokenKvBlockSparsePagedTSWrapper:
                 out=out,
                 sm_scale=sm_scale,
                 v_scale=v_scale,
+                kv_tensors=(*paged_kv_cache, *(kv_scale_factors or ())),
             )
         if not isinstance(q, torch.Tensor):
             raise TypeError("q must be a torch.Tensor")
@@ -556,20 +649,6 @@ class QTokenKvBlockSparsePagedTSWrapper:
             )
 
         k_cache, v_cache = validate_paged_kv_cache(paged_kv_cache)
-        # Packed NVFP4 stores two E2M1 values per byte. Without separate scale
-        # tensors, each row also carries the token's D/16 E4M3 block scales.
-        cache_head_dim = config.head_dim
-        if config.kv_dtype == torch.uint8:
-            cache_head_dim = config.head_dim // 2 + (
-                config.head_dim // 16 if kv_scale_factors is None else 0
-            )
-        if (
-            k_cache.device != config.device
-            or k_cache.dtype != config.kv_dtype
-            or tuple(k_cache.shape[1:])
-            != (config.num_kv_heads, config.page_size, cache_head_dim)
-        ):
-            raise ValueError("paged_kv_cache does not match the planned HND cache ABI")
         required_columns = (
             config.max_seq_len_kv + config.page_size - 1
         ) // config.page_size
@@ -608,21 +687,29 @@ class QTokenKvBlockSparsePagedTSWrapper:
             tensor_abi_key(token_to_request),
             tensor_abi_key(query_positions),
             tensor_abi_key(out),
-            tensor_abi_key(k_cache, include_storage=True),
-            tensor_abi_key(v_cache, include_storage=True),
             tensor_abi_key(qo_indptr, include_storage=True),
-            *(
-                tensor_abi_key(scale, include_storage=True)
-                for scale in (kv_scale_factors or ())
-            ),
         )
         if self.prepared_plan is None or prepared_key != self.prepared_key:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "run once eagerly after changing the QToken tensor ABI"
-                )
             with self.plan_lock:
                 if self.prepared_plan is None or prepared_key != self.prepared_key:
+                    # Later runs check K/V against the prepared plan (check_kv).
+                    # Packed NVFP4 stores two E2M1 values per byte. Without
+                    # separate scale tensors, each row also carries the token's
+                    # D/16 E4M3 block scales.
+                    cache_head_dim = config.head_dim
+                    if config.kv_dtype == torch.uint8:
+                        cache_head_dim = config.head_dim // 2 + (
+                            config.head_dim // 16 if kv_scale_factors is None else 0
+                        )
+                    if (
+                        k_cache.device != config.device
+                        or k_cache.dtype != config.kv_dtype
+                        or tuple(k_cache.shape[1:])
+                        != (config.num_kv_heads, config.page_size, cache_head_dim)
+                    ):
+                        raise ValueError(
+                            "paged_kv_cache does not match the planned HND cache ABI"
+                        )
                     self.prepared_plan = prepare_q_token_kv_block_sparse_attention(
                         q,
                         paged_kv_cache,
@@ -657,10 +744,126 @@ class QTokenKvBlockSparsePagedTSWrapper:
             out=out,
             sm_scale=sm_scale,
             v_scale=v_scale,
+            kv_tensors=(k_cache, v_cache),
+            kv_scale_factors=kv_scale_factors,
         )
 
 
-@flashinfer_experimental_api
+@flashinfer_api
+def get_q_token_kv_block_sparse_max_workspace_size(
+    max_num_tokens: int,
+    max_num_requests: int,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    page_size: int,
+    *,
+    block_topk: int,
+    max_seq_len_kv: int,
+    device: Optional[torch.device | str | int] = None,
+    q_dtype: torch.dtype = torch.float16,
+    kv_dtype: Optional[torch.dtype] = None,
+    out_dtype: Optional[torch.dtype] = None,
+    kv_block_size: int = 4,
+    group_sizes: Optional[Sequence[int]] = None,
+    max_num_routes: Optional[int] = None,
+    packed_query: bool = True,
+    split_kv: Optional[bool] = None,
+    share_pattern_across_kv_heads: bool = True,
+    count_current_block_in_topk: bool = True,
+) -> int:
+    """Return an upper-bound byte workspace shared across QToken plans.
+
+    Computes the maximum workspace size across all candidate ``group_sizes``
+    and route counts achievable within ``max_num_tokens`` and
+    ``max_num_requests``, including non-monotonic split-KV fanout peaks.
+    By default, packed route counts assume standard request-aligned grouping
+    (as built by :func:`make_q_token_kv_block_sparse_qo_indptr`: full groups of
+    ``group_size`` plus at most one partial route per request and one padding
+    tail). Callers that pass arbitrary non-greedy ``qo_indptr`` partitions
+    should pass ``max_num_routes=max_num_tokens`` (or their explicit route cap).
+    Because every plan on a device anchors its zero-at-rest control state
+    (Q offsets, sinks, split-KV counters, route-order counter) at fixed bytes
+    from the buffer end, a single zero-initialized buffer of this size can be
+    shared across prefill, decode, and CUDA-graph plans on one stream.
+
+    Parameters
+    ----------
+    max_num_tokens : int
+        Maximum total query tokens in any planned step.
+    max_num_requests : int
+        Maximum number of requests in any planned step.
+    num_qo_heads : int
+        Number of query/output heads.
+    num_kv_heads : int
+        Number of key/value heads.
+    head_dim : int
+        Logical head dimension (64, 128, 192, or 256).
+    page_size : int
+        Physical KV cache storage page size in tokens (positive multiple of 4).
+    block_topk : int
+        Number of selected logical sparse blocks supplied per query token.
+    max_seq_len_kv : int
+        Static maximum visible logical KV length in tokens.
+    device : torch.device, str, or int, optional
+        Target CUDA device; defaults to the current CUDA device.
+    q_dtype : torch.dtype, optional
+        Query dtype (default ``torch.float16``).
+    kv_dtype : torch.dtype, optional
+        Key/value cache dtype (``torch.uint8`` for NVFP4); defaults to ``q_dtype``.
+    out_dtype : torch.dtype, optional
+        Output dtype; defaults to ``q_dtype``.
+    kv_block_size : int, optional
+        Logical sparse-block size in tokens: 4, 8, 16, 32, 64, or 128.
+    group_sizes : Sequence[int], optional
+        Candidate group sizes to bound over. When omitted, bounds over every
+        group size supported by the geometry (and ``max_num_tokens`` for fixed
+        Q) and device shared-memory limit.
+    max_num_routes : int, optional
+        Explicit upper bound on packed routes per step (capped at
+        ``max_num_tokens``). Pass ``max_num_tokens`` when supplying arbitrary
+        non-greedy ``qo_indptr`` layouts. When omitted, derives the tight
+        request-aligned bound from ``max_num_tokens`` and ``max_num_requests``.
+    packed_query : bool, optional
+        Whether plans use packed queries with ``qo_indptr`` (default True).
+    split_kv : bool, optional
+        ``None`` (default) bounds over both ``split_kv=False`` and
+        ``split_kv=True`` plans; ``False`` or ``True`` bounds only that mode.
+    share_pattern_across_kv_heads : bool, optional
+        Match the setting passed to :meth:`QTokenKvBlockSparsePagedTSWrapper.plan`.
+    count_current_block_in_topk : bool, optional
+        Match the setting passed to :meth:`QTokenKvBlockSparsePagedTSWrapper.plan`.
+
+    Returns
+    -------
+    int
+        Required shared workspace size in bytes (256-byte aligned).
+    """
+
+    return get_max_workspace_size(
+        max_num_tokens,
+        max_num_requests,
+        num_qo_heads,
+        num_kv_heads,
+        head_dim,
+        page_size,
+        block_topk=block_topk,
+        max_seq_len_kv=max_seq_len_kv,
+        device=device,
+        q_dtype=q_dtype,
+        kv_dtype=kv_dtype,
+        out_dtype=out_dtype,
+        sparse_block_size=kv_block_size,
+        group_sizes=group_sizes,
+        max_num_routes=max_num_routes,
+        packed_query=packed_query,
+        split_kv=split_kv,
+        share_pattern_across_kv_heads=share_pattern_across_kv_heads,
+        count_current_block_in_topk=count_current_block_in_topk,
+    )
+
+
+@overload
 def get_q_token_kv_block_sparse_workspace_size(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -675,8 +878,74 @@ def get_q_token_kv_block_sparse_workspace_size(
     split_kv: bool = True,
     share_pattern_across_kv_heads: bool = True,
     count_current_block_in_topk: bool = True,
+) -> int: ...
+
+
+@overload
+def get_q_token_kv_block_sparse_workspace_size(
+    batch_size: int,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    page_size: int,
+    *,
+    block_topk: int,
+    max_seq_len_kv: int,
+    device: Optional[torch.device | str | int] = None,
+    q_dtype: torch.dtype = torch.float16,
+    kv_dtype: Optional[torch.dtype] = None,
+    out_dtype: Optional[torch.dtype] = None,
+    packed_query: bool = False,
+    group_size: int = 1,
+    kv_block_size: int = 4,
+    split_kv: bool = True,
+    share_pattern_across_kv_heads: bool = True,
+    count_current_block_in_topk: bool = True,
+) -> int: ...
+
+
+@flashinfer_api
+def get_q_token_kv_block_sparse_workspace_size(
+    *args: Any,
+    block_topk: int,
+    max_seq_len_kv: int,
+    out_dtype: Optional[torch.dtype] = None,
+    qo_indptr: Optional[torch.Tensor] = None,
+    group_size: int = 1,
+    kv_block_size: int = 4,
+    split_kv: bool = True,
+    share_pattern_across_kv_heads: bool = True,
+    count_current_block_in_topk: bool = True,
+    q: Any = UNSET_ARG,
+    k_cache: Any = UNSET_ARG,
+    block_table: Any = UNSET_ARG,
+    batch_size: Any = UNSET_ARG,
+    num_qo_heads: Any = UNSET_ARG,
+    num_kv_heads: Any = UNSET_ARG,
+    head_dim: Any = UNSET_ARG,
+    page_size: Any = UNSET_ARG,
+    device: Any = UNSET_ARG,
+    q_dtype: Any = UNSET_ARG,
+    kv_dtype: Any = UNSET_ARG,
+    packed_query: Any = UNSET_ARG,
 ) -> int:
     """Return bytes for QToken-KvBlock-Sparse-Attention workspace storage.
+
+    Accepts either:
+
+    - **Tensor form:** ``(q, k_cache, block_table, *, block_topk, max_seq_len_kv,
+      out_dtype=None, qo_indptr=None, group_size=1, kv_block_size=4,
+      split_kv=True, share_pattern_across_kv_heads=True,
+      count_current_block_in_topk=True)``
+    - **Scalar form:** ``(batch_size, num_qo_heads, num_kv_heads, head_dim,
+      page_size, *, block_topk, max_seq_len_kv, device=None,
+      q_dtype=torch.float16, kv_dtype=None, out_dtype=None, packed_query=False,
+      group_size=1, kv_block_size=4, split_kv=True,
+      share_pattern_across_kv_heads=True, count_current_block_in_topk=True)``
+
+    where ``batch_size`` is the number of query routes (``len(qo_indptr) - 1``
+    for packed Q or ``B * Nq`` for fixed Q), matching
+    :meth:`QTokenKvBlockSparsePagedTSWrapper.plan`.
 
     Packed queries use ``[num_query_tokens, num_qo_heads, head_dim]`` and
     Int32 ``qo_indptr`` partitions their rows into request-safe routes of
@@ -691,7 +960,10 @@ def get_q_token_kv_block_sparse_workspace_size(
     any metadata output separately.
     The attention region contains split-KV partials, statistics, and counters
     only when the resolved policy uses split-KV; direct prefill retains only
-    small uniform-ABI placeholders.
+    small uniform-ABI placeholders. All zero-at-rest control state sits at
+    fixed bytes from the buffer end, so plans for one device may share one
+    zero-initialized buffer of at least the largest size returned for them (see
+    :func:`get_q_token_kv_block_sparse_max_workspace_size`).
     ``kv_block_size`` supports 4/8/16/32/64/128 tokens. Shared patterns use
     one metadata row per query group; independent patterns use one per group
     and KV head. Storage-page crossings increase the number of physical
@@ -699,46 +971,52 @@ def get_q_token_kv_block_sparse_workspace_size(
 
     Parameters
     ----------
-    q : torch.Tensor
-        Packed ``[total_q, Hq, D]`` query when ``qo_indptr`` is supplied, or
-        contiguous fixed ``[B, Nq, G, Hq, D]`` query otherwise.
-    k_cache : torch.Tensor
-        HND key cache shaped ``[num_pages, Hkv, storage_page_size, D]``. The
-        matching value cache does not affect workspace sizing.
-    block_table : torch.Tensor
-        Dense CUDA Int32 physical-page table shaped
-        ``[num_requests, max_storage_pages]``.
+    *args : Any
+        Positional arguments for either the tensor form ``(q, k_cache, block_table)``
+        or the scalar form ``(batch_size, num_qo_heads, num_kv_heads, head_dim, page_size)``.
     block_topk : int
-        Number of selected logical sparse blocks supplied for each query row.
+        Number of selected logical sparse blocks supplied per query token.
     max_seq_len_kv : int
-        Static maximum visible logical K/V length in tokens, including current
-        query or MTP tokens. It may be smaller than the reserved block-table
-        capacity and must not change across replay of a prepared CUDA graph.
+        Static maximum visible logical KV length in tokens.
     out_dtype : torch.dtype, optional
-        Output dtype used to size attention partials. It defaults to the query
-        dtype.
+        Output dtype; defaults to ``q.dtype`` (tensor form) or ``q_dtype`` (scalar form).
     qo_indptr : torch.Tensor, optional
-        Contiguous CUDA Int32 cumulative offsets for packed query routes.
+        Tensor-form packed query-route offsets ``[num_routes + 1]`` (Int32).
     group_size : int, optional
-        Maximum query tokens per group, default one (no grouping). For fixed
-        Q, this must match its ``G`` dimension; packed final groups may be shorter.
-    kv_block_size : int
-        Logical sparse-block size in tokens: 4, 8, 16, 32, 64, or 128.
-    split_kv : bool
-        Allow automatic split-KV selection (default True), independently of
-        query layout. Use False for prefill and True for decode. Pass the same
-        value to attention planning; False omits split-KV scratch.
-
-    share_pattern_across_kv_heads : bool
-        True (default) uses one pattern per query, shared by KV heads.
-        False uses independent per-KV-head patterns. Match this setting in
-        workspace sizing and planning; it does not change the attention grid.
-
-    count_current_block_in_topk : bool
-        True (default) counts a completed current block in the selection budget.
-        False excludes it from selected IDs and always appends its visible tokens.
-        Match this setting in workspace sizing and planning; False can require
-        a larger workspace.
+        Maximum query tokens per sparse metadata route (default 1).
+    kv_block_size : int, optional
+        Logical sparse-block size in tokens: 4, 8, 16, 32, 64, or 128 (default 4).
+    split_kv : bool, optional
+        Whether automatic split-KV is enabled (default True).
+    share_pattern_across_kv_heads : bool, optional
+        Whether KV heads share each query token's indexer row; each query token
+        still supplies one row when True (default True).
+    count_current_block_in_topk : bool, optional
+        Whether the query token's current block counts toward ``block_topk`` (default True).
+    q : torch.Tensor, optional
+        Tensor-form query tensor.
+    k_cache : torch.Tensor, optional
+        Tensor-form paged key cache tensor.
+    block_table : torch.Tensor, optional
+        Tensor-form page-ID table ``[B, max_pages]``.
+    batch_size : int, optional
+        Scalar-form route count (``len(qo_indptr) - 1`` for packed Q or ``B * Nq`` for fixed Q).
+    num_qo_heads : int, optional
+        Scalar-form number of query/output heads.
+    num_kv_heads : int, optional
+        Scalar-form number of key/value heads.
+    head_dim : int, optional
+        Scalar-form logical head dimension.
+    page_size : int, optional
+        Scalar-form physical KV cache storage page size in tokens.
+    device : torch.device, str, or int, optional
+        Scalar-form target CUDA device; defaults to the current CUDA device.
+    q_dtype : torch.dtype, optional
+        Scalar-form query dtype (default ``torch.float16``).
+    kv_dtype : torch.dtype, optional
+        Scalar-form key/value cache dtype (``torch.uint8`` for NVFP4); defaults to ``q_dtype``.
+    packed_query : bool, optional
+        Scalar-form packed-query mode flag (default False).
 
     Returns
     -------
@@ -747,20 +1025,33 @@ def get_q_token_kv_block_sparse_workspace_size(
         metadata outputs and a disjoint attention-scratch region.
     """
 
-    return get_workspace_layout_from_tensors(
-        q,
-        k_cache,
-        block_table,
-        block_topk,
+    mode, call_args, call_kwargs = resolve_workspace_size_call(
+        args,
+        block_topk=block_topk,
         max_seq_len_kv=max_seq_len_kv,
         out_dtype=out_dtype,
         qo_indptr=qo_indptr,
         group_size=group_size,
-        sparse_block_size=kv_block_size,
+        kv_block_size=kv_block_size,
         split_kv=split_kv,
         share_pattern_across_kv_heads=share_pattern_across_kv_heads,
         count_current_block_in_topk=count_current_block_in_topk,
-    ).total_bytes
+        q=q,
+        k_cache=k_cache,
+        block_table=block_table,
+        batch_size=batch_size,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        page_size=page_size,
+        device=device,
+        q_dtype=q_dtype,
+        kv_dtype=kv_dtype,
+        packed_query=packed_query,
+    )
+    if mode == "scalar":
+        return get_workspace_layout_from_scalars(*call_args, **call_kwargs).total_bytes
+    return get_workspace_layout_from_tensors(*call_args, **call_kwargs).total_bytes
 
 
 def prepare_q_token_kv_block_sparse_attention(
@@ -1048,13 +1339,12 @@ def prepare_q_token_kv_block_sparse_attention(
             if 2 * kv_bytes <= properties.L2_cache_size
             else 2 * properties.multi_processor_count
         )
-        # The counter is plan-owned so that no other plan sharing the workspace
-        # can disturb it; it is zero between launches (the last metadata CTA
-        # rearms it).
+        # The counter sits in the workspace's tail-anchored state, so plans
+        # sharing the buffer share it; the last metadata CTA rearms it to zero.
         metadata_plan = replace(
             metadata_plan,
             route_order=views.route_order,
-            route_order_counter=torch.zeros(1, dtype=torch.int32, device=query.device),
+            route_order_counter=attention_plan.workspace.route_order_counter,
             route_order_tail=route_order_tail,
         )
     return SparsePlan(
@@ -1074,7 +1364,7 @@ def prepare_q_token_kv_block_sparse_attention(
     )
 
 
-@flashinfer_experimental_api
+@flashinfer_api
 def q_token_kv_block_sparse_attention_with_paged_kv_cache(
     q: torch.Tensor,
     paged_kv_cache: tuple[torch.Tensor, torch.Tensor],
@@ -1272,6 +1562,7 @@ def q_token_kv_block_sparse_attention_with_paged_kv_cache(
 
 __all__ = [
     "QTokenKvBlockSparsePagedTSWrapper",
+    "get_q_token_kv_block_sparse_max_workspace_size",
     "get_q_token_kv_block_sparse_workspace_size",
     "q_token_kv_block_sparse_attention_with_paged_kv_cache",
 ]

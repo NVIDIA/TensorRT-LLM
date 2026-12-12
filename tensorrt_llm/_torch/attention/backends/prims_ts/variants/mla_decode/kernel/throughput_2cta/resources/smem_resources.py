@@ -30,9 +30,12 @@ from ......device.tensor_map import transform_ragged_coords
 from ...device.constants import TMA_GATHER_ROWS, WARP_LANES
 from ...device.gather import (
     gather4_cached,
+    gather4_tagged_quad_slices,
     gather4_uniform_quad_slices,
     load_sparse_quad,
     load_sparse_rows,
+    mask_ring_quad_rows,
+    select_gather_map,
 )
 from ...device.math import (
     qk_desc_layout,
@@ -354,6 +357,10 @@ class PageOffsetWindowResource(HighThroughputMlaResource):
                         prefetch_nvfp4_kv_row(
                             self.primary_cache, self.extra_cache, quad[j], self.cfg
                         )
+            else:
+                # One lane per quad here, instead of every FP8 loader warp
+                # masking rows 1..3 of every quad it issues.
+                mask_ring_quad_rows(quad)
 
             self.smem_sparse_offsets.data_ptr(
                 stage_info.stage_idx * 128 + lane * 4
@@ -677,6 +684,9 @@ class SmemKResource(HighThroughputMlaResource):
     task_local_specs: ClassVar[tuple[tuple, ...]] = (
         ("desc_k_base", Int64, Int64(0), "SMEM descriptor for staged K."),
     )
+    # Every ring quad of a KV tile carries the same source tag (SparseKVIndices
+    # routes); otherwise each quad selects its own descriptor.
+    tile_uniform_source: cutlass.Constexpr[bool] = False
 
     # Runtime scalars
     logical_seq_len_q: Int32 = 1
@@ -864,23 +874,50 @@ class SmemKResource(HighThroughputMlaResource):
         base = (
             cute.arch.make_warp_uniform(stage_info.stage_idx) * cfg.smem_k_stage_elems
         )
-        for owner in cutlass.range_constexpr(
+        owners = cutlass.const_expr(
             cfg.tokens_per_k_cta // TMA_GATHER_ROWS // cfg.load_num_warps
-        ):
-            # All lanes read the same quad: shared-memory broadcast replaces
-            # four register shuffles. Retain the quad across feature slices.
-            quad = warp + Int32(owner * cfg.load_num_warps)
-            offset = (
-                page_offset_stage * Int32(128)
-                + quad * Int32(4)
-                + cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
-                * Int32(64)
+        )
+        ring = (
+            page_offset_stage * Int32(128)
+            + warp * Int32(4)
+            + cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster()) * Int32(64)
+        )
+        # All lanes read the same quad: shared-memory broadcast replaces
+        # register shuffles. Each quad is read in its own iteration and kept
+        # across its feature slices. Reading every quad before the first copy
+        # holds all rows in uniform registers (spill moves, more copies) and
+        # bunches the tile's gathers; both were slower on VR200.
+        first_raw = self.smem_sparse_offsets.data_ptr(ring).load(count=4, alignment=16)
+        # A sparse KV tile reads one source (SparseKVIndices rounds the
+        # primary span to whole tiles and tags padding with that source), so
+        # the first quad's tag selects the descriptors of the whole tile.
+        latent_map = select_gather_map(
+            self.tma_desc_c_latent, self.tma_desc_c_rope, first_raw[0] < 0
+        )
+        rope_map = select_gather_map(
+            self.tma_desc_sparse_rope, self.tma_desc_sparse_extra_rope, first_raw[0] < 0
+        )
+        for owner in cutlass.range_constexpr(owners):
+            raw = (
+                first_raw
+                if owner == 0
+                else self.smem_sparse_offsets.data_ptr(
+                    ring + Int32(owner * cfg.load_num_warps * 4)
+                ).load(count=4, alignment=16)
             )
-            raw = self.smem_sparse_offsets.data_ptr(offset).load(count=4, alignment=16)
-            gather4_uniform_quad_slices(
+            if cutlass.const_expr(not self.tile_uniform_source):
+                latent_map = select_gather_map(
+                    self.tma_desc_c_latent, self.tma_desc_c_rope, raw[0] < 0
+                )
+                rope_map = select_gather_map(
+                    self.tma_desc_sparse_rope,
+                    self.tma_desc_sparse_extra_rope,
+                    raw[0] < 0,
+                )
+            quad = warp + Int32(owner * cfg.load_num_warps)
+            gather4_tagged_quad_slices(
                 self.smem_k.data_ptr(base + quad * 4 * cfg.mma_qk_tiler_k),
-                self.tma_desc_c_latent,
-                self.tma_desc_c_rope,
+                latent_map,
                 Int32(0),
                 raw,
                 stage_info.barrier,
@@ -889,12 +926,11 @@ class SmemKResource(HighThroughputMlaResource):
                 col_stride=cfg.mma_qk_tiler_k,
             )
             if cutlass.const_expr(cfg.rope_dim):
-                gather4_uniform_quad_slices(
+                gather4_tagged_quad_slices(
                     self.smem_k.data_ptr(
                         base + 64 * cfg.latent_dim + quad * 4 * cfg.rope_dim
                     ),
-                    self.tma_desc_sparse_rope,
-                    self.tma_desc_sparse_extra_rope,
+                    rope_map,
                     Int32(0),
                     raw,
                     stage_info.barrier,
@@ -1556,6 +1592,8 @@ class SmemVResource(HighThroughputMlaResource):
     task_local_specs: ClassVar[tuple[tuple, ...]] = (
         ("desc_v_base", Int64, Int64(0), "SMEM descriptor for staged V."),
     )
+    # See SmemKResource.tile_uniform_source.
+    tile_uniform_source: cutlass.Constexpr[bool] = False
 
     # Runtime scalars
     logical_seq_len_q: Int32 = 1
@@ -1696,24 +1734,54 @@ class SmemVResource(HighThroughputMlaResource):
         base = (
             cute.arch.make_warp_uniform(stage_info.stage_idx) * cfg.smem_v_stage_elems
         )
-        for owner in cutlass.range_constexpr(
-            cfg.tokens_per_v_tile // TMA_GATHER_ROWS // cfg.load_num_warps
-        ):
-            # All lanes read the same quad: shared-memory broadcast replaces
-            # four register shuffles. Retain the quad across feature slices.
-            quad = warp + Int32(owner * cfg.load_num_warps)
-            offset = page_offset_stage * Int32(128) + quad * Int32(4)
-            raw = self.smem_sparse_offsets.data_ptr(offset).load(count=4, alignment=16)
-            call = (quad // Int32(16)) * cfg.iterations_pv_n
-            gather4_uniform_quad_slices(
+        num_warps = cutlass.const_expr(cfg.load_num_warps)
+        owners = cutlass.const_expr(
+            cfg.tokens_per_v_tile // TMA_GATHER_ROWS // num_warps
+        )
+        # Quad q = warp + owner * num_warps lands in 16-quad block q // 16 at
+        # position q % 16. With warp < num_warps dividing 16, both are the
+        # owner's compile-time block/position plus the warp's position.
+        if cutlass.const_expr(16 % num_warps != 0):
+            raise ValueError(
+                f"sparse V gather needs load_num_warps dividing 16, got {num_warps}"
+            )
+        ring = page_offset_stage * Int32(128) + warp * Int32(4)
+        # All lanes read the same quad; each quad is read in its own iteration
+        # and kept across its feature slices (see SmemKResource.tma_load_shared;
+        # reading it one iteration ahead also lost the 256K decode gain).
+        first_raw = self.smem_sparse_offsets.data_ptr(ring).load(count=4, alignment=16)
+        # One source per sparse KV tile: see SmemKResource.tma_load_shared.
+        v_map = select_gather_map(
+            self.tma_desc_c_transpose, self.tma_desc_extra_v, first_raw[0] < 0
+        )
+        warp_dst = base + warp * Int32(4 * 128)
+        first_column = cta * 128
+        if cutlass.const_expr(cfg.split_dv):
+            first_column += cute.arch.block_idx()[2] * cfg.mma_pv_tiler[1]
+        for owner in cutlass.range_constexpr(owners):
+            raw = (
+                first_raw
+                if owner == 0
+                else self.smem_sparse_offsets.data_ptr(
+                    ring + Int32(owner * num_warps * 4)
+                ).load(count=4, alignment=16)
+            )
+            if cutlass.const_expr(not self.tile_uniform_source):
+                v_map = select_gather_map(
+                    self.tma_desc_c_transpose, self.tma_desc_extra_v, raw[0] < 0
+                )
+            block = cutlass.const_expr(owner * num_warps // 16)
+            position = cutlass.const_expr(owner * num_warps % 16)
+            gather4_tagged_quad_slices(
                 self.smem_v.data_ptr(
-                    base
-                    + call * 128 * cfg.mma_pv_tiler[2]
-                    + (quad % Int32(16)) * 4 * 128
+                    warp_dst
+                    + Int32(
+                        block * cfg.iterations_pv_n * 128 * cfg.mma_pv_tiler[2]
+                        + position * 4 * 128
+                    )
                 ),
-                self.tma_desc_c_transpose,
-                self.tma_desc_extra_v,
-                cta * 128,
+                v_map,
+                first_column,
                 raw,
                 stage_info.barrier,
                 num_slices=cfg.iterations_pv_n,

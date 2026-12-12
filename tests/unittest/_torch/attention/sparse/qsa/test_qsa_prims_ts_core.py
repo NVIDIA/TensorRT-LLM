@@ -429,6 +429,9 @@ def test_repeat_runs_skip_wrapper_validation() -> None:
         with mock.patch.object(prims_ts_core, "_CORE", core):
             run(cases[0])
             run(cases[1])
+            # Distinct layer K/V storage with the same ABI shares the plan and skips validation.
+            run(cases[1], k=k_cache.clone(), v=v_cache.clone())
+            assert len(core._plans) == 1
             run(larger)
             run(cases[0])
             run(cases[0], torch.int64)
@@ -448,10 +451,10 @@ def test_repeat_runs_skip_wrapper_validation() -> None:
     finally:
         wrapper_cls.run = original
     torch.cuda.synchronize()
-    # Validate once per plan and ABI: a repeat skips, a new plan key, a plan
-    # rebuilt after workspace growth, a changed ABI, a rejected binding and a
-    # failed launch each validate again.
-    assert validated == [True, False, True, True, True, False, True, True, True, False]
+    # Validate once per plan and ABI: a repeat or another layer's K/V skips,
+    # a new plan key, a plan rebuilt after workspace growth, a changed ABI, a
+    # rejected binding and a failed launch each validate again.
+    assert validated == [True, False, False, True, True, True, False, True, True, True, False]
 
 
 def test_auto_gates_small_decode_batches() -> None:
@@ -618,12 +621,10 @@ def test_eager_workspace_growth_records_the_launch_stream(monkeypatch: pytest.Mo
     )
     expected = _sparse_gqa(*case[:7], **kwargs)
     workspace = core._workspace
-    prepared = next(iter(core._plans.values())).wrapper.prepared_plan
-    offsets = prepared.attention_plan.qo_indptr
-    assert workspace is not None and offsets is not None
-    workspace_ptr, offsets_ptr = workspace.data_ptr(), offsets.data_ptr()
+    assert workspace is not None
+    workspace_ptr = workspace.data_ptr()
     workspace_size, device = workspace.numel(), workspace.device
-    del workspace, prepared, offsets
+    del workspace
 
     # Check allocator registration directly. Reuse of a particular freed block
     # depends on allocator state and cannot serve as a reliable assertion.
@@ -645,7 +646,6 @@ def test_eager_workspace_growth_records_the_launch_stream(monkeypatch: pytest.Mo
     done.synchronize()
 
     assert recorded[workspace_ptr] == consumer
-    assert recorded[offsets_ptr] == consumer
     assert torch.equal(actual, expected)
 
 
@@ -653,11 +653,11 @@ def test_eager_workspace_growth_records_the_launch_stream(monkeypatch: pytest.Mo
 def test_decode_graph_replay_survives_prefill_workspace_growth(
     monkeypatch: pytest.MonkeyPatch, managed: bool
 ) -> None:
-    """A prefill that grows the shared workspace keeps captured decode plans alive.
+    """A prefill that grows the shared workspace keeps captured decode workspaces alive.
 
-    Replay reads device tensors the decode plan owns besides its workspace,
-    such as its query offsets; were the plan dropped, later allocations would
-    reuse that storage under the graph.
+    Wrappers and prepared plans are stateless after capture (fixed-Q offsets
+    live in immutable caches), so only the captured workspace needs to outlive
+    the graph.
     """
     _requires_prims_ts()
     kwargs = dict(page_size=PAGE_SIZE, max_seq_len_kv=CONTEXT, softmax_scale=HEAD_DIM**-0.5)
@@ -729,7 +729,8 @@ def test_decode_graph_replay_survives_prefill_workspace_growth(
     assert prims_ts_core.plan_drops() == drops + 1
     gc.collect()
     assert eager_plan() is None
-    assert prepared() is not None
+    # Prepared plans hold no graph-owned GPU allocations, so only the workspace stays alive.
+    assert prepared() is None
     assert workspace() is not None
     # Small allocations that would take over any storage the decode plan released.
     filler = [torch.full((64,), -(2**30), dtype=torch.int32, device=q.device) for _ in range(4096)]
@@ -745,7 +746,6 @@ def test_decode_graph_replay_survives_prefill_workspace_growth(
             replay_done.record()
         runner.clear()
         assert replay_done.query()
-        assert prepared() is None
         assert workspace() is None
 
 
@@ -789,6 +789,42 @@ def test_decode_rows_get_exact_plans(monkeypatch: pytest.MonkeyPatch) -> None:
     torch.cuda.synchronize()
     torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(out_three_rows, expected[:3], atol=2e-2, rtol=2e-2)
+
+    # Pre-reserving the max workspace avoids workspace growth and plan drops across decode/prefill.
+    reserved_core = prims_ts_core._PrimsTSSparseCore()
+    monkeypatch.setattr(prims_ts_core, "_CORE", reserved_core)
+    prims_ts_core.reserve_prims_ts_workspace(
+        max_num_tokens=128,
+        max_prefill_tokens=128,
+        max_num_requests=8,
+        num_qo_heads=NUM_QO_HEADS,
+        num_kv_heads=NUM_KV_HEADS,
+        head_dim=HEAD_DIM,
+        page_size=PAGE_SIZE,
+        block_topk=block_ids.shape[-1],
+        max_seq_len_kv=CONTEXT,
+        device=q.device,
+        q_dtype=q.dtype,
+        kv_dtype=k_cache.dtype,
+        out_dtype=q.dtype,
+    )
+    reserved_ws = reserved_core._workspace
+    assert reserved_ws is not None
+    _sparse_gqa(
+        q[:3],
+        k_cache,
+        v_cache,
+        block_table[:3],
+        block_ids[:3],
+        request_indices[:3],
+        positions[:3],
+        **kwargs,
+    )
+    _sparse_gqa(q, k_cache, v_cache, block_table, block_ids, request_indices, positions, **kwargs)
+    prefill = _make_case([64, 64], seed=12)
+    _sparse_gqa(*prefill[:7], **{**kwargs, "is_decode": False})
+    assert reserved_core._workspace is reserved_ws
+    assert prims_ts_core.plan_drops() == 0
 
 
 def test_decode_rows_derive_requests_from_seq_lens() -> None:

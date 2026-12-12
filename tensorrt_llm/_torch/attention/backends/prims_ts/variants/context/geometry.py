@@ -18,7 +18,7 @@
 import math
 import torch
 from dataclasses import dataclass
-from ...common.hardware import get_max_active_clusters
+from ...common.hardware import get_max_active_clusters, query_max_active_clusters
 from ...common.paged_kv import validate_native_hnd_tma_strides
 from .validation import (
     CONTEXT_KV_TILE_N,
@@ -93,7 +93,65 @@ class ContextGeometry:
 
 
 @dataclass(frozen=True)
-class ContextPlanGeometry:
+class ContextPlanDtypes:
+    """Q/K recipe and physical K/V types shared by plans and compile keys."""
+
+    qk_dtype: torch.dtype  # MXFP8 uses the E8M0 recipe token.
+    k_dtype: torch.dtype  # Physical cache element types.
+    v_dtype: torch.dtype
+
+    @classmethod
+    def from_inputs(cls, q_dtype, k_dtype, v_dtype, head_dim, mask_type):
+        # MXFP8 plans take the E8M0 recipe token for Q/K but bind E4M3 data.
+        if q_dtype == k_dtype == torch.float8_e8m0fnu:
+            return cls(q_dtype, torch.float8_e4m3fn, v_dtype)
+        dtypes = cls(q_dtype, k_dtype, v_dtype)
+        if k_dtype != q_dtype and not (
+            (dtypes.is_bf16_q_fp8_kv or dtypes.is_fp8_q_nvfp4_kv)
+            and head_dim in (128, 256)
+            and mask_type in ("dense", "causal")
+        ):
+            raise NotImplementedError(
+                f"Unsupported context input dtypes Q={q_dtype}, K={k_dtype}, V={v_dtype} "
+                f"for head_dim={head_dim} and mask_type={mask_type!r}"
+            )
+        return dtypes
+
+    @property
+    def q_data_dtype(self) -> torch.dtype:
+        return (
+            torch.float8_e4m3fn
+            if self.qk_dtype == torch.float8_e8m0fnu
+            else self.qk_dtype
+        )
+
+    @property
+    def is_bf16_q_fp8_kv(self) -> bool:
+        """One warp group converts E4M3 K/V to BF16 in SMEM."""
+        return (
+            self.qk_dtype == torch.bfloat16
+            and self.k_dtype == self.v_dtype == torch.float8_e4m3fn
+        )
+
+    @property
+    def is_fp8_q_nvfp4_kv(self) -> bool:
+        """Block-scaled NVFP4 K/V is converted to E4M3 before MMA."""
+        return (
+            self.qk_dtype == torch.float8_e4m3fn
+            and self.k_dtype == self.v_dtype == torch.uint8
+        )
+
+    @property
+    def pv_dtype(self) -> torch.dtype:
+        return (
+            self.qk_dtype
+            if self.is_bf16_q_fp8_kv or self.is_fp8_q_nvfp4_kv
+            else self.v_dtype
+        )
+
+
+@dataclass(frozen=True)
+class ContextPlanGeometry(ContextPlanDtypes):
     """Static compile geometry for one reusable contiguous context plan."""
 
     device: torch.device
@@ -105,8 +163,6 @@ class ContextPlanGeometry:
     num_qo_heads: int
     num_kv_heads: int
     head_dim: int
-    qk_dtype: torch.dtype
-    pv_dtype: torch.dtype
     out_dtype: torch.dtype
     mask_type: str
     window_left: int
@@ -135,7 +191,7 @@ class ContextSchedulerProbe:
 
 
 @dataclass(frozen=True)
-class PagedContextPlanGeometry:
+class PagedContextPlanGeometry(ContextPlanDtypes):
     """Static compile geometry for one reusable paged plan."""
 
     device: torch.device
@@ -147,8 +203,6 @@ class PagedContextPlanGeometry:
     num_qo_heads: int
     num_kv_heads: int
     head_dim: int
-    qk_dtype: torch.dtype
-    pv_dtype: torch.dtype
     out_dtype: torch.dtype
     mask_type: str
     window_left: int
@@ -259,9 +313,9 @@ def default_exp2_fma_pairs(device_index: int, cfg) -> int:
     set cfg.exp2_fma_pairs to any value on any path."""
     if torch.cuda.get_device_capability(device_index) != (10, 0) or cfg.is_causal:
         return 0
-    if cfg.v_dtype.width == 8:
+    if cfg.v_mma_dtype.width == 8:
         return 0 if cfg.has_varlen or cfg.single_qkv_instance else 3
-    if cfg.v_dtype.width != 16:
+    if cfg.v_mma_dtype.width != 16:
         return 0
     if cfg.pv_half_overlap:
         return 4
@@ -276,7 +330,7 @@ def default_exp2_packed_f16x2(device_index: int, cfg) -> bool:
     row-sum arithmetic."""
     return (
         torch.cuda.get_device_capability(device_index) == (10, 7)
-        and cfg.v_dtype.width == 8
+        and cfg.v_mma_dtype.width == 8
         and not (cfg.d192_p_in_smem and cfg.p_in_smem)
     )
 
@@ -358,6 +412,20 @@ def derive_has_q_offset(
     )
 
 
+def context_cutlass_dtype(dtype: torch.dtype | None):
+    import cutlass
+
+    return {
+        torch.float16: cutlass.Float16,
+        torch.bfloat16: cutlass.BFloat16,
+        torch.float8_e4m3fn: cutlass.Float8E4M3FN,
+        torch.float8_e8m0fnu: cutlass.Float8E8M0FNU,
+        torch.int8: cutlass.Int8,
+        torch.uint8: cutlass.Uint8,
+        None: None,
+    }[dtype]
+
+
 def make_context_kernel(
     *,
     device_index: int,
@@ -375,6 +443,7 @@ def make_context_kernel(
     causal_single_kv_tile: bool,
     scheduler: ContextScheduler,
     uses_ldtm_stat: bool,
+    input_k_dtype=None,
     fp8_psmem_early_token: bool = False,
     d192_p_in_smem: bool = False,
     kv_ring_stages: int = 0,
@@ -415,6 +484,7 @@ def make_context_kernel(
         d=head_dim,
         d_v=head_dim_vo,
         is_persistent=is_persistent,
+        in_k_dtype=input_k_dtype,
         fp8_psmem_early_token=fp8_psmem_early_token,
         d192_p_in_smem=d192_p_in_smem,
         kv_ring_stages=kv_ring_stages,
@@ -461,22 +531,13 @@ def make_context_scheduler_probe(
 ) -> ContextSchedulerProbe:
     """Build the common static probe and logical work count for policy."""
 
-    import cutlass
-
-    dtype_map = {
-        torch.float16: cutlass.Float16,
-        torch.bfloat16: cutlass.BFloat16,
-        torch.float8_e4m3fn: cutlass.Float8E4M3FN,
-        torch.float8_e8m0fnu: cutlass.Float8E8M0FNU,
-        torch.int8: cutlass.Int8,
-        None: None,
-    }
     probe = make_context_kernel(
+        input_k_dtype=context_cutlass_dtype(geometry.k_dtype),
         device_index=geometry.device_index,
-        input_qk_dtype=dtype_map[geometry.qk_dtype],
-        input_pv_dtype=dtype_map[geometry.pv_dtype],
-        out_dtype=dtype_map[geometry.out_dtype],
-        out_sf_dtype=dtype_map[kernel_out_scale_dtype(geometry)],
+        input_qk_dtype=context_cutlass_dtype(geometry.qk_dtype),
+        input_pv_dtype=context_cutlass_dtype(geometry.v_dtype),
+        out_dtype=context_cutlass_dtype(geometry.out_dtype),
+        out_sf_dtype=context_cutlass_dtype(kernel_out_scale_dtype(geometry)),
         head_dim=geometry.head_dim,
         head_dim_vo=getattr(geometry, "head_dim_vo", None),
         mask_type=geometry.mask_type,
@@ -600,6 +661,7 @@ def resolve_context_plan_geometry(
     head_dim_vo: int | None = None,
     qk_dtype: torch.dtype,
     pv_dtype: torch.dtype,
+    k_dtype: torch.dtype | None = None,
     packed_query: bool,
     mask_type: str,
     window_left: int,
@@ -609,7 +671,18 @@ def resolve_context_plan_geometry(
 ) -> ContextPlanGeometry:
     """Validate explicit static bounds for a reusable contiguous plan."""
 
-    validate_context_dtype_pair(qk_dtype, qk_dtype, pv_dtype, out_dtype)
+    dtypes = ContextPlanDtypes.from_inputs(
+        qk_dtype,
+        qk_dtype if k_dtype is None else k_dtype,
+        pv_dtype,
+        head_dim,
+        mask_type,
+    )
+    if dtypes.is_fp8_q_nvfp4_kv:
+        raise NotImplementedError(
+            "FP8 Q / NVFP4 KV requires paged K/V; use BatchPrefillPagedTSWrapper"
+        )
+    validate_context_dtype_pair(qk_dtype, qk_dtype, dtypes.pv_dtype, out_dtype)
     validate_context_mask(mask_type)
     window_left = validate_context_window_left(window_left, mask_type)
     if not isinstance(packed_query, bool):
@@ -688,7 +761,8 @@ def resolve_context_plan_geometry(
         head_dim=head_dim,
         head_dim_vo=head_dim_vo,
         qk_dtype=qk_dtype,
-        pv_dtype=pv_dtype,
+        k_dtype=dtypes.k_dtype,
+        v_dtype=dtypes.v_dtype,
         out_dtype=out_dtype,
         mask_type=mask_type,
         window_left=window_left,
@@ -718,13 +792,11 @@ def resolve_context_plan_geometry(
 def resolve_context_scheduler(geometry: ContextPlanGeometry) -> ContextScheduler:
     """Select a scheduler from plan-time work while keeping batch out of JIT."""
 
-    probe = make_context_scheduler_probe(
-        geometry,
-        causal_single_kv_tile=geometry.causal_single_kv_tile,
-    )
     if two_cta_umma_geometry_eligible(geometry):
-        # Two-CTA pairs Q tiles through the grid, so no persistent scheduler.
         return "nonpersistent"
+    probe = make_context_scheduler_probe(
+        geometry, causal_single_kv_tile=geometry.causal_single_kv_tile
+    )
     is_persistent = contiguous_context_uses_persistent_scheduler(
         single_qkv_instance=probe.single_qkv_instance,
         head_paired=geometry.head_paired,
@@ -922,8 +994,19 @@ def resolve_geometry(
 
 def resolve_paged_context_scheduler(
     geometry: PagedContextPlanGeometry,
+    two_cta_umma: bool = False,
 ) -> ContextScheduler:
     """Select paged-context scheduling from plan work, not JIT identity."""
+
+    if two_cta_umma:
+        if geometry.is_bf16_q_fp8_kv and geometry.window_left > 0:
+            # FmhaAutoTuner uses persistence once the grid exceeds one resident
+            # wave. A windowed cluster covers two Q heads and 128 query rows.
+            q_tiles = math.ceil(geometry.max_q_len / CONTEXT_TILE_SIZE_Q)
+            clusters = geometry.batch_size * q_tiles * (geometry.num_qo_heads // 2)
+            if clusters > query_max_active_clusters(geometry.device_index, 2):
+                return "static_persistent"
+        return "nonpersistent"
 
     probe = make_context_scheduler_probe(
         geometry,
@@ -1066,6 +1149,7 @@ def resolve_paged_plan_geometry(
     head_dim: int,
     qk_dtype: torch.dtype,
     pv_dtype: torch.dtype,
+    k_dtype: torch.dtype | None = None,
     page_size: int,
     mask_type: str,
     window_left: int,
@@ -1076,7 +1160,14 @@ def resolve_paged_plan_geometry(
 ) -> PagedContextPlanGeometry:
     """Validate explicit static bounds for a reusable paged specialization."""
 
-    validate_paged_dtype_pair(qk_dtype, qk_dtype, pv_dtype, out_dtype)
+    dtypes = ContextPlanDtypes.from_inputs(
+        qk_dtype,
+        qk_dtype if k_dtype is None else k_dtype,
+        pv_dtype,
+        head_dim,
+        mask_type,
+    )
+    validate_paged_dtype_pair(qk_dtype, qk_dtype, dtypes.pv_dtype, out_dtype)
     validate_context_mask(mask_type)
     if not isinstance(uniform_packed_lengths, bool):
         raise TypeError("uniform_packed_lengths must be a bool")
@@ -1101,6 +1192,12 @@ def resolve_paged_plan_geometry(
     validate_padded_data_extent(batch_size * max_q_len, "batch_size * max_q_len")
     head_ratio = validate_context_head_geometry(num_qo_heads, num_kv_heads)
     validate_context_head_dim(head_dim, head_dim)
+    # A causal row can see at most max_kv_len - 1 earlier keys. Use the
+    # full-causal specialization when the left bound can never exclude one.
+    if (
+        dtypes.is_bf16_q_fp8_kv or dtypes.is_fp8_q_nvfp4_kv
+    ) and window_left >= max_kv_len - 1:
+        window_left = -1
     head_paired = window_left > 0
     if head_paired and (head_ratio <= 1 or head_ratio % 2 != 0):
         raise NotImplementedError(
@@ -1124,7 +1221,8 @@ def resolve_paged_plan_geometry(
         num_kv_heads=num_kv_heads,
         head_dim=head_dim,
         qk_dtype=qk_dtype,
-        pv_dtype=pv_dtype,
+        k_dtype=dtypes.k_dtype,
+        v_dtype=dtypes.v_dtype,
         out_dtype=out_dtype,
         mask_type=mask_type,
         window_left=window_left,
@@ -1139,12 +1237,72 @@ def resolve_paged_plan_geometry(
     )
 
 
-def two_cta_umma_geometry_eligible(geometry: ContextPlanGeometry) -> bool:
+def select_mixed_dtype_cluster_size(
+    geometry: PagedContextPlanGeometry, kv_layout: str
+) -> int:
+    """Choose the CTA count for a supported paged context plan."""
+    if geometry.is_fp8_q_nvfp4_kv:
+        return 2 if geometry.head_dim == 256 else 1
+    # Sharing conversion across CTAs pays off once a BF16 window covers four KV tiles.
+    if (
+        geometry.is_bf16_q_fp8_kv
+        and kv_layout == "HND"
+        and geometry.mask_type == "causal"
+        and geometry.out_dtype == torch.bfloat16
+        and torch.cuda.get_device_capability(geometry.device) == (10, 0)
+        and two_cta_umma_geometry_eligible(geometry)
+        and (
+            geometry.window_left < 0
+            or geometry.window_left + 1 >= 4 * CONTEXT_KV_TILE_N
+        )
+    ):
+        return 2
+    return 1
+
+
+def two_cta_umma_geometry_eligible(
+    geometry: ContextPlanGeometry | PagedContextPlanGeometry,
+) -> bool:
     """Dense contiguous MHA or GQA at D=128 with bf16 QK runs the two-CTA UMMA
     form, which pairs adjacent Q tiles of one head through the grid.
     The two-CTA launch is non-persistent with heads on grid Y and batch on
     grid Z. CUDA limits grid Y and Z to 65,535. Oversized geometries keep the
-    persistent flattened grid so the valid int32 plans stay launchable."""
+    persistent flattened grid so the valid int32 plans stay launchable.
+
+    Mixed precision GQA also benefits from the two-CTA UMMA.
+    """
+    if geometry.is_bf16_q_fp8_kv or geometry.is_fp8_q_nvfp4_kv:
+        if isinstance(geometry, PagedContextPlanGeometry):
+            # Cluster X pairs adjacent Q heads in a KV group. Each CTA stages
+            # whole pages for half a K tile. Grid Y indexes batches and Z indexes Q tiles.
+            # Full-context D128 uses two 128-row Q tiles per CTA.
+            q_tile_rows = CONTEXT_TILE_SIZE_Q * (
+                2 if geometry.head_dim == 128 and geometry.window_left <= 0 else 1
+            )
+            return (
+                2 * geometry.page_size <= CONTEXT_KV_TILE_N
+                and (geometry.is_bf16_q_fp8_kv or geometry.head_dim == 256)
+                and (geometry.num_qo_heads // geometry.num_kv_heads) % 2 == 0
+                and geometry.batch_size <= CUDA_GRID_YZ_MAX
+                and math.ceil(geometry.max_q_len / q_tile_rows) <= CUDA_GRID_YZ_MAX
+            )
+        # Both CTAs process the same Q rows and share one KV head.
+        return (
+            not geometry.packed_query
+            and not geometry.head_paired
+            and not geometry.causal_single_kv_tile
+            and geometry.mask_type in ("dense", "causal")
+            and (geometry.num_qo_heads // geometry.num_kv_heads) % 2 == 0
+            and geometry.batch_size <= CUDA_GRID_YZ_MAX
+            and math.ceil(geometry.max_q_len / CONTEXT_TILE_SIZE_Q) <= CUDA_GRID_YZ_MAX
+            and torch.cuda.get_device_capability(geometry.device) == (10, 0)
+        )
+
+    if isinstance(geometry, PagedContextPlanGeometry):
+        return False
+
+    # Contiguous CTAs pair Q tiles of one head. The nonpersistent launch
+    # places heads on grid Y and batch on grid Z, each limited to 65,535.
     # VC-Attention-QK16 always runs two-CTA. With P in SMEM, the bf16 K ring,
     # tile-mean ring and row-sum operands leave room for one K/V stage per CTA
     # at one CTA and three in the halved form. The VC tail needs two.

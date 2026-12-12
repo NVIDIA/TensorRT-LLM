@@ -141,13 +141,13 @@ def _get_cached_workspace_size_functions() -> tuple[Callable[..., int], Callable
     Callers must pass an explicit device index and no tensor arguments.
     """
     from tensorrt_llm._torch.attention.backends.prims_ts import (
-        get_prims_ts_batch_decode_workspace_size,
-        get_prims_ts_batch_mla_decode_workspace_size,
+        get_prims_ts_batch_decode_max_workspace_size,
+        get_prims_ts_batch_mla_decode_max_workspace_size,
     )
 
     return (
-        cache(get_prims_ts_batch_decode_workspace_size),
-        cache(get_prims_ts_batch_mla_decode_workspace_size),
+        cache(get_prims_ts_batch_decode_max_workspace_size),
+        cache(get_prims_ts_batch_mla_decode_max_workspace_size),
     )
 
 
@@ -323,6 +323,7 @@ class PrimsTSFmha(PhasedFmha):
 
     supports_per_tensor_fp8 = True
     supports_vc_attention = True
+    CONTIGUOUS_CONTEXT_WORKSPACE_CACHE_KEY = "prims_ts.contiguous_context_workspace"
 
     SUPPORTED_SMS = frozenset({100, 103, 107})
     SUPPORTED_MLA_SMS = frozenset({100, 103, 107})
@@ -1280,6 +1281,7 @@ class PrimsTSFmha(PhasedFmha):
                 raise RuntimeError("PrimTS context must be planned before CUDA graph capture.")
             from tensorrt_llm._torch.attention.backends.prims_ts.context import (
                 BatchPrefillTSWrapper,
+                get_prims_ts_batch_prefill_workspace_size,
             )
             from tensorrt_llm._torch.attention.backends.prims_ts.vc_attention import (
                 VCAttentionConfig,
@@ -1290,8 +1292,46 @@ class PrimsTSFmha(PhasedFmha):
                 f"vc_attention={forward_args.vc_attention} "
                 f"batch={batch_size} seq_len={seq_len} heads={num_heads}/{num_kv_heads} head_dim={head_dim}"
             )
+            vc_config = (
+                VCAttentionConfig(demean=vc_demean, repair_tiles=vc_repair_tiles)
+                if vc_params is not None
+                else None
+            )
+            context_workspace = None
+            if vc_config is not None and q.device.type == "cuda":
+                required_bytes = get_prims_ts_batch_prefill_workspace_size(
+                    device=q.device,
+                    batch_size=batch_size,
+                    max_q_len=seq_len,
+                    max_kv_len=seq_len,
+                    num_qo_heads=num_heads,
+                    num_kv_heads=num_kv_heads,
+                    head_dim=head_dim,
+                    q_dtype=q_bshd.dtype,
+                    k_dtype=k_bshd.dtype,
+                    v_dtype=v_bshd.dtype,
+                    out_dtype=out.dtype,
+                    mask_type=mask_type,
+                    vc_config=vc_config,
+                )
+                if required_bytes > 0:
+                    plan_caches = getattr(metadata, "fmha_plan_caches", None)
+                    if isinstance(plan_caches, dict):
+                        shared = plan_caches.setdefault(
+                            self.CONTIGUOUS_CONTEXT_WORKSPACE_CACHE_KEY, {}
+                        )
+                        context_workspace = shared.get(q.device)
+                        if context_workspace is None or context_workspace.numel() < required_bytes:
+                            context_workspace = torch.empty(
+                                required_bytes, dtype=torch.uint8, device=q.device
+                            )
+                            shared[q.device] = context_workspace
+                    else:
+                        context_workspace = torch.empty(
+                            required_bytes, dtype=torch.uint8, device=q.device
+                        )
             wrapper = BatchPrefillTSWrapper()
-            wrapper.plan(
+            plan_kwargs: dict[str, Any] = dict(
                 device=q.device,
                 batch_size=batch_size,
                 max_q_len=seq_len,
@@ -1306,10 +1346,11 @@ class PrimsTSFmha(PhasedFmha):
                 mask_type=mask_type,
                 softmax_scale=softmax_scale,
                 output_scale=output_scale,
-                vc_config=VCAttentionConfig(demean=vc_demean, repair_tiles=vc_repair_tiles)
-                if vc_params is not None
-                else None,
+                vc_config=vc_config,
             )
+            if context_workspace is not None:
+                plan_kwargs["workspace_buffer"] = context_workspace
+            wrapper.plan(**plan_kwargs)
             self._contiguous_context_wrappers[key] = wrapper
         wrapper.run(
             q_bshd,
@@ -1409,9 +1450,25 @@ class PrimsTSFmha(PhasedFmha):
         kernel_dtype = (
             torch.float8_e4m3fn if QuantMode(self.attn.quant_mode).has_fp8_kv_cache() else q.dtype
         )
+        raw_max_requests = getattr(metadata, "max_num_requests", None)
+        raw_max_tokens = getattr(metadata, "max_num_tokens", None)
+        sizing_max_batch = batch_size
+        if (
+            isinstance(raw_max_requests, int)
+            and not isinstance(raw_max_requests, bool)
+            and raw_max_requests > 0
+        ):
+            cap = raw_max_requests
+            if (
+                isinstance(raw_max_tokens, int)
+                and not isinstance(raw_max_tokens, bool)
+                and raw_max_tokens > 0
+            ):
+                cap = min(cap, max(raw_max_tokens // seq_len_q, 1))
+            sizing_max_batch = max(batch_size, cap)
         (
-            get_prims_ts_batch_decode_workspace_size,
-            get_prims_ts_batch_mla_decode_workspace_size,
+            get_prims_ts_batch_decode_max_workspace_size,
+            get_prims_ts_batch_mla_decode_max_workspace_size,
         ) = _get_cached_workspace_size_functions()
         if self.attn.is_mla_enable:
             # Warmup can replace the page-table capacity even when the shared
@@ -1423,8 +1480,8 @@ class PrimsTSFmha(PhasedFmha):
                 self._mla_decode_plan_capacity = max_seq_len
 
             cp_world, cp_interleave_size = self._mla_cp_geometry(metadata)
-            required_bytes = get_prims_ts_batch_mla_decode_workspace_size(
-                batch_size,
+            required_bytes = get_prims_ts_batch_mla_decode_max_workspace_size(
+                sizing_max_batch,
                 self.attn.num_heads,
                 int(self.attn.kv_lora_rank),
                 int(self.attn.qk_rope_head_dim),
@@ -1438,11 +1495,10 @@ class PrimsTSFmha(PhasedFmha):
                 cp_world=cp_world,
                 cp_interleave_size=cp_interleave_size,
                 device=q.device,
-                validate=False,
             )
         else:
-            required_bytes = get_prims_ts_batch_decode_workspace_size(
-                batch_size,
+            required_bytes = get_prims_ts_batch_decode_max_workspace_size(
+                sizing_max_batch,
                 self.attn.num_heads,
                 self.attn.num_kv_heads,
                 self.attn.head_dim,
@@ -1455,7 +1511,6 @@ class PrimsTSFmha(PhasedFmha):
                 mask_type=mask_type,
                 window_left=window_left,
                 device=q.device,
-                validate=False,
             )
 
         decode_workspace_min_offset_bytes: Optional[int] = None

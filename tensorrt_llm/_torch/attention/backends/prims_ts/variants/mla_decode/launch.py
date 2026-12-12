@@ -398,6 +398,11 @@ def fake_output_quant_args(quant):
     )
 
 
+def mla_decode_compile_fn(compile_spec: MLADecodeCompileSpec):
+    """compile_fn of ``compile_spec`` for the GPU-less precompile workers."""
+    return functools.partial(compile_mla_decode, compile_spec)
+
+
 @functools.cache
 def get_compiled_mla_decode(compile_spec: MLADecodeCompileSpec):
     """Compile and cache one batch-dynamic TS MLA topology."""

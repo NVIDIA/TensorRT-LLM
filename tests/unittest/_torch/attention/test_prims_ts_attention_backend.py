@@ -424,7 +424,7 @@ def test_prims_ts_uses_compact_preprocessing_and_separate_decode_workspace(
     import tensorrt_llm._torch.attention.backends.fmha.prims_ts as prims_ts_module
     from tensorrt_llm._torch.attention.backends.fmha.prims_ts import PrimsTSFmha
     from tensorrt_llm._torch.attention.backends.prims_ts import (
-        get_prims_ts_batch_decode_workspace_size,
+        get_prims_ts_batch_decode_max_workspace_size,
     )
 
     monkeypatch.setenv("TLLM_FMHA_LIBS", "prims_ts")
@@ -445,7 +445,7 @@ def test_prims_ts_uses_compact_preprocessing_and_separate_decode_workspace(
     )
 
     max_kv_len = 128
-    prims_workspace_bytes = get_prims_ts_batch_decode_workspace_size(
+    prims_workspace_bytes = get_prims_ts_batch_decode_max_workspace_size(
         case.num_seqs,
         case.num_heads,
         case.num_kv_heads,

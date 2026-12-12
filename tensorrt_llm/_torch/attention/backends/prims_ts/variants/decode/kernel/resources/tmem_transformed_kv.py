@@ -47,24 +47,134 @@ from ..device.common import (
 )
 from .common import DecodeGenResourceBase
 from .smem_resources import SmemKvResource, SmemKvTileResource
+from .....device.packing import (
+    byte_permute,
+    e4m3x2_to_bf16x2,
+    has_direct_bf16_fp4_fp8_cvt,
+    mul_e2m1x4_e4m3x4,
+    scale_e2m1x8_to_e4m3x8,
+)
 from ..device.kv_transform import (
     broadcast_byte,
     broadcast_byte_const,
-    byte_permute,
     byte_permute_runtime,
-    e4m3x2_to_bf16x2,
-    has_direct_bf16_fp4_fp8_cvt,
     ld_shared_b32,
     ld_shared_v2_b32,
     ld_shared_v4_b32,
     ldsm_m16n16_trans_b8,
-    mul_e2m1x4_e4m3x4,
     scale_e2m1_token_quad_to_bf16x2x4,
     scale_e2m1x4_unpacked_to_bf16x2x2,
     scale_e2m1x8_packed_to_bf16x2x4,
-    scale_e2m1x8_to_e4m3x8,
     st_shared_v4_b32,
 )
+
+# One 128-byte SW128 row: a 128-channel E4M3 band row or a 64-channel BF16 slab row.
+SW128_ROW_BYTES = 128
+
+
+@dataclass(kw_only=True)
+class SmemFp8RawKvResource(SmemKvResource):
+    """Raw E4M3 ring of the Keeps QToken profile fed by the E4M3 transform.
+
+    Each stage holds one 128-channel band of a KV128 tile: 128 token rows of
+    128 bytes, SW128-swizzled by the TMA, the layout the paged loader
+    produces for every 1-byte cache (``FmhaDecodeConfig.raw_kv_head_dim_stage``
+    is the 128-channel ``head_dim_kv_stage`` here, two raw stages per tile).
+    TransformKvTask converts each band into one BF16 K or V ring stage
+    (``SmemKvFromFp8Resource``). No scale ring: E4M3 values expand exactly.
+    """
+
+    @cute.jit
+    def band_chunk(self, row: Int32, token: Int32, chunk: Int32) -> Int32:
+        """Address of 16-byte chunk ``chunk`` (0..7) of ``token``'s SW128 row.
+
+        The 128-byte swizzle stores logical chunk ``c`` of row ``r`` at chunk
+        ``c ^ (r % 8)``; rows are 128 bytes and stages are 1024-byte aligned.
+        """
+        return row + ((chunk ^ (token & Int32(7))) << Int32(4))
+
+    @cute.jit
+    def band_row(self, stage_idx: Int32, token: Int32) -> Int32:
+        """Shared address of tile token ``token``'s row in raw stage ``stage_idx``."""
+        stage_base = Int32(self.smem_base_kv.data_ptr().toint()) + stage_idx * Int32(
+            self.cfg.smem_kv_storage_tile_bytes
+        )
+        return stage_base + token * Int32(SW128_ROW_BYTES)
+
+
+@dataclass(kw_only=True)
+class SmemKvFromFp8Resource(SmemKvTileResource):
+    """BF16 K or V D128-band ring written by TransformKvTask from raw E4M3 bands.
+
+    MMA consumes it exactly like a TMA-loaded D128-band ``SmemKvTileResource``
+    of the BF16 KeepsMmaAb profile: two 64-channel slabs of 128 token rows of
+    128 SW128 bytes, token-major for K (K-major B) and V (MN-major B), so
+    neither operand needs a transpose. ``raw_src`` is the raw E4M3 ring whose
+    current consumer stage holds the band this ring stage receives. Every
+    E4M3 value is a BF16 value, so the expansion is exact and the MMAs run
+    the BF16 route's arithmetic.
+    """
+
+    raw_src: Constexpr[SmemKvResource | None] = None
+
+    @producer_work
+    @cute.jit
+    def transform_from_raw(
+        self, stage_info: StageInfo, *, head_dim_stage_idx: Constexpr[int]
+    ) -> None:
+        """Expand the raw ring's current E4M3 band into this ring's BF16 stage.
+
+        Each of the 256 transform threads owns one (token, 64-channel slab)
+        unit per band: lane pairs share a token and ``half`` selects the slab,
+        so a quarter warp covers four consecutive tokens. The unit reads four
+        16-byte chunks (64 E4M3 channels) of the token's raw row and writes the
+        eight 16-byte BF16 segments of its slab row. The odd half walks the
+        chunks in the order ``c ^ 2``, so each quarter warp's loads and stores
+        hit distinct banks under the SW128 pattern (chunk ``c`` of row ``r``
+        at ``c ^ (r % 8)``; four consecutive tokens never straddle bit 2).
+        """
+        cfg = self.cfg
+        assert cfg.k_dtype_bytes == 2 and cfg.v_dtype_bytes == 2
+        assert cfg.head_dim_kv_stage == 128 and cfg.tile_size_kv == 128
+        assert cfg.transform_kv_num_warps * 16 == cfg.tile_size_kv
+        del head_dim_stage_idx  # the raw ring's current stage is this band
+        raw = self.raw_src
+        warp = cute.arch.make_warp_uniform(cute.arch.warp_idx()) - Int32(
+            cfg.transform_kv_warp_idx
+        )
+        lane = cute.arch.lane_idx()
+        token = warp * Int32(16) + (lane >> Int32(1))
+        half = lane & Int32(1)
+        src_row = raw.band_row(consumer_work_stage(raw), token)
+        dst_base = Int32(self.stage_base(stage_info).data_ptr().toint())
+        slab_bytes = cfg.tile_size_kv * SW128_ROW_BYTES
+        dst_row = dst_base + half * Int32(slab_bytes) + token * Int32(SW128_ROW_BYTES)
+        swizzle = token & Int32(7)
+        for step in cutlass.range_constexpr(4):
+            # Chunk within this slab's 64 channels (0..3), odd half rotated.
+            chunk = Int32(step) ^ (half << Int32(1))
+            words = ld_shared_v4_b32(
+                raw.band_chunk(src_row, token, (half << Int32(2)) + chunk)
+            )
+            # 16 E4M3 channels become two BF16 segments of 8 channels each; a
+            # source word's low byte pair is the lower channel pair.
+            seg = chunk << Int32(1)
+            st_shared_v4_b32(
+                dst_row + ((seg ^ swizzle) << Int32(4)),
+                e4m3x2_to_bf16x2(words[0]),
+                e4m3x2_to_bf16x2(words[0] >> Int32(16)),
+                e4m3x2_to_bf16x2(words[1]),
+                e4m3x2_to_bf16x2(words[1] >> Int32(16)),
+            )
+            st_shared_v4_b32(
+                dst_row + (((seg + Int32(1)) ^ swizzle) << Int32(4)),
+                e4m3x2_to_bf16x2(words[2]),
+                e4m3x2_to_bf16x2(words[2] >> Int32(16)),
+                e4m3x2_to_bf16x2(words[3]),
+                e4m3x2_to_bf16x2(words[3] >> Int32(16)),
+            )
+        # Generic-proxy SMEM writes must be visible to the async-proxy MMA.
+        cute.arch.fence_view_async_shared()
 
 
 @dataclass(kw_only=True)

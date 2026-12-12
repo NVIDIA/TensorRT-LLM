@@ -68,6 +68,8 @@ from .resources import (
 from .device.q_rows import UniformQueryOffsets
 from .resources.sage_scales import SageKScalesResource, SageVScalesResource
 from .resources.tmem_transformed_kv import (
+    SmemFp8RawKvResource,
+    SmemKvFromFp8Resource,
     SmemKvFromNvfp4Resource,
     SmemNvfp4RawKvResource,
 )
@@ -100,6 +102,7 @@ from .tasks.page_offsets import (
 from .tasks.scheduler import create_padding_task, create_scheduler_task
 from .tasks.softmax import create_softmax0_task, create_softmax1_task
 from .tasks.transform_kv import (
+    create_fp8_keeps_transform_task,
     create_kv_operand_transform_task,
     create_nvfp4_keeps_transform_task,
     create_transform_kv_task,
@@ -531,9 +534,11 @@ def build_decode_gen_schedule(
     smem_v1_cfg = make_raw_kv_cfg(split_v1_stages, cfg.smem_v_tile_bytes, True)
     smem_kv_raw_cfg = None
     if cfg.uses_keeps_transformed_kv:
-        # The loader fills a raw NVFP4 ring for TransformKvTask, which in turn
-        # produces the FP8 or BF16 K and V rings MMA consumes. Separate scale
-        # tensors complete the same raw barrier as the payload.
+        # The loader fills a raw NVFP4 (whole D256 rows) or E4M3 (128-channel
+        # bands) ring for TransformKvTask, which in turn produces the FP8 or
+        # BF16 K and V rings MMA consumes. Separate NVFP4 scale tensors
+        # complete the same raw barrier as the payload; E4M3 bands carry no
+        # scales, so their transaction count is the band alone.
         assert use_one_inst_qkv and cfg.transformed_kv_stages > 0
         raw_tile_bytes = cfg.smem_kv_tile_bytes + cfg.smem_kv_sf_tile_transaction_bytes
         smem_kv_raw_cfg = PipelineConfig(
@@ -945,10 +950,9 @@ def build_decode_gen_schedule(
     smem_v1 = None
     smem_kv_raw = None
     if cfg.uses_keeps_transformed_kv:
-        smem_kv_raw = SmemNvfp4RawKvResource(
+        raw_ring_kwargs = dict(
             pipeline_config=smem_kv_raw_cfg,
             cfg=cfg,
-            uses_register_capture=cfg.uses_nvfp4_raw_register_capture,
             tma_desc_k=tma_desc_k,
             tma_desc_v=tma_desc_v,
             tma_desc_k_sf=tma_desc_k_sf,
@@ -962,9 +966,21 @@ def build_decode_gen_schedule(
             seq_len_q=seq_len_q,
             name="smemKvRaw",
         )
+        if cfg.use_nvfp4_kv:
+            smem_kv_raw = SmemNvfp4RawKvResource(
+                uses_register_capture=cfg.uses_nvfp4_raw_register_capture,
+                **raw_ring_kwargs,
+            )
+            transformed_ring_cls = SmemKvFromNvfp4Resource
+        else:
+            # E4M3 bands expand into BF16 D128-band ring stages; no other
+            # transform-KV storage dtype has a Keeps transform.
+            assert cfg.use_fp8_kv
+            smem_kv_raw = SmemFp8RawKvResource(**raw_ring_kwargs)
+            transformed_ring_cls = SmemKvFromFp8Resource
         # The rings hold K/V in Q's compute dtype (see
         # FmhaDecodeConfig.keeps_transformed_kv_ring_cfg).
-        nvfp4_ring_kwargs = dict(
+        transformed_ring_kwargs = dict(
             cfg=cfg.keeps_transformed_kv_ring_cfg,
             raw_src=smem_kv_raw,
             page_offsets_kv=smem_page_offsets,
@@ -976,17 +992,17 @@ def build_decode_gen_schedule(
             seq_len_q=seq_len_q,
             inst_id=0,
         )
-        smem_k0 = SmemKvFromNvfp4Resource(
+        smem_k0 = transformed_ring_cls(
             pipeline_config=smem_k0_cfg,
             kv_kind=KV_KIND_K,
             name="smemK0",
-            **nvfp4_ring_kwargs,
+            **transformed_ring_kwargs,
         )
-        smem_v0 = SmemKvFromNvfp4Resource(
+        smem_v0 = transformed_ring_cls(
             pipeline_config=smem_v0_cfg,
             kv_kind=KV_KIND_V,
             name="smemV0",
-            **nvfp4_ring_kwargs,
+            **transformed_ring_kwargs,
         )
     elif use_per_inst_kv_resources:
         smem_k0 = SmemKvTileResource(
@@ -1828,7 +1844,12 @@ def build_decode_gen_schedule(
     transform_v_task = None
     transform_kv1_task = None
     if cfg.uses_keeps_transformed_kv:
-        transform_kv_task = create_nvfp4_keeps_transform_task(
+        create_keeps_transform_task = (
+            create_nvfp4_keeps_transform_task
+            if cfg.use_nvfp4_kv
+            else create_fp8_keeps_transform_task
+        )
+        transform_kv_task = create_keeps_transform_task(
             smem_kv_raw,
             smem_k0,
             smem_v0,

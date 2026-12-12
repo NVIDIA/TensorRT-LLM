@@ -1551,14 +1551,22 @@ class TmemSResource(DecodeGenResourceBase):
             prims.barrier_cta_sync(self.sync_barrier_id, thread_count=128)
 
         col_group_idx = lane_idx & Int32(0x3)
-        atomic_reduce_base = col_group_idx * Int32(num_scale_groups)
+        # Interleave the four Q column groups in float4 chunks. At Q64 a
+        # 16-word column-group stride otherwise aliases shared-memory banks
+        # for both the warp's max atomics and its vector reloads.
+        striped = cfg.uses_descending_causal_q_tiles and cfg.tile_size_q == 64
+        chunk_groups = 4 if striped else num_scale_groups
+        scale_stride = 4 if striped else 1
+        atomic_reduce_base = col_group_idx * Int32(chunk_groups)
         if warp_has_new_max:
             if cutlass.const_expr(num_scale_groups > 2):
                 # Two row groups publish one partial per distributed scale group.
                 for publish_scale_base in cutlass.range_constexpr(
                     0, num_scale_groups, 4
                 ):
-                    publish_scale_idx = local_row_idx + Int32(publish_scale_base)
+                    publish_scale_idx = local_row_idx + Int32(
+                        publish_scale_base * scale_stride
+                    )
                     smem_atomic_max_u32(
                         self.softmax_scratch_u32.data_ptr()
                         + atomic_reduce_base
@@ -1579,20 +1587,17 @@ class TmemSResource(DecodeGenResourceBase):
         # race a late writer from another softmax warp.
         prims.barrier_cta_sync(self.sync_barrier_id, thread_count=128)
 
-        reduce_base = col_group_idx * Int32(num_scale_groups)
-        reduced_max_ptr = self.softmax_scratch_u32.data_ptr() + reduce_base
-        # Reload the reduced max as one aligned vector, then decode back to
-        # float. Keeping this reload vectorized avoids the scalar LDS shape.
-        reduced_max = reduced_max_ptr.load(
-            count=num_scale_groups,
-            alignment=16 if num_scale_groups >= 4 else 8,
-        )
-        for scale_idx in cutlass.range_constexpr(num_scale_groups):
-            # Decode the CTA-wide maxima back into the running softmax
-            # state carried by this resource.
-            new_max_vals[scale_idx] = u32_to_float_for_atomic_max(
-                reduced_max[scale_idx]
+        for base in cutlass.range_constexpr(0, num_scale_groups, chunk_groups):
+            reduced_max_ptr = (
+                self.softmax_scratch_u32.data_ptr()
+                + atomic_reduce_base
+                + Int32(base * scale_stride)
             )
+            reduced_max = reduced_max_ptr.load(
+                count=chunk_groups, alignment=16 if chunk_groups >= 4 else 8
+            )
+            for idx in cutlass.range_constexpr(chunk_groups):
+                new_max_vals[base + idx] = u32_to_float_for_atomic_max(reduced_max[idx])
 
         for scale_idx in cutlass.range_constexpr(num_scale_groups):
             old_max_arr[scale_idx] = old_max_vals[scale_idx]

@@ -10,7 +10,8 @@ rows*ceil(heads/tile_Q) work tiles; a 2CTA tile consumes two CTAs.
 Selection tries qualified schedules before the small-grid defaults, then
 sizes buffers and fills the remaining grid with KV/V partitions. Row-to-SM
 ratios estimate available work, not achieved occupancy. Head/capacity/Q and
-wave cutoffs are measured GB300 crossovers, not hardware or model limits;
+wave cutoffs are measured crossovers (GB300 unless a rule names other
+devices), not hardware or model limits;
 resource and layout eligibility is checked separately by the kernel config.
 """
 
@@ -50,6 +51,14 @@ class SparseMlaProfile:
     defer_max_update: bool = False
     uniform_offset_cache: bool = False
     kv_pipeline_stages: int = 0
+    # Native FP8 2CTA split K/V: K stages within kv_pipeline_stages.
+    k_pipeline_stages: int = 2
+    # Native FP8 2CTA fused quantized output: store rows from registers
+    # instead of the staged output tile, whose SMEM then holds a V stage.
+    quantized_output_from_registers: bool = False
+    # Native FP8 2CTA fused quantized output: fold the row normalization into
+    # the quantization multiplier (one multiply per value instead of two).
+    fold_output_norm: bool = False
     kv_tile_size: int = 128
     page_pipeline_stages: int = 0
     whole_kv_tile: bool = False
@@ -368,11 +377,21 @@ def choose_bf16_profile(rows, heads, query_length, capacity, sm_count):
 
 
 def choose_fp8_profile(
-    rows, heads, query_length, capacity, sm_count, rope_dim, kv_cache_format="native"
+    rows,
+    heads,
+    query_length,
+    capacity,
+    sm_count,
+    rope_dim,
+    kv_cache_format="native",
+    compute_capability=None,
+    packed_query=False,
 ):
     """Prefer resident split grids or sustained-throughput schedules when eligible.
 
     Falls back to :func:`base_fp8_profile`; ``rope_dim`` has the same meaning.
+    ``compute_capability`` and ``packed_query`` have the meaning of
+    :func:`select_sparse_mla_profile`.
     """
     if (
         rope_dim == 64
@@ -451,21 +470,91 @@ def choose_fp8_profile(
             reuse_kv_stages=10,
             single_kv_stream=True,
         )
+    # Native FP8 D512 lists of 9-15 KV tiles (1024 < capacity < 2048, e.g. a
+    # 128-row primary list plus 1024 extra rows). The crossovers below were
+    # measured on unpacked rows; packed plans keep the general picks, since
+    # their rows only bound the live tokens.
+    mid_list = (
+        1024 < capacity < 2048
+        and kv_cache_format == "native"
+        and not rope_dim
+        and not packed_query
+    )
+    if heads == 128 and query_length <= 8 and rows == 1 and mid_list:
+        # One row: one M64 tile per KV tile with four V partitions (resolved
+        # below) beats the M16 Swap-AB split grid picked when the M64 grid
+        # fills less than half the SMs. Capacity 1152, us: B200 10.88 ->
+        # 10.14, GB300 10.18 -> 9.15, R100 11.42 -> 10.00 (CUDA events). Five
+        # tiles keep Swap-AB (B200 capacity 640: 8.70 vs 9.06 us).
+        return SparseMlaProfile(family="keep", split_kv=0, head_dim_ctas=0)
     if (
         heads == 128
         and query_length <= 8
         and (capacity >= 512)
-        and ((8 if capacity <= 6 * 128 else 16) <= rows <= sm_count // 4)
+        and (
+            (8 if capacity <= 6 * 128 else 9 if mid_list else 16)
+            <= rows
+            <= sm_count // 4
+        )
     ):
         # Two CTAs cover H128 without repeating KV loads across M64 tiles.
         # Up to six KV tiles, avoiding the separate split-KV merge wins from
-        # eight query rows. Longer lists keep the measured sixteen-row
-        # crossover; these are GB300 latency crossovers, not kernel limits.
-        # Four splits help only the small, long-list grid measured here.
+        # eight query rows. Lists of 9-15 native tiles switch from nine rows,
+        # where the M64 grid can no longer give each KV tile its own split on
+        # SM100/SM103 (capacity 1152, M64 -> 2CTA us: B200 T=9 15.04 ->
+        # 14.69, T=12 15.71 -> 14.75; GB300 T=10 14.78 -> 13.34; R100 T=10
+        # 15.49 -> 14.85; T=8: B200 14.24 vs 14.75, GB300 13.25 vs 13.31).
+        # Longer lists keep the sixteen-row crossover (B200 capacity 2176:
+        # M64 faster through T=14). These are latency crossovers, not
+        # kernel limits. Four splits help only the small, long-list grid
+        # measured here.
         small_long_grid = capacity >= 2048 and rows <= sm_count // 8
         return SparseMlaProfile(
             family="2cta", split_kv=4 if small_long_grid else 1, gather_issue_warps=1
         )
+    if (
+        heads == 128
+        and query_length <= 8
+        and capacity < 512
+        and kv_cache_format == "native"
+        and not rope_dim
+        and not packed_query
+        and rows * 2 < sm_count
+        and (
+            rows * 4 >= sm_count
+            or (
+                compute_capability in ((10, 0), (10, 3))
+                and (rows * 8 > sm_count or (capacity > 256 and rows >= 8))
+            )
+        )
+    ):
+        # Two or three KV tiles (capacity 256 / 384) give each CTA of the M64
+        # grid below little work. That grid fills the device by
+        # partitioning V, which repeats QK/softmax per partition. One 2CTA
+        # cluster per row (one wave; the full-wave rule below takes over) is
+        # faster once four V partitions no longer fit on SM100/SM103, from
+        # eight rows with three tiles (replacing the M16 split-2 pick below
+        # ten rows), and once two partitions fill the device elsewhere
+        # (measured on SM107, where the one-wave 2CTA kernel has a higher
+        # fixed latency). These are measured crossovers, not kernel limits.
+        # Native FP8, Q1, rows = T, BF16 output, M64 -> 2CTA us (B200/GB300:
+        # CUPTI, cold L2; R100: CUDA events, L2-resident):
+        #   B200  (148 SMs) cap 256: T=19 9.98 -> 9.47, 38 11.82 -> 9.81,
+        #                            73 12.83 -> 10.64; T=18 9.49 vs 9.57
+        #                   cap 384: T=8 11.78 -> 10.05, 38 14.13 -> 10.56
+        #   GB300 (152 SMs) cap 256: T=20 9.18 -> 8.67, 40 11.17 -> 9.07;
+        #                            T=19 8.67 vs 8.70
+        #                   cap 384: T=8 10.83 -> 9.17, 40 13.41 -> 9.60
+        #   R100  (216 SMs) cap 256: T=54 13.73 -> 10.22, 107 15.90 -> 11.37;
+        #                            T=53 9.73 vs 10.22
+        # The fused FP8 output widens the gap (B200 capacity 256, T=32: 11.62
+        # -> 9.89, T=12: 9.92 -> 9.66), and so do token-flattened multi-token
+        # rows (Sq6, 24 rows: 9.98 -> 9.28). On SM107, rows below the
+        # threshold disagree by L2 state (cold inputs favor 2CTA from ~40 R100
+        # rows, L2-resident ones M64 by 5-12%), and three tiles below 14 rows
+        # keep the M16 split-2 pick (R100 T=8: 13.4 us; 2CTA 10.7, M64 not
+        # measured).
+        return SparseMlaProfile(family="2cta", gather_issue_warps=1)
     if (
         heads == 64
         and kv_cache_format == "native"
@@ -503,7 +592,7 @@ def choose_fp8_profile(
         # BF16's CLC choice below is a separately qualified schedule. Short-Q
         # rows gather distinct, mostly HBM-resident lists; a third D512 V stage
         # hides that latency, while L2-resident prefill gathers gain nothing
-        # from it.
+        # from it. tune_native_fp8_2cta_schedule refines these stages on SM103/SM107.
         return SparseMlaProfile(
             family="2cta",
             scheduler="static",
@@ -529,6 +618,127 @@ def choose_fp8_profile(
             scheduler="clc",
         )
     return base_fp8_profile(rows, heads, capacity, sm_count, rope_dim)
+
+
+def tune_native_fp8_2cta_schedule(
+    profile: SparseMlaProfile,
+    *,
+    compute_capability,
+    fused_output_quant: bool,
+    q_is_fp8: bool,
+    native_kv: bool,
+    rope_dim: int,
+    max_q_len: int,
+    capacity: int,
+    rows: int,
+    packed_query: bool,
+    output_block_size: int,
+    heads: int,
+    sm_count: int,
+) -> SparseMlaProfile:
+    """Select Dv panels, stages and output stores for H128 native FP8 D512 2CTA sparse MLA.
+
+    Structural requirements, enforced when the kernel's configuration is
+    built (``make_mla_decode_config`` and ``MlaDecodeTs.make_config``): Dv
+    panels need the native FP8 D512 loaders, BF16 output, a nonpersistent
+    single-split grid and N256 PV tiles (grid Z names the panel);
+    register-stored quantized output needs a fused quantized output on the
+    native FP8 split K/V pipeline; a third K stage needs that pipeline with
+    five stages. Every other condition below is a measured scope (measured
+    with H128 D512 native FP8 Q/KV and skip-correction threshold 8 on SM100,
+    SM103 and SM107; the rules do not key on the threshold): outside it a plan
+    keeps ``profile``, which means unmeasured, not unsupported. A fused
+    quantized output arrives here with the staged output tile and K2V2.
+    """
+    if not (
+        profile.family == "2cta"
+        and heads == 128
+        and q_is_fp8
+        and native_kv
+        and not rope_dim
+    ):
+        return profile
+    if compute_capability == (10, 0):
+        # Q1 decode with two or nine KV tiles: give each D256 panel a 2CTA
+        # cluster while both fit in one wave. Measured scope: SM100, unpacked
+        # plans, capacity 256 and 1152. A second wave repeats the KV scan
+        # (capacity 1152, 38 rows: 1.76x slower), so the bound assumes every SM
+        # pair can host a cluster; co-resident kernels or SM-limited contexts
+        # that leave fewer resident clusters push rows near it into that wave.
+        if (
+            max_q_len == 1
+            and capacity in (256, 1152)
+            and 4 * rows <= sm_count
+            and profile.scheduler == "nonpersistent"
+            and profile.split_kv == 1
+            and not fused_output_quant
+            and not packed_query
+        ):
+            return replace(profile, head_dim_ctas=2)
+        return profile
+    if compute_capability not in ((10, 3), (10, 7)):
+        return profile
+    if fused_output_quant:
+        # Plans of many rows with at most two KV tiles are bound by the per-row
+        # epilogue. Storing the quantized rows from registers instead of the
+        # staged output tile, and giving its SMEM to a third V stage, is faster
+        # (capacity 256, 32K / 64K / 128K unpacked rows of 8K-token requests:
+        # GB300 1858 -> 1710, 3720 -> 3413, 7425 -> 6824 us; VR200 1595 ->
+        # 1461, 3187 -> 2914, 6372 -> 5826 us). The gain follows the row count,
+        # not the query layout: on VR200, token-flattened plans (max_q_len = 1)
+        # of 1024 / 2048 / 8192 rows run 1.07 / 1.13 / 1.16x faster (with the
+        # fold below), while 384 rows run 1.4% slower (GB300: 2.9%). Measured
+        # scope: rows >= 1024 (the smallest token-flattened size measured; 576
+        # unpacked rows, VR200 1.026, are left out); capacity <= 256 (capacity
+        # 1152 prefill, GB300 32K rows: 1.9% slower); unpacked plans (packed
+        # rows only bound the live tokens, so a packed batch of short requests
+        # can be decode-sized); SM107 in any query layout and SM103 with
+        # max_q_len > 8 (GB300 was measured on unpacked prefill, >= 32K rows).
+        if (
+            rows >= 1024
+            and not packed_query
+            and capacity <= 256
+            and (compute_capability == (10, 7) or max_q_len > 8)
+        ):
+            # The register-store epilogue is issue bound on VR200: folding the
+            # row normalization into the quantizer multiplier saves 2 of 8
+            # instructions per 4 values (VR200 capacity 256, 32K / 128K rows:
+            # 1462 -> 1393, 5822 -> 5530 us). Measured scope: SM107 with
+            # 128-value quantization blocks (smaller blocks run the overflow
+            # guard per block); GB300 was not measured.
+            # The staged tile keeps the separate normalization (measured): there
+            # the finite-multiplier guard costs more than the fold saves (VR200
+            # capacity 256, 384 decode rows: 3% slower), and capacity-1152
+            # prefill rows gain nothing (8K / 32K rows: 2.1% / 1.3% slower).
+            return replace(
+                profile,
+                kv_pipeline_stages=5,
+                quantized_output_from_registers=True,
+                fold_output_norm=compute_capability == (10, 7)
+                and output_block_size == 128,
+            )
+        return profile
+    if (
+        compute_capability == (10, 3)
+        and max_q_len <= 8
+        and rows < 1024
+        and not packed_query
+        and capacity >= 1024
+        and profile.kv_pipeline_stages == 5
+    ):
+        # Long decode lists gather mostly HBM-resident K rows; on GB300 a third
+        # K stage (instead of a third V stage) hides that latency on the QK path
+        # (capacity 1152, 384 rows, lists drawn from 32K / 128K / 256K-token
+        # caches: 57.6 -> 56.3, 60.0 -> 58.5, 60.5 -> 58.1 us). Measured scope:
+        # SM103, BF16 output, max_q_len <= 8, fewer than 1024 unpacked rows
+        # (measured at 384), capacity 1152 (faster) and 2176 with short live
+        # lists (0.985-1.003x the K2V3 speed, kept); other capacities from 1024
+        # up were not measured. Larger plans (token-flattened prefill, large
+        # decode batches) and packed plans were not measured and keep K2V3.
+        # VR200 keeps K2V3 (K3V2 there: 8K-128K 0.2-1.4% slower, 256K 1.0%
+        # faster).
+        return replace(profile, k_pipeline_stages=3)
+    return profile
 
 
 def d576_v_split(total_ctas: int, sm_count: int) -> int:
@@ -583,6 +793,7 @@ def resolve_sparse_mla_profile(
     rope_dim=0,
     kv_cache_format="native",
     compute_capability=None,
+    packed_query=False,
 ):
     """Choose, size and grid-fill the schedule for exactly ``heads`` heads.
 
@@ -643,8 +854,32 @@ def resolve_sparse_mla_profile(
         )
     if dtype == "fp8":
         profile = choose_fp8_profile(
-            rows, heads, query_length, capacity, sm_count, rope_dim, kv_cache_format
+            rows,
+            heads,
+            query_length,
+            capacity,
+            sm_count,
+            rope_dim,
+            kv_cache_format,
+            compute_capability,
+            packed_query,
         )
+        if (
+            compute_capability == (10, 0)
+            and kv_cache_format == "native"
+            and not rope_dim
+            and heads == 128
+            and query_length == 1
+            and capacity == 1152
+            and rows <= 8
+            and not packed_query
+            and profile.family == "keep"
+        ):
+            # Q1 lists of nine KV tiles, any output: divide each M64 CTA's sparse
+            # gathers among eight issuer warps; the KV splits and Dv ownership
+            # stay the same. Measured scope: SM100, capacity 1152, unpacked,
+            # 1-8 rows (1.004-1.039x); other capacities were not measured.
+            profile = replace(profile, gather_issue_warps=8)
         if kv_cache_format != "native" and profile.family == "2cta":
             # The third V stage was measured only for native E4M3 pools;
             # converted pools keep their loader stages.
@@ -866,6 +1101,7 @@ def select_sparse_mla_profile(
     rope_dim=0,
     kv_cache_format="native",
     compute_capability=None,
+    packed_query=False,
 ):
     """Resolve one complete schedule from the validated public plan bounds.
 
@@ -874,9 +1110,14 @@ def select_sparse_mla_profile(
     ``heads`` is not a multiple of 16: the cluster finisher needs whole M16
     head tiles, a kernel constraint rather than a measured crossover.
     ``compute_capability`` is the device's ``(major, minor)``; it enables
-    architecture-specific choices (SM107 NVFP4 D576 unsplit waves and the
-    D576 native FP8 third V stage), and
-    ``None`` keeps the architecture-independent schedule.
+    architecture-specific choices (SM107 NVFP4 D576 unsplit waves, the
+    D576 native FP8 third V stage, the SM100/SM103 short-list H128 2CTA
+    crossover and the SM100 eight-issuer M64 gathers at capacity 1152), and
+    ``None`` keeps the architecture-independent schedule. ``packed_query``
+    plans keep the general schedule: no H128 short- or mid-list pick,
+    eight-issuer gathers or SM103 K3V2. Output-dependent
+    choices (Dv panels, register stores, K/V stages) follow in
+    :func:`tune_native_fp8_2cta_schedule`.
     """
     kwargs = dict(
         rows=rows,
@@ -887,6 +1128,7 @@ def select_sparse_mla_profile(
         rope_dim=rope_dim,
         kv_cache_format=kv_cache_format,
         compute_capability=compute_capability,
+        packed_query=packed_query,
     )
     policy_heads = sparse_policy_heads(heads, dtype=dtype, rope_dim=rope_dim)
     profile = resolve_sparse_mla_profile(heads=policy_heads, **kwargs)

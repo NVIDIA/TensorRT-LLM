@@ -176,6 +176,34 @@ def nvfp4_keeps_kv_profile(*, tile_size_q: int, q_dtype_bytes: int) -> dict[str,
     )
 
 
+def fp8_keeps_kv_profile(*, tile_size_q: int) -> dict[str, int]:
+    """Config overrides of the Keeps QToken recipe fed by the E4M3 transform.
+
+    TransformKvTask fills BF16 SMEM K/V rings from a raw E4M3 ring staged as
+    128-channel bands: one band is 128 token rows of 128 bytes, the SW128
+    layout the paged loader produces for every 1-byte cache (16 KB per KV128
+    band). ``head_dim_per_stage_kv=128`` makes one BF16 ring stage (32 KB)
+    per band, so a tile is two raw stages and two ring stages per operand.
+    ``transformed_kv_stages=2`` holds one tile per operand; three raw stages
+    keep 1.5 tiles in flight: 32 KB Q64 BF16 Q + 2 x 64 KB rings + 48 KB raw
+    = 208 KB. Only the Q64 tile is qualified (the resolver refuses wider
+    groups); Q128's 64 KB Q stage would leave room for one raw stage.
+    """
+    assert tile_size_q == 64, tile_size_q
+    return dict(
+        head_dim_per_stage_kv=128,
+        transformed_kv_stages=2,
+        kv_stages=3,
+        q_stages=1,
+        # Warp group 2 hosts the raw-ring loader instead of its padding task.
+        load_warp_idx=8,
+        clc_load_warp_idx=8,
+        load_num_warps=4,
+        wg2_padding_num_warps=0,
+        **NVFP4_TRANSFORM_WARPS,
+    )
+
+
 GROUPED_KEEPS_MAIN_PROFILE: GroupedKeepsProfileKey = (
     Float16,
     Float16,
@@ -837,8 +865,8 @@ class FmhaDecodeConfig:
     # Enable persistent scheduling: one physical worker may consume multiple
     # logical work tiles. Mutually exclusive with split-KV mode.
     use_persistent_scheduler: bool = False
-    # Balanced persistent scheduling: CLC hands out work tiles longest first
-    # (QToken routes: the metadata kernel writes their order after seq_lens).
+    # CLC hands out work longest first. Dense causal context reverses the Q
+    # tiles; QToken routes read a length-sorted order from prepared metadata.
     # Resolved by the plan; part of the compile signature.
     balanced_scheduler: bool = False
     # Split-KV: split the K-sequence across several CTAs that produce partial
@@ -1515,12 +1543,12 @@ class FmhaDecodeConfig:
     def num_raw_kv_head_dim_stages(self) -> int:
         """Raw K/V loads per tile.
 
-        Interleaved NVFP4 stages whole rows once, and so does a Keeps
+        Interleaved NVFP4 stages whole rows once, and so does the NVFP4 Keeps
         transform target (see ``raw_kv_head_dim_stage``).
         """
         if (
             self.use_nvfp4_interleaved_kv
-            or self.uses_keeps_transformed_kv
+            or (self.uses_keeps_transformed_kv and self.use_nvfp4_kv)
             or self.use_whole_tile_nvfp4_raw_stage
         ):
             return 1
@@ -1883,12 +1911,16 @@ class FmhaDecodeConfig:
     def raw_kv_head_dim_stage(self) -> int:
         """Head-dim channels of one raw K/V stage.
 
-        A Keeps transform target loads the whole D256 row once per tile
-        (with separate scale tensors: 128 payload bytes plus the 16-byte
-        scale row), like its one D256 transformed stage. Other profiles load
-        one ``head_dim_kv_stage`` slice per stage; interleaved rows ignore it.
+        The NVFP4 Keeps transform target loads the whole D256 row once per
+        tile (with separate scale tensors: 128 payload bytes plus the 16-byte
+        scale row), like its one D256 transformed stage. Other profiles,
+        including the E4M3 Keeps transform target (128-channel SW128 bands),
+        load one ``head_dim_kv_stage`` slice per stage; interleaved rows
+        ignore it.
         """
-        if self.uses_keeps_transformed_kv or self.use_whole_tile_nvfp4_raw_stage:
+        if (
+            self.uses_keeps_transformed_kv and self.use_nvfp4_kv
+        ) or self.use_whole_tile_nvfp4_raw_stage:
             return self.headdim
         return self.head_dim_kv_stage
 
@@ -2790,7 +2822,9 @@ class FmhaDecodeConfig:
             # per word). BF16 register capture also holds 18 words per thread
             # (two units of eight payload words and one scale word) until the
             # last destination commit. 48 keeps the 24-warp budget with the
-            # Keeps recipe's Softmax grant.
+            # Keeps recipe's Softmax grant. The E4M3 band transform converts
+            # one 16-byte chunk at a time (four raw words, eight BF16x2 words)
+            # and measured the same at 48, 64 and 80.
             return 48
         if not self.use_transform_kv:
             return None
@@ -3191,6 +3225,7 @@ class FmhaDecodeConfig:
             and self.groups_tokens_heads_q
             and (
                 not self.use_variable_seqlens_q
+                or self.uses_descending_causal_q_tiles
                 or (self.uniform_query_offsets and not self.use_sage_attention)
             )
             and not self.use_block_sparse
@@ -3245,6 +3280,18 @@ class FmhaDecodeConfig:
             not self.use_keeps_mma_ab
             and self.tile_size_q >= 48
             and self.num_insts_kv == 1
+        )
+
+    @property
+    def uses_descending_causal_q_tiles(self) -> bool:
+        """Dense causal work gets longer with Q position, so reverse the CLC grid."""
+        return (
+            self.balanced_scheduler
+            and self.use_persistent_scheduler
+            and self.mask_type == CAUSAL
+            and not self.use_split_kv
+            and not self.use_block_sparse
+            and not self.use_q_token_kv_block_sparse_route
         )
 
     @property
@@ -3311,6 +3358,7 @@ class FmhaDecodeConfig:
         # with capture.
         return (
             self.uses_keeps_transformed_kv
+            and self.use_nvfp4_kv
             and self.q_dtype_bytes == 2
             and (
                 self.kv_stages == 1
@@ -5529,11 +5577,20 @@ def validate_profile_support(
         # by every recipe; the QToken NVFP4 transforms (Swaps or Keeps) only
         # rewrite K/V.
         if cfg.use_transform_kv and not (
-            cfg.use_nvfp4_kv and cfg.use_q_token_kv_block_sparse_route
+            cfg.use_nvfp4_kv
+            and (
+                cfg.use_q_token_kv_block_sparse_route
+                or (
+                    cfg.store_transformed_kv_in_tmem
+                    and cfg.headdim in (128, 256)
+                    and cfg.use_paged_kv
+                    and not cfg.use_split_kv
+                )
+            )
         ):
             raise ValueError(
                 "packed variable-Q supports transformed K/V only for NVFP4 K/V "
-                "on the QToken sparse route"
+                "on the QToken sparse or direct D128/D256 paged TMEM route"
             )
         # Packed Q supports the broad grouped Swaps matrix plus the narrow
         # grouped Keeps direct profile validated above.
@@ -5654,16 +5711,30 @@ def validate_profile_support(
                 and cfg.headdim == 256
                 and cfg.head_dim_kv_stage == 256
             )
+            or (
+                cfg.uses_keeps_transformed_kv
+                and cfg.use_fp8_kv
+                and cfg.q_dtype == BFloat16
+                and cfg.num_insts_kv == 1
+                and cfg.tile_size_kv == 128
+                and cfg.headdim == 256
+                and cfg.head_dim_kv_stage == 128
+                and cfg.transformed_kv_stages > 0
+            )
         ):
             # Dense decode converts into FP8 rings at grouped Q64 (only the
             # grouped token/head layout has been validated). The QToken sparse
-            # route's transform writes one D256 FP8 or BF16 stage per KV128
-            # tile of the one-instance recipe from one raw D256 row.
+            # route's NVFP4 transform writes one D256 FP8 or BF16 stage per
+            # KV128 tile of the one-instance recipe from one raw D256 row; its
+            # E4M3 transform writes one BF16 D128-band stage per raw 128-channel
+            # band for BF16 Q.
             raise ValueError(
                 "KeepsMmaAb transform-KV supports FP8 Q with NVFP4 K/V at grouped "
                 "Q64 with four-warp D128 per-instance or D256 K/V SMEM converters, "
                 "or NVFP4 K/V on the QToken sparse route with one KV instance, "
-                "KV128 tiles and head_dim=256 in one D256 stage"
+                "KV128 tiles and head_dim=256 in one D256 stage, "
+                "or BF16 Q with FP8 E4M3 K/V on the QToken sparse route with one "
+                "KV instance, KV128 tiles and head_dim=256 in D128-band stages"
             )
         if headdim not in (64, 128, 192, 256, 512):
             raise ValueError(
@@ -5891,12 +5962,25 @@ def validate_profile_support(
             "SwapsMmaAb tile_size_q >= 48 O stages cannot wrap TMEM rows; "
             "headDim=512 requires tile_size_q <= 64"
         )
+    packed_context_q64 = (
+        cfg.uses_descending_causal_q_tiles
+        and cfg.use_variable_seqlens_q
+        and cfg.store_transformed_kv_in_tmem
+        and cfg.headdim == 128
+        and tile_size_q == 64
+        and num_heads_q == 8
+        and num_heads_kv == 1
+        and cfg.num_tokens_per_page == 32
+        and cfg.out_dtype == BFloat16
+    )
     if tile_size_q >= 48 and not (
         cfg.headdim in (128, 256, 512)
         and cfg.groups_tokens_heads_q
         and cfg.use_paged_kv
-        and not cfg.use_variable_seqlens_q
-        and not cfg.use_persistent_scheduler
+        and (
+            packed_context_q64
+            or (not cfg.use_variable_seqlens_q and not cfg.use_persistent_scheduler)
+        )
         and not cfg.use_block_sparse
         and not cfg.use_q_token_kv_block_sparse_route
         and not cfg.use_cluster_smem_reduction
@@ -5908,8 +5992,9 @@ def validate_profile_support(
         and cfg.tmem_total_cols <= TMEM_MAX_ALLOCATION_COLUMNS
     ):
         raise ValueError(
-            "SwapsMmaAb tile_size_q >= 48 requires fixed grouped dense paged Q, one KV "
-            "instance, static launch, 16-bit output, D128/D256/D512, and sufficient TMEM; "
+            "SwapsMmaAb tile_size_q >= 48 requires static fixed grouped Q or the "
+            "D128/Q64 packed causal NVFP4 context profile, one paged KV instance, "
+            "16-bit output, D128/D256/D512, and sufficient TMEM; "
             "sparse routes, windows, sinks, "
             "and cluster reduction are not supported"
         )

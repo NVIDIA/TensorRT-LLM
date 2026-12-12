@@ -207,7 +207,7 @@ class PrimsTSDenseMlaWarmup:
     ) -> tuple[int, int]:
         """Load selected providers' missing profiles outside CUDA graph capture."""
         from tensorrt_llm._torch.attention.backends.prims_ts import (
-            get_prims_ts_batch_mla_decode_workspace_size,
+            get_prims_ts_batch_mla_decode_max_workspace_size,
         )
         from tensorrt_llm._torch.attention.backends.trtllm import (
             TrtllmAttention,
@@ -254,10 +254,14 @@ class PrimsTSDenseMlaWarmup:
                 1, min(max_batch_size, max_num_tokens // observed.max_q_len) + 1
             )
         } - self._completed
-        workspace_sizes: dict[torch.device, int] = {}
+        pending_max_batch: dict[_MlaDecodePlan, int] = {}
         for profile in decodes:
-            size = get_prims_ts_batch_mla_decode_workspace_size(
-                batch_size=profile.batch_size,
+            key = replace(profile, batch_size=1)
+            pending_max_batch[key] = max(pending_max_batch.get(key, 0), profile.batch_size)
+        workspace_sizes: dict[torch.device, int] = {}
+        for profile, max_pending_batch in pending_max_batch.items():
+            size = get_prims_ts_batch_mla_decode_max_workspace_size(
+                max_batch_size=max_pending_batch,
                 num_qo_heads=profile.num_qo_heads,
                 kv_lora_rank=profile.kv_lora_rank,
                 qk_rope_head_dim=profile.qk_rope_head_dim,
