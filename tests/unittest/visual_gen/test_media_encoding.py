@@ -2,12 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """Direct unit coverage for :mod:`tensorrt_llm.media.encoding`.
 
-Exercises real PNG round-trips, ``video_to_bytes``, and the path-based
-``resolve_video_format`` contract.
+Exercises real PNG round-trips, ``video_to_bytes``, the path-based
+``resolve_video_format`` contract, and the two ways frames are piped to ffmpeg.
 """
 
+import hashlib
+import signal
+import subprocess
+import sys
+import threading
+import time
 from io import BytesIO
 from pathlib import Path
+from typing import Callable, List, Optional, Tuple
 from unittest import mock
 
 import pytest
@@ -313,3 +320,377 @@ def test_ffmpeg_encoder_passes_preset_to_ffmpeg(monkeypatch, tmp_path):
         )
     cmd = popen.call_args.args[0]
     assert cmd[cmd.index("-preset") + 1] == "veryfast"
+
+
+# ---------------------------------------------------------------------------
+# Piping frames to ffmpeg (TRTLLM_VIDEO_ENCODING_PIPE)
+# ---------------------------------------------------------------------------
+
+_PIPE_ENV = "TRTLLM_VIDEO_ENCODING_PIPE"
+_FRAME_RATE = 8.0
+_needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+_DEVICES = ["cpu", pytest.param("cuda", marks=_needs_cuda)]
+
+
+def _clip(device: str = "cpu", frames: int = 7, height: int = 32, width: int = 48) -> torch.Tensor:
+    """Return a ``[T, H, W, 3]`` uint8 clip in which every frame differs.
+
+    Its layout is what pipelines return: a channels-last view of planar frames.
+    """
+    seed = torch.Generator().manual_seed(0)
+    planar = torch.randint(0, 256, (3, frames, height, width), dtype=torch.uint8, generator=seed)
+    return planar.to(device).permute(1, 2, 3, 0)
+
+
+def _stereo_audio(device: str) -> torch.Tensor:
+    """Return ``[2, samples]`` float audio at 24 kHz that lasts as long as 7 frames."""
+    seconds = torch.arange(round(7 / _FRAME_RATE * 24000), dtype=torch.float32) / 24000
+    return torch.stack([torch.sin(1382.0 * seconds), torch.cos(2073.0 * seconds)]).to(device) / 2
+
+
+def _fit_frames_in_a_group(monkeypatch, video: torch.Tensor, frames: float) -> None:
+    """Let ``frames`` frames of ``video`` fit in one group of chunked mode."""
+    monkeypatch.setattr(encoding, "_PIPE_CHUNK_BYTES", int(frames * video[0].numel()))
+
+
+class _FakeStdin(BytesIO):
+    """Stands in for ffmpeg's stdin; takes ``seconds_per_write`` to keep each group it is given."""
+
+    def __init__(self, seconds_per_write: float) -> None:
+        super().__init__()
+        self.seconds_per_write = seconds_per_write
+        self.groups: List[bytes] = []
+
+    def write(self, data: memoryview) -> int:
+        time.sleep(self.seconds_per_write)
+        self.groups.append(bytes(data))
+        return len(data)
+
+
+class _FakeFfmpeg:
+    """Stands in for the ffmpeg process; keeps what either pipe mode gives it."""
+
+    def __init__(self, seconds_per_write: float = 0.0) -> None:
+        self.stdin = _FakeStdin(seconds_per_write)
+        self.stdout, self.stderr = BytesIO(), BytesIO()
+        self.received = b""
+        self.communicated = self.killed = False
+
+    def communicate(self, input: memoryview) -> Tuple[bytes, bytes]:
+        """Serial mode: the whole clip in one call."""
+        self.received, self.communicated, self.returncode = bytes(input), True, 0
+        return b"", b""
+
+    def wait(self) -> None:
+        """Chunked mode: called once stdin is closed."""
+        self.received = b"".join(self.stdin.groups)
+        self.returncode = -signal.SIGKILL if self.killed else 0
+
+    def kill(self) -> None:
+        self.killed = True
+
+    def encode(
+        self, video: torch.Tensor, output_path: Path, audio: Optional[torch.Tensor] = None
+    ) -> "_FakeFfmpeg":
+        """Run ``encode_video`` with this in the place of ffmpeg.
+
+        Keeps the command line, with the temporary directory of the audio file taken out, and
+        the bytes of that audio file as they were when the process was started.
+        """
+
+        def popen(cmd: List[str], **kwargs: int) -> "_FakeFfmpeg":
+            audio_paths = [arg for arg in cmd if arg.endswith("audio.wav")]
+            self.wav = Path(audio_paths[0]).read_bytes() if audio_paths else None
+            self.cmd = ["audio.wav" if arg in audio_paths else arg for arg in cmd]
+            return self
+
+        with (
+            mock.patch.object(encoding, "_get_ffmpeg_path", return_value="ffmpeg"),
+            mock.patch.object(encoding.subprocess, "Popen", side_effect=popen),
+        ):
+            encoding._FfmpegCliEncoder().encode_video(video, str(output_path), _FRAME_RATE, audio)
+        return self
+
+
+def _clip_that_runs_out(
+    video: torch.Tensor, at_frame: int, before_failing: Callable[[], None] = lambda: None
+) -> torch.Tensor:
+    """Return ``video`` as a clip whose frames from ``at_frame`` on cannot be read.
+
+    ``before_failing`` is called first, on the thread that asked for those frames.
+    """
+
+    class _RunsOut(torch.Tensor):
+        def __getitem__(self, key: object) -> torch.Tensor:
+            if isinstance(key, slice) and (key.start or 0) >= at_frame:
+                before_failing()
+                raise RuntimeError("the frames ran out")
+            return super().__getitem__(key)
+
+    return video.as_subclass(_RunsOut)
+
+
+def _call_within(seconds: float, function: Callable[[], object]) -> None:
+    """Call ``function`` on a helper thread: raise what it raises, fail if it does not end."""
+    errors: List[Exception] = []
+
+    def run() -> None:
+        try:
+            function()
+        except Exception as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    assert not thread.is_alive(), f"still running after {seconds} s"
+    if errors:
+        raise errors[0]
+
+
+def test_pipe_mode_default_is_serial(monkeypatch):
+    monkeypatch.delenv(_PIPE_ENV, raising=False)
+    assert encoding._pipe_mode() == "serial"
+
+
+def test_pipe_mode_override_normalizes_case_and_whitespace(monkeypatch):
+    monkeypatch.setenv(_PIPE_ENV, "  Chunked ")
+    assert encoding._pipe_mode() == "chunked"
+
+
+@pytest.mark.parametrize("value", ["turbo", "", "chunked:5"], ids=["unknown", "empty", "count"])
+def test_pipe_mode_rejects_unknown_value(monkeypatch, value):
+    monkeypatch.setenv(_PIPE_ENV, value)
+    with pytest.raises(ValueError, match="not a pipe mode; expected one of .*serial.*chunked"):
+        encoding._pipe_mode()
+
+
+@pytest.mark.parametrize(
+    "device, contiguous, with_audio, frames_that_fit, groups",
+    [
+        pytest.param("cpu", False, False, 2.5, [2, 2, 2, 1], id="cpu-whole-frames-only"),
+        pytest.param("cpu", True, False, 0.5, [1] * 7, id="cpu-contiguous-at-least-one-frame"),
+        pytest.param("cpu", False, True, None, [7], id="cpu-audio-one-group"),
+        pytest.param("cuda", False, False, 3, [3, 3, 1], id="cuda-groups-of-3", marks=_needs_cuda),
+        pytest.param("cuda", False, True, None, [7], id="cuda-audio-one-group", marks=_needs_cuda),
+    ],
+)
+def test_chunked_pipe_gives_ffmpeg_what_serial_gives_it(
+    monkeypatch, tmp_path, device, contiguous, with_audio, frames_that_fit, groups
+):
+    """Same command, same bytes on stdin, same audio file; no ffmpeg needed to check that.
+
+    A group is ``max(1, _PIPE_CHUNK_BYTES // bytes per frame)`` frames, and at most the clip.
+    """
+    video = _clip(device).contiguous() if contiguous else _clip(device)
+    audio = _stereo_audio(device) if with_audio else None
+    if frames_that_fit is not None:
+        _fit_frames_in_a_group(monkeypatch, video, frames_that_fit)
+    expected_frames = video.contiguous().cpu().numpy().tobytes()
+    monkeypatch.setenv(_PIPE_ENV, "serial")
+    serial = _FakeFfmpeg().encode(video, tmp_path / "out.mp4", audio)
+    monkeypatch.setenv(_PIPE_ENV, "chunked")
+    chunked = _FakeFfmpeg().encode(video, tmp_path / "out.mp4", audio)
+    assert serial.communicated and not chunked.communicated
+    assert serial.received == expected_frames
+    assert chunked.received == expected_frames
+    assert [len(group) / video[0].numel() for group in chunked.stdin.groups] == groups
+    assert (chunked.cmd, chunked.wav) == (serial.cmd, serial.wav)
+    assert (serial.wav is not None) == with_audio
+    assert not chunked.killed
+    assert chunked.stdin.closed and chunked.stdout.closed and chunked.stderr.closed
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_chunked_pipe_writes_the_file_serial_writes(monkeypatch, tmp_path, device):
+    """The MP4 of a clip with audio, fed in several groups, is that of the serial path."""
+    if not encoding._check_ffmpeg_available():
+        pytest.skip("ffmpeg is required to compare encoded files")
+    video, audio = _clip(device), _stereo_audio(device)
+    _fit_frames_in_a_group(monkeypatch, video, 3)
+    encoder = encoding._FfmpegCliEncoder()
+    encoded = {}
+    for pipe_mode in ("serial", "chunked"):
+        monkeypatch.setenv(_PIPE_ENV, pipe_mode)
+        saved = encoder.encode_video(video, str(tmp_path / f"{pipe_mode}.mp4"), _FRAME_RATE, audio)
+        encoded[pipe_mode] = Path(saved).read_bytes()
+    assert len(encoded["serial"]) > 0
+    assert encoded["chunked"] == encoded["serial"]
+
+
+@pytest.mark.parametrize(
+    "frames, dtype", [(4, torch.float32), (0, torch.uint8)], ids=["float-frames", "no-frames"]
+)
+def test_chunked_pipe_leaves_other_clips_to_the_serial_path(monkeypatch, tmp_path, frames, dtype):
+    """Such a clip takes the serial path, and the log says that the switch was not followed."""
+    monkeypatch.setenv(_PIPE_ENV, "chunked")
+    video = torch.ones((frames, 16, 16, 3), dtype=dtype)
+    with mock.patch.object(encoding.logger, "warning") as warning:
+        process = _FakeFfmpeg().encode(video, tmp_path / "out.mp4")
+    assert process.communicated
+    assert process.received == video.numpy().tobytes()
+    warning.assert_called_once()
+    assert "does not apply" in warning.call_args.args[0]
+
+
+@pytest.mark.parametrize("pipe_mode", ["serial", "chunked"])
+def test_ffmpeg_failure_raises_in_either_pipe_mode(monkeypatch, tmp_path, pipe_mode):
+    """A path ffmpeg cannot write to fails the encode with ffmpeg's message; nothing hangs.
+
+    The clip is larger than the pipe, so ffmpeg exits while frames are still being written.
+    """
+    if not encoding._check_ffmpeg_available():
+        pytest.skip("ffmpeg is required to see it fail")
+    monkeypatch.setenv(_PIPE_ENV, pipe_mode)
+    video = _clip(frames=40, height=96, width=128)
+    assert video.numel() > encoding._PIPE_CAPACITY_BYTES
+    _fit_frames_in_a_group(monkeypatch, video, 2)
+    target = tmp_path / "missing-directory" / "out.mp4"
+    encoder = encoding._FfmpegCliEncoder()
+    with pytest.raises(RuntimeError, match=r"(?s)ffmpeg encoding failed: .*missing-directory"):
+        _call_within(60, lambda: encoder.encode_video(video, str(target), _FRAME_RATE))
+    assert not target.exists()
+
+
+_NOISY_CHILD = """
+import hashlib, sys
+sys.stdout.write("o" * 200000)
+sys.stdout.flush()
+sys.stderr.write("e" * 200000)
+sys.stderr.flush()
+sys.stderr.write(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())
+"""
+
+
+def test_chunked_pipe_drains_the_child_output_while_it_writes(monkeypatch):
+    """A child that fills stdout and stderr before it reads stdin does not stall the frames.
+
+    The child reports the hash of what it read, so this also checks the bytes through a real
+    pipe: more of them than the pipe holds, in groups that do not divide the clip.
+    """
+    video = _clip(frames=40, height=96, width=128)
+    assert video.numel() > encoding._PIPE_CAPACITY_BYTES
+    _fit_frames_in_a_group(monkeypatch, video, 3)
+    pipes = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    process = subprocess.Popen([sys.executable, "-c", _NOISY_CHILD], **pipes)
+    stderr: List[bytes] = []
+    try:
+        _call_within(60, lambda: stderr.append(encoding._pipe_frames_chunked(process, video)))
+    finally:
+        # If the frames stalled, this ends the child and, with it, the threads that feed it.
+        process.kill()
+        process.wait()
+    assert process.returncode == 0
+    digest = hashlib.sha256(video.contiguous().numpy().tobytes()).hexdigest()
+    assert stderr == [b"e" * 200000 + digest.encode()]
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_chunked_pipe_kills_ffmpeg_when_the_frames_run_out(monkeypatch, tmp_path, device):
+    """The error reaches the caller, and a file that ffmpeg did not touch stays where it is."""
+    monkeypatch.setenv(_PIPE_ENV, "chunked")
+    video = _clip(device)
+    _fit_frames_in_a_group(monkeypatch, video, 2)
+    target = tmp_path / "out.mp4"
+    target.write_bytes(b"an earlier video")
+    process = _FakeFfmpeg()
+    with pytest.raises(RuntimeError, match="the frames ran out"):
+        process.encode(_clip_that_runs_out(video, at_frame=4), target)
+    assert process.killed
+    assert video.contiguous().cpu().numpy().tobytes().startswith(process.received)
+    assert len(process.received) < video.numel()
+    assert process.stdin.closed and process.stdout.closed and process.stderr.closed
+    assert target.read_bytes() == b"an earlier video"
+
+
+def test_chunked_pipe_removes_what_ffmpeg_wrote_when_the_frames_run_out(monkeypatch, tmp_path):
+    """The file ffmpeg had begun is removed, here an earlier file that the output path links to."""
+    if not encoding._check_ffmpeg_available():
+        pytest.skip("ffmpeg is required to see what it leaves")
+    monkeypatch.setenv(_PIPE_ENV, "chunked")
+    written = tmp_path / "written.mp4"
+    written.write_bytes(b"an earlier video")
+    target = tmp_path / "out.mp4"
+    target.symlink_to(written)
+
+    def wait_until_ffmpeg_has_begun_the_file() -> None:
+        deadline = time.monotonic() + 60
+        while written.read_bytes() == b"an earlier video":
+            if time.monotonic() > deadline:
+                raise RuntimeError("ffmpeg did not open the output file")
+            time.sleep(0.01)
+
+    video = _clip(frames=40, height=96, width=128)
+    _fit_frames_in_a_group(monkeypatch, video, 2)
+    video = _clip_that_runs_out(video, 38, before_failing=wait_until_ffmpeg_has_begun_the_file)
+    encoder = encoding._FfmpegCliEncoder()
+    with pytest.raises(RuntimeError, match="the frames ran out"):
+        _call_within(60, lambda: encoder.encode_video(video, str(target), _FRAME_RATE))
+    assert not written.exists()
+
+
+def test_chunked_pipe_kills_ffmpeg_when_a_write_fails(monkeypatch, tmp_path):
+    """An error other than a closed pipe is not left to ffmpeg: it reaches the caller."""
+    monkeypatch.setenv(_PIPE_ENV, "chunked")
+    video = _clip()
+    _fit_frames_in_a_group(monkeypatch, video, 2)
+    process = _FakeFfmpeg()
+    process.stdin.write = mock.Mock(side_effect=[None, OSError("the second group is not written")])
+    with pytest.raises(OSError, match="the second group is not written"):
+        process.encode(video, tmp_path / "out.mp4")
+    assert process.killed
+    assert process.stdin.closed and process.stdout.closed and process.stderr.closed
+
+
+@_needs_cuda
+def test_chunked_pipe_does_not_download_over_frames_that_are_being_written(monkeypatch, tmp_path):
+    """A CUDA clip is staged in two buffers: downloads run one group ahead of a slow pipe."""
+    monkeypatch.setenv(_PIPE_ENV, "chunked")
+    video = _clip("cuda")
+    _fit_frames_in_a_group(monkeypatch, video, 1)
+    process = _FakeFfmpeg(seconds_per_write=0.02).encode(video, tmp_path / "out.mp4")
+    assert process.received == video.contiguous().cpu().numpy().tobytes()
+
+
+@_needs_cuda
+def test_chunked_pipe_waits_for_work_queued_in_the_callers_cuda_stream(monkeypatch, tmp_path):
+    """The downloads run in the caller's current stream, behind the work queued there.
+
+    The current stream belongs to the thread: a copy made on another thread runs in the
+    default stream and reads the frames before the queued work has written them.
+    """
+    monkeypatch.setenv(_PIPE_ENV, "chunked")
+    device = torch.device("cuda")
+    video = torch.zeros((20, 96, 128, 3), dtype=torch.uint8, device=device)
+    factor = torch.rand((4096, 4096), device=device)
+    product = torch.empty_like(factor)
+    # The first product builds its kernel on the host, while a fast GPU drains the stream.
+    torch.matmul(factor, factor, out=product)
+    torch.cuda.synchronize(device)
+    side_stream = torch.cuda.Stream(device)
+    with torch.cuda.stream(side_stream):
+        # Queue work until the stream is still busy when the encode starts: how much that
+        # takes depends on the GPU, and with blocking launches nothing ever queues.
+        repeats = 16
+        while True:
+            for _ in range(repeats):
+                torch.matmul(factor, factor, out=product)  # Returns at once; the work queues.
+            video.fill_(200)
+            if not side_stream.query():
+                break
+            if repeats >= 4096:
+                pytest.skip("this GPU finishes the queued work before the encode can start")
+            repeats *= 4
+            video.zero_()
+            torch.cuda.synchronize(device)
+        process = _FakeFfmpeg().encode(video, tmp_path / "out.mp4")
+    assert process.received == bytes([200]) * video.numel()
+
+
+@_needs_cuda
+def test_chunked_pipe_stages_on_the_host_when_the_default_device_is_cuda(monkeypatch, tmp_path):
+    monkeypatch.setenv(_PIPE_ENV, "chunked")
+    video = _clip("cuda")
+    with torch.device("cuda"):
+        process = _FakeFfmpeg().encode(video, tmp_path / "out.mp4")
+    assert process.received == video.contiguous().cpu().numpy().tobytes()
