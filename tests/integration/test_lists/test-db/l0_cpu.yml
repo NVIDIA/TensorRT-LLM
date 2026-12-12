@@ -481,6 +481,9 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_swa_tables.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_launch.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_step_hooks.py
+  # The DeepSeek-V4.1-Flash sm_120 target's CPU tests (step keywords, replay compression batch).
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_mxfp4__sm_120__tp4_moe_tp2_ep2/test_modeling_v2_replay_compression.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_mxfp4__sm_120__tp4_moe_tp2_ep2/test_modeling_v2_step_keywords.py
   # DeepSeek-V4.1-Flash dep (8 and 32 ranks) MegaMoE build-time decisions (slots, ladder, placement, refusals): synthetic engine configs.
   - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_megamoe_config.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/engram/engram_table/test_modeling_v2_engram_node_share.py

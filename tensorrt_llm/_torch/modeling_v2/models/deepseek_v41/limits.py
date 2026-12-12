@@ -153,8 +153,18 @@ def _split_desc(model_config: ModelConfig) -> str:
     )
 
 
-def _common_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs]) -> List[str]:
-    """The settings no deepseek_v41 target implements."""
+def _common_refused(
+    model_config: ModelConfig,
+    llm_args: Optional[TorchLlmArgs],
+    *,
+    fp8_staging: bool = True,
+    cute_dsl_topk: bool = True,
+) -> List[str]:
+    """The settings no deepseek_v41 target implements.
+
+    ``fp8_staging``: the target stages the CSA2 cache in E4M3 (False: in bf16, as the sm120 target's FA2 attention).
+    ``cute_dsl_topk``: the target selects with the CuTe DSL radix top-k (False: with its own top-k kernel).
+    """
     refused = []
     if llm_args is not None:
         tokens_per_block = llm_args.kv_cache_config.tokens_per_block
@@ -219,8 +229,9 @@ def _common_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs])
         )
     sparse = _sparse_config(model_config, llm_args)
     if sparse is not None and getattr(sparse, "algorithm", None) == "csa2":
-        # The targets select with the engine's exact top-k (radix, or the hint-free self-sampling GVR engine under
-        # `enable_heuristic_topk`), score decode rows with DeepGEMM and stage the cache in E4M3.
+        # The sm103 targets select with the engine's exact top-k (radix, or the hint-free self-sampling GVR engine
+        # under `enable_heuristic_topk`), score decode rows with DeepGEMM and stage the cache in E4M3; the sm120 target
+        # stages in bf16 and selects with its own CUDA radix top-k (`fp8_staging` / `cute_dsl_topk` False).
         if getattr(sparse, "enable_heuristic_topk", False) and not getattr(
             sparse, "use_self_sampling_topk", True
         ):
@@ -235,9 +246,11 @@ def _common_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs])
                 "sparse_attention_config.use_cute_dsl_paged_mqa_logits (the targets score decode rows with "
                 "DeepGEMM's paged MQA logits)"
             )
-        if getattr(sparse, "use_fp8_staging", None) is False:
+        staging = getattr(sparse, "use_fp8_staging", None)
+        if staging is not None and bool(staging) != fp8_staging:
             refused.append(
-                "sparse_attention_config.use_fp8_staging false (the targets stage the cache in E4M3)"
+                f"sparse_attention_config.use_fp8_staging {str(bool(staging)).lower()} (the target stages the cache "
+                f"in {'E4M3' if fp8_staging else 'bf16'})"
             )
         chunk = getattr(sparse, "indexer_max_chunk_size", None)
         if chunk is not None and chunk != _INDEXER_MAX_CHUNK_SIZE:
@@ -247,7 +260,7 @@ def _common_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs])
             )
         if not getattr(sparse, "skip_indexer_for_short_seqs", True):
             refused.append("sparse_attention_config.skip_indexer_for_short_seqs false")
-        if not getattr(sparse, "use_cute_dsl_topk", True):
+        if cute_dsl_topk and not getattr(sparse, "use_cute_dsl_topk", True):
             refused.append(
                 "sparse_attention_config.use_cute_dsl_topk false (the targets select with the CuTe DSL radix Top-K)"
             )
@@ -504,7 +517,7 @@ def sm120_tp4_refused(
 ) -> List[str]:
     """What the sm120 target (RTX PRO 6000: four ranks of one node, tensor-parallel attention, the MXFP4 experts
     as W4A8 on CUTLASS over moe tp2 x ep2) does not run."""
-    refused = _common_refused(model_config, llm_args)
+    refused = _common_refused(model_config, llm_args, fp8_staging=False, cute_dsl_topk=False)
     spec_config = getattr(model_config, "spec_config", None)
     if spec_config is not None:
         refused.append(
@@ -523,8 +536,8 @@ def sm120_tp4_refused(
     mapping = model_config.mapping
     if mapping.world_size > mapping.gpus_per_node:
         refused.append(
-            f"{mapping.world_size} ranks over nodes of {mapping.gpus_per_node} GPUs (the sm120 target's "
-            "collectives and Engram gathers use peer memory inside one node)"
+            f"{mapping.world_size} ranks over nodes of {mapping.gpus_per_node} GPUs (the sm120 target runs its "
+            "four ranks on one node)"
         )
     sparse = _sparse_config(model_config, llm_args)
     q_split = getattr(sparse, "q_split_threshold", _Q_SPLIT_THRESHOLD)

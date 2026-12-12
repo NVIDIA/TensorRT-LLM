@@ -24,6 +24,7 @@ pytestmark = pytest.mark.cpu_only
         "flash_nvfp4__sm_103__tep8_moe_tp4_ep2.modeling",
         "flash_nvfp4__sm_103__default.attention_dp.core",
         "flash_nvfp4__sm_103__default.attention_tp.core",
+        "flash_mxfp4__sm_120__tp4_moe_tp2_ep2.modeling",
     ],
 )
 def test_no_whole_body_prefill_graph(mod_path):

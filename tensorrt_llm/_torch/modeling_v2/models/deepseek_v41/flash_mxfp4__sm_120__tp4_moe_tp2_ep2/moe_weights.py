@@ -28,7 +28,7 @@ _MX = 32  # MXFP4: one UE8M0 scale per 32 elements
 def _bytes(t: torch.Tensor, device, key: str) -> torch.Tensor:
     if t.element_size() != 1:
         # MV2-EXCEPTION(routing): the experts' storage dtype is known only after the weights are read, so it is
-        # declined at load; auto still falls back to V1
+        # checked at load (the load fails with this reason; no fallback to V1 at this point)
         raise NoTarget(
             f"the deepseek_v41 sm120 target does not implement: {key} in {t.dtype} (the routed experts are packed "
             "MXFP4 with UE8M0 scales in this checkpoint)"
@@ -91,7 +91,7 @@ def load_shared_expert(se, weights: dict, prefix: str, device, tp: int, rank: in
         t = weights[prefix + f"{w}.weight"].to(device)
         if t.dtype != torch.float8_e4m3fn:
             # MV2-EXCEPTION(routing): the shared expert's storage dtype is known only after the weights are read, so
-            # it is declined at load; auto still falls back to V1
+            # it is checked at load (the load fails with this reason; no fallback to V1 at this point)
             raise NoTarget(
                 f"the deepseek_v41 sm120 target does not implement: {prefix}{w}.weight in {t.dtype} (the shared "
                 "expert is E4M3 in the checkpoint)"
