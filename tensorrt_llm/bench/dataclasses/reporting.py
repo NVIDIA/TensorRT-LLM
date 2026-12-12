@@ -30,7 +30,8 @@ from tensorrt_llm.bench.dataclasses.general import DatasetMetadata
 from tensorrt_llm.bench.dataclasses.statistics import (BenchmarkStatistics,
                                                        PercentileStats,
                                                        RequestRecord)
-from tensorrt_llm.llmapi import KvCacheConfig
+from tensorrt_llm.llmapi import (CapacitySchedulerPolicy, KvCacheConfig,
+                                 SchedulerConfig)
 from tensorrt_llm.logger import Logger
 from tensorrt_llm.models.modeling_utils import SpeculativeDecodingMode
 
@@ -469,6 +470,37 @@ class ReportUtility:
 
         kv_cache_mem_percent = kv_cache_mem_percent \
             if kv_cache_mem_percent is not None else None
+        use_kv_cache_manager_v2 = (kv_cache_config.use_kv_cache_manager_v2
+                                   if isinstance(kv_cache_config, KvCacheConfig)
+                                   else kv_cache_config.get(
+                                       "use_kv_cache_manager_v2",
+                                       KvCacheConfig().use_kv_cache_manager_v2))
+        # The merged scheduler config is what the LLM ran with: a YAML
+        # scheduler_config block replaces the one built from the command line.
+        # An explicitly set policy runs as given; an unset one runs as
+        # MAX_UTILIZATION on V2 and the default on V1.
+        scheduler_config = self.kwargs.get("scheduler_config")
+        if scheduler_config is None:
+            scheduler_config = self.rt_cfg.settings_config.get_scheduler_config(
+            )
+        scheduling_policy = None
+        if isinstance(scheduler_config, SchedulerConfig):
+            if "capacity_scheduler_policy" in scheduler_config.model_fields_set:
+                scheduling_policy = scheduler_config.capacity_scheduler_policy
+        elif isinstance(scheduler_config, dict):
+            if "capacity_scheduler_policy" in scheduler_config:
+                # Parsed as the LLM parsed it; the report must not fail after
+                # the benchmark ran, so an unparsed value is shown as given.
+                try:
+                    scheduling_policy = SchedulerConfig.model_validate(
+                        scheduler_config).capacity_scheduler_policy
+                except ValueError:
+                    scheduling_policy = scheduler_config[
+                        "capacity_scheduler_policy"]
+        if scheduling_policy is None:
+            scheduling_policy = (CapacitySchedulerPolicy.MAX_UTILIZATION
+                                 if use_kv_cache_manager_v2 is True else
+                                 SchedulerConfig().capacity_scheduler_policy)
 
         # Engine/Backend details
         engine_config = self.engine_config or {}
@@ -487,7 +519,7 @@ class ReportUtility:
             "world_size": self.rt_cfg.mapping["world_size"],
             "max_batch_size": self.rt_cfg.settings_config.max_batch_size,
             "max_num_tokens": self.rt_cfg.settings_config.max_num_tokens,
-            "scheduling_policy": self.rt_cfg.settings_config.scheduler_policy,
+            "scheduling_policy": scheduling_policy,
             "kv_cache_percentage": kv_cache_mem_percent,
             "issue_rate": self.convert_rate_to_s(self.statistics.issue_rate_ns)
         }

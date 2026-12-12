@@ -46,7 +46,7 @@ print_iter_log: true
 replicate_embedding: true
 return_perf_metrics: false
 scheduler_config:
-  capacity_scheduler_policy: GUARANTEED_NO_EVICT
+  capacity_scheduler_policy: MAX_UTILIZATION
   waiting_queue_policy: priority
   waiting_queue_max_wait_s: 120
 speculative_config:

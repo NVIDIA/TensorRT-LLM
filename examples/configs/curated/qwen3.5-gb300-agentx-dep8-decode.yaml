@@ -63,7 +63,7 @@ print_iter_log: true
 replicate_embedding: true
 return_perf_metrics: false
 scheduler_config:
-  capacity_scheduler_policy: GUARANTEED_NO_EVICT
+  capacity_scheduler_policy: MAX_UTILIZATION
 speculative_config:
   decoding_type: MTP
   max_draft_len: 6

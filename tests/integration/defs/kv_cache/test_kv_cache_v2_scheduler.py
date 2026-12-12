@@ -26,6 +26,7 @@ import torch
 from tensorrt_llm import LLM
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
 from tensorrt_llm.executor import request as executor_request
+from tensorrt_llm.executor.utils import RequestError
 from tensorrt_llm.llmapi import KvCacheConfig, MTPDecodingConfig, SamplingParams, SchedulerConfig
 
 from ..conftest import llm_models_root, skip_pre_hopper
@@ -166,6 +167,7 @@ def _run_v1_v2_compare(
     assert_outputs_match=True,
     warmup_prompt=None,
     v2_scheduler_config=None,
+    v2_check=None,
     **llm_kwargs,
 ):
     """Run same prompts on V1 and V2; optionally assert identical output.
@@ -181,6 +183,7 @@ def _run_v1_v2_compare(
             both managers have a reusable source prefix available.
         v2_scheduler_config: Optional V2 scheduler configuration. Defaults to
             MAX_UTILIZATION with prefix-aware scheduling enabled.
+        v2_check: Optional callable run on the V2 LLM after the compared batch.
         **llm_kwargs: Extra kwargs for both V1 and V2 LLM (e.g. max_num_tokens).
     """
     kv_extra = kv_extra or {}
@@ -214,6 +217,8 @@ def _run_v1_v2_compare(
         model_path, kv_cache_config=kv_v2, scheduler_config=v2_scheduler_config, **llm_kwargs
     ) as llm:
         outputs_v2, warmup_v2 = generate_outputs(llm)
+        if v2_check is not None:
+            v2_check(llm)
 
     _assert_all_completed(outputs_v2, expected_count=len(prompts))
     if assert_outputs_match:
@@ -361,6 +366,34 @@ class TestKVCacheV2Llama:
                 cuda_graph_config=None,
                 assert_outputs_match=False,
             )
+
+    # GUARANTEED_NO_EVICT — V2 matches V1 in a pool smaller than max_seq_len, and
+    # a request that can never fit fails alone.
+    def test_guaranteed_no_evict(self):
+        def a_request_that_can_never_fit_fails_alone(llm):
+            # Only the completion budget rejects a request on V2 here, so this
+            # also shows the compared run used the policy, not a fallback.
+            doomed = llm.generate_async(
+                SHORT_PROMPTS[0], SamplingParams(max_tokens=_EVICT_MAX_SEQ_LEN, temperature=0.0)
+            )
+            fits = llm.generate_async(
+                SHORT_PROMPTS[0], SamplingParams(max_tokens=16, temperature=0.0)
+            )
+            with pytest.raises(RequestError, match="exceeds its capacity"):
+                doomed.result()
+            _assert_all_completed([fits.result()], expected_count=1)
+
+        _run_v1_v2_compare(
+            self.MODEL_PATH,
+            EVICTION_PROMPTS_SHORT,
+            SamplingParams(max_tokens=64, temperature=0.0),
+            kv_extra=dict(max_tokens=1024, enable_block_reuse=False),
+            v2_scheduler_config=SchedulerConfig(capacity_scheduler_policy="GUARANTEED_NO_EVICT"),
+            v2_check=a_request_that_can_never_fit_fails_alone,
+            max_batch_size=_EVICT_MAX_BATCH_SIZE,
+            max_seq_len=_EVICT_MAX_SEQ_LEN,
+            max_num_tokens=2048,
+        )
 
     # Batch size limited — V2 matches V1
     def test_batch_size_limited(self):
