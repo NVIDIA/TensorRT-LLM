@@ -16,7 +16,7 @@ import pytest
 __extra_import_path__ = ["../pyexecutor"]
 
 from fake_dist import FakeDistGroup, FakeDistRank
-from test_context_cancellation_executor import _broadcast_rank, _executor, _prepare_fetch
+from test_context_cancellation_executor import _executor, _prepare_fetch
 from test_context_cancellation_executor import _request as _active_request
 from test_queued_context_cancellation import _request as _raw_request
 
@@ -62,7 +62,7 @@ def _serialized_rank(group: FakeDistGroup, rank: int) -> FakeDistRank:
     Returns:
         A checked transport that also exercises native envelope serialization.
     """
-    dist = _broadcast_rank(group, rank)
+    dist = group.rank(rank)
     broadcast = dist.broadcast
 
     def transmit(value: object, root: int) -> object:

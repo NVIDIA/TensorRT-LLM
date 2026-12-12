@@ -615,19 +615,33 @@ class OpenAIDisaggregatedService(OpenAIService):
                     # ctx generator is empty
                     if cancellation is not None and not self._ctx_router.has_prepared_server:
                         raise ServerPreparationPending("No admitted CTX worker is available")
+                    ctx_placement_started_at = time.monotonic()
                     ctx_server, _ = await self._ctx_router.get_next_server(
                         ctx_req, exclude_server=gen_server, req_id=disagg_request_id
                     )
                     if cancellation is not None:
+                        ctx_renew_task = None
                         try:
+                            # The delegated load lease spans both reserve and the CTX POST.
+                            # send_request adopts the renewal even for non-streaming prefill.
+                            if isinstance(self._ctx_router, CoordinatorDelegatingRouter):
+                                ctx_renew_task = self._ctx_client.start_reservation_renewal(
+                                    ctx_req, disagg_request_id, started_at=ctx_placement_started_at
+                                )
                             ctx_req.disaggregated_params.context_cancellation_token = (
                                 await cancellation.reserve(ctx_server, disagg_request_id)
                             )
                         except (Exception, asyncio.CancelledError):
                             # The HTTP client owns router cleanup only once send_request starts.
-                            await self._ctx_router.finish_request(
-                                ctx_req, success=False, req_id=disagg_request_id
-                            )
+                            try:
+                                if ctx_renew_task is not None:
+                                    await self._ctx_client.stop_reservation_renewal(
+                                        disagg_request_id, ctx_renew_task
+                                    )
+                            finally:
+                                await self._ctx_router.finish_request(
+                                    ctx_req, success=False, req_id=disagg_request_id
+                                )
                             raise
                     ctx_response = await self._ctx_client.send_request(
                         ctx_req, server=ctx_server, hooks=hooks, req_id=disagg_request_id

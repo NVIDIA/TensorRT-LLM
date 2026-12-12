@@ -73,8 +73,10 @@ class AnthropicMessagesServing:
     def __init__(self, backend: ChatBackend) -> None:
         self._backend = backend
 
-    async def create_message(self, request: AnthropicMessagesRequest,
-                             ctx: RequestContext, *,
+    async def create_message(self,
+                             request: AnthropicMessagesRequest,
+                             ctx: RequestContext,
+                             *,
                              shield_reader_close: bool = False) -> Response:
         """Serve the Anthropic Messages API on top of the chat pipeline.
 

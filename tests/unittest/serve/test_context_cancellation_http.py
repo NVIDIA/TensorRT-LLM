@@ -22,7 +22,12 @@ from test_common.serve.app_factory import AggConfig, ServeTestEnv
 from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 from tensorrt_llm.executor.context_cancellation import ContextReservationCapacityError
 from tensorrt_llm.executor.rpc import RPCError, RPCTimeout
-from tensorrt_llm.llmapi.disagg_utils import CtxGenServerConfig, DisaggServerConfig, ServerRole
+from tensorrt_llm.llmapi.disagg_utils import (
+    CtxGenServerConfig,
+    DisaggServerConfig,
+    RouterConfig,
+    ServerRole,
+)
 from tensorrt_llm.serve.api.anthropic.adapter import _with_ticks, reframe_openai_stream
 from tensorrt_llm.serve.disagg_auth import (
     CONTEXT_CANCELLATION_AUTH_HEADER,
@@ -31,7 +36,7 @@ from tensorrt_llm.serve.disagg_auth import (
     context_cancellation_submission_payload,
     validate_context_cancellation_auth,
 )
-from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
+from tensorrt_llm.serve.disagg_coordinator import CoordinatorClient, DisaggCoordinatorService
 from tensorrt_llm.serve.openai_client import OpenAIHttpClient, _encode_request_body
 from tensorrt_llm.serve.openai_disagg_server import OpenAIDisaggServer, _ClientDisconnected
 from tensorrt_llm.serve.openai_disagg_service import (
@@ -47,16 +52,13 @@ from tensorrt_llm.serve.openai_protocol import (
     UsageInfo,
     to_llm_disaggregated_params,
 )
-from tensorrt_llm.serve.openai_protocol.control import (
-    ContextCancellationRequest,
-    ContextCancellationReservationRequest,
-)
 from tensorrt_llm.serve.openai_server import OpenAIServer
 from tensorrt_llm.serve.output_length_predictor import OutputLengthPriority
 from tensorrt_llm.serve.responses_utils import ClosingStreamingResponse
 from tensorrt_llm.serve.router import (
     ConversationRouter,
     CoordinatorDelegatingRouter,
+    LoadBalancingRouter,
     Router,
     ServerPreparationPending,
 )
@@ -75,6 +77,22 @@ def context_worker(serve_env: ServeTestEnv) -> OpenAIServer:
         backend="DEFAULT", kv_transfer_timeout_ms=None
     )
     return worker
+
+
+async def _post_context_control(
+    worker: OpenAIServer, action: str, *, authenticated: bool = True
+) -> httpx.Response:
+    """Send a valid control payload through the worker's registered route."""
+    payload = (
+        context_cancellation_reservation_payload(42) if action == "reserve" else {"token": "opaque"}
+    )
+    headers = build_context_cancellation_headers("secret", action, payload) if authenticated else {}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=worker.app), base_url="http://worker"
+    ) as client:
+        return await client.post(
+            f"/internal/context-cancellation/{action}", json=payload, headers=headers
+        )
 
 
 def _raw_request(headers: dict[str, str]) -> Request:
@@ -190,11 +208,16 @@ async def test_ctx_pool_withdrawn_after_readiness_returns_503(
 
 
 @pytest.mark.asyncio
-async def test_conversation_loses_last_ctx_during_hashing(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("implicit", [False, True], ids=["explicit", "implicit_active_kv"])
+async def test_conversation_loses_last_ctx_during_hashing(
+    monkeypatch: pytest.MonkeyPatch, implicit: bool
+) -> None:
     """Revocation during placement is 503; excluding an admitted worker is not."""
     service = _service(monkeypatch)
     service._coordinator.is_ready = AsyncMock(return_value=True)
-    router = ConversationRouter(ServerRole.CONTEXT, require_context_cancellation=True)
+    router = ConversationRouter(
+        ServerRole.CONTEXT, require_context_cancellation=True, active_kv_ttl_s=1 if implicit else 0
+    )
     service._ctx_router = router
     server = "ctx:8000"
     monkeypatch.setattr(
@@ -203,10 +226,13 @@ async def test_conversation_loses_last_ctx_during_hashing(monkeypatch: pytest.Mo
         AsyncMock(return_value={"supports_logical_context_cancellation": True}),
     )
     request = CompletionRequest(
-        model="model", prompt="hello", conversation_params=ConversationParams(conversation_id="new")
+        model="model",
+        prompt="hello",
+        conversation_params=None if implicit else ConversationParams(conversation_id="new"),
     )
     loop = asyncio.get_running_loop()
-    content_hashes = router._conversation_content_hashes
+    hash_method = "_request_to_block_hashes" if implicit else "_conversation_content_hashes"
+    content_hashes = getattr(router, hash_method)
 
     def revoke_while_hashing(req: CompletionRequest) -> list[int]:
         asyncio.run_coroutine_threadsafe(router.remove_server(server), loop).result(timeout=5)
@@ -215,7 +241,7 @@ async def test_conversation_loses_last_ctx_during_hashing(monkeypatch: pytest.Mo
     try:
         assert await router.add_server(server)
         with monkeypatch.context() as patch:
-            patch.setattr(router, "_conversation_content_hashes", revoke_while_hashing)
+            patch.setattr(router, hash_method, revoke_while_hashing)
             with pytest.raises(ServerPreparationPending) as failure:
                 await service.openai_completion(request)
         metrics = Mock()
@@ -251,6 +277,7 @@ def test_cancellation_auth_is_required_and_bound_to_action_and_identity() -> Non
 
 def test_submission_token_reaches_executor_only_with_authenticated_ctx_identity(
     context_worker: OpenAIServer,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     request = CompletionRequest(
         model="model",
@@ -271,6 +298,11 @@ def test_submission_token_reaches_executor_only_with_authenticated_ctx_identity(
         to_llm_disaggregated_params(request.disaggregated_params).context_cancellation_token
         == "opaque"
     )
+    with monkeypatch.context() as patch:
+        patch.setattr(server.generator._executor, "is_external_grpc_engine", True, raising=False)
+        assert not server._accepts_context_controls()
+        with pytest.raises(ValueError, match="local cache transceiver"):
+            server._validate_internal_disagg_request(request, _raw_request(headers))
     request.disaggregated_params.disagg_request_id = 43
     with pytest.raises(ValueError, match="authentication"):
         server._validate_internal_disagg_request(request, _raw_request(headers))
@@ -319,12 +351,108 @@ async def test_control_round_trip_uses_worker_rpc_and_reports_only_queue_receipt
     request_id, nonce, expiry = executor.reserve_context_cancellation.call_args.args
     assert request_id == 42 and len(nonce) == 32 and isinstance(expiry, int)
     executor.cancel_context_cancellation.assert_called_once_with("opaque")
-    with pytest.raises(HTTPException) as error:
-        await worker.cancel_context_cancellation(
-            ContextCancellationRequest(token="opaque"), _raw_request({})
-        )
-    assert error.value.status_code == 403
+    response = await _post_context_control(worker, "cancel", authenticated=False)
+    assert response.status_code == 403
     assert executor.cancel_context_cancellation.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_reserve", [False, True], ids=["slow-post", "cancel-reserve"])
+async def test_protected_ctx_lease_covers_reservation_and_post(
+    monkeypatch: pytest.MonkeyPatch, cancel_reserve: bool
+) -> None:
+    """Charge one delegated placement until CTX finishes, even across its original expiry."""
+    service = _service(monkeypatch)
+    service._config.ctx_router_config = RouterConfig(
+        type="load_balancing", server_role=ServerRole.CONTEXT
+    )
+    owner = DisaggCoordinatorService(service._config, Mock(), reservation_timeout_secs=180)
+    router = owner.ctx_router
+    assert isinstance(router, LoadBalancingRouter)
+    get_load = router._get_server_load
+    frontend = CoordinatorClient("http://coordinator", service._config)
+    edge = frontend.ctx_router
+    assert isinstance(edge, CoordinatorDelegatingRouter)
+    for local in (router, edge._local):
+        monkeypatch.setattr(
+            local,
+            "_fetch_server_info",
+            AsyncMock(return_value={"supports_logical_context_cancellation": True}),
+        )
+    service._ctx_router = edge
+    client = OpenAIHttpClient(edge, ServerRole.CONTEXT, session=AsyncMock())
+    service._ctx_client = client
+    now = 0.0
+    clock = SimpleNamespace(monotonic=lambda: now)
+    monkeypatch.setattr("tensorrt_llm.serve.disagg_coordinator.time", clock)
+    monkeypatch.setattr("tensorrt_llm.serve.openai_disagg_service.time", clock)
+    monkeypatch.setattr("tensorrt_llm.serve.openai_client._monotonic", clock.monotonic)
+    wake, renewed = asyncio.Event(), asyncio.Event()
+    key = ("context", 42)
+
+    async def select(payload: dict) -> dict:
+        server, info, _ = await owner.select(**payload)
+        return {"server": server, "info": info, "reservation_timeout_s": 180}
+
+    async def sleep(delay: float) -> None:
+        """Only wake the first heartbeat; do not change the event loop clock."""
+        await wake.wait()
+        wake.clear()
+
+    async def renew(request: CompletionRequest, *, req_id: int, timeout_s: float) -> None:
+        await owner.renew("context", req_id)
+        renewed.set()
+
+    async def finish(request: CompletionRequest, *args: object, success: bool, req_id: int) -> None:
+        await owner.finish("context", req_id, success)
+
+    async def reserve(server: str, request_id: int) -> str:
+        nonlocal now
+        assert request_id in client._pending_renewals
+        if cancel_reserve:
+            raise asyncio.CancelledError
+        now = 4.0
+        return "worker-token"
+
+    async def post(*args: object) -> AsyncGenerator[dict, None]:
+        nonlocal now
+        assert not client._pending_renewals  # The non-streaming POST adopted the renewal.
+        original = owner._reservation_deadlines[key]
+        assert original.deadline == 180.0
+        now = 60.0
+        wake.set()
+        await asyncio.wait_for(renewed.wait(), 2)
+        now = 182.0  # Four seconds for reserve plus 178 for the POST.
+        await owner._release_expired_reservation(key, original.seq, router)
+        assert owner._reservation_deadlines[key].deadline > now
+        assert get_load("ctx:8000") == 1
+        yield _response().model_dump()
+
+    monkeypatch.setattr("tensorrt_llm.serve.openai_client._async_sleep", sleep)
+    finish_rpc = AsyncMock(side_effect=finish)
+    monkeypatch.setattr(edge, "_post_select", select)
+    monkeypatch.setattr(edge, "renew_request", renew)
+    monkeypatch.setattr(edge, "finish_request", finish_rpc)
+    monkeypatch.setattr(client, "reserve_context_cancellation", reserve)
+    monkeypatch.setattr(client, "_post_with_retry", post)
+    try:
+        assert await router.add_server("ctx:8000", registration_id="v1")
+        await edge.sync_servers(["ctx:8000"], context_admissions=router.context_admissions())
+        dispatch = service._send_disagg_request_ctx_first(CompletionRequest(model="m", prompt="hi"))
+        if cancel_reserve:
+            with pytest.raises(asyncio.CancelledError):
+                await dispatch
+        else:
+            await dispatch
+        finish_rpc.assert_awaited_once()
+        assert finish_rpc.await_args.kwargs["success"] is not cancel_reserve
+        assert get_load("ctx:8000") == 0
+        assert not owner._reservation_deadlines
+        assert not client._pending_renewals and not client._active_renewals
+    finally:
+        await client.shutdown()
+        await frontend.stop()
+        await owner.stop()
 
 
 @pytest.mark.asyncio
@@ -1023,20 +1151,8 @@ async def test_control_rpc_error_is_unavailable_not_a_cancel_receipt(
     worker = context_worker
     worker.generator._executor.reserve_context_cancellation = Mock(side_effect=error)
     worker.generator._executor.cancel_context_cancellation = Mock(side_effect=error)
-    request = (
-        ContextCancellationReservationRequest(**context_cancellation_reservation_payload(42))
-        if action == "reserve"
-        else ContextCancellationRequest(token="opaque")
-    )
-    method = (
-        worker.reserve_context_cancellation
-        if action == "reserve"
-        else worker.cancel_context_cancellation
-    )
-    headers = build_context_cancellation_headers("secret", action, request.model_dump())
-    with pytest.raises(HTTPException) as failure:
-        await method(request, _raw_request(headers))
-    assert failure.value.status_code == status
+    response = await _post_context_control(worker, action)
+    assert response.status_code == status
 
 
 @pytest.mark.asyncio
@@ -1047,11 +1163,8 @@ async def test_reservation_capacity_is_temporary(
     error = ContextReservationCapacityError("Context cancellation reservations are full")
     reserve = Mock(side_effect=RPCError("worker rejection", cause=error) if via_rpc else error)
     context_worker.generator._executor.reserve_context_cancellation = reserve
-    request = ContextCancellationReservationRequest(**context_cancellation_reservation_payload(42))
-    headers = build_context_cancellation_headers("secret", "reserve", request.model_dump())
-    with pytest.raises(HTTPException) as failure:
-        await context_worker.reserve_context_cancellation(request, _raw_request(headers))
-    assert failure.value.status_code == 503
+    response = await _post_context_control(context_worker, "reserve")
+    assert response.status_code == 503
     reserve.assert_called_once()
 
 
@@ -1390,18 +1503,11 @@ async def test_control_rejects_missing_auth_before_worker_call(
     action: str, context_worker: OpenAIServer
 ) -> None:
     """Both control routes reject missing credentials before RPC."""
-    request = (
-        ContextCancellationReservationRequest(**context_cancellation_reservation_payload(42))
-        if action == "reserve"
-        else ContextCancellationRequest(token="opaque")
-    )
     executor = context_worker.generator._executor
     callback = Mock()
     setattr(executor, f"{action}_context_cancellation", callback)
-    method = getattr(context_worker, f"{action}_context_cancellation")
-    with pytest.raises(HTTPException) as failure:
-        await method(request, _raw_request({}))
-    assert failure.value.status_code == 403
+    response = await _post_context_control(context_worker, action, authenticated=False)
+    assert response.status_code == 403
     callback.assert_not_called()
 
 
@@ -1412,16 +1518,10 @@ async def test_cancel_handler_validates_routing_receipt(
 ) -> None:
     """Only the known routing receipt may be acknowledged as accepted."""
     context_worker.generator._executor.cancel_context_cancellation = Mock(return_value=receipt)
-    request = ContextCancellationRequest(token="opaque")
-    headers = build_context_cancellation_headers("secret", "cancel", request.model_dump())
+    response = await _post_context_control(context_worker, "cancel")
+    assert response.status_code == http_status
     if http_status == 202:
-        response = await context_worker.cancel_context_cancellation(request, _raw_request(headers))
-        assert response.status_code == 202
-        assert response.body == b'{"status":"not_submitted"}'
-    else:
-        with pytest.raises(HTTPException) as failure:
-            await context_worker.cancel_context_cancellation(request, _raw_request(headers))
-        assert failure.value.status_code == http_status
+        assert response.content == b'{"status":"not_submitted"}'
 
 
 @pytest.mark.asyncio
@@ -1689,16 +1789,8 @@ async def test_control_with_missing_real_proxy_rpc_returns_unavailable(
         f"{action}_context_cancellation",
         lambda *args: method(proxy, *args),
     )
-    request = (
-        ContextCancellationReservationRequest(**context_cancellation_reservation_payload(42))
-        if action == "reserve"
-        else ContextCancellationRequest(token="opaque")
-    )
-    headers = build_context_cancellation_headers("secret", action, request.model_dump())
-    handler = getattr(context_worker, f"{action}_context_cancellation")
-    with pytest.raises(HTTPException) as failure:
-        await handler(request, _raw_request(headers))
-    assert failure.value.status_code == 503
+    response = await _post_context_control(context_worker, action)
+    assert response.status_code == 503
 
 
 @pytest.mark.asyncio

@@ -103,6 +103,7 @@ def load_module_from_distribution(dist_name: str, module_name: str):
 # pyectd and etcd-sdk-python both have package name "pyetcd", we need to find the correct one
 # by distribution name
 etcd3 = load_module_from_distribution("etcd-sdk-python", "pyetcd")
+REGISTRY_IO_ERRORS = (OSError, grpc.RpcError, etcd3.Etcd3Exception)
 
 
 class StorageItem(BaseModel):
@@ -1124,7 +1125,7 @@ def handle_etcd_error(return_on_error: bool | None):
             storage = args[0]
             try:
                 await storage.connect()
-            except (etcd3.Etcd3Exception, grpc.RpcError, OSError) as e:
+            except REGISTRY_IO_ERRORS as e:
                 logger.warning(
                     f"Could not connect to etcd in {f.__name__}, trying again "
                     f"on the next call: {_describe_error(e)}")
