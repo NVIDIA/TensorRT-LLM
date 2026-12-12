@@ -1,11 +1,46 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import contextlib
 import math
+import sys
+import threading
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 
 from tensorrt_llm.logger import logger
+
+#: Synchronizes report-time storage pointer walks in the GPU memory monitor
+#: against paths that drop the last Python reference to a cached buffer or
+#: attention workspace before allocating a replacement. Never hold it across a
+#: GPU allocation, because PyTorch's OOM observer captures a report
+#: synchronously on the allocating thread. Take it only through
+#: :func:`release_guard`.
+_release_lock = threading.RLock()
+
+
+def release_guard(
+    _is_finalizing: Callable[[], bool] = sys.is_finalizing,
+    _noop: contextlib.AbstractContextManager = contextlib.nullcontext(),
+) -> contextlib.AbstractContextManager:
+    """Return ``_release_lock``, or a no-op once the interpreter is finalizing.
+
+    At exit a daemon report thread frozen in its walk can own the lock forever,
+    and nothing allocated afterwards needs the pinning guard. Because the
+    returned object is the raw C ``threading.RLock``, ``with release_guard():``
+    enters and exits in C and cannot leak a lock level on ``KeyboardInterrupt``.
+
+    Args:
+        _is_finalizing: Bound to ``sys.is_finalizing``, because module teardown
+            can clear this module's globals before late finalizers run.
+        _noop: The context returned while finalizing, bound for the same reason.
+
+    Returns:
+        The context manager to enter around the drop or report walk.
+    """
+    return _noop if _is_finalizing() else _release_lock
 
 
 def get_size_in_byte(target_shape: list[int], target_dtype: torch.dtype):
@@ -85,15 +120,16 @@ class Buffers:
             # A suitable buffer was found, so reuse it.
             return self._view_as(best_fit_block.buffer, tensor_shape, dtype)
 
-        for block in list(candidate_blocks):
-            if not block.is_reserved:
-                # Need to call del BufferBlock.buffer, otherwise memory isn't
-                # released and OOM may happen.
-                buffer_size = block.buffer.numel()
-                del block.buffer
-                if buffer_size >= 1024 * 1024 * 1024:
-                    torch.cuda.empty_cache()
-                candidate_blocks.remove(block)
+        with release_guard():
+            for block in list(candidate_blocks):
+                if not block.is_reserved:
+                    # Need to call del BufferBlock.buffer, otherwise memory isn't
+                    # released and OOM may happen.
+                    buffer_size = block.buffer.numel()
+                    del block.buffer
+                    if buffer_size >= 1024 * 1024 * 1024:
+                        torch.cuda.empty_cache()
+                    candidate_blocks.remove(block)
 
         # No suitable buffer was found, so allocate a new one.
         # The new buffer is created with uint8 to represent raw bytes.
@@ -140,15 +176,16 @@ def clear_memory_buffers():
     for activations during inference.
     """
     global _buffer
-    for buffer_name, blocks in list(_buffer.buffers.items()):
-        remaining = [b for b in blocks if b.is_reserved]
-        freed = [b for b in blocks if not b.is_reserved]
-        for block in freed:
-            del block.buffer
-        if remaining:
-            _buffer.buffers[buffer_name] = remaining
-        else:
-            del _buffer.buffers[buffer_name]
+    with release_guard():
+        for buffer_name, blocks in list(_buffer.buffers.items()):
+            remaining = [b for b in blocks if b.is_reserved]
+            freed = [b for b in blocks if not b.is_reserved]
+            for block in freed:
+                del block.buffer
+            if remaining:
+                _buffer.buffers[buffer_name] = remaining
+            else:
+                del _buffer.buffers[buffer_name]
 
 
 _shared_pool = None

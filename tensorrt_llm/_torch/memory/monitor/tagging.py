@@ -14,7 +14,7 @@
 # limitations under the License.
 """Attributing torch-visible memory to the code that asked for it.
 
-There are two ways in, and they suit different memory.
+There are three ways in, and they suit different memory.
 
 **Claiming a module.** :func:`claim_module_memory` records a weak reference
 to a module; when a report is built, the module's current parameters and
@@ -22,6 +22,12 @@ buffers are mapped onto the allocator's live blocks. This is how weights
 are attributed. It needs no history recording, costs nothing until a report
 is built, and follows the module through anything that replaces its
 storage -- fused or quantised weights, a weight update, sleep and wake.
+
+**Claiming runtime buffer pools and attention workspaces.**
+:func:`claim_buffer_pool` and :func:`claim_attention_metadata` record weak
+references to ``Buffers`` pools and attention metadata objects so their
+current reusable blocks and workspaces are attributed at report time, even
+when allocated or grown after startup (or in ``oom`` mode).
 
 **Tagging allocations.** :func:`tag` labels allocations made inside a
 block, for memory that no module owns. ``_set_memory_metadata`` does not put
@@ -82,7 +88,13 @@ from tensorrt_llm.logger import logger
 
 from . import providers, startup
 from .capability import tagging_supported
-from .claims import claim_module_memory, claimed_modules, claimed_storages, clear_claims
+from .claims import (
+    claim_module_memory,
+    claimed_modules,
+    claimed_runtime_storages,
+    claimed_storages,
+    clear_claims,
+)
 from .names import CUDA_GRAPHS, UNTAGGED
 from .pools import classify_all, is_released
 from .schema import GIB
@@ -471,54 +483,83 @@ def live_bytes_by_tag(snapshot: TagSnapshot) -> dict[str, int]:
 
 
 def live_attribution(
-    snapshot: TagSnapshot, segments: list[dict] | None = None
+    snapshot: TagSnapshot,
+    segments: list[dict] | None = None,
+    *,
+    device_index: int | None = None,
 ) -> tuple[dict[str, int], dict[str, int]]:
     """Live torch memory by label, and the untagged part by allocating code.
 
-    Labels come from tags and claimed modules.
+    Labels come from claimed modules, CUDA graph pools, claimed runtime buffer
+    pools / attention workspaces, and startup allocation tags.
 
-    A block held by a claimed module is labelled from the module; otherwise
-    the frozen trace map applies. The ``untagged`` entry is always present
-    when anything is live, even at zero, so a caller cannot mistake a
-    partial breakdown for a complete one. Returns an empty mapping when
-    neither source has anything -- not a dict of zeros, which would read as
-    a measurement. ``segments`` is an allocator snapshot the caller already
-    holds, so the tags describe the same moment as its other figures.
+    A block held by a claimed module is labelled from the module; next come
+    private CUDA graph pools, then claimed runtime workspaces and reusable
+    ``Buffers`` pools, and finally the frozen trace map. The ``untagged`` entry
+    is always present when anything is live, even at zero, so a caller cannot
+    mistake a partial breakdown for a complete one. Returns an empty mapping
+    when no source has anything -- not a dict of zeros, which would read as a
+    measurement.
+
+    Args:
+        snapshot: Frozen startup tag map.
+        segments: Optional allocator snapshot the caller already holds, so the
+            tags describe the same moment as its other figures.
+        device_index: Optional CUDA device ordinal; when given, only claimed
+            tensors on that device are matched.
     """
-    claims = claimed_storages()
+    module_claims = claimed_storages(device_index=device_index)
+    runtime_claims = claimed_runtime_storages(device_index=device_index)
     blocks = _live_blocks(segments)
     if blocks is None:
-        return {}, {}
-    in_graphs = any(block[2] for block in blocks)
-    with_stacks = any(block[3] for block in blocks)
-    if not snapshot.supported and not claims and not in_graphs and not with_stacks:
         return {}, {}
     addresses = [block[0] for block in blocks]
 
     # Each snapshot block is one allocation, so a storage lies inside exactly
     # one block, and storages sharing a block (tied weights) claim it once.
-    claimed: dict[int, str] = {}
-    for pointer, label in claims:
-        position = bisect.bisect_right(addresses, pointer) - 1
-        if position >= 0:
-            address, size = blocks[position][:2]
-            if pointer < address + size:
-                claimed.setdefault(address, label)
+    def _match_claims(claims: list[tuple[int, str]]) -> dict[int, str]:
+        matched: dict[int, str] = {}
+        for pointer, label in claims:
+            position = bisect.bisect_right(addresses, pointer) - 1
+            if position >= 0:
+                address, size = blocks[position][:2]
+                if pointer < address + size:
+                    matched.setdefault(address, label)
+        return matched
 
-    # Precedence: a claimed module, then the graph pool a block sits in, then
-    # the creation step's tag when the live allocation matches its frozen record
-    # (address, requested size, and stack fingerprint).
+    claimed_module_addrs = _match_claims(module_claims)
+    claimed_runtime_addrs = _match_claims(runtime_claims)
+    in_graphs = any(block[2] for block in blocks)
+    with_stacks = any(block[3] for block in blocks)
+    if (
+        not snapshot.supported
+        and not claimed_module_addrs
+        and not claimed_runtime_addrs
+        and not in_graphs
+        and not with_stacks
+    ):
+        return {}, {}
+
+    # Precedence: a claimed module (weights), then the graph pool a block sits
+    # in (so graph-pool buffers stay counted in CUDA_GRAPHS), then claimed
+    # runtime workspaces / reusable Buffers, then the creation step's tag when
+    # the live allocation matches its frozen record (address, requested size,
+    # and stack fingerprint).
     totals: dict[str, int] = {UNTAGGED: 0}
     # What is left untagged, by the code that allocated it -- populated for any
     # block carrying a recorded stack (full-mode startup or ``record_stacks``).
     untagged_sites: dict[str, int] = {}
     for address, size, in_graph, frames, requested in blocks:
-        label = claimed.get(address)
+        label = claimed_module_addrs.get(address)
         if label is None:
             if in_graph:
                 label = CUDA_GRAPHS
             else:
-                label = snapshot.owner_of(address, requested, frames) or UNTAGGED
+                label = (
+                    claimed_runtime_addrs.get(address)
+                    or snapshot.owner_of(address, requested, frames)
+                    or UNTAGGED
+                )
         totals[label] = totals.get(label, 0) + size
         if label == UNTAGGED:
             site = site_of(frames)

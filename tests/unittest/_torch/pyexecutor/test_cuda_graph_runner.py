@@ -907,6 +907,33 @@ def test_forward_scratch_is_released_with_runner(monkeypatch: pytest.MonkeyPatch
     assert not runner.forward_scratch_buffers.buffers
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("runner_kind", ["decoder", "encoder"])
+def test_runner_clear_skips_release_lock_when_finalizing(
+    runner_kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+
+    from tensorrt_llm._torch import memory_buffer_utils as mbu
+
+    class _MustNotAcquire:
+        def __enter__(self) -> None:
+            raise AssertionError("_release_lock acquired while finalizing")
+
+        def __exit__(self, *args: object) -> None:
+            raise AssertionError("_release_lock released while finalizing")
+
+    if runner_kind == "decoder":
+        runner = _empty_runner()
+        runner.reset_padding_dummies = lambda: None
+    else:
+        runner = _feature_encoder_runner([1])
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(mbu.release_guard, "__defaults__", (lambda: True, contextlib.nullcontext()))
+    monkeypatch.setattr(mbu, "_release_lock", _MustNotAcquire())
+    runner.clear(release_nccl_window_owners=False)
+
+
 class KvRegimeGraphKeyTestCase(unittest.TestCase):
     """Decode graphs keyed by the KV regime of the step's longest live KV (FP4 MLA dispatcher)."""
 
