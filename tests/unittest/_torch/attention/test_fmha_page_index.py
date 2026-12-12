@@ -58,6 +58,7 @@ def test_flashinfer_uses_v2_page_index_upper_bound(per_layer: bool, expansion: i
     assert calls == [(7, Role.KEY), (7, Role.KEY)]
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("kv_factor", [1, 2])
 def test_flashinfer_uses_remaining_v1_selected_pool_extent(kv_factor: int) -> None:
     calls: list[int] = []
@@ -94,6 +95,7 @@ def test_flashinfer_uses_remaining_v1_selected_pool_extent(kv_factor: int) -> No
     assert calls == [4]
 
 
+@pytest.mark.cpu_only
 def test_phased_fmha_rejects_unknown_kv_cache_manager_type() -> None:
     fmha = object.__new__(FlashInferTrtllmGenFmha)
     fmha.kv_factor = 2
@@ -105,6 +107,7 @@ def test_phased_fmha_rejects_unknown_kv_cache_manager_type() -> None:
         fmha._get_total_num_blocks(metadata)
 
 
+@pytest.mark.cpu_only
 def test_multi_ctas_kv_counter_size_covers_beam_expanded_batch() -> None:
     # The kernel keeps one counter per head per decoder sequence. Sizing off the
     # request count alone under-allocates under beam search, but only once the
@@ -115,6 +118,7 @@ def test_multi_ctas_kv_counter_size_covers_beam_expanded_batch() -> None:
     assert get_multi_ctas_kv_counter_size(num_heads, batch * beam, sm_count) >= needed
 
 
+@pytest.mark.cpu_only
 def test_multi_ctas_kv_counter_size_keeps_multi_processor_floor() -> None:
     num_heads, batch, sm_count = 6, 1, 148
     assert get_multi_ctas_kv_counter_size(num_heads, batch, sm_count) >= (
@@ -122,6 +126,7 @@ def test_multi_ctas_kv_counter_size_keeps_multi_processor_floor() -> None:
     )
 
 
+@pytest.mark.cpu_only
 def test_prepare_workspace_sizes_counter_for_max_num_sequences(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -167,6 +172,7 @@ def test_prepare_workspace_sizes_counter_for_max_num_sequences(
         )
 
 
+@pytest.mark.cpu_only
 def test_flashinfer_generation_uses_phase_batch_size_for_padded_cross_batch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -416,6 +422,7 @@ def _cute_dsl_mla_helix_support(
     return fmha._is_supported_with_reason(q, attn, metadata, forward_args)
 
 
+@pytest.mark.cpu_only
 def test_cute_dsl_mla_rejects_h96_mixed_batch(monkeypatch: pytest.MonkeyPatch) -> None:
     """The generation slice of a mixed H96 batch must decline CuTe DSL."""
     q = torch.empty((1, 96 * 576), dtype=torch.bfloat16)
@@ -453,6 +460,7 @@ def test_cute_dsl_mla_rejects_h96_mixed_batch(monkeypatch: pytest.MonkeyPatch) -
     assert reason == "CuTe DSL MLA FMHA only supports decode-only batches."
 
 
+@pytest.mark.cpu_only
 def test_cute_dsl_mla_accepts_single_token_helix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -463,6 +471,7 @@ def test_cute_dsl_mla_accepts_single_token_helix(
     assert supported, reason
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("seq_len_q", "softmax_stats", "reason"),
     [
@@ -497,6 +506,7 @@ def test_cute_dsl_mla_rejects_invalid_helix_contract(
 # dropped constant into an AttributeError.
 
 
+@pytest.mark.cpu_only
 def test_mla_generation_declines_slower_trtllm_gen_decode_kernel() -> None:
     # DeepSeek-V3 / Kimi-K2 shape at the default tokens_per_block=32: the trtllm-gen
     # MLA decode kernel is slower here than the thop.attention fallback, so this
@@ -515,6 +525,7 @@ def test_mla_generation_declines_slower_trtllm_gen_decode_kernel() -> None:
     assert "tokens_per_block=32" in reason
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("tokens_per_block", [16, 64])
 def test_mla_generation_gate_is_scoped_to_one_page_size(tokens_per_block: int) -> None:
     # The gate must stay narrow: the same head dims at other page sizes are still
@@ -530,6 +541,7 @@ def test_mla_generation_gate_is_scoped_to_one_page_size(tokens_per_block: int) -
     assert reason == ""
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("tokens_per_block", [32, 64])
 @pytest.mark.parametrize("num_heads", [80, 96])
 def test_mla_generation_declines_unsupported_head_range_for_flashinfer_trtllm_gen(
@@ -547,6 +559,7 @@ def test_mla_generation_declines_unsupported_head_range_for_flashinfer_trtllm_ge
     assert f"num_heads={num_heads}" in reason
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("num_heads", [64, 128])
 def test_mla_generation_allows_head_range_boundaries(num_heads: int) -> None:
     supported, reason = FlashInferTrtllmGenFmha._check_mla_generation_support(
@@ -560,6 +573,7 @@ def test_mla_generation_allows_head_range_boundaries(num_heads: int) -> None:
     assert reason == ""
 
 
+@pytest.mark.cpu_only
 def test_mla_generation_allows_other_supported_head_dims() -> None:
     # (320, 256) is unaffected at every page size.
     supported, reason = FlashInferTrtllmGenFmha._check_mla_generation_support(

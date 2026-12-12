@@ -14,12 +14,13 @@ import tensorrt_llm._torch.attention.backends.fp4_mla.metadata as fp4_mla_metada
 import tensorrt_llm._torch.attention.backends.fp4_mla.packed_plan as fp4_mla_packed_plan
 from tensorrt_llm._torch.attention.backends.fp4_mla.state import Fp4MlaState
 
-pytestmark = pytest.mark.skipif(
+requires_sm100 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
     reason="requires an SM100-or-newer CUDA device",
 )
 
 
+@pytest.mark.cpu_only
 def test_packed_split_needed_mirrors_the_kernel_plan() -> None:
     def needed(kv_lens, **kwargs) -> bool:
         # DeepSeek-R1 q4 rows (4 m-tiles) on 212 SMs: 26 tasks per wave of 2-CTA clusters.
@@ -43,6 +44,7 @@ def test_packed_split_needed_mirrors_the_kernel_plan() -> None:
     assert not needed([])
 
 
+@pytest.mark.cpu_only
 def test_on_demand_split_count_launches_the_budget_only_for_a_split(monkeypatch) -> None:
     monkeypatch.delenv("TRTLLM_FP4_MLA_SPLIT_KV", raising=False)
     monkeypatch.delenv("TRTLLM_FP4_MLA_SPLIT_ON_DEMAND", raising=False)
@@ -90,6 +92,7 @@ def _plan_mod():
     )
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "tiles,capacity,wave_tasks,wave_plan,expected_tiles_per_task,expected_begins",
     [
@@ -145,6 +148,7 @@ def test_plan_packed_tasks_balances_by_kv_length(
         assert (end - begin - 1) * tiles_per_task < request_tiles <= (end - begin) * tiles_per_task
 
 
+@pytest.mark.cpu_only
 def test_plan_packed_tasks_honours_the_runtime_profile_cap() -> None:
     plan = _plan_mod().plan_packed_tasks
     # An even full machine would not split, but the profile only covers 512 tiles.
@@ -153,6 +157,7 @@ def test_plan_packed_tasks_honours_the_runtime_profile_cap() -> None:
     assert plan([1024, 3, 1024, 700], 4 * 6, 17, max_tiles_per_task=205)[1][-1] <= 24
 
 
+@pytest.mark.cpu_only
 def test_plan_packed_tasks_random_batches_fit_their_budget() -> None:
     import random
 
@@ -176,6 +181,7 @@ def test_plan_packed_tasks_random_batches_fit_their_budget() -> None:
 _DEP16_RANK_KV_LENS = [473000, 320000, 250000, 190000, 150000, 110000, 80000, 50000, 27000]
 
 
+@requires_sm100
 @pytest.mark.skipif(
     torch.cuda.get_device_capability() != (10, 7) if torch.cuda.is_available() else True,
     reason="the CuTe DSL plan kernel is compiled for Rubin SM107",
@@ -263,6 +269,7 @@ def test_packed_plan_kernel_matches_host_mirror(
         assert request_of[task] == requests - 1 and split_of[task] * expected_tiles >= tiles[-1]
 
 
+@requires_sm100
 @pytest.mark.parametrize("helix", [False, True])
 def test_packed_plan_kernel_writes_generation_lengths(helix: bool) -> None:
     reduce_mod = _plan_mod()
@@ -315,6 +322,7 @@ def test_packed_plan_kernel_writes_generation_lengths(helix: bool) -> None:
     assert plan[2 : 3 + requests] == expected_begins
 
 
+@requires_sm100
 def test_uniform_generation_lengths_fuse_the_packed_plan(monkeypatch) -> None:
     corrected = torch.zeros(2, dtype=torch.int32, device="cuda")
     generation_lens = torch.zeros(2, dtype=torch.int32, device="cuda")
@@ -374,6 +382,7 @@ def test_uniform_generation_lengths_fuse_the_packed_plan(monkeypatch) -> None:
         uniform(metadata, 12, 3, plan_geometry=geometry)
 
 
+@requires_sm100
 def test_packed_plan_geometry_is_shared_by_cache_update_and_decode(monkeypatch) -> None:
     monkeypatch.delenv("TRTLLM_FP4_MLA_SPLIT_KV", raising=False)
     monkeypatch.setenv(fp4_mla_config.FP4_MLA_PACKED_Q_ENV, "1")
@@ -435,6 +444,7 @@ def test_packed_plan_geometry_is_shared_by_cache_update_and_decode(monkeypatch) 
     assert single.splits == 1 and single.key is None and single.plan is None
 
 
+@requires_sm100
 @pytest.mark.skipif(
     torch.cuda.get_device_capability() != (10, 7) if torch.cuda.is_available() else True,
     reason="the CuTe DSL reducer is compiled for Rubin SM107",

@@ -77,6 +77,7 @@ def package(monkeypatch, tmp_path):
     monkeypatch.setattr(KernelBuilder, "_instance", builder)
     # Workers take builds; none is started here.
     monkeypatch.setattr(BuildPool, "accepting", lambda self: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     return types.SimpleNamespace(
         module=module, builder=builder, events=events, fail=fail, prebuilt=prebuilt
     )
@@ -103,6 +104,7 @@ def _variants(built):
     return {key for key, task, _ in built if task.function.endswith(":build_variant")}
 
 
+@pytest.mark.cpu_only
 def test_a_run_in_build_mode_builds_the_variants_of_the_query_lengths_it_sweeps(
     package, build_mode
 ):
@@ -128,6 +130,7 @@ def test_a_run_in_build_mode_builds_the_variants_of_the_query_lengths_it_sweeps(
     assert len(build_mode) == count
 
 
+@pytest.mark.cpu_only
 def test_a_run_in_build_mode_skips_what_the_package_has_built_ahead_of_time(package, build_mode):
     """A variant, module or extension the package loads from its ahead-of-time build
     (BUILD_MSA_AOT) is not built in the warmup."""
@@ -145,6 +148,7 @@ def test_a_run_in_build_mode_skips_what_the_package_has_built_ahead_of_time(pack
     assert msa_kernel_builds._K2Q_CSR_MODULE not in {key for key, _, _ in build_mode}
 
 
+@pytest.mark.cpu_only
 def test_a_replay_that_raises_leaves_the_kernels_to_their_first_use(package, build_mode):
     package.fail["qo_len"] = 7
     _call(package.module, 100)
@@ -153,6 +157,7 @@ def test_a_replay_that_raises_leaves_the_kernels_to_their_first_use(package, bui
     assert package.events == [("lookup", (128, False))]
 
 
+@pytest.mark.cpu_only
 def test_in_inference_mode_a_run_builds_nothing(package, monkeypatch):
     built = []
     monkeypatch.setattr(package.builder, "build", lambda op, builds: built.extend(builds))
@@ -162,6 +167,7 @@ def test_in_inference_mode_a_run_builds_nothing(package, monkeypatch):
     assert package.events == [("lookup", (64, False)), ("lookup", (64, False))]
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("builds", ["variants", "k2q_csr"])
 def test_ranks_split_builds_only_over_one_cache_directory_of_one_host(
     monkeypatch, tmp_path, builds
@@ -190,6 +196,7 @@ def test_ranks_split_builds_only_over_one_cache_directory_of_one_host(
     assert scope(cache) != scope(cache, host="node-1")
 
 
+@pytest.mark.cpu_only
 def test_a_worker_reports_the_k2q_csr_extension_built_only_when_its_import_compiled_it(
     monkeypatch, tmp_path
 ):

@@ -33,6 +33,8 @@ from tensorrt_llm._torch.attention.backends.interface import (
 )
 from tensorrt_llm._torch.attention.backends.utils import log_attention_failure_context
 
+pytestmark = pytest.mark.cpu_only
+
 
 class _CapturingLogger:
     """Captures error lines. tensorrt_llm's logger sets propagate=False, so the

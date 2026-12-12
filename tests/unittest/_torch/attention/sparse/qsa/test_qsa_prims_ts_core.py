@@ -48,6 +48,7 @@ def _params(**overrides) -> QSASparseParams:
     return QSASparseParams(**kwargs)
 
 
+@pytest.mark.cpu_only
 def test_sparse_core_backend_defaults_to_auto() -> None:
     assert _params().sparse_core_backend == "auto"
     assert _params().indexer_backend == "follow"
@@ -187,6 +188,7 @@ def test_prims_ts_sparse_gqa_matches_reference(query_lens, is_decode) -> None:
     torch.testing.assert_close(actual.float(), expected.float(), atol=2e-2, rtol=2e-2)
 
 
+@pytest.mark.cpu_only
 def test_slice_request_boundaries() -> None:
     cu_seq_lens = [37, 128, 131, 200]
     assert slice_request_boundaries(cu_seq_lens, 0, 200) == (0, 37, 128, 131, 200)
@@ -849,6 +851,7 @@ def _metadata_module_raising(message: str, error_type: type[Exception]):
     return lambda: SimpleNamespace(run_fixed=run_fixed)
 
 
+@pytest.mark.cpu_only
 def test_metadata_module_probe_reports_mismatch(monkeypatch) -> None:
     import tensorrt_llm._torch.attention.backends.prims_ts.q_token_kv_block_sparse_metadata as fi_metadata
     from tensorrt_llm._torch.attention.backends.sparse.qsa import prims_ts_core
@@ -875,6 +878,7 @@ def test_metadata_module_probe_reports_mismatch(monkeypatch) -> None:
         prims_ts_core._metadata_module_reason.cache_clear()
 
 
+@pytest.mark.cpu_only
 def test_metadata_module_build_failure_reports_unavailable(monkeypatch) -> None:
     import tensorrt_llm._torch.attention.backends.prims_ts.q_token_kv_block_sparse_metadata as fi_metadata
     from tensorrt_llm._torch.attention.backends.sparse.qsa import prims_ts_core

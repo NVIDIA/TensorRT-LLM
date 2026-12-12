@@ -13,7 +13,11 @@ import ast
 import pathlib
 import re
 
+import pytest
+
 import tensorrt_llm._torch.attention.backends.prims_ts as vendored
+
+pytestmark = pytest.mark.cpu_only
 
 _ESCAPING_IMPORT = re.compile(
     r"^\s*(?:from\s+flashinfer\.(?:attention|trace)\b|import\s+flashinfer\.(?:attention|trace)\b)",

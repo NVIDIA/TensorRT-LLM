@@ -7,6 +7,8 @@ import pytest
 from tensorrt_llm._torch.attention.backends.fp4_mla import fp4_mla_cutedsl_4x_host as host_4x
 from tensorrt_llm._torch.attention.backends.fp4_mla import fp4_mla_dispatch as dp
 
+pytestmark = pytest.mark.cpu_only
+
 SM = 212
 ROWS_Q4 = 512
 

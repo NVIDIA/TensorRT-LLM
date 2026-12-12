@@ -30,6 +30,8 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import (
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 
+pytestmark = pytest.mark.cpu_only
+
 DISAGG_ROLE_ENV = "TRTLLM_DISAGG_ROLE"
 
 

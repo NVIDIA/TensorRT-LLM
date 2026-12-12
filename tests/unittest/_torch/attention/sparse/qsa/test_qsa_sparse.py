@@ -78,6 +78,7 @@ def _params(
     )
 
 
+@pytest.mark.cpu_only
 def test_qsa_sparse_params_validate_geometry() -> None:
     assert _params().block_topk == 2
     assert _params().expanded_topk == 11
@@ -100,6 +101,7 @@ def test_qsa_sparse_params_validate_geometry() -> None:
         QSASparseMetadataParams(token_topk=7, compress_ratio=4)
 
 
+@pytest.mark.cpu_only
 def test_average_pool_qsa_keys_uses_group_axis() -> None:
     keys = torch.arange(2 * 4 * 1 * 3, dtype=torch.bfloat16).reshape(2, 4, 1, 3)
     actual = average_pool_qsa_keys(keys)
@@ -107,6 +109,7 @@ def test_average_pool_qsa_keys_uses_group_axis() -> None:
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.cpu_only
 def test_expand_qsa_blocks_appends_incomplete_tail() -> None:
     blocks = torch.tensor([[1, 0], [0, -1]], dtype=torch.int32)
     actual = expand_qsa_block_indices(
@@ -122,6 +125,7 @@ def test_expand_qsa_blocks_appends_incomplete_tail() -> None:
     ]
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "rows, final_topk, expected",
     [(1, 2051, (256, 4)), (127, 2051, (256, 4)), (128, 2051, (4096, 8)), (1, 11, (16, 4))],
@@ -468,6 +472,7 @@ def test_qsa_prefill_compress_matches_gemma_norm_with_identity_rope() -> None:
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.cpu_only
 def test_qsa_selection_is_causal_and_score_ordered() -> None:
     q = torch.ones(2, 4, 4)
     compressed = torch.stack(
@@ -488,6 +493,7 @@ def test_qsa_selection_is_causal_and_score_ordered() -> None:
     assert selected[1].tolist() == [4, 5, 6, 7, 0, 1, 2, 3, 8, 9, -1]
 
 
+@pytest.mark.cpu_only
 def test_qsa_position_coordinates_preserve_scheduler_views() -> None:
     positions_1d = torch.arange(5, dtype=torch.int64)
     coordinates_1d = _position_coordinates(positions_1d, 5)
@@ -508,6 +514,7 @@ def test_qsa_position_coordinates_preserve_scheduler_views() -> None:
         _position_coordinates(torch.zeros(2, 1, 5, dtype=torch.int64), 5)
 
 
+@pytest.mark.cpu_only
 def test_qsa_fused_pre_indexer_requires_neox_rope_layout() -> None:
     indexer = object.__new__(QSAIndexer)
     indexer.params = SimpleNamespace(index_head_dim=128, compress_ratio=4)
@@ -1033,6 +1040,7 @@ def test_qsa_paged_kv_store_skips_unallocated_pages() -> None:
     torch.testing.assert_close(v_cache, torch.zeros_like(v_cache))
 
 
+@pytest.mark.cpu_only
 def test_qsa_paged_kv_store_rejects_unsupported_storage_dtypes() -> None:
     block_table = torch.zeros((1, 1), dtype=torch.int32)
     request_indices = torch.zeros(1, dtype=torch.int32)
@@ -1159,6 +1167,7 @@ def test_qsa_paged_index_scores_match_reference(rows: int, head_dim: int) -> Non
     torch.testing.assert_close(actual[visible], expected[visible], rtol=1e-4, atol=1e-4)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "num_index_heads, expected",
     [(1, 128), (2, 64), (4, 32), (8, 16), (16, 8), (128, 1), (3, 1), (12, 1), (24, 1), (0, 1)],
@@ -1616,6 +1625,7 @@ def test_qsa_fused_decode_pre_indexer_matches_reference() -> None:
     torch.testing.assert_close(position_cache, expected_position_cache)
 
 
+@pytest.mark.cpu_only
 def test_qsa_sparse_gqa_reads_hnd_paged_cache() -> None:
     k_cache = torch.empty(2, 1, 4, 2)
     v_cache = torch.empty_like(k_cache)
@@ -1646,6 +1656,7 @@ def test_qsa_sparse_gqa_reads_hnd_paged_cache() -> None:
     torch.testing.assert_close(actual, expected.unsqueeze(0))
 
 
+@pytest.mark.cpu_only
 def test_qsa_sparse_gqa_all_invalid_row_returns_zero() -> None:
     q = torch.randn(1, 2, 4)
     k_cache = torch.randn(1, 1, 4, 4)
@@ -1668,6 +1679,7 @@ def test_qsa_sparse_gqa_all_invalid_row_returns_zero() -> None:
     torch.testing.assert_close(actual, torch.zeros_like(actual))
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "block_table",
     [torch.empty((0, 0), dtype=torch.int32), torch.tensor([[-1]], dtype=torch.int32)],
@@ -1867,6 +1879,7 @@ def test_fused_qsa_prefill_bounds_sparse_attention_to_visible_tokens() -> None:
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
 
+@pytest.mark.cpu_only
 def test_qsa_side_buffers_use_exact_geometry_and_one_position_role() -> None:
     manager = object.__new__(Qwen4ExpHybridCacheManager)
     manager._qsa_enabled = True
@@ -1885,6 +1898,7 @@ def test_qsa_side_buffers_use_exact_geometry_and_one_position_role() -> None:
     assert manager.qsa_side_planes_size is None
 
 
+@pytest.mark.cpu_only
 def test_qsa_side_buffers_pack_when_a_page_size_matches_the_main_cache() -> None:
     """An index page the size of a K/V page would coalesce into the K/V pool,
     so both sparse layers' index pages and the position page become one
@@ -1910,6 +1924,7 @@ def test_qsa_side_buffers_pack_when_a_page_size_matches_the_main_cache() -> None
     assert manager.qsa_side_planes_size == packed + 16
 
 
+@pytest.mark.cpu_only
 def test_qsa_position_buffer_keeps_shared_index_mode_outside_dynamo() -> None:
     calls = []
 
@@ -1951,6 +1966,7 @@ def _qsa_record_manager(
     return manager
 
 
+@pytest.mark.cpu_only
 def test_qsa_speculative_commit_restores_rejected_side_cache_entries() -> None:
     index_cache = torch.arange(24, dtype=torch.float32).reshape(3, 2, 1, 4)
     position_cache = torch.arange(18, dtype=torch.int32).reshape(3, 2, 3)
@@ -1981,6 +1997,7 @@ def test_qsa_speculative_commit_restores_rejected_side_cache_entries() -> None:
     assert torch.equal(position_cache[pages[2:], within[2:]], rejected_positions)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("sequence_lengths", "num_contexts", "expected"),
     [
@@ -2004,6 +2021,7 @@ def test_qsa_speculative_snapshot_state_uses_host_lengths(
     assert metadata.qsa_needs_speculative_snapshot is expected
 
 
+@pytest.mark.cpu_only
 def test_qsa_ordinary_mixed_batch_skips_speculative_cache_snapshot() -> None:
     indexer = object.__new__(QSAIndexer)
     torch.nn.Module.__init__(indexer)
@@ -2070,6 +2088,7 @@ _MTP_EAGLE_TREE = dict(
 )
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "spec_config",
     [None, MTPDecodingConfig(use_mtp_vanilla=True, **_MTP_EAGLE_TREE)],
@@ -2089,6 +2108,7 @@ def test_qsa_multi_token_generation_captures_speculative_cache_snapshot(
     torch.testing.assert_close(record.position_values, position_cache[pages, within])
 
 
+@pytest.mark.cpu_only
 def test_qsa_mixed_batch_restores_each_target_layers_rejected_entries() -> None:
     """A context request and two generation requests have three tokens each in two target
     layers. Each layer gets back the entries of its own rejected tokens, the positions come
@@ -2228,6 +2248,7 @@ def test_qsa_speculative_snapshot_takes_the_generation_suffix(
     )
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("spec_config", "layer_idx"),
     [
