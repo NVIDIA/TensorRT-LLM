@@ -158,7 +158,7 @@ def test_occurrence_penalty_applies_to_ragged_packed_rows(monkeypatch):
     logits = torch.zeros((7, 3))
     draft_tokens = torch.tensor([[11, 12, 13, 14], [21, 22, 23, 24]])
 
-    penalized = _make_worker()._apply_occurrence_penalties(
+    penalized = _make_worker()._edit_target_logits(
         logits, draft_tokens, num_contexts=1, batch_size=3, spec_metadata=metadata
     )
 
@@ -308,6 +308,7 @@ def test_sampling_parameter_rows_follow_metadata_not_stale_request_windows(ragge
         shard_temperature_only_graphs=True,
         use_rejection_sampling=False,
         enable_penalty=False,
+        _logprob_state=[None, None],
     )
     normalized, slots = SpecMetadata._scan_one_model_sampling(metadata, requests)
     assert [row[-1] for row in normalized] == ([1, 2, 4] if ragged else [1, 6, 6])

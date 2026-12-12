@@ -16,7 +16,7 @@ from cuda.bindings import runtime as rt
 
 from tensorrt_llm._utils import CUASSERT
 
-from ...nccl_window_graph import nccl_window_graph_owner
+from ...nccl_window_graph import defer_capture_gc, nccl_window_graph_owner
 from ...utils import make_weak_ref
 
 logger = logging.getLogger(__name__)
@@ -24,9 +24,11 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "BreakableCUDAGraph",
     "BreakableCUDAGraphCapture",
+    "SegmentReplayError",
     "break_graph",
     "eager_on_graph",
     "get_current_replay_token",
+    "register_segment_replay",
 ]
 
 _current_capture: ContextVar[Optional["BreakableCUDAGraphCapture"]] = ContextVar(
@@ -46,6 +48,34 @@ _replay_token_counter = itertools.count(1)
 _original_wait_stream: Optional[Callable] = None
 _wait_stream_hook_lock = threading.Lock()
 _wait_stream_hook_refcount = 0
+
+
+class SegmentReplayError(RuntimeError):
+    """A graph with wrapped segments failed part way through its submission.
+
+    Other ranks may be waiting for what the remaining segments would have published, so the
+    worker must be torn down instead of recovering in place.
+    """
+
+
+def register_segment_replay(
+    replay: Callable[[Callable[[], None]], None],
+    *,
+    side_stream: torch.cuda.Stream,
+    keepalive: tuple[torch.Tensor, ...],
+) -> None:
+    """Attach a replay wrapper and retain its tensors until the segment is reset."""
+    capture = _current_capture.get()
+    forked = _forked_streams.get()
+    if capture is None or forked is None or not torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("Segment replay registration requires active capture")
+    graph = capture.cuda_graph
+    index = len(graph._segments) - 1
+    if index in graph._segment_replays:
+        raise RuntimeError("A graph segment takes at most one replay wrapper")
+    graph._segment_replays[index] = (replay, keepalive)
+    # The native event fork bypasses the Python wait_stream hook.
+    forked.add(side_stream)
 
 
 def get_current_stream(device: Optional[torch.device] = None) -> torch.cuda.Stream:
@@ -177,11 +207,12 @@ class _GraphedBreak:
             # then capture them; the eager run is this replay's execution.
             self._graph_fn()
             graph = torch.cuda.CUDAGraph()
-            graph.capture_begin(pool=capture_pool)
-            try:
-                self._graph_fn()
-            finally:
-                graph.capture_end()
+            with defer_capture_gc():
+                graph.capture_begin(pool=capture_pool)
+                try:
+                    self._graph_fn()
+                finally:
+                    graph.capture_end()
             self.graphs[key] = graph
         else:
             self._eager_fn()
@@ -255,6 +286,9 @@ class BreakableCUDAGraph:
     def __init__(self) -> None:
         self._segments: list[torch.cuda.CUDAGraph] = []
         self._break_functions: list[Callable[[], Any]] = []
+        self._segment_replays: dict[
+            int, tuple[Callable[[Callable[[], None]], None], tuple[torch.Tensor, ...]]
+        ] = {}
 
     @property
     def num_segments(self) -> int:
@@ -289,15 +323,26 @@ class BreakableCUDAGraph:
         """
         stream_token = _current_stream.set(torch.cuda.current_stream())
         replay_token = _current_replay_token.set(next(_replay_token_counter))
+        index = -1
         try:
             for index, segment in enumerate(self._segments):
-                segment.replay()
+                replay = self._segment_replays.get(index)
+                if replay is None:
+                    segment.replay()
+                else:
+                    replay[0](segment.replay)
                 if index < len(self._break_functions):
                     fn = self._break_functions[index]
                     if isinstance(fn, _GraphedBreak):
                         fn(break_graph_pool)
                     else:
                         fn()
+        except Exception as error:  # noqa: BLE001 - any partial submission can strand peers
+            if self._segment_replays:
+                raise SegmentReplayError(
+                    f"Graph replay failed at segment {index}: {error}"
+                ) from error
+            raise
         finally:
             _current_replay_token.reset(replay_token)
             _current_stream.reset(stream_token)
@@ -310,6 +355,7 @@ class BreakableCUDAGraph:
                 fn.reset()
         self._segments.clear()
         self._break_functions.clear()
+        self._segment_replays.clear()
 
 
 class BreakableCUDAGraphCapture:
@@ -337,6 +383,9 @@ class BreakableCUDAGraphCapture:
             _install_wait_stream_hook()
             stack.callback(_uninstall_wait_stream_hook)
             stack.enter_context(nccl_window_graph_owner(self._pool))
+            # Finalizing a dead CUDAGraph during capture invalidates it; enter before
+            # _begin_new_segment() so __exit__ restores GC only after _end_current_segment().
+            stack.enter_context(defer_capture_gc())
             if self._stream is not None:
                 stack.enter_context(torch.cuda.stream(self._stream))
             capture_token = _current_capture.set(self)

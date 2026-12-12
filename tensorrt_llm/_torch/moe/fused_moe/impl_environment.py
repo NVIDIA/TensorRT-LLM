@@ -40,6 +40,13 @@ class MoEDep(str, Enum):
     #: The installed CuTe DSL exposes the Rubin helpers the SM107 CuteDSL
     #: kernels are written against.
     CUTEDSL_RUBIN = "cutedsl_rubin"
+    #: The installed CuTe DSL also ships the ``cutlass.memory`` /
+    #: ``cutlass.tensor_utils`` submodules the Rubin MXFP8 fused FC12 kernel
+    #: needs; older Rubin builds miscompile its MXFP8 path.
+    CUTEDSL_MXFP8_FUSED_FC12_RUBIN = "cutedsl_mxfp8_fused_fc12_rubin"
+    #: The installed CuTe DSL ships those submodules and the Blackwell helpers
+    #: the SM100/SM103 port of that kernel needs.
+    CUTEDSL_MXFP8_FUSED_FC12_BLACKWELL = "cutedsl_mxfp8_fused_fc12_blackwell"
     #: Locality-domain execution is usable here: SM107, driver support, and
     #: ``DISABLE_LOCALITY_DOMAINS`` unset.
     LOCALITY_DOMAIN = "locality_domain"
@@ -97,6 +104,36 @@ def _probe_cutedsl_rubin() -> Tuple[bool, str]:
     return False, "installed CuTe DSL lacks Rubin helpers"
 
 
+def _probe_cutedsl_mxfp8_fused_fc12_rubin() -> Tuple[bool, str]:
+    # Import the op module first: it clears the flag if the vendored kernel
+    # fails to import with this CuTe DSL build.
+    from ...custom_ops import cute_dsl_custom_ops  # noqa: F401
+    from ...cute_dsl_utils import IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE
+
+    if IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE:
+        return True, ""
+    return (
+        False,
+        "installed CuTe DSL lacks cutlass.memory / cutlass.tensor_utils or another "
+        "module the Rubin MXFP8 fused FC12 kernel imports",
+    )
+
+
+def _probe_cutedsl_mxfp8_fused_fc12_blackwell() -> Tuple[bool, str]:
+    # As for Rubin: the op module clears the flag if the kernel import fails.
+    # Read the module attributes, which that import may update.
+    from ... import cute_dsl_utils
+    from ...custom_ops import cute_dsl_custom_ops  # noqa: F401
+
+    if cute_dsl_utils.IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE:
+        return True, ""
+    return (
+        False,
+        cute_dsl_utils.MXFP8_FUSED_FC12_BLACKWELL_UNAVAILABLE_REASON
+        or "CuTe DSL (nvidia-cutlass-dsl) is unavailable",
+    )
+
+
 def _probe_locality_domain() -> Tuple[bool, str]:
     from ...locality_domain_utils import is_locality_domain_enabled
 
@@ -120,6 +157,8 @@ _DEP_PROBES: Dict[MoEDep, DepProbe] = {
     MoEDep.MEGAMOE_CUTEDSL_RUNTIME: _probe_megamoe_cutedsl_runtime,
     MoEDep.MEGAMOE_CUTEDSL_OP: _probe_megamoe_cutedsl_op,
     MoEDep.CUTEDSL_RUBIN: _probe_cutedsl_rubin,
+    MoEDep.CUTEDSL_MXFP8_FUSED_FC12_RUBIN: _probe_cutedsl_mxfp8_fused_fc12_rubin,
+    MoEDep.CUTEDSL_MXFP8_FUSED_FC12_BLACKWELL: _probe_cutedsl_mxfp8_fused_fc12_blackwell,
     MoEDep.LOCALITY_DOMAIN: _probe_locality_domain,
 }
 
@@ -132,6 +171,11 @@ _ENV_FLAG_DEFAULTS: Dict[MoEEnvFlag, str] = {
 #: Removed in 1.4 (TRTLLM-17328); kept only to warn deployments that still
 #: export it, since setting it no longer changes which TRTLLM-Gen leaf runs.
 _REMOVED_TRTLLM_GEN_USE_FLASHINFER = "TRTLLM_GEN_FUSED_MOE_USE_FLASHINFER"
+
+# Flags outside ``MoEEnvFlag`` that an out-of-tree MoE leaf reads in ``can_implement``
+# (``register_optional_env_flag``). Collected only when set, so leaving them unset leaves the
+# environment and its fingerprint exactly as they are without them.
+_OPTIONAL_ENV_FLAGS: Tuple[str, ...] = ()
 
 _CACHED_ENVIRONMENT: Optional[MoEEnvironment] = None
 _OVERRIDE_ENVIRONMENT: Optional[MoEEnvironment] = None
@@ -171,6 +215,23 @@ def _is_oss_cutlass_moe() -> bool:
     return bool(query())
 
 
+# MV2-EXCEPTION(modelcore): register_optional_env_flag - the family MegaMoE local impl registers its disable switch
+# (TRTLLM_M31_DISABLE_MEGAMOE_LOCAL), which its can_implement reads, so the shared MoE resolution's environment collects
+# it; the resolution reads only the flags it collects.
+def register_optional_env_flag(name: str) -> None:
+    """Collect the environment variable ``name`` into the MoE environment whenever it is set.
+
+    For a leaf registered from outside this package whose ``can_implement`` reads a switch of its
+    own from ``MoEDeployment.env.env_flags``. Drops the cached environment so the next collection
+    sees the flag. Idempotent.
+    """
+    global _OPTIONAL_ENV_FLAGS, _CACHED_ENVIRONMENT
+    if name in _OPTIONAL_ENV_FLAGS or any(flag.value == name for flag in MoEEnvFlag):
+        return
+    _OPTIONAL_ENV_FLAGS = _OPTIONAL_ENV_FLAGS + (name,)
+    _CACHED_ENVIRONMENT = None
+
+
 def collect_moe_environment(force: bool = False) -> MoEEnvironment:
     """Collect and cache the frozen MoE selection environment."""
     global _CACHED_ENVIRONMENT
@@ -187,8 +248,11 @@ def collect_moe_environment(force: bool = False) -> MoEEnvironment:
     )
     env_flags = tuple(
         sorted(
-            (flag.value, os.environ.get(flag.value, default))
-            for flag, default in _ENV_FLAG_DEFAULTS.items()
+            [
+                (flag.value, os.environ.get(flag.value, default))
+                for flag, default in _ENV_FLAG_DEFAULTS.items()
+            ]
+            + [(name, os.environ[name]) for name in _OPTIONAL_ENV_FLAGS if name in os.environ]
         )
     )
     if force:

@@ -24,12 +24,17 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import pytest
+import torch
 
-from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import EncoderGroup, MultimodalModelMixin
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+    MultimodalItemMetadata,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -40,7 +45,7 @@ pytestmark = pytest.mark.cpu_only
 
 
 class _AcceptingModel(MultimodalModelMixin):
-    """Model that relies on the mixin's default (accept-everything) hook."""
+    """Model that relies on the mixin's default admission hook."""
 
 
 class _RejectingModel(MultimodalModelMixin):
@@ -55,6 +60,7 @@ def _request(mm_data=None):
         sampling_config=None,
         py_multimodal_data=mm_data,
         raise_if_validation_failed=Mock(),
+        child_requests=[],
     )
 
 
@@ -173,7 +179,7 @@ def _loop_executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
 # ---------------------------------------------------------------------------
 
 
-def test_mixin_hook_accepts_everything_by_default():
+def test_mixin_hook_accepts_full_request_encoders():
     assert _AcceptingModel().validate_multimodal_request_data({"image": object()}) is None
 
 
@@ -208,6 +214,48 @@ def test_validate_request_skips_hook_for_text_only_requests():
 def test_validate_request_accepts_models_without_the_hook():
     executor = _validating_executor(object())
     PyExecutor._validate_request(executor, _request(mm_data={"image": object()}))
+
+
+@pytest.mark.parametrize("groups", ["declared", "gemma4-unified"])
+def test_grouped_admission_rejects_only_the_request_missing_lengths(groups):
+    payload = {"audio": {"audio_features": torch.ones(1, 1, 2)}}
+    refs = [("audio", 0)]
+    if groups == "declared":
+        model = _AcceptingModel()
+        model.mm_encoder_groups = (EncoderGroup(("audio",), Mock()),)
+        bad = _request(payload)
+    else:
+        pytest.importorskip("transformers", minversion="5.5.0")
+        from tensorrt_llm._torch.models.modeling_gemma4_unified import (
+            Gemma4UnifiedForConditionalGeneration,
+        )
+
+        model = Gemma4UnifiedForConditionalGeneration.__new__(Gemma4UnifiedForConditionalGeneration)
+        bad = _request(
+            {**payload, MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(refs)}
+        )
+    valid = _request(
+        {
+            **payload,
+            MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
+                refs, output_embedding_lengths=[1]
+            ),
+        }
+    )
+    executor = _validating_executor(model)
+    executor._mm_encoder_item_scheduling_enabled = False
+    executor.waiting_queue = []
+    executor.active_requests = []
+    executor._fetch_new_requests = Mock(return_value=[bad, valid])
+    executor._handle_errors = Mock()
+
+    assert executor._fetch_and_activate_new_requests() == [valid]
+    assert executor.active_requests == [valid]
+    executor._handle_errors.assert_called_once_with(
+        "The input processor did not return an item record with per-item output lengths",
+        requests=[bad],
+        charge_budget=False,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -331,9 +379,10 @@ def test_executor_loop_failed_forward_keeps_response_gather_parity(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def _error_executor():
+def _error_executor() -> PyExecutor:
     """Executor shell exposing only what the non-ADP _handle_errors path touches."""
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
     executor._error_budget = Mock()
     executor._fatal_error = None
     executor.enable_attention_dp = False
@@ -597,6 +646,8 @@ def _terminating_executor():
     executor.async_transfer_manager = Mock()
     executor._disagg_pp_termination_handler = None
     executor._do_terminate_request = Mock()
+    executor._pending_transfer_responses = []
+    executor._pending_response_terminations = []
     return executor
 
 
@@ -608,7 +659,14 @@ def test_terminate_request_defers_free_while_transfer_holds_a_claim():
     _terminate_request, which would otherwise double-free.
     """
     executor = _terminating_executor()
-    request = SimpleNamespace(py_request_id=7, is_dummy_request=False)
+    request = SimpleNamespace(
+        py_request_id=7,
+        is_dummy_request=False,
+        py_request_termination_requested=False,
+        py_request_terminated=False,
+        py_request_resources_released=False,
+        py_request_pp_termination_agreed=False,
+    )
     executor.async_transfer_manager.requests_in_transfer.return_value = {7: request}
 
     PyExecutor._terminate_request(executor, request)

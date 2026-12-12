@@ -17,8 +17,10 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import os
+import weakref
 from collections.abc import Callable
 from functools import cache
 from importlib import import_module
@@ -42,6 +44,7 @@ from tensorrt_llm.quantization.mode import QuantMode
 from .interface import FmhaPhase
 from .phased import FmhaParams, PhasedFmha
 from .prims_ts_mla_warmup import _MlaContextPlan, _MlaDecodePlan, _scale_profile
+from .registry import fmha_lib
 from .utils import get_kv_page_offset, get_multi_processor_count_for_device
 
 if TYPE_CHECKING:
@@ -61,6 +64,74 @@ if TYPE_CHECKING:
 
 _MIN_CUTLASS_COMPILER_VERSION = "13.3"
 _WORKSPACE_ALIGNMENT = 32
+
+
+def _rebind_decode_plan(wrapper: BatchDecodePagedTSWrapper, root_bytes: torch.Tensor) -> bool:
+    """Bind a standard decode plan's scratch views to the tail its batch reserves in ``root_bytes``.
+
+    Workaround until PrimTS exposes a public rebind of a plan's workspace: the plan state keeps
+    its static workspace layout and compiled kernels, so only the views change. This allocates
+    nothing and launches no kernel. No scratch needs initializing: run_generation zeroes the
+    split-KV counter before every launch that reads it, fixed-length queries use the plan's own
+    offsets, and attention sinks are compiled out. Returns False, leaving the plan unchanged, when
+    the scratch does not fit.
+    """
+    from tensorrt_llm._torch.attention.backends.prims_ts.common.workspace import (
+        validate_workspace_buffer,
+    )
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.decode.launch import (
+        bind_decode_workspace,
+    )
+
+    state = wrapper.plan_state
+    scratch_bytes = state.workspace_buffer.numel() * state.workspace_buffer.element_size()
+    # The tail prepare_workspace reserves for this batch's scratch (_get_decode_workspace).
+    offset = (root_bytes.numel() - scratch_bytes) // _WORKSPACE_ALIGNMENT * _WORKSPACE_ALIGNMENT
+    if offset < 0:
+        return False
+    buffer = root_bytes[offset : offset + scratch_bytes]
+    try:
+        validate_workspace_buffer(
+            buffer, device=state.device, required_bytes=state.workspace_layout.total_bytes
+        )
+    except ValueError:
+        return False
+    wrapper.plan_state = dataclasses.replace(
+        state,
+        workspace_buffer=buffer,
+        workspace=bind_decode_workspace(buffer, state.workspace_layout),
+    )
+    return True
+
+
+def _rebind_mla_decode_plan(
+    wrapper: BatchMLADecodePagedTSWrapper, root_bytes: torch.Tensor
+) -> bool:
+    """Bind an MLA decode plan's scratch views to ``root_bytes``, like _rebind_decode_plan.
+
+    MLA planning initializes no scratch either. Returns False, leaving the plan unchanged, when
+    the scratch does not fit.
+    """
+    from tensorrt_llm._torch.attention.backends.prims_ts.common.workspace import (
+        validate_workspace_buffer,
+    )
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.mla_decode.launch import (
+        bind_mla_workspace,
+    )
+
+    state = wrapper.plan_state
+    try:
+        validate_workspace_buffer(
+            root_bytes, device=state.device, required_bytes=state.workspace_layout.total_bytes
+        )
+    except ValueError:
+        return False
+    wrapper.plan_state = dataclasses.replace(
+        state,
+        workspace_buffer=root_bytes,
+        workspace_views=bind_mla_workspace(root_bytes, state.workspace_layout),
+    )
+    return True
 
 
 @cache
@@ -241,6 +312,7 @@ def get_attention_feature_unsupported_reason(
     return None
 
 
+@fmha_lib("prims_ts")
 class PrimsTSFmha(PhasedFmha):
     """Task-scheduled standard/MLA context and decode FMHA library.
 
@@ -288,9 +360,11 @@ class PrimsTSFmha(PhasedFmha):
         # Dense MLA's quantization scales are fixed for this layer/model. PrimTS
         # takes host scalars, so read them once during eager warmup, not capture.
         self._mla_fp8_scales: tuple[float, float] | None = None
-        # Decode plans retain views into the shared workspace and are invalidated
-        # whenever its underlying allocation changes.
+        # Decode plans retain views into the shared workspace, which
+        # _update_workspace_allocation keeps on its current allocation: the
+        # allocation they are bound to and the tensor it belongs to.
         self._workspace_allocation: Optional[tuple[object, ...]] = None
+        self._workspace_ref: Optional[weakref.ref[torch.Tensor]] = None
         # Byte range reserved for PrimTS decode scratch within the caller-owned
         # shared FMHA workspace.
         self._decode_workspace_offset_bytes: Optional[int] = None
@@ -382,10 +456,14 @@ class PrimsTSFmha(PhasedFmha):
             return False, "standard attention is not enabled by the performance policy."
         if forward_args.attention_input_type != AttentionInputType.generation_only:
             return False, "only MLA generation is enabled by the performance policy."
-        if get_sm_version() not in (100, 103, 107):
+        # On SM100 and SM103, MLA generation is opt-in (TLLM_FMHA_LIBS=+prims_ts):
+        # its decode kernels compile at startup for every new configuration,
+        # which costs minutes on a cold cache (TRTLLM-18200).
+        if get_sm_version() != 107:
             return (
                 False,
-                "MLA generation is enabled by the performance policy only on SM100/SM103/SM107.",
+                "MLA generation is enabled by the performance policy only on SM107; "
+                "set TLLM_FMHA_LIBS=+prims_ts to select it on SM100/SM103.",
             )
         return True, ""
 
@@ -910,7 +988,16 @@ class PrimsTSFmha(PhasedFmha):
         return sequence_lengths[:batch_size]
 
     def _update_workspace_allocation(self, workspace: torch.Tensor) -> None:
-        """Invalidate plans that retain views into a reallocated workspace."""
+        """Keep the decode plans, which retain views into the workspace, on its current allocation.
+
+        When the workspace grew in place (a shape's preparation resized the same tensor, maybe in
+        another layer), each cached plan's views are bound again on the new allocation without
+        planning: a standard decode plan on the tail its batch reserves, an MLA plan on the whole
+        workspace. Binding allocates nothing and launches no kernel, so it is also safe inside a
+        CUDA graph capture, and every shape planned so far stays planned for capture. A plan whose
+        scratch does not fit is dropped, as are all the plans of another workspace; the next
+        forward of a dropped shape plans it again.
+        """
 
         storage = workspace.untyped_storage()
         allocation = (
@@ -923,9 +1010,19 @@ class PrimsTSFmha(PhasedFmha):
         )
         if allocation == self._workspace_allocation:
             return
+        if self._workspace_ref is None or self._workspace_ref() is not workspace:
+            self._decode_wrappers.clear()
+            self._mla_decode_wrappers.clear()
+        else:
+            root_bytes = workspace.reshape(-1).view(torch.uint8)
+            for batch_size, wrapper in list(self._decode_wrappers.items()):
+                if not _rebind_decode_plan(wrapper, root_bytes):
+                    del self._decode_wrappers[batch_size]
+            for key, wrapper in list(self._mla_decode_wrappers.items()):
+                if not _rebind_mla_decode_plan(wrapper, root_bytes):
+                    del self._mla_decode_wrappers[key]
         self._workspace_allocation = allocation
-        self._decode_wrappers.clear()
-        self._mla_decode_wrappers.clear()
+        self._workspace_ref = weakref.ref(workspace)
 
     def _get_or_plan_context_wrapper(
         self,
@@ -1891,7 +1988,7 @@ class PrimsTSFmha(PhasedFmha):
             softmax_scale=softmax_scale,
             output_scale=output_scale,
         )
-        plan_state = wrapper._plan_state
+        plan_state = wrapper.plan_state
         if plan_state is None:
             raise RuntimeError("PrimTS decode wrapper has no compiled plan.")
         # Only the fused global-memory reducer consumes the split-KV counter.

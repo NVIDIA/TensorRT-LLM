@@ -69,6 +69,7 @@ Welcome to TensorRT LLM's Documentation!
    features/attention.md
    features/disagg-serving.md
    features/subagent-routing.md
+   features/decisions.md
    features/embeddings.md
    features/reranking.md
    features/kvcache.md
@@ -78,11 +79,13 @@ Welcome to TensorRT LLM's Documentation!
    features/long-sequence.md
    features/lora.md
    features/multi-modality.md
+   features/prompt-embeds.md
    features/overlap-scheduler.md
    features/paged-attention-ifb-scheduler.md
    features/parallel-strategy.md
    features/quantization.md
    features/sampling.md
+   features/sampling-shared-prefix-attention.md
    features/watermarking.md
    features/beam-search-shared-prefix-attention.md
    features/additional-outputs.md
@@ -90,6 +93,7 @@ Welcome to TensorRT LLM's Documentation!
    features/guided-decoding.md
    features/speculative-decoding.md
    features/checkpoint-loading.md
+   features/checkpoint-lifecycle.md
    features/model-express.md
    features/sleep-wakeup.md
    features/memory-monitor.md
@@ -109,15 +113,20 @@ Welcome to TensorRT LLM's Documentation!
    developer-guide/overview.md
    developer-guide/multimodal.md
    developer-guide/perf-analysis.md
+   developer-guide/profiler-metadata.md
+   developer-guide/workflow-profiler-regions.md
+   developer-guide/nccl-profiler-metadata.md
    developer-guide/perf-benchmarking.md
    developer-guide/moe-perf-guide.md
    developer-guide/ci-overview.md
+   developer-guide/static-type-checking.md
    developer-guide/dev-containers.md
    developer-guide/api-change.md
    developer-guide/kv-transfer.md
    developer-guide/kv-cache-cold-page-codec.md
    developer-guide/kv-cache-compression-development.md
    developer-guide/sparse-attention-development-guide.md
+   developer-guide/device-copy-plan.md
    developer-guide/telemetry.md
 
 

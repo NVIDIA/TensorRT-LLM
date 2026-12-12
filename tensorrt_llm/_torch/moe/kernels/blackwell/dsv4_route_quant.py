@@ -14,7 +14,11 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils.smem_allocator import SmemAllocator
 
-from tensorrt_llm._torch.kernels.blackwell.utils import TRTLLM_ENABLE_PDL, griddepcontrol_wait
+from tensorrt_llm._torch.kernels.blackwell.utils import (
+    TRTLLM_ENABLE_PDL,
+    griddepcontrol_launch_dependents,
+    griddepcontrol_wait,
+)
 
 from . import dsv4_route_one as route_one
 
@@ -193,7 +197,8 @@ class DSv4RouteNvfp4QuantKernel:
     """Route each token as ``gate_forward`` and NVFP4-quantize it as ``fp4_quantize``, bitwise;
     with ``routing_tiles`` one CTA routes every token and also writes TRTLLM-Gen's routing tables.
     ``staged`` writes into a launch bucket: ids also in the bucket's index type, and extra CTAs give
-    the rows past the tokens expert -1 and weight 0. ``remap`` writes the bucket ids through an
+    the rows past the tokens expert -1 and weight 0; with ``drop_rows`` the rows past a live-row
+    word's live rows (its padding requests) get them too. ``remap`` writes the bucket ids through an
     expert -> slot table, with ``replicas`` a table of copies (``replica_slot_table``). ``count``
     adds the routes of counted rows to a per-expert histogram (the warmup expert placement's rules:
     a flag, a live-row bound, with ``count_mask`` a row mask, and rows with all-zero logits
@@ -227,6 +232,7 @@ class DSv4RouteNvfp4QuantKernel:
         cta_scoring: bool = True,
         splits: int = 1,
         dynamic_ep: tuple[int, int] = (0, 0),
+        drop_rows: bool = False,
     ):
         warp = cute.arch.WARP_SIZE
         num_local = num_experts if num_local is None else num_local
@@ -243,6 +249,7 @@ class DSv4RouteNvfp4QuantKernel:
             or (remap and not staged)
             or (count_mask and not count)
             or (replicas and not remap)
+            or (drop_rows and not staged)
         ):
             raise ValueError(
                 f"expected experts divisible by {warp} ({warp * ROUTING_TABLES_MAX_TOKENS} to "
@@ -278,6 +285,7 @@ class DSv4RouteNvfp4QuantKernel:
         self.replicas = replicas
         self.count = count
         self.count_mask = count_mask
+        self.drop_rows = drop_rows
         # The two lanes of an MXFP8 block exchange their amax, so every warp's groups must exist.
         if mxfp8 and self.groups % warp != 0:
             raise ValueError(f"MXFP8 needs hidden divisible by {self.group_size * warp}")
@@ -306,6 +314,7 @@ class DSv4RouteNvfp4QuantKernel:
         count_row_offset: Int32,
         x_fp8: Optional[cute.Tensor],
         x_sf8: Optional[cute.Tensor],
+        live_word: Optional[cute.Tensor],
         stream: cuda.CUstream,
     ):
         rows = self.num_rows(logits)
@@ -333,6 +342,7 @@ class DSv4RouteNvfp4QuantKernel:
             count_row_offset,
             x_fp8,
             x_sf8,
+            live_word,
         ).launch(
             grid=[rows, 1 + self.quant_ctas, 1],
             block=[self.num_threads, 1, 1],
@@ -363,14 +373,15 @@ class DSv4RouteNvfp4QuantKernel:
         count_row_offset: Int32,
         x_fp8: Optional[cute.Tensor],
         x_sf8: Optional[cute.Tensor],
+        live_word: Optional[cute.Tensor],
     ):
         tidx, _, _ = cute.arch.thread_idx()
         row, part, _ = cute.arch.block_idx()
         if cutlass.const_expr(self.pdl):
             # Nothing global is touched before the previous kernel completes: an earlier layer's
-            # finalize may still read buffers this launch reuses. The dependent (the expert GEMMs,
-            # hundreds of CTAs) is released only at exit, so it does not hold SMs the shared
-            # expert's concurrent GEMMs need while this launch routes.
+            # finalize may still read buffers this launch reuses. Non-table SM103 launches release
+            # dependents after cute.arch.barrier() at kernel exit; table launches keep PDL off so
+            # downstream expert GEMMs do not contend with concurrent shared-expert GEMMs.
             griddepcontrol_wait()
         if cutlass.const_expr(self.cta_scoring):
             # Every token's (routing tables) or this CTA's token's selection keys and unbiased
@@ -433,6 +444,7 @@ class DSv4RouteNvfp4QuantKernel:
                         count_bound,
                         count_rows,
                         count_row_offset,
+                        live_word,
                     )
                 else:
                     if tidx < cute.arch.WARP_SIZE:
@@ -450,6 +462,7 @@ class DSv4RouteNvfp4QuantKernel:
                             count_bound,
                             count_rows,
                             count_row_offset,
+                            live_word,
                         )
             elif cutlass.const_expr(self.staged):
                 self.clear_tail(self.num_rows(logits), staged_ids, weights, row, tidx)
@@ -459,6 +472,9 @@ class DSv4RouteNvfp4QuantKernel:
                     group = (part - 1) * self.num_threads + tidx
                     if group < self.groups:
                         self.quantize(x, global_scale, x_fp4, x_sf, row, group, x_fp8, x_sf8)
+        if cutlass.const_expr(self.pdl and not self.has_tables):
+            cute.arch.barrier()
+            griddepcontrol_launch_dependents()
 
     def num_rows(self, logits: cute.Tensor):
         """The tokens of ``logits`` (or of their K-chunk partials)."""
@@ -533,6 +549,7 @@ class DSv4RouteNvfp4QuantKernel:
         count_bound: Optional[cute.Tensor] = None,
         count_rows: Optional[cute.Tensor] = None,
         count_row_offset: Int32 = 0,
+        live_word: Optional[cute.Tensor] = None,
     ):
         """Route token ``row`` with the CTA: every thread scores some experts, warp 0 picks."""
         warp_size = cute.arch.WARP_SIZE
@@ -574,6 +591,7 @@ class DSv4RouteNvfp4QuantKernel:
                 count_bound,
                 count_rows,
                 count_row_offset,
+                live_word,
             )
 
     @cute.jit
@@ -594,6 +612,7 @@ class DSv4RouteNvfp4QuantKernel:
         count_bound: Optional[cute.Tensor] = None,
         count_rows: Optional[cute.Tensor] = None,
         count_row_offset: Int32 = 0,
+        live_word: Optional[cute.Tensor] = None,
     ) -> Int32:
         """Pick token ``row``'s experts with one warp from the keys and scores at ``base``; lane
         ``k < top_k`` returns pick ``k``. ``nonzero``: some logit of the row is non-zero."""
@@ -642,6 +661,7 @@ class DSv4RouteNvfp4QuantKernel:
             count_bound,
             count_rows,
             count_row_offset,
+            live_word,
         )
 
     @cute.jit
@@ -660,6 +680,7 @@ class DSv4RouteNvfp4QuantKernel:
         count_bound: Optional[cute.Tensor] = None,
         count_rows: Optional[cute.Tensor] = None,
         count_row_offset: Int32 = 0,
+        live_word: Optional[cute.Tensor] = None,
     ) -> Int32:
         """Route token ``row`` with one warp, its scores in registers; lane ``k < top_k`` returns
         pick ``k``."""
@@ -726,6 +747,7 @@ class DSv4RouteNvfp4QuantKernel:
             count_bound,
             count_rows,
             count_row_offset,
+            live_word,
         )
 
     @cute.jit
@@ -745,6 +767,7 @@ class DSv4RouteNvfp4QuantKernel:
         count_bound: Optional[cute.Tensor],
         count_rows: Optional[cute.Tensor],
         count_row_offset: Int32,
+        live_word: Optional[cute.Tensor] = None,
     ) -> Int32:
         """Write token ``row``'s picks from the warp whose lane ``k < top_k`` holds pick ``k`` and
         its unbiased score (the other lanes zero): ids, staged ids, weights and counts."""
@@ -776,6 +799,11 @@ class DSv4RouteNvfp4QuantKernel:
                     )
                 elif cutlass.const_expr(self.remap):
                     bucket_id = Int32(slot_of_expert[expert])
+                if cutlass.const_expr(self.drop_rows):
+                    if row >= self.live_rows(live_word, ids.shape[0]):
+                        bucket_id = Int32(
+                            -1
+                        )  # a padding request's row: neither routed nor computed
                 staged_ids[row, lane] = bucket_id.to(staged_ids.element_type)
             weight = cute.math.div(
                 score,
@@ -783,8 +811,27 @@ class DSv4RouteNvfp4QuantKernel:
                 rounding=cute.math.RoundingMode.NEAREST_EVEN,
             )
             weight = _mul_rn(weight, Float32(self.routed_scaling_factor))
+            if cutlass.const_expr(self.drop_rows):
+                if row >= self.live_rows(live_word, ids.shape[0]):
+                    weight = Float32(0.0)
             weights[row, lane] = weight.to(weights.element_type)
         return expert
+
+    @cute.jit
+    def live_rows(self, live_word: cute.Tensor, num_rows: Int32) -> Int32:
+        """The leading live rows of ``num_rows`` under the forward's live-row word: none when it
+        holds no requests, all when every request is real or the requests do not divide the rows,
+        else the real requests' rows (``live_rows.live_row_count``, ``megaMoeLiveRows``)."""
+        word = Int32(live_word[0])
+        real = word & Int32(0xFFFF)
+        requests = (word >> Int32(16)) & Int32(0xFFFF)
+        rows = Int32(num_rows)
+        # Selects rather than traced ifs that reassign the count: a word without requests kept
+        # every row through those ifs.
+        divisor = cutlass.max(requests, Int32(1))
+        live = cutlass.select_(rows % divisor == Int32(0), rows // divisor * real, rows)
+        live = cutlass.select_(real < requests, live, rows)
+        return cutlass.select_(requests == Int32(0), Int32(0), live)
 
     @cute.jit
     def counts_row(
@@ -1078,6 +1125,7 @@ def _compile(
     cta_scoring: bool = True,
     splits: int = 1,
     dynamic_ep: tuple[int, int] = (0, 0),
+    drop_rows: bool = False,
 ):
     tokens = cute.sym_int()
     # A launch bucket has its own row count, at least the tokens'.
@@ -1144,6 +1192,7 @@ def _compile(
             cta_scoring=cta_scoring,
             splits=splits,
             dynamic_ep=dynamic_ep,
+            drop_rows=drop_rows,
         ),
         logits,
         cute.runtime.make_fake_compact_tensor(Float32, (num_experts,), stride_order=(0,)),
@@ -1168,6 +1217,7 @@ def _compile(
         Int32(0),
         x_fp8,
         x_sf8,
+        scalar(drop_rows),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--opt-level 2 --enable-tvm-ffi",
     )
@@ -1243,6 +1293,46 @@ def _routing_tables(
     return torch.empty((len(tiles), 5, width), dtype=torch.int32, device=device)
 
 
+@functools.lru_cache(maxsize=None)
+def _device_sm_version(device_index: int) -> int:
+    prop = torch.cuda.get_device_properties(device_index)
+    return prop.major * 10 + prop.minor
+
+
+def _cuda_sm_version(device: torch.device) -> int:
+    if not torch.cuda.is_available() or device.type != "cuda":
+        return -1
+    device_index = device.index if device.index is not None else torch.cuda.current_device()
+    return _device_sm_version(device_index)
+
+
+def _is_same_tensor_view(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Return True when ``a`` and ``b`` refer to the exact same logical tensor view."""
+    return (
+        a.device == b.device
+        and a.dtype == b.dtype
+        and a.shape == b.shape
+        and a.stride() == b.stride()
+        and a.data_ptr() == b.data_ptr()
+    )
+
+
+def _deferred_router_logits(deferred_router) -> torch.Tensor:
+    """The FP32 ``[tokens, experts]`` logits of a ``DeferredRouterGemm``: its router GEMM, run apart
+    (as dsv4_route_nvfp4_quant does when it cannot fuse it)."""
+    router_x, weight = deferred_router.x, deferred_router.weight
+    if router_x.shape[0] == 0:
+        return router_x.new_empty((0, weight.shape[0]), dtype=torch.float32)
+    if router_x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16:
+        return torch.ops.trtllm.dsv3_router_gemm_op(
+            router_x.contiguous(),
+            weight.contiguous().t(),
+            bias=None,
+            out_dtype=torch.float32,
+        )
+    return torch.nn.functional.linear(router_x, weight).float()
+
+
 def dsv4_route_nvfp4_quant(
     router_logits: Union[torch.Tensor, "RouterLogitPartials"],  # noqa: F821
     selection_bias: torch.Tensor,
@@ -1261,6 +1351,8 @@ def dsv4_route_nvfp4_quant(
     routing_tiles: tuple[int, ...] = ROUTING_TABLE_TILES,
     dynamic_ep: Optional[tuple[int, int]] = None,
     one_cluster: bool = False,
+    live_row_word: Optional[torch.Tensor] = None,
+    native_sm103: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """DeepSeek-V4 routing and NVFP4 input quantization in one launch, bitwise ``routing.apply``
     then ``fp4_quantize``; ``with_routing_tables`` also returns ``run_moe``'s routing tables for
@@ -1271,7 +1363,10 @@ def dsv4_route_nvfp4_quant(
 
     ``staged`` = a launch bucket's (ids, weights, NVFP4 rows, scale rows) with at least as many rows
     as tokens: the launch also writes the ids there and writes the rest there instead, returning
-    their token rows; the bucket's other rows get expert -1 and weight 0.
+    their token rows; the bucket's other rows get expert -1 and weight 0. With ``live_row_word``
+    (the forward's word, ``moe/live_rows.py``, int32 [1] on the device) the rows of padding
+    requests in the bucket get expert -1 and weight 0 as well, as ``megamoe_stage_routes``
+    stages them; the returned token ids keep their picks.
 
     ``slot_of_expert`` (int32 [num_experts], with ``staged``) writes the bucket ids as expert slots;
     the returned ids stay expert ids; with ``replicas`` it is a ``replica_slot_table`` and a pick in
@@ -1282,16 +1377,38 @@ def dsv4_route_nvfp4_quant(
     ``mxfp8`` = (E4M3 rows [>= tokens, hidden], UE8M0 scales in 128x4 atoms) also gets each token as
     MXFP8, exactly as ``mxfp8_quantize_megamoe`` writes it.
 
-    ``router_logits`` may be ``RouterLogitPartials``: the launch routes on their sum, s = 0 .. S-1.
+    ``router_logits`` may be ``RouterLogitPartials`` (the launch routes on their sum,
+    s = 0 .. S-1, bitwise to ``routing.apply``) or ``DeferredRouterGemm`` (on SM103 for supported
+    shapes, the router GEMM, approximate sqrt-softplus top-k routing, and bitwise ``fp4_quantize``
+    run in a single fused kernel; otherwise the router GEMM is materialized and falls back to the
+    standard fused route+quant kernel).
     """
     from tensorrt_llm._torch.custom_ops.router_logit_partials import RouterLogitPartials
 
-    logits, splits = router_logits, 1
+    deferred_router = None
     if isinstance(router_logits, RouterLogitPartials):
-        logits, splits = router_logits.parts, router_logits.parts.shape[0]
-        if logits.stride(1) != logits.shape[2]:
-            raise ValueError("router logit partials need each row contiguous over the experts")
-    num_tokens, num_experts = logits.shape[-2:]
+        # Lazy-import SM103 fused router module only for RouterLogitPartials/DeferredRouterGemm so
+        # plain tensor logits keep zero extra transitive import dependencies.
+        from .dsv4_fused_router_quant import DeferredRouterGemm
+
+        if isinstance(router_logits, DeferredRouterGemm):
+            deferred_router = router_logits
+            if deferred_router.x.shape[0] != x.shape[0]:
+                raise ValueError(
+                    f"DeferredRouterGemm row count {deferred_router.x.shape[0]} "
+                    f"does not match x row count {x.shape[0]}"
+                )
+            num_tokens = deferred_router.x.shape[0]
+            num_experts = deferred_router.weight.shape[0]
+            logits, splits = None, 1
+        else:
+            logits, splits = router_logits.parts, router_logits.parts.shape[0]
+            if logits.stride(1) != logits.shape[2]:
+                raise ValueError("router logit partials need each row contiguous over the experts")
+            num_tokens, num_experts = logits.shape[-2:]
+    else:
+        logits, splits = router_logits, 1
+        num_tokens, num_experts = logits.shape[-2:]
     hidden_size = x.shape[1]
     device = x.device
     ids = torch.empty((num_tokens, top_k), dtype=torch.int32, device=device)
@@ -1322,6 +1439,10 @@ def dsv4_route_nvfp4_quant(
             raise ValueError(f"{name} must be a contiguous int32 [{num_experts}] tensor")
     if slot_of_expert is not None and staged is None:
         raise ValueError("slot_of_expert maps the staged ids; pass staged")
+    if live_row_word is not None and (
+        staged is None or live_row_word.dtype != torch.int32 or live_row_word.numel() != 1
+    ):
+        raise ValueError("live_row_word bounds the staged rows: pass staged and one int32 word")
     if counters is not None and with_routing_tables:
         raise ValueError("counters are not supported with routing tables")
     x_fp8 = x_sf8 = None
@@ -1343,6 +1464,68 @@ def dsv4_route_nvfp4_quant(
         else None
     )
     routing_tiles = routing_tiles if with_routing_tables else ()
+    if deferred_router is not None:
+        from .dsv4_fused_router_quant import _is_stream_capturing, fused_router_gemm_quant_route
+
+        if (
+            num_tokens > 0
+            and not with_routing_tables
+            and _is_same_tensor_view(deferred_router.x, x)
+            and fused_router_gemm_quant_route(
+                x,
+                deferred_router.weight,
+                selection_bias,
+                global_scale.view(1),
+                top_k,
+                routed_scaling_factor,
+                ids,
+                weights,
+                x_fp4.view(torch.uint8)[:num_tokens],
+                x_sf[:num_tokens],
+                x_fp8.view(torch.uint8)[:num_tokens] if x_fp8 is not None else None,
+                x_sf8 if mxfp8 is not None else None,
+                staged_ids=staged_ids,
+                slot_of_expert=slot_of_expert,
+                replicas=replicas,
+                count_hist=count_hist,
+                count_flag=count_flag,
+                count_bound=count_bound,
+                count_rows=count_rows,
+                count_row_offset=int(count_row_offset),
+                use_pdl=bool(TRTLLM_ENABLE_PDL),
+                live_row_word=None if live_row_word is None else live_row_word.view(1),
+            )
+        ):
+            if not _is_stream_capturing(device):
+                # Warm the matching symbolic fallback kernel eagerly (compile only, no launch) so
+                # a later CUDA Graph capture that declines V4 hits _compile's cache cleanly.
+                _compile(
+                    num_experts,
+                    top_k,
+                    routed_scaling_factor,
+                    hidden_size,
+                    weights_dtype,
+                    routing_tiles,
+                    staged_index_dtype,
+                    slot_of_expert is not None,
+                    counters is not None,
+                    count_rows is not None,
+                    mxfp8 is not None,
+                    replicas,
+                    num_local=num_local,
+                    pdl=bool(TRTLLM_ENABLE_PDL)
+                    and not with_routing_tables
+                    and _cuda_sm_version(device) == 103,
+                    cta_scoring=_cta_scoring(num_tokens, num_experts),
+                    splits=splits,
+                    dynamic_ep=tuple(dynamic_ep) if dynamic_ep else (0, 0),
+                    drop_rows=live_row_word is not None,
+                )
+            if staged is not None:
+                rows = slice(0, num_tokens)
+                return ids, weights[rows], x_fp4[rows].view(torch.uint8), x_sf[rows], None
+            return ids, weights, x_fp4.view(torch.uint8), x_sf, None
+        logits = _deferred_router_logits(deferred_router)
     if (
         one_cluster
         and tables is not None
@@ -1369,6 +1552,74 @@ def dsv4_route_nvfp4_quant(
     ):
         return ids, weights, x_fp4.view(torch.uint8), x_sf, tables
     if num_tokens > 0:
+        if (
+            native_sm103
+            and not with_routing_tables
+            and mxfp8 is None
+            and num_tokens <= 256
+            and splits in (1, 2, 4, 8, 10)
+            and 32 <= num_experts <= 1024
+            and num_experts % 32 == 0
+            and 1 <= top_k <= 32
+            and top_k <= num_experts
+            and hidden_size >= 64
+            and hidden_size % 64 == 0
+            and weights_dtype in (torch.float32, torch.bfloat16)
+            and (staged_ids is None or staged_ids.dtype in (torch.int32, torch.int64))
+        ):
+            from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.decode_moe import (
+                sm103_lowm_moe_supported,
+            )
+
+            if sm103_lowm_moe_supported(device):
+                split_stride = logits.stride(0) if splits > 1 else 0
+                row_stride = logits.stride(1) if splits > 1 else logits.stride(0)
+                if (
+                    logits.dtype == torch.float32
+                    and logits.stride(-1) == 1
+                    and split_stride % 2 == 0
+                    and row_stride % 2 == 0
+                    and selection_bias.dtype == torch.float32
+                    and selection_bias.is_contiguous()
+                    and x.dtype == torch.bfloat16
+                    and x.is_contiguous()
+                    and x.data_ptr() % 32 == 0
+                    and logits.data_ptr() % 8 == 0
+                    and selection_bias.data_ptr() % 8 == 0
+                    and x_fp4.data_ptr() % 8 == 0
+                    and x_sf.data_ptr() % 4 == 0
+                ):
+                    torch.ops.trtllm.sm103_lowm_route_quant(
+                        logits,
+                        selection_bias,
+                        x,
+                        global_scale.view(1),
+                        ids,
+                        weights,
+                        x_fp4,
+                        x_sf,
+                        staged_ids,
+                        slot_of_expert,
+                        count_hist,
+                        count_flag,
+                        count_bound,
+                        count_rows,
+                        int(count_row_offset),
+                        None if live_row_word is None else live_row_word.view(1).contiguous(),
+                        float(routed_scaling_factor),
+                        bool(replicas),
+                        bool(TRTLLM_ENABLE_PDL),
+                    )
+                    if staged is not None:
+                        rows = slice(0, num_tokens)
+                        return (
+                            ids,
+                            weights[rows],
+                            x_fp4[rows].view(torch.uint8),
+                            x_sf[rows],
+                            None,
+                        )
+                    return ids, weights, x_fp4.view(torch.uint8), x_sf, tables
         _compile(
             num_experts,
             top_k,
@@ -1383,9 +1634,13 @@ def dsv4_route_nvfp4_quant(
             mxfp8 is not None,
             replicas,
             num_local=num_local,
+            pdl=bool(TRTLLM_ENABLE_PDL)
+            and not with_routing_tables
+            and _cuda_sm_version(device) == 103,
             cta_scoring=_cta_scoring(num_tokens, num_experts),
             splits=splits,
             dynamic_ep=tuple(dynamic_ep) if dynamic_ep else (0, 0),
+            drop_rows=live_row_word is not None,
         )(
             logits,
             selection_bias,
@@ -1406,6 +1661,7 @@ def dsv4_route_nvfp4_quant(
             int(count_row_offset),
             x_fp8,
             x_sf8,
+            None if live_row_word is None else live_row_word.view(1),
         )
     if staged is not None:
         rows = slice(0, num_tokens)
@@ -1414,7 +1670,7 @@ def dsv4_route_nvfp4_quant(
 
 
 def dsv4_route(
-    router_logits: torch.Tensor,
+    router_logits: Union[torch.Tensor, "RouterLogitPartials"],  # noqa: F821
     selection_bias: torch.Tensor,
     top_k: int,
     routed_scaling_factor: float,
@@ -1430,10 +1686,29 @@ def dsv4_route(
     ``weights_dtype``, for an input already quantized; ``with_routing_tables`` also returns
     ``run_moe``'s routing tables for ``routing_tiles`` (as ``dsv4_route_nvfp4_quant``, also for
     ``one_cluster``). It launches as a programmatic dependent of the router GEMM."""
-    if not isinstance(router_logits, torch.Tensor):
+    from tensorrt_llm._torch.custom_ops.router_logit_partials import RouterLogitPartials
+
+    if isinstance(router_logits, RouterLogitPartials):
+        from .dsv4_fused_router_quant import DeferredRouterGemm
+
+        if isinstance(router_logits, DeferredRouterGemm):
+            # Its parts are the BF16 router input, not logits: this launch has no fused GEMM.
+            router_logits = _deferred_router_logits(router_logits)
+    logits, splits = router_logits, 1
+    if isinstance(router_logits, RouterLogitPartials):
+        logits, splits = router_logits.parts, router_logits.parts.shape[0]
+        if splits < 1:
+            raise ValueError("router logit partials need at least one split")
+        if logits.stride(1) != logits.shape[2]:
+            raise ValueError("router logit partials need each row contiguous over the experts")
+        if splits == 1:
+            logits = logits[0]
+    elif not isinstance(router_logits, torch.Tensor):
         raise TypeError("dsv4_route takes [tokens, experts] router logits")
-    num_tokens, num_experts = router_logits.shape
-    device = router_logits.device
+    elif logits.dim() != 2:
+        raise ValueError("dsv4_route takes [tokens, experts] router logits")
+    num_tokens, num_experts = logits.shape[-2:]
+    device = logits.device
     ids = torch.empty((num_tokens, top_k), dtype=torch.int32, device=device)
     weights = torch.empty((num_tokens, top_k), dtype=weights_dtype, device=device)
     local_start, num_local = _local_range(local_experts, num_experts)
@@ -1446,10 +1721,11 @@ def dsv4_route(
     routing_tiles = routing_tiles if with_routing_tables else ()
     if (
         one_cluster
+        and splits == 1
         and tables is not None
         and route_one.applies(num_tokens, num_experts, top_k, routing_tiles)
         and route_one.route_one(
-            router_logits,
+            logits,
             selection_bias,
             routed_scaling_factor,
             ids,
@@ -1472,12 +1748,13 @@ def dsv4_route(
             weights_dtype,
             routing_tiles,
             quant=False,
+            splits=splits,
             num_local=num_local,
             pdl=TRTLLM_ENABLE_PDL,
             cta_scoring=_cta_scoring(num_tokens, num_experts),
             dynamic_ep=tuple(dynamic_ep) if dynamic_ep else (0, 0),
         )(
-            router_logits,
+            logits,
             selection_bias,
             None,
             None,
@@ -1494,6 +1771,7 @@ def dsv4_route(
             None,
             None,
             0,
+            None,
             None,
             None,
         )

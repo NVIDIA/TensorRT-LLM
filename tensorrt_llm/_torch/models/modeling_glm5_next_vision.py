@@ -26,6 +26,7 @@ version is documented in the deployment guide.
 
 import copy
 import re
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -164,6 +165,10 @@ class Glm5NextVisionAttention(Attention):
                 not model_config.mapping.enable_attention_dp and model_config.mapping.tp_size > 1
             ),
             head_dim=config.hidden_size // config.num_heads,
+            # Vision attention runs from the outer VL wrapper, outside the
+            # compiled LM region. Unregistered, compiled LM attention lookups
+            # never resolve a vision layer (same as Qwen2_5_VLVisionAttention).
+            register_to_config=False,
         )
         # Backend resolution can substitute an implementation; require plain
         # TRTLLM metadata and full-attention semantics after construction too.
@@ -176,13 +181,6 @@ class Glm5NextVisionAttention(Attention):
         # Per-head Q/K RMSNorm over head_dim, weights replicated across TP.
         self.q_norm = RMSNorm(hidden_size=self.head_dim, eps=config.rms_norm_eps, dtype=dtype)
         self.k_norm = RMSNorm(hidden_size=self.head_dim, eps=config.rms_norm_eps, dtype=dtype)
-        # Vision attention runs from the outer VL wrapper, outside the
-        # compiled LM region. Unregister from the shared attn-layer metadata
-        # map so compiled LM attention lookups never resolve a vision layer
-        # (same contract as Qwen2_5_VLVisionAttention).
-        if self.register_to_config:
-            model_config.extra_attrs.get("attn_layers", {}).pop(self.layer_idx_str, None)
-            self.register_to_config = False
 
     def forward(
         self,
@@ -725,7 +723,7 @@ class Glm5NextVisionModelBase(nn.Module):
         )
 
     def forward(self, multimodal_params: List[MultimodalParams]) -> List[torch.Tensor]:
-        return [encode_multimodal_by_groups(self.mm_encoder_groups, multimodal_params)]
+        return [encode_multimodal_by_groups(self.mm_encoder_groups, multimodal_params, self)]
 
 
 def _flatten_video_grid_thw(video_grid_thw: torch.Tensor) -> torch.Tensor:
@@ -836,11 +834,6 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
     def get_vocab_size(self) -> int:
         return int(unwrap_glm5_next_text_config(self._config).vocab_size)
 
-    def get_preferred_media_io_kwargs(self) -> Dict[str, Dict[str, Any]]:
-        # PIL is the HF processor's native input; the server's default float
-        # CHW tensor would be decoded, hashed and converted back for nothing.
-        return {"image": {"format": "pil"}}
-
     def get_mm_token_ids(self) -> torch.Tensor:
         """In-vocab ``<|image|>`` / ``<|video|>`` ids: the frontend's
         out-of-vocabulary fallback (``ids >= vocab_size``) would find no
@@ -885,6 +878,26 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             )["video_grid_thw"]
         grid = torch.as_tensor(video_grid_thw)
         return int(grid.prod(dim=-1).sum().item()) // self.spatial_merge_unit
+
+    def get_mm_item_metadata(
+        self,
+        prompt_token_ids: List[int],
+        multimodal_data: Dict[str, Any],
+        mm_item_order: Optional[List[Dict[str, Any]]] = None,
+    ) -> Optional[MultimodalItemMetadata]:
+        metadata = super().get_mm_item_metadata(prompt_token_ids, multimodal_data, mm_item_order)
+        if metadata is None or not metadata.item_refs:
+            return metadata
+        costs = {}
+        for modality in ("image", "video"):
+            bucket = multimodal_data.get(modality)
+            if bucket and (grid := bucket.get(f"{modality}_grid_thw")) is not None:
+                costs[modality] = grid.prod(dim=-1).tolist()
+        if all(0 <= i < len(costs.get(m, ())) for m, i in metadata.item_refs):
+            return replace(
+                metadata, encoder_token_lengths=[costs[m][i] for m, i in metadata.item_refs]
+            )
+        return metadata
 
     # -- profiling dummies ----------------------------------------------------
     def _max_grid_side(self, max_patches: int) -> int:
@@ -960,9 +973,7 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             # milliseconds on long prompts.
             return self._tokenizer(text_prompt).input_ids, None
 
-        # Media loaders may deliver pre-rescaled float tensors (the server
-        # default) instead of PIL / uint8; tell the HF processor not to
-        # rescale those a second time (Qwen2-VL precedent).
+        # Caller-supplied float tensors are already scaled to [0, 1].
         images_kwargs = dict(mm_processor_kwargs.get("images_kwargs") or {})
         videos_kwargs = dict(mm_processor_kwargs.get("videos_kwargs") or {})
         if images and "do_rescale" not in mm_processor_kwargs:
@@ -1065,10 +1076,7 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
         super().__init__(config)
         self.model_config = model_config
 
-        llm_model_config = copy.deepcopy(model_config)
-        # Share the live extra_attrs dict: the LM attention layers register
-        # their per-layer metadata there and model_engine reads the same dict.
-        llm_model_config.extra_attrs = model_config.extra_attrs
+        llm_model_config = model_config.deepcopy_with_shared_extra_attrs()
         llm_model_config.pretrained_config.architectures = ["Glm5NextForCausalLM"]
         self.llm = AutoModelForCausalLM.from_config(llm_model_config)
 
@@ -1100,9 +1108,8 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
     def get_preferred_transceiver_runtime(cls, pretrained_config=None) -> str:
         return Glm5NextForCausalLM.get_preferred_transceiver_runtime(pretrained_config)
 
-    @classmethod
+    @staticmethod
     def get_recurrent_state_spec(
-        cls,
         pretrained_config: Any,
         *,
         quant_config: Optional[QuantConfig] = None,
@@ -1111,6 +1118,15 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
         return Glm5NextForCausalLM.get_recurrent_state_spec(
             pretrained_config, quant_config=quant_config
         )
+
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
+        """Return the text decoder's cache manager class."""
+        return Glm5NextForCausalLM.get_recurrent_kv_cache_manager_cls(pretrained_config)
+
+    @staticmethod
+    def requires_kv_cache_manager_v2(pretrained_config: Any = None) -> bool:
+        return Glm5NextForCausalLM.requires_kv_cache_manager_v2(pretrained_config)
 
     @property
     def mamba_metadata_cls(self):
@@ -1124,10 +1140,6 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
     @property
     def multimodal_data_device_paths(self) -> List[str]:
         return ["image.pixel_values", "video.pixel_values_videos", "multimodal_embedding"]
-
-    @property
-    def language_model(self) -> torch.nn.Module:
-        return self.llm
 
     # Speculative decoding lives on the inner decoder (``SpecDecOneEngineForCausalLM``
     # via the deep-copied model_config), but ``ModelLoader.load`` reads the draft
@@ -1167,10 +1179,6 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
             "resource_manager": resource_manager,
             "orig_input_ids": raw_input_ids,
         }
-
-    @property
-    def text_embedding_layer(self):
-        return self.llm.model.embed_tokens
 
     @property
     def embedding_dim(self) -> int:

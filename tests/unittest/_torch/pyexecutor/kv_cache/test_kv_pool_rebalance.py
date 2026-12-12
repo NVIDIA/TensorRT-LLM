@@ -45,6 +45,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheM
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
 from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheEventManager, OutOfPagesError
 
 pytestmark = pytest.mark.cpu_only
@@ -95,6 +96,7 @@ def _make_executor(
 
     # Gate inputs.
     exe.enable_kv_pool_rebalance = enable_kv_pool_rebalance
+    exe._sleeping_memory_tags = set()
     exe.dist = MagicMock(pp_size=pp_size, tp_size=tp_size, cp_size=cp_size)
     exe.enable_attention_dp = enable_attention_dp
     exe.disable_overlap_scheduler = disable_overlap_scheduler
@@ -232,6 +234,15 @@ class TestCanPauseForRebalance:
     def test_flag_off_returns_false(self):
         exe = _make_executor(enable_kv_pool_rebalance=False)
         assert PyExecutor._can_pause_for_rebalance(exe) is False
+
+    def test_sleeping_memory_blocks_rebalance_until_restored(self) -> None:
+        """Released KV backing prevents rebalance until the sleep tag is cleared."""
+        exe = _make_executor(rebalance_check_interval=1)
+        exe._sleeping_memory_tags = {ExecutorMemoryType.KV_CACHE}
+        assert PyExecutor._can_pause_for_rebalance(exe) is False
+
+        exe._sleeping_memory_tags.clear()
+        assert PyExecutor._can_pause_for_rebalance(exe) is True
 
     def test_pp_size_gt_one_is_allowed(self):
         """PP no longer short-circuits the gate.
@@ -510,6 +521,7 @@ class TestConsumePreviousBatch:
             [(rank + 1, responses[rank])] if rank in batch_ranks else [] for rank in range(2)
         ]
         transcripts: list[list[str]] = [[], []]
+        publication_order: list[list[str]] = [[], []]
         batch_order: list[list[str]] = [[], []]
         expected_batch_order = [
             ["generation", "response", "resources"] if rank in batch_ranks else ["response"]
@@ -591,6 +603,15 @@ class TestConsumePreviousBatch:
                 assert batch_order[rank] == ["generation", "response"]
                 batch_order[rank].append("resources")
 
+            def enqueue_responses(local_responses: list) -> None:
+                PyExecutor._enqueue_responses(exe, local_responses)
+                publication_order[rank].append("enqueued")
+
+            def terminate_request(terminated: object) -> None:
+                assert terminated is request
+                publication_order[rank].append("terminated")
+
+            exe._terminate_request.side_effect = terminate_request
             exe.dist.tp_gather.side_effect = gather_responses
             manager = object.__new__(KVCacheManagerV2)
             manager.event_manager = KVCacheEventManager(
@@ -611,9 +632,13 @@ class TestConsumePreviousBatch:
             exe._process_previous_batch = MagicMock(
                 wraps=MethodType(PyExecutor._process_previous_batch, exe)
             )
+            exe._publish_responses_and_terminate = MethodType(
+                PyExecutor._publish_responses_and_terminate, exe
+            )
+            exe._terminate_requests = MethodType(PyExecutor._terminate_requests, exe)
             exe._handle_responses = MethodType(PyExecutor._handle_responses, exe)
             exe._create_request_response = MethodType(PyExecutor._create_request_response, exe)
-            exe._enqueue_responses = MethodType(PyExecutor._enqueue_responses, exe)
+            exe._enqueue_responses = enqueue_responses
             exe._gather_and_publish_responses = MethodType(
                 PyExecutor._gather_and_publish_responses, exe
             )
@@ -627,6 +652,10 @@ class TestConsumePreviousBatch:
         expected_calls = ["transfer", "response"] + (["events"] if enable_events else [])
         assert transcripts == [expected_calls, expected_calls]
         assert batch_order == expected_batch_order
+        assert publication_order == [
+            ["enqueued", "enqueued"] + (["terminated"] if rank in batch_ranks else [])
+            for rank in range(2)
+        ]
         assert executors[0]._response_channel.responses == {
             rank + 1: [responses[rank]] for rank in batch_ranks
         }
@@ -1188,6 +1217,7 @@ def _make_pp_loop_executor(monkeypatch, *, num_micro_batches=2, agreement=(True,
 
     # Rebalance state uses the executor's global KV manager gate.
     exe._is_kv_manager_v2 = True
+    exe._reset_scheduler_failure_state()
     exe._pp_rebalance_drain_iters = None
     exe.pp_multi_stream_sample = False
     exe._can_pause_for_rebalance = MagicMock(return_value=True)
@@ -1321,7 +1351,7 @@ class TestPpLoopDrainWiring:
         sampling_calls.attach_mock(exe.sample_stream.wait_stream, "stream_wait")
         sampling_calls.attach_mock(exe._sample_async, "sample")
         sampling_calls.attach_mock(exe.finish_sample_event.record, "event_record")
-        exe._handle_guided_decoder_errors = MagicMock(side_effect=StopAfterSampling)
+        exe._update_request_states = MagicMock(side_effect=StopAfterSampling)
         monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
 
         with pytest.raises(StopAfterSampling):
@@ -1412,3 +1442,72 @@ class TestPpLoopDrainWiring:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+class _InflightIds(set):
+    """The inflight set's insert/erase interface over a Python set."""
+
+    insert = set.add
+    erase = set.discard
+
+
+def test_pp_chunk_made_last_by_kv_reuse_is_inflight(monkeypatch):
+    """A chunk that ``prepare_resources`` makes the last one, through KV reuse, is inflight in its microbatch."""
+    exe = _make_pp_loop_executor(monkeypatch, agreement=(False,))
+    del exe._add_inflight_ids
+    exe.inflight_req_ids = _InflightIds()
+    batch = exe._pp_schedule_and_propagate.return_value[0]
+    batch.context_requests_last_chunk = [MagicMock(request_id=2)]
+    batch.generation_requests = [MagicMock(request_id=1, py_batch_idx=0)]
+    batch.added_inflight_req_ids = []
+    # Still chunking after prepare_resources, so its next chunk stays schedulable.
+    batch.context_requests_chunking = [MagicMock(request_id=3)]
+    promoted = MagicMock(request_id=7)
+    exe.resource_manager.prepare_resources.side_effect = (
+        lambda scheduled: scheduled.context_requests_last_chunk.append(promoted)
+    )
+
+    with pytest.raises(_ReachedForward):
+        PyExecutor._executor_loop_pp(exe)
+
+    # Each id is added once, so the paired removal erases each once.
+    assert batch.added_inflight_req_ids == [2, 1, 7]
+    assert exe.inflight_req_ids == {1, 2, 7}
+
+
+def test_pp_last_rank_keeps_guided_failures_for_the_relay(monkeypatch):
+    """The last PP rank fails nothing at its forward: the microbatch keeps the failures for the relay."""
+
+    class _Queued(RuntimeError):
+        pass
+
+    class _MicroBatches(list):
+        def __setitem__(self, index, value):
+            if value is not None:
+                raise _Queued(value)
+            super().__setitem__(index, value)
+
+    exe = _make_pp_loop_executor(monkeypatch, agreement=(False,))
+    exe.dist.rank = exe.dist.pp_rank = 1
+    exe.dist.is_first_pp_rank = False
+    exe.dist.is_last_pp_rank = True
+    exe.micro_batches = _MicroBatches(exe.micro_batches)
+    exe.scheduler = MagicMock()
+    exe.kv_cache_manager = MagicMock()
+    exe.inflight_req_ids = _InflightIds()
+    exe.perf_manager = MagicMock()
+    exe.guided_decoder = MagicMock()
+    exe.guided_decoder.execute.return_value = [(7, "bad grammar")]
+    exe.capturable_guided_decoder = None
+    exe.disable_overlap_scheduler = True
+    exe._forward_step = MagicMock(return_value={"logits": torch.zeros(1)})
+    exe._sample_async = MagicMock()
+    exe._update_request_states = MagicMock()
+    exe._handle_guided_decoder_errors = MagicMock()
+    exe._take_pending_new_active_requests = MagicMock()
+
+    with pytest.raises(_Queued) as queued:
+        PyExecutor._executor_loop_pp(exe)
+
+    assert queued.value.args[0].guided_decoder_failures == [(7, "bad grammar")]
+    exe._handle_guided_decoder_errors.assert_not_called()

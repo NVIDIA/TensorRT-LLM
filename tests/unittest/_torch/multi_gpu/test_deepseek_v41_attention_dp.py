@@ -520,7 +520,9 @@ def _check_exchange(
 _REPLAY_HIDDEN_SIZE = 128
 _REPLAY_SWA_WINDOW = 4
 _REPLAY_WINDOW = 5
-_REPLAY_MAX_TOKENS = 256
+_ENCODER_REPLAY_WINDOW = 128
+# Both ADP ranks can recover a full cache block plus their uncached suffixes.
+_REPLAY_MAX_TOKENS = 512
 
 
 def _replay_attention(layout: CSA2Layout, mapping: Mapping, layer_idx: int = 0) -> torch.nn.Module:
@@ -854,7 +856,7 @@ def _check_dp_encoder_replay_case(
         )
         requests = []
         try:
-            assert manager._decoder_replay_window == _REPLAY_WINDOW
+            assert manager._decoder_replay_window == _ENCODER_REPLAY_WINDOW
             assert manager._encoder_optional_groups
             metadata = CSA2TrtllmMetadata(
                 max_num_requests=1,
@@ -915,6 +917,7 @@ def _check_dp_encoder_replay_case(
     with pytest.MonkeyPatch.context() as settings, ExitStack() as stack:
         settings.setenv("TRTLLM_V41_DECODER_BOUNDED_REPLAY", "1")
         settings.setenv("TRTLLM_V41_ENCODER_REPLAY", "1")
+        settings.setenv("TRTLLM_V41_BOUNDED_REPLAY_TOKENS", str(_ENCODER_REPLAY_WINDOW))
         actual_case = stack.enter_context(cache(mapping))
         reference_case = stack.enter_context(cache(Mapping()))
         with torch.device("cuda"):
@@ -923,6 +926,7 @@ def _check_dp_encoder_replay_case(
             for actual, expected in zip(attention, reference_attention):
                 expected.load_state_dict(actual.state_dict())
             model = _replay_boundary(attention[1])
+            model.decoder_replay_window = _ENCODER_REPLAY_WINDOW
             model.layers[0].layer_idx = 1
             model.layers = [None, model.layers[0]]
             model.decoder_replay_split = 1
@@ -978,7 +982,7 @@ def _check_dp_encoder_replay_case(
             state = HCState.resolved(
                 encoder[:, None, :], pre_mix=torch.ones(length, 1, 1, device="cuda")
             )
-            kept = min(length, _REPLAY_WINDOW)
+            kept = min(length, _ENCODER_REPLAY_WINDOW)
             decoder_start = start + length - kept
             reference_attention[1].prepare_global_cache(norm(encoder), reference_metadata)
             reference_metadata.seq_lens = torch.tensor([kept], dtype=torch.int32, device="cpu")
@@ -994,7 +998,7 @@ def _check_dp_encoder_replay_case(
             new_positions, new_ids, replay_state = model._enter_bounded_replay(
                 plan, metadata, positions, ids, state
             )
-            expected_counts = [min(count, _REPLAY_WINDOW) for count in counts]
+            expected_counts = [min(count, _ENCODER_REPLAY_WINDOW) for count in counts]
             assert metadata.all_rank_num_tokens == expected_counts
             assert MPI.COMM_WORLD.allgather(replay_state.residual.shape[0]) == expected_counts
             torch.testing.assert_close(new_positions, positions[-kept:], rtol=0, atol=0)
@@ -1042,8 +1046,11 @@ def _check_dp_encoder_replay_case(
         requests = [admit(case, 1742, tokens) for case in (actual_case, reference_case)]
         for request in requests:
             assert request.context_current_position == prefix
-            assert encoder_replay_tokens(request) == (_REPLAY_WINDOW if prefix else 0)
-        expected_counts = [_REPLAY_WINDOW + 5, _REPLAY_WINDOW + 1 if reused_peer else 3]
+            assert encoder_replay_tokens(request) == (_ENCODER_REPLAY_WINDOW if prefix else 0)
+        expected_counts = [
+            _ENCODER_REPLAY_WINDOW + 5,
+            _ENCODER_REPLAY_WINDOW + 1 if reused_peer else 3,
+        ]
         assert (
             MPI.COMM_WORLD.allgather(
                 requests[0].context_chunk_size + encoder_replay_tokens(requests[0])
@@ -1174,7 +1181,15 @@ def test_attention_dp_decoder_bounded_replay(
 
 
 def _decoder_pass_case(
-    model, config, sparse, mapping, case, use_graph, image=False, graph_name="_decoder_pass_graph"
+    model,
+    config,
+    sparse,
+    mapping,
+    case,
+    use_graph,
+    image=False,
+    graph_name="_decoder_pass_graph",
+    spec_metadata=None,
 ):
     """One DEP2 bounded-replay forward of this rank's batch; returns its last-token logits.
 
@@ -1228,6 +1243,7 @@ def _decoder_pass_case(
                     attn_metadata=metadata,
                     input_ids=ids,
                     position_ids=positions,
+                    spec_metadata=spec_metadata,
                     context_requests=reqs[:num_contexts] or None,
                     **(
                         {
@@ -1251,7 +1267,7 @@ def _run_decoder_pass_graph() -> None:
     # The shared V4.1 model helpers import their siblings as top-level modules.
     sys.path.append(str(Path(__file__).resolve().parents[1] / "modeling"))
     from _torch.modeling._deepseek_v41_test_utils import _init_random_weights
-    from test_modeling_deepseekv41 import _tiny_v41_model_config
+    from _torch.modeling.test_modeling_deepseekv41 import _tiny_v41_model_config
 
     from tensorrt_llm._torch.models.modeling_deepseekv41 import DeepseekV41ForCausalLM
     from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
@@ -1312,6 +1328,8 @@ def _run_decoder_pass_graph() -> None:
             ):
                 bias.zero_()
                 bias[experts] = 100.0
+        # This target-only fixture declares the capture layer without loading a drafter.
+        model.model._pass_capture_layer_ids = frozenset({5})
         graph = model.model._decoder_pass_graph
         assert graph is not None and model.model.decoder_replay_split == 5
         window = model.model.decoder_replay_window
@@ -1324,12 +1342,36 @@ def _run_decoder_pass_graph() -> None:
             0: [([300, 300], [0, 0], [300, 300], 2), ([window], [0], [window], 1), full],
             1: [full, ([window], [0], [1000], 1), ([1], [7], [7], 0)],
         }
+        from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
+        from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
+
+        def capture_metadata():
+            result = DSparkSpecMetadata(
+                max_num_requests=2,
+                max_draft_len=5,
+                max_total_draft_tokens=5,
+                spec_dec_mode=SpeculativeDecodingMode.DSPARK,
+                layers_to_capture=[5],
+                hidden_size=text.hidden_size,
+                max_num_tokens=600,
+                dtype=torch.bfloat16,
+            )
+            result.captured_hidden_states.fill_(-777)
+            return result
+
+        first_capture = first_values = None
+        row_maps = []
         # The last step routes image tokens with the vision bias on both ranks.
         for step, case in enumerate([*cases[rank], full]):
             image = step == len(cases[rank])
-            eager = _decoder_pass_case(model, config, sparse, mapping, case, False, image)
+            eager_spec, graph_spec = capture_metadata(), capture_metadata()
+            eager = _decoder_pass_case(
+                model, config, sparse, mapping, case, False, image, spec_metadata=eager_spec
+            )
             with patch.object(graph, "run", wraps=graph.run) as run:
-                graphed = _decoder_pass_case(model, config, sparse, mapping, case, True, image)
+                graphed = _decoder_pass_case(
+                    model, config, sparse, mapping, case, True, image, spec_metadata=graph_spec
+                )
             assert run.call_count == 1
             # Padding rows change the GEMM tactics serving the live rows: bf16 rounding only.
             tolerance = 2**-4 if (rank, step) == (1, 2) else 0
@@ -1340,6 +1382,38 @@ def _run_decoder_pass_graph() -> None:
                 error = f"rank {rank}, case {case}: {exc}"
             errors = [e for e in MPI.COMM_WORLD.allgather(error) if e is not None]
             assert not errors, errors
+            lengths, past, prompts, contexts = case
+            rows, offset = [], 0
+            for index, (length, cached, prompt) in enumerate(zip(lengths, past, prompts)):
+                begin = min(length, max(0, prompt - window - cached)) if index < contexts else 0
+                rows.extend(range(offset + begin, offset + length))
+                offset += length
+            row_maps.append(tuple(rows))
+            mapped = torch.tensor(rows, dtype=torch.long, device="cuda")
+            actual = graph_spec.captured_hidden_states
+            capture_error = None
+            try:
+                assert (eager_spec.captured_hidden_states[mapped] != -777).all()
+                torch.testing.assert_close(
+                    actual[mapped],
+                    eager_spec.captured_hidden_states[mapped],
+                    atol=tolerance,
+                    rtol=0,
+                )
+                untouched = torch.ones(600, dtype=torch.bool, device="cuda")
+                untouched[mapped] = False
+                assert (actual[untouched] == -777).all()
+                if first_capture is None:
+                    first_capture, first_values = actual, actual.clone()
+                else:
+                    torch.testing.assert_close(first_capture, first_values, atol=0, rtol=0)
+            except AssertionError as exc:
+                capture_error = f"rank {rank}, case {case}, speculative capture: {exc}"
+            errors = [
+                error for error in MPI.COMM_WORLD.allgather(capture_error) if error is not None
+            ]
+            assert not errors, errors
+        assert len(set(row_maps)) > 1
     finally:
         for name, value in saved_env.items():
             if value is None:
@@ -1363,7 +1437,7 @@ def test_attention_dp_decoder_pass_graph(parallel_moe_executor: MPIPoolExecutor 
 def _dep2_engram_config(mapping: Mapping):
     """An 18-layer V4.1 with Engram on the released layers 1 and 14 and small tables, whose
     bounded replay starts at layer 15; None without the release tokenizer Engram hashes with."""
-    from test_modeling_deepseekv41 import RELEASE_CHECKPOINT, V41_TINY_TEXT_CONFIG
+    from _torch.modeling.test_modeling_deepseekv41 import RELEASE_CHECKPOINT, V41_TINY_TEXT_CONFIG
 
     from tensorrt_llm._torch.configs.deepseek_v41 import DeepseekV41Config
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -1495,6 +1569,7 @@ def _run_encoder_pass_graph() -> None:
             0: [full, ([384], [0], [384], 1), third[0], full],
             1: [([512], [0], [512], 1), ([300], [0], [1000], 1), third[1], full],
         }
+        first = None
         for step, case in enumerate(cases[rank]):
             image = step == len(cases[rank]) - 1
             # Graphed first: the first forward's decoder pass captures while the encoder pass's

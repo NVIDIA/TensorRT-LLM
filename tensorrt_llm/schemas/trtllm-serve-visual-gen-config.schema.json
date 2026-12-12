@@ -23,15 +23,38 @@
         "quant_attention_config": {
           "anyOf": [
             {
-              "$ref": "#/$defs/QuantAttentionConfig"
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/QuantAttentionConfig"
+                },
+                {
+                  "$ref": "#/$defs/SageQuantAttentionConfig",
+                  "required": [
+                    "algorithm"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/VCQuantAttentionConfig",
+                  "required": [
+                    "algorithm"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/DeCoQuantAttentionConfig",
+                  "required": [
+                    "algorithm"
+                  ]
+                }
+              ]
             },
             {
               "type": "null"
             }
           ],
           "default": null,
-          "description": "Quantized-attention recipe (TRTLLM / CUDNN / FLASHINFER / CUTEDSL backends). Set to a QuantAttentionConfig instance to enable quantized attention; leave as None to disable.",
-          "status": "prototype"
+          "description": "Quantized-attention recipe (TRTLLM / CUDNN / FLASHINFER / CUTEDSL backends). Set to a QuantAttentionConfig instance, or to the config of an algorithm selected by its algorithm field, to enable quantized attention; leave as None to disable.",
+          "status": "prototype",
+          "title": "Quant Attention Config"
         },
         "sparse_attention_config": {
           "anyOf": [
@@ -363,6 +386,291 @@
       "title": "CudaGraphConfig",
       "type": "object"
     },
+    "DeCoQuantAttentionConfig": {
+      "additionalProperties": false,
+      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nnvfp4 or mxfp8 Q/K are Hadamard-rotated and carry compensation channels for the first-order\nquantization error of the scores. The two compensation terms use one shared basis or two\nseparate bases estimated from sampled Q/K rows. qk_smoothing centers K and equalizes the\nper-channel RMS of Q and K before the rotation. V is smoothed over blocks of keys and\nquantized to fp8, or to nvfp4 on SM120.",
+      "not": {
+        "properties": {
+          "qk_dtype": {
+            "const": "mxfp8"
+          },
+          "v_dtype": {
+            "const": "nvfp4"
+          }
+        },
+        "required": [
+          "qk_dtype",
+          "v_dtype"
+        ]
+      },
+      "properties": {
+        "algorithm": {
+          "const": "deco_attention",
+          "default": "deco_attention",
+          "description": "Quantized attention algorithm discriminator.",
+          "status": "prototype",
+          "title": "Algorithm",
+          "type": "string"
+        },
+        "basis": {
+          "default": "shared",
+          "description": "Bases of the two compensation terms. shared: one basis for both terms, from one eigensolve on the sum of the trace-normalized Q and K Gram matrices. separate: the Q-residual basis from the K Gram matrix and the K-residual basis from the Q Gram matrix. Two active terms take a second eigensolve.",
+          "enum": [
+            "shared",
+            "separate"
+          ],
+          "status": "prototype",
+          "title": "Basis",
+          "type": "string"
+        },
+        "ignore": {
+          "description": "Attention module paths excluded from attention quantization at every step. Uses the same glob and re: patterns as Linear exclude_modules; paths may be relative to a transformer or qualified by its component name. Cannot be combined with nonempty Linear or attention ignore_steps lists.",
+          "items": {
+            "type": "string"
+          },
+          "status": "prototype",
+          "title": "Ignore",
+          "type": "array"
+        },
+        "ignore_steps": {
+          "description": "Denoising step numbers at which attention runs without quantization, using the selected backend's BF16/FP16 path; 0 is the first step. Linear and attention can specify different steps. Cannot be combined with layer exclusions.",
+          "items": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": "prototype",
+          "title": "Ignore Steps",
+          "type": "array"
+        },
+        "k_channels": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "multipleOf": 16,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Compensation channels of the K-residual term, in multiples of 16. Use 0 to drop the term. Defaults to null, which selects the default channel count of the GPU and qk_dtype.",
+          "status": "prototype",
+          "title": "K Channels"
+        },
+        "k_sample_rate": {
+          "default": 0.015625,
+          "description": "Fraction of the full sequence length, including padding, used to set the K Gram sample budget. In tagged sequences the budget applies to visual rows.",
+          "exclusiveMinimum": 0.0,
+          "maximum": 1.0,
+          "status": "prototype",
+          "title": "K Sample Rate",
+          "type": "number"
+        },
+        "min_sample_rows": {
+          "default": 1024,
+          "description": "Minimum sample budget per Gram matrix. Tagged sequences use at most the available valid visual rows. Untagged draws may repeat rows from a short valid prefix.",
+          "minimum": 1,
+          "status": "prototype",
+          "title": "Min Sample Rows",
+          "type": "integer"
+        },
+        "q_channels": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "multipleOf": 16,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Compensation channels of the Q-residual term, in multiples of 16. Use 0 to drop the term. Defaults to null, which selects the default channel count of the GPU and qk_dtype.",
+          "status": "prototype",
+          "title": "Q Channels"
+        },
+        "q_sample_rate": {
+          "default": 0.015625,
+          "description": "Fraction of the full sequence length, including padding, used to set the Q Gram sample budget. In tagged sequences the budget applies to visual rows.",
+          "exclusiveMinimum": 0.0,
+          "maximum": 1.0,
+          "status": "prototype",
+          "title": "Q Sample Rate",
+          "type": "number"
+        },
+        "qk_dtype": {
+          "default": "nvfp4",
+          "description": "Q/K quantization format. nvfp4 is the default block-scaled 4-bit format; mxfp8 uses block-scaled E4M3 with per-32 UE8M0 scales on B200/GB300/Rubin (SM100, SM103, SM107).",
+          "enum": [
+            "nvfp4",
+            "mxfp8"
+          ],
+          "status": "prototype",
+          "title": "Qk Dtype",
+          "type": "string"
+        },
+        "qk_smoothing": {
+          "default": false,
+          "description": "Enable fused K-smoothing (subtracting the sampled K channel mean) followed by per-channel RMS Q/K equalization (clamped to [1/32, 32]) before Hadamard rotation and quantization.",
+          "status": "prototype",
+          "title": "Qk Smoothing",
+          "type": "boolean"
+        },
+        "v_dtype": {
+          "default": "fp8",
+          "description": "V quantization format. fp8 is the 8-bit floating-point element format, the default on every supported GPU; nvfp4 is a block-scaled format, on SM120.",
+          "enum": [
+            "fp8",
+            "nvfp4"
+          ],
+          "status": "prototype",
+          "title": "V Dtype",
+          "type": "string"
+        }
+      },
+      "title": "DeCoQuantAttentionConfig",
+      "type": "object"
+    },
+    "LinearQuantConfig": {
+      "additionalProperties": false,
+      "description": "Linear quantization configuration with per-step quantization exclusions.",
+      "properties": {
+        "clamp_val": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Clamp values used in FP8 rowwise quantization.",
+          "title": "Clamp Val"
+        },
+        "exclude_modules": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Module name patterns that are skipped in quantization.",
+          "title": "Exclude Modules"
+        },
+        "group_size": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": 128,
+          "description": "Group size for group-wise quantization.",
+          "title": "Group Size"
+        },
+        "has_zero_point": {
+          "default": false,
+          "description": "Whether to use zero point for quantization.",
+          "title": "Has Zero Point",
+          "type": "boolean"
+        },
+        "ignore_steps": {
+          "description": "Denoising step numbers at which Linear layers run without quantization; 0 is the first step. Requires a BF16/FP16 checkpoint and load-time weight quantization. Cannot be combined with layer exclusions.",
+          "items": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": "prototype",
+          "title": "Ignore Steps",
+          "type": "array"
+        },
+        "kv_cache_quant_algo": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuantAlgo"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "KV cache quantization algorithm."
+        },
+        "mamba_ssm_cache_dtype": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Data type for mamba SSM cache.",
+          "title": "Mamba Ssm Cache Dtype"
+        },
+        "mamba_ssm_philox_rounds": {
+          "default": 10,
+          "description": "Number of Philox rounds for stochastic rounding PRNG. Higher values give better randomness.",
+          "minimum": 1,
+          "title": "Mamba Ssm Philox Rounds",
+          "type": "integer"
+        },
+        "mamba_ssm_stochastic_rounding": {
+          "default": false,
+          "description": "Enable stochastic rounding for Mamba SSM state updates. Requires fp16 cache.",
+          "title": "Mamba Ssm Stochastic Rounding",
+          "type": "boolean"
+        },
+        "pre_quant_scale": {
+          "default": false,
+          "description": "Whether to use pre-quant scale for quantization.",
+          "title": "Pre Quant Scale",
+          "type": "boolean"
+        },
+        "quant_algo": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuantAlgo"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Quantization algorithm.",
+          "telemetry": true
+        },
+        "smoothquant_val": {
+          "default": 0.5,
+          "description": "Smoothing parameter alpha used in smooth quant.",
+          "title": "Smoothquant Val",
+          "type": "number"
+        },
+        "use_meta_recipe": {
+          "default": false,
+          "description": "Whether to use Meta's recipe for FP8 rowwise quantization.",
+          "title": "Use Meta Recipe",
+          "type": "boolean"
+        }
+      },
+      "title": "LinearQuantConfig",
+      "type": "object"
+    },
     "ParallelConfig": {
       "additionalProperties": false,
       "description": "Configuration for distributed parallelism across DiT-shaped models.\n\nThe sequence axis can be sharded via Attention2D (a 2D mesh) or Ring\nAttention (a 1D mesh); these two are mutually exclusive. Either can be\ncombined with Ulysses head-sharding to form an outer \u00d7 inner sequence\nparallel mesh. See ``mapping.py`` for the underlying DeviceMesh layout.",
@@ -514,30 +822,40 @@
     },
     "QuantAttentionConfig": {
       "additionalProperties": false,
-      "description": "Attention quantization recipe (TRTLLM / CUDNN / FLASHINFER / CUTEDSL backends).\n\nSpecifies Q/K and V quantization formats and their optional block sizes.\n\nBare QuantAttentionConfig() uses the Qk16Pv8 defaults. Recipe validity is\nbackend-specific; FLASHINFER supports block-scaled MXFP8 or NVFP4 Q/K with FP8 V\non SM100/SM103, or NVFP4 Q/K/V on SM120/SM121. Unsupported recipes are rejected\nby AttentionConfig's validator with a ValueError.",
+      "description": "Attention quantization recipe (TRTLLM / CUDNN / FLASHINFER / CUTEDSL backends).\n\nSpecifies Q/K and V quantization formats and the granularity of the V scale.\n\nBare QuantAttentionConfig() uses the Qk16Pv8 defaults. Recipe validity is\nbackend-specific; FLASHINFER supports block-scaled MXFP8 or NVFP4 Q/K with FP8 V\non SM100/SM103, or NVFP4 Q/K/V on SM120/SM121. An algorithm with options of its own has\na config of its own, selected by ``algorithm``. Unsupported recipes are rejected by\nAttentionConfig's validator with a ValueError.",
       "properties": {
-        "k_block_size": {
-          "default": 0,
-          "description": "Number of K tokens per SageAttention quantization block; 0 otherwise.",
-          "minimum": 0,
+        "algorithm": {
+          "const": "default",
+          "default": "default",
+          "description": "Quantized attention algorithm discriminator; a config without one is this recipe.",
           "status": "prototype",
-          "title": "K Block Size",
-          "type": "integer"
+          "title": "Algorithm",
+          "type": "string"
         },
-        "q_block_size": {
-          "default": 0,
-          "description": "Number of Q tokens per SageAttention quantization block; 0 otherwise.",
-          "minimum": 0,
+        "ignore": {
+          "description": "Attention module paths excluded from attention quantization at every step. Uses the same glob and re: patterns as Linear exclude_modules; paths may be relative to a transformer or qualified by its component name. Cannot be combined with nonempty Linear or attention ignore_steps lists.",
+          "items": {
+            "type": "string"
+          },
           "status": "prototype",
-          "title": "Q Block Size",
-          "type": "integer"
+          "title": "Ignore",
+          "type": "array"
+        },
+        "ignore_steps": {
+          "description": "Denoising step numbers at which attention runs without quantization, using the selected backend's BF16/FP16 path; 0 is the first step. Linear and attention can specify different steps. Cannot be combined with layer exclusions.",
+          "items": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": "prototype",
+          "title": "Ignore Steps",
+          "type": "array"
         },
         "qk_dtype": {
           "default": "bf16",
-          "description": "Q/K quantization format. bf16 leaves Q/K unquantized; int8 and fp8 use 8-bit integer and floating-point element formats; mxfp8 and nvfp4 are block-scaled formats.",
+          "description": "Q/K quantization format. bf16 leaves Q/K unquantized; fp8 is the 8-bit floating-point element format; mxfp8 and nvfp4 are block-scaled formats.",
           "enum": [
             "bf16",
-            "int8",
             "fp8",
             "mxfp8",
             "nvfp4"
@@ -545,28 +863,6 @@
           "status": "prototype",
           "title": "Qk Dtype",
           "type": "string"
-        },
-        "smooth_k": {
-          "default": false,
-          "description": "Subtract the per-channel K mean before quantizing K, which narrows the range the quantized type has to cover. SageAttention only.",
-          "status": "prototype",
-          "title": "Smooth K",
-          "type": "boolean"
-        },
-        "smooth_v": {
-          "default": false,
-          "description": "Subtract the per-channel V mean before quantizing V and add it back to the output. SageAttention only; applied where the attention runs on the PrimTS kernels, while the trtllm-gen kernels quantize V without it.",
-          "status": "prototype",
-          "title": "Smooth V",
-          "type": "boolean"
-        },
-        "v_block_size": {
-          "default": 0,
-          "description": "V quantization block size on the hidden dimension; 0 uses one tensor-wide V scale.",
-          "minimum": 0,
-          "status": "prototype",
-          "title": "V Block Size",
-          "type": "integer"
         },
         "v_dtype": {
           "default": "fp8",
@@ -580,21 +876,16 @@
           "title": "V Dtype",
           "type": "string"
         },
-        "vc_attention": {
-          "default": false,
-          "description": "Run the recipe as VC-Attention on the TRTLLM backend. V is stored as E4M3 residuals around 128-token tile means with one scale per channel; fp8 Q/K are Hadamard-rotated with one scale per 128 tokens. Requires TLLM_FMHA_LIBS=+prims_ts.",
+        "v_scale_granularity": {
+          "default": "per_tensor",
+          "description": "Granularity of the V scale. per_tensor uses one V scale; per_channel one scale per head and channel. Only the mxfp8 and nvfp4 Q/K recipes of the CUTEDSL backend take per_channel; the other recipes fix their V scale.",
+          "enum": [
+            "per_tensor",
+            "per_channel"
+          ],
           "status": "prototype",
-          "title": "Vc Attention",
-          "type": "boolean"
-        },
-        "vc_repair_budget": {
-          "default": 0.0,
-          "description": "Fraction of tokens VC-Attention appends as V repair rows instead of restoring tile means; 0 restores the means. 0.005 to 0.02 are the useful range, 0.005 is the fastest setting measured at unchanged quality. vc_attention only.",
-          "exclusiveMaximum": 1.0,
-          "minimum": 0.0,
-          "status": "prototype",
-          "title": "Vc Repair Budget",
-          "type": "number"
+          "title": "V Scale Granularity",
+          "type": "string"
         }
       },
       "title": "QuantAttentionConfig",
@@ -789,6 +1080,111 @@
         }
       },
       "title": "RuntimeLoRAConfig",
+      "type": "object"
+    },
+    "SageQuantAttentionConfig": {
+      "additionalProperties": false,
+      "description": "SageAttention recipe of the TRTLLM backend (``algorithm: sage_attention``).\n\nQ/K are quantized to int8 or fp8 with one scale per token block per head, V to fp8 with\none scale per head and channel. Supported on Hopper (SM90) and Blackwell (SM100, SM103),\nwith a recipe table per architecture. A format or block size left unset takes the\nrecommended recipe of the GPU: int8 with block sizes (2, 16) on SM90, int8 with (1, 16)\non SM100, fp8 with (1, 16) on SM103.",
+      "properties": {
+        "algorithm": {
+          "const": "sage_attention",
+          "default": "sage_attention",
+          "description": "Quantized attention algorithm discriminator.",
+          "status": "prototype",
+          "title": "Algorithm",
+          "type": "string"
+        },
+        "ignore": {
+          "description": "Attention module paths excluded from attention quantization at every step. Uses the same glob and re: patterns as Linear exclude_modules; paths may be relative to a transformer or qualified by its component name. Cannot be combined with nonempty Linear or attention ignore_steps lists.",
+          "items": {
+            "type": "string"
+          },
+          "status": "prototype",
+          "title": "Ignore",
+          "type": "array"
+        },
+        "ignore_steps": {
+          "description": "Denoising step numbers at which attention runs without quantization, using the selected backend's BF16/FP16 path; 0 is the first step. Linear and attention can specify different steps. Cannot be combined with layer exclusions.",
+          "items": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": "prototype",
+          "title": "Ignore Steps",
+          "type": "array"
+        },
+        "k_block_size": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Number of K tokens per quantization block. Unset, that of the GPU's recipe.",
+          "status": "prototype",
+          "title": "K Block Size"
+        },
+        "q_block_size": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Number of Q tokens per quantization block. Unset, that of the GPU's recipe.",
+          "status": "prototype",
+          "title": "Q Block Size"
+        },
+        "qk_dtype": {
+          "anyOf": [
+            {
+              "enum": [
+                "int8",
+                "fp8"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Q/K quantization format. int8 and fp8 use 8-bit integer and floating-point element formats with one scale per token block. Unset, the recommended format of the GPU.",
+          "status": "prototype",
+          "title": "Qk Dtype"
+        },
+        "smooth_k": {
+          "default": false,
+          "description": "Subtract the per-channel K mean before quantizing K, which narrows the range the quantized type has to cover.",
+          "status": "prototype",
+          "title": "Smooth K",
+          "type": "boolean"
+        },
+        "smooth_v": {
+          "default": false,
+          "description": "Subtract the per-channel V mean before quantizing V and add it back to the output. Requires the PrimTS kernels, and attention calls they cannot serve raise an error.",
+          "status": "prototype",
+          "title": "Smooth V",
+          "type": "boolean"
+        },
+        "v_dtype": {
+          "const": "fp8",
+          "default": "fp8",
+          "description": "V quantization format. fp8 is the 8-bit floating-point element format.",
+          "status": "prototype",
+          "title": "V Dtype",
+          "type": "string"
+        }
+      },
+      "title": "SageQuantAttentionConfig",
       "type": "object"
     },
     "SeaCacheConfig": {
@@ -1072,6 +1468,69 @@
       "title": "VAEConfig",
       "type": "object"
     },
+    "VCQuantAttentionConfig": {
+      "additionalProperties": false,
+      "description": "VC-Attention recipe of the TRTLLM backend (``algorithm: vc_attention``).\n\nV is stored as E4M3 residuals around 128-token tile means with one scale per channel;\nfp8 Q/K are Hadamard-rotated with one scale per 128 tokens. The recipe fixes these\ngranularities, so the config names only the element formats. Requires\nTLLM_FMHA_LIBS=+prims_ts.",
+      "properties": {
+        "algorithm": {
+          "const": "vc_attention",
+          "default": "vc_attention",
+          "description": "Quantized attention algorithm discriminator.",
+          "status": "prototype",
+          "title": "Algorithm",
+          "type": "string"
+        },
+        "ignore": {
+          "description": "Attention module paths excluded from attention quantization at every step. Uses the same glob and re: patterns as Linear exclude_modules; paths may be relative to a transformer or qualified by its component name. Cannot be combined with nonempty Linear or attention ignore_steps lists.",
+          "items": {
+            "type": "string"
+          },
+          "status": "prototype",
+          "title": "Ignore",
+          "type": "array"
+        },
+        "ignore_steps": {
+          "description": "Denoising step numbers at which attention runs without quantization, using the selected backend's BF16/FP16 path; 0 is the first step. Linear and attention can specify different steps. Cannot be combined with layer exclusions.",
+          "items": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": "prototype",
+          "title": "Ignore Steps",
+          "type": "array"
+        },
+        "qk_dtype": {
+          "default": "bf16",
+          "description": "Q/K quantization format. bf16 leaves Q/K unquantized; fp8 quantizes the Hadamard-rotated Q/K to the 8-bit floating-point element format with one scale per 128 tokens.",
+          "enum": [
+            "bf16",
+            "fp8"
+          ],
+          "status": "prototype",
+          "title": "Qk Dtype",
+          "type": "string"
+        },
+        "repair_budget": {
+          "default": 0.0,
+          "description": "Fraction of tokens VC-Attention appends as V repair rows instead of restoring tile means; 0 restores the means. 0.005 to 0.02 are the useful range, 0.005 is the fastest setting measured at unchanged quality.",
+          "exclusiveMaximum": 1.0,
+          "minimum": 0.0,
+          "status": "prototype",
+          "title": "Repair Budget",
+          "type": "number"
+        },
+        "v_dtype": {
+          "const": "fp8",
+          "default": "fp8",
+          "description": "V quantization format. fp8 is the 8-bit floating-point element format, stored as residuals around 128-token tile means with one scale per channel.",
+          "status": "prototype",
+          "title": "V Dtype",
+          "type": "string"
+        }
+      },
+      "title": "VCQuantAttentionConfig",
+      "type": "object"
+    },
     "VideoSparseAttentionConfig": {
       "additionalProperties": false,
       "description": "Video Sparse Attention (VSA) sparse-attention recipe.\n\nTwo-stage hybrid attention: a coarse mean-pooled stage over (4,4,4) cubes\nand a block-sparse fine stage over the top-K cubes selected per head.\nvsa_sparsity controls the fraction of cubes dropped on the fine stage.\nThe fine stage may run on either the CuTeDSL backend or the TRTLLM PrimTS\nbackend, while the user-facing sparsity semantics stay the same.",
@@ -1096,9 +1555,181 @@
       "type": "object"
     }
   },
-  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc5/_static/schemas/trtllm-serve-visual-gen-config.schema.json",
+  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc7/_static/schemas/trtllm-serve-visual-gen-config.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "anyOf": [
+          {
+            "properties": {
+              "quant_config": {
+                "properties": {
+                  "ignore_steps": {
+                    "minItems": 1,
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "ignore_steps"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "quant_config"
+            ]
+          },
+          {
+            "properties": {
+              "attention_config": {
+                "properties": {
+                  "quant_attention_config": {
+                    "properties": {
+                      "ignore_steps": {
+                        "minItems": 1,
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "ignore_steps"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "quant_attention_config"
+                ]
+              }
+            },
+            "required": [
+              "attention_config"
+            ]
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "attention_config": {
+            "properties": {
+              "quant_attention_config": {
+                "properties": {
+                  "ignore": {
+                    "maxItems": 0,
+                    "type": "array"
+                  }
+                }
+              }
+            }
+          },
+          "cache_config": {
+            "type": "null"
+          },
+          "quant_config": {
+            "properties": {
+              "exclude_modules": {
+                "maxItems": 0,
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "ignore": {
+                "maxItems": 0,
+                "type": [
+                  "array",
+                  "null"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "quant_config": {
+            "properties": {
+              "ignore_steps": {
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "ignore_steps"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "quant_config"
+        ]
+      },
+      "then": {
+        "properties": {
+          "quant_config": {
+            "allOf": [
+              {
+                "else": {
+                  "properties": {
+                    "config_groups": {
+                      "additionalProperties": {
+                        "properties": {
+                          "weights": {
+                            "properties": {
+                              "dynamic": {
+                                "const": true
+                              }
+                            },
+                            "required": [
+                              "dynamic"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "weights"
+                        ],
+                        "type": "object"
+                      }
+                    }
+                  }
+                },
+                "if": {
+                  "properties": {
+                    "config_groups": {
+                      "maxProperties": 0
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "dynamic": {
+                      "const": true
+                    }
+                  }
+                }
+              }
+            ],
+            "properties": {
+              "quant_algo": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "quant_algo"
+            ]
+          },
+          "runtime_lora_config": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  ],
   "description": "Static YAML checks only; runtime validation remains authoritative.",
   "properties": {
     "attention_config": {
@@ -1193,7 +1824,19 @@
           "$ref": "#/$defs/QuantConfig"
         },
         {
+          "$ref": "#/$defs/LinearQuantConfig"
+        },
+        {
           "additionalProperties": true,
+          "properties": {
+            "ignore_steps": {
+              "items": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            }
+          },
           "type": "object"
         }
       ],
@@ -1238,6 +1881,6 @@
       "status": "prototype"
     }
   },
-  "title": "TensorRT-LLM 1.4.0rc5 trtllm-serve --visual_gen_args",
+  "title": "TensorRT-LLM 1.4.0rc7 trtllm-serve --visual_gen_args",
   "type": "object"
 }

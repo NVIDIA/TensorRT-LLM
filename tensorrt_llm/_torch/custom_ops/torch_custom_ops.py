@@ -35,9 +35,10 @@ from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.utils import fp8_quantize
 
-from ..autotuner import (AutoTuner, ConstraintSpec, DistributedTuningStrategy,
-                         DynamicTensorSpec, OptimizationProfile, TunableRunner,
-                         TuningConfig, autotune)
+from ..autotuner import (AutoTuner, BuildStrategy, ConstraintSpec,
+                         DistributedTuningStrategy, DynamicTensorSpec,
+                         OptimizationProfile, TunableRunner, TuningConfig,
+                         autotune)
 from ..cublaslt_utils import IS_CUBLASLT_AVAILABLE
 from ..cute_dsl_utils import (IS_CUTLASS_DSL_AVAILABLE,
                               IS_CUTLASS_DSL_RUBIN_AVAILABLE)
@@ -78,9 +79,18 @@ IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE = (IS_FLASHINFER_AVAILABLE
 
 
 # Used to WAR an issue in torch.bmm that it would break the graph when the out is not contiguous.
-@torch.library.custom_op("trtllm::bmm_out", mutates_args=("out", ))
+# disable_grad because torch.bmm rejects out= when grad mode is on and an input requires grad.
+@fast_custom_op("trtllm::bmm_out",
+                mutates_args=("out", ),
+                device_types=None,
+                disable_grad=True)
 def bmm_out(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
     torch.bmm(a, b, out=out)
+
+
+@bmm_out.register_fake
+def _(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    return None
 
 
 class MoERunner(TunableRunner):
@@ -231,7 +241,7 @@ class MoERunner(TunableRunner):
         )
 
 
-@torch.library.custom_op("trtllm::fused_moe", mutates_args=())
+@fast_custom_op("trtllm::fused_moe", mutates_args=(), device_types=None)
 def fused_moe(
     input: torch.Tensor,
     token_selected_experts: torch.Tensor,
@@ -363,6 +373,11 @@ def fused_moe(
         raise RuntimeError(
             "MoE LoRA is not supported in min-latency mode. Disable min_latency_mode or pass no LoRA tensors."
         )
+    if min_latency_mode and out_tensor is not None:
+        # The min-latency path returns its outputs, so writing them into
+        # out_tensor would make the op return an alias of an input.
+        raise RuntimeError(
+            "fused_moe: out_tensor is not supported with min_latency_mode.")
     if (fc1_lora_ranks is not None) and (fc1_slot_lora_ranks is not None):
         raise RuntimeError(
             "MoE LoRA: per-request and slot-indexed input schemas are mutually exclusive. "
@@ -407,10 +422,10 @@ def fused_moe(
         raise
 
     # When out_tensor is provided, the result is written in-place to out_tensor.
-    # Return empty list to avoid aliasing constraint violation in PyTorch 2.9.1+
-    # (custom op output cannot be the same tensor as input).
+    # The schema declares no output that aliases an input, so return an empty
+    # list rather than out_tensor itself.
     # Callers should use out_tensor directly when they provide it.
-    if out_tensor is not None and not min_latency_mode:
+    if out_tensor is not None:
         return []
 
     return output if min_latency_mode else [output]
@@ -470,6 +485,11 @@ def _(input: torch.Tensor,
       gated_slot_lora_weight_ptrs: Optional[torch.Tensor] = None,
       token_to_slot: Optional[torch.Tensor] = None,
       swiglu_clamp_after_silu: bool = False):
+    if out_tensor is not None:
+        if min_latency_mode:
+            raise RuntimeError(
+                "fused_moe: out_tensor is not supported with min_latency_mode.")
+        return []
     seq_len = input.shape[0]
     if use_int8_woq_per_channel:
         # Note: The weight shape for INT8 weight only quantization is different, i.e.,
@@ -549,7 +569,7 @@ class FP8RowwiseGemmRunner(TunableRunner):
         )
 
 
-@torch.library.custom_op("trtllm::fp8_rowwise_gemm", mutates_args=())
+@fast_custom_op("trtllm::fp8_rowwise_gemm", mutates_args=(), device_types=None)
 def fp8_rowwise_gemm(
     act: torch.Tensor,
     weight: torch.Tensor,
@@ -676,6 +696,12 @@ class MXFP8GemmRunner(TunableRunner):
                           profile: OptimizationProfile, **kwargs) -> List[int]:
         """Return the generic fallback followed by every compiled tactic."""
         return [-1, *range(self.mxfp8_gemm_runner.get_num_configs())]
+
+    def tactic_name(self, tactic: int) -> Optional[str]:
+        """The CUTLASS config of a native tactic; "fallback" for -1."""
+        if tactic == -1:
+            return "fallback"
+        return self.mxfp8_gemm_runner.get_config_name(int(tactic))
 
     @classmethod
     def sync_all_tactic_caches(cls, tuner: AutoTuner) -> None:
@@ -880,7 +906,8 @@ class FlashInferMXFP8GemmRunner(TunableRunner):
 
 
 def _choose_mxfp8_tactic(custom_op: str,
-                         runner: TunableRunner,
+                         runner: Union[MXFP8GemmUnifiedRunner,
+                                       MXFP8QuantizeRunner],
                          inputs: List[torch.Tensor],
                          tune: Optional[bool] = None):
     """Pick this token bucket's tactic; ``tune`` profiles on a cache miss (None: inside
@@ -888,7 +915,8 @@ def _choose_mxfp8_tactic(custom_op: str,
     if tune is None:
         from ..modules.linear import _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE
         tune = _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.get()
-    with autotune(tune_mode=tune, skip_dynamic_tuning_buckets=True):
+    # One tuning context per call of the op: its start and end log at debug level.
+    with autotune(tune_mode=tune, skip_dynamic_tuning_buckets=True, quiet=True):
         _, tactic = AutoTuner.get().choose_one(custom_op, [runner],
                                                runner.tuning_config, inputs)
     return tactic
@@ -1971,7 +1999,9 @@ def _(
     return (fake_out, fake_dq_sfs_c)
 
 
-@torch.library.custom_op("trtllm::w4a8_mxfp4_fp8_gemm", mutates_args=())
+@fast_custom_op("trtllm::w4a8_mxfp4_fp8_gemm",
+                mutates_args=(),
+                device_types=None)
 def w4a8_mxfp4_fp8_gemm(
         act_fp8: torch.Tensor,
         weight: torch.Tensor,
@@ -2064,7 +2094,9 @@ class WeightOnlyQuantGemmRunner(TunableRunner):
         )
 
 
-@torch.library.custom_op("trtllm::weight_only_quant_gemm", mutates_args=())
+@fast_custom_op("trtllm::weight_only_quant_gemm",
+                mutates_args=(),
+                device_types=None)
 def weight_only_quant_gemm(
         activation: torch.Tensor,
         weight: torch.Tensor,
@@ -2163,8 +2195,9 @@ class FinegrainedMixedDtypeGemm(TunableRunner):
             kwargs["bias"], kwargs["zeros"], alpha)
 
 
-@torch.library.custom_op("trtllm::finegrained_mixed_dtype_gemm",
-                         mutates_args=())
+@fast_custom_op("trtllm::finegrained_mixed_dtype_gemm",
+                mutates_args=(),
+                device_types=None)
 def finegrained_mixed_dtype_gemm(
         input: torch.Tensor,
         weight: torch.Tensor,
@@ -2305,15 +2338,16 @@ class fp8SwapABGemmRunner(TunableRunner):
     # and inference falls back to a slower uncompiled path.
     # `exclude_from_cache=True` keeps the in-process cache working but
     # ensures the tuning (and the JIT warmup it triggers) repeats on
-    # every process startup. `share_jit_builds=True` lets the ranks split
-    # those builds, instead of each running them on its thread pool, when
-    # they share JIT builds (TLLM_JIT_SHARE_DIR).
+    # every process startup. `build_strategy=BuildStrategy.SHARED` lets the
+    # ranks split those builds, instead of each running them on its thread
+    # pool, when they share JIT builds (TLLM_JIT_SHARE_DIR, or by default the
+    # launch's directory on each node).
     tuning_config = TuningConfig(
         dynamic_tensor_specs=(DynamicTensorSpec(
             0, 0, deep_gemm_jit_warmup_buckets), ),
         exclude_from_cache=True,
         parallel_jit_warmup=_DEEP_GEMM_JIT_WARMUP_THREADS,
-        share_jit_builds=True,
+        build_strategy=BuildStrategy.SHARED,
     )
 
     def __init__(self, output_dtype: torch.dtype, disable_ue8m0_cast: bool,
@@ -2369,7 +2403,7 @@ class Fp8PrequantizedSwapABGemmRunner(TunableRunner):
             1, 0, lambda input_shapes: input_shapes[0][0]), ),
         exclude_from_cache=True,
         parallel_jit_warmup=_DEEP_GEMM_JIT_WARMUP_THREADS,
-        share_jit_builds=True,
+        build_strategy=BuildStrategy.SHARED,
     )
 
     def __init__(self, output_dtype: torch.dtype,
@@ -2459,7 +2493,10 @@ def _(
                                 dtype=output_dtype)
 
 
-@torch.library.custom_op("trtllm::fp8_swap_ab_gemm", mutates_args=())
+@fast_custom_op("trtllm::fp8_swap_ab_gemm",
+                mutates_args=(),
+                device_types=None,
+                disable_grad=True)
 def fp8_swap_ab_gemm(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -2880,7 +2917,7 @@ def _(a, b, a_scale, b_scale, tune_max_num_tokens=4096):
     return a.new_empty((m, n), dtype=torch.bfloat16)
 
 
-@torch.library.custom_op("trtllm::silu_and_mul", mutates_args=())
+@fast_custom_op("trtllm::silu_and_mul", mutates_args=(), device_types=None)
 def silu_and_mul(x: torch.Tensor,
                  scale: Optional[torch.Tensor] = None,
                  dtype: Optional[torch.dtype] = None,
@@ -3305,6 +3342,14 @@ def _(inputs: List[torch.Tensor]) -> None:
 @torch.library.register_fake("trtllm::end_nccl_window_tensor_scope")
 def _(inputs: List[torch.Tensor], outputs: List[torch.Tensor],
       failed: bool) -> None:
+    return None
+
+
+@torch.library.register_fake("trtllm::release_nccl_window_tensor_scope_leases")
+def _fake_release_nccl_window_tensor_scope_leases(
+    inputs: List[torch.Tensor],
+    outputs: List[torch.Tensor],
+) -> None:
     return None
 
 
@@ -3917,12 +3962,30 @@ def _(
 class Fp8PerTokenQuantTactic(enum.IntEnum):
     """FP8 per-token quantization backend selection."""
 
-    TRTLLM = -1
+    TRTLLM = 0
     VECTORIZED = 1
+    WARP_PDL = 2
+
+
+# Saved tactic IDs are only valid for these ordered definitions.
+_FP8_QUANT_TACTIC_SET = tuple((t.name, int(t)) for t in Fp8PerTokenQuantTactic)
+
+
+def _fp8_warp_quant_eligible(x: torch.Tensor) -> bool:
+    """Whether the tuner offers WARP_PDL for ``x``.
+
+    The warp kernel reads whole 16-byte vectors; on any other width the launcher
+    runs the vectorized kernel instead. With one warp per row and 8 rows per CTA,
+    WARP_PDL is offered only from 16 rows (2 CTAs) per SM. The launcher also falls
+    back on an unaligned pointer, which the tuner cannot see.
+    """
+    rows = x.numel() // x.shape[-1]
+    sm_count = torch.cuda.get_device_properties(x.device).multi_processor_count
+    return x.shape[-1] % (16 // x.element_size()) == 0 and rows >= 16 * sm_count
 
 
 class Fp8PerTokenQuantRunner(TunableRunner):
-    """Profiles TRT-LLM vs vectorized FP8 per-token activation quantization kernels."""
+    """Profiles the TRTLLM, VECTORIZED and WARP_PDL FP8 per-token quantization kernels."""
 
     tuning_config = TuningConfig(
         dynamic_tensor_specs=(DynamicTensorSpec(0, 0, ()), ),
@@ -3930,7 +3993,8 @@ class Fp8PerTokenQuantRunner(TunableRunner):
     )
 
     def unique_id(self):
-        return ()
+        # Saved tactic IDs are only valid for this tactic set.
+        return (_FP8_QUANT_TACTIC_SET, )
 
     def get_valid_tactics(
         self,
@@ -3938,41 +4002,50 @@ class Fp8PerTokenQuantRunner(TunableRunner):
         profile: OptimizationProfile,
         **kwargs,
     ) -> List[int]:
-        return [
+        tactics = [
             Fp8PerTokenQuantTactic.TRTLLM, Fp8PerTokenQuantTactic.VECTORIZED
         ]
+        if _fp8_warp_quant_eligible(inputs[0]):
+            tactics.append(Fp8PerTokenQuantTactic.WARP_PDL)
+        return tactics
 
     def forward(
         self,
         inputs: List[torch.Tensor],
-        tactic: int = Fp8PerTokenQuantTactic.TRTLLM,
+        tactic: int = -1,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         x = inputs[0]
-        if tactic == Fp8PerTokenQuantTactic.VECTORIZED:
-            qx, scale = torch.ops.tensorrt_llm.vectorized_per_token_fp8_quant(x)
-        else:
+        if tactic == Fp8PerTokenQuantTactic.WARP_PDL:
+            qx, scale = torch.ops.tensorrt_llm.warp_per_token_fp8_quant(x)
+        elif tactic == Fp8PerTokenQuantTactic.TRTLLM:
             qx, scale = torch.ops.tensorrt_llm.quantize_e4m3_activation(x)
+        else:  # VECTORIZED, or -1: no profile for this token count
+            qx, scale = torch.ops.tensorrt_llm.vectorized_per_token_fp8_quant(x)
         return qx, scale.float()
 
 
 @fast_custom_op("trtllm::tunable_fp8_per_token_quant", mutates_args=())
 def tunable_fp8_per_token_quant(x: torch.Tensor) -> List[torch.Tensor]:
-    """FP8 per-token quantization with autotuning between TRT-LLM and vectorized kernels.
+    """FP8 per-token quantization autotuned across TRTLLM, VECTORIZED and WARP_PDL.
 
-    During warmup, the AutoTuner profiles both backends and caches the fastest
-    one per input shape. Subsequent calls use the cached selection.
+    A token count the warmup did not profile runs VECTORIZED (the AutoTuner's -1).
+    TRTLLM_FP8_QUANT_TACTIC=trtllm|vectorized|warp_pdl forces a tactic (any other
+    value raises ValueError); TRTLLM_ENABLE_PDL=0 disables PDL for the warp kernel.
 
     Returns:
         [qx, scale] — fp8_e4m3fn tensor + float32 per-token scales [..., 1]
     """
     runner = Fp8PerTokenQuantRunner()
 
-    # TRTLLM_FP8_QUANT_TACTIC=trtllm|vectorized forces a specific kernel.
-    forced = os.environ.get("TRTLLM_FP8_QUANT_TACTIC", "").lower()
-    if forced == "trtllm":
-        best_tactic = Fp8PerTokenQuantTactic.TRTLLM
-    elif forced == "vectorized":
-        best_tactic = Fp8PerTokenQuantTactic.VECTORIZED
+    forced = os.environ.get("TRTLLM_FP8_QUANT_TACTIC", "")
+    if forced:
+        try:
+            best_tactic = Fp8PerTokenQuantTactic[forced.upper()]
+        except KeyError:
+            accepted = ", ".join(t.name.lower() for t in Fp8PerTokenQuantTactic)
+            raise ValueError(
+                f"TRTLLM_FP8_QUANT_TACTIC={forced!r} is not a tactic; use one of "
+                f"{accepted}, or leave it unset to autotune") from None
     else:
         tuner = AutoTuner.get()
         _, best_tactic = tuner.choose_one(

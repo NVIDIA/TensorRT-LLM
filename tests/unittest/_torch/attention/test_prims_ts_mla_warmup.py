@@ -189,12 +189,12 @@ def planners(
         monkeypatch.setitem(sys.modules, name, module)
     package = sys.modules["tensorrt_llm._torch.attention.backends.prims_ts"]
     package.__path__ = [str(_FMHA.parent / "prims_ts")]
-    context_api = importlib.import_module(f"{package.__name__}.context")
-    decode_api = importlib.import_module(f"{package.__name__}.mla_decode")
-    context = ModuleType(context_api.__name__)
+    context_api = importlib.import_module(f"{package.__name__}.variants.context")
+    decode_api = importlib.import_module(f"{package.__name__}.variants.mla_decode")
+    context = ModuleType(f"{package.__name__}.context")
     context.plan = create_autospec(context_api.BatchPrefillTSWrapper().plan)
     context.BatchPrefillTSWrapper = Mock(side_effect=lambda: SimpleNamespace(plan=context.plan))
-    decode = ModuleType(decode_api.__name__)
+    decode = ModuleType(f"{package.__name__}.mla_decode")
     decode.plan = create_autospec(decode_api.BatchMLADecodePagedTSWrapper().plan)
     decode.BatchMLADecodePagedTSWrapper = Mock(
         side_effect=lambda: SimpleNamespace(plan=decode.plan)
@@ -389,6 +389,7 @@ def test_decode_all_batches_modes_and_devices_share_maximum_workspace(
     assert len(planners.allocations) == 2
     expected_sizes = {torch.device("cuda:0"): 127 * 6 + 1024, torch.device("cuda:1"): 127 * 6}
     workspaces = {}
+    call = workspace = None
     for call in calls:
         device, workspace = call.kwargs["device"], call.kwargs["workspace_buffer"]
         assert workspace.numel() == expected_sizes[device]

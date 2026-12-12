@@ -16,6 +16,7 @@ from tensorrt_llm._torch.attention.backends.fmha.prims_ts_dsa_sparse_mla import 
 from tensorrt_llm._torch.attention.backends.fmha.prims_ts_sparse_mla import (
     get_prims_ts_toolchain_unsupported_reason,
 )
+from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen import TrtllmGenFmha
 from tensorrt_llm._torch.attention.backends.interface import AttentionInputType, RopeParams
 from tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager import (
     NVFP4_MLA_KV_CACHE_LAYOUT_ENV,
@@ -80,9 +81,16 @@ def test_layer_skips_the_gather_only_when_the_library_serves():
     assert not prims_ts_reads_nvfp4_mla_records(_metadata(), _Layer(lists_library=False))
     assert not prims_ts_reads_nvfp4_mla_records(_metadata(helix_offsets=torch.zeros(1)), _Layer())
 
-    # The library's request check and the gather skip share the metadata conditions.
     layer = _Layer()
     library = PrimsTSDsaSparseMlaFmha(layer)
+    trtllm_gen = TrtllmGenFmha.__new__(TrtllmGenFmha)
+    # +trtllm_gen prioritizes native MLA while keeping PrimTS in the candidate list.
+    layer._fmha_manager = SimpleNamespace(fmha_libs=[trtllm_gen, library])
+    assert not prims_ts_reads_nvfp4_mla_records(_metadata(), layer)
+    layer._fmha_manager = SimpleNamespace(fmha_libs=[object(), library, trtllm_gen])
+    assert prims_ts_reads_nvfp4_mla_records(_metadata(), layer)
+
+    # The library's request check and the gather skip share the metadata conditions.
     q = SimpleNamespace(device=SimpleNamespace(type="cuda"), ndim=2)
     fwd = SimpleNamespace()
     for metadata, expected in (
@@ -362,6 +370,21 @@ def test_prims_ts_matches_the_gather(written_records, monkeypatch):
     library.__init__(layer)
     assert library._is_supported(fused_q, None, None, metadata, forward_args)
     library.forward(fused_q, None, None, metadata, forward_args)
+    # A failed optional scan must still allow this row count to execute.
+    with monkeypatch.context() as failure:
+        from unittest.mock import Mock
+
+        scan = Mock(side_effect=RuntimeError("an unrelated specialization failed"))
+        failure.setattr(prims_ts_dsa_sparse_mla, "_plan_kernel_variants", scan)
+        failure.setattr(prims_ts_dsa_sparse_mla, "_ATTEMPTED_WARM_PROFILES", set())
+        failure.setenv("TLLM_PRIMTS_WARM_STRICT", "1")
+        with pytest.raises(RuntimeError, match="unrelated specialization"):
+            library.forward(fused_q, None, None, metadata, forward_args)
+        failure.setenv("TLLM_PRIMTS_WARM_STRICT", "0")
+        output.fill_(torch.nan)
+        library.forward(fused_q, None, None, metadata, forward_args)
+        library._warm_kernel_variants(metadata=metadata, device=query.device, topk=topk)
+        assert scan.call_count == 2  # One strict and one non-strict attempt.
     torch.cuda.synchronize()
 
     keys = _gather(written_records, indices).float()

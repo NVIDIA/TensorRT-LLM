@@ -32,6 +32,67 @@ TRTLLM_NAMESPACE_BEGIN
 namespace kernels
 {
 
+__global__ static void quantizedKernel(char4* dst, float4 const* src, int64_t const sizeDiv4, float const* scalePtr)
+{
+    for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < sizeDiv4; idx += blockDim.x * gridDim.x)
+    {
+        float const scale = __ldg(scalePtr);
+        char4 tmp;
+        float4 const floatTmp = __ldg(src + idx);
+        tmp.x = cuda_cast<int8_t>(floatTmp.x * scale);
+        tmp.y = cuda_cast<int8_t>(floatTmp.y * scale);
+        tmp.z = cuda_cast<int8_t>(floatTmp.z * scale);
+        tmp.w = cuda_cast<int8_t>(floatTmp.w * scale);
+        dst[idx] = tmp;
+    }
+}
+
+__global__ static void quantizedKernel(char4* dst, half2 const* src, int64_t const sizeDiv4, float const* scalePtr)
+{
+    for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < sizeDiv4; idx += blockDim.x * gridDim.x)
+    {
+        float const scale = __ldg(scalePtr);
+        char4 tmp;
+        int srcId = idx << 1;
+
+        uint2 const h2 = __ldg(reinterpret_cast<uint2 const*>(src + srcId));
+
+        half2 const half2Tmp = reinterpret_cast<half2 const&>(h2.x);
+        half2 const half2Tmp2 = reinterpret_cast<half2 const&>(h2.y);
+
+        tmp.x = cuda_cast<int8_t>(cuda_cast<float>(half2Tmp.x) * scale);
+        tmp.y = cuda_cast<int8_t>(cuda_cast<float>(half2Tmp.y) * scale);
+        tmp.z = cuda_cast<int8_t>(cuda_cast<float>(half2Tmp2.x) * scale);
+        tmp.w = cuda_cast<int8_t>(cuda_cast<float>(half2Tmp2.y) * scale);
+        dst[idx] = tmp;
+    }
+}
+
+#ifdef ENABLE_BF16
+__global__ static void quantizedKernel(
+    char4* dst, __nv_bfloat162 const* src, int64_t const sizeDiv4, float const* scalePtr)
+{
+    for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < sizeDiv4; idx += blockDim.x * gridDim.x)
+    {
+        float const scale = __ldg(scalePtr);
+        char4 tmp;
+        int srcId = idx << 1;
+
+        uint2 const h2 = __ldg(reinterpret_cast<uint2 const*>(src + srcId));
+
+        __nv_bfloat162 const bfloat162Tmp = reinterpret_cast<__nv_bfloat162 const&>(h2.x);
+        __nv_bfloat162 const bfloat162Tmp2 = reinterpret_cast<__nv_bfloat162 const&>(h2.y);
+
+        tmp.x = cuda_cast<int8_t>(cuda_cast<float>(bfloat162Tmp.x) * scale);
+        tmp.y = cuda_cast<int8_t>(cuda_cast<float>(bfloat162Tmp.y) * scale);
+        tmp.z = cuda_cast<int8_t>(cuda_cast<float>(bfloat162Tmp2.x) * scale);
+        tmp.w = cuda_cast<int8_t>(cuda_cast<float>(bfloat162Tmp2.y) * scale);
+
+        dst[idx] = tmp;
+    }
+}
+#endif
+
 template <typename T>
 void invokeQuantization(
     int8_t* dst, T const* src, int64_t const size, float const* scalePtr, cudaStream_t stream, int maxGridSize)
@@ -214,6 +275,27 @@ void invokeMxFP8Quantization(int b, int m, int n, int padded_n, T const* input, 
     // thread, 8 rows in flight); bitwise the same output.
     if constexpr (SF_VEC_SIZE == 32 && SF_OUTPUT_VEC_SIZE == 32)
     {
+        // SM107: wide swizzled inputs run quantize_mxfp8_tile128x4 (128-row x 4-SF-column tiles whose SFs are written
+        // as full 128 B lines) and inputs from 4096 rows quantize_mxfp8_x16 (16 elements per thread); each is bitwise
+        // the 8-element path's output. Kill switches: TRTLLM_DISABLE_MXFP8_QUANT_TILE128X4=1 and
+        // TRTLLM_DISABLE_MXFP8_QUANT_16ELT=1.
+        bool const isSm107 = tensorrt_llm::common::getSMVersion() == 107;
+        static bool const disableTile = tensorrt_llm::common::getBoolEnv("TRTLLM_DISABLE_MXFP8_QUANT_TILE128X4");
+        int64_t const rowBytes = static_cast<int64_t>(n) * sizeof(T);
+        int64_t const totalBytes = rowBytes * m;
+        bool const wideEnough
+            = rowBytes >= (8 << 10) ? totalBytes >= (16 << 20) : rowBytes >= (4 << 10) && totalBytes >= (64 << 20);
+        if (!disableTile && isSm107 && layout == QuantizationSFLayout::SWIZZLED && b == 1 && n == padded_n
+            && n % 32 == 0 && m >= 1024 && n >= 2048 && wideEnough && reinterpret_cast<uintptr_t>(SFOuput) % 16 == 0)
+        {
+            int const numTiles = (PadUpFn(m, 128) / 128) * (PadUpFn(n / 32, 4) / 4);
+            tensorrt_llm::common::launchWithPdlWhenEnabled("quantize_mxfp8_tile128x4", quantize_mxfp8_tile128x4<T>,
+                dim3(std::min(numTiles, multiProcessorCount * MXFP8_TILE128X4_BLOCKS_PER_SM)),
+                dim3(MXFP8_TILE128X4_THREADS), 0, stream, m, n, input, reinterpret_cast<uint32_t*>(output),
+                reinterpret_cast<uint32_t*>(SFOuput));
+            return;
+        }
+
         int const colThreads = n / CVT_ELTS_PER_THREAD;
         if (kMxfp8QuantSm107Rows && tensorrt_llm::common::getSMVersion() == 107 && b == 1 && n == padded_n
             && layout == QuantizationSFLayout::SWIZZLED && n % 128 == 0 && colThreads <= 1024 && colThreads % 32 == 0)
@@ -233,6 +315,19 @@ void invokeMxFP8Quantization(int b, int m, int n, int padded_n, T const* input, 
             config.attrs = attrs;
             TLLM_CUDA_CHECK(cudaLaunchKernelEx(&config, quantize_mxfp8_rows<T, kRows>, m, n, input,
                 reinterpret_cast<uint64_t*>(output), reinterpret_cast<uint32_t*>(SFOuput)));
+            return;
+        }
+
+        constexpr int64_t kMinRowsFor16Elt = 4096;
+        static bool const disable16Elt = tensorrt_llm::common::getBoolEnv("TRTLLM_DISABLE_MXFP8_QUANT_16ELT");
+        if (!disable16Elt && isSm107 && static_cast<int64_t>(b) * m >= kMinRowsFor16Elt
+            && n % CVT_FP16_TO_MXFP8_X16_ELTS_PER_THREAD == 0 && padded_n % CVT_FP16_TO_MXFP8_X16_ELTS_PER_THREAD == 0)
+        {
+            int const numBlocksForM = layout == QuantizationSFLayout::SWIZZLED ? PadUpFn(m, 128) : m;
+            tensorrt_llm::common::launchWithPdlWhenEnabled("quantize_mxfp8_x16", quantize_mxfp8_x16<T>,
+                dim3(std::min(numBlocksForM, multiProcessorCount * MXFP8_X16_BLOCKS_PER_SM)), dim3(MXFP8_X16_THREADS),
+                0, stream, b, m, n, padded_n, input, reinterpret_cast<uint32_t*>(output),
+                reinterpret_cast<uint32_t*>(SFOuput), layout);
             return;
         }
     }

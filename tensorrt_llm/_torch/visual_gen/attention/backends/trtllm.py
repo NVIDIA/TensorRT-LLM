@@ -25,11 +25,18 @@ from typing import TYPE_CHECKING, Optional, Union
 
 import torch
 
-from tensorrt_llm._utils import torch_dtype_to_binding
+from tensorrt_llm._utils import get_sm_version, torch_dtype_to_binding
 from tensorrt_llm.bindings.internal import thop
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
-from tensorrt_llm.visual_gen.args import QuantAttentionConfig
+from tensorrt_llm.visual_gen.args import (
+    BaseQuantAttentionConfig,
+    QuantAttentionConfig,
+    SageQuantAttentionConfig,
+    VCQuantAttentionConfig,
+)
+
+from .dense_fp8 import DenseFp8Attention, dense_fp8_serves
 
 if TYPE_CHECKING:
     from ....attention.backends.prims_ts.vc_attention.quantization import (
@@ -57,11 +64,11 @@ def vc_smooth_phase(denoise_step: Optional[tuple[int, int]]) -> Optional[int]:
 
     ``VCAttentionPreprocessor.prepare`` chooses its path from the step alone,
     so a graph captured at one step is only valid for steps on the same path.
-    2 regroups the value tokens and demeans V, 1 keeps the last grouping and
-    demeans V, 0 runs the plain per-channel E4M3 V after the window. ``None``
-    means no denoising step is active; CUDA Graph runners omit their phase key
-    part in that case. The schedule constants are the defaults the layer-owned
-    preprocessor runs with.
+    3 starts the generation cold at step 0, 2 regroups from the current
+    centroids, 1 keeps the grouping and demeans V, 0 runs the plain per-channel
+    E4M3 V after the window. ``None`` means no denoising step is active; CUDA
+    Graph runners omit their phase key part in that case. The schedule
+    constants are the defaults the layer-owned preprocessor runs with.
     """
     if denoise_step is None:
         return None
@@ -73,27 +80,14 @@ def vc_smooth_phase(denoise_step: Optional[tuple[int, int]]) -> Optional[int]:
     step, num_steps = denoise_step
     if step >= math.ceil(VC_SMOOTH_STEP_FRACTION * num_steps):
         return 0
-    return 2 if step == 0 or step % VC_PERM_REFRESH_EVERY == 0 else 1
+    if step == 0:
+        return 3
+    return 2 if step % VC_PERM_REFRESH_EVERY == 0 else 1
 
 
-def vc_denoise_step_for_phase(phase: int) -> tuple[int, int]:
-    """Return a representative denoising step of the schedule in ``phase``.
-
-    Under CUDA graph capture the real step must not change what the graph
-    records, so the host resolved phase selects one step of that phase on a
-    schedule whose window holds exactly one refresh period.
-    """
-    from ....attention.backends.prims_ts.vc_attention.quantization import (
-        VC_PERM_REFRESH_EVERY,
-        VC_SMOOTH_STEP_FRACTION,
-    )
-
-    num_steps = math.ceil(VC_PERM_REFRESH_EVERY / VC_SMOOTH_STEP_FRACTION)
-    if phase == 2:
-        return 0, num_steps
-    if phase == 1:
-        return 1, num_steps
-    return num_steps - 1, num_steps
+# The preprocessor path each phase replays. The captured graph then records
+# no step bookkeeping and the cold start no random draw.
+VC_PHASE_MODES = {3: "cold", 2: "warm", 1: "keep", 0: "plain"}
 
 
 def prepare_vc_operands(
@@ -105,13 +99,20 @@ def prepare_vc_operands(
     repair_budget: float,
     preprocessor: Optional["VCAttentionPreprocessor"],
     denoise_step: Optional[tuple[int, int]],
+    grouped_tokens: Optional[tuple[int, int]] = None,
+    mode: Optional[str] = None,
 ) -> "VCAttentionOperands":
     """Quantize ``[B, S, H, D]`` bf16 Q, K and V for one VC-Attention forward.
 
     With a repair budget the highest-residual tokens are appended as V repair
     rows. Otherwise the layer-owned ``preprocessor`` groups the value tokens
     and splits V into tile means and E4M3 residuals on the V-Smooth schedule
-    given by ``denoise_step``. Under QK8 ``q`` is rotated and quantized too.
+    given by ``denoise_step``. ``grouped_tokens`` is the ``(start, stop)`` token
+    range the grouping covers. In a joint sequence the range holds the video
+    tokens. The other tokens follow in input order. ``None`` groups the whole
+    sequence. ``mode`` names the preprocessor path (``cold``, ``warm``, ``keep``
+    or ``plain``) in place of the step, as the CUDA graph runner's phase does.
+    Under QK8 ``q`` is rotated and quantized too.
     """
     from ....attention.backends.prims_ts.vc_attention.quantization import vc_quantize_repair
 
@@ -120,7 +121,16 @@ def prepare_vc_operands(
         return vc_quantize_repair(k, v, budget=repair_budget, q=vc_q)
     if preprocessor is None:
         raise ValueError("the tile-mean VC-Attention recipe needs a preprocessor")
-    return preprocessor.prepare(k, v, q=vc_q, denoise_step=denoise_step)
+    qk_kwargs = {"qk_dtype": torch.float8_e4m3fn} if qk_fp8 else {}
+    return preprocessor.prepare(
+        k,
+        v,
+        q=vc_q,
+        denoise_step=denoise_step,
+        grouped_tokens=grouped_tokens,
+        mode=mode,
+        **qk_kwargs,
+    )
 
 
 @functools.lru_cache(maxsize=None)
@@ -374,11 +384,18 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
     - Fused QKV requirement for TRTLLM kernel (used when no quant_attention_config is provided)
     - Metadata creation and preparation
     - No KV cache operation
-    - SageAttention per-block QKV quantization (when a quant_attention_config is provided. requires unfused QKV)
-    - PrimTS per-tensor FP8 recipes (quant_attention_config with zero block sizes, requires unfused QKV)
-    - VC-Attention recipes (quant_attention_config with vc_attention, requires unfused QKV)
+    - SageAttention per-block QKV quantization (a SageQuantAttentionConfig as quant_attention_config,
+      requires unfused QKV)
+    - Per-tensor FP8 recipes (a QuantAttentionConfig as quant_attention_config, requires unfused QKV)
+      on PrimTS, or on the trtllm-gen dense FP8 kernels (``DenseFp8Attention``) on SM107
+    - VC-Attention recipes (a VCQuantAttentionConfig as quant_attention_config, requires unfused QKV)
     - Separate-QKV forwarding for generic block-sparse attention and backends that reject fused QKV
     """
+
+    # Dense FP8 path of the layer; ``__init__`` sets it for per-tensor FP8 layers on SM107.
+    _dense_fp8: Optional[DenseFp8Attention] = None
+    _dense_fp8_prequantized: bool = False
+    _dense_fp8_fp8_output: bool = False
 
     def __init__(
         self,
@@ -390,7 +407,7 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         dtype: Optional[torch.dtype] = None,
         max_batch_size: int = 16,
         max_seq_len: int = 4096,
-        quant_attention_config: Optional[QuantAttentionConfig] = None,
+        quant_attention_config: Optional[BaseQuantAttentionConfig] = None,
         attention_metadata_state: Optional[dict] = None,
         sparse_params: Optional[SparseParams] = None,
     ):
@@ -420,12 +437,34 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         )
 
         self.quant_attention_config = quant_attention_config
+        # Per-tensor FP8 dense self-attention on SM107 runs on the trtllm-gen dense FP8 kernels,
+        # for BF16 Q/K/V (``forward``) and for Q/K/V an FP8 producer quantized (``forward_fp8``).
+        self._dense_fp8 = DenseFp8Attention.create(
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            quant_attention_config,
+            has_sparse_attention=sparse_params is not None,
+            q_scaling=self.q_scaling,
+        )
+        self._dense_fp8_prequantized = (
+            self._dense_fp8 is not None and self._dense_fp8.supports_prequantized()
+        )
+        self._dense_fp8_fp8_output = self._dense_fp8_prequantized and (
+            self._dense_fp8.supports_prequantized(fp8_output=True)
+        )
         # The tile-mean VC-Attention recipe keeps its value grouping between denoising
-        # steps in a preprocessor owned by this layer.
+        # steps in preprocessors owned by this layer. _vc_preprocessor keeps the grouping of
+        # every K/V shape the CUDA graph runner prepared (probe, warmup, capture), as the
+        # captured graphs read those buffers by address; eager calls at those shapes use it
+        # too. Eager calls at other shapes (graphs off, a shape warmup did not cover, a
+        # FLUX.2 edit) use _vc_eager_preprocessor, which keeps the current shape's only.
         self._vc_preprocessor: Optional["VCAttentionPreprocessor"] = None
-        # The K/V shape the eager preprocessor currently holds a grouping for.
+        self._vc_eager_preprocessor: Optional["VCAttentionPreprocessor"] = None
+        # The K/V shapes the runner prepared, and the one the eager preprocessor holds.
+        self._vc_graph_shapes: set[tuple[int, int, int]] = set()
         self._vc_shape: Optional[tuple[int, int, int]] = None
-        if quant_attention_config is not None and quant_attention_config.vc_attention:
+        if isinstance(quant_attention_config, VCQuantAttentionConfig):
             if sparse_params is not None:
                 raise ValueError("VC-Attention does not compose with sparse attention.")
             if not any(fmha.supports_vc_attention for fmha in self._fmha_manager.fmha_libs):
@@ -434,17 +473,24 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
                     "(TLLM_FMHA_LIBS=+prims_ts), which is not enabled or not available on this "
                     "platform."
                 )
-            if not quant_attention_config.vc_repair_budget:
+            if not quant_attention_config.repair_budget:
                 from ....attention.backends.prims_ts.vc_attention.quantization import (
                     VCAttentionPreprocessor,
                 )
 
                 self._vc_preprocessor = VCAttentionPreprocessor()
+                self._vc_eager_preprocessor = VCAttentionPreprocessor()
         elif (
-            quant_attention_config is not None
-            and quant_attention_config.q_block_size == 0
+            isinstance(quant_attention_config, QuantAttentionConfig)
+            and self._dense_fp8 is None
             and not any(fmha.supports_per_tensor_fp8 for fmha in self._fmha_manager.fmha_libs)
         ):
+            if dense_fp8_serves(quant_attention_config, sparse_params is not None):
+                raise RuntimeError(
+                    "No trtllm-gen dense FP8 kernel serves this layer's heads "
+                    f"(num_heads={num_heads}, num_kv_heads={num_kv_heads}, "
+                    f"head_dim={head_dim}) on SM{get_sm_version()}."
+                )
             raise RuntimeError(
                 "The per-tensor FP8 attention recipe needs the PrimTS FMHA library "
                 "(TLLM_FMHA_LIBS=+prims_ts), which is not enabled or not available on this "
@@ -495,43 +541,74 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         seq_len: int,
         kv_seq_len: int,
         timestep: object,
+        grouped_tokens: Optional[tuple[int, int]] = None,
     ) -> "VCAttentionOperands":
         """Prepare the VC-Attention operands of this call from compact Q, K and V.
 
         The denoising step comes from the pipeline through the shared attention
         metadata state, so the V-Smooth window is a fraction of the schedule's
         steps on any scheduler. Under the CUDA graph runner the host resolved
-        phase stands in for the step, which capture must not record, and
-        selects a representative step of that phase.
+        phase names the preprocessor path. Capture must not record the step.
+        Eager calls at a K/V shape the runner prepared name the path by their
+        step's phase too. Eager calls at other shapes keep their grouping in a
+        separate preprocessor.
         """
         del timestep
         quant_cfg = self.quant_attention_config
-        denoise_step = None
-        if self._vc_preprocessor is not None:
+        assert isinstance(quant_cfg, VCQuantAttentionConfig)
+        denoise_step = mode = None
+        preprocessor = self._vc_preprocessor
+        if preprocessor is not None:
+            shape = (batch_size, kv_seq_len, self.num_kv_heads)
             phase = resolved_extra_key("vc_smooth_phase")
             if phase is not None:
-                denoise_step = vc_denoise_step_for_phase(phase)
-            else:
-                denoise_step = self.metadata._metadata_state.get("denoise_step")
-                # Eager runs keep the grouping of the current K/V shape only. Under
-                # the CUDA graph runner every captured shape keeps its grouping, as
-                # the captured graphs read those buffers by address.
-                shape = (batch_size, kv_seq_len, self.num_kv_heads)
-                if self._vc_shape is not None and shape != self._vc_shape:
+                self._vc_graph_shapes.add(shape)
+                if shape == self._vc_shape:
+                    # The runner's preprocessor groups this shape from now on, and eager calls
+                    # at it use that one: drop the eager copy.
                     from ....attention.backends.prims_ts.vc_attention.quantization import (
                         VCAttentionPreprocessor,
                     )
 
-                    self._vc_preprocessor = VCAttentionPreprocessor()
-                self._vc_shape = shape
+                    self._vc_eager_preprocessor = VCAttentionPreprocessor()
+                    self._vc_shape = None
+                mode = VC_PHASE_MODES[phase]
+                # The runner warms a new graph up with eager calls before the
+                # capture. A warm refresh in those calls would advance the
+                # grouping once per call. The warm-up keeps the grouping. The
+                # first run of the graph then equals a replay.
+                if mode == "warm" and not torch.cuda.is_current_stream_capturing():
+                    mode = "keep"
+            else:
+                denoise_step = self.metadata._metadata_state.get("denoise_step")
+                # Eager calls at a shape the runner prepared share its grouping, which the
+                # captured regrouping steps refresh, so they see the grouping graphs off
+                # would. They pass the mode of their step's phase, as the graphs do (a warm
+                # step refreshes, as these are the real calls), so the runner's preprocessor
+                # never sees a step, which would start an extra regroup per request. Other
+                # shapes keep one eager grouping, apart from the runner's.
+                if shape in self._vc_graph_shapes:
+                    mode = VC_PHASE_MODES.get(vc_smooth_phase(denoise_step))
+                    denoise_step = None
+                else:
+                    if self._vc_shape is not None and shape != self._vc_shape:
+                        from ....attention.backends.prims_ts.vc_attention.quantization import (
+                            VCAttentionPreprocessor,
+                        )
+
+                        self._vc_eager_preprocessor = VCAttentionPreprocessor()
+                    self._vc_shape = shape
+                    preprocessor = self._vc_eager_preprocessor
         return prepare_vc_operands(
             q.view(batch_size, seq_len, self.num_heads, self.head_dim),
             k.view(batch_size, kv_seq_len, self.num_kv_heads, self.head_dim),
             v.view(batch_size, kv_seq_len, self.num_kv_heads, self.head_dim),
             qk_fp8=quant_cfg.qk_dtype == "fp8",
-            repair_budget=quant_cfg.vc_repair_budget,
-            preprocessor=self._vc_preprocessor,
+            repair_budget=quant_cfg.repair_budget,
+            preprocessor=preprocessor,
             denoise_step=denoise_step,
+            grouped_tokens=grouped_tokens,
+            mode=mode,
         )
 
     def should_use_sparse(self, sparse_attn_phase: Optional[int]) -> bool:
@@ -638,6 +715,7 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         key_padding_mask: Optional[torch.Tensor] = None,
         discard_padded_queries: bool = False,
         valid_seq_len: Optional[int] = None,
+        grouped_tokens: Optional[tuple[int, int]] = None,
         **kwargs,
     ) -> torch.Tensor:
         """
@@ -683,6 +761,10 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
                 for every batch row, in the global sequence after Ulysses exchange.
                 Required when opting into padding. The caller must validate
                 trailing padding; arbitrary masks and unequal lengths are unsupported.
+            grouped_tokens: Under VC-Attention, the ``(start, stop)`` token range the
+                value grouping covers. In a joint sequence the range holds the video
+                tokens. The text or audio tokens follow them in input order. ``None``
+                groups the whole sequence.
             **kwargs: Additional backend-specific arguments.
 
         Returns:
@@ -723,29 +805,42 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
             raise ValueError("This TRTLLM attention call requires separate q, k, and v tensors.")
 
         kv_seq_len = seq_len_kv if seq_len_kv is not None else seq_len
+        if (
+            self._dense_fp8 is not None
+            and attention_mask == PredefinedAttentionMask.FULL
+            and kv_seq_len == seq_len
+            and sparse_backend_args is None
+            and q.dtype == torch.bfloat16
+        ):
+            q, k, v = self._compact_qkv(q, k, v, batch_size, seq_len, kv_seq_len)
+            output = self._dense_fp8.run(q, k, v, batch_size, seq_len)
+            return output.view(batch_size, seq_len, -1)
         prepared_metadata = self._prepare_metadata(batch_size, seq_len)
         quantization_kwargs = {}
         if use_separate_qkv:
             q, k, v = self._compact_qkv(q, k, v, batch_size, seq_len, kv_seq_len)
             quant_cfg = self.quant_attention_config
-            if quant_cfg is not None and quant_cfg.vc_attention:
+            if isinstance(quant_cfg, VCQuantAttentionConfig):
                 quantization_kwargs = {
                     "vc_attention": True,
                     "vc_operands": self._vc_operands(
-                        q, k, v, batch_size, seq_len, kv_seq_len, timestep
+                        q, k, v, batch_size, seq_len, kv_seq_len, timestep, grouped_tokens
                     ),
                 }
-            elif quant_cfg is not None:
+            elif isinstance(quant_cfg, SageQuantAttentionConfig):
                 quantization_kwargs = {
                     "sage_attn_num_elts_per_blk_q": quant_cfg.q_block_size,
                     "sage_attn_num_elts_per_blk_k": quant_cfg.k_block_size,
-                    "sage_attn_num_elts_per_blk_v": quant_cfg.v_block_size,
+                    "sage_attn_num_elts_per_blk_v": 1,
                     "sage_attn_qk_int8": quant_cfg.qk_dtype == "int8",
                     "sage_attn_smooth_k": quant_cfg.smooth_k,
                     "sage_attn_smooth_v": quant_cfg.smooth_v,
-                    "qk_fp8_per_tensor": quant_cfg.q_block_size == 0
-                    and quant_cfg.qk_dtype == "fp8",
-                    "v_fp8_per_tensor": quant_cfg.v_block_size == 0 and quant_cfg.v_dtype == "fp8",
+                }
+            elif quant_cfg is not None:
+                # The per-tensor PrimTS recipes: bf16 or fp8 Q/K with per-tensor fp8 V.
+                quantization_kwargs = {
+                    "qk_fp8_per_tensor": quant_cfg.qk_dtype == "fp8",
+                    "v_fp8_per_tensor": True,
                 }
         else:
             if k is None and v is None:
@@ -865,6 +960,34 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         full[num_tokens:].zero_()
         return full
 
+    def accepts_fp8_qkv(self, fp8_output: bool = False) -> bool:
+        """Whether the dense FP8 kernels take prequantized Q/K/V (and write e4m3 output)."""
+        return self._dense_fp8_fp8_output if fp8_output else self._dense_fp8_prequantized
+
+    def forward_fp8(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        v_descale: torch.Tensor,
+        batch_size: int,
+        seq_len: int,
+        out_scale: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """[B, S, H, D] e4m3 Q/K/V to [B, S, H, D] BF16, or e4m3 when ``out_scale`` is given."""
+        tokens = batch_size * seq_len
+        flat = (tokens, self.num_heads, self.head_dim)
+        out = self._dense_fp8.run_prequantized(
+            q.reshape(flat),
+            k.reshape(flat),
+            v.reshape(flat),
+            v_descale,
+            batch_size,
+            seq_len,
+            out_scale,
+        )
+        return out.view(batch_size, seq_len, self.num_heads, self.head_dim)
+
     @property
     def preferred_layout(self) -> AttentionTensorLayout:
         """Return the preferred tensor layout for this backend."""
@@ -873,6 +996,12 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
     def support_fused_qkv(self) -> bool:
         """Standard path fuses QKV; SageAttention path does not."""
         return self.quant_attention_config is None
+
+    @classmethod
+    def support_valid_seq_len(cls) -> bool:
+        """Dense unquantized self-attention with ``discard_padded_queries`` takes the valid
+        prefix; ``key_padding_mask`` is ignored."""
+        return True
 
     def support_kv_cache(self) -> bool:
         return self.quant_attention_config is None and self.sparse_params is None

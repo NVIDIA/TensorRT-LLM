@@ -36,6 +36,7 @@ DRAFT_LEN = 3
 
 def _request(slot: Optional[int], state=LlmRequestState.GENERATION_IN_PROGRESS):
     request = types.SimpleNamespace(
+        py_request_id=slot,
         py_seq_slot=slot,
         state=state,
         py_draft_tokens=[99] * DRAFT_LEN,
@@ -44,7 +45,12 @@ def _request(slot: Optional[int], state=LlmRequestState.GENERATION_IN_PROGRESS):
         py_stop_words_list=None,
         py_orig_prompt_len=0,
         py_max_new_tokens=128,
+        py_return_log_probs=True,
         tokens=[],
+        log_probs=[],
+    )
+    request.py_result = types.SimpleNamespace(
+        append_log_probs=lambda values: request.log_probs.extend(values[0])
     )
     request.add_new_token = lambda token, beam_idx: request.tokens.append(token)
     request.get_num_tokens = lambda beam_idx: len(request.tokens)
@@ -52,7 +58,8 @@ def _request(slot: Optional[int], state=LlmRequestState.GENERATION_IN_PROGRESS):
 
 
 @pytest.mark.parametrize("verify_lens", [None, [3, 2, 1, 2]])
-def test_update_requests_reads_each_request_slot_row(verify_lens):
+@pytest.mark.parametrize("with_log_probs", [False, True])
+def test_update_requests_reads_each_request_slot_row(verify_lens, with_log_probs):
     """Rows of scattered slots in a larger store must reach the request that owns them."""
     sampler = SpecSampler.__new__(SpecSampler)
     sampler.draft_len = DRAFT_LEN
@@ -80,6 +87,10 @@ def test_update_requests_reads_each_request_slot_row(verify_lens):
         _request(0),
         _request(7),
     ]
+    if with_log_probs:
+        host.log_probs = -torch.arange(len(requests) * PATH_LEN, dtype=torch.float32).reshape(
+            len(requests), PATH_LEN
+        )
     draft_lens = [3, 3, 0, 2]
     runtime_draft_len = 2
     state = SampleStateSpec(
@@ -97,6 +108,7 @@ def test_update_requests_reads_each_request_slot_row(verify_lens):
     assert finished.tokens == []
     assert finished.py_draft_tokens == [99] * DRAFT_LEN
     assert finished.py_decoding_iter == 0
+    assert finished.log_probs == []
     for request_index in (0, 2, 3):
         request = requests[request_index]
         slot = request.py_seq_slot
@@ -108,3 +120,7 @@ def test_update_requests_reads_each_request_slot_row(verify_lens):
         assert request.py_rewind_len == verified_len - (num_new_tokens - 1)
         assert request.py_draft_tokens == next_draft_tokens[slot, :runtime_draft_len].tolist()
         assert request.py_decoding_iter == 1
+        expected_log_probs = (
+            host.log_probs[request_index, :num_new_tokens].tolist() if with_log_probs else []
+        )
+        assert request.log_probs == expected_log_probs

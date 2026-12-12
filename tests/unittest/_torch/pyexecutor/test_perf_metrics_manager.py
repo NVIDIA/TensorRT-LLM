@@ -147,6 +147,7 @@ def test_encoder_samples_are_not_duplicated_by_adp_fanout(attention_dp, monkeypa
         _latest_kv_iter_stats=None,
         _latest_host_step_time_ms=None,
         _latest_prev_device_step_time_ms=None,
+        _fmha_step_stats_enabled=False,
     )
     executor._stats_scheduler_mode = partial(PyExecutor._stats_scheduler_mode, executor)
     executor._take_mm_encoder_stats = partial(PyExecutor._take_mm_encoder_stats, executor)
@@ -284,3 +285,29 @@ def test_timing_events_stay_on_the_current_stream_by_default():
         pass
 
     event.record.assert_called_once_with()
+
+
+@pytest.mark.parametrize("count", [2, 3])
+def test_timing_event_tuples_read_the_armed_flag_once(monkeypatch, count):
+    from tensorrt_llm._torch.pyexecutor import perf_metrics_manager
+
+    monkeypatch.setattr(perf_metrics_manager, "_GPU_TIMESTAMPS", True)
+    original_init = perf_metrics_manager.GpuTimestamp.__init__
+
+    def init_then_disarm(self):
+        original_init(self)
+        # Another executor disarms GPU timestamps while this tuple is being built.
+        perf_metrics_manager._GPU_TIMESTAMPS = False
+
+    monkeypatch.setattr(perf_metrics_manager.GpuTimestamp, "__init__", init_then_disarm)
+    events = perf_metrics_manager.timing_events(count)
+    assert len(events) == count
+    assert all(isinstance(event, perf_metrics_manager.GpuTimestamp) for event in events)
+
+    monkeypatch.setattr(perf_metrics_manager, "_GPU_TIMESTAMPS", True)
+    manager = PerfMetricsManager(enabled=True)
+    pair = manager.borrow_forward_timing_events()
+    assert all(isinstance(event, perf_metrics_manager.GpuTimestamp) for event in pair)
+    monkeypatch.setattr(perf_metrics_manager, "_GPU_TIMESTAMPS", True)
+    triple = manager.create_timing_events()
+    assert all(isinstance(event, perf_metrics_manager.GpuTimestamp) for event in triple)
