@@ -9525,7 +9525,14 @@ def test_an_endpoint_reads_its_descriptor_and_refuses_a_short_one() -> None:
 
 
 def _run_measured_pair(
-    monkeypatch, verdict, *, answer=None, measure=True, safe=True, tcp_refused=None
+    monkeypatch,
+    verdict,
+    *,
+    answer=None,
+    measure=True,
+    safe=True,
+    tcp_refused=None,
+    close_fails=None,
 ):
     """A leader and one remote follower whose pair NIQL finds safe on both transports (``safe``),
     on the fake NIQL, with a 6 ms measure gap. The measure's verdict is scripted: ``verdict`` at the
@@ -9533,12 +9540,13 @@ def _run_measured_pair(
     transports, the first notice's result, the measure calls, each end's gap and time left to its
     deadline at its call, the channels by transport, the leader's followers line, the pairs' measure
     lines, the leader's cost line, the collectives, and each rank's channels as (tcp, closed) when
-    it starts to serve. ``tcp_refused`` refuses TCP domains on those addresses (the fake's)."""
+    it starts to serve. ``tcp_refused`` refuses TCP domains on those addresses, and
+    ``close_fails`` fails a rank's first channel close (the fake's)."""
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm._torch.pyexecutor import remote_wake
 
     _fake_zmq_queue(monkeypatch, Mock(side_effect=AssertionError("ZeroMqQueue used")))
-    fabric = _FakeNiql(tcp_refused=tcp_refused)
+    fabric = _FakeNiql(tcp_refused=tcp_refused, close_fails=close_fails)
     _use_fake_niql(monkeypatch, fabric)
     rails = _topology(_card("mlx5_0", address="127.0.0.1", netdevs=("ib0",)), choice="mlx5_0")
     monkeypatch.setattr(remote_wake, "topology", lambda *args, **kwargs: rails)
@@ -9688,16 +9696,28 @@ def test_a_pair_safe_on_both_keeps_the_faster_and_closes_the_other(monkeypatch, 
     assert run.followers == [f"MPI idle notification remote followers: {expected}"]
 
 
-@pytest.mark.parametrize("which", ["both", "follower"])
+@pytest.mark.parametrize(
+    "which, close_fails",
+    [("both", None), ("follower", None), ("both", 0), ("both", 1)],
+    ids=["both", "follower", "both-leader_close_fails", "both-follower_close_fails"],
+)
 def test_a_pair_the_measure_gives_no_verdict_is_set_up_again_on_rdma_alone(
-    monkeypatch, which
+    monkeypatch, which, close_fails
 ) -> None:
     """No verdict, at both ends or at the follower alone (where the leader had one): neither
     channel's stream is known, so both close at both ends and the pair is set up again on RDMA,
-    with no second measure."""
+    with no second measure. Where a rank's first close fails, it is logged once, that rank's other
+    channel still closes, and every rank sets the pair up again together. Fail-before
+    ("close_fails"): the close's OSError left that rank's setup, while the other rank waited in
+    the setup's first collective."""
+    from tensorrt_llm.logger import logger
+
+    warning = Mock()
+    monkeypatch.setattr(logger, "warning", warning)
     failed = _measured(choice=None, why="failed", status=-errno.ETIMEDOUT, rdma_ns=0, tcp_ns=0)
     verdict = failed if which == "both" else _measured(choice="tcp")
-    run = _run_measured_pair(monkeypatch, verdict, answer=failed)
+    errors = None if close_fails is None else {close_fails: OSError(errno.EIO, "the close failed")}
+    run = _run_measured_pair(monkeypatch, verdict, answer=failed, close_fails=errors)
     assert [transport for transport, _ in run.results] == ["rdma", "rdma"]
     assert run.results[0][1] == (["request"], 1)
     expected = _RDMA_SETUP + _TCP_SETUP + ["allgather"] + _RDMA_SETUP + _RDMA_COUNT
@@ -9712,6 +9732,12 @@ def test_a_pair_the_measure_gives_no_verdict_is_set_up_again_on_rdma_alone(
         "info",
     ]
     _assert_measure_cost(run, pairs=1, gap_ms=6)
+    closes = [call.args[0] for call in warning.call_args_list if "close" in call.args[0]]
+    assert closes == (
+        []
+        if close_fails is None
+        else ["MPI idle notification: a link's close ([Errno 5] the close failed)"]
+    )
 
 
 @pytest.mark.parametrize("case", ["off", "unsafe", "refused"])

@@ -2052,11 +2052,13 @@ class IdleNotificationRuntime:
             for follower in measured:
                 choice = verdicts[follower].choice
                 # The loser closes; without a verdict, both do: neither stream's position is known.
+                # A close that fails is logged and the rest still close, so every rank goes on
+                # together: for a pair without a verdict, to its setup again.
                 for transport in ("rdma", "tcp"):
                     if transport != choice:
                         link = held[transport].pop(follower, None)
                         if link is not None:
-                            link[1].close()
+                            _close_logged(link[1].close, "a link")
                 if choice is None:
                     del uses[follower]
                     again.append(follower)
