@@ -16,6 +16,8 @@ $$\text{Score} = \frac{\text{Models using it}}{\text{Total Models (13)}} + \frac
 | Category | Directory | Rankings |
 |---|---|---|
 | 1. Target Partitioning & Parallelism | [`target_partitioning_and_parallelism/`](target_partitioning_and_parallelism/static.md) | [static.md](target_partitioning_and_parallelism/static.md) |
-| 2. Kernel Optimizations | [`kernel_optimizations/`](kernel_optimizations/static.md) | [static.md](kernel_optimizations/static.md) |
+| 2. Kernel Optimizations | [`kernel_optimizations/`](kernel_optimizations/README.md) | [static.md](kernel_optimizations/static.md) |
 | 3. Runtime Optimizations | [`runtime_optimizations/`](runtime_optimizations/static.md) | [static.md](runtime_optimizations/static.md) |
 | 4. Load Balance | [`load_balance/`](load_balance/static.md) | [static.md](load_balance/static.md) |
+
+See [Kernel Optimizations Module Breakdown](kernel_optimizations/README.md) for the per-module taxonomy (`attention`, `linear`, `moe`, `mhc`, `topk`, `alltoall`, `allreduce_and_comm`, `speculative_and_sampling`) separating standard reusable ops from optimization axes (`algorithm_and_instruction_selection`, `overlap`, `memory_access_pattern`, `memory_access_elimination`, `weight_preprocessing`) and [unclassified items](kernel_optimizations/unclassified.md).
