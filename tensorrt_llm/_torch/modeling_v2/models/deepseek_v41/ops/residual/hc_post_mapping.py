@@ -17,10 +17,15 @@ class HcPostMapping(OpWrapper):
     `comb` is indexed [token, source copy, destination copy].
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_120})
     CELLS = (
         Cell(why="decode rows 6", spec=dict(n=6, hc=4, d=5120)),
         Cell(why="decode rows 18", spec=dict(n=18, hc=4, d=5120)),
+        Cell(why="sm120 tp4 decode: one request", spec=dict(n=1, hc=4, d=5120)),
+        Cell(
+            why="sm120 tp4 decode: the largest graph batch (128 requests)",
+            spec=dict(n=128, hc=4, d=5120),
+        ),
         Cell(why="decode rows 96", spec=dict(n=96, hc=4, d=5120)),
         Cell(why="decode rows 1280", spec=dict(n=1280, hc=4, d=5120)),
         Cell(why="prefill tile: 8192 tokens of a chunk", spec=dict(n=8192, hc=4, d=5120)),

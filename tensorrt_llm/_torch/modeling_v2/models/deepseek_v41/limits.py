@@ -153,8 +153,18 @@ def _split_desc(model_config: ModelConfig) -> str:
     )
 
 
-def _common_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs]) -> List[str]:
-    """The settings no deepseek_v41 target implements."""
+def _common_refused(
+    model_config: ModelConfig,
+    llm_args: Optional[TorchLlmArgs],
+    *,
+    fp8_staging: bool = True,
+    cute_dsl_topk: bool = True,
+) -> List[str]:
+    """The settings no deepseek_v41 target implements.
+
+    ``fp8_staging``: the target stages the CSA2 cache in E4M3 (False: in bf16, as the sm120 target's FA2 attention).
+    ``cute_dsl_topk``: the target selects with the CuTe DSL radix top-k (False: with its own top-k kernel).
+    """
     refused = []
     if llm_args is not None:
         tokens_per_block = llm_args.kv_cache_config.tokens_per_block
@@ -219,8 +229,9 @@ def _common_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs])
         )
     sparse = _sparse_config(model_config, llm_args)
     if sparse is not None and getattr(sparse, "algorithm", None) == "csa2":
-        # The targets select with the engine's exact top-k (radix, or the hint-free self-sampling GVR engine under
-        # `enable_heuristic_topk`), score decode rows with DeepGEMM and stage the cache in E4M3.
+        # The sm103 targets select with the engine's exact top-k (radix, or the hint-free self-sampling GVR engine
+        # under `enable_heuristic_topk`), score decode rows with DeepGEMM and stage the cache in E4M3; the sm120 target
+        # stages in bf16 and selects with its own CUDA radix top-k (`fp8_staging` / `cute_dsl_topk` False).
         if getattr(sparse, "enable_heuristic_topk", False) and not getattr(
             sparse, "use_self_sampling_topk", True
         ):
@@ -235,9 +246,11 @@ def _common_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs])
                 "sparse_attention_config.use_cute_dsl_paged_mqa_logits (the targets score decode rows with "
                 "DeepGEMM's paged MQA logits)"
             )
-        if getattr(sparse, "use_fp8_staging", None) is False:
+        staging = getattr(sparse, "use_fp8_staging", None)
+        if staging is not None and bool(staging) != fp8_staging:
             refused.append(
-                "sparse_attention_config.use_fp8_staging false (the targets stage the cache in E4M3)"
+                f"sparse_attention_config.use_fp8_staging {str(bool(staging)).lower()} (the target stages the cache "
+                f"in {'E4M3' if fp8_staging else 'bf16'})"
             )
         chunk = getattr(sparse, "indexer_max_chunk_size", None)
         if chunk is not None and chunk != _INDEXER_MAX_CHUNK_SIZE:
@@ -247,7 +260,7 @@ def _common_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs])
             )
         if not getattr(sparse, "skip_indexer_for_short_seqs", True):
             refused.append("sparse_attention_config.skip_indexer_for_short_seqs false")
-        if not getattr(sparse, "use_cute_dsl_topk", True):
+        if cute_dsl_topk and not getattr(sparse, "use_cute_dsl_topk", True):
             refused.append(
                 "sparse_attention_config.use_cute_dsl_topk false (the targets select with the CuTe DSL radix Top-K)"
             )
@@ -496,6 +509,81 @@ def tep8_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = N
             f"moe_intermediate_size {inter} (tep8 splits the experts' intermediate dimension over tp {tp})"
         )
     refused += _tep8_allreduce_refused(model_config, llm_args)
+    return refused
+
+
+def sm120_tp4_refused(
+    model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = None
+) -> List[str]:
+    """What the sm120 target (RTX PRO 6000: four ranks of one node, tensor-parallel attention, the MXFP4 experts
+    as W4A8 on CUTLASS over moe tp2 x ep2) does not run."""
+    refused = _common_refused(model_config, llm_args, fp8_staging=False, cute_dsl_topk=False)
+    spec_config = getattr(model_config, "spec_config", None)
+    if spec_config is not None:
+        refused.append(
+            f"speculative decoding {spec_config.spec_dec_mode.name} (the sm120 target runs without "
+            "speculative decoding)"
+        )
+    if bounded_replay_on_generation(model_config, llm_args):
+        refused.append("bounded_replay_on_generation (the sm120 target has no remote-tail replay)")
+    if serves_images(model_config, llm_args):
+        refused.append(
+            "a checkpoint with a vision tower served with its image encoder (the sm120 target has no image class; "
+            "set disable_mm_encoder=True to run it on text requests)"
+        )
+    refused += _backend_refused(model_config, llm_args, ("CUTLASS",), "the sm120 target's MoE")
+    refused += _balancer_refused(model_config, llm_args, "the sm120 target's MoE")
+    mapping = model_config.mapping
+    if mapping.world_size > mapping.gpus_per_node:
+        refused.append(
+            f"{mapping.world_size} ranks over nodes of {mapping.gpus_per_node} GPUs (the sm120 target runs its "
+            "four ranks on one node)"
+        )
+    sparse = _sparse_config(model_config, llm_args)
+    q_split = getattr(sparse, "q_split_threshold", _Q_SPLIT_THRESHOLD)
+    if getattr(sparse, "algorithm", None) == "csa2" and q_split != _Q_SPLIT_THRESHOLD:
+        refused.append(
+            f"sparse_attention_config.q_split_threshold {q_split} (the sm120 target's prefill indexer does "
+            "not split its queries across ranks)"
+        )
+    text = _text_config(model_config)
+    inter = int(getattr(text, "moe_intermediate_size", 0) or 0)
+    # the shared expert's split over the attention TP group, and each routed expert's over moe tp: the CUTLASS W4A8 MoE
+    # reads its MXFP4 slices in 128-column blocks
+    if inter % mapping.tp_size or (inter // max(mapping.moe_tp_size, 1)) % 128:
+        refused.append(
+            f"moe_intermediate_size {inter} (the sm120 target splits the shared expert's intermediate dimension over "
+            f"tp {mapping.tp_size} and each routed expert's over moe tp {mapping.moe_tp_size} into 128-column blocks)"
+        )
+    # the shared expert is built `moe_intermediate_size` wide and loaded as that slice of the checkpoint's matrices
+    shared = getattr(text, "n_shared_experts", None)
+    if shared != 1:
+        refused.append(
+            f"n_shared_experts {shared} (the sm120 target runs one shared expert of moe_intermediate_size)"
+        )
+    # the engine's `gate_forward` routing kernel (sqrtsoftplus, bias picks, one group) at the released configuration
+    top_k = getattr(text, "num_experts_per_tok", None)
+    if top_k != 6:
+        refused.append(
+            f"num_experts_per_tok {top_k} (the sm120 target's routing kernel picks 6 experts)"
+        )
+    if int(getattr(text, "n_hash_layers", 0) or 0):
+        refused.append(
+            f"n_hash_layers {text.n_hash_layers} (the sm120 target routes every layer by score)"
+        )
+    if getattr(text, "swiglu_limit", None) is None:
+        refused.append(
+            "a config without swiglu_limit (the sm120 target's experts clamp their SwiGLU)"
+        )
+    # The W4A8 MXFP4 x MXFP8 grouped GEMMs exist only in the open-source CUTLASS MoE build (the engine's own gate,
+    # `cutlass.eligibility.check_oss_cutlass_build`, reads the same query).
+    from tensorrt_llm._torch.moe.fused_moe.impl_environment import _is_oss_cutlass_moe
+
+    if not _is_oss_cutlass_moe():
+        refused.append(
+            "a TensorRT-LLM build without the open-source CUTLASS MoE kernels (the sm120 target's experts run the "
+            "W4A8 MXFP4 x MXFP8 grouped GEMMs)"
+        )
     return refused
 
 
