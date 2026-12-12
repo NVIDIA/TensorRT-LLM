@@ -31,6 +31,7 @@ from .vanilla import VanillaAttention
 
 if TYPE_CHECKING:
     from .fmha.gqa_decode import GqaDecodeSetup
+    from .fmha.interface import Fmha
 
 
 def get_attention_backend(
@@ -87,6 +88,10 @@ def create_attention(
     skip_correction_threshold: float = 0.0,
     gqa_decode: Optional["GqaDecodeSetup"] = None,
     cache_context_plan: bool = False,
+    context_fmha_head_dim_per_stage_kv: int = 0,
+    context_last_rows_only: bool = False,
+    fmha_libs: list[str | type["Fmha"]] | None = None,
+    use_fmha_libs_env: bool = True,
 ) -> AttentionBackend:
     if attention_chunk_size is not None and backend_name.upper() != "TRTLLM":
         raise ValueError(
@@ -125,7 +130,18 @@ def create_attention(
         skip_correction_threshold=skip_correction_threshold,
         gqa_decode=gqa_decode,
         cache_context_plan=cache_context_plan,
+        context_fmha_head_dim_per_stage_kv=context_fmha_head_dim_per_stage_kv,
+        context_last_rows_only=context_last_rows_only,
     )
+    if fmha_libs is not None or not use_fmha_libs_env:
+        from .trtllm import TrtllmAttention
+
+        if not issubclass(attn_cls, TrtllmAttention):
+            raise ValueError(
+                "FMHA library selection requires a TrtllmAttention backend. "
+                f"Requested backend {backend_name!r} resolved to {attn_cls.__name__}."
+            )
+        kwargs.update(fmha_libs=fmha_libs, use_fmha_libs_env=use_fmha_libs_env)
 
     return attn_cls(
         layer_idx,
@@ -345,7 +361,10 @@ def log_attention_failure_context(backend_name: str, layer_idx: Optional[int],
         if block_offsets is not None:
             parts.append(
                 f"kv_cache_block_offsets_shape={tuple(block_offsets.shape)}")
-        workspace = getattr(metadata, "workspace", None)
+        if hasattr(metadata, "effective_workspace"):
+            workspace = metadata.effective_workspace
+        else:
+            workspace = getattr(metadata, "workspace", None)
         if workspace is not None:
             parts.append(f"workspace_numel={workspace.numel()}, "
                          f"workspace_dtype={workspace.dtype}")

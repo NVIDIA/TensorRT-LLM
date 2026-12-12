@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+import weakref
 from types import SimpleNamespace
 
 import pytest
-import test_modeling_qwen3vl as _qwen3vl
 import torch
-from test_modeling_qwen3vl import TestQwen3VLScenario as _TestQwen3VLScenario
+from _cosmos3_test_utils import Cosmos3MropeTestBase, Cosmos3Scenario
+from test_modeling_multimodal import MultimodalForwardInputs
 from utils.llm_data import llm_models_root
 
 from tensorrt_llm._torch.attention.backends.interface import RopeParams
@@ -20,6 +21,7 @@ from tensorrt_llm._torch.models.checkpoints.hf.cosmos3_edge_weight_mapper import
 from tensorrt_llm._torch.models.checkpoints.hf.weight_loader import HfWeightLoader
 from tensorrt_llm._torch.models.modeling_cosmos3_edge import (
     Cosmos3EdgeAttention,
+    Cosmos3EdgeForCausalLM,
     Cosmos3EdgeImageProcessor,
     Cosmos3EdgeInputProcessor,
     Cosmos3EdgeModel,
@@ -28,6 +30,7 @@ from tensorrt_llm._torch.models.modeling_cosmos3_edge import (
     resize_positional_embeddings_packed,
 )
 from tensorrt_llm._torch.models.modeling_qwen3vl import Qwen3VLVisionPatchMerger
+from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.functional import PositionEmbeddingType, RotaryScalingType
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
@@ -270,7 +273,9 @@ def test_edge_to_device_keeps_grids_on_cpu():
             },
         }
     )
-    params.to_device("multimodal_data", device="cuda", pin_memory=True, target_keywords=paths)
+    params.to_device(
+        "multimodal_data", device="cuda", pin_memory=prefer_pinned(), target_keywords=paths
+    )
     data = params.multimodal_data
     assert data["image"]["pixel_values"].device.type == "cuda"
     assert data["video"]["pixel_values_videos"].device.type == "cuda"
@@ -312,6 +317,82 @@ def test_edge_yarn_fused_cache_matches_decoder():
     assert not torch.allclose(uncorrected.rotary_cos_sin.cuda().float(), fused_table.float())
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_edge_decoder_replays_breakable_prefill_graph():
+    """A two-layer random-weight Edge decoder captures once, then replays new embeddings,
+    mRoPE positions and token ids exactly as eager runs them."""
+    from _torch.helpers import check_breakable_prefill_replay
+
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+    from tensorrt_llm._torch.configs.cosmos3_edge import Cosmos3EdgeTextConfig
+
+    text = Cosmos3EdgeTextConfig(
+        vocab_size=128,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        max_position_embeddings=64,
+    )
+    model_config = ModelConfig(
+        pretrained_config=text, attn_backend="TRTLLM", max_num_tokens=4, max_seq_len=32
+    )
+    with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+        torch.manual_seed(0)
+        with torch.device("cuda"):
+            llm = Cosmos3EdgeForCausalLM(model_config).eval()
+        for parameter in llm.parameters():
+            if parameter.ndim == 1:
+                parameter.fill_(1.0)
+            else:
+                parameter.normal_(mean=0.0, std=0.02)
+        embeds = torch.randn((2, 4, 256), device="cuda").bfloat16()
+    model = object.__new__(Cosmos3EdgeModel)
+    torch.nn.Module.__init__(model)
+    model.llm = llm
+    model.model_config = SimpleNamespace(disable_mm_encoder=False, extra_attrs={})
+    model.deepstack_num_level = 0
+    # The wrapper's mRoPE table and buffers, as Qwen3VLModelBase builds them.
+    Cosmos3EdgeModel.init_mrope_embedding(
+        model, SimpleNamespace(pretrained_config=SimpleNamespace(text_config=text))
+    )
+    rotary_dim = model.rotary_emb.rotary_cos_sin.shape[-1]
+    model.mrope_position_deltas_cache = torch.zeros(5, dtype=torch.int32, device="cuda")
+    model.mrope_rotary_cos_sin_workspace = torch.zeros((1, 4 * rotary_dim * 2), device="cuda")
+    metadata = TrtllmAttentionMetadata(
+        max_num_requests=1,
+        max_num_tokens=4,
+        seq_lens=torch.tensor([4], dtype=torch.int32),
+        num_contexts=1,
+        request_ids=[0],
+    )
+    metadata.max_seq_len = 32
+
+    def forward(inputs):
+        metadata.prepare()
+        mrope_config = model.prepare_mrope_config([], 0, inputs["position_ids"])
+        return llm(
+            attn_metadata=metadata, mrope_config=mrope_config, return_context_logits=True, **inputs
+        )
+
+    text_positions = torch.arange(4, dtype=torch.int32, device="cuda").repeat(3, 1, 1)
+    # Image rows share a time step and differ in height and width.
+    image_positions = torch.tensor(
+        [[[0, 30, 30, 30]], [[0, 30, 45, 60]], [[0, 60, 45, 30]]], dtype=torch.int32, device="cuda"
+    )
+    steps = [
+        {"inputs_embeds": embeds[0], "position_ids": text_positions},
+        {"inputs_embeds": embeds[1], "position_ids": text_positions},
+        {"inputs_embeds": embeds[1], "position_ids": image_positions},
+        # A text batch replays the same graph on the wrapper's token embeddings.
+        {"input_ids": text_positions[0, 0] + 3, "position_ids": text_positions},
+    ]
+    attrs = {**model_config.extra_attrs, "attention_metadata": weakref.ref(metadata)}
+    check_breakable_prefill_replay(model, attrs, forward, steps, num_tokens=4)
+
+
 @pytest.mark.cpu_only
 def test_patch_merger_intermediate_width_is_optional():
     assert Qwen3VLVisionPatchMerger.__init__.__defaults__ is not None
@@ -319,9 +400,7 @@ def test_patch_merger_intermediate_width_is_optional():
     assert Qwen3VLVisionPatchMerger.__init__.__defaults__[-2:] == (None, None)
 
 
-# TestQwen3VL is a unittest.TestCase. Reference it through the module so pytest
-# does not collect it again from this file.
-class TestCosmos3Edge(_qwen3vl.TestQwen3VL):
+class TestCosmos3Edge(Cosmos3MropeTestBase):
     def setUp(self):
         checkpoint = cosmos3_edge_checkpoint()
         if not os.path.isdir(os.path.join(checkpoint, "transformer")):
@@ -344,10 +423,8 @@ class TestCosmos3Edge(_qwen3vl.TestQwen3VL):
             ):
                 module.post_load_weights()
 
-    def setup_scenario(self, scenario: _TestQwen3VLScenario):
-        # Bypass TestQwen3VL.setup_scenario: with skip_hf_inference the dummy
-        # HF module has no weights, so disable_fuse_rope must not reload them.
-        super(_qwen3vl.TestQwen3VL, self).setup_scenario(scenario)
+    def setup_scenario(self, scenario: Cosmos3Scenario):
+        super().setup_scenario(scenario)
         if scenario.disable_fuse_rope:
             self.trtllm_model, self.model_config = self.create_trtllm_model(
                 load_weights=False,
@@ -444,7 +521,9 @@ class TestCosmos3Edge(_qwen3vl.TestQwen3VL):
             first.to(dtype=prepared.inputs_embeds.dtype),
         )
 
-    def run_trtllm_forward(self, trtllm_inputs, use_cuda_graph: bool = False):
+    def run_trtllm_forward(
+        self, trtllm_inputs: MultimodalForwardInputs, use_cuda_graph: bool = False
+    ) -> torch.Tensor:
         logits = super().run_trtllm_forward(trtllm_inputs, use_cuda_graph=use_cuda_graph)
         self.assert_outputs_finite(logits)
         return logits

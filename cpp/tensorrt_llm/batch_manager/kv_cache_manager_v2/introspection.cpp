@@ -73,6 +73,41 @@ bool allBlockPagesDroppable(Block const& block)
 
 } // namespace
 
+std::pair<size_t, size_t> KvCacheIntrospection::livingCacheAndBatchCounts(KvCacheManager const& manager)
+{
+    auto const lock = manager.lockShared();
+    return {manager.mLivingKvCaches.size(), manager.mLivingBatches.size()};
+}
+
+KvCacheIntrospection::DiscardBackingBytes KvCacheIntrospection::discardBackingBytes(KvCacheManager& manager)
+{
+    auto const lock = manager.lockExclusive();
+    TLLM_CHECK(manager.mMemoryState == KvCacheManager::MemoryState::kReleased && manager.mSleepDiscard);
+    auto& storage = manager.storage();
+    auto const& allocator = *storage.mGpuPhysMemAllocator;
+    DiscardBackingBytes result;
+    for (auto const& pool : allocator.mPools)
+    {
+        result.gpuPhysical += (pool->outstandingCount() + pool->cachedCount()) * allocator.physMemSize();
+    }
+    for (CacheLevel level{0}; level < storage.numCacheLevels(); ++level)
+    {
+        for (PoolGroupIndex group{0}; group < storage.numPoolGroups(level); ++group)
+        {
+            for (auto const& pool : storage.poolGroup(level, group).mPools)
+            {
+                if (pool->medium() == CacheTier::HOST_MEM)
+                {
+                    auto const& host = static_cast<HostSlotPool const&>(*pool).mHostMem;
+                    result.hostCommitted += host.mBacking.committedSize();
+                    result.hostRegistered += host.mBacking.registeredSize();
+                }
+            }
+        }
+    }
+    return result;
+}
+
 KvCacheIntrospection::ActivePageStats KvCacheIntrospection::activePageStats(KvCache const& kvCache)
 {
     auto& storageMgr = kvCache.manager().storage();
@@ -130,6 +165,16 @@ std::vector<int32_t> KvCacheIntrospection::sparseCacheResidentOrdinals(KvCache c
         return {};
     }
     return kvCache.mBatch->_sparseArena(id).peekResidentOrdinals(kvCache.mBatch->leaseOf(*kvCache.mBatchRow));
+}
+
+std::vector<int32_t> KvCacheIntrospection::sparseCacheValidChunks(KvCache const& kvCache, int lcId)
+{
+    LifeCycleId const id{lcId};
+    if (id >= kvCache.mManager->numLifeCycles() || kvCache.mBatch == nullptr)
+    {
+        return {};
+    }
+    return kvCache.mBatch->_sparseArena(id).peekValidChunks(kvCache.mBatch->leaseOf(*kvCache.mBatchRow));
 }
 
 std::optional<int> KvCacheIntrospection::sparseCacheBaseCell(KvCache const& kvCache, int lcId, int pool)
@@ -223,6 +268,11 @@ std::pair<std::vector<int32_t>, std::vector<int32_t>> KvCacheIntrospection::batc
     return {std::move(history), std::move(capacity)};
 }
 
+std::pair<uint32_t, int32_t> KvCacheIntrospection::batchSparseClock(Batch const& batch)
+{
+    return {batch.mSparseStepAge, batch._buf<int32_t>(Batch::BufName::kSparseClock).front()};
+}
+
 std::vector<int32_t> KvCacheIntrospection::sparseFlushCounts(KvCache const& kvCache, int lcId)
 {
     LifeCycleId const id{lcId};
@@ -263,6 +313,34 @@ CudaUniqPtr<> deviceCopy(std::vector<int32_t> const& values)
     return owned;
 }
 
+CudaUniqPtr<> deviceCopyWords(std::vector<uint32_t> const& values)
+{
+    CUstream const stream = nullptr;
+    auto owned = allocateDeviceMemory(sizeof(uint32_t) * values.size());
+    if (values.empty())
+    {
+        return owned;
+    }
+    cuCheck(cuMemcpyHtoDAsync(
+        reinterpret_cast<CUdeviceptr>(owned.get()), values.data(), sizeof(uint32_t) * values.size(), stream));
+    cuCheck(cuStreamSynchronize(stream));
+    return owned;
+}
+
+std::vector<uint32_t> readBackWords(CudaUniqPtr<> const& buffer, size_t count)
+{
+    CUstream const stream = nullptr;
+    std::vector<uint32_t> out(count);
+    if (count == 0)
+    {
+        return out;
+    }
+    cuCheck(
+        cuMemcpyDtoHAsync(out.data(), reinterpret_cast<CUdeviceptr>(buffer.get()), sizeof(uint32_t) * count, stream));
+    cuCheck(cuStreamSynchronize(stream));
+    return out;
+}
+
 std::vector<int32_t> readBack(CudaUniqPtr<> const& buffer, size_t count)
 {
     CUstream const stream = nullptr;
@@ -280,12 +358,16 @@ std::vector<int32_t> readBack(CudaUniqPtr<> const& buffer, size_t count)
 } // namespace
 
 KvCacheIntrospection::SparseResolveProbe KvCacheIntrospection::sparseResolve(
-    std::vector<int32_t> const& residentOrdinal, std::vector<int32_t> const& lruOrder, int numLayers,
+    std::vector<int32_t> const& residentOrdinal, std::vector<int32_t> const& entryAge, int numLayers,
     int entriesPerLayer, std::vector<int32_t> const& selected, int selectionWidth,
     std::vector<int32_t> const& historyUnits, std::vector<int32_t> const& capacityUnits, int maxInFlightUnits,
-    std::vector<int32_t> const& inactiveRows)
+    std::vector<int32_t> const& inactiveRows, int unitChunks, std::vector<int32_t> const& residentValid,
+    std::vector<int32_t> const& unitMask)
 {
     CUstream const stream = nullptr;
+    // Far enough into the clock that every age the probe accepts has a timestamp of its own
+    // below it, so the state it builds needs no wrap.
+    auto const stepAge = SparseEntry::kMaxAge;
     auto const numRows = static_cast<int>(historyUnits.size());
     auto const perRowEntries = static_cast<size_t>(numLayers) * entriesPerLayer;
     auto const entryCount = perRowEntries * static_cast<size_t>(numRows);
@@ -293,15 +375,30 @@ KvCacheIntrospection::SparseResolveProbe KvCacheIntrospection::sparseResolve(
     auto const selectionCount = perRowSelection * static_cast<size_t>(numRows);
     TLLM_CHECK_WITH_INFO(maxInFlightUnits >= 0, "sparseResolve: maxInFlightUnits counts units and cannot be negative");
     TLLM_CHECK_WITH_INFO(numRows != 0 && capacityUnits.size() == historyUnits.size()
-            && residentOrdinal.size() == entryCount && lruOrder.size() == entryCount
+            && residentOrdinal.size() == entryCount && (entryAge.empty() || entryAge.size() == entryCount)
             && selected.size() == selectionCount,
         "sparseResolve: input sizes must match the declared shape");
+    TLLM_CHECK_WITH_INFO(unitChunks >= 1 && unitChunks <= kMaxSparseUnitChunks,
+        "sparseResolve: a unit has between 1 and %d chunks", kMaxSparseUnitChunks);
+    TLLM_CHECK_WITH_INFO(residentValid.empty() || residentValid.size() == entryCount,
+        "sparseResolve: residentValid must be empty or one byte per entry");
+    TLLM_CHECK_WITH_INFO(unitMask.empty() || unitMask.size() == selectionCount,
+        "sparseResolve: unitMask must be empty or one mask per selected unit");
+    auto const fullMask = static_cast<int32_t>((1U << static_cast<uint32_t>(unitChunks)) - 1U);
+    for (auto const age : entryAge)
+    {
+        TLLM_CHECK_WITH_INFO(age >= 0 && static_cast<uint32_t>(age) <= SparseEntry::kMaxAge,
+            "sparseResolve: an entry age must be within the range the eviction clock keeps distinguishable");
+    }
 
     auto selection = deviceCopy(selected);
     auto outSlot = deviceCopy(std::vector<int32_t>(selectionCount, 0));
     auto missRow = deviceCopy(std::vector<int32_t>(selectionCount, kNoSparseSlot));
     auto missOrdinal = deviceCopy(std::vector<int32_t>(selectionCount, kNoSparseSlot));
     auto missSlot = deviceCopy(std::vector<int32_t>(selectionCount, kNoSparseSlot));
+    auto missMask = deviceCopy(std::vector<int32_t>(selectionCount, 0));
+    auto unitMaskBuf = deviceCopy(unitMask.empty() ? std::vector<int32_t>(1, 0) : unitMask);
+    auto hitMiss = deviceCopyWords(std::vector<uint32_t>(sizeof(SparseHitMiss) / sizeof(uint32_t), 0U));
     auto missTotal = deviceCopy(std::vector<int32_t>(static_cast<size_t>(numLayers), 0));
     auto const countCount = static_cast<size_t>(numLayers) * static_cast<size_t>(numRows);
     auto missCount = deviceCopy(std::vector<int32_t>(countCount, 0));
@@ -310,19 +407,35 @@ KvCacheIntrospection::SparseResolveProbe KvCacheIntrospection::sparseResolve(
     auto const inFlightCount = countCount * static_cast<size_t>(maxInFlightUnits);
     auto inFlight = deviceCopy(std::vector<int32_t>(inFlightCount, kNoSparseSlot));
 
-    // One metadata block per lease, its resident ordinals then its recency order, which is
-    // how the arena lays a lease out. The probe takes and returns each array whole, so they
-    // are interleaved on the way in and separated on the way out.
-    auto const leaseInts = 2 * perRowEntries;
-    std::vector<int32_t> metadataHost(leaseInts * static_cast<size_t>(numRows));
+    // One metadata block per lease: the two caller arrays packed into the entry words the
+    // arena actually holds. The probe takes and returns them separately, since an ordinal
+    // and an age are what a test states.
+    std::vector<uint32_t> metadataHost(entryCount);
+    for (size_t i = 0; i < entryCount; ++i)
+    {
+        auto const ordinal = residentOrdinal[i];
+        auto const age = entryAge.empty() ? 0U : static_cast<uint32_t>(entryAge[i]);
+        metadataHost[i] = ordinal < 0
+            ? SparseEntry::kFreeWord
+            : SparseEntry::pack(SparseEntry::usedByte(stepAge - age, false), static_cast<uint32_t>(ordinal));
+    }
+    // The validity bytes follow the words in each lease. An entry the caller does not describe
+    // holds every chunk, which is what a resolve of a one-chunk layout assumes.
+    auto const validBytes = (perRowEntries + 3U) & ~static_cast<size_t>(3U);
+    auto const leaseWords = perRowEntries + validBytes / sizeof(uint32_t);
+    std::vector<uint32_t> blocks(leaseWords * static_cast<size_t>(numRows), 0U);
     for (int row = 0; row < numRows; ++row)
     {
-        auto const from = perRowEntries * static_cast<size_t>(row);
-        auto const to = leaseInts * static_cast<size_t>(row);
-        std::copy_n(residentOrdinal.begin() + from, perRowEntries, metadataHost.begin() + to);
-        std::copy_n(lruOrder.begin() + from, perRowEntries, metadataHost.begin() + to + perRowEntries);
+        auto* words = blocks.data() + leaseWords * static_cast<size_t>(row);
+        std::copy_n(metadataHost.begin() + static_cast<ptrdiff_t>(perRowEntries) * row, perRowEntries, words);
+        auto* bytes = reinterpret_cast<uint8_t*>(words + perRowEntries);
+        for (size_t e = 0; e < perRowEntries; ++e)
+        {
+            auto const index = perRowEntries * static_cast<size_t>(row) + e;
+            bytes[e] = static_cast<uint8_t>(residentValid.empty() ? fullMask : residentValid[index]);
+        }
     }
-    auto metadata = deviceCopy(metadataHost);
+    auto metadata = deviceCopyWords(blocks);
 
     // Row r takes lease r, except an inactive row, which holds none for the kernel to skip.
     std::vector<int32_t> leaseHost(static_cast<size_t>(numRows));
@@ -333,11 +446,15 @@ KvCacheIntrospection::SparseResolveProbe KvCacheIntrospection::sparseResolve(
                                                                                              : row;
     }
     auto leases = deviceCopy(leaseHost);
+    // Device-resident, as the Batch publishes it: the resolve reads the clock rather than
+    // taking it by value.
+    auto stepAgeBuffer = deviceCopy(std::vector<int32_t>(1, static_cast<int32_t>(stepAge)));
 
     SparseArenaView arena;
     arena.metadataBase = metadata.get();
-    arena.leaseStride = sizeof(int32_t) * leaseInts;
-    arena.lruOffset = static_cast<int32_t>(perRowEntries);
+    arena.leaseStride = sizeof(uint32_t) * leaseWords;
+    arena.validOffset = sizeof(uint32_t) * perRowEntries;
+    arena.unitChunks = unitChunks;
     arena.numLayers = numLayers;
     // One metadata row per layer: this probe drives a model where every layer selects for
     // itself, which is what a resolve sees whenever no selection_id is shared.
@@ -363,6 +480,9 @@ KvCacheIntrospection::SparseResolveProbe KvCacheIntrospection::sparseResolve(
         args.selectionSlot = layer;
         args.selected = reinterpret_cast<int32_t const*>(selection.get()) + selectionOffset;
         args.selectionWidth = selectionWidth;
+        args.unitMask
+            = unitMask.empty() ? nullptr : reinterpret_cast<int32_t const*>(unitMaskBuf.get()) + selectionOffset;
+        args.hitMiss = reinterpret_cast<SparseHitMiss*>(hitMiss.get());
         // The hook works in units, so one token is one unit.
         args.historyTokens = reinterpret_cast<int32_t const*>(history.get());
         args.capacityTokens = reinterpret_cast<int32_t const*>(capacity.get());
@@ -376,30 +496,46 @@ KvCacheIntrospection::SparseResolveProbe KvCacheIntrospection::sparseResolve(
         args.work.row = reinterpret_cast<int32_t*>(missRow.get()) + selectionOffset;
         args.work.ordinal = reinterpret_cast<int32_t*>(missOrdinal.get()) + selectionOffset;
         args.work.slot = reinterpret_cast<int32_t*>(missSlot.get()) + selectionOffset;
+        args.work.mask = reinterpret_cast<int32_t*>(missMask.get()) + selectionOffset;
         args.work.total = reinterpret_cast<int32_t*>(missTotal.get()) + layer;
         args.work.capacity = numRows * selectionWidth;
         args.work.numLists = 1;
         args.missCount = reinterpret_cast<int32_t*>(missCount.get()) + countOffset;
+        args.stepAge = reinterpret_cast<int32_t const*>(stepAgeBuffer.get());
 
         launchSparseResolve(args, stream);
     }
     cuCheck(cuStreamSynchronize(stream));
 
     SparseResolveProbe result;
-    auto const metadataOut = readBack(metadata, leaseInts * static_cast<size_t>(numRows));
+    auto const metadataOut = readBackWords(metadata, leaseWords * static_cast<size_t>(numRows));
     result.residentOrdinal.resize(entryCount);
-    result.lruOrder.resize(entryCount);
-    for (int row = 0; row < numRows; ++row)
+    result.entryAge.resize(entryCount);
+    result.entryHit.resize(entryCount);
+    result.validChunks.resize(entryCount);
+    for (size_t i = 0; i < entryCount; ++i)
     {
-        auto const from = leaseInts * static_cast<size_t>(row);
-        auto const to = perRowEntries * static_cast<size_t>(row);
-        std::copy_n(metadataOut.begin() + from, perRowEntries, result.residentOrdinal.begin() + to);
-        std::copy_n(metadataOut.begin() + from + perRowEntries, perRowEntries, result.lruOrder.begin() + to);
+        auto const row = i / perRowEntries;
+        auto const e = i % perRowEntries;
+        auto const word = metadataOut[leaseWords * row + e];
+        result.validChunks[i]
+            = reinterpret_cast<uint8_t const*>(metadataOut.data() + leaseWords * row + perRowEntries)[e];
+        auto const ordinal = SparseEntry::ordinal(word);
+        result.residentOrdinal[i] = ordinal;
+        result.entryAge[i] = ordinal < 0 ? -1 : static_cast<int32_t>(SparseEntry::age(word, stepAge));
+        result.entryHit[i] = ordinal < 0 ? 0 : static_cast<int32_t>(SparseEntry::wasHit(word));
     }
     result.outSlot = readBack(outSlot, selectionCount);
     result.missRow = readBack(missRow, selectionCount);
     result.missOrdinal = readBack(missOrdinal, selectionCount);
     result.missSlot = readBack(missSlot, selectionCount);
+    result.missMask = readBack(missMask, selectionCount);
+    {
+        auto const counters = readBackWords(hitMiss, sizeof(SparseHitMiss) / sizeof(uint32_t));
+        SparseHitMiss stats;
+        std::memcpy(&stats, counters.data(), sizeof(stats));
+        result.copiedSlices = stats.slices;
+    }
     result.missTotal = readBack(missTotal, static_cast<size_t>(numLayers));
     result.missCount = readBack(missCount, countCount);
     result.inFlightSlot = inFlightCount > 0 ? readBack(inFlight, inFlightCount) : std::vector<int32_t>{};
@@ -411,8 +547,10 @@ std::vector<uint8_t> KvCacheIntrospection::sparseUnitCopy(std::vector<uint8_t> c
     int cellsPerBuffer, uint64_t bufferBytes, uint32_t numChunks, uint32_t chunkBytes, uint32_t chunkStride,
     uint32_t unitStride, int unitsPerPage, std::vector<int32_t> const& missOrdinal,
     std::vector<int32_t> const& missSlot, std::vector<int32_t> const& missCount, int selectionWidth,
-    std::vector<int32_t> const& bufferLayer, bool writeBack, int gridCtas)
+    std::vector<int32_t> const& bufferLayer, bool writeBack, int gridCtas, std::vector<int32_t> const& missMask)
 {
+    TLLM_CHECK_WITH_INFO(missMask.empty() || missMask.size() == missOrdinal.size(),
+        "KvCacheIntrospection::sparseUnitCopy: missMask must be empty or parallel to missOrdinal");
     // The row's lease is what says whether it holds a reservation, so a negative one asks
     // the kernel to skip the very copy this probe exists to run.
     TLLM_CHECK_WITH_INFO(
@@ -435,6 +573,7 @@ std::vector<uint8_t> KvCacheIntrospection::sparseUnitCopy(std::vector<uint8_t> c
     std::vector<int32_t> flatRow;
     std::vector<int32_t> flatOrdinal;
     std::vector<int32_t> flatSlot;
+    std::vector<int32_t> flatMask;
     std::vector<int32_t> totals(static_cast<size_t>(numLists), 0);
     flatRow.reserve(missOrdinal.size());
     flatOrdinal.reserve(missOrdinal.size());
@@ -449,6 +588,7 @@ std::vector<uint8_t> KvCacheIntrospection::sparseUnitCopy(std::vector<uint8_t> c
             flatRow.push_back(0);
             flatOrdinal.push_back(j < count ? missOrdinal.at(index) : kNoSparseSlot);
             flatSlot.push_back(j < count ? missSlot.at(index) : kNoSparseSlot);
+            flatMask.push_back(j < count && !missMask.empty() ? missMask.at(index) : -1);
         }
         totals[static_cast<size_t>(list)] = static_cast<int32_t>(count);
     }
@@ -456,6 +596,7 @@ std::vector<uint8_t> KvCacheIntrospection::sparseUnitCopy(std::vector<uint8_t> c
     auto workRowBuf = deviceCopy(flatRow);
     auto missOrd = deviceCopy(flatOrdinal);
     auto missSlotBuf = deviceCopy(flatSlot);
+    auto missMaskBuf = deviceCopy(flatMask);
     auto totalBuf = deviceCopy(totals);
     auto bufferLayerBuf = deviceCopy(bufferLayer);
 
@@ -475,7 +616,6 @@ std::vector<uint8_t> KvCacheIntrospection::sparseUnitCopy(std::vector<uint8_t> c
     // This probe drives the addressing, not the metadata.
     arena.metadataBase = nullptr;
     arena.leaseStride = 0;
-    arena.lruOffset = 0;
     arena.numLayers = 0;
     arena.numSelections = 0;
     arena.entriesPerSelection = 0;
@@ -493,7 +633,7 @@ std::vector<uint8_t> KvCacheIntrospection::sparseUnitCopy(std::vector<uint8_t> c
         desc.pageTableStride = static_cast<uint32_t>(numBlocks);
         desc.numBlocks = static_cast<uint32_t>(numBlocks);
         desc.deviceBase = devicePtr + static_cast<uint64_t>(i) * static_cast<uint64_t>(cellsPerBuffer) * bufferBytes;
-        desc.leaseStride = static_cast<uint32_t>(bufferBytes);
+        desc.cellsPerLease = 1;
         desc.cellBytes = static_cast<uint32_t>(bufferBytes);
         desc.layout.numChunks = numChunks;
         desc.layout.chunkBytes = chunkBytes;
@@ -517,8 +657,11 @@ std::vector<uint8_t> KvCacheIntrospection::sparseUnitCopy(std::vector<uint8_t> c
     args.work.row = reinterpret_cast<int32_t*>(workRowBuf.get());
     args.work.ordinal = reinterpret_cast<int32_t*>(missOrd.get());
     args.work.slot = reinterpret_cast<int32_t*>(missSlotBuf.get());
+    // Without a mask every chunk moves, which is every bit set.
+    args.work.mask = reinterpret_cast<int32_t*>(missMaskBuf.get());
     args.work.total = reinterpret_cast<int32_t*>(totalBuf.get());
-    args.work.capacity = static_cast<int32_t>(flatOrdinal.size());
+    // One list's length: the kernel finds list k at k * capacity.
+    args.work.capacity = static_cast<int32_t>(perList);
     args.work.numLists = numLists;
     args.gridCtas = gridCtas;
 
@@ -552,11 +695,19 @@ KvCacheIntrospection::SparseFlushList KvCacheIntrospection::sparseFlushList(std:
     auto outCount = deviceCopy(std::vector<int32_t>(static_cast<size_t>(numLayers), 0));
 
     // The scan spans the batch, so the hook stands one row in for a single request, holding
-    // one lease laid out as the arena lays one: its resident ordinals, then its recency
-    // order, which the scan does not read.
-    std::vector<int32_t> metadataHost(2 * entryCount, 0);
-    std::copy(residentOrdinal.begin(), residentOrdinal.end(), metadataHost.begin());
-    auto metadata = deviceCopy(metadataHost);
+    // one lease laid out as the arena lays one. The scan reads only the ordinals, so the
+    // age each word carries is left at zero.
+    std::vector<uint32_t> metadataHost(entryCount);
+    std::transform(residentOrdinal.begin(), residentOrdinal.end(), metadataHost.begin(),
+        [](int32_t ordinal)
+        { return ordinal < 0 ? SparseEntry::kFreeWord : SparseEntry::pack(0, static_cast<uint32_t>(ordinal)); });
+    // Every entry holds every chunk, so a flush of a crossed entry is whole. The validity
+    // bytes follow the words, as the arena lays them.
+    auto const validWords = (entryCount + 3U) / sizeof(uint32_t);
+    std::vector<uint32_t> block(entryCount + validWords, 0U);
+    std::copy(metadataHost.begin(), metadataHost.end(), block.begin());
+    std::memset(block.data() + entryCount, 0xFF, entryCount);
+    auto metadata = deviceCopyWords(block);
     auto leases = deviceCopy(std::vector<int32_t>(1, 0));
 
     // A layer per metadata row, in order: the probe drives unshared selections.
@@ -566,8 +717,8 @@ KvCacheIntrospection::SparseFlushList KvCacheIntrospection::sparseFlushList(std:
 
     SparseArenaView arena;
     arena.metadataBase = metadata.get();
-    arena.leaseStride = sizeof(int32_t) * 2 * entryCount;
-    arena.lruOffset = static_cast<int32_t>(entryCount);
+    arena.leaseStride = sizeof(uint32_t) * (entryCount + validWords);
+    arena.validOffset = sizeof(uint32_t) * entryCount;
     arena.numLayers = numLayers;
     arena.numSelections = numLayers;
     arena.entriesPerSelection = entriesPerLayer;

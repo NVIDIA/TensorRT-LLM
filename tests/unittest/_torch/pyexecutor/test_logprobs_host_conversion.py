@@ -99,7 +99,7 @@ def test_dense_logprobs_conversion_preserves_slot_indexing() -> None:
     assert dense_with_slots == dense
 
 
-def test_update_requests_converts_only_active_logprob_slots() -> None:
+def test_apply_sampled_step_converts_only_active_logprob_slots() -> None:
     def make_request(slot: int, return_logprobs: bool, state: LlmRequestState) -> Mock:
         return Mock(
             spec=LlmRequest,
@@ -136,7 +136,6 @@ def test_update_requests_converts_only_active_logprob_slots() -> None:
         max_num_sequences=8,
         max_tokens=1,
         max_beam_width=1,
-        _track_pending_steps=False,
         _batch_fastpath_eligible=False,
         _use_beam_search=False,
         _process_draft_tokens=Mock(return_value=0),
@@ -150,7 +149,7 @@ def test_update_requests_converts_only_active_logprob_slots() -> None:
         "from_logprobs_state",
         wraps=LogProbsStateList.from_logprobs_state,
     ) as convert:
-        TorchSampler.update_requests(sampler, state)
+        TorchSampler._apply_sampled_step(sampler, state)
 
     convert.assert_called_once_with(logprobs_state, active_slots=[6, 1])
     active.py_result.append_log_probs.assert_called_once_with([[6.0]])

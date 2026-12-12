@@ -25,6 +25,7 @@
 #include "tensorrt_llm/thop/attentionOp.h"
 #include "tensorrt_llm/thop/trtllmGenFusedOps.h"
 #include <ATen/cuda/CUDAContext.h>
+#include <bit>
 #include <optional>
 #include <torch/extension.h>
 #include <tuple>
@@ -407,23 +408,23 @@ trtllmGenContextPreprocess(torch::Tensor qkv_input, torch::Tensor workspace, tor
         qkvParams.generation_phase = false;
         qkvParams.q_only_input = qOnlyInput;
         qkvParams.multi_processor_count = static_cast<int>(multi_processor_count);
-        qkvParams.rotary_vision_start = 0;
-        qkvParams.rotary_vision_length = 0;
+        qkvParams.rotary_vision_start = -1;
+        qkvParams.rotary_vision_length = -1;
 
         switch (qkvDtype)
         {
         case tensorrt_llm::DataType::kFLOAT:
             tensorrt_llm::kernels::invokeQKVPreprocessing(
-                reinterpret_cast<QKVPreprocessingParams<float, KVBlockArray>&>(qkvParams), stream);
+                std::bit_cast<QKVPreprocessingParams<float, KVBlockArray>>(qkvParams), stream);
             break;
         case tensorrt_llm::DataType::kHALF:
             tensorrt_llm::kernels::invokeQKVPreprocessing(
-                reinterpret_cast<QKVPreprocessingParams<half, KVBlockArray>&>(qkvParams), stream);
+                std::bit_cast<QKVPreprocessingParams<half, KVBlockArray>>(qkvParams), stream);
             break;
 #ifdef ENABLE_BF16
         case tensorrt_llm::DataType::kBF16:
             tensorrt_llm::kernels::invokeQKVPreprocessing(
-                reinterpret_cast<QKVPreprocessingParams<__nv_bfloat16, KVBlockArray>&>(qkvParams), stream);
+                std::bit_cast<QKVPreprocessingParams<__nv_bfloat16, KVBlockArray>>(qkvParams), stream);
             break;
 #endif
         default: TORCH_CHECK(false, "Unsupported data type for QKV preprocessing.");
@@ -559,23 +560,23 @@ void trtllmGenContextPostprocess(torch::Tensor qkv_input, torch::Tensor workspac
         qkvParams.quantized_fp8_output = fp8_context_fmha;
         qkvParams.generation_phase = false;
         qkvParams.multi_processor_count = static_cast<int>(multi_processor_count);
-        qkvParams.rotary_vision_start = 0;
-        qkvParams.rotary_vision_length = 0;
+        qkvParams.rotary_vision_start = -1;
+        qkvParams.rotary_vision_length = -1;
 
         switch (qkvDtype)
         {
         case tensorrt_llm::DataType::kFLOAT:
             tensorrt_llm::kernels::invokeKvCachePostprocessing(
-                reinterpret_cast<QKVPreprocessingParams<float, KVBlockArray>&>(qkvParams), stream);
+                std::bit_cast<QKVPreprocessingParams<float, KVBlockArray>>(qkvParams), stream);
             break;
         case tensorrt_llm::DataType::kHALF:
             tensorrt_llm::kernels::invokeKvCachePostprocessing(
-                reinterpret_cast<QKVPreprocessingParams<half, KVBlockArray>&>(qkvParams), stream);
+                std::bit_cast<QKVPreprocessingParams<half, KVBlockArray>>(qkvParams), stream);
             break;
 #ifdef ENABLE_BF16
         case tensorrt_llm::DataType::kBF16:
             tensorrt_llm::kernels::invokeKvCachePostprocessing(
-                reinterpret_cast<QKVPreprocessingParams<__nv_bfloat16, KVBlockArray>&>(qkvParams), stream);
+                std::bit_cast<QKVPreprocessingParams<__nv_bfloat16, KVBlockArray>>(qkvParams), stream);
             break;
 #endif
         default: TORCH_CHECK(false, "Unsupported data type for KV cache postprocessing.");
@@ -745,23 +746,23 @@ trtllmGenGenerationPreprocess(torch::Tensor qkv_input, torch::Tensor workspace, 
         qkvParams.generation_phase = true;
         qkvParams.q_only_input = qOnlyInput;
         qkvParams.multi_processor_count = static_cast<int>(multi_processor_count);
-        qkvParams.rotary_vision_start = 0;
-        qkvParams.rotary_vision_length = 0;
+        qkvParams.rotary_vision_start = -1;
+        qkvParams.rotary_vision_length = -1;
 
         switch (qkvDtype)
         {
         case tensorrt_llm::DataType::kFLOAT:
             tensorrt_llm::kernels::invokeQKVPreprocessing(
-                reinterpret_cast<QKVPreprocessingParams<float, KVBlockArray>&>(qkvParams), stream);
+                std::bit_cast<QKVPreprocessingParams<float, KVBlockArray>>(qkvParams), stream);
             break;
         case tensorrt_llm::DataType::kHALF:
             tensorrt_llm::kernels::invokeQKVPreprocessing(
-                reinterpret_cast<QKVPreprocessingParams<half, KVBlockArray>&>(qkvParams), stream);
+                std::bit_cast<QKVPreprocessingParams<half, KVBlockArray>>(qkvParams), stream);
             break;
 #ifdef ENABLE_BF16
         case tensorrt_llm::DataType::kBF16:
             tensorrt_llm::kernels::invokeQKVPreprocessing(
-                reinterpret_cast<QKVPreprocessingParams<__nv_bfloat16, KVBlockArray>&>(qkvParams), stream);
+                std::bit_cast<QKVPreprocessingParams<__nv_bfloat16, KVBlockArray>>(qkvParams), stream);
             break;
 #endif
         default: TORCH_CHECK(false, "Unsupported data type for QKV preprocessing.");

@@ -6,7 +6,7 @@ Cosmos3 supports the following generation modes from a single checkpoint:
 - **T2I** — text-to-image (`prompts/t2i.json`); emits a still frame (use `--output_type image` / a non-video `--output_path`).
 - **I2V / TI2V** — image-conditioned video (`prompts/i2v.json`). Condition on a reference frame via the prompt file's `vision_path` or `--image_path`. The image may be a local path, a `file://` / `http(s)://` URL, or a `data:` URI.
 - **V2V** — video-conditioned video (`prompts/v2v.json`). Condition on a reference video via `--video_path` (a local MP4/AVI file). Only the first (or last, per `condition_video_keep`) `max(condition_video_latent_indexes) * 4 + 1` input frames condition the output (5 by default); the encoded bytes pass through and each worker decodes just that window on NVDEC (see [Media I/O dependencies](#media-io-dependencies)). Validated for Nano / Super only.
-- **Transfer** — control-video conditioning (`edge`/`blur`/`depth`/`seg`/`wsm` hints via `--extra_params`). The control constrains structure frame by frame; the prompt supplies appearance. `edge` and `blur` are auto-computed from `--video_path`; any hint also accepts a precomputed control clip (`{"edge": "control.mp4"}` — the example reads it and sends encoded bytes, the same contract as the `video` reference). Multiple hints compose (each adds a full control-token copy of the video sequence); long videos run chunked (93 frames/chunk, stitched on overlap frames) — but only past the first chunk, so raise `num_frames` above the pipeline default to generate one: it bounds how many frames are decoded from the inputs, and so how long the output can be. A single-hint request picks up that hint's tuned sampling preset — guidance scale, control guidance and flow shift — for any of those the request leaves unset; requests with several hints fall back to the generic video defaults. The active hint names are also appended to the prompt as a one-sentence control-adherence directive; pass `"emphasize_control_in_prompt": false` to suppress it for clean baselines or ablations.
+- **Transfer** — control-video conditioning (`edge`/`blur`/`depth`/`seg`/`wsm` hints via `--extra_params`). The control constrains structure frame by frame; the prompt supplies appearance. `edge` and `blur` are auto-computed from `--video_path`; any hint also accepts a precomputed control clip (`{"edge": "control.mp4"}` — the example reads it and sends encoded bytes, the same contract as the `video` reference). Multiple hints compose (each adds a full control-token copy of the video sequence); long videos run chunked (93 frames/chunk, stitched on overlap frames) — but only past the first chunk, so raise `num_frames` above the pipeline default to generate one: it bounds how many frames are decoded from the inputs, and so how long the output can be. A single-hint request picks up that hint's tuned defaults — guidance scale and control guidance — for whichever of those it leaves unset; a request with several hints does not combine them and runs at the generic video guidance scale with control guidance 1.0. Flow shift is the request's value, else 10.0 (see [Sampling schedule](#sampling-schedule)). The active hint names are also appended to the prompt as a one-sentence control-adherence directive; pass `"emphasize_control_in_prompt": false` to suppress it for clean baselines or ablations.
 - **T2AV** — text-to-video with synchronized audio (`prompts/t2av.json` with `enable_audio: true`, or pass `--enable_audio`). Combine with a `vision_path` for image-conditioned audio-video (TI2AV).
 - **Action** — policy / forward dynamics / inverse dynamics generation (`--action_mode` selects the generic workflow; a checkpoint carrying a `policy` manifest selects policy automatically). `inverse_dynamics` reads its observation clip from `--video_path` (MP4/AVI, decoded on worker NVDEC like V2V). State-conditioned policy requests supply the current model-space state through `action`; the model pipeline does not perform robot-protocol conversion. Action and audio generation are mutually exclusive. A predicted trajectory has no representation in a video container, so action runs are saved as `safetensors` or `pt`, keeping the rollout and the action tensor in one payload. Over `trtllm-serve`, checkpoint-selected Policy also makes `format=auto` resolve to `safetensors`, so `format` may be omitted; generic Action requests that explicitly set `action_mode` may likewise leave `format=auto`.
 
@@ -17,7 +17,7 @@ Pass the Hub ID or local path via `--model`:
 - [`nvidia/Cosmos3-Nano`](https://huggingface.co/nvidia/Cosmos3-Nano)
 - [`nvidia/Cosmos3-Super`](https://huggingface.co/nvidia/Cosmos3-Super)
 - [`nvidia/Cosmos3-Super-Text2Image-4Step`](https://huggingface.co/nvidia/Cosmos3-Super-Text2Image-4Step) — DMD2-distilled text-to-image: fixed 4-step schedule with classifier-free guidance baked into the weights. Steps/guidance are read from the checkpoint; conflicting request values are rejected. Use with `../../configs/cosmos3-t2i-1gpu.yaml`.
-- [`nvidia/Cosmos3-Super-Image2Video-4Step`](https://huggingface.co/nvidia/Cosmos3-Super-Image2Video-4Step) — DMD2-distilled image-to-video: same fixed 4-step, guidance-baked-in contract. The default omni video shape (720p × 189 frames) is the deployed shape, so no dedicated config is needed. This checkpoint declares `default_use_system_prompt: true` in its `model_index.json`, which the pipeline applies automatically (override with `--use_system_prompt` / `--no-use_system_prompt`).
+- [`nvidia/Cosmos3-Super-Image2Video-4Step`](https://huggingface.co/nvidia/Cosmos3-Super-Image2Video-4Step) — DMD2-distilled image-to-video: same fixed 4-step, guidance-baked-in contract. The default omni video shape (720p × 189 frames) needs more device memory than one H200 provides; use a higher-memory GPU, such as Blackwell, or `../../configs/cosmos3-super-4gpu-hopper.yaml` on a single 4-GPU Hopper node. This checkpoint declares `default_use_system_prompt: true` in its `model_index.json`, which the pipeline applies automatically (override with `--use_system_prompt` / `--no-use_system_prompt`).
 - [`nvidia/Cosmos3-Edge`](https://huggingface.co/nvidia/Cosmos3-Edge) — 4B Nemotron-dense backbone with no audio tower. 480p-native defaults (832×480 × 121 frames, 50 UniPC steps on the checkpoint-declared native flow schedule with shift 3.0, guidance 5.0; T2I defaults to 640×640), so no dedicated config is needed. The model card validates 256p/480p, 50–150 frames, and 12–30 FPS; requests outside that envelope run with an advisory log.
 - [`nvidia/Cosmos3-Edge-Policy-DROID`](https://huggingface.co/nvidia/Cosmos3-Edge-Policy-DROID) — state-conditioned DROID policy on the Edge Nemotron-dense backbone. Its `checkpoint.json` selects policy mode and supplies the 32-action horizon, 15 FPS, and `droid_lerobot` domain. TensorRT-LLM supplies the remaining reference recipe: an 8-D current state followed by 32 generated 8-D joint-position/gripper actions, 33 rollout frames, four UniPC steps at flow shift 5, guidance 3 only at the highest-noise step, empty unconditional text, and the native Cosmos3 VAE. The prompt and observation layout remain request-owned; no RoboLab/OpenPI adapter runs in the model pipeline.
 
@@ -49,6 +49,16 @@ python cosmos3.py --model nvidia/Cosmos3-Super-Image2Video-4Step --revision fp8 
 `nvidia/Cosmos3-Super` works the same way. A local checkout of that branch is
 equally fine; pass its directory to `--model` and omit `--revision`.
 
+[`nvidia/Cosmos3-Edge-FP8`](https://huggingface.co/nvidia/Cosmos3-Edge-FP8) is
+the same static ModelOpt FP8 recipe on the Edge Nemotron-dense backbone, but it
+is published as its own repository rather than an `fp8` revision. Pass that ID
+(or a local checkout) to `--model` and do not set `--revision`. It has no audio
+tower. Its `diffusion_step_policy` runs W8A16 on the first 3 and last 3
+denoising steps and keeps W8A8 in between; the reasoner tower stays W8A16.
+Sampling stays on the Edge defaults (832×480, shift 3.0, guidance 5.0 for
+video). The checkpoint's quantization metadata records the calibration
+sampler, which is not the inference recipe.
+
 `../../configs/cosmos3-fp8-1gpu.yaml` carries the same `revision: fp8` for callers
 that would rather set it in the config than on the command line.
 
@@ -58,21 +68,40 @@ refused, with an explicit error. Note that CFG parallelism is irrelevant to the
 distilled checkpoints — they bake guidance into the weights (guidance 1.0, one
 branch per step).
 
-These checkpoints ship the audio tower (`sound_gen: true`), so T2AV/TI2AV run
-rather than being refused — audio is quantized and generated like any other
-supported task. It simply has not been exercised as thoroughly as the four
-video/image tasks above, and no FP8 audio quality claim is made. FP8 output
-quality in general has not been benchmarked against BF16.
+Nano, Super, and the distilled checkpoints have an audio tower for T2AV and
+TI2AV. Edge-FP8 has no audio tower. See the [Reasoner serving examples](../../../models/core/cosmos3/README.md)
+for standalone static-FP8 Reasoner setup.
+
+For T2AV, use the same audio-enabled prompt as BF16 with the FP8 checkpoint:
+
+```bash
+python cosmos3.py --model nvidia/Cosmos3-Nano --revision fp8 \
+    --prompt_file prompts/t2av.json \
+    --visual_gen_args ../../configs/cosmos3-fp8-1gpu.yaml \
+    --output_path cosmos3_fp8_t2av.mp4
+```
+
+Substitute `nvidia/Cosmos3-Super` for Super. For a local FP8 checkpoint, pass its
+directory as `--model` and omit `--revision`; the config's revision is ignored
+for local paths.
 
 ## Guardrails
 
 Guardrails are enabled by default (required by the [NVIDIA Open Model License Agreement](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license)). Install and authenticate as follows:
 
 ```bash
-pip install cosmos_guardrail==0.3.2 && pip uninstall opencv-python && pip install opencv-python-headless
+pip install cosmos_guardrail==0.3.2
+pip uninstall -y opencv-python
+pip install opencv-python-headless
 ```
 
 Accept the terms for the guardrail checkpoint at https://huggingface.co/nvidia/Cosmos-1.0-Guardrail and set a valid `HF_TOKEN` (the checkpoint is downloaded automatically on first run).
+
+The generator checks this dependency at startup, including for BF16 and FP8.
+Per-request `use_guardrails: false` (or `--disable_guardrails` in the example)
+does not bypass startup: without `cosmos_guardrail`, set the environment
+variable below before starting the engine if you take responsibility for
+deployment without guardrails.
 
 To run without guardrails (you are responsible for safe deployment):
 
@@ -82,7 +111,7 @@ export TRTLLM_DISABLE_COSMOS3_GUARDRAILS=1
 
 ## Media I/O dependencies
 
-- Saving `.mp4` output requires the `ffmpeg` CLI on `PATH` (`apt-get install -y ffmpeg`); without it the encoder falls back to `.avi`.
+- Saving `.mp4` output, including video with audio, requires the `ffmpeg` CLI on `PATH` (`apt-get install -y ffmpeg`). An explicit `output.save("output.mp4")` raises if ffmpeg is unavailable. Only automatic format selection falls back to `.avi`, which drops audio. This applies to BF16 and FP8.
 - Decoding MP4/AVI reference videos (V2V) happens in the worker processes on NVDEC via PyNvVideoCodec, a declared TensorRT-LLM dependency — nothing extra to install. Tested combinations: H.264 in MP4 and H.264 in AVI; other containers/codecs/profiles depend on the demuxer and the GPU's NVDEC capabilities and are best-effort.
 - Transfer's `edge`/`blur` controls are derived on the GPU from the reference video — nothing extra to install. Precomputed controls (`depth`/`seg`/`wsm`, or a precomputed `edge`/`blur`) are decoded like any other reference video.
 
@@ -91,7 +120,8 @@ export TRTLLM_DISABLE_COSMOS3_GUARDRAILS=1
 See `examples/visual_gen/configs/`:
 
 - `cosmos3-nano-1gpu.yaml` — 1 GPU
-- `cosmos3-super-4gpu.yaml` — 4 GPU, CFG + Ulysses + parallel VAE
+- [cosmos3-super-4gpu.yaml](../../configs/cosmos3-super-4gpu.yaml) — default for 4 Blackwell GPUs (B200 / B300), CFG + Ulysses + parallel VAE
+- [cosmos3-super-4gpu-hopper.yaml](../../configs/cosmos3-super-4gpu-hopper.yaml) — 4 Hopper GPUs (H200), tensor parallel + Ulysses + parallel VAE to reduce per-GPU memory use
 - `cosmos3-t2i-1gpu.yaml` — 1 GPU, text-to-image deployments (base or distilled): warms the deployed 1024×1024 single-frame shape instead of the omni video shape.
 
 Example prompts live under `prompts/` (mirroring `cosmos3-internal/inputs/omni`).
@@ -168,12 +198,13 @@ python cosmos3.py --model nvidia/Cosmos3-Super-Text2Image-4Step \
     --output_type image \
     --output_path output.png
 
-# I2V, distilled 4-step checkpoint (steps/guidance and the system-prompt
-# default come from the checkpoint automatically; defaults are the deployed
-# 720p x 189-frame shape, so no config is required)
+# I2V, distilled 4-step checkpoint on one node with 4 H200 GPUs. Steps,
+# guidance, and the system-prompt default come from the checkpoint; the config
+# supplies the parallel deployment for the default 720p x 189-frame shape.
 python cosmos3.py --model nvidia/Cosmos3-Super-Image2Video-4Step \
     --prompt "The camera slowly pans right across the scene" \
     --image_path https://example.com/frame.jpg \
+    --visual_gen_args ../../configs/cosmos3-super-4gpu-hopper.yaml \
     --output_path output.mp4
 
 # Transfer: control-video conditioning — structure from the control video,
@@ -271,14 +302,22 @@ python cosmos3.py --model nvidia/Cosmos3-Nano \
 Without a selection, each mode samples its own grid. On Nano and Super, T2V, I2V
 and T2I use the checkpoint's Karras grid, and V2V and transfer use the Diffusers
 shifted-linear flow grid. Edge uses its checkpoint-declared linear flow grid in
-every mode. `extra_params.sigma_grid` selects a grid explicitly for base
+every mode.
+
+A request that sends no `flow_shift` runs at 10.0 for V2V and transfer, and at 3.0
+for T2I and for Edge video. These values stand in for the `flow_shift` of 1.0 in
+the published scheduler configs, which those configs' own grid never reads. A
+checkpoint whose scheduler config carries any other `flow_shift` runs at its own
+value, and T2V and I2V on Nano and Super always take the checkpoint's.
+
+`extra_params.sigma_grid` selects a grid explicitly for base
 (non-distilled) checkpoints:
 
 | `sigma_grid` | Grid | `flow_shift` |
 |---|---|---|
 | `"karras"` | The checkpoint's Karras levels | Not used; an explicit value is rejected |
-| `"native"` | The Cosmos framework's shifted-linear flow grid | Used; mode default when omitted |
-| `"diffusers"` | The Diffusers UniPC shifted-linear flow grid | Used; mode default when omitted |
+| `"native"` | The Cosmos framework's shifted-linear flow grid | Used; resolved shift when omitted |
+| `"diffusers"` | The Diffusers UniPC shifted-linear flow grid | Used; resolved shift when omitted |
 
 Selecting a linear grid does not change the shift: pass `flow_shift` with it.
 A `flow_shift` so extreme that the grid's sigmas are not finite, strictly

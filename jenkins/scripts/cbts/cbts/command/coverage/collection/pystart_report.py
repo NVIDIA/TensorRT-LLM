@@ -215,6 +215,22 @@ def write_json(con: sqlite3.Connection, out_path: str) -> None:
         f.write("}")
 
 
+def write_summary_html(
+    out_dir: str, rate_line: str, n_tests: int, n_files: int, n_data_files: int
+) -> None:
+    """Keep the summary member consumed by coverage publishing and history readers."""
+    os.makedirs(out_dir, exist_ok=True)
+    parts = [
+        "<!doctype html><meta charset='utf-8'><title>CBTS coverage</title>",
+        "<h1>CBTS function-level coverage (PY_START)</h1>",
+        f"<p>{n_tests} tests · {n_files} product files touched · {n_data_files} data files merged.</p>",
+    ]
+    if rate_line:
+        parts.append(f"<p><b>{escape(rate_line)}</b></p>")
+    with open(os.path.join(out_dir, "index.html"), "w", encoding="utf-8") as output:
+        output.write("\n".join(parts))
+
+
 @click.command("pystart-report", context_settings={"help_option_names": ["-h", "--help"]})
 @click.option(
     "--glob",
@@ -226,16 +242,26 @@ def write_json(con: sqlite3.Connection, out_path: str) -> None:
 @click.option(
     "--out-dir",
     default=None,
-    help="directory for the split HTML report (index + per-file pages)",
+    help="directory for the summary HTML; add --full-html for per-file pages",
 )
+@click.option("--full-html", is_flag=True, help="also generate the full per-file HTML report")
 @click.option("--out-json", default=None, help="optional full per-test -> [file::qualname] map")
 @click.option(
     "--source-root",
     default=None,
     help="source tree; when given, compute file/function coverage rate",
 )
-def main(glob_pattern, out_sqlite, out_dir, out_json, source_root):
+def main(
+    glob_pattern: str,
+    out_sqlite: str | None,
+    out_dir: str | None,
+    full_html: bool,
+    out_json: str | None,
+    source_root: str | None,
+) -> None:
     """Merge compact CBTS coverage databases into a compact touch DB and reports."""
+    if full_html and not out_dir:
+        raise click.UsageError("--full-html requires --out-dir")
     # Merge into a SQLite DB (bounded memory): --out-sqlite directly, else a unique per-invocation temp file.
     keep = out_sqlite is not None
     if keep:
@@ -310,7 +336,10 @@ def main(glob_pattern, out_sqlite, out_dir, out_json, source_root):
         write_json(con, out_json)
         print(f"wrote {out_json}")
     if out_dir:
-        write_html_tree(out_dir, con, rate_line, n_tests, n_data_files)
+        if full_html:
+            write_html_tree(out_dir, con, rate_line, n_tests, n_data_files)
+        else:
+            write_summary_html(out_dir, rate_line, n_tests, n_files, n_data_files)
         print(f"wrote {out_dir}/index.html")
 
     con.close()

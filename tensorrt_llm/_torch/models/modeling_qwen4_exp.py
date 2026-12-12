@@ -14,22 +14,25 @@
 # limitations under the License.
 """TensorRT-LLM text implementation for Qwen3.8-Flash-Next checkpoints."""
 
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, Dict, List, Literal, Optional
+import inspect
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
 
 import torch
 from torch import nn
 from transformers import PretrainedConfig
 
 if TYPE_CHECKING:
-    from ..speculative.interface import SpecWorkerBase
+    from ...models.modeling_utils import QuantConfig
 
 from ...inputs import (
     ContentFormat,
+    ExtraProcessedInputs,
     MultimodalPlaceholderMetadata,
     MultimodalPlaceholderPlacement,
+    TextPrompt,
     register_input_processor,
 )
+from ...sampling_params import SamplingParams
 from ..attention.backends import AttentionMetadata
 from ..attention.backends.sparse.qsa.indexer import QSAIndexer
 from ..attention.backends.sparse.qsa.params import QSASparseParams
@@ -37,16 +40,28 @@ from ..distributed import AllReduce, AllReduceParams, allgather
 from ..model_config import ModelConfig
 from ..modules.decoder_layer import DecoderLayer
 from ..modules.embedding import Embedding
+from ..modules.fla.cache_manager import get_gdn_cache_params
+from ..modules.fla.gdn_metadata import GDNMambaMetadata, gdn_metadata_for_batch
 from ..modules.linear import Linear, TensorParallelMode
 from ..modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
 from ..modules.mamba.layernorm_gated import rms_norm_gated_token_major
 from ..modules.mamba.mamba2_metadata import Mamba2Metadata
 from ..modules.multi_stream_utils import maybe_execute_in_parallel
-from ..modules.qwen4_exp.cache_manager import get_qwen4_exp_ple_layer_mask
+from ..modules.qwen4_exp.cache_manager import (
+    PLE_CONV_STATE,
+    PLE_NGRAM_CONTEXT,
+    extract_qwen4_exp_ple_cache_params,
+    get_qwen4_exp_ple_layer_mask,
+)
 from ..modules.qwen4_exp.hyper_connection import HCResidual, Qwen4ExpHyperConnection
-from ..modules.qwen4_exp.ple import PLEMetadata, Qwen4ExpPLE
+from ..modules.qwen4_exp.ple import PLEMetadata, PLESpeculativeRecord, Qwen4ExpPLE
 from ..modules.rms_norm import RMSNorm
 from ..pyexecutor.config_utils import get_qwen3_hybrid_layer_types
+from ..recurrent_state_spec import (
+    RecurrentStateSpec,
+    StatePlaneSpec,
+    recurrent_state_spec_from_mamba_params,
+)
 from ..speculative import SpecMetadata
 from ..utils import AuxStreamType, EventType, create_lm_head_tp_mapping
 from .checkpoints.base_weight_mapper import BaseWeightMapper
@@ -338,9 +353,9 @@ class Qwen4ExpDecoderLayer(DecoderLayer):
 
             # PLE n-gram short-conv side path, injected into the bundle before mix.
             if self.ple is not None and ple_state is not None:
-                ple_meta, conv_state, ngram_context = ple_state
+                ple_meta, conv_state, ngram_context, speculative_record = ple_state
                 hidden_states = hidden_states + self.ple(
-                    hidden_states, ple_meta, conv_state, ngram_context
+                    hidden_states, ple_meta, conv_state, ngram_context, speculative_record
                 )
 
             # Attention block: mix -> mixer -> attn_tp_all_reduce -> combine.
@@ -498,6 +513,8 @@ class Qwen4ExpModel(DecoderModel):
         # (conv_state_shape / ngram_context_len).
         self._ple_conv_state: Optional[torch.Tensor] = None
         self._ple_ngram_context: Optional[torch.Tensor] = None
+        # Verification candidates of pools the model does not get from a cache manager.
+        self._ple_speculative_record = PLESpeculativeRecord()
 
         # The final Hyper-Connection mixer IS the last norm (use_combine=False);
         # there is no separate final RMSNorm.
@@ -670,7 +687,7 @@ class Qwen4ExpModel(DecoderModel):
             is_cuda_graph=attn_metadata.is_cuda_graph,
         )
 
-        conv_state, ngram_context = self._resolve_ple_pools(
+        conv_state, ngram_context, speculative_record = self._resolve_ple_pools(
             attn_metadata, ple_module, ple_layer_idx, num_seq, device
         )
 
@@ -707,7 +724,7 @@ class Qwen4ExpModel(DecoderModel):
         # The cache-manager branch below is checked first each forward, so this
         # write never shadows the authoritative KVCacheManagerV2-owned pools.
         attn_metadata.qwen4_exp_ple_state = {ple_layer_idx: (conv_state, ngram_context)}
-        return ple_meta, conv_state, ngram_context
+        return ple_meta, conv_state, ngram_context, speculative_record
 
     def _resolve_ple_pools(
         self,
@@ -718,6 +735,13 @@ class Qwen4ExpModel(DecoderModel):
         device: torch.device,
     ) -> tuple:
         """Resolve the PLE (short-conv-state, n-gram-context) pools for a forward.
+
+        The third value is the record verification candidates go to: the cache
+        manager's for its pools, the model's own for the other two. Only the
+        cache manager's is committed on acceptance, and it is None when that
+        manager's acceptance commits no PLE state. Nothing in the runtime
+        commits the model's own: a harness that owns the other pools commits
+        the record ``_prepare_ple_state`` returns.
 
         Priority (all host-sync-free):
           1. **KVCacheManagerV2-owned pools** (serving runtime) —
@@ -737,17 +761,19 @@ class Qwen4ExpModel(DecoderModel):
                 raise RuntimeError(f"PLE cache pools are unavailable for layer {ple_layer_idx}")
             conv_state, ngram_context = pools
             self._assert_ple_pool_shape(conv_state, ngram_context, ple_module)
-            return conv_state, ngram_context
+            record = kv_cache_manager.ple_speculative_record(ple_layer_idx)
+            return conv_state, ngram_context, record
 
         provided = getattr(attn_metadata, "qwen4_exp_ple_state", None)
         if isinstance(provided, dict) and ple_layer_idx in provided:
             conv_state, ngram_context = provided[ple_layer_idx]
             self._assert_ple_pool_shape(conv_state, ngram_context, ple_module)
-            return conv_state, ngram_context
+            return conv_state, ngram_context, self._ple_speculative_record
 
         max_slots = int(attn_metadata.max_num_requests or 0)
         needed = max(max_slots, num_seq, 1)
-        return self._ensure_ple_pools(ple_module, needed, device)
+        conv_state, ngram_context = self._ensure_ple_pools(ple_module, needed, device)
+        return conv_state, ngram_context, self._ple_speculative_record
 
     @staticmethod
     def _assert_ple_pool_shape(
@@ -790,16 +816,7 @@ class Qwen4ExpModel(DecoderModel):
                 "same time, and must specify either one"
             )
 
-        # Refresh mamba metadata for the batch size, mirroring Qwen3NextModel.
-        mamba_metadata = getattr(attn_metadata, "mamba_metadata", None)
-        if (
-            mamba_metadata is not None
-            and getattr(mamba_metadata, "max_batch_size", None) != attn_metadata.max_num_requests
-        ):
-            attn_metadata.mamba_metadata = Mamba2Metadata(
-                attn_metadata.max_num_requests, chunk_size=128
-            )
-            mamba_metadata = attn_metadata.mamba_metadata
+        mamba_metadata = gdn_metadata_for_batch(attn_metadata)
 
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
@@ -827,7 +844,7 @@ class Qwen4ExpModel(DecoderModel):
             ple_layer_idx = self.ple_layer_index
             if ple_layer_idx is None:
                 raise RuntimeError("PLE state was prepared on a rank without a PLE layer")
-            ple_meta, _, ngram_context = ple_state
+            ple_meta, _, ngram_context, _ = ple_state
             ple_module = self.layers[ple_layer_idx].ple
             if ple_module is None:
                 raise RuntimeError("PLE layer mask resolved to a layer without a PLE module")
@@ -912,16 +929,21 @@ class Qwen4ExpLogitsProcessor(nn.Module):
         lm_head: nn.Module,
         attn_metadata: AttentionMetadata,
         return_context_logits: bool = False,
+        *,
+        keep_lm_head_dtype: bool = False,
     ) -> torch.Tensor:
+        """Logits as fp32, or in the LM head's dtype with ``keep_lm_head_dtype``."""
         if not self.model_config.mapping.is_last_pp_rank():
-            return lm_head(hidden_states).float()
+            logits = lm_head(hidden_states)
+            return logits if keep_lm_head_dtype else logits.float()
         if not return_context_logits:
             if attn_metadata is not None:
                 last_tokens = torch.cumsum(attn_metadata.seq_lens_cuda, dim=0, dtype=torch.long) - 1
                 hidden_states = hidden_states[last_tokens]
             else:
                 hidden_states = hidden_states[-1]
-        return lm_head(self._collapse(hidden_states)).float()
+        logits = lm_head(self._collapse(hidden_states))
+        return logits if keep_lm_head_dtype else logits.float()
 
 
 class Qwen4ExpMTPHead(Qwen4ExpLogitsProcessor):
@@ -1138,6 +1160,9 @@ class Qwen4ExpForCausalLM(SpecDecOneEngineForCausalLM[Qwen4ExpModel, PretrainedC
     recurrent one-model MTP layer.
     """
 
+    # The GDN layers' Mamba metadata, whichever cache manager serves the model.
+    mamba_metadata_cls = GDNMambaMetadata
+
     def __init__(self, model_config: ModelConfig[PretrainedConfig]):
         _normalize_qwen35_exclude_modules(model_config)
         _normalize_qwen35_quant_config_dict(model_config)
@@ -1157,25 +1182,6 @@ class Qwen4ExpForCausalLM(SpecDecOneEngineForCausalLM[Qwen4ExpModel, PretrainedC
         self.preload_weight_modules = self.model.preload_weight_modules
         if spec_config is not None and spec_config.spec_dec_mode.is_mtp_one_model():
             self.model.layers.extend(self.draft_model.mtp_layers)
-            self._register_auxiliary_speculative_state_handlers(
-                self.spec_worker,
-                self.model.layers[: self.model.num_hidden_layers],
-            )
-
-    @staticmethod
-    def _register_auxiliary_speculative_state_handlers(
-        spec_worker: "SpecWorkerBase", layers: Sequence[DecoderLayer]
-    ) -> None:
-        """Register target recurrent side state that follows MTP acceptance."""
-        for layer in layers:
-            if layer.ple is not None:
-                spec_worker.register_auxiliary_state_handler(layer.ple)
-            attention = getattr(layer, "self_attn", None)
-            indexer = getattr(attention, "indexer", None)
-            if indexer is not None:
-                if not hasattr(indexer, "commit_speculative_states"):
-                    raise TypeError("QSA indexers must implement speculative commit")
-                spec_worker.register_auxiliary_state_handler(indexer)
 
     @classmethod
     def get_model_defaults(cls, llm_args) -> dict:
@@ -1196,6 +1202,47 @@ class Qwen4ExpForCausalLM(SpecDecOneEngineForCausalLM[Qwen4ExpModel, PretrainedC
     ) -> Literal["V2"]:
         """Prefer KV cache manager V2 for the hybrid recurrent-state layout."""
         return "V2"
+
+    @staticmethod
+    def get_recurrent_state_spec(
+        pretrained_config: Any,
+        *,
+        quant_config: Optional["QuantConfig"] = None,
+    ) -> RecurrentStateSpec:
+        """Declare the GDN state of the linear-attention layers and the PLE state.
+
+        The PLE planes belong to the decoder layer that runs PLE; every rank holds them whole.
+        """
+        params = get_gdn_cache_params(pretrained_config, quant_config=quant_config)
+        ple = extract_qwen4_exp_ple_cache_params(pretrained_config)
+        ple_planes = (
+            StatePlaneSpec(
+                role=PLE_CONV_STATE,
+                shape=(ple.short_conv_channels, ple.short_conv_state_len),
+                dtype=ple.conv_state_dtype,
+            ),
+            StatePlaneSpec(
+                role=PLE_NGRAM_CONTEXT,
+                shape=(ple.ngram_context_len,),
+                dtype=torch.int64,
+            ),
+        )
+        return recurrent_state_spec_from_mamba_params(
+            params,
+            conv_sections="q_k_v",
+            extra_planes={
+                layer_idx: ple_planes
+                for layer_idx, has_ple in enumerate(ple.ple_layer_mask)
+                if has_ple
+            },
+        )
+
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
+        """Return the cache manager that holds the GDN state and the PLE state."""
+        from ..modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
+
+        return Qwen4ExpHybridCacheManager
 
     def load_weights(
         self,
@@ -1241,17 +1288,161 @@ _QWEN4_EXP_VL_PLACEHOLDER_METADATA = MultimodalPlaceholderMetadata(
 )
 
 
+def _processor_process_images(self: Any, images: Any, **kwargs: Any):
+    """Fallback for transformers 5.10 ``ProcessorMixin._process_images``."""
+    from transformers.image_utils import make_flat_list_of_images
+
+    processed = self.image_processor(images, **kwargs)
+    replacements = (
+        [
+            self.replace_image_token(processed, image_idx=idx, **kwargs)
+            for idx in range(len(make_flat_list_of_images(images)))
+        ]
+        if getattr(self, "image_token", None) is not None
+        else []
+    )
+    return processed, replacements
+
+
+def _processor_process_videos(self: Any, videos: Any, **kwargs: Any):
+    """Fallback for transformers 5.10 ``ProcessorMixin._process_videos``."""
+    from transformers.video_utils import make_batched_videos
+
+    # Keep video_metadata for replace_video_token; the outer processor strips it if requested.
+    processed = self.video_processor(videos, **{**kwargs, "return_metadata": True})
+    replacements = (
+        [
+            self.replace_video_token(processed, video_idx=idx, **kwargs)
+            for idx in range(len(make_batched_videos(videos)))
+        ]
+        if getattr(self, "video_token", None) is not None
+        else []
+    )
+    return processed, replacements
+
+
+# ``ProcessorMixin`` members added in transformers 5.10 that remote checkpoint processors
+# (e.g. Qwen4-35B-A3B) call on older releases (repo currently pins transformers==5.5.4).
+# Safe to remove once transformers>=5.10 is required.
+_PROCESSOR_MIXIN_FALLBACKS: Dict[str, Any] = {
+    "skip_tensor_conversion": ["video_metadata", "text_replacement_offsets"],
+    "unused_input_names": property(lambda self: []),
+    "_process_images": _processor_process_images,
+    "_process_videos": _processor_process_videos,
+}
+
+
+def _add_processor_mixin_helpers(processor_cls: type) -> None:
+    """Backfill missing transformers 5.10 ``ProcessorMixin`` helpers on a remote processor class.
+
+    Only classes loaded from checkpoint remote code (``transformers_modules.*``) are modified,
+    and existing attributes are never overwritten.
+    """
+    if not processor_cls.__module__.startswith("transformers_modules."):
+        return
+    for name, member in _PROCESSOR_MIXIN_FALLBACKS.items():
+        if not hasattr(processor_cls, name):
+            setattr(processor_cls, name, list(member) if isinstance(member, list) else member)
+
+
+def _has_media_items(value: Any) -> bool:
+    """Return whether a multimodal modality payload carries at least one item without truth-testing tensors."""
+    if value is None:
+        return False
+    if isinstance(value, (list, tuple)):
+        return len(value) > 0
+    return True
+
+
+class Qwen4ExpInputProcessor(Qwen3VLInputProcessorBase):
+    """Qwen3-VL input processor with compatibility shims and native input_ids multimodal support."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        _add_processor_mixin_helpers(type(self.processor))
+        processor_call = getattr(self.processor, "__call__", None)
+        try:
+            self._supports_token_id_mm_expansion = (
+                callable(processor_call)
+                and "input_ids" in inspect.signature(processor_call).parameters
+            )
+        except (TypeError, ValueError):
+            self._supports_token_id_mm_expansion = False
+
+    @property
+    def supports_token_id_mm_expansion(self) -> bool:
+        return self._supports_token_id_mm_expansion
+
+    @property
+    def prefers_native_mm_token_ids(self) -> bool:
+        return self._supports_token_id_mm_expansion
+
+    @torch.inference_mode()
+    def call_with_token_ids(
+        self,
+        inputs: TextPrompt,
+        sampling_params: SamplingParams,
+    ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
+        if not self.supports_token_id_mm_expansion:
+            return super().call_with_token_ids(inputs, sampling_params)
+        prompt_token_ids = list(inputs["prompt_token_ids"])
+        mm_data = inputs.get("multi_modal_data") or {}
+        if not _has_media_items(mm_data.get("image")) and not _has_media_items(
+            mm_data.get("video")
+        ):
+            if sampling_params is not None and sampling_params.truncate_prompt_tokens is not None:
+                prompt_token_ids = prompt_token_ids[-sampling_params.truncate_prompt_tokens :]
+            for modality, token_id in (
+                ("image", getattr(self.config, "image_token_id", None)),
+                ("video", getattr(self.config, "video_token_id", None)),
+            ):
+                if token_id is not None and token_id in prompt_token_ids:
+                    count = prompt_token_ids.count(token_id)
+                    raise ValueError(
+                        f"got 0 {modality}(s) but input_ids carry {count} {modality} placeholder(s)"
+                    )
+            return prompt_token_ids, None
+        processed = self._preprocess(
+            None, mm_data, inputs.get("mm_processor_kwargs") or {}, input_ids=prompt_token_ids
+        )
+        return self._package_processed_inputs(processed)
+
+    def _attach_multimodal_embeddings_impl(
+        self,
+        inputs: TextPrompt,
+        multimodal_embedding: Dict[str, Any],
+        sampling_params: SamplingParams,
+    ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
+        if inputs.get("prompt_token_ids") is not None and inputs.get("prompt") is None:
+            inputs = self._detokenize_to_text_prompt(inputs, sampling_params)
+        return super()._attach_multimodal_embeddings_impl(
+            inputs, multimodal_embedding, sampling_params
+        )
+
+
 @register_vision_encoder(Qwen3VisionModelBase, vlm_base_model=Qwen3VisionModel)
 @register_auto_model("Qwen4ExpForConditionalGeneration")
 @register_input_processor(
-    Qwen3VLInputProcessorBase,
+    Qwen4ExpInputProcessor,
     model_type="qwen4_exp",
+    placeholder_metadata=_QWEN4_EXP_VL_PLACEHOLDER_METADATA,
+)
+@register_input_processor(
+    Qwen4ExpInputProcessor,
+    model_type="qwen4_moe",
     placeholder_metadata=_QWEN4_EXP_VL_PLACEHOLDER_METADATA,
 )
 class Qwen4ExpForConditionalGeneration(Qwen3VLModelBase):
     """Composite model using the production Qwen3-VL vision stack."""
 
+    # Its text model's per-layer embeddings read token ids that embedding rows lack.
+    supports_prompt_embeds = False
+
+    supported_encoder_attention_backends = Qwen3VLModelBase.supported_encoder_attention_backends
+
     supports_encoder_cache = True
+    # The inner decoder's GDN layers read it.
+    mamba_metadata_cls = Qwen4ExpForCausalLM.mamba_metadata_cls
 
     @classmethod
     def get_model_defaults(cls, llm_args) -> dict:
@@ -1262,6 +1453,22 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLModelBase):
         cls, pretrained_config: object | None = None
     ) -> Literal["V2"]:
         return "V2"
+
+    @staticmethod
+    def get_recurrent_state_spec(
+        pretrained_config: Any,
+        *,
+        quant_config: Optional["QuantConfig"] = None,
+    ) -> RecurrentStateSpec:
+        """Return the text core's declaration, read from ``text_config``."""
+        text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
+        return Qwen4ExpForCausalLM.get_recurrent_state_spec(text_config, quant_config=quant_config)
+
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
+        """Return the text core's cache manager class."""
+        text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
+        return Qwen4ExpForCausalLM.get_recurrent_kv_cache_manager_cls(text_config)
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig], *args, **kwargs) -> None:
         kwargs["vision_model_class"] = Qwen3VisionModel

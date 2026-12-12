@@ -13,10 +13,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Apply path and third-party symbol exclusions to Pyrefly JSON reports."""
+"""Apply path and symbol filters to Pyrefly JSON reports."""
 
 import argparse
 import ast
+import importlib.util
 import json
 import os
 import re
@@ -30,6 +31,122 @@ except ModuleNotFoundError:
 
 NAME_PATTERN = re.compile(r"`([^`]+)`|\"([^\"]+)\"")
 SYMBOL_PATTERN = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\.\*)?")
+MISSING_ATTRIBUTE_PATTERN = re.compile(
+    r"^(?:Object of (?:class|type)|Class) `([^`]+)` has no (?:class )?attribute `([^`]+)`$"
+)
+UNEXPECTED_KEYWORD_PATTERN = re.compile(
+    r"^Unexpected keyword argument `([^`]+)` in function `([^`]+)`$"
+)
+UNINFORMATIVE_MISSING_ATTRIBUTE_TYPES = frozenset(
+    {
+        "NoneType",
+        "types.NoneType",
+        "object",
+        "builtins.object",
+        "Tensor",
+        "torch.Tensor",
+        "torch._tensor.Tensor",
+        "Module",
+        "torch.nn.Module",
+        "torch.nn.modules.module.Module",
+        "FunctionType",
+        "types.FunctionType",
+        "ModuleType",
+        "types.ModuleType",
+    }
+)
+TRITON_LAUNCH_KWARGS = frozenset(
+    {
+        "num_warps",
+        "num_stages",
+        "num_ctas",
+        "maxnreg",
+        "enable_warp_specialization",
+        "enable_fp_fusion",
+        "launch_cooperative_grid",
+        "extern_libs",
+        "warmup",
+    }
+)
+
+
+def uninstalled_dependencies(project_root: Path) -> set[str]:
+    """Find declared dependency roots unavailable in a lightweight lint environment."""
+    names = set()
+    for filename in ("requirements.txt", "requirements-dev.txt"):
+        path = project_root / filename
+        if not path.exists():
+            continue
+        for line in path.read_text().splitlines():
+            match = re.match(r"^([A-Za-z0-9][A-Za-z0-9_.-]*)(?:\[|[<>=!~;\s]|$)", line)
+            if match:
+                names.add(match[1].lower().replace("-", "_"))
+    aliases = {
+        "_pytest": ("pytest",),
+        "yaml": ("pyyaml",),
+        "PIL": ("pillow",),
+        "sklearn": ("scikit_learn",),
+        "pynvml": ("nvidia_ml_py",),
+        "flashinfer": ("flashinfer_python",),
+        "fla": ("fla_core", "flash_linear_attention"),
+    }
+    names.update(
+        module
+        for module, distributions in aliases.items()
+        if any(distribution in names for distribution in distributions)
+    )
+    missing = set()
+    for name in names:
+        try:
+            installed = importlib.util.find_spec(name) is not None
+        except (ImportError, ValueError):
+            installed = False
+        if not installed:
+            missing.add(name)
+    return missing
+
+
+def has_local_import(search_path: Path, module: str) -> bool:
+    """Recognize local modules/packages without treating every directory as one."""
+    candidate = search_path
+    for part in module.split("."):
+        candidate = candidate / part
+        if (
+            candidate.with_suffix(".py").is_file()
+            or candidate.with_suffix(".pyi").is_file()
+            or (candidate / "__init__.py").is_file()
+            or (candidate / "__init__.pyi").is_file()
+        ):
+            return True
+    # A namespace package is local only if the requested path exists. A test
+    # directory sharing just the dependency's root name does not supply it.
+    return candidate.is_dir()
+
+
+def is_uninstalled_dependency(error: dict, missing: set[str], project_root: Path) -> bool:
+    """Suppress missing optional distributions in test file-list checks, not local modules."""
+    if error.get("name") != "missing-import":
+        return False
+    match = re.fullmatch(r"Cannot find module `([^`]+)`", error.get("concise_description", ""))
+    if match is None:
+        return False
+    root = match[1].split(".")[0]
+    if root not in missing:
+        return False
+    # Fallback search also finds sibling helpers and packages in ancestor directories.
+    diagnostic_path = project_root / error.get("path", "")
+    for parent in diagnostic_path.resolve().parents:
+        if not parent.is_relative_to(project_root.resolve()):
+            break
+        if has_local_import(parent, match[1]):
+            return False
+    config = tomllib.loads((project_root / "pyproject.toml").read_text())
+    for section in ("pyrefly", "pyrefly-tests"):
+        native = config.get("tool", {}).get(section, {})
+        for entry in native.get("search-path", []):
+            if has_local_import(project_root / entry, match[1]):
+                return False
+    return True
 
 
 def load_exclusions(config_path: Path) -> tuple[str, ...]:
@@ -233,6 +350,78 @@ def is_excluded_symbol(
     return False
 
 
+def load_triton_launch_kwargs(source_path: Path) -> set[tuple[int, str]]:
+    """Collect (line, kwarg) pairs for Triton launch kwargs in subscript kernel calls."""
+    try:
+        tree = ast.parse(source_path.read_text())
+    except (OSError, SyntaxError, UnicodeError):
+        return set()
+    return {
+        (kw.lineno, kw.arg)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript)
+        for kw in node.keywords
+        if kw.arg in TRITON_LAUNCH_KWARGS
+    }
+
+
+def exclude_uninformative_missing_attribute(
+    error: dict[str, Any], symbols: tuple[str, ...]
+) -> bool:
+    """Suppress missing-attribute when every concrete receiver type is low-signal or excluded."""
+    if error.get("name") != "missing-attribute":
+        return False
+    description = str(error.get("concise_description") or error.get("description", ""))
+    match = MISSING_ATTRIBUTE_PATTERN.fullmatch(description)
+    if match is None:
+        return False
+    members = [
+        "NoneType" if part == "None" else part
+        for raw in match.group(1).split("|")
+        if (part := raw.strip())
+    ]
+    matched_concrete = False
+    for member in members:
+        if member == "Unknown":
+            continue
+        if member in UNINFORMATIVE_MISSING_ATTRIBUTE_TYPES or matches_symbol_reference(
+            member, symbols
+        ):
+            matched_concrete = True
+            continue
+        return False
+    return matched_concrete
+
+
+def exclude_triton_launch_kwargs(
+    error: dict[str, Any],
+    project_root: Path,
+    sites_by_path: dict[str, set[tuple[int, str]]],
+) -> bool:
+    """Suppress unexpected-keyword for Triton launch kwargs in subscript kernel calls."""
+    if error.get("name") != "unexpected-keyword":
+        return False
+    description = str(error.get("concise_description") or error.get("description", ""))
+    match = UNEXPECTED_KEYWORD_PATTERN.fullmatch(description)
+    line = error.get("line")
+    path = str(error.get("path", ""))
+    if (
+        match is None
+        or match.group(1) not in TRITON_LAUNCH_KWARGS
+        or not isinstance(line, int)
+        or not path
+    ):
+        return False
+    if path not in sites_by_path:
+        source_path = relative_source_path(path, project_root)
+        sites_by_path[path] = (
+            load_triton_launch_kwargs(project_root / source_path)
+            if source_path is not None
+            else set()
+        )
+    return (line, match.group(1)) in sites_by_path[path]
+
+
 def filter_report(
     input_path: Path,
     output_path: Path,
@@ -240,6 +429,7 @@ def filter_report(
     project_root: Path,
     pyrefly_exit_code: int,
     stderr_path: Path | None,
+    ignore_uninstalled_dependencies: bool = False,
 ) -> int:
     """Filter excluded diagnostics and save a deterministic JSON report."""
     output = input_path.read_text(errors="replace")
@@ -251,6 +441,10 @@ def filter_report(
         symbols = load_exclusions(config_path)
         excluded_paths = load_excluded_paths(config_path)
         scopes_by_path: dict[str, ImportScope | None] = {}
+        triton_sites_by_path: dict[str, set[tuple[int, str]]] = {}
+        missing_dependencies = (
+            uninstalled_dependencies(project_root) if ignore_uninstalled_dependencies else set()
+        )
         filtered_errors = []
         excluded_count = 0
         for error in result["errors"]:
@@ -259,7 +453,13 @@ def filter_report(
             excluded_path = is_excluded_path(
                 str(error.get("path", "")), project_root, excluded_paths
             )
-            if excluded_path or is_excluded_symbol(error, symbols, project_root, scopes_by_path):
+            if (
+                excluded_path
+                or exclude_uninformative_missing_attribute(error, symbols)
+                or exclude_triton_launch_kwargs(error, project_root, triton_sites_by_path)
+                or is_excluded_symbol(error, symbols, project_root, scopes_by_path)
+                or is_uninstalled_dependency(error, missing_dependencies, project_root)
+            ):
                 excluded_count += 1
             else:
                 filtered_errors.append(error)
@@ -304,6 +504,7 @@ def main() -> int:
     report_parser.add_argument("--project-root", type=Path, required=True)
     report_parser.add_argument("--pyrefly-exit-code", type=int, required=True)
     report_parser.add_argument("--stderr", type=Path)
+    report_parser.add_argument("--ignore-uninstalled-dependencies", action="store_true")
     args = parser.parse_args()
     try:
         if args.command == "matches":
@@ -319,6 +520,7 @@ def main() -> int:
             args.project_root,
             args.pyrefly_exit_code,
             args.stderr,
+            args.ignore_uninstalled_dependencies,
         )
     except (OSError, ValueError) as error:
         parser.error(str(error))

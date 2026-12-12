@@ -109,15 +109,20 @@ TEST(KvCacheManagerV2HostMemTest, SelectsConfiguredPageMode)
     hostMadvisePageMode(MemAddress{1}, HostMem::sizeGranularity(), false, captureMadvise);
     EXPECT_EQ(gCapturedAdvice, MADV_NOHUGEPAGE);
 
-    ScopedEnv defaultThp("TLLM_KV_CACHE_MANAGER_V2_THP", std::nullopt);
-    EXPECT_FALSE(hostUseThp());
+    {
+        ScopedEnv defaultThp("TLLM_KV_CACHE_MANAGER_V2_THP", std::nullopt);
+        EXPECT_TRUE(hostUseThp(true));
+        EXPECT_FALSE(hostUseThp(false));
+    }
     {
         ScopedEnv enableThp("TLLM_KV_CACHE_MANAGER_V2_THP", "1");
-        EXPECT_TRUE(hostUseThp());
+        EXPECT_TRUE(hostUseThp(true));
+        EXPECT_TRUE(hostUseThp(false));
     }
     {
         ScopedEnv disableThp("TLLM_KV_CACHE_MANAGER_V2_THP", "0");
-        EXPECT_FALSE(hostUseThp());
+        EXPECT_FALSE(hostUseThp(true));
+        EXPECT_FALSE(hostUseThp(false));
     }
 }
 
@@ -173,6 +178,20 @@ TEST_P(HostMemPageModeTest, AllocatesAndResizes)
     EXPECT_EQ(memory.size(), HostMem::sizeGranularity());
     memory.resize(2 * HostMem::sizeGranularity());
     EXPECT_EQ(memory.size(), 2 * HostMem::sizeGranularity());
+    auto const address = memory.address();
+    for (int cycle = 0; cycle < 2; ++cycle)
+    {
+        memory.resize(0);
+        EXPECT_EQ(memory.address(), address);
+        EXPECT_EQ(memory.size(), 0);
+        EXPECT_EQ(memory.vmSize(), 4 * HostMem::sizeGranularity());
+        memory.resize(HostMem::sizeGranularity());
+        EXPECT_EQ(memory.address(), address);
+        EXPECT_EQ(memory.size(), HostMem::sizeGranularity());
+        cudaPointerAttributes attributes{};
+        ASSERT_EQ(cudaPointerGetAttributes(&attributes, reinterpret_cast<void*>(memory.address())), cudaSuccess);
+        EXPECT_EQ(attributes.type, cudaMemoryTypeHost);
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(ThpModes, HostMemPageModeTest, testing::Values("0", "1"));

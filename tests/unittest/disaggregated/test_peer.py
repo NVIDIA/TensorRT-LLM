@@ -14,7 +14,7 @@
 # limitations under the License.
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 import numpy as np
 import pytest
@@ -414,12 +414,16 @@ def test_multiple_overlap():
     assert overlap == expected_overlap
 
 
-def _make_peer_registrar(self_rankinfo):
+def _make_peer_registrar(self_rankinfo, *, requires_embedded_dspark_kv_match: bool = False):
     pt = self_rankinfo.page_table or make_page_table(
         kv_heads=self_rankinfo.attention.kv_heads_per_rank
     )
     real_kv_extractor = KVRegionExtractorV1(pt)
-    reg = PeerRegistrar(self_rankinfo, real_kv_extractor)
+    reg = PeerRegistrar(
+        self_rankinfo,
+        real_kv_extractor,
+        requires_embedded_dspark_kv_match=requires_embedded_dspark_kv_match,
+    )
     return reg
 
 
@@ -639,6 +643,8 @@ def _make_receiver_for_view_validation(
         messenger.endpoint = endpoint or "tcp://receiver"
         if endpoint in sender_infos:
             messenger.receive.return_value = [sender_infos[endpoint].to_bytes()]
+        elif mode == "DEALER":
+            messenger.receive.return_value = [transfer_module.MessageType.REGISTER_RANK_INFO_ACK]
         messengers[endpoint] = messenger
         return messenger
 
@@ -660,6 +666,7 @@ def _make_receiver_for_view_validation(
     [
         ("missing_heads", "must publish a positive num_kv_heads"),
         ("pool_roles", "has no peer view with the same roles"),
+        ("draft_layers", "unified draft KV layer count differs (local=5, peer=0)"),
     ],
 )
 def test_receiver_rejects_view_mismatch_before_registration(
@@ -690,8 +697,12 @@ def test_receiver_rejects_view_mismatch_before_registration(
     bad_view = bad_ri.page_table.layer_groups[0].pool_views[1]
     if mismatch == "missing_heads":
         bad_view.num_kv_heads = None
-    else:
+    elif mismatch == "pool_roles":
         bad_view.pool_role = frozenset({"other_kv"})
+    else:
+        # A generation worker sharing draft KV with a context worker that has no draft layers
+        # (no speculative_config, or the launcher's TRTLLM_DISAGG_SHARED_DRAFT_KV=0).
+        local_ri.num_draft_layers = good_ri.num_draft_layers = 5
     bad_ri.sender_endpoints = ["tcp://bad-sender"]
     good_ri.sender_endpoints = ["tcp://good-sender"]
     bad_endpoint = "tcp://bad-info"
@@ -724,6 +735,9 @@ def test_receiver_rejects_view_mismatch_before_registration(
             assert task.is_done
             assert isinstance(task._exception, PeerIncompatibleError)
             assert diagnostic in str(task._exception)
+            if mismatch == "draft_layers":
+                assert "TRTLLM_DISAGG_SHARED_DRAFT_KV=0" in str(task._exception)
+                assert "speculative_config" in str(task._exception)
             if enforce_physical_ownership:
                 assert task.resources_drained
 
@@ -733,7 +747,7 @@ def test_receiver_rejects_view_mismatch_before_registration(
         assert messenger_factory.call_count == 2  # Receiver listener and one info lookup.
         receiver._request_sender_data.assert_not_called()
         messengers[bad_endpoint].send.assert_called_once_with([MessageType.REQUEST_INSTANCE_INFO])
-        messengers[bad_endpoint].receive.assert_called_once_with()
+        messengers[bad_endpoint].receive.assert_called_once_with(timeout_ms=ANY)
         messengers[bad_endpoint].stop.assert_called_once_with()
         with pytest.raises(KeyError):
             registrar.get_peer_rank_info(bad_ri.instance_name, bad_ri.instance_rank)
@@ -748,9 +762,539 @@ def test_receiver_rejects_view_mismatch_before_registration(
         )
         assert receiver._get_sender_info(good_params) is sender_info
         assert messenger_factory.call_count == 4  # One more info lookup and one sender dealer.
-        messengers[good_endpoint].receive.assert_called_once_with()
+        messengers[good_endpoint].receive.assert_called_once_with(timeout_ms=ANY)
         with pytest.raises(KeyError):
             registrar.get_peer_rank_info(good_ri.instance_name, good_ri.instance_rank)
+    finally:
+        receiver.shutdown()
+
+
+def _make_mamba_stage_page_table(
+    *,
+    attn_global_ids: list[int],
+    mamba_global_ids: list[int],
+    include_conv: bool = True,
+) -> KVCachePageTable:
+    """Build a minimal TP=1 hybrid attention + Mamba page table for one PP stage."""
+    attn_views = []
+    attn_pools = []
+    for lid in range(len(attn_global_ids)):
+        attn_views.append(
+            PoolView(
+                pool_idx=lid,
+                buffer_entries=np.array([(lid, 0, 16), (lid, 16, 16)], dtype=BUFFER_ENTRY_DTYPE),
+                mapper_kind=MapperKind.INDEXED,
+                num_kv_heads=2,
+            )
+        )
+        attn_pools.append(PhysicalPool(base_address=0x1000 * (lid + 1), slot_bytes=32, num_slots=8))
+    attn_lg = AttentionLayerGroup(
+        pool_group_idx=0,
+        kv_head_num_per_rank=2,
+        sliding_window_size=None,
+        local_layers=[
+            LocalLayer(local_layer_id=lid, global_layer_id=gid)
+            for lid, gid in enumerate(attn_global_ids)
+        ],
+        pool_views=attn_views,
+    )
+
+    mamba_local_layers = [
+        LocalLayer(local_layer_id=lid, global_layer_id=gid)
+        for lid, gid in enumerate(mamba_global_ids)
+    ]
+    mamba_views = []
+    mamba_pools = []
+    if include_conv:
+        mamba_views.append(
+            PoolView(
+                pool_idx=len(mamba_pools),
+                buffer_entries=np.array(
+                    [(lid, 0, 4096) for lid in range(len(mamba_global_ids))],
+                    dtype=BUFFER_ENTRY_DTYPE,
+                ),
+                pool_role=MAMBA_CONV_ROLE,
+                mapper_kind=MapperKind.SECTIONED,
+                bytes_per_layer=4096,
+                section_bytes=[1024, 512, 512],
+            )
+        )
+        mamba_pools.append(PhysicalPool(base_address=0xA000, slot_bytes=4096, num_slots=8))
+    mamba_views.append(
+        PoolView(
+            pool_idx=len(mamba_pools),
+            buffer_entries=np.array(
+                [(lid, 0, 8192) for lid in range(len(mamba_global_ids))],
+                dtype=BUFFER_ENTRY_DTYPE,
+            ),
+            pool_role=MAMBA_SSM_ROLE,
+            mapper_kind=MapperKind.INDEXED,
+            bytes_per_layer=8192,
+            bytes_per_head=64,
+        )
+    )
+    mamba_pools.append(PhysicalPool(base_address=0xB000, slot_bytes=8192, num_slots=8))
+    mamba_lg = MambaLayerGroup(
+        pool_group_idx=1,
+        local_layers=mamba_local_layers,
+        pool_views=mamba_views,
+    )
+    return KVCachePageTable(
+        tokens_per_block=2,
+        layer_groups=[attn_lg, mamba_lg],
+        pool_groups=[
+            PhysicalPoolGroup(pools=attn_pools),
+            PhysicalPoolGroup(pools=mamba_pools),
+        ],
+    )
+
+
+def test_receiver_revalidates_endpoint_after_protocol_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tensorrt_llm._torch.disaggregation.native.transfer as transfer_module
+
+    local_ri, sender_ri = [
+        make_rankinfo(
+            instance_name=name,
+            tp_size=1,
+            kv_heads_per_rank=2,
+            tokens_per_block=2,
+            dims_per_head=2,
+            page_table=_make_per_view_page_table([2, 1], MapperKind.INDEXED),
+        )
+        for name in ("receiver", "sender")
+    ]
+    sender_ri.sender_endpoints = ["tcp://sender"]
+    sender_ri.protocol_version = NATIVE_TRANSFER_PROTOCOL_VERSION - 1
+    endpoint = "tcp://info"
+    params = SimpleNamespace(ctx_info_endpoint=endpoint)
+    receiver, messengers, messenger_factory = _make_receiver_for_view_validation(
+        monkeypatch, _make_peer_registrar(local_ri), {endpoint: sender_ri}, False
+    )
+    try:
+        with pytest.raises(
+            transfer_module.PeerIncompatibleError, match="protocol version mismatch"
+        ):
+            receiver._get_sender_info(params)
+
+        sender_ri.protocol_version = NATIVE_TRANSFER_PROTOCOL_VERSION
+        with pytest.raises(
+            transfer_module.PeerIncompatibleError, match="protocol version mismatch"
+        ):
+            receiver._get_sender_info(params)
+        assert messenger_factory.call_count == 2  # Receiver listener and one info lookup.
+        assert endpoint not in receiver._sender_ep_instance_map
+
+        real_time = transfer_module.time
+        clock = Mock(wraps=real_time)
+        clock.monotonic.side_effect = lambda: (
+            real_time.monotonic() + transfer_module._PEER_INCOMPATIBILITY_RECHECK_S
+        )
+        monkeypatch.setattr(transfer_module, "time", clock)
+        restored = receiver._get_sender_info(params)
+        assert restored.protocol_version == NATIVE_TRANSFER_PROTOCOL_VERSION
+        assert endpoint not in receiver._incompatible_peers
+        assert receiver._get_sender_info(params) is restored
+        assert messenger_factory.call_count == 4  # Rediscovery and registration.
+        messengers["tcp://sender"].send.assert_called_once_with(
+            [transfer_module.MessageType.REGISTER_RANK_INFO, local_ri.to_bytes()]
+        )
+    finally:
+        receiver.shutdown()
+
+
+@pytest.mark.parametrize("enforce_physical_ownership", [False, True])
+def test_receiver_revalidates_incompatible_nonzero_ctx_pp_stage(
+    monkeypatch: pytest.MonkeyPatch,
+    enforce_physical_ownership: bool,
+) -> None:
+    import tensorrt_llm._torch.disaggregation.native.transfer as transfer_module
+    from tensorrt_llm._torch.disaggregation.base import TokenRange
+    from tensorrt_llm._torch.disaggregation.native.extent import Chunk
+    from tensorrt_llm._torch.disaggregation.native.transfer import (
+        KVRecvTask,
+        PeerIncompatibleError,
+        RankInfoServer,
+        Receiver,
+        Sender,
+        TaskStatus,
+    )
+
+    monkeypatch.setattr(transfer_module.torch.cuda, "set_device", lambda _device_id: None)
+    monkeypatch.setattr(transfer_module.cudart, "cudaSetDevice", lambda _device_id: (0,))
+    monkeypatch.setattr(transfer_module, "CUASSERT", lambda _res: None)
+
+    # GEN PP1 owns layers 0, 1 (attention) and 100, 101 (Mamba, both conv+ssm).
+    # CTX PP2 stage 0 is compatible on layers (0, 100); stage 1 omits conv_state on layer 101.
+    gen_ri = make_rankinfo(
+        instance_name="gen",
+        tp_size=1,
+        pp_size=1,
+        pp_rank=0,
+        tokens_per_block=2,
+        dims_per_head=2,
+        layer_num_per_pp=[2],
+        page_table=_make_mamba_stage_page_table(
+            attn_global_ids=[0, 1], mamba_global_ids=[100, 101], include_conv=True
+        ),
+    )
+    ctx0_ri = make_rankinfo(
+        instance_name="ctx",
+        instance_rank=0,
+        tp_size=1,
+        pp_size=2,
+        pp_rank=0,
+        tokens_per_block=2,
+        dims_per_head=2,
+        layer_num_per_pp=[1, 1],
+        page_table=_make_mamba_stage_page_table(
+            attn_global_ids=[0], mamba_global_ids=[100], include_conv=True
+        ),
+    )
+    ctx1_ri = make_rankinfo(
+        instance_name="ctx",
+        instance_rank=1,
+        tp_size=1,
+        pp_size=2,
+        pp_rank=1,
+        tokens_per_block=2,
+        dims_per_head=2,
+        layer_num_per_pp=[1, 1],
+        page_table=_make_mamba_stage_page_table(
+            attn_global_ids=[1], mamba_global_ids=[101], include_conv=False
+        ),
+    )
+
+    ctx0_reg = _make_peer_registrar(ctx0_ri)
+    ctx1_reg = _make_peer_registrar(ctx1_ri)
+    gen_reg = _make_peer_registrar(gen_ri)
+
+    ctx0_sender = Sender(ctx0_reg, Mock(), enforce_physical_ownership=enforce_physical_ownership)
+    ctx1_sender = Sender(ctx1_reg, Mock(), enforce_physical_ownership=enforce_physical_ownership)
+    ctx0_ri.self_endpoint = ctx0_sender.endpoint
+    ctx1_ri.self_endpoint = ctx1_sender.endpoint
+    ctx0_ri.sender_endpoints = [ctx0_sender.endpoint, ctx1_sender.endpoint]
+    ctx1_ri.sender_endpoints = [ctx0_sender.endpoint, ctx1_sender.endpoint]
+    info_server = RankInfoServer(ctx0_ri)
+    receiver = Receiver(
+        gen_reg,
+        Mock(),
+        enforce_physical_ownership=enforce_physical_ownership,
+        rank_info_timeout_s=5.0,
+    )
+    gen_ri.self_endpoint = receiver.endpoint
+    receiver._build_recv_req_info = Mock()
+    receiver._request_sender_data = Mock()
+
+    chunk = Chunk(
+        block_ids_per_layer_groups=[np.array([], dtype=np.int64)],
+        kind_per_layer_group=[CacheKind.PAGED],
+        token_range=TokenRange(start=0, end=0),
+        is_last=True,
+    )
+    try:
+        params = SimpleNamespace(ctx_info_endpoint=info_server.endpoint, ctx_dp_rank=0)
+        for rid in (1, 2):
+            task = KVRecvTask(rid, chunk, slice_id=0, params=params, aux_slot=None)
+            task._enforce_physical_ownership = enforce_physical_ownership
+            if enforce_physical_ownership:
+                task.begin_publication()
+
+            receiver.dispatch_task(task)
+
+            assert task.status == TaskStatus.ERROR
+            assert task.is_done
+            assert isinstance(task._exception, PeerIncompatibleError)
+            assert f"sender rank at '{ctx1_sender.endpoint}' rejected registration" in str(
+                task._exception
+            )
+            assert "conv_state" not in str(task._exception)
+            if enforce_physical_ownership:
+                assert task.resources_drained
+
+        assert info_server.endpoint in receiver._incompatible_peers
+        assert info_server.endpoint not in receiver._sender_ep_instance_map
+        assert receiver._dealers == {}
+        receiver._request_sender_data.assert_not_called()
+        with pytest.raises(KeyError):
+            ctx1_reg.get_peer_rank_info(gen_ri.instance_name, gen_ri.instance_rank)
+
+        ctx1_sender.shutdown()
+        ctx1_ri.page_table = _make_mamba_stage_page_table(
+            attn_global_ids=[1], mamba_global_ids=[101]
+        )
+        ctx1_reg = _make_peer_registrar(ctx1_ri)
+        ctx1_sender = Sender(
+            ctx1_reg, Mock(), enforce_physical_ownership=enforce_physical_ownership
+        )
+        ctx1_ri.self_endpoint = ctx1_sender.endpoint
+        ctx0_ri.sender_endpoints = ctx1_ri.sender_endpoints = [
+            ctx0_sender.endpoint,
+            ctx1_sender.endpoint,
+        ]
+        real_time = transfer_module.time
+        clock = Mock(wraps=real_time)
+        clock.monotonic.side_effect = lambda: (
+            real_time.monotonic() + transfer_module._PEER_INCOMPATIBILITY_RECHECK_S
+        )
+        monkeypatch.setattr(transfer_module, "time", clock)
+
+        assert receiver._get_sender_info(params).sender_endpoints == ctx0_ri.sender_endpoints
+        assert info_server.endpoint not in receiver._incompatible_peers
+        assert ctx1_reg.get_peer_rank_info(gen_ri.instance_name, gen_ri.instance_rank) is not None
+    finally:
+        receiver.shutdown()
+        info_server.shutdown()
+        ctx0_sender.shutdown()
+        ctx1_sender.shutdown()
+
+
+@pytest.mark.parametrize("enforce_physical_ownership", [False, True])
+def test_receiver_transient_sender_load_failure_fails_promptly_and_is_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+    enforce_physical_ownership: bool,
+) -> None:
+    import time
+
+    import tensorrt_llm._torch.disaggregation.native.transfer as transfer_module
+    from tensorrt_llm._torch.disaggregation.base import TokenRange
+    from tensorrt_llm._torch.disaggregation.native.extent import Chunk
+    from tensorrt_llm._torch.disaggregation.native.transfer import (
+        KVRecvTask,
+        PeerIncompatibleError,
+        PeerRegistrationError,
+        RankInfoServer,
+        Receiver,
+        Sender,
+        TaskStatus,
+    )
+
+    monkeypatch.setattr(transfer_module.torch.cuda, "set_device", lambda _device_id: None)
+    monkeypatch.setattr(transfer_module.cudart, "cudaSetDevice", lambda _device_id: (0,))
+    monkeypatch.setattr(transfer_module, "CUASSERT", lambda _res: None)
+
+    gen_ri = make_rankinfo(
+        instance_name="gen",
+        tp_size=1,
+        pp_size=1,
+        pp_rank=0,
+        tokens_per_block=2,
+        dims_per_head=2,
+        layer_num_per_pp=[2],
+        page_table=_make_mamba_stage_page_table(
+            attn_global_ids=[0, 1], mamba_global_ids=[100, 101], include_conv=True
+        ),
+    )
+    flaky_ri = make_rankinfo(
+        instance_name="ctx-flaky",
+        instance_rank=0,
+        tp_size=1,
+        pp_size=1,
+        pp_rank=0,
+        tokens_per_block=2,
+        dims_per_head=2,
+        layer_num_per_pp=[2],
+        page_table=_make_mamba_stage_page_table(
+            attn_global_ids=[0, 1], mamba_global_ids=[100, 101], include_conv=True
+        ),
+    )
+    healthy_ri = make_rankinfo(
+        instance_name="ctx-healthy",
+        instance_rank=0,
+        tp_size=1,
+        pp_size=1,
+        pp_rank=0,
+        tokens_per_block=2,
+        dims_per_head=2,
+        layer_num_per_pp=[2],
+        page_table=_make_mamba_stage_page_table(
+            attn_global_ids=[0, 1], mamba_global_ids=[100, 101], include_conv=True
+        ),
+    )
+
+    flaky_agent = Mock(bounce_enabled=False, supports_handle_retirement=False)
+    flaky_agent.load_remote_agent.side_effect = [
+        RuntimeError("transient NIXL handshake failure"),
+        None,
+    ]
+    healthy_agent = Mock(bounce_enabled=False, supports_handle_retirement=False)
+
+    flaky_sender = Sender(
+        _make_peer_registrar(flaky_ri),
+        flaky_agent,
+        enforce_physical_ownership=enforce_physical_ownership,
+    )
+    healthy_sender = Sender(
+        _make_peer_registrar(healthy_ri),
+        healthy_agent,
+        enforce_physical_ownership=enforce_physical_ownership,
+    )
+    flaky_ri.self_endpoint = flaky_sender.endpoint
+    flaky_ri.sender_endpoints = [flaky_sender.endpoint]
+    healthy_ri.self_endpoint = healthy_sender.endpoint
+    healthy_ri.sender_endpoints = [healthy_sender.endpoint]
+
+    flaky_info = RankInfoServer(flaky_ri)
+    healthy_info = RankInfoServer(healthy_ri)
+    receiver = Receiver(
+        _make_peer_registrar(gen_ri),
+        Mock(),
+        enforce_physical_ownership=enforce_physical_ownership,
+        rank_info_timeout_s=30.0,
+    )
+    gen_ri.self_endpoint = receiver.endpoint
+    receiver._build_recv_req_info = Mock(return_value=b"req")
+    receiver._request_sender_data = Mock()
+
+    chunk = Chunk(
+        block_ids_per_layer_groups=[np.array([], dtype=np.int64)],
+        kind_per_layer_group=[CacheKind.PAGED],
+        token_range=TokenRange(start=0, end=0),
+        is_last=True,
+    )
+    try:
+        # 1. Transient backend load failure on flaky peer fails promptly (nowhere near 30s timeout)
+        #    and does not poison _incompatible_peers.
+        t0 = time.monotonic()
+        flaky_params = SimpleNamespace(ctx_info_endpoint=flaky_info.endpoint, ctx_dp_rank=0)
+        task1 = KVRecvTask(1, chunk, slice_id=0, params=flaky_params, aux_slot=None)
+        task1._enforce_physical_ownership = enforce_physical_ownership
+        if enforce_physical_ownership:
+            task1.begin_publication()
+        receiver.dispatch_task(task1)
+        elapsed_fail = time.monotonic() - t0
+
+        assert elapsed_fail < 5.0
+        assert task1.status == TaskStatus.ERROR
+        assert task1.is_done
+        assert isinstance(task1._exception, PeerRegistrationError)
+        assert not isinstance(task1._exception, PeerIncompatibleError)
+        assert "Peer registration failed transiently" in str(task1._exception)
+        assert "transient NIXL handshake failure" not in str(task1._exception)
+        if enforce_physical_ownership:
+            assert task1.resources_drained
+        assert flaky_info.endpoint not in receiver._incompatible_peers
+        assert flaky_info.endpoint not in receiver._sender_ep_instance_map
+        assert receiver._dealers == {}
+        receiver._request_sender_data.assert_not_called()
+
+        # 2. The next serial admission for a healthy peer succeeds immediately.
+        t1 = time.monotonic()
+        healthy_params = SimpleNamespace(ctx_info_endpoint=healthy_info.endpoint, ctx_dp_rank=0)
+        resolved_healthy = receiver._get_sender_info(healthy_params)
+        assert time.monotonic() - t1 < 5.0
+        assert resolved_healthy.instance_name == healthy_ri.instance_name
+        assert healthy_info.endpoint in receiver._sender_ep_instance_map
+
+        # 3. Retrying the previously failing peer succeeds once load_remote_agent recovers.
+        resolved_flaky = receiver._get_sender_info(flaky_params)
+        assert resolved_flaky.instance_name == flaky_ri.instance_name
+        assert flaky_info.endpoint in receiver._sender_ep_instance_map
+        assert flaky_agent.load_remote_agent.call_count == 2
+
+        # 4. Re-registration after agent recovery clears _sender_ep_instance_map
+        #    while keeping long-lived request/cancel dealers in _dealers untouched.
+        existing_dealer = receiver._get_or_connect_dealer(healthy_sender.endpoint)
+        receiver._sender_ep_instance_map.clear()
+        healthy_agent.load_remote_agent.side_effect = RuntimeError("transient reload failure")
+        with pytest.raises(PeerRegistrationError, match="Peer registration failed transiently"):
+            receiver._get_sender_info(healthy_params)
+        assert receiver._dealers.get(healthy_sender.endpoint) is existing_dealer
+    finally:
+        receiver.shutdown()
+        flaky_info.shutdown()
+        healthy_info.shutdown()
+        flaky_sender.shutdown()
+        healthy_sender.shutdown()
+
+
+def test_receiver_registration_timeout_is_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
+    import tensorrt_llm._torch.disaggregation.native.transfer as transfer_module
+    from tensorrt_llm._torch.disaggregation.native.transfer import (
+        MessageType,
+        PeerRegistrationError,
+    )
+
+    local_ri, sender_ri = [
+        make_rankinfo(
+            instance_name=name,
+            tp_size=1,
+            tokens_per_block=2,
+            dims_per_head=2,
+            page_table=_make_per_view_page_table([2, 1], MapperKind.INDEXED),
+        )
+        for name in ("receiver", "sender")
+    ]
+    sender_ri.sender_endpoints = ["tcp://sender-0", "tcp://sender-1"]
+    registrar = _make_peer_registrar(local_ri)
+    receiver, messengers, _ = _make_receiver_for_view_validation(
+        monkeypatch, registrar, {"tcp://info": sender_ri}, enforce_physical_ownership=False
+    )
+
+    first_attempt = {"timed_out": False}
+
+    def make_dealer(*, mode: str, endpoint: str | None = None) -> Mock:
+        messenger = Mock()
+        messenger.endpoint = endpoint or "tcp://receiver"
+        if endpoint == "tcp://info":
+            messenger.receive.return_value = [sender_ri.to_bytes()]
+        elif endpoint == "tcp://sender-1" and not first_attempt["timed_out"]:
+            first_attempt["timed_out"] = True
+            messenger.receive.side_effect = TimeoutError("no reply")
+        elif mode == "DEALER":
+            messenger.receive.return_value = [MessageType.REGISTER_RANK_INFO_ACK]
+        messengers[endpoint] = messenger
+        return messenger
+
+    monkeypatch.setattr(transfer_module, "ZMQMessenger", Mock(side_effect=make_dealer))
+    try:
+        params = SimpleNamespace(ctx_info_endpoint="tcp://info", ctx_dp_rank=0)
+        with pytest.raises(PeerRegistrationError, match="Peer registration timed out"):
+            receiver._get_sender_info(params)
+
+        assert "tcp://info" not in receiver._incompatible_peers
+        assert "tcp://info" not in receiver._sender_ep_instance_map
+        assert receiver._dealers == {}
+        messengers["tcp://sender-0"].stop.assert_called_once_with()
+        messengers["tcp://sender-1"].stop.assert_called_once_with()
+
+        sender_info = receiver._get_sender_info(params)
+        assert sender_info.instance_name == sender_ri.instance_name
+        assert "tcp://info" in receiver._sender_ep_instance_map
+    finally:
+        receiver.shutdown()
+
+
+def test_receiver_registers_with_sender_lacking_layers(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A generation rank with a drafter layer the context server does not send
+    # still registers; only the shared layers are transferred.
+    from tensorrt_llm._torch.disaggregation.native.transfer import MessageType
+
+    local_ri, sender_ri = [
+        make_rankinfo(
+            instance_name=name,
+            tp_size=1,
+            tokens_per_block=2,
+            dims_per_head=2,
+            layer_num_per_pp=layers,
+            page_table=_make_per_view_page_table([2, 1], MapperKind.INDEXED),
+        )
+        for name, layers in (("receiver", [3]), ("sender", [2]))
+    ]
+    sender_ri.sender_endpoints = ["tcp://sender"]
+    registrar = _make_peer_registrar(local_ri)
+    receiver, messengers, _ = _make_receiver_for_view_validation(
+        monkeypatch, registrar, {"tcp://info": sender_ri}, enforce_physical_ownership=False
+    )
+    try:
+        params = SimpleNamespace(ctx_info_endpoint="tcp://info", ctx_dp_rank=0)
+        sender_info = receiver._get_sender_info(params)
+        assert sender_info.layer_num_per_pp == [2]
+        assert receiver._incompatible_peers == {}
+        messengers["tcp://sender"].send.assert_called_once_with(
+            [MessageType.REGISTER_RANK_INFO, local_ri.to_bytes()]
+        )
     finally:
         receiver.shutdown()
 
@@ -929,6 +1473,33 @@ def test_peer_registrar_rejects_mismatched_protocol_version():
     peer_ri.protocol_version = NATIVE_TRANSFER_PROTOCOL_VERSION + 1
     with pytest.raises(ValueError, match="protocol version"):
         reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
+
+
+@pytest.mark.parametrize(("self_layers", "peer_layers"), [([3], [2]), ([2], [3]), ([3], [1, 1])])
+def test_peer_registrar_layer_count_mismatch_warns(monkeypatch, self_layers, peer_layers):
+    # Either side may hold layers the other lacks, e.g. a drafter whose cache the
+    # context server does not transfer; only the shared layers are mapped.
+    reg = _make_peer_registrar(make_rankinfo(instance_name="gen", layer_num_per_pp=self_layers))
+    peer_ri = make_rankinfo(
+        instance_name="ctx",
+        instance_rank=1,
+        pp_size=len(peer_layers),
+        layer_num_per_pp=peer_layers,
+        page_table=make_page_table(),
+    )
+    warnings = []
+    monkeypatch.setattr(peer_module.logger, "warning", lambda *message: warnings.append(message))
+
+    reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
+
+    assert reg.get_peer_rank_info("ctx", 1) is peer_ri
+    assert [m for m in warnings if "layer count differs" in " ".join(map(str, m))] == [
+        (
+            "PeerRegistrar: layer count differs "
+            f"(local={sum(self_layers)}, peer={sum(peer_layers)}), "
+            "allowing partial layer transfer.",
+        )
+    ]
 
 
 def test_peer_registrar_self_rank_info_property():
@@ -1839,13 +2410,17 @@ def test_attention_replicated_validation_rejects_missing_index_key_view():
         AttentionPolicy.validate_peer_compatible(self_pt, peer_pt)
 
 
-@pytest.mark.parametrize(("local_draft", "peer_draft"), [(0, 0), (1, 1), (1, 0), (0, 1)])
+@pytest.mark.parametrize(
+    "local_draft,peer_draft,embedded_dspark",
+    [(0, 0, False), (1, 1, False), (1, 0, False), (0, 1, False), (3, 0, True), (0, 3, True)],
+    ids=["0-0", "1-1", "1-0", "0-1", "dspark-3-0", "dspark-0-3"],
+)
 def test_peer_registrar_requires_matching_unified_draft_layers(
-    local_draft: int, peer_draft: int
+    local_draft: int, peer_draft: int, embedded_dspark: bool
 ) -> None:
     self_rankinfo = make_rankinfo(instance_name="local")
     self_rankinfo.num_draft_layers = local_draft
-    reg = _make_peer_registrar(self_rankinfo)
+    reg = _make_peer_registrar(self_rankinfo, requires_embedded_dspark_kv_match=embedded_dspark)
     peer_ri = make_rankinfo(
         instance_name="peer",
         instance_rank=1,
@@ -1857,9 +2432,135 @@ def test_peer_registrar_requires_matching_unified_draft_layers(
         with pytest.raises(
             ValueError,
             match=f"draft KV layer count differs.*local={local_draft}, peer={peer_draft}",
+        ) as error:
+            reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
+        if embedded_dspark:
+            assert "same DSpark configuration on both workers" in str(error.value)
+            assert "TRTLLM_DISAGG_SHARED_DRAFT_KV" not in str(error.value)
+        return
+
+    reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
+    assert reg.get_peer_rank_info("peer", 1) == peer_ri
+
+
+@pytest.mark.parametrize(("local_dtype", "peer_dtype"), [("FP8", "FP8"), ("FP8", "BF16")])
+def test_peer_registrar_requires_matching_unified_draft_kv_dtype(
+    local_dtype: str, peer_dtype: str
+) -> None:
+    self_rankinfo = make_rankinfo(instance_name="local")
+    self_rankinfo.num_draft_layers = 1
+    self_rankinfo.draft_kv_dtype = local_dtype
+    reg = _make_peer_registrar(self_rankinfo)
+    peer_ri = make_rankinfo(
+        instance_name="peer",
+        instance_rank=1,
+        layer_num_per_pp=[2],
+        page_table=make_page_table(),
+    )
+    peer_ri.num_draft_layers = 1
+    peer_ri.draft_kv_dtype = peer_dtype
+    if local_dtype != peer_dtype:
+        with pytest.raises(
+            ValueError, match=f"draft KV dtype differs.*local={local_dtype}, peer={peer_dtype}"
         ):
             reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
         return
 
+    reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
+    assert reg.get_peer_rank_info("peer", 1) == peer_ri
+
+
+@pytest.mark.parametrize(
+    ("self_kwargs", "peer_kwargs", "compatible"),
+    [
+        # GQA draft layers carry the target's per-rank heads, which differ here.
+        ({"tp_size": 1, "kv_heads_per_rank": 2}, {"tp_size": 2, "kv_heads_per_rank": 1}, False),
+        # Attention DP keeps every head on each rank at any TP size.
+        (
+            {"tp_size": 1, "kv_heads_per_rank": 2, "enable_attention_dp": True},
+            {"tp_size": 4, "dp_size": 4, "kv_heads_per_rank": 2, "enable_attention_dp": True},
+            True,
+        ),
+        # A K-only (MLA) cache holds the whole latent on every rank.
+        (
+            {"tp_size": 1, "kv_heads_per_rank": 1, "is_mla": True},
+            {"tp_size": 4, "kv_heads_per_rank": 1, "is_mla": True},
+            True,
+        ),
+    ],
+    ids=["gqa_different_attention_tp", "attention_dp", "mla"],
+)
+def test_peer_registrar_shares_draft_layers_when_heads_per_rank_agree(
+    self_kwargs: dict, peer_kwargs: dict, compatible: bool
+) -> None:
+    def mamba_tp(kwargs: dict) -> int:
+        # The synthetic recurrent state is sharded by TP unless attention DP.
+        return 1 if kwargs.get("enable_attention_dp") else kwargs["tp_size"]
+
+    self_rankinfo = make_rankinfo(
+        instance_name="local",
+        page_table=make_page_table(mamba_tp=mamba_tp(self_kwargs)),
+        **self_kwargs,
+    )
+    self_rankinfo.num_draft_layers = 5
+    reg = _make_peer_registrar(self_rankinfo)
+    peer_ri = make_rankinfo(
+        instance_name="peer",
+        instance_rank=1,
+        layer_num_per_pp=[2],
+        page_table=make_page_table(mamba_tp=mamba_tp(peer_kwargs)),
+        **peer_kwargs,
+    )
+    peer_ri.num_draft_layers = 5
+    if not compatible:
+        with pytest.raises(ValueError, match="same attention TP size"):
+            reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
+        return
+    reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
+    assert reg.get_peer_rank_info("peer", 1) == peer_ri
+
+
+@pytest.mark.parametrize("peer_hosts_draft_layers", [True, False], ids=["both_host", "local_hosts"])
+@pytest.mark.parametrize(
+    ("peer_tp_size", "peer_dp_size", "peer_kv_heads", "peer_attention_dp"),
+    [(4, 1, 1, False), (2, 2, 2, True)],
+    ids=["tp_mismatch", "attention_dp_mismatch"],
+)
+def test_peer_registrar_accepts_hosted_draft_layers_across_tp_and_attention_dp(
+    peer_tp_size: int,
+    peer_dp_size: int,
+    peer_kv_heads: int,
+    peer_attention_dp: bool,
+    peer_hosts_draft_layers: bool,
+) -> None:
+    """Managers hosting draft layers share them across attention TP; the views reshard.
+
+    A peer with appended draft layers still needs the same attention TP.
+    """
+    self_rankinfo = make_rankinfo(instance_name="local")
+    self_rankinfo.num_draft_layers = 1
+    self_rankinfo.draft_layers_reshard_across_tp = True
+    reg = _make_peer_registrar(self_rankinfo)
+    peer_ri = make_rankinfo(
+        instance_name="peer",
+        instance_rank=1,
+        tp_size=peer_tp_size,
+        dp_size=peer_dp_size,
+        kv_heads_per_rank=peer_kv_heads,
+        enable_attention_dp=peer_attention_dp,
+        layer_num_per_pp=[2],
+        # Same bytes per KV head as the local side's 2 heads in 1024-byte blocks.
+        page_table=make_page_table(
+            block_bytes=[512 * peer_kv_heads],
+            mamba_tp=1 if peer_attention_dp else peer_tp_size,
+            kv_heads=peer_kv_heads,
+        ),
+    )
+    peer_ri.num_draft_layers = 1
+    peer_ri.draft_layers_reshard_across_tp = peer_hosts_draft_layers
+    if not peer_hosts_draft_layers:
+        with pytest.raises(ValueError, match="same attention TP size"):
+            reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
+        return
     reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
     assert reg.get_peer_rank_info("peer", 1) == peer_ri

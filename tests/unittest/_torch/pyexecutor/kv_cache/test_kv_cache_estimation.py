@@ -10,20 +10,32 @@ produces tp_size duplicate requests, but the scheduler distributes them
 share, not all copies.
 """
 
-from contextlib import nullcontext
+import gc
+import inspect
+import weakref
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
+from typing import NamedTuple
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
+from transformers import PretrainedConfig
 
 import tensorrt_llm.bindings.internal.batch_manager as batch_manager
+from tensorrt_llm._errors import ResourceError
 from tensorrt_llm._torch.attention.backends.interface import AttentionRuntimeFeatures
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
+from tensorrt_llm._torch.distributed.communicator import ReduceOp
 from tensorrt_llm._torch.model_config import KVCacheLayerSpec as ModelKVCacheLayerSpec
 from tensorrt_llm._torch.model_config import ModelConfig, _get_kv_cache_layer_specs
-from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
+    MultimodalModelMixin,
+    make_multimodal_encoder_model_config,
+)
 from tensorrt_llm._torch.pyexecutor._util import (
+    _NO_CTX_MLA_KV_LEN_CAP,
     CacheCost,
     KvCacheCreator,
     _create_kv_cache_manager,
@@ -31,6 +43,7 @@ from tensorrt_llm._torch.pyexecutor._util import (
     _get_num_pool_groups_for_estimation,
     _get_num_storage_pool_groups,
     get_mla_context_workspace_kv_len_cap,
+    get_mla_context_workspace_reserve,
 )
 from tensorrt_llm._torch.pyexecutor.config_utils import get_layer_attention_window
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
@@ -45,18 +58,22 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheLayerSpec as KVCacheStorageLayerSpec,
 )
 from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
-from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
+from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
 from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.llmapi.llm_args import (
+    DeepSeekSparseAttentionConfig,
     DSparkDecodingConfig,
     KvCacheConfig,
     MTPDecodingConfig,
     MultimodalConfig,
+    SkipSoftmaxAttentionConfig,
     TorchLlmArgs,
 )
 from tensorrt_llm.mapping import CpType, Mapping
+from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.runtime.kv_cache_manager_v2 import ReusePolicy
 
 pytestmark = pytest.mark.cpu_only
@@ -139,6 +156,7 @@ def test_mla_profile_respects_context_limit(
         assert creator._mla_chunked_profile_length == 73728
     else:
         assert creator._mla_chunked_profile_length is None
+        assert creator._profiled_prompt_len == min(creator._max_num_tokens, input_seq_len)
         assert sum(len(req.input_token_ids) for req in requests) == 8192
 
 
@@ -201,8 +219,8 @@ def test_mla_profile_supports_dense_prefill_modes(
     elif mode == "spec":
         creator._speculative_config = MTPDecodingConfig(num_nextn_predict_layers=1)
     else:
-        creator._model_engine.model.model_config.sparse_attention_config = SimpleNamespace(
-            algorithm="skip_softmax"
+        creator._model_engine.model.model_config.sparse_attention_config = (
+            SkipSoftmaxAttentionConfig(threshold_scale_factor=1000.0)
         )
     requests = creator._create_dummy_context_requests(262143)
     assert creator._mla_chunked_profile_length == 73728
@@ -300,18 +318,25 @@ def _make_reserve_creator(
     )
 
 
+@pytest.mark.parametrize("explicit", [False, True], ids=["unset", "active_disabled_flag"])
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
 def test_encoder_profiling_uses_full_budget_independent_of_llm_limit(
     monkeypatch,
+    explicit,
+    compiled,
 ):
-    scope = MagicMock()
+    active_inputs = []
+
+    @contextmanager
+    def discard(inputs):
+        active_inputs.extend(inputs)
+        yield
+        active_inputs.clear()
 
     class _InputProcessor:
-        def __init__(self):
-            self.calls = []
-
         def get_mm_max_tokens_per_item(self, max_num_encoder_tokens=None):
             del max_num_encoder_tokens
-            return {"image": 4096}
+            return {"image": 4096, "video": 10001}
 
         def get_dummy_mm_data(
             self,
@@ -320,37 +345,52 @@ def test_encoder_profiling_uses_full_budget_independent_of_llm_limit(
             mm_counts,
             dtype,
         ):
-            self.calls.append((max_num_encoder_tokens, mm_counts, dtype))
+            assert max_num_encoder_tokens == 10000
+            assert dtype == torch.float16
+            assert mm_counts == {"image": 2}
             item_count = mm_counts["image"]
             return {"image": {"item_count": item_count}}
 
-    class _Model(MultimodalModelMixin):
+    class _Model(MultimodalModelMixin, torch.nn.Module):
         dtype = torch.float16
         mm_encoder = object()
 
-        def __init__(self):
-            self.forwarded_item_counts = []
-            self.last_output = None
-
         def encode_multimodal_inputs(self, multimodal_params):
-            assert scope.__enter__.called
-            assert not scope.__exit__.called
+            assert active_inputs == multimodal_params
             count = multimodal_params[0].multimodal_data["image"]["item_count"]
-            self.forwarded_item_counts.append(count)
             self.last_output = torch.arange(count * 4).reshape(count, 4)
             return self.last_output
 
     input_processor = _InputProcessor()
     model = _Model()
-    model.model_config = SimpleNamespace(pretrained_config=SimpleNamespace(vocab_size=128))
+    args = TorchLlmArgs(
+        model="dummy",
+        checkpoint_format="HF",
+        disable_mm_encoder=explicit,
+        tensor_parallel_size=2,
+        multimodal_config=MultimodalConfig(encoder_data_parallel_size=2 if explicit else None),
+    )
+    if explicit:
+        model.supports_mm_encoder_data_parallel = True
+        model.model_config = ModelConfig(
+            pretrained_config=SimpleNamespace(vocab_size=128),
+            mapping=Mapping(world_size=2, tp_size=2),
+            multimodal_config=args.multimodal_config,
+            disable_mm_encoder=True,
+        )
+        make_multimodal_encoder_model_config(model.model_config)
+    else:
+        model.model_config = SimpleNamespace(
+            pretrained_config=SimpleNamespace(vocab_size=128), extra_attrs={}
+        )
     creator = object.__new__(KvCacheCreator)
     creator._model_engine = SimpleNamespace(
-        model=model,
+        model=torch.compile(model, backend="eager") if compiled else model,
         input_processor=input_processor,
         encoder_batch_size=4,
-        encoder_max_num_tokens=8192,
+        encoder_max_num_tokens=10000,
     )
-    creator._llm_args = TorchLlmArgs(model="dummy", checkpoint_format="HF")
+    creator._llm_args = args
     creator._profiling_stage_data = {"enable_mm_reqs": True}
     creator._mapping = SimpleNamespace(enable_attention_dp=False)
     creator._max_num_tokens = 18
@@ -358,26 +398,214 @@ def test_encoder_profiling_uses_full_budget_independent_of_llm_limit(
 
     # The LLM dummy remains text-only and is not allowed to shrink the
     # independent encoder profiling budget.
-    requests = creator._create_dummy_context_requests(input_seq_len=18)
+    with patch.object(input_processor, "get_dummy_mm_data") as get_dummy_mm_data:
+        requests = creator._create_dummy_context_requests(input_seq_len=18)
+        get_dummy_mm_data.assert_not_called()
     assert sum(len(request.input_token_ids) for request in requests) == 18
-    assert input_processor.calls == []
     assert all(getattr(request, "py_multimodal_data", None) is None for request in requests)
 
-    creator._dummy_encoder_inputs = creator._create_dummy_encoder_inputs()
-    encoder_inputs = creator._dummy_encoder_inputs
-    assert input_processor.calls == [(8192, {"image": 2}, torch.float16)]
-
+    model._encoder_forward_context = Mock(side_effect=AssertionError("Unexpected profiling timer"))
     monkeypatch.setattr(MultimodalParams, "to_device", lambda self, *args, **kwargs: self)
     with patch(
         "tensorrt_llm._torch.pyexecutor._util.discard_nccl_window_tensor_outputs",
-        return_value=scope,
-    ) as make_scope:
+        discard,
+    ):
         retained_output = creator._encode_dummy_inputs()
-    make_scope.assert_called_once_with(encoder_inputs)
-    scope.__exit__.assert_called_once_with(None, None, None)
-    assert model.forwarded_item_counts == [2]
+    model._encoder_forward_context.assert_not_called()
+    if compiled and not explicit:
+        assert retained_output is None
+        assert not model.model_config.extra_attrs
+        return
+    assert not active_inputs
+    assert model.model_config.extra_attrs["encoder_max_num_tokens"] == 8192
+    assert model.model_config.extra_attrs["encoder_batch_size"] == 4
+    assert retained_output.shape == (2, 4)
     assert retained_output.data_ptr() != model.last_output.data_ptr()
-    assert creator._dummy_encoder_inputs == []
+
+
+@pytest.mark.parametrize(
+    ("fraction", "decoder_workspace", "cache_bytes", "item_scheduling", "expected_quota"),
+    [
+        pytest.param(0.5, 32 << 20, 0, False, 396 << 20, id="encoder_peak"),
+        pytest.param(
+            0.3, 1000 << 20, 0, False, int(728 * 0.3 * (1 << 20)), id="decoder_peak_control"
+        ),
+        pytest.param(0.5, 32 << 20, 128 << 20, False, 332 << 20, id="inline_encoder_store"),
+        pytest.param(
+            0.5, 32 << 20, 128 << 20, True, (364 << 20) - 256, id="item_encoder_store_and_joins"
+        ),
+    ],
+)
+def test_multimodal_profiling_sizes_cache_without_a_temporary_pool(
+    monkeypatch, fraction, decoder_workspace, cache_bytes, item_scheduling, expected_quota
+):
+    """Price both forward peaks without requiring the encoder to fit beside the probe cache."""
+    memory = SimpleNamespace(total=2048 << 20, current=128 << 20, peak=128 << 20, temporary_cache=0)
+
+    def record_workspace(size):
+        if memory.current + memory.temporary_cache + size > memory.total:
+            raise torch.OutOfMemoryError("Encoder workspace does not fit beside the probe cache")
+        memory.peak = max(memory.peak, memory.current + size)
+
+    class InputProcessor:
+        def get_mm_max_tokens_per_item(self, max_num_encoder_tokens=None):
+            return {"image": 4}
+
+        def get_dummy_mm_data(self, *, max_num_encoder_tokens, mm_counts, dtype):
+            return {"image": {"item_count": mm_counts["image"]}}
+
+    class Model(_MultimodalModel):
+        dtype = torch.float32
+        mm_encoder = object()
+
+        def encode_multimodal_inputs(self, multimodal_params):
+            assert multimodal_params[0].multimodal_data["image"]["item_count"] == 2
+            record_workspace(1000 << 20)
+            memory.current += 64 << 20
+            return torch.zeros((2, 8 << 20), dtype=self.dtype)
+
+    model = Model(encoder_cache_max_bytes=0)
+    model.model_config.pretrained_config = PretrainedConfig(
+        vocab_size=128,
+        hidden_size=128,
+        num_hidden_layers=32,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        max_position_embeddings=131072,
+    )
+    model.model_config.attn_backend = "TRTLLM"
+    model_engine = SimpleNamespace(
+        model=model,
+        input_processor=InputProcessor(),
+        encoder_batch_size=2,
+        encoder_max_num_tokens=8,
+        batch_size=2,
+        max_seq_len=131072,
+        max_cuda_graph_batch_size=2,
+        attn_runtime_features=AttentionRuntimeFeatures(chunked_prefill=False),
+        mm_encoder_cache=SimpleNamespace(max_bytes=cache_bytes) if cache_bytes else None,
+        mm_encoder_item_scheduling_enabled=item_scheduling,
+        bytes_per_mm_encoder_embedding=64,
+    )
+    kv_cache_config = KvCacheConfig(
+        free_gpu_memory_fraction=fraction,
+        use_kv_cache_manager_v2=True,
+    )
+    llm_args = TorchLlmArgs(model="dummy", checkpoint_format="HF")
+    profiling_data = {"enable_mm_reqs": True}
+    creator = KvCacheCreator(
+        model_engine=model_engine,
+        mapping=Mapping(),
+        net_max_seq_len=131072,
+        kv_connector_manager=None,
+        max_num_tokens=4,
+        max_beam_width=1,
+        tokens_per_block=64,
+        max_seq_len=131072,
+        max_batch_size=2,
+        kv_cache_config=kv_cache_config,
+        llm_args=llm_args,
+        speculative_config=None,
+        sparse_attention_config=None,
+        profiling_stage_data=profiling_data,
+        is_disagg=False,
+    )
+
+    def memory_stats():
+        return {
+            "allocated_bytes.all.current": memory.current,
+            "allocated_bytes.all.peak": memory.peak,
+        }
+
+    def reset_peak():
+        memory.peak = memory.current
+
+    def await_responses(request_ids):
+        assert retained_output() is not None
+        record_workspace(decoder_workspace)
+        return []
+
+    def release_resources():
+        memory.temporary_cache = 0
+
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", reset_peak)
+    monkeypatch.setattr(torch.cuda, "memory_stats", memory_stats)
+    monkeypatch.setattr(
+        torch.cuda,
+        "mem_get_info",
+        lambda: (memory.total - memory.current - memory.temporary_cache, memory.total),
+    )
+    monkeypatch.setattr(MultimodalParams, "to_device", lambda self, *args, **kwargs: self)
+    monkeypatch.setattr("tensorrt_llm._torch.pyexecutor._util.get_sm_version", lambda: 90)
+    monkeypatch.setattr("tensorrt_llm._torch.pyexecutor._util.prefer_pinned", lambda: False)
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor._util.discard_nccl_window_tensor_outputs",
+        lambda inputs: nullcontext(),
+    )
+
+    assert creator.try_prepare_estimation()
+    assert isinstance(creator._encoder_profile_output, torch.Tensor)
+    retained_output = weakref.ref(creator._encoder_profile_output)
+    assert (
+        creator._encoder_profile_output.numel() * creator._encoder_profile_output.element_size()
+        == 64 << 20
+    )
+    memory.temporary_cache = kv_cache_config.max_gpu_total_bytes
+    memory.current += 128 << 20
+    kv_manager = SimpleNamespace(
+        get_kv_cache_stats=lambda: SimpleNamespace(allocated_bytes=memory.temporary_cache)
+    )
+    executor = SimpleNamespace(
+        sampler=None,
+        enable_iter_perf_stats=False,
+        dist=SimpleNamespace(mapping=Mapping(), broadcast=lambda value, root: value),
+        resource_manager=SimpleNamespace(
+            resource_managers={ResourceManagerType.KV_CACHE_MANAGER: kv_manager}
+        ),
+        set_gather_responses=Mock(),
+        enqueue_requests=Mock(return_value=[1]),
+        warmup_scope=nullcontext,
+        start_worker=Mock(),
+        await_responses=await_responses,
+        release_resources=release_resources,
+    )
+    creator.configure_kv_cache_capacity(executor)
+    assert kv_cache_config.max_gpu_total_bytes == expected_quota
+    assert retained_output() is None
+    expected_activation = max(1000 << 20, (64 << 20) + decoder_workspace)
+    assert profiling_data["activation_bytes"] == expected_activation
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("collective", [False, True], ids=["local", "shared_encoder_tp"])
+def test_encoder_profiling_counts_gathered_inputs_of_shared_encoder_tp(collective, monkeypatch):
+    input_bytes = 4 << 20
+
+    class _Model(MultimodalModelMixin):
+        def encode_multimodal_inputs(self, multimodal_params):
+            self.allocated_in_forward = torch.cuda.memory_allocated()
+            return torch.zeros(4, 4, device="cuda")
+
+    model = _Model()
+    pixels = torch.zeros(input_bytes // 4, device="cuda")
+    creator = object.__new__(KvCacheCreator)
+    creator._model_engine = SimpleNamespace(model=model, mm_encoder_collective_required=collective)
+    inputs = [MultimodalParams(multimodal_data={"image": {"pixel_values": pixels}})]
+    monkeypatch.setattr(MultimodalParams, "to_device", lambda self, *args, **kwargs: self)
+    monkeypatch.setattr(creator, "_create_dummy_encoder_inputs", lambda: (inputs, 4, 1))
+    # Free earlier tests' CUDA tensors now, so no collection runs inside the measured call.
+    gc.collect()
+    before = torch.cuda.memory_allocated()
+    with patch(
+        "tensorrt_llm._torch.pyexecutor._util.discard_nccl_window_tensor_outputs",
+        return_value=nullcontext(),
+    ):
+        creator._encode_dummy_inputs()
+
+    # A shared encoder TP pass holds this rank's inputs and the gathered group
+    # inputs at once, so the profiled forward holds one more copy of the inputs.
+    assert model.allocated_in_forward - before == (input_bytes if collective else 0)
 
 
 def _make_creator(
@@ -580,7 +808,7 @@ def test_kv_cache_estimation_skips_multimodal_reserve_when_encoder_disabled():
     )
 
     assert model.model_config.multimodal_config.encoder_cache_max_bytes == 0
-    assert creator._create_dummy_encoder_inputs() == []
+    assert creator._create_dummy_encoder_inputs() is None
     assert creator._get_multimodal_encoder_memory_reserve() == 0
 
 
@@ -1246,6 +1474,7 @@ def test_creator_uses_v2_affine_cache_cost():
             return 20, 21
 
     creator = object.__new__(KvCacheCreator)
+    creator._model_engine = None
     creator._mapping = Mock()
     creator._tokens_per_block = 64
     creator._max_seq_len = 1024
@@ -1254,6 +1483,7 @@ def test_creator_uses_v2_affine_cache_cost():
     creator._kv_cache_config = KvCacheConfig()
     creator._speculative_config = None
     creator._is_disagg = False
+    creator._disable_overlap_scheduler = False
 
     cost = creator._per_manager_cache_cost(FakeV2Manager, Mock())
 
@@ -1585,6 +1815,157 @@ def test_mla_branch_forwards_max_num_tokens_to_manager() -> None:
     )
 
 
+def _run_mla_workspace_estimation(
+    *,
+    sm: int,
+    chunked_workspace_profiled: bool,
+    chunked_prefill: bool,
+    bounded: bool,
+    kv_cost: CacheCost = CacheCost(slope=3),
+    max_num_tokens: int = 16,
+    max_seq_len: int = 128,
+    kv_len_cap_override: int | None = None,
+    mapping: Mapping | None = None,
+    sparse_algorithm: str | None = None,
+    fp4_kv_cache: bool = False,
+    max_batch_size: int = 8,
+    runtime_chunk_size: int | None = None,
+    real_backend_floor: bool = False,
+    workspace_bytes_per_token: int = 1,
+) -> tuple[KvCacheCreator, KvCacheConfig, Mock]:
+    """Run the estimation with a 512-byte KV budget and a 1 byte/token context-MLA workspace."""
+
+    pool_ratio = [0.2, 0.3, 0.5]
+    avg_seq_len = 128
+    user_max_tokens = 1024
+    estimation_max_tokens = 256
+    kv_cache_config = KvCacheConfig(
+        max_tokens=user_max_tokens,
+        enable_block_reuse=True,
+        pool_ratio=pool_ratio,
+        avg_seq_len=avg_seq_len,
+        fp8_context_mla_kv_len_cap=kv_len_cap_override,
+    )
+    model_engine = Mock()
+    model_engine.model.model_config.attn_backend = "TRTLLM"
+    sparse_config = (
+        DeepSeekSparseAttentionConfig(index_n_heads=64, index_head_dim=128, index_topk=2048)
+        if sparse_algorithm == "dsa"
+        else None
+    )
+    model_engine.model.model_config.sparse_attention_config = sparse_config
+    model_engine.model.model_config.pretrained_config = SimpleNamespace(
+        kv_lora_rank=512, qk_rope_head_dim=64
+    )
+    model_engine.model.model_config.quant_config = SimpleNamespace(
+        quant_mode=SimpleNamespace(
+            has_fp8_kv_cache=lambda: not fp4_kv_cache,
+            has_fp4_kv_cache=lambda: fp4_kv_cache,
+        )
+    )
+    # Explicit False: try_prepare_estimation skips estimation for
+    # encoder-decoder models, and a bare Mock attribute is truthy.
+    model_engine.model.model_config.is_encoder_decoder = False
+    # A bare Mock would auto-create the attribute; real engines set it to
+    # None unless the model opted into MM item scheduling.
+    model_engine.mm_encoder_output_budget_bytes = None
+    model_engine.mm_encoder_cache = None
+    model_engine.attn_runtime_features = AttentionRuntimeFeatures(
+        chunked_prefill=chunked_prefill,
+        chunk_size=max_num_tokens if runtime_chunk_size is None else runtime_chunk_size,
+    )
+    llm_args = Mock(cache_transceiver_config=None, enable_chunked_prefill=chunked_prefill)
+
+    with patch.object(
+        KvCacheCreator,
+        "_get_model_kv_cache_manager_cls",
+        return_value=KVCacheManagerV2,
+    ):
+        creator = KvCacheCreator(
+            model_engine=model_engine,
+            mapping=mapping or Mapping(),
+            net_max_seq_len=max_seq_len,
+            kv_connector_manager=None,
+            max_num_tokens=max_num_tokens,
+            max_beam_width=1,
+            tokens_per_block=128,
+            max_seq_len=max_seq_len,
+            max_batch_size=max_batch_size,
+            kv_cache_config=kv_cache_config,
+            llm_args=llm_args,
+            speculative_config=None,
+            sparse_attention_config=sparse_config,
+            profiling_stage_data=None,
+            is_disagg=False,
+        )
+
+    creator._mla_chunked_profile_length = 2304 if chunked_workspace_profiled else None
+    # The dummy prompt length _create_dummy_context_requests sets for net_max_seq_len - 1.
+    creator._profiled_prompt_len = min(max_num_tokens, max_seq_len - 1)
+    py_executor = Mock()
+    py_executor.warmup_scope.return_value = nullcontext()
+    py_executor.dist.mapping.rank = 0
+    py_executor.dist.broadcast.side_effect = lambda value, root: value
+    py_executor.enqueue_requests.return_value = [1]
+    py_executor.await_responses.return_value = []
+    kv_manager = Mock()
+    kv_manager.get_kv_cache_stats.return_value = SimpleNamespace(allocated_bytes=0)
+    py_executor.resource_manager.resource_managers.get.side_effect = [kv_manager, None]
+
+    with (
+        patch("tensorrt_llm._torch.pyexecutor._util.get_sm_version", return_value=sm),
+        patch("tensorrt_llm._torch.attention.backends.trtllm.get_sm_version", return_value=sm),
+        patch.object(
+            creator,
+            "_get_token_num_for_estimation",
+            return_value=estimation_max_tokens,
+        ),
+        patch.object(creator, "_cal_max_memory", return_value=(1024, 512)),
+        patch.object(torch.cuda, "mem_get_info", return_value=(768, 1024)),
+        patch.object(
+            torch.cuda,
+            "memory_stats",
+            return_value={"allocated_bytes.all.current": 128, "allocated_bytes.all.peak": 256},
+        ),
+        patch.object(creator, "_encode_dummy_inputs", return_value=None),
+        patch.object(creator, "_get_kv_size_per_token", return_value=kv_cost),
+        patch.object(torch.cuda, "empty_cache"),
+        patch.object(torch.cuda, "reset_peak_memory_stats"),
+        # Use a nonzero backend cost: the 512-byte budget splits into 384 bytes
+        # of KV and 128 bytes of workspace unless chunk profiling covered it.
+        patch(
+            "tensorrt_llm._torch.pyexecutor._util.get_attention_workspace_bytes_per_token",
+            return_value=workspace_bytes_per_token,
+        ),
+        patch(
+            "tensorrt_llm._torch.pyexecutor._util.get_attention_workspace_is_chunked_prefill_bounded",
+            return_value=bounded,
+        ),
+        patch(
+            "tensorrt_llm._torch.attention.backends.trtllm.TrtllmAttention.runtime_workspace_min_tokens",
+            **(
+                {"wraps": TrtllmAttention.runtime_workspace_min_tokens}
+                if real_backend_floor
+                else {"return_value": 4 * max_num_tokens if bounded and chunked_prefill else 0}
+            ),
+        ) as floor_call,
+    ):
+        assert creator.try_prepare_estimation()
+        assert kv_cache_config.max_tokens == estimation_max_tokens
+        assert kv_cache_config.pool_ratio is None
+        assert kv_cache_config.avg_seq_len == max_seq_len
+
+        creator.configure_kv_cache_capacity(py_executor)
+        if floor_call.called:
+            floor_call.assert_called_once_with(
+                model_engine.model.model_config,
+                creator._mapping,
+                max_num_tokens=max_num_tokens,
+                runtime_features=model_engine.attn_runtime_features,
+            )
+    return creator, kv_cache_config, py_executor
+
+
 @pytest.mark.parametrize(
     (
         "sm",
@@ -1611,98 +1992,13 @@ def test_estimation_temporarily_uses_inferred_pool_sizing(
     expected_cap: int | None,
 ) -> None:
     """Verify measured chunk capacity and preserve Hopper's existing reserve policy."""
-
-    pool_ratio = [0.2, 0.3, 0.5]
-    avg_seq_len = 128
-    max_seq_len = 4096
-    user_max_tokens = 1024
-    estimation_max_tokens = 256
-    kv_cache_config = KvCacheConfig(
-        max_tokens=user_max_tokens,
-        enable_block_reuse=True,
-        pool_ratio=pool_ratio,
-        avg_seq_len=avg_seq_len,
+    creator, kv_cache_config, py_executor = _run_mla_workspace_estimation(
+        sm=sm,
+        chunked_workspace_profiled=chunked_workspace_profiled,
+        chunked_prefill=chunked_prefill,
+        bounded=bounded,
+        max_seq_len=4096,
     )
-    model_engine = Mock()
-    model_engine.model.model_config.attn_backend = "TRTLLM"
-    # Explicit False: try_prepare_estimation skips estimation for
-    # encoder-decoder models, and a bare Mock attribute is truthy.
-    model_engine.model.model_config.is_encoder_decoder = False
-    # A bare Mock would auto-create the attribute; real engines set it to
-    # None unless the model opted into MM item scheduling.
-    model_engine.mm_encoder_output_budget_bytes = None
-    model_engine.mm_encoder_cache = None
-    llm_args = Mock(cache_transceiver_config=None, enable_chunked_prefill=chunked_prefill)
-
-    with patch.object(
-        KvCacheCreator,
-        "_get_model_kv_cache_manager_cls",
-        return_value=KVCacheManagerV2,
-    ):
-        creator = KvCacheCreator(
-            model_engine=model_engine,
-            mapping=Mapping(),
-            net_max_seq_len=max_seq_len,
-            kv_connector_manager=None,
-            max_num_tokens=256,
-            max_beam_width=1,
-            tokens_per_block=128,
-            max_seq_len=max_seq_len,
-            max_batch_size=8,
-            kv_cache_config=kv_cache_config,
-            llm_args=llm_args,
-            speculative_config=None,
-            sparse_attention_config=None,
-            profiling_stage_data=None,
-            is_disagg=False,
-        )
-
-    creator._mla_chunked_profile_length = 2304 if chunked_workspace_profiled else None
-    py_executor = Mock()
-    py_executor.warmup_scope.return_value = nullcontext()
-    py_executor.dist.mapping.rank = 0
-    py_executor.dist.broadcast.side_effect = lambda value, root: value
-    py_executor.enqueue_requests.return_value = [1]
-    py_executor.await_responses.return_value = []
-    kv_manager = Mock()
-    kv_manager.get_kv_cache_stats.return_value = SimpleNamespace(allocated_bytes=0)
-    py_executor.resource_manager.resource_managers.get.side_effect = [kv_manager, None]
-
-    with (
-        patch("tensorrt_llm._torch.pyexecutor._util.get_sm_version", return_value=sm),
-        patch.object(
-            creator,
-            "_get_token_num_for_estimation",
-            return_value=estimation_max_tokens,
-        ),
-        patch.object(creator, "_cal_max_memory", return_value=512),
-        patch.object(torch.cuda, "mem_get_info", return_value=(768, 1024)),
-        patch.object(
-            torch.cuda,
-            "memory_stats",
-            return_value={"allocated_bytes.all.current": 128, "allocated_bytes.all.peak": 256},
-        ),
-        patch.object(creator, "_encode_dummy_inputs", return_value=None),
-        patch.object(creator, "_get_kv_size_per_token", return_value=CacheCost(slope=3)),
-        patch.object(torch.cuda, "empty_cache"),
-        patch.object(torch.cuda, "reset_peak_memory_stats"),
-        # Use a nonzero backend cost: the 512-byte budget splits into 384 bytes
-        # of KV and 128 bytes of workspace unless chunk profiling covered it.
-        patch(
-            "tensorrt_llm._torch.pyexecutor._util.get_attention_workspace_bytes_per_token",
-            return_value=1,
-        ),
-        patch(
-            "tensorrt_llm._torch.pyexecutor._util.get_attention_workspace_is_chunked_prefill_bounded",
-            return_value=bounded,
-        ),
-    ):
-        assert creator.try_prepare_estimation()
-        assert kv_cache_config.max_tokens == estimation_max_tokens
-        assert kv_cache_config.pool_ratio is None
-        assert kv_cache_config.avg_seq_len == max_seq_len
-
-        creator.configure_kv_cache_capacity(py_executor)
 
     assert kv_cache_config.max_gpu_total_bytes == expected_budget
     assert creator._fp8_ctx_mla_kv_len_cap == expected_cap
@@ -1710,9 +2006,212 @@ def test_estimation_temporarily_uses_inferred_pool_sizing(
     py_executor.start_worker.assert_called_once()
     py_executor.release_resources.assert_called_once()
     py_executor.shutdown.assert_not_called()
-    assert kv_cache_config.max_tokens == user_max_tokens
-    assert kv_cache_config.pool_ratio == pool_ratio
-    assert kv_cache_config.avg_seq_len == avg_seq_len
+    assert kv_cache_config.max_tokens == 1024
+    assert kv_cache_config.pool_ratio == [0.2, 0.3, 0.5]
+    assert kv_cache_config.avg_seq_len == 128
+
+
+@pytest.mark.parametrize(
+    (
+        "chunked_prefill",
+        "bounded",
+        "fixed_bytes",
+        "max_num_tokens",
+        "max_seq_len",
+        "kv_len_cap_override",
+        "expected_budget",
+        "expected_cap",
+    ),
+    [
+        # The 256 bytes beyond the fixed part split at a common token count: 64 tokens
+        # of KV at 3 bytes and 64 tokens of workspace at 1 byte.
+        (True, True, 256, 16, 128, None, 448, 64),
+        # Four buffer slots times 48 query tokens is a 192-token floor; the profiled
+        # step already staged 48 of them.
+        (True, True, 0, 48, 4096, None, 368, 192),
+        # The admission cap stays at the configured cap below that floor.
+        (True, True, 0, 48, 128, 128, 368, 128),
+        # One request holds at most 512 // (3 + 1) = 128 tokens with its workspace:
+        # without a fixed cost that is the split itself.
+        (False, True, 0, 16, 192, None, 384, 128),
+        # The fixed cost cannot hold tokens; the split already covers one resident request.
+        (False, True, 256, 16, 192, None, 448, 64),
+        # An unbounded gather backend does not inherit the dense chunked-staging floor.
+        (True, False, 256, 48, 192, None, 448, 64),
+    ],
+    ids=[
+        "split_beyond_fixed",
+        "chunked_batch_floor",
+        "cap_below_floor",
+        "unchunked_without_fixed_cost",
+        "unchunked_with_fixed_cost",
+        "unbounded_chunked_floor",
+    ],
+)
+def test_estimation_mla_workspace_floor(
+    chunked_prefill: bool,
+    bounded: bool,
+    fixed_bytes: int,
+    max_num_tokens: int,
+    max_seq_len: int,
+    kv_len_cap_override: int | None,
+    expected_budget: int,
+    expected_cap: int,
+) -> None:
+    """The context-MLA workspace floor beside the split of the 512-byte budget.
+
+    A fixed part (``CacheCost.intercept``, as a hybrid model's recurrent states) does not
+    scale with tokens, so only the budget beyond it is shared with the workspace.
+    """
+    creator, kv_cache_config, _ = _run_mla_workspace_estimation(
+        sm=100,
+        chunked_workspace_profiled=False,
+        chunked_prefill=chunked_prefill,
+        bounded=bounded,
+        kv_cost=CacheCost(slope=3, intercept=fixed_bytes),
+        max_num_tokens=max_num_tokens,
+        max_seq_len=max_seq_len,
+        kv_len_cap_override=kv_len_cap_override,
+        sparse_algorithm="dsa" if not bounded else None,
+        fp4_kv_cache=not bounded,
+        real_backend_floor=not bounded,
+    )
+
+    assert kv_cache_config.max_gpu_total_bytes == expected_budget
+    assert creator._fp8_ctx_mla_kv_len_cap == expected_cap
+
+
+@pytest.mark.parametrize(
+    ("threshold", "expected_budget"),
+    [(32, 320), (48, 368)],
+    ids=["sparse_profile", "dense_profile"],
+)
+def test_estimation_fp8_dsa_credits_only_dense_profile_staging(
+    monkeypatch: pytest.MonkeyPatch, threshold: int, expected_budget: int
+) -> None:
+    monkeypatch.setenv("TRTLLM_MLA_SHORT_SEQ_MHA_THRESHOLD", str(threshold))
+    creator, config, _ = _run_mla_workspace_estimation(
+        sm=100,
+        chunked_workspace_profiled=False,
+        chunked_prefill=True,
+        bounded=True,
+        sparse_algorithm="dsa",
+        max_num_tokens=48,
+        kv_len_cap_override=128,
+        real_backend_floor=True,
+    )
+    assert config.max_gpu_total_bytes == expected_budget
+    assert creator._fp8_ctx_mla_kv_len_cap == 128
+
+
+@pytest.mark.parametrize(
+    ("max_batch_size", "max_seq_len", "max_num_tokens", "override", "additional_bytes"),
+    [(8, 128, 48, 128, 48), (1, 16, 16, 8, None), (8, 128, 16, 8, None)],
+    ids=["credited_floor", "reachable_ceiling", "sequence_length_floor"],
+)
+def test_estimation_cap_warning_prices_the_uncredited_cap_term(
+    monkeypatch: pytest.MonkeyPatch,
+    max_batch_size: int,
+    max_seq_len: int,
+    max_num_tokens: int,
+    override: int,
+    additional_bytes: int | None,
+) -> None:
+    warnings = []
+    monkeypatch.setattr("tensorrt_llm._torch.pyexecutor._util.logger.warning", warnings.append)
+    _run_mla_workspace_estimation(
+        sm=103,
+        chunked_workspace_profiled=False,
+        chunked_prefill=True,
+        bounded=True,
+        kv_cost=CacheCost(slope=1),
+        max_batch_size=max_batch_size,
+        max_seq_len=max_seq_len,
+        max_num_tokens=max_num_tokens,
+        kv_len_cap_override=override,
+        real_backend_floor=True,
+    )
+    if additional_bytes is None:
+        assert not warnings
+    else:
+        assert len(warnings) == 1
+        assert f"{additional_bytes} additional bytes" in warnings[0]
+
+
+def test_estimation_dense_floor_uses_clamped_engine_token_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    warnings = []
+    monkeypatch.setattr("tensorrt_llm._torch.pyexecutor._util.logger.warning", warnings.append)
+    creator, config, _ = _run_mla_workspace_estimation(
+        sm=103,
+        chunked_workspace_profiled=False,
+        chunked_prefill=True,
+        bounded=True,
+        max_batch_size=1,
+        max_num_tokens=16,
+        max_seq_len=16,
+        runtime_chunk_size=48,
+        kv_len_cap_override=128,
+        real_backend_floor=True,
+    )
+    assert config.max_gpu_total_bytes == 463
+    assert creator._fp8_ctx_mla_kv_len_cap == 16
+    assert not warnings
+
+
+@pytest.mark.parametrize(
+    ("world_size", "fixed_bytes", "bounded", "local_floor_fits", "match"),
+    [
+        (1, 512, False, False, "fixed KV cache cost leaves"),
+        (2, 512, True, False, "workspace floor"),
+        (2, 0, True, True, "another rank"),
+    ],
+    ids=["budget_within_fixed", "this_rank", "another_rank"],
+)
+def test_estimation_mla_workspace_floor_fails_on_every_rank(
+    world_size: int, fixed_bytes: int, bounded: bool, local_floor_fits: bool, match: str
+) -> None:
+    """A floor that leaves no variable KV budget fails on every rank, before any manager collective."""
+    distributed = Mock()
+    distributed.get.return_value.allreduce.return_value = 1
+    with (
+        patch("tensorrt_llm._torch.pyexecutor._util.Distributed", distributed),
+        pytest.raises(ResourceError, match=match),
+    ):
+        _run_mla_workspace_estimation(
+            sm=100,
+            chunked_workspace_profiled=False,
+            chunked_prefill=True,
+            bounded=bounded,
+            kv_cost=CacheCost(slope=3, intercept=fixed_bytes),
+            mapping=Mapping(world_size=world_size, tp_size=world_size, rank=0),
+        )
+    if world_size > 1:
+        distributed.get.return_value.allreduce.assert_called_once_with(
+            int(not local_floor_fits), op=ReduceOp.MAX
+        )
+
+
+@pytest.mark.parametrize("workspace_bytes_per_token", [0, 1], ids=["no_workspace", "workspace"])
+def test_estimation_workspace_failure_vote_includes_zero_rate_ranks(
+    workspace_bytes_per_token: int,
+) -> None:
+    distributed = Mock()
+    distributed.get.return_value.allreduce.return_value = 1
+    with (
+        patch("tensorrt_llm._torch.pyexecutor._util.Distributed", distributed),
+        pytest.raises(ResourceError, match="another rank"),
+    ):
+        _run_mla_workspace_estimation(
+            sm=100,
+            chunked_workspace_profiled=False,
+            chunked_prefill=True,
+            bounded=True,
+            mapping=Mapping(world_size=2, tp_size=2, rank=0),
+            workspace_bytes_per_token=workspace_bytes_per_token,
+        )
+    distributed.get.return_value.allreduce.assert_called_once_with(0, op=ReduceOp.MAX)
 
 
 @pytest.mark.parametrize("estimating", [False, True])
@@ -1823,6 +2322,8 @@ def test_manager_estimation_clamps_only_temporary_avg_seq_len(
 def _one_model_draft_creator(target_pool_ratio, mapping, draft_config) -> KvCacheCreator:
     creator = object.__new__(KvCacheCreator)
     creator._model_engine = Mock(max_cuda_graph_batch_size=4)
+    # The drafter declares no KV pool dtype (a bare Mock attribute is not a torch.dtype).
+    creator._model_engine.model.draft_model.draft_kv_dtype = None
     creator._kv_cache_config = KvCacheConfig(
         pool_ratio=target_pool_ratio,
         max_attention_window=None,
@@ -1841,6 +2342,7 @@ def _one_model_draft_creator(target_pool_ratio, mapping, draft_config) -> KvCach
     creator._draft_config = draft_config
     creator._speculative_config = Mock()
     creator._disable_overlap_scheduler = False
+    creator._llm_args = SimpleNamespace(enable_locality_domains=False)
     return creator
 
 
@@ -1894,6 +2396,31 @@ def test_separate_one_model_draft_normalizes_target_pool_ratio() -> None:
     assert create_manager.call_args.kwargs["max_cuda_graph_batch_size"] == 4
     assert create_manager.call_args.kwargs["cold_page_codec_provider"] is codec_provider
     assert creator._kv_cache_config.pool_ratio == target_pool_ratio
+
+
+@pytest.mark.parametrize(
+    ("draft_windows", "estimation_windows"),
+    [([4096], [4096]), ([512, 9472], None), (None, None)],
+    ids=["single-window", "vswa", "full-attention"],
+)
+def test_separate_draft_estimation_keeps_a_single_window(
+    draft_windows: list[int] | None, estimation_windows: list[int] | None
+) -> None:
+    """A single-window drafter's estimation pool is charged a window per request, as at runtime.
+
+    VSWA drafters keep the full-attention fallback, so their estimation pool stays one group.
+    """
+    creator = _one_model_draft_creator([1.0], Mock(), None)
+    with patch.object(creator, "_get_draft_max_attention_window", return_value=draft_windows):
+        estimation = creator._get_one_model_draft_kv_cache_config(
+            creator._kv_cache_config, creator._max_seq_len, estimating_kv_cache=True
+        )
+        final = creator._get_one_model_draft_kv_cache_config(
+            creator._kv_cache_config, creator._max_seq_len
+        )
+
+    assert estimation.max_attention_window == estimation_windows
+    assert final.max_attention_window == draft_windows
 
 
 def test_one_model_draft_kv_uses_the_drafter_mapping_under_helix() -> None:
@@ -2131,7 +2658,14 @@ def test_derive_v2_windows_skip_hybrid_linear_configs() -> None:
     manager indexes them by global layer id, so the two would disagree."""
     model_config = Mock()
     model_config.pretrained_config = _mixed_schedule_pretrained(
-        [_SLIDING, _FULL, _SLIDING, _FULL], hybrid_override_pattern="M*M*"
+        [_SLIDING, _FULL, _SLIDING, _FULL],
+        architectures=["NemotronHForCausalLM"],
+        hybrid_override_pattern="M*M*",
+        ssm_state_size=16,
+        conv_kernel=4,
+        mamba_num_heads=4,
+        n_groups=1,
+        mamba_head_dim=8,
     )
 
     assert (
@@ -2219,12 +2753,18 @@ def _fp8_target_bf16_draft_specs(*, draft_window):
     ]
 
 
-def test_unified_fp8_target_bf16_draft_scales_by_combined_pool_groups():
-    """The V2 pool-group count comes from the combined target and draft layout.
+@pytest.mark.parametrize("hosting", [False, True], ids=["plain-v2", "hosting"])
+@pytest.mark.parametrize("target_window", [None, 64])
+def test_unified_estimation_scales_by_target_pool_groups_only(
+    target_window: int | None, hosting: bool
+) -> None:
+    """A hosting manager's draft layers do not scale the dummy workload; the target's groups do.
 
-    The FP8 target and the windowed BF16 draft differ in life cycle and slot
-    size, so they land in two pool groups; counting the target's model config
-    alone gives one.
+    The FP8 target and the windowed BF16 draft land in two pool groups, but the
+    quota from max_tokens already charges the draft lifecycle its pages, as a
+    separate draft pool's quota would. A windowed target layer is a second
+    target group and still doubles the workload. A plain V2 manager scales by
+    every group, as before.
     """
     tpb = 32
     spec_config = SimpleNamespace(
@@ -2237,10 +2777,67 @@ def test_unified_fp8_target_bf16_draft_scales_by_combined_pool_groups():
     unified = _make_creator(tpb, [_make_mock_request(128)], False, 1)
     unified._speculative_config = spec_config
     specs = _fp8_target_bf16_draft_specs(draft_window=128)
+    specs[0] = replace(specs[0], sliding_window_size=target_window)
+    # Fewer draft heads keep the draft pages apart from either target group's.
+    specs[-1] = replace(specs[-1], num_kv_heads=2)
     unified._build_unified_dflash_layer_specs = lambda kv_cache_config: tuple(specs)
+    unified._kv_cache_manager_hosts_draft_layers = lambda: hosting
+    target_groups = 1 if target_window is None else 2
 
-    assert _get_num_storage_pool_groups(specs, tpb) == 2
-    assert unified._get_token_num_for_estimation() == 2 * baseline._get_token_num_for_estimation()
+    assert _get_num_storage_pool_groups(specs, tpb) == target_groups + 1
+    assert (
+        unified._get_token_num_for_estimation()
+        == (target_groups + (0 if hosting else 1)) * baseline._get_token_num_for_estimation()
+    )
+
+
+def test_unified_estimation_adds_appended_draft_groups_when_manager_describes_target_layers() -> (
+    None
+):
+    """A manager declaring ``describes_own_target_layers = True`` adds the draft specs' pool
+    groups on top of the target model's groups instead of counting the draft specs alone."""
+
+    class SelfDescribingManager(KVCacheManagerV2):
+        describes_own_target_layers = True
+
+    tpb = 32
+    spec_config = SimpleNamespace(
+        tokens_per_gen_step=1,
+        spec_dec_mode=SimpleNamespace(is_dflash=lambda: True, use_one_engine=lambda: False),
+    )
+    # Two target pool groups (sliding + full) plus one appended draft pool group = 3 groups.
+    max_seq_len = 2048
+    max_attention_window = [64, max_seq_len]
+    baseline = _make_creator(
+        tpb,
+        [_make_mock_request(128)],
+        False,
+        1,
+        model_max_seq_len=max_seq_len,
+        max_attention_window=max_attention_window,
+    )
+    baseline._kv_cache_manager_cls = SelfDescribingManager
+    baseline._speculative_config = spec_config
+    baseline._build_unified_dflash_layer_specs = lambda kv_cache_config: ()
+
+    unified = _make_creator(
+        tpb,
+        [_make_mock_request(128)],
+        False,
+        1,
+        model_max_seq_len=max_seq_len,
+        max_attention_window=max_attention_window,
+    )
+    unified._kv_cache_manager_cls = SelfDescribingManager
+    unified._speculative_config = spec_config
+    draft_only_specs = (_fp8_target_bf16_draft_specs(draft_window=128)[-1],)
+    unified._build_unified_dflash_layer_specs = lambda kv_cache_config: draft_only_specs
+
+    # Baseline scales by the 2 target pool groups; unified adds the 1 draft pool group.
+    assert _get_num_storage_pool_groups(draft_only_specs, tpb) == 1
+    assert unified._get_token_num_for_estimation() * 2 == (
+        baseline._get_token_num_for_estimation() * 3
+    )
 
 
 def test_unified_fp8_target_bf16_draft_in_one_life_cycle_is_one_pool_group():
@@ -2346,3 +2943,823 @@ def test_profiling_failure_releases_resources_and_restores_response_state():
     warmup_scope.__exit__.assert_called_once()
     assert executor.enable_iter_perf_stats is True
     assert executor.set_gather_responses.call_args.args == (False,)
+
+
+def test_estimation_original_chunk_dimensions_reject_unaffordable_floor() -> None:
+    with pytest.raises(ResourceError, match="workspace floor"):
+        _run_mla_workspace_estimation(
+            sm=100,
+            chunked_workspace_profiled=False,
+            chunked_prefill=True,
+            bounded=True,
+            max_num_tokens=256,
+            max_seq_len=4096,
+        )
+
+
+def _make_v2_field_creator(
+    manager_cls, kv_cache_config, *, disable_overlap_scheduler=False, pp_size=1
+):
+    model_engine = Mock()
+    model_engine.model.model_config.attn_backend = "TRTLLM"
+    llm_args = Mock(
+        cache_transceiver_config=None, disable_overlap_scheduler=disable_overlap_scheduler
+    )
+    with patch.object(KvCacheCreator, "_get_model_kv_cache_manager_cls", return_value=manager_cls):
+        return KvCacheCreator(
+            model_engine=model_engine,
+            mapping=Mapping(world_size=pp_size, pp_size=pp_size),
+            net_max_seq_len=128,
+            kv_connector_manager=None,
+            max_num_tokens=128,
+            max_beam_width=1,
+            tokens_per_block=32,
+            max_seq_len=128,
+            max_batch_size=1,
+            kv_cache_config=kv_cache_config,
+            llm_args=llm_args,
+            speculative_config=None,
+            sparse_attention_config=None,
+            profiling_stage_data=None,
+            is_disagg=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        {"remote_cache_config": {"directory": "/shared/dir", "donor": {"size": 1 << 30}}},
+        {"defer_generation_only_release": True},
+    ],
+)
+def test_v2_only_kv_cache_fields_reject_a_v1_manager(field) -> None:
+    """use_kv_cache_manager_v2='auto' may resolve to V1, which would silently ignore these fields."""
+    kv_cache_config = KvCacheConfig(**field)
+    with pytest.raises(ValueError, match="requires KVCacheManagerV2"):
+        _make_v2_field_creator(KVCacheManager, kv_cache_config)
+    _make_v2_field_creator(KVCacheManagerV2, kv_cache_config)
+
+
+@pytest.mark.parametrize("disable_overlap_scheduler, pp_size", [(True, 1), (False, 2)])
+def test_deferred_release_rejects_a_loop_that_ignores_it(
+    disable_overlap_scheduler, pp_size
+) -> None:
+    kv_cache_config = KvCacheConfig(defer_generation_only_release=True)
+    with pytest.raises(ValueError, match="overlap scheduler"):
+        _make_v2_field_creator(
+            KVCacheManagerV2,
+            kv_cache_config,
+            disable_overlap_scheduler=disable_overlap_scheduler,
+            pp_size=pp_size,
+        )
+
+
+@pytest.mark.parametrize(
+    ("is_disagg", "kv_cache_quant_algo", "rejected"),
+    [
+        (False, QuantAlgo.NVFP4, True),
+        (False, QuantAlgo.FP8, False),
+        (True, QuantAlgo.NVFP4, False),
+    ],
+)
+def test_agg_helix_rejects_fp4_kv_cache(
+    is_disagg: bool, kv_cache_quant_algo: QuantAlgo, rejected: bool
+) -> None:
+    """FP4 MLA decode reads the prompt length, which agg helix keeps global."""
+    model_engine = SimpleNamespace(
+        model=SimpleNamespace(
+            model_config=SimpleNamespace(
+                quant_config=QuantConfig(kv_cache_quant_algo=kv_cache_quant_algo)
+            )
+        ),
+        attn_runtime_features=AttentionRuntimeFeatures(chunked_prefill=True),
+    )
+
+    def build() -> KvCacheCreator:
+        return KvCacheCreator(
+            model_engine=model_engine,
+            mapping=Mapping(world_size=2, rank=0, cp_size=2, cp_config={"cp_type": CpType.HELIX}),
+            net_max_seq_len=1,
+            kv_connector_manager=None,
+            max_num_tokens=1,
+            max_beam_width=1,
+            tokens_per_block=1,
+            max_seq_len=1,
+            max_batch_size=1,
+            kv_cache_config=KvCacheConfig(),
+            llm_args=TorchLlmArgs(model="dummy", checkpoint_format="HF"),
+            speculative_config=None,
+            sparse_attention_config=None,
+            profiling_stage_data=None,
+            is_disagg=is_disagg,
+            skip_est=True,
+        )
+
+    with patch.object(
+        KvCacheCreator, "_get_model_kv_cache_manager_cls", return_value=KVCacheManagerV2
+    ):
+        if rejected:
+            with pytest.raises(ValueError, match="does not support an FP4 KV cache"):
+                build()
+        else:
+            build()
+
+
+def _make_helix_estimation_creator(tpb: int, cp: int, is_disagg: bool) -> KvCacheCreator:
+    c = _make_creator(
+        tpb, [_make_mock_request(3) for _ in range(2)], enable_attention_dp=False, tp_size=1
+    )
+    c._mapping = Mock(
+        enable_attention_dp=False, tp_size=1, cp_size=cp, cp_config={"cp_type": CpType.HELIX}
+    )
+    c._is_disagg = is_disagg
+    return c
+
+
+def test_agg_helix_estimation_counts_ledger_blocks() -> None:
+    """Aggregated helix sizes the estimation cache in global tokens: requests
+    round up to whole ledger blocks (tokens_per_block x cp)."""
+    tpb, cp = 4, 2
+    # Each request is 3 prompt tokens + 1 generated token = 4 tokens: one
+    # 8-token ledger block (8 tokens), where physical pages would give 4.
+    c = _make_helix_estimation_creator(tpb, cp, is_disagg=False)
+    assert c._get_token_num_for_estimation() == 2 * tpb * cp
+
+
+def test_disagg_helix_estimation_rejected() -> None:
+    """Estimation supports context parallelism only for aggregated Helix."""
+    c = _make_helix_estimation_creator(4, 2, is_disagg=True)
+    with pytest.raises(ValueError, match="only for aggregated Helix"):
+        c._get_token_num_for_estimation()
+
+
+@pytest.mark.parametrize("is_disagg", [False, True])
+def test_helix_estimation_profiles_agg_and_keeps_fraction_for_disagg(is_disagg: bool) -> None:
+    """Aggregated helix sizes the KV budget from the measured peak, like a
+    model without CP; disaggregated helix keeps fraction sizing."""
+    kv_cache_config = KvCacheConfig(enable_block_reuse=False)
+    model_engine = Mock()
+    model_engine.model.model_config.attn_backend = "TRTLLM"
+    model_engine.model.model_config.is_encoder_decoder = False
+    model_engine.model.model_config.quant_config = None
+    model_engine.attn_runtime_features = AttentionRuntimeFeatures(chunked_prefill=True)
+    model_engine.mm_encoder_output_budget_bytes = None
+    model_engine.mm_encoder_cache = None
+    with patch.object(
+        KvCacheCreator, "_get_model_kv_cache_manager_cls", return_value=KVCacheManagerV2
+    ):
+        creator = KvCacheCreator(
+            model_engine=model_engine,
+            mapping=Mapping(world_size=2, rank=0, cp_size=2, cp_config={"cp_type": CpType.HELIX}),
+            net_max_seq_len=4096,
+            kv_connector_manager=None,
+            max_num_tokens=256,
+            max_beam_width=1,
+            tokens_per_block=128,
+            max_seq_len=4096,
+            max_batch_size=8,
+            kv_cache_config=kv_cache_config,
+            llm_args=Mock(cache_transceiver_config=None, enable_chunked_prefill=True),
+            speculative_config=None,
+            sparse_attention_config=None,
+            profiling_stage_data=None,
+            is_disagg=is_disagg,
+        )
+    creator._mla_chunked_profile_length = None
+    py_executor = Mock()
+    py_executor.warmup_scope.return_value = nullcontext()
+    py_executor.dist.mapping.rank = 0
+    py_executor.dist.broadcast.side_effect = lambda value, root: value
+    py_executor.dist.allreduce.side_effect = lambda value, op: value
+    py_executor.enqueue_requests.return_value = [1]
+    py_executor.await_responses.return_value = []
+    kv_manager = Mock()
+    kv_manager.get_kv_cache_stats.return_value = SimpleNamespace(allocated_bytes=0)
+    py_executor.resource_manager.resource_managers.get.side_effect = [kv_manager, None]
+
+    with (
+        patch.object(creator, "_get_token_num_for_estimation", return_value=256),
+        patch.object(creator, "_cal_max_memory", return_value=(1024, 512)),
+        patch.object(torch.cuda, "mem_get_info", return_value=(768, 1024)),
+        patch.object(
+            torch.cuda,
+            "memory_stats",
+            return_value={"allocated_bytes.all.current": 128, "allocated_bytes.all.peak": 256},
+        ),
+        patch.object(creator, "_encode_dummy_inputs", return_value=None),
+        patch.object(creator, "_get_kv_size_per_token", return_value=CacheCost(slope=3)),
+        patch.object(torch.cuda, "empty_cache"),
+        patch.object(torch.cuda, "reset_peak_memory_stats"),
+        patch(
+            "tensorrt_llm._torch.pyexecutor._util.get_attention_workspace_bytes_per_token",
+            return_value=0,
+        ),
+    ):
+        estimating = creator.try_prepare_estimation()
+        creator.configure_kv_cache_capacity(py_executor if estimating else None)
+
+    if is_disagg:
+        assert not estimating
+        py_executor.start_worker.assert_not_called()
+        assert kv_cache_config.max_gpu_total_bytes == int(768 * 0.9)  # fraction of free
+    else:
+        assert estimating
+        py_executor.start_worker.assert_called_once()  # dummy prefill ran
+        assert kv_cache_config.max_gpu_total_bytes == 512  # measured, per GPU
+        assert kv_cache_config.max_tokens is None  # temporary estimation size not kept
+
+
+class _ContextMlaCapacityRun(NamedTuple):
+    """What _configure_context_mla_capacity built and the mocks it observed."""
+
+    creator: KvCacheCreator
+    py_executor: Mock
+    kv_cache_config: KvCacheConfig
+    get_kv_len_cap: Mock
+    get_fixed_bytes: Mock
+    get_reserve: Mock
+
+
+def _call_arg(mock_fn: Mock, fn, name: str, call_index: int = -1):
+    """Argument ``name`` of a recorded call to ``fn``, however it was passed."""
+    call = mock_fn.call_args_list[call_index]
+    return inspect.signature(fn).bind(*call.args, **call.kwargs).arguments[name]
+
+
+def _configure_context_mla_capacity(
+    mapping: Mapping,
+    other_rank_cap: int = 100,
+    sparse_algorithm: str | None = None,
+    w_bytes_per_token: int = 1,
+    kv_budget: int = 512,
+) -> _ContextMlaCapacityRun:
+    """Run configure_kv_cache_capacity with the context-MLA reserve active.
+
+    The estimation KV manager lowers _max_seq_len from 4096 to 1024 before
+    capacity is configured. Under aggregated helix the cross-rank MIN reduces
+    this rank's value with ``other_rank_cap``, the other rank's value.
+    ``w_bytes_per_token=0`` turns the reserve off, and ``kv_budget`` is the KV
+    cache budget the reserve is taken from.
+    """
+    kv_cache_config = KvCacheConfig(enable_block_reuse=False)
+    model_engine = Mock()
+    model_engine.model.model_config.attn_backend = "TRTLLM"
+    model_engine.model.model_config.is_encoder_decoder = False
+    model_engine.model.model_config.quant_config = None
+    model_engine.attn_runtime_features = AttentionRuntimeFeatures(chunked_prefill=True)
+    model_engine.mm_encoder_output_budget_bytes = None
+    model_engine.mm_encoder_cache = None
+    with patch.object(
+        KvCacheCreator, "_get_model_kv_cache_manager_cls", return_value=KVCacheManagerV2
+    ):
+        creator = KvCacheCreator(
+            model_engine=model_engine,
+            mapping=mapping,
+            net_max_seq_len=4096,
+            kv_connector_manager=None,
+            max_num_tokens=256,
+            max_beam_width=1,
+            tokens_per_block=128,
+            max_seq_len=4096,
+            max_batch_size=8,
+            kv_cache_config=kv_cache_config,
+            llm_args=Mock(cache_transceiver_config=None, enable_chunked_prefill=True),
+            speculative_config=None,
+            sparse_attention_config=None,
+            profiling_stage_data=None,
+            is_disagg=False,
+        )
+    # The chunked MLA profile did not run, so the context-MLA reserve applies.
+    creator._mla_chunked_profile_length = None
+    py_executor = Mock()
+    py_executor.warmup_scope.return_value = nullcontext()
+    py_executor.dist.mapping.rank = 0
+    py_executor.dist.broadcast.side_effect = lambda value, root: value
+    py_executor.dist.allreduce.side_effect = lambda value, op: min(value, other_rank_cap)
+    py_executor.enqueue_requests.return_value = [1]
+    py_executor.await_responses.return_value = []
+    kv_manager = Mock()
+    kv_manager.get_kv_cache_stats.return_value = SimpleNamespace(allocated_bytes=0)
+    py_executor.resource_manager.resource_managers.get.side_effect = [kv_manager, None]
+    get_kv_len_cap = Mock(wraps=get_mla_context_workspace_kv_len_cap)
+    get_fixed_bytes = Mock(return_value=0)
+    get_reserve = Mock(wraps=get_mla_context_workspace_reserve)
+
+    with (
+        patch("tensorrt_llm._torch.pyexecutor._util.get_sm_version", return_value=100),
+        patch.object(creator, "_get_token_num_for_estimation", return_value=256),
+        patch.object(creator, "_cal_max_memory", return_value=(1024, kv_budget)),
+        patch.object(torch.cuda, "mem_get_info", return_value=(768, 1024)),
+        patch.object(
+            torch.cuda,
+            "memory_stats",
+            return_value={"allocated_bytes.all.current": 128, "allocated_bytes.all.peak": 256},
+        ),
+        patch.object(creator, "_encode_dummy_inputs", return_value=None),
+        patch.object(creator, "_get_kv_size_per_token", return_value=CacheCost(slope=3)),
+        patch.object(torch.cuda, "empty_cache"),
+        patch.object(torch.cuda, "reset_peak_memory_stats"),
+        patch(
+            "tensorrt_llm._torch.pyexecutor._util.get_attention_workspace_bytes_per_token",
+            return_value=w_bytes_per_token,
+        ),
+        patch(
+            "tensorrt_llm._torch.pyexecutor._util.get_attention_workspace_is_chunked_prefill_bounded",
+            return_value=True,
+        ),
+        patch(
+            "tensorrt_llm._torch.pyexecutor._util.get_mla_context_workspace_kv_len_cap",
+            get_kv_len_cap,
+        ),
+        patch(
+            "tensorrt_llm._torch.pyexecutor._util.get_attention_workspace_fixed_bytes",
+            get_fixed_bytes,
+        ),
+        patch(
+            "tensorrt_llm._torch.pyexecutor._util.get_mla_context_workspace_reserve",
+            get_reserve,
+        ),
+        patch(
+            "tensorrt_llm._torch.pyexecutor._util.get_attention_workspace_min_tokens",
+            return_value=0,
+        ),
+        patch(
+            "tensorrt_llm._torch.pyexecutor._util.get_attention_workspace_profiled_tokens",
+            return_value=0,
+        ),
+        # The floor-failure collective; only the context-MLA cap MIN is under test.
+        patch(
+            "tensorrt_llm._torch.pyexecutor._util._any_rank_failed",
+            side_effect=lambda failed, mapping: failed,
+        ),
+    ):
+        assert creator.try_prepare_estimation()
+        # The estimation KV manager can lower _max_seq_len to what its small pool fits.
+        creator._max_seq_len = 1024
+        if sparse_algorithm is not None:
+            creator._sparse_attention_config = SimpleNamespace(
+                algorithm=sparse_algorithm, get_kv_cache_offload_config=lambda: None
+            )
+        creator.configure_kv_cache_capacity(py_executor)
+    return _ContextMlaCapacityRun(
+        creator, py_executor, kv_cache_config, get_kv_len_cap, get_fixed_bytes, get_reserve
+    )
+
+
+_AGG_HELIX_CP2 = Mapping(world_size=2, rank=0, cp_size=2, cp_config={"cp_type": CpType.HELIX})
+
+
+@pytest.mark.parametrize(
+    "other_rank_cap",
+    [1, 10**6, _NO_CTX_MLA_KV_LEN_CAP],
+    ids=["other_rank_smaller", "local_smaller", "other_rank_uncapped"],
+)
+def test_agg_helix_syncs_context_mla_admission_cap(other_rank_cap: int) -> None:
+    """Aggregated helix ranks must admit the same context batches, so the
+    context-MLA admission cap is the minimum across ranks; a rank without a cap
+    does not limit the others."""
+    run = _configure_context_mla_capacity(_AGG_HELIX_CP2, other_rank_cap)
+
+    # Helix stores each global token on one CP rank: the split sees k / cp (3 / 2).
+    get_reserve = run.get_reserve
+    assert _call_arg(get_reserve, get_mla_context_workspace_reserve, "k_bytes_per_token", 0) == 1.5
+    # This rank joins the MIN once, with a real cap of its own.
+    run.py_executor.dist.allreduce.assert_called_once()
+    assert run.py_executor.dist.allreduce.call_args.kwargs["op"] == ReduceOp.MIN
+    local_cap = run.py_executor.dist.allreduce.call_args.args[0]
+    assert 0 < local_cap < _NO_CTX_MLA_KV_LEN_CAP
+    agreed_cap = min(local_cap, other_rank_cap)
+    assert run.creator._fp8_ctx_mla_kv_len_cap == agreed_cap
+    # The reserve covers the agreed cap at w=1 byte/token, not this rank's own
+    # larger cap; the exact bytes follow the reserve formula's rounding.
+    reserve = 512 - run.kv_cache_config.max_gpu_total_bytes
+    assert agreed_cap <= reserve < agreed_cap + 2
+
+
+def test_agg_helix_uncapped_when_no_rank_has_a_cap() -> None:
+    """A rank that needs no reserve still joins the MIN exactly once, and the
+    result is uncapped when no rank has a cap."""
+    run = _configure_context_mla_capacity(
+        _AGG_HELIX_CP2, _NO_CTX_MLA_KV_LEN_CAP, w_bytes_per_token=0
+    )
+
+    run.py_executor.dist.allreduce.assert_called_once_with(_NO_CTX_MLA_KV_LEN_CAP, op=ReduceOp.MIN)
+    assert run.creator._fp8_ctx_mla_kv_len_cap is None
+    assert run.kv_cache_config.max_gpu_total_bytes == 512
+
+
+@pytest.mark.parametrize(
+    "other_rank_cap, kv_budget",
+    [(_NO_CTX_MLA_KV_LEN_CAP, 0), (0, 512)],
+    ids=["local_budget_exhausted", "other_rank_budget_exhausted"],
+)
+def test_agg_helix_fails_together_without_context_mla_budget(
+    other_rank_cap: int, kv_budget: int
+) -> None:
+    """A rank with no budget for the reserve sends 0, so every rank fails
+    startup instead of only the rank that ran out."""
+    with pytest.raises(RuntimeError, match="cannot fit the context-MLA attention workspace"):
+        _configure_context_mla_capacity(_AGG_HELIX_CP2, other_rank_cap, kv_budget=kv_budget)
+
+
+@pytest.mark.parametrize(
+    "agg_helix, expected_max_seq_len", [(True, 4096), (False, 1024)], ids=["agg_helix", "no_cp"]
+)
+def test_capacity_reserves_max_seq_len(agg_helix: bool, expected_max_seq_len: int) -> None:
+    """Aggregated helix sizes workspace reserves for the configured max_seq_len
+    (4096); other deployments use the 1024 the estimation KV manager settled on."""
+    mapping = (
+        Mapping(world_size=2, rank=0, cp_size=2, cp_config={"cp_type": CpType.HELIX})
+        if agg_helix
+        else Mapping()
+    )
+    run = _configure_context_mla_capacity(mapping)
+
+    assert (
+        _call_arg(run.get_kv_len_cap, get_mla_context_workspace_kv_len_cap, "max_seq_len")
+        == expected_max_seq_len
+    )
+    assert run.get_fixed_bytes.call_args.kwargs["max_seq_len"] == expected_max_seq_len
+    assert run.py_executor.dist.allreduce.called == agg_helix
+
+
+def test_indexer_reserve_uses_estimated_max_seq_len() -> None:
+    """Outside aggregated helix, the DeepSeek-V4 indexer logits reserve is sized
+    for the max_seq_len the estimation KV manager settled on."""
+    with patch(
+        "tensorrt_llm._torch.pyexecutor._util.get_indexer_mqa_logits_workspace_bytes",
+        return_value=0,
+    ) as get_indexer_bytes:
+        _configure_context_mla_capacity(Mapping(), sparse_algorithm="deepseek_v4")
+
+    get_indexer_bytes.assert_called_once_with(256, 1024)
+
+
+def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
+    """KVCacheManagerV2 estimation manager expands in place without teardown/rebuild."""
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+        CACHE_LEVEL1,
+        GPU_LEVEL,
+        GpuCacheTierConfig,
+        HostCacheTierConfig,
+    )
+
+    def _make_v2_stub(*, with_host_tier: bool = True) -> KVCacheManagerV2:
+        mgr = object.__new__(KVCacheManagerV2)
+        mgr.mapping = Mapping()
+        mgr.is_estimating_kv_cache = True
+        mgr.is_draft = False
+        mgr.kv_connector_manager = None
+        mgr._remote_donor = None
+        mgr._sparse_kv_offload = None
+        mgr.mixed_precision_low_dtype = None
+        mgr.layer_specs = None
+        mgr._appended_draft_layer_specs = {}
+        mgr._region_layout = None
+        mgr.enable_stats = False
+        mgr.event_manager = None
+        mgr.num_pools = 1
+        mgr.is_vswa = False
+        mgr.tokens_per_block = 32
+        mgr.max_seq_len = 256
+        mgr.max_blocks_per_seq = 8
+        mgr._index_mapper_capacity = 4
+        mgr._gpu_max_tokens = 256
+        mgr.kv_cache_map = {}
+        mgr._guard_page_by_layer = {}
+        mgr._guard_page_value = None
+        mgr._guard_page_fill = ""
+        from collections import deque
+
+        mgr._defer_close_enabled = False
+        mgr._deferred_closes = deque()
+        mgr.conversation_manager = None
+        mgr._sharing = None
+
+        quotas = {GPU_LEVEL: 64 << 20}
+        tiers: list[object] = [GpuCacheTierConfig(quota=quotas[GPU_LEVEL])]
+        if with_host_tier:
+            quotas[CACHE_LEVEL1] = 64 << 20
+            tiers.append(HostCacheTierConfig(quota=quotas[CACHE_LEVEL1]))
+
+        @dataclass
+        class _FakeConfig:
+            cache_tiers: list[object]
+
+        mgr.kv_cache_manager_py_config = _FakeConfig(cache_tiers=tiers)
+
+        def _resize(level: int, quota: int) -> bool:
+            quotas[level] = int(quota)
+            return True
+
+        mgr.impl = SimpleNamespace(
+            resize=Mock(side_effect=_resize),
+            get_quota=lambda level: quotas[level],
+            clear_reusable_blocks=Mock(),
+            clamp_max_seq_len_for_mem=lambda _bs, upper: upper,
+        )
+        mgr.num_extra_kv_tokens = 0
+        mgr._kv_reserve_draft_tokens = 0
+        mgr.max_draft_len = 0
+        mgr._generation_kv_capacity_headroom = 1
+        mgr._ledger_tokens_per_block = 32
+        mgr._prepare_page_table_tensor = Mock()
+        mgr.check_invalid_values_in_kv_cache = Mock(return_value=False)
+        mgr.enable_deferred_close = Mock()
+        mgr.release_guard_page_for_sleep = Mock(return_value=False)
+        mgr.restore_guard_page_after_sleep = Mock()
+        mgr.shutdown = Mock()
+        return mgr
+
+    # 1. Eligibility gates: plain V2 passes; incompatible options fall back.
+    mgr = _make_v2_stub(with_host_tier=True)
+    base_cfg = KvCacheConfig(
+        use_kv_cache_manager_v2=True,
+        max_gpu_total_bytes=512 << 20,
+        host_cache_size=None,
+    )
+    assert mgr.can_expand_from_estimation(base_cfg) is True
+    assert mgr.can_expand_from_estimation(base_cfg, enable_stats=True) is False
+    assert (
+        mgr.can_expand_from_estimation(
+            KvCacheConfig(use_kv_cache_manager_v2=True, host_cache_size=0)
+        )
+        is False
+    )
+    assert (
+        mgr.can_expand_from_estimation(
+            KvCacheConfig(use_kv_cache_manager_v2=True, pool_ratio=[1.0])
+        )
+        is False
+    )
+    assert (
+        mgr.can_expand_from_estimation(
+            KvCacheConfig(use_kv_cache_manager_v2=True, host_cache_bind_to_gpu_numa_node=True)
+        )
+        is False
+    )
+
+    # 2. In-place expansion resizes GPU & host tiers, restores max_seq_len,
+    #    rebuilds page table for larger max_blocks_per_seq, scrubs NaNs, and
+    #    clears is_estimating_kv_cache without calling shutdown().
+    with (
+        patch(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2.get_host_memory_limits",
+            return_value=(1, 16 << 30, 16 << 30),
+        ),
+        patch(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2.is_device_integrated",
+            return_value=False,
+        ),
+    ):
+        mgr.expand_from_estimation(base_cfg, max_seq_len=2048)
+
+    assert mgr.is_estimating_kv_cache is False
+    assert mgr.max_seq_len == 2048
+    assert mgr.max_blocks_per_seq == 68
+    assert mgr._gpu_max_tokens is None
+    mgr.impl.clear_reusable_blocks.assert_called_once()
+    mgr.impl.resize.assert_any_call(GPU_LEVEL, 512 << 20)
+    mgr.impl.resize.assert_any_call(CACHE_LEVEL1, 512 << 20)
+    mgr._prepare_page_table_tensor.assert_called_once_with(4)
+    mgr.check_invalid_values_in_kv_cache.assert_called_once_with(fill_with_zero=True)
+    mgr.shutdown.assert_not_called()
+
+    # 2b. Integrated GPU auto host tier sizing does not double-charge gpu_quota
+    #     and credits back the resident host allocation before sizing.
+    igpu_mgr = _make_v2_stub(with_host_tier=True)
+    igpu_cfg = KvCacheConfig(
+        use_kv_cache_manager_v2=True,
+        max_gpu_total_bytes=60 << 30,
+        host_cache_size=None,
+    )
+    with (
+        patch(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2.get_host_memory_limits",
+            return_value=(1, 32 << 30, float("inf")),
+        ),
+        patch(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2.is_device_integrated",
+            return_value=True,
+        ),
+    ):
+        igpu_mgr.expand_from_estimation(igpu_cfg, max_seq_len=2048)
+    expected_igpu_host = int(((32 << 30) + (64 << 20)) * 0.5)
+    igpu_mgr.impl.resize.assert_any_call(CACHE_LEVEL1, expected_igpu_host)
+
+    # 2c. Host-resize rejection after successful GPU growth restores both GPU and
+    #     host quotas, keeps estimation mode enabled, returns False (so caller
+    #     falls back to rebuild), and does not publish final max_seq_len.
+    fail_mgr = _make_v2_stub(with_host_tier=True)
+    orig_gpu_quota = fail_mgr.impl.get_quota(GPU_LEVEL)
+    orig_host_quota = fail_mgr.impl.get_quota(CACHE_LEVEL1)
+    base_resize = fail_mgr.impl.resize.side_effect
+    host_resize_calls: list[tuple[int, int]] = []
+
+    def _fail_host_grow(level: int, quota: int) -> bool:
+        if level == CACHE_LEVEL1:
+            host_resize_calls.append((level, int(quota)))
+            if int(quota) == orig_host_quota:
+                return base_resize(level, quota)
+            return False
+        return base_resize(level, quota)
+
+    fail_mgr.impl.resize = Mock(side_effect=_fail_host_grow)
+    with (
+        patch(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2.get_host_memory_limits",
+            return_value=(1, 16 << 30, 16 << 30),
+        ),
+        patch(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2.is_device_integrated",
+            return_value=False,
+        ),
+    ):
+        assert fail_mgr.expand_from_estimation(base_cfg, max_seq_len=2048) is False
+    assert fail_mgr.impl.get_quota(GPU_LEVEL) == orig_gpu_quota
+    assert fail_mgr.impl.get_quota(CACHE_LEVEL1) == orig_host_quota
+    assert host_resize_calls == [(CACHE_LEVEL1, 512 << 20), (CACHE_LEVEL1, orig_host_quota)]
+    assert fail_mgr.is_estimating_kv_cache is True
+    assert fail_mgr.max_seq_len == 256
+
+    # 3. PyExecutor._release_execution_resources preserves KV cache managers
+    #    while still shutting down non-KV resource managers; if pool release
+    #    raises before _resources_released is set, a subsequent non-preserved
+    #    shutdown still tears down the preserved managers exactly once.
+    other_mgr = SimpleNamespace(shutdown=Mock())
+    kv_mgr = SimpleNamespace(shutdown=Mock())
+    ex = object.__new__(PyExecutor)
+    ex._shutdown_runtime_complete = False
+    ex._kv_cache_managers_preserved = False
+    ex._resources_released = False
+    ex._closed = False
+    ex._openengine_node_server = None
+    ex.worker_started = False
+    ex.enable_attention_dp = False
+    ex.kv_connector_manager = None
+    ex._kv_connector_failed = False
+    ex._profile_manager = SimpleNamespace(cleanup=Mock())
+    ex.hang_detector = None
+    ex.dist = SimpleNamespace(pp_size=1)
+    ex._shutdown_sleep_wakeup_listeners = Mock()
+    ex._release_memory_monitor = Mock()
+    ex.encoder_launch_executor = None
+    ex.sampler = None
+    ex._shutdown_sampler_complete = True
+    ex.model_engine = None
+    ex.draft_model_engine = None
+    ex.kv_cache_transceiver = None
+    ex.virtual_memory_pools = None
+    ex.dwdp_manager = None
+    ex.dense_dwdp_manager = None
+    ex.resource_manager = SimpleNamespace(
+        resource_managers={
+            ResourceManagerType.SEQ_SLOT_MANAGER: other_mgr,
+            ResourceManagerType.KV_CACHE_MANAGER: kv_mgr,
+        }
+    )
+    with patch("torch.cuda.is_available", return_value=False):
+        assert ex._release_execution_resources(preserve_kv_cache_managers=True) is True
+    other_mgr.shutdown.assert_called_once()
+    kv_mgr.shutdown.assert_not_called()
+
+    # Simulate _release_execution_pools failing after a preserved release:
+    # retrying via shutdown() must shut down kv_mgr once without double-stopping other_mgr.
+    other_mgr2 = SimpleNamespace(shutdown=Mock())
+    kv_mgr2 = SimpleNamespace(shutdown=Mock())
+    ex.resource_manager = SimpleNamespace(
+        resource_managers={
+            ResourceManagerType.SEQ_SLOT_MANAGER: other_mgr2,
+            ResourceManagerType.KV_CACHE_MANAGER: kv_mgr2,
+        }
+    )
+    pool_attempts = [0]
+
+    def _flaky_pools() -> bool:
+        pool_attempts[0] += 1
+        if pool_attempts[0] == 1:
+            raise RuntimeError("pool teardown boom")
+        ex._kv_cache_managers_preserved = False
+        ex._shutdown_runtime_complete = False
+        ex._shutdown_sampler_complete = False
+        return True
+
+    with (
+        patch("torch.cuda.is_available", return_value=False),
+        patch.object(ex, "_release_execution_pools", side_effect=_flaky_pools),
+    ):
+        with pytest.raises(RuntimeError, match="pool teardown boom"):
+            ex._release_execution_resources(preserve_kv_cache_managers=True)
+        assert ex._shutdown_runtime_complete is True
+        assert ex._kv_cache_managers_preserved is True
+        other_mgr2.shutdown.assert_called_once()
+        kv_mgr2.shutdown.assert_not_called()
+        assert ex._release_execution_resources(release_model_owned_graphs=True) is True
+        other_mgr2.shutdown.assert_called_once()
+        kv_mgr2.shutdown.assert_called_once()
+
+    # 4. KvCacheCreator.can_reuse_kv_cache_manager_after_estimation rejects
+    #    sleep_config and disagg+PP+block_reuse, accepts plain non-disagg V2,
+    #    and expand_managers wires final max_seq_len, pool_generation, and fp8 MLA cap.
+    creator = object.__new__(KvCacheCreator)
+    creator._skip_est = False
+    creator._is_kv_cache_manager_v2 = True
+    creator._is_disagg = False
+    creator._mapping = Mapping(world_size=2, pp_size=2)
+    creator._is_encoder_decoder = lambda: False
+    creator._should_create_separate_draft_kv_cache = lambda: False
+    creator._speculative_config = None
+    creator._pool_ratio_in = None
+    creator._avg_seq_len_in = None
+    creator._max_kv_tokens_in = None
+    creator._kv_connector_manager = None
+    creator._remote_donor = None
+    creator._enable_kv_cache_stats = lambda: False
+    creator._model_engine = SimpleNamespace(
+        model=SimpleNamespace(model_config=SimpleNamespace(pretrained_config=SimpleNamespace()))
+    )
+    creator._llm_args = SimpleNamespace(
+        sleep_config=object(),
+        kv_cache_compression_config=None,
+        kv_cache_config=SimpleNamespace(kv_events_config=None),
+    )
+    creator._kv_cache_config = base_cfg
+    creator._fp8_ctx_mla_kv_len_cap = 4096
+    creator._max_seq_len = 256
+    creator._warn_if_admitted_concurrency_outruns_graph_capture = Mock()
+    mgr2 = _make_v2_stub(with_host_tier=False)
+    resources = {ResourceManagerType.KV_CACHE_MANAGER: mgr2}
+    assert creator.can_reuse_kv_cache_manager_after_estimation(resources, 1024) is False
+
+    # Disagg + PP>1 + block_reuse must fall back to rebuild (DisaggPPTerminationHandler
+    # leaves profiling caches open); non-disagg with same PP>1 passes the gate.
+    creator._llm_args.sleep_config = None
+    creator._is_disagg = True
+    assert creator.can_reuse_kv_cache_manager_after_estimation(resources, 1024) is False
+    creator._is_disagg = False
+    with patch(
+        "tensorrt_llm._torch.pyexecutor._util._derive_v2_layer_type_attention_windows",
+        return_value=None,
+    ):
+        assert creator.can_reuse_kv_cache_manager_after_estimation(resources, 1024) is True
+
+    # Pool generation bump invalidates cached FMHA pool views on the same manager object.
+    from tensorrt_llm._torch.attention.backends.fmha.beam_shared_prefix import BeamSharedPrefixFmha
+    from tensorrt_llm._torch.attention.backends.fmha.flash_attn4_generation import (
+        FlashAttn4GenerationFmha,
+    )
+    from tensorrt_llm._torch.attention.backends.fmha.sampling_shared_prefix import (
+        SamplingSharedPrefixFmha,
+    )
+
+    class _AttnStub(SimpleNamespace):
+        pass
+
+    attn_stub = _AttnStub(layer_idx=0)
+    page_count = [16]
+    mgr2.get_buffers = lambda _layer, kv_layout="HND": torch.empty(
+        (page_count[0], 2, 1, 32, 64), device="meta"
+    )
+    fmha_meta = SimpleNamespace(kv_cache_manager=mgr2)
+    bsp = object.__new__(BeamSharedPrefixFmha)
+    bsp._attn_ref = weakref.ref(attn_stub)
+    bsp._pool_views = {}
+    bsp._layout = None
+    bsp._pool_manager = None
+    bsp._pool_generation = -1
+    bsp._refresh_manager(fmha_meta)
+    assert bsp._pool_view(fmha_meta).size(0) == 16
+
+    fa4 = object.__new__(FlashAttn4GenerationFmha)
+    fa4._attn_ref = weakref.ref(attn_stub)
+    fa4._pool_views = {}
+    fa4._pool_manager = None
+    fa4._pool_generation = -1
+    assert fa4._pool_view(fmha_meta).size(0) == 16
+
+    ssp = object.__new__(SamplingSharedPrefixFmha)
+    ssp._pool_views = {}
+    ssp._layout = None
+    ssp._manager_ref = None
+    ssp._pool_generation = -1
+    ssp._bind_manager(fmha_meta)
+    ssp._pool_views[0] = mgr2.get_buffers(0)
+
+    # Clamping stub verifies max_seq_len and max_blocks_per_seq follow post-expansion capacity.
+    mgr2.impl.clamp_max_seq_len_for_mem = lambda _bs, upper: min(float(upper), 1500.0)
+    page_count[0] = 256
+    assert creator.expand_managers(resources, final_max_seq_len=2048) is True
+    assert resources[ResourceManagerType.KV_CACHE_MANAGER] is mgr2
+    assert mgr2.is_estimating_kv_cache is False
+    assert mgr2.pool_generation == 1
+    assert mgr2.max_seq_len == 1500 and isinstance(mgr2.max_seq_len, int)
+    assert mgr2.max_blocks_per_seq == 48
+    assert creator._max_seq_len == 1500
+    assert mgr2.fp8_ctx_mla_kv_len_cap == 4096
+
+    bsp._refresh_manager(fmha_meta)
+    assert bsp._pool_view(fmha_meta).size(0) == 256
+    assert fa4._pool_view(fmha_meta).size(0) == 256
+    ssp._bind_manager(fmha_meta)
+    assert ssp._pool_views == {}
