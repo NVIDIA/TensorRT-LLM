@@ -1738,7 +1738,7 @@ def test_strict_proxy_continues_builtin_thinking_budget_without_pickle(
         _wire_decode_logged_handles = None
         submit = GenerationExecutorProxy.submit
         dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
-        _get_result_queue_item = GenerationExecutorProxy._get_result_queue_item
+        _get_admission_lock = GenerationExecutorProxy._get_admission_lock
         _retire_postprocessed_result = GenerationExecutorProxy._retire_postprocessed_result
 
         def __init__(self) -> None:
@@ -1849,7 +1849,7 @@ def test_strict_proxy_thinking_budget_honors_synthesized_stop_tokens(
         _wire_decode_logged_handles = None
         submit = GenerationExecutorProxy.submit
         dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
-        _get_result_queue_item = GenerationExecutorProxy._get_result_queue_item
+        _get_admission_lock = GenerationExecutorProxy._get_admission_lock
         _retire_postprocessed_result = GenerationExecutorProxy._retire_postprocessed_result
 
         def __init__(self) -> None:
@@ -2118,7 +2118,7 @@ def test_strict_proxy_thinking_budget_cp_max_seq_len_parity(
         _engine_max_seq_len_counts_whole_sequence = counts_whole
         submit = GenerationExecutorProxy.submit
         dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
-        _get_result_queue_item = GenerationExecutorProxy._get_result_queue_item
+        _get_admission_lock = GenerationExecutorProxy._get_admission_lock
         _retire_postprocessed_result = GenerationExecutorProxy._retire_postprocessed_result
 
         def __init__(self) -> None:
@@ -5541,8 +5541,11 @@ def test_shutdown_sentinel_return_multilane_and_proxy_bounded_join(
 
     proxy.shutdown()
     assert stop_called == [True]
-    assert len(join_timeouts) == 1
-    assert join_timeouts[0] is not None and join_timeouts[0] > 0
+    assert join_timeouts == [
+        GenerationExecutorProxy._DISPATCH_DRAIN_TIMEOUT_S,
+        GenerationExecutorProxy._DISPATCH_STOP_TIMEOUT_S,
+    ]
+    assert all(timeout is not None and timeout > 0 for timeout in join_timeouts)
 
 
 def test_streaming_prompt_logprobs_seq1_before_seq0_without_cached_first_token(
