@@ -394,6 +394,10 @@ static constexpr int MaxNumTokensSingleClusterScores = NumBlocksPerCluster * Num
 static constexpr int BlockKernelMaxNumTokens = 4;
 static constexpr int DynBlockKernelMaxNumTokens = 16;
 static constexpr int DynBlockKernelMaxNumExperts = 256;
+// Post-topK (no in-kernel TopK) uses the dynamic-block kernel for larger expert tiers
+// with NoOp + Softmax only; see runPostTopKPipeline() in RoutingFromTopKIds.cu.
+static constexpr int PostTopKDynBlockMaxNumTokens = 12;
+static constexpr int PostTopKDynBlockMaxNumExperts = 1024;
 // For the Renormalize policy (None + Softmax) the classic block kernel is faster through
 // the 512-expert tier, so the cooperative kernel is only preferred from this tier up.
 // Every other policy is excluded from this bound; see prefersCoopBlockKernel().
@@ -494,6 +498,32 @@ struct TierList
 {
 };
 
+template <typename TierT, typename TierListT>
+struct PrependTier;
+
+template <typename TierT, typename... Tiers>
+struct PrependTier<TierT, TierList<Tiers...>>
+{
+    using type = TierList<TierT, Tiers...>;
+};
+
+// Keep only tiers with kExperts <= MaxExperts, preserving original first-match order.
+template <int MaxExperts, typename TierListT>
+struct FilterTiersMaxExperts;
+
+template <int MaxExperts>
+struct FilterTiersMaxExperts<MaxExperts, TierList<>>
+{
+    using type = TierList<>;
+};
+
+template <int MaxExperts, typename First, typename... Rest>
+struct FilterTiersMaxExperts<MaxExperts, TierList<First, Rest...>>
+{
+    using Tail = typename FilterTiersMaxExperts<MaxExperts, TierList<Rest...>>::type;
+    using type = std::conditional_t<First::kExperts <= MaxExperts, typename PrependTier<First, Tail>::type, Tail>;
+};
+
 // Recursive dispatch: try each tier in order, call `fn` with the first match.
 // fn receives (integral_constant<int, E>, integral_constant<int, K>) as compile-time args.
 // Base case: empty list — no match.
@@ -585,7 +615,7 @@ inline void checkTierDispatched(bool dispatched, Data const& data)
 // │  Sigmoid + SumNorm    (SigmoidRenorm)  same pairs as Default                 │
 // │  SigmoidBias + ScaleS (DS nGroup≤1)    (128,8) (256,8) (384,8) (512,8)       │
 // │                                        (512,22) (1024,32) (2048,32)          │
-// │  Softmax + SumNorm    (RenormNaive)    generic fallback (never dispatched)   │
+// │  Softmax + SumNorm    (RenormNaive)    (128,8) (256,8) (512,8) (tests only)  │
 // │  None + None          (fallback)       (128,8)                               │
 // └──────────────────────────────────────────────────────────────────────────────┘
 // Every policy the runner selects covers up to 2048 experts and topK 32, the limits runner.cu and
@@ -655,16 +685,48 @@ struct PolicyTraits<SigmoidBiasPreprocess, ScaledSumNormalizePostprocess>
         >;
 };
 
-/// Softmax + SumNormalize (RenormalizeNaive): no specialization needed.
-/// At runtime, RenormalizeNaive is always converted to the Renormalize path
-/// (None + Softmax) by the runner, so this policy is never dispatched.
-/// If it ever is, the default PolicyTraits provides broad fallback coverage.
+/// Softmax + SumNormalize (RenormalizeNaive): runner.cu converts RenormalizeNaive
+/// to the Renormalize path (None + Softmax), so this policy is only reached by direct
+/// routingCustom unit tests.
+template <>
+struct PolicyTraits<SoftmaxPreprocess, SumNormalizePostprocess>
+{
+    using Pairs = TierList<Tier<128, 8>, Tier<256, 8>, Tier<512, 8>>;
+};
 
 /// None + None (fallback for unknown preprocess/postprocess in LAUNCH_ROUTING_CUSTOM).
 template <>
 struct PolicyTraits<NoOpPreprocess, NoOpPostprocess>
 {
     using Pairs = TierList<Tier<128, 8>>;
+};
+
+/// Dynamic-block tier lists matching the runtime dispatch bounds:
+///   - Raw-scores path (run()): dispatchedMaxExperts <= DynBlockKernelMaxNumExperts (256).
+///   - Post-topK path (runPostTopKPipeline()): NoOp + Softmax up to PostTopKDynBlockMaxNumExperts (1024).
+template <typename PreProc, typename PostProc>
+struct DynBlockPolicyTraits
+{
+    using Pairs = typename FilterTiersMaxExperts<DynBlockKernelMaxNumExperts,
+        typename PolicyTraits<PreProc, PostProc>::Pairs>::type;
+};
+
+template <>
+struct DynBlockPolicyTraits<NoOpPreprocess, SoftmaxPostprocess>
+{
+    using Pairs = typename FilterTiersMaxExperts<PostTopKDynBlockMaxNumExperts,
+        typename PolicyTraits<NoOpPreprocess, SoftmaxPostprocess>::Pairs>::type;
+};
+
+/// Cooperative-block tier lists matching prefersCoopBlockKernel():
+/// elementwise preprocess policies only, up to CoopBlockKernelMaxNumExperts (1024).
+template <typename PreProc, typename PostProc>
+struct CoopBlockPolicyTraits
+{
+    using Pairs = std::conditional_t<PreProc::IsElementwise,
+        typename FilterTiersMaxExperts<CoopBlockKernelMaxNumExperts,
+            typename PolicyTraits<PreProc, PostProc>::Pairs>::type,
+        TierList<>>;
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -743,8 +805,8 @@ struct DefaultRoutingLaunchConfig
 //   - "fixed 1024" kernels (cluster): numThreads=1024 ≥ MaxNumExperts → unchanged            ✓
 // Kernels with a different internal block size can pass a custom LaunchConfig through the
 // WITH_CONFIG variants and must keep their own launch bounds, blockDim, and gridDim consistent.
-#define LAUNCH_ROUTING_FOR_POLICY_WITH_CONFIG(                                                                         \
-    data, coopLaunch, kernel, numBlocks, numThreads, smemSize, stream, PreProc, PostProc, LaunchConfig)                \
+#define LAUNCH_ROUTING_FOR_POLICY_WITH_TRAITS(                                                                         \
+    data, coopLaunch, kernel, numBlocks, numThreads, smemSize, stream, PreProc, PostProc, Traits, LaunchConfig)        \
     [&](auto pt_tag_)                                                                                                  \
     {                                                                                                                  \
         using Pairs_ = typename decltype(pt_tag_)::Pairs;                                                              \
@@ -759,7 +821,12 @@ struct DefaultRoutingLaunchConfig
                     stream, PreProc, PostProc, decltype(eTag_)::value, decltype(kTag_)::value);                        \
             });                                                                                                        \
         checkTierDispatched(dispatched_, data);                                                                        \
-    }(PolicyTraits<PreProc, PostProc>{})
+    }(Traits<PreProc, PostProc>{})
+
+#define LAUNCH_ROUTING_FOR_POLICY_WITH_CONFIG(                                                                         \
+    data, coopLaunch, kernel, numBlocks, numThreads, smemSize, stream, PreProc, PostProc, LaunchConfig)                \
+    LAUNCH_ROUTING_FOR_POLICY_WITH_TRAITS(data, coopLaunch, kernel, numBlocks, numThreads, smemSize, stream, PreProc,  \
+        PostProc, PolicyTraits, LaunchConfig)
 
 #define LAUNCH_ROUTING_FOR_POLICY(                                                                                     \
     data, coopLaunch, kernel, numBlocks, numThreads, smemSize, stream, PreProc, PostProc)                              \
@@ -902,6 +969,14 @@ inline int32_t queryDispatchedMaxExperts(Data const& data)
         {                                                                                                              \
             LAUNCH_ROUTING_FOR_POLICY_WITH_CONFIG(data, coopLaunch, kernel, numBlocks, numThreads, smemSize, stream,   \
                 decltype(preProc_), decltype(postProc_), LaunchConfig);                                                \
+        })
+
+#define LAUNCH_ROUTING_CUSTOM_WITH_TRAITS(data, coopLaunch, kernel, numBlocks, numThreads, smemSize, stream, Traits)   \
+    dispatchRoutingPolicy(data,                                                                                        \
+        [&](auto preProc_, auto postProc_)                                                                             \
+        {                                                                                                              \
+            LAUNCH_ROUTING_FOR_POLICY_WITH_TRAITS(data, coopLaunch, kernel, numBlocks, numThreads, smemSize, stream,   \
+                decltype(preProc_), decltype(postProc_), Traits, DefaultRoutingLaunchConfig);                          \
         })
 
 #define LAUNCH_ROUTING_CUSTOM(data, coopLaunch, kernel, numBlocks, numThreads, smemSize, stream)                       \
