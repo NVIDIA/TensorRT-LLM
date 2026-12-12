@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import asyncio
+import os
 from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
@@ -207,6 +208,12 @@ def test_multi_instance(
         )
     wait_for_gpus(num_gpus)
 
+    module_dir = os.path.dirname(os.path.abspath(__file__))
+    existing_pythonpath = os.environ.get("PYTHONPATH", "")
+    paths = [p for p in existing_pythonpath.split(os.pathsep) if p]
+    if module_dir not in paths:
+        paths.insert(0, module_dir)
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(paths))
     monkeypatch.setenv("TLLM_RAY_FORCE_LOCAL_CLUSTER", "0")
     monkeypatch.setenv("RAY_ADDRESS", f"localhost:{port}")
 

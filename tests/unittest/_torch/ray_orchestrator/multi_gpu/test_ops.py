@@ -45,11 +45,17 @@ _CP_BROADCAST_OBJECTS: tuple[Any, ...] = (
 
 
 def _worker_runtime_env() -> Any:
+    module_dir = os.path.dirname(os.path.abspath(__file__))
+    existing = os.environ.get("PYTHONPATH", "")
+    paths = [p for p in existing.split(os.pathsep) if p]
+    if module_dir not in paths:
+        paths.insert(0, module_dir)
     runtime_env = ray.runtime_env.RuntimeEnv()
     runtime_env["env_vars"] = os.environ.copy()
     runtime_env["env_vars"].update({
         "TLLM_DISABLE_MPI": "1",
         "MASTER_ADDR": "127.0.0.1",
+        "PYTHONPATH": os.pathsep.join(paths),
     })
     return runtime_env
 
