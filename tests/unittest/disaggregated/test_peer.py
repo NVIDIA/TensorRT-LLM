@@ -650,6 +650,11 @@ def _make_receiver_for_view_validation(
 
     messenger_factory = Mock(side_effect=make_messenger)
     monkeypatch.setattr(transfer_module, "ZMQMessenger", messenger_factory)
+
+    def receive_replies(dealers, *, deadline):
+        yield [(dealer.endpoint, dealer.receive()) for dealer in dealers]
+
+    monkeypatch.setattr(transfer_module, "receive_ready_batches", receive_replies)
     receiver = transfer_module.Receiver(
         registrar,
         Mock(),
@@ -977,11 +982,13 @@ def test_receiver_revalidates_incompatible_nonzero_ctx_pp_stage(
     ctx0_ri.sender_endpoints = [ctx0_sender.endpoint, ctx1_sender.endpoint]
     ctx1_ri.sender_endpoints = [ctx0_sender.endpoint, ctx1_sender.endpoint]
     info_server = RankInfoServer(ctx0_ri)
+    discover = Mock(wraps=info_server._handle_rank_info_request)
+    monkeypatch.setattr(info_server, "_handle_rank_info_request", discover)
     receiver = Receiver(
         gen_reg,
         Mock(),
         enforce_physical_ownership=enforce_physical_ownership,
-        rank_info_timeout_s=5.0,
+        rank_info_timeout_s=10.0,
     )
     gen_ri.self_endpoint = receiver.endpoint
     receiver._build_recv_req_info = Mock()
@@ -995,24 +1002,29 @@ def test_receiver_revalidates_incompatible_nonzero_ctx_pp_stage(
     )
     try:
         params = SimpleNamespace(ctx_info_endpoint=info_server.endpoint, ctx_dp_rank=0)
-        for rid in (1, 2):
-            task = KVRecvTask(rid, chunk, slice_id=0, params=params, aux_slot=None)
-            task._enforce_physical_ownership = enforce_physical_ownership
-            if enforce_physical_ownership:
-                task.begin_publication()
+        with monkeypatch.context() as silent_rank:
+            silent_rank.setattr(ctx0_sender, "_send_register_rank_reply", Mock())
+            for rid in (1, 2):
+                task = KVRecvTask(rid, chunk, slice_id=0, params=params, aux_slot=None)
+                task._enforce_physical_ownership = enforce_physical_ownership
+                if enforce_physical_ownership:
+                    task.begin_publication()
 
-            receiver.dispatch_task(task)
+                started_at = transfer_module.time.monotonic()
+                receiver.dispatch_task(task)
 
-            assert task.status == TaskStatus.ERROR
-            assert task.is_done
-            assert isinstance(task._exception, PeerIncompatibleError)
-            assert f"sender rank at '{ctx1_sender.endpoint}' rejected registration" in str(
-                task._exception
-            )
-            assert "conv_state" not in str(task._exception)
-            if enforce_physical_ownership:
-                assert task.resources_drained
+                assert transfer_module.time.monotonic() - started_at < 5.0
+                assert task.status == TaskStatus.ERROR
+                assert task.is_done
+                assert isinstance(task._exception, PeerIncompatibleError)
+                assert f"sender rank at '{ctx1_sender.endpoint}' rejected registration" in str(
+                    task._exception
+                )
+                assert "conv_state" not in str(task._exception)
+                if enforce_physical_ownership:
+                    assert task.resources_drained
 
+        assert discover.call_count == 1
         assert info_server.endpoint in receiver._incompatible_peers
         assert info_server.endpoint not in receiver._sender_ep_instance_map
         assert receiver._dealers == {}
@@ -1041,6 +1053,7 @@ def test_receiver_revalidates_incompatible_nonzero_ctx_pp_stage(
         monkeypatch.setattr(transfer_module, "time", clock)
 
         assert receiver._get_sender_info(params).sender_endpoints == ctx0_ri.sender_endpoints
+        assert discover.call_count == 2
         assert info_server.endpoint not in receiver._incompatible_peers
         assert ctx1_reg.get_peer_rank_info(gen_ri.instance_name, gen_ri.instance_rank) is not None
     finally:
@@ -1262,6 +1275,48 @@ def test_receiver_registration_timeout_is_retryable(monkeypatch: pytest.MonkeyPa
         sender_info = receiver._get_sender_info(params)
         assert sender_info.instance_name == sender_ri.instance_name
         assert "tcp://info" in receiver._sender_ep_instance_map
+    finally:
+        receiver.shutdown()
+
+
+def test_receiver_prefers_incompatible_reply_in_ready_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tensorrt_llm._torch.disaggregation.native.transfer as transfer_module
+    from tensorrt_llm._torch.disaggregation.native.transfer import (
+        MessageType,
+        PeerIncompatibleError,
+    )
+
+    local_ri, sender_ri = [
+        make_rankinfo(
+            instance_name=name,
+            tp_size=1,
+            kv_heads_per_rank=2,
+            tokens_per_block=2,
+            dims_per_head=2,
+            page_table=_make_per_view_page_table([2, 1], MapperKind.INDEXED),
+        )
+        for name in ("receiver", "sender")
+    ]
+    sender_ri.sender_endpoints = ["tcp://sender-0", "tcp://sender-1"]
+    receiver, messengers, _ = _make_receiver_for_view_validation(
+        monkeypatch, _make_peer_registrar(local_ri), {"tcp://info": sender_ri}, False
+    )
+    replies = [
+        ("tcp://sender-0", [MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]),
+        ("tcp://sender-1", [MessageType.REGISTER_RANK_INFO_ERROR]),
+    ]
+    monkeypatch.setattr(transfer_module, "receive_ready_batches", Mock(return_value=[replies]))
+    try:
+        params = SimpleNamespace(ctx_info_endpoint="tcp://info", ctx_dp_rank=0)
+        with pytest.raises(PeerIncompatibleError, match="tcp://sender-1"):
+            receiver._get_sender_info(params)
+
+        assert "tcp://info" in receiver._incompatible_peers
+        assert "tcp://info" not in receiver._sender_ep_instance_map
+        for endpoint in sender_ri.sender_endpoints:
+            messengers[endpoint].stop.assert_called_once_with()
     finally:
         receiver.shutdown()
 
