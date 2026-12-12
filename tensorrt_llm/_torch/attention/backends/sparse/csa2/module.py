@@ -999,6 +999,7 @@ class DeepseekV41Attention(nn.Module):
                     scales,
                     self.wq_b.weight,
                     self.wq_b.weight_scale,
+                    query_b=True,
                     allowed_backends=projection_backends(
                         latent.shape[0], self.wq_b.mxfp8_allowed_backends
                     ),
