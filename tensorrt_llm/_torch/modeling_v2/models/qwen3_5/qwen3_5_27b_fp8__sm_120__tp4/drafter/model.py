@@ -31,6 +31,8 @@ import torch.nn.functional as F
 from torch import nn
 
 from ..ops.activation.silu_mul import silu_mul
+from ..ops.attention.qk_rms_rope import qk_rms_rope
+from ..ops.norm.add_rmsnorm import add_rmsnorm
 from .config import DrafterDims
 from .ops.block_attention import block_attention
 from .weights import DictReader, load_rank_weights
@@ -40,15 +42,6 @@ def _rms(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     xf = x.float()
     y = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
     return (y * weight.float()).to(x.dtype)
-
-
-def _add_rms(
-    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """``(rmsnorm(x + residual) * weight, x + residual)``; the sum is formed in fp32 and rounded once."""
-    h = x.float() + residual.float()
-    y = h * torch.rsqrt(h.pow(2).mean(dim=-1, keepdim=True) + eps)
-    return (y * weight.float()).to(x.dtype), h.to(x.dtype)
 
 
 def _rope_neox(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -267,8 +260,7 @@ class Qwen3DFlashDrafter(nn.Module):
         offsets = torch.arange(block, dtype=torch.int32, device=noise_embedding.device)
         append_slot = slot.view(-1, 1).expand(-1, block).reshape(-1).long()
         append_pos = (seqlens_ctx.view(-1, 1) + offsets).reshape(-1).long()
-        cos, sin = self._cos_sin(query_positions)  # [B * block, hd / 2]
-        cos, sin = cos.view(-1, 1, hd // 2), sin.view(-1, 1, hd // 2)
+        cos, sin = self._cos_sin(query_positions)  # [B * block, hd / 2] fp32
 
         x = noise_embedding.reshape(-1, hidden)
         residual = x
@@ -276,11 +268,8 @@ class Qwen3DFlashDrafter(nn.Module):
         normed = _rms(x, layers[0].input_layernorm.weight, d.eps)
         for i, layer in enumerate(layers):
             qkv = F.linear(normed, layer.qkv_proj.weight)
-            q = _rms(qkv[:, :qs].reshape(-1, hq, hd), layer.q_norm.weight, d.eps)
-            k = _rms(qkv[:, qs : qs + ks].reshape(-1, hkv, hd), layer.k_norm.weight, d.eps)
+            q, k = qk_rms_rope(qkv, layer.q_norm.weight, layer.k_norm.weight, cos, sin, d.eps, hq, hkv)
             v = qkv[:, qs + ks :].reshape(-1, hkv, hd)
-            q = _rope_neox(q, cos, sin)
-            k = _rope_neox(k, cos, sin)
             ctx_k_cache[append_slot, i, append_pos] = k
             ctx_v_cache[append_slot, i, append_pos] = v
             out = block_attention(
@@ -293,8 +282,8 @@ class Qwen3DFlashDrafter(nn.Module):
                 d.layer_windows[i],
             )
             attn = self._allreduce(F.linear(out.reshape(B * block, qs), layer.o_proj.weight))
-            normed, residual = _add_rms(attn, residual, layer.post_attention_layernorm.weight, d.eps)
+            normed, residual = add_rmsnorm(attn, residual, layer.post_attention_layernorm.weight, d.eps)
             mlp = self._allreduce(F.linear(silu_mul(F.linear(normed, layer.gate_up_proj.weight)), layer.down_proj.weight))
             nxt = layers[i + 1].input_layernorm.weight if i + 1 < len(layers) else self.model.norm.weight
-            normed, residual = _add_rms(mlp, residual, nxt, d.eps)
+            normed, residual = add_rmsnorm(mlp, residual, nxt, d.eps)
         return normed
