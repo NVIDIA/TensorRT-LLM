@@ -22,11 +22,10 @@ import torch
 import torch.distributed as dist
 
 from tensorrt_llm.logger import logger
-from tensorrt_llm.visual_gen.args import _normalize_ulysses_head_plan
+from tensorrt_llm.visual_gen.args import ParallelConfig
 
 from .parallel.ce_transport import CeTransport
 from .parallel.symm_mem_pool import SymmMemAllocationError
-
 
 _BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 
@@ -68,7 +67,7 @@ class HeadChunkedUlysses:
     def __init__(self, group: dist.ProcessGroup, device: torch.device, plan: str = "auto") -> None:
         self.group = group
         self.device = device
-        self.plan = _normalize_ulysses_head_plan(plan)
+        self.plan = ParallelConfig._normalize_ulysses_head_plan(plan)
         self.size = dist.get_world_size(group)
         self.rank = dist.get_rank(group)
         self.transport: CeTransport | None = None

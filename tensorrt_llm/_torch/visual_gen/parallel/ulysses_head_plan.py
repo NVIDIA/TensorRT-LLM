@@ -17,7 +17,7 @@
 from functools import lru_cache
 
 from tensorrt_llm.math_utils import ceil_div
-from tensorrt_llm.visual_gen.args import _normalize_ulysses_head_plan
+from tensorrt_llm.visual_gen.args import ParallelConfig
 
 
 def resolve_ulysses_head_plan(spec: str, local_heads: int) -> tuple[int, ...]:
@@ -25,7 +25,7 @@ def resolve_ulysses_head_plan(spec: str, local_heads: int) -> tuple[int, ...]:
     h = local_heads
     if h < 1:
         raise ValueError(f"Local head count must be positive, got {h}")
-    spec = _normalize_ulysses_head_plan(spec)
+    spec = ParallelConfig._normalize_ulysses_head_plan(spec)
     if spec == "whole":
         return (h,)
     if spec == "per_head":

@@ -25,14 +25,7 @@ from pathlib import Path
 from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple, Union
 
 import yaml
-from pydantic import (
-    AfterValidator,
-    Discriminator,
-    Tag,
-    field_validator,
-    model_serializer,
-    model_validator,
-)
+from pydantic import Discriminator, Tag, field_validator, model_serializer, model_validator
 
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.llmapi.llm_args import Field
@@ -744,16 +737,6 @@ _HEAD_PLAN = re.compile(
 )
 
 
-def _normalize_ulysses_head_plan(value: str) -> str:
-    """Normalize widths before the model's local head count is known."""
-    if not _HEAD_PLAN.fullmatch(value):
-        raise ValueError(
-            "Use 'auto', 'whole', 'per_head', or a split with at least one positive width "
-            "and at most one 'rest'."
-        )
-    return ",".join(part.strip().lstrip("0") for part in value.split(","))
-
-
 class ParallelConfig(StrictBaseModel):
     """Configuration for distributed parallelism across DiT-shaped models.
 
@@ -789,7 +772,7 @@ class ParallelConfig(StrictBaseModel):
         status="prototype",
         description=("Ulysses head-sharding degree. Heads are sharded across ulysses_size GPUs."),
     )
-    ulysses_head_plan: Annotated[str, AfterValidator(_normalize_ulysses_head_plan)] | None = Field(
+    ulysses_head_plan: str | None = Field(
         None,
         status="prototype",
         json_schema_extra={"pattern": _HEAD_PLAN.pattern},
@@ -892,6 +875,21 @@ class ParallelConfig(StrictBaseModel):
     @property
     def total_parallel_size(self) -> int:
         return self.cfg_size * self.seq_parallel_size
+
+    @staticmethod
+    def _normalize_ulysses_head_plan(value: str) -> str:
+        """Normalize widths before the model's local head count is known."""
+        if not _HEAD_PLAN.fullmatch(value):
+            raise ValueError(
+                "Use 'auto', 'whole', 'per_head', or a split with at least one positive width "
+                "and at most one 'rest'."
+            )
+        return ",".join(part.strip().lstrip("0") for part in value.split(","))
+
+    @field_validator("ulysses_head_plan")
+    @classmethod
+    def _validate_ulysses_head_plan(cls, value: str | None) -> str | None:
+        return None if value is None else cls._normalize_ulysses_head_plan(value)
 
     @model_validator(mode="after")
     def _validate_ulysses(self) -> "ParallelConfig":
