@@ -20,7 +20,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allreduce import allreduce, allreduce_group_args
 from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducescatter
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
-from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import eplb_call
+from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import EplbLayer, EplbLayers, eplb_call
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.peft.lora.layer import LoraLayer, LoraModuleType
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
@@ -250,14 +250,23 @@ class ShortcutDecoder(DecoderModel):
         self.expert_inter = cfg.moe_intermediate_size // moe_tp
         self.local_experts = self.num_experts // ep
         self.moe_ep_rank = mapping.moe_ep_rank
-        self.expert_placements = {}
+        self.eplb = EplbLayers()
+        self.eplb_host_copies: set[str] = set()
+        self.expert_placements: dict[str, EplbLayer] = {}
         from tensorrt_llm._torch.modeling_v2._router_index import moe_eplb_mode
 
         if moe_eplb_mode(model_config) is not None:
             from .expert_placement import create_placements
 
-            self.expert_placements = create_placements(
-                model_config, self.kinds, (_ATTN_MOE, _GDP_MOE), self.num_experts, self.topk
+            mtp_repeat = max(1, int(spec.max_draft_len)) if self.mtp_enabled else 1
+            self.eplb, self.expert_placements = create_placements(
+                model_config,
+                self.kinds,
+                (_ATTN_MOE, _GDP_MOE),
+                self.num_experts,
+                self.topk,
+                mtp_enabled=self.mtp_enabled,
+                mtp_repeat_count=mtp_repeat,
             )
 
         attention_layers = [i for i, kind in enumerate(self.kinds) if kind == _ATTN_MOE]
@@ -384,6 +393,23 @@ class ShortcutDecoder(DecoderModel):
         self._declare_matrix(w, f"{prefix}experts_down", (slots, self.latent, self.expert_inter), P)
         self._declare_matrix(w, f"{prefix}shared_up", (self.shared_inter, H), P)
         self._declare_matrix(w, f"{prefix}shared_down", (H, self.shared_inter), P)
+
+    def slot_weights(self, prefix: str) -> dict[str, nn.Parameter]:
+        """Per-slot expert weights registered for online migration."""
+        return {
+            "up": self.w[f"{prefix}experts_up"],
+            "down": self.w[f"{prefix}experts_down"],
+        }
+
+    def bind_eplb_slots(self) -> None:
+        """Bind online EPLB slot storage before views capture parameter addresses."""
+        for prefix, eplb in self.expert_placements.items():
+            if eplb.online and prefix not in self.eplb_host_copies:
+                raise RuntimeError(
+                    f"Online expert placement of {prefix} has no host expert copies; only "
+                    "loading the checkpoint with load_format=AUTO shares them."
+                )
+            eplb.bind_slots(self.slot_weights(prefix))
 
     def build_layer_views(self) -> None:
         """Build matrix views and FP32 stream factors after loading the parameters."""
@@ -664,7 +690,12 @@ class ShortcutDecoder(DecoderModel):
         shared_in: torch.Tensor,
         sizes: list[int] | None,
         tp_reduce: Callable[[torch.Tensor], torch.Tensor],
+        *,
+        release_placement: bool = True,
     ) -> torch.Tensor:
+        placement = p.get("placement")
+        if placement is not None:
+            placement.prepare()
         logits = self.mm(routed_in, p["router"], out_dtype=torch.float32)
         weights, ids = routing_weights(logits, p["router_bias"], self.topk, self.routed_scale)
         latent = self.mm(routed_in, p["fc1_latent"])
@@ -673,7 +704,7 @@ class ShortcutDecoder(DecoderModel):
                 allgather(x, sizes, self.tp_group, self.process_group)
                 for x in (latent, ids, weights)
             ]
-        with eplb_call(p.get("placement"), ids) as (slot_ids, _):
+        with eplb_call(placement, ids, last=release_placement) as (slot_ids, _):
             mixed = p["expert_op"](
                 latent,
                 slot_ids,
@@ -683,6 +714,8 @@ class ShortcutDecoder(DecoderModel):
                 self.moe_ep_rank,
                 self.clamp,
             )
+        if placement is not None and release_placement:
+            placement.release()
         mixed = (
             reducescatter(mixed, sizes, self.tp_group, self.process_group)
             if self.attn_dp
@@ -719,16 +752,17 @@ class ShortcutDecoder(DecoderModel):
         spec_metadata: Any = None,
         lora_params: Any = None,
     ) -> torch.Tensor:
-        if spec_metadata is not None:
-            raise ValueError("ShortcutForCausalLM handles speculative decoding metadata.")
-        rows = inputs_embeds.shape[0] if inputs_embeds is not None else input_ids.numel()
-        if rows and not self._kv_layer:
-            # MV2-EXCEPTION(modelcore): the runtime creates cache managers after loading;
-            # their fixed layer offsets become available only at the first nonempty step.
-            self._bind_cache_layout(attn_metadata)
-        target = self.prefill_target if attn_metadata.num_contexts else self.decode_target
-        prepared = target.prepare(attn_metadata, rows)
-        return target.forward(input_ids, inputs_embeds, prepared, lora_params)
+        with self.eplb.forward_scope():
+            if spec_metadata is not None:
+                raise ValueError("ShortcutForCausalLM handles speculative decoding metadata.")
+            rows = inputs_embeds.shape[0] if inputs_embeds is not None else input_ids.numel()
+            if rows and not self._kv_layer:
+                # MV2-EXCEPTION(modelcore): the runtime creates cache managers after loading;
+                # their fixed layer offsets become available only at the first nonempty step.
+                self._bind_cache_layout(attn_metadata)
+            target = self.prefill_target if attn_metadata.num_contexts else self.decode_target
+            prepared = target.prepare(attn_metadata, rows)
+            return target.forward(input_ids, inputs_embeds, prepared, lora_params)
 
 
 @dataclass(frozen=True)
@@ -848,7 +882,7 @@ class _DecoderTarget:
         return out
 
 
-@MoeLoadBalancer.supported(when=lambda feature: feature.mode == "static")
+@MoeLoadBalancer.supported(when=lambda feature: feature.mode in ("static", "online"))
 @PrefillCudaGraph.supported(when=lambda _: False, warning_if_not_support=True)
 class PrefillTarget(_DecoderTarget):
     """Context or mixed context/generation step on the core's loaded weights."""
@@ -856,7 +890,7 @@ class PrefillTarget(_DecoderTarget):
     decode = False
 
 
-@MoeLoadBalancer.supported(when=lambda feature: feature.mode == "static")
+@MoeLoadBalancer.supported(when=lambda feature: feature.mode in ("static", "online"))
 @PrefillCudaGraph.supported(when=lambda _: False, warning_if_not_support=True)
 class DecodeTarget(_DecoderTarget):
     """Generation or MTP verification step on the same loaded weights."""
@@ -922,43 +956,45 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
         lora_params: Any = None,
         **kwargs: Any,
     ) -> Any:
-        if self.spec_worker is None:
-            return super().forward(
-                attn_metadata,
-                input_ids,
-                position_ids,
-                inputs_embeds,
-                return_context_logits,
-                spec_metadata,
-                lora_params,
-                **kwargs,
+        with self.model.eplb.forward_scope():
+            if self.spec_worker is None:
+                return super().forward(
+                    attn_metadata,
+                    input_ids,
+                    position_ids,
+                    inputs_embeds,
+                    return_context_logits,
+                    spec_metadata,
+                    lora_params,
+                    **kwargs,
+                )
+            if spec_metadata is None:
+                raise ValueError("MTP requires speculative decoding metadata.")
+            hidden = self.model(
+                attn_metadata=attn_metadata,
+                input_ids=input_ids,
+                position_ids=position_ids,
+                inputs_embeds=inputs_embeds,
+                lora_params=lora_params,
             )
-        if spec_metadata is None:
-            raise ValueError("MTP requires speculative decoding metadata.")
-        hidden = self.model(
-            attn_metadata=attn_metadata,
-            input_ids=input_ids,
-            position_ids=position_ids,
-            inputs_embeds=inputs_embeds,
-            lora_params=lora_params,
-        )
-        logits = self.logits_processor(
-            hidden[spec_metadata.gather_ids], self.lm_head, attn_metadata, True
-        )
-        return self.spec_worker(
-            input_ids=input_ids,
-            position_ids=position_ids,
-            hidden_states=hidden,
-            logits=logits,
-            attn_metadata=attn_metadata,
-            spec_metadata=spec_metadata,
-            draft_model=self.draft_model,
-            resource_manager=kwargs.get("resource_manager"),
-        )
+            logits = self.logits_processor(
+                hidden[spec_metadata.gather_ids], self.lm_head, attn_metadata, True
+            )
+            return self.spec_worker(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                hidden_states=hidden,
+                logits=logits,
+                attn_metadata=attn_metadata,
+                spec_metadata=spec_metadata,
+                draft_model=self.draft_model,
+                resource_manager=kwargs.get("resource_manager"),
+            )
 
     def load_weights(self, weights: Mapping[str, Any], *args: Any, **kwargs: Any) -> None:
         self.weight_loader(self, weights)
 
     def cache_derived_state(self) -> None:
         super().cache_derived_state()
+        self.model.bind_eplb_slots()
         self.model.build_layer_views()

@@ -10,7 +10,7 @@ from tensorrt_llm.llmapi import KvCacheConfig, MTPDecodingConfig
 from tensorrt_llm.llmapi.engine_client.result import CompletionOutput
 
 from ....accuracy_core import assert_acceptance_length, compute_acceptance_length
-from .._common import ShortcutTextAccuracy
+from .._common import ONLINE_EPLB_LAYOUTS, ShortcutTextAccuracy
 from .._engine import shortcut_text_engine
 
 
@@ -19,6 +19,10 @@ class TestShortcutNvfp4(ShortcutTextAccuracy):
 
     def test_gsm8k(self):
         self.evaluate_gsm8k()
+
+    @pytest.mark.parametrize("layout", ONLINE_EPLB_LAYOUTS)
+    def test_gsm8k_online_eplb(self, layout):
+        self.evaluate_gsm8k_online_eplb(layout)
 
 
 @pytest.mark.skip_less_device(4)

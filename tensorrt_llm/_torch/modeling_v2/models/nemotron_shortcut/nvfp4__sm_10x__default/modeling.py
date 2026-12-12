@@ -37,6 +37,18 @@ class Nvfp4Decoder(ShortcutDecoder):
         for part in parts:
             part.declare(weights, P)
 
+    def slot_weights(self, prefix: str) -> dict[str, torch.nn.Parameter]:
+        slots: dict[str, torch.nn.Parameter] = {}
+        for plane in ("up", "down"):
+            name = f"{prefix}experts_{plane}"
+            slots[plane] = self.w[name]
+            parts = self.projections.get(name)
+            if parts and parts[0].algorithm == "NVFP4":
+                slots[f"{plane}_weight_scale"] = self.w[f"{name}_weight_scale"]
+                slots[f"{plane}_inv_input_scale"] = self.w[f"{name}_inv_input_scale"]
+                slots[f"{plane}_alpha"] = self.w[f"{name}_alpha"]
+        return slots
+
     def _matrix_view(self, name: str) -> Any:
         if name not in self.projections:
             return super()._matrix_view(name)

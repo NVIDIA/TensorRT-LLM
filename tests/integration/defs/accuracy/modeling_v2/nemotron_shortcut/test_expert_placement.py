@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise logical-to-physical expert routing with real weight banks."""
+"""Exercise static and online logical-to-physical expert routing with real weight banks."""
 
 import json
 
@@ -8,7 +8,7 @@ import pytest
 
 from tensorrt_llm import SamplingParams
 from tensorrt_llm.llmapi import KvCacheConfig
-from tensorrt_llm.llmapi.llm_args import MoeConfig, MoeLoadBalancerConfig
+from tensorrt_llm.llmapi.llm_args import MoeConfig, MoeLoadBalancerConfig, MTPDecodingConfig
 
 from ._engine import shortcut_text_engine
 
@@ -26,8 +26,8 @@ def _engine(checkpoint, **options):
     )
 
 
-def _generate(llm, prompt):
-    sampling = SamplingParams(temperature=0, top_k=1, max_tokens=16)
+def _generate(llm, prompt, *, max_tokens=16):
+    sampling = SamplingParams(temperature=0, top_k=1, max_tokens=max_tokens)
     return list(llm.generate(prompt, sampling).outputs[0].token_ids)
 
 
@@ -49,7 +49,7 @@ def baseline_tokens():
 @pytest.mark.parametrize(
     "checkpoint",
     ["bf16", "mxfp8", "nvfp4"],
-    indirect=["checkpoint"],
+    indirect=True,
     ids=["bf16-static", "mxfp8-static", "nvfp4-static"],
 )
 def test_expert_placement_preserves_generation(checkpoint, baseline_tokens):
@@ -70,5 +70,38 @@ def test_expert_placement_preserves_generation(checkpoint, baseline_tokens):
     expected = baseline_tokens(checkpoint)
     assert all(expected)
     with _engine(checkpoint, moe_config=MoeConfig(load_balancer=config)) as llm:
+        for prompt, tokens in zip(_PROMPTS, expected, strict=True):
+            assert _generate(llm, prompt) == tokens
+
+
+# Online placement with MTP at dep4; the GSM8K cases cover online placement without MTP.
+_ONLINE_LAYOUT = {
+    "moe_tensor_parallel_size": 1,
+    "moe_expert_parallel_size": 4,
+    "enable_attention_dp": True,
+}
+
+
+@pytest.mark.skip_less_device(4)
+@pytest.mark.parametrize("checkpoint", ["nvfp4"], indirect=True, ids=["nvfp4-online-mtp"])
+def test_online_expert_placement_preserves_generation(checkpoint):
+    if not checkpoint.is_dir():
+        pytest.skip(f"Checkpoint unavailable: {checkpoint}")
+    cfg = json.loads((checkpoint / "config.json").read_text())["text_config"]
+    ep_size = _ONLINE_LAYOUT["moe_expert_parallel_size"]
+    # Reverse the rank ownership and give each rank a replicated slot.
+    placement = list(reversed(range(cfg["n_routed_experts"]))) + list(range(ep_size))
+    layers = [i for i, kind in enumerate(cfg["layer_types"]) if kind.startswith("shortcut_moe")]
+    layers.append(len(cfg["layer_types"]))
+    config = MoeLoadBalancerConfig(
+        num_slots=len(placement),
+        initial_global_assignments=dict.fromkeys(layers, placement),
+        layer_updates_per_iter=2,
+    )
+    options = {**_ONLINE_LAYOUT, "speculative_config": MTPDecodingConfig(max_draft_len=2)}
+    with _engine(checkpoint, **options) as llm:
+        expected = [_generate(llm, prompt) for prompt in _PROMPTS]
+    assert all(expected)
+    with _engine(checkpoint, moe_config=MoeConfig(load_balancer=config), **options) as llm:
         for prompt, tokens in zip(_PROMPTS, expected, strict=True):
             assert _generate(llm, prompt) == tokens

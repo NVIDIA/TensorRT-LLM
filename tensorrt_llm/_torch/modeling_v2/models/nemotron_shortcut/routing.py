@@ -11,6 +11,7 @@ import torch
 
 from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 from tensorrt_llm.functional import AllReduceStrategy
+from tensorrt_llm.llmapi.llm_args import LoadFormat
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import (
@@ -153,19 +154,14 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
                     f"allreduce_strategy={name} is not supported by the direct all-reduce path."
                 )
     lb = model_config.moe_load_balancer
-    if lb is not None and (
-        moe_eplb_mode(model_config) == "online" or getattr(lb, "layer_updates_per_iter", 0) > 0
-    ):
-        raise NoTarget(
-            "Online expert placement is not supported for Nemotron Shortcut yet; use static "
-            "placement (moe_config.load_balancer.layer_updates_per_iter: 0)."
-        )
+    mtp_enabled = spec is not None and spec.spec_dec_mode.is_mtp_eagle_one_model()
     try:
         placement_slots(
             model_config,
             cfg.block_types,
             ("shortcut_moe_attn", "shortcut_moe_gdp"),
             cfg.n_routed_experts,
+            mtp_enabled=mtp_enabled,
         )
     except (ValueError, KeyError) as error:
         raise NoTarget(f"Invalid expert placement: {error}") from error
@@ -176,9 +172,26 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             )
         if model_config.lora_config is not None:
             raise NoTarget("FORCE_DETERMINISTIC=1 does not support LoRA adapters.")
+        if moe_eplb_mode(model_config) == "online":
+            raise NoTarget("FORCE_DETERMINISTIC=1 does not support online expert placement.")
         if lb is not None and lb.num_slots is not None and lb.num_slots > cfg.n_routed_experts:
             raise NoTarget(
                 "FORCE_DETERMINISTIC=1 does not support replicated expert placement slots."
+            )
+    if moe_eplb_mode(model_config) == "online":
+        if mapping.moe_tp_size > 1:
+            raise NoTarget(
+                "Nemotron Shortcut supports online expert placement only at "
+                "moe_tensor_parallel_size=1: the node's host expert copies hold whole experts."
+            )
+        load_format = getattr(llm_args.load_format, "name", llm_args.load_format)
+        checkpoint_format = getattr(llm_args, "checkpoint_format", None)
+        if llm_args.load_format != LoadFormat.AUTO or str(checkpoint_format or "").upper() == "MX":
+            raise NoTarget(
+                "Online expert placement migrates experts from host copies read from the "
+                f"checkpoint, which load_format={load_format} with "
+                f"checkpoint_format={checkpoint_format} does not provide; load the checkpoint "
+                "with load_format=AUTO or use static placement."
             )
     tp = 1 if mapping.enable_attention_dp else mapping.tp_size
     if (
@@ -232,6 +245,11 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         except ValueError as error:
             raise NoTarget(str(error)) from error
     if quant is None:
+        if moe_eplb_mode(model_config) == "online":
+            raise NoTarget(
+                "BF16 online expert placement exceeds single-node host shared-memory capacity; "
+                "use static placement (layer_updates_per_iter: 0) or a quantized checkpoint."
+            )
         if layout not in _FOUR_RANK_LAYOUTS:
             raise NoTarget(f"Unsupported BF16 text decoder mapping: {layout}.")
         if media:
@@ -247,6 +265,11 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             raise NoTarget("The MXFP8 text decoder requires 32-element scale blocks.")
         if layout not in _QUANTIZED_LAYOUTS or mapping.world_size == 1:
             raise NoTarget(f"Unsupported MXFP8 text decoder mapping: {layout}.")
+        if moe_eplb_mode(model_config) == "online" and mapping.enable_attention_dp:
+            raise NoTarget(
+                "MXFP8 online expert placement does not run with attention DP: the replicated "
+                "dense weights with the node's host expert copies exceed GPU or host memory."
+            )
         from .mxfp8__sm_10x__default.weights import plan_weights
 
         try:
