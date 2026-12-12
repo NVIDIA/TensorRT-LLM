@@ -20385,8 +20385,11 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
             )
         # The CuteDSL expert pipeline runs every expert at once (one rank only), where it is built.
         requested = str(model_config.moe_backend_requested).upper()
-        capability = torch.cuda.get_device_capability()
-        cute_dsl = one_rank and archs.fast_path("cute_dsl_moe", capability)
+        capability = None
+        cute_dsl = False
+        if one_rank:
+            capability = torch.cuda.get_device_capability()
+            cute_dsl = archs.fast_path("cute_dsl_moe", capability)
         moe_backends = [
             name for name, runs in _TRUNK_MOE_BACKENDS.items() if cute_dsl or runs != "CUTEDSL"
         ]
@@ -20415,6 +20418,8 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
                     f"TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE=1 at {layout}: DEP CuTeDSL MoE requires "
                     "an attention-DP deployment (dp_size > 1)"
                 )
+            if capability is None:
+                capability = torch.cuda.get_device_capability()
             if capability != archs.SM_103:
                 raise NoTarget(
                     f"DEP CuTeDSL MoE at {layout} on sm_{''.join(map(str, capability))}: "
