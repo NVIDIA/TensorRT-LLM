@@ -57,14 +57,26 @@ def _checkpoint(k, n, group_size, dtype, checkpoint_format, seed=0):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("group_size", [64, 128])
-@pytest.mark.parametrize("checkpoint_format", ["gptq", "gptq_v2"])
-def test_gptq_conversion(group_size, checkpoint_format, monkeypatch):
+@pytest.mark.parametrize(
+    "group_size,checkpoint_format,omit",
+    [
+        (64, "gptq", ()),
+        (128, "gptq", ()),
+        (64, "gptq_v2", ()),
+        (128, "gptq_v2", ()),
+        (128, "gptq", ("g_idx",)),
+        (128, "gptq", ("bias",)),
+        (128, "gptq", ("bias", "g_idx")),
+    ],
+)
+def test_gptq_conversion(group_size, checkpoint_format, omit, monkeypatch):
     # Force a short final chunk without allocating a large matrix in CPU CI.
     monkeypatch.setattr(
         "tensorrt_llm._torch.models.checkpoints.hf.gptq._MAX_UNPACKED_ELEMENTS", 3 * 8 * 128
     )
     raw, expected = _checkpoint(256, 128, group_size, torch.float32, checkpoint_format)
+    for key in omit:
+        del raw[key]
     original = {key: value.clone() for key, value in raw.items()}
     result = convert_gptq_weights(raw, group_size, checkpoint_format)
     packed = result["weight"].T
@@ -76,6 +88,7 @@ def test_gptq_conversion(group_size, checkpoint_format, monkeypatch):
     torch.testing.assert_close(actual, expected)
     assert result["weight"].dtype == torch.int8
     assert result["weight"].is_contiguous()
+    assert ("bias" in result) == ("bias" in raw)
     for key in raw:
         assert torch.equal(raw[key], original[key])
 
@@ -124,8 +137,45 @@ def _mapper(checkpoint_format, tp_size=1):
     return mapper
 
 
-def _quant_config(group_size):
-    return QuantConfig(quant_algo=QuantAlgo.W4A16_GPTQ, group_size=group_size, has_zero_point=True)
+def _quant_config(group_size, kv_cache_quant_algo=None):
+    return QuantConfig(
+        quant_algo=QuantAlgo.W4A16_GPTQ,
+        group_size=group_size,
+        has_zero_point=True,
+        kv_cache_quant_algo=kv_cache_quant_algo,
+    )
+
+
+@pytest.mark.cpu_only
+def test_gptq_nvfp4_kv_scales(monkeypatch):
+    """Attention always reads these scales, even for a checkpoint without calibration."""
+    quant = _quant_config(128, QuantAlgo.NVFP4)
+    qkv = Linear(
+        256,
+        384,
+        dtype=torch.float16,
+        quant_config=quant,
+        weights_loading_config=WeightsLoadingConfig(weight_mode=WeightMode.FUSED_QKV_LINEAR),
+    )
+    for scale in (qkv.kv_scales, qkv.inv_kv_scales):
+        torch.testing.assert_close(scale, torch.ones(3, dtype=torch.float32))
+        assert not scale.requires_grad
+    assert not hasattr(Linear(256, 128, dtype=torch.float16, quant_config=quant), "kv_scales")
+
+    raw, _ = _checkpoint(256, 128, 128, torch.float16, "gptq")
+    checkpoint = {f"block.{name}_proj.{key}": value for name in "qkv" for key, value in raw.items()}
+    checkpoint["block.k_proj.k_scale"] = torch.tensor([0.25])
+    checkpoint["block.v_proj.v_scale"] = torch.tensor([0.5])
+    weights = _mapper("gptq").apply_callbacks(qkv, "qkv_proj", ["block"], checkpoint)
+    pointers = (qkv.kv_scales.data_ptr(), qkv.inv_kv_scales.data_ptr())
+    monkeypatch.setenv("TRTLLM_LOAD_KV_SCALES", "0")
+    qkv.quant_method.load_kv_cache_scales(qkv, weights)
+    torch.testing.assert_close(qkv.kv_scales, torch.ones(3))
+    monkeypatch.setenv("TRTLLM_LOAD_KV_SCALES", "1")
+    qkv.quant_method.load_kv_cache_scales(qkv, weights)
+    torch.testing.assert_close(qkv.kv_scales, torch.tensor([1.0, 0.25, 0.5]))
+    torch.testing.assert_close(qkv.inv_kv_scales, torch.tensor([1.0, 4.0, 2.0]))
+    assert (qkv.kv_scales.data_ptr(), qkv.inv_kv_scales.data_ptr()) == pointers
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -216,7 +266,8 @@ def test_gptq_fused_linear(weight_mode, dtype, checkpoint_format):
 
 
 @pytest.mark.parametrize("rank", [0, 1])
-def test_gptq_qkv_tp_replicates_kv_group_parameters(rank):
+def test_gptq_qkv_tp_replicates_kv_group_parameters(rank, monkeypatch):
+    monkeypatch.setenv("TRTLLM_LOAD_KV_SCALES", "1")
     dtype, k, group_size = torch.float16, 256, 128
     mapper = _mapper("gptq", tp_size=2)
     names = ["q_proj", "k_proj", "v_proj"]
@@ -226,11 +277,13 @@ def test_gptq_qkv_tp_replicates_kv_group_parameters(rank):
         for name, (raw, _) in zip(names, data)
         for key, value in raw.items()
     }
+    checkpoint["block.k_proj.k_scale"] = torch.tensor([0.25])
+    checkpoint["block.v_proj.v_scale"] = torch.tensor([0.5])
     linear = Linear(
         k,
         768,
         dtype=dtype,
-        quant_config=_quant_config(group_size),
+        quant_config=_quant_config(group_size, QuantAlgo.NVFP4),
         mapping=Mapping(world_size=2, tp_size=2, rank=rank),
         tensor_parallel_mode=TensorParallelMode.COLUMN,
         reduce_output=False,
@@ -239,6 +292,8 @@ def test_gptq_qkv_tp_replicates_kv_group_parameters(rank):
     ).cuda()
     weights = mapper.apply_callbacks(linear, "qkv_proj", ["block"], checkpoint)
     linear.load_weights(weights)
+    torch.testing.assert_close(linear.kv_scales.cpu(), torch.tensor([1.0, 0.25, 0.5]))
+    torch.testing.assert_close(linear.inv_kv_scales.cpu(), torch.tensor([1.0, 4.0, 2.0]))
     rng = torch.Generator(device="cpu").manual_seed(0)
     x = torch.randn(4, k, generator=rng, dtype=dtype).cuda()
     refs = [data[0][1][:, rank * 128 : (rank + 1) * 128], data[1][1], data[2][1]]

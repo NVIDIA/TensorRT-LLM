@@ -426,6 +426,19 @@ def copy_weight(dst: Parameter, src: torch.Tensor):
     dst.data.copy_(src)
 
 
+def _create_fp4_kv_cache_scales(module: Linear) -> None:
+    """Fused QKV needs these scales even when only the cache uses FP4."""
+    if (module.quant_config is not None
+            and module.quant_config.layer_quant_mode.has_fp4_kv_cache()
+            and module.weights_loading_config.weight_mode
+            == WeightMode.FUSED_QKV_LINEAR):
+        # Checkpoints without KV calibration retain unit scales.
+        module.kv_scales = Parameter(torch.ones(3, dtype=torch.float32),
+                                     requires_grad=False)
+        module.inv_kv_scales = Parameter(torch.ones(3, dtype=torch.float32),
+                                         requires_grad=False)
+
+
 def _load_kv_cache_scales(module: Linear, k_scales: List[torch.Tensor],
                           v_scales: List[torch.Tensor]) -> None:
     """Merge calibration scales without replacing graph-visible storage."""
@@ -643,6 +656,18 @@ class LinearMethodBase(ABC):
               bias: Optional[torch.Tensor], *args, **kwargs):
         raise NotImplementedError
 
+    def load_kv_cache_scales(self, module: Linear, weights: List[Dict]) -> None:
+        """Load per-tensor KV calibration for ordinary and prepacked QKV."""
+        # Do not materialize checkpoint slices when calibration is disabled.
+        if not hasattr(module, "kv_scales") or os.environ.get(
+                "TRTLLM_LOAD_KV_SCALES", "1") != "1":
+            return
+        _load_kv_cache_scales(
+            module,
+            [w["k_scale"][...].reshape([]) for w in weights if "k_scale" in w],
+            [w["v_scale"][...].reshape([]) for w in weights if "v_scale" in w],
+        )
+
     def supports_cublas_epilogues(self, module: Linear) -> bool:
         """Whether cuBLASLt epilogues (bias, GELU, FP8 output) can serve this layer."""
         return False
@@ -830,16 +855,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
         weight_shape = (out_features, in_features)
         module.weight = Parameter(torch.empty(weight_shape, dtype=dtype),
                                   requires_grad=False)
-        if (module.quant_config is not None
-                and module.quant_config.layer_quant_mode.has_fp4_kv_cache()
-                and module.weights_loading_config.weight_mode
-                == WeightMode.FUSED_QKV_LINEAR):
-            # KV-only FP4 cache override can run with unquantized fused QKV weights.
-            # Attention still expects KV cache scales in this mode.
-            module.kv_scales = Parameter(torch.ones(3, dtype=torch.float32),
-                                         requires_grad=False)
-            module.inv_kv_scales = Parameter(torch.ones(3, dtype=torch.float32),
-                                             requires_grad=False)
+        _create_fp4_kv_cache_scales(module)
 
         if bias:
             module.bias = Parameter(torch.empty((out_features), dtype=dtype),
@@ -3529,6 +3545,7 @@ class W4A16_GPTQ_LinearMethod(W4A16_AWQ_LinearMethod):
         super().create_weights(module, in_features, out_features, bias, dtype)
         module.weight_zero = Parameter(torch.empty_like(module.weight_scale),
                                        requires_grad=False)
+        _create_fp4_kv_cache_scales(module)
 
     def apply(self, module: Linear, input: torch.Tensor,
               bias: Optional[torch.Tensor]) -> torch.Tensor:
@@ -3591,6 +3608,7 @@ class W4A16_GPTQ_LinearMethod(W4A16_AWQ_LinearMethod):
 
     def load_weights_fused_qkv_linear(self, module: Linear,
                                       weights: List[Dict]) -> None:
+        self.load_kv_cache_scales(module, weights)
         self._load_fused_weights(module, weights, load_weights_fused_qkv_helper)
 
     def load_weights_fused_gate_up_linear(self, module: Linear,
@@ -4235,19 +4253,7 @@ class MXFP8LinearMethod(LinearMethodBase):
                 dtype=torch.uint8),
                                             requires_grad=False)
 
-        if (module.quant_config is not None
-                and module.quant_config.layer_quant_mode.has_fp4_kv_cache()
-                and module.weights_loading_config.weight_mode
-                == WeightMode.FUSED_QKV_LINEAR):
-            # MXFP8 quantizes the projection weights only. NVFP4 KV-cache
-            # quantization still needs the same per-tensor K/V scales exposed
-            # by the other fused-QKV methods. Unit defaults support checkpoints
-            # without KV calibration; calibrated checkpoints overwrite them
-            # in load_weights_fused_qkv_linear().
-            module.kv_scales = Parameter(torch.ones(3, dtype=torch.float32),
-                                         requires_grad=False)
-            module.inv_kv_scales = Parameter(torch.ones(3, dtype=torch.float32),
-                                             requires_grad=False)
+        _create_fp4_kv_cache_scales(module)
 
         if bias:
             module.bias = Parameter(torch.empty((out_features), dtype=dtype),
@@ -4593,18 +4599,6 @@ class MXFP8LinearMethod(LinearMethodBase):
             self._store_fused_scales(module, ('q', 'k', 'v'), scales)
 
         self.load_kv_cache_scales(module, weights)
-
-    def load_kv_cache_scales(self, module: Linear, weights: List[Dict]) -> None:
-        """Load per-tensor KV calibration for ordinary and prepacked QKV."""
-        # Do not materialize checkpoint slices when calibration is disabled.
-        if not hasattr(module, "kv_scales") or os.environ.get(
-                "TRTLLM_LOAD_KV_SCALES", "1") != "1":
-            return
-        _load_kv_cache_scales(
-            module,
-            [w["k_scale"][...].reshape([]) for w in weights if "k_scale" in w],
-            [w["v_scale"][...].reshape([]) for w in weights if "v_scale" in w],
-        )
 
     def load_weights_fused_gate_up_linear(
             self,

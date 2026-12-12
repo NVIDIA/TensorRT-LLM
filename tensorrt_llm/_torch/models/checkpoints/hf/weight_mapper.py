@@ -244,9 +244,15 @@ class HfWeightMapper(BaseWeightMapper):
                 or quant_config.quant_algo != QuantAlgo.W4A16_GPTQ):
             return weights
         hf_quant_config = self.model.config.quantization_config
-        return convert_gptq_weights(
+        converted = convert_gptq_weights(
             weights, quant_config.group_size,
             hf_quant_config.get("checkpoint_format", "gptq"))
+        # KV calibration is independent of GPTQ's per-group weight scales.
+        if hasattr(module, "kv_scales"):
+            for key in ("k_scale", "v_scale"):
+                if key in weights:
+                    converted[key] = weights[key]
+        return converted
 
     def _duplicate_kv_weights(
             self, module: nn.Module, new_name: str,

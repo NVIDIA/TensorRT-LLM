@@ -51,6 +51,8 @@ The checkpoint's `config.json` must include its Hugging Face
 optional `g_idx` happens while loading, before tensor-parallel slicing and
 fusing Q/K/V or gate/up projections. No separate checkpoint conversion is
 required. Tensor-parallel input shards must contain complete quantization groups.
+For an NVFP4 KV cache, fused QKV projections retain optional checkpoint
+`k_scale` and `v_scale` values. Without them the cache scales default to one.
 
 During checkpoint loading, conversion unpacks weights in chunks along the
 input dimension. Each chunk contains at most 1,048,576 values or one packed
