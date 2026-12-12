@@ -430,6 +430,7 @@ def test_kimi_k3_shared_allreduce_ordering(
     routed_experts.backend = SimpleNamespace(
         reserve_sms_for_concurrent_kernels=lambda num_sms: None
     )
+    routed_experts.comm = None
 
     def shared_allreduce(value: torch.Tensor) -> torch.Tensor:
         calls.append(("shared_allreduce", current_stream))
@@ -564,6 +565,7 @@ def test_kimi_k3_latent_down_projection_overlaps_routing(
         # The forward reads the routed experts' backend for the per-launch SM
         # reserve; the stand-in's backend is the no-reserve MoEImplBase default.
         backend = SimpleNamespace(reserve_sms_for_concurrent_kernels=lambda num_sms: None)
+        comm = None
 
         def __call__(self, value: torch.Tensor, logits: torch.Tensor, **kwargs) -> torch.Tensor:
             calls.append(("routed_moe", current_stream))
@@ -638,6 +640,162 @@ def test_kimi_k3_latent_down_projection_overlaps_routing(
     else:
         assert ("routed_down", "main") in calls
         assert "input_ready_event" not in received
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "num_tokens,all_rank_num_tokens,cap,has_comm,multi_stream,expected",
+    [
+        (2, None, 32, True, True, True),
+        (0, None, 32, True, True, True),
+        (33, None, 32, True, True, False),
+        (0, None, 0, True, True, False),
+        (2, None, 32, False, True, False),
+        (2, None, 32, True, False, False),
+        (2, [2, 32], 32, True, True, True),
+        (2, [2, 33], 32, True, True, False),
+    ],
+    ids=[
+        "small_batch",
+        "empty_rank",
+        "above_token_cap",
+        "cap_zero",
+        "fused_comm",
+        "serial",
+        "peers_within_cap",
+        "peer_above_cap",
+    ],
+)
+def test_kimi_k3_shared_expert_waits_for_routed_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+    num_tokens: int,
+    all_rank_num_tokens: list[int] | None,
+    cap: int,
+    has_comm: bool,
+    multi_stream: bool,
+    expected: bool,
+) -> None:
+    """At small batches with an external comm strategy, the routed MoE
+    receives ``dispatch_start_event`` and the shared expert waits on it on the
+    aux stream after the routed branch recorded it; otherwise neither side
+    touches the event."""
+    from tensorrt_llm._torch.autotuner import AutoTuner
+    from tensorrt_llm._torch.models import modeling_kimi_linear
+    from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
+
+    monkeypatch.setattr(modeling_kimi_linear, "_SHARED_EXPERT_AT_DISPATCH_MAX_TOKENS", cap)
+
+    calls = []
+    current_stream = "main"
+    aux_stream = object()
+
+    class _Event:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def record(self) -> None:
+            calls.append((f"{self.name}_record", current_stream))
+
+        def wait(self) -> None:
+            calls.append((f"{self.name}_wait", current_stream))
+
+    @contextmanager
+    def use_stream(stream: object) -> Iterator[None]:
+        nonlocal current_stream
+        assert stream is aux_stream
+        previous_stream = current_stream
+        current_stream = "aux"
+        try:
+            yield
+        finally:
+            current_stream = previous_stream
+
+    class _Projection(nn.Module):
+        def __init__(self, name: str) -> None:
+            super().__init__()
+            self.name = name
+
+        def forward(self, value: torch.Tensor) -> torch.Tensor:
+            calls.append((self.name, current_stream))
+            return value + 1
+
+    def routed_experts(value: torch.Tensor, logits: torch.Tensor, **kwargs) -> torch.Tensor:
+        calls.append(("routed_moe", current_stream))
+        event = kwargs.get("dispatch_start_event")
+        if event is not None:
+            # ExternalCommMoEScheduler records it right before comm.dispatch.
+            event.record()
+        return value
+
+    routed_experts.backend = SimpleNamespace(
+        reserve_sms_for_concurrent_kernels=lambda num_sms: None
+    )
+    routed_experts.comm = object() if has_comm else None
+
+    class _Shared:
+        down_proj = SimpleNamespace()
+
+        def __call__(self, value: torch.Tensor, final_all_reduce_params=None) -> torch.Tensor:
+            calls.append(("shared_local", current_stream))
+            return value * 0
+
+    runtime = modeling_kimi_linear.KimiK3MoERuntime.__new__(modeling_kimi_linear.KimiK3MoERuntime)
+    nn.Module.__init__(runtime)
+    runtime.gate = SimpleNamespace(compute_logits=lambda value: value)
+    runtime.routed_experts = routed_experts
+    runtime.routed_expert_down_proj = _Projection("routed_down")
+    runtime.routed_expert_norm = _Projection("routed_norm")
+    runtime.routed_expert_up_proj = _Projection("routed_up")
+    runtime.shared_experts = _Shared()
+    runtime._reduce_routed_output = False
+    runtime._defer_shared_allreduce = False
+    runtime._shared_sms = 0
+    runtime.shared_expert_stream = aux_stream
+    runtime.moe_main_event = _Event("fork")
+    runtime.moe_shared_event = _Event("shared_done")
+    runtime.moe_routed_event = None
+    runtime.moe_dispatch_start_event = _Event("dispatch_start")
+    runtime.latent_down_stream = None
+    runtime.moe_latent_fork_event = None
+    runtime.moe_latent_ready_event = None
+
+    monkeypatch.setattr(torch.cuda, "stream", use_stream)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: current_stream)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+    monkeypatch.setattr(AutoTuner, "get", lambda: SimpleNamespace(is_tuning_mode=False))
+
+    with with_multi_stream(multi_stream):
+        output = runtime(torch.zeros(num_tokens, 4), all_rank_num_tokens=all_rank_num_tokens)
+
+    # down (+1), norm (+1), up (+1); the shared branch contributes zero.
+    torch.testing.assert_close(output, torch.full((num_tokens, 4), 3.0))
+    if expected:
+        assert (
+            calls.index(("dispatch_start_record", "main"))
+            < calls.index(("dispatch_start_wait", "aux"))
+            < calls.index(("shared_local", "aux"))
+        )
+    else:
+        assert not any(name.startswith("dispatch_start") for name, _ in calls)
+
+
+@pytest.mark.cpu_only
+def test_kimi_k3_shared_expert_at_dispatch_max_tokens_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``KIMI_K3_SHARED_EXPERT_AT_DISPATCH_MAX_TOKENS``: a non-negative integer, default 32, ``0``
+    disabling the hold; anything else fails loudly."""
+    from tensorrt_llm._torch.models import modeling_kimi_linear as mkl
+
+    env = mkl.KIMI_K3_SHARED_EXPERT_AT_DISPATCH_MAX_TOKENS_ENV
+    monkeypatch.delenv(env, raising=False)
+    assert mkl._read_shared_expert_at_dispatch_max_tokens() == 32
+    for raw, value in (("0", 0), ("16", 16)):
+        monkeypatch.setenv(env, raw)
+        assert mkl._read_shared_expert_at_dispatch_max_tokens() == value
+    for bad in ("-1", "32tok", "1.5"):
+        monkeypatch.setenv(env, bad)
+        with pytest.raises(ValueError, match=env):
+            mkl._read_shared_expert_at_dispatch_max_tokens()
 
 
 def _make_kimi_k3_moe_weights(config):
