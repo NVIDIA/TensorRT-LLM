@@ -4204,6 +4204,7 @@ def test_deepseek_v41_partial_loading_skips_missing_modules_and_keeps_unexpected
     assert len(moe_experts.loaded_calls) == 1
     loaded_moe = moe_experts.loaded_calls[0]
     assert not any(k.startswith("1.") for k in loaded_moe)
+    assert not any(k.endswith(".weight_scale_inv") for k in loaded_moe)
     assert torch.equal(loaded_moe["0.w1.weight"], torch.full((4, 16), 1, dtype=torch.uint8))
     assert torch.equal(loaded_moe["0.w1.weight_scale"], torch.full((4, 1), 120, dtype=torch.uint8))
     assert not moe_model.__dict__.get("_v4_partial_moe_staging")

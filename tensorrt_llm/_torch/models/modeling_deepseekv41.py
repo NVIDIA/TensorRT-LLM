@@ -3703,7 +3703,7 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
                 merged[partner_key] = staged.pop(partner_key)
             else:
                 tensor = value if isinstance(value, torch.Tensor) else value[:]
-                staged[key] = tensor.detach().cpu().clone()
+                staged[key] = tensor.detach().to(device="cpu", copy=True)
         return merged
 
     def _load_weights_impl(
@@ -3768,7 +3768,7 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
                 bucket = attn_staging.setdefault(name, {})
                 for sub_key, val in selected.items():
                     t = val if isinstance(val, torch.Tensor) else val[:]
-                    bucket[sub_key] = t.detach().cpu().clone()
+                    bucket[sub_key] = t.detach().to(device="cpu", copy=True)
                 # If a pooling compressor's wkv/wgate halves arrived in separate raw buckets,
                 # fuse them into wkv_gate.weight once both halves are present in staging.
                 for comp_prefix in ("compressor", "indexer.compressor"):
