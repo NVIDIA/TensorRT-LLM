@@ -147,7 +147,7 @@ The second approach to evaluate disaggregated LLM inference with TensorRT LLM in
 <p align="center"><sub><em>Figure 6. `trtllm-serve` integration with disaggregated service</em></sub></p>
 
 
-To run TRT-LLM in disaggregated mode, you must first launch context (prefill) and generation (decode) servers using `trtllm-serve`.
+Launch dedicated HTTP workers with `--server_role context` for prefill and `--server_role generation` for decode. With `disaggregated_mpi_worker`, the launcher takes each instance's role from its `context_servers` or `generation_servers` configuration and forwards it to every model rank.
 
 We use the `cache_transceiver_config` configuration to set up disaggregated serving, which includes the following parameters:
 
@@ -246,14 +246,14 @@ The following example illustrates general serving setup, not the ownership-enabl
 echo -e "disable_overlap_scheduler: True\ncache_transceiver_config:\n  backend: NIXL" > context_config.yml
 
 # Start Context servers
-CUDA_VISIBLE_DEVICES=0 trtllm-serve TinyLlama/TinyLlama-1.1B-Chat-v1.0 --host localhost --port 8001 --backend pytorch --config ./context_config.yml &> log_ctx_0 &
-CUDA_VISIBLE_DEVICES=1 trtllm-serve TinyLlama/TinyLlama-1.1B-Chat-v1.0 --host localhost --port 8002 --backend pytorch --config ./context_config.yml &> log_ctx_1 &
+CUDA_VISIBLE_DEVICES=0 trtllm-serve TinyLlama/TinyLlama-1.1B-Chat-v1.0 --host localhost --port 8001 --backend pytorch --server_role context --config ./context_config.yml &> log_ctx_0 &
+CUDA_VISIBLE_DEVICES=1 trtllm-serve TinyLlama/TinyLlama-1.1B-Chat-v1.0 --host localhost --port 8002 --backend pytorch --server_role context --config ./context_config.yml &> log_ctx_1 &
 
 # Generate gen_config.yml
 echo -e "cache_transceiver_config:\n  backend: NIXL" > gen_config.yml
 
 # Start Generation servers
-CUDA_VISIBLE_DEVICES=2 trtllm-serve TinyLlama/TinyLlama-1.1B-Chat-v1.0 --host localhost --port 8003 --backend pytorch --config ./gen_config.yml &> log_gen_0 &
+CUDA_VISIBLE_DEVICES=2 trtllm-serve TinyLlama/TinyLlama-1.1B-Chat-v1.0 --host localhost --port 8003 --backend pytorch --server_role generation --config ./gen_config.yml &> log_gen_0 &
 ```
 
 Both workers must carry the same `cache_transceiver_config`; confirm each one brought the transceiver up with `grep "Using KvCacheTransceiverV2" log_ctx_0 log_gen_0`.

@@ -181,8 +181,8 @@ generation_servers:
 
 ```bash
 # Start each worker first, and wait for both /health endpoints to return 200.
-trtllm-serve <model_path_or_hf_id> --host 0.0.0.0 --port 8001 --config ${TRTLLM_DIR}/examples/configs/curated/qwen3.8-flash-next-disagg-ctx.yaml
-trtllm-serve <model_path_or_hf_id> --host 0.0.0.0 --port 8002 --config ${TRTLLM_DIR}/examples/configs/curated/qwen3.8-flash-next-disagg-gen.yaml
+trtllm-serve <model_path_or_hf_id> --host 0.0.0.0 --port 8001 --server_role context --config ${TRTLLM_DIR}/examples/configs/curated/qwen3.8-flash-next-disagg-ctx.yaml
+trtllm-serve <model_path_or_hf_id> --host 0.0.0.0 --port 8002 --server_role generation --config ${TRTLLM_DIR}/examples/configs/curated/qwen3.8-flash-next-disagg-gen.yaml
 
 trtllm-serve disaggregated -c disagg_config.yaml
 ```
