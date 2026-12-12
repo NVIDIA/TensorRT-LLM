@@ -22,6 +22,7 @@ import time
 import traceback
 from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import wait as wait_futures
 from pathlib import Path
 from typing import List, Optional
 
@@ -45,6 +46,9 @@ from .mpi_session import set_mpi_session_cpp
 from .request import (CancellingRequest, GenerationRequest, StartProfileRequest,
                       StopProfileRequest)
 from .rpc_worker_mixin import RpcWorkerMixin
+from .shm_postproc_relay import (ShmPostprocRelay,
+                                 get_shm_postproc_relay_capacity_mb,
+                                 is_shm_postproc_relay_enabled)
 from .utils import (ErrorResponse, IntraProcessQueue, PostprocWorkerConfig,
                     RequestError, WorkerCommIpcAddrs,
                     _check_collective_rpc_guard)
@@ -514,6 +518,11 @@ def worker_main(
         from .zmq_wire.worker_bridge import reset_worker_wire_state
         reset_worker_wire_state()
 
+    shm_relay: Optional[ShmPostprocRelay] = None
+    postproc_worker_pool: Optional[ProcessPoolExecutor] = None
+    postprocess_worker_futures = []
+    proxy_result_addrs: Optional[List[tuple[str, Optional[bytes]]]] = None
+
     if is_leader:
         # Only set the log level for the leader process, the other processes will
         # inherit the log level from "TLLM_LOG_LEVEL" environment variable
@@ -568,14 +577,33 @@ def worker_main(
             profile_ack_queue.put((kind, err))
 
         if postproc_worker_config.enabled:
-            # IPC queues for sending inputs to the postprocess parallel
-            # processes, each one is a PAIR zmq socket
-            result_queues = [
-                FusedIpcQueue(is_server=True,
-                              fuse_message=False,
-                              name=f"postprocess_{i}_feedin_queue")
-                for i in range(postproc_worker_config.num_postprocess_workers)
-            ]
+            proxy_result_addrs = (multi_frontend_addrs
+                                  if multi_frontend_addrs is not None else
+                                  [worker_queues.result_queue_addr])
+            if is_shm_postproc_relay_enabled():
+                cap_mb = get_shm_postproc_relay_capacity_mb()
+                try:
+                    shm_relay = ShmPostprocRelay(
+                        postproc_worker_config.num_postprocess_workers,
+                        cap_mb,
+                        proxy_result_addrs=proxy_result_addrs,
+                    )
+                    result_queues = shm_relay.proxy_queues
+                    logger.info(
+                        f"Opt-in POSIX SHM postproc relay active (shm={shm_relay.shm_name})"
+                    )
+                except Exception as relay_err:
+                    logger.warning(
+                        f"SHM postproc relay init failed ({relay_err}); falling back to FusedIpcQueue"
+                    )
+                    shm_relay = None
+            if result_queues is None:
+                result_queues = [
+                    FusedIpcQueue(is_server=True,
+                                  fuse_message=False,
+                                  name=f"postprocess_{i}_feedin_queue") for i in
+                    range(postproc_worker_config.num_postprocess_workers)
+                ]
         elif multi_frontend_addrs is not None:
             # One PUSH lane per frontend (see base_worker._send_rsp).
             frontend_result_queues = [
@@ -599,6 +627,77 @@ def worker_main(
     response_shm_token: Optional[str] = None
     worker_publisher_stopped = False
     all_result_lanes_failed = False
+
+    postproc_shutting_down = False
+
+    def stop_local_postproc_workers(*, shutdown_pool: bool = False) -> None:
+        nonlocal shm_relay, postproc_shutting_down, worker_publisher_stopped, postproc_worker_pool
+        postproc_shutting_down = True
+        pub_stopped = True
+        resp_t = getattr(worker, "await_response_thread", None) if (
+            shm_relay is not None and worker is not None) else None
+        if resp_t is not None and resp_t.is_alive():
+            try:
+                resp_t.stop()
+                resp_t.join(timeout=_AWAIT_RESPONSE_STOP_TIMEOUT_S)
+            except Exception as err:
+                logger.warning(f"Failed stopping await_response_thread: {err}")
+            pub_stopped = not resp_t.is_alive()
+            worker_publisher_stopped = pub_stopped
+        failed_wids = []
+        for wid, q in enumerate(result_queues or ()):
+            try:
+                ok = shm_relay.send_quit(wid) if shm_relay else (q.put(None)
+                                                                 is None)
+                if not ok:
+                    failed_wids.append(wid)
+            except Exception:
+                failed_wids.append(wid)
+        had_relay = shm_relay is not None
+        if shutdown_pool and shm_relay is not None:
+            shm_relay.close(close_error_queues=pub_stopped)
+            shm_relay = None
+        all_failed = bool(failed_wids) and len(failed_wids) >= len(result_queues
+                                                                   or ())
+        if postproc_worker_pool is not None and (shutdown_pool or failed_wids
+                                                 or had_relay):
+            unfinished = bool(failed_wids)
+            if not shutdown_pool and not all_failed:
+                # Let healthy postprocess lanes drain their quit sentinels before
+                # retiring any remaining tasks blocked on faulted or stalled lanes.
+                healthy_futs = [
+                    fut for idx, fut in enumerate(postprocess_worker_futures)
+                    if idx not in failed_wids
+                ]
+                if healthy_futs:
+                    _, not_done = wait_futures(healthy_futs, timeout=5.0)
+                    unfinished = unfinished or bool(not_done)
+            if shutdown_pool or unfinished:
+                if failed_wids or not shutdown_pool:
+                    logger.warning(
+                        f"Postproc quit incomplete (failed={failed_wids}); "
+                        "terminating pool.")
+                procs = list((getattr(postproc_worker_pool, "_processes", None)
+                              or {}).values())
+                for p in procs:
+                    try:
+                        p.terminate()
+                    except OSError:
+                        pass
+                for p in procs:
+                    if callable(getattr(p, "join", None)):
+                        try:
+                            p.join(timeout=1.0)
+                            if callable(getattr(
+                                    p, "is_alive",
+                                    None)) and p.is_alive() and callable(
+                                        getattr(p, "kill", None)):
+                                p.kill()
+                                p.join(timeout=0.5)
+                        except OSError:
+                            pass
+                postproc_worker_pool.shutdown(wait=False, cancel_futures=True)
+                postproc_worker_pool = None
 
     def notify_proxy_threads_to_quit(raise_on_failure: bool = True) -> None:
         nonlocal notified_proxy_threads, worker_publisher_stopped, all_result_lanes_failed
@@ -704,19 +803,12 @@ def worker_main(
                 q.put(None)
         else:
             assert result_queues is not None
-            for q in result_queues:
-                q.put(None)
+            stop_local_postproc_workers()
 
-    postprocess_worker_futures = []
     if is_leader and postproc_worker_config.enabled:
         logger_debug(f"initiate postprocess workers...", "yellow")
 
-        # Each postproc worker pushes to every frontend result lane (a
-        # single lane in single-frontend mode).
-        proxy_result_addrs = (multi_frontend_addrs
-                              if multi_frontend_addrs is not None else
-                              [worker_queues.result_queue_addr])
-
+        assert proxy_result_addrs is not None
         assert result_queues is not None
         # A reused worker process may still hold cyclic garbage from the LLM it
         # hosted before, including CUDA objects. Collect it here: a forked
@@ -733,6 +825,10 @@ def worker_main(
                 PostprocWorker.default_record_creator,
                 postproc_worker_config.post_processor_hook,
             )
+            if shm_relay is not None:
+                fut.add_done_callback(
+                    lambda _f, w=i: shm_relay.mark_lane_faulted(w) if shm_relay
+                    is not None and not postproc_shutting_down else None)
             postprocess_worker_futures.append(fut)
 
     # Error handling in the Worker/MPI process
@@ -793,6 +889,7 @@ def worker_main(
         error_msg = (e, traceback.format_exc(), info)
         if not worker_init_status_queue.notify_with_retry(error_msg):
             logger.error("Failed to deliver error message to proxy")
+        stop_local_postproc_workers(shutdown_pool=True)
         return
 
     # The leader sends responses straight to the proxy unless it post-processes
@@ -957,6 +1054,11 @@ def worker_main(
                     # Drain control RPCs while the worker context still owns the engine.
                     control_server.close()
     finally:
+        if is_leader and shm_relay is not None:
+            resp_t = getattr(worker, "await_response_thread", None)
+            shm_relay.close(
+                close_error_queues=(resp_t is None or not resp_t.is_alive()))
+            shm_relay = None
         if is_leader and response_shm_token is not None:
             resp_thread = getattr(worker, "await_response_thread", None)
             publisher_stopped = worker_publisher_stopped or (

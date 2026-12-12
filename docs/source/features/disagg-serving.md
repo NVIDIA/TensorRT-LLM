@@ -633,6 +633,10 @@ TRT-LLM uses some environment variables to control the behavior of disaggregated
 
 * `TRTLLM_GPU_KEEPALIVE`: If set to `1`, a generation worker that is waiting at the benchmark fill gate (`TLLM_BENCHMARK_REQ_QUEUES_SIZE`) keeps a resident warp on every SM in ~100 ms chunks instead of idling through the wait, so GPU-activity metrics do not read idle while the context tier fills it. The work is drained when the gate opens and never overlaps a forward pass. The default value is `0`.
 
+* `TRTLLM_SHM_POSTPROC_RELAY`: Opt-in Rank-0 isolated POSIX shared-memory ring relay for local postprocess workers in the MPI/IPC `worker_main` path (`num_postprocess_workers > 0`). Defaults to `0` (off), keeping `FusedIpcQueue` as the default transport with no extra subprocess or `/dev/shm` allocation. When set to `1` on Linux, Rank 0 hands serialized response batches off via a lock-free `/dev/shm` SPSC ring (`nb::gil_scoped_release` + futex) to a dedicated relay subprocess that performs HMAC-SHA256 signing and local `ipc://` ZMQ PAIR delivery under its own GIL. The `/dev/shm` entry is unlinked immediately after both endpoints attach, and per-lane non-blocking send queues isolate slow or stalled `PostprocWorker` lanes for the worker lifetime (emitting `ErrorResponse` for the faulted lane while keeping healthy lanes flowing). Backpressure differs from `FusedIpcQueue`: ring pushes use a bounded timeout (default `5 s`) instead of an unbounded blocking ZMQ send.
+
+* `TRTLLM_SHM_POSTPROC_RELAY_CAPACITY_MB`: Size in MiB of the POSIX `/dev/shm` ring when `TRTLLM_SHM_POSTPROC_RELAY=1` is enabled. Defaults to `64` (valid range `1`–`2048`).
+
 There are some other useful environment variables that may help when encountering failures or performance issues.
 
 * `NCCL_GRAPH_MIXING_SUPPORT`: Controls NCCL support for overlapping CUDA-graph-captured NCCL
