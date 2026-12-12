@@ -34,7 +34,6 @@ from defs.examples.visual_gen.visual_gen_test_utils import (
     WAN22_LPIPS_PROMPT,
     WAN22_LPIPS_SEED,
     WAN22_LPIPS_WIDTH,
-    WAN_LPIPS_THRESHOLD,
     _assert_lpips_below_threshold,
     _golden_media_path,
     _lpips_model_path,
@@ -451,5 +450,6 @@ def test_wan22_t2v_ce_lpips_against_golden(_visual_gen_deps: object, tmp_path: P
         {"ulysses_size": 4, "ulysses_head_plan": "1,rest"},
         attention_backend="VANILLA",
         golden_video="wan22_t2v_lpips_golden_video.mp4",
-        golden_threshold=WAN_LPIPS_THRESHOLD,
+        # Match the existing single-GPU Wan2.2 check against this frozen golden.
+        golden_threshold=0.25,
     )
