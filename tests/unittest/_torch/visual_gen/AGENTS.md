@@ -19,6 +19,12 @@ platform (`sys.platform`), hardware capability (CUDA / SM / arch), GPU count, an
 per-test config/workload preconditions. When a condition couples such a gate with a
 disallowed one, keep the gate as a skip and fail only on the resource half.
 
+## Multi-GPU execution and CPU-only markers
+
+- **Use the rank worker pool.** Prefer `multi_gpu._worker_pool.run_distributed` with default `reuse=True` over raw `mp.spawn` for multi-GPU unit tests. Restore any rank-local state the pool does not reset, and use `reuse=False` only when a test genuinely requires fresh ranks.
+- **Keep worker-visible environment and `sys.path` stable.** `_worker_pool._spawn_snapshot()` retires and respawns the pool whenever parent `os.environ` or `sys.path` changes. For private caches in `autouse` fixtures, allocate a session-scoped `tmp_path_factory` directory and reset the relevant files and in-memory state per test instead of mutating `os.environ` per test.
+- **Mark pure-CPU tests explicitly.** Add an explicit `pytest.mark.cpu_only` in the test file for CPU-only cases and verify collection under `-m cpu_only`.
+
 ## CI test-db registration (batch vs. separate)
 
 Several VisualGen unit-test directories are registered as directory-level batches in `tests/integration/test_lists/test-db/l0_cpu.yml` (`unittest/_torch/visual_gen/`, `multi_gpu`, `sparse_attention`, `modeling_v2/models/minimax_h3`, `unittest/evaluate/visual_gen/`) and `l0_b200.yml` (`modeling_v2/catalog/quantization`, `sparse_attention/{vsa,sol}`, `modeling_v2/models/minimax_h3/{components,ops,h3_pipeline/ops,kernels}`). Under `-m cpu_only`, `pytest_ignore_collect` skips files without `pytest.mark.cpu_only` before import.

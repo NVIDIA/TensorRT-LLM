@@ -23,8 +23,8 @@ end-to-end workflow.
    registered `extra_param_specs` (surfaced as `extra_params` on
    `VisualGenParams`), not top-level `VisualGenArgs` /
    `VisualGenParams` fields (§2).
-4. **Example in CI.** At least one example per model series,
-   exercised in pre-merge CI.
+4. **Example in CI.** At least one example per active model series,
+   exercised in CI (§5).
 5. **E2E vs reference.** One per task per checkpoint (T2I /
    T2V / TI2V) with LPIPS — or an equivalent metric — at an explicit
    threshold, comparing against a baseline image/video produced by a
@@ -139,3 +139,37 @@ Where tests live:
 3. **Drop redundant CI checks.** If a check costs hours per PR to
    defend against something a higher-level test already catches, drop
    it.
+
+### Pre-merge CI placement
+
+Pre-merge CI protects fast iteration under tight GPU-hour budgets;
+post-merge carries broader platform, legacy, and heavy coverage with
+distinct regression value (truly redundant checks should be dropped
+per item 3). For `test-db` registration and split mechanics, see
+[`tests/integration/test_lists/AGENTS.md`](../../../tests/integration/test_lists/AGENTS.md).
+
+1. **Right-size compute tier.** Place each test on the smallest stage
+   that meets its hardware requirements — CPU for pure logic, and
+   1-GPU, 2-GPU, or 4-GPU stages rather than 8-GPU nodes for smaller
+   tests. Split mixed multi-GPU files instead of running the whole file
+   on a larger node.
+2. **Bound pre-merge cost.** Evaluate both total GPU-hours and
+   critical-path wall time. Split oversized tests into smaller,
+   focused checks, or move expensive checks with distinct regression
+   value to post-merge — such as heavy full-weight E2E runs, long
+   quality gates, or secondary task variants (for example, keeping one
+   of T2V/I2V in pre-merge when both share the same architecture).
+3. **One primary platform per coverage path.** When multiple GPU
+   platforms exercise the same code path with no hardware- or
+   kernel-coverage difference (for example, B200 vs VR200), keep one
+   primary target platform in pre-merge and run secondary or older
+   platforms in post-merge. Retain an extra platform in pre-merge only
+   for distinct hardware- or kernel-specific regressions that must
+   block merges.
+4. **Focus pre-merge on active priority models.** Keep pre-merge
+   budget on active P0 model series and core shared features. Once a
+   newer generation supersedes an older model, demote
+   legacy-model-specific tests to post-merge — or retire them (along
+   with superseded examples) when they no longer add distinct coverage
+   — retaining only irreplaceable shared-feature guards in pre-merge
+   until migrated to an active model.

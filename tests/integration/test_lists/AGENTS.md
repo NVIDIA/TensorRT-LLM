@@ -51,9 +51,9 @@ Applies to CPU and GPU `unittest/` bridge entries; ordinary integration tests
 and native C++ wrappers keep their own case selectors and launch requirements.
 
 - **Avoid duplicate execution.** Reuse an existing file or parent-directory
-  entry when its markers and options already select the case. Prefer one file
-  entry for compatible functions when all cases selected for that stage should
-  run.
+  entry when its markers and options already select the case. Each `unittest`
+  entry launches a separate inner pytest run; group compatible cases from the
+  same file into one entry per stage to share process-local setup.
 - **Preserve execution boundaries.** Keep intentional partial selectors,
   multi-rank launchers, and required `ISOLATION` boundaries. `ISOLATION`
   separates only the outer test-list entry; it does not isolate inner unit tests
@@ -66,3 +66,27 @@ and native C++ wrappers keep their own case selectors and launch requirements.
   or process-group state on GPU stages). See the
   [batching and re-grouping reference](README.md#batching-and-re-grouping-reference)
   for the full validation checklist.
+
+## Stage placement and multi-GPU splits
+
+Applies when adding or moving `test-db/*.yml` entries across GPU counts,
+orchestrators, or `pre_merge` / `post_merge` stages.
+
+- **Future-proof multi-GPU splits.** Prefer one registered positive GPU-count
+  marker per hardware tier (such as `-m "gpu2"` and `-m "gpu4"`). When markers
+  cannot express the intended split, use explicit allowlists or node IDs rather
+  than negated `-k "not (...)"` expressions (which can interact poorly with
+  CBTS selector matching, and never put a negated complement on a smaller GPU
+  stage where newly added larger-world tests would silently `pytest.skip`).
+  Verify both CBTS-filtered test-db output and pytest collection on each stage.
+- **Prevent unintended duplicate runs across orchestrators.** Omitted
+  `orchestrator` terms match both MPI and Ray stages. Set an explicit
+  `orchestrator` term (`mpi` or `ray`) on any `test-db` block that would
+  otherwise match both stages when the tests are intended for only one.
+- **Preserve coverage and shard balance when moving entries.** When demoting to
+  `post_merge`, verify that an active `post_merge` stage actually selects the
+  moved entries (GPU type, GPU count, and all condition terms match), preserve
+  existing `TIMEOUT` suffixes, and update affected `waives.txt` entries if
+  selectors change. After moving tests across stages, check the slowest shard
+  in each affected pre-merge or post-merge stage and adjust shard counts in
+  `jenkins/L0_Test.groovy` as needed.
