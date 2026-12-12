@@ -285,7 +285,9 @@ l0_cpu:
   # pre-existing cases that have never run in CI, which belongs in its own change.
   - unittest/llmapi/apps/test_request_metrics.py::test_header_derived_record_keeps_kv_transfer_without_kv_cache_size
   - unittest/llmapi/apps/test_request_metrics.py::test_unpopulated_kv_transfer_timestamps_stay_absent
+  - unittest/llmapi/apps/test_request_metrics.py::test_jsonl_writer_drops_only_malformed_record
   - unittest/llmapi/apps/test_request_metrics.py::TestJsonlWriterSurvival
+  - unittest/llmapi/apps/test_request_metrics.py::TestPerfMetricsJsonlWriterConfiguration
   - unittest/llmapi/apps/test_request_metrics.py::test_input_metrics_survive_headers_disagg_and_jsonl
   - unittest/llmapi/apps/test_request_metrics.py::test_input_metrics_are_request_local_and_exported
   - unittest/llmapi/apps/test_request_metrics.py::test_file_middleware_intercepts_detail_headers
