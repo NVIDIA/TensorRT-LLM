@@ -1429,7 +1429,7 @@ def launch_visual_gen_server(
     "--num_serve_frontends",
     type=click.IntRange(min=1, max=MAX_NUM_FRONTENDS),
     # LlmArgs keeps 1: only trtllm-serve spawns frontends.
-    default=8,
+    default=4,
     help="Number of HTTP or OpenEngine frontend processes serving one "
     "executor; values > 1 share the serving port via "
     "SO_REUSEPORT (classic IPC executor path only). Without an explicit "
