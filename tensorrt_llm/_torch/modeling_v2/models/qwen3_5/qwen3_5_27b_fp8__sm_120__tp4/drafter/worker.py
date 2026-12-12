@@ -4,17 +4,24 @@
 against this drafter.
 
 Nothing of the speculation is re-implemented: slot management, context storage, acceptance and the draft loop are the
-engine's. The subclass only refuses configurations the drafter cannot serve, at construction and when the drafter is
-bound, instead of failing inside a step.
+engine's. The subclass refuses configurations the drafter cannot serve, at construction and when the drafter is
+bound, instead of failing inside a step, and can draft greedily over a reduced vocabulary (`install_reduced_draft_head`).
 """
 
 from __future__ import annotations
 
+from typing import Optional
+
+import torch
+
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 
+from ..head.reduced_draft_head import ReducedVocabDraftHead
 from .model import Qwen3DFlashDrafter
 
 _BACKEND = "VANILLA"
+#: The reduced draft head serves up to this many block rows per step (max_batch_size 8 x 7 drafts is 56).
+_REDUCED_MAX_ROWS = 64
 
 
 class Qwen3DFlashWorker(DFlashWorker):
@@ -26,6 +33,8 @@ class Qwen3DFlashWorker(DFlashWorker):
                 f"speculative_config.attention_backend={backend!r}"
             )
         super().__init__(spec_config, mapping, use_separate_draft_kv_cache)
+        self._reduced_head: Optional[ReducedVocabDraftHead] = None
+        self._reduced_max_rows = 0
 
     def set_draft_model(self, draft_model) -> None:
         if not isinstance(draft_model, Qwen3DFlashDrafter):
@@ -38,3 +47,72 @@ class Qwen3DFlashWorker(DFlashWorker):
                 f"most {draft_model.block_size - 1}, got {self.max_draft_len}"
             )
         super().set_draft_model(draft_model)
+
+    # -- reduced draft vocabulary ---------------------------------------------------------------------------------
+
+    def install_reduced_draft_head(
+        self, head: Optional[ReducedVocabDraftHead], max_rows: int = _REDUCED_MAX_ROWS
+    ) -> None:
+        """Draft greedy tokens over the reduced vocabulary (no-op when ``head`` is None).
+
+        A draft token is only a proposal; the target verifies every token against its full vocabulary. The head
+        replaces the block's LM-head projection when the step is greedy and has at most ``max_rows`` block rows;
+        other steps (advanced draft sampling, more rows) take the stock path over the gathered logits.
+        """
+        if head is None:
+            return
+        self._reduced_head = head
+        self._reduced_max_rows = max_rows
+        if self._vocab_parallel is not None:
+            # The vocabulary-parallel draft path projects the whole shard first; the reduced head replaces it.
+            self._vocab_parallel.draft_tokens = None
+
+    def _vocab_parallel_draft_tokens(self, draft_model):
+        if self._reduced_head is not None:
+            return None
+        return super()._vocab_parallel_draft_tokens(draft_model)
+
+    def _reduced_head_serves(self, rows: int, spec_metadata) -> bool:
+        return (
+            self._reduced_head is not None
+            and 0 < rows <= self._reduced_max_rows
+            and not spec_metadata.wants_advanced_draft_sampling
+        )
+
+    def _try_fused_draft_head_and_refine(
+        self, draft_model, hidden, attn_metadata, inputs, spec_metadata, num_gens, k
+    ):
+        """With the reduced head: a ``[num_gens, k, 0]`` placeholder instead of block logits, which
+        `_sample_block_draft_tokens` recognizes and answers from ``hidden`` through the head."""
+        if self._reduced_head_serves(hidden.shape[0], spec_metadata):
+            return hidden.new_empty(num_gens, k, 0)
+        return super()._try_fused_draft_head_and_refine(
+            draft_model, hidden, attn_metadata, inputs, spec_metadata, num_gens, k
+        )
+
+    def _sample_block_draft_tokens(
+        self,
+        draft_model,
+        gen_logits: torch.Tensor,
+        gen_hidden_states: torch.Tensor,
+        inputs: dict,
+        spec_metadata,
+        num_contexts: int,
+        batch_size: int,
+        logits_refined: bool = False,
+    ):
+        if logits_refined and gen_logits.shape[-1] == 0:
+            num_gens, k = gen_logits.shape[:2]
+            hidden = gen_hidden_states.reshape(num_gens * k, -1)
+            tokens = self._reduced_head.tokens(hidden).view(num_gens, k)
+            return tokens, draft_model.config.vocab_size
+        return super()._sample_block_draft_tokens(
+            draft_model,
+            gen_logits,
+            gen_hidden_states,
+            inputs,
+            spec_metadata,
+            num_contexts,
+            batch_size,
+            logits_refined=logits_refined,
+        )
