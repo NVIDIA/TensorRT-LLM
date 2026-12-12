@@ -1132,6 +1132,9 @@ route_of(const topo_route *r, int n, uint32_t ip) {
 #define STORAGE_SCAN_FULL "the mounts name more than 256 file-system servers"
 #define STORAGE_SCAN_LONG "the mount table is longer than 8 MiB"
 #define STORAGE_SCAN_UNREAD "the mount table could not be read"
+/* rc8.31 (#23525 10): the servers' netdevs did not all fit the scan's list (TOPO_NDS), so a netdev
+ * it dropped could reach one: what it didn't mark is unchecked too. */
+#define STORAGE_SCAN_NDS "the file-system servers are reached through more than 64 netdevs"
 
 /* One server address, once: a server many mounts name takes one place. With max held, another one
  * sets *full (the scan is incomplete). */
@@ -1164,8 +1167,9 @@ storage_ip(const char *text, size_t len, uint32_t *ips, int *n, int max, int *fu
  * table's longest matching route (r, nr; rwhy: why that table is incomplete, NULL whole). Names are
  * not looked up. NULL when the scan read every mount through the whole table; else why it is
  * incomplete (more servers than STORAGE_IPS, a mount table past STORAGE_MOUNTINFO_MAX or one it
- * could not read, or rwhy: a server's route, or a default route, may be in the part not read), so
- * a caller says unchecked, never clean, for what it didn't mark. */
+ * could not read, the servers reached through more netdevs than its list holds, or rwhy: a
+ * server's route, or a default route, may be in the part not read), so a caller says unchecked,
+ * never clean, for what it didn't mark. */
 static const char *
 topo_storage(const char *root, const topo_route *r, int nr, const char *rwhy, topo_nds *storage) {
     char *text = read_all(root, "/proc/self/mountinfo", STORAGE_MOUNTINFO_MAX + 1);
@@ -1215,7 +1219,22 @@ topo_storage(const char *root, const topo_route *r, int nr, const char *rwhy, to
             nds_add(storage, ifn, strlen(ifn));
         }
     }
-    return long_ ? STORAGE_SCAN_LONG : full ? STORAGE_SCAN_FULL : rwhy;
+    return long_      ? STORAGE_SCAN_LONG :
+        full          ? STORAGE_SCAN_FULL :
+        storage->full ? STORAGE_SCAN_NDS :
+                        rwhy;
+}
+
+/* rc8.31 (#23525 10): the other never rules' host lists are capped like the storage scan's
+ * (TOPO_NDS), so a list that dropped a name is no complete list either: sfull (topo_storage's
+ * reason, NULL whole), else why the default routes' or LNet's list is not whole, else NULL. A
+ * caller leaves what no rule marked unchecked, never clean. */
+#define TOPO_DEFAULTS_FULL "the default routes leave through more than 64 netdevs"
+#define TOPO_LNET_FULL "LNet's networks name more than 64 netdevs"
+
+static const char *
+topo_lists_whole(const char *sfull, const topo_nds *defaults, const topo_nds *lnet) {
+    return sfull ? sfull : defaults->full ? TOPO_DEFAULTS_FULL : lnet->full ? TOPO_LNET_FULL : NULL;
 }
 
 /* The netdevs LNet's networks name (/sys/module/lnet/parameters/networks and ip2nets), as in
@@ -1367,6 +1386,38 @@ card_function_netdevs(const char *root, niql_remote_card *c, topo_nds *nds) {
         }
     }
     closedir(d);
+}
+
+_Static_assert(NIQLR_CARD_NETDEVS == TOPO_NDS, "niql_pair's card list holds what the rules hold");
+
+int
+niqlr_sys_card_netdevs(const char *root, const char *dev, char (*names)[32], int max) {
+    char p[PATH_MAX];
+    if (!dev || !*dev || strchr(dev, '/') ||
+        snprintf(p, sizeof p, "%s/sys/class/infiniband/%s/device/net", root ? root : "", dev) >=
+            (int)sizeof p) {
+        return -ENOENT;
+    }
+    DIR *d = opendir(p);
+    if (!d) {
+        const int e = errno;
+        return e > 0 ? -e : -ENOENT;
+    }
+    int n = 0, over = 0;
+    for (struct dirent *e; (e = readdir(d)) != NULL;) {
+        const size_t len = strnlen(e->d_name, sizeof names[0]);
+        if (e->d_name[0] == '.') {
+            continue;
+        }
+        if (n == max || len >= sizeof names[0]) {
+            over = 1;
+            continue;
+        }
+        memcpy(names[n], e->d_name, len + 1);
+        n++;
+    }
+    closedir(d);
+    return over ? -ENOSPC : n;
 }
 
 /* Every never signal one of the card's netdevs (its complete list, nds) raises. */
@@ -3561,6 +3612,7 @@ topo_run(const char *root,
     topo_defaults6(root, defaults);
     const char *sfull = topo_storage(root, routes, nroutes, rwhy, storage);
     topo_lnet(root, lnet);
+    sfull = topo_lists_whole(sfull, defaults, lnet);
     /* Each card's evidence and never signals (and under the storage rule, its storage use), then
      * the caller's tier or reason. */
     const niql_remote_gpu *mine = t->gpu >= 0 ? &t->gpus[t->gpu] : NULL;
@@ -3956,8 +4008,10 @@ path_storage(const char *root, const char *dev, niql_remote_path *out) {
  * niql_remote_topology reads them for a card's netdevs: a default route on it (defaults), the main
  * table (routes) reaching a mounted file system's server through it, LNet's networks naming it,
  * and unchecked when the storage scan did not run whole and did not mark it (topo_storage's
- * reasons: more servers than it holds, a mount table past STORAGE_MOUNTINFO_MAX or unreadable, or
- * a main table not read whole, rwhy); under the storage rule its storage checks too
+ * reasons: more servers than it holds, a mount table past STORAGE_MOUNTINFO_MAX or unreadable, the
+ * servers reached through more netdevs than its list holds, or a main table not read whole, rwhy),
+ * or when the default routes' or LNet's list dropped a name (topo_lists_whole); under the storage
+ * rule its storage checks too
  * (path_storage). Into out: netdev, flags, why and reason.
  * niqlr_sys_path_check judges the device it finds for an address with it, and
  * niqlr_sys_netdev_check a device by name, so the two agree. 0 or -ENOMEM. */
@@ -3979,10 +4033,12 @@ path_judge(const char *root,
     }
     const char *sfull = topo_storage(root, routes, nroutes, rwhy, storage);
     topo_lnet(root, lnet);
+    sfull = topo_lists_whole(sfull, defaults, lnet);
     out->flags = (nds_has(defaults, dev, len) ? NIQL_REMOTE_CF_DEFAULT_ROUTE : 0) |
         (nds_has(storage, dev, len) ? NIQL_REMOTE_CF_STORAGE : 0) |
         (nds_has(lnet, dev, len) ? NIQL_REMOTE_CF_LNET : 0);
-    /* An incomplete storage scan: a path it didn't mark may reach a server it dropped */
+    /* An incomplete storage scan, or a never rule's list that dropped a name (topo_lists_whole): a
+     * path it didn't mark may reach a server, or leave by a netdev, the list dropped */
     if (sfull && !(out->flags & NIQL_REMOTE_CF_STORAGE)) {
         out->flags |= NIQL_REMOTE_CF_UNCHECKED;
     }
@@ -3992,7 +4048,7 @@ path_judge(const char *root,
         path_storage(root, out->netdev, out);
     } else {
         /* The never rules that hold, in order: "default-route, storage, lnet", then an incomplete
-         * storage scan's "storage-unchecked (why)" */
+         * scan's "storage-unchecked (why)" (why: topo_lists_whole's reason) */
         static const struct {
             uint32_t flag;
             const char *word;
@@ -4616,6 +4672,12 @@ niqlr_sys_port_netdev(const char *root, const char *netdev, int port, char *uppe
         upper[0] = 0;
     }
     return 0;
+}
+
+int
+niqlr_sys_card_netdevs(const char *root, const char *dev, char (*names)[32], int max) {
+    (void)root, (void)dev, (void)names, (void)max;
+    return -ENOTSUP;
 }
 
 void
