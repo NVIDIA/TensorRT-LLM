@@ -28,6 +28,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -311,6 +312,36 @@ PERF_METRIC_LOG_QUERIES = {
 SPEC_DECODING_PERF_METRIC_LOG_QUERIES = {
     "al": re.compile(r"Mean Avg Decoded Tokens per Iter:\s+(-?[\d\.]+)"),
 }
+
+# E2E breakdown: a server config with `breakdown_configs` in place of `client_configs` runs no
+# server and no client. The breakdown tool (python -m tensorrt_llm.tools.e2e_breakdown) builds the
+# server config's engine with dummy weights and times one forward of each case's batch, split at
+# the probes of the modeling_v2 target. It prints one line per case and metric, every metric a
+# time in ms: the unprobed forward, the probed forward and its probe overhead, the model
+# segments, the decoder layers and each module over all of them, and per layer kind its mean
+# layer, its slowest layer and its modules' means. Each uploads as d_eb_<metric>.
+E2E_BREAKDOWN_METRIC_LOG_QUERY = re.compile(
+    r"^E2E Breakdown (?P<case>[A-Za-z0-9_.-]+) (?P<metric>[A-Za-z0-9_]+) \(ms\): "
+    r"(?P<value>[-+0-9.eE]+)$"
+)
+# Every case reports these.
+E2E_BREAKDOWN_REQUIRED_METRICS = ("forward", "probed_forward")
+# Only the unprobed forward can fail a build. The other metrics get baselines and diff lines, so
+# that a regression of the forward shows the layers it lands in.
+E2E_BREAKDOWN_REGRESSION_METRICS = ["d_eb_forward"]
+# Uploaded, never compared: the probe overhead is the difference of two forwards and close to 0.
+E2E_BREAKDOWN_UNCOMPARED_METRICS = ("d_eb_probe_overhead",)
+
+
+def parse_e2e_breakdown_metrics(output: str) -> Dict[str, Dict[str, float]]:
+    """``{case: {metric: ms}}`` from the breakdown tool's summary lines in ``output``."""
+    metrics: Dict[str, Dict[str, float]] = {}
+    for line in output.splitlines():
+        match = E2E_BREAKDOWN_METRIC_LOG_QUERY.match(line.strip())
+        if match:
+            metrics.setdefault(match["case"], {})[match["metric"]] = float(match["value"])
+    return metrics
+
 
 # Gen-worker device-step-time metrics: appended to each trtllm-benchmark log by
 # DisaggTestCmds.run_cmd after parsing gen_server_*.log, and forwarded to the
@@ -2635,6 +2666,7 @@ class ServerConfig:
             "gpus_per_node",
             "match_mode",
             "client_configs",
+            "breakdown_configs",
             "backend",
             "extra_llm_api_config_path",
             "server_env_var",
@@ -2671,6 +2703,35 @@ class ServerConfig:
             config_path,
         ]
         return cmd
+
+    def breakdown_cases_path(self, output_dir: str) -> str:
+        """Where ``_get_aggr_commands`` writes this server config's ``breakdown_configs``."""
+        return os.path.join(
+            output_dir, f"e2e-breakdown-cases.{self.disagg_run_type}.{self.name}.yml"
+        )
+
+    def to_breakdown_cmd(self, output_dir: str) -> List[str]:
+        """The E2E breakdown tool's command for this server config's ``breakdown_configs``.
+
+        It reads the engine configuration and the cases from the files that
+        ``_get_aggr_commands`` writes to ``output_dir``, and writes its full result there.
+        """
+        model_dir = get_model_dir(self.model_name)
+        self.model_path = model_dir if os.path.exists(model_dir) else self.model_name
+        stem = f"{self.disagg_run_type}.{self.name}"
+        return [
+            sys.executable,
+            "-m",
+            "tensorrt_llm.tools.e2e_breakdown",
+            "--model",
+            self.model_path,
+            "--config",
+            os.path.join(output_dir, f"extra-llm-api-config.{stem}.yml"),
+            "--cases",
+            self.breakdown_cases_path(output_dir),
+            "--output",
+            os.path.join(output_dir, f"e2e-breakdown.{stem}.json"),
+        ]
 
     def to_env(self) -> Dict[str, str]:
         return to_env_dict(self.env_vars)
@@ -3187,6 +3248,40 @@ class ClientConfig:
         return db_data
 
 
+class BreakdownCaseConfig:
+    """A case of a server config's ``breakdown_configs``, timed by the E2E breakdown tool.
+
+    It is one batch, whose forward the tool times on the server config's engine. Its fields are the
+    tool's (``tensorrt_llm/tools/e2e_breakdown/cases.py``), which checks them:
+    ``batch_size`` requests of ``input_len`` new tokens on ``kv_len`` cached ones (default 0). An
+    ``input_len`` of 1 is a decode step, replayed from its CUDA graph; more is a prefill chunk,
+    run eagerly. ``iterations`` optionally overrides the tool's number of timed forwards. The
+    requests decode greedily, or sample with ``sampling``, a mapping of temperature, top_k,
+    top_p and min_p.
+    """
+
+    def __init__(self, case_data: dict):
+        self.data = dict(case_data)
+        self.name = case_data["name"]
+        self.batch_size = case_data["batch_size"]
+        self.input_len = case_data["input_len"]
+        self.kv_len = case_data.get("kv_len", 0)
+        self.sampling = dict(case_data.get("sampling") or {})
+
+    def to_db_data(self) -> dict:
+        return {
+            "s_breakdown_case": self.name,
+            "s_breakdown_phase": "decode" if self.input_len == 1 else "prefill",
+            "l_breakdown_batch_size": self.batch_size,
+            "l_breakdown_input_len": self.input_len,
+            "l_breakdown_kv_len": self.kv_len,
+            "s_breakdown_sampling": ",".join(
+                f"{key}={value}" for key, value in sorted(self.sampling.items())
+            )
+            or "greedy",
+        }
+
+
 class DisaggConfig:
     """Configurations for disaggregated server."""
 
@@ -3354,8 +3449,16 @@ class AggrTestCmds(NamedTuple):
     # Parser case type for the reduction (ctx_only / gen_only / e2e). Carried as a
     # field because the aggregated path has no per-client config to read it from.
     benchmark_mode: str = ""
+    # The E2E breakdown tool's command of each server config with breakdown_configs; such a
+    # server index runs the tool in place of its server and clients.
+    breakdown_cmds: Dict[int, List[str]] = {}
+
+    def breakdown_log_path(self, server_idx: int) -> str:
+        return os.path.join(self.test_output_dir, f"e2e-breakdown.{server_idx}.log")
 
     def get_server_logs(self, server_idx) -> List[str]:
+        if server_idx in self.breakdown_cmds:
+            return [self.breakdown_log_path(server_idx)]
         server_file_path = os.path.join(self.test_output_dir, f"trtllm-serve.{server_idx}.log")
         benchmark_logs = sorted(
             glob.glob(os.path.join(self.test_output_dir, f"trtllm-benchmark.{server_idx}.*.log"))
@@ -3373,7 +3476,12 @@ class AggrTestCmds(NamedTuple):
         accuracy_config (lm_eval) afterward when configured. Empty string is
         appended to outputs for only_run_accuracy clients to keep client_idx
         aligned with self.client_cmds[server_idx].
+
+        A server config with breakdown_configs runs the E2E breakdown tool instead, and its one
+        output holds the summary lines of every case.
         """
+        if server_idx in self.breakdown_cmds:
+            return [self.run_breakdown(server_idx)]
         outputs = []
         server_proc = None
         server_cmd = self.server_cmds[server_idx]
@@ -3568,6 +3676,17 @@ class AggrTestCmds(NamedTuple):
         )
 
         return outputs
+
+    def run_breakdown(self, server_idx: int) -> str:
+        """Run the E2E breakdown tool of ``server_idx`` with the server's environment."""
+        cmd = self.breakdown_cmds[server_idx]
+        env = copy.deepcopy(os.environ)
+        if server_idx < len(self.server_configs):
+            env.update(self.server_configs[server_idx].to_env())
+        print_info(f"Starting the E2E breakdown. cmd is {cmd}")
+        return _run_benchmark_with_log(
+            cmd, env, self.breakdown_log_path(server_idx), timeout=self.timeout
+        )
 
     def get_cmd_str(self, server_idx: int) -> List[str]:
         return ["aggr_server tests, please check config files"]
@@ -5270,6 +5389,8 @@ class PerfSanityTestConfig:
         # Initialize server configs
         self.server_configs: List = []
         self.server_client_configs: Dict[int, List[ClientConfig]] = {}
+        # Cases of the aggregated server configs with breakdown_configs, which have no clients.
+        self.server_breakdown_configs: Dict[int, List[BreakdownCaseConfig]] = {}
 
         # Parse test case name
         self.parse_test_case_name(test_case_name)
@@ -5379,6 +5500,7 @@ class PerfSanityTestConfig:
 
         server_configs = []
         server_client_configs = {}
+        server_breakdown_configs = {}
 
         for server_idx, server_config_data in enumerate(config["server_configs"]):
             # Check if this server should be included based on selected_server_names
@@ -5408,6 +5530,19 @@ class PerfSanityTestConfig:
             server_id = len(server_configs)
             server_configs.append(server_config)
 
+            if "breakdown_configs" in server_config_data:
+                if "client_configs" in server_config_data:
+                    raise ValueError(
+                        f"Server config {server_config.name} has both client_configs and "
+                        "breakdown_configs; an E2E breakdown starts no server for clients"
+                    )
+                server_breakdown_configs[server_id] = [
+                    BreakdownCaseConfig(case_data)
+                    for case_data in server_config_data["breakdown_configs"]
+                ]
+                server_client_configs[server_id] = []
+                continue
+
             client_configs = []
             for client_config_data in server_config_data["client_configs"]:
                 client_env_var = client_config_data.get("client_env_var", "")
@@ -5423,6 +5558,7 @@ class PerfSanityTestConfig:
 
         self.server_configs = server_configs
         self.server_client_configs = server_client_configs
+        self.server_breakdown_configs = server_breakdown_configs
 
     def _parse_disagg_config_file(self, config_file_path: str, config_file: str):
         """Parse YAML config file for disaggregated server.
@@ -5803,6 +5939,7 @@ class PerfSanityTestConfig:
         """Get commands for aggregated server."""
         server_cmds = []
         client_cmds = {}
+        breakdown_cmds = {}
 
         for server_idx, client_configs in self.server_client_configs.items():
             server_config = self.server_configs[server_idx]
@@ -5816,6 +5953,12 @@ class PerfSanityTestConfig:
             config_path = os.path.join(test_output_dir, config_filename)
             with open(config_path, "w") as f:
                 f.write(config_content)
+
+            breakdown_configs = self.server_breakdown_configs.get(server_idx)
+            if breakdown_configs is not None:
+                with open(server_config.breakdown_cases_path(test_output_dir), "w") as f:
+                    yaml.safe_dump([case.data for case in breakdown_configs], f, sort_keys=False)
+                breakdown_cmds[server_idx] = server_config.to_breakdown_cmd(test_output_dir)
 
             server_cmds.append(server_cmd)
             client_cmds[server_idx] = []
@@ -5844,6 +5987,7 @@ class PerfSanityTestConfig:
             # a diagnostic instead of reducing against an arbitrary mode.
             perf_metrics_output_dir=self.time_breakdown_dir(),
             benchmark_mode=self.benchmark_mode or "",
+            breakdown_cmds=breakdown_cmds,
         )
 
     def _get_disagg_commands(self, output_dir: str, test_output_dir: str):
@@ -6063,6 +6207,9 @@ class PerfSanityTestConfig:
         device_count = get_device_count()
         launches = []
         for server_idx, server_cmd in enumerate(commands.server_cmds):
+            # It runs the E2E breakdown, which starts no server.
+            if server_idx in self.server_breakdown_configs:
+                continue
             if self.runtime == GEN_ONLY_NO_CONTEXT_RUNTIME:
                 server_config = self.server_configs[server_idx][1]
                 server_cmd = server_cmd[0]
@@ -6095,6 +6242,10 @@ class PerfSanityTestConfig:
                     server_idx,
                 )
             )
+        if not launches:
+            pytest.skip(
+                "Every server config of the case runs the E2E breakdown, which starts no server"
+            )
         for server_cmd, server_env, model_dirs, num_frontends, server_name, server_idx in launches:
             run_cold_warmup(
                 server_cmd,
@@ -6115,6 +6266,9 @@ class PerfSanityTestConfig:
         """
         new_data_dict = {}
         for server_idx, server_config in enumerate(self.server_configs):
+            # It runs the E2E breakdown, which starts no server (run_cold_warmups).
+            if server_idx in self.server_breakdown_configs:
+                continue
             if self.runtime == GEN_ONLY_NO_CONTEXT_RUNTIME:
                 _, gen_config, disagg_config = server_config
                 warmup_times = warmup_time_fields(self.test_output_dir, server_idx, ["GEN_0"])
@@ -6202,6 +6356,15 @@ class PerfSanityTestConfig:
         for server_idx, client_configs in self.server_client_configs.items():
             self._perf_results[server_idx] = []
             server_outputs = outputs.get(server_idx, [])
+            breakdown_configs = self.server_breakdown_configs.get(server_idx)
+            if breakdown_configs is not None:
+                # One output for all cases; one result per case, in case order.
+                if server_outputs:
+                    metrics = parse_e2e_breakdown_metrics("\n".join(server_outputs))
+                    self._perf_results[server_idx] = [
+                        metrics.get(case.name, {}) for case in breakdown_configs
+                    ]
+                continue
             for client_idx, output in enumerate(server_outputs):
                 # only_run_accuracy clients have no benchmark output to parse;
                 # use None sentinel so check/upload paths can skip them.
@@ -6228,6 +6391,21 @@ class PerfSanityTestConfig:
         error_msg = ""
         for server_idx, client_configs in self.server_client_configs.items():
             server_perf_results = self._perf_results.get(server_idx, [])
+            breakdown_configs = self.server_breakdown_configs.get(server_idx)
+            if breakdown_configs is not None:
+                if len(server_perf_results) != len(breakdown_configs):
+                    error_msg += (
+                        f"Server {server_idx}'s E2E breakdown reported {len(server_perf_results)} "
+                        f"cases, not {len(breakdown_configs)}. "
+                    )
+                for case, metrics in zip(breakdown_configs, server_perf_results):
+                    missing = [m for m in E2E_BREAKDOWN_REQUIRED_METRICS if m not in metrics]
+                    if missing:
+                        error_msg += (
+                            f"Server {server_idx}'s E2E breakdown case {case.name} is missing "
+                            f"{missing}. The parsed metrics is {metrics}. "
+                        )
+                continue
             if len(server_perf_results) != len(client_configs):
                 error_msg += (
                     f"Server {server_idx}'s perf results number: {len(server_perf_results)} "
@@ -6355,6 +6533,25 @@ class PerfSanityTestConfig:
                 server_config = self.server_configs[server_idx]
                 server_config_dict = server_config.to_db_data()
                 server_perf_results = self._perf_results.get(server_idx, [])
+                breakdown_configs = self.server_breakdown_configs.get(server_idx)
+                if breakdown_configs is not None:
+                    # One row per case; skipped together if the breakdown failed.
+                    if len(server_perf_results) == len(breakdown_configs):
+                        for case_idx, (case, metrics) in enumerate(
+                            zip(breakdown_configs, server_perf_results)
+                        ):
+                            new_data_dict[cmd_idx + case_idx] = {
+                                "s_gpu_type": self.gpu_type,
+                                "s_runtime": "multi_node_aggr_server"
+                                if server_config.gpus != server_config.gpus_per_node
+                                else "aggr_server",
+                                **server_config_dict,
+                                **case.to_db_data(),
+                                "s_test_case_name": f"{server_config.name}-{case.name}",
+                                **{f"d_eb_{name}": value for name, value in metrics.items()},
+                            }
+                    cmd_idx += len(breakdown_configs)
+                    continue
                 startup_bundle = read_startup_observations(self.test_output_dir, server_idx)
                 warmup_times = (
                     warmup_time_fields(self.test_output_dir, server_idx, [AGGREGATE_SERVER_NAME])
@@ -6578,11 +6775,25 @@ class PerfSanityTestConfig:
             if has_spec_decoding:
                 regression_metrics.append("d_al")
 
+        # The E2E breakdown metrics are named after the probes of the model, so they are
+        # registered from the rows. All are times: smaller is better.
+        breakdown_metrics = sorted(
+            {
+                name
+                for data in new_data_dict.values()
+                for name in data
+                if name.startswith("d_eb_") and name not in E2E_BREAKDOWN_UNCOMPARED_METRICS
+            }
+        )
+        regression_metrics += [
+            m for m in E2E_BREAKDOWN_REGRESSION_METRICS if m in breakdown_metrics
+        ]
+
         process_and_upload_test_results(
             new_data_dict=new_data_dict,
             match_keys=match_keys,
             maximize_metrics=MAXIMIZE_METRICS,
-            minimize_metrics=MINIMIZE_METRICS,
+            minimize_metrics=MINIMIZE_METRICS + breakdown_metrics,
             regression_metrics=regression_metrics,
             extra_fields=extra_fields,
             upload_to_db=self.upload_to_db,

@@ -22,6 +22,10 @@ of the mapped file and the loaders read only this rank's part of it.
 After the load, this target packs each MLA layer's input projections [q_a | kv_a | wk | weights_proj |
 g_proj] into one GEMM weight; the modules keep row views of the packed weight.
 
+Under ``load_format: DUMMY`` no checkpoint value is read: :func:`fill_dummy_values` gives every weight a random value
+of a trained checkpoint's scale and :func:`finalize_text_model` builds the same derived state (the wrapper's
+``initialize_dummy_state``).
+
 The checkpoint helpers:
 
 * :class:`CheckpointWeights`: checkpoint name -> tensor (or lazy safetensors slice) for one load, with the directory it
@@ -34,9 +38,11 @@ The checkpoint helpers:
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 from typing import Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Set, Tuple
@@ -996,9 +1002,16 @@ def _load_expert_slices(
 
 
 def _finalize_weight_load(llm, num_params: int, num_moe_layers: int) -> None:
+    """:func:`finalize_text_model` once the checkpoint values are in place."""
+    finalize_text_model(llm)
+    logger.info(
+        f"Kimi K3.1: loaded {num_params} parameters and expert slices of {num_moe_layers} layers"
+    )
+
+
+def finalize_text_model(llm) -> None:
     """Build the KDA layers' derived decode weights and pack each MLA layer's input projections
-    [q_a | kv_a | wk | weights_proj | g_proj] into one GEMM weight (the modules keep row views of it), once the
-    checkpoint values are in place."""
+    [q_a | kv_a | wk | weights_proj | g_proj] into one GEMM weight (the modules keep row views of it)."""
     for layer in llm.model.layers:
         if not _has_weights(layer):
             continue
@@ -1007,6 +1020,65 @@ def _finalize_weight_load(llm, num_params: int, num_moe_layers: int) -> None:
             attention.finalize_decode_weights()
         elif getattr(layer, "self_attn", None) is not None:
             pack_dsa_hidden_projection(layer.self_attn.mixer)
-    logger.info(
-        f"Kimi K3.1: loaded {num_params} parameters and expert slices of {num_moe_layers} layers"
-    )
+
+
+# ---------------------------------------------------------------------------
+# Dummy weights (load_format DUMMY).
+# ---------------------------------------------------------------------------
+
+
+#: The E8M0 byte of every dummy MXFP4 block scale, 2^-7. Random e2m1 codes have an RMS of 2.9, so a routed expert's
+#: K-term dot product of unit-scale inputs has a gain of 2.9 * 2^-7 * sqrt(K): 1.4 for K = 3584, 1.3 for K = 3072.
+DUMMY_E8M0_SCALE = 120
+
+#: State-dict names whose values the dummy fill keeps: calibration scalars, as the engine's generic fill keeps them.
+_DUMMY_KEPT_SUFFIXES = (
+    ".input_scale",
+    ".inv_input_scale",
+    ".kv_scales",
+    ".inv_kv_scales",
+    ".alpha",
+    ".scalar_alpha",
+)
+
+
+def fill_dummy_values(model: nn.Module, seed: int) -> None:
+    """Give every weight of ``model`` a seeded random value of the scale a trained checkpoint has, in place, so the
+    activations keep unit scale through the layers, the router spreads the tokens over the experts and the indexer's
+    scores do not tie:
+
+    * packed MXFP4 bytes: uniform over all 256 bytes (every e2m1 code is finite); their E8M0 block scales:
+      :data:`DUMMY_E8M0_SCALE`;
+    * floating-point matrices ``[..., in]``: uniform with unit gain, ``U(-sqrt(3 / in), sqrt(3 / in))``;
+    * the attention-residual projections and every bias (the router's score correction among them): 0, so the
+      residual mix weights its blocks alike; every other vector (the norm weights): 1;
+    * KDA ``A_log`` and ``dt_bias``: the ranges ``K31KdaLayer`` initializes them in.
+
+    Integer tensors and calibration scalars keep their values. Each tensor's values are seeded by its name, so every
+    rank fills a tensor of the same name alike.
+    """
+    with torch.no_grad():
+        for name, tensor in model.state_dict().items():
+            if name.endswith(_DUMMY_KEPT_SUFFIXES):
+                continue
+            leaf = name.rsplit(".", 1)[-1]
+            generator = torch.Generator(device=tensor.device)
+            generator.manual_seed(seed * 1_000_003 + zlib.crc32(name.encode()))
+            if tensor.dtype == torch.uint8:
+                if leaf.endswith("_scale"):
+                    tensor.fill_(DUMMY_E8M0_SCALE)
+                else:
+                    tensor.random_(0, 256, generator=generator)
+            elif not tensor.is_floating_point():
+                continue
+            elif leaf == "A_log":
+                tensor.uniform_(1, 16, generator=generator).log_()
+            elif leaf == "dt_bias":
+                tensor.uniform_(math.log(1e-3), math.log(1e-1), generator=generator)
+            elif "_res_proj" in name or leaf.endswith("bias"):
+                tensor.zero_()
+            elif tensor.dim() == 1:
+                tensor.fill_(1.0)
+            else:
+                bound = math.sqrt(3.0 / tensor.shape[-1])
+                tensor.uniform_(-bound, bound, generator=generator)

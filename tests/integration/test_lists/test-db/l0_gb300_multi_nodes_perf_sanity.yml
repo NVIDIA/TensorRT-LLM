@@ -456,6 +456,64 @@ l0_gb300_multi_nodes_perf_sanity_gen1_node8_gpu32:
   tests:
   # deepseek-v4-pro-fp4 8k1k con180
   - perf/test_perf_sanity.py::test_e2e[aggr_upload-gen_only_no_context-gb300_deepseek-v4-pro-fp4_8k1k_con180_ctx3_dep4_gen1_dep32_eplb384_mtp3_ccb-NIXL] TIMEOUT (30)
+l0_gb300_multi_nodes_perf_sanity_node2_gpu8_e2e_breakdown:
+- condition:
+    ranges:
+      # 2 nodes with 4 GPUs each
+      system_gpu_count:
+        gte: 8
+        lte: 8
+    wildcards:
+      gpu:
+      - '*gb300*'
+    terms:
+      stage: post_merge
+      backend: pytorch
+  tests:
+  # kimi-k3.1-pro mxfp4 E2E breakdown (dummy weights, no server): TEP8 aggregated, 8k1k
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_kimi_k31_pro_mxfp4_e2e_breakdown_grace_blackwell-kimi_k31_pro_mxfp4_tep8_dflash2w5_breakdown] TIMEOUT (30)
+  # kimi-k3.1-pro mxfp4 E2E breakdown: TEP8 disaggregated context server
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_kimi_k31_pro_mxfp4_e2e_breakdown_grace_blackwell-kimi_k31_pro_mxfp4_tep8_ctx_dflash2w5_breakdown] TIMEOUT (30)
+  # kimi-k3.1-pro mxfp4 E2E breakdown: TEP8 MoE TP4 disaggregated generation server
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_kimi_k31_pro_mxfp4_e2e_breakdown_grace_blackwell-kimi_k31_pro_mxfp4_tep8_moetp4_gen_dflash2w5_breakdown] TIMEOUT (30)
+l0_gb300_multi_nodes_perf_sanity_node4_gpu16_e2e_breakdown:
+- condition:
+    ranges:
+      # 4 nodes with 4 GPUs each
+      system_gpu_count:
+        gte: 16
+        lte: 16
+    wildcards:
+      gpu:
+      - '*gb300*'
+    terms:
+      stage: post_merge
+      backend: pytorch
+  tests:
+  # kimi-k3.1-pro mxfp4 E2E breakdown: DEP16 aggregated, 8k1k and AgentX
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_kimi_k31_pro_mxfp4_e2e_breakdown_grace_blackwell-kimi_k31_pro_mxfp4_dep16_dflash2w5_breakdown] TIMEOUT (30)
+  # kimi-k3.1-pro mxfp4 E2E breakdown: DEP16 disaggregated generation server
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_kimi_k31_pro_mxfp4_e2e_breakdown_grace_blackwell-kimi_k31_pro_mxfp4_dep16_gen_dflash2w5_breakdown] TIMEOUT (30)
+  # kimi-k3.1-pro mxfp4 E2E breakdown: DEP16 EPLB disaggregated generation server of AgentX con540
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_kimi_k31_pro_mxfp4_e2e_breakdown_grace_blackwell-kimi_k31_pro_mxfp4_dep16_eplb896_gen_dflash2w5_breakdown] TIMEOUT (30)
+  # kimi-k3.1-pro mxfp4 E2E breakdown: DEP16 disaggregated context server
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_kimi_k31_pro_mxfp4_e2e_breakdown_grace_blackwell-kimi_k31_pro_mxfp4_dep16_ctx_dflash2w5_breakdown] TIMEOUT (30)
+l0_gb300_multi_nodes_perf_sanity_node8_gpu32_e2e_breakdown:
+- condition:
+    ranges:
+      # 8 nodes with 4 GPUs each
+      system_gpu_count:
+        gte: 32
+        lte: 32
+    wildcards:
+      gpu:
+      - '*gb300*'
+    terms:
+      stage: post_merge
+      backend: pytorch
+  tests:
+  # kimi-k3.1-pro mxfp4 E2E breakdown: TEP32 MoE TP4 disaggregated generation server
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_kimi_k31_pro_mxfp4_e2e_breakdown_grace_blackwell-kimi_k31_pro_mxfp4_tep32_moetp4_gen_dflash2w8_breakdown] TIMEOUT (30)
 l0_gb300_multi_nodes_perf_sanity_node2_gpu8_mistral_large4_agentx:
 - condition:
     ranges:

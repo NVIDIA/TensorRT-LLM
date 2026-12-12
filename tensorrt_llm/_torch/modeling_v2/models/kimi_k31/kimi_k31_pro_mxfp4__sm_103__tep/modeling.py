@@ -139,6 +139,17 @@ from tensorrt_llm._torch.attention.backends.interface import (
 )
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import step_contract_enabled
+from tensorrt_llm._torch.modeling_v2.breakdown import (
+    ATTN,
+    COMM,
+    MHC,
+    MLP,
+    MOE,
+    forward_end,
+    forward_start,
+    layer_end,
+    probe,
+)
 from tensorrt_llm._torch.modeling_v2.catalog.attention.mla_rope_generation import (
     mla_rope_generation,
 )
@@ -4216,6 +4227,12 @@ class K31DecoderLayer(nn.Module):
             num_snapshots += 1
             valid_block_residual = block_residual[:num_snapshots]
             prefix_sum = None
+        # Breakdown segments of a layer, one per module (``modeling_v2/breakdown.py``): MHC (the attention-residual
+        # mix, its norm and the block snapshot; the mix kernel also adds a pending MoE output of the previous layer),
+        # ATTN (KDA or MLA + DSA; with its o_proj and that o_proj's all-reduce where no push chain defers them), MHC
+        # (the mix before the MLP; the push chain's o_proj and all-reduce run in its kernel) and MOE (router, routed
+        # and shared experts, and the fused tail with its collectives) or MLP, whose probe is the layer's end.
+        probe(MHC, self.layer_idx)
 
         if self.is_kda:
             # On a residual-add layer the mix below finishes the o_proj all-reduce.
@@ -4232,6 +4249,7 @@ class K31DecoderLayer(nn.Module):
                 hidden_states = self.self_attn(hidden_states, attn_metadata)
             finally:
                 mixer._k31_defer_oproj = False
+        probe(ATTN, self.layer_idx)
 
         if isinstance(hidden_states, _K31PendingOproj):
             pending = hidden_states
@@ -4278,10 +4296,12 @@ class K31DecoderLayer(nn.Module):
                 self.mlp_res_norm,
                 self.post_attention_layernorm,
             )
+        probe(MHC, self.layer_idx)
         if self.is_moe:
             if self._k31_pending_out:
                 pending = self.block_sparse_moe.forward_pending(hidden_states, prefix_sum)
                 if pending is not None:
+                    layer_end(MOE, self.layer_idx)
                     return pending, num_snapshots
             moe_out = self.block_sparse_moe(
                 hidden_states,
@@ -4291,13 +4311,16 @@ class K31DecoderLayer(nn.Module):
                 routed_out, shared_out = moe_out
                 if _k31_residual_add_fits(prefix_sum, routed_out, shared_out):
                     # prefix + (routed + shared) in one kernel, bitwise to the two adds.
-                    return k31_moe_residual_add(prefix_sum, routed_out, shared_out), num_snapshots
+                    out = k31_moe_residual_add(prefix_sum, routed_out, shared_out)
+                    layer_end(MOE, self.layer_idx)
+                    return out, num_snapshots
                 moe_out = routed_out + shared_out
             hidden_states = moe_out
         else:
             hidden_states = self.mlp.low_m_forward(hidden_states)
 
         prefix_sum = prefix_sum + hidden_states
+        layer_end(MOE if self.is_moe else MLP, self.layer_idx)
         return prefix_sum, num_snapshots
 
     @property
@@ -4357,12 +4380,18 @@ class K31DecoderLayer(nn.Module):
             num_snapshots += 1
             valid_block_residual = block_residual[:num_snapshots]
             prefix_sum = None
+        # The breakdown segments of ``forward``, and COMM for the all-gather and the reduce-scatter around the
+        # attention mixer and the dense MLP; the MoE block runs its own collectives (in MOE).
+        probe(MHC, self.layer_idx)
         full = sp.gather([hidden_states])[0][: sp.num_tokens]
+        probe(COMM, self.layer_idx)
         if self.is_kda:
             partial = self.linear_attn(full, attn_metadata, reduce_output=False)
         else:
             partial = self.self_attn(full, attn_metadata, reduce_output=False)
+        probe(ATTN, self.layer_idx)
         hidden_states = sp.reduce_scatter([partial])[0]
+        probe(COMM, self.layer_idx)
 
         if prefix_sum is None:
             prefix_sum = hidden_states
@@ -4382,24 +4411,35 @@ class K31DecoderLayer(nn.Module):
                 self.mlp_res_norm,
                 self.post_attention_layernorm,
             )
+        probe(MHC, self.layer_idx)
         if self.is_moe:
             routed_out, shared_out = self.block_sparse_moe.forward_seq_parallel(hidden_states, sp)
             if _k31_residual_add_fits(prefix_sum, routed_out, shared_out):
                 # prefix + (routed + shared) in one kernel, bitwise to the two adds.
-                return k31_moe_residual_add(prefix_sum, routed_out, shared_out), num_snapshots
+                out = k31_moe_residual_add(prefix_sum, routed_out, shared_out)
+                layer_end(MOE, self.layer_idx)
+                return out, num_snapshots
             hidden_states = routed_out + shared_out
+            last_segment = MOE
         elif self.mlp_tp_size == self.tp_size:
             full = sp.gather([hidden_states])[0]
+            probe(COMM, self.layer_idx)
             partial = self.mlp(full, reduce=False)
+            probe(MLP, self.layer_idx)
             hidden_states = sp.reduce_scatter([partial])[0]
+            last_segment = COMM
         else:
             # The dense MLP is sharded over a subgroup of the TP ranks (and replicated across subgroups), so its
             # partials do not sum over the whole TP group: run it on all rows and keep this rank's.
-            full = self.mlp(sp.gather([hidden_states])[0])
+            full = sp.gather([hidden_states])[0]
+            probe(COMM, self.layer_idx)
+            full = self.mlp(full)
             begin = sp.mapping.tp_rank * sp.rows
             hidden_states = full[begin : begin + sp.rows]
+            last_segment = MLP
 
         prefix_sum = prefix_sum + hidden_states
+        layer_end(last_segment, self.layer_idx)
         return prefix_sum, num_snapshots
 
     def skip_forward(
@@ -4541,6 +4581,7 @@ class K31TextModel(DecoderModel):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
         hidden_states = inputs_embeds
+        probe("embed")
 
         if self._use_seq_parallel(attn_metadata, hidden_states.shape[0]):
             return self._forward_seq_parallel(
@@ -4606,7 +4647,10 @@ class K31TextModel(DecoderModel):
             self.output_attn_res_norm,
             self.norm,
         )
-        return sp.gather([out])[0][: sp.num_tokens]
+        probe("final_norm")
+        out = sp.gather([out])[0][: sp.num_tokens]
+        probe(COMM)
+        return out
 
     def _forward_layers(
         self,
@@ -4676,6 +4720,7 @@ class K31TextModel(DecoderModel):
             self.output_attn_res_norm,
             self.norm,
         )
+        probe("final_norm")
         return hidden_states
 
 
@@ -4778,12 +4823,14 @@ class K31ForCausalLM(DecoderModelForCausalLM[K31TextModel, Any]):
         if attn_metadata.padded_num_tokens is not None:
             hidden_states = hidden_states[: attn_metadata.num_tokens]
         if self.spec_worker is None:
-            return self.logits_processor.forward(
+            logits = self.logits_processor.forward(
                 hidden_states,
                 self.lm_head,
                 attn_metadata,
                 return_context_logits,
             )
+            probe("lm_head")
+            return logits
         # The target logits, in the layout the worker's acceptance reads.
         logits = self.spec_worker.target_logits(
             hidden_states[spec_metadata.gather_ids],
@@ -4793,6 +4840,7 @@ class K31ForCausalLM(DecoderModelForCausalLM[K31TextModel, Any]):
             spec_metadata,
             self.draft_model,
         )
+        probe("lm_head")
         # A VLM wrapper that fuses its inputs into inputs_embeds passes the prompt tokens as orig_input_ids.
         spec_input_ids = input_ids if input_ids is not None else kwargs.get("orig_input_ids")
         spec_position_ids = position_ids
@@ -5354,6 +5402,12 @@ class DraftModelBase(nn.Module):
         missing = [k for k in self.WRAPPER_OWNED_WEIGHTS if k not in weights]
         if missing:
             raise ValueError(f"The DFlash2 drafter checkpoint is missing {missing}.")
+        self.build_owned_modules(weights)
+        self._load_backbone_weights(weights, torch.device("cuda"))
+
+    def build_owned_modules(self, weights: Dict) -> None:
+        """Build the modules the drafter holds beside its backbone from ``weights``: the DFlash2 convolutions and
+        candidate selector (not on a context-only drafter), ``fc`` and ``hidden_norm``."""
         if not self.context_kv_only:
             self._load_dflash2_weights(weights)
         fc = weights["fc.weight"]
@@ -5368,7 +5422,39 @@ class DraftModelBase(nn.Module):
             dtype=norm.dtype,
         )
         self.hidden_norm.weight.data.copy_(norm)
-        self._load_backbone_weights(weights, torch.device("cuda"))
+
+    def dummy_owned_weights(self, num_captured_layers: int, seed: int) -> Dict[str, torch.Tensor]:
+        """Dummy values for :meth:`build_owned_modules` (``load_format: DUMMY``): unit-gain matrices, a unit
+        ``hidden_norm``, and block convolutions whose base kernel passes each position through (1 at the first tap).
+        ``fc`` reads the hidden states of ``num_captured_layers`` target layers."""
+        hidden = self.config.hidden_size
+        taps = self._dflash2_conv_taps
+        generator = torch.Generator(device="cuda").manual_seed(seed)
+
+        def unit_gain(*shape: int) -> torch.Tensor:
+            bound = math.sqrt(3.0 / shape[-1])
+            values = torch.empty(shape, dtype=torch.bfloat16, device="cuda")
+            return values.uniform_(-bound, bound, generator=generator)
+
+        weights = {
+            "fc.weight": unit_gain(hidden, hidden * num_captured_layers),
+            "hidden_norm.weight": torch.ones(hidden, dtype=torch.bfloat16, device="cuda"),
+        }
+        if self.context_kv_only:
+            return weights
+        base_kernel = torch.zeros(2, taps, hidden, dtype=torch.bfloat16, device="cuda")
+        base_kernel[:, 0] = 1
+        projection_rows = 2 * taps * (hidden // self._dflash2_conv_group_size)
+        for layer_idx in range(len(self.model.layers)):
+            for name in ("attention_conv", "mlp_conv"):
+                prefix = f"layers.{layer_idx}.{name}."
+                weights[prefix + "base_kernel"] = base_kernel.clone()
+                weights[prefix + "kernel_projection.weight"] = unit_gain(projection_rows, hidden)
+        rank, vocab = self._dflash2_selector_rank, self.config.vocab_size
+        weights["candidate_selector.predecessor_codebook"] = unit_gain(vocab, rank)
+        weights["candidate_selector.successor_codebook"] = unit_gain(vocab, rank)
+        weights["candidate_selector.hidden_projection.weight"] = unit_gain(rank, hidden)
+        return weights
 
     def _load_backbone_weights(self, weights: Dict, device: torch.device) -> None:
         """This rank's shards of the backbone tensors (``K31Linear.load_shard``, the engine ``Linear``'s even split;
@@ -7189,6 +7275,10 @@ class K31DFlashWorker(
         accepted_tokens, num_accepted_tokens = self.sample_and_accept_draft_tokens(
             logits, attn_metadata, spec_metadata
         )
+        # Breakdown segments of the worker (``modeling_v2/breakdown.py``): ``accept`` (the target tokens and the
+        # verification), ``draft_inputs`` (the accepted state, the drafter's context and its inputs) and
+        # ``drafter`` (the drafter forward and the draft tokens); ``K31ForCausalLM.forward`` ends the rest.
+        probe("accept")
         if not ctx_early and num_contexts == 0:
             self._k31_context_begin(draft_model, attn_metadata, spec_metadata, input_ids.shape[0])
 
@@ -7265,6 +7355,7 @@ class K31DFlashWorker(
         )
         # The drafter inputs join a side-stream context projection; never left pending past here.
         self._k31_context_join()
+        probe("draft_inputs")
 
         vocab_size = None
         gen_draft_tokens = None
@@ -7411,6 +7502,7 @@ class K31DFlashWorker(
             # Warmup and attention-DP padding rows of a context-KV-only drafter
             # get the same zero placeholder as context requests.
             gen_draft_tokens = torch.zeros((num_gens, K), dtype=torch.int32, device="cuda")
+        probe("drafter")
 
         # Context requests are not drafted by the block worker (zero placeholder
         # token); fill their draft-prob slot rows with a one-hot placeholder so
@@ -8745,6 +8837,23 @@ class K31VLWrapper(PreTrainedModel):
         mapper applies."""
         target_weights.load(self, weights)
 
+    def initialize_dummy_state(self, *, low: float, high: float, seed: int) -> None:
+        """``load_format: DUMMY``, after the engine's generic fill: every weight gets a random value of a trained
+        checkpoint's scale (``weights.fill_dummy_values``; ``low`` / ``high`` do not apply), the DFlash2 drafter builds
+        its own modules from dummy values, and the text model builds what the checkpoint loader builds once the values
+        are in (``weights.finalize_text_model``). No vision tower is built: the model serves text only."""
+        del low, high
+        target_weights.fill_dummy_values(self, seed)
+        draft = self.llm.draft_model
+        if draft is not None:
+            layer_ids = getattr(self.llm.spec_config, "target_layer_ids", None)
+            if not layer_ids:
+                raise ValueError(
+                    "Kimi K3.1 dummy weights: the DFlash2 drafter's fc width needs spec_config.target_layer_ids"
+                )
+            draft.build_owned_modules(draft.dummy_owned_weights(len(layer_ids), seed))
+        target_weights.finalize_text_model(self.llm)
+
     @torch.inference_mode()
     def forward(
         self,
@@ -8924,6 +9033,26 @@ class DecodeTarget:
         )
 
 
+def _breakdown_layer_kinds(llm: Any) -> Dict[int, str]:
+    """``breakdown_layer_kinds`` of the text model ``llm``: as ``_forward_layers`` decides it, a layer taps the
+    drafter's hidden state of its predecessor when that is a DFlash2 ``target_layer_ids`` layer."""
+    layers = llm.model.layers
+    targets = set()
+    if llm.draft_model is not None:
+        targets = set(getattr(llm.spec_config, "target_layer_ids", None) or ())
+    taps = {
+        layer.layer_idx
+        for previous, layer in zip(layers, layers[1:])
+        if previous.layer_idx in targets
+    }
+    return {
+        layer.layer_idx: ("kda" if layer.is_kda else "mla")
+        + ("_moe" if layer.is_moe else "_dense")
+        + ("_tap" if layer.layer_idx in taps else "")
+        for layer in layers
+    }
+
+
 class ModelingV2KimiK31ProMxfp4Sm103Tep(KimiK31ForConditionalGeneration):
     """Kimi K3.1 Pro MXFP4, sm_103, attention TP perf layouts (TEP8, TEP16 MoE TP4 x EP4, TEP32 MoE TP4 x EP8)."""
 
@@ -8934,6 +9063,13 @@ class ModelingV2KimiK31ProMxfp4Sm103Tep(KimiK31ForConditionalGeneration):
         super().__init__(model_config, *args, **kwargs)
         self._prefill = PrefillTarget(self)
         self._decode = DecodeTarget(self)
+
+    def breakdown_layer_kinds(self) -> Dict[int, str]:
+        """The kind of each decoder layer, which groups the layers of one structure in a forward breakdown
+        (``modeling_v2/breakdown.py``): its mixer (``kda`` or ``mla``), its MLP (``moe`` or ``dense``), and ``_tap``
+        where the layer taps the DFlash2 drafter's hidden state of the layer before it (a ``target_layer_ids``
+        layer), which unfuses its first attention-residual mix."""
+        return _breakdown_layer_kinds(self.llm)
 
     def forward(
         self,
@@ -8946,7 +9082,8 @@ class ModelingV2KimiK31ProMxfp4Sm103Tep(KimiK31ForConditionalGeneration):
         **kwargs,
     ) -> torch.Tensor:
         target = self._prefill if attn_metadata.num_contexts > 0 else self._decode
-        return run_on_large_datastack_chunk(
+        forward_start(attn_metadata, input_ids)
+        outputs = run_on_large_datastack_chunk(
             target.forward,
             attn_metadata,
             input_ids,
@@ -8956,3 +9093,5 @@ class ModelingV2KimiK31ProMxfp4Sm103Tep(KimiK31ForConditionalGeneration):
             multimodal_params,
             **kwargs,
         )
+        forward_end()
+        return outputs
