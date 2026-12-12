@@ -10,7 +10,7 @@ Allocates multiple independent FP32 accumulator slices in Blackwell/Rubin Tensor
 ### Item 1: `split_acc` (2 Independent TMEM Accumulators for Pre-GEMV RMSNorm / Dual-Source / Exact Split-2)
 
 - **Eligibility Condition**: Blackwell/Rubin `tcgen05` decode GEMV targets with raw+normed dual-source inputs (`[RMSNorm(latent) | act]`, `latent_moe` & `!sm120` & `has_decode`) or split-2 even/odd K-accumulation ordering.
-- **Eligible (Architecture / Config Conditions)**: **2/13** Models (**13/49** Targets — Latent MoE decode targets `kimi_k31` [7], `kimi_k3_vl` [6 decode targets])
+- **Eligible (Architecture / Config Conditions)**: **2/13** Models (**13/49** Targets) — Latent MoE decode targets (`kimi_k31` [7], `kimi_k3_vl` [6 decode targets])
 - **Adopted (Actually Used)**: **1/13** Models (**3/49** Targets) — **50.0%** of eligible models / **23.1%** of eligible targets (`kimi_k3_vl` `sm_100` x2 + `sm_107__helix16`)
 
 ### Item 2: `nacc` (Multi-Accumulator `j % nacc` Chains Breaking Serial `M128xN8` MMA Dependency)
