@@ -49,6 +49,8 @@ from tensorrt_llm.executor.rpc import RPCError
 from tensorrt_llm.executor.utils import (CONTEXT_LENGTH_EXCEEDED_CODE,
                                          is_context_length_exceeded_message)
 from tensorrt_llm.inputs import prompt_inputs
+from tensorrt_llm.inputs.chat_template_guard import \
+    unreferenced_chat_template_kwargs
 from tensorrt_llm.inputs.data import TokensPrompt
 from tensorrt_llm.inputs.media_io import (BaseMediaIO,
                                           log_allowed_local_media_path)
@@ -58,7 +60,8 @@ from tensorrt_llm.inputs.prefix_token_cache import tokenization_routing_key
 from tensorrt_llm.inputs.prompt_embeds import prebuild_prompt_embeds
 from tensorrt_llm.inputs.registry import (BaseMultimodalInputProcessor,
                                           DefaultInputProcessor)
-from tensorrt_llm.inputs.utils import ConversationMessage
+from tensorrt_llm.inputs.utils import (ConversationMessage,
+                                       rendered_hf_chat_template_source)
 from tensorrt_llm.llmapi import DisaggregatedParams as LlmDisaggregatedParams
 from tensorrt_llm.llmapi import MultimodalEncoder, SchedulingParams, tracing
 from tensorrt_llm.llmapi.async_llm import AsyncLLM
@@ -170,9 +173,9 @@ from tensorrt_llm.serve.render import (HarmonyConversionError, RenderResources,
                                        splice_chat_prompt_embeds)
 from tensorrt_llm.serve.reranker import (Qwen3RerankInputBuilder,
                                          rerank_probability)
-from tensorrt_llm.serve.responses_utils import (ClosingStreamingResponse,
-                                                ConversationHistoryStore,
-                                                ResponsesStreamingProcessor)
+from tensorrt_llm.serve.responses_utils import (
+    ClosingStreamingResponse, ConversationHistoryStore,
+    ResponsesStreamingProcessor, _get_chat_completion_function_tools)
 from tensorrt_llm.serve.responses_utils import \
     create_response as responses_api_create_response
 from tensorrt_llm.serve.responses_utils import (guard_responses_stream,
@@ -4298,8 +4301,38 @@ class OpenAIServer(_VideoRoutesMixin):
                         "the model may still emit several tool calls in one "
                         "turn.",
                         key="responses_parallel_tool_calls_unenforced")
-            if not self.use_harmony and request.tool_choice not in ("auto",
-                                                                    "none"):
+            # "required" is enforced where the model's template renders it
+            # from the kwargs its serving extension derives; elsewhere the
+            # value is accepted and said once per process.
+            explicit_kwargs = getattr(request, "chat_template_kwargs", None)
+            effective_template_tool_choice = (explicit_kwargs.get(
+                "tool_choice", request.tool_choice) if isinstance(
+                    explicit_kwargs, dict) else request.tool_choice)
+            template_enforces_required = False
+            if (request.tool_choice == "required" and bool(request.tools)
+                    and effective_template_tool_choice == "required"):
+                render_resources = RenderResources.from_server(self)
+                if render_resources.extension.required_tool_choice_mode(
+                ) == "template":
+                    flat_tool_dicts = [
+                        render_resources.extension.serialize_tool(tool) for tool
+                        in _get_chat_completion_function_tools(request.tools)
+                    ]
+                    if flat_tool_dicts:
+                        template_source = rendered_hf_chat_template_source(
+                            tokenizer=self.tokenizer,
+                            processor=self.processor,
+                            chat_template=self.chat_template,
+                            tools=flat_tool_dicts,
+                            model_type=render_resources.model_type,
+                        )
+                        template_enforces_required = (
+                            isinstance(template_source, str)
+                            and not unreferenced_chat_template_kwargs(
+                                template_source, ("tool_choice", )))
+            if (not self.use_harmony
+                    and request.tool_choice not in ("auto", "none")
+                    and not template_enforces_required):
                 logger.warning_once(
                     "Responses API: 'tool_choice' values other than 'auto' "
                     "and 'none' are accepted but not enforced on this model "

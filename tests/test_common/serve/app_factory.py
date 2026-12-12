@@ -198,13 +198,28 @@ class ServeTestEnv:
         """
         model_dir = self.tmp_dir / f"model-{model_type}"
         model_dir.mkdir(parents=True, exist_ok=True)
-        architectures = {
-            "beam": ["BeamForCausalLM"],
-            "llama": ["LlamaForCausalLM"],
-            "gpt_oss": ["GptOssForCausalLM"],
-            "qwen2_vl": ["Qwen2VLForConditionalGeneration"],
-        }[model_type]
-        config = {"model_type": model_type, "architectures": architectures}
+        configs = {
+            "beam": {"model_type": "beam", "architectures": ["BeamForCausalLM"]},
+            "llama": {"model_type": "llama", "architectures": ["LlamaForCausalLM"]},
+            "gpt_oss": {"model_type": "gpt_oss", "architectures": ["GptOssForCausalLM"]},
+            "qwen2_vl": {
+                "model_type": "qwen2_vl",
+                "architectures": ["Qwen2VLForConditionalGeneration"],
+            },
+            # The composite checkpoint shape: a bare kimi_k3 config loads as its
+            # kimi_linear text config and resolves to that model type instead.
+            "kimi_k3": {
+                "model_type": "kimi_k3",
+                "architectures": ["KimiK3ForConditionalGeneration"],
+                "text_config": {
+                    "model_type": "kimi_linear",
+                    "architectures": ["KimiLinearForCausalLM"],
+                    "vocab_size": 163840,
+                },
+                "vision_config": {"model_type": "moonvit"},
+            },
+        }
+        config = dict(configs[model_type])
         if hidden_size is not None:
             config["hidden_size"] = hidden_size
         (model_dir / "config.json").write_text(json.dumps(config))
