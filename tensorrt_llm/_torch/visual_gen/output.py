@@ -47,6 +47,10 @@ class PipelineOutput:
         video: Generated video as ``torch.Tensor`` shape ``(B, T, H, W, C)``,
             dtype ``uint8``. Populated by Wan and LTX-2. The leading batch
             dim is always present, even for single-prompt requests (size 1).
+            Latent output is model-specific: H3 emits float32 packed
+            (B, rows, C*p) video and (B, rows, C) audio, excluding
+            conditioning rows, with both rate fields unset; LTX-2 video
+            latents use (B, C, F, H, W). These are not decoded pixels.
         audio: Generated audio as ``torch.Tensor`` shape
             ``(B, channels, T_audio)``, dtype ``float32``. Populated by LTX-2.
             The leading batch dim is always present, even for single-prompt

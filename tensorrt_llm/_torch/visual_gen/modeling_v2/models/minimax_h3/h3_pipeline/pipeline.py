@@ -114,7 +114,7 @@ class MiniMaxH3Pipeline(H3PipelineBase):
                 validator=validate_reference_order,
                 description="Ordered image:N/video:N/audio:N references (zero-based); "
                 "defaults to images, videos, then audio, preserving each slot's order.",
-            )
+            ),
         }
 
     def _init_transformer(self) -> None:

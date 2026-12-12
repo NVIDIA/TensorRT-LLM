@@ -21,7 +21,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from io import BytesIO
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
 import numpy as np
 import torch
@@ -279,9 +279,11 @@ class H3PipelineBase(BasePipeline):
     def extra_param_specs(self) -> dict[str, ExtraParamSchema]:
         return {
             "output_type": ExtraParamSchema(
-                type="str",
+                type="Literal['pt', 'latent']",
                 default="pt",
-                description="Return decoded media (pt) or final denoising tensors (latent).",
+                description="Return decoded media (pt) or float32 final denoising tensors "
+                "(latent): video [B, rows, C*p] and audio [B, rows, C], without "
+                "conditioning rows or frame/audio rates.",
                 tensor_output_values=("latent",),
             ),
         }
@@ -846,7 +848,7 @@ class H3PipelineBase(BasePipeline):
         keyframes: Optional[list[Image.Image]] = None,
         keyframe_anchors: Optional[tuple[str, ...]] = None,
         references: Optional[list] = None,
-        output_type: str = "pt",
+        output_type: Literal["pt", "latent"] = "pt",
     ) -> PipelineOutput:
         manager = getattr(self, "_sleep_manager", None)
         with manager.generation() if manager is not None else nullcontext():
@@ -877,10 +879,12 @@ class H3PipelineBase(BasePipeline):
         keyframes: Optional[list[Image.Image]] = None,
         keyframe_anchors: Optional[tuple[str, ...]] = None,
         references: Optional[list] = None,
-        output_type: str = "pt",
+        output_type: Literal["pt", "latent"] = "pt",
     ) -> PipelineOutput:
         if output_type not in ("pt", "latent"):
-            raise ValueError("MiniMax-H3 output_type must be 'pt' or 'latent'.")
+            raise ValueError(
+                f"MiniMax-H3 output_type must be 'pt' or 'latent', got {output_type!r}."
+            )
         pipeline_start = time.time()
         timer = CudaPhaseTimer()
         timer.mark_pre_start()

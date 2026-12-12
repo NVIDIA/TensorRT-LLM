@@ -99,6 +99,12 @@ def score_latent_files(candidate: Path, reference: Path) -> dict[str, float]:
 
 
 class LatentRMSEEvaluator:
+    """Compare candidate latent artifacts with references indexed by prompt ID.
+
+    Args:
+        references: Prompt IDs mapped to safetensors files produced by save_latents.
+    """
+
     def __init__(self, references: dict[str, Path]) -> None:
         self.references = references
 

@@ -33,7 +33,7 @@ def test_reference_paths_resolve_relative_to_yaml(tmp_path, monkeypatch):
     [
         ({"reference_dir": []}, ["fox"], "reference_dir must be a non-empty"),
         ({"reference_dir": "missing"}, ["fox"], "reference_dir is not an existing"),
-        ({"reference_dir": "."}, ["fox"], "Missing videos"),
+        ({"reference_dir": "."}, ["fox"], "Missing artifacts"),
         ({"reference_dir": "."}, ["fox", "fox"], "Prompt IDs must be unique"),
         ({"reference_dir": ".", "unknown": 1}, ["fox"], "Unknown LPIPS options"),
     ],
@@ -41,7 +41,7 @@ def test_reference_paths_resolve_relative_to_yaml(tmp_path, monkeypatch):
 def test_invalid_reference_config_fails_before_loading_model(
     tmp_path, config, ids, message, monkeypatch
 ):
-    if message != "Missing videos":
+    if message != "Missing artifacts":
         (tmp_path / "0000.mp4").touch()
         (tmp_path / "0001.mp4").touch()
 
@@ -423,7 +423,7 @@ def test_missing_existing_videos_fail_before_loading_models(tmp_path, monkeypatc
         obj={"model": "unused-model"},
     )
     assert result.exit_code == 2, result.output
-    assert "generated_dir" in result.output or "Missing videos" in result.output
+    assert "generated_dir" in result.output or "Missing artifacts" in result.output
 
 
 @pytest.mark.parametrize("existing", [False, True])
@@ -485,7 +485,7 @@ def test_generation_cannot_overwrite_references(tmp_path, monkeypatch, alias):
 
     monkeypatch.setattr(evaluators, "LPIPSVideoEvaluator", fail)
     ids = ["first", "second"] if alias == "cross_index" else ["first"]
-    with pytest.raises(click.BadParameter, match="would overwrite a reference video"):
+    with pytest.raises(click.BadParameter, match="would overwrite a reference artifact"):
         evaluators.build_video_evaluator(
             "lpips", {"reference_dir": "reference"}, tmp_path, ids, output_paths=[target]
         )
@@ -905,6 +905,8 @@ def test_cli_generates_latents_for_rmse(tmp_path, monkeypatch):
     prompts.write_text("A fox")
     options = tmp_path / "rmse.yaml"
     options.write_text("reference_dir: baseline\n")
+    target = tmp_path / "target.yaml"
+    target.write_text("generation_params:\n  height: 32\n  width: 64\n")
     params = VisualGenParams(height=32, width=64, num_frames=124, frame_rate=24)
     closed = []
 
@@ -918,6 +920,8 @@ def test_cli_generates_latents_for_rmse(tmp_path, monkeypatch):
     result = CliRunner().invoke(
         cli.VideoGenerationEval.command,
         [
+            "--config",
+            str(target),
             "--evaluator",
             "rmse",
             "--prompts",
@@ -955,32 +959,42 @@ def test_cli_generates_latents_for_rmse(tmp_path, monkeypatch):
     )
 
 
-@pytest.mark.parametrize("evaluator", ["lpips", "rmse"])
-@pytest.mark.parametrize("retain", [False, True])
+@pytest.mark.parametrize(
+    "evaluator,retain", [("lpips", True), ("psnr", False), ("ssim", False), ("rmse", False)]
+)
 def test_reference_generation_two_passes(tmp_path, monkeypatch, evaluator, retain):
     from pathlib import Path
 
     import torch
 
+    from tensorrt_llm.evaluate.visual_gen import generators
     from tensorrt_llm.visual_gen import VisualGenParams
 
     prompts = tmp_path / "prompts.txt"
     prompts.write_text("A fox\nA beach\n")
     reference = tmp_path / "reference.yaml"
-    reference.write_text("model: baseline-model\ngeneration_params:\n  seed: 42\n")
+    reference.write_text(
+        "model: baseline-model\ngeneration_params:\n  seed: 17\n  height: 32\n  width: 64\n"
+    )
+    target = tmp_path / "target.yaml"
+    target.write_text("generation_params:\n  seed: 29\n  height: 32\n  width: 64\n")
     events = []
 
-    def build(model, config):
+    def backend(model, args):
         if model == "target-model":
             assert events[-1] == ("close", "baseline-model")
         events.append(("build", model))
-        value = 0.0 if model == "baseline-model" else 1.0
 
         def generate(inputs, params):
-            assert params.seed == 42
+            assert params.seed == (17 if model == "baseline-model" else 29)
+            assert (params.height, params.width) == (32, 64)
             if evaluator == "rmse":
                 assert params.extra_params["output_type"] == "latent"
-            events.append(("generate", model, inputs[0]))
+            prompt = inputs[0]
+            events.append(("generate", model, prompt))
+            value = {"A fox": 0.0, "A beach": 10.0}[prompt]
+            if model == "target-model":
+                value += {"A fox": 1.0, "A beach": 3.0}[prompt]
             return [
                 SimpleNamespace(
                     error=None,
@@ -991,19 +1005,34 @@ def test_reference_generation_two_passes(tmp_path, monkeypatch, evaluator, retai
             ]
 
         return SimpleNamespace(
-            generate=generate, close=lambda: events.append(("close", model))
-        ), VisualGenParams(height=32, width=64, num_frames=124, frame_rate=24)
+            generate=generate,
+            close=lambda: events.append(("close", model)),
+            default_params=VisualGenParams(num_frames=124, frame_rate=24),
+        )
 
-    monkeypatch.setattr(cli, "build_visual_generator", build)
+    monkeypatch.setattr(generators, "VisualGenGeneratorBackend", backend)
+
+    def decoded_metric(refs, name):
+        assert list(refs) == ["0", "1"]
+
+        def evaluate(prompt_id, prompt, path):
+            assert refs[prompt_id].suffix == ".mp4" and refs[prompt_id].is_file()
+            assert path.is_file()
+            return {name: 0.25}
+
+        return SimpleNamespace(evaluate=evaluate, close=lambda: None)
+
     if evaluator == "lpips":
         monkeypatch.setattr(
             evaluators,
             "LPIPSVideoEvaluator",
-            lambda refs, net, device: SimpleNamespace(
-                evaluate=lambda *args: {"lpips": 0.25}, close=lambda: None
-            ),
+            lambda refs, net, device: decoded_metric(refs, "lpips"),
         )
+    elif evaluator in ("psnr", "ssim"):
+        monkeypatch.setattr(evaluators, "PixelVideoEvaluator", decoded_metric)
     args = [
+        "--config",
+        str(target),
         "--reference-config",
         str(reference),
         "--prompts",
@@ -1014,27 +1043,41 @@ def test_reference_generation_two_passes(tmp_path, monkeypatch, evaluator, retai
         str(tmp_path / "reports"),
     ]
     if retain:
-        args += ["--media-dir", str(tmp_path / "media")]
+        args += ["--artifacts-dir", str(tmp_path / "media")]
     result = CliRunner().invoke(
         cli.VideoGenerationEval.command, args, obj={"model": "target-model"}
     )
     assert result.exit_code == 0, result.output
     payload = json.loads((tmp_path / "reports/results.json").read_text())
     assert payload["reference_model"] == "baseline-model"
-    assert payload["reference_generation_params"]["seed"] == 42
+    assert payload["reference_generation_params"]["seed"] == 17
+    assert payload["generation_params"]["seed"] == 29
     assert payload["artifacts_retained"] == retain
     assert Path(payload["artifacts_dir"]).exists() == retain
-    assert len([event for event in events if event[0] == "generate"]) == 4
+    assert [event for event in events if event[0] == "generate"] == [
+        ("generate", "baseline-model", "A fox"),
+        ("generate", "baseline-model", "A beach"),
+        ("generate", "target-model", "A fox"),
+        ("generate", "target-model", "A beach"),
+    ]
     assert events[-1] == ("close", "target-model")
     if evaluator == "rmse":
-        assert payload["aggregate_scores"] == {"video_latent_rmse": 1.0, "audio_latent_rmse": 1.0}
+        assert [row["scores"] for row in payload["results"]] == [
+            {"video_latent_rmse": 1.0, "audio_latent_rmse": 1.0},
+            {"video_latent_rmse": 3.0, "audio_latent_rmse": 3.0},
+        ]
+        assert payload["aggregate_scores"] == {"video_latent_rmse": 2.0, "audio_latent_rmse": 2.0}
+    else:
+        assert payload["aggregate_scores"] == {evaluator: 0.25}
     for row in payload["results"]:
         assert Path(row["reference_path"]).exists() == retain
         assert Path(row["latent_path" if evaluator == "rmse" else "video_path"]).exists() == retain
 
 
-@pytest.mark.parametrize("failure", ["reference", "target", "score"])
-def test_reference_generation_cleans_up_on_failure(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize(
+    "failure,retain", [("reference", False), ("target", False), ("score", True)]
+)
+def test_reference_generation_cleans_up_on_failure(tmp_path, monkeypatch, failure, retain):
     from pathlib import Path
 
     from tensorrt_llm.visual_gen import VisualGenParams
@@ -1090,15 +1133,21 @@ def test_reference_generation_cleans_up_on_failure(tmp_path, monkeypatch, failur
             str(prompts),
             "--output-dir",
             str(tmp_path / "out"),
-        ],
+        ]
+        + (["--artifacts-dir", str(tmp_path / "retained")] if retain else []),
         obj={"model": "model"},
     )
-    assert result.exit_code != 0
-    assert "prompt index 0" in result.output.lower()
+    assert result.exit_code == 1
+    assert (
+        "Reference prompt index 0" if failure == "reference" else "Prompt index 0"
+    ) in result.output
     assert "reference" in closed
-    if failure != "reference":
-        assert closed == ["reference", "target", "metric"]
-    assert artifacts and not any(path.exists() for path in artifacts)
+    assert closed == (
+        ["reference", "metric"] if failure == "reference" else ["reference", "target", "metric"]
+    )
+    assert artifacts and all(path.exists() == retain for path in artifacts)
+    if retain:
+        assert str(artifacts[0]) in result.output
 
 
 @pytest.mark.parametrize("key", ["reference_dir", "generated_dir"])
@@ -1126,20 +1175,21 @@ def test_reference_generation_rejects_conflicting_directories(tmp_path, monkeypa
         ],
         obj={"model": "model"},
     )
-    assert result.exit_code != 0
+    assert result.exit_code == 2
     assert "cannot be combined" in result.output
 
 
 @pytest.mark.parametrize(
-    "evaluator,options",
+    "evaluator,options,message",
     [
-        ("lpips", "net: invalid"),
-        ("lpips", "device: ''"),
-        ("rmse", "net: alex"),
-        ("rmse", "unknown: true"),
+        ("lpips", "net: invalid", "net must be alex, vgg, or squeeze"),
+        ("lpips", "device: ''", "device must be a non-empty torch device string"),
+        ("rmse", "net: alex", "Unknown RMSE options: ['net']"),
     ],
 )
-def test_reference_options_validated_before_generation(tmp_path, monkeypatch, evaluator, options):
+def test_reference_options_validated_before_generation(
+    tmp_path, monkeypatch, evaluator, options, message
+):
     reference = tmp_path / "reference.yaml"
     reference.write_text("{}")
     metric_options = tmp_path / "options.yaml"
@@ -1166,7 +1216,7 @@ def test_reference_options_validated_before_generation(tmp_path, monkeypatch, ev
         obj={"model": "model"},
     )
     assert result.exit_code == 2
-    assert "Invalid value" in result.output
+    assert message in result.output
 
 
 def test_latent_rmse_promotes_before_squaring(tmp_path):
@@ -1257,7 +1307,7 @@ def test_reference_generation_rejects_external_workers_before_loading(
             str(prompts),
             "--output-dir",
             str(tmp_path / "reports"),
-            "--media-dir",
+            "--artifacts-dir",
             str(tmp_path / "media"),
         ],
         obj={"model": "MiniMax-H3"},
@@ -1317,3 +1367,168 @@ def test_save_latents_records_generation_metadata(tmp_path):
     save_latents(SimpleNamespace(video=torch.ones(2), audio=None), path, params)
     with safe_open(str(path), framework="pt") as file:
         assert file.metadata() == {**_LATENT_METADATA, "fps": str(params.frame_rate)}
+
+
+@pytest.mark.parametrize(
+    "side,dimensions",
+    [
+        ("target", {}),
+        ("target", {"height": 32}),
+        ("reference", {"width": 64}),
+        ("reference", {"height": None, "width": None}),
+        ("target", {"height": 0, "width": 64}),
+        ("reference", {"height": 32, "width": -1}),
+    ],
+)
+def test_rmse_requires_dimensions_before_either_generation(tmp_path, monkeypatch, side, dimensions):
+    prompts = tmp_path / "prompts.txt"
+    prompts.write_text("A fox")
+    configs = {}
+    for name in ("target", "reference"):
+        config = tmp_path / f"{name}.yaml"
+        config.write_text(
+            json.dumps(
+                {"generation_params": dimensions if name == side else {"height": 32, "width": 64}}
+            )
+        )
+        configs[name] = config
+    monkeypatch.setattr(
+        cli,
+        "build_visual_generator",
+        lambda *args: pytest.fail("must validate before loading models"),
+    )
+    result = CliRunner().invoke(
+        cli.VideoGenerationEval.command,
+        [
+            "--config",
+            str(configs["target"]),
+            "--reference-config",
+            str(configs["reference"]),
+            "--evaluator",
+            "rmse",
+            "--prompts",
+            str(prompts),
+            "--output-dir",
+            str(tmp_path / "reports"),
+        ],
+        obj={"model": "MiniMax-H3"},
+    )
+    assert result.exit_code == 2, result.output
+    assert (
+        "RMSE generation requires an explicit positive integer generation_params." in result.output
+    )
+    option = "--config" if side == "target" else "--reference-config"
+    assert f"Invalid value for {option}:" in result.output
+
+
+@pytest.mark.parametrize("side", ["target", "reference"])
+def test_reference_generation_validates_both_configs_before_loading(tmp_path, monkeypatch, side):
+    prompts = tmp_path / "prompts.txt"
+    prompts.write_text("A fox")
+    paths = {}
+    for name in ("target", "reference"):
+        paths[name] = tmp_path / f"{name}.yaml"
+        paths[name].write_text("generation_params: {seeed: 1}" if name == side else "{}")
+    monkeypatch.setattr(cli, "build_visual_generator", lambda *args: pytest.fail("loaded model"))
+    result = CliRunner().invoke(
+        cli.VideoGenerationEval.command,
+        [
+            "--config",
+            str(paths["target"]),
+            "--reference-config",
+            str(paths["reference"]),
+            "--prompts",
+            str(prompts),
+            "--output-dir",
+            str(tmp_path / "out"),
+        ],
+        obj={"model": "model"},
+    )
+    assert result.exit_code == 2
+    assert "Unknown VisualGenParams fields: ['seeed']" in result.output
+    option = "--config" if side == "target" else "--reference-config"
+    assert f"Invalid value for {option}:" in result.output
+
+
+def test_reference_metric_load_failure_precedes_generation(tmp_path, monkeypatch):
+    prompts = tmp_path / "prompts.txt"
+    prompts.write_text("A fox")
+    reference = tmp_path / "reference.yaml"
+    reference.write_text("{}")
+
+    def fail_metric(*args):
+        raise ModuleNotFoundError("lpips missing")
+
+    monkeypatch.setattr(evaluators, "LPIPSVideoEvaluator", fail_metric)
+    monkeypatch.setattr(cli, "build_visual_generator", lambda *args: pytest.fail("loaded model"))
+    result = CliRunner().invoke(
+        cli.VideoGenerationEval.command,
+        [
+            "--reference-config",
+            str(reference),
+            "--prompts",
+            str(prompts),
+            "--output-dir",
+            str(tmp_path / "out"),
+        ],
+        obj={"model": "model"},
+    )
+    assert isinstance(result.exception, ModuleNotFoundError)
+    assert str(result.exception) == "lpips missing"
+
+
+def test_reference_empty_model_falls_back_to_root(tmp_path, monkeypatch):
+    from tensorrt_llm.visual_gen import VisualGenParams
+
+    prompts = tmp_path / "prompts.txt"
+    prompts.write_text("A fox")
+    reference = tmp_path / "reference.yaml"
+    reference.write_text("model: null")
+    models = []
+
+    def build(model, config):
+        models.append(model)
+        return SimpleNamespace(
+            generate=lambda **kwargs: [
+                SimpleNamespace(
+                    error=None, video=True, save=lambda path: path.write_bytes(b"media")
+                )
+            ],
+            close=lambda: None,
+        ), VisualGenParams()
+
+    monkeypatch.setattr(cli, "build_visual_generator", build)
+    monkeypatch.setattr(
+        cli,
+        "build_video_evaluator",
+        lambda *args, **kwargs: SimpleNamespace(
+            evaluate=lambda *args: {"lpips": 0.0},
+            close=lambda: None,
+        ),
+    )
+    result = CliRunner().invoke(
+        cli.VideoGenerationEval.command,
+        [
+            "--reference-config",
+            str(reference),
+            "--prompts",
+            str(prompts),
+            "--output-dir",
+            str(tmp_path / "out"),
+        ],
+        obj={"model": "root-model"},
+    )
+    assert result.exit_code == 0, result.output
+    assert models == ["root-model", "root-model"]
+
+
+def test_video_eval_requires_reference_source(tmp_path):
+    prompts = tmp_path / "prompts.txt"
+    prompts.write_text("A fox")
+    result = CliRunner().invoke(
+        cli.VideoGenerationEval.command,
+        ["--prompts", str(prompts), "--output-dir", str(tmp_path / "out")],
+        obj={"model": "model"},
+    )
+    assert result.exit_code == 2
+    assert "Specify --evaluator-options or --reference-config." in result.output

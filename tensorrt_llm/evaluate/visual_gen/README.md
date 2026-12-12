@@ -103,7 +103,13 @@ quote dimension names containing spaces on the command line.
 
 ### Generate references and targets
 
-LPIPS and RMSE compare a target against a reference. To generate both in one
+The target checkpoint always comes from root `--model`; a `model` field in
+the target `--config` does not select a different checkpoint. Only
+`--reference-config` can override the reference checkpoint with `model`,
+otherwise it uses root `--model`.
+
+
+LPIPS, PSNR, SSIM, and latent RMSE compare a target against a reference. To generate both in one
 command, supply the following inputs:
 
 | Input | CLI option | Purpose |
@@ -115,7 +121,7 @@ command, supply the following inputs:
 | Prompt list | `--prompts` | The same ordered prompts are used for both generations. |
 | Report directory | `--output-dir` | Destination for JSON reports. |
 
-Choose the metric with `--evaluator lpips` or `--evaluator rmse`. With these
+Choose the metric with `--evaluator lpips`, `psnr`, `ssim`, or `rmse`. With these
 inputs, the toolkit handles reference generation, target generation, artifact
 pairing, scoring, aggregation, and report writing. No separate baseline-generation
 script or manually populated reference directory is needed. Both models run in
@@ -123,7 +129,7 @@ the current TRTLLM installation; the reference YAML does not select a different
 TRTLLM version. Generation settings are independent, so the target config does
 not inherit settings from the reference config.
 
-For either LPIPS or RMSE, pass `--reference-config baseline.yaml` to generate the
+For any video evaluator, pass `--reference-config baseline.yaml` to generate the
 baseline as part of evaluation. This YAML uses the same VisualGen arguments and
 `generation_params` structure as the target `--config`, with an optional `model`
 field (defaults to the root `--model`). Specify the same prompts, seed, dimensions,
@@ -171,10 +177,10 @@ trtllm-eval --model /path/to/MiniMax-H3 video_generation_eval \
   --evaluator-options lpips.yaml \
   --prompts prompts.json \
   --output-dir results/lpips \
-  --media-dir comparisons
+  --artifacts-dir comparisons
 ```
 
-For RMSE, there are currently no additional scoring options in this mode.
+For PSNR, SSIM, and RMSE, there are currently no additional scoring options in this mode.
 Omit `--evaluator-options`, or pass an `rmse.yaml` containing an empty mapping:
 
 ```yaml
@@ -190,13 +196,13 @@ trtllm-eval --model /path/to/MiniMax-H3 video_generation_eval \
   --evaluator-options rmse.yaml \
   --prompts prompts.json \
   --output-dir results/rmse \
-  --media-dir comparisons
+  --artifacts-dir comparisons
 ```
 
 Keep `--config` after `video_generation_eval`: it is a subcommand option.
-Each invocation scores one metric; run the respective command for LPIPS or RMSE.
+Each invocation scores one metric; select the desired metric with `--evaluator`.
 
-LPIPS compares decoded video frames; it does not score audio. RMSE automatically requests
+LPIPS, PSNR, and SSIM compare decoded video frames; they do not score audio. RMSE automatically requests
 latent outputs for both passes. The command generates one reference and one target
 per prompt: it finishes the reference pass and closes that model before loading
 the target, so both models do not need to fit in GPU memory simultaneously.
@@ -204,10 +210,10 @@ This two-pass mode supports internally spawned workers, but rejects external
 multi-rank `torchrun`/`srun` launches before generation. For those launches,
 generate the baseline separately and supply `reference_dir` instead.
 
-`--media-dir comparisons` retains both sets of artifacts in a unique
+`--artifacts-dir comparisons` retains both sets of artifacts in a unique
 `comparisons/trtllm-eval-*/reference/` and `target/` directory, using prompt-order
-filenames (`0000.mp4` for LPIPS, `0000.safetensors` for RMSE). Omitting
-`--media-dir` uses temporary storage that is removed after evaluation, including
+filenames (`0000.mp4` for decoded-video metrics, `0000.safetensors` for RMSE). Omitting
+`--artifacts-dir` uses temporary storage that is removed after evaluation, including
 on failure. Reports remain in `--output-dir`; `artifacts_retained` indicates
 whether the artifact paths in the report are still available. Explicitly retained
 artifacts are kept on failure as well, for inspection.
@@ -215,7 +221,7 @@ artifacts are kept on failure as well, for inspection.
 `--evaluator-options` is optional with `--reference-config`; use it for LPIPS
 `net`/`device` overrides. Do not combine reference generation with `reference_dir`
 or `generated_dir` in that YAML. Existing-directory evaluation is unchanged and
-still uses `reference_dir` as described below. `--media-dir` applies only to
+still uses `reference_dir` as described below. `--artifacts-dir` applies only to
 reference-generation mode.
 
 ### LPIPS
@@ -296,6 +302,12 @@ the mean of the per-video scores; the command does not apply a quality threshold
 Select `--evaluator psnr` or `--evaluator ssim` to compare decoded RGB video
 frames on CPU, without learned weights. Both use the same prompt-order MP4
 pairing, generation path, and JSON/JSONL reports as LPIPS. Audio is not scored.
+To generate both references and targets, follow
+[Generate references and targets](#generate-references-and-targets) and select
+`--evaluator psnr` or `--evaluator ssim`; `--evaluator-options` can be omitted.
+
+Without `--reference-config`, supply the existing baseline directory in the
+evaluator YAML:
 
 ```yaml
 # pixel-metric.yaml
@@ -314,7 +326,7 @@ trtllm-eval --model /path/to/video-model video_generation_eval \
 Use `--evaluator ssim` and a separate output directory for SSIM.
 Relative media directories resolve against the evaluator YAML directory.
 Files must be named `0000.mp4`, `0001.mp4`, etc., in prompt order.
-These evaluators accept only `reference_dir` and optional `generated_dir`;
+Without `--reference-config`, these evaluators accept only `reference_dir` and optional `generated_dir`;
 LPIPS-specific `net` and `device` options are rejected.
 
 Higher scores indicate closer agreement. Each video score is the arithmetic
@@ -350,6 +362,12 @@ files use prompt order (`0000.safetensors`, `0001.safetensors`, ...), with named
 saved from normal decoded outputs are not valid latent baselines. Both sides
 must contain the same modalities and exact shapes; no resizing or truncation is
 performed. Empty tensors and nonfinite values are rejected.
+
+RMSE generation requires explicit positive integer `height` and `width` under
+`generation_params` in the target `--config` and, when used, `--reference-config`.
+Both configs are checked before generation starts; automatic canvas selection
+is not supported in this mode. Scoring existing latent files does not require
+a generation config.
 
 Each latent file also stores the original generation parameters `height`,
 `width`, `num_frames`, and `fps` in its safetensors metadata header. All four
@@ -400,31 +418,11 @@ and generation parameters in the JSON reports. To score existing tensors, set
 `generated_dir` in `rmse.yaml` and omit `--config`; the root command still requires
 `--model`, although it does not load that model in existing-file mode.
 
-For this existing-reference workflow, generate the BF16 reference once using the same checkpoint and generation
-settings, without `quant_config`. For example, save the matching settings above
-as `bf16.yaml` and use the evaluation helpers:
-
-```python
-from pathlib import Path
-
-from tensorrt_llm.evaluate.visual_gen.config import load_prompt_records
-from tensorrt_llm.evaluate.visual_gen.generators import build_visual_generator
-from tensorrt_llm.evaluate.visual_gen.rmse import save_latents
-
-_, prompts = load_prompt_records("prompts.json", None)
-reference_dir = Path("bf16_latents")
-reference_dir.mkdir(parents=True, exist_ok=True)
-generator, params = build_visual_generator("/path/to/MiniMax-H3", "bf16.yaml")
-try:
-    params.extra_params = {**(params.extra_params or {}), "output_type": "latent"}
-    for index, prompt in enumerate(prompts):
-        output = generator.generate([prompt], params)[0]
-        if output.error:
-            raise RuntimeError(output.error)
-        save_latents(output, reference_dir / f"{index:04d}.safetensors", params)
-finally:
-    generator.close()
-```
+To create a reusable baseline, run once with `--reference-config bf16.yaml`
+and `--artifacts-dir /path/to/artifacts`, then set `reference_dir` to the
+reported `/path/to/artifacts/trtllm-eval-*/reference/` directory for later
+targets. This uses the same configuration loading and default seed (42) as
+normal evaluation; no separate baseline-generation script is needed.
 
 Use the same prompt order, seed, dimensions, frame count, scheduler settings,
 conditioning, model revision, and runtime settings on both sides, changing only
@@ -433,3 +431,11 @@ it cannot prove that independently supplied baselines used matching settings.
 H3 latent output excludes fixed conditioning rows and retains the final scheduler
 outputs for video and audio. It does not compare intermediate denoising steps or
 teacher-forced trajectories.
+
+
+H3 returns float32 packed video latents `[B, rows, C*p]` and audio latents
+`[B, rows, C]`; the public list-input API removes the batch axis for each
+item. Latent outputs have no frame/audio rates. The RMSE writer stores
+`video_latent`/`audio_latent` keys plus the generation metadata; generic
+`VisualGenOutput.save(...safetensors)` and serving tensor payloads use a
+different schema and cannot be used directly as RMSE reference files.
