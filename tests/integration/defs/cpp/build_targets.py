@@ -22,6 +22,7 @@ _MULTI_GPU_TARGETS = {
     "test_cache_transceiver": "cacheTransceiverTest",
     "test_user_buffer": "userBufferTest",
     "test_nccl_utils": "ncclUtilsTest",
+    "test_prefill_reducescatter": "reduceScatterPrefillTest",
 }
 
 

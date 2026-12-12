@@ -6,6 +6,25 @@ l0_dgx_b300:
 - condition:
     ranges:
       system_gpu_count:
+        gte: 8
+        lte: 8
+    wildcards:
+      gpu:
+      - '*gb110*'
+      - '*b300*'
+      linux_distribution_name: ubuntu*
+      cpu: x86_64
+    terms:
+      stage: post_merge
+      backend: cpp
+  tests:
+  - cpp/test_multi_gpu.py::test_prefill_reducescatter[DisabledByDefault-103]
+  - cpp/test_multi_gpu.py::test_prefill_reducescatter[DisabledExplicitly-103]
+  - cpp/test_multi_gpu.py::test_prefill_reducescatter[EnabledBelowUpperBound-103]
+  - cpp/test_multi_gpu.py::test_prefill_reducescatter[DisabledAtUpperBound-103]
+- condition:
+    ranges:
+      system_gpu_count:
         gte: 4
         lte: 4
     wildcards:
