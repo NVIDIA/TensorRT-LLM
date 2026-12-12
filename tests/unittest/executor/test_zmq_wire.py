@@ -2442,6 +2442,26 @@ def test_worker_first_row_reports_the_admitted_max_tokens(
         reset_worker_wire_state(worker)
 
 
+@pytest.mark.parametrize(
+    ("entry", "own_limit", "pair"),
+    [(28, None, (28, False)), ((28, True), None, (28, True)), ((28, True), 28, (28, True))],
+)
+def test_encoder_first_row_takes_a_limit_or_a_limit_and_its_clamp(
+    entry: int | tuple[int, bool], own_limit: int | None, pair: tuple[int, bool]
+) -> None:
+    """A by-client entry is a bare limit or (limit, clamped); a result's own limit keeps the clamp."""
+    from tensorrt_llm.executor.zmq_wire import encode_step_responses_bytes
+
+    result = ZmqStepResult(output_token_ids=[[10]], effective_max_tokens=own_limit)
+    raw = encode_step_responses_bytes(
+        [ZmqStepResponse(client_id=79, request_id=79, result=result)],
+        frame_seq=1,
+        effective_max_tokens_by_client={79: entry},
+    )
+    (row,) = decode_step_frame(pb.session_pb2.ServerMessage.FromString(raw))
+    assert (row.result.effective_max_tokens, row.result.max_tokens_clamped) == pair
+
+
 def test_dense_embedding_bias_size_rejects_0d_and_2d_with_value_error() -> None:
     from types import SimpleNamespace
 
