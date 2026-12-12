@@ -121,10 +121,11 @@ RUN --mount=type=bind,source=docker/common,target=/opt/docker/common \
     GITHUB_MIRROR=${GITHUB_MIRROR} bash /opt/docker/common/install_nixl.sh && \
     GITHUB_MIRROR=${GITHUB_MIRROR} bash /opt/docker/common/install_etcd.sh && \
     rm -rf /root/.cache/uv/archive-v0 && \
+    PYTHON_MAJOR_MINOR=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])') && \
     # WAR against https://github.com/advisories/GHSA-58pv-8j8x-9vj2
-    rm -rf /usr/local/lib/python3.12/dist-packages/setuptools/_vendor/jaraco.context-5.3.0.dist-info && \
+    rm -rf /usr/local/lib/python${PYTHON_MAJOR_MINOR}/dist-packages/setuptools/_vendor/jaraco.context-5.3.0.dist-info && \
     # WAR against https://github.com/advisories/GHSA-8rrh-rw8j-w5fx
-    rm -rf /usr/local/lib/python3.12/dist-packages/setuptools/_vendor/wheel-*.dist-info
+    rm -rf /usr/local/lib/python${PYTHON_MAJOR_MINOR}/dist-packages/setuptools/_vendor/wheel-*.dist-info
 
 ARG GIT_COMMIT
 ARG TRT_LLM_VER

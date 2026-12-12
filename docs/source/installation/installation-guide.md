@@ -43,7 +43,7 @@ python3 -c "import tensorrt_llm"
 > **Note:** The TensorRT LLM wheel on PyPI is built with the [public PyTorch package](https://pypi.org/project/torch/). This version may be incompatible with the NVIDIA NGC PyTorch container, which uses a different PyTorch build.
 > If you are using the NGC PyTorch container, follow [Install in an NGC PyTorch container](#install-in-an-ngc-pytorch-container) to install a wheel built specifically for that container.
 
-Tested on Ubuntu 24.04 (x86_64 and aarch64) and Ubuntu 26.04 (x86_64).
+Tested on Ubuntu 24.04 and Ubuntu 26.04 (x86_64 and aarch64).
 
 ### Install prerequisites
 

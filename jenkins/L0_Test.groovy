@@ -136,9 +136,10 @@ linuxPkgName = ( env.targetArch == AARCH64_TRIPLE ? "tensorrt-llm-sbsa-release-s
 LLM_DOCKER_IMAGE = env.dockerImage
 X86_64_DOCKER_IMAGE = LLM_DOCKER_IMAGE.replace("aarch64", "x86_64").replace("sbsa", "x86_64")
 LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE = env.wheelDockerImagePy312
-// The test jobs declare no parameter for this image, and a parameter that a job does not declare
-// does not reach it, so launchTestJobs takes the name from globalVars.
+// The test jobs declare no parameter for these two images, and a parameter that a job does not
+// declare does not reach it, so launchTestJobs takes the names from globalVars.
 LLM_ROCKYLINUX8_PY314_DOCKER_IMAGE = null
+LLM_SBSA_WHEEL_PY314_DOCKER_IMAGE = null
 LLM_WHEEL_DOCKER_IMAGE = env.wheelDockerImage
 
 // K8s secret in namespace sw-tensorrt for pulling from artifactory.nvidia.com
@@ -4080,8 +4081,9 @@ def globalVars = [
     // Pre-declared so updateMapWithJson() populates it from the parent.
     (POST_MERGE_BUILD_NUMBER): null,
     "TRTLLM_RELEASE_REPO": null,
-    // Pre-declared so updateMapWithJson() populates it from the parent.
+    // Pre-declared so updateMapWithJson() populates them from the parent.
     "LLM_ROCKYLINUX8_PY314_DOCKER_IMAGE": null,
+    "LLM_SBSA_WHEEL_PY314_DOCKER_IMAGE": null,
 ]
 
 class GlobalState {
@@ -7466,6 +7468,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     BOLT_TEST_BOLTED_TARBALL = globalVars[BOLT_PUBLISH_VARIANT] ?: false
     TRTLLM_RELEASE_REPO = globalVars["TRTLLM_RELEASE_REPO"]
     LLM_ROCKYLINUX8_PY314_DOCKER_IMAGE = globalVars["LLM_ROCKYLINUX8_PY314_DOCKER_IMAGE"]
+    LLM_SBSA_WHEEL_PY314_DOCKER_IMAGE = globalVars["LLM_SBSA_WHEEL_PY314_DOCKER_IMAGE"]
     // IMPORTANT: Stage Configuration Syntax Requirement
     //
     // The test_to_stage_mapping.py script expects stage definitions in the following format:
@@ -7878,6 +7881,16 @@ def launchTestJobs(pipeline, testFilter, globalVars)
             UBUNTU_24_04_IMAGE,
             true, // Extra PyTorch CUDA 13 install
             'manylinux_2_39_aarch64',
+        ],
+        "PY314-UB2604": [
+            LLM_SBSA_WHEEL_PY314_DOCKER_IMAGE,
+            "GH200",
+            AARCH64_TRIPLE,
+            false,
+            false,
+            UBUNTU_26_04_IMAGE,
+            true, // Extra PyTorch CUDA 13 install
+            'manylinux_2_43_aarch64',
         ],
         "PY312-DLFW": [
             LLM_DOCKER_IMAGE,
