@@ -1757,79 +1757,123 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
 
 
 class _BlockHashTrie:
-    """Prefix tree mapping block-hash sequences to session IDs.
+    """Path-compressed prefix index of session IDs.
 
-    Each session ID is stored at every node along its hash path so that
-    partial prefix matches are discovered in O(L) time (L = query length).
+    An edge spans consecutive hashes with the same set of sessions. A fork
+    or the end of a session splits the edge. Prefixes ending inside an edge
+    therefore see the same sessions as its child node.
     """
 
     class _Node:
-        __slots__ = ('children', 'session_ids')
+        __slots__ = ('edge', 'children', 'session_ids')
 
-        def __init__(self):
+        def __init__(self, edge, session_ids):
+            self.edge = edge
             self.children: dict[int, '_BlockHashTrie._Node'] = {}
-            self.session_ids: set[str] = set()
+            self.session_ids = session_ids
 
     def __init__(self):
-        self._root = self._Node()
+        self._root = self._Node([], set())
+
+    @staticmethod
+    def _match(edge, hashes, offset):
+        """Length of the matching part of an edge with a known first hash."""
+        stop = min(len(edge), len(hashes) - offset)
+        if stop == len(edge) and edge == hashes[offset:offset + stop]:
+            return stop
+        for i in range(1, stop):
+            if edge[i] != hashes[offset + i]:
+                return i
+        return stop
 
     def insert(self, session_id: str, block_hashes: list[int]):
-        """Register *session_id* at every node along *block_hashes*."""
+        """Register a session, splitting an edge at the first fork or terminal."""
         node = self._root
-        for h in block_hashes:
-            if h not in node.children:
-                node.children[h] = self._Node()
-            node = node.children[h]
-            node.session_ids.add(session_id)
+        offset = 0
+        while offset < len(block_hashes):
+            key = block_hashes[offset]
+            child = node.children.get(key)
+            if child is None:
+                node.children[key] = self._Node(block_hashes[offset:],
+                                                {session_id})
+                return
+            common = self._match(child.edge, block_hashes, offset)
+            if common < len(child.edge):
+                fork = self._Node(child.edge[:common], child.session_ids.copy())
+                child.edge = child.edge[common:]
+                fork.children[child.edge[0]] = child
+                node.children[key] = fork
+                child = fork
+            child.session_ids.add(session_id)
+            offset += common
+            node = child
 
     def remove(self, session_id: str, block_hashes: list[int]):
-        """Remove *session_id* from its hash path and prune empty nodes."""
+        """Forget the session and compress newly unbranched paths."""
         node = self._root
-        path = []  # list of (parent_node, hash_key)
-        for h in block_hashes:
-            if h not in node.children:
-                break
-            path.append((node, h))
-            node = node.children[h]
-            node.session_ids.discard(session_id)
-        # Prune empty leaf nodes bottom-up
-        for parent, key in reversed(path):
-            child = parent.children[key]
-            if not child.session_ids and not child.children:
+        offset = 0
+        path = []
+        while offset < len(block_hashes):
+            key = block_hashes[offset]
+            child = node.children.get(key)
+            if child is None or session_id not in child.session_ids:
+                return
+            common = self._match(child.edge, block_hashes, offset)
+            if common != len(child.edge):
+                return
+            path.append((node, key, child))
+            offset += common
+            node = child
+        for parent, key, child in reversed(path):
+            child.session_ids.discard(session_id)
+            if not child.session_ids:
                 del parent.children[key]
-            else:
-                break
+            elif len(child.children) == 1:
+                suffix = next(iter(child.children.values()))
+                # The only child's sessions are a subset. Equal counts mean
+                # no session ends here, so the two edges can be joined.
+                if len(child.session_ids) == len(suffix.session_ids):
+                    suffix.edge = child.edge + suffix.edge
+                    parent.children[key] = suffix
 
     def find_longest_prefix_match(
         self,
         block_hashes: list[int],
         valid_fn: Optional[Callable[[str], bool]] = None,
     ) -> tuple[Optional[str], int]:
-        """Return ``(session_id, match_depth)`` for the deepest valid match.
-
-        Returns ``(None, 0)`` when no valid session matches.
-        """
+        """Return the deepest valid session and matching depth, or (None, 0)."""
         node = self._root
-        best_id: Optional[str] = None
-        best_depth = 0
-        for depth, h in enumerate(block_hashes, 1):
-            if h not in node.children:
+        offset = 0
+        matches = []
+        while offset < len(block_hashes):
+            child = node.children.get(block_hashes[offset])
+            if child is None:
                 break
-            node = node.children[h]
-            for sid in node.session_ids:
+            common = self._match(child.edge, block_hashes, offset)
+            offset += common
+            matches.append((offset, child))
+            if common < len(child.edge):
+                break
+            node = child
+        for depth, child in reversed(matches):
+            for sid in child.session_ids:
                 if valid_fn is None or valid_fn(sid):
-                    best_id = sid
-                    best_depth = depth
-                    break
-        return best_id, best_depth
+                    return sid, depth
+        return None, 0
 
     def session_count(self, block_hashes: list[int]) -> int:
         """Number of sessions whose hash path starts with *block_hashes*."""
         node = self._root
-        for h in block_hashes:
-            node = node.children.get(h)
-            if node is None:
+        offset = 0
+        while offset < len(block_hashes):
+            child = node.children.get(block_hashes[offset])
+            if child is None:
                 return 0
+            common = self._match(child.edge, block_hashes, offset)
+            offset += common
+            if common < len(child.edge) and offset != len(block_hashes):
+                return 0
+            node = child
         return len(node.session_ids)
 
 
@@ -2552,7 +2596,8 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
     async def get_next_server_by_key(self,
                                      routing_key,
                                      exclude_server=None,
-                                     req_id=None):
+                                     req_id=None,
+                                     retire_lease=None):
         """Place by a ``routing_key()`` or ``content_routing_key()`` key.
 
         Returns ``(None, {ROUTING_CONTENT_REQUIRED: True}, req_id)``, placing
@@ -2569,7 +2614,18 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         self._validate_servers_available()
         async with self._lock:
             load = previous = None
-            if conv_id and self._is_routable_session(conv_id, exclude_server):
+            sticky = conv_id and self._is_routable_session(
+                conv_id, exclude_server)
+            if conv_id and not sticky and content_hashes is not None and (
+                    not isinstance(content_hashes, list)
+                    or not all(type(h) is int for h in content_hashes)):
+                raise ValueError("block_hashes must be a list of integers")
+            # The coordinator may retry with the same request ID. Reject invalid
+            # keys before releasing its old load, under the same placement lock.
+            if retire_lease is not None:
+                retire_lease()
+                self._finish_pending_locked(req_id, False)
+            if sticky:
                 server = self._session_table[conv_id][0]
                 self._session_table.move_to_end(conv_id)
                 previous = self._conv_num_tokens.get(conv_id)
@@ -2609,14 +2665,17 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         if req_id is None:
             return
         async with self._lock:
-            self._finish_conversation_tokens(("req_id", req_id), success)
-            pending = self._coord_pending.pop(req_id, None)
-            if pending is None:
-                return
-            server, load = pending
-            if server in self._server_content_load:
-                self._server_content_load[server] = max(
-                    0, self._server_content_load[server] - load)
+            self._finish_pending_locked(req_id, success)
+
+    def _finish_pending_locked(self, req_id, success):
+        self._finish_conversation_tokens(("req_id", req_id), success)
+        pending = self._coord_pending.pop(req_id, None)
+        if pending is None:
+            return
+        server, load = pending
+        if server in self._server_content_load:
+            self._server_content_load[server] = max(
+                0, self._server_content_load[server] - load)
 
 
 class _CoordinatorFinishError(RuntimeError):

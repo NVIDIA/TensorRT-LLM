@@ -357,6 +357,30 @@ async def test_concurrent_select_replaces_same_reservation_without_leaking_load(
 
 
 @pytest.mark.asyncio
+async def test_invalid_conversation_replacement_preserves_reservation():
+    config = _make_config([], ["gen:8000"], "round_robin", "conversation")
+    coordinator = DisaggCoordinatorService(config, _client_factory, reservation_timeout_secs=60)
+    old_key = {"conversation_id": "existing", "block_hashes": [1, 2]}
+    await coordinator.select("generation", old_key, 123, None)
+    original = coordinator._reservation_deadlines["generation", 123]
+    try:
+        with pytest.raises(ValueError, match="block_hashes"):
+            await coordinator.select(
+                "generation", {"conversation_id": "new", "block_hashes": [True]}, 123, None
+            )
+        assert coordinator._reservation_deadlines["generation", 123] is original
+        assert coordinator.gen_router._server_content_load["gen:8000"] == 1
+        await coordinator.renew("generation", 123)
+        await coordinator.select(
+            "generation", {"conversation_id": "new", "block_hashes": [3]}, 123, None
+        )
+        assert coordinator.gen_router._server_content_load["gen:8000"] == 1
+    finally:
+        await coordinator.finish("generation", 123)
+    assert coordinator.gen_router._server_content_load["gen:8000"] == 0
+
+
+@pytest.mark.asyncio
 async def test_coordinator_renew_replaces_reservation_timer():
     config = _make_config([], ["gen:8000"], "round_robin", "load_balancing")
     coordinator = DisaggCoordinatorService(config, _client_factory, reservation_timeout_secs=60)

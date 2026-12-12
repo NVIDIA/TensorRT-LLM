@@ -77,6 +77,7 @@ from tensorrt_llm.serve.output_length_predictor import (
 from tensorrt_llm.serve.render.fingerprint import fingerprint_summary
 from tensorrt_llm.serve.router import (
     ROUTING_CONTENT_REQUIRED,
+    ConversationRouter,
     CoordinatorDelegatingRouter,
     KvCacheAwareRouter,
     ReservationNotFoundError,
@@ -359,11 +360,27 @@ class DisaggCoordinatorService(DisaggCoordinator):
     ) -> Tuple[Optional[str], dict, Optional[int]]:
         """Select through a non-pooled router under the reservation lock, and reserve the server."""
         async with self._reservation_lock(reservation_key):
-            if self._disarm_reservation(reservation_key, wake_if_empty=False):
-                await router.finish_request_by_id(req_id, False)
-            server, info, request_id = await router.get_next_server_by_key(
-                routing_key, req_id=req_id, exclude_server=exclude_server
-            )
+            if (
+                isinstance(router, ConversationRouter)
+                and reservation_key in self._reservation_deadlines
+            ):
+                # Validate the new key under the placement lock before dropping
+                # either the old lease or its pending load.
+                def retire_lease():
+                    self._disarm_reservation(reservation_key, wake_if_empty=False)
+
+                server, info, request_id = await router.get_next_server_by_key(
+                    routing_key,
+                    req_id=req_id,
+                    exclude_server=exclude_server,
+                    retire_lease=retire_lease,
+                )
+            else:
+                if self._disarm_reservation(reservation_key, wake_if_empty=False):
+                    await router.finish_request_by_id(req_id, False)
+                server, info, request_id = await router.get_next_server_by_key(
+                    routing_key, req_id=req_id, exclude_server=exclude_server
+                )
             # A router that placed nothing asks for more routing input; the
             # worker repeats the select with it, so nothing is reserved.
             if server is not None:
