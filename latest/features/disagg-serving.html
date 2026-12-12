@@ -27,8 +27,8 @@
   </noscript>
   
   <!-- Loaded before other Sphinx assets -->
-  <link href="../_static/styles/theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
-<link href="../_static/styles/pydata-sphinx-theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
+  <link href="../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+<link href="../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
 
     <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/nvidia-sphinx-theme.css?v=933278ad" />
@@ -39,10 +39,10 @@
     <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=19d20f17" />
   
   <!-- So that users can add custom icons -->
-  <script defer src="../_static/scripts/fontawesome.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
   <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8" />
-<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8" />
+  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
+<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
 
 
 
@@ -60,9 +60,9 @@
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'features/disagg-serving';</script>
     <script>
-        DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
+        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc6';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7.dev202612120007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc6" />
+  <meta name="docsearch:version" content="1.4.0rc7.dev202612120007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -422,6 +422,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-mistral-large-4-on-trtllm.html">Deployment Guide for Mistral Large 4 on TensorRT LLM - Blackwell (GB300)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-inkling-2-small-on-trtllm.html">Deployment Guide for Inkling-2-Small on TensorRT LLM - Blackwell</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../deployment-guide/configuring-cpu-affinity.html">CPU Affinity configuration in TensorRT LLM</a></li>
@@ -536,6 +537,7 @@
 <li class="toctree-l1"><a class="reference internal" href="attention.html">Multi-Head, Multi-Query, and Group-Query Attention</a></li>
 <li class="toctree-l1 current active"><a aria-current="page" class="current reference internal" href="#">Disaggregated Serving</a></li>
 <li class="toctree-l1"><a class="reference internal" href="subagent-routing.html">Sub-agent Routing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="decisions.html">Decision APIs</a></li>
 <li class="toctree-l1"><a class="reference internal" href="embeddings.html">Embeddings (Encoder-Only Models)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="reranking.html">Reranking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="kvcache.html">KV Cache System</a></li>
@@ -545,6 +547,7 @@
 <li class="toctree-l1"><a class="reference internal" href="long-sequence.html">Long Sequences</a></li>
 <li class="toctree-l1"><a class="reference internal" href="lora.html">LoRA (Low-Rank Adaptation)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="overlap-scheduler.html">Overlap Scheduler</a></li>
 <li class="toctree-l1"><a class="reference internal" href="paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
@@ -583,6 +586,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-analysis.html">Performance Analysis</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/nccl-profiler-metadata.html">NCCL operation tracing</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../developer-guide/moe-perf-dashboard.html">MoE Perf Dashboard</a></li>
@@ -603,6 +607,7 @@
 <ul class="nav bd-sidenav">
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog32_ISER-MoE_In-Switch_Expert_Replication_for_Load-Balanced_MoE_Prefill.html">ISER-MoE: In-Switch Expert Replication for Load-Balanced MoE Prefill</a></li>
@@ -846,6 +851,9 @@ Existing workflows using <code class="docutils literal notranslate"><span class=
 <span class="w">  </span><span class="nt">max_tokens_in_buffer</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">&lt;int&gt;</span>
 <span class="w">  </span><span class="nt">kv_transfer_timeout_ms</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">&lt;int&gt;</span>
 <span class="w">  </span><span class="nt">kv_cache_bounce_size_mb</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">&lt;int&gt;</span>
+<span class="w">  </span><span class="nt">nixl_progress_thread_delay_us</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">&lt;int&gt;</span>
+<span class="w">  </span><span class="nt">nixl_num_workers</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">&lt;int&gt;</span>
+<span class="w">  </span><span class="nt">enable_nixl_numa_affinity</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">&lt;bool&gt;</span>
 </pre></div>
 </div>
 <p><code class="docutils literal notranslate"><span class="pre">backend</span></code> selects the communication library used to transfer the KV cache. Set it to <code class="docutils literal notranslate"><span class="pre">NIXL</span></code>, which transfers over RDMA / NVLink. The field has no default — if it is left unset, the worker still starts, but it brings up no cache transceiver and rejects the disaggregated requests it is then routed. Set the same value on the context and the generation worker.</p>
@@ -884,6 +892,15 @@ finite transfer timeout when a bounded transfer wait is required.</p>
 <p>By default, only writes with at least 1024 descriptors averaging at most 16 KiB use the bounce buffer, so head-matched layouts (MLA, symmetric TP) stay on standard NIXL. To change this, set <code class="docutils literal notranslate"><span class="pre">agent_bounce_params</span></code>: lower <code class="docutils literal notranslate"><span class="pre">min_descriptor_count</span></code> (<code class="docutils literal notranslate"><span class="pre">0</span></code> means no minimum) or raise <code class="docutils literal notranslate"><span class="pre">max_average_descriptor_size</span></code> (for example <code class="docutils literal notranslate"><span class="pre">4MB</span></code>). Setting <code class="docutils literal notranslate"><span class="pre">max_average_descriptor_size:</span> <span class="pre">0</span></code> stops this worker from sending through the bounce buffer; it still allocates the buffer and still receives bounced writes from peers. To turn the feature off entirely, set <code class="docutils literal notranslate"><span class="pre">kv_cache_bounce_size_mb:</span> <span class="pre">0</span></code>.</p>
 <p>The two sides must also agree on <code class="docutils literal notranslate"><span class="pre">request_timeout_ms</span></code> (an <code class="docutils literal notranslate"><span class="pre">agent_bounce_params</span></code> key) and on the effective chunk size, <code class="docutils literal notranslate"><span class="pre">min(max_chunk_size,</span> <span class="pre">buffer</span> <span class="pre">size</span> <span class="pre">rounded</span> <span class="pre">down</span> <span class="pre">to</span> <span class="pre">a</span> <span class="pre">power</span> <span class="pre">of</span> <span class="pre">two)</span></code>. With the default <code class="docutils literal notranslate"><span class="pre">max_chunk_size</span></code> (32 MiB), the chunk sizes can only differ when a buffer is smaller than 32 MiB. If either value differs, the worker logs a WARNING when it first loads the peer’s metadata, and then uses standard NIXL for that peer without further messages.</p>
 <p><code class="docutils literal notranslate"><span class="pre">agent_bounce_buffer_enable</span></code> is deprecated and ignored. Remove it from existing configs.</p>
+<section id="nixl-transfer-agent-tuning-python-transceiver">
+<h4>NIXL transfer agent tuning (Python transceiver)<a class="headerlink" href="#nixl-transfer-agent-tuning-python-transceiver" title="Link to this heading">#</a></h4>
+<p>The following <code class="docutils literal notranslate"><span class="pre">cache_transceiver_config</span></code> fields configure the C++ NIXL bindings agent (<code class="docutils literal notranslate"><span class="pre">TRTLLM_USE_PY_NIXL_KVCACHE=0</span></code>) used by the Python (v2) transceiver (<code class="docutils literal notranslate"><span class="pre">transceiver_runtime:</span> <span class="pre">PYTHON</span></code>). They are ignored with a warning when explicitly set on the deprecated C++ transceiver or pure-Python NIXL agent.</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">nixl_progress_thread_delay_us</span></code> (default <code class="docutils literal notranslate"><span class="pre">null</span></code>, range <code class="docutils literal notranslate"><span class="pre">0..2147483647</span></code>): sets the event-wait timeout (in microseconds) for the disaggregated transceiver’s NIXL progress thread. When <code class="docutils literal notranslate"><span class="pre">null</span></code> (default), it resolves to <code class="docutils literal notranslate"><span class="pre">2000</span></code> us on UCX and <code class="docutils literal notranslate"><span class="pre">0</span></code> us on LIBFABRIC. On UCX, a positive delay arms UCX worker event fds and waits in <code class="docutils literal notranslate"><span class="pre">poll()</span></code> for <code class="docutils literal notranslate"><span class="pre">ceil(delay_us</span> <span class="pre">/</span> <span class="pre">1000)</span></code> ms — armed worker events wake immediately and active status checks progress UCX directly without waiting for the progress thread, eliminating idle CPU spin-polling. On LIBFABRIC, the progress thread sleeps for the full duration after each idle pass, so <code class="docutils literal notranslate"><span class="pre">null</span></code> keeps <code class="docutils literal notranslate"><span class="pre">0</span></code> us on LIBFABRIC/EFA and an explicit positive value logs a warning. Set to <code class="docutils literal notranslate"><span class="pre">0</span></code> for zero-timeout spin-polling; scoped per agent so remote-cache NIXL agents in the same process keep <code class="docutils literal notranslate"><span class="pre">0</span></code> us polling.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">nixl_num_workers</span></code> (default <code class="docutils literal notranslate"><span class="pre">null</span></code>, range <code class="docutils literal notranslate"><span class="pre">1..256</span></code>): sets the number of <strong>shared</strong> UCX workers for the C++ NIXL transfer agent (added on top of dedicated <code class="docutils literal notranslate"><span class="pre">TRTLLM_NIXL_NUM_THREADS</span></code> workers when <code class="docutils literal notranslate"><span class="pre">num_threads</span> <span class="pre">&gt;</span> <span class="pre">0</span></code> so shared workers are never clamped to 1). Ignored with a one-time warning on non-UCX backends such as LIBFABRIC. When <code class="docutils literal notranslate"><span class="pre">null</span></code>, it falls back to <code class="docutils literal notranslate"><span class="pre">TRTLLM_NIXL_NUM_WORKERS</span></code> (raw total UCX worker count) if set, otherwise the backend default (<code class="docutils literal notranslate"><span class="pre">1</span></code> shared worker). An explicit positive integer overrides <code class="docutils literal notranslate"><span class="pre">TRTLLM_NIXL_NUM_WORKERS</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">enable_nixl_numa_affinity</span></code> (default <code class="docutils literal notranslate"><span class="pre">false</span></code>): opt-in NUMA pinning for <code class="docutils literal notranslate"><span class="pre">nixlAgent</span></code> and backend initialization to the host NUMA node local to the rank’s GPU, intersected with the calling thread’s existing CPU affinity mask (fail-closed if disjoint). Only takes effect when worker-level NUMA affinity is opted out (<code class="docutils literal notranslate"><span class="pre">TLLM_NUMA_AWARE_WORKER_AFFINITY=0</span></code>); when worker-level affinity is active (unset or <code class="docutils literal notranslate"><span class="pre">1</span></code>), the worker affinity policy already governs thread placement and setting this flag to <code class="docutils literal notranslate"><span class="pre">true</span></code> logs a one-time warning and has no effect.</p></li>
+</ul>
+</section>
 <section id="kv-transfer-lifecycle-enforcement-pact">
 <h4>KV transfer lifecycle enforcement (PACT)<a class="headerlink" href="#kv-transfer-lifecycle-enforcement-pact" title="Link to this heading">#</a></h4>
 <p>Set <code class="docutils literal notranslate"><span class="pre">TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT=1</span></code> on every CTX and GEN executor rank to request PACT protection. It is off by default; <code class="docutils literal notranslate"><span class="pre">TRTLLM_DISAGG_NO_RETRY=1</span></code> alone does not enable it. Explicit enablement rejects unsupported local configurations during startup rather than silently running without protection.</p>
@@ -973,7 +990,7 @@ when routing requests to the generation servers, the disaggregated server will m
 </section>
 <section id="launching-disaggregated-servers-on-slurm-clusters">
 <h4>Launching disaggregated servers on SLURM clusters<a class="headerlink" href="#launching-disaggregated-servers-on-slurm-clusters" title="Link to this heading">#</a></h4>
-<p>Please refer to <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69/examples/disaggregated/slurm">Disaggregated Inference Benchmark Scripts</a>.</p>
+<p>Please refer to <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2/examples/disaggregated/slurm">Disaggregated Inference Benchmark Scripts</a>.</p>
 </section>
 </section>
 <section id="multiple-instances">
@@ -1007,7 +1024,7 @@ when routing requests to the generation servers, the disaggregated server will m
 <p>A single disaggregated server process is itself a single-threaded orchestrator and can become a throughput bottleneck (it terminates every client connection, runs routing, and proxies the ctx→gen hop). To scale the orchestrator on one node without standing up multiple independent instances, <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span> <span class="pre">disaggregated</span></code> can run a <strong>fleet</strong> of stateless disaggregated-server worker processes behind a shared <strong>coordinator</strong>.</p>
 <p>The two roles split as follows:</p>
 <ul class="simple">
-<li><p><strong>Coordinator</strong> — a single process that owns all cluster state: the ctx/gen routers, worker readiness, and (for the KV-cache-aware router) the single ZMQ event-ingest endpoint. It exposes an internal coordination API (<code class="docutils literal notranslate"><span class="pre">/select</span></code>, <code class="docutils literal notranslate"><span class="pre">/finish</span></code>, <code class="docutils literal notranslate"><span class="pre">/renew</span></code>, <code class="docutils literal notranslate"><span class="pre">/cluster_info</span></code>, <code class="docutils literal notranslate"><span class="pre">/health</span></code>, <code class="docutils literal notranslate"><span class="pre">/version</span></code>, and <code class="docutils literal notranslate"><span class="pre">/output_length</span></code> for <a class="reference internal" href="#generation-admission-by-predicted-output-length">output-length prediction</a>). The API has no authentication: any client that reaches the coordinator’s port can reserve and release servers, and through <code class="docutils literal notranslate"><span class="pre">/output_length</span></code> record arbitrary in-range reply lengths, with or without a conversation ID. Such records change the named conversation’s later predictions and also train the global models (median, ridge, trees) that predict every request, so they change the generation priority of all clients’ requests, and the effect outlasts them (the ridge statistics cover all history). Keep the port reachable only from the fleet workers.</p></li>
+<li><p><strong>Coordinator</strong> — a single process that owns all cluster state: the ctx/gen routers, worker readiness, and (for the KV-cache-aware router) the single ZMQ event-ingest endpoint. It exposes an internal coordination API (<code class="docutils literal notranslate"><span class="pre">/select</span></code>, <code class="docutils literal notranslate"><span class="pre">/finish</span></code>, <code class="docutils literal notranslate"><span class="pre">/renew</span></code>, <code class="docutils literal notranslate"><span class="pre">/cluster_info</span></code>, <code class="docutils literal notranslate"><span class="pre">/health</span></code>, <code class="docutils literal notranslate"><span class="pre">/version</span></code>, and <code class="docutils literal notranslate"><span class="pre">/output_length</span></code> for <a class="reference internal" href="#generation-admission-by-predicted-output-length">output-length prediction</a>). The API has no authentication: any client that reaches the coordinator’s port can reserve and release servers, and through <code class="docutils literal notranslate"><span class="pre">/output_length</span></code> record arbitrary in-range reply lengths, with or without a conversation ID. Such records change the named conversation’s later predictions and also train the global models (median, ridge, trees) that predict every request, so they change the generation priority of all clients’ requests, and the effect outlasts them (the ridge statistics cover all history). Keep the port reachable only from the fleet workers. The coordinator writes per-request access log lines (for <code class="docutils literal notranslate"><span class="pre">/select</span></code>, <code class="docutils literal notranslate"><span class="pre">/finish</span></code>, <code class="docutils literal notranslate"><span class="pre">/renew</span></code>, <code class="docutils literal notranslate"><span class="pre">/health</span></code>, and its other routes on both its Unix-socket and TCP listeners) only when debug logging is enabled for the <code class="docutils literal notranslate"><span class="pre">serve</span></code> module in the process running the coordinator: set <code class="docutils literal notranslate"><span class="pre">TLLM_LOG_LEVEL_BY_MODULE=debug:serve</span></code> there, or start that process with <code class="docutils literal notranslate"><span class="pre">--log_level</span> <span class="pre">debug</span></code> (<code class="docutils literal notranslate"><span class="pre">TLLM_LOG_LEVEL</span></code>, when set, takes precedence over <code class="docutils literal notranslate"><span class="pre">--log_level</span></code>, and a <code class="docutils literal notranslate"><span class="pre">TLLM_LOG_LEVEL_BY_MODULE</span></code> entry for <code class="docutils literal notranslate"><span class="pre">serve</span></code> takes precedence over both; when <code class="docutils literal notranslate"><span class="pre">disagg_coordinator_url</span></code> is set, apply this to the external coordinator process).</p></li>
 <li><p><strong>Fleet workers</strong> — <code class="docutils literal notranslate"><span class="pre">num_workers</span></code> stateless disaggregated servers that share the public port via <code class="docutils literal notranslate"><span class="pre">SO_REUSEPORT</span></code> (each worker is its own process binding the same port, so the kernel load-balances incoming connections across them by 4-tuple hash). Each holds a lightweight delegating client: it computes the routing key locally (e.g. block hashes) and delegates the placement decision to the coordinator over HTTP. Workers own no routing state, so routing stays globally consistent no matter which worker terminates a connection. Each worker also gets a distinct <code class="docutils literal notranslate"><span class="pre">process_id</span></code> for the <a class="reference internal" href="#unique-global-request-id">global request ID</a>.</p></li>
 </ul>
 <p>This is controlled by two fields in the disaggregated config:</p>
@@ -1141,8 +1158,8 @@ it with a cost table calibrated for their topology and CUDA graph sizes.</p>
 DSpark configuration leaves the prompt’s draft KV unset. Native transfer rejects
 the mismatched layout at handoff. To migrate, enable the same DSpark configuration
 on both roles or disable it on both, and run the same TensorRT-LLM release on every
-worker. Restart generation workers after updating the context workers because
-generation caches the failed handshake per context endpoint.</p>
+worker. After correcting the context configuration, a new request revalidates
+the native handshake once the generation worker’s cached rejection expires.</p>
 </section>
 <section id="deepseek-v4-1-context-decoder-weights">
 <span id="deepseek-v41-context-decoder-weights"></span><h3>DeepSeek-V4.1 context decoder weights<a class="headerlink" href="#deepseek-v4-1-context-decoder-weights" title="Link to this heading">#</a></h3>
@@ -1288,7 +1305,7 @@ worker shifts later stages, and a stage left short of its fill target ends the w
 <code class="docutils literal notranslate"><span class="pre">TRTLLM_BENCHMARK_DISAGG_FILL_STALL_SEC</span></code>. A schedule requires <code class="docutils literal notranslate"><span class="pre">n=1</span></code> requests and one generation
 worker without pipeline parallelism; attention DP and context parallelism are untested. Stage
 transitions are logged as <code class="docutils literal notranslate"><span class="pre">[BENCH-STAGE]</span></code>. Under Slurm, set it inside the container (<code class="docutils literal notranslate"><span class="pre">env</span> <span class="pre">TLLM_BENCHMARK_REQ_QUEUES_SIZE=64,128</span> <span class="pre">...</span></code>); <code class="docutils literal notranslate"><span class="pre">srun</span> <span class="pre">--export</span></code> splits comma-separated values.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">TRTLLM_NIXL_KVCACHE_BACKEND</span></code>: Selects the transport NIXL itself uses. Valid values are <code class="docutils literal notranslate"><span class="pre">UCX</span></code> (default) and <code class="docutils literal notranslate"><span class="pre">LIBFABRIC</span></code>; an unsupported value logs a warning and falls back to <code class="docutils literal notranslate"><span class="pre">UCX</span></code>. <code class="docutils literal notranslate"><span class="pre">LIBFABRIC</span></code> additionally requires a NIXL build carrying the libfabric plugin — see the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69/examples/disaggregated/README.md">disaggregated serving examples</a>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">TRTLLM_NIXL_KVCACHE_BACKEND</span></code>: Selects the transport NIXL itself uses. Valid values are <code class="docutils literal notranslate"><span class="pre">UCX</span></code> (default) and <code class="docutils literal notranslate"><span class="pre">LIBFABRIC</span></code>; an unsupported value logs a warning and falls back to <code class="docutils literal notranslate"><span class="pre">UCX</span></code>. <code class="docutils literal notranslate"><span class="pre">LIBFABRIC</span></code> additionally requires a NIXL build carrying the libfabric plugin — see the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2/examples/disaggregated/README.md">disaggregated serving examples</a>.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">TRTLLM_GPU_KEEPALIVE</span></code>: If set to <code class="docutils literal notranslate"><span class="pre">1</span></code>, a generation worker that is waiting at the benchmark fill gate (<code class="docutils literal notranslate"><span class="pre">TLLM_BENCHMARK_REQ_QUEUES_SIZE</span></code>) keeps a resident warp on every SM in ~100 ms chunks instead of idling through the wait, so GPU-activity metrics do not read idle while the context tier fills it. The work is drained when the gate opens and never overlaps a forward pass. The default value is <code class="docutils literal notranslate"><span class="pre">0</span></code>.</p></li>
 </ul>
 <p>There are some other useful environment variables that may help when encountering failures or performance issues.</p>
@@ -1443,14 +1460,44 @@ the MPI executor containment path; other launchers retain their existing path.
 It requires bindings that
 expose <code class="docutils literal notranslate"><span class="pre">TransferStatus.release</span></code>; older bindings log
 <code class="docutils literal notranslate"><span class="pre">NIXL</span> <span class="pre">agent</span> <span class="pre">recovery</span> <span class="pre">requires</span> <span class="pre">rebuilt</span> <span class="pre">request-release</span> <span class="pre">bindings</span></code> and retain the
-legacy path. Released terminal peer errors remain request scoped; an unretirable
-native handle fences the local agent and starts recovery. If replaying a peer’s
-metadata fails, healthy peers remain available. The sender retains the failed
-descriptor and retries it on a later request, at most once per second per peer,
-without requiring the receiver to send a new registration message. After three
-consecutive failures for one peer, the sender rebuilds its local agent and replays
-every retained descriptor, because a failed load can leave state that blocks
-later loads of the same peer on that agent.</p>
+legacy path. Released terminal peer errors other than <code class="docutils literal notranslate"><span class="pre">NIXL_ERR_REMOTE_DISCONNECT</span></code> remain request
+scoped; an unretirable native handle fences the local agent and starts recovery.
+When a released transfer fails with <code class="docutils literal notranslate"><span class="pre">NIXL_ERR_REMOTE_DISCONNECT</span></code>, the sender keeps
+recovery peer-local: once active transfers to that peer drain, it defers the peer to
+invalidate and reload its retained descriptor with capped exponential backoff
+(<code class="docutils literal notranslate"><span class="pre">1</span> <span class="pre">s</span></code> to <code class="docutils literal notranslate"><span class="pre">60</span> <span class="pre">s</span></code>) and single-flight probing (at most one probe write in flight per
+disconnected rank and per generation instance). With more than one sender thread
+(<code class="docutils literal notranslate"><span class="pre">TRTLLM_KV_TRANSFER_NUM_THREADS</span></code> &gt; 1), while a disconnected generation rank’s probe
+write is in flight, writes to that rank, or to another disconnected rank of the same
+generation instance, that run on another sender thread fail at once with
+<code class="docutils literal notranslate"><span class="pre">is</span> <span class="pre">probing</span> <span class="pre">after</span> <span class="pre">disconnect</span></code>; healthy sibling ranks continue unaffected. With one
+sender thread, nothing is refused for probing, because writes run one at a time.</p>
+<p>From a generation instance’s second disconnect or post-disconnect reload failure
+onward, the sender also holds further probes for disconnected ranks of that instance
+for <code class="docutils literal notranslate"><span class="pre">9</span> <span class="pre">×</span> <span class="pre">wait_s</span></code> (uncapped; up to <code class="docutils literal notranslate"><span class="pre">9</span> <span class="pre">×</span> <span class="pre">kv_transfer_timeout_ms</span></code> after a probe that
+times out, e.g. 9 minutes at the 60 s default). Disconnect counts, deferrals, and
+active instance holds are preserved across local-agent rebuilds—the rebuild skips
+replaying disconnected ranks until their backoff and hold pass—and clear once a probe
+write succeeds or when every disconnected rank of the instance registers a new
+descriptor. While a generation rank is unreachable over RDMA, each probe is a real KV
+or AUX write that blocks one of the context rank’s sender threads
+(<code class="docutils literal notranslate"><span class="pre">TRTLLM_KV_TRANSFER_NUM_THREADS</span></code>, default 1) until it fails. With several such
+generation instances, probes take about a tenth of a sender thread per instance once
+their holds apply, and more right after the outage starts. Sends queued behind them,
+including sends to healthy generation instances, fail once they pass
+<code class="docutils literal notranslate"><span class="pre">kv_transfer_timeout_ms</span></code>. A probe that outlasts <code class="docutils literal notranslate"><span class="pre">kv_transfer_timeout_ms</span></code> also fences
+and rebuilds the local agent, which fails the context rank’s in-flight sends.</p>
+<p>If replaying or loading a peer’s metadata fails, healthy peers remain available. The
+sender retains the failed descriptor and retries it on a later request (at most once
+per second per peer outside disconnect backoff), without requiring the receiver to
+send a new registration message. After three counted load failures for one peer, the
+sender rebuilds its local agent and replays every eligible retained descriptor,
+because a failed load can leave state that blocks later loads of the same peer on
+that agent. For a disconnected rank, a failed reload counts toward that three-failure
+threshold only if the rank has sent a message (<code class="docutils literal notranslate"><span class="pre">REGISTER_RANK_INFO</span></code> or <code class="docutils literal notranslate"><span class="pre">REQUEST_DATA</span></code>)
+since its disconnect or its previous failed reload; unheard reload failures stay
+peer-local under disconnect backoff without resetting the count, so the counted
+failures need not be consecutive.</p>
 <p>The fence closes new send and receive admission. Pending GEN admissions remain
 queued and return speculative allocations while the agent recovers. New CTX
 prefills also wait; the existing idle poll keeps admission state progressing. Existing
@@ -1544,6 +1591,7 @@ rejected candidates, empty batches, padding dummies and warmup do not.</p>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#usage">Usage</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#dynamo">Dynamo</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#trtllm-serve">trtllm-serve</a><ul class="nav section-nav flex-column">
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#nixl-transfer-agent-tuning-python-transceiver">NIXL transfer agent tuning (Python transceiver)</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#kv-transfer-lifecycle-enforcement-pact">KV transfer lifecycle enforcement (PACT)</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#basic-serving-example">Basic serving example</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#responses-api">Responses API</a></li>
@@ -1593,8 +1641,8 @@ rejected candidates, empty batches, padding dummies and warmup do not.</p>
   
 
   <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8"></script>
-<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
+<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
 
 
   <footer class="bd-footer">
@@ -1666,9 +1714,9 @@ rejected candidates, empty batches, padding dummies and warmup do not.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 08, 2026.</p>
+  <p>Last updated on December 12, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69">1921d69</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2">4b604a2</a>.</p>
   
 </div></div>
       

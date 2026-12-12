@@ -26,8 +26,8 @@
   </noscript>
   
   <!-- Loaded before other Sphinx assets -->
-  <link href="../../_static/styles/theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
-<link href="../../_static/styles/pydata-sphinx-theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
+  <link href="../../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+<link href="../../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
 
     <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../../_static/styles/nvidia-sphinx-theme.css?v=933278ad" />
@@ -38,10 +38,10 @@
     <link rel="stylesheet" type="text/css" href="../../_static/custom.css?v=19d20f17" />
   
   <!-- So that users can add custom icons -->
-  <script defer src="../../_static/scripts/fontawesome.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../../_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
   <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8" />
-<link rel="preload" as="script" href="../../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8" />
+  <link rel="preload" as="script" href="../../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
+<link rel="preload" as="script" href="../../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
 
 
 
@@ -417,9 +417,9 @@ window.addEventListener("load", load);
 window.runMermaid = runMermaid;</script>
     <script>DOCUMENTATION_OPTIONS.pagename = '_modules/tensorrt_llm/disaggregated_params';</script>
     <script>
-        DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
+        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc6';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7.dev202612120007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -434,7 +434,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc6" />
+  <meta name="docsearch:version" content="1.4.0rc7.dev202612120007" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -773,6 +773,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-mistral-large-4-on-trtllm.html">Deployment Guide for Mistral Large 4 on TensorRT LLM - Blackwell (GB300)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-inkling-2-small-on-trtllm.html">Deployment Guide for Inkling-2-Small on TensorRT LLM - Blackwell</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../../deployment-guide/configuring-cpu-affinity.html">CPU Affinity configuration in TensorRT LLM</a></li>
@@ -887,6 +888,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../features/attention.html">Multi-Head, Multi-Query, and Group-Query Attention</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/disagg-serving.html">Disaggregated Serving</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/subagent-routing.html">Sub-agent Routing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/decisions.html">Decision APIs</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/embeddings.html">Embeddings (Encoder-Only Models)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/reranking.html">Reranking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/kvcache.html">KV Cache System</a></li>
@@ -896,6 +898,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../features/long-sequence.html">Long Sequences</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/lora.html">LoRA (Low-Rank Adaptation)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/overlap-scheduler.html">Overlap Scheduler</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
@@ -934,6 +937,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/perf-analysis.html">Performance Analysis</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/nccl-profiler-metadata.html">NCCL operation tracing</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../../developer-guide/moe-perf-dashboard.html">MoE Perf Dashboard</a></li>
@@ -954,6 +958,7 @@ window.runMermaid = runMermaid;</script>
 <ul class="nav bd-sidenav">
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog32_ISER-MoE_In-Switch_Expert_Replication_for_Load-Balanced_MoE_Prefill.html">ISER-MoE: In-Switch Expert Replication for Load-Balanced MoE Prefill</a></li>
@@ -1074,6 +1079,8 @@ window.runMermaid = runMermaid;</script>
 <span class="c1"># See the License for the specific language governing permissions and</span>
 <span class="c1"># limitations under the License.</span>
 
+<span class="kn">import</span><span class="w"> </span><span class="nn">threading</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">time</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">dataclass</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">enum</span><span class="w"> </span><span class="kn">import</span> <span class="n">IntEnum</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">TYPE_CHECKING</span><span class="p">,</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Dict</span><span class="p">,</span> <span class="n">List</span><span class="p">,</span> <span class="n">Optional</span>
@@ -1084,6 +1091,7 @@ window.runMermaid = runMermaid;</script>
 
 <span class="k">if</span> <span class="n">TYPE_CHECKING</span><span class="p">:</span>
     <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.inputs.multimodal</span><span class="w"> </span><span class="kn">import</span> <span class="n">MultimodalInputLayout</span>
+    <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.inputs.prompt_embeds</span><span class="w"> </span><span class="kn">import</span> <span class="n">PromptEmbeds</span>
 
 
 <div class="viewcode-block" id="DisaggScheduleStyle">
@@ -1125,6 +1133,9 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        multimodal_lengths (List[int]): Prompt-token count of each multimodal item.</span>
 <span class="sd">        multimodal_input_layout (MultimodalInputLayout): Exact encoder-side</span>
 <span class="sd">         prompt and multimodal layout to preserve during E/P handoff.</span>
+<span class="sd">        prompt_embeds (PromptEmbeds): Identity (no rows) of the context request's</span>
+<span class="sd">         prompt_embeds, set on context-only results. The generation-only request keys</span>
+<span class="sd">         the transferred blocks by it and needs no rows of its own.</span>
 <span class="sd">    """</span>
 
     <span class="n">request_type</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
@@ -1156,6 +1167,7 @@ window.runMermaid = runMermaid;</script>
     <span class="n">mrope_position_ids_handle</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span>
     <span class="n">mrope_position_deltas_handle</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span>
     <span class="n">multimodal_input_layout</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="s2">"MultimodalInputLayout"</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+    <span class="n">prompt_embeds</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="s2">"PromptEmbeds"</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
 
 <div class="viewcode-block" id="DisaggregatedParams.get_context_phase_params">
 <a class="viewcode-back" href="../../llm-api/reference/DisaggregatedParams.html#tensorrt_llm.llmapi.DisaggregatedParams.get_context_phase_params">[docs]</a>
@@ -1246,6 +1258,68 @@ window.runMermaid = runMermaid;</script>
                 <span class="p">)</span><span class="o">.</span><span class="n">tolist</span><span class="p">()</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">multimodal_hashes</span> <span class="o">=</span> <span class="p">[</span><span class="n">vals</span><span class="p">]</span> <span class="o">*</span> <span class="nb">len</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">multimodal_embedding_handles</span><span class="p">)</span></div>
 
+
+
+<span class="c1"># Snowflake global disagg request id, 64-bit / positive int64 (MSB reserved 0):</span>
+<span class="c1">#   [ 0 (1) | timestamp_ms (39) | node_id (8) | process_id (6) | counter (10) ]</span>
+<span class="c1"># The (node_id, process_id) pair identifies a fleet worker process, so co-located</span>
+<span class="c1"># workers never emit the same id in the same millisecond. See docs/source/</span>
+<span class="c1"># features/disagg-serving.md for the full disagg-request-id design.</span>
+<span class="n">DISAGG_TIMESTAMP_BITS</span> <span class="o">=</span> <span class="mi">39</span>
+<span class="n">DISAGG_NODE_ID_BITS</span> <span class="o">=</span> <span class="mi">8</span>
+<span class="n">DISAGG_PROCESS_ID_BITS</span> <span class="o">=</span> <span class="mi">6</span>
+<span class="n">DISAGG_COUNTER_BITS</span> <span class="o">=</span> <span class="mi">10</span>
+
+<span class="c1"># Local ids [0, MIN_GLOBAL_ID) and global disagg ids [MIN_GLOBAL_ID, 2^63) are</span>
+<span class="c1"># disjoint by construction so they never collide. Power of two (masked in</span>
+<span class="c1"># get_local_request_id).</span>
+<span class="n">MIN_GLOBAL_ID</span> <span class="o">=</span> <span class="mi">1</span> <span class="o">&lt;&lt;</span> <span class="mi">40</span>
+
+<span class="c1"># Consider GIL being removed in the future, use a lock to protect the counter</span>
+<span class="n">_global_disagg_request_id_lock</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Lock</span><span class="p">()</span>
+<span class="n">_global_disagg_request_id_counter</span> <span class="o">=</span> <span class="mi">0</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">get_global_disagg_request_id</span><span class="p">(</span><span class="n">node_id</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">process_id</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">0</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""A snowflake global disagg request id (does not guarantee monotonicity).</span>
+
+<span class="sd">    Layout: 0(1) | timestamp_ms(39) | node_id(8) | process_id(6) | counter(10).</span>
+<span class="sd">    node_id identifies the node, process_id the fleet worker process on it -- the</span>
+<span class="sd">    pair makes the id unique across co-located workers without any coordination.</span>
+<span class="sd">    """</span>
+    <span class="k">global</span> <span class="n">_global_disagg_request_id_lock</span>
+    <span class="k">global</span> <span class="n">_global_disagg_request_id_counter</span>
+
+    <span class="n">NODE_ID_SPACE</span> <span class="o">=</span> <span class="mi">1</span> <span class="o">&lt;&lt;</span> <span class="n">DISAGG_NODE_ID_BITS</span>
+    <span class="n">PROCESS_ID_SPACE</span> <span class="o">=</span> <span class="mi">1</span> <span class="o">&lt;&lt;</span> <span class="n">DISAGG_PROCESS_ID_BITS</span>
+    <span class="n">COUNTER_MASK</span> <span class="o">=</span> <span class="p">(</span><span class="mi">1</span> <span class="o">&lt;&lt;</span> <span class="n">DISAGG_COUNTER_BITS</span><span class="p">)</span> <span class="o">-</span> <span class="mi">1</span>
+    <span class="n">TIMESTAMP_MASK</span> <span class="o">=</span> <span class="p">(</span><span class="mi">1</span> <span class="o">&lt;&lt;</span> <span class="n">DISAGG_TIMESTAMP_BITS</span><span class="p">)</span> <span class="o">-</span> <span class="mi">1</span>
+    <span class="n">MAX_INT64</span> <span class="o">=</span> <span class="p">(</span><span class="mi">1</span> <span class="o">&lt;&lt;</span> <span class="mi">63</span><span class="p">)</span> <span class="o">-</span> <span class="mi">1</span>
+
+    <span class="k">if</span> <span class="n">node_id</span> <span class="ow">not</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">NODE_ID_SPACE</span><span class="p">):</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"node_id must be in range [0, </span><span class="si">{</span><span class="n">NODE_ID_SPACE</span><span class="si">}</span><span class="s2">)"</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">process_id</span> <span class="ow">not</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">PROCESS_ID_SPACE</span><span class="p">):</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"process_id must be in range [0, </span><span class="si">{</span><span class="n">PROCESS_ID_SPACE</span><span class="si">}</span><span class="s2">)"</span><span class="p">)</span>
+
+    <span class="n">timestamp_ms</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">time</span><span class="o">.</span><span class="n">monotonic</span><span class="p">()</span> <span class="o">*</span> <span class="mi">1000</span><span class="p">)</span> <span class="o">&amp;</span> <span class="n">TIMESTAMP_MASK</span>
+    <span class="k">with</span> <span class="n">_global_disagg_request_id_lock</span><span class="p">:</span>
+        <span class="n">counter</span> <span class="o">=</span> <span class="n">_global_disagg_request_id_counter</span> <span class="o">&amp;</span> <span class="n">COUNTER_MASK</span>
+        <span class="n">_global_disagg_request_id_counter</span> <span class="o">+=</span> <span class="mi">1</span>
+
+    <span class="n">global_id</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="p">(</span><span class="n">timestamp_ms</span> <span class="o">&lt;&lt;</span> <span class="p">(</span><span class="n">DISAGG_NODE_ID_BITS</span> <span class="o">+</span> <span class="n">DISAGG_PROCESS_ID_BITS</span> <span class="o">+</span> <span class="n">DISAGG_COUNTER_BITS</span><span class="p">))</span>
+        <span class="o">|</span> <span class="p">(</span><span class="n">node_id</span> <span class="o">&lt;&lt;</span> <span class="p">(</span><span class="n">DISAGG_PROCESS_ID_BITS</span> <span class="o">+</span> <span class="n">DISAGG_COUNTER_BITS</span><span class="p">))</span>
+        <span class="o">|</span> <span class="p">(</span><span class="n">process_id</span> <span class="o">&lt;&lt;</span> <span class="n">DISAGG_COUNTER_BITS</span><span class="p">)</span>
+        <span class="o">|</span> <span class="n">counter</span>
+    <span class="p">)</span>
+    <span class="c1"># Rotate into [MIN_GLOBAL_ID, MAX_INT64); [0, MIN_GLOBAL_ID) is local-id space.</span>
+    <span class="n">global_id_int64</span> <span class="o">=</span> <span class="n">global_id</span> <span class="o">%</span> <span class="p">(</span><span class="n">MAX_INT64</span> <span class="o">-</span> <span class="n">MIN_GLOBAL_ID</span><span class="p">)</span> <span class="o">+</span> <span class="n">MIN_GLOBAL_ID</span>
+    <span class="k">return</span> <span class="n">global_id_int64</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">get_local_request_id</span><span class="p">(</span><span class="n">last_id</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Return the next request ID in the local ID range."""</span>
+    <span class="k">return</span> <span class="p">(</span><span class="n">last_id</span> <span class="o">+</span> <span class="mi">1</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">MIN_GLOBAL_ID</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span>
 </pre></div>
 
                 </article>
@@ -1281,8 +1355,8 @@ window.runMermaid = runMermaid;</script>
   
 
   <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="../../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8"></script>
-<script defer src="../../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
+<script defer src="../../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
 
 
   <footer class="bd-footer">
@@ -1354,9 +1428,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 08, 2026.</p>
+  <p>Last updated on December 12, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69">1921d69</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2">4b604a2</a>.</p>
   
 </div></div>
       

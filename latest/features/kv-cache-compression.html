@@ -27,8 +27,8 @@
   </noscript>
   
   <!-- Loaded before other Sphinx assets -->
-  <link href="../_static/styles/theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
-<link href="../_static/styles/pydata-sphinx-theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
+  <link href="../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+<link href="../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
 
     <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/nvidia-sphinx-theme.css?v=933278ad" />
@@ -39,10 +39,10 @@
     <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=19d20f17" />
   
   <!-- So that users can add custom icons -->
-  <script defer src="../_static/scripts/fontawesome.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
   <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8" />
-<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8" />
+  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
+<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
 
 
 
@@ -60,9 +60,9 @@
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'features/kv-cache-compression';</script>
     <script>
-        DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
+        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc6';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7.dev202612120007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc6" />
+  <meta name="docsearch:version" content="1.4.0rc7.dev202612120007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -422,6 +422,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-mistral-large-4-on-trtllm.html">Deployment Guide for Mistral Large 4 on TensorRT LLM - Blackwell (GB300)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-inkling-2-small-on-trtllm.html">Deployment Guide for Inkling-2-Small on TensorRT LLM - Blackwell</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../deployment-guide/configuring-cpu-affinity.html">CPU Affinity configuration in TensorRT LLM</a></li>
@@ -536,6 +537,7 @@
 <li class="toctree-l1"><a class="reference internal" href="attention.html">Multi-Head, Multi-Query, and Group-Query Attention</a></li>
 <li class="toctree-l1"><a class="reference internal" href="disagg-serving.html">Disaggregated Serving</a></li>
 <li class="toctree-l1"><a class="reference internal" href="subagent-routing.html">Sub-agent Routing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="decisions.html">Decision APIs</a></li>
 <li class="toctree-l1"><a class="reference internal" href="embeddings.html">Embeddings (Encoder-Only Models)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="reranking.html">Reranking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="kvcache.html">KV Cache System</a></li>
@@ -545,6 +547,7 @@
 <li class="toctree-l1"><a class="reference internal" href="long-sequence.html">Long Sequences</a></li>
 <li class="toctree-l1"><a class="reference internal" href="lora.html">LoRA (Low-Rank Adaptation)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="overlap-scheduler.html">Overlap Scheduler</a></li>
 <li class="toctree-l1"><a class="reference internal" href="paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
@@ -583,6 +586,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-analysis.html">Performance Analysis</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/nccl-profiler-metadata.html">NCCL operation tracing</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../developer-guide/moe-perf-dashboard.html">MoE Perf Dashboard</a></li>
@@ -603,6 +607,7 @@
 <ul class="nav bd-sidenav">
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog32_ISER-MoE_In-Switch_Expert_Replication_for_Load-Balanced_MoE_Prefill.html">ISER-MoE: In-Switch Expert Replication for Load-Balanced MoE Prefill</a></li>
@@ -859,7 +864,7 @@ each LLM instance.</p>
 </thead>
 <tbody>
 <tr class="row-even"><td><p>Cold-page quantization (NVFP4 or TurboQuant)</p></td>
-<td><p>When Pages move between the GPU and a Host or Disk cache tier</p></td>
+<td><p>When Pages move between the GPU and a Host or Disk cache tier, or a <code class="docutils literal notranslate"><span class="pre">mooncake-store</span></code> pool</p></td>
 <td><p>The stored representation of cold Attention KV</p></td>
 <td><p>More KV Pages per cold-tier byte and fewer bytes transferred</p></td>
 </tr>
@@ -898,7 +903,8 @@ Attention-visible GPU layout remain unchanged. The benefit is
 workload-dependent: it is largest when cold-tier capacity or Page migration is
 a bottleneck.</p>
 <p>Enable the feature with the C++ KV cache manager V2 and a nonzero Host or Disk
-cache:</p>
+cache, or a transferring role (<code class="docutils literal notranslate"><span class="pre">both</span></code>, <code class="docutils literal notranslate"><span class="pre">producer</span></code>, or <code class="docutils literal notranslate"><span class="pre">consumer</span></code>) of the
+<code class="docutils literal notranslate"><span class="pre">mooncake-store</span></code> KV connector:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm</span><span class="w"> </span><span class="kn">import</span> <span class="n">LLM</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.llmapi</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
     <span class="n">ColdPageQuantizationCompressionConfig</span><span class="p">,</span>
@@ -918,12 +924,20 @@ cache:</p>
 <span class="p">)</span>
 </pre></div>
 </div>
+<p>With a transferring role (<code class="docutils literal notranslate"><span class="pre">both</span></code>, <code class="docutils literal notranslate"><span class="pre">producer</span></code>, or <code class="docutils literal notranslate"><span class="pre">consumer</span></code>) of the
+<code class="docutils literal notranslate"><span class="pre">mooncake-store</span></code> KV connector, its pool takes the place of the Host and Disk
+tiers and stores pages in the cold-page encoding whenever the manager supplies a
+codec (if the active KV cache is already NVFP4 and NVFP4 cold-page quantization
+is selected, no codec is supplied and Mooncake stores the active pages unchanged
+under raw keys); a <code class="docutils literal notranslate"><span class="pre">capacity</span></code> server keeps its local Host and Disk tiers and
+does not transfer pages to the pool. See
+<a class="reference internal" href="kv-cache-connector.html#compressed-pages"><span class="std std-ref">Compressed pages</span></a>.</p>
 <p>Cold-page NVFP4 is different from an active NVFP4 KV cache. The former stores
 NVFP4 only in a cold cache tier and restores the runtime type before Attention;
 the latter sets <code class="docutils literal notranslate"><span class="pre">KvCacheConfig(dtype=&quot;nvfp4&quot;)</span></code> and keeps active GPU KV in
 NVFP4. See <a class="reference internal" href="quantization.html"><span class="std std-doc">Quantization</span></a> for active KV-cache quantization.</p>
 <p>For complete single-GPU and disaggregated-serving configurations, see the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69/examples/kv_cache_compression/nvfp4_cold_page.md">NVFP4 cold-page compression example</a>.</p>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2/examples/kv_cache_compression/nvfp4_cold_page.md">NVFP4 cold-page compression example</a>.</p>
 <section id="skipping-rope-quantization">
 <h4>Skipping RoPE Quantization<a class="headerlink" href="#skipping-rope-quantization" title="Link to this heading">#</a></h4>
 <p>In some models, part of each K vector carries positional information (RoPE).
@@ -940,7 +954,7 @@ precision, such as FP8 or BF16. The remaining values use NVFP4.</p></li>
 64 RoPE values. Set it to <code class="docutils literal notranslate"><span class="pre">0</span></code> with <code class="docutils literal notranslate"><span class="pre">skip_rope_quantization:</span> <span class="pre">false</span></code>
 for single NVFP4 throughout the row. Only <code class="docutils literal notranslate"><span class="pre">0</span></code> and <code class="docutils literal notranslate"><span class="pre">64</span></code> are supported. Setting
 <code class="docutils literal notranslate"><span class="pre">skip_rope_quantization</span></code> to <code class="docutils literal notranslate"><span class="pre">true</span></code> preserves RoPE regardless of the residual
-option. See the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69/examples/kv_cache_compression/nvfp4_cold_page.md">DeepSeek-V4 example</a>
+option. See the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2/examples/kv_cache_compression/nvfp4_cold_page.md">DeepSeek-V4 example</a>
 for the three formats.</p>
 <p>Preserving RoPE increases cold-cache storage relative to single NVFP4. These
 formats are exploratory; validate accuracy on your model and workload. Skipping
@@ -1044,15 +1058,37 @@ one bit on a Quantized Johnson-Lindenstrauss (QJL) sign of the residual to make
 inner products unbiased, is not offered: KVCacheManagerV2 re-encodes a Page each
 time it offloads the Page again after an onboard, and the QJL error of <code class="docutils literal notranslate"><span class="pre">prod</span></code>
 compounds over these round trips, whereas the error of <code class="docutils literal notranslate"><span class="pre">mse</span></code> stays the same.</p>
+<p>Fractional widths (2.5 and 3.5 bits) treat outlier channels
+separately, as the paper’s KV cache experiments do: a quarter of the channels,
+those with the largest energy, use <code class="docutils literal notranslate"><span class="pre">turboquant_bits</span> <span class="pre">+</span> <span class="pre">0.5</span></code> bits and the other
+three quarters use <code class="docutils literal notranslate"><span class="pre">turboquant_bits</span> <span class="pre">-</span> <span class="pre">0.5</span></code> bits, each group with its own
+rotation, codebook, and scale. With the two BF16 scales, a 128-value vector
+then takes <code class="docutils literal notranslate"><span class="pre">turboquant_bits</span></code> bits per value, as in the paper; 3.5 bits, for
+example, is 32 channels at 4 bits and 96 at 3 bits plus 2 x 16 scale bits. For
+each layer, buffer, and KV head, the codec chooses the split once, without any
+offline calibration: from the energy of every channel over the first tokens of
+the head that it encodes (at most 1024, from the first encode that holds
+non-zero values of the head). It keeps that split for the life of the KV cache,
+and every page stores the split of each KV head as a channel mask. Because a KV
+head’s split never changes after its first page is encoded, a page that is
+decoded and encoded again is coded with the split its codes came from, so pages
+that migrate repeatedly do not accumulate error. The paper reports quality
+neutrality for the KV cache at 3.5 bits; the default is 4 bits. Fractional
+bit widths need quantized widths divisible by 64 (not, for example, head
+dimension 96, or 128 with 32 RoPE values kept by <code class="docutils literal notranslate"><span class="pre">skip_rope_quantization</span></code>) and
+a head-major KV cache (not <code class="docutils literal notranslate"><span class="pre">attn_backend:</span> <span class="pre">VANILLA</span></code>); other configurations fail
+at startup.</p>
 <p>The rotations depend only on <code class="docutils literal notranslate"><span class="pre">turboquant_seed</span></code> and the vector
-width and are generated the same way in every process, so equal configurations
-produce equal cold pages.</p>
+width and are generated the same way in every process, so with integer bit
+widths equal configurations produce equal cold pages. With fractional bit widths
+a cold page also depends on the channel split, which follows the first values
+the process encodes.</p>
 <div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">kv_cache_config</span><span class="p">:</span>
 <span class="w">  </span><span class="nt">host_cache_size</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">8589934592</span><span class="w">  </span><span class="c1"># 8 GiB</span>
 <span class="nt">kv_cache_compression_config</span><span class="p">:</span>
 <span class="w">  </span><span class="nt">algorithm</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">quantization_for_cold_page</span>
 <span class="w">  </span><span class="nt">quant</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">turboquant</span>
-<span class="w">  </span><span class="nt">turboquant_bits</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">3</span><span class="w">     </span><span class="c1"># 2, 3, or 4</span>
+<span class="w">  </span><span class="nt">turboquant_bits</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">3</span><span class="w">     </span><span class="c1"># 2, 2.5, 3, 3.5, or 4</span>
 </pre></div>
 </div>
 <div class="pst-scrollable-table-container"><table class="table">
@@ -1070,9 +1106,9 @@ produce equal cold pages.</p>
 <td><p>Cold-page format</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">turboquant_bits</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">2</span></code>, <code class="docutils literal notranslate"><span class="pre">3</span></code>, <code class="docutils literal notranslate"><span class="pre">4</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">2</span></code>, <code class="docutils literal notranslate"><span class="pre">2.5</span></code>, <code class="docutils literal notranslate"><span class="pre">3</span></code>, <code class="docutils literal notranslate"><span class="pre">3.5</span></code>, <code class="docutils literal notranslate"><span class="pre">4</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">4</span></code></p></td>
-<td><p>Bits per quantized value (codebook indices), not counting per-vector scales</p></td>
+<td><p>Bits per quantized value: codebook bits plus one BF16 scale per vector for 2, 3, and 4; for 2.5 and 3.5, a quarter of the channels at one bit more and two BF16 scales per 128 values, as in the paper</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">turboquant_seed</span></code></p></td>
 <td><p>Integer <code class="docutils literal notranslate"><span class="pre">&gt;=</span> <span class="pre">0</span></code></p></td>
@@ -1106,7 +1142,11 @@ FP16, BF16, or FP8 active KV cache.</p>
 <td><p><code class="docutils literal notranslate"><span class="pre">n</span> <span class="pre">*</span> <span class="pre">b</span></code> codebook bits and one BF16 scale</p></td>
 <td><p>2.125, 3.125, 4.125</p></td>
 </tr>
-<tr class="row-odd"><td><p>NVFP4, for comparison</p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">2.5</span></code>, <code class="docutils literal notranslate"><span class="pre">3.5</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">n/4</span> <span class="pre">*</span> <span class="pre">(b</span> <span class="pre">+</span> <span class="pre">0.5)</span></code> plus <code class="docutils literal notranslate"><span class="pre">3n/4</span> <span class="pre">*</span> <span class="pre">(b</span> <span class="pre">-</span> <span class="pre">0.5)</span></code> codebook bits and two BF16 scales, plus one <code class="docutils literal notranslate"><span class="pre">n</span></code>-bit channel mask per KV head and page</p></td>
+<td><p>2.53, 3.53<a class="footnote-reference brackets" href="#turboquant-mask" id="id1" role="doc-noteref"><span class="fn-bracket">[</span>1<span class="fn-bracket">]</span></a></p></td>
+</tr>
+<tr class="row-even"><td><p>NVFP4, for comparison</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">n</span></code> FP4 values and one E4M3 scale per 16 values</p></td>
 <td><p>4.5</p></td>
 </tr>
@@ -1116,14 +1156,16 @@ FP16, BF16, or FP8 active KV cache.</p>
 <p>A BF16 hot page shrinks by a factor of 16 divided by these numbers and an FP8 hot
 page by 8 divided by them. Each lifecycle’s cold page is the sum of its
 buffers, with every region rounded up to 16 bytes:</p>
-<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>quantized buffer:  H * T * (n * b / 8 + 2 * s)    codebook bits, per-vector BF16 scales
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>quantized buffer:  H * T * (n * c / 8 + 2 * s)    codebook bits, per-vector BF16 scales
+                 + H * n / 8                       channel masks (fractional bits only)
                  + H * T * (r - n) * e             values kept at the hot-cache precision
 lossless buffer:   its hot size
 
 H: KV heads of the buffer (1 for an MLA latent)    T: tokens_per_block
 n: quantized values per vector                     r: values per vector in the hot cache
-b: turboquant_bits                                 e: bytes per hot value (2 for FP16/BF16, 1 for FP8)
-s: BF16 scales per vector: 1, or the number of instances for n &gt; 512 (3 for 576)
+c: codebook bits per value: turboquant_bits, or turboquant_bits - 0.25 for fractional bits
+e: bytes per hot value (2 for FP16/BF16, 1 for FP8)
+s: BF16 scales per vector: 1 for 2, 3, or 4 bits, 2 for fractional bits, or one per instance for n &gt; 512 (3 for 576)
 </pre></div>
 </div>
 <p>Vectors with more than 512 quantized values, such as the 576-value MLA latent,
@@ -1131,13 +1173,15 @@ are stored as several independent TurboQuant instances, each rotated and
 quantized on its own and with its own scale (instances of the same width use the
 same rotation and codebook), because decoding accumulates all output values of
 an instance on chip: instances of 256 values plus the rest (576 = 256 + 256 +
-64, three BF16 scales). The per-vector side information stays within 64 bits.</p>
+64, three BF16 scales). The per-vector side information stays within 64 bits.
+Fractional bit widths are not split this way: their two groups (144 + 432 values
+of a 576-value vector) already are two instances.</p>
 <p>For example, Llama-3.1-8B (32 layers, 8 KV heads, head dimension 128) with
 32-token Pages and a BF16 cache has 4 MiB hot Pages. TurboQuant stores them in
 1,081,344 bytes at 4 bits and 819,200 bytes at 3 bits, compared with
 1,179,648 bytes for NVFP4.</p>
-<p>TurboQuant supports the same cache layouts as NVFP4 cold-page quantization: K
-and V of MHA, MQA, and GQA; the key-only MLA latent, including widths that are
+<p>TurboQuant supports the same cache layouts as NVFP4 cold-page quantization (with
+the limits of fractional bit widths above): K and V of MHA, MQA, and GQA; the key-only MLA latent, including widths that are
 not a power of two such as DeepSeek’s 576 values; and DeepSeek-V4 compressed
 (CSA) rows, whose 448 NoPE values are quantized, and their 64 RoPE values too
 unless <code class="docutils literal notranslate"><span class="pre">skip_rope_quantization</span></code> is set; the indexer cache is stored losslessly.
@@ -1154,18 +1198,24 @@ vectors, ignoring <code class="docutils literal notranslate"><span class="pre">s
 <li><p>TurboQuant kernels are written in Triton and need compute capability 8.0 or
 newer (8.9 with an FP8 KV cache); NVFP4 cold pages need an SM100-family GPU.</p></li>
 </ul>
-<p>TurboQuant reaches the paper’s distortion (normalized MSE 0.117, 0.034, and
-0.0094 at 2, 3, and 4 bits for head dimension 128) on Gaussian input and stays within 8% of it on
+<p>Integer bit widths reach the paper’s distortion (normalized MSE 0.117, 0.034, and
+0.0094 at 2, 3, and 4 bits for head dimension 128) on Gaussian input and stay within 8% of it on
 every structured input tested, and
 re-encoding a decoded Page settles within a few round trips without changing the error, so Pages
-that migrate repeatedly do not accumulate error.
-Encode and decode are bound by the host link for
+that migrate repeatedly do not accumulate error. Fractional bit widths keep each KV head’s
+channel split and do not accumulate error either: on GLM-5.3 MLA latents their error does not
+change over 16 round trips.
+With integer bit widths, encode and decode are bound by the host link for
 conventional K/V Pages, so they take about the NVFP4 time scaled by the cold-page size. MLA
 latents and DeepSeek-V4 CSA rows need more decode work; with a fast host link (about 200 GB/s)
-their decode takes about 1.1-1.25x the NVFP4 time.</p>
+their decode takes about 1.1-1.25x the NVFP4 time. Fractional bit widths code every KV head of a
+Page on its own and are bound by compute: on GB300, with the cold pages on the GPU’s own CPU
+socket, they take 0.9-1.7x the NVFP4 time for conventional K/V and DeepSeek-V4 CSA Pages, and for
+MLA latents 3.6-4.2x to encode and about 6.2x to decode (0.6-1.2x, 2.3-2.7x, and 4.4x on the other
+socket, where NVFP4 is slower).</p>
 <p>For measured quality, encode and decode times, an end-to-end smoke test, a complete configuration,
 and how to confirm that Pages pass through the cold tier, see the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69/examples/kv_cache_compression/turboquant_cold_page.md">TurboQuant cold-page compression example</a>.</p>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2/examples/kv_cache_compression/turboquant_cold_page.md">TurboQuant cold-page compression example</a>.</p>
 </section>
 </section>
 <section id="triattention">
@@ -1199,19 +1249,19 @@ initialization.</p>
 </pre></div>
 </div>
 <p>For calibration, configuration parameters, and current requirements, see the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69/examples/kv_cache_compression/triattention.md">detailed TriAttention example</a>.</p>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2/examples/kv_cache_compression/triattention.md">detailed TriAttention example</a>.</p>
 </section>
 </section>
 <section id="support">
 <h2>Support<a class="headerlink" href="#support" title="Link to this heading">#</a></h2>
 <p>The methods share the compression framework but support different cache
-structures and GPUs.<a class="footnote-reference brackets" href="#general-requirements" id="id1" role="doc-noteref"><span class="fn-bracket">[</span>1<span class="fn-bracket">]</span></a></p>
+structures and GPUs.<a class="footnote-reference brackets" href="#general-requirements" id="id2" role="doc-noteref"><span class="fn-bracket">[</span>2<span class="fn-bracket">]</span></a></p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
 <tr class="row-odd"><th class="head"><p>Cache structure</p></th>
-<th class="head"><p>NVFP4 cold-page quantization<a class="footnote-reference brackets" href="#cold-page-requirements" id="id2" role="doc-noteref"><span class="fn-bracket">[</span>2<span class="fn-bracket">]</span></a></p></th>
-<th class="head"><p>TurboQuant cold-page quantization<a class="footnote-reference brackets" href="#cold-page-requirements" id="id3" role="doc-noteref"><span class="fn-bracket">[</span>2<span class="fn-bracket">]</span></a></p></th>
-<th class="head"><p>TriAttention<a class="footnote-reference brackets" href="#triattention-requirements" id="id4" role="doc-noteref"><span class="fn-bracket">[</span>3<span class="fn-bracket">]</span></a></p></th>
+<th class="head"><p>NVFP4 cold-page quantization<a class="footnote-reference brackets" href="#cold-page-requirements" id="id3" role="doc-noteref"><span class="fn-bracket">[</span>3<span class="fn-bracket">]</span></a></p></th>
+<th class="head"><p>TurboQuant cold-page quantization<a class="footnote-reference brackets" href="#cold-page-requirements" id="id4" role="doc-noteref"><span class="fn-bracket">[</span>3<span class="fn-bracket">]</span></a></p></th>
+<th class="head"><p>TriAttention<a class="footnote-reference brackets" href="#triattention-requirements" id="id5" role="doc-noteref"><span class="fn-bracket">[</span>4<span class="fn-bracket">]</span></a></p></th>
 </tr>
 </thead>
 <tbody>
@@ -1246,8 +1296,8 @@ structures and GPUs.<a class="footnote-reference brackets" href="#general-requir
 <td><p>Not supported</p></td>
 </tr>
 <tr class="row-even"><td><p>DeepSeek-V4 CSA cache</p></td>
-<td><p>Supported<a class="footnote-reference brackets" href="#deepseek-v4" id="id5" role="doc-noteref"><span class="fn-bracket">[</span>4<span class="fn-bracket">]</span></a>; NoPE uses NVFP4 and RoPE defaults to 2FP4, or keeps its original precision when <code class="docutils literal notranslate"><span class="pre">skip_rope_quantization</span></code> is <code class="docutils literal notranslate"><span class="pre">true</span></code>; the indexer cache is preserved losslessly</p></td>
-<td><p>Supported<a class="footnote-reference brackets" href="#deepseek-v4" id="id6" role="doc-noteref"><span class="fn-bracket">[</span>4<span class="fn-bracket">]</span></a>; the whole 512-value row uses TurboQuant, or only the 448 NoPE values (RoPE kept at its original precision) when <code class="docutils literal notranslate"><span class="pre">skip_rope_quantization</span></code> is <code class="docutils literal notranslate"><span class="pre">true</span></code>; the indexer cache is preserved losslessly</p></td>
+<td><p>Supported<a class="footnote-reference brackets" href="#deepseek-v4" id="id6" role="doc-noteref"><span class="fn-bracket">[</span>5<span class="fn-bracket">]</span></a>; NoPE uses NVFP4 and RoPE defaults to 2FP4, or keeps its original precision when <code class="docutils literal notranslate"><span class="pre">skip_rope_quantization</span></code> is <code class="docutils literal notranslate"><span class="pre">true</span></code>; the indexer cache is preserved losslessly</p></td>
+<td><p>Supported<a class="footnote-reference brackets" href="#deepseek-v4" id="id7" role="doc-noteref"><span class="fn-bracket">[</span>5<span class="fn-bracket">]</span></a>; the whole 512-value row uses TurboQuant, or only the 448 NoPE values (RoPE kept at its original precision) when <code class="docutils literal notranslate"><span class="pre">skip_rope_quantization</span></code> is <code class="docutils literal notranslate"><span class="pre">true</span></code>; the indexer cache is preserved losslessly</p></td>
 <td><p>Not supported</p></td>
 </tr>
 <tr class="row-odd"><td><p>DeepSeek-V4 SWA, HCA, and compressor state</p></td>
@@ -1290,10 +1340,10 @@ examples for method-specific requirements.</p>
 <section id="further-reading">
 <h2>Further Reading<a class="headerlink" href="#further-reading" title="Link to this heading">#</a></h2>
 <ul class="simple">
-<li><p><a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69/examples/kv_cache_compression/nvfp4_cold_page.md">NVFP4 Cold-Page KV-Cache Compression example</a></p></li>
-<li><p><a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69/examples/kv_cache_compression/turboquant_cold_page.md">TurboQuant Cold-Page KV-Cache Compression example</a></p></li>
+<li><p><a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2/examples/kv_cache_compression/nvfp4_cold_page.md">NVFP4 Cold-Page KV-Cache Compression example</a></p></li>
+<li><p><a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2/examples/kv_cache_compression/turboquant_cold_page.md">TurboQuant Cold-Page KV-Cache Compression example</a></p></li>
 <li><p><a class="reference external" href="https://arxiv.org/abs/2504.19874">TurboQuant: Online Vector Quantization with Near-optimal Distortion Rate</a></p></li>
-<li><p><a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69/examples/kv_cache_compression/triattention.md">TriAttention KV-Cache Compression example</a></p></li>
+<li><p><a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2/examples/kv_cache_compression/triattention.md">TriAttention KV-Cache Compression example</a></p></li>
 <li><p><a class="reference internal" href="../developer-guide/kv-cache-compression-development.html"><span class="std std-doc">KV Cache Compression Development Guide</span></a></p></li>
 <li><p><a class="reference internal" href="../developer-guide/kv-cache-cold-page-codec.html"><span class="std std-doc">KVCacheManagerV2 Cold-Page Codec Design</span></a></p></li>
 <li><p><a class="reference internal" href="kvcache.html"><span class="std std-doc">KV Cache System</span></a></p></li>
@@ -1303,33 +1353,41 @@ examples for method-specific requirements.</p>
 </section>
 <hr class="footnotes docutils" />
 <aside class="footnote-list brackets">
-<aside class="footnote brackets" id="general-requirements" role="doc-footnote">
+<aside class="footnote brackets" id="turboquant-mask" role="doc-footnote">
 <span class="label"><span class="fn-bracket">[</span><a role="doc-backlink" href="#id1">1</a><span class="fn-bracket">]</span></span>
+<p>With <code class="docutils literal notranslate"><span class="pre">tokens_per_block</span></code> of 32, the default; the channel
+mask is shared by the tokens of a page, so it costs less with larger pages.</p>
+</aside>
+<aside class="footnote brackets" id="general-requirements" role="doc-footnote">
+<span class="label"><span class="fn-bracket">[</span><a role="doc-backlink" href="#id2">2</a><span class="fn-bracket">]</span></span>
 <p>All methods currently require the PyTorch backend and
 KVCM V2. NVFP4 cold-page quantization and TriAttention require an NVIDIA GPU
 with compute capability SM100, SM103, or SM107; TurboQuant cold-page
 quantization requires compute capability 8.0 or newer.</p>
 </aside>
 <aside class="footnote brackets" id="cold-page-requirements" role="doc-footnote">
-<span class="label"><span class="fn-bracket">[</span>2<span class="fn-bracket">]</span></span>
-<span class="backrefs">(<a role="doc-backlink" href="#id2">1</a>,<a role="doc-backlink" href="#id3">2</a>)</span>
+<span class="label"><span class="fn-bracket">[</span>3<span class="fn-bracket">]</span></span>
+<span class="backrefs">(<a role="doc-backlink" href="#id3">1</a>,<a role="doc-backlink" href="#id4">2</a>)</span>
 <p>Cold-page quantization additionally requires the
-native C++ KVCM V2 backend and a nonzero Host or Disk cache. See the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69/examples/kv_cache_compression/nvfp4_cold_page.md">NVFP4</a> and
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69/examples/kv_cache_compression/turboquant_cold_page.md">TurboQuant</a>
+native C++ KVCM V2 backend and a nonzero Host or Disk cache, or the pool of
+a transferring role (<code class="docutils literal notranslate"><span class="pre">both</span></code>, <code class="docutils literal notranslate"><span class="pre">producer</span></code>, or <code class="docutils literal notranslate"><span class="pre">consumer</span></code>) of the
+<code class="docutils literal notranslate"><span class="pre">mooncake-store</span></code> KV connector in their place (a <code class="docutils literal notranslate"><span class="pre">capacity</span></code> server keeps its
+local tiers). See the
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2/examples/kv_cache_compression/nvfp4_cold_page.md">NVFP4</a> and
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2/examples/kv_cache_compression/turboquant_cold_page.md">TurboQuant</a>
 cold-page compression examples for their remaining requirements and
 validated modes.</p>
 </aside>
 <aside class="footnote brackets" id="triattention-requirements" role="doc-footnote">
-<span class="label"><span class="fn-bracket">[</span><a role="doc-backlink" href="#id4">3</a><span class="fn-bracket">]</span></span>
+<span class="label"><span class="fn-bracket">[</span><a role="doc-backlink" href="#id5">4</a><span class="fn-bracket">]</span></span>
 <p>TriAttention requires a model-specific offline
 calibration file. See the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69/examples/kv_cache_compression/triattention.md">detailed TriAttention example</a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2/examples/kv_cache_compression/triattention.md">detailed TriAttention example</a>
 for its remaining requirements and validated modes.</p>
 </aside>
 <aside class="footnote brackets" id="deepseek-v4" role="doc-footnote">
-<span class="label"><span class="fn-bracket">[</span>4<span class="fn-bracket">]</span></span>
-<span class="backrefs">(<a role="doc-backlink" href="#id5">1</a>,<a role="doc-backlink" href="#id6">2</a>)</span>
+<span class="label"><span class="fn-bracket">[</span>5<span class="fn-bracket">]</span></span>
+<span class="backrefs">(<a role="doc-backlink" href="#id6">1</a>,<a role="doc-backlink" href="#id7">2</a>)</span>
 <p>DeepSeek-V4 requires <code class="docutils literal notranslate"><span class="pre">tokens_per_block</span></code> of 128 or 256 (the
 DeepSeek-V4 cache manager’s constraint) and cold-page compression does not
 cover the FP8 <code class="docutils literal notranslate"><span class="pre">fp8_ds_mla</span></code> footer-scale KV layout; use the ordinary FP8 or
@@ -1427,8 +1485,8 @@ cache; the V scale is not used.</p>
   
 
   <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8"></script>
-<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
+<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
 
 
   <footer class="bd-footer">
@@ -1500,9 +1558,9 @@ cache; the V scale is not used.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 08, 2026.</p>
+  <p>Last updated on December 12, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69">1921d69</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2">4b604a2</a>.</p>
   
 </div></div>
       

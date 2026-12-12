@@ -27,8 +27,8 @@
   </noscript>
   
   <!-- Loaded before other Sphinx assets -->
-  <link href="../../_static/styles/theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
-<link href="../../_static/styles/pydata-sphinx-theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
+  <link href="../../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+<link href="../../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
 
     <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../../_static/styles/nvidia-sphinx-theme.css?v=933278ad" />
@@ -39,10 +39,10 @@
     <link rel="stylesheet" type="text/css" href="../../_static/custom.css?v=19d20f17" />
   
   <!-- So that users can add custom icons -->
-  <script defer src="../../_static/scripts/fontawesome.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../../_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
   <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8" />
-<link rel="preload" as="script" href="../../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8" />
+  <link rel="preload" as="script" href="../../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
+<link rel="preload" as="script" href="../../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
 
 
 
@@ -60,9 +60,9 @@
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'commands/trtllm-serve/trtllm-serve';</script>
     <script>
-        DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
+        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc6';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7.dev202612120007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc6" />
+  <meta name="docsearch:version" content="1.4.0rc7.dev202612120007" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -422,6 +422,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-mistral-large-4-on-trtllm.html">Deployment Guide for Mistral Large 4 on TensorRT LLM - Blackwell (GB300)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-inkling-2-small-on-trtllm.html">Deployment Guide for Inkling-2-Small on TensorRT LLM - Blackwell</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../../deployment-guide/configuring-cpu-affinity.html">CPU Affinity configuration in TensorRT LLM</a></li>
@@ -536,6 +537,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../../features/attention.html">Multi-Head, Multi-Query, and Group-Query Attention</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/disagg-serving.html">Disaggregated Serving</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/subagent-routing.html">Sub-agent Routing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/decisions.html">Decision APIs</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/embeddings.html">Embeddings (Encoder-Only Models)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/reranking.html">Reranking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/kvcache.html">KV Cache System</a></li>
@@ -545,6 +547,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../../features/long-sequence.html">Long Sequences</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/lora.html">LoRA (Low-Rank Adaptation)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/overlap-scheduler.html">Overlap Scheduler</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
@@ -583,6 +586,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/perf-analysis.html">Performance Analysis</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/nccl-profiler-metadata.html">NCCL operation tracing</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../../developer-guide/moe-perf-dashboard.html">MoE Perf Dashboard</a></li>
@@ -603,6 +607,7 @@
 <ul class="nav bd-sidenav">
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog32_ISER-MoE_In-Switch_Expert_Replication_for_Load-Balanced_MoE_Prefill.html">ISER-MoE: In-Switch Expert Replication for Load-Balanced MoE Prefill</a></li>
@@ -910,6 +915,28 @@ shared format. <code class="docutils literal notranslate"><span class="pre">--re
 <span class="linenos">9</span><span class="s1">    }'</span>
 </pre></div>
 </div>
+</section>
+<section id="precomputed-prompt-embeddings">
+<h3>Precomputed Prompt Embeddings<a class="headerlink" href="#precomputed-prompt-embeddings" title="Link to this heading">#</a></h3>
+<p>A server started with <code class="docutils literal notranslate"><span class="pre">--enable_prompt_embeds</span></code> accepts precomputed input embeddings in place of prompt tokens, on decoder models that support <code class="docutils literal notranslate"><span class="pre">prompt_embeds</span></code> in <code class="docutils literal notranslate"><span class="pre">LLM.generate</span></code> (see <a class="reference internal" href="../../features/prompt-embeds.html"><span class="doc">Prompt Embeddings</span></a>). A payload is the base64 encoding of <code class="docutils literal notranslate"><span class="pre">torch.save</span></code> applied to one <code class="docutils literal notranslate"><span class="pre">[num_tokens,</span> <span class="pre">hidden_size]</span></code> float16, bfloat16 or float32 tensor whose rows equal the output of the model’s input embedding module. The server never unpickles a payload: it accepts only an uncompressed, little-endian <code class="docutils literal notranslate"><span class="pre">torch.save</span></code> archive of one tensor, builds the tensor from its checked fields, and limits the decoded bytes of one request to <code class="docutils literal notranslate"><span class="pre">TRTLLM_PROMPT_EMBEDS_MAX_BYTES</span></code> (default 16 MiB, read when the server starts). The frontend process that receives a request parses its JSON body and decodes the payload, which competes with that frontend’s other streams for the Python GIL: at the default 8 frontends a 16 MiB payload keeps the frontend’s event loop responsive, while 64 MiB stalls it for over 100 ms about twice per request and adds about 40 ms to the p99 inter-token latency of every stream. With <code class="docutils literal notranslate"><span class="pre">--num_serve_frontends</span> <span class="pre">1</span></code>, keep the limit at 8 MiB or less. <code class="docutils literal notranslate"><span class="pre">torch.save</span></code> of a slice or view writes its whole underlying storage, and the request is charged for all of it; send <code class="docutils literal notranslate"><span class="pre">embeds.contiguous().clone()</span></code>. Embedding positions are scheduled as token id 0, so they count toward repetition, presence and frequency penalties. Enable the flag only for trusted clients.</p>
+<p>The Completions API takes <code class="docutils literal notranslate"><span class="pre">prompt_embeds</span></code> as one payload or a list of payloads. Each payload is a whole prompt, and these prompts are served before any <code class="docutils literal notranslate"><span class="pre">prompt</span></code> entries of the same request; an empty <code class="docutils literal notranslate"><span class="pre">prompt</span></code> (<code class="docutils literal notranslate"><span class="pre">&quot;&quot;</span></code>) counts as none. The server adds no special tokens (such as BOS) to a payload, so include their rows if the model needs them. <code class="docutils literal notranslate"><span class="pre">echo</span></code> and <code class="docutils literal notranslate"><span class="pre">truncate_prompt_tokens</span></code> are not supported with <code class="docutils literal notranslate"><span class="pre">prompt_embeds</span></code>:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">base64</span><span class="o">,</span><span class="w"> </span><span class="nn">io</span><span class="o">,</span><span class="w"> </span><span class="nn">torch</span>
+
+<span class="n">buf</span> <span class="o">=</span> <span class="n">io</span><span class="o">.</span><span class="n">BytesIO</span><span class="p">()</span>
+<span class="n">torch</span><span class="o">.</span><span class="n">save</span><span class="p">(</span><span class="n">embeds</span><span class="p">,</span> <span class="n">buf</span><span class="p">)</span>  <span class="c1"># [num_tokens, hidden_size]</span>
+<span class="n">client</span><span class="o">.</span><span class="n">completions</span><span class="o">.</span><span class="n">create</span><span class="p">(</span><span class="n">model</span><span class="o">=</span><span class="n">model</span><span class="p">,</span> <span class="n">prompt</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">max_tokens</span><span class="o">=</span><span class="mi">32</span><span class="p">,</span>
+                          <span class="n">extra_body</span><span class="o">=</span><span class="p">{</span><span class="s2">"prompt_embeds"</span><span class="p">:</span> <span class="n">base64</span><span class="o">.</span><span class="n">b64encode</span><span class="p">(</span><span class="n">buf</span><span class="o">.</span><span class="n">getvalue</span><span class="p">())</span><span class="o">.</span><span class="n">decode</span><span class="p">()})</span>
+</pre></div>
+</div>
+<p>The Chat API takes a <code class="docutils literal notranslate"><span class="pre">prompt_embeds</span></code> content part. The chat template renders the message as usual and the part’s rows take the place where the part appears; text parts of the same message are joined with newlines, as they are without embeddings. Text after a part is tokenized as it reads mid-prompt, while text before a part is tokenized on its own, so a template that ends that text with a space (<a href="#id2"><span class="problematic" id="id3">``</span></a>[INST] `` in Mistral and Llama 2 templates) gives the space its own token before the part’s rows, as vLLM does:</p>
+<div class="highlight-json notranslate"><div class="highlight"><pre><span></span><span class="p">{</span><span class="nt">"role"</span><span class="p">:</span><span class="w"> </span><span class="s2">"user"</span><span class="p">,</span><span class="w"> </span><span class="nt">"content"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span>
+<span class="w">    </span><span class="p">{</span><span class="nt">"type"</span><span class="p">:</span><span class="w"> </span><span class="s2">"text"</span><span class="p">,</span><span class="w"> </span><span class="nt">"text"</span><span class="p">:</span><span class="w"> </span><span class="s2">"Summarize:"</span><span class="p">},</span>
+<span class="w">    </span><span class="p">{</span><span class="nt">"type"</span><span class="p">:</span><span class="w"> </span><span class="s2">"prompt_embeds"</span><span class="p">,</span><span class="w"> </span><span class="nt">"prompt_embeds"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"data"</span><span class="p">:</span><span class="w"> </span><span class="s2">"{embeddings_base64}"</span><span class="p">}}</span>
+<span class="p">]}</span>
+</pre></div>
+</div>
+<p>The part also accepts the payload at the top level, <code class="docutils literal notranslate"><span class="pre">{&quot;type&quot;:</span> <span class="pre">&quot;prompt_embeds&quot;,</span> <span class="pre">&quot;data&quot;:</span> <span class="pre">&quot;{embeddings_base64}&quot;}</span></code>, as vLLM’s chat API sends it.</p>
+<p>Chat requests with <code class="docutils literal notranslate"><span class="pre">prompt_embeds</span></code> parts cannot also carry multimodal parts, <code class="docutils literal notranslate"><span class="pre">prompt_token_ids</span></code>, <code class="docutils literal notranslate"><span class="pre">truncate_prompt_tokens</span></code>, <code class="docutils literal notranslate"><span class="pre">echo</span></code> or <code class="docutils literal notranslate"><span class="pre">mm_processor_kwargs</span></code>, and all parts of one request must share one dtype. Parts are refused on harmony (gpt-oss) models, on models whose chat renderer returns token ids, and on models that process prompts through their own input processor rather than the text tokenizer (vision-language and natively multimodal checkpoints); send those embeddings to <code class="docutils literal notranslate"><span class="pre">/v1/completions</span></code>. The render endpoints and <code class="docutils literal notranslate"><span class="pre">/v1/responses</span></code> do not accept <code class="docutils literal notranslate"><span class="pre">prompt_embeds</span></code>, and disaggregated serving refuses it on both APIs.</p>
 <p>More openai compatible examples can be found in the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/serve/compatibility">compatibility examples</a> directory.</p>
 </section>
 <section id="multimodal-serving">
@@ -1174,6 +1201,7 @@ shared format. <code class="docutils literal notranslate"><span class="pre">--re
 </pre></div>
 </div>
 <p>Images referenced by <code class="docutils literal notranslate"><span class="pre">file_id</span></code> and <code class="docutils literal notranslate"><span class="pre">input_file</span></code> content are not supported; a request that carries them is rejected with a 400 error.</p>
+<p>The <code class="docutils literal notranslate"><span class="pre">image_embeds</span></code> and <code class="docutils literal notranslate"><span class="pre">video_embeds</span></code> parts described below are accepted in Responses input as well, unchanged.</p>
 </section>
 <section id="multimodal-modality-coverage">
 <h3>Multimodal Modality Coverage<a class="headerlink" href="#multimodal-modality-coverage" title="Link to this heading">#</a></h3>
@@ -1263,6 +1291,57 @@ grid as <cite>metadata[“image_grid_thw”]</cite>.</p>
 </div>
 </li>
 </ul>
+<p><strong>Video embeddings</strong></p>
+<p>Qwen2.5-VL, Qwen3-VL and Qwen3.5 also take precomputed video embeddings, with
+the video’s grid and timing.</p>
+<ul>
+<li><p>Using “video_embeds” with base64-encoded data (Qwen3-VL timing):</p>
+<div class="highlight-json notranslate"><div class="highlight"><pre><span></span><span class="p">{</span><span class="nt">"role"</span><span class="p">:</span><span class="w"> </span><span class="s2">"user"</span><span class="p">,</span><span class="w"> </span><span class="nt">"content"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span>
+<span class="w">    </span><span class="p">{</span><span class="nt">"type"</span><span class="p">:</span><span class="w"> </span><span class="s2">"text"</span><span class="p">,</span><span class="w"> </span><span class="nt">"text"</span><span class="p">:</span><span class="w"> </span><span class="s2">"What happens in this video?"</span><span class="p">},</span>
+<span class="w">    </span><span class="p">{</span><span class="nt">"type"</span><span class="p">:</span><span class="w"> </span><span class="s2">"video_embeds"</span><span class="p">,</span><span class="w"> </span><span class="nt">"video_embeds"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"data"</span><span class="p">:</span><span class="w"> </span><span class="s2">"{video_embeddings_base64}"</span><span class="p">,</span><span class="w"> </span><span class="nt">"video_grid_thw"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="mi">4</span><span class="p">,</span><span class="w"> </span><span class="mi">34</span><span class="p">,</span><span class="w"> </span><span class="mi">60</span><span class="p">],</span><span class="w"> </span><span class="nt">"fps"</span><span class="p">:</span><span class="w"> </span><span class="mf">2.0</span><span class="p">,</span><span class="w"> </span><span class="nt">"frames_indices"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="mi">2</span><span class="p">,</span><span class="w"> </span><span class="mi">3</span><span class="p">,</span><span class="w"> </span><span class="mi">4</span><span class="p">,</span><span class="w"> </span><span class="mi">5</span><span class="p">,</span><span class="w"> </span><span class="mi">6</span><span class="p">,</span><span class="w"> </span><span class="mi">7</span><span class="p">]}}</span>
+<span class="p">]}</span>
+</pre></div>
+</div>
+</li>
+<li><p>The same part for Qwen2.5-VL, which takes <code class="docutils literal notranslate"><span class="pre">second_per_grid_ts</span></code> instead:</p>
+<div class="highlight-json notranslate"><div class="highlight"><pre><span></span><span class="p">{</span><span class="nt">"type"</span><span class="p">:</span><span class="w"> </span><span class="s2">"video_embeds"</span><span class="p">,</span><span class="w"> </span><span class="nt">"video_embeds"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"data"</span><span class="p">:</span><span class="w"> </span><span class="s2">"{video_embeddings_base64}"</span><span class="p">,</span><span class="w"> </span><span class="nt">"video_grid_thw"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="mi">4</span><span class="p">,</span><span class="w"> </span><span class="mi">34</span><span class="p">,</span><span class="w"> </span><span class="mi">60</span><span class="p">],</span><span class="w"> </span><span class="nt">"second_per_grid_ts"</span><span class="p">:</span><span class="w"> </span><span class="mf">1.0</span><span class="p">}}</span>
+</pre></div>
+</div>
+</li>
+</ul>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p><cite>data</cite> is a base64 <cite>torch.save</cite> float tensor of shape <cite>[rows, width]</cite>, and
+<cite>video_grid_thw</cite> is the video’s grid <cite>[t, h, w]</cite> from the model’s video
+processor. <cite>width</cite> is the text model’s <cite>hidden_size</cite> for Qwen2.5-VL and
+Qwen3.5; for Qwen3-VL it is <cite>hidden_size * (1 + len(deepstack_visual_indexes))</cite>,
+with the deepstack levels after the main embedding, as the TRT-LLM vision
+encoder emits them. Image embeddings use the same width. Qwen3-VL and
+Qwen3.5 take either <cite>video_timestamps</cite> (one per temporal patch) or <cite>fps</cite>
+with <cite>frames_indices</cite>, where <cite>fps</cite> is the source frame rate the indices
+count in; Qwen2.5-VL takes only <cite>second_per_grid_ts</cite>. Other keys are
+rejected, and a key sent as <cite>null</cite> counts as absent.</p>
+</div>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>The embedding parts of one request share a byte limit,
+<code class="docutils literal notranslate"><span class="pre">TRTLLM_MM_EMBEDS_MAX_BYTES</span></code> (default 256 MiB), checked against their
+base64 length before anything is decoded. It applies to <code class="docutils literal notranslate"><span class="pre">image_embeds</span></code>
+and <code class="docutils literal notranslate"><span class="pre">video_embeds</span></code> alike, and counts every embeddings part the request
+carries, resent conversation history included. Each part counts as at
+least 64 KiB, so the default limit admits at most 4,096 embeddings parts
+per request. Both take float16, bfloat16 or float32
+tensors; cast float64 embeddings before sending them. Tensors holding NaN,
+Inf or values outside +-1024 are rejected. The bound catches malformed
+input; it does not make embeddings from untrusted clients safe. On a model
+served in float16, rows crafted within the bound can still overflow, and
+the NaN logits of a sampled request can then fail the sampler’s device-side
+assert, which ends every in-flight request until the server is restarted.
+Until that is fixed, keep <code class="docutils literal notranslate"><span class="pre">image_embeds</span></code> and <code class="docutils literal notranslate"><span class="pre">video_embeds</span></code> parts from
+untrusted clients away from a model served in float16, for example with a
+gateway that drops them, or with <code class="docutils literal notranslate"><span class="pre">TRTLLM_MM_EMBEDS_MAX_BYTES=1</span></code> on every
+server of the deployment, which refuses every embeddings part with a 400.</p>
+</div>
 <p><strong>Audio</strong></p>
 <ul>
 <li><p>Using “audio_url”:</p>
@@ -1342,7 +1421,8 @@ srun<span class="w"> </span>-N<span class="w"> </span><span class="m">2</span><s
 <p>The metrics endpoint is in beta. Some fields, such as CPU memory usage, are not yet available.</p>
 <p>Enabling <code class="docutils literal notranslate"><span class="pre">enable_iter_perf_stats</span></code> in the PyTorch backend can slightly impact performance, depending on the serving configuration. Setting <code class="docutils literal notranslate"><span class="pre">iter_perf_stats_interval:</span> <span class="pre">N</span></code> builds the statistics only every N iterations, which reduces this overhead.</p>
 </div>
-<p>The <code class="docutils literal notranslate"><span class="pre">/metrics</span></code> endpoint provides runtime iteration statistics such as GPU memory usage and KV cache details.</p>
+<p>The <code class="docutils literal notranslate"><span class="pre">/metrics</span></code> endpoint provides runtime iteration statistics such as GPU memory usage and KV cache details.
+<code class="docutils literal notranslate"><span class="pre">gpuMemUsage</span></code> reports device-wide GPU memory in use (total minus free), refreshed at most once every 2 seconds, so it can lag the row’s iteration by up to 2 seconds and may miss brief memory spikes that start and end between reads.</p>
 <p>For the default PyTorch backend, iteration statistics logging is enabled by setting the <code class="docutils literal notranslate"><span class="pre">enable_iter_perf_stats</span></code> field in a YAML file:</p>
 <div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="c1"># extra_llm_config.yaml</span>
 <span class="nt">enable_iter_perf_stats</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
@@ -1413,6 +1493,10 @@ A heartbeat that has not been retrieved is replaced by the next one.</p></li>
 the engine exports the queued counts. An unchanged snapshot is exported at most
 once per second.</p></li>
 </ul>
+<p><code class="docutils literal notranslate"><span class="pre">gpuMemUsage</span></code> in such a record repeats the value that the engine read last, at
+startup or for its latest measured iteration. The engine does not query the
+device for these records, so the value stays the same until the next measured
+iteration.</p>
 <p>The record that the engine exports at startup, before any request, also has
 <code class="docutils literal notranslate"><span class="pre">iterLatencyMS</span></code> <code class="docutils literal notranslate"><span class="pre">0</span></code> and is not marked.</p>
 <p>The Prometheus collector applies a marked row like any other row;
@@ -1489,7 +1573,7 @@ therefore describe rank 0’s requests.</p>
 </section>
 </section>
 <section id="runtime-profiling-endpoints">
-<span id="id2"></span><h2>Runtime Profiling Endpoints<a class="headerlink" href="#runtime-profiling-endpoints" title="Link to this heading">#</a></h2>
+<span id="id4"></span><h2>Runtime Profiling Endpoints<a class="headerlink" href="#runtime-profiling-endpoints" title="Link to this heading">#</a></h2>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
 <p>The <code class="docutils literal notranslate"><span class="pre">/start_profile</span></code> and <code class="docutils literal notranslate"><span class="pre">/stop_profile</span></code> endpoints are <strong>prototype</strong> and only apply to the default PyTorch backend (<code class="docutils literal notranslate"><span class="pre">PyExecutor</span></code>). APIs, parameters, and behaviour may change in future releases.</p>
@@ -1674,7 +1758,7 @@ the checked-in files without importing configuration classes. <code class="docut
 can be used to generate a separate local preview.</p>
 </section>
 <section id="syntax">
-<span id="id3"></span><h2>Syntax<a class="headerlink" href="#syntax" title="Link to this heading">#</a></h2>
+<span id="id5"></span><h2>Syntax<a class="headerlink" href="#syntax" title="Link to this heading">#</a></h2>
 <p>This syntax section lists all command line arguments for <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code>’s subcommands. Some of the arguments are accompanied with a stability tag indicating their development status. Refer to our <a class="reference external" href="https://nvidia.github.io/TensorRT-LLM/llm-api/reference.html">API Reference</a> for details</p>
 <section id="trtllm-serve">
 <h3>trtllm-serve<a class="headerlink" href="#trtllm-serve" title="Link to this heading">#</a></h3>
@@ -1990,6 +2074,92 @@ Single-GPU only: the command does not expose tensor/pipeline parallelism.</p>
 </dd></dl>
 
 </section>
+<section id="trtllm-serve-mooncake-donor">
+<h4>mooncake_donor<a class="headerlink" href="#trtllm-serve-mooncake-donor" title="Link to this heading">#</a></h4>
+<p>Lend this node’s host memory to a Mooncake pool while this command runs.</p>
+<p>For a node whose servers run no KV connector, such as a disaggregated
+generation node: its memory joins the pool while its engines stay
+connector-free. Start it once the master is up.</p>
+<p>Its room check counts the host’s memory, which every donor on the host
+shares, so set TLLM_STORE_HOST_DONOR_LOCK_DIR to a directory all of them
+open (a host mount shared by their containers): each takes a lock there
+from its room check until its segment is registered.</p>
+<p class="rubric">Usage</p>
+<div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>trtllm-serve<span class="w"> </span>mooncake_donor<span class="w"> </span><span class="o">[</span>OPTIONS<span class="o">]</span>
+</pre></div>
+</div>
+<p class="rubric">Options</p>
+<dl class="std option">
+<dt class="sig sig-object std" id="cmdoption-trtllm-serve-mooncake_donor-pool_file">
+<span class="sig-name descname"><span class="pre">--pool_file</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;pool_file&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-mooncake_donor-pool_file" title="Link to this definition">#</a></dt>
+<dd><p>The pool manifest ‘trtllm-serve mooncake_master –pool_file’ publishes, as a path or <a class="reference external" href="file:/">file:/</a>/&lt;path&gt;. The donor waits for it to appear, as a server does.</p>
+</dd></dl>
+
+<dl class="std option">
+<dt class="sig sig-object std" id="cmdoption-trtllm-serve-mooncake_donor-master_server_address">
+<span class="sig-name descname"><span class="pre">--master_server_address</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;master_server_address&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-mooncake_donor-master_server_address" title="Link to this definition">#</a></dt>
+<dd><p>A master’s host:port, for a pool with no manifest to read. Pool-wide settings then take their defaults: rdma, P2PHANDSHAKE. Give this or –pool_file, not both.</p>
+</dd></dl>
+
+<dl class="std option">
+<dt class="sig sig-object std" id="cmdoption-trtllm-serve-mooncake_donor-segment_size">
+<span class="sig-name descname"><span class="pre">--segment_size</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;segment_size&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-mooncake_donor-segment_size" title="Link to this definition">#</a></dt>
+<dd><p><strong>Required</strong> Host memory to lend from this node, as a binary size (‘768GiB’) or a byte count. Ambiguous units such as ‘GB’ are refused.</p>
+</dd></dl>
+
+<dl class="std option">
+<dt class="sig sig-object std" id="cmdoption-trtllm-serve-mooncake_donor-device_name">
+<span class="sig-name descname"><span class="pre">--device_name</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;device_name&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-mooncake_donor-device_name" title="Link to this definition">#</a></dt>
+<dd><p>Comma-separated RDMA devices to register the segment on. Empty picks the fastest active InfiniBand devices. Mooncake’s own discovery (‘auto-discovery’, MC_MS_AUTO_DISC) and MC_FORCE_TCP are refused, since they can register the segment over tcp.</p>
+</dd></dl>
+
+<dl class="std option">
+<dt class="sig sig-object std" id="cmdoption-trtllm-serve-mooncake_donor-local_hostname">
+<span class="sig-name descname"><span class="pre">--local_hostname</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;local_hostname&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-mooncake_donor-local_hostname" title="Link to this definition">#</a></dt>
+<dd><p>Address to register the segment under. Defaults to the interface that routes to the master.</p>
+</dd></dl>
+
+<dl class="std option">
+<dt class="sig sig-object std" id="cmdoption-trtllm-serve-mooncake_donor-ready_file">
+<span class="sig-name descname"><span class="pre">--ready_file</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;ready_file&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-mooncake_donor-ready_file" title="Link to this definition">#</a></dt>
+<dd><p>File holding ‘&lt;host&gt; &lt;bytes&gt;’ while the segment is mounted, for a launcher that must not let servers rely on the capacity before it exists. Removed on exit.</p>
+</dd></dl>
+
+<dl class="std option">
+<dt class="sig sig-object std" id="cmdoption-trtllm-serve-mooncake_donor-run_dir">
+<span class="sig-name descname"><span class="pre">--run_dir</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;run_dir&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-mooncake_donor-run_dir" title="Link to this definition">#</a></dt>
+<dd><p>Directory to record the segment in. One under the pool’s run directory counts toward ‘trtllm-serve mooncake_pool_report’.</p>
+</dd></dl>
+
+<dl class="std option">
+<dt class="sig sig-object std" id="cmdoption-trtllm-serve-mooncake_donor-timeout">
+<span class="sig-name descname"><span class="pre">--timeout</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;timeout&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-mooncake_donor-timeout" title="Link to this definition">#</a></dt>
+<dd><p>Seconds to wait for the manifest and for the master to accept connections.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Default<span class="colon">:</span></dt>
+<dd class="field-odd"><p><code class="docutils literal notranslate"><span class="pre">60.0</span></code></p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="std option">
+<dt class="sig sig-object std" id="cmdoption-trtllm-serve-mooncake_donor-heartbeat_seconds">
+<span class="sig-name descname"><span class="pre">--heartbeat_seconds</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;heartbeat_seconds&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-mooncake_donor-heartbeat_seconds" title="Link to this definition">#</a></dt>
+<dd><p>Interval between liveness lines. 0 disables them.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Default<span class="colon">:</span></dt>
+<dd class="field-odd"><p><code class="docutils literal notranslate"><span class="pre">300</span></code></p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="std option">
+<dt class="sig sig-object std" id="cmdoption-trtllm-serve-mooncake_donor-telemetry">
+<span id="cmdoption-trtllm-serve-mooncake_donor-no-telemetry"></span><span class="sig-name descname"><span class="pre">--telemetry</span></span><span class="sig-prename descclassname"></span><span class="sig-prename descclassname"><span class="pre">,</span> </span><span class="sig-name descname"><span class="pre">--no-telemetry</span></span><span class="sig-prename descclassname"></span><a class="headerlink" href="#cmdoption-trtllm-serve-mooncake_donor-telemetry" title="Link to this definition">#</a></dt>
+<dd><p>Enable or disable anonymous usage telemetry collection.</p>
+</dd></dl>
+
+</section>
 <section id="trtllm-serve-mooncake-master">
 <h4>mooncake_master<a class="headerlink" href="#trtllm-serve-mooncake-master" title="Link to this heading">#</a></h4>
 <p>Own a Mooncake pool for as long as this command runs.</p>
@@ -2026,7 +2196,7 @@ capacity or serve a lookup until this is up.</p>
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-mooncake_master-eviction_ratio">
 <span class="sig-name descname"><span class="pre">--eviction_ratio</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;eviction_ratio&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-mooncake_master-eviction_ratio" title="Link to this definition">#</a></dt>
-<dd><p>Fraction of the pool freed per eviction pass.</p>
+<dd><p>Fraction of the pool freed per eviction pass. A –eviction_ratio in $TRTLLM_MOONCAKE_MASTER_ARGS or –master_arg overrides this one.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Default<span class="colon">:</span></dt>
 <dd class="field-odd"><p><code class="docutils literal notranslate"><span class="pre">0.05</span></code></p>
@@ -2088,6 +2258,35 @@ capacity or serve a lookup until this is up.</p>
 <dd class="field-odd"><p><code class="docutils literal notranslate"><span class="pre">'mooncake_master'</span></code></p>
 </dd>
 </dl>
+</dd></dl>
+
+<dl class="std option">
+<dt class="sig sig-object std" id="cmdoption-trtllm-serve-mooncake_master-eviction_high_watermark_ratio">
+<span class="sig-name descname"><span class="pre">--eviction_high_watermark_ratio</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;eviction_high_watermark_ratio&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-mooncake_master-eviction_high_watermark_ratio" title="Link to this definition">#</a></dt>
+<dd><p>Pool occupancy at which the master starts evicting, applied to the global watermark and, on a master that has one, the tenant watermark. Unset keeps the master’s default.</p>
+</dd></dl>
+
+<dl class="std option">
+<dt class="sig sig-object std" id="cmdoption-trtllm-serve-mooncake_master-default_kv_lease_ttl">
+<span class="sig-name descname"><span class="pre">--default_kv_lease_ttl</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;default_kv_lease_ttl&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-mooncake_master-default_kv_lease_ttl" title="Link to this definition">#</a></dt>
+<dd><p>Milliseconds a read lease keeps an object from eviction. Unset keeps the master’s default.</p>
+</dd></dl>
+
+<dl class="std option">
+<dt class="sig sig-object std" id="cmdoption-trtllm-serve-mooncake_master-allocation_strategy">
+<span class="sig-name descname"><span class="pre">--allocation_strategy</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;allocation_strategy&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-mooncake_master-allocation_strategy" title="Link to this definition">#</a></dt>
+<dd><p>The master’s segment allocation strategy; a master without the flag refuses to start. Unset keeps the master’s default; –master_arg reaches strategies newer masters add.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Options<span class="colon">:</span></dt>
+<dd class="field-odd"><p>random | free_ratio_first | cxl | ssd_free_ratio_first | local_first</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="std option">
+<dt class="sig sig-object std" id="cmdoption-trtllm-serve-mooncake_master-master_arg">
+<span class="sig-name descname"><span class="pre">--master_arg</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;master_args&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-mooncake_master-master_arg" title="Link to this definition">#</a></dt>
+<dd><p>Another –name=value flag for the master binary (booleans as –flag=true); repeatable. Appended after $TRTLLM_MOONCAKE_MASTER_ARGS and the options above, so it wins where they overlap.</p>
 </dd></dl>
 
 <dl class="std option">
@@ -2266,7 +2465,7 @@ wrote them.</p>
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-serve-post_processor_hook">
 <span class="sig-name descname"><span class="pre">--post_processor_hook</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;post_processor_hook&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-serve-post_processor_hook" title="Link to this definition">#</a></dt>
-<dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Python import path of a user post-processing hook applied after detokenization and before the per-endpoint response formatter (e.g. ‘my_pkg.guardrail.MyPostProcessorHook’). The class must be importable and picklable, take no constructor arguments, and be callable as ‘__call__(chunk) -&gt; verdict’ (see tensorrt_llm.executor.postprocessor_hook). It runs once per output, per streaming chunk, and may rewrite, suppress, or terminate the output; it owns its own per-request state.</p>
+<dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Python import path of a user post-processing hook applied after detokenization and before the per-endpoint response formatter (e.g. ‘my_pkg.guardrail.MyPostProcessorHook’). The class must be importable and picklable, take no constructor arguments, and be callable as ‘__call__(chunk) -&gt; verdict’ (see tensorrt_llm.llmapi.engine_client.postprocessor_hook). It runs once per output, per streaming chunk, and may rewrite, suppress, or terminate the output; it owns its own per-request state.</p>
 </dd></dl>
 
 <dl class="std option">
@@ -2451,7 +2650,7 @@ wrote them.</p>
 <dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Specify the parser for reasoning models. Use ‘auto’ to automatically select based on the model.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Options<span class="colon">:</span></dt>
-<dd class="field-odd"><p>auto | minimax_m2_append_think | minimax_m2 | qwen3_5 | qwen3 | deepseek-r1 | glm_moe_dsa | glm47 | glm45 | glm | deepseek_v4 | deepseek_v41 | poolside_v1 | laguna | minimax_m3 | k-exaone | nano-v3 | nemotron-v3 | gemma4 | kimi_k25 | kimi_k2 | kimi_k3 | beam_harmony_text | kimi_k31 | mistral_large_4 | musespark | inkling</p>
+<dd class="field-odd"><p>auto | minimax_m2_append_think | minimax_m2 | qwen3 | deepseek-r1 | glm_moe_dsa | glm47 | glm45 | glm | qwen4 | qwen3_5 | deepseek_v4 | deepseek_v41 | poolside_v1 | laguna | minimax_m3 | k-exaone | nano-v3 | nemotron-v3 | gemma4 | kimi_k25 | kimi_k2 | kimi_k3 | beam_harmony_text | kimi_k31 | musespark | inkling | mistral_large_4</p>
 </dd>
 </dl>
 </dd></dl>
@@ -2462,7 +2661,7 @@ wrote them.</p>
 <dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Specify the parser for tool models. Use ‘auto’ to automatically select based on the model.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Options<span class="colon">:</span></dt>
-<dd class="field-odd"><p>auto | qwen3 | qwen3_coder | kimi_k2 | kimi_k3 | deepseek_v3 | deepseek_v31 | deepseek_v32 | deepseek_v4 | deepseek_v41 | gemma4 | inkling | glm4 | glm47 | minimax_m2 | minimax_m3 | mistral_large_4 | musespark | poolside_v1</p>
+<dd class="field-odd"><p>auto | qwen3 | qwen3_coder | qwen4 | kimi_k2 | kimi_k3 | deepseek_v3 | deepseek_v31 | deepseek_v32 | deepseek_v4 | deepseek_v41 | gemma4 | inkling | glm4 | glm47 | minimax_m2 | minimax_m3 | mistral_large_4 | musespark | poolside_v1</p>
 </dd>
 </dl>
 </dd></dl>
@@ -2537,6 +2736,12 @@ wrote them.</p>
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-serve-allow_request_chat_template">
 <span class="sig-name descname"><span class="pre">--allow_request_chat_template</span></span><span class="sig-prename descclassname"></span><a class="headerlink" href="#cmdoption-trtllm-serve-serve-allow_request_chat_template" title="Link to this definition">#</a></dt>
 <dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Allow clients to supply per-request chat_template values. Only enable this for trusted clients.</p>
+</dd></dl>
+
+<dl class="std option">
+<dt class="sig sig-object std" id="cmdoption-trtllm-serve-serve-enable_prompt_embeds">
+<span class="sig-name descname"><span class="pre">--enable_prompt_embeds</span></span><span class="sig-prename descclassname"></span><a class="headerlink" href="#cmdoption-trtllm-serve-serve-enable_prompt_embeds" title="Link to this definition">#</a></dt>
+<dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Accept precomputed input embeddings (prompt_embeds) on /v1/completions and as chat content parts. Payloads are torch.save files of one tensor, decoded without unpickling; only enable this for trusted clients.</p>
 </dd></dl>
 
 <dl class="std option">
@@ -2702,6 +2907,7 @@ Please refer to <cite>Performance Benchmarking with `trtllm-serve</cite> &lt;<a 
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#chat-api">Chat API</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#completions-api">Completions API</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#responses-api">Responses API</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#precomputed-prompt-embeddings">Precomputed Prompt Embeddings</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#multimodal-serving">Multimodal Serving</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#multimodal-chat-api">Multimodal Chat API</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#multimodal-responses-api">Multimodal Responses API</a></li>
@@ -2732,6 +2938,7 @@ Please refer to <cite>Performance Benchmarking with `trtllm-serve</cite> &lt;<a 
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#trtllm-serve-disaggregated-mpi-worker">disaggregated_mpi_worker</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#trtllm-serve-embeddings">embeddings</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#trtllm-serve-mm-embedding-serve">mm_embedding_serve</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#trtllm-serve-mooncake-donor">mooncake_donor</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#trtllm-serve-mooncake-master">mooncake_master</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#trtllm-serve-mooncake-pool-report">mooncake_pool_report</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#trtllm-serve-rerank">rerank</a></li>
@@ -2758,8 +2965,8 @@ Please refer to <cite>Performance Benchmarking with `trtllm-serve</cite> &lt;<a 
   
 
   <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="../../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8"></script>
-<script defer src="../../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
+<script defer src="../../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
 
 
   <footer class="bd-footer">
@@ -2831,9 +3038,9 @@ Please refer to <cite>Performance Benchmarking with `trtllm-serve</cite> &lt;<a 
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 08, 2026.</p>
+  <p>Last updated on December 12, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69">1921d69</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2">4b604a2</a>.</p>
   
 </div></div>
       

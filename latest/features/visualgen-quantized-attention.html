@@ -27,8 +27,8 @@
   </noscript>
   
   <!-- Loaded before other Sphinx assets -->
-  <link href="../_static/styles/theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
-<link href="../_static/styles/pydata-sphinx-theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
+  <link href="../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+<link href="../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
 
     <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/nvidia-sphinx-theme.css?v=933278ad" />
@@ -39,10 +39,10 @@
     <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=19d20f17" />
   
   <!-- So that users can add custom icons -->
-  <script defer src="../_static/scripts/fontawesome.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
   <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8" />
-<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8" />
+  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
+<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
 
 
 
@@ -60,9 +60,9 @@
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'features/visualgen-quantized-attention';</script>
     <script>
-        DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
+        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc6';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7.dev202612120007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc6" />
+  <meta name="docsearch:version" content="1.4.0rc7.dev202612120007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -422,6 +422,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-mistral-large-4-on-trtllm.html">Deployment Guide for Mistral Large 4 on TensorRT LLM - Blackwell (GB300)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-inkling-2-small-on-trtllm.html">Deployment Guide for Inkling-2-Small on TensorRT LLM - Blackwell</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../deployment-guide/configuring-cpu-affinity.html">CPU Affinity configuration in TensorRT LLM</a></li>
@@ -536,6 +537,7 @@
 <li class="toctree-l1"><a class="reference internal" href="attention.html">Multi-Head, Multi-Query, and Group-Query Attention</a></li>
 <li class="toctree-l1"><a class="reference internal" href="disagg-serving.html">Disaggregated Serving</a></li>
 <li class="toctree-l1"><a class="reference internal" href="subagent-routing.html">Sub-agent Routing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="decisions.html">Decision APIs</a></li>
 <li class="toctree-l1"><a class="reference internal" href="embeddings.html">Embeddings (Encoder-Only Models)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="reranking.html">Reranking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="kvcache.html">KV Cache System</a></li>
@@ -545,6 +547,7 @@
 <li class="toctree-l1"><a class="reference internal" href="long-sequence.html">Long Sequences</a></li>
 <li class="toctree-l1"><a class="reference internal" href="lora.html">LoRA (Low-Rank Adaptation)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="overlap-scheduler.html">Overlap Scheduler</a></li>
 <li class="toctree-l1"><a class="reference internal" href="paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
@@ -583,6 +586,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-analysis.html">Performance Analysis</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/nccl-profiler-metadata.html">NCCL operation tracing</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../developer-guide/moe-perf-dashboard.html">MoE Perf Dashboard</a></li>
@@ -603,6 +607,7 @@
 <ul class="nav bd-sidenav">
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog32_ISER-MoE_In-Switch_Expert_Replication_for_Load-Balanced_MoE_Prefill.html">ISER-MoE: In-Switch Expert Replication for Load-Balanced MoE Prefill</a></li>
@@ -726,7 +731,11 @@
 <li><p><a class="reference internal" href="#vc-attention-in-the-trtllm-backend">VC-Attention in the <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> backend</a></p></li>
 <li><p><a class="reference internal" href="#fp8-and-mxfp8-in-the-cudnn-backend">FP8 and MXFP8 in the cuDNN Backend</a></p></li>
 <li><p><a class="reference internal" href="#mxfp8-and-nvfp4-in-the-cutedsl-and-flashinfer-backends">MXFP8 and NVFP4 in the <code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code> and <code class="docutils literal notranslate"><span class="pre">FlashInfer</span></code> backends</a></p></li>
-<li><p><a class="reference internal" href="#deco-attention-in-the-cutedsl-backend">DeCo-Attention in the <code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code> backend</a></p></li>
+<li><p><a class="reference internal" href="#deco-attention-in-the-cutedsl-backend">DeCo-Attention in the <code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code> backend</a></p>
+<ul>
+<li><p><a class="reference internal" href="#tuning-deco-attention">Tuning DeCo-Attention</a></p></li>
+</ul>
+</li>
 <li><p><a class="reference internal" href="#layer-and-step-exclusions">Layer and step exclusions</a></p></li>
 <li><p><a class="reference internal" href="#interaction-with-other-features">Interaction With Other Features</a></p></li>
 </ul>
@@ -736,7 +745,7 @@
 <p>Quantized attention is configured through <code class="docutils literal notranslate"><span class="pre">VisualGenArgs.attention_config.quant_attention_config</span></code>.</p>
 <section id="recipes">
 <h3>Recipes<a class="headerlink" href="#recipes" title="Link to this heading">#</a></h3>
-<p>A recipe names its algorithm and the Q/K and V formats; the fields column lists the other fields the recipe takes and their accepted values. Only the combinations below are accepted; <code class="docutils literal notranslate"><span class="pre">AttentionConfig</span></code> validates the recipe against the selected backend at construction time and raises <code class="docutils literal notranslate"><span class="pre">ValueError</span></code> otherwise (<code class="docutils literal notranslate"><span class="pre">tensorrt_llm/visual_gen/args.py</span></code>, <code class="docutils literal notranslate"><span class="pre">_validate_quant_attention_config</span></code>). An algorithm with options of its own is selected by <code class="docutils literal notranslate"><span class="pre">algorithm</span></code> and has a config of its own, described in its section below.</p>
+<p>A recipe names its algorithm and its Q/K and V formats. The Fields column lists the other fields the recipe takes and their accepted values. <code class="docutils literal notranslate"><span class="pre">AttentionConfig</span></code> validates the combination against the selected backend at construction time.</p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
 <tr class="row-odd"><th class="head"><p>Backend</p></th>
@@ -827,29 +836,23 @@
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">nvfp4</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">fp8</span></code></p></td>
-<td><p>—</p></td>
-<td><p>DeCo-Attention with FP8 PV, NVFP4 Q/K with compensation channels (<code class="docutils literal notranslate"><span class="pre">algorithm:</span> <span class="pre">deco_attention</span></code>)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">fp8</span></code> (default) or <code class="docutils literal notranslate"><span class="pre">nvfp4</span></code> (SM120 only)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">q_channels</span></code>, <code class="docutils literal notranslate"><span class="pre">k_channels</span></code> in nonnegative multiples of 16 or <code class="docutils literal notranslate"><span class="pre">null</span></code><br><code class="docutils literal notranslate"><span class="pre">q_sample_rate</span></code>, <code class="docutils literal notranslate"><span class="pre">k_sample_rate</span></code> in (0, 1]<br><code class="docutils literal notranslate"><span class="pre">min_sample_rows</span></code> ≥ 1 (integer)</p></td>
+<td><p>DeCo-Attention (<code class="docutils literal notranslate"><span class="pre">algorithm:</span> <span class="pre">deco_attention</span></code>). See <a class="reference internal" href="#configuration-surface"><code class="docutils literal notranslate"><span class="pre">DeCoQuantAttentionConfig</span></code> field defaults</a>.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">nvfp4</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">nvfp4</span></code></p></td>
-<td><p>—</p></td>
-<td><p>DeCo-Attention with NVFP4 PV for SM120 (<code class="docutils literal notranslate"><span class="pre">algorithm:</span> <span class="pre">deco_attention</span></code>)</p></td>
-</tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">FLASHINFER</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">FLASHINFER</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">mxfp8</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">fp8</span></code></p></td>
 <td><p>—</p></td>
 <td><p>MXFP8 Q/K</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">FLASHINFER</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">FLASHINFER</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">nvfp4</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">fp8</span></code></p></td>
 <td><p>—</p></td>
 <td><p>NVFP4 Q/K</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">FLASHINFER</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">FLASHINFER</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">nvfp4</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">nvfp4</span></code></p></td>
 <td><p>—</p></td>
@@ -872,7 +875,7 @@
 <li><p>The <code class="docutils literal notranslate"><span class="pre">CUDNN</span></code> backend requires Q/K and V to use the same format. Use <code class="docutils literal notranslate"><span class="pre">fp8</span></code> for per-tensor scaling or <code class="docutils literal notranslate"><span class="pre">mxfp8</span></code> for block scaling.</p></li>
 <li><p>For VC-Attention (<code class="docutils literal notranslate"><span class="pre">algorithm:</span> <span class="pre">vc_attention</span></code>), <code class="docutils literal notranslate"><span class="pre">repair_budget:</span> <span class="pre">0.005</span></code> (0.5% of the tokens as repair rows) runs faster than the default tile means at unchanged quality; <code class="docutils literal notranslate"><span class="pre">0.005</span></code> to <code class="docutils literal notranslate"><span class="pre">0.02</span></code> is the useful range.</p></li>
 <li><p>For <code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code> MXFP8 or NVFP4 recipes, <code class="docutils literal notranslate"><span class="pre">v_scale_granularity:</span> <span class="pre">per_channel</span></code> uses a separate V scale per head and channel, while <code class="docutils literal notranslate"><span class="pre">v_scale_granularity:</span> <span class="pre">per_tensor</span></code> uses one tensor-wide V scale. Try the per-channel variant when the tensor-wide scale loses quality.</p></li>
-<li><p>For DeCo-Attention (<code class="docutils literal notranslate"><span class="pre">algorithm:</span> <span class="pre">deco_attention</span></code>), <code class="docutils literal notranslate"><span class="pre">v_dtype:</span> <span class="pre">fp8</span></code> keeps V at 8 bits; where <code class="docutils literal notranslate"><span class="pre">v_dtype:</span> <span class="pre">nvfp4</span></code> is available, it also runs BMM2 at 4 bits.</p></li>
+<li><p>DeCo-Attention (<code class="docutils literal notranslate"><span class="pre">algorithm:</span> <span class="pre">deco_attention</span></code>) uses one shared compensation basis and defaults to FP8 PV on all supported GPUs, including RTX Blackwell. See <a class="reference internal" href="#tuning-deco-attention">Tuning DeCo-Attention</a> for quality and latency trade-offs.</p></li>
 </ul>
 <p>After a recipe meets the quality target, benchmark its end-to-end throughput with the production workload.</p>
 </section>
@@ -895,7 +898,7 @@
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">v_dtype</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">&quot;fp8&quot;</span> <span class="pre">|</span> <span class="pre">&quot;mxfp8&quot;</span> <span class="pre">|</span> <span class="pre">&quot;nvfp4&quot;</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">&quot;fp8&quot;</span></code></p></td>
-<td><p>V element or block-scaled format for BMM2. <code class="docutils literal notranslate"><span class="pre">SageQuantAttentionConfig</span></code> and <code class="docutils literal notranslate"><span class="pre">VCQuantAttentionConfig</span></code>: <code class="docutils literal notranslate"><span class="pre">&quot;fp8&quot;</span></code>; <code class="docutils literal notranslate"><span class="pre">DeCoQuantAttentionConfig</span></code>: <code class="docutils literal notranslate"><span class="pre">&quot;fp8&quot;</span> <span class="pre">|</span> <span class="pre">&quot;nvfp4&quot;</span></code>.</p></td>
+<td><p>V element or block-scaled format for BMM2. <code class="docutils literal notranslate"><span class="pre">SageQuantAttentionConfig</span></code> and <code class="docutils literal notranslate"><span class="pre">VCQuantAttentionConfig</span></code> use <code class="docutils literal notranslate"><span class="pre">&quot;fp8&quot;</span></code>. <code class="docutils literal notranslate"><span class="pre">DeCoQuantAttentionConfig</span></code> accepts <code class="docutils literal notranslate"><span class="pre">&quot;fp8&quot;</span></code> on every supported GPU (the default) and <code class="docutils literal notranslate"><span class="pre">&quot;nvfp4&quot;</span></code> only on SM120.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">algorithm</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">&quot;default&quot;</span> <span class="pre">|</span> <span class="pre">&quot;sage_attention&quot;</span> <span class="pre">|</span> <span class="pre">&quot;vc_attention&quot;</span> <span class="pre">|</span> <span class="pre">&quot;deco_attention&quot;</span></code></p></td>
@@ -932,12 +935,37 @@
 <td><p><code class="docutils literal notranslate"><span class="pre">0.0</span></code></p></td>
 <td><p>Fraction of tokens VC-Attention appends as V repair rows instead of restoring tile means. <code class="docutils literal notranslate"><span class="pre">0</span></code> restores the means. <code class="docutils literal notranslate"><span class="pre">VCQuantAttentionConfig</span></code> only.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">ignore</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">q_channels</span></code></p></td>
+<td><p>int ≥ 0, multiple of 16, or <code class="docutils literal notranslate"><span class="pre">null</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">null</span></code></p></td>
+<td><p>Compensation channels of the Q-residual term of DeCo-Attention. <code class="docutils literal notranslate"><span class="pre">null</span></code> selects the GPU default (32, or 64 on SM107). <code class="docutils literal notranslate"><span class="pre">0</span></code> drops the term. <code class="docutils literal notranslate"><span class="pre">DeCoQuantAttentionConfig</span></code> only.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">k_channels</span></code></p></td>
+<td><p>int ≥ 0, multiple of 16, or <code class="docutils literal notranslate"><span class="pre">null</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">null</span></code></p></td>
+<td><p>Compensation channels of the K-residual term of DeCo-Attention. <code class="docutils literal notranslate"><span class="pre">null</span></code> selects the GPU default (32, or 64 on SM107). <code class="docutils literal notranslate"><span class="pre">0</span></code> drops the term. <code class="docutils literal notranslate"><span class="pre">DeCoQuantAttentionConfig</span></code> only.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">q_sample_rate</span></code></p></td>
+<td><p>float in <code class="docutils literal notranslate"><span class="pre">(0,</span> <span class="pre">1]</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1/64</span></code></p></td>
+<td><p>Fraction of the sequence length that gives the Q Gram sample budget. <code class="docutils literal notranslate"><span class="pre">DeCoQuantAttentionConfig</span></code> only.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">k_sample_rate</span></code></p></td>
+<td><p>float in <code class="docutils literal notranslate"><span class="pre">(0,</span> <span class="pre">1]</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1/64</span></code></p></td>
+<td><p>Fraction of the sequence length that gives the K Gram sample budget. <code class="docutils literal notranslate"><span class="pre">DeCoQuantAttentionConfig</span></code> only.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">min_sample_rows</span></code></p></td>
+<td><p>int ≥ 1</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1024</span></code></p></td>
+<td><p>Minimum sample budget per Gram matrix. <code class="docutils literal notranslate"><span class="pre">DeCoQuantAttentionConfig</span></code> only.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">ignore</span></code></p></td>
 <td><p>list of strings</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">[]</span></code></p></td>
 <td><p>Attention module paths that keep their native BF16/FP16 dtype at every step. Uses the same patterns as Linear exclusions. Every config.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">ignore_steps</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">ignore_steps</span></code></p></td>
 <td><p>list of integers ≥ 0</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">[]</span></code></p></td>
 <td><p>Steps that use the selected backend’s native BF16/FP16 attention for every layer. Step 0 is the first denoising step. Every config.</p></td>
@@ -1073,7 +1101,7 @@
 <p>Omit <code class="docutils literal notranslate"><span class="pre">quant_attention_config</span></code> to use the same backend for unquantized FP16 or BF16 attention.</p>
 <p><strong>Requirements and behavior.</strong></p>
 <ul class="simple">
-<li><p>Quantized cuDNN attention requires an SM100, SM103 or SM107 GPU.</p></li>
+<li><p>Quantized cuDNN attention runs on SM100, SM103, and SM107 Blackwell GPUs (<code class="docutils literal notranslate"><span class="pre">fp8</span></code> and <code class="docutils literal notranslate"><span class="pre">mxfp8</span></code>) and on SM120 GPUs such as RTX PRO 6000 Blackwell (per-tensor <code class="docutils literal notranslate"><span class="pre">fp8</span></code> only; MXFP8 is not validated on SM120). On SM120 the backend uses the cuDNN Frontend FROST FP8 engine (cuDNN Frontend 1.28 or later), which Frontend gates behind <code class="docutils literal notranslate"><span class="pre">CUDNN_FRONTEND_ENABLE_FROST_ENGINES</span></code>. The backend sets that variable only while it builds the FP8 attention graph and restores it afterwards. If you set it yourself to a truthy value, your value is kept; setting it to <code class="docutils literal notranslate"><span class="pre">0</span></code> makes the backend raise an error. FROST compiles its kernels the first time an attention shape is seen, so the first request at a new shape is much slower (about 457 s versus 42 s in a Wan2.2 test on RTX PRO 6000); later requests run at full speed. The <code class="docutils literal notranslate"><span class="pre">modeling_v2</span></code> cuDNN runner (<code class="docutils literal notranslate"><span class="pre">TLLM_VISUALGEN_MODELING2_H3=1</span></code>) does not yet have this SM120 handling and still requires SM100, SM103, or SM107.</p></li>
 <li><p>The cuDNN backend requires cuDNN 9.1 or later. MXFP8 additionally requires cuDNN 9.21 or later.</p></li>
 <li><p>Quantized attention supports head dimensions of 32, 64, 96, and 128.</p></li>
 <li><p>Self-attention, cross-attention, MHA, GQA, MQA, full attention, and causal attention are supported. Key padding masks are not supported.</p></li>
@@ -1173,7 +1201,7 @@
 </thead>
 <tbody>
 <tr class="row-even"><td><p>Q, K</p></td>
-<td><p>Rotated with a fixed sign-randomized Hadamard matrix and quantized to NVFP4. The 32 directions per head that hold most of the energy of Q and K, estimated on a sample of the tokens, give 2 × 32 compensation channels next to the 128 rotated ones, so BMM1 is one NVFP4 product over 192 channels.</p></td>
+<td><p>Rotated with a fixed sign-randomized Hadamard matrix and quantized to NVFP4. Two compensation terms follow the 128 rotated channels. The Q-residual term carries the rounding residual of Q on <code class="docutils literal notranslate"><span class="pre">q_channels</span></code> directions per head, the K-residual term that of K on <code class="docutils literal notranslate"><span class="pre">k_channels</span></code> directions. DeCo estimates these directions from sampled Q and K rows. BMM1 is one NVFP4 product over 192 channels, or over 256 channels with more than 64 compensation channels.</p></td>
 </tr>
 <tr class="row-odd"><td><p>V</p></td>
 <td><p>Smoothed: the means of V over blocks of keys are subtracted before quantization and added back weighted by the attention weights. <code class="docutils literal notranslate"><span class="pre">v_dtype:</span> <span class="pre">fp8</span></code> stores E4M3 with 128-key blocks, <code class="docutils literal notranslate"><span class="pre">v_dtype:</span> <span class="pre">nvfp4</span></code> stores NVFP4 with 16-key blocks; BMM2 runs in the format of V.</p></td>
@@ -1186,9 +1214,34 @@
 <li><p><strong>GPUs.</strong> SM100, SM103, SM107 and SM120; <code class="docutils literal notranslate"><span class="pre">v_dtype:</span> <span class="pre">nvfp4</span></code> on SM120 only. Other GPUs and backends reject the recipe when the model is built.</p></li>
 <li><p><strong>Calls on the kernels.</strong> Self-attention with head dimension 128, as many K/V heads as Q heads, BF16 inputs and at least 8192 rows. The backend runs every other call unquantized on <code class="docutils literal notranslate"><span class="pre">VANILLA</span></code>: cross-attention, a causal mask, another dtype, a shorter sequence such as the text of a token refiner, and every call of a layer with another head dimension or K/V head count. A model whose sequence has a fixed length and one modality needs no code for the recipe. A model whose sequence carries padding or packs several modalities passes the key padding mask and the token tags of the next two items, as MiniMax-H3 and HunyuanVideo 1.5 do. The recipe is validated on Wan2.2, HunyuanVideo 1.5 and MiniMax-H3; a model whose self-attention has fewer than 8192 tokens, such as FLUX or Qwen-Image at common image sizes, runs it on <code class="docutils literal notranslate"><span class="pre">VANILLA</span></code>. The backend logs the first call that it runs on <code class="docutils literal notranslate"><span class="pre">VANILLA</span></code> and why, once per reason.</p></li>
 <li><p><strong>Padding.</strong> A self-attention call marks its tokens with <code class="docutils literal notranslate"><span class="pre">key_padding_mask</span></code> (<code class="docutils literal notranslate"><span class="pre">[B,</span> <span class="pre">S]</span></code>, true for a token). Padded rows get no attention weight, whatever they hold, and return zeros. The tokens of every sample come first and its padding after them (<code class="docutils literal notranslate"><span class="pre">requires_trailing_padding</span></code>): the backend reads the mask as the count of tokens of every sample, on the kernels and on <code class="docutils literal notranslate"><span class="pre">VANILLA</span></code> alike, so a mask with padding between tokens is attended as if those tokens came first. Samples of a batch may hold different numbers of tokens. MiniMax-H3 rejects a packed sequence with padding between its tokens under this recipe.</p></li>
-<li><p><strong>Joint sequences.</strong> A model whose sequence packs text or audio tokens with the video tokens passes the modality of every position (<code class="docutils literal notranslate"><span class="pre">token_tags</span></code>). Half of the sampled tokens then come from the text and audio tokens, for every sample from its own tokens; without tags the sample is uniform.</p></li>
-<li><p><strong>Fixed options.</strong> The recipe sets every scaling granularity and smooths V itself with fixed parameters, so <code class="docutils literal notranslate"><span class="pre">DeCoQuantAttentionConfig</span></code> has no scaling or smoothing fields. The compensation rank is fixed at 32. It does not compose with sparse attention (see <a class="reference internal" href="#interaction-with-other-features">Interaction With Other Features</a>).</p></li>
-<li><p><strong>CUDA graphs.</strong> The kernels are JIT-compiled on first use and keep no state between calls. A capture follows an eager forward of the same shape, which the CUDA graph runner’s warm-up provides; a kernel variant or the inputs of a shape first met under capture raise an error. Every kernel compilation is logged with its key and its time. The token counts and the sampled tokens of a call are computed on the device, so a captured call follows the content of its mask and tags tensors on replay.</p></li>
+<li><p><strong>Joint sequences.</strong> For each sample with <code class="docutils literal notranslate"><span class="pre">token_tags</span></code>, DeCo averages the outer products of sampled visual rows and, separately, of all valid text and audio rows pooled together. Visual tokens take 70% of each Q or K Gram matrix when both groups are present. Text and audio tokens together take 30%. The split does not depend on prompt length. A sample with only one valid group gives that group the full weight, including video-only self-attention. Untagged sequences use uniform sampling.</p></li>
+<li><p><strong>Fixed options.</strong> The recipe sets its scaling granularity and smooths V itself with fixed parameters, so <code class="docutils literal notranslate"><span class="pre">DeCoQuantAttentionConfig</span></code> has no block size, <code class="docutils literal notranslate"><span class="pre">smooth_k</span></code>, <code class="docutils literal notranslate"><span class="pre">smooth_v</span></code> or VC-Attention fields. It does not compose with sparse attention (see <a class="reference internal" href="#interaction-with-other-features">Interaction With Other Features</a>).</p></li>
+<li><p><strong>CUDA graphs.</strong> VisualGen warms up with an eager call of the same shape and configuration, then captures with <code class="docutils literal notranslate"><span class="pre">torch.cuda.graph</span></code>. The eager call compiles the kernels and prepares the rotation matrix and sampling data. Custom callers should also use a PyTorch-managed graph to keep intermediate tensors alive through replay. On replay, DeCo reads the current masks and modality tags and computes valid token counts and sampled rows on the device.</p></li>
+</ul>
+<p>The <a class="reference internal" href="#configuration-surface">Configuration Surface</a> table lists the fields of <code class="docutils literal notranslate"><span class="pre">DeCoQuantAttentionConfig</span></code>, their defaults and accepted values. Select it in YAML with <code class="docutils literal notranslate"><span class="pre">algorithm:</span> <span class="pre">deco_attention</span></code>. It also supports the common <a class="reference internal" href="#layer-and-step-exclusions">layer and step exclusions</a>.</p>
+<p>The two terms share the compensation channels that the kernels of the GPU offer:</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>GPU</p></th>
+<th class="head"><p><code class="docutils literal notranslate"><span class="pre">q_channels</span> <span class="pre">+</span> <span class="pre">k_channels</span></code></p></th>
+<th class="head"><p>Default <code class="docutils literal notranslate"><span class="pre">q_channels</span></code> / <code class="docutils literal notranslate"><span class="pre">k_channels</span></code></p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>SM100, SM103, SM120</p></td>
+<td><p>at most 64</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">32</span></code> / <code class="docutils literal notranslate"><span class="pre">32</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p>SM107</p></td>
+<td><p>at most 128</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">64</span></code> / <code class="docutils literal notranslate"><span class="pre">64</span></code></p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<ul class="simple">
+<li><p><strong>Compensation channels.</strong> Each residual uses a multiple of 16 channels. Set either count to zero to drop that term. VisualGen self-attention uses one shared basis for both residuals. A single eigendecomposition gives the leading directions of the sum of the trace-normalized Q and K Gram matrices.</p></li>
+<li><p><strong>Sampling.</strong> For a padded sequence of length <code class="docutils literal notranslate"><span class="pre">S</span></code>, the default budget is <code class="docutils literal notranslate"><span class="pre">min(S,</span> <span class="pre">max(1024,</span> <span class="pre">floor(S</span> <span class="pre">/</span> <span class="pre">64)))</span></code>. For example, with 65,536 positions, 200 valid text or audio tokens and sufficient visual tokens, each Gram matrix uses 1,024 visual rows and all 200 text or audio rows. Padding is excluded from both groups.</p></li>
 </ul>
 <p><strong>Configuration.</strong></p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm</span><span class="w"> </span><span class="kn">import</span> <span class="n">VisualGenArgs</span>
@@ -1198,23 +1251,45 @@
     <span class="n">model</span><span class="o">=</span><span class="s2">"Wan-AI/Wan2.2-T2V-A14B-Diffusers"</span><span class="p">,</span>
     <span class="n">attention_config</span><span class="o">=</span><span class="n">AttentionConfig</span><span class="p">(</span>
         <span class="n">backend</span><span class="o">=</span><span class="s2">"CUTEDSL"</span><span class="p">,</span>
-        <span class="n">quant_attention_config</span><span class="o">=</span><span class="n">DeCoQuantAttentionConfig</span><span class="p">(</span>
-            <span class="n">qk_dtype</span><span class="o">=</span><span class="s2">"nvfp4"</span><span class="p">,</span>
-            <span class="n">v_dtype</span><span class="o">=</span><span class="s2">"fp8"</span><span class="p">,</span>
-        <span class="p">),</span>
+        <span class="n">quant_attention_config</span><span class="o">=</span><span class="n">DeCoQuantAttentionConfig</span><span class="p">(),</span>
     <span class="p">),</span>
 <span class="p">)</span>
 </pre></div>
 </div>
+<p>The equivalent YAML uses FP8 PV and the compensation channel counts shown above.</p>
 <div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">attention_config</span><span class="p">:</span>
 <span class="w">  </span><span class="nt">backend</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">CUTEDSL</span>
 <span class="w">  </span><span class="nt">quant_attention_config</span><span class="p">:</span>
 <span class="w">    </span><span class="nt">algorithm</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">deco_attention</span>
-<span class="w">    </span><span class="nt">qk_dtype</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">nvfp4</span>
-<span class="w">    </span><span class="nt">v_dtype</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">fp8</span>
 </pre></div>
 </div>
-<p>For NVFP4 PV, set <code class="docutils literal notranslate"><span class="pre">v_dtype</span></code> to <code class="docutils literal notranslate"><span class="pre">nvfp4</span></code>.</p>
+<section id="tuning-deco-attention">
+<h3>Tuning DeCo-Attention<a class="headerlink" href="#tuning-deco-attention" title="Link to this heading">#</a></h3>
+<p>Start with the minimal YAML above and check that the target layer runs DeCo. Self-attention below 8,192 tokens uses <code class="docutils literal notranslate"><span class="pre">VANILLA</span></code>. Compare each change against the default using the same prompts, seeds, resolution and denoising steps. Measure LPIPS against BF16 and time both preparation and the full self-attention call.</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Goal</p></th>
+<th class="head"><p>What to change under <code class="docutils literal notranslate"><span class="pre">quant_attention_config</span></code></p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Improve video fidelity</p></td>
+<td><p>Leave <code class="docutils literal notranslate"><span class="pre">q_channels</span></code> and <code class="docutils literal notranslate"><span class="pre">k_channels</span></code> at the GPU defaults. Total compensation channels had the largest effect on video LPIPS in the ablations, and an even split worked well.</p></td>
+</tr>
+<tr class="row-odd"><td><p>Reduce preparation time</p></td>
+<td><p>Lower <code class="docutils literal notranslate"><span class="pre">q_sample_rate</span></code> and <code class="docutils literal notranslate"><span class="pre">k_sample_rate</span></code> together. With the default <code class="docutils literal notranslate"><span class="pre">min_sample_rows:</span> <span class="pre">1024</span></code>, halving both rates from 1/64 to <code class="docutils literal notranslate"><span class="pre">0.0078125</span></code> (1/128) cuts each sample budget from 2,048 to 1,024 at a padded length of 131,072. At 65,536 both rates give 1,024. A smaller budget there also requires lowering the floor.</p></td>
+</tr>
+<tr class="row-even"><td><p>Try a narrower QK product on Rubin (SM107)</p></td>
+<td><p>Set <code class="docutils literal notranslate"><span class="pre">q_channels:</span> <span class="pre">32</span></code> and <code class="docutils literal notranslate"><span class="pre">k_channels:</span> <span class="pre">32</span></code> to take the product from the default 256 channels to 192. Compare full attention latency and LPIPS on the target workload.</p></td>
+</tr>
+<tr class="row-odd"><td><p>Prioritize throughput on RTX Blackwell (SM120)</p></td>
+<td><p>Try <code class="docutils literal notranslate"><span class="pre">v_dtype:</span> <span class="pre">nvfp4</span></code>. Compare outputs per second at your production batch size and LPIPS against the <code class="docutils literal notranslate"><span class="pre">v_dtype:</span> <span class="pre">fp8</span></code> default.</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>For kernel experiments with separate Q and K compensation bases, pass <code class="docutils literal notranslate"><span class="pre">bases=&quot;separate&quot;</span></code> to both <code class="docutils literal notranslate"><span class="pre">workspace_size</span></code> and <code class="docutils literal notranslate"><span class="pre">prepare</span></code>.</p>
+</section>
 </section>
 <section id="layer-and-step-exclusions">
 <h2>Layer and step exclusions<a class="headerlink" href="#layer-and-step-exclusions" title="Link to this heading">#</a></h2>
@@ -1327,7 +1402,10 @@ may still use BF16 sparse attention rather than dense attention.</p></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#vc-attention-in-the-trtllm-backend">VC-Attention in the <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> backend</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#fp8-and-mxfp8-in-the-cudnn-backend">FP8 and MXFP8 in the cuDNN Backend</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mxfp8-and-nvfp4-in-the-cutedsl-and-flashinfer-backends">MXFP8 and NVFP4 in the <code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code> and <code class="docutils literal notranslate"><span class="pre">FlashInfer</span></code> backends</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#deco-attention-in-the-cutedsl-backend">DeCo-Attention in the <code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code> backend</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#deco-attention-in-the-cutedsl-backend">DeCo-Attention in the <code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code> backend</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tuning-deco-attention">Tuning DeCo-Attention</a></li>
+</ul>
+</li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#layer-and-step-exclusions">Layer and step exclusions</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#interaction-with-other-features">Interaction With Other Features</a></li>
 </ul>
@@ -1348,8 +1426,8 @@ may still use BF16 sparse attention rather than dense attention.</p></li>
   
 
   <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8"></script>
-<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
+<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
 
 
   <footer class="bd-footer">
@@ -1421,9 +1499,9 @@ may still use BF16 sparse attention rather than dense attention.</p></li>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 08, 2026.</p>
+  <p>Last updated on December 12, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69">1921d69</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2">4b604a2</a>.</p>
   
 </div></div>
       

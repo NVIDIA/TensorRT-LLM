@@ -18,7 +18,7 @@ import importlib
 import logging
 from typing import List, Optional, Protocol, runtime_checkable
 
-from .._errors import ConfigInputError
+from ..._errors import ConfigInputError
 
 __all__ = [
     "PostProcessorHookAction",
@@ -202,6 +202,8 @@ def _withhold_token_channel(output, streaming: bool) -> None:
         output.token_ids = output.token_ids[: output._last_token_ids_len]
         if getattr(output, "logprobs", None) is not None:
             output.logprobs = output.logprobs[: output._last_logprobs_len]
+        if getattr(output, "_wire_prompt_len", 0) > len(output.token_ids):
+            output._wire_prompt_len = len(output.token_ids)
 
 
 def apply_post_processor_hook(hook: PostProcessorHook, result, streaming: bool) -> None:

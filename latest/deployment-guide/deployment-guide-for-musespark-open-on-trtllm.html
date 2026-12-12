@@ -27,8 +27,8 @@
   </noscript>
   
   <!-- Loaded before other Sphinx assets -->
-  <link href="../_static/styles/theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
-<link href="../_static/styles/pydata-sphinx-theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
+  <link href="../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+<link href="../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
 
     <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/nvidia-sphinx-theme.css?v=933278ad" />
@@ -39,10 +39,10 @@
     <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=19d20f17" />
   
   <!-- So that users can add custom icons -->
-  <script defer src="../_static/scripts/fontawesome.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
   <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8" />
-<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8" />
+  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
+<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
 
 
 
@@ -60,9 +60,9 @@
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'deployment-guide/deployment-guide-for-musespark-open-on-trtllm';</script>
     <script>
-        DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
+        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc6';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7.dev202612120007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc6" />
+  <meta name="docsearch:version" content="1.4.0rc7.dev202612120007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -422,6 +422,7 @@
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-mistral-large-4-on-trtllm.html">Deployment Guide for Mistral Large 4 on TensorRT LLM - Blackwell (GB300)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-inkling-2-small-on-trtllm.html">Deployment Guide for Inkling-2-Small on TensorRT LLM - Blackwell</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="configuring-cpu-affinity.html">CPU Affinity configuration in TensorRT LLM</a></li>
@@ -536,6 +537,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/attention.html">Multi-Head, Multi-Query, and Group-Query Attention</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/disagg-serving.html">Disaggregated Serving</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/subagent-routing.html">Sub-agent Routing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/decisions.html">Decision APIs</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/embeddings.html">Embeddings (Encoder-Only Models)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/reranking.html">Reranking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kvcache.html">KV Cache System</a></li>
@@ -545,6 +547,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/long-sequence.html">Long Sequences</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/lora.html">LoRA (Low-Rank Adaptation)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/overlap-scheduler.html">Overlap Scheduler</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
@@ -583,6 +586,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-analysis.html">Performance Analysis</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/nccl-profiler-metadata.html">NCCL operation tracing</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../developer-guide/moe-perf-dashboard.html">MoE Perf Dashboard</a></li>
@@ -603,6 +607,7 @@
 <ul class="nav bd-sidenav">
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog32_ISER-MoE_In-Switch_Expert_Replication_for_Load-Balanced_MoE_Prefill.html">ISER-MoE: In-Switch Expert Replication for Load-Balanced MoE Prefill</a></li>
@@ -769,7 +774,7 @@ SPDX-License-Identifier: Apache-2.0
 -p<span class="w"> </span><span class="m">8000</span>:8000<span class="w"> </span><span class="se">\</span>
 -v<span class="w"> </span>~/.cache:/root/.cache:rw<span class="w"> </span><span class="se">\</span>
 --name<span class="w"> </span>tensorrt_llm<span class="w"> </span><span class="se">\</span>
-nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6<span class="w"> </span><span class="se">\</span>
+nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc7.dev202612120007<span class="w"> </span><span class="se">\</span>
 /bin/bash
 </pre></div>
 </div>
@@ -917,9 +922,40 @@ INFO:     Uvicorn running on http://localhost:8000 (Press CTRL+C to quit)
 <span class="w">  </span><span class="nt">decoding_type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">DFlash</span>
 <span class="w">  </span><span class="nt">max_draft_len</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">7</span>
 <span class="w">  </span><span class="nt">speculative_model</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">nvidia/Muse-Spark-Open-816B-A42B-DFlash2</span>
+<span class="w">  </span><span class="nt">attention_backend</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">TRTLLM</span>
 </pre></div>
 </div>
-<p>The drafter keeps a context buffer, sized for <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code>, for every request slot of the executor, and the executor keeps twice <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code> plus one request slots. At <code class="docutils literal notranslate"><span class="pre">max_seq_len:</span> <span class="pre">49152</span></code> each slot takes about 0.23 GiB per GPU, so every unit of <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code> adds about 0.47 GiB per GPU, and that memory comes out of the KV cache. At the recommended <code class="docutils literal notranslate"><span class="pre">max_batch_size:</span> <span class="pre">256</span></code> the buffer would take about 120 GiB per GPU, most of the memory left after the weights even on GB300, so lower <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code> (or <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code>) when you add the drafter, and set <code class="docutils literal notranslate"><span class="pre">cuda_graph_config.max_batch_size</span></code> to the same value. On B200 the buffer fits up to <code class="docutils literal notranslate"><span class="pre">max_batch_size:</span> <span class="pre">48</span></code> at <code class="docutils literal notranslate"><span class="pre">max_seq_len:</span> <span class="pre">49152</span></code>, which leaves about 6 GiB per GPU for the KV cache; <code class="docutils literal notranslate"><span class="pre">max_batch_size:</span> <span class="pre">32</span></code> leaves about 12 GiB. To keep <code class="docutils literal notranslate"><span class="pre">max_batch_size:</span> <span class="pre">64</span></code>, halve <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> to 24576, which also leaves about 12 GiB. On GB300 the drafter measured a mean acceptance length of 4.25 tokens per step on coding prompts at temperature 0.</p>
+<p>In aggregated serving with <code class="docutils literal notranslate"><span class="pre">attention_backend:</span> <span class="pre">TRTLLM</span></code>, the drafter keeps the context it attends to in the shared KV-cache pool, so the recommended <code class="docutils literal notranslate"><span class="pre">max_batch_size:</span> <span class="pre">256</span></code> stays. On GB300 the KV cache shrinks from about 108 GiB to about 98 GiB per GPU. Disaggregated workers share it only as described in <a class="reference internal" href="../features/speculative-decoding.html#dflash-draft-kv-cache"><span class="std std-ref">DFlash draft KV cache</span></a>.</p>
+<p>The default backend, <code class="docutils literal notranslate"><span class="pre">VANILLA</span></code>, instead keeps a context buffer sized for <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> for every request slot, and that memory comes out of the KV cache. At the recommended <code class="docutils literal notranslate"><span class="pre">max_batch_size:</span> <span class="pre">256</span></code> it would take most of the memory left after the weights, so with <code class="docutils literal notranslate"><span class="pre">VANILLA</span></code> lower <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code> and <code class="docutils literal notranslate"><span class="pre">cuda_graph_config.max_batch_size</span></code> together; on B200, <code class="docutils literal notranslate"><span class="pre">max_batch_size:</span> <span class="pre">32</span></code> fits at <code class="docutils literal notranslate"><span class="pre">max_seq_len:</span> <span class="pre">49152</span></code>.</p>
+<p>The drafter pays off up to moderate concurrency. With the benchmark in <a class="reference internal" href="#benchmarking-performance">Benchmarking Performance</a> on GB300, the recommended configuration measured as follows, without and with the overlay above (with the overlay, <code class="docutils literal notranslate"><span class="pre">guided_decoding_backend</span></code> removed as described below):</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Concurrency</p></th>
+<th class="head"><p>Output throughput (tokens/s), without / with DFlash2</p></th>
+<th class="head"><p>TTFT p50 (s)</p></th>
+<th class="head"><p>TPOT p50 (ms)</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>1</p></td>
+<td><p>120 / 223</p></td>
+<td><p>0.23 / 0.25</p></td>
+<td><p>8.2 / 4.1</p></td>
+</tr>
+<tr class="row-odd"><td><p>32</p></td>
+<td><p>1,267 / 1,615</p></td>
+<td><p>0.89 / 0.73</p></td>
+<td><p>23.6 / 15.2</p></td>
+</tr>
+<tr class="row-even"><td><p>256</p></td>
+<td><p>2,973 / 2,774</p></td>
+<td><p>0.92 / 19.5</p></td>
+<td><p>83.9 / 57.0</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>At 256 concurrent requests the server is at capacity: requests wait about 19 s for their first token, and throughput drops slightly. On GB300 the drafter measured a mean acceptance length of 4.25 tokens per step on coding prompts at temperature 0, and 3.3 on SPEED-Bench coding prompts at temperature 1.0.</p>
 <p>DFlash requires the <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> attention backend for the target model — the backend the validated aggregated recipe above already ships; a FlashInfer-attention configuration is refused at startup.</p>
 <p>When you add a <code class="docutils literal notranslate"><span class="pre">speculative_config</span></code> (DFlash2 or SA), also remove <code class="docutils literal notranslate"><span class="pre">guided_decoding_backend</span></code> from the configuration unless requests need structured output. With speculative decoding the guided decoder runs on every step, even for requests without a grammar, and under heavy load (hundreds of concurrent requests) the server can stop making progress. The recommended configuration enables <code class="docutils literal notranslate"><span class="pre">xgrammar</span></code>, so this applies to the overlay above.</p>
 <p>Draft-token acceptance is strict: an accepted token is exactly the token the target model emits at that position. At temperature 0, completions still often differ from the same server with speculation off: draft verification runs the target model through a different attention path than one-token decoding, and the resulting small numeric differences flip which of two near-tied candidate tokens wins. Near-ties are common in this model’s reasoning text, so the greedy text often diverges early in the reasoning. KV-cache prefix reuse and batch composition change temperature-0 completions in the same way; at temperature &gt; 0 the effect disappears into ordinary sampling variation.</p>
@@ -977,7 +1013,7 @@ trtllm-serve<span class="w"> </span><span class="si">${</span><span class="nv">M
 <li><p><strong>Iteration statistics.</strong> <code class="docutils literal notranslate"><span class="pre">enable_iter_perf_stats:</span> <span class="pre">true</span></code> with <code class="docutils literal notranslate"><span class="pre">iter_perf_stats_interval:</span> <span class="pre">40</span></code> records batch, KV-cache and prefix-reuse counters every 40th step and serves them as JSON at <code class="docutils literal notranslate"><span class="pre">/metrics</span></code>. The measured runs had them on; remove both lines if nothing reads <code class="docutils literal notranslate"><span class="pre">/metrics</span></code>.</p></li>
 <li><p><strong>Text only.</strong> <code class="docutils literal notranslate"><span class="pre">disable_mm_encoder:</span> <span class="pre">true</span></code> skips loading the vision and audio towers, which leaves more GPU memory for the KV cache; image, video and audio requests are rejected. Remove the line to serve multimodal requests.</p></li>
 <li><p><strong>No guided decoding.</strong> The recipes leave out <code class="docutils literal notranslate"><span class="pre">guided_decoding_backend</span></code>, so JSON-schema constrained output is not available; tool calls work without it. Adding <code class="docutils literal notranslate"><span class="pre">guided_decoding_backend:</span> <span class="pre">xgrammar</span></code> enables it, but slows decoding even for requests that do not use it: in 20-minute runs, the p90 output speed per session fell from 152.5 to 128.8 tokens/s at 16 sessions and from 100.7 to 97.4 tokens/s at 24 sessions, with the same total throughput.</p></li>
-<li><p><strong>No speculative decoding.</strong> Currently the DFlash2 drafter does not start with these recipes. It reserves a context buffer sized for <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> in every slot of the executor’s request-slot pool: about 5 GiB per GPU per slot at 1M tokens, and proportionally less for a shorter <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code>. With these recipes the pool has twice <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code> plus one slots, so the max-throughput recipe would need 97 slots, 485 GiB per GPU, and the balanced one 49 slots, 245 GiB per GPU, more than the GPU has left after the model weights.</p></li>
+<li><p><strong>No speculative decoding.</strong> The recipes leave out a <code class="docutils literal notranslate"><span class="pre">speculative_config</span></code>. <a class="reference internal" href="#adding-dflash2-speculative-decoding">Adding DFlash2 Speculative Decoding</a> shows how to add the DFlash2 drafter and what it changes.</p></li>
 </ul>
 <p>With the same engine settings, minus the serving-side ones that <code class="docutils literal notranslate"><span class="pre">trtllm-eval</span></code> does not take, GSM8K scores 94.92 with the max-throughput recipe and 94.96 with the balanced one.</p>
 </section>
@@ -1041,6 +1077,58 @@ trtllm-serve<span class="w"> </span><span class="si">${</span><span class="nv">M
 </table>
 </div>
 <p>Each concurrency replays a different subset of the traces, so tail latency need not rise steadily with concurrency, as the 32-session point shows. The hour-long runs below cover more of the traces (at 24 sessions, 2,250 requests with a median input of about 101,000 tokens, against 842 requests and 79,000 tokens in the sweep), which is why their results differ from the sweep’s.</p>
+</section>
+<section id="adding-dflash2-speculative-decoding">
+<h3>Adding DFlash2 Speculative Decoding<a class="headerlink" href="#adding-dflash2-speculative-decoding" title="Link to this heading">#</a></h3>
+<p>The DFlash2 drafter (see <a class="reference internal" href="#speculative-decoding">Speculative Decoding</a>) runs with the agentic recipes when its context attention uses the <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> backend, which keeps the drafter’s context in the shared KV-cache pool. The default backend, <code class="docutils literal notranslate"><span class="pre">VANILLA</span></code>, reserves a context buffer sized for <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> for every request slot, which at these recipes’ 1M-token <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> is more than the GPU has left after the model weights.</p>
+<p>To add the drafter to a recipe, append</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">speculative_config</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">decoding_type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">DFlash</span>
+<span class="w">  </span><span class="nt">max_draft_len</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">7</span>
+<span class="w">  </span><span class="nt">speculative_model</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">nvidia/Muse-Spark-Open-816B-A42B-DFlash2</span>
+<span class="w">  </span><span class="nt">attention_backend</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">TRTLLM</span>
+</pre></div>
+</div>
+<p>and set <code class="docutils literal notranslate"><span class="pre">kv_cache_config.pool_ratio</span></code> to <code class="docutils literal notranslate"><span class="pre">[0.29,</span> <span class="pre">0.71]</span></code>: the drafter’s layers join the sliding-window group, and this ratio keeps the two groups’ share of tokens as in the recipes. Draft acceptance is strict. Leave <code class="docutils literal notranslate"><span class="pre">use_rejection_sampling</span></code> unset: with these recipes it passes validation, then fails during warm-up with an index-out-of-bounds error in a gather.</p>
+<p>The drafter trades time to first token for output speed. Results of 20-minute runs (2026-12-07), with a mean acceptance length of about 2.6 tokens per step:</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Sessions</p></th>
+<th class="head"><p>Speculation</p></th>
+<th class="head"><p>Total throughput (tokens/s/GPU)</p></th>
+<th class="head"><p>Output speed per session (tokens/s, p50 / p90)</p></th>
+<th class="head"><p>TTFT (s, p50 / p90)</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>24</p></td>
+<td><p>none</p></td>
+<td><p>16,227</p></td>
+<td><p>34.1 / 99.6</p></td>
+<td><p>1.0 / 3.5</p></td>
+</tr>
+<tr class="row-odd"><td><p>24</p></td>
+<td><p>DFlash2</p></td>
+<td><p>22,717</p></td>
+<td><p>61.9 / 171.3</p></td>
+<td><p>1.4 / 2.9</p></td>
+</tr>
+<tr class="row-even"><td><p>48</p></td>
+<td><p>none</p></td>
+<td><p>27,589</p></td>
+<td><p>24.8 / 70.8</p></td>
+<td><p>1.3 / 3.2</p></td>
+</tr>
+<tr class="row-odd"><td><p>48</p></td>
+<td><p>DFlash2</p></td>
+<td><p>28,431</p></td>
+<td><p>40.2 / 106.3</p></td>
+<td><p>6.2 / 20.6</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>At 24 sessions the drafter raises throughput by 40 % and nearly doubles the median output speed, for 0.4 s more median time to first token. At 48 sessions it adds 3 % throughput while the time to first token grows five- to six-fold, so add it to the balanced recipe rather than the max-throughput one.</p>
 </section>
 <section id="measuring-with-agentx">
 <h3>Measuring with AgentX<a class="headerlink" href="#measuring-with-agentx" title="Link to this heading">#</a></h3>
@@ -1221,7 +1309,7 @@ mkdir<span class="w"> </span>-p<span class="w"> </span><span class="s2">"</span>
 <h2>Troubleshooting Tips<a class="headerlink" href="#troubleshooting-tips" title="Link to this heading">#</a></h2>
 <ul class="simple">
 <li><p><strong>Startup fails with a paged-context FMHA error naming head dimension 64 on <code class="docutils literal notranslate"><span class="pre">SM103</span></code>:</strong> chunked prefill, KV-cache block reuse, and speculative decoding require the FP8 KV cache for this model on <code class="docutils literal notranslate"><span class="pre">SM103</span></code> (<code class="docutils literal notranslate"><span class="pre">kv_cache_config.dtype:</span> <span class="pre">fp8</span></code>); a 16-bit KV cache in that combination is refused by design. Either keep the FP8 KV cache (recommended) or disable chunked prefill, block reuse, and speculative decoding.</p></li>
-<li><p><strong>CUDA out-of-memory errors:</strong> Reduce <code class="docutils literal notranslate"><span class="pre">kv_cache_config.free_gpu_memory_fraction</span></code>, <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code>, or <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code>. With DFlash2 on B200, see the batch sizes in <a class="reference internal" href="#speculative-decoding">Speculative Decoding</a>.</p></li>
+<li><p><strong>CUDA out-of-memory errors:</strong> Reduce <code class="docutils literal notranslate"><span class="pre">kv_cache_config.free_gpu_memory_fraction</span></code>, <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code>, or <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code>. With DFlash2 and the default <code class="docutils literal notranslate"><span class="pre">VANILLA</span></code> drafter backend, see the batch sizes for B200 in <a class="reference internal" href="#speculative-decoding">Speculative Decoding</a>; <code class="docutils literal notranslate"><span class="pre">attention_backend:</span> <span class="pre">TRTLLM</span></code> keeps the drafter’s context in the KV cache instead.</p></li>
 <li><p><strong>The server stops making progress (0 % GPU utilization) with speculative decoding:</strong> if the configuration also sets <code class="docutils literal notranslate"><span class="pre">guided_decoding_backend</span></code>, remove it unless requests need structured output (see <a class="reference internal" href="#speculative-decoding">Speculative Decoding</a>).</p></li>
 <li><p><strong>Disaggregated serving produces attention-kernel errors:</strong> Set <code class="docutils literal notranslate"><span class="pre">TLLM_FMHA_LIBS=-fallback</span></code> in the server environment for the affected configuration.</p></li>
 <li><p><strong>Startup refuses the cache transceiver configuration:</strong> keep the defaults (<code class="docutils literal notranslate"><span class="pre">backend:</span> <span class="pre">NIXL</span></code>, <code class="docutils literal notranslate"><span class="pre">transceiver_runtime:</span> <span class="pre">PYTHON</span></code>); the model needs the KV cache manager v2, and disaggregated serving supports it only on that route.</p></li>
@@ -1306,6 +1394,7 @@ mkdir<span class="w"> </span>-p<span class="w"> </span><span class="s2">"</span>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#agentic-workloads">Agentic Workloads</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#what-the-agentic-recipes-change">What the Agentic Recipes Change</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#choosing-the-concurrency">Choosing the Concurrency</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#adding-dflash2-speculative-decoding">Adding DFlash2 Speculative Decoding</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#measuring-with-agentx">Measuring with AgentX</a></li>
 </ul>
 </li>
@@ -1344,8 +1433,8 @@ mkdir<span class="w"> </span>-p<span class="w"> </span><span class="s2">"</span>
   
 
   <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8"></script>
-<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
+<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
 
 
   <footer class="bd-footer">
@@ -1417,9 +1506,9 @@ mkdir<span class="w"> </span>-p<span class="w"> </span><span class="s2">"</span>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 08, 2026.</p>
+  <p>Last updated on December 12, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69">1921d69</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2">4b604a2</a>.</p>
   
 </div></div>
       

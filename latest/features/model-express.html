@@ -27,8 +27,8 @@
   </noscript>
   
   <!-- Loaded before other Sphinx assets -->
-  <link href="../_static/styles/theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
-<link href="../_static/styles/pydata-sphinx-theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
+  <link href="../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+<link href="../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
 
     <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/nvidia-sphinx-theme.css?v=933278ad" />
@@ -39,10 +39,10 @@
     <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=19d20f17" />
   
   <!-- So that users can add custom icons -->
-  <script defer src="../_static/scripts/fontawesome.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
   <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8" />
-<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8" />
+  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
+<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
 
 
 
@@ -60,9 +60,9 @@
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'features/model-express';</script>
     <script>
-        DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
+        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc6';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7.dev202612120007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc6" />
+  <meta name="docsearch:version" content="1.4.0rc7.dev202612120007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -422,6 +422,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-mistral-large-4-on-trtllm.html">Deployment Guide for Mistral Large 4 on TensorRT LLM - Blackwell (GB300)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-inkling-2-small-on-trtllm.html">Deployment Guide for Inkling-2-Small on TensorRT LLM - Blackwell</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../deployment-guide/configuring-cpu-affinity.html">CPU Affinity configuration in TensorRT LLM</a></li>
@@ -536,6 +537,7 @@
 <li class="toctree-l1"><a class="reference internal" href="attention.html">Multi-Head, Multi-Query, and Group-Query Attention</a></li>
 <li class="toctree-l1"><a class="reference internal" href="disagg-serving.html">Disaggregated Serving</a></li>
 <li class="toctree-l1"><a class="reference internal" href="subagent-routing.html">Sub-agent Routing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="decisions.html">Decision APIs</a></li>
 <li class="toctree-l1"><a class="reference internal" href="embeddings.html">Embeddings (Encoder-Only Models)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="reranking.html">Reranking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="kvcache.html">KV Cache System</a></li>
@@ -545,6 +547,7 @@
 <li class="toctree-l1"><a class="reference internal" href="long-sequence.html">Long Sequences</a></li>
 <li class="toctree-l1"><a class="reference internal" href="lora.html">LoRA (Low-Rank Adaptation)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="overlap-scheduler.html">Overlap Scheduler</a></li>
 <li class="toctree-l1"><a class="reference internal" href="paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
@@ -583,6 +586,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-analysis.html">Performance Analysis</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/nccl-profiler-metadata.html">NCCL operation tracing</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../developer-guide/moe-perf-dashboard.html">MoE Perf Dashboard</a></li>
@@ -603,6 +607,7 @@
 <ul class="nav bd-sidenav">
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog32_ISER-MoE_In-Switch_Expert_Replication_for_Load-Balanced_MoE_Prefill.html">ISER-MoE: In-Switch Expert Replication for Load-Balanced MoE Prefill</a></li>
@@ -825,6 +830,14 @@ profiles:</p>
 <td><p><code class="docutils literal notranslate"><span class="pre">trtllm-qwen3_5-moe-vl-cutlass-complete-layout-v1</span></code></p></td>
 <td><p>Single-node MoE BF16 vision-language model with its vision encoder, unquantized weights and KV cache, TRTLLM attention, CUTLASS MoE backend, fused QK-norm/M-RoPE, untied embeddings, TP=1 or 2, MoE TP=1 or 2 and MoE EP=1 or 2 with MoE TP x MoE EP = TP, MoE cluster=1, PP/CP=1, no LoRA, sparse attention, attention DP, MoE load balancer, DWDP, speculative mode, or separately loaded draft model</p></td>
 </tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">glm-moe-dsa-for-causal-lm-fp8-block-sm90-cutlass-target-v1</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">GlmMoeDsaForCausalLM</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">GlmMoeDsaForCausalLM</span></code> / <code class="docutils literal notranslate"><span class="pre">glm_moe_dsa</span></code></p></td>
+<td><p>Target model</p></td>
+<td><p>1</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">trtllm-glm5-dsa-fp8-block-sm90-target-layout-v1</span></code></p></td>
+<td><p>Single-node MoE BF16, FP8 block-scale (128x128) weights and unquantized KV cache, SM90 only, TRTLLM DSA sparse attention with an indexer in every layer and fp32 indexer <code class="docutils literal notranslate"><span class="pre">wk</span></code> and <code class="docutils literal notranslate"><span class="pre">weights_proj</span></code> projections, CUTLASS MoE backend, dense first three layers and MoE in every later layer, default fused RoPE, untied embeddings, TP=1 or 2, MoE TP=1 or 2 and MoE EP=1 or 2 with MoE TP x MoE EP = TP, MoE cluster=1, PP/CP=1, no LoRA, attention DP, MoE load balancer, DWDP, speculative mode, or separately loaded draft model</p></td>
+</tr>
 </tbody>
 </table>
 </div>
@@ -970,15 +983,38 @@ RoPE scaling, FP8 weights, three dense layers, and TP=8, so the RoPE,
 quantization, layer-layout, and TP constraints exclude them. Checkpoints with another model type or root do not
 match even though they reuse this implementation: Kimi K2 declares
 <code class="docutils literal notranslate"><span class="pre">DeepseekV3ForCausalLM</span></code> with <code class="docutils literal notranslate"><span class="pre">model_type</span></code> <code class="docutils literal notranslate"><span class="pre">kimi_k2</span></code>, DeepSeek-V3.2 declares
-<code class="docutils literal notranslate"><span class="pre">DeepseekV32ForCausalLM</span></code>, and GLM-5 (<code class="docutils literal notranslate"><span class="pre">GlmMoeDsaForCausalLM</span></code>) and Mistral Large 3
-(<code class="docutils literal notranslate"><span class="pre">MistralLarge3ForCausalLM</span></code>) are subclasses of the root, which the exact-class
-match excludes. The profile pins the CUTLASS MoE backend like the Qwen3 MoE
-profile, which also keeps the router correction bias in FP32 and the shared
-experts separate from the routed experts; the same TP=2 MoE TP and MoE EP
-partitions apply. Multi-token prediction (MTP) and other speculative decoding,
-context parallelism, attention DP, FP8, and the TRTLLM MoE backend fall back.
-The checkpoint’s MTP tensors are never read when no speculative configuration
-builds the MTP layers.</p>
+<code class="docutils literal notranslate"><span class="pre">DeepseekV32ForCausalLM</span></code>, and GLM-5 (<code class="docutils literal notranslate"><span class="pre">GlmMoeDsaForCausalLM</span></code>, which has its own
+profile below) and Mistral Large 3 (<code class="docutils literal notranslate"><span class="pre">MistralLarge3ForCausalLM</span></code>) are subclasses
+of the root, which the exact-class match excludes. The profile pins the CUTLASS
+MoE backend like the Qwen3 MoE profile, which also keeps the router correction
+bias in FP32 and the shared experts separate from the routed experts; the same
+TP=2 MoE TP and MoE EP partitions apply. Multi-token prediction (MTP) and other
+speculative decoding, context parallelism, attention DP, FP8, and the TRTLLM
+MoE backend fall back. The checkpoint’s MTP tensors are never read when no
+speculative configuration builds the MTP layers.</p>
+<p>The GLM-5 identity covers Hugging Face-format FP8 checkpoints that resolve to
+the exact <code class="docutils literal notranslate"><span class="pre">GlmMoeDsaForCausalLM</span></code> / <code class="docutils literal notranslate"><span class="pre">glm_moe_dsa</span></code> pair. MX captures the pair
+before construction, because the constructor rewrites the model type to
+<code class="docutils literal notranslate"><span class="pre">deepseek_v32</span></code>. The root runs the DeepSeek-V3 MLA and MoE layers with DeepSeek
+Sparse Attention (DSA): every layer owns a DSA indexer (an FP8 <code class="docutils literal notranslate"><span class="pre">wq_b</span></code>, fp32 <code class="docutils literal notranslate"><span class="pre">wk</span></code>
+and <code class="docutils literal notranslate"><span class="pre">weights_proj</span></code> projections, and an fp32 <code class="docutils literal notranslate"><span class="pre">k_norm</span></code>), the first three layers
+run dense MLPs, and every later layer is MoE (<code class="docutils literal notranslate"><span class="pre">first_k_dense_replace:</span> <span class="pre">3</span></code> and
+<code class="docutils literal notranslate"><span class="pre">moe_layer_freq:</span> <span class="pre">1</span></code> in the checkpoint config). The quantization must resolve to
+<code class="docutils literal notranslate"><span class="pre">FP8_BLOCK_SCALES</span></code> with a declared <code class="docutils literal notranslate"><span class="pre">weight_block_size:</span> <span class="pre">[128,</span> <span class="pre">128]</span></code>, and the load
+must run on SM90: there the FP8 Linears keep the checkpoint layout, and the
+pinned CUTLASS MoE backend realizes the DeepGEMM Hopper FP8 block-scale routed
+experts. <code class="docutils literal notranslate"><span class="pre">kv_b_proj</span></code> is dequantized to BF16 at load, so the receiver rebinds
+<code class="docutils literal notranslate"><span class="pre">v_b_proj</span></code> as for DeepSeek-V3, and each receiver rebuilds its indexers’ fused
+<code class="docutils literal notranslate"><span class="pre">wk</span></code>/<code class="docutils literal notranslate"><span class="pre">weights_proj</span></code> projection in <code class="docutils literal notranslate"><span class="pre">cache_derived_state()</span></code> instead of receiving
+it. Two realized dimensions pin the indexer layout: <code class="docutils literal notranslate"><span class="pre">dsa_indexer_sharing</span></code>
+rejects checkpoints whose layers reuse another layer’s top-k
+(<code class="docutils literal notranslate"><span class="pre">index_topk_freq</span></code>, <code class="docutils literal notranslate"><span class="pre">index_skip_topk_offset</span></code>, or <code class="docutils literal notranslate"><span class="pre">index_topk_pattern</span></code>), and
+<code class="docutils literal notranslate"><span class="pre">dsa_indexer_projection_dtype</span></code> rejects loads that set
+<code class="docutils literal notranslate"><span class="pre">TRTLLM_DSA_INDEXER_BF16=1</span></code>, which builds BF16 indexer projections. GLM-5-FP8 is
+the qualified canary. A full instance needs eight H200 GPUs, so the
+donor/receiver rows load only its first four layers, and the profile’s TP limit
+of 2 keeps full-size deployments on the Hugging Face path until wider TP is
+qualified.</p>
 <p>The Qwen3 FP8 block-scale identity covers <code class="docutils literal notranslate"><span class="pre">Qwen3ForCausalLM</span></code> / <code class="docutils literal notranslate"><span class="pre">qwen3</span></code>
 checkpoints whose quantization resolves to <code class="docutils literal notranslate"><span class="pre">FP8_BLOCK_SCALES</span></code>, whose Hugging
 Face quantization config declares <code class="docutils literal notranslate"><span class="pre">weight_block_size:</span> <span class="pre">[128,</span> <span class="pre">128]</span></code>, and that run
@@ -1011,28 +1047,29 @@ compatible.</p>
 standard checkpoint path. Target-plus-draft post-transform transfer remains
 disabled until layout state is tracked and qualified independently for each
 submodel.</p>
-<p>The Llama, Qwen2, Qwen3, Mistral, Phi3, Qwen3 MoE, and DeepSeek-V3 profiles are
-text-only and do not enable reward-model, embedding, or vision-language roots;
-Qwen3 MoE, DeepSeek-V3, and the Qwen3.5 MoE vision-language root are the only
-qualified MoE roots. FP16, quantized weight formats other than SM90 FP8 block
-scales on Qwen3, a quantized KV cache, alternate attention backends, YaRN or
-LongRoPE scaling, tied embeddings, TP greater than 2, PP greater than 1, CP
-greater than 1, LoRA, sparse attention, attention DP, multi-node transfer, and
+<p>The Llama, Qwen2, Qwen3, Mistral, Phi3, Qwen3 MoE, DeepSeek-V3, and GLM-5
+profiles are text-only and do not enable reward-model, embedding, or
+vision-language roots; Qwen3 MoE, DeepSeek-V3, GLM-5, and the Qwen3.5 MoE
+vision-language root are the only qualified MoE roots. FP16, quantized weight
+formats other than SM90 FP8 block scales on Qwen3 and GLM-5, a quantized KV
+cache, alternate attention backends, YaRN or LongRoPE scaling, tied embeddings,
+TP greater than 2, PP greater than 1, CP greater than 1, LoRA, sparse attention
+other than the GLM-5 DSA layout, attention DP, multi-node transfer, and
 speculative decoding require separate qualification rows. The Qwen3 FP8
-block-scale profile is pinned to SM90 because its realized weight and scale
-layout differs on other GPU architectures. Each profile also pins its qualified
-RoPE realization: Llama, Qwen2, Mistral, Phi3, and DeepSeek-V3 require the
-default fused RoPE path, so unfused RoPE requires separate qualification for
-them, while Qwen3 and Qwen3 MoE fuse RoPE into the QK-norm kernel and therefore
-require <code class="docutils literal notranslate"><span class="pre">rope_fusion=False</span></code> in the realized configuration. The Mistral profile
-additionally pins the realized attention window: every attention layer must run
-without a sliding window, so sliding-window checkpoints such as Ministral fall
-back to the Hugging Face path until they are qualified separately. The dense
-profiles do not constrain MoE-only backend and mapping settings because dense
-roots do not consume them; the Qwen3 MoE and Qwen3.5 MoE profiles pin them as
-the table above lists, and the DeepSeek-V3 profile pins the same MoE settings
-plus its MoE layer layout. <code class="docutils literal notranslate"><span class="pre">SourceIdentity</span></code> still requires donor and receiver
-configurations to match.</p>
+block-scale and GLM-5 profiles are pinned to SM90 because their realized weight
+and scale layouts differ on other GPU architectures. Each profile also pins its
+qualified RoPE realization: Llama, Qwen2, Mistral, Phi3, DeepSeek-V3, and GLM-5
+require the default fused RoPE path, so unfused RoPE requires separate
+qualification for them, while Qwen3 and Qwen3 MoE fuse RoPE into the QK-norm
+kernel and therefore require <code class="docutils literal notranslate"><span class="pre">rope_fusion=False</span></code> in the realized configuration.
+The Mistral profile additionally pins the realized attention window: every
+attention layer must run without a sliding window, so sliding-window
+checkpoints such as Ministral fall back to the Hugging Face path until they are
+qualified separately. The dense profiles do not constrain MoE-only backend and
+mapping settings because dense roots do not consume them; the Qwen3 MoE and
+Qwen3.5 MoE profiles pin them as the table above lists, and the DeepSeek-V3 and
+GLM-5 profiles pin the same MoE settings plus their MoE layer layouts.
+<code class="docutils literal notranslate"><span class="pre">SourceIdentity</span></code> still requires donor and receiver configurations to match.</p>
 <p>The Qwen3.5 dense vision-language profile carries the vision encoder together
 with the language model and realizes interleaved M-RoPE (<code class="docutils literal notranslate"><span class="pre">rope_type=mrope</span></code>),
 applied by the fused QK-norm/RoPE kernel (<code class="docutils literal notranslate"><span class="pre">rope_fusion=False</span></code>). A YaRN
@@ -1192,8 +1229,16 @@ MoE rows use <code class="docutils literal notranslate"><span class="pre">qwen3_
 <code class="docutils literal notranslate"><span class="pre">qwen3_5-moe-bf16-tp2-ep2</span></code> (MoE EP=2), with <code class="docutils literal notranslate"><span class="pre">TRTLLM_MX_QWEN3_5_MOE_MODEL</span></code>
 overriding the default <code class="docutils literal notranslate"><span class="pre">Qwen3.5-35B-A3B</span></code> checkpoint; they probe with images, and
 their TP=1 row holds about 66 GiB of weights after loading (about 71 GiB at the
-memory-profiling peak), so it also needs an 80 GB GPU. All roles of these rows
-set <code class="docutils literal notranslate"><span class="pre">moe_config.disable_finalize_fusion=True</span></code>: the CUTLASS
+memory-profiling peak), so it also needs an 80 GB GPU. The GLM-5 rows use
+<code class="docutils literal notranslate"><span class="pre">glm5-fp8-block-tp1</span></code>, <code class="docutils literal notranslate"><span class="pre">glm5-fp8-block-tp2</span></code> (MoE TP=2), and
+<code class="docutils literal notranslate"><span class="pre">glm5-fp8-block-tp2-ep2</span></code> (MoE EP=2), with <code class="docutils literal notranslate"><span class="pre">TRTLLM_MX_GLM5_MODEL</span></code> overriding the
+default <code class="docutils literal notranslate"><span class="pre">GLM-5-FP8</span></code> checkpoint. Every role of these rows loads only the first
+four decoder layers (<code class="docutils literal notranslate"><span class="pre">model_kwargs={&quot;num_hidden_layers&quot;:</span> <span class="pre">4}</span></code>), and the donor
+snapshot links only the checkpoint shards that hold the embedding, those
+layers, the final norm, and the LM head, with a SafeTensors index restricted to
+them, so the test never reads the rest of the checkpoint. Like the Qwen3 FP8
+block-scale rows, they run only on SM90 GPUs and skip elsewhere. All roles of
+the MoE rows set <code class="docutils literal notranslate"><span class="pre">moe_config.disable_finalize_fusion=True</span></code>: the CUTLASS
 FC2+finalize fusion is not deterministic for top-k greater than 2, and the test
 requires exact token equality. MoE rows also require every rank’s routed-expert
 tensor shapes in the final manifests to match the row’s MoE EP x MoE TP
@@ -1296,9 +1341,10 @@ Qwen2, Mistral, Phi3, Qwen3.5, or tied Qwen3 checkpoint has such a reference
 today, so those profiles are covered by their smoke rows until one is added. The
 bare Qwen3-30B-A3B GSM8K and MMLU entries are shared with its quantized variants
 and have no recorded PyTorch-backend measurement, so Qwen3 MoE is covered by its
-smoke rows too, as is DeepSeek-V3, and the Qwen3 FP8 block-scale profile has no
-accuracy canary either. A Qwen3.5 canary must also size its donor exactly like
-its receiver, because <code class="docutils literal notranslate"><span class="pre">SourceIdentity</span></code> binds <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code> for that root.</p>
+smoke rows too, as are DeepSeek-V3 and the four-layer GLM-5 rows, and the Qwen3
+FP8 block-scale profile has no accuracy canary either. A Qwen3.5 canary must
+also size its donor exactly like its receiver, because <code class="docutils literal notranslate"><span class="pre">SourceIdentity</span></code> binds
+<code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code> for that root.</p>
 <p>The rows are registered as <code class="docutils literal notranslate"><span class="pre">stage:</span> <span class="pre">post_merge</span></code> entries in
 <code class="docutils literal notranslate"><span class="pre">tests/integration/test_lists/test-db/l0_model_express.yml</span></code>, so they run in
 <code class="docutils literal notranslate"><span class="pre">DGX_H100-2_GPUs-PyTorch-ModelExpress-Post-Merge-1</span></code> on every main commit and
@@ -1365,7 +1411,9 @@ backend that gains a second implementation for the pinned quantization needs a
 realized-implementation constraint before its profile stays exact.
 The Qwen3 MoE, Qwen3.5 MoE, and DeepSeek-V3 profiles all realize the CUTLASS
 implementation for unquantized weights, yet keep separate ABI IDs because each
-root’s tensor set, aliases, and finalization differ.</p>
+root’s tensor set, aliases, and finalization differ. The GLM-5 profile pins the
+same CUTLASS literal with FP8 block-scale weights, which realizes the DeepGEMM
+Hopper implementation on SM90 only, so the profile also pins the SM version.</p>
 </section>
 </section>
 <section id="installation">
@@ -1467,9 +1515,9 @@ path.</p>
 <li><p>Post-transform MX reception is currently limited to the exact Llama,
 Qwen2/Qwen2.5 dense, Qwen3 dense (BF16 or SM90 FP8 block-scale), Mistral
 dense, Phi3 dense, Qwen3.5 dense vision-language, Qwen3 MoE, DeepSeek-V3 MoE,
-and Qwen3.5 MoE profiles above. Other roots and variants that do not match the
-documented identity and runtime envelope safely fall back to Hugging Face
-loading until explicitly qualified.</p></li>
+Qwen3.5 MoE, and GLM-5 MoE (SM90 FP8 block-scale) profiles above. Other roots
+and variants that do not match the documented identity and runtime envelope
+safely fall back to Hugging Face loading until explicitly qualified.</p></li>
 <li><p>Mistral checkpoints served through the native <code class="docutils literal notranslate"><span class="pre">mistral</span></code> checkpoint format
 (<code class="docutils literal notranslate"><span class="pre">mistral_common</span></code> model type), sliding-window or Ministral <code class="docutils literal notranslate"><span class="pre">layer_types</span></code>
 variants, YaRN variants, Mistral3 vision-language roots, and Mistral Large 3
@@ -1486,8 +1534,18 @@ speculative decoding, context parallelism, attention DP, FP8 or other
 quantized weights, a quantized KV cache, YaRN scaling (the full DeepSeek-V3,
 R1, and V3.1 checkpoints), a layer layout other than a dense first layer
 followed by MoE layers, TP greater than 2, or an explicitly requested MoE
-backend other than CUTLASS. Kimi K2, DeepSeek-V3.2, GLM-5, and
-Mistral Large 3 use the Hugging Face fallback.</p></li>
+backend other than CUTLASS. Kimi K2, DeepSeek-V3.2, and Mistral Large 3 use
+the Hugging Face fallback; GLM-5 has its own profile.</p></li>
+<li><p>GLM-5 checkpoints fall back when they load on a GPU other than SM90
+(including Blackwell), with BF16 or NVFP4 weights, with TP greater than 2 (a
+full GLM-5-FP8 instance needs TP=8 on H200), with layers that reuse another
+layer’s DSA top-k, with <code class="docutils literal notranslate"><span class="pre">TRTLLM_DSA_INDEXER_BF16=1</span></code>, with MTP or other
+speculative decoding, context parallelism, attention DP, a quantized KV
+cache, or an explicitly requested MoE backend other than CUTLASS. On
+SM100-family GPUs (B200, B300, GB200, GB300), <code class="docutils literal notranslate"><span class="pre">AUTO</span></code> also selects the TRTLLM
+MoE backend for these checkpoints. GLM-5.2 and GLM-5.3 checkpoints declare the
+same root but share each indexer across layers (<code class="docutils literal notranslate"><span class="pre">index_topk_freq:</span> <span class="pre">4</span></code>), so they
+always fall back.</p></li>
 <li><p>The MX server and Redis lifecycle is external to TensorRT LLM. Every
 TensorRT LLM instance must be able to reach the configured MX server URL.</p></li>
 <li><p>The MX server coordinates source discovery but does not store model weights.
@@ -1580,8 +1638,8 @@ is already registered.</p></li>
   
 
   <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8"></script>
-<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
+<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
 
 
   <footer class="bd-footer">
@@ -1653,9 +1711,9 @@ is already registered.</p></li>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 08, 2026.</p>
+  <p>Last updated on December 12, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69">1921d69</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2">4b604a2</a>.</p>
   
 </div></div>
       

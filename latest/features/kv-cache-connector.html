@@ -27,8 +27,8 @@
   </noscript>
   
   <!-- Loaded before other Sphinx assets -->
-  <link href="../_static/styles/theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
-<link href="../_static/styles/pydata-sphinx-theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
+  <link href="../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+<link href="../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
 
     <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/nvidia-sphinx-theme.css?v=933278ad" />
@@ -39,10 +39,10 @@
     <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=19d20f17" />
   
   <!-- So that users can add custom icons -->
-  <script defer src="../_static/scripts/fontawesome.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
   <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8" />
-<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8" />
+  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
+<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
 
 
 
@@ -60,9 +60,9 @@
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'features/kv-cache-connector';</script>
     <script>
-        DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
+        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc6';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7.dev202612120007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc6" />
+  <meta name="docsearch:version" content="1.4.0rc7.dev202612120007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -422,6 +422,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-mistral-large-4-on-trtllm.html">Deployment Guide for Mistral Large 4 on TensorRT LLM - Blackwell (GB300)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-inkling-2-small-on-trtllm.html">Deployment Guide for Inkling-2-Small on TensorRT LLM - Blackwell</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../deployment-guide/configuring-cpu-affinity.html">CPU Affinity configuration in TensorRT LLM</a></li>
@@ -536,6 +537,7 @@
 <li class="toctree-l1"><a class="reference internal" href="attention.html">Multi-Head, Multi-Query, and Group-Query Attention</a></li>
 <li class="toctree-l1"><a class="reference internal" href="disagg-serving.html">Disaggregated Serving</a></li>
 <li class="toctree-l1"><a class="reference internal" href="subagent-routing.html">Sub-agent Routing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="decisions.html">Decision APIs</a></li>
 <li class="toctree-l1"><a class="reference internal" href="embeddings.html">Embeddings (Encoder-Only Models)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="reranking.html">Reranking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="kvcache.html">KV Cache System</a></li>
@@ -545,6 +547,7 @@
 <li class="toctree-l1"><a class="reference internal" href="long-sequence.html">Long Sequences</a></li>
 <li class="toctree-l1"><a class="reference internal" href="lora.html">LoRA (Low-Rank Adaptation)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="overlap-scheduler.html">Overlap Scheduler</a></li>
 <li class="toctree-l1"><a class="reference internal" href="paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
@@ -583,6 +586,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-analysis.html">Performance Analysis</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/nccl-profiler-metadata.html">NCCL operation tracing</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../developer-guide/moe-perf-dashboard.html">MoE Perf Dashboard</a></li>
@@ -603,6 +607,7 @@
 <ul class="nav bd-sidenav">
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog32_ISER-MoE_In-Switch_Expert_Replication_for_Load-Balanced_MoE_Prefill.html">ISER-MoE: In-Switch Expert Replication for Load-Balanced MoE Prefill</a></li>
@@ -886,7 +891,10 @@ scales, sliding-window attention and hybrid models without any of them being a s
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">layout.group_of_layer(layer_id)</span></code></p></td>
 <td><p>The group owning a model layer — what the per-layer hooks route on.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">layout.as_single_pool_tensor()</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">layout.page_codec</span></code></p></td>
+<td><p>The cache manager’s <code class="docutils literal notranslate"><span class="pre">KvCachePageCodec</span></code> when compression provides a named cold-page format and the manager runs no local cold tier, else <code class="docutils literal notranslate"><span class="pre">None</span></code>. Callers serialize calls, pass created CUDA streams only, include <code class="docutils literal notranslate"><span class="pre">page_codec.encoding(group_id)</span></code> in pool keys, and call <code class="docutils literal notranslate"><span class="pre">close()</span></code> before the manager shuts down. <code class="docutils literal notranslate"><span class="pre">close()</span></code> does not wait for enqueued work, so drain every stream passed to the codec before the manager releases its pools.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">layout.as_single_pool_tensor()</span></code></p></td>
 <td><p>The <code class="docutils literal notranslate"><span class="pre">[num_blocks,</span> <span class="pre">num_layers,</span> <span class="pre">kv_factor,</span> <span class="pre">block_size]</span></code> view a single-pool cache hands <code class="docutils literal notranslate"><span class="pre">register_kv_caches</span></code>, or <code class="docutils literal notranslate"><span class="pre">None</span></code> when the cache cannot be described that way. This is what the default <code class="docutils literal notranslate"><span class="pre">register_kv_cache_layout</span></code> calls.</p></td>
 </tr>
 </tbody>
@@ -1590,6 +1598,49 @@ naming each, rather than rejected:</p>
 reads the arguments, so <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code>, <code class="docutils literal notranslate"><span class="pre">trtllm-bench</span></code> and a direct <code class="docutils literal notranslate"><span class="pre">LLM(...)</span></code> all see the same
 settings. A <code class="docutils literal notranslate"><span class="pre">capacity</span></code> server keeps both as configured.</p>
 </section>
+<section id="compressed-pages">
+<h3>Compressed pages<a class="headerlink" href="#compressed-pages" title="Link to this heading">#</a></h3>
+<p>When <code class="docutils literal notranslate"><span class="pre">kv_cache_compression_config</span></code> selects a method that encodes cold pages, such as
+<a class="reference internal" href="kv-cache-compression.html#cold-page-quantization"><span class="std std-ref"><code class="docutils literal notranslate"><span class="pre">quantization_for_cold_page</span></code></span></a>, the pool holds pages
+in that encoding, as the KV cache manager’s own host and disk tiers would. A role that transfers KV
+encodes each page with the manager’s codec before writing it and decodes it after reading it back.
+NVFP4 makes an FP8 page about 1.8x smaller and a BF16 page about 3.5x smaller, and TurboQuant about
+1.9x and 3.9x at its default 4 bits (2.5x and 5x at 3 bits), so the same segment memory holds that
+much more prefix.</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">kv_cache_config</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">use_kv_cache_manager_v2</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="w">  </span><span class="nt">enable_block_reuse</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="nt">kv_cache_compression_config</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">algorithm</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">quantization_for_cold_page</span>
+<span class="w">  </span><span class="nt">quant</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">nvfp4</span><span class="w">                       </span><span class="c1"># nvfp4 (SM100-family GPUs) or turboquant (SM80+, SM89+ for FP8 KV)</span>
+<span class="nt">kv_connector_config</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">connector</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">mooncake-store</span>
+<span class="w">  </span><span class="nt">mooncake_store</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">pool</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">file:///shared/pool.json</span>
+<span class="w">    </span><span class="nt">role</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">both</span>
+<span class="w">    </span><span class="nt">segment_size</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">32GiB</span>
+<span class="w">    </span><span class="nt">model_key</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">qwen2-1.5b-instruct</span>
+</pre></div>
+</div>
+<ul class="simple">
+<li><p>The codec is the manager’s own instance, reached through <code class="docutils literal notranslate"><span class="pre">KvCacheLayout.page_codec</span></code>, so any
+compression method that gives the manager a cold-page codec with a named format
+(<code class="docutils literal notranslate"><span class="pre">cold_page_format_version</span></code> / <code class="docutils literal notranslate"><span class="pre">cold_page_encoding_fingerprint</span></code>) applies to the pool with no connector
+change; a codec whose format is unnamed falls back to storing raw pages with a warning.</p></li>
+<li><p>Pages pass through registered pinned staging: encoded on the GPU into it before a write, decoded
+from it after a read. The KV pools are not registered with Mooncake, so this needs no GPUDirect
+RDMA, and <code class="docutils literal notranslate"><span class="pre">stage_through_host</span></code> has no effect.</p></li>
+<li><p>Keys carry the codec’s fingerprint (the method, its settings and what it loaded, such as
+calibration scales), the KV element type, the physical K/V row order (<code class="docutils literal notranslate"><span class="pre">HND</span></code> or <code class="docutils literal notranslate"><span class="pre">NHD</span></code>), and both
+page sizes, so servers whose encodings or layouts differ, or that store raw pages, share nothing
+rather than misread each other’s pages.</p></li>
+<li><p>The staging takes at most 1 GiB of pinned memory per direction per rank, the ceiling of
+<code class="docutils literal notranslate"><span class="pre">stage_through_host</span></code>’s buffers, and the node memory check counts it whenever
+<code class="docutils literal notranslate"><span class="pre">kv_cache_compression_config</span></code> may supply a cold-page codec (skipped for <code class="docutils literal notranslate"><span class="pre">triattention</span></code> and when
+NVFP4 cold-page quantization is configured on an active NVFP4 KV cache).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">mixed_precision_first_n</span></code> and <code class="docutils literal notranslate"><span class="pre">mixed_precision_last_n</span></code> stay rejected with any connector.</p></li>
+</ul>
+</section>
 <section id="restrictions">
 <h3>Restrictions<a class="headerlink" href="#restrictions" title="Link to this heading">#</a></h3>
 <p>Checked at startup, before any request is admitted, because each one’s failure mode is KV replayed
@@ -1657,7 +1708,8 @@ again afterwards.</p>
 <p>A host without <code class="docutils literal notranslate"><span class="pre">nvidia_peermem</span></code> usually needs only <code class="docutils literal notranslate"><span class="pre">WITH_NVIDIA_PEERMEM=0</span></code>, which the connector
 selects on its own where it can. When neither path is available, set <code class="docutils literal notranslate"><span class="pre">stage_through_host:</span> <span class="pre">true</span></code> to
 copy pages through a pinned host buffer instead, at the cost of a copy each way. A <code class="docutils literal notranslate"><span class="pre">capacity</span></code> server
-needs neither, since it registers no pages.</p>
+needs neither, since it registers no pages, and nor does a server whose pages go through a cold-page
+codec (see <a class="reference internal" href="#compressed-pages">Compressed pages</a>).</p>
 </section>
 </section>
 </section>
@@ -1747,6 +1799,7 @@ needs neither, since it registers no pages.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#configuring-a-server">Configuring a server</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#roles">Roles</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#settings-this-connector-overrides">Settings this connector overrides</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#compressed-pages">Compressed pages</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#restrictions">Restrictions</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#gpudirect-rdma">GPUDirect RDMA</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#without-gpudirect-rdma">Without GPUDirect RDMA</a></li>
@@ -1770,8 +1823,8 @@ needs neither, since it registers no pages.</p>
   
 
   <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8"></script>
-<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
+<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
 
 
   <footer class="bd-footer">
@@ -1843,9 +1896,9 @@ needs neither, since it registers no pages.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 08, 2026.</p>
+  <p>Last updated on December 12, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69">1921d69</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2">4b604a2</a>.</p>
   
 </div></div>
       

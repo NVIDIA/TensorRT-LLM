@@ -27,8 +27,8 @@
   </noscript>
   
   <!-- Loaded before other Sphinx assets -->
-  <link href="../_static/styles/theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
-<link href="../_static/styles/pydata-sphinx-theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
+  <link href="../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+<link href="../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
 
     <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/nvidia-sphinx-theme.css?v=933278ad" />
@@ -39,10 +39,10 @@
     <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=19d20f17" />
   
   <!-- So that users can add custom icons -->
-  <script defer src="../_static/scripts/fontawesome.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
   <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8" />
-<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8" />
+  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
+<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
 
 
 
@@ -60,9 +60,9 @@
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'developer-guide/kv-cache-compression-development';</script>
     <script>
-        DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
+        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc6';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7.dev202612120007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc6" />
+  <meta name="docsearch:version" content="1.4.0rc7.dev202612120007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -422,6 +422,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-mistral-large-4-on-trtllm.html">Deployment Guide for Mistral Large 4 on TensorRT LLM - Blackwell (GB300)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-inkling-2-small-on-trtllm.html">Deployment Guide for Inkling-2-Small on TensorRT LLM - Blackwell</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../deployment-guide/configuring-cpu-affinity.html">CPU Affinity configuration in TensorRT LLM</a></li>
@@ -536,6 +537,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/attention.html">Multi-Head, Multi-Query, and Group-Query Attention</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/disagg-serving.html">Disaggregated Serving</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/subagent-routing.html">Sub-agent Routing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/decisions.html">Decision APIs</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/embeddings.html">Embeddings (Encoder-Only Models)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/reranking.html">Reranking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kvcache.html">KV Cache System</a></li>
@@ -545,6 +547,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/long-sequence.html">Long Sequences</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/lora.html">LoRA (Low-Rank Adaptation)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/overlap-scheduler.html">Overlap Scheduler</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
@@ -583,6 +586,7 @@
 <li class="toctree-l1"><a class="reference internal" href="perf-analysis.html">Performance Analysis</a></li>
 <li class="toctree-l1"><a class="reference internal" href="profiler-metadata.html">Shared profiler metadata contract</a></li>
 <li class="toctree-l1"><a class="reference internal" href="workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="nccl-profiler-metadata.html">NCCL operation tracing</a></li>
 <li class="toctree-l1"><a class="reference internal" href="perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="moe-perf-dashboard.html">MoE Perf Dashboard</a></li>
@@ -603,6 +607,7 @@
 <ul class="nav bd-sidenav">
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog32_ISER-MoE_In-Switch_Expert_Replication_for_Load-Balanced_MoE_Prefill.html">ISER-MoE: In-Switch Expert Replication for Load-Balanced MoE Prefill</a></li>
@@ -952,9 +957,27 @@ defines its compressed format and implements the relevant APIs below.</p>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">decode_cold_pages()</span></code></p></td>
 <td><p>Decode a batch of cold Pages back into the hot KV representation</p></td>
 </tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">cold_page_format_version</span></code></p></td>
+<td><p>Version of the encoded page format, required with a cold-page codec. Bump this version when a change to the codec would cause existing pages to decode incorrectly with the same settings; changing a setting such as the TurboQuant seed already changes the Mooncake lookup key, so it does not need a version bump</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">cold_page_fingerprint_settings()</span></code></p></td>
+<td><p>Effective settings that decide the encoded bytes, digested with <code class="docutils literal notranslate"><span class="pre">cold_page_format_version</span></code> into <code class="docutils literal notranslate"><span class="pre">cold_page_encoding_fingerprint()</span></code> for stores outside KVCM; the default is every config field</p></td>
+</tr>
 </tbody>
 </table>
 </div>
+<p>The codec KVCM retains also serves KV connectors that store pages outside it.
+KVCM exposes it through <code class="docutils literal notranslate"><span class="pre">encode_cold_pages</span></code> and <code class="docutils literal notranslate"><span class="pre">decode_cold_pages</span></code> on its native
+handle, and <code class="docutils literal notranslate"><span class="pre">build_kv_cache_layout_v2</span></code> hands it to the connector as
+<code class="docutils literal notranslate"><span class="pre">KvCacheLayout.page_codec</span></code> while no Host, Disk or remote tier of KVCM runs it;
+the <code class="docutils literal notranslate"><span class="pre">mooncake-store</span></code> connector then keeps its pool in the method’s encoding. A
+new method therefore needs no connector change. Set <code class="docutils literal notranslate"><span class="pre">cold_page_format_version</span></code>,
+and extend <code class="docutils literal notranslate"><span class="pre">cold_page_fingerprint_settings()</span></code> when the encoding depends on
+anything besides the config fields (calibration loaded at startup, flags
+adjusted for the model), keeping the result the same on every rank, so that
+servers with different encodings never share a stored page. A codec without
+<code class="docutils literal notranslate"><span class="pre">cold_page_format_version</span></code> cannot be fingerprinted, so the connector stores raw
+pages for it and logs a warning.</p>
 </section>
 </section>
 <section id="ownership-and-failure-boundaries">
@@ -1014,6 +1037,16 @@ incompatible with the model, or malformed. Loading optional checkpoint metadata
 is also an initialization concern. Dynamic quantities that are mathematically
 part of each compression operation, such as per-block scales computed while
 encoding a Page, are runtime transform state rather than model calibration.</p>
+<p>A bounded, one-time choice made from the first values a codec encodes is also
+runtime transform state, as for TurboQuant’s fractional bit widths, which pick
+the high-bit channels of each KV head from at most its first 1024 encoded rows.
+Such a choice must be made within one encode call, be ordered against encodes
+on other migration streams, never change once a Page has been encoded with it,
+and be stored with every Page that depends on it, so that decoding needs
+nothing else. TurboQuant keeps the choice for the life of the KVCM: it is not
+made again after <code class="docutils literal notranslate"><span class="pre">reset_reuse_state()</span></code>. A method that needs more than this, such
+as statistics gathered over many requests, must load an artifact at
+initialization instead.</p>
 </section>
 <section id="adding-a-compression-method">
 <h2>Adding a compression method<a class="headerlink" href="#adding-a-compression-method" title="Link to this heading">#</a></h2>
@@ -1134,9 +1167,13 @@ including widths that are not a power of two, such as the 576-number MLA
 latent. With <code class="docutils literal notranslate"><span class="pre">true</span></code> the RoPE part is located by the same rules and the same
 <code class="docutils literal notranslate"><span class="pre">_SKIP_ROPE_QUANTIZATION_MODEL_TYPES</span></code> as for NVFP4 and copied unchanged. The
 codec refuses a piece that does not start and end on a multiple of 16 numbers,
-that has 1024 numbers or more, that is wider than 512 numbers with a rest after
-its 256-number instances that is not a power of two, or that splits into more
-than four power-of-two pieces.</p></li>
+whose width is not a multiple of 64 with fractional bit widths, that has 1024
+numbers or more, that is wider than 512 numbers with a rest after its
+256-number instances that is not a power of two (integer bit widths), or that
+splits into more than four power-of-two pieces. The factory also rejects
+fractional bit widths for a token-major KV cache (<code class="docutils literal notranslate"><span class="pre">attn_backend:</span> <span class="pre">VANILLA</span></code>, and
+MiniMax-M3’s triton implementation over an FP8 cache), because they code the
+rows of each KV head of a Page together.</p></li>
 <li><p>DeepSeek-V4 compressed (CSA) rows follow <code class="docutils literal notranslate"><span class="pre">skip_rope_quantization</span></code> as for
 NVFP4: the whole 512-number row is quantized, or with <code class="docutils literal notranslate"><span class="pre">true</span></code> the 448 NoPE
 numbers, and the 64 RoPE numbers are copied unchanged. The indexer cache is
@@ -1147,9 +1184,13 @@ lifecycles keep the lossless fallback.</p></li>
 <li><p>Draft KVCMs ignore <code class="docutils literal notranslate"><span class="pre">skip_rope_quantization</span></code> and quantize whole vectors, as
 for NVFP4. Every KVCM still gets its own codec state; the seed-determined
 rotations and codebooks are shared by the KVCMs of one provider.</p></li>
-<li><p>Each vector carries one BF16 scale per TurboQuant instance, computed while
-encoding from the vector itself: the format needs no calibration artifact or
-checkpoint metadata.</p></li>
+<li><p>Each vector carries one BF16 scale per TurboQuant instance: one with 2, 3, or
+4 bits (three for the 576-value latent), and two (one per channel group: a
+quarter of the channels, then the rest) with fractional bits. Fractional bits
+also store one channel mask per Page, layer, buffer, and KV head. The scales
+are computed while encoding, from the Page itself, and each KV head’s channel
+split is chosen once from the first values encoded (see below): the format
+needs no calibration artifact or checkpoint metadata.</p></li>
 <li><p>The provider reports <code class="docutils literal notranslate"><span class="pre">ColdPageIndexLocation.DEVICE</span></code>, so KVCM stages each
 batch’s Page-index pairs in device memory and the kernels read them on the
 supplied stream; the NVFP4 provider uses <code class="docutils literal notranslate"><span class="pre">HOST</span></code>.</p></li>
@@ -1171,12 +1212,15 @@ holds these regions, each padded to 16 bytes:</p>
 </thead>
 <tbody>
 <tr class="row-even"><td><p>Code planes</p></td>
-<td><p>Codes of <code class="docutils literal notranslate"><span class="pre">b</span></code> bits split into 4-, 2- and 1-bit planes (3 bits = 2 + 1). Each plane is chunk-major, <code class="docutils literal notranslate"><span class="pre">[chunks</span> <span class="pre">of</span> <span class="pre">C</span> <span class="pre">coordinates][R</span> <span class="pre">rows][C</span> <span class="pre">*</span> <span class="pre">w</span> <span class="pre">/</span> <span class="pre">8</span> <span class="pre">bytes]</span></code>, so every tile of rows writes and reads contiguous bytes.</p></td>
+<td><p>Codes of <code class="docutils literal notranslate"><span class="pre">b</span></code> bits split into 4-, 2- and 1-bit planes (3 bits = 2 + 1). Each plane is chunk-major, <code class="docutils literal notranslate"><span class="pre">[chunks</span> <span class="pre">of</span> <span class="pre">C</span> <span class="pre">coordinates][R</span> <span class="pre">rows][C</span> <span class="pre">*</span> <span class="pre">w</span> <span class="pre">/</span> <span class="pre">8</span> <span class="pre">bytes]</span></code>, so every tile of rows writes and reads contiguous bytes. Fractional bit widths have one set of planes per channel group.</p></td>
 </tr>
 <tr class="row-odd"><td><p>Scalars</p></td>
-<td><p>BF16 per row: the least-squares scale of every instance.</p></td>
+<td><p>BF16 per row: the least-squares scale of every instance; fractional bits store one scale per group.</p></td>
 </tr>
-<tr class="row-even"><td><p>Raw elements</p></td>
+<tr class="row-even"><td><p>Channel masks</p></td>
+<td><p>Fractional bits only: one <code class="docutils literal notranslate"><span class="pre">N</span></code>-bit mask of the high-bit channels per KV head.</p></td>
+</tr>
+<tr class="row-odd"><td><p>Raw elements</p></td>
 <td><p>The elements of each row outside the quantized range (RoPE), unchanged.</p></td>
 </tr>
 </tbody>
@@ -1184,14 +1228,54 @@ holds these regions, each padded to 16 bytes:</p>
 </div>
 <p>Rows whose width is not a power of two (448 = 256 + 128 + 64) are loaded as
 power-of-two pieces and rotated by one full <code class="docutils literal notranslate"><span class="pre">N</span> <span class="pre">x</span> <span class="pre">N</span></code> matrix: one TurboQuant
-instance per vector. Rows wider than 512 (the 576-value MLA latent) hold
-several instances (256 + 256 + 64), because decoding
+instance per vector. For integer bit widths, rows wider than 512 (the
+576-value MLA latent) hold several instances (256 + 256 + 64), because decoding
 accumulates every output value of an instance in tensor memory (512 fp32
 columns, shared with the staged operand); each instance decodes in its own
-launch over its own chunks of the code planes. A single 512-value instance
+launch over its own chunks of the code planes. Fractional bit widths instead
+keep their two channel groups — the high-bit quarter and the rest (144 + 432
+for a 576-value row) — as their two instances. A single 512-value instance
 accumulates its output columns in two halves of 256 on SM100-family GPUs, so that
 128-row tiles fit tensor memory; its codes are read once, kept in registers as
-32-bit words, and unpacked again for the second half. All buffers of a
+32-bit words, and unpacked again for the second half.</p>
+<p>Fractional bit widths have their own entry kernels
+(<code class="docutils literal notranslate"><span class="pre">_tq_encode_fractional_kernel</span></code>, <code class="docutils literal notranslate"><span class="pre">_tq_decode_fractional_kernel</span></code>), which run one
+program per KV head of a Page; every KV head of a buffer keeps one channel
+split. A separate kernel (<code class="docutils literal notranslate"><span class="pre">_tq_split_kernel</span></code>, one program per buffer and KV
+head) runs before the encodes of the first calls. For a head whose split is not
+chosen yet, it sums the energy of every channel over the head’s rows in the
+call that are among the first 1024 rows encoded in the lifecycle, however the
+migrations are batched (each row scaled by the power of two that puts its
+largest magnitude in [1, 2), so that every row weighs about the same and the
+fp32 sums stay in range; rows holding a NaN or an Inf do not vote; the codec
+is not told how many rows of a partial Page hold tokens, so its other rows,
+whatever the slot held before, vote too). If any of
+those rows holds a non-zero value, it selects the <code class="docutils literal notranslate"><span class="pre">N</span> <span class="pre">/</span> <span class="pre">4</span></code> channels with the
+largest energy with <code class="docutils literal notranslate"><span class="pre">tl.topk</span></code> (ties going to the lowest-numbered) as the
+high-bit group, as in the paper’s KV cache experiments (32 of 128 channels),
+and marks the head’s split chosen; a chosen split never changes. So every Page
+holding values of a head is encoded with one split, and a decoded Page is
+encoded again with the split its codes came from; a split chosen again from
+decoded values would move channels near the margin between the groups and add
+error on every offload. The provider runs the split kernel until 1024 rows of
+every KV head have been encoded; a head that holds only zeros by then keeps the
+initial split, the lowest-numbered quarter of the channels. KVCacheManagerV2
+runs migrations on many streams, so the provider records a CUDA event after
+each call that runs the split kernel, and fractional-bit encodes on any stream
+wait for it until the last such call has completed: no encode reads a split
+that another call is still choosing. Every encode stores the head’s split, read
+once, as the Page’s channel mask, from which decoding reads it. Each group is
+then one TurboQuant instance over its channels in channel order: the kernels
+load a group’s channels by index (and decoding stores them by index), so both
+groups use fixed rotations, the diagonal blocks of one block-diagonal matrix.
+The rows are coded 32 at a time, whatever the number of tokens per Page, by
+programs of one to four warps, so that many heads share an SM. The codes of a
+group are rotated and stored in chunks of <code class="docutils literal notranslate"><span class="pre">C</span></code> coordinates, the largest power of
+two that divides both group widths, at most 32 (64 for rows of 512 values or
+more): 16 for rows of 64, 192, 448, or 576 values. That keeps the operands of
+these small tiles in registers; with fewer warps, ptxas 13.x falls back to 32
+registers for rows wider than 448, which decode with four.</p>
+<p>All buffers of a
 lifecycle with the same geometry and dtype share one kernel launch, driven by
 a device table of hot base addresses, Slot strides and cold offsets; buffers
 stored unchanged share one copy launch. Kernels are compiled in <code class="docutils literal notranslate"><span class="pre">configure()</span></code>
@@ -1469,8 +1553,8 @@ declared lossless;</p></li>
   
 
   <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8"></script>
-<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
+<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
 
 
   <footer class="bd-footer">
@@ -1542,9 +1626,9 @@ declared lossless;</p></li>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 08, 2026.</p>
+  <p>Last updated on December 12, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69">1921d69</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2">4b604a2</a>.</p>
   
 </div></div>
       

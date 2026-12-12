@@ -32,7 +32,7 @@ unset or when the safety sanitizer rejects the runtime value.
 
 ### `TorchLlmArgs`
 
-426 captured fields.
+432 captured fields.
 
 | Captured key | Capture policy | Kind | Categorical domain |
 |--------------|----------------|------|--------------------|
@@ -62,12 +62,15 @@ unset or when the safety sanitizer rejects the runtime value.
 | `batch_wait_timeout_ms` | `float` | `value` |  |
 | `cache_transceiver_config.agent_bounce_buffer_enable` | `bool` | `value` |  |
 | `cache_transceiver_config.backend` | `literal\|none` | `categorical` | `DEFAULT`, `UCX`, `NIXL`, `MOONCAKE`, `MPI` |
+| `cache_transceiver_config.enable_nixl_numa_affinity` | `bool` | `value` |  |
 | `cache_transceiver_config.enable_pipelined_transfer` | `bool` | `value` |  |
 | `cache_transceiver_config.kv_cache_bounce_size_mb` | `int` | `value` |  |
 | `cache_transceiver_config.kv_transfer_poll_interval_ms` | `int\|none` | `value` |  |
 | `cache_transceiver_config.kv_transfer_sender_future_timeout_ms` | `int\|none` | `value` |  |
 | `cache_transceiver_config.kv_transfer_timeout_ms` | `int\|none` | `value` |  |
 | `cache_transceiver_config.max_tokens_in_buffer` | `int\|none` | `value` |  |
+| `cache_transceiver_config.nixl_num_workers` | `int\|none` | `value` |  |
+| `cache_transceiver_config.nixl_progress_thread_delay_us` | `int\|none` | `value` |  |
 | `cache_transceiver_config.transceiver_runtime` | `literal\|none` | `categorical` | `CPP`, `PYTHON`, `auto` |
 | `checkpoint_io_policy` | `enum[CheckpointIOPolicy]` | `categorical` | `auto`, `native`, `rank_striped_read_ahead` |
 | `context_parallel_size` | `int` | `value` |  |
@@ -139,6 +142,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `gms_config.mode` | `literal` | `categorical` | `auto`, `rw`, `ro` |
 | `gpus_per_node` | `int\|none` | `value` |  |
 | `guided_decoding_backend` | `literal\|none` | `categorical` | `xgrammar`, `llguidance` |
+| `guided_decoding_rank_split` | `bool` | `value` |  |
 | `iter_perf_stats_interval` | `int` | `value` |  |
 | `iter_stats_max_iterations` | `int\|none` | `value` |  |
 | `kv_cache_compression_config.algorithm` | `literal` | `categorical` | `quantization_for_cold_page`, `triattention` |
@@ -219,6 +223,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `kv_cache_config.use_kv_cache_manager_v2` | `bool\|literal` | `categorical` | `auto` |
 | `kv_cache_config.use_uvm` | `bool` | `value` |  |
 | `kv_connector_config.connector` | `allowlist\|none` | `categorical` | `lmcache`, `lmcache-mp`, `kvbm`, `mooncake-store` |
+| `kv_connector_config.context_only` | `bool` | `value` |  |
 | `kv_connector_config.control_grace_sec` | `float` | `value` |  |
 | `kv_connector_config.mooncake_store.role` | `literal` | `categorical` | `both`, `producer`, `consumer`, `capacity` |
 | `kv_connector_config.mooncake_store.segment_size` | `int` | `value` |  |
@@ -347,6 +352,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `sparse_attention_config.compress_ratios` | `list[int]` | `value` |  |
 | `sparse_attention_config.enable_heuristic_topk` | `bool` | `value` |  |
 | `sparse_attention_config.enable_kv_cache_offload` | `bool` | `value` |  |
+| `sparse_attention_config.enable_mxfp8_splitk` | `bool` | `value` |  |
 | `sparse_attention_config.fuse_qkv_index_projection` | `bool` | `value` |  |
 | `sparse_attention_config.gvr_deterministic_topk` | `bool` | `value` |  |
 | `sparse_attention_config.implementation` | `literal` | `categorical` | `triton`, `msa` |
@@ -355,7 +361,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `sparse_attention_config.index_share_for_mtp_iteration` | `bool\|none` | `value` |  |
 | `sparse_attention_config.index_topk` | `int\|none` | `value` |  |
 | `sparse_attention_config.indexer_k_dtype` | `literal` | `categorical` | `fp8`, `fp4` |
-| `sparse_attention_config.indexer_kv_dtype` | `literal` | `categorical` | `bf16`, `fp8` |
+| `sparse_attention_config.indexer_kv_dtype` | `literal` | `categorical` | `bf16`, `fp8`, `nvfp4` |
 | `sparse_attention_config.indexer_max_chunk_size` | `int\|none` | `value` |  |
 | `sparse_attention_config.indexer_rope_interleave` | `bool` | `value` |  |
 | `sparse_attention_config.kernel_size` | `int\|none` | `value` |  |

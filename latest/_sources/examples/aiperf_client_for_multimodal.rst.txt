@@ -2,7 +2,7 @@ Aiperf Client For Multimodal
 ============================
 Refer to the `trtllm-serve documentation <https://nvidia.github.io/TensorRT-LLM/commands/trtllm-serve.html>`_ for starting a server.
 
-Source https://github.com/NVIDIA/TensorRT-LLM/blob/1921d69f852a4cae110b7414739a24e1d5f8d818/examples/serve/aiperf_client_for_multimodal.sh.
+Source https://github.com/NVIDIA/TensorRT-LLM/blob/4b604a2ad76358492413c6e04c6cb436a5d03d79/examples/serve/aiperf_client_for_multimodal.sh.
 
 .. literalinclude:: ../../../examples/serve/aiperf_client_for_multimodal.sh
     :lines: 1-19
