@@ -380,8 +380,12 @@ class _Pack:
         parallel_scatter: bool = False,
         in_graph: Optional[InGraph] = None,
     ) -> None:
+        from tensorrt_llm._torch.pyexecutor.numa_pinned import numa_pinned_empty, numa_pinned_zeros
+
         self.host = [
-            torch.empty(self.CAPACITY, dtype=torch.uint8, pin_memory=prefer_pinned())
+            numa_pinned_empty(
+                self.CAPACITY, dtype=torch.uint8, device=device, pin_memory=prefer_pinned()
+            )
             for _ in range(self.RING)
         ]
         self.events: list[Optional[torch.cuda.Event]] = [None] * self.RING
@@ -433,8 +437,8 @@ class _Pack:
             self.staged_ready.record(self.copy_stream)
             self.prologue_done.record(self.copy_stream)
         if in_graph is not None:
-            self.ghost = torch.zeros(
-                self.GRAPH_WINDOW, dtype=torch.uint8, pin_memory=prefer_pinned()
+            self.ghost = numa_pinned_zeros(
+                self.GRAPH_WINDOW, dtype=torch.uint8, device=device, pin_memory=prefer_pinned()
             )
             # Recorded by every replayed prologue right after it copied the window (an event node).
             self.ghost_free = torch.cuda.Event(external=True)

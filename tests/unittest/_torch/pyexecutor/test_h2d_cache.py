@@ -17,7 +17,11 @@ from tensorrt_llm._torch.pyexecutor.h2d_cache import (
     fill_tail_pool_shared,
 )
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
+@pytest.fixture(autouse=True)
+def _require_cuda_unless_cpu_only(request: pytest.FixtureRequest) -> None:
+    if request.node.get_closest_marker("cpu_only") is None and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
 
 
 @pytest.fixture
@@ -433,3 +437,49 @@ def test_failed_copy_through_another_view_invalidates_the_old_record(cache, monk
     assert cache.copy(dst, host, pack=False)
     torch.cuda.synchronize()
     assert dst.tolist() == host.tolist()
+
+
+@pytest.mark.cpu_only
+def test_generation_starts_at_zero_and_increments_only_on_clear() -> None:
+    skip_cache = H2DSkipCache()
+    other_cache = H2DSkipCache()
+
+    assert skip_cache.generation == 0
+    assert other_cache.generation == 0
+
+    # Non-clear operations leave generation unchanged.
+    skip_cache.forget(torch.zeros(4, dtype=torch.int32))
+    assert skip_cache.generation == 0
+
+    skip_cache.clear()
+    assert skip_cache.generation == 1
+    assert other_cache.generation == 0
+
+    skip_cache.clear()
+    skip_cache.clear()
+    assert skip_cache.generation == 3
+    assert other_cache.generation == 0
+
+
+@pytest.mark.cpu_only
+def test_current_tracks_active_cache() -> None:
+    cache_a = H2DSkipCache()
+    cache_b = H2DSkipCache()
+
+    assert h2d_cache.current() is None
+    with h2d_cache.active(cache_a):
+        assert h2d_cache.current() is cache_a
+        cache_a.clear()
+        assert h2d_cache.current() is cache_a
+
+        with h2d_cache.active(cache_b):
+            assert h2d_cache.current() is cache_b
+
+            with h2d_cache.active(None):
+                assert h2d_cache.current() is None
+
+            assert h2d_cache.current() is cache_b
+
+        assert h2d_cache.current() is cache_a
+
+    assert h2d_cache.current() is None
