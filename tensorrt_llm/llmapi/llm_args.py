@@ -6249,6 +6249,20 @@ class GenPreemptionConfig(StrictBaseModel):
         return self.tpot_budget is not None or self.target_output_tps is not None
 
 
+class ContextChunkCapConfig(StrictBaseModel):
+    """Per-request cap on prompt tokens computed per step in KVCacheV2Scheduler."""
+    max_tokens_per_request: PositiveInt = Field(
+        description="Prompt tokens one context request computes at most per "
+        "step while the cap applies. A capped chunk that ends before a forced "
+        "snapshot point or the prompt end is rounded down to the chunk unit.")
+
+    min_waiting_requests: NonNegativeInt = Field(
+        default=24,
+        description="The cap applies only in steps where at least this many "
+        "context requests wait to be scheduled, so a request that runs alone "
+        "still gets the whole step budget. 0 applies it in every step.")
+
+
 @PybindMirror.mirror_pybind_fields(_SchedulerConfig)
 class SchedulerConfig(StrictBaseModel, PybindMirror):
     capacity_scheduler_policy: CapacitySchedulerPolicy = Field(
@@ -6346,6 +6360,14 @@ class SchedulerConfig(StrictBaseModel, PybindMirror):
                 "context_starvation_iterations requires "
                 "context_scheduling_policy='shortest_uncached_first'")
         return self
+
+    context_chunk_cap: Optional[ContextChunkCapConfig] = Field(
+        default=None,
+        status="prototype",
+        description="Cap the prompt tokens each context request computes per "
+        "step while enough context requests wait. KV cache manager V2 "
+        "scheduler with chunked prefill only; ignored otherwise. Disabled when "
+        "unset.")
 
     def _to_pybind(self) -> _SchedulerConfig:
         return _SchedulerConfig(

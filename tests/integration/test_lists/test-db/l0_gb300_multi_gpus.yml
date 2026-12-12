@@ -158,8 +158,6 @@ l0_gb300_multi_gpus:
   # Pre-merge runs it on DGX B200 only.
   - unittest/_torch/moe/test_deepseek_v41_shared_moe.py
   - unittest/_torch/modeling/test_modeling_llama.py
-  - unittest/_torch/modeling/test_modeling_llama_min_latency.py
-  - unittest/_torch/modeling/test_modeling_gpt_oss.py
   # Muse Spark Open's fused expert finalize + TP4 all-reduce over CUDA IPC; each
   # test spawns its four ranks with MPIPoolExecutor.
   - unittest/_torch/modeling/test_musespark_open_finalize_allreduce.py

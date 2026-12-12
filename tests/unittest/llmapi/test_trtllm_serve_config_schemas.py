@@ -810,8 +810,8 @@ def test_config_validation(
 
 
 _DECO_FIELD_CASES = [
-    ({"basis": "shared"}, False),
-    ({"basis": "separate"}, False),
+    ({"basis": "shared"}, True),
+    ({"basis": "separate"}, True),
     ({"visual_weight": 0.7}, False),
     ({"min_sample_rows": None}, False),
     ({"v_dtype": None}, False),
@@ -824,6 +824,13 @@ _DECO_FIELD_CASES = [
     ({"q_channels": 16, "k_channels": 112}, True),
     ({"q_channels": 40}, False),
     ({"q_channels": None, "k_channels": 64}, True),
+    ({"qk_dtype": "mxfp8"}, True),
+    ({"qk_dtype": "mxfp8", "q_channels": 16, "k_channels": 16}, True),
+    ({"qk_dtype": "mxfp8", "q_channels": 32, "k_channels": 32}, True),
+    ({"basis": "separate", "qk_smoothing": True}, True),
+    ({"basis": "unknown"}, False),
+    ({"qk_smoothing": "yes"}, False),
+    ({"qk_dtype": "mxfp8", "v_dtype": "nvfp4"}, False),
 ]
 
 
@@ -1855,6 +1862,52 @@ _GIB = 1 << 30
         (
             "scheduler_config",
             {"waiting_queue_policy": "fcfs", "waiting_queue_max_wait_s": 60},
+            False,
+        ),
+        ("scheduler_config", {"context_chunk_cap": None}, True),
+        (
+            "scheduler_config",
+            {"context_chunk_cap": {"max_tokens_per_request": 16384}},
+            True,
+        ),
+        (
+            "scheduler_config",
+            {
+                "context_chunk_cap": {
+                    "max_tokens_per_request": 16384,
+                    "min_waiting_requests": 0,
+                }
+            },
+            True,
+        ),
+        (
+            "scheduler_config",
+            {"context_chunk_cap": {"max_tokens_per_request": 0}},
+            False,
+        ),
+        (
+            "scheduler_config",
+            {
+                "context_chunk_cap": {
+                    "max_tokens_per_request": 16384,
+                    "min_waiting_requests": -1,
+                }
+            },
+            False,
+        ),
+        (
+            "scheduler_config",
+            {"context_chunk_cap": {"min_waiting_requests": 12}},
+            False,
+        ),
+        (
+            "scheduler_config",
+            {
+                "context_chunk_cap": {
+                    "max_tokens_per_request": 16384,
+                    "unknown_field": 1,
+                }
+            },
             False,
         ),
     ],

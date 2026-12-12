@@ -14,8 +14,8 @@
 # limitations under the License.
 """The attention kernel of the tcgen05 targets (sm_100a, sm_103a, sm_107a), in a ping-pong schedule.
 
-NVFP4 Q'K' + FP8 P x E4M3 V with BF16 output. Persistent warp-specialized CTAs hold two 128-row Q tiles (one softmax
-warpgroup each) that share one physical S tile in TMEM, with independent FP8 P tiles and O accumulators.
+NVFP4 or MXFP8 Q'K' + FP8 P x E4M3 V with BF16 output. Persistent warp-specialized CTAs hold two 128-row Q tiles (one
+softmax warpgroup each) that share one physical S tile in TMEM, with independent FP8 P tiles and O accumulators.
 
 Warp roles:
     warps 0-3, 4-7   softmax warpgroups 0 and 1: S_j -> P_j (softmax.py)
@@ -107,8 +107,10 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         lens: bool = False,
         *,
         rescale_threshold: float,
+        qk_dtype: str = "nvfp4",
     ):
         self.sm_count = sm_count
+        self.is_mxfp8 = qk_dtype == "mxfp8"
         # T of the skip correction and the P pre-scale that goes with it (softmax.py)
         self.rescale_threshold = rescale_threshold
         self.p_prescale_log2 = p_prescale_log2(rescale_threshold)
@@ -130,13 +132,13 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         tune = tuning.tuning()
         # the roles of a main launch with lengths that read the lengths with loads of their own (_role_work)
         self.own_loads = tune.lens_own_loads
-        self.qk = qk.for_target(mma_tiler, qk_channels)
+        self.qk = qk.for_target(mma_tiler, qk_channels, qk_dtype)
         self.load_sleep_ns = tune.load_sleep_ns
         self.s_probe = tune.s_probe
         self.rescale_loop = tune.rescale_loop
         self.vs_batched = tune.vs_batched
-        self.q_scales_early = 0 < tune.q_scales_early_channels <= qk_channels
-        self.kv_stage = tuning.KV_STAGE
+        self.q_scales_early = 0 < tune.q_scales_early_channels <= qk_channels and not self.is_mxfp8
+        self.kv_stage, self.epi_stage = tuning.stage_depths(qk_dtype, qk_channels, split)
         # V smoothing (mma.py): a means batch has vs_tiles KV tiles and as many v_mean rows. The sum of P over KV tile
         # t is in column 128 + t % 8 of O_j and becomes K slot t % 8 of the means MMA's A operand (K slot = column)
         self.vs_tiles = 8
@@ -209,7 +211,6 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         self.softmax_epi_stage = 2
         self.mma_epi_stage = 2
         self.mma_softmax_stage = 1
-        self.epi_stage = 2
 
     def _shared_storage(self, o_smem_layout_staged, qk_fields, vs_layouts):
         """Return the struct of the CTA's shared memory; vs_layouts: the A and B layouts of the means MMA's operands."""
@@ -229,6 +230,10 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
             tmem_holding_buf=Int32,
             # softmax warpgroup j -> MMA warp: the last quarter of P_j is stored
             p_tail_mbar_ptr=MemRange[Int64, 2],
+            # the v_mean ring's empty barriers (its TMA completes on the K/V slot loaded with it). They sit in the
+            # leading barrier block. After sMB their 1 KiB alignment padding would take the 256-channel NVFP4 split
+            # launch past the opt-in shared-memory limit (target.max_smem_optin)
+            vm_mbar_ptr=MemRange[Int64, 2],
         )
         if self.split:
             # softmax -> epilogue exchange of the split launch (row, 2 values, stage, warpgroup): the final anchor
@@ -244,8 +249,6 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
             # constant E4M3 ones: the N columns 128..143 of the PV B operand (the 1 KB swizzle atoms one K phase
             # spans: four at K = 32, eight at K = 64)
             sOnes=Align[MemRange[cutlass.Uint8, self.v_phase_bytes], self.buffer_align_bytes],
-            # the v_mean ring's empty barriers (its TMA completes on the K/V slot loaded with it)
-            vm_mbar_ptr=MemRange[Int64, 2],
             # means MMA operands: one K16 operand of BF16 block sums per softmax warpgroup, the v_mean ring
             sMA=Align[MemRange[cutlass.BFloat16, cute.cosize(sMA_l)], self.buffer_align_bytes],
             sMB=Align[MemRange[cutlass.BFloat16, cute.cosize(sMB_l)], self.buffer_align_bytes],
@@ -340,29 +343,26 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         v_smem_layout_staged_origin = sm100_utils.make_smem_layout_b(
             pv_tiled_mma, self.pv_mma_tiler, self.v_dtype, self.kv_stage
         )
-        # K(i) and V(i-1) share a ring slot: both stages must have the same footprint, and both views get one
-        # common byte stride so the K/V pipeline can alias them.
+        # K(i) and V(i-1) share a ring slot [K(i) | V(i-1)]: V sits kv_k_bytes after K, slots are kv_slot_bytes apart.
         v_stage_layout = cute.select(v_smem_layout_staged_origin, mode=[0, 1, 2])
         k_stage_bytes = cute.size_in_bytes(self.qk.k_smem_dtype, k_stage_layout)
         v_stage_bytes = cute.size_in_bytes(self.v_dtype, v_stage_layout)
-        if cutlass.const_expr(k_stage_bytes != v_stage_bytes):
-            raise RuntimeError("K and V stages must have the same 16 KiB footprint")
-        self.kv_half_bytes = k_stage_bytes
-        # a ring slot is [K(i) | V(i-1)]: V sits kv_half_bytes after K, slots are 2 * kv_half_bytes apart
+        self.kv_k_bytes = k_stage_bytes
+        self.kv_slot_bytes = k_stage_bytes + v_stage_bytes
         k_smem_layout_staged = cute.append(
             k_stage_layout,
             cute.make_layout(
-                self.kv_stage, stride=2 * self.kv_half_bytes * 8 // self.qk.k_smem_dtype.width
+                self.kv_stage, stride=self.kv_slot_bytes * 8 // self.qk.k_smem_dtype.width
             ),
         )
         v_smem_layout_staged = cute.append(
             v_stage_layout,
             cute.make_layout(
                 self.kv_stage,
-                stride=2 * self.kv_half_bytes * 8 // self.v_dtype.width,
+                stride=self.kv_slot_bytes * 8 // self.v_dtype.width,
             ),
         )
-        sK_cosize = self.kv_stage * 2 * self.kv_half_bytes
+        sK_cosize = self.kv_stage * self.kv_slot_bytes
 
         o_smem_layout_staged = sm100_utils.make_smem_layout_epi(
             self.o_dtype, self.o_layout, self.epi_tile, self.epi_stage
@@ -453,10 +453,19 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
             ),
             (sMA_l, sMB_l),
         )
-        if cutlass.const_expr(self.shared_storage.size_in_bytes() + 1024 > 256 * 1024):
+        smem_bytes = self.shared_storage.size_in_bytes()
+        smem_limit = target.max_smem_optin()
+        if cutlass.const_expr(smem_bytes > smem_limit):
             raise ValueError(
-                f"shared memory of {self.shared_storage.size_in_bytes()} B exceeds the range that the kernel's "
-                "shared-memory descriptors address"
+                f"shared memory of {smem_bytes} B for {type(self.qk).__name__} "
+                f"(channels={self.qk.channels}, split={self.split}) exceeds {target.arch_name()} "
+                f"opt-in limit {smem_limit} B"
+            )
+        if cutlass.const_expr(smem_bytes + 1024 > 256 * 1024):
+            raise ValueError(
+                f"shared memory of {smem_bytes} B for {type(self.qk).__name__} "
+                f"(channels={self.qk.channels}, split={self.split}) exceeds the 256 KiB range "
+                "addressed by the kernel's 14-bit shared-memory descriptors"
             )
         # shared memory offsets of the means MMA operands and the v_mean ring's empty barriers
         offs = self.shared_storage._offsets
@@ -619,9 +628,9 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
     def _smem_tensors(self, storage, q_layout, k_layout, qk_sf_layouts, v_layout, o_layout):
         """Return the tensors of the shared storage by their staged layouts: sQ, sK, QK scale factors, sV, sO, sVec."""
         sQ, sK, qk_sf_smem = self.qk.smem_tensors(storage, q_layout, k_layout, qk_sf_layouts)
-        # sK and sV are the K' and V halves of the K/V ring slots: V sits kv_half_bytes after K in a slot
+        # sK and sV are the K' and V parts of the K/V ring slots: V sits kv_k_bytes after K in a slot
         sV_ptr = cute.recast_ptr(
-            cute.recast_ptr(storage.sK.data_ptr() + self.kv_half_bytes, dtype=self.v_dtype),
+            cute.recast_ptr(storage.sK.data_ptr() + self.kv_k_bytes, dtype=self.v_dtype),
             v_layout.inner,
         )
         sV = cute.make_tensor(sV_ptr, v_layout.outer)
@@ -913,7 +922,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         )
 
         idesc_pv = self.pv_idesc()
-        v_addr0 = Int32(storage.sK.data_ptr().toint()) + self.kv_half_bytes
+        v_addr0 = Int32(storage.sK.data_ptr().toint()) + self.kv_k_bytes
         sq_addr = None
         if cutlass.const_expr(self.qk.q_tmem):
             sq_addr = Int32(storage.sQ.data_ptr().toint())
@@ -1069,7 +1078,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
             )
             s1_epi_consumer, mma_epi_consumer, epi_store_producer = self.epilogue_tile(
                 st.pv_thr_mma,
-                (epi.tOtO1, st.sO[None, None, 1]),
+                (epi.tOtO1, st.sO[None, None, 1 if self.epi_stage > 1 else 0]),
                 (s1_epi_consumer, mma_epi_consumer, epi_store_producer),
                 epi.scale_output,
                 1,
@@ -1098,3 +1107,8 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
     def valid_keys(self, work_tile):
         """Return the valid prefix length of the batch element of a work item of a launch with lengths."""
         return work_tile.tile_idx[SPLIT_VALID_LEN if self.split else VALID_LEN]
+
+
+PingPongAttention.kernel.set_name_prefix(
+    PingPongAttention.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)

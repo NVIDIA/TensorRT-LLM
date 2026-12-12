@@ -1,94 +1,22 @@
 diff --git a/__init__.py b/__init__.py
-index 429c9c88f7a6c9b1186829fb3722536dd02638da..290adc3e466b719d8ba8595be51803ae5b81a741 100644
+index 61ec368df8e9c2942a0717a3f05266192a182dfc..caa89570a6c7f69ec3045db7f4cc41f5bba5bb70 100644
 --- a/__init__.py
 +++ b/__init__.py
-@@ -14,6 +14,8 @@
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -14,6 +16,8 @@
  
  """Experimental task-scheduled attention entry points."""
  
 +from . import _worktile_scope  # noqa: F401  (first: scopes task scheduling's WorkTileInfo rebind)
 +
- from .block_sparse import (
+ from .variants.block_sparse import (
      BlockSparsePagedTSWrapper,
      BlockSparseTSWrapper,
-diff --git a/_block_sparse/compiler.py b/_block_sparse/compiler.py
-index 3bc342dd0d22930fcbdb3bc77d3119288ae9901b..006e8521fd9750032ee54899046b7d75f39dc8b9 100644
---- a/_block_sparse/compiler.py
-+++ b/_block_sparse/compiler.py
-@@ -19,6 +19,7 @@ import functools
- 
- from .._compile_cache import build_and_load_attention_kernel
- from .._scales import fake_scale
-+from .._worktile_scope import with_scalar_work_tile_info
- 
- import torch
- 
-@@ -32,6 +33,7 @@ from .config import _BlockSparseCompileKey, _make_block_sparse_config
- _COMPILE_OPTIONS = "--enable-tvm-ffi --opt-level 3"
- 
- 
-+@with_scalar_work_tile_info
- def _compile_block_sparse(key: _BlockSparseCompileKey) -> Callable[..., object]:
-     """Compile one contiguous or paged attention adapter for ``key``.
- 
-diff --git a/_compile_cache.py b/_compile_cache.py
-index 99fc67c45b5b3065a645c03c964d65ffe4bbbd78..45eb1d5bb597411c7ce780db509d09e0333c385c 100644
---- a/_compile_cache.py
-+++ b/_compile_cache.py
-@@ -1,3 +1,4 @@
-+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
- # Copyright (c) 2026 by FlashInfer team.
- #
- # Licensed under the Apache License, Version 2.0 (the "License");
-@@ -22,6 +23,8 @@ import hashlib
- from pathlib import Path
- from typing import Any
- 
-+from ._worktile_scope import with_scalar_work_tile_info
-+
- 
- def _stable_value(value: object) -> object:
-     if isinstance(value, enum.Enum):
-@@ -85,10 +88,9 @@ def _attention_kernel_identity(
-     kind: str, spec: object, options: str, extra: tuple
- ) -> tuple[str, str] | None:
-     from flashinfer.jit.core import logger
--    from flashinfer.jit.cute_dsl_core import (
--        cute_dsl_cache_disabled,
--        cute_dsl_strict_cache_key,
--    )
-+    from flashinfer.jit.cute_dsl_core import cute_dsl_cache_disabled
-+
-+    from tensorrt_llm._torch.attention.backends._cute_dsl_compat import cute_dsl_strict_cache_key
- 
-     if cute_dsl_cache_disabled():
-         return None
-@@ -122,7 +124,7 @@ def is_attention_kernel_cached(
-     *,
-     extra: tuple = (),
- ) -> bool:
--    from flashinfer.jit.cute_dsl_core import JitSpecCuteDsl
-+    from tensorrt_llm._torch.attention.backends._cute_dsl_compat import JitSpecCuteDsl
- 
-     identity = _attention_kernel_identity(kind, spec, options, extra)
-     if identity is None:
-@@ -133,6 +135,7 @@ def is_attention_kernel_cached(
-     ).is_compiled
- 
- 
-+@with_scalar_work_tile_info
- def build_and_load_attention_kernel(
-     family: str,
-     kind: str,
-@@ -143,7 +146,7 @@ def build_and_load_attention_kernel(
-     extra: tuple = (),
- ) -> Any:
-     """Build or load under the caller's selected CUDA device context."""
--    from ...jit.cute_dsl_core import (
-+    from tensorrt_llm._torch.attention.backends._cute_dsl_compat import (
-         _compile_in_process,
-         build_and_load_cute_dsl_kernel,
-     )
 diff --git a/_worktile_scope.py b/_worktile_scope.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..05bfc98dc25fc40549609cb5aae3f76edbd3e3c7
@@ -212,16 +140,141 @@ index 0000000000000000000000000000000000000000..05bfc98dc25fc40549609cb5aae3f76e
 +            return fn(*args, **kwargs)
 +
 +    return wrapper
-diff --git a/block_sparse.py b/block_sparse.py
-index 4769d6b6a8c6009b22abf1850fb7f2df68216f8e..5ac63fcca05d8668e4367d0843c4c6d53e46175d 100644
---- a/block_sparse.py
-+++ b/block_sparse.py
-@@ -1,3 +1,4 @@
+diff --git a/common/hardware.py b/common/hardware.py
+index c8568640502fdd0512e0db2d696fac65fc5c825f..4a7f9233dd8c95e2f9a2ffb94aee98256ed8948e 100644
+--- a/common/hardware.py
++++ b/common/hardware.py
+@@ -1,3 +1,5 @@
 +# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
  # Copyright (c) 2026 by FlashInfer team.
  #
  # Licensed under the Apache License, Version 2.0 (the "License");
-@@ -37,13 +38,7 @@ from typing import Literal
+@@ -15,6 +17,21 @@
+ """Device-local occupancy probes shared by PrimTS attention planners."""
+ 
+ import functools
++from typing import Any
++
++
++def resolve_enable_pdl(enable_pdl: bool | None, device: Any) -> bool:
++    """Resolve ``enable_pdl`` using FlashInfer's helper or the 0.7.3 fallback."""
++    import flashinfer.utils as flashinfer_utils
++
++    upstream = getattr(flashinfer_utils, "resolve_enable_pdl", None)
++    if upstream is not None:
++        return upstream(enable_pdl, device)
++    if enable_pdl is None:
++        return flashinfer_utils.device_support_pdl(device)
++    if not isinstance(enable_pdl, bool):
++        raise TypeError("enable_pdl must be a bool or None")
++    return enable_pdl
+ 
+ 
+ @functools.cache
+diff --git a/common/tensors.py b/common/tensors.py
+index bd878c4aed023a3cec1b94c65bc89b0bcc3fa41a..5682a9487b8938fd8d923d13d7ed2c07b699565e 100644
+--- a/common/tensors.py
++++ b/common/tensors.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -131,6 +133,6 @@ def validate_runtime_device(device: torch.device) -> None:
+     # Rubin runs through the sm_100f family target; a CuTe DSL older than 4.8
+     # cannot emit for it unless CUTE_DSL_ARCH=sm_100f is set before import.
+     if capability == (10, 7):
+-        from ....cute_dsl.utils import require_cute_dsl_arch
++        from flashinfer.cute_dsl.utils import require_cute_dsl_arch
+ 
+         require_cute_dsl_arch(device_index)
+diff --git a/compile_cache.py b/compile_cache.py
+index 5d5695406a6e07b9d07b84c99c15f4dd63ac7067..a31bdafc2cd11a416fcfc6522d199149edd05ab9 100644
+--- a/compile_cache.py
++++ b/compile_cache.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -33,13 +35,16 @@ import hashlib
+ from pathlib import Path
+ from typing import Any
+ 
++from ._worktile_scope import with_scalar_work_tile_info
++
+ 
+ def attention_kernel_identity(
+     kind: str, spec: object, options: str, extra: tuple
+ ) -> tuple[str, str] | None:
+     from flashinfer.jit.core import logger
+-    from flashinfer.jit.cute_dsl_core import (
+-        cute_dsl_cache_disabled,
++    from flashinfer.jit.cute_dsl_core import cute_dsl_cache_disabled
++
++    from tensorrt_llm._torch.attention.backends._cute_dsl_compat import (
+         cute_dsl_strict_cache_key,
+     )
+ 
+@@ -66,6 +71,7 @@ def attention_kernel_identity(
+     return f"{kind}_sm{major}{minor}_{key}", source_hash
+ 
+ 
++@with_scalar_work_tile_info
+ def build_and_load_attention_kernel(
+     family: str,
+     kind: str,
+@@ -76,7 +82,7 @@ def build_and_load_attention_kernel(
+     extra: tuple = (),
+ ) -> Any:
+     """Build or load under the caller's selected CUDA device context."""
+-    from ...jit.cute_dsl_core import (
++    from tensorrt_llm._torch.attention.backends._cute_dsl_compat import (
+         _compile_in_process,
+         build_and_load_cute_dsl_kernel,
+     )
+@@ -121,7 +127,7 @@ def is_attention_kernel_cached(
+     *,
+     extra: tuple = (),
+ ) -> bool:
+-    from flashinfer.jit.cute_dsl_core import JitSpecCuteDsl
++    from tensorrt_llm._torch.attention.backends._cute_dsl_compat import JitSpecCuteDsl
+ 
+     identity = attention_kernel_identity(kind, spec, options, extra)
+     if identity is None:
+diff --git a/device/packing.py b/device/packing.py
+index d849b8f7613e4da9be9f9f55a20c9e336575ff97..03e4f6bc1d6adab6734fd0ac9769d989da7b746f 100644
+--- a/device/packing.py
++++ b/device/packing.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -19,7 +21,7 @@ import cutlass.cute as cute
+ from cutlass import BFloat16, Float16, Float32, Int32, Int64
+ from cutlass.base_dsl.arch import Arch
+ from cutlass.cutlass_dsl import BaseDSL
+-from ....cute_dsl.availability import is_rubin_cute_dsl_available
++from flashinfer.cute_dsl.availability import is_rubin_cute_dsl_available
+ 
+ # Probed once at import: the NVFP4 converter selection is traced inside task
+ # bodies, where CuTe DSL 4.9 rejects calls to memoized functions.
+diff --git a/variants/block_sparse/__init__.py b/variants/block_sparse/__init__.py
+index 01024487be41dfecfa4980a80e97459bea2fd6bf..ffaf5b66e1b7151e3e4b3ef161ee9c3917613305 100644
+--- a/variants/block_sparse/__init__.py
++++ b/variants/block_sparse/__init__.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -37,15 +39,9 @@ from typing import Literal
  
  import torch
  
@@ -232,31 +285,16 @@ index 4769d6b6a8c6009b22abf1850fb7f2df68216f8e..5ac63fcca05d8668e4367d0843c4c6d5
 -    prims_ts_paged_block_sparse_trace_dispatch,
 -    prims_ts_paged_block_sparse_wrapper_trace_dispatch,
 -)
+-from flashinfer.utils import resolve_enable_pdl
 +from flashinfer.api_logging import flashinfer_api as flashinfer_experimental_api
  
- from ._scales import GlobalScale
- from ._block_sparse.common import (
-@@ -334,7 +329,7 @@ class BlockSparseTSWrapper(_BlockSparseWrapperBase):
-         # previously published revision intact and runnable.
-         self._plan_state = candidate
- 
--    @flashinfer_experimental_api(trace=prims_ts_block_sparse_wrapper_trace_dispatch)
-+    @flashinfer_experimental_api
-     def run(
-         self,
-         q: torch.Tensor,
-@@ -473,7 +468,7 @@ class BlockSparseTSWrapper(_BlockSparseWrapperBase):
-         return self._launch_validated_run(state, run_args, run_stream)
- 
- 
--@flashinfer_experimental_api(trace=prims_ts_block_sparse_trace_dispatch)
-+@flashinfer_experimental_api
- def block_sparse_attention(
-     q: torch.Tensor,
-     k: torch.Tensor,
-@@ -797,9 +792,7 @@ class BlockSparsePagedTSWrapper(_BlockSparseWrapperBase):
++from ...common.hardware import resolve_enable_pdl
+ from ...common.scales import GlobalScale
+ from .common import (
+     num_sparse_pattern_heads,
+@@ -224,9 +220,7 @@ class BlockSparsePagedTSWrapper(BlockSparseWrapperBase):
              )
-         self._plan_state = candidate
+         self.plan_state = candidate
  
 -    @flashinfer_experimental_api(
 -        trace=prims_ts_paged_block_sparse_wrapper_trace_dispatch
@@ -265,8 +303,26 @@ index 4769d6b6a8c6009b22abf1850fb7f2df68216f8e..5ac63fcca05d8668e4367d0843c4c6d5
      def run(
          self,
          q: torch.Tensor,
-@@ -928,7 +921,7 @@ class BlockSparsePagedTSWrapper(_BlockSparseWrapperBase):
-         return self._launch_validated_run(state, run_args, run_stream)
+@@ -573,7 +567,7 @@ class BlockSparseTSWrapper(BlockSparseWrapperBase):
+         # previously published revision intact and runnable.
+         self.plan_state = candidate
+ 
+-    @flashinfer_experimental_api(trace=prims_ts_block_sparse_wrapper_trace_dispatch)
++    @flashinfer_experimental_api
+     def run(
+         self,
+         q: torch.Tensor,
+@@ -712,7 +706,7 @@ class BlockSparseTSWrapper(BlockSparseWrapperBase):
+         return self.launch_validated_run(state, run_args, run_stream)
+ 
+ 
+-@flashinfer_experimental_api(trace=prims_ts_block_sparse_trace_dispatch)
++@flashinfer_experimental_api
+ def block_sparse_attention(
+     q: torch.Tensor,
+     k: torch.Tensor,
+@@ -946,7 +940,7 @@ def block_sparse_attention(
+     )
  
  
 -@flashinfer_experimental_api(trace=prims_ts_paged_block_sparse_trace_dispatch)
@@ -274,130 +330,51 @@ index 4769d6b6a8c6009b22abf1850fb7f2df68216f8e..5ac63fcca05d8668e4367d0843c4c6d5
  def block_sparse_attention_with_paged_kv_cache(
      q: torch.Tensor,
      paged_kv_cache: PagedKVCache,
-diff --git a/context.py b/context.py
-index 92904a9b22d119bd00aa6e8f95570fed02a7753b..6847c74dca3740afd60967e50363d745f6ce0ae1 100644
---- a/context.py
-+++ b/context.py
-@@ -52,6 +52,7 @@ from ._scales import (
-     resolve_scale,
-     scale_types,
- )
-+from ._worktile_scope import with_scalar_work_tile_info
- 
- from .vc_attention import (
-     VCAttentionConfig,
-@@ -61,7 +62,7 @@ from .vc_attention import (
-     vc_scale_shapes,
- )
- 
--from flashinfer.api_logging import flashinfer_experimental_api
-+from flashinfer.api_logging import flashinfer_api as flashinfer_experimental_api
- from .decode import (
-     _validate_native_hnd_tma_strides,
-     prepare_lse,
-@@ -612,7 +613,7 @@ def _validate_device(device: torch.device) -> int:
-     # Rubin runs through the sm_100f family target; a CuTe DSL older than 4.8
-     # cannot emit for it unless CUTE_DSL_ARCH=sm_100f is set before import.
-     if capability == (10, 7):
--        from ...cute_dsl.utils import require_cute_dsl_arch
-+        from flashinfer.cute_dsl.utils import require_cute_dsl_arch
- 
-         require_cute_dsl_arch(device_index)
-     return device_index
-@@ -2031,6 +2032,7 @@ def _paged_context_compile_spec(
- 
- 
- @functools.cache
-+@with_scalar_work_tile_info
- def _get_compiled_context(
-     compile_spec: _ContextCompileSpec,
- ):
-@@ -2425,6 +2427,7 @@ def _get_compiled_context(
- 
- 
- @functools.cache
-+@with_scalar_work_tile_info
- def _get_compiled_paged_context(
-     compile_spec: _PagedContextCompileSpec,
- ):
-diff --git a/decode.py b/decode.py
-index 1afff11570802991e7ffad85534341412fdb6d56..1e1ea1fadd9f65babc3310eca8a3ffa3c64b3d50 100644
---- a/decode.py
-+++ b/decode.py
-@@ -1,3 +1,4 @@
+diff --git a/variants/block_sparse/compile.py b/variants/block_sparse/compile.py
+index 04722f8fe6932c0b4ebbafef7b90465f659601d3..9582a50bbcd3018a5446a5ae4ed84b2f4d188df2 100644
+--- a/variants/block_sparse/compile.py
++++ b/variants/block_sparse/compile.py
+@@ -1,3 +1,5 @@
 +# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
  # Copyright (c) 2026 by FlashInfer team.
  #
  # Licensed under the Apache License, Version 2.0 (the "License");
-@@ -32,18 +33,15 @@ from ._scales import (
-     resolve_scale,
-     scale_types,
- )
-+from ._worktile_scope import with_scalar_work_tile_info
+@@ -23,6 +25,7 @@ import functools
  
--from flashinfer.api_logging import flashinfer_experimental_api
-+from flashinfer.api_logging import flashinfer_api as flashinfer_experimental_api
- from flashinfer.utils import (
-     get_device_sm_count,
-     _check_workspace_buffer_alignment,
-     check_shape_dtype_device,
- )
- 
--from flashinfer.trace.templates.attention import (
--    attention_ts_decode_trace_dispatch,
--    prims_ts_decode_wrapper_trace_dispatch,
--)
- 
- from . import _q_token_kv_block_sparse_policy as _sparse_policy
- from ._block_sparse.common import _num_sparse_pattern_heads
-@@ -809,7 +807,7 @@ def _validate_runtime_device(device: torch.device) -> None:
-     # Rubin runs through the sm_100f family target; a CuTe DSL older than 4.8
-     # cannot emit for it unless CUTE_DSL_ARCH=sm_100f is set before import.
-     if capability == (10, 7):
--        from ...cute_dsl.utils import require_cute_dsl_arch
-+        from flashinfer.cute_dsl.utils import require_cute_dsl_arch
- 
-         require_cute_dsl_arch(device_index)
- 
-@@ -1636,6 +1634,7 @@ def _make_decode_compile_spec(
- 
- 
- @functools.cache
-+@with_scalar_work_tile_info
- def _get_compiled_decode(
-     compile_spec: _DecodeCompileSpec,
- ):
-@@ -4480,7 +4479,7 @@ class BatchDecodePagedTSWrapper:
-         # previous complete plan revision usable.
-         self._plan_state = candidate
- 
--    @flashinfer_experimental_api(trace=prims_ts_decode_wrapper_trace_dispatch)
-+    @flashinfer_experimental_api
-     def run(
-         self,
-         q: torch.Tensor,
-@@ -4691,7 +4690,7 @@ class BatchDecodePagedTSWrapper:
-         return (result, lse) if return_lse else result
- 
- 
--@flashinfer_experimental_api(trace=attention_ts_decode_trace_dispatch)
-+@flashinfer_experimental_api
- def batch_decode_with_paged_kv_cache(
-     q: torch.Tensor,
-     paged_kv_cache: PagedKVCache,
-diff --git a/kernels/fmha_decode/block_sparse_inspect.py b/kernels/fmha_decode/block_sparse_inspect.py
-index 78648bd188617f1f31830428ffce5a96ca8f32fa..b2b81f0c37cf8792bfdd23453a05b9b103e92d31 100644
---- a/kernels/fmha_decode/block_sparse_inspect.py
-+++ b/kernels/fmha_decode/block_sparse_inspect.py
-@@ -33,6 +33,7 @@ from dataclasses import dataclass
- import cutlass
- import cutlass.cute as cute
- from ..._compile_cache import build_and_load_attention_kernel
+ from ...compile_cache import build_and_load_attention_kernel
+ from ...common.scales import fake_scale
 +from ..._worktile_scope import with_scalar_work_tile_info
  
  import torch
+ 
+@@ -36,6 +39,7 @@ from .config import BlockSparseCompileKey, make_block_sparse_config
+ COMPILE_OPTIONS = "--enable-tvm-ffi --opt-level 3"
+ 
+ 
++@with_scalar_work_tile_info
+ def compile_block_sparse(key: BlockSparseCompileKey) -> Callable[..., object]:
+     """Compile one contiguous or paged attention adapter for ``key``.
+ 
+diff --git a/variants/block_sparse/kernel/inspect.py b/variants/block_sparse/kernel/inspect.py
+index 209a286f8754bb6d11b0a694e1c33e8e5c9917ed..7d6cad34627fcecc1045352070b03883fbd3df31 100644
+--- a/variants/block_sparse/kernel/inspect.py
++++ b/variants/block_sparse/kernel/inspect.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -33,6 +35,7 @@ from dataclasses import dataclass
+ import cutlass
+ import cutlass.cute as cute
+ from ....compile_cache import build_and_load_attention_kernel
++from ...._worktile_scope import with_scalar_work_tile_info
+ 
+ import torch
  from cuda.bindings import driver as cuda_drv
-@@ -478,6 +479,7 @@ def _fake_compact(
+@@ -347,6 +350,7 @@ class PagedBlockSparseInspectCompileSpec:
  
  
  @functools.cache
@@ -405,7 +382,7 @@ index 78648bd188617f1f31830428ffce5a96ca8f32fa..b2b81f0c37cf8792bfdd23453a05b9b1
  def compile_block_sparse_inspection(
      *,
      device_index: int,
-@@ -541,6 +543,7 @@ def compile_block_sparse_inspection(
+@@ -410,6 +414,7 @@ def compile_block_sparse_inspection(
  
  
  @functools.cache
@@ -413,77 +390,206 @@ index 78648bd188617f1f31830428ffce5a96ca8f32fa..b2b81f0c37cf8792bfdd23453a05b9b1
  def compile_paged_block_sparse_metadata_inspection(
      *,
      device_index: int,
-diff --git a/kernels/fmha_decode/fmha_decode_resources/tmem_transformed_kv.py b/kernels/fmha_decode/fmha_decode_resources/tmem_transformed_kv.py
-index 2b3c72a304d0494a49fe633bc0ab0d46b31da891..b108140a12abfdd882b96f96fcf9aea15b1959f2 100644
---- a/kernels/fmha_decode/fmha_decode_resources/tmem_transformed_kv.py
-+++ b/kernels/fmha_decode/fmha_decode_resources/tmem_transformed_kv.py
-@@ -1,3 +1,4 @@
-+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+diff --git a/variants/context/__init__.py b/variants/context/__init__.py
+index 47bb97484490fe2b2784f7cc22065f6e81b82b07..8e9cb3cd1d2779e9eb317d9deee335eee3287323 100644
+--- a/variants/context/__init__.py
++++ b/variants/context/__init__.py
+@@ -1,4 +1,5 @@
+ # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
  # Copyright (c) 2026 by FlashInfer team.
  #
  # Licensed under the Apache License, Version 2.0 (the "License");
-@@ -37,7 +38,7 @@ from cutlass.experimental.task_scheduling.resources import (
+@@ -53,9 +54,9 @@ from ..vc_attention import (
+     validate_vc_params,
+     vc_scale_shapes,
  )
- 
- from ...task_compat import consumer_work_stage
--from ......cute_dsl.availability import is_rubin_cute_dsl_available
-+from flashinfer.cute_dsl.availability import is_rubin_cute_dsl_available
- from ..fmha_decode_config import FmhaDecodeConfig
- from .helpers_common import (
-     _TASK_CACHE_TMEM_BASE_OFFSET,
-diff --git a/kernels/mla_decode/helpers/nvfp4_kv.py b/kernels/mla_decode/helpers/nvfp4_kv.py
-index a6a4261ca8ad3aecf065f8a4c36fca327f307dbc..7b553b20c6d9c924a08db08235b0dbc531a389d6 100644
---- a/kernels/mla_decode/helpers/nvfp4_kv.py
-+++ b/kernels/mla_decode/helpers/nvfp4_kv.py
-@@ -28,7 +28,7 @@ from cutlass.base_dsl.arch import Arch
- from cutlass.cutlass_dsl import BaseDSL
- from cutlass.experimental import cuda, primitives as prims
- 
--from ......cute_dsl.availability import is_rubin_cute_dsl_available
-+from flashinfer.cute_dsl.availability import is_rubin_cute_dsl_available
- from ...tensor_map import create_tensor_map_tiled_from_view
- from .gather import _address, gather4, select_gather_map
- from ...fmha_decode.fmha_decode_resources.tmem_transformed_kv import (
-diff --git a/mla_decode.py b/mla_decode.py
-index 751636bc709ec11fdd40825e8a96497dafce1673..16483611bddef8faf3850ad3abcb3471160dccfb 100644
---- a/mla_decode.py
-+++ b/mla_decode.py
-@@ -1,3 +1,4 @@
-+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
- # Copyright (c) 2026 by FlashInfer team.
- #
- # Licensed under the Apache License, Version 2.0 (the "License");
-@@ -35,6 +36,7 @@ from ._scales import (
-     resolve_scale,
-     scale_types,
- )
-+from ._worktile_scope import with_scalar_work_tile_info
- 
- 
- from .kernels.mla_decode.helpers.nvfp4_kv import (
-@@ -43,12 +45,8 @@ from .kernels.mla_decode.helpers.nvfp4_kv import (
-     validate_nvfp4_kv_formats,
- )
+-from flashinfer.utils import resolve_enable_pdl
++from ...common.hardware import resolve_enable_pdl
  
 -from flashinfer.api_logging import flashinfer_experimental_api
 +from flashinfer.api_logging import flashinfer_api as flashinfer_experimental_api
- from flashinfer.utils import get_device_sm_count
+ from ...common.attention_args import (
+     prepare_lse,
+     validate_lse_mode,
+diff --git a/variants/context/compile.py b/variants/context/compile.py
+index 8954199926af180273e6071b674011818551aeb2..8688f71faf5ab6e12c0102438daedd290b9a4ef4 100644
+--- a/variants/context/compile.py
++++ b/variants/context/compile.py
+@@ -1,4 +1,5 @@
+ # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -25,6 +26,7 @@ from dataclasses import dataclass, field
+ from ...common.hardware import get_max_active_clusters
+ from ...common.scales import fake_scale
+ from ...compile_cache import build_and_load_attention_kernel
++from ..._worktile_scope import with_scalar_work_tile_info
+ from .geometry import (
+     ContextPlanGeometry,
+     ContextScheduler,
+@@ -239,6 +241,7 @@ def context_sage_layout(geometry: ContextPlanGeometry) -> SageScaleLayout:
+ 
+ 
+ @functools.cache
++@with_scalar_work_tile_info
+ def get_compiled_context(
+     compile_spec: ContextCompileSpec,
+ ):
+@@ -675,6 +678,7 @@ def get_compiled_context(
+ 
+ 
+ @functools.cache
++@with_scalar_work_tile_info
+ def get_compiled_paged_context(
+     compile_spec: PagedContextCompileSpec,
+ ):
+diff --git a/variants/context/validation.py b/variants/context/validation.py
+index d496415a02d8ca07d233df6a5982233ab86fc92b..7d3fda0617ef24e22725fd5e8ae961f106743d8f 100644
+--- a/variants/context/validation.py
++++ b/variants/context/validation.py
+@@ -1,4 +1,5 @@
+ # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -431,7 +432,7 @@ def validate_device(device: torch.device) -> int:
+     # Rubin runs through the sm_100f family target; a CuTe DSL older than 4.8
+     # cannot emit for it unless CUTE_DSL_ARCH=sm_100f is set before import.
+     if capability == (10, 7):
+-        from .....cute_dsl.utils import require_cute_dsl_arch
++        from flashinfer.cute_dsl.utils import require_cute_dsl_arch
+ 
+         require_cute_dsl_arch(device_index)
+     return device_index
+diff --git a/variants/decode/__init__.py b/variants/decode/__init__.py
+index ead7a6c258597d21f67d9aa56c66816dcc0d4944..69dd3d95337396aacc1bd06157e510ae83315ded 100644
+--- a/variants/decode/__init__.py
++++ b/variants/decode/__init__.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -27,13 +29,8 @@ from ...common.scales import (
+     scale_types,
+ )
+ 
+-from flashinfer.api_logging import flashinfer_experimental_api
+-from flashinfer.utils import resolve_enable_pdl
+-
+-from flashinfer.trace.templates.attention import (
+-    attention_ts_decode_trace_dispatch,
+-    prims_ts_decode_wrapper_trace_dispatch,
+-)
++from flashinfer.api_logging import flashinfer_api as flashinfer_experimental_api
++from ...common.hardware import resolve_enable_pdl
+ 
+ from ..q_token_kv_block_sparse_metadata import selection as sparse_selection
+ from ...common.quant_output import implied_quant_out_dtype, prepare_out_scale
+@@ -1218,7 +1215,7 @@ class BatchDecodePagedTSWrapper:
+             raise RuntimeError("plan() must be called before run()")
+         return state
+ 
+-    @flashinfer_experimental_api(trace=prims_ts_decode_wrapper_trace_dispatch)
++    @flashinfer_experimental_api
+     def run(
+         self,
+         q: torch.Tensor,
+@@ -1454,7 +1451,7 @@ class BatchDecodePagedTSWrapper:
+         return (result, out_scale, lse) if return_lse else (result, out_scale)
+ 
+ 
+-@flashinfer_experimental_api(trace=attention_ts_decode_trace_dispatch)
++@flashinfer_experimental_api
+ def batch_decode_with_paged_kv_cache(
+     q: torch.Tensor,
+     paged_kv_cache: PagedKVCache,
+diff --git a/variants/decode/launch.py b/variants/decode/launch.py
+index cf5293b29612e0ab45f48c3f666d49178b4a7035..d15393e58f17254ee7fd081f31b9b5f7a87dd2cf 100644
+--- a/variants/decode/launch.py
++++ b/variants/decode/launch.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -33,6 +35,7 @@ from ...common.paged_kv import (
+     normalize_paged_kv_scale_factors,
+ )
+ from ...common.scales import GlobalScale, fake_scale, normalize_scale
++from ..._worktile_scope import with_scalar_work_tile_info
+ from ...common.tensors import (
+     attention_dtype_key,
+     cutlass_dtype,
+@@ -406,6 +409,7 @@ def decode_scratch_shapes(
+ 
+ 
+ @functools.cache
++@with_scalar_work_tile_info
+ def get_compiled_decode(
+     compile_spec: DecodeCompileSpec,
+ ):
+diff --git a/variants/decode/plan.py b/variants/decode/plan.py
+index 00dae5fbd697f1cbd0e921e26fe99c84282d144d..d8eef5978e975947cfe174e874100af63805e0a8 100644
+--- a/variants/decode/plan.py
++++ b/variants/decode/plan.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -348,6 +350,14 @@ def prepare_batch_decode_plan(
+         *policy_args,
+         use_attention_sinks=use_attention_sinks,
+     )
++    if balanced_scheduler is True:
++        raise ValueError(
++            "balanced_scheduler requires a newer flashinfer metadata extension "
++            "with route_order support"
++        )
++    # Pinned flashinfer-python 0.7.3 ships the 16-argument run_packed metadata
++    # ABI without route_order outputs, so longest-first route ordering stays off.
++    balanced_scheduler = False
+     if balanced_scheduler is not False and (
+         use_q_token_kv_block_sparse_route
+         and packed_query
+diff --git a/variants/mla_decode/__init__.py b/variants/mla_decode/__init__.py
+index 239fcaa8892d976fed3fee50c2f28e25dd6a9bc6..6c303730dbf439f4ffa7e584e04b600c8cfd7f32 100644
+--- a/variants/mla_decode/__init__.py
++++ b/variants/mla_decode/__init__.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -33,16 +35,12 @@ from ...common.scales import (
+     resolve_scale,
+     scale_types,
+ )
+-from flashinfer.utils import resolve_enable_pdl as _resolve_enable_pdl
++from ...common.hardware import resolve_enable_pdl as _resolve_enable_pdl
+ 
+ 
+ from .kernel.device.kv_formats import cache_record_size
+ 
+-from flashinfer.api_logging import flashinfer_experimental_api
 -from flashinfer.trace.templates.attention import (
 -    prims_ts_decode_mla_one_shot_trace_dispatch,
 -    prims_ts_decode_mla_wrapper_trace_dispatch,
 -)
++from flashinfer.api_logging import flashinfer_api as flashinfer_experimental_api
  
  
- from .decode import (
-@@ -1369,6 +1367,7 @@ def _get_compiled_mla_decode(compile_spec: _MLADecodeCompileSpec):
-         )
- 
- 
-+@with_scalar_work_tile_info
- def _compile_mla_decode(compile_spec: _MLADecodeCompileSpec):
-     import cutlass
-     import cutlass.cute as cute
-@@ -2121,7 +2120,7 @@ class BatchMLADecodePagedTSWrapper:
+ from ...common.attention_args import (
+@@ -1364,7 +1362,7 @@ class BatchMLADecodePagedTSWrapper:
              zero_empty_rows=zero_empty_rows,
          )
  
@@ -492,8 +598,8 @@ index 751636bc709ec11fdd40825e8a96497dafce1673..16483611bddef8faf3850ad3abcb3471
      def run(
          self,
          query: torch.Tensor,
-@@ -2257,7 +2256,7 @@ class BatchMLADecodePagedTSWrapper:
-         return (result, lse) if return_lse else result
+@@ -1533,7 +1531,7 @@ class MLADecodePlanState:
+     zero_empty_rows: bool = True
  
  
 -@flashinfer_experimental_api(trace=prims_ts_decode_mla_one_shot_trace_dispatch)
@@ -501,55 +607,269 @@ index 751636bc709ec11fdd40825e8a96497dafce1673..16483611bddef8faf3850ad3abcb3471
  def batch_mla_decode_with_paged_kv_cache(
      query: torch.Tensor,
      kv_cache: torch.Tensor,
-@@ -2690,17 +2689,17 @@ def _resolve_sparse_mla_plan(
-     affect geometry or workspace sizing.
-     """
-     import cutlass
--    from flashinfer.attention.prims_ts.kernels.mla_decode.throughput_latency_1cta.config import (
-+    from .kernels.mla_decode.throughput_latency_1cta.config import (
-         MlaProfile,
-         compute_workspace_size,
-     )
--    from flashinfer.attention.prims_ts.kernels.mla_decode.throughput_latency_1cta.kernel import (
-+    from .kernels.mla_decode.throughput_latency_1cta.kernel import (
-         ThroughputLatencyMlaDecodeTs,
-     )
--    from flashinfer.attention.prims_ts.kernels.mla_decode.throughput_2cta.config import (
-+    from .kernels.mla_decode.throughput_2cta.config import (
-         compute_workspace_size as workspace_2cta,
-     )
--    from flashinfer.attention.prims_ts.kernels.mla_decode.throughput_2cta.kernel import (
-+    from .kernels.mla_decode.throughput_2cta.kernel import (
-         MlaDecodeTs,
-     )
- 
-diff --git a/q_token_kv_block_sparse_metadata.py b/q_token_kv_block_sparse_metadata.py
-index 71a2c78067204c2eab2f3db0b7f4a7a62890c1a0..df026748317dba0c23fbb520285f1684b2c2d6a5 100644
---- a/q_token_kv_block_sparse_metadata.py
-+++ b/q_token_kv_block_sparse_metadata.py
-@@ -1,3 +1,4 @@
+diff --git a/variants/mla_decode/launch.py b/variants/mla_decode/launch.py
+index 0b6fce01fbc764e6ca82407637aaf4e672b419b9..573e7e03a6f4076946d97155306aa28a42f2b0ee 100644
+--- a/variants/mla_decode/launch.py
++++ b/variants/mla_decode/launch.py
+@@ -1,3 +1,5 @@
 +# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
  # Copyright (c) 2026 by FlashInfer team.
  #
  # Licensed under the Apache License, Version 2.0 (the "License");
-@@ -41,9 +42,9 @@ from dataclasses import dataclass, replace
- from typing import Any, Literal, Optional
+@@ -34,6 +36,7 @@ from ...common.workspace import (
+     workspace_section_view,
+ )
+ from ...compile_cache import build_and_load_attention_kernel
++from ..._worktile_scope import with_scalar_work_tile_info
+ from .kernel.device.kv_formats import cache_record_size
+ from flashinfer.utils import get_device_sm_count
+ from typing import Any, Optional, cast
+@@ -137,6 +140,7 @@ def ceil_div(value: int, divisor: int) -> int:
+     return (value + divisor - 1) // divisor
+ 
+ 
++@with_scalar_work_tile_info
+ def compile_mla_decode(compile_spec: MLADecodeCompileSpec):
+     import cutlass
+     import cutlass.cute as cute
+diff --git a/variants/mla_decode/sparse_plan.py b/variants/mla_decode/sparse_plan.py
+index e64c251759abe19e21e5fc9de7111bb5eb0bc721..4e831eb6ce2a10962739415bcc914a5f59356abe 100644
+--- a/variants/mla_decode/sparse_plan.py
++++ b/variants/mla_decode/sparse_plan.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -352,17 +354,17 @@ def resolve_sparse_mla_plan(
+     # Imported here: the public MLAAttentionTuning type is defined in __init__.
+     from . import tuning_rescale_threshold
+     import cutlass
+-    from flashinfer.attention.prims_ts.variants.mla_decode.kernel.latency_1cta.config import (
++    from .kernel.latency_1cta.config import (
+         MlaProfile,
+         compute_workspace_size,
+     )
+-    from flashinfer.attention.prims_ts.variants.mla_decode.kernel.latency_1cta.kernel import (
++    from .kernel.latency_1cta.kernel import (
+         ThroughputLatencyMlaDecodeTs,
+     )
+-    from flashinfer.attention.prims_ts.variants.mla_decode.kernel.throughput_2cta.config import (
++    from .kernel.throughput_2cta.config import (
+         compute_workspace_size as workspace_2cta,
+     )
+-    from flashinfer.attention.prims_ts.variants.mla_decode.kernel.throughput_2cta.kernel import (
++    from .kernel.throughput_2cta.kernel import (
+         MlaDecodeTs,
+     )
+ 
+diff --git a/variants/q_token_kv_block_sparse_metadata/__init__.py b/variants/q_token_kv_block_sparse_metadata/__init__.py
+index 028fdb5f7c718204b708de03ad597848bf8b7c50..b3d6c86352f966cd449a9f3f214fecd365a66406 100644
+--- a/variants/q_token_kv_block_sparse_metadata/__init__.py
++++ b/variants/q_token_kv_block_sparse_metadata/__init__.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -42,9 +44,9 @@ from dataclasses import replace
+ from typing import TYPE_CHECKING, Literal, Optional
  
  import torch
 -from flashinfer.api_logging import flashinfer_experimental_api
+-from flashinfer.utils import resolve_enable_pdl
 +from flashinfer.api_logging import flashinfer_api as flashinfer_experimental_api
  
--from ...utils import device_support_pdl
-+from flashinfer.utils import device_support_pdl
- from ._block_sparse.common import _num_sparse_pattern_heads
- from ._scales import GlobalScale, normalize_scale, resolve_scale, scale_types
++from ...common.hardware import resolve_enable_pdl
+ from ...common.scales import GlobalScale, normalize_scale, resolve_scale, scale_types
+ from .metadata import (
+     PlanConfig,
+diff --git a/variants/q_token_kv_block_sparse_metadata/metadata.py b/variants/q_token_kv_block_sparse_metadata/metadata.py
+index 58a34e2ef31565cfff79e7bd890de7690efe2c5c..37199fe71ecd6e288a4126f0c6feba471febadfe 100644
+--- a/variants/q_token_kv_block_sparse_metadata/metadata.py
++++ b/variants/q_token_kv_block_sparse_metadata/metadata.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -19,9 +21,9 @@ import math
+ import torch
+ from dataclasses import dataclass, replace
+ from ..block_sparse.common import num_sparse_pattern_heads
++from ...common.hardware import resolve_enable_pdl
+ from ...common.scales import GlobalScale, resolve_scale
+ from .selection import membership_planes
+-from flashinfer.utils import resolve_enable_pdl
+ from typing import Any, Optional
  
-@@ -64,7 +65,7 @@ _Q_TOKEN_KV_BLOCK_SPARSE_WORKSPACE_ALIGNMENT = 256
- def _get_prims_ts_q_token_kv_block_sparse_metadata_module() -> Any:
+ 
+@@ -74,6 +76,10 @@ class MetadataPlan:
+         """Launch the prepared CUDA metadata kernel without shape resolution."""
+ 
+         if self.packed_query:
++            if self.route_order is not None:
++                raise ValueError(
++                    "route_order requires a newer flashinfer metadata extension"
++                )
+             self.metadata_run(
+                 block_indices,
+                 block_table,
+@@ -91,9 +97,6 @@ class MetadataPlan:
+                 self.locator_head_multiplier,
+                 self.count_current_block_in_topk,
+                 self.fixed_query_len,
+-                self.route_order,
+-                self.route_order_counter,
+-                self.route_order_tail,
+             )
+         else:
+             self.metadata_run(
+@@ -612,9 +615,6 @@ def build_plan_metadata(
+             1,
+             count_current_block_in_topk,
+             0,
+-            None,
+-            None,
+-            0,
+         )
+     else:
+         metadata_module.run_fixed(
+@@ -664,7 +664,7 @@ def flatten_fixed_groups(
+ def get_metadata_module() -> Any:
      """Build and cache the CUDA C++ QToken-KvBlock-Sparse-Attention metadata implementation."""
  
--    from ...jit import gen_prims_ts_q_token_kv_block_sparse_metadata_module
+-    from .....jit import gen_prims_ts_q_token_kv_block_sparse_metadata_module
 +    from flashinfer.jit import gen_prims_ts_q_token_kv_block_sparse_metadata_module
  
      return gen_prims_ts_q_token_kv_block_sparse_metadata_module().build_and_load()
  
+@@ -907,14 +907,9 @@ def get_workspace_layout(
+     # seq_lens, where the attention work queue reads it (seq_lens + routes).
+     # Split-KV and static grids, and per-head patterns (even with one KV
+     # head), read none; the same config properties gate the planner.
+-    route_order_bytes = (
+-        metadata_rows * 4
+-        if packed_query
+-        and group_size > 1
+-        and spec.config.shares_sparse_pattern
+-        and (spec.config.use_persistent_scheduler or spec.config.use_split_kv)
+-        else 0
+-    )
++    # Pinned flashinfer-python 0.7.3 ships the 16-argument run_packed metadata
++    # ABI without route_order outputs.
++    route_order_bytes = 0
+     attention_workspace_byte_offset = align_up_workspace(
+         seq_lens_byte_offset + seq_lens_bytes + route_order_bytes
+     )
+@@ -1449,23 +1444,10 @@ def validate_wide_metadata_fits(
+     """
+     if group_size <= 8:
+         return
+-    needed = wide_metadata_smem_bytes(group_size, max_seq_len_kv, sparse_block_size)
+-    available = torch.cuda.get_device_properties(
+-        device_index
+-    ).shared_memory_per_block_optin
+-    if needed < 0 or needed > available:
+-        raise ValueError(
+-            f"QToken-KvBlock-Sparse-Attention group_size={group_size} keeps a "
+-            f"metadata map of max_seq_len_kv={max_seq_len_kv} / "
+-            f"kv_block_size={sparse_block_size} blocks in shared memory, which "
+-            + (
+-                "exceeds the map's size limit"
+-                if needed < 0
+-                else f"needs {needed} bytes"
+-            )
+-            + f" (device limit {available}); use group_size <= 8, a larger "
+-            "kv_block_size or a smaller max_seq_len_kv"
+-        )
++    raise ValueError(
++        f"The installed flashinfer 0.7.3 metadata extension supports group_size <= 8, "
++        f"got {group_size}"
++    )
+ 
+ 
+ @functools.cache
+diff --git a/variants/q_token_kv_block_sparse_metadata/selection.py b/variants/q_token_kv_block_sparse_metadata/selection.py
+index b3162e178658e366e7003302d1d132b9a2e254a0..4239433ec858affb7daeecd9680282f5c4bbf3f9 100644
+--- a/variants/q_token_kv_block_sparse_metadata/selection.py
++++ b/variants/q_token_kv_block_sparse_metadata/selection.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ # Licensed under the Apache License, Version 2.0 (the "License");
+ # you may not use this file except in compliance with the License.
+@@ -20,10 +22,9 @@ caller-owned; only the recommendation evaluates alternative groups.
+ from dataclasses import dataclass, replace
+ from typing import Dict, NamedTuple
+ 
+-# Groups beyond G8 use two (G16) or four (G32) page-major membership planes and
+-# the Keeps recipes; the recommendation considers powers of two up to G32.
+-MAX_GROUP_SIZE = 32
+-SUPPORTED_GROUP_SIZES = (*range(1, 9), 16, 32)
++# Pinned flashinfer-python 0.7.3 metadata extension supports Q1-Q8 only.
++MAX_GROUP_SIZE = 8
++SUPPORTED_GROUP_SIZES = tuple(range(1, 9))
+ # Widest sparse block for G16/G32: their Keeps softmax reads each lane's
+ # memberships four blocks per word, so a lane must own at least four blocks.
+ MAX_WIDE_GROUP_BLOCK_SIZE = 16
+diff --git a/variants/vc_attention/kernel/prepare.py b/variants/vc_attention/kernel/prepare.py
+index 4e01f1fe2485da14668ed4d5bbf428ee32c6d272..c4df0d1c98728362e9cf195b22be330a9c4b9cfe 100644
+--- a/variants/vc_attention/kernel/prepare.py
++++ b/variants/vc_attention/kernel/prepare.py
+@@ -1,3 +1,7 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM from FlashInfer (Apache-2.0; see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
++# SPDX-License-Identifier: Apache-2.0
++
+ """VC-Attention operand preparation kernels (CuTe DSL).
+ 
+ ``prepare`` turns bf16 or fp16 ``[B, S, H, D]`` K and V, and Q under
+@@ -43,7 +47,7 @@ import torch
+ from cutlass import Float32, Int32, Int64
+ from cutlass.experimental import primitives as prims
+ 
+-from flashinfer.utils import resolve_enable_pdl
++from ....common.hardware import resolve_enable_pdl
+ 
+ from .. import (
+     E4M3_MAX,
+diff --git a/variants/vc_attention/quantization.py b/variants/vc_attention/quantization.py
+index c48752aec922719577966cf759244b72c5823974..2a07b630219157e4854c2c82baee504df4e11abc 100644
+--- a/variants/vc_attention/quantization.py
++++ b/variants/vc_attention/quantization.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -177,6 +179,7 @@ class VCAttentionPreprocessor:
+         grouped_tokens: tuple[int, int] | None = None,
+         mode: str | None = None,
+         enable_pdl: Optional[bool] = None,
++        qk_dtype: torch.dtype | None = None,
+     ) -> VCAttentionOperands:
+         """Return the operands of one run for ``[B, S, H, D]`` bf16 K/V, and Q
+         under VC-Attention-QK8.
+@@ -275,9 +278,14 @@ class VCAttentionPreprocessor:
+             perm = perm.view(1, 1, -1).expand(k.shape[0], k.shape[2], -1).contiguous()
+         if q is not None:
+             # The paper's Q/K code type of the device: INT8 on B200, E4M3 elsewhere.
++            code_dtype = vc_qk8_dtype(k.device) if qk_dtype is None else qk_dtype
++            if code_dtype not in (torch.float8_e4m3fn, torch.int8):
++                raise ValueError(
++                    f"VC-Attention-QK8 supports float8_e4m3fn or int8 Q/K, got {code_dtype}"
++                )
+             quantize = (
+                 vc_quantize_int8
+-                if vc_qk8_dtype(k.device) is torch.int8
++                if code_dtype is torch.int8
+                 else vc_quantize_fp8
+             )
+             return quantize(q, k, v, perm=perm, demean=smooth, enable_pdl=enable_pdl)
