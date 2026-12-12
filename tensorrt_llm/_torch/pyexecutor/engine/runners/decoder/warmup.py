@@ -43,7 +43,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.pyexecutor.trace_log_utils import log_mem_snapshot
 from tensorrt_llm._torch.pyexecutor.workspace import EagerWorkspaceReclaimer
 from tensorrt_llm._torch.speculative import get_draft_kv_cache_manager
-from tensorrt_llm._torch.speculative.utils import get_static_draft_len
+from tensorrt_llm._torch.speculative.utils import get_draft_len_for_batch_size, get_static_draft_len
 from tensorrt_llm._utils import global_mpi_rank
 from tensorrt_llm.llmapi.llm_args import MiniMaxM3SparseAttentionConfig
 from tensorrt_llm.logger import logger
@@ -300,6 +300,45 @@ def _eager_gemm_max_rows(config: DecoderRunnerConfig, mapping: Mapping) -> int |
     if mapping.enable_attention_dp:
         max_rows *= mapping.tp_size
     return max_rows
+
+
+def _generation_draft_lens(config: DecoderRunnerConfig) -> list[int]:
+    """Draft lengths a generation step can run with, the static one first.
+
+    A step's draft length sets its query width. In the modes that support a dynamic draft length,
+    ``draft_len_schedule`` picks it by batch size, dropping to 0 past the schedule's largest batch
+    size (``max_concurrency`` becomes such a schedule). A drafter pads its drafts back to the static
+    length and stops drafting where its schedule gives 0 (including below its smallest batch size)
+    or above its ``max_concurrency``. The acceptance-rate gate drops the draft length to 0 in every
+    mode.
+    """
+    spec_config = config.spec_config
+    static_draft_len = get_static_draft_len(spec_config)
+    if spec_config is None or static_draft_len == 0:
+        return [static_draft_len]
+    draft_lens = set()
+    schedule = spec_config.draft_len_schedule
+    if schedule is not None:
+        if spec_config.spec_dec_mode.support_dynamic_draft_len():
+            draft_lens.update(
+                get_draft_len_for_batch_size(schedule, batch_size, spec_config.max_draft_len)
+                for batch_size in range(1, config.max_batch_size + 1)
+            )
+        elif min(schedule) > 1 or any(
+            draft_len == 0
+            for batch_size, draft_len in schedule.items()
+            if batch_size <= config.max_batch_size
+        ):
+            draft_lens.add(0)
+    if spec_config.max_concurrency is not None and not spec_config.spec_dec_mode.use_one_engine():
+        draft_lens.add(0)
+    if (
+        spec_config.acceptance_rate_window_size
+        and spec_config.acceptance_rate_threshold is not None
+    ):
+        draft_lens.add(0)
+    draft_lens.discard(static_draft_len)
+    return [static_draft_len, *sorted(draft_lens, reverse=True)]
 
 
 class DecoderWarmup:
@@ -1314,7 +1353,10 @@ class DecoderWarmup:
     ) -> None:
         """Compile the attention kernels each enabled batch shape takes on its first forward.
 
-        A capturable guided decoder rules out the generation and mixed shapes only; the context shape
+        A forward compiles the generation kernels of its own query width only, so one generation
+        request runs at each draft length a step can take (``_generation_draft_lens``). A capturable
+        guided decoder rules out the mixed shape only: the generation-only dummies carry no guided
+        decoding params, so the decoder stays inactive in these eager forwards. The context shape
         follows ``can_run_context_warmup`` (default: ``can_run_general_warmup``).
         """
         if not issubclass(self._config.attention_backend.Metadata, TrtllmAttentionMetadata):
@@ -1324,22 +1366,34 @@ class DecoderWarmup:
 
         logger.info("Running TRTLLM-Gen FMHA JIT warmup")
 
-        warmup_requests_configs = []
+        spec_config = self._config.spec_config
+        static_draft_len = get_static_draft_len(spec_config)
+
+        def enables_spec_decode(draft_len: int) -> bool:
+            # As the generation graphs are captured: a step without drafts runs without speculation,
+            # except in one-engine modes.
+            if draft_len == static_draft_len:
+                return self._config.is_spec_decode
+            return draft_len > 0 or spec_config.spec_dec_mode.use_one_engine()
+
+        # (num_tokens, num_gen_requests, draft_len) of each shape.
+        warmup_requests_configs: list[tuple[int, int, int]] = []
         # A context-only cache cannot hold generation rows. The property is the same on every
         # rank of a role, so its shapes are left out here rather than skipped by agreement.
         supports_generation = not is_context_only_kv_cache(
             resource_manager.get_resource_manager(ResourceManagerType.KV_CACHE_MANAGER)
         )
-        if self.guided_decoder is None and supports_generation:
-            # doesn't support guided decoding or a context-only cache
-            warmup_requests_configs.append(
-                (1 + self._config.max_total_draft_tokens, 1)
-            )  # one generation request
+        if supports_generation:
+            # One generation request per draft length.
+            for draft_len in _generation_draft_lens(self._config):
+                warmup_requests_configs.append(
+                    (1 + self._config.max_total_draft_tokens, 1, draft_len)
+                )
         else:
             logger.debug("Skipped TRTLLM-Gen FMHA JIT warmup for Gen kernels")
 
         if can_run_context_warmup:
-            warmup_requests_configs.append((1, 0))  # one context token
+            warmup_requests_configs.append((1, 0, static_draft_len))  # one context token
         else:
             logger.debug("Skipped TRTLLM-Gen FMHA JIT warmup for Ctx kernels")
 
@@ -1352,15 +1406,24 @@ class DecoderWarmup:
             # The cute_dsl_mla FMHA lib now only support the generation-only batch, we need to
             # warmup the TRTLLM-Gen FMHA lib for the mixed context+generation batch.
             # One MIXED context+generation batch (1 ctx token + 1 gen request).
-            warmup_requests_configs.append((1 + self._config.max_total_draft_tokens + 1, 1))
+            warmup_requests_configs.append(
+                (1 + self._config.max_total_draft_tokens + 1, 1, static_draft_len)
+            )
         else:
             logger.debug(
                 "Skipped TRTLLM-Gen flashinfer_trtllm_gen FMHA lib JIT warmup When enable cute_dsl_mla FMHA lib"
             )
 
-        for num_tokens, num_gen_requests in warmup_requests_configs:
+        for num_tokens, num_gen_requests, draft_len in warmup_requests_configs:
             warmup_request = self._dummy_requests.create_warmup_request(
-                resource_manager, num_tokens=num_tokens, num_gen_requests=num_gen_requests
+                resource_manager,
+                num_tokens=num_tokens,
+                num_gen_requests=num_gen_requests,
+                draft_len=draft_len,
+            )
+            shape = (
+                f"num_tokens={num_tokens}, num_gen_requests={num_gen_requests}, "
+                f"draft_len={draft_len}"
             )
 
             with (
@@ -1370,9 +1433,7 @@ class DecoderWarmup:
                 ) as batch,
             ):
                 if not self._agreement.should_run_warmup_batch(
-                    batch,
-                    num_tokens,
-                    f"attention, num_tokens={num_tokens}, num_gen_requests={num_gen_requests}",
+                    batch, num_tokens, f"attention, {shape}"
                 ):
                     continue
                 # The first forward of the process lands here, so this shape
@@ -1380,7 +1441,7 @@ class DecoderWarmup:
                 # NVRTC grid, ...). Time it per shape so a slow startup can be
                 # attributed without a debugger.
                 with self._warmup_timer.phase(
-                    f"attention shape num_tokens={num_tokens}, num_gen_requests={num_gen_requests}",
+                    f"attention shape {shape}",
                     record=False,
                     log_start=True,
                 ):
@@ -1388,8 +1449,8 @@ class DecoderWarmup:
                         self._forward_warmup(
                             batch,
                             resource_manager,
-                            enable_spec_decode=self._config.is_spec_decode,
-                            runtime_draft_len=get_static_draft_len(self._config.spec_config),
+                            enable_spec_decode=enables_spec_decode(draft_len),
+                            runtime_draft_len=draft_len,
                             trtllm_gen_jit_warmup=True,
                         )
                     torch.cuda.synchronize()
