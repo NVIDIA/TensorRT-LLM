@@ -75,15 +75,13 @@ def test_tests_start_on_the_marker_or_when_the_build_ends() -> None:
         'runTests(buildState.status == "UNSTABLE")'
     )
 
+    # The signature names reuseBuild and runContainerScanning too, so each guard is
+    # matched as a whole statement, together with the return that follows it.
     gate = _function_body(L0_PARENT, "startsX86TestsOnTestBuild")
-    for excluded in (
-        "PostMerge",
-        'runMode == "nightly_release"',
-        "testFilter[(IS_POST_MERGE)]",
-        "GEN_POST_MERGE_BUILDS_ONLY",
-        "runContainerScanning",
-        "testFilter[INFRA_DRY_RUN]",
-        "reuseBuild",
-        "X86_TEST_CHOICE == STAGE_CHOICE_SKIP",
+    for guard in (
+        'if (env.JOB_NAME ==~ /.*PostMerge.*/ || runMode == "nightly_release"'
+        " || testFilter[(IS_POST_MERGE)]) {",
+        "if (GEN_POST_MERGE_BUILDS_ONLY || runContainerScanning || testFilter[INFRA_DRY_RUN]) {",
+        "if (reuseBuild || X86_TEST_CHOICE == STAGE_CHOICE_SKIP) {",
     ):
-        assert excluded in gate, excluded
+        assert f"{guard}\n        return false\n" in gate, guard
