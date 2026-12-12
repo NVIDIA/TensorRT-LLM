@@ -354,12 +354,11 @@ def test_edge_decoder_replays_breakable_prefill_graph():
     model.llm = llm
     model.model_config = SimpleNamespace(disable_mm_encoder=False, extra_attrs={})
     model.deepstack_num_level = 0
-    # The wrapper's mRoPE table and buffers, as Qwen3VLModelBase builds them.
+    # Prefill reads the wrapper's M-RoPE table and packs cos/sin in its workspace.
     Cosmos3EdgeModel.init_mrope_embedding(
         model, SimpleNamespace(pretrained_config=SimpleNamespace(text_config=text))
     )
     rotary_dim = model.rotary_emb.rotary_cos_sin.shape[-1]
-    model.mrope_position_deltas_cache = torch.zeros(5, dtype=torch.int32, device="cuda")
     model.mrope_rotary_cos_sin_workspace = torch.zeros((1, 4 * rotary_dim * 2), device="cuda")
     metadata = TrtllmAttentionMetadata(
         max_num_requests=1,

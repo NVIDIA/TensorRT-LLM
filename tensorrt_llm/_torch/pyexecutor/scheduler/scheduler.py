@@ -10,7 +10,7 @@ from collections import namedtuple
 from collections.abc import Hashable
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, Optional, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Callable, Optional, TypeAlias, TypeVar, cast
 
 import torch
 from strenum import StrEnum
@@ -32,6 +32,11 @@ from ..llm_request import (
     make_mm_encoder_transient_cache_key,
     release_consumed_mm_items,
 )
+
+if TYPE_CHECKING:
+    from ...disaggregation.orchestration.admission import DisaggTransferAdmissionController
+    from ...disaggregation.orchestration.transfer_manager import AsyncTransferManager
+
 
 RequestList = list[LlmRequest]
 PrefixReuseSummary: TypeAlias = tb_internal.batch_manager.PrefixReuseSummary
@@ -827,24 +832,26 @@ class MultimodalScheduler(RequestScheduler):
     def scheduling_state_range(self) -> tuple[LlmRequestState, LlmRequestState]:
         return self.scheduler.scheduling_state_range
 
-    def set_disagg_transfer_admission_controller(self, controller) -> None:
-        self.scheduler.set_disagg_transfer_admission_controller(controller)
-
-    def take_lost_kv_requests(self) -> list[tuple[LlmRequest, str]]:
-        return self.scheduler.take_lost_kv_requests()
+    # LLM scheduler hooks must reach the inner scheduler even when called on
+    # the wrapper. Encoder scheduling and its limits belong to this wrapper.
+    def release_context_admission(self, request: LlmRequest) -> None:
+        self.scheduler.release_context_admission(request)
 
     def set_transfer_held_requests(self, requests: RequestList) -> None:
         self.scheduler.set_transfer_held_requests(requests)
 
-    def set_retiring_gen_receives_probe(self, probe: Callable[[], bool]) -> None:
-        """Forward the local retirement probe to the wrapped scheduler.
+    def take_lost_kv_requests(self) -> list[tuple[LlmRequest, str]]:
+        return self.scheduler.take_lost_kv_requests()
 
-        Args:
-            probe: Whether cancelled receives still retain local resources.
-        """
+    def set_disagg_transfer_admission_controller(
+        self, controller: "DisaggTransferAdmissionController"
+    ) -> None:
+        self.scheduler.set_disagg_transfer_admission_controller(controller)
+
+    def set_retiring_gen_receives_probe(self, probe: Callable[[], bool]) -> None:
         self.scheduler.set_retiring_gen_receives_probe(probe)
 
-    def set_async_transfer_manager(self, mgr) -> None:
+    def set_async_transfer_manager(self, mgr: "AsyncTransferManager") -> None:
         self.scheduler.set_async_transfer_manager(mgr)
 
     @property
@@ -1430,6 +1437,17 @@ class MultimodalEagerEncoderScheduler(MultimodalScheduler):
     """
 
     prepares_future_items = True
+
+
+def get_llm_scheduler(scheduler: RequestScheduler) -> RequestScheduler:
+    """Unwrap the LLM scheduler for concrete type checks and V2-only members.
+
+    Call RequestScheduler hooks on the configured scheduler. A multimodal
+    wrapper forwards those hooks and keeps its own encoder scheduling limits.
+    """
+    while isinstance(scheduler, MultimodalScheduler):
+        scheduler = scheduler.scheduler
+    return scheduler
 
 
 class ChunkingPolicy(Enum):

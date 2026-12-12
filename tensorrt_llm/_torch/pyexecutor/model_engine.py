@@ -63,17 +63,14 @@ from .engine.multimodal import (
     check_layer_registries_in_language_model,
     is_multimodal,
     keeps_text_prefill_body,
+    maybe_bind_mrope_delta_cache,
     mm_encoder_cache_enabled,
     setup_mm_encoder_attn_metadata,
     setup_mm_encoder_cuda_graphs,
     use_mrope,
 )
 from .engine.runners import resolve_runner_type
-from .engine.runners.common import (
-    get_speculative_model,
-    make_scheduled_inputs,
-    resolve_mrope_position_deltas_cache,
-)
+from .engine.runners.common import get_speculative_model, make_scheduled_inputs
 from .engine.runners.decoder import DecoderRunner, DecoderRunnerConfig
 from .engine.runners.encoder import EncoderConfig
 from .engine.runners.encoder_decoder import EncoderDecoderRunner, EncoderDecoderRunnerConfig
@@ -320,10 +317,8 @@ class ModelEngine:
         self.spec_decode_fast_paths = _spec_decode_fast_paths(self.model)
         self.spec_samples_sharded_temperature = _spec_samples_sharded_temperature(self.model)
 
-    def _init_from_model(self) -> None:
-        """Copy the loaded model's facts onto the engine, rewriting the requested
-        capacity, encoder token budget and in-graph sampling flag from them,
-        and leave the model in its final pre-compile form."""
+    def _init_seq_slots(self) -> None:
+        """Size the resident sequence pool and bind its M-RoPE deltas before compilation."""
         from ._util import (
             compute_max_num_sequences,
             is_disagg_enabled,
@@ -331,7 +326,52 @@ class ModelEngine:
             should_enable_overlap_headroom,
         )
         from .disagg_gen_prefetch import resolve_disagg_gen_prefetch_requests, set_model_default
+        from .scheduler.gen_preemption import headroom_for_args
 
+        assert self.model is not None
+        model_config = self.model.model_config
+        assert hasattr(model_config, "pretrained_config")
+        self.enable_overlap_headroom = should_enable_overlap_headroom(
+            self.mapping,
+            self.llm_args.disable_overlap_scheduler,
+            kv_cache_manager_is_v2=resolved_kv_cache_manager_is_v2(
+                self.llm_args.kv_cache_config,
+                self.max_beam_width,
+            ),
+            is_hybrid=declares_recurrent_state(model_config.pretrained_config),
+        )
+        self.gen_preemption_headroom = headroom_for_args(self.batch_size, self.llm_args)
+        self.max_num_seq_slots = compute_max_num_sequences(
+            self.mapping,
+            self.batch_size,
+            self.llm_args.disable_overlap_scheduler,
+            enable_overlap_headroom=self.enable_overlap_headroom,
+            gen_preemption_headroom=self.gen_preemption_headroom,
+        )
+        self.mrope_deltas = maybe_bind_mrope_delta_cache(self.model, self.max_num_seq_slots)
+        # Seats for the generation-only requests a disaggregated worker admits
+        # beyond max_batch_size to prefetch their KV (see disagg_gen_prefetch;
+        # 0 unless the model or TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS asks for it).
+        # Every pool sized later reads the same value. A model with M-RoPE
+        # deltas gets none, so the pool bound above still covers every seat.
+        set_model_default(runtime_hooks_of(self.model).disagg_gen_prefetch_requests)
+        self.disagg_gen_prefetch_requests = resolve_disagg_gen_prefetch_requests(
+            is_disagg=is_disagg_enabled(getattr(self.llm_args, "cache_transceiver_config", None)),
+            enable_attention_dp=self.mapping.enable_attention_dp,
+            has_pp=self.mapping.has_pp(),
+            is_hybrid=declares_recurrent_state(model_config.pretrained_config),
+            has_mrope_delta_cache=self.mrope_deltas is not None,
+            kv_cache_manager_is_v2=resolved_kv_cache_manager_is_v2(
+                self.llm_args.kv_cache_config,
+                self.max_beam_width,
+            ),
+        )
+        self.max_num_seq_slots += self.disagg_gen_prefetch_requests
+
+    def _init_from_model(self) -> None:
+        """Copy the loaded model's facts onto the engine, rewriting the requested
+        capacity, encoder token budget and in-graph sampling flag from them,
+        and leave the model in its final pre-compile form."""
         # In-graph sampling needs the full vocabulary: top-k / top-p over a
         # tensor-parallel shard would rank against a slice of the logits and
         # emit the wrong token, silently. The LM head gathers by default, but
@@ -346,44 +386,7 @@ class ModelEngine:
                 "parallel ranks and cannot be sampled in-graph."
             )
             self.enable_in_graph_sampling = False
-        pretrained_config = self.model.model_config.pretrained_config
-        self.enable_overlap_headroom = should_enable_overlap_headroom(
-            self.mapping,
-            self.llm_args.disable_overlap_scheduler,
-            kv_cache_manager_is_v2=resolved_kv_cache_manager_is_v2(
-                self.llm_args.kv_cache_config,
-                self.max_beam_width,
-            ),
-            is_hybrid=declares_recurrent_state(pretrained_config),
-            has_mrope_delta_cache=resolve_mrope_position_deltas_cache(self.model) is not None,
-        )
-        # Seats for the generation-only requests a disaggregated worker admits
-        # beyond max_batch_size to prefetch their KV (see disagg_gen_prefetch;
-        # 0 unless the model or TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS asks for it).
-        # Every pool sized later reads the same value.
-        set_model_default(runtime_hooks_of(self.model).disagg_gen_prefetch_requests)
-        self.disagg_gen_prefetch_requests = resolve_disagg_gen_prefetch_requests(
-            is_disagg=is_disagg_enabled(getattr(self.llm_args, "cache_transceiver_config", None)),
-            enable_attention_dp=self.mapping.enable_attention_dp,
-            has_pp=self.mapping.has_pp(),
-            is_hybrid=declares_recurrent_state(pretrained_config),
-            has_mrope_delta_cache=resolve_mrope_position_deltas_cache(self.model) is not None,
-            kv_cache_manager_is_v2=resolved_kv_cache_manager_is_v2(
-                self.llm_args.kv_cache_config,
-                self.max_beam_width,
-            ),
-        )
-        from .scheduler.gen_preemption import headroom_for_args
-
-        self.gen_preemption_headroom = headroom_for_args(self.batch_size, self.llm_args)
-        self.max_num_seq_slots = compute_max_num_sequences(
-            self.mapping,
-            self.batch_size,
-            self.llm_args.disable_overlap_scheduler,
-            enable_overlap_headroom=self.enable_overlap_headroom,
-            gen_preemption_headroom=self.gen_preemption_headroom,
-        )
-        self.max_num_seq_slots += self.disagg_gen_prefetch_requests
+        self._init_seq_slots()
         prepare_loaded_model(self.model, self.llm_args)
         # Router Replay (R3) capturer owned by this engine (None when disabled).
         # Registered in the model extra attrs so the MoE
@@ -676,6 +679,7 @@ class ModelEngine:
             iter_states=self.iter_states,
             metrics=self._metrics,
             mm_item_scheduler=self._mm_item_scheduler,
+            mrope_deltas=self.mrope_deltas,
             **runner_kwargs,
         )
 
@@ -1099,6 +1103,7 @@ class ModelEngine:
         if self.model is not None:
             release_localized_moe_weights(self.model)
         self.model = None
+        self.mrope_deltas = None
         self.input_processor = None
         release_gc()
         self._cleanup_done = True

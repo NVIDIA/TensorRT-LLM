@@ -186,7 +186,7 @@ from .scheduler.ctx_decoder_batch import (CtxDecoderBatcher,
 from .scheduler.gen_admission_queue import (GenAdmissionConfig,
                                             GenAdmissionWaitingQueue)
 from .scheduler.gen_preemption import create_gen_preemption
-from .scheduler.scheduler import RemoteTailPhase
+from .scheduler.scheduler import RemoteTailPhase, get_llm_scheduler
 from .scheduler.scheduler_v2 import KVCacheV2Scheduler
 
 if TYPE_CHECKING:
@@ -6919,9 +6919,10 @@ class PyExecutor:
         supports_speculation = spec_config is None or (
             spec_config.spec_dec_mode.is_dspark()
             and spec_config.draft_is_embedded_in_target)
-        if (not isinstance(self.scheduler, KVCacheV2Scheduler)
-                or self.dist.pp_size != 1 or self.dist.cp_size != 1
-                or not supports_speculation or self.max_beam_width != 1
+        if (not isinstance(get_llm_scheduler(self.scheduler),
+                           KVCacheV2Scheduler) or self.dist.pp_size != 1
+                or self.dist.cp_size != 1 or not supports_speculation
+                or self.max_beam_width != 1 or runner is None
                 or not runner.enabled or not runner.padding_enabled):
             raise ValueError(
                 "Conditional disaggregation with attention DP requires V2 "
@@ -6975,7 +6976,10 @@ class PyExecutor:
         else:
             phase = RemoteTailPhase.NONE
         self._remote_tail_phase = phase
-        self.scheduler.set_remote_tail_phase(phase, context_ids, generation_ids)
+        set_remote_tail_phase = getattr(get_llm_scheduler(self.scheduler),
+                                        "set_remote_tail_phase", None)
+        assert callable(set_remote_tail_phase)
+        set_remote_tail_phase(phase, context_ids, generation_ids)
 
     @nvtx_range("_can_queue")
     def _can_queue(self, scheduled_batch):
@@ -10547,7 +10551,8 @@ class PyExecutor:
                     "CSA2 context model without decoder weights requires a valid "
                     "remote-tail split and replay window")
             return
-        context_limit = getattr(self.scheduler, "max_context_length", None)
+        context_limit = getattr(get_llm_scheduler(self.scheduler),
+                                "max_context_length", None)
         if self.max_num_tokens is not None and window > self.max_num_tokens:
             raise ValueError(
                 "CSA2 disaggregated remote-tail replay window exceeds max_num_tokens"
@@ -11894,8 +11899,10 @@ class PyExecutor:
                 active_requests, self.request_broadcaster.rank0_now,
                 self._get_request_admission_capacity(),
                 total_num_active_requests, waiting_queue)
-            self.scheduler.set_gen_paused_ids(preemption.paused_ids,
-                                              preemption.resumed_ids)
+            set_gen_paused_ids = getattr(get_llm_scheduler(self.scheduler),
+                                         "set_gen_paused_ids", None)
+            assert callable(set_gen_paused_ids)
+            set_gen_paused_ids(preemption.paused_ids, preemption.resumed_ids)
             if self.dist.rank == 0:
                 preemption.maybe_log()
 
@@ -12625,6 +12632,7 @@ class PyExecutor:
         """Schedule context, generation, and encoder requests for execution."""
         self._maybe_record_hang_diagnostic_phase("scheduling",
                                                  forward_completion="clear")
+        assert self.scheduler is not None
         if self.kv_cache_manager is not None:
             self.kv_cache_manager.prepare_expect_snapshot_points(
                 self.active_requests)

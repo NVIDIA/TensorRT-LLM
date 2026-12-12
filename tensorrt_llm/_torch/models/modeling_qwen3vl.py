@@ -1748,17 +1748,6 @@ class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
         super().__init__(config)
         if not disable_fuse_rope:
             self.init_mrope_embedding(model_config)
-            # Extra slot is reserved for CUDA graph / warmup dummy requests.
-            max_mrope_delta_slots = model_config.max_num_tokens * model_config.mapping.pp_size + 1
-            self.register_buffer(
-                "mrope_position_deltas_cache",
-                torch.zeros(
-                    max_mrope_delta_slots,
-                    dtype=torch.int32,
-                    device="cuda",
-                ),
-                persistent=False,
-            )
             rotary_dim = self.rotary_emb.rotary_cos_sin.shape[-1]
             # Zero-filled so that every rank and role starts from identical
             # buffer bytes; weight manifests and staged-receiver checks hash
@@ -1923,13 +1912,13 @@ class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
         position_ids: torch.Tensor,
         mrope_delta_write_seq_slots: Optional[torch.Tensor] = None,
         mrope_delta_read_seq_slots: Optional[torch.Tensor] = None,
-    ):
+    ) -> Dict[str, torch.Tensor]:
         return _prepare_qwen_vl_mrope_config(
             multimodal_params=multimodal_params,
             num_generation_requests=num_generation_requests,
             position_ids=position_ids,
             rotary_emb=self.rotary_emb,
-            mrope_position_deltas_cache=self.mrope_position_deltas_cache,
+            mrope_position_deltas_cache=self._mrope_deltas,
             mrope_rotary_cos_sin_workspace=self.mrope_rotary_cos_sin_workspace,
             mrope_delta_write_seq_slots=mrope_delta_write_seq_slots,
             mrope_delta_read_seq_slots=mrope_delta_read_seq_slots,

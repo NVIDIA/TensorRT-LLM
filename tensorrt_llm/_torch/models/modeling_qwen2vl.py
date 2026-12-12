@@ -141,7 +141,7 @@ def _prepare_qwen_vl_mrope_config(
     num_generation_requests: int,
     position_ids: Optional[torch.Tensor],
     rotary_emb: MRotaryEmbedding,
-    mrope_position_deltas_cache: torch.Tensor,
+    mrope_position_deltas_cache: torch.Tensor | None,
     mrope_rotary_cos_sin_workspace: torch.Tensor,
     mrope_delta_write_seq_slots: Optional[torch.Tensor] = None,
     mrope_delta_read_seq_slots: Optional[torch.Tensor] = None
@@ -149,6 +149,7 @@ def _prepare_qwen_vl_mrope_config(
     mrope_config: Dict[str, torch.Tensor] = {}
 
     if mrope_delta_write_seq_slots is not None:
+        assert mrope_position_deltas_cache is not None, "Bind M-RoPE deltas before writing sequence slots"
         seq_slots = mrope_delta_write_seq_slots
         num_seq_slots = seq_slots.numel()
         delta_tensors = []
@@ -185,6 +186,7 @@ def _prepare_qwen_vl_mrope_config(
         mrope_config['mrope_rotary_cos_sin'] = packed
 
     if mrope_delta_read_seq_slots is not None:
+        assert mrope_position_deltas_cache is not None, "Bind M-RoPE deltas before reading sequence slots"
         mrope_config[
             'mrope_position_deltas'] = mrope_position_deltas_cache.index_select(
                 0, mrope_delta_read_seq_slots).unsqueeze(1)
@@ -2801,14 +2803,6 @@ class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
             raise ValueError("Qwen2/2.5-VL only supports TRTLLM backend now")
         if not disable_fuse_rope:
             self.init_mrope_embedding(model_config)
-            # Extra slot is reserved for CUDA graph / warmup dummy requests.
-            max_mrope_delta_slots = (
-                model_config.max_num_tokens * model_config.mapping.pp_size + 1)
-            self.register_buffer('mrope_position_deltas_cache',
-                                 torch.zeros(max_mrope_delta_slots,
-                                             dtype=torch.int32,
-                                             device='cuda'),
-                                 persistent=False)
             rotary_dim = self.rotary_emb.rotary_cos_sin.shape[-1]
             self.register_buffer(
                 'mrope_rotary_cos_sin_workspace',
@@ -2927,18 +2921,19 @@ class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
 
     @nvtx_range("Qwen2.5-VL prepare_mrope_config")
     def prepare_mrope_config(
-            self,
-            multimodal_params: List[MultimodalParams],
-            num_generation_requests: int,
-            position_ids: torch.Tensor,
-            mrope_delta_write_seq_slots: Optional[torch.Tensor] = None,
-            mrope_delta_read_seq_slots: Optional[torch.Tensor] = None):
+        self,
+        multimodal_params: List[MultimodalParams],
+        num_generation_requests: int,
+        position_ids: torch.Tensor,
+        mrope_delta_write_seq_slots: Optional[torch.Tensor] = None,
+        mrope_delta_read_seq_slots: Optional[torch.Tensor] = None
+    ) -> Dict[str, torch.Tensor]:
         return _prepare_qwen_vl_mrope_config(
             multimodal_params=multimodal_params,
             num_generation_requests=num_generation_requests,
             position_ids=position_ids,
             rotary_emb=self.rotary_emb,
-            mrope_position_deltas_cache=self.mrope_position_deltas_cache,
+            mrope_position_deltas_cache=self._mrope_deltas,
             mrope_rotary_cos_sin_workspace=self.mrope_rotary_cos_sin_workspace,
             mrope_delta_write_seq_slots=mrope_delta_write_seq_slots,
             mrope_delta_read_seq_slots=mrope_delta_read_seq_slots)

@@ -2856,6 +2856,7 @@ def test_fp4_mla_decode_graphs_share_runner_scratch_and_match_reference(
             batch_size=2,
             max_beam_width=1,
             max_num_tokens=2 * query_len_per_seq,
+            num_seq_slots=2,
             use_mrope=False,
             spec_config=MTPDecodingConfig(max_draft_len=3) if query_len_per_seq > 1 else None,
             enable_attention_dp=False,
