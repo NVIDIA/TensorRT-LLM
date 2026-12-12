@@ -48,6 +48,10 @@ AGENT_IMAGE = env.dockerImage.replace("aarch64", "x86_64").replace("sbsa", "x86_
 // K8s secret in namespace sw-tensorrt for pulling from artifactory.nvidia.com
 ARTIFACTORY_IMAGE_PULL_SECRET = "trtllm-artifactory"
 
+// The public PyTorch index that requirements.txt adds, and its mirror on artifactory.nvidia.com.
+PYTORCH_INDEX_URL = "https://download.pytorch.org/whl/cu132"
+PYTORCH_INDEX_MIRROR_URL = "https://artifactory.nvidia.com/artifactory/api/pypi/pytorch-cuda-thirteen-two-remote/simple"
+
 POD_TIMEOUT_SECONDS_BUILD = env.podTimeoutSeconds ? env.podTimeoutSeconds : "43200"
 
 // Infra-scoped fail-fast master switch (mirrors L0_Test.groovy). When true, a
@@ -601,6 +605,28 @@ def checkoutSourceWithLfs()
     trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
 }
 
+// Runs pip3 install -r requirementsFile for the source tree in srcDir.
+// requirements.txt adds PYTORCH_INDEX_URL with --extra-index-url. When that index and PIP_INDEX_URL
+// list the same wheel, pip downloads it from the PyTorch index, which links numpy, pillow and other
+// PyPI wheels to files.pythonhosted.org, often slow from Blossom nodes. So pip reads copies of the
+// requirements files that use PYTORCH_INDEX_MIRROR_URL instead. The mirror lists only the wheels
+// that PyTorch hosts, so the other wheels come from PIP_INDEX_URL. The files in srcDir stay as they
+// are, because the wheel build writes the index of requirements.txt into the wheel metadata.
+def pipInstallRequirements(pipeline, String srcDir, String requirementsFile, String pipArgs = "")
+{
+    trtllm_utils.llmExecStepWithRetry(pipeline, script: """
+        reqDir=\$(mktemp -d)
+        trap 'rm -rf "\$reqDir"' EXIT
+        for f in ${srcDir}/requirements*.txt ${srcDir}/constraints.txt; do
+            sed 's#^--extra-index-url ${PYTORCH_INDEX_URL}\$#--extra-index-url ${PYTORCH_INDEX_MIRROR_URL}#' "\$f" > "\$reqDir/\${f##*/}"
+        done
+        if grep '^--extra-index-url https://download.pytorch.org/' "\$reqDir"/*.txt; then
+            echo "WARNING: PYTORCH_INDEX_URL does not match the PyTorch index above, so pip reads it from the public index."
+        fi
+        cd ${srcDir} && pip3 install -r "\$reqDir/${requirementsFile}" ${pipArgs}
+    """)
+}
+
 def runLLMBuild(
     pipeline, buildFlags, tarName, is_linux_x86_64, versionOverride, typeCheck=false, artifacts=null)
 {
@@ -644,7 +670,7 @@ def runLLMBuild(
     }
 
     // install python package
-    trtllm_utils.llmExecStepWithRetry(pipeline, script: "cd ${LLM_ROOT} && pip3 install -r requirements-dev.txt ${pipArgs}")
+    pipInstallRequirements(pipeline, LLM_ROOT, "requirements-dev.txt", pipArgs)
 
     int buildJobs = (buildFlags[BUILD_JOBS_FOR_CONFIG] ?: BUILD_JOBS) as int
     def cppTestArgs = buildFlags[CPP_TEST_BUNDLE] ? "--extra-cmake-vars TRTLLM_BUILD_CPP_TEST_BUNDLE=ON --extra-make-targets google-tests" : ""
@@ -1087,7 +1113,7 @@ pipeline {
         HF_HOME="${env.WORKSPACE_TMP}/.cache/huggingface"
         CCACHE_DIR="${CCACHE_DIR}"
         GITHUB_MIRROR="https://urm.nvidia.com/artifactory/github-go-remote"
-        PIP_INDEX_URL="https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
+        PIP_INDEX_URL="https://artifactory.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
         // force datasets to be offline mode, to prevent CI jobs are downloading HF dataset causing test failures
         HF_DATASETS_OFFLINE=1
     }
