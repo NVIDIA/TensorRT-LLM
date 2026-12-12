@@ -429,20 +429,20 @@ def test_deco_default_recipe_reaches_the_kernels(require_deco_kernels, kernel_in
 def test_deco_unmasked_draw_matches_a_full_prefix(
     require_deco_kernels, kernel_inputs: list
 ) -> None:
-    """An all-valid mask preserves the default draw and output, including next to a shorter
-    sample. Replaying with a new prefix changes only that sample."""
+    """An all-valid mask preserves the default draw, including next to a shorter sample.
+    Replaying with a new prefix changes only that sample."""
     device = require_deco_kernels()
     seq_len = MIN_SEQ_LEN
     q, k, v = _random_qkv(2, seq_len, 1, device, q_scale=4.0)
     attn = _backend(1, DeCoQuantAttentionConfig())
-    unmasked = attn.forward(q, k, v)
+    attn.forward(q, k, v)
     rows = kernel_inputs[-1][0]
     assert rows.shape == (1024,)
     order = torch.randperm(seq_len, device=device, generator=torch.Generator(device).manual_seed(0))
     assert torch.equal(rows, order[:1024].int())
 
     mask = torch.ones(2, seq_len, dtype=torch.bool, device=device)
-    assert torch.equal(attn.forward(q, k, v, key_padding_mask=mask), unmasked)
+    full = attn.forward(q, k, v, key_padding_mask=mask)
     assert torch.equal(kernel_inputs[-1][0], rows.expand(2, -1))
     # The capture must succeed after sixteen other sequence lengths were warmed.
     for other_len in range(seq_len + 1, seq_len + 17):
@@ -456,7 +456,7 @@ def test_deco_unmasked_draw_matches_a_full_prefix(
     shorter_rows = kernel_inputs[-1][0]
     expected_short = order[order < 700].repeat(2)[:1024]
     assert torch.equal(shorter_rows[0], rows) and torch.equal(shorter_rows[1], expected_short.int())
-    assert torch.equal(shorter[0], unmasked[0]) and not shorter[1, 700:].any()
+    assert torch.equal(shorter[0], full[0]) and not shorter[1, 700:].any()
 
     graph.replay()
     assert torch.equal(captured, shorter)
@@ -660,6 +660,37 @@ def test_deco_forward_matches_sdpa(
     _assert_follows_the_scores(out, q, k, v)
     # A repeated call returns the same bits.
     assert torch.equal(attn.forward(q, k, v), out)
+
+
+def test_deco_dominant_keys_follow_the_scores(require_deco_kernels) -> None:
+    """On tcgen05 a call without lengths puts the key tiles of the highest scores last and centres
+    V on the means weighted toward them. With a sink key early in the sequence that holds about
+    half of the softmax mass of every row, its error is below half that of the same call with
+    lengths, which keeps the caller's order and the plain means."""
+    device = require_deco_kernels()
+    if deco_attention.target.kernel_family() != "tcgen05":
+        pytest.skip("The key scores are part of the tcgen05 preparation.")
+    seq_len, num_heads = 16384, 2
+    gen = torch.Generator(device=device).manual_seed(0)
+    q, k, v = (
+        torch.randn(1, seq_len, num_heads, HEAD_DIM, device=device, generator=gen) for _ in range(3)
+    )
+    shared = torch.randn(HEAD_DIM, device=device, generator=gen)
+    shared /= shared.norm()
+    q += 4.0 * shared
+    # the sink's score is about ln(2 seq_len) above the others', the share of a half of the mass
+    k[:, 3] = 30.0 * shared
+    v[:, 3] = 0.0
+    q, k, v = (x.to(torch.bfloat16) for x in (q, k, v))
+    lens = torch.full((1,), seq_len, dtype=torch.int32, device=device)
+    ref = _sdpa(q, k, v)
+    ordered = _kernels(q, k, v)
+    plain = _kernels(q, k, v, valid_seq_lens=lens)
+    assert torch.isfinite(ordered).all()
+    assert _relative_error(ordered, ref) < 0.5 * _relative_error(plain, ref), (
+        _relative_error(ordered, ref),
+        _relative_error(plain, ref),
+    )
 
 
 @pytest.mark.parametrize("v_dtype", V_DTYPES)
@@ -1361,8 +1392,7 @@ def test_deco_prefix_mask_attends_the_prefix(
     require_deco_kernels, kernel_inputs: list, v_dtype: str
 ) -> None:
     """The tokens of a sample are its first rows and the rows after them padding: the tokens
-    attend their own keys only, whatever the padding holds, and the padded rows come back zero.
-    A mask without padding gives the bits of an unmasked call."""
+    attend their own keys only, whatever the padding holds, and the padded rows come back zero."""
     device = require_deco_kernels(v_dtype)
     batch_size, seq_len, num_tokens, num_heads = 2, 1024, 700, 3
     q, k, v = _random_qkv(batch_size, seq_len, num_heads, device, q_scale=4.0)
@@ -1381,10 +1411,9 @@ def test_deco_prefix_mask_attends_the_prefix(
     uniform_weights = v[:, :num_tokens].float().mean(dim=1, keepdim=True).expand_as(ref)
     assert _relative_error(prefix, ref) < max(0.5 * _relative_error(uniform_weights, ref), 0.02)
 
-    full = torch.ones_like(prefix_mask)
-    assert torch.equal(attn.forward(q, k, v, key_padding_mask=full), attn.forward(q, k, v))
-
     # The token counts follow the content of the mask: a write into the tensor is seen.
+    full = torch.ones_like(prefix_mask)
+    attn.forward(q, k, v, key_padding_mask=full)
     full[:, num_tokens:] = False
     assert torch.equal(attn.forward(q, k, v, key_padding_mask=full), expected)
     assert kernel_inputs[-1][1].tolist() == [num_tokens] * batch_size
