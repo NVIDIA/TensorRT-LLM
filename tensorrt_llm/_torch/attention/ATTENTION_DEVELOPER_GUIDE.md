@@ -739,6 +739,19 @@ paged-context call so custom library orders can still reach a later fused
 library, and `TrtllmAttention.forward` raises an actionable error when no fused
 paged-context kernel serves the call instead of corrupting the cached prefix.
 
+Dense layers can opt into `cache_context_plan` to share a context-only plan
+through `TrtllmAttentionMetadata.context_plan`. The first compatible layer uses
+its manager to select FlashInfer trtllm-gen or an exact native class
+(`FmhaV2Fmha`, `TrtllmGenFmha`, or `FallbackFmha`). Native plans cover
+non-quantized BF16/FP16 with matching KV and output dtypes.
+Later compatible layers skip selection but bind fresh layer, QKV and output
+references. Every hit rechecks per-call admission, the signature and metadata
+buffer/manager identities; native hits also recheck recipes and mixed-precision
+state, and libraries needing a block extent recheck the layer's KV-pool bound.
+An offered output gate remains available for the module to apply when the FMHA
+library leaves `output_gate_applied` false. Metadata preparation, runtime-view
+rebinding, KV-length/speculative updates and draft swaps invalidate the plan.
+
 ##### 3.2.2.3 Mixed batches and phased libraries
 
 For mixed non-MLA batches, the manager checks each active phase
