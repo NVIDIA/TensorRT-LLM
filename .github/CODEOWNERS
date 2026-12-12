@@ -147,6 +147,7 @@
 /tensorrt_llm/serve @NVIDIA/trt-llm-runtime-devs
 /tensorrt_llm/tokenizer @NVIDIA/trt-llm-runtime-devs
 /tensorrt_llm/usage @NVIDIA/trt-llm-runtime-devs
+/tests/test_common/serve @NVIDIA/trt-llm-runtime-devs
 /tests/torch @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/compilation @NVIDIA/trt-llm-runtime-devs
 # Matches nothing today -- PR #17968 moved these tests out -- but kept so a recreated custom_ops/ lands here instead of on the global fallback.
@@ -503,8 +504,10 @@
 # Shared attention and MoE catalogs and tests are co-owned with their domain teams.
 /tensorrt_llm/_torch/modeling_v2/catalog/attention @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-torch-attention-devs
 /tensorrt_llm/_torch/modeling_v2/catalog/moe @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-moe-devs
+/tensorrt_llm/_torch/modeling_v2/weight_layout/moe @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-moe-devs
 /tests/unittest/_torch/modeling_v2/attention @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-torch-attention-devs
 /tests/unittest/_torch/modeling_v2/moe @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-moe-devs
+/tests/unittest/_torch/modeling_v2/weight_layout/moe @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-moe-devs
 
 # Model families / targets
 # DeepSeek and GPT-OSS examples retain the Modeling V2 team ownership above.

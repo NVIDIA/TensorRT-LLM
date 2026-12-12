@@ -82,6 +82,13 @@ TUNING = {
 KV_STAGE = 3
 
 
+def stage_depths(qk_dtype: str, channels: int, split: bool) -> tuple[int, int]:
+    """Return (kv_stage, epi_stage) for a QK build so SharedStorage fits within the CTA opt-in SMEM limit."""
+    if qk_dtype == "mxfp8" and channels > 128:
+        return (2, 2) if split else (KV_STAGE, 1)
+    return KV_STAGE, 2
+
+
 def tuning():
     """Return the schedule constants of the current compile target."""
     return TUNING[target.arch_name()]

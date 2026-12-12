@@ -471,8 +471,8 @@ With `bounded_replay_on_generation: false` (the default), a generation-only
 DSpark configuration leaves the prompt's draft KV unset. Native transfer rejects
 the mismatched layout at handoff. To migrate, enable the same DSpark configuration
 on both roles or disable it on both, and run the same TensorRT-LLM release on every
-worker. Restart generation workers after updating the context workers because
-generation caches the failed handshake per context endpoint.
+worker. After correcting the context configuration, a new request revalidates
+the native handshake once the generation worker's cached rejection expires.
 
 ### DeepSeek-V4.1 context decoder weights
 

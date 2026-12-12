@@ -222,6 +222,12 @@ class BaseMultimodalInputProcessor(ABC):
     # inputs to `call_with_token_ids` instead of detokenizing upstream.
     supports_token_id_mm_expansion: ClassVar[bool] = False
 
+    # Whether a model's native Python chat renderer emits single-token media pad
+    # IDs directly and this processor expands them in token space. Kept distinct
+    # from `supports_token_id_mm_expansion`, which also covers processors whose
+    # native chat renderer emits string placeholders (e.g. Kimi-K3/K3.1).
+    prefers_native_mm_token_ids: ClassVar[bool] = False
+
     # Whether the subclass takes `enable_tokenization_cache` in `__init__` and
     # uses `_init_tokenization_cache` and `_encode_with_tokenization_cache`.
     supports_tokenization_cache: ClassVar[bool] = False
