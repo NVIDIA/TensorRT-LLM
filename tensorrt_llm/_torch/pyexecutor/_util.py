@@ -96,8 +96,10 @@ from .connectors.kv_cache_connector import KvCacheConnectorManager
 from .disagg_gen_prefetch import disagg_gen_prefetch_leases
 from .dwdp import DwdpManager
 from .engine.lora import make_lora_model_config
-from .engine.multimodal import (_set_mm_encoder_capacity, is_multimodal,
-                                use_mrope)
+from .engine.multimodal import (_mm_dummy_data, _mm_max_call_tokens,
+                                _mm_max_tokens_per_item,
+                                _set_mm_encoder_capacity, is_multimodal,
+                                mm_encoder_disabled, use_mrope)
 from .engine.runners.common import get_speculative_model
 from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
 from .kv_cache.fp4_mla_layout_hooks import Fp4MlaLayoutHooks
@@ -1976,24 +1978,34 @@ class KvCacheCreator:
         if explicit:
             if _active_encoder_layout(model) is None:
                 return None
-        elif self._llm_args.disable_mm_encoder or (hasattr(
-                model, "mm_encoder") and model.mm_encoder is None):
+        elif mm_encoder_disabled(model) or (hasattr(model, "mm_encoder")
+                                            and model.mm_encoder is None):
             return None
 
         input_processor = self._model_engine.input_processor
         encoder_max_num_tokens = self._model_engine.encoder_max_num_tokens
         if encoder_max_num_tokens is None or encoder_max_num_tokens <= 0:
             return None
+        if getattr(self._llm_args, "encoder_max_num_tokens", None) is None:
+            # A Modeling V2 tower can run one call larger than the default
+            # budget. Profile that call unless the user set the budget.
+            encoder_max_num_tokens = max(encoder_max_num_tokens,
+                                         _mm_max_call_tokens(model))
 
         try:
-            max_tokens_per_item = input_processor.get_mm_max_tokens_per_item(
+            max_tokens_per_item = _mm_max_tokens_per_item(
+                model,
+                input_processor,
                 max_num_encoder_tokens=encoder_max_num_tokens)
             token_cap, item_cap, counts = _mm_encoder_profile_capacity(
                 max_tokens_per_item, encoder_max_num_tokens,
                 self._model_engine.encoder_batch_size)
             if not counts:
                 return None
-            mm_data = input_processor.get_dummy_mm_data(
+            mm_data = _mm_dummy_data(
+                model,
+                input_processor,
+                next(iter(counts)),
                 max_num_encoder_tokens=encoder_max_num_tokens,
                 mm_counts=counts,
                 dtype=model.dtype,

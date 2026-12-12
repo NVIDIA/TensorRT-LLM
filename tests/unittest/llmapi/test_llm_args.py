@@ -3694,6 +3694,35 @@ class TestMultimodalConfig:
         assert args.multimodal_config.encoder_cache_max_bytes == 0
         assert multimodal_config.encoder_cache_max_bytes == 1024**2
 
+    @pytest.mark.parametrize("mm_encoder_only", [False, True],
+                             ids=["prefill_worker", "encoder_worker"])
+    def test_mm_disaggregation_env_disables_mm_encoder_off_encoder_worker(
+            self, monkeypatch, mm_encoder_only):
+        monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
+        args = TorchLlmArgs(model=llama_model_path,
+                            checkpoint_format="HF",
+                            mm_encoder_only=mm_encoder_only)
+
+        cache_bytes = args.multimodal_config.encoder_cache_max_bytes
+        assert args.disable_mm_encoder is not mm_encoder_only
+        assert (cache_bytes == 0) is not mm_encoder_only
+
+    def test_multimodal_encoder_role_is_known_at_validation(self, monkeypatch):
+        """MultimodalEncoder keeps its encoder under TLLM_MULTIMODAL_DISAGGREGATED=1."""
+        monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
+
+        class Built(Exception):
+            pass
+
+        def build_model(encoder):
+            raise Built(encoder.args)
+
+        monkeypatch.setattr(MultimodalEncoder, "_build_model", build_model)
+        with pytest.raises(Built) as built:
+            MultimodalEncoder(model=llama_model_path)
+        args = built.value.args[0]
+        assert args.mm_encoder_only and not args.disable_mm_encoder
+
     @pytest.mark.parametrize(
         ("value", "expected"),
         [

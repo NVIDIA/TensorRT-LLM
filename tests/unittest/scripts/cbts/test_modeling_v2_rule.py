@@ -139,6 +139,37 @@ def test_claims_and_families():
         assert not _is_mv2_claim(path), path
 
 
+def test_multimodal_conformance(rule: ModelingV2Rule, tmp_path: Path) -> None:
+    entry = "unittest/_torch/multimodal"
+    rule.yaml_index.blocks.append(
+        Block(yaml_stem="l0_cpu", block_index=1, condition={}, tests=[entry])
+    )
+    rule.yaml_index.blocks[0].tests.append(entry)
+    family = tmp_path / _PY / "models/deepseek_v3"
+    (family / "routing.py").write_text(
+        '@routes("Arch")\ndef route(config):\n'
+        "    from .target.modeling import TargetForConditionalGenerationV2 as Model\n"
+        "    return Model\n"
+    )
+    (family / "vision.py").write_text(
+        f"from {_PY.replace('/', '.')}.multimodal import MultimodalModelForCausalLM\n"
+    )
+    (family / "target/modeling.py").write_text("from ..vision import MultimodalModelForCausalLM\n")
+
+    for source, expected in (
+        ("models/deepseek_v3/target/modeling.py", True),
+        ("models/deepseek_v3/vision.py", True),
+        ("models/gpt_oss/routing.py", True),
+        ("multimodal.py", True),
+        (f"models/gpt_oss/{_GPT_OSS_TARGET}/modeling.py", False),
+    ):
+        result = _apply(rule, f"{_PY}/{source}")
+        selected = {stem for (stem, _), filters in result.block_filters.items() if entry in filters}
+        assert selected == ({"l0_cpu"} if expected else set()), source
+        if source == "models/deepseek_v3/target/modeling.py":
+            assert rule._graph is None
+
+
 def test_entry_runs_family():
     for entry, runs in (
         ("unittest/_torch/modeling_v2 --ignore=unittest/_torch/modeling_v2/comm", True),

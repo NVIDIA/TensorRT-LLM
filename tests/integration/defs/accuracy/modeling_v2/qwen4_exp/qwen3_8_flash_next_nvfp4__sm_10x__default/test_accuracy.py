@@ -41,8 +41,10 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__
     modeling as target_modeling,
 )
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import BreakableCUDAGraphRunner
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._utils import get_sm_version, is_flashinfer_gdn_decode_supported_arch
 from tensorrt_llm.executor.utils import RequestError, get_spawn_proxy_process_env
+from tensorrt_llm.executor.worker import GenerationExecutorWorker
 from tensorrt_llm.inputs import VideoData
 from tensorrt_llm.inputs.utils import (
     ConversationMessage,
@@ -126,7 +128,14 @@ def _target_core(llm: LLM):
     Reachable only with the executor in this process (``TLLM_WORKER_USE_SINGLE_PROCESS=1``),
     where the iteration stats that ``compute_acceptance_length`` reads are not collected.
     """
-    return llm._executor.engine.model_engine.model.model
+    executor = llm._executor
+    assert isinstance(executor, GenerationExecutorWorker)
+    assert isinstance(executor.engine, PyExecutor)
+    model = executor.engine.model_engine.model
+    assert isinstance(
+        model, target_modeling.Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGenerationV2
+    )
+    return model.language_model.model
 
 
 def _count_prefill_graph_replays(monkeypatch: pytest.MonkeyPatch) -> dict[int, int]:
@@ -1059,6 +1068,16 @@ class TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
         monkeypatch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
         replays = _count_prefill_graph_replays(monkeypatch)
         tokenizer = AutoTokenizer.from_pretrained(self.MODEL_PATH)
+        processor = AutoProcessor.from_pretrained(
+            self.MODEL_PATH, use_fast=True, trust_remote_code=True
+        )
+        # This image and question fill the 128-token bucket, so eager and replay use identical shapes.
+        image = _media_request(
+            tokenizer,
+            processor,
+            "Look carefully. What color is the square? Answer in one word.",
+            [("image", _synthetic_image(_RED, size=320))],
+        )
         document = tokenizer.encode(_passkey_prompts(tokenizer, (6000,))[0][0])
         lengths = (127, 128, 129, 1023, 1024, 1025, 3072, 3073, 5000)
         filled = (128, 1024, 3072)
@@ -1088,6 +1107,7 @@ class TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
                     env_overrides=rank_env,
                 ) as llm,
             ):
+                replays.clear()
                 single = [
                     llm.generate({"prompt_token_ids": document[:n]}, greedy, use_tqdm=False)
                     .outputs[0]
@@ -1100,6 +1120,15 @@ class TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
                     .token_ids
                     for n in lengths
                 ]
+                before_image = replays.get(128, 0)
+                image_tokens = (
+                    llm.generate(image, SamplingParams(max_tokens=4, temperature=0), use_tqdm=False)
+                    .outputs[0]
+                    .token_ids
+                )
+                if engine.get("prefill_cuda_graph_backend") == "breakable":
+                    assert before_image > 0, "text prefill did not replay"
+                    assert replays.get(128, 0) > before_image, "image prefill did not replay"
                 # The word problems are decoding when the long prompt arrives: their short
                 # prefills are done well inside the pause, and a step-by-step answer is
                 # still being written after it.
@@ -1111,19 +1140,20 @@ class TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
                 long_future = llm.generate_async({"prompt_token_ids": document[:5000]}, greedy)
                 answers = [future.result().outputs[0].text for future in futures]
                 long_tokens = long_future.result().outputs[0].token_ids
-            return single, again, answers, long_tokens
+            return single, again, answers, long_tokens, image_tokens
 
-        single, again, answers, long_tokens = run(
+        single, again, answers, long_tokens, image_tokens = run(
             dict(dict(self.TP1_ENGINE, **self.TP1_BREAKABLE_PREFILL), max_num_tokens=3072)
         )
         assert {128, 256, 1024, 2048, 3072} <= set(replays), replays
         assert single == again, "the same engine repeated itself with a different answer"
 
         replays.clear()
-        eager_single, _, eager_answers, eager_long_tokens = run(
+        eager_single, _, eager_answers, eager_long_tokens, eager_image_tokens = run(
             dict(self.TP1_ENGINE, max_num_tokens=3072)
         )
         assert not replays, replays
+        assert image_tokens and image_tokens == eager_image_tokens
 
         for n, got, want in zip(lengths, single, eager_single):
             head = len(want) if n in filled else 4

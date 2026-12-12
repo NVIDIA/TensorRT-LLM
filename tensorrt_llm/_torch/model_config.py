@@ -103,6 +103,58 @@ def _get_kv_cache_layer_specs(
     return layer_specs
 
 
+def _validate_encoder_attention_backend_support(
+        model_cls: type | None, mm_config: MultimodalConfig | None) -> None:
+    """Reject unsupported encoder selections before allocating model weights."""
+    if mm_config is None or not mm_config.encoder_attention_backend:
+        return
+    supported = getattr(model_cls, "supported_encoder_attention_backends", {})
+    model_name = model_cls.__name__ if model_cls is not None else "The model"
+    for encoder, backend in mm_config.encoder_attention_backend.items():
+        if not supported or encoder in supported and not supported[encoder]:
+            raise ValueError(
+                f"The {encoder} encoder's attention backend cannot be changed "
+                f"for {model_name}")
+        if encoder not in supported:
+            raise ValueError(f"Unknown encoder {encoder!r} for {model_name}; "
+                             f"available encoders: {sorted(supported)}")
+        if backend not in supported[encoder]:
+            raise ValueError(
+                f"The {encoder} encoder does not support attention backend {backend!r}; "
+                f"supported backends: {sorted(supported[encoder])}")
+        if backend == "FLASHINFER":
+            from .flashinfer_utils import IS_FLASHINFER_AVAILABLE
+
+            if not IS_FLASHINFER_AVAILABLE:
+                raise ValueError(
+                    f"The {encoder} encoder requested FLASHINFER, but FlashInfer is unavailable"
+                )
+
+
+def _validate_encoder_attention_backend_enabled(
+    mm_config: MultimodalConfig | None,
+    pretrained_config: object,
+    *,
+    disable_mm_encoder: bool = False,
+    declared_encoders=()) -> None:
+    """Reject selections for encoders that the effective model config omits."""
+    if mm_config is None or not mm_config.encoder_attention_backend:
+        return
+    if disable_mm_encoder:
+        # Text-only runs, such as trtllm-bench without --modality, reuse
+        # serving configs. A skipped encoder never applies the selection, and
+        # models that ignore disable_mm_encoder still build it with the setting.
+        logger.info(
+            "multimodal_config.encoder_attention_backend is not applied "
+            "to encoders skipped by disable_mm_encoder=True")
+        return
+    for encoder in mm_config.encoder_attention_backend:
+        default = pretrained_config if encoder in declared_encoders else None
+        if getattr(pretrained_config, f"{encoder}_config", default) is None:
+            raise ValueError(
+                f"The {encoder} encoder is not enabled in the model config")
+
+
 _DEEPSEEK_V4_ARCHITECTURES = {"DeepseekV4ForCausalLM"}
 # V4.1 shares V4's routed-MoE formats and backend choice, but needs its own
 # dense FP8 policy for both original and ModelOpt-converted checkpoints.
@@ -553,11 +605,10 @@ class ModelConfig(Generic[TConfig]):
     # If true, ONLY the vision encoder part of the full model is loaded/executed.
     mm_encoder_only: bool = False
 
-    # If true, the multimodal encoder of a multimodal checkpoint is NOT
-    # instantiated/loaded and the model serves text-only requests. This is
-    # opt-in per model: each model implementation must honor this flag when
-    # building its encoder (currently Mistral3 and the Qwen3-VL / Qwen3.5-VL
-    # models); a model that does not check it simply ignores the flag (no-op).
+    # If true, this worker runs no local multimodal encoder: prefill requests
+    # with raw media are rejected, and models that honor the flag do not
+    # build their encoder. TLLM_MULTIMODAL_DISAGGREGATED=1 sets it on every
+    # worker but the encoder worker (TorchLlmArgs.validate_encoder_modes).
     disable_mm_encoder: bool = False
 
     # Video pruning rate for VLM models (None = EVS disabled)
@@ -643,6 +694,7 @@ class ModelConfig(Generic[TConfig]):
         '_kv_cache_layer_specs' is set by models that publish per-layer KV geometry.
         'ssm_state_pool_geometry' is set with the recurrent-state cache dtype, which
         is resolved against the selected target after the config is built.
+        'disable_mm_encoder' is set by text-only Modeling V2 targets once built.
         '_preserve_kv_cache_quant_algo' scopes an explicit draft KV precision override.
         All the other attributes are frozen.
         This can be bypassed by manually setting '_frozen' to False. The design is
@@ -651,7 +703,7 @@ class ModelConfig(Generic[TConfig]):
         if self._frozen:
             if key not in ('_frozen', 'extra_attrs', 'pretrained_config',
                            'quant_config', '_kv_cache_layer_specs',
-                           '_mm_encoder_parallel_layout',
+                           'disable_mm_encoder', '_mm_encoder_parallel_layout',
                            'ssm_state_pool_geometry',
                            '_preserve_kv_cache_quant_algo'):
                 raise AttributeError(

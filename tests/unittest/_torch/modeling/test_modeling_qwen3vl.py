@@ -22,7 +22,10 @@ from transformers import Qwen3VLForConditionalGeneration as HFQwen3VLForConditio
 from utils.llm_data import llm_models_root
 
 from tensorrt_llm import mpi_rank
-from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.model_config import (
+    ModelConfig,
+    _validate_encoder_attention_backend_support,
+)
 from tensorrt_llm._torch.models import modeling_multimodal_utils, modeling_qwen2vl, modeling_qwen3vl
 from tensorrt_llm._torch.models.checkpoints.hf.qwen3vl_weight_mapper import Qwen3VLHfWeightMapper
 from tensorrt_llm._torch.models.modeling_cosmos3_edge import Cosmos3EdgeVisionEncoder
@@ -42,8 +45,10 @@ from tensorrt_llm._torch.models.modeling_qwen3vl import (
 )
 from tensorrt_llm._torch.models.modeling_qwen3vl_moe import Qwen3MoeVLModel
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
-from tensorrt_llm._torch.pyexecutor.engine.multimodal import setup_mm_encoder_attn_metadata
-from tensorrt_llm._torch.pyexecutor.model_loader import _validate_encoder_attention_backend_support
+from tensorrt_llm._torch.pyexecutor.engine.multimodal import (
+    mm_item_scheduling_enabled,
+    setup_mm_encoder_attn_metadata,
+)
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
@@ -870,6 +875,24 @@ def test_qwen3vl_breakable_inputs_preserve_fused_visual_features():
     assert prepared["deepstack_embeds"] is deepstack_embeds
     for actual, expected in zip(prepared["deepstack_embeds"], expected_features):
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("local_encoder", [False, True])
+def test_qwen3vl_cache_and_scheduler_require_local_encoder(local_encoder):
+    model = Qwen3VLModel.__new__(Qwen3VLModel)
+    torch.nn.Module.__init__(model)
+    model.model_config = ModelConfig(
+        disable_mm_encoder=not local_encoder, multimodal_config=MultimodalConfig()
+    )
+    args = SimpleNamespace(
+        disable_mm_encoder=not local_encoder,
+        multimodal_config=model.model_config.multimodal_config,
+        pipeline_parallel_size=1,
+    )
+
+    assert mm_item_scheduling_enabled(args, model) == local_encoder
+    assert model.encoder_cache_active == local_encoder
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -3921,6 +3944,9 @@ def test_encoder_dp_model_forward_encodes_only_replica_items(encoder_dp_model_cl
             ),
         }
     )
+    encoder = MagicMock(side_effect=AssertionError("Forward bypassed the encoder entry"))
+    encoder.forward.side_effect = encoder.side_effect
+    monkeypatch.setattr(encoder_dp_model_cls, "mm_encoder", encoder, raising=False)
     for rank in range(2):
         model = object.__new__(encoder_dp_model_cls)
         torch.nn.Module.__init__(model)
@@ -3936,10 +3962,6 @@ def test_encoder_dp_model_forward_encodes_only_replica_items(encoder_dp_model_cl
             ),
         )
         model.deepstack_num_level = 0
-        model.mm_encoder = MagicMock(
-            side_effect=AssertionError("Forward bypassed the encoder entry")
-        )
-        model.mm_encoder.forward.side_effect = AssertionError("Forward bypassed the encoder entry")
 
         def encode(params):
             return torch.cat([p.multimodal_data["image"]["pixel_values"] for p in params])

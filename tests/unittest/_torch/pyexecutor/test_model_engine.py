@@ -734,6 +734,11 @@ class _VerifiedBreakableMultimodalOwner(_BreakableMultimodalOwner):
         ("text_only", False, 1, "text"),
         ("text_only", False, 2, "text"),
         ("text_only_handoff", False, 1, "text"),
+        ("text_only_rotary", False, 1, "text"),
+        ("text_only_v2", False, 1, "text"),
+        # A text-only V2 target sets the flag on its own config; the arguments keep the user's.
+        ("text_only_v2_built", False, 1, "text"),
+        ("text_only_with_projection", True, 1, "staged"),
         # Without an `llm` decoder that path does not apply; the opted-in wrapper stages.
         ("text_only_language_model", True, 1, "staged"),
     ],
@@ -751,15 +756,25 @@ def test_breakable_multimodal_gate_and_runner_agree(
     owner_cls = _VerifiedBreakableMultimodalOwner if verified else _BreakableMultimodalOwner
     owner = owner_cls(decoder, disable_mm_encoder)
     assert (owner.mm_encoder is None) == (deployment != "encoder")
-    if deployment in ("text_only", "text_only_handoff"):
+    if disable_mm_encoder and deployment != "text_only_language_model":
         owner.llm = decoder
+    if deployment == "text_only_rotary":
+        from tensorrt_llm._torch.attention.rotary_embedding import MRotaryEmbedding
+
+        owner.rotary_emb = MRotaryEmbedding.__new__(MRotaryEmbedding)
+        torch.nn.Module.__init__(owner.rotary_emb)
+    elif deployment.startswith("text_only_v2"):
+        owner.model_config.modeling_v2_target = type(owner)
+        owner.mm_encoders = torch.nn.ModuleDict()
+    elif deployment == "text_only_with_projection":
+        owner.embed_vision = torch.nn.Linear(1, 1)
     engine = object.__new__(ModelEngine)
     engine.model = owner
     engine.input_processor = Mock(spec=BaseMultimodalInputProcessor)
     engine.mapping = SimpleNamespace(pp_size=pp_size)
     engine.llm_args = SimpleNamespace(
         prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
-        disable_mm_encoder=disable_mm_encoder,
+        disable_mm_encoder=disable_mm_encoder and deployment != "text_only_v2_built",
     )
     if expected not in ("staged", "text"):
         with pytest.raises(ValueError, match=expected):
@@ -850,6 +865,8 @@ class ModelEngineTestCase(unittest.TestCase):
         engine.model = DummyLegacyMultimodalIndexModel()
         engine.model.llm = Mock(spec=DecoderModelForCausalLM)
         engine.model.mm_encoder = None
+        # The model loader copies the setting into the model's config, which the check reads.
+        engine.model.model_config = SimpleNamespace(disable_mm_encoder=True, extra_attrs={})
         engine.input_processor = Mock(spec=BaseMultimodalInputProcessor)
         engine.llm_args = SimpleNamespace(
             prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE, disable_mm_encoder=True
