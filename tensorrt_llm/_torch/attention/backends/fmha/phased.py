@@ -349,7 +349,7 @@ class PhasedFmha(Fmha):
         max_kv_len: int,
         num_gen_tokens: int = 0,
     ) -> FmhaParams:
-        """FmhaParams of the context phase of a call (forward(), and TrtllmAttention's context plan).
+        """FmhaParams of the context phase of a call (forward() and NativeFmha._is_supported()).
 
         Args:
             q, k, v: The call's inputs [num_tokens, ...], context tokens first; k / v None with fused QKV.
