@@ -242,7 +242,7 @@ def test_last_head_apart_assembles_the_single_call(monkeypatch):
     calls, order = [], []
     seq, heads, dim, main_rows = 13, 4, 8, 8
     monkeypatch.setattr(fa4, "_flash_attn_fwd", _exact_fwd(calls))
-    monkeypatch.setattr(fa4, "_tail_split_rows", lambda q, k, causal: main_rows)
+    monkeypatch.setattr(fa4, "_tail_split_rows", lambda q, k, v, causal: main_rows)
     q, k, v = _exact_qkv(seq, heads, dim, seed=7)
     single, _ = fa4.flash_attention_4(q, k, v, softmax_scale=0.25)
     calls.clear()
@@ -257,8 +257,8 @@ def test_last_head_apart_assembles_the_single_call(monkeypatch):
     assert described == [
         (main_rows, heads - 1, None, 1, False),
         (main_rows, 1, None, 1, True),
-        # The tail call of the single call: all heads, explicit key lengths, FA4's own split.
-        (seq - main_rows, heads, seq, 0, False),
+        # The tail call of the single call: all heads, explicit key lengths and key ranges.
+        (seq - main_rows, heads, seq, 16, False),
     ]
     # between() ran after the first heads were queued and before the last head.
     assert order == [1] and len(seen) == 1
@@ -341,7 +341,7 @@ def test_last_head_apart_declines_where_it_would_add_a_round(b200, seq, heads, d
     assert fa4._last_head_apart_changes_bits(q, q) is None
     # Both lengths take the tail split, and the rounds are counted over the rows in front of
     # it: counted over all rows, both verdicts would be the other way round.
-    assert fa4._tail_split_rows(q, q, False) == seq - 24
+    assert fa4._tail_split_rows(q, q, q, False) == seq - 24
     reason = op.last_head_apart_decline(q, q)
     assert (reason is not None) == declines
     if declines:

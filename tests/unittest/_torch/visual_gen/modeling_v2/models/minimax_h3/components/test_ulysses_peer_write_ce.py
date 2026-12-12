@@ -584,7 +584,7 @@ def exact_fa4(monkeypatch, ce_exchanges):
             out.copy_(result)
         return out, torch.zeros(q.size(0), q.size(2), q.size(1))
 
-    def tail_split_rows(q, k, causal):
+    def tail_split_rows(q, k, v, causal):
         return q.size(1) - state.tail if state.tail else 0
 
     monkeypatch.setattr(fa4_module, "_flash_attn_fwd", forward)
@@ -706,7 +706,7 @@ def test_ce_output_wrapper_keeps_the_single_call_where_the_adapter_declines(
                         assert not [entry for entry in log if entry[0] == "copy"]
                     else:
                         per_rank = [(main, local_heads - 1, 1), (main, 1, 1)]
-                        per_rank += [(tail, local_heads, 0)] if tail else []
+                        per_rank += [(tail, local_heads, 16)] if tail else []
                         # The copies are queued behind the first heads' attention and before
                         # the last head's, so that they run while it attends.
                         first_copy = next(i for i, entry in enumerate(log) if entry[0] == "copy")

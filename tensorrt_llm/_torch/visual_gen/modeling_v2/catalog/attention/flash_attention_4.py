@@ -177,7 +177,8 @@ def _last_head_apart_decline(q: torch.Tensor, k: torch.Tensor) -> str | None:
     if reason is not None or not q.is_cuda:
         return reason
     num_sms = torch.cuda.get_device_properties(q.device).multi_processor_count
-    rows = _tail_split_rows(q, k, False) or q.size(1)
+    # The last-head-apart path takes values of the query's head dimension only, so q stands in.
+    rows = _tail_split_rows(q, k, q, False) or q.size(1)
     if _apart_adds_a_round(q.size(0) * q.size(2), rows, num_sms):
         return (
             "at this length the last head attended apart would take one more FA4 round than "
@@ -196,7 +197,8 @@ def _call_fa4(
     out: torch.Tensor | None = None,
     num_splits: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    # num_splits: 0 lets FA4 decide whether to split the keys over idle SMs, 1 forbids it.
+    # num_splits: 0 lets FA4 decide whether to split the keys over idle SMs, 1 forbids it,
+    # more requests that many key ranges.
     output, lse, *_ = _flash_attn_fwd(
         q,
         k,
@@ -264,15 +266,22 @@ def _run_fa4_last_head_apart(q, k, v, softmax_scale, seqused_k, between):
             f"FlashAttention 4 is not available. Import error: {_flash_attn_fwd_import_error}"
         ) from _flash_attn_fwd_import_error
     heads = q.size(2)
-    if q.size(0) != 1 or heads < 2 or k.size(2) != heads or v.size(2) != heads:
+    if (
+        q.size(0) != 1
+        or heads < 2
+        or k.size(2) != heads
+        or v.size(2) != heads
+        or v.size(3) != q.size(3)
+    ):
         raise ValueError(
-            "FA4 attends the last head apart only for one sequence with at least two heads and "
-            f"as many key heads as query heads, got Q {tuple(q.shape)} and K {tuple(k.shape)}."
+            "FA4 attends the last head apart only for one sequence with at least two heads, as "
+            "many key heads as query heads and values of the query's head dimension, got Q "
+            f"{tuple(q.shape)}, K {tuple(k.shape)} and V {tuple(v.shape)}."
         )
     first = heads - 1
     # The query rows are split where the single call over all heads splits them, so the tail
     # below is that call's tail, and neither head group gets a tail of its own.
-    main_rows = _tail_split_rows(q, k, False)
+    main_rows = _tail_split_rows(q, k, v, False)
     rows = main_rows or q.size(1)
     # A group of fewer heads leaves SMs idle, which FA4 would fill by splitting the keys. That
     # changes the summation order of a row, and the last head has a whole round to itself
@@ -302,11 +311,19 @@ def _run_fa4_last_head_apart(q, k, v, softmax_scale, seqused_k, between):
     )
     if main_rows == 0:
         return last, None
-    # As in _run_fa4: the tail always passes key lengths, so it compiles one variant.
+    # The tail call of _run_fa4: key lengths always, and the same number of key ranges.
     tail_lengths = seqused_k
     if tail_lengths is None:
         tail_lengths = torch.full((1,), k.size(1), dtype=torch.int32, device=q.device)
-    tail, _ = _call_fa4(q[:, main_rows:], k, v, softmax_scale, False, tail_lengths)
+    tail, _ = _call_fa4(
+        q[:, main_rows:],
+        k,
+        v,
+        softmax_scale,
+        False,
+        tail_lengths,
+        num_splits=_FA4_TAIL_KEY_SPLITS,
+    )
     return last, tail
 
 

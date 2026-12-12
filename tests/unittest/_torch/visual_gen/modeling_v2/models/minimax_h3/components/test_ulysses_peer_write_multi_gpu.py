@@ -485,7 +485,7 @@ def _logic_ce_output(rank: int, world_size: int, push: bool) -> None:
             # The shape the adapter sees, without its memory.
             shape = torch.empty(1, 1, 1, HEAD_DIM, dtype=torch.bfloat16, device=device)
             shape = shape.expand(1, sequence, local_heads, HEAD_DIM)
-            main = fa4_module._tail_split_rows(shape, shape, False) or sequence
+            main = fa4_module._tail_split_rows(shape, shape, shape, False) or sequence
             declined = fa4_module._splits_keys(
                 local_heads, sequence, sequence, sms
             ) or fa4_module._apart_adds_a_round(local_heads, main, sms)
