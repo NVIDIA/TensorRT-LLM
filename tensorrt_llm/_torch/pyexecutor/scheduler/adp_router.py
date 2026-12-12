@@ -75,7 +75,7 @@ KV_BALANCE_MAX_SKIPPED_ROUNDS = 64
 
 
 def _prompt_trimmed_prefix(request) -> int:
-    """Prompt ids a prompt-tail transport left out (executor/prompt_tail.py)."""
+    """Prompt ids a prompt-tail transport left out (llmapi/engine_client/prompt_tail.py)."""
     trimmed = getattr(request, "py_prompt_trimmed_prefix", 0) if request is not None else 0
     return trimmed if isinstance(trimmed, int) else 0
 
@@ -1040,7 +1040,7 @@ class KVCacheAwareADPRouter(ADPRouter):
         # Cold-start warmup: ranks not yet targeted through this router.
         # Empty set disables warmup; see ``route_requests``.
         self._pending_warmup_ranks: Set[int] = (
-            set(range(self.dist.mapping.dp_size)) if cold_start_warmup else set()
+            set(range(self.dist.tp_size)) if cold_start_warmup else set()
         )
         # Requests still sending KV to GEN are invisible in active_requests;
         # when ``account_for_in_transfer`` is True, fold them back in via the

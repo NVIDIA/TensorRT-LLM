@@ -50,39 +50,37 @@ from ..disaggregated_params import DisaggregatedParams
 from ..executor import (DetokenizedGenerationResultBase, GenerationExecutor,
                         GenerationResult, IterationResult, LoRARequest,
                         PostprocWorkerConfig, PromptAdapterRequest)
-from ..executor.postproc_worker import PostprocParams
-from ..executor.postprocessor_hook import (PostProcessorHook,
-                                           load_post_processor_hook)
-from ..executor.request import DEFAULT_REQUEST_PRIORITY
+from ..executor._load_balance_env import (LAUNCH_QUEUES_ENV,
+                                          configure_moe_launch_queues)
+from ..executor.mpi_session import MpiPoolSession, external_mpi_comm_available
+from ..executor.request import DEFAULT_REQUEST_PRIORITY, PostprocParams
+from ..executor.startup_checks import (check_architecture_registered,
+                                       check_quantization_compute_capability,
+                                       check_visible_gpus)
 from ..executor.utils import (RequestError, create_mpi_comm_session,
                               get_spawn_proxy_process_env)
-from ..inputs import (PromptInputs, TokensPrompt, create_input_processor,
-                      create_input_processor_with_hash,
+from ..inputs import (GenerationInputs, PromptInputs, TokensPrompt,
+                      create_input_processor, create_input_processor_with_hash,
                       maybe_compute_mm_embed_cumsum, prompt_inputs)
+from ..inputs.prompt_embeds import (PrebuiltPromptEmbeds, PromptEmbeds,
+                                    build_prompt_embeds, multimodal_item_spans,
+                                    multimodal_run_spans, remap_prompt_embeds)
 from ..logger import logger
 from ..sampling_params import LogitsProcessor, SamplingParams
 from ..scheduling_params import SchedulingParams
-from ._load_balance_env import LAUNCH_QUEUES_ENV, configure_moe_launch_queues
-from .llm_args import (ENCODER_RUNNER_MANAGED_INPUTS,
+from .engine_client.postprocessor_hook import (PostProcessorHook,
+                                               load_post_processor_hook)
+from .llm_args import (_RUNTIME_MEMORY_TYPES, ENCODER_RUNNER_MANAGED_INPUTS,
                        TORCH_LLMARGS_EXPLICIT_DOCSTRING,
                        TORCH_LLMARGS_REMOVED_ARGS, ExecutorMemoryType,
                        MoeConfig, RuntimeMemoryStatus, TorchLlmArgs,
                        validate_token_encoder_bucket_config)
 from .llm_utils import CachedModelLoader, KvCacheRetentionConfig, ModelLoader
-from .mpi_session import MpiPoolSession, external_mpi_comm_available
-from .startup_checks import (check_architecture_registered,
-                             check_quantization_compute_capability,
-                             check_visible_gpus)
 from .thinking_budget import add_thinking_budget_logits_processor
 from .tokenizer import TokenizerBase
 # TODO[chunweiy]: move the following symbols back to utils scope, and remove the following import
 from .utils import (append_docstring, exception_handler, logger_debug,
                     set_api_status)
-
-_RUNTIME_MEMORY_TYPES = tuple(
-    memory_type for memory_type in ExecutorMemoryType
-    if memory_type not in (ExecutorMemoryType.INIT_KV_CACHE,
-                           ExecutorMemoryType.INIT_EXTRA_RESOURCES))
 
 
 class RequestOutput(DetokenizedGenerationResultBase, GenerationResult):
@@ -422,6 +420,10 @@ class BaseLLM:
     """The base class for all LLM classes.
     """
 
+    _is_attached_frontend: bool = False
+    _is_remote_engine_frontend: bool = False
+    _tokenizer_dir: Optional[Path] = None
+
     def __init__(self,
                  model: Union[str, Path],
                  tokenizer: Optional[Union[str, Path, TokenizerBase,
@@ -453,6 +455,35 @@ class BaseLLM:
             # Rebalance validation and launch-queue setup read process state.
             # Apply caller overrides before either one observes that state.
             self._process_env_overrides(env_overrides)
+            # Resolve remote/attached frontend mode immediately after applying
+            # env_overrides so TorchLlmArgs validators do not probe local GPUs
+            # via torch.cuda.device_count() on CPU-only remote frontends.
+            attach_env = os.getenv("TLLM_EXECUTOR_ATTACH_INFO")
+            endpoint_env = os.getenv("TLLM_ENGINE_ENDPOINT")
+            if attach_env and endpoint_env is not None:
+                raise ValueError(
+                    "TLLM_EXECUTOR_ATTACH_INFO and TLLM_ENGINE_ENDPOINT cannot "
+                    "be set at the same time.")
+            self._is_remote_engine_frontend = endpoint_env is not None
+            self._is_attached_frontend = bool(
+                attach_env) or self._is_remote_engine_frontend
+            if self._is_remote_engine_frontend:
+                from .engine_client.grpc_proxy import validate_engine_endpoint
+
+                # Reject a malformed endpoint before any tokenizer or model download.
+                validate_engine_endpoint(endpoint_env)
+            if self._is_remote_engine_frontend and kwargs.get(
+                    "gpus_per_node") is None:
+                # Always set it to the whole parallel world so validation never probes
+                # GPUs; invalid sizes are still rejected by the args validators.
+                try:
+                    world_size = (
+                        int(tensor_parallel_size) *
+                        int(kwargs.get("pipeline_parallel_size") or 1) *
+                        int(kwargs.get("context_parallel_size") or 1))
+                except (TypeError, ValueError):
+                    world_size = 1
+                kwargs["gpus_per_node"] = max(1, world_size)
             if kwargs.get("backend") == "pytorch":
                 # This must precede TorchLlmArgs validators and GPU probes.
                 moe_config = kwargs.get("moe_config")
@@ -548,10 +579,9 @@ class BaseLLM:
             load_post_processor_hook(_post_processor_path)
             if _post_processor_path else None)
 
-        # Attached serving frontends connect to an already-running worker:
-        # they must not spawn an MPI session (see GenerationExecutor.create).
-        self._is_attached_frontend = os.getenv(
-            "TLLM_EXECUTOR_ATTACH_INFO") is not None
+        # Attached serving frontends and external gRPC engine frontends connect
+        # to an already-running engine: they must not spawn an MPI session or
+        # probe local GPUs (see GenerationExecutor.create).
         if self.args.parallel_config.is_multi_gpu and not self._is_attached_frontend:
             if os.getenv("RAY_LOCAL_WORLD_SIZE") is None:
                 # An LLM that creates its own MPI pool spawns every rank on this
@@ -584,6 +614,32 @@ class BaseLLM:
             self._encoder_executor = None
 
             self._hf_model_dir: Optional[Path] = None
+            tok_raw = (str(tokenizer).strip() if isinstance(
+                tokenizer, (str, Path)) else "")
+            self._tokenizer_dir: Optional[Path] = (Path(tok_raw)
+                                                   if tok_raw else None)
+            if (self._is_remote_engine_frontend
+                    and self._tokenizer_dir is not None
+                    and not self._tokenizer_dir.is_dir() and "/" in tok_raw
+                    and not tok_raw.startswith((".", "/"))):
+                try:
+                    from .llm_utils import _REMOTE_METADATA_PATTERNS
+                    from .utils import download_hf_partial
+                    tok_patterns = list(_REMOTE_METADATA_PATTERNS)
+                    if self.args.trust_remote_code:
+                        tok_patterns.append("*.py")
+                    tok_rev = self.args.tokenizer_revision or self.args.revision
+                    cached_tok_dir = download_hf_partial(
+                        tok_raw,
+                        allow_patterns=tok_patterns,
+                        revision=tok_rev,
+                    )
+                    if cached_tok_dir.is_dir():
+                        self._tokenizer_dir = cached_tok_dir
+                except Exception as exc:
+                    logger.warning(
+                        f"Failed to download tokenizer metadata for {tok_raw!r}: {exc}"
+                    )
             self._hf_model_config = None
             # The EOS token id or ids config.json names, for a tokenizer and
             # a generation_config.json that name none.
@@ -794,7 +850,7 @@ class BaseLLM:
 
     def generate(
         self,
-        inputs: Union[PromptInputs, Sequence[PromptInputs]],
+        inputs: Union[GenerationInputs, Sequence[GenerationInputs]],
         sampling_params: Optional[Union[SamplingParams,
                                         List[SamplingParams]]] = None,
         use_tqdm: bool = True,
@@ -819,7 +875,7 @@ class BaseLLM:
         Synchronous generation accepts either single prompt or batched prompts.
 
         Args:
-            inputs (tensorrt_llm.inputs.data.PromptInputs, Sequence[tensorrt_llm.inputs.data.PromptInputs]): The prompt text or token ids.
+            inputs (tensorrt_llm.inputs.data.GenerationInputs, Sequence[tensorrt_llm.inputs.data.GenerationInputs]): The prompt text, token ids, or prompt embeddings.
                 It can be single prompt or batched prompts.
             sampling_params (tensorrt_llm.sampling_params.SamplingParams, List[tensorrt_llm.sampling_params.SamplingParams], optional): The sampling params for the generation. Defaults to None.
                 A default one will be used if not provided.
@@ -908,7 +964,7 @@ class BaseLLM:
     @nvtx_range_debug("LLM.generate_async", color="green", category="LLM")
     def generate_async(
         self,
-        inputs: Union[PromptInputs, PreprocessedInputs],
+        inputs: Union[GenerationInputs, PreprocessedInputs],
         sampling_params: Optional[SamplingParams] = None,
         lora_request: Optional[LoRARequest] = None,
         prompt_adapter_request: Optional[PromptAdapterRequest] = None,
@@ -927,7 +983,7 @@ class BaseLLM:
         Asynchronous generation accepts single prompt only.
 
         Args:
-            inputs (Union[tensorrt_llm.inputs.data.PromptInputs, tensorrt_llm.llmapi.llm.PreprocessedInputs]): The prompt text or token ids, or a `PreprocessedInputs` returned by `preprocess`. If the latter, preprocessing will be skipped by this method.
+            inputs (Union[tensorrt_llm.inputs.data.GenerationInputs, tensorrt_llm.llmapi.llm.PreprocessedInputs]): The prompt text, token ids or prompt embeddings, or a `PreprocessedInputs` returned by `preprocess`. If the latter, preprocessing will be skipped by this method.
             sampling_params (tensorrt_llm.sampling_params.SamplingParams, optional): The sampling params for the generation. Defaults to None.
                 A default one will be used if not provided.
             lora_request (tensorrt_llm.executor.request.LoRARequest, optional): LoRA request to use for generation, if any. Defaults to None.
@@ -965,6 +1021,12 @@ class BaseLLM:
             sampling_params.max_tokens = 1
             self._configure_bart_decoder_prefix(sampling_params)
 
+        prompt_embeds = None
+        if isinstance(inputs,
+                      dict) and (inputs.get("prompt_embeds") is not None or
+                                 inputs.get("prompt_embeds_mask") is not None):
+            inputs, prompt_embeds = self._split_prompt_embeds(inputs)
+
         if isinstance(inputs, PreprocessedInputs):
             prompt_token_ids = inputs.prompt_token_ids
             prompt = None
@@ -988,6 +1050,32 @@ class BaseLLM:
                  sampling_params,
                  disaggregated_params,
              )
+
+        if prompt_embeds is not None:
+            if multimodal_params is not None:
+                multimodal_input = multimodal_params.multimodal_input
+                spans = ((multimodal_item_spans(multimodal_input),
+                          multimodal_run_spans(multimodal_input))
+                         if multimodal_input is not None else ([], []))
+                prompt_embeds = remap_prompt_embeds(prompt_embeds,
+                                                    inputs["prompt_token_ids"],
+                                                    prompt_token_ids, *spans)
+        if is_gen_only and disaggregated_params.prompt_embeds is not None:
+            # The context result carries the identity; resent rows must match
+            # it, and the worker gets only the identity.
+            identity = disaggregated_params.prompt_embeds
+            if (prompt_embeds is not None
+                    and prompt_embeds.digest != identity.digest):
+                raise ValueError(
+                    "prompt_embeds of a generation-only request must match "
+                    "the context request's.")
+            prompt_embeds = identity
+        elif (is_gen_only and prompt_embeds is not None
+              and disaggregated_params.first_gen_tokens is not None):
+            # The context result came from a plain-token prompt.
+            raise ValueError(
+                "prompt_embeds of a generation-only request must match "
+                "the context request's.")
 
         if (not self.args.mm_encoder_only and disaggregated_params is not None
                 and disaggregated_params.multimodal_input_layout is not None):
@@ -1032,6 +1120,7 @@ class BaseLLM:
             encoder_input_token_ids=encoder_input_token_ids,
             priority=priority,
             kv_hints=kv_hints,
+            prompt_embeds=prompt_embeds,
         )
 
         if sampling_params.return_perf_metrics:
@@ -1043,6 +1132,76 @@ class BaseLLM:
             prompt,
             self.tokenizer,
             post_processor_hook=self._post_processor_hook)
+
+    _PROMPT_EMBEDS_ALLOWED_KEYS = frozenset(
+        ("prompt_token_ids", "prompt_embeds", "prompt_embeds_mask"))
+    _PROMPT_EMBEDS_MULTIMODAL_KEYS = frozenset(
+        ("multi_modal_data", "multi_modal_uuids", "mm_processor_kwargs"))
+
+    def _split_prompt_embeds(
+            self, inputs: Dict[str, Any]) -> Tuple[TokensPrompt, PromptEmbeds]:
+        """Validate a prompt-embedding request and split off its rows.
+
+        Execution-mode restrictions are enforced by the worker at admission.
+        """
+        if inputs.get("prompt_embeds") is None:
+            raise ValueError("prompt_embeds_mask requires prompt_embeds.")
+        multimodal = {
+            key: inputs[key]
+            for key in self._PROMPT_EMBEDS_MULTIMODAL_KEYS
+            if inputs.get(key) is not None
+        }
+        if multimodal and isinstance(inputs["prompt_embeds"],
+                                     PrebuiltPromptEmbeds):
+            raise ValueError(
+                "A PrebuiltPromptEmbeds cannot carry multi_modal_data; pass "
+                "a prompt_embeds tensor with prompt_embeds_mask instead.")
+        if multimodal and ("prompt_token_ids" not in inputs
+                           or inputs.get("prompt_embeds_mask") is None):
+            raise ValueError(
+                "prompt_embeds with multi_modal_data needs prompt_token_ids and "
+                "prompt_embeds_mask.")
+        extra_keys = sorted(
+            set(inputs) - self._PROMPT_EMBEDS_ALLOWED_KEYS -
+            self._PROMPT_EMBEDS_MULTIMODAL_KEYS)
+        if extra_keys:
+            raise ValueError(
+                f"prompt_embeds cannot be combined with {extra_keys}; pass "
+                "finalized prompt_token_ids (with prompt_embeds_mask) instead.")
+        if self.args.backend != "pytorch":
+            raise ValueError(
+                f"prompt_embeds is not supported with the {self.args.backend} "
+                "backend.")
+        if (self._is_encoder_decoder_model() or self.args.mm_encoder_only
+                or self._encode_only):
+            raise ValueError(
+                "prompt_embeds requires a decoder-only generation model.")
+        prompt_token_ids = inputs.get("prompt_token_ids")
+        if prompt_token_ids is not None:
+            prompt_token_ids = self._normalize_token_ids(
+                prompt_token_ids, "prompt_token_ids")
+        if isinstance(inputs["prompt_embeds"], PrebuiltPromptEmbeds):
+            # trtllm-serve built it off its event loop and keeps no reference;
+            # hashing it again would block there. Only its shape is checked.
+            snapshot = inputs["prompt_embeds"]
+            positions = snapshot.positions
+            if (prompt_token_ids is None or snapshot.embeds is None
+                    or inputs.get("prompt_embeds_mask") is not None
+                    or positions.dim() != 1 or positions.numel() == 0
+                    or tuple(snapshot.embeds.shape) != (positions.numel(),
+                                                        snapshot.hidden_size)
+                    or int(positions[0]) < 0
+                    or int(positions[-1]) >= len(prompt_token_ids) or bool(
+                        (positions[1:] <= positions[:-1]).any())):
+                raise ValueError(
+                    "A PrebuiltPromptEmbeds needs the prompt_token_ids it "
+                    "was built for and no prompt_embeds_mask.")
+            return TokensPrompt(prompt_token_ids=prompt_token_ids), snapshot
+        prompt_token_ids, prompt_embeds = build_prompt_embeds(
+            prompt_token_ids, inputs["prompt_embeds"],
+            inputs.get("prompt_embeds_mask"))
+        return TokensPrompt(prompt_token_ids=prompt_token_ids,
+                            **multimodal), prompt_embeds
 
     def _preprocess(
         self,
@@ -1073,6 +1232,13 @@ class BaseLLM:
                 raise ValueError(
                     "decoder_input_token_ids is not supported. Pass decoder "
                     "token IDs as inputs.")
+
+        if isinstance(inputs,
+                      dict) and (inputs.get("prompt_embeds") is not None or
+                                 inputs.get("prompt_embeds_mask") is not None):
+            raise ValueError(
+                "prompt_embeds is only accepted by generate() and "
+                "generate_async(); it cannot be preprocessed separately.")
 
         if inputs is None or (isinstance(inputs, dict)
                               and "prompt" not in inputs
@@ -1377,6 +1543,9 @@ class BaseLLM:
         batch_multi_item_part_lens = []
         for inp in inputs:
             inp = prompt_inputs(inp)
+            if (inp.get("prompt_embeds") is not None
+                    or inp.get("prompt_embeds_mask") is not None):
+                raise ValueError("prompt_embeds is not supported by encode().")
             if "prompt_token_ids" in inp:
                 inp_tok = cast(TokensPrompt, inp)
                 multi_item_part_lens = inp_tok.get("multi_item_part_lens")
@@ -1528,7 +1697,7 @@ class BaseLLM:
             timeout (float, optional): Max wait time in seconds when retrieving stats from queue. Defaults to 2.
 
         Returns:
-            tensorrt_llm.executor.result.IterationResult: An async iterable object containing runtime stats.
+            tensorrt_llm.llmapi.engine_client.result.IterationResult: An async iterable object containing runtime stats.
         """
         if self._encode_only:
             raise RuntimeError(
@@ -1581,7 +1750,7 @@ class BaseLLM:
             timeout (float, optional): Max wait time in seconds when retrieving events from queue. Defaults to 2.
 
         Returns:
-            tensorrt_llm.executor.result.IterationResult: An async iterable object containing runtime events.
+            tensorrt_llm.llmapi.engine_client.result.IterationResult: An async iterable object containing runtime events.
         """
         if self._encode_only:
             raise RuntimeError(
@@ -1660,7 +1829,9 @@ class BaseLLM:
         if sampling_params._stream_interval is None:
             sampling_params._stream_interval = getattr(self.args,
                                                        "stream_interval", 1)
-        sampling_params.return_perf_metrics = sampling_params.return_perf_metrics or self.args.return_perf_metrics
+        if not sampling_params.return_perf_metrics and self.args.return_perf_metrics:
+            sampling_params.return_perf_metrics = True
+            sampling_params._return_perf_metrics_from_llm_args = True
         return sampling_params
 
     def _get_decoder_prompt_token_ids(
@@ -1751,12 +1922,18 @@ class BaseLLM:
             sampling_params,
             fused_sampling=bool(mode is not None and mode.is_fused),
             logit_edits_unsupported=spec_sampler_base.
-            logit_edits_unsupported_reason(self.args.speculative_config))
+            logit_edits_unsupported_reason(self.args.speculative_config),
+            target_logprobs_unsupported=spec_sampler_base.
+            target_logprobs_unsupported_reason(self.args.speculative_config))
         if reason is not None:
             raise RequestError(reason)
 
     def _check_arguments(self, prompt_len: int, sampling_params: SamplingParams,
                          is_gen_only: bool) -> None:
+        if self._is_remote_engine_frontend:
+            # The frontend's own limits describe no engine; the gRPC proxy
+            # validates each request against the engine's capabilities.
+            return
 
         # Check prompt length against max_num_tokens to filter illegal requests.
         # Skip check for gen-only requests.
@@ -1780,7 +1957,8 @@ class BaseLLM:
         model_loader = CachedModelLoader(
             self.args,
             mpi_session=self.mpi_session,
-            is_attached_frontend=self._is_attached_frontend)
+            is_attached_frontend=self._is_attached_frontend,
+            metadata_only_download=self._is_remote_engine_frontend)
         self._hf_model_dir = model_loader()
 
     def _try_load_tokenizer(self) -> Optional[TokenizerBase]:
@@ -1791,6 +1969,9 @@ class BaseLLM:
             assert isinstance(self.args.tokenizer, TokenizerBase)
             return self.args.tokenizer
 
+        model_source = self._hf_model_dir if (
+            self._is_remote_engine_frontend
+            and self._hf_model_dir is not None) else self.args.model
         # TODO smor- need to refine what is the desired behavior if lora is enabled
         # in terms of the tokenizer initialization process
         if (hasattr(self.args, "backend") and self.args.backend == "pytorch"
@@ -1804,15 +1985,15 @@ class BaseLLM:
                         trust_remote_code=self.args.trust_remote_code,
                         use_fast=self.args.tokenizer_mode != 'slow')
                     if tokenizer is None:
-                        tokenizer_path = self.args.model
+                        tokenizer_path = model_source
                     else:
                         return tokenizer
                 except Exception:
-                    tokenizer_path = self.args.model
+                    tokenizer_path = model_source
             else:
-                tokenizer_path = self.args.model
+                tokenizer_path = model_source
         else:
-            tokenizer_path = self.args.model
+            tokenizer_path = model_source
         return ModelLoader.load_hf_tokenizer(
             tokenizer_path,
             trust_remote_code=self.args.trust_remote_code,
@@ -1831,7 +2012,10 @@ class BaseLLM:
 
     def _try_load_generation_config(
             self) -> Optional[transformers.GenerationConfig]:
-        return ModelLoader.load_hf_generation_config(self.args.model)
+        model_source = self._hf_model_dir if (
+            self._is_remote_engine_frontend
+            and self._hf_model_dir is not None) else self.args.model
+        return ModelLoader.load_hf_generation_config(model_source)
 
     def _try_load_generation_config_explicit_values(self) -> dict[str, Any]:
         if self.args.backend != "pytorch" or self.args.generation_config != "auto":
@@ -1841,6 +2025,9 @@ class BaseLLM:
 
     def _try_load_hf_model_config(
             self) -> Optional[transformers.PretrainedConfig]:
+        model_source = self._hf_model_dir if (
+            self._is_remote_engine_frontend
+            and self._hf_model_dir is not None) else self.args.model
         kwargs = {}
         # A Mistral-Large-4 checkpoint keeps its config in params.json, which
         # the Mistral-native format reads; every other checkpoint keeps the HF
@@ -1850,10 +2037,10 @@ class BaseLLM:
                                  CheckpointFormat.MISTRAL_LARGE_3):
             from .._torch.models.checkpoints.mistral.config_loader import \
                 is_mistral_large4_checkpoint
-            if is_mistral_large4_checkpoint(self.args.model):
+            if is_mistral_large4_checkpoint(model_source):
                 kwargs["checkpoint_format"] = checkpoint_format
         return ModelLoader.load_hf_model_config(
-            self.args.model,
+            model_source,
             trust_remote_code=self.args.trust_remote_code,
             **kwargs)
 
@@ -2313,9 +2500,12 @@ class _TorchLLM(BaseLLM):
         self._generation_config_explicit_values = self._try_load_generation_config_explicit_values(
         )
         # The checkpoint's quantization config is merged by now; fail before
-        # any worker loads weights.
-        check_quantization_compute_capability(self.args)
-        check_architecture_registered(self.args, self._hf_model_config)
+        # any worker loads weights. Skip local GPU / TRT-LLM model-registry
+        # checks when attaching to an external trtllm.engine.v1 server, which
+        # may run on a different host/GPU and serve custom architectures.
+        if not self._is_remote_engine_frontend:
+            check_quantization_compute_capability(self.args)
+            check_architecture_registered(self.args, self._hf_model_config)
 
         # Multimodal special handling:
         # 1. Default load_tokenizer may fail because MM has different tokenizer configuration. Hence we initialize it inside input processor
@@ -2341,6 +2531,9 @@ class _TorchLLM(BaseLLM):
         self._encode_only = (self.args.encode_only is True)
 
         if self._encode_only:
+            if self._is_remote_engine_frontend:
+                raise ValueError("encode_only=True is not supported with "
+                                 "TLLM_ENGINE_ENDPOINT.")
             # Create ONLY the EncoderExecutor — skip decoder infrastructure.
             from tensorrt_llm._torch.pyexecutor.py_executor_creator import \
                 create_encoder_executor
@@ -2384,6 +2577,7 @@ class _TorchLLM(BaseLLM):
             is_llm_executor=True,
             hf_model_dir=self._hf_model_dir,
             tokenizer=self.tokenizer,
+            tokenizer_dir=self._tokenizer_dir,
             llm_args=self.args)
 
     def _validate_args_for_torch_backend(self, kwargs: dict) -> None:

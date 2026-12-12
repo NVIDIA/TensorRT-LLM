@@ -10,7 +10,7 @@ import math
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from itertools import accumulate, chain
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar, cast
 
 import numpy as np
 import torch
@@ -38,6 +38,7 @@ from .params import (
 
 if TYPE_CHECKING:
     from .....pyexecutor.llm_request import LlmRequest
+    from .cache_manager import CSA2CacheManager
     from .decoder_replay import DecoderReplayPlan
 
 _SWA_TILE = 128
@@ -65,6 +66,12 @@ def block_select_batch(rows: int, width: int, top_k: int, publish_k: int) -> boo
         and (is_blackwell_datacenter() or get_sm_version() == 107)
         and block_select_supported(width, top_k, publish_k)
     )
+
+
+# DeepGEMM SM100-family paged MQA logits schedule granularity: 64-row index pages
+# scheduled in 256-key (4-page / two 128-key MMA block) work units.
+_DEEPGEMM_SCHEDULE_BLOCK_KV = 64
+_DEEPGEMM_SCHEDULE_SPLIT_KV = 4 * _DEEPGEMM_SCHEDULE_BLOCK_KV
 
 
 def split_row_logits_heads(
@@ -266,6 +273,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     these bounded compute pools are separate from persistent manager caches.
     """
 
+    _native_host_lengths: ClassVar[bool] = True
     indexer_max_chunk_size: int = 32768
     indexer_q_split_threshold: int = 8192
     # Compute-tile metadata only: the shared converted-KV plan of an eager
@@ -1687,6 +1695,21 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         leaves the ``[requests, pages]`` table; the caller checks that the
         pages are mapped.
         """
+        return CSA2TrtllmMetadata._flat_page_ranges(
+            *CSA2TrtllmMetadata._swa_write_intervals(
+                starts, lengths, floors, allocated, block, table_shape
+            )
+        )
+
+    @staticmethod
+    def _swa_write_intervals(
+        starts, lengths, floors, allocated, block: int, table_shape: tuple[int, int]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Per-request SWA page column intervals ``(begin, counts)`` written by the queries.
+
+        Keep interval/clipping/floor rules in lockstep with ``csa2HostPrep.cpp:pageCheck``
+        (invoked via ``CSA2CacheManager.batch_step_pages_mapped``).
+        """
         starts = np.asarray(starts, dtype=np.int64)
         lengths = np.asarray(lengths, dtype=np.int64)
         if np.any(lengths < 0):
@@ -1709,7 +1732,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 "CSA2 query/replay interval requires writable SWA pages; "
                 "reserve the complete replay range before prepare"
             )
-        return CSA2TrtllmMetadata._flat_page_ranges(begin, np.where(active, end - begin, 0))
+        return begin, np.where(active, end - begin, 0)
 
     def _check_swa_write_pages(
         self, starts, lengths, floors, allocated_until, page_count, rows=None
@@ -1719,8 +1742,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         ``rows`` (int array) names the batch request of each interval when they
         are not the whole batch in order.
         """
-        manager = self.kv_cache_manager
-        write_rows, write_columns = self._swa_write_pages(
+        manager = cast("CSA2CacheManager", self.kv_cache_manager)
+        begin, counts = self._swa_write_intervals(
             starts,
             lengths,
             floors,
@@ -1728,23 +1751,24 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             manager.tokens_per_block,
             (len(lengths), page_count),
         )
-        if rows is not None:
-            write_rows = rows[write_rows]
-        self._check_written_pages(
-            manager.batch_pages_allocated(
-                self._csa2_swa_specs, write_rows, write_columns, page_count
-            )
-        )
+        if not manager.batch_intervals_mapped(
+            self._csa2_swa_specs, begin, counts, page_count, rows
+        ):
+            self._check_written_pages(False)
 
     def _check_owner_pages(
         self, owners, owner_starts, owner_ends, allocated_until, page_count, rows=None
     ):
         """Raise unless the GLOBAL output groups and compressor state rows inside
         the allocated capacity are mapped for ``owners``, which all read the same
-        source rows. ``rows`` is as in ``_check_swa_write_pages``."""
+        source rows. ``rows`` is as in ``_check_swa_write_pages``.
+
+        Keep ratio/group/compressor-state interval rules in lockstep with
+        ``csa2HostPrep.cpp:pageCheck`` and ``CSA2CacheManager.batch_step_pages_mapped``.
+        """
         from .cache_manager import CSA2CacheRole
 
-        manager = self.kv_cache_manager
+        manager = cast("CSA2CacheManager", self.kv_cache_manager)
         block = manager.tokens_per_block
         starts = np.asarray(owner_starts, dtype=np.int64)
         ends = np.asarray(owner_ends, dtype=np.int64)
@@ -1758,15 +1782,13 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             # Only groups inside the allocated capacity must be mapped.
             group_ends = np.minimum(ends // ratio, -(-allocated_until // ratio))
             group_first = group_starts // page_size
-            group_rows, group_columns = self._flat_page_ranges(
-                group_first,
-                np.where(
-                    group_ends > group_starts, (group_ends - 1) // page_size + 1 - group_first, 0
-                ),
+            group_counts = np.where(
+                group_ends > group_starts, (group_ends - 1) // page_size + 1 - group_first, 0
             )
-            group_pages = (group_rows if rows is None else rows[group_rows], group_columns)
             specs = [(owner, CSA2CacheRole.GLOBAL) for owner in ratio_owners]
-            if not np.all(manager.batch_pages_allocated(specs, *group_pages, page_count)):
+            if not manager.batch_intervals_mapped(
+                specs, group_first, group_counts, page_count, rows
+            ):
                 raise ValueError("CSA2 source output has no allocated GLOBAL page")
             if ratio != 2:
                 continue
@@ -1774,17 +1796,15 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             state_last = np.minimum(
                 (np.minimum(ends, allocated_until) - 1) // block + 1, page_count
             )
-            state_rows, state_columns = self._flat_page_ranges(
-                state_first,
-                np.where(ends > starts, np.maximum(state_last - state_first, 0), 0),
-            )
-            state_pages = (state_rows if rows is None else rows[state_rows], state_columns)
+            state_counts = np.where(ends > starts, np.maximum(state_last - state_first, 0), 0)
             specs = [
                 (owner, role)
                 for owner in ratio_owners
                 for role in (CSA2CacheRole.COMPRESSOR_KV, CSA2CacheRole.COMPRESSOR_SCORE)
             ]
-            if not np.all(manager.batch_pages_allocated(specs, *state_pages, page_count)):
+            if not manager.batch_intervals_mapped(
+                specs, state_first, state_counts, page_count, rows
+            ):
                 raise ValueError("CSA2 source rows have no allocated compressor state pages")
 
     @staticmethod
@@ -2457,7 +2477,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         from .cache_manager import CSA2CacheRole
         from .compressor import CSA2CompressionBatch
 
-        manager = self.kv_cache_manager
+        manager = cast("CSA2CacheManager", self.kv_cache_manager)
         block = manager.tokens_per_block
         page_count = (manager.max_seq_len + block - 1) // block
         query_ranges = self.csa2_request_query_ranges
@@ -2532,10 +2552,13 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     ],
                     dtype=np.int64,
                 )
-                if not np.all(
-                    manager.batch_pages_allocated(
+                if (
+                    prefix_pages.size
+                    and prefix_pages.sum()
+                    and not manager.batch_intervals_mapped(
                         [global_spec],
-                        *self._flat_page_ranges(np.zeros_like(prefix_pages), prefix_pages),
+                        np.zeros_like(prefix_pages),
+                        prefix_pages,
                         page_count,
                     )
                 ):
@@ -2703,9 +2726,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         tables.
         """
         from . import kernel
-        from .cache_manager import CSA2CacheRole
+        from .cache_manager import CSA2CacheManager, CSA2CacheRole
 
         manager = self.kv_cache_manager
+        assert isinstance(manager, CSA2CacheManager)
         published_swa = manager._get_swa_publication(
             swa_publication, self.kv_cache_block_offsets, request_ids, self.num_contexts, page_count
         )
@@ -2718,15 +2742,29 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             starts, lengths, floors, allocated_until = (
                 values[rows] for values in (starts, lengths, floors, allocated_until)
             )
-            self._check_swa_write_pages(starts, lengths, floors, allocated_until, page_count, rows)
-            self._check_owner_pages(
+            if not manager.batch_step_pages_mapped(
+                self._csa2_swa_specs,
                 manager.layout.kv_source_layer_ids,
                 starts,
-                starts + lengths,
+                lengths,
+                floors,
                 allocated_until,
+                starts,
+                starts + lengths,
                 page_count,
                 rows,
-            )
+            ):
+                self._check_swa_write_pages(
+                    starts, lengths, floors, allocated_until, page_count, rows
+                )
+                self._check_owner_pages(
+                    manager.layout.kv_source_layer_ids,
+                    starts,
+                    starts + lengths,
+                    allocated_until,
+                    page_count,
+                    rows,
+                )
         tables = manager._batch_page_tables
         key = (
             tables.data_ptr(),
@@ -2737,15 +2775,17 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         )
         plan = self._csa2_steady_refresh
         if plan is None or plan[0] != key:
-            targets, sources, published_copies = [], [], []
+            new_targets: list[torch.Tensor] = []
+            new_sources: list[torch.Tensor] = []
+            published_copies: list[bool] = []
 
             def refresh(target, spec, published=None):
                 source = (
                     manager.batch_page_table(spec, page_count) if published is None else published
                 )
                 if target.data_ptr() != source.data_ptr() or target.stride() != source.stride():
-                    targets.append(target)
-                    sources.append(source)
+                    new_targets.append(target)
+                    new_sources.append(source)
                     published_copies.append(published is not None)
 
             for owner, table in self.csa2_global_page_tables.items():
@@ -2753,7 +2793,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             for owner, batch in self._csa2_compression.items():
                 refresh(batch.kv_page_table, (owner, CSA2CacheRole.COMPRESSOR_KV))
                 refresh(batch.score_page_table, (owner, CSA2CacheRole.COMPRESSOR_SCORE))
-            owner_count = len(targets)
+            owner_count = len(new_targets)
             for layer, table in self._csa2_swa_page_tables.items():
                 refresh(
                     table,
@@ -2761,20 +2801,20 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     None if published_swa is None else published_swa[manager.layer_offsets[layer]],
                 )
             descriptors = None
-            if targets and targets[0].is_cuda and kernel.dsl_available():
+            if new_targets and new_targets[0].is_cuda and kernel.dsl_available():
                 descriptors = [
-                    kernel.table_copy_descriptor(*pair) for pair in zip(targets, sources)
+                    kernel.table_copy_descriptor(*pair) for pair in zip(new_targets, new_sources)
                 ]
             # The last element: columns past which every target holds BAD_PAGE_INDEX, or None
             # while unknown or when a published SWA table (tracked elsewhere) is copied.
             plan = self._csa2_steady_refresh = [
                 key,
-                targets,
-                sources,
+                new_targets,
+                new_sources,
                 descriptors,
-                max((target.shape[0] for target in targets), default=0),
+                max((target.shape[0] for target in new_targets), default=0),
                 any(published_copies),
-                tuple(targets[owner_count:]),
+                tuple(new_targets[owner_count:]),
                 None,
             ]
         _, targets, sources, descriptors, max_rows, copies_published, swa_targets, copied = plan
@@ -3410,9 +3450,13 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         # group's derivation of this very forward (serials are unique per prepare).
         if scratch.get("holder") != (group, serial):
             # A capture always records its own refresh so replays follow the live page
-            # tables and visible lengths. The upstream CuTe dispatcher already fuses these
-            # integer outputs and records its launch directly in the decode CUDA graph.
-            self._fill_indexer_descriptors(
+            # tables and visible lengths. On SM103, _fill_indexer_descriptors fuses
+            # descriptors, request_context, and DeepGEMM's schedule into one launch.
+            num_sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
+            schedule_serials = scratch["schedule_serials"]
+            assert isinstance(schedule_serials, dict)
+            emit_sched = schedule_serials.get(schedule_key) != serial
+            desc_args = (
                 table,
                 self.csa2_token_requests[decode_start:decode_end],
                 self.csa2_visible_lengths[layer_idx][decode_start:decode_end],
@@ -3426,20 +3470,42 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 active_valid[:, :owner_pages],
                 None if active_masked is None else active_masked[:, :owner_pages],
             )
-            if split_heads:
-                # A request's last row sees its whole context.
-                request_context.copy_(active_context.view(-1, next_n)[:, -1])
-            if scratch["schedule_serials"].get(schedule_key) != serial:
-                schedule.copy_(
-                    get_paged_mqa_logits_metadata(
-                        request_context.view(-1, 1)
-                        if split_heads
-                        else active_context.view(-1, next_n),
-                        native_page_size,
-                        torch.cuda.get_device_properties(device).multi_processor_count,
+            # Existing tests may monkeypatch _fill_indexer_descriptors on an instance with
+            # a positional-only (*args) wrapper; keep the 10-arg call when patched on self,
+            # and pass the optional fused-schedule fields as explicit kwargs otherwise.
+            if "_fill_indexer_descriptors" in self.__dict__:
+                self._fill_indexer_descriptors(*desc_args)
+                fused_done = False
+            else:
+                fused_done = bool(
+                    self._fill_indexer_descriptors(
+                        *desc_args,
+                        request_context=request_context if split_heads else None,
+                        schedule=schedule if emit_sched else None,
+                        next_n=int(next_n),
+                        num_sms=num_sms,
+                        split_heads=bool(split_heads),
+                        native_page_size=int(native_page_size),
                     )
                 )
-                scratch["schedule_serials"][schedule_key] = serial
+            if fused_done:
+                if emit_sched:
+                    schedule_serials[schedule_key] = serial
+            else:
+                if split_heads:
+                    # A request's last row sees its whole context.
+                    request_context.copy_(active_context.view(-1, next_n)[:, -1])
+                if emit_sched:
+                    schedule.copy_(
+                        get_paged_mqa_logits_metadata(
+                            request_context.view(-1, 1)
+                            if split_heads
+                            else active_context.view(-1, next_n),
+                            native_page_size,
+                            num_sms,
+                        )
+                    )
+                    schedule_serials[schedule_key] = serial
             scratch["holder"] = (group, serial)
         self.csa2_indexer_k_cache = manager.get_index_pages(owner)
         self.csa2_indexer_block_table = active_blocks
@@ -3594,7 +3660,14 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         active_visible,
         active_valid,
         active_masked=None,
-    ):
+        *,
+        request_context=None,
+        schedule=None,
+        next_n: int = 1,
+        num_sms: int = 0,
+        split_heads: bool = False,
+        native_page_size: int = _DEEPGEMM_SCHEDULE_BLOCK_KV,
+    ) -> bool:
         """Derive native block tables and page validity from the owner's page table.
 
         Every GLOBAL page is ``pages_per_source_page`` consecutive native index
@@ -3602,10 +3675,131 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         zero for unallocated source pages; ``active_valid`` marks the native
         pages backed by an allocated page, and readers bound it by the visible length.
         ``active_masked`` gets the table with admitted rows' unallocated pages flagged for DeepGEMM.
+
+        When optional ``request_context`` / ``schedule`` are supplied on SM103 and all
+        native preconditions hold, one fused kernel populates descriptors, request context,
+        and the DeepGEMM schedule and this method returns ``True``.
         """
+        from .sm103_support import sm103_indexer_supported
+
         request_count, source_pages = table.shape
         page_capacity = active_blocks.shape[1]
+        count = active_blocks.shape[0]
         device = table.device
+        active_ctx_flat = active_context.view(-1)
+        if (
+            table.is_cuda
+            and sm103_indexer_supported(device)
+            and request_count > 0
+            and pages_per_source_page >= 1
+            and table.dtype == torch.int32
+            and table.dim() == 2
+            and table.stride(1) == 1
+            and native_page_size == _DEEPGEMM_SCHEDULE_BLOCK_KV
+            and count > 0
+            and next_n >= 1
+            and count % next_n == 0
+            and (count // next_n) <= 256
+            and token_requests.is_cuda
+            and token_requests.device == device
+            and token_requests.numel() == count
+            and decode_visible.is_cuda
+            and decode_visible.device == device
+            and decode_visible.numel() == count
+            and active_blocks.is_cuda
+            and active_blocks.device == device
+            and active_blocks.dtype == torch.int32
+            and active_blocks.dim() == 2
+            and active_blocks.stride(1) == 1
+            and (count <= 1 or active_blocks.stride(0) >= page_capacity)
+            and active_ctx_flat.is_cuda
+            and active_ctx_flat.device == device
+            and active_ctx_flat.dtype == torch.int32
+            and active_ctx_flat.is_contiguous()
+            and active_ctx_flat.numel() == count
+            and active_visible.is_cuda
+            and active_visible.device == device
+            and active_visible.dtype == torch.int32
+            and active_visible.is_contiguous()
+            and active_visible.numel() == count
+            and active_valid.is_cuda
+            and active_valid.device == device
+            and active_valid.dtype in (torch.bool, torch.uint8)
+            and active_valid.dim() == 2
+            and active_valid.shape == active_blocks.shape
+            and active_valid.stride(1) == 1
+            and (count <= 1 or active_valid.stride(0) >= page_capacity)
+            and (
+                active_masked is None
+                or (
+                    active_masked.is_cuda
+                    and active_masked.device == device
+                    and active_masked.dtype == torch.int32
+                    and active_masked.dim() == 2
+                    and active_masked.shape == active_blocks.shape
+                    and active_masked.stride(1) == 1
+                    and (count <= 1 or active_masked.stride(0) >= page_capacity)
+                )
+            )
+            and (
+                schedule is None
+                or (
+                    0 < num_sms <= 255
+                    and schedule.is_cuda
+                    and schedule.device == device
+                    and schedule.dtype == torch.int32
+                    and schedule.is_contiguous()
+                    and schedule.numel() >= (num_sms + 1) * 2
+                )
+            )
+            and (
+                not split_heads
+                or (
+                    request_context is not None
+                    and request_context.is_cuda
+                    and request_context.device == device
+                    and request_context.dtype == torch.int32
+                    and request_context.is_contiguous()
+                    and request_context.numel() == (count // next_n)
+                )
+            )
+        ):
+            from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+            tok_req = (
+                token_requests
+                if token_requests.dtype == torch.int64
+                else token_requests.to(torch.int64)
+            )
+            if not tok_req.is_contiguous():
+                tok_req = tok_req.contiguous()
+            dec_vis = (
+                decode_visible
+                if decode_visible.dtype == torch.int64
+                else decode_visible.to(torch.int64)
+            )
+            if not dec_vis.is_contiguous():
+                dec_vis = dec_vis.contiguous()
+            torch.ops.trtllm.csa2_pre_mqa_metadata_sm103(
+                table,
+                tok_req,
+                dec_vis,
+                int(context_requests),
+                int(pages_per_source_page),
+                active_blocks,
+                active_ctx_flat,
+                active_visible,
+                active_valid,
+                active_masked,
+                request_context if split_heads else None,
+                schedule,
+                int(next_n),
+                int(num_sms),
+                _DEEPGEMM_SCHEDULE_SPLIT_KV,
+                bool(split_heads),
+                bool(get_env_enable_pdl()),
+            )
+            return True
         if table.is_cuda and request_count > 0:
             from . import kernel
 
@@ -3622,7 +3816,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     active_valid,
                     active_masked,
                 )
-                return
+                return False
         if request_count == 0:
             active_blocks.zero_()
             active_visible.zero_()
@@ -3630,7 +3824,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             active_context.fill_(1)
             if active_masked is not None:
                 active_masked.zero_()
-            return
+            return False
         native = table.long()[:, :, None] * pages_per_source_page + torch.arange(
             pages_per_source_page, device=device
         )
@@ -3660,6 +3854,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             active_masked.copy_(
                 torch.where(unbacked, active_blocks | DEEPGEMM_MASKED_PAGE, active_blocks)
             )
+        return False
 
     @staticmethod
     def context_workspace_bytes_per_token(model_config) -> int:

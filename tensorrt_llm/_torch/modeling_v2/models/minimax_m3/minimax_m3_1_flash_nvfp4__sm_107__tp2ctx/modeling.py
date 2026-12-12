@@ -68,6 +68,7 @@ from tensorrt_llm._torch.distributed import (
     MiniMaxAllReduceRMS,
     allgather,
 )
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._native import namespace_of
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.kernels.index_k_producer import (
     index_k_producer_cache as _index_k_producer_cache,
@@ -115,6 +116,7 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
     eager_on_graph,
     is_in_breakable_cuda_graph,
 )
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.speculative import SpecMetadata
 from tensorrt_llm._torch.utils import (
     AuxStreamType,
@@ -131,9 +133,11 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from .. import cute_aot, runtime_hooks_compat
+from .. import cute_aot
 from ..kernels import m31_moe_finalize_out as _m31_finalize_out
+from ..m31_engine_features import M31_CTX_WORKER, M31_ENGINE_FEATURES, arm_at_load
 from ..msa import engine as _msa_engine
+from ..msa.msa_indexer import PrefillProxyRule
 from ..ops import swiglu_rows_plan
 from ..tile_select import TileSelect, TileSelectSettings
 from . import idx_scorer as _idx_scorer
@@ -846,26 +850,6 @@ def _bcg_note(item: str, x: Any) -> None:
         f"[M3.1 tp2ctx] TP2CTX_ITEMS_IN_BCG captured {item} (rows {rows}) "
         f"input {getattr(x, 'dtype', type(x).__name__)} {shape}"
     )
-
-
-def _nccl_window_probe(mapping) -> None:
-    """The NCCL_SYMMETRIC window route probe (AR1 fallback without torch.distributed), once per rank after weight
-    load: kind 2 = an NCCL window buffer. Collective over the TP group (every CTX rank runs setup_aliases);
-    never raises."""
-    try:
-        from tensorrt_llm.bindings.internal.thop import BufferKind
-
-        _, kind = torch.ops.trtllm.allocate_output(
-            torch.empty(8, 6144, dtype=torch.bfloat16, device="cuda"),
-            int(BufferKind.NCCL_WINDOW),
-            list(mapping.tp_group),
-        )
-        logger.info(
-            f"[M3.1 tp2ctx] NCCL_WINDOW_PROBE kind={kind} (2 = window) "
-            f"tlnccl_sym_zero_copy={os.environ.get('TLLM_NCCL_SYMMETRIC_ZERO_COPY', '1')}"
-        )
-    except Exception as e:  # a probe: never fail serving
-        logger.info(f"[M3.1 tp2ctx] NCCL_WINDOW_PROBE failed: {type(e).__name__}: {str(e)[:160]}")
 
 
 # TP2CTX_A1_IN_BCG (rides TP2CTX_ITEMS_IN_BCG): inside a breakable prefill capture the QKV-index
@@ -5061,6 +5045,8 @@ class MiniMaxM3ForCausalLM(SpecDecOneEngineForCausalLM[MiniMaxM3Model, Pretraine
     # Preserve M3's hand-fused eager decode and above-ceiling prefill paths,
     # including MXFP8 decode-graph backend tuning, instead of the FX fallback.
     use_fx_for_pcg_fallback = False
+    # Set by subclasses that run _sp_init after weight load.
+    _sp_init_mapping = None
 
     @classmethod
     def get_preferred_kv_cache_manager_version(cls, pretrained_config: Any = None) -> Literal["V2"]:
@@ -5153,10 +5139,9 @@ class MiniMaxM3ForCausalLM(SpecDecOneEngineForCausalLM[MiniMaxM3Model, Pretraine
             else:
                 layer.next_layer_layernorm = layers[idx + 1].input_layernorm
             layer._normq_feeds_mxfp8 = idx != num_layers - 1
-        if getattr(self, "_m31_probe_mapping", None) is not None:
-            _nccl_window_probe(self._m31_probe_mapping)
-            _sp_init(self._m31_probe_mapping)
-            self._m31_probe_mapping = None
+        if self._sp_init_mapping is not None:
+            _sp_init(self._sp_init_mapping)
+            self._sp_init_mapping = None
         # TP2CTX_NORMQ consumers: every MXFP8 linear takes a published activation for its own input.
         for module in self.modules():
             if type(getattr(module, "quant_method", None)) is MXFP8LinearMethod:
@@ -5287,6 +5272,15 @@ def _pin_allreduce_heuristic(rank: int) -> bool:
     return off
 
 
+# TP2CTX_PROXY_Q128: the prefill proxy (indexer max-score) plan uses 128-row query tiles with 4 KV splits on steps whose
+# longest query span exceeds 128 rows (MSA maxscore_qo_tile: the same score table bits; the OnlyScore proxy modes are
+# native on SM107), through the family MSA backend's step metadata. Kill switch TRTLLM_M31_DISABLE_TP2CTX_PROXY_Q128=1.
+_MSA_BACKEND_CLS, _MSA_KV_CACHE_MANAGER_CLS = _msa_engine.backend_classes(
+    None if m31_disabled("TP2CTX_PROXY_Q128") else PrefillProxyRule(qo_tile=128, kv_splits=4)
+)
+
+
+@PrefillCudaGraph.supported()
 class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp2ctx(MiniMaxM3ForCausalLM):
     """MiniMax-M3.1 context (prefill) worker, sm_107, TP2 attention + EP2 experts, text only.
 
@@ -5299,25 +5293,15 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp2ctx(MiniMaxM3ForCausalLM):
     video data is refused.
     """
 
-    # The DSpark draft window ships with the context KV in disaggregated serving; the step loop is otherwise the
-    # built-in model's. TP2CTX_PROXY_Q128: the prefill proxy (indexer max-score) plan uses 128-row query tiles with 4 KV
-    # splits on steps whose longest query span exceeds 128 rows (MSA maxscore_qo_tile: the same score table bits; the
-    # OnlyScore proxy modes are native on SM107). Kill switch TRTLLM_M31_DISABLE_TP2CTX_PROXY_Q128=1. The late-compile
-    # detector arms after warmup, as on the generation targets: the server marks ready and logs any compile after it.
-    # Built for this engine: a requested hook it does not have is classified and dropped (runtime_hooks_compat).
-    runtime_hooks = runtime_hooks_compat.build(
-        dict(
-            sparse_attention=_msa_engine.sparse_attention_classes(),
-            disagg_draft_kv=True,
-            late_compile_detect=True,
-            ctx_batch_wait_skip=True,
-            gpu_timestamps=True,
-        ),
-        msa=dict(
-            prefill_proxy_qo_tile=None if m31_disabled("TP2CTX_PROXY_Q128") else 128,
-            prefill_proxy_kv_splits=None if m31_disabled("TP2CTX_PROXY_Q128") else 4,
-        ),
-        target=__name__,
+    # The step loop is the built-in model's. The late-compile detector arms after warmup, as on the generation
+    # targets: the server marks ready and logs any compile after it.
+    runtime_hooks = RuntimeHooks(
+        sparse_attention=_msa_engine.sparse_attention_classes(),
+        attention_backend_cls=_MSA_BACKEND_CLS,
+        kv_cache_manager_cls=_MSA_KV_CACHE_MANAGER_CLS,
+        late_compile_detect=True,
+        **M31_ENGINE_FEATURES,
+        **M31_CTX_WORKER,
     )
 
     def __init__(self, model_config: "ModelConfig[PretrainedConfig]"):
@@ -5335,15 +5319,13 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp2ctx(MiniMaxM3ForCausalLM):
         _idx_scorer.register(self)
         # TP2CTX_DRAFT_FC_SPLIT (opt-in): the 16384-row drafter fc split over the TP pair (bitwise).
         _enable_draft_fc_split(self, model_config.mapping)
-        # One line for the AR1 route's prerequisite: whether this worker has a torch.distributed group.
-        _dist = torch.distributed
-        _dist_on = _dist.is_available() and _dist.is_initialized()
-        logger.info(
-            f"[M3.1 tp2ctx] DIST_PROBE torch.distributed initialized={_dist_on} "
-            f"backend={_dist.get_backend() if _dist_on else None} world={_dist.get_world_size() if _dist_on else None}"
-        )
-        # The NCCL window probe runs after weight load (setup_aliases): __init__ runs on the meta device.
-        self._m31_probe_mapping = model_config.mapping
+        # _sp_init runs after weight load (setup_aliases): __init__ runs on the meta device.
+        self._sp_init_mapping = model_config.mapping
+
+    def cache_derived_state(self) -> None:
+        """The built-in model's derived state, then the features every M3.1 target turns on at load."""
+        super().cache_derived_state()
+        arm_at_load(self)
 
     def load_weights(
         self,
