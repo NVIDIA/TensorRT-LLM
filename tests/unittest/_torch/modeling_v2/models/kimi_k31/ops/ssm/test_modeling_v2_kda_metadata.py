@@ -105,7 +105,8 @@ def _assert_fields(
         if name == "has_initial_states":
             # One flag per context at the head of a buffer sized for the largest batch.
             got = got[: value.shape[0]]
-        assert (got.dtype, got.shape) == (value.dtype, value.shape), label
+        # The kernels index these vectors by pointer: contiguous storage is part of the value.
+        assert (got.dtype, got.shape, got.stride()) == (value.dtype, value.shape, (1,)), label
         assert got.tolist() == value.tolist(), label
     if expected["generation_state_indices"] is not None:
         assert metadata.generation_state_indices.data_ptr() % 16 == 0, where
