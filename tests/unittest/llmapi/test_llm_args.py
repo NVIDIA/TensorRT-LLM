@@ -5408,6 +5408,52 @@ class TestServeDefaults:
         with patch("tensorrt_llm.commands.serve.device_count", return_value=1):
             yield
 
+    def test_ray_omitted_gpus_per_node_defers_to_llm_args(self, monkeypatch):
+        monkeypatch.setenv("RAY_LOCAL_WORLD_SIZE", "4")
+
+        llm_args, _ = get_llm_args(model=llama_model_path,
+                                   backend="pytorch",
+                                   tensor_parallel_size=8)
+
+        assert "gpus_per_node" not in llm_args
+
+    def test_ray_explicit_gpus_per_node_is_forwarded(self, monkeypatch):
+        monkeypatch.setenv("RAY_LOCAL_WORLD_SIZE", "4")
+
+        llm_args, _ = get_llm_args(model=llama_model_path,
+                                   backend="pytorch",
+                                   tensor_parallel_size=8,
+                                   gpus_per_node=4)
+
+        assert llm_args["gpus_per_node"] == 4
+
+    def test_serve_yaml_ray_gpus_per_node_reaches_mapping(
+            self, tmp_path: Path, monkeypatch):
+        monkeypatch.setenv("RAY_LOCAL_WORLD_SIZE", "4")
+        config_path = tmp_path / "config.yaml"
+        config_path.write_text("tensor_parallel_size: 8\ngpus_per_node: 4\n",
+                               encoding="utf-8")
+
+        with (
+            (patch("tensorrt_llm.commands.serve.get_is_diffusion_only_model",
+                   return_value=False)),
+            (patch("tensorrt_llm.commands.serve.launch_server")) as
+                mock_launch_server,
+        ):
+            serve_main(
+                args=[str(llama_model_path), "--config",
+                      str(config_path)],
+                standalone_mode=False,
+            )
+
+        llm_args = mock_launch_server.call_args.kwargs["llm_args"]
+        assert llm_args["gpus_per_node"] == 4
+
+        mapping = TorchLlmArgs(**llm_args).parallel_config.to_mapping()
+        assert mapping.gpus_per_node == 4
+        assert mapping.is_multi_node()
+        assert mapping.get_node_rank(4) == 1
+
     def test_serve_get_llm_args_preserves_model_defaults(self):
         # No explicit CLI flags: only required params and serve-side defaults
         # reach the constructor; everything else is left for YAML / model
@@ -7882,3 +7928,33 @@ class TestDwdpLaunch:
         assert message.startswith("Dense DWDP (dwdp_config.enable_dense) ")
         assert message.endswith("Change the launch configuration or set "
                                 "dwdp_config.enable_dense=False.")
+
+
+@pytest.mark.cpu_only
+def test_explicit_gpus_per_node_wins_over_ray_local_world_size(
+        tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("RAY_LOCAL_WORLD_SIZE", "4")
+    args = TorchLlmArgs(model=tmp_path,
+                        skip_tokenizer_init=True,
+                        orchestrator_type="ray",
+                        tensor_parallel_size=8,
+                        gpus_per_node=4)
+
+    mapping = args.parallel_config.to_mapping()
+
+    assert args.gpus_per_node == 4
+    assert mapping.gpus_per_node == 4
+    assert mapping.is_multi_node()
+    assert mapping.get_node_rank(4) == 1
+
+
+@pytest.mark.cpu_only
+def test_ray_local_world_size_still_fills_in_unset_gpus_per_node(
+        tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("RAY_LOCAL_WORLD_SIZE", "4")
+    args = TorchLlmArgs(model=tmp_path,
+                        skip_tokenizer_init=True,
+                        orchestrator_type="ray",
+                        tensor_parallel_size=8)
+
+    assert args.gpus_per_node == 8
