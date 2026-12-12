@@ -810,8 +810,8 @@ def test_config_validation(
 
 
 _DECO_FIELD_CASES = [
-    ({"basis": "shared"}, False),
-    ({"basis": "separate"}, False),
+    ({"basis": "shared"}, True),
+    ({"basis": "separate"}, True),
     ({"visual_weight": 0.7}, False),
     ({"min_sample_rows": None}, False),
     ({"v_dtype": None}, False),
@@ -824,6 +824,13 @@ _DECO_FIELD_CASES = [
     ({"q_channels": 16, "k_channels": 112}, True),
     ({"q_channels": 40}, False),
     ({"q_channels": None, "k_channels": 64}, True),
+    ({"qk_dtype": "mxfp8"}, True),
+    ({"qk_dtype": "mxfp8", "q_channels": 16, "k_channels": 16}, True),
+    ({"qk_dtype": "mxfp8", "q_channels": 32, "k_channels": 32}, True),
+    ({"basis": "separate", "qk_smoothing": True}, True),
+    ({"basis": "unknown"}, False),
+    ({"qk_smoothing": "yes"}, False),
+    ({"qk_dtype": "mxfp8", "v_dtype": "nvfp4"}, False),
 ]
 
 
@@ -1465,6 +1472,18 @@ _WARMUP_PLACEMENT = {"start_step": 0, "interval_steps": 4000}
             {"mode": "per_layer_dynamic", "num_slots": 320, "warmup_placement": _WARMUP_PLACEMENT},
             False,
         ),
+        ({"mode": "adaptive", "num_slots": 512}, True),
+        ({"mode": "adaptive"}, False),
+        ({"mode": "adaptive", "num_slots": 512, "auxiliary_sms": 4}, False),
+        ({"mode": "adaptive", "num_slots": 0}, False),
+        # The calibration's settings are internal, not fields.
+        ({"mode": "adaptive", "num_slots": 512, "calibration_designs": 128}, False),
+        # The switches as yaml.safe_load reads them unquoted: ``balance: on``/``off`` -> True/False,
+        # ``time_model: off`` -> False; ``time_model: on`` (True) names no time model.
+        ({"mode": "adaptive", "num_slots": 512, "balance": True}, True),
+        ({"mode": "adaptive", "num_slots": 512, "balance": False}, True),
+        ({"mode": "adaptive", "num_slots": 512, "time_model": False}, True),
+        ({"mode": "adaptive", "num_slots": 512, "time_model": True}, False),
     ],
 )
 def test_load_balancer_schema_matches_runtime(
@@ -1472,14 +1491,50 @@ def test_load_balancer_schema_matches_runtime(
 ) -> None:
     from tensorrt_llm.llmapi.llm_args import MoeConfig
 
-    config = {"moe_config": {"load_balancer": load_balancer}}
-    errors = list(Draft202012Validator(schemas[generator.SERVE_SCHEMA]).iter_errors(config))
-    assert (not errors) == valid, [error.message for error in errors]
+    moe = {"moe_config": {"load_balancer": load_balancer}}
+    # The serving schema, and the disaggregated one, whose server sections take the same options.
+    for schema, config in (
+        (generator.SERVE_SCHEMA, moe),
+        (generator.DISAGG_SCHEMA, {"generation_servers": moe}),
+    ):
+        errors = list(Draft202012Validator(schemas[schema]).iter_errors(config))
+        assert (not errors) == valid, (schema, [error.message for error in errors])
     if valid:
         MoeConfig(load_balancer=load_balancer)
     else:
         with pytest.raises(ValueError):
             MoeConfig(load_balancer=load_balancer)
+
+
+@pytest.mark.parametrize(
+    ("moe_config", "valid"),
+    [
+        (
+            {"backend": "MEGAMOE_CUTEDSL", "load_balancer": {"mode": "adaptive", "num_slots": 512}},
+            True,
+        ),
+        ({"backend": "AUTO", "load_balancer": {"mode": "adaptive", "num_slots": 512}}, True),
+        ({"load_balancer": {"mode": "adaptive", "num_slots": 512}}, True),
+        ({"backend": "CUTLASS", "load_balancer": {"mode": "adaptive", "num_slots": 512}}, False),
+        ({"backend": "TRTLLM", "load_balancer": {"mode": "adaptive", "num_slots": 512}}, False),
+        ({"backend": "CUTLASS"}, True),
+    ],
+)
+def test_adaptive_load_balancer_backend_schema_matches_runtime(
+    schemas: dict[str, dict], moe_config: dict, valid: bool
+) -> None:
+    """An inline adaptive balancer needs MEGAMOE_CUTEDSL, or AUTO, which selects it."""
+    from tensorrt_llm.llmapi.llm_args import MoeConfig
+
+    for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
+        validator = Draft202012Validator(schemas[filename])
+        errors = list(validator.iter_errors({"moe_config": moe_config}))
+        assert (not errors) == valid, (filename, [error.message for error in errors])
+    if valid:
+        MoeConfig(**moe_config)
+    else:
+        with pytest.raises(ValueError, match="MEGAMOE_CUTEDSL"):
+            MoeConfig(**moe_config)
 
 
 @pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
@@ -1807,6 +1862,52 @@ _GIB = 1 << 30
         (
             "scheduler_config",
             {"waiting_queue_policy": "fcfs", "waiting_queue_max_wait_s": 60},
+            False,
+        ),
+        ("scheduler_config", {"context_chunk_cap": None}, True),
+        (
+            "scheduler_config",
+            {"context_chunk_cap": {"max_tokens_per_request": 16384}},
+            True,
+        ),
+        (
+            "scheduler_config",
+            {
+                "context_chunk_cap": {
+                    "max_tokens_per_request": 16384,
+                    "min_waiting_requests": 0,
+                }
+            },
+            True,
+        ),
+        (
+            "scheduler_config",
+            {"context_chunk_cap": {"max_tokens_per_request": 0}},
+            False,
+        ),
+        (
+            "scheduler_config",
+            {
+                "context_chunk_cap": {
+                    "max_tokens_per_request": 16384,
+                    "min_waiting_requests": -1,
+                }
+            },
+            False,
+        ),
+        (
+            "scheduler_config",
+            {"context_chunk_cap": {"min_waiting_requests": 12}},
+            False,
+        ),
+        (
+            "scheduler_config",
+            {
+                "context_chunk_cap": {
+                    "max_tokens_per_request": 16384,
+                    "unknown_field": 1,
+                }
+            },
             False,
         ),
     ],

@@ -1,0 +1,485 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""CPU tests of the MegaMoE CuteDSL backend's methods for adaptive EPLB."""
+
+from types import SimpleNamespace
+
+import pynvml
+import pytest
+import torch
+
+from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.policy import TimeModel
+from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.transport import LayerBlockLayout, SlotPlane
+from tensorrt_llm._torch.moe.fused_moe.mega_moe import mega_moe_cute_dsl as mm
+from tensorrt_llm._torch.moe.kernels.megamoe_scheduler.sami.geometry import BundleLayout
+
+pytestmark = pytest.mark.cpu_only
+
+IMPL = mm.TrtllmCutedslMegaMoeNvfp4Impl
+
+
+def test_clock_uses_the_visible_devices_uuid(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda i: SimpleNamespace(uuid="GPU-B")
+    )
+    monkeypatch.setattr(pynvml, "nvmlInit", lambda: None)
+    monkeypatch.setattr(pynvml, "nvmlShutdown", lambda: None)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetHandleByUUID", {"GPU-B": 1}.__getitem__)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetMaxClockInfo", lambda h, clock: [1200, 2400][h])
+    assert IMPL.max_sm_clock_mhz() == 2400
+
+
+def test_slot_weight_planes_are_the_quant_methods_live_planes():
+    bundle = BundleLayout.create(hidden=512, intermediate=256)
+    slots = 4
+    params = {}
+    for plane in bundle.planes:
+        shape, stride, dtype_name, _, _ = plane.storage_metadata(slots)
+        params[plane.name] = torch.empty_strided(shape, stride, dtype=getattr(torch, dtype_name))
+    backend = SimpleNamespace(
+        quant_method=SimpleNamespace(live_weight_plane_spec=lambda module: bundle),
+        compute_slot_count=slots,
+        layer_idx=3,
+        get_parameter=params.__getitem__,
+    )
+    declared = IMPL.slot_weight_planes(backend)
+    assert [name for name, _ in declared] == [plane.name for plane in bundle.planes]
+    planes = []
+    for name, alignment in declared:
+        param = params[name]
+        shape, stride = tuple(param.shape), tuple(param.stride())
+        planes.append(SlotPlane(name, shape, stride, param.dtype, alignment))
+    assert [plane.slot_bytes for plane in planes] == [plane.nbytes for plane in bundle.planes]
+    layout = LayerBlockLayout(planes, slots)
+    assert all(layout.offsets[plane.name] % plane.alignment == 0 for plane in planes)
+    first = bundle.planes[0].name
+    shape, stride, dtype_name, _, _ = bundle.planes[0].storage_metadata(slots)
+    assert dtype_name == "uint8"
+    # The wrong shape, then the right shape and stride as int8.
+    for param in (
+        torch.empty(1, dtype=torch.uint8),
+        torch.empty_strided(shape, stride, dtype=torch.int8),
+    ):
+        params[first] = param
+        with pytest.raises(ValueError, match=f"plane {first!r}"):
+            IMPL.slot_weight_planes(backend)
+
+
+def test_weights_stop_being_movable_once_the_kernel_holds_views():
+    backend = SimpleNamespace(_cute_weight_cache={}, layer_idx=5)
+    IMPL.check_weights_movable(backend)
+    backend._cute_weight_cache["views"] = object()
+    with pytest.raises(RuntimeError, match="MoE layer 5 has launched its kernel"):
+        IMPL.check_weights_movable(backend)
+
+
+def test_decode_time_model_streams_the_expert_bytes_and_prices_the_row_flops():
+    bandwidth, peak = 8.0e12, 15.0e15  # any rates: a calibration gives them
+    hidden, expand, inner = 7168, 6144, 3072
+    backend = SimpleNamespace(
+        hidden_size=hidden,
+        expand_intermediate_size_per_partition=expand,
+        intermediate_size_per_partition=inner,
+    )
+    model = TimeModel(**IMPL.decode_time_model(backend, 37158924, (bandwidth, peak), tile_rows=256))
+    # A slot with rows streams its expert once; a row costs its FC1 and FC2 FLOPs at the peak.
+    assert model.per_active_slot_us == pytest.approx(37158924 / bandwidth * 1e6)
+    row_us = 2 * hidden * (expand + inner) / peak * 1e6
+    assert model.per_row_us == pytest.approx(row_us)
+    # A tile is 256 rows; every extra tile of the busiest slot costs half a tile more.
+    assert model.tile_rows == 256 and model.per_extra_tile_us == pytest.approx(256 * row_us)
+    assert model.hot_slot_extra_tile_us == pytest.approx(128 * row_us)
+    assert model.scale == 1.0  # the calibration's, per bucket
+
+
+def test_a_calibration_prices_any_gpu_and_its_identity_resolves_tactics_without_a_launch(
+    monkeypatch,
+):
+    def ladder(tokens):  # as the backend's: the smallest bucket that holds them, none past the top
+        if tokens > 4096:
+            raise RuntimeError("exceeds the top adaptive bucket")
+        return next(bucket for bucket in (256, 1024, 4096) if bucket >= tokens)
+
+    backend = SimpleNamespace(
+        hidden_size=64,
+        expand_intermediate_size_per_partition=64,
+        intermediate_size_per_partition=32,
+        _select_launch_max_tokens=ladder,
+        _maxt_buckets=[256, 1024, 4096],
+        _use_in_kernel_fc2_reduce=lambda max_tokens: False,
+        apply_topk_in_fc1=False,
+        combine_format="16e2m1xbf16",
+        tactic_autotune=False,
+        routing_method=SimpleNamespace(experts_per_token=6),
+        ep_size=4,
+        compute_slot_count=8,
+        num_experts=6,
+        _shared_expert=None,
+    )
+    backend._decode_tactic = lambda tokens: IMPL._decode_tactic(backend, tokens)
+    monkeypatch.setattr(mm, "get_sm_version", lambda: 103)
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    # A quantized (NVFP4) combine resolves to the quantized-combine tactic, and from the bulk
+    # threshold's tokens per rank on to the bulk-store tactic, as the launch does: by the tokens,
+    # not by the bucket, which holds both sides of the threshold.
+    small = repr(op._unpack_tactic(op._MEGAMOE_QUANTIZED_COMBINE_TACTIC))
+    bulk = repr(op._unpack_tactic(op._MEGAMOE_NVFP4_COMBINE_BULK_TACTIC))
+    threshold = op._MEGAMOE_NVFP4_COMBINE_BULK_MIN_TOKENS
+    assert 1024 < threshold <= 4096
+    tokens = [32, 1024, threshold - 1, threshold]
+    identity = IMPL.decode_calibration_identity(backend, tokens)
+    assert identity["tactics"] == dict(zip(map(str, tokens), (small, small, small, bulk)))
+    assert (identity["num_experts"], identity["expand_intermediate_size"]) == (6, 64)  # geometry
+    assert identity["top_k"] == 6
+    assert identity["launch_buckets"] == dict(zip(map(str, tokens), (256, 1024, 4096, 4096)))
+    assert identity["launch_ladder"] == [256, 1024, 4096]  # the kernel of a launch of any size
+    # The fused FP8 shared expert is another kernel: another identity, so another cache file.
+    backend._shared_expert = dict(intermediate_size=128, gate_up_clamp=None)
+    fused = IMPL.decode_calibration_identity(backend, tokens)
+    assert fused == dict(identity, shared_expert=[128, None]) and identity["shared_expert"] is None
+    backend._shared_expert = None
+    # No launch takes more tokens than the top bucket: such a bucket has no tactic.
+    assert list(IMPL.decode_calibration_identity(backend, [32, 8192])["tactics"]) == ["32"]
+    # Autotuned, a bucket takes the tactic its last launch ran (the autotuner's choice), tile and
+    # all; before any launch it has none.
+    backend.tactic_autotune = True
+    identity = IMPL.decode_calibration_identity(backend, [32])
+    assert (identity["tactics"], identity["tile_rows"]) == ({"32": "autotune"}, {"32": None})
+    key = op.megamoe_launch_key(4, 6, 8, 64, 32, 256, "16e2m1xbf16")
+    tuned = op._unpack_tactic(op._MEGAMOE_NVFP4_COMBINE_BULK_TACTIC)
+    monkeypatch.setitem(op._MEGAMOE_LAUNCHED_TACTICS, key, tuned)
+    identity = IMPL.decode_calibration_identity(backend, [32])
+    assert (identity["tactics"], identity["tile_rows"]) == (
+        {"32": bulk},
+        {"32": tuned[0][1] * tuned[1][1]},
+    )
+    # The SM107 plain-TMA SF transport (MEGAMOE_GENPHASE_SF_PLAIN_TRANSPORT=1) is another kernel of
+    # the EP32 buckets whose SF plane reaches 4 MiB (hidden 7168: 448 B a row, so 1024 and 4096, not
+    # 256): the identity names them, and only then, so EP16 and runs without it keep their fit.
+    monkeypatch.setattr(mm, "get_sm_version", lambda: 107)
+    monkeypatch.delenv(op._SM107_GENPHASE_SF_PLAIN_ENV_VAR, raising=False)
+    backend.hidden_size, backend.ep_size, backend._decode_tactic = 7168, 32, lambda tokens: None
+    tagged = IMPL.decode_calibration_identity(backend, tokens)
+    assert "sf_plain_transport" not in tagged
+    monkeypatch.setenv(op._SM107_GENPHASE_SF_PLAIN_ENV_VAR, "1")
+    plain = IMPL.decode_calibration_identity(backend, tokens)
+    assert plain == dict(tagged, sf_plain_transport=[1024, 4096])
+    backend.ep_size = 16
+    assert IMPL.decode_calibration_identity(backend, tokens) == tagged
+
+
+@pytest.mark.parametrize(
+    "tactic_name, bucket, rows",
+    [
+        # SM107 generation-phase defaults: an N128 MMA tile on a (4, 1) cluster takes 128 token rows,
+        # not the 256 weight rows of its M.
+        ("_SM107_GENPHASE_TACTICS", 128, 128),
+        ("_SM107_GENPHASE_TACTICS", 512, 128),
+        ("_SM107_GENPHASE_TACTICS", 1024, 256),
+    ],
+)
+def test_the_token_tile_is_the_mma_n_times_the_cluster_n(tactic_name, bucket, rows):
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    tactic = op._unpack_tactic(getattr(op, tactic_name)[bucket])
+    assert op.megamoe_token_tile_rows(tactic) == rows == tactic[0][1] * tactic[1][1]
+
+
+def test_kimi_k31_buckets_take_their_tuned_token_tiles():
+    """Kimi K3.1 EP16 (the replica-slot geometry resolves to the home tactic): bucket 512 runs the N256
+    tactic (256 token rows), bucket 128 the generation-phase N128 default (128 token rows)."""
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    for bucket, rows in ((512, 256), (128, 128)):
+        key = op._sm107_kimi_k3_problem_key(16, bucket, 60)
+        tactic = op._sm107_genphase_shape_tactic(key) or op._SM107_GENPHASE_TACTICS[bucket]
+        assert op.megamoe_token_tile_rows(op._unpack_tactic(tactic)) == rows
+
+
+def test_an_adaptive_route_launch_builds_its_dsl_scalars_once():
+    """An adaptive route launch's DSL scalars are made once per value, not per launch: a layer
+    launches with the same device addresses and few row counts."""
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    first = op._adaptive_route_scalar(float, 1 << 40)  # float() makes a new object on every call
+    assert op._adaptive_route_scalar(float, 1 << 40) is first and first == float(1 << 40)
+    assert op._adaptive_route_scalar(float, 8) == 8.0
+
+
+def test_an_adaptive_route_launch_checks_its_buffers_and_keeps_only_their_addresses():
+    """The op checks the route's buffers before the router reads them by address (a table of
+    ``2 E + 2 S`` entries, S with the helper slots; E statistics; one word each), and the runner
+    keeps their addresses: a cached runner holds no balancer storage after its last launch."""
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    experts, slots, cpu = 4, 6, torch.device("cpu")
+
+    def buffers(**change):
+        tensors = dict(
+            tables=torch.zeros(2 * experts + 2 * slots, dtype=torch.int32),
+            stats=torch.zeros(experts),
+            forwards=torch.zeros(1, dtype=torch.int64),
+            stats_enabled=torch.zeros(1, dtype=torch.int32),
+            live_word=torch.zeros(1, dtype=torch.int32),
+        )
+        tensors.update(change)
+        return tuple(tensors[name] for name in op._ADAPTIVE_ROUTE_BUFFERS)
+
+    good = buffers()
+    addresses = op._adaptive_route_addresses(good, experts, slots, cpu)
+    assert addresses == tuple(t.data_ptr() for t in good)
+    assert all(type(address) is int for address in addresses)
+    for name, tensor in (
+        ("tables", torch.zeros(2 * experts + 2 * (slots - 1), dtype=torch.int32)),
+        ("stats", torch.zeros(experts, dtype=torch.float64)),
+        ("forwards", torch.zeros(2, dtype=torch.int64)),
+        ("tables", torch.zeros(4 * experts + 4 * slots, dtype=torch.int32)[::2]),  # strided
+        ("stats_enabled", torch.zeros(1, dtype=torch.int64)),
+        ("live_word", torch.zeros(1, dtype=torch.int32, device="meta")),
+    ):
+        with pytest.raises(ValueError, match=f"adaptive_route_{name} must be"):
+            op._adaptive_route_addresses(buffers(**{name: tensor}), experts, slots, cpu)
+    with pytest.raises(ValueError, match="every adaptive_route_"):
+        op._adaptive_route_addresses(buffers(stats=None), experts, slots, cpu)
+
+
+def test_the_launches_note_their_tactics_only_while_the_backend_asks(monkeypatch):
+    """The balancer has the backend note the launches' tactics while a calibration waits for them:
+    a fresh record from the start, kept for the reader after the stop. Off, a launch notes nothing."""
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    monkeypatch.setattr(op, "_MEGAMOE_LAUNCHED_TACTICS", {"stale": (1,)})
+    monkeypatch.setattr(op, "_MEGAMOE_RECORDING_LAUNCHES", False)
+    IMPL.record_decode_launches(SimpleNamespace(), True)
+    assert op._MEGAMOE_RECORDING_LAUNCHES and op._MEGAMOE_LAUNCHED_TACTICS == {}
+    op._MEGAMOE_LAUNCHED_TACTICS["key"] = (2,)
+    IMPL.record_decode_launches(SimpleNamespace(), False)
+    assert not op._MEGAMOE_RECORDING_LAUNCHES and op._MEGAMOE_LAUNCHED_TACTICS == {"key": (2,)}
+
+
+def test_only_a_bucket_whose_kernel_has_the_adaptive_route_maps_routes_in_its_router(monkeypatch):
+    """A bucket whose kernel has no adaptive route in its dispatch router (an SM107 generic
+    bucket on the dedup combine, for one): its adaptive layers route through the adaptive EPLB
+    route op, with a log line naming the bucket."""
+    logged = []
+    monkeypatch.setattr(mm, "IS_CUTLASS_DSL_AVAILABLE", True)
+    monkeypatch.setattr(mm, "get_sm_version", lambda: 107)
+    monkeypatch.setattr(mm.logger, "info_once", lambda *msg, key: logged.append((msg, key)))
+    backend = SimpleNamespace(
+        _genphase_direct_input_buckets=set(),
+        _padding_drop_buckets=set(),
+        _adaptive_router_buckets=set(),
+        layer_load_balancer=SimpleNamespace(router_route=object()),
+        _slot_of_expert=None,
+        _route_quant_fuses=lambda: True,
+        _router_launch_max_tokens=lambda num_tokens: 2048,
+    )
+    for bucket, has_route in ((2048, False), (4096, True)):
+        properties = SimpleNamespace(
+            supports_direct_inputs=False, masks_invalid_routes=True, routes_adaptive=has_route
+        )
+        IMPL._record_bucket_kernel(backend, bucket, properties)
+    assert backend._adaptive_router_buckets == {4096}
+    assert backend._padding_drop_buckets == {2048, 4096}
+    assert [key for _, key in logged] == [("megamoe_no_adaptive_router", 2048)]
+    assert "SM107 kernel of bucket 2048 has no adaptive route" in logged[0][0][0]
+    assert not IMPL.routes_adaptive_in_router(backend, 8)
+    backend._router_launch_max_tokens = lambda num_tokens: 4096
+    assert IMPL.routes_adaptive_in_router(backend, 8)
+
+
+def test_a_route_without_a_staging_gets_the_live_row_word_of_the_next_launch(monkeypatch):
+    """With no staging to route into (``MEGAMOE_TACTIC_AUTOTUNE=1``, say), the balancer's route op
+    still gets the forward's live-row word where the next launch's bucket drops the rows of padding
+    requests, so its statistics count the rows the kernel computes."""
+    word = torch.tensor([(8 << 16) | 5], dtype=torch.int32)  # 5 of 8 requests live
+    monkeypatch.setattr(mm.live_rows, "current_word", lambda device: word)
+    backend = SimpleNamespace(
+        _maxt_buckets=[16, 64],
+        tactic_autotune=False,
+        _active_launch_max_tokens=8,
+        _padding_drop_buckets={16},
+    )
+    backend._select_launch_max_tokens = IMPL._select_launch_max_tokens.__get__(backend)
+    cpu = torch.device("cpu")
+    assert IMPL.route_live_row_word(backend, 8, cpu) is word
+    # Rows past the bucket, or a bucket whose kernel computes every row: every row counts.
+    assert IMPL.route_live_row_word(backend, 17, cpu) is None
+    backend._padding_drop_buckets = {64}
+    assert IMPL.route_live_row_word(backend, 8, cpu) is None
+
+
+def test_home_slots_launch_the_kernel_and_weights_of_a_layer_without_a_balancer():
+    """A layer whose balancer is off launches as without one: the kernel of the experts per rank,
+    its bucket properties, and leading views (no copy) of the weight tensors, whose leading axis
+    is the slot: the home slots."""
+    backend = SimpleNamespace(
+        num_experts=8,
+        ep_size=2,
+        expert_size_per_partition=6,
+        layer_load_balancer=None,
+        _home_slots=IMPL._home_slots,  # the class default a subclass without __init__ reads
+        _maxt_buckets=[256, 1024],
+        _genphase_direct_input_buckets={256},
+        _padding_drop_buckets={256},
+        _adaptive_router_buckets={256},
+    )
+    slot_count = lambda: IMPL.compute_slot_count.fget(backend)  # noqa: E731
+    assert slot_count() == 6
+    asked = []
+
+    def properties(max_T, world_size, slots=None):
+        asked.append((max_T, world_size, slots))
+        big = max_T > 256
+        return SimpleNamespace(
+            supports_direct_inputs=big, masks_invalid_routes=big, routes_adaptive=False
+        )
+
+    backend._kernel_properties = properties
+    backend._record_bucket_kernel = lambda max_T, p: IMPL._record_bucket_kernel(backend, max_T, p)
+    IMPL.serve_home_slots(backend)
+    assert slot_count() == 4 and asked == [(256, 2, 4), (1024, 2, 4)]
+    assert backend._genphase_direct_input_buckets == backend._padding_drop_buckets == {1024}
+    assert not backend._adaptive_router_buckets
+    names = ("mega_fc1_weight", "mega_fc1_weight_sf", "mega_fc2_weight", "mega_fc2_weight_sf")
+    names += ("fc31_alpha", "fc2_alpha", "fc1_norm_const")
+    for name in names:
+        setattr(backend, name, torch.arange(6 * 3).view(6, 3))
+    view = IMPL._build_weight_view(backend)
+    assert len(vars(view)) == len(names)  # zip below stops at the shorter: every view is there
+    for name, tensor in zip(names, vars(view).values()):
+        full = getattr(backend, name)
+        assert tensor.shape[0] == 4 and tensor.data_ptr() == full.data_ptr()
+        assert torch.equal(tensor, full[:4])
+
+
+# trtllm's SM107 EP8 DeepSeek-V4-Pro figures (BF16 combine, 4,096-token bucket): the 48 home slots'
+# default tactic combines with dedup and needs more shared workspace than the 50-slot one.
+_SHARED_BYTES_4096 = {48: 472_171_392, 50: 354_732_928}
+
+
+def _sizing_backend(monkeypatch, home_only: bool):
+    """A 384-expert layer over 8 ranks with 50 weight slots a rank, whose adaptive balancer serves
+    the 48 home slots alone when ``home_only``; providers record what they were asked for."""
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    provider = lambda **kwargs: SimpleNamespace(**kwargs)  # noqa: E731
+    monkeypatch.setattr(op, "get_megamoe_symm_provider", provider, raising=False)
+
+    def properties(max_T, world_size, slots=None):
+        per_rank = 50 if slots is None else slots
+        return SimpleNamespace(
+            shared_workspace_bytes=_SHARED_BYTES_4096[per_rank] * max_T // 4096,
+            supports_direct_inputs=False,
+            masks_invalid_routes=False,
+            routes_adaptive=True,
+        )
+
+    backend = SimpleNamespace(
+        _ep_pg=object(),
+        routing_method=SimpleNamespace(experts_per_token=6),
+        _maxt_buckets=[1024, 4096],
+        num_experts=384,
+        ep_size=8,
+        ep_rank=1,
+        compute_slot_count=50,
+        expert_size_per_partition=50,
+        hidden_size=7168,
+        dtype=torch.bfloat16,
+        combine_format="bf16",
+        _ugpu_weight_layout="none",
+        layer_load_balancer=SimpleNamespace(home_slots_only=home_only, router_route=object()),
+        tactic_autotune=True,
+        _symm_providers={},
+        _launch_buffers={},
+        _home_slots=None,
+        _genphase_direct_input_buckets=set(),
+        _padding_drop_buckets=set(),
+        _adaptive_router_buckets=set(),
+    )
+    backend._kernel_properties = properties
+    backend._record_bucket_kernel = lambda max_T, p: IMPL._record_bucket_kernel(backend, max_T, p)
+    return backend
+
+
+def test_balance_off_sizes_the_workspaces_for_the_home_kernel(monkeypatch):
+    """Under balance off the layer launches only the kernel of its 48 home slots, with all 50
+    weight slots allocated: its providers and the tuning scratch hold that kernel's shared
+    workspace, so the home kernel's workspace guard passes at its first launch."""
+    backend = _sizing_backend(monkeypatch, home_only=True)
+    IMPL._alloc_symm_provider(backend)
+    held = {T: p.shared_workspace_bytes for T, p in backend._symm_providers.items()}
+    assert held == {1024: _SHARED_BYTES_4096[48] // 4, 4096: _SHARED_BYTES_4096[48]}
+    assert backend._profiling_scratch_kwargs["shared_workspace_bytes"] == _SHARED_BYTES_4096[48]
+    IMPL.serve_home_slots(backend)
+    assert backend._home_slots == 48
+
+
+def test_balancing_keeps_the_workspaces_of_every_slot_and_refuses_a_home_kernel_they_cannot_hold(
+    monkeypatch,
+):
+    """A balancing layer launches the kernel of every slot only: its providers stay that size (no
+    memory for a kernel it does not launch). Serving the home slots on them would overrun the
+    shared workspace, so serve_home_slots refuses before any launch and the layer is unchanged."""
+    backend = _sizing_backend(monkeypatch, home_only=False)
+    IMPL._alloc_symm_provider(backend)
+    held = {T: p.shared_workspace_bytes for T, p in backend._symm_providers.items()}
+    assert held == {1024: _SHARED_BYTES_4096[50] // 4, 4096: _SHARED_BYTES_4096[50]}
+    with pytest.raises(RuntimeError, match="48 home slots per rank needs more shared workspace"):
+        IMPL.serve_home_slots(backend)
+    assert backend._home_slots is None and backend._adaptive_router_buckets == {1024, 4096}
+
+
+def test_an_sm107_generation_phase_bucket_takes_the_adaptive_route_in_its_kernel(monkeypatch):
+    """An SM107 generation-phase bucket reads its inputs where the fused route+quant leaves them and
+    its kernel maps and counts the expert ids itself: its adaptive layers skip the route op too. A
+    staged bucket the fused launch cannot write still routes through it."""
+    monkeypatch.setattr(mm, "IS_CUTLASS_DSL_AVAILABLE", True)
+    backend = SimpleNamespace(
+        _active_launch_max_tokens=128,
+        tactic_autotune=False,
+        _select_launch_max_tokens=lambda hint: hint,
+        _genphase_direct_input_buckets={128},
+        _adaptive_router_buckets=set(),
+        _padding_drop_buckets=set(),
+        _slot_of_expert=None,
+        _replicated=False,
+        # The SM103 route+quant on (sm103_lowm_route_quant): the adaptive route stays the same.
+        _sm103_lowm_route_quant=True,
+        _route_quant_fuses=lambda: True,
+        _route_quant_bucket=lambda *args: None,
+        _shared_activation_target=lambda num_tokens: None,
+        _adaptive_route_launch=None,
+        routing_method=SimpleNamespace(
+            top_k=6, e_score_correction_bias=None, routed_scaling_factor=2.5
+        ),
+        fc31_input_scale=None,
+    )
+    for name in ("_router_launch_max_tokens", "routes_adaptive_in_router"):
+        setattr(backend, name, getattr(IMPL, name).__get__(backend))
+    assert backend._router_launch_max_tokens(64) == 128
+    assert backend._router_launch_max_tokens(256) is None
+    assert not backend.routes_adaptive_in_router(64)  # the bucket's kernel has no adaptive route
+    backend._adaptive_router_buckets.add(128)
+    assert backend.routes_adaptive_in_router(64) and not backend.routes_adaptive_in_router(0)
+
+    def route_quant(*args, staged=None, slot_of_expert=None, **kwargs):
+        # Expert ids, left where the kernel reads them.
+        assert staged is None and slot_of_expert is None
+        assert kwargs["native_sm103"] is True
+        ids = torch.zeros((args[2].shape[0], 6), dtype=torch.int32)
+        return ids, torch.zeros(ids.shape), args[2], args[2], None
+
+    monkeypatch.setattr(mm, "dsv4_route_nvfp4_quant", route_quant, raising=False)
+    x, logits = torch.zeros((64, 8)), torch.zeros((64, 384))
+    route = ("table", "rows", "fw", "on", True)
+    result = IMPL.try_fused_route_quant(backend, x, logits, adaptive_route=route)
+    assert result is not None and result.routes_mapped
+    assert backend._adaptive_route_launch == ("table", "rows", "fw", "on", 64, True)
+    # A staged bucket the fused launch cannot write (no hint yet, say) keeps the route op.
+    backend._genphase_direct_input_buckets = set()
+    backend._adaptive_route_launch = None
+    assert IMPL.try_fused_route_quant(backend, x, logits, adaptive_route=route) is None
+    assert backend._adaptive_route_launch is None
