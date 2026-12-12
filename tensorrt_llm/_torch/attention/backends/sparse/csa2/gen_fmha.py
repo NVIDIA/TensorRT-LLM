@@ -64,7 +64,8 @@ def gen_sparse_attention(
     tokens = q8.shape[0]
     base, _ = staging_bank(metadata)
     # BMM1's second entry is Q dequant x KV dequant x softmax scale x log2(e); BMM2 is the KV dequant.
-    # With PDL the core's setup overlaps the staging, which releases its dependent at entry.
+    # With PDL the core waits for staging before reading its outputs. Large native StageCD grids
+    # release this dependent after the staging work of each CTA.
     sparse_mla_attention_gb300(
         q8,
         base,

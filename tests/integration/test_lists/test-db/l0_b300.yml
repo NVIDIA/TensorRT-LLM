@@ -47,6 +47,7 @@ l0_b300:
   - unittest/_torch/attention/sparse/dsa/test_cute_dsl_fp8_paged_mqa_logits.py
   - unittest/_torch/attention/sparse/dsa/test_cute_dsl_fp4_paged_mqa_logits.py
   - unittest/_torch/attention/sparse/csa2/test_fused_decode.py::test_ratio2_group_large_decode_on_gen_fmha
+  - unittest/_torch/attention/sparse/csa2/test_block_select.py
   - unittest/_torch/modeling/test_qsa_runtime_wiring.py
   - unittest/_torch/modeling/test_qwen4_exp_support.py
   - unittest/_torch/modeling/test_kimi_k3_mla.py -k "nvfp4 or layerwise"

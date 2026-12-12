@@ -1086,6 +1086,7 @@ struct StageDequantArgs
     int32_t qFixupChunks;
     float softmaxScale;
     uint8_t main32BAligned;
+    bool lateTrigger;
 };
 
 template <bool kReuse, bool kStEf, bool kEarlyTrigger, bool kPdlWait>
@@ -1104,7 +1105,7 @@ __global__ __launch_bounds__(128, 8) void stageDequantSm103Kernel(StageDequantAr
     pdlWait(kPdlWait);
     if constexpr (kEarlyTrigger)
     {
-        pdlLaunchDependents(true);
+        pdlLaunchDependents(!a.lateTrigger);
     }
 
     float const quant = __ldg(a.quantScale);
@@ -1424,6 +1425,12 @@ __global__ __launch_bounds__(128, 8) void stageDequantSm103Kernel(StageDequantAr
         }
         __syncthreads();
     }
+    if constexpr (kEarlyTrigger)
+    {
+        // Large staging grids can span several waves. Admit the dependent FMHA
+        // after this CTA's staging work so its wait does not occupy staging SMs.
+        pdlLaunchDependents(a.lateTrigger);
+    }
 #endif
 }
 
@@ -1565,6 +1572,7 @@ void runStageDequant(StageDequantParams const& params, cudaStream_t stream)
     args.qFixupChunks = params.qFixupChunks;
     args.softmaxScale = params.softmaxScale;
     args.main32BAligned = params.main32BAligned ? 1 : 0;
+    args.lateTrigger = params.count > 512;
 
     dim3 const grid(static_cast<unsigned int>(qg4), static_cast<unsigned int>(rowGrid), 1);
     bool const stEf = params.count > 512;
