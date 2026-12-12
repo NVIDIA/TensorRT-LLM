@@ -614,7 +614,8 @@ print(generator.extra_param_specs)   # {key: ExtraParamSchema(type=..., range=..
 Examples:
 - **LTX-2**: `stg_scale`, `stg_blocks`, `modality_scale`, `guidance_rescale`, `output_type`, ...
 - **Wan 2.2 A14B**: `guidance_scale_2`, `boundary_ratio`
-- **Wan 2.1 / Flux**: no model-specific `extra_params` declared
+- **Wan 2.1 / FLUX.1 / FLUX.2**: no model-specific `extra_params` declared
+- **FLUX 3**: `enhance_prompt` (needs `pipeline_config.prompt_upsampler_path`)
 
 > **Note:** LTX-2 generates video **with audio**. Its Gemma3 text encoder defaults to
 > `google/gemma-3-12b-it`; override it with `pipeline_config.text_encoder_path` in

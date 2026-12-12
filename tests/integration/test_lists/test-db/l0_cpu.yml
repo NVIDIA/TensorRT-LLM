@@ -158,12 +158,13 @@ l0_cpu:
   # pytest_ignore_collect drops files without pytest.mark.cpu_only under -m cpu_only.
   # CBTS-keyed entries, partial selectors, slow/subprocess files, and files mutating
   # TLLM_DISABLE_MPI stay separate via --ignore.
-  - unittest/_torch/visual_gen/ --ignore=unittest/_torch/visual_gen/modeling_v2 --ignore=unittest/_torch/visual_gen/multi_gpu --ignore=unittest/_torch/visual_gen/sparse_attention --ignore=unittest/_torch/visual_gen/test_attention_flashinfer.py --ignore=unittest/_torch/visual_gen/test_checkpoint_prefetch.py --ignore=unittest/_torch/visual_gen/test_cosmos3_transfer.py --ignore=unittest/_torch/visual_gen/test_executor_lifecycle.py --ignore=unittest/_torch/visual_gen/test_executor_memory_monitor.py --ignore=unittest/_torch/visual_gen/test_fastwan_dmd_math.py --ignore=unittest/_torch/visual_gen/test_ltx2_pipeline.py --ignore=unittest/_torch/visual_gen/test_native_cmake.py --ignore=unittest/_torch/visual_gen/test_session_executor.py --ignore=unittest/_torch/visual_gen/test_session_state.py --ignore=unittest/_torch/visual_gen/test_wan_timestep_routing.py
+  - unittest/_torch/visual_gen/ --ignore=unittest/_torch/visual_gen/modeling_v2 --ignore=unittest/_torch/visual_gen/multi_gpu --ignore=unittest/_torch/visual_gen/sparse_attention --ignore=unittest/_torch/visual_gen/test_attention_flashinfer.py --ignore=unittest/_torch/visual_gen/test_checkpoint_prefetch.py --ignore=unittest/_torch/visual_gen/test_cosmos3_transfer.py --ignore=unittest/_torch/visual_gen/test_executor_lifecycle.py --ignore=unittest/_torch/visual_gen/test_executor_memory_monitor.py --ignore=unittest/_torch/visual_gen/test_fastwan_dmd_math.py --ignore=unittest/_torch/visual_gen/test_flux3_prompt_upsampler.py --ignore=unittest/_torch/visual_gen/test_ltx2_pipeline.py --ignore=unittest/_torch/visual_gen/test_native_cmake.py --ignore=unittest/_torch/visual_gen/test_session_executor.py --ignore=unittest/_torch/visual_gen/test_session_state.py --ignore=unittest/_torch/visual_gen/test_wan_timestep_routing.py
   - unittest/_torch/visual_gen/test_checkpoint_prefetch.py
   - unittest/_torch/visual_gen/test_cosmos3_transfer.py
   - unittest/_torch/visual_gen/test_executor_lifecycle.py
   - unittest/_torch/visual_gen/test_executor_memory_monitor.py
   - unittest/_torch/visual_gen/test_fastwan_dmd_math.py
+  - unittest/_torch/visual_gen/test_flux3_prompt_upsampler.py
   - unittest/_torch/visual_gen/test_session_executor.py
   - unittest/_torch/visual_gen/test_session_state.py
   - unittest/_torch/visual_gen/test_ltx2_pipeline.py

@@ -152,10 +152,15 @@ class PipelineLoader:
                     ),
                     revision=revision,
                 )
-            if entry is not None and entry.download_patterns:
+            download_patterns = []
+            if entry is not None:
+                download_patterns = entry.pipeline_cls.hf_download_patterns(
+                    list(entry.download_patterns), {**entry.defaults, **self.args.pipeline_config}
+                )
+            if download_patterns:
                 local_dir = download_hf_partial(
                     checkpoint_dir,
-                    allow_patterns=entry.download_patterns,
+                    allow_patterns=download_patterns,
                     revision=revision,
                 )
             else:

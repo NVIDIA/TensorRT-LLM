@@ -88,7 +88,7 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 
 \*\* SeaCache on Cosmos3: single-GPU base (non-distilled) checkpoints, multi-frame video generation without audio, action or transfer controls; see [SeaCache](#seacache).
 
-\*\*\* With CUDA graphs on, Cache-DiT caches blocks only on FLUX.1 and FLUX.2, which capture each block as its own graph. Other models capture the whole transformer forward, so Cache-DiT caches nothing; disable `cuda_graph_config.enable` to use Cache-DiT with them. See [VisualGen CUDA Graphs](../features/visualgen-cuda-graph.md).
+\*\*\* With CUDA graphs on, Cache-DiT caches blocks only on FLUX.1, FLUX.2 and FLUX 3, which capture each block as its own graph. Other models capture the whole transformer forward, so Cache-DiT caches nothing; disable `cuda_graph_config.enable` to use Cache-DiT with them. See [VisualGen CUDA Graphs](../features/visualgen-cuda-graph.md).
 
 † MiniMax-H3 Ulysses supports `VANILLA`, `FA4`, unquantized `FLASHINFER`, `TRTLLM` without a quantized recipe or `skip_softmax`, and `CUTEDSL` with DeCo-Attention (`algorithm: deco_attention`); other recipes fail at load. On `TRTLLM` sparse routes, a per-tensor FP8 recipe runs routed calls unquantized; use a block-scaled Sage recipe to quantize Q/K/V. `TRTLLM` attention on MiniMax-H3 is restricted to SM100 and SM103.
 
@@ -184,12 +184,26 @@ The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/
 
 ## FLUX 3 Notes
 
-- FLUX 3 encodes the prompt as given, without prompt upsampling. Write full scene captions, or
-  upsample offline with `black-forest-labs/flux-3-image-klein-pup`.
+- FLUX 3 encodes the prompt as given, so write full scene captions. To expand short requests,
+  set `pipeline_config.prompt_upsampler_path` to BFL's prompt upsampler (a local copy or
+  `black-forest-labs/flux-3-image-klein-pup`) and set `extra_params.enhance_prompt` to `true`
+  per request. Every GPU then holds the 9B upsampler in BF16; rank 0 runs it before generation
+  and sends the caption to the other ranks. Requests whose upsampler prompt (system prompt,
+  references and request) exceeds 8192 tokens are rejected. Edits pass their reference images to
+  it, and the negative prompt is used as given. The caption is logged on rank 0 at INFO level
+  (`TLLM_LOG_LEVEL=info` offline); `revised_prompt` in `trtllm-serve` responses still echoes the
+  request. For higher throughput, serve the upsampler with `trtllm-serve` instead, prompt it as
+  its model card describes (the `t2i` or, for edits, `i2i` system prompt from its
+  `system_prompts.json`), and send the finished captions without `enhance_prompt`. To match the
+  built-in captions, send `chat_template_kwargs: {"enable_thinking": false}`, `temperature: 0`
+  and `max_tokens: 3584`, and for `t2i` also `presence_penalty: 1.5` with
+  `prompt_ignore_length: 8192`, so only generated tokens are penalized. Edit captions match only
+  if each reference is first resized and re-encoded as `prepare_upsampler_reference` in
+  `tensorrt_llm/_torch/visual_gen/models/flux3/prompt_upsampler.py` does. With CUDA graphs, add
+  the captions' padded prompt lengths to `pipeline_config.warmup_text_windows`.
 - `pipeline_config.variant: nvfp4` or `fp8r` loads BFL's pre-quantized transformer weights.
-  Loading by Hugging Face ID downloads both variants. To download one, fetch
-  `modular_model_index.json`, `transformer/config.json`, `text_encoder/*`, `vae/*` and
-  `variants/<variant>/*`, then pass the local directory.
+  Loading by Hugging Face ID downloads only the transformer weights `variant` selects. With
+  `HF_HUB_OFFLINE=1`, run once online after changing `variant`.
 - `nvfp4` and `fp8r` checkpoints, and load-time `FP8_PER_CHANNEL_PER_TOKEN`, run fused GEMM
   kernels on SM100/SM103/SM107 (these need `TRTLLM_ENABLE_PDL=1`, the default) and, for `nvfp4`,
   on SM120/SM121 at `tp_size` 1. `TRTLLM_DISABLE_FLUX3_FUSED_KERNELS=1` turns them and the
@@ -209,6 +223,18 @@ The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/
   and requests are not dynamically batched.
 - Under Ulysses, `ulysses_size` must divide the output and total reference token counts (one
   token per 16x16 pixels, after reference resizing).
+- `cuda_graph_config.enable` captures text-to-image CUDA graphs during warmup for the warmed
+  sizes, short prompts and the padded prompt lengths in `pipeline_config.warmup_text_windows`,
+  for example for upsampled captions; prompts are padded to multiples of 80 tokens with the chat
+  template. On Klein Base, warmup covers only negative prompts of at most 80 tokens and
+  `guidance_scale` other than 1. Without Cache-DiT, other text-to-image requests capture graphs
+  on first use, one per size, prompt window, negative prompt window and attention phase, up to 16
+  per transformer; later ones run without CUDA graphs and log a warning. Edits always run without
+  CUDA graphs.
+- With Cache-DiT, warmup captures each block of the warmed text-to-image steps as its own CUDA
+  graph instead, and other text-to-image requests run their blocks without graphs and log a
+  warning. Block graphs pay off only when the host limits the GPU, as with Klein at 1024x1024;
+  GPU-bound runs (Klein Base, 2048x2048) can be slightly slower than Cache-DiT without CUDA graphs.
 
 ## Optimizations
 

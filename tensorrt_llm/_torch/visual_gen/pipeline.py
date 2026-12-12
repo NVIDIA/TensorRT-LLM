@@ -371,6 +371,17 @@ class BasePipeline(nn.Module):
         """
         return cls
 
+    @classmethod
+    def hf_download_patterns(
+        cls, patterns: List[str], pipeline_config: Dict[str, Any]
+    ) -> List[str]:
+        """Return the Hub allow-list for the registered patterns and *pipeline_config*.
+
+        Called on the registered class before ``resolve_variant``; an empty list downloads
+        the whole repository.
+        """
+        return patterns
+
     def __init__(self, pipeline_config: "DiffusionPipelineConfig"):
         super().__init__()
         self.pipeline_config = pipeline_config

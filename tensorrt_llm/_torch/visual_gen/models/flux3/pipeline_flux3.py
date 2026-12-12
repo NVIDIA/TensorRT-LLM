@@ -7,9 +7,12 @@ Klein Base samples with classifier-free guidance; Klein is a step-distilled flow
 """
 
 import dataclasses
+import functools
 import math
 import os
 import time
+import traceback
+import weakref
 from contextlib import contextmanager
 from io import BytesIO
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
@@ -30,14 +33,25 @@ from tensorrt_llm._torch.visual_gen import prims_ts
 from tensorrt_llm._torch.visual_gen.attention.backends.sparse.sol.predictor import (
     BLOCK_SIZE as SOL_BLOCK_SIZE,
 )
+from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunner
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
-from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, RefSlotSpec, RoleSpec
+from tensorrt_llm._torch.visual_gen.pipeline import (
+    BasePipeline,
+    ExtraParamSchema,
+    RefSlotSpec,
+    RoleSpec,
+)
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent, register_pipeline
-from tensorrt_llm._torch.visual_gen.utils import classify_worker_error, make_noise_generator
+from tensorrt_llm._torch.visual_gen.utils import (
+    classify_worker_error,
+    make_noise_generator,
+    synchronize_media_prepare_status,
+)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import VCQuantAttentionConfig
 
 from .packed import pack
+from .prompt_upsampler import Flux3PromptUpsampler, resolve_prompt_upsampler
 from .transformer_flux3 import (
     IMAGE,
     IMAGE_COND,
@@ -46,7 +60,7 @@ from .transformer_flux3 import (
     TEXT,
     Flux3Transformer2DModel,
 )
-from .variants import load_variant_weights
+from .variants import check_variant, load_variant_weights
 
 # Constant timestep shift of the FLUX 3 sampling recipe.
 SCHEDULER_SHIFT = 6.93
@@ -68,14 +82,20 @@ TEXT_MAX_TOKENS = 8192
 PADDING_POSITION_ID = 1
 # Every padded text length is a multiple of this, so the sequence-parallel size must divide it.
 TEXT_TOKEN_MULTIPLE = math.gcd(TEXT_PAD_MULTIPLE, TEXT_MAX_TOKENS)
-# Text windows that warmup compiles and captures, for t2i and the edit at each resolution.
+# Text windows that warmup always runs, for t2i and the edit at each resolution;
+# pipeline_config.warmup_text_windows adds t2i windows.
 WARMUP_TEXT_WINDOWS = (TEXT_PAD_MULTIPLE, 2 * TEXT_PAD_MULTIPLE)
+# Each prompt window, negative prompt window and size first seen after warmup captures its own
+# whole-forward graphs. Bound how many each runner retains.
+MAX_LAZY_CUDA_GRAPHS = 16
+# Graph key part of the graphs of layouts warmup did not run, which count toward
+# MAX_LAZY_CUDA_GRAPHS.
+_LAZY_GRAPH_KEY = "flux3_after_warmup"
 
+_TRANSFORMER_PATTERN = "transformer/*"
 _DOWNLOAD_PATTERNS = [
     "modular_model_index.json",
-    "transformer/*",
-    # Pre-quantized transformers selected by pipeline_config.variant.
-    "variants/*",
+    _TRANSFORMER_PATTERN,
     "vae/*",
     "text_encoder/*",
     "LICENSE.md",
@@ -314,10 +334,28 @@ def _transformer_inputs(inputs: Dict[str, Any], prepared: Dict[str, Tensor]) -> 
 # =============================================================================
 
 
+def _lazy_graph_key(
+    pipeline_ref: "weakref.ref[Flux3Pipeline]", runner: CUDAGraphRunner, *args: Any, **kwargs: Any
+) -> Optional[bool]:
+    """``Flux3Pipeline._lazy_graph_key`` through a weak reference, so runners do not keep their
+    pipeline alive."""
+    pipeline = pipeline_ref()
+    return None if pipeline is None else pipeline._lazy_graph_key(runner, *args, **kwargs)
+
+
+def _reject_enhance_prompt_without_upsampler(enhance_prompt: bool) -> None:
+    """Reject enhance_prompt on a pipeline loaded without a prompt upsampler."""
+    if enhance_prompt:
+        raise ValueError(
+            "FLUX 3 enhance_prompt needs a prompt upsampler; set "
+            "pipeline_config.prompt_upsampler_path when loading the model."
+        )
+
+
 @register_pipeline(
     "Flux3ModularPipeline",
     hf_ids=["black-forest-labs/flux-3-image-klein-base"],
-    defaults={"variant": None},
+    defaults={"variant": None, "warmup_text_windows": None, "prompt_upsampler_path": None},
     download_patterns=_DOWNLOAD_PATTERNS,
     doc="Black Forest Labs FLUX 3 Klein Base (text-to-image and reference-image generation).",
 )
@@ -326,6 +364,10 @@ class Flux3Pipeline(BasePipeline):
 
     supports_image_edit = True
     derive_output_size_from_reference = True
+    # Text is padded to TEXT_PAD_MULTIPLE windows, so a text-to-image request uses the block graphs
+    # of the warmup run with its size and text windows; Klein Base warms the empty negative prompt.
+    # Other windows, guidance_scale 1 and edits run their blocks without graphs.
+    supports_blockwise_cuda_graphs = True
     flow_map = False
     default_num_inference_steps = 50
     default_guidance_scale: Optional[float] = 3.5
@@ -334,7 +376,9 @@ class Flux3Pipeline(BasePipeline):
         self._check_pipeline_config(pipeline_config)
         super().__init__(pipeline_config)
         self.processor: Optional[Any] = None
+        self.prompt_upsampler: Optional[Flux3PromptUpsampler] = None
         self._warmup_reference_keys: Set[tuple] = set()
+        self._warmup_layouts: Set[tuple] = set()
 
     @classmethod
     def _check_pipeline_config(cls, config: Any) -> None:
@@ -350,6 +394,12 @@ class Flux3Pipeline(BasePipeline):
             raise ValueError(
                 "FLUX 3 does not support CPU offloading; set cpu_offload_config.enable to false."
             )
+        upsampler_path = config.extra_attrs.get("prompt_upsampler_path")
+        if upsampler_path is not None and not (isinstance(upsampler_path, str) and upsampler_path):
+            raise ValueError(
+                "FLUX 3 pipeline_config.prompt_upsampler_path must be null, a local path or a "
+                f"HuggingFace Hub model ID, got {upsampler_path!r}."
+            )
         cache = config.cache
         if cache is not None and cache.cache_backend != "cache_dit":
             raise ValueError(
@@ -360,12 +410,6 @@ class Flux3Pipeline(BasePipeline):
             raise ValueError(
                 "FLUX 3 runs all CFG samples in one transformer call per step; "
                 "leave cache_config.enable_separate_cfg unset."
-            )
-        if cache is not None and config.cuda_graph.enable:
-            # Capture would freeze one per-step cache decision into every replay.
-            raise ValueError(
-                "FLUX 3 Cache-DiT decides on the host each step, which CUDA graph replay "
-                "skips; set cuda_graph_config.enable to false or remove cache_config."
             )
         sparse = config.attention.sparse_attention_config
         if sparse is not None and sparse.algorithm == "vsa":
@@ -433,10 +477,39 @@ class Flux3Pipeline(BasePipeline):
                 f"multiples of {TEXT_PAD_MULTIPLE} tokens (at most {TEXT_MAX_TOKENS}) across "
                 f"ranks, so ulysses_size must be {choices}; got {seq_size}."
             )
+        windows = config.extra_attrs.get("warmup_text_windows")
+        if windows is not None and not (
+            isinstance(windows, (list, tuple))
+            and all(
+                isinstance(window, int)
+                and not isinstance(window, bool)
+                and window >= 1
+                and padded_text_length(window) == window
+                for window in windows
+            )
+        ):
+            raise ValueError(
+                "FLUX 3 pipeline_config.warmup_text_windows must be null or a list of padded "
+                f"prompt lengths: multiples of {TEXT_PAD_MULTIPLE} tokens up to "
+                f"{TEXT_MAX_TOKENS // TEXT_PAD_MULTIPLE * TEXT_PAD_MULTIPLE}, or "
+                f"{TEXT_MAX_TOKENS}; got {windows!r}."
+            )
 
     # -------------------------------------------------------------------------
     # Loading
     # -------------------------------------------------------------------------
+
+    @classmethod
+    def hf_download_patterns(
+        cls, patterns: List[str], pipeline_config: Dict[str, Any]
+    ) -> List[str]:
+        """With a variant, fetch its weights in place of the BF16 transformer weights."""
+        variant = check_variant(pipeline_config.get("variant"))
+        if variant is None:
+            return patterns
+        # A variant still takes its transformer config from transformer/config.json.
+        kept = [pattern for pattern in patterns if pattern != _TRANSFORMER_PATTERN]
+        return [*kept, "transformer/config.json", f"variants/{variant}/*"]
 
     def _init_transformer(self) -> None:
         self.transformer = Flux3Transformer2DModel(
@@ -462,7 +535,9 @@ class Flux3Pipeline(BasePipeline):
         device: torch.device,
         skip_components: Optional[list] = None,
     ) -> None:
-        """Load the Qwen3-VL text encoder and its processor, the FP32 VAE and the scheduler."""
+        """Load the Qwen3-VL text encoder and its processor, the prompt upsampler if configured,
+        the FP32 VAE and the scheduler.
+        """
         skip_components = skip_components or []
         if PipelineComponent.TEXT_ENCODER not in skip_components:
             logger.info("Loading FLUX 3 text encoder...")
@@ -474,6 +549,12 @@ class Flux3Pipeline(BasePipeline):
             trim_for_text(text_encoder, max(HIDDEN_STATE_LAYERS))
             self.processor = AutoProcessor.from_pretrained(text_encoder_dir)
             self.text_encoder = text_encoder.to(device).eval()
+            # The upsampler writes the text the encoder reads, so it is skipped along with it.
+            upsampler_path = self.pipeline_config.extra_attrs.get("prompt_upsampler_path")
+            if upsampler_path is not None:
+                upsampler_dir = resolve_prompt_upsampler(upsampler_path)
+                logger.info(f"Loading FLUX 3 prompt upsampler from {upsampler_dir}...")
+                self.prompt_upsampler = Flux3PromptUpsampler.from_pretrained(upsampler_dir, device)
         if PipelineComponent.VAE not in skip_components:
             logger.info("Loading FLUX 3 VAE...")
             self.vae = (
@@ -486,6 +567,45 @@ class Flux3Pipeline(BasePipeline):
             )
         if PipelineComponent.SCHEDULER not in skip_components:
             self.scheduler = flux3_scheduler()
+
+    def _setup_cuda_graphs(self) -> None:
+        """Also cap the whole-forward graphs each runner captures after warmup."""
+        super()._setup_cuda_graphs()
+        for runner in self._cuda_graph_runners.values():
+            runner.register_extra_key_fn(
+                _LAZY_GRAPH_KEY,
+                functools.partial(_lazy_graph_key, weakref.ref(self), runner),
+                max_graphs=MAX_LAZY_CUDA_GRAPHS,
+            )
+
+    def _lazy_graph_key(
+        self,
+        runner: CUDAGraphRunner,
+        *args: Any,
+        layout: Optional[tuple] = None,
+        **kwargs: Any,
+    ) -> Optional[bool]:
+        """Tag graphs of layouts warmup did not run, which count toward MAX_LAZY_CUDA_GRAPHS.
+
+        Warmup runs once per load, so after it the tag depends on the layout alone.
+        """
+        if layout is None:
+            return None
+        if self._is_warmup:
+            self._warmup_layouts.add(layout)
+            return None
+        if layout in self._warmup_layouts:
+            return None
+        if sum((_LAZY_GRAPH_KEY, True) in key for key in runner.graphs) >= MAX_LAZY_CUDA_GRAPHS:
+            logger.warning_once(
+                f"FLUX 3 captured its limit of {MAX_LAZY_CUDA_GRAPHS} CUDA graphs after warmup; "
+                "text-to-image graphs not captured yet, for new prompt lengths, negative prompts "
+                "or sizes, now run without CUDA graphs. Warmup captures the padded prompt lengths "
+                "in pipeline_config.warmup_text_windows at the sizes in "
+                "compilation_config.resolutions.",
+                key="flux3 lazy cuda graph cap",
+            )
+        return True
 
     # -------------------------------------------------------------------------
     # Request contract
@@ -512,6 +632,20 @@ class Flux3Pipeline(BasePipeline):
         }
 
     @property
+    def extra_param_specs(self) -> Dict[str, ExtraParamSchema]:
+        return {
+            "enhance_prompt": ExtraParamSchema(
+                type="bool",
+                default=False,
+                description="Use the prompt upsampler (pipeline_config.prompt_upsampler_path) to "
+                "rewrite the prompt as a full caption before generation.",
+                validator=_reject_enhance_prompt_without_upsampler
+                if self.prompt_upsampler is None
+                else None,
+            ),
+        }
+
+    @property
     def default_warmup_resolutions(self) -> List[Tuple[int, int]]:
         return [(DEFAULT_SIZE, DEFAULT_SIZE)]
 
@@ -535,10 +669,17 @@ class Flux3Pipeline(BasePipeline):
         return (height, width, len(references.images), references.shapes)
 
     def request_warmup_cache_key(self, req: Any) -> tuple:
+        params = req.params
         references = req.prepared_inputs.get("references")
-        if references is None:
-            return super().request_warmup_cache_key(req)
-        return self._reference_cache_key(req.params.height, req.params.width, references)
+        if references is not None:
+            return self._reference_cache_key(params.height, params.width, references)
+        key = super().request_warmup_cache_key(req)
+        prompts = [req.prompt] if isinstance(req.prompt, str) else req.prompt
+        if self._uses_blockwise_cuda_graphs() and self._warmed_up_shapes and len(prompts) == 1:
+            # Block graphs are keyed on every block input shape, which the text windows set.
+            # Without warmed keys there is nothing to compare, so the prompt is not tokenized.
+            key += (self._text_windows(prompts[0], params.negative_prompt, params.guidance_scale),)
+        return key
 
     def classify_request_failure(self, exc: BaseException) -> Optional[str]:
         return classify_worker_error(exc)
@@ -551,32 +692,74 @@ class Flux3Pipeline(BasePipeline):
                 f"got {num_images_per_prompt}."
             )
 
+    @staticmethod
+    def _request_prompt(prompt: Union[str, Sequence[str]]) -> str:
+        prompts = [prompt] if isinstance(prompt, str) else list(prompt)
+        if len(prompts) != 1:
+            raise ValueError(f"FLUX 3 generates from one prompt per request, got {len(prompts)}.")
+        return prompts[0]
+
     def prepare_request(self, req: Any) -> None:
-        """Reject unsupported image counts, then preprocess references and resolve the size."""
+        """Reject unsupported image counts, preprocess references and resolve the size, then
+        upsample the prompt if the request sets enhance_prompt.
+        """
         params = req.params
         self._check_num_images(params.num_images_per_prompt)
-        if not params.image_reference:
-            return
-        # Only sizes the caller set count; default_params' filled-in 1024 leaves edits to the reference.
-        given = params.model_fields_set
-        references, params.height, params.width = self._prepare_references(
-            [ref.content for ref in params.image_reference],
-            params.height if "height" in given else None,
-            params.width if "width" in given else None,
-        )
-        req.prepared_inputs["references"] = references
+        enhance_prompt = (params.extra_params or {}).get("enhance_prompt", False)
+        if self.prompt_upsampler is None:
+            _reject_enhance_prompt_without_upsampler(enhance_prompt)
+        if params.image_reference:
+            # Only sizes the caller set count; default_params' filled-in 1024 leaves edits to the
+            # reference.
+            given = params.model_fields_set
+            references, params.height, params.width = self._prepare_references(
+                [ref.content for ref in params.image_reference],
+                params.height if "height" in given else None,
+                params.width if "width" in given else None,
+            )
+            req.prepared_inputs["references"] = references
+        if enhance_prompt:
+            # Upsampled before the executor reads the warmup key. Forward's checks that do not
+            # depend on the caption run first, so a request forward would reject fails before
+            # the upsampler runs.
+            steps = params.num_inference_steps
+            if steps is not None and steps < 1:
+                raise ValueError(f"num_inference_steps must be positive, got {steps}.")
+            self._resolve_guidance(params.guidance_scale, params.negative_prompt)
+            self.validate_resolution(params.height or DEFAULT_SIZE, params.width or DEFAULT_SIZE, 1)
+            if params.image_reference:
+                self._check_token_counts({"reference": references.num_tokens})
+            prompt = self._request_prompt(req.prompt)
+            images = [ref.content for ref in params.image_reference or []]
+            # Rank 0 writes the caption for every rank, since ranks must encode the same text.
+            caption, error = None, None
+            if self.rank == 0:
+                start = time.time()
+                try:
+                    caption = self.prompt_upsampler.upsample(prompt, images)
+                except Exception as exc:  # Re-raised on every rank below.
+                    traceback.clear_frames(exc.__traceback__)
+                    error = exc
+                else:
+                    logger.info(
+                        f"FLUX 3 upsampled the prompt in {time.time() - start:.2f}s: {caption}"
+                    )
+            synchronize_media_prepare_status(error)
+            if self.world_size > 1:
+                payload = [caption]
+                dist.broadcast_object_list(payload, src=0)
+                caption = payload[0]
+            req.prompt = [caption]
 
     def infer(self, req: Any) -> PipelineOutput:
         params = req.params
         self._check_num_images(params.num_images_per_prompt)
-        prompts = [req.prompt] if isinstance(req.prompt, str) else list(req.prompt)
-        if len(prompts) != 1:
-            raise ValueError(f"FLUX 3 generates from one prompt per request, got {len(prompts)}.")
+        prompt = self._request_prompt(req.prompt)
         image = req.prepared_inputs.get("references")
         if image is None and params.image_reference:
             image = [ref.content for ref in params.image_reference]
         return self.forward(
-            prompts[0],
+            prompt,
             negative_prompt=params.negative_prompt,
             height=params.height,
             width=params.width,
@@ -590,9 +773,24 @@ class Flux3Pipeline(BasePipeline):
     # Warmup
     # -------------------------------------------------------------------------
 
+    @property
+    def _warmup_text_windows(self) -> Tuple[int, ...]:
+        """Text-to-image warmup windows: WARMUP_TEXT_WINDOWS and pipeline_config's."""
+        configured = self.pipeline_config.extra_attrs.get("warmup_text_windows") or ()
+        return tuple(sorted({*WARMUP_TEXT_WINDOWS, *configured}))
+
     def warmup(self) -> None:
         self._warmup_reference_keys = set()
         super().warmup()
+        if self._uses_blockwise_cuda_graphs() and self._warmed_up_shapes:
+            # Block graph keys also hold the text windows of the prompts _run_warmup ran.
+            windows = {
+                self._text_windows(self._warmup_prompt(window), None, None)
+                for window in self._warmup_text_windows
+            }
+            self._warmed_up_shapes = {
+                (*key, text) for key in self._warmed_up_shapes for text in windows
+            }
         self._warmed_up_shapes |= self._warmup_reference_keys
         # Runs without a capture pass have not read rank 0's Prims-TS tactics yet.
         with prims_ts.autotune_context(self.device, load=True):
@@ -601,7 +799,8 @@ class Flux3Pipeline(BasePipeline):
     def _run_warmup(self, height: int, width: int, num_frames: int, steps: int) -> None:
         """Warm text-to-image and a same-size single-reference edit at each warmup text window.
 
-        Klein Base pairs each window with the 80-token empty negative prompt: (80, 80), (160, 80).
+        Edits run without CUDA graphs, so they warm only WARMUP_TEXT_WINDOWS. Klein Base pairs
+        each window with the 80-token empty negative prompt: (80, 80), (160, 80).
         """
         reference = PIL.Image.new("RGB", (width, height), (128, 128, 128))
         references, _, _ = self._prepare_references([reference], height, width)
@@ -614,11 +813,12 @@ class Flux3Pipeline(BasePipeline):
         else:
             self._warmup_reference_keys.add(self._reference_cache_key(height, width, references))
             images.append(references)
-        prompts = [self._warmup_prompt(window) for window in WARMUP_TEXT_WINDOWS]
+        text_to_image = [self._warmup_prompt(window) for window in self._warmup_text_windows]
+        edit = [self._warmup_prompt(window) for window in WARMUP_TEXT_WINDOWS]
 
         def run() -> None:
             for image in images:
-                for prompt in prompts:
+                for prompt in text_to_image if image is None else edit:
                     self.forward(
                         prompt,
                         height=height,
@@ -640,10 +840,24 @@ class Flux3Pipeline(BasePipeline):
 
     def _warmup_prompt(self, window: int) -> str:
         """The shortest prompt of repeated "warmup" words whose text window is ``window``."""
-        words = ["warmup"]
-        while self._tokenize(" ".join(words))[0].shape[1] < window:
-            words.append("warmup")
-        return " ".join(words)
+
+        def prompt(num_words: int) -> str:
+            return " ".join(["warmup"] * num_words)
+
+        def reaches(num_words: int) -> bool:
+            return self._tokenize(prompt(num_words))[0].shape[1] >= window
+
+        # The window grows with the word count, so double the count, then bisect.
+        low, high = 0, 1
+        while not reaches(high):
+            low, high = high, 2 * high
+        while high - low > 1:
+            middle = (low + high) // 2
+            if reaches(middle):
+                high = middle
+            else:
+                low = middle
+        return prompt(high)
 
     # -------------------------------------------------------------------------
     # Generation
@@ -722,6 +936,22 @@ class Flux3Pipeline(BasePipeline):
         if vgm is not None and vgm.cfg_size >= 2:
             return ((_COND,) if vgm.is_cfg_conditional else (_UNCOND,)), True
         return (_COND, _UNCOND), False
+
+    def _text_windows(
+        self, prompt: str, negative_prompt: Optional[str], guidance_scale: Optional[float]
+    ) -> Tuple[int, ...]:
+        """Padded text length of each sample this rank runs, as forward packs them."""
+        samples, _ = self._cfg_samples(self._resolve_guidance(guidance_scale, None))
+        prompts = {_COND: prompt, _UNCOND: negative_prompt or ""}
+        return tuple(self._tokenize(prompts[sample])[0].shape[1] for sample in samples)
+
+    def _setup_blockwise_cuda_graphs(self) -> None:
+        super()._setup_blockwise_cuda_graphs()
+        # Edits, the only users of the reference blocks, run without CUDA graphs. Klein Base
+        # runs its text blocks once per request in prepare_static_inputs, outside forward.
+        eager = {"image_cond_mode_blocks"} | (set() if self.flow_map else {"txt_mode_blocks"})
+        for name in [name for name in self._cuda_graph_runners if name.split(".")[-2] in eager]:
+            self._cuda_graph_runners.pop(name).enabled = False
 
     @contextmanager
     def _temporarily_disable_cuda_graphs(self, disable: bool) -> Iterator[None]:
@@ -985,7 +1215,7 @@ class Flux3Pipeline(BasePipeline):
 @register_pipeline(
     "Flux3DistilledModularPipeline",
     hf_ids=["black-forest-labs/flux-3-image-klein"],
-    defaults={"variant": None},
+    defaults={"variant": None, "warmup_text_windows": None, "prompt_upsampler_path": None},
     download_patterns=_DOWNLOAD_PATTERNS,
     doc="Black Forest Labs FLUX 3 Klein, step-distilled (text-to-image and reference-image "
     "generation).",
