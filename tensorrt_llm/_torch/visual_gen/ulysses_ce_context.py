@@ -211,7 +211,10 @@ class HeadChunkedUlysses:
         if pool.slot_nbytes < slot_bytes:
             # Captured graphs hold pool addresses until pipeline teardown.
             if capturing or self._captured:
-                self.unavailable_reason = "the CUDA graph holds a smaller pool allocation"
+                self.unavailable_reason = (
+                    "a CUDA graph pins a smaller CE pool; include the largest served shape "
+                    "in compilation_config warmup shapes before capture"
+                )
                 return None
             try:
                 with torch.inference_mode(False):
