@@ -146,6 +146,7 @@ add_th_common_family(
   allocateOutput.cpp
   reducescatterOp.cpp
   localityDomainAllocator.cpp
+  nodeWake.cpp
   userbuffersFinalizeOp.cpp
   userbuffersTensor.cpp
   virtualMemoryAllocator.cpp
@@ -192,6 +193,38 @@ add_th_common_family(
   mhcOp.cpp
   compressorOp.cpp)
 
+# NIQL's cross-node tier (niql/, vendored from a pinned NIQL snapshot; see
+# niql/NIQL_VERSION) for idle notification's remote followers, which call it
+# through ctypes (tensorrt_llm/_torch/pyexecutor/remote_wake.py). libibverbs is
+# loaded with dlopen at runtime, so th_common gains no link dependency. Without
+# infiniband/verbs.h at build time only niql_remote's TCP transport is built,
+# and remote followers use their own sockets instead of RDMA.
+set(TH_COMMON_NIQL_OBJECTS)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  include(CheckIncludeFile)
+  check_include_file("infiniband/verbs.h" TRTLLM_HAVE_INFINIBAND_VERBS_H)
+  add_library(
+    th_common_niql OBJECT
+    niql/src/niql_lib.c
+    niql/src/niql_os.c
+    niql/src/niql_remote.c
+    niql/src/niql_remote_sys.c
+    niql/src/niql_remote_verbs.c
+    niql/src/niql_wake_group.c
+    niql/src/niql_pair.c
+    niql/src/niql_slice.c)
+  set_target_properties(
+    th_common_niql
+    PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_VISIBILITY_PRESET hidden
+               POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(th_common_niql PRIVATE niql/include)
+  target_compile_definitions(
+    th_common_niql
+    PRIVATE NIQL_STATS=1 NIQL_STATS_TIME=0
+            NIQL_REMOTE_HAVE_VERBS=$<BOOL:${TRTLLM_HAVE_INFINIBAND_VERBS_H}>)
+  set(TH_COMMON_NIQL_OBJECTS $<TARGET_OBJECTS:th_common_niql>)
+endif()
+
 add_library(
   th_common SHARED
   $<TARGET_OBJECTS:th_common_attention>
@@ -200,14 +233,15 @@ add_library(
   $<TARGET_OBJECTS:th_common_distributed>
   $<TARGET_OBJECTS:th_common_sequence>
   $<TARGET_OBJECTS:th_common_visual_gen>
-  $<TARGET_OBJECTS:th_common_decoding>)
+  $<TARGET_OBJECTS:th_common_decoding>
+  ${TH_COMMON_NIQL_OBJECTS})
 tllm_localize_cutlass_runtime_helpers(th_common)
 set_property(TARGET th_common PROPERTY POSITION_INDEPENDENT_CODE ON)
 set_target_properties(th_common PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED
                                                            ON)
 target_link_libraries(
   th_common PRIVATE ${TORCH_LIBRARIES} th_utils ${Python3_LIBRARIES}
-                    ${SHARED_TARGET} pg_utils)
+                    ${SHARED_TARGET} pg_utils ${CMAKE_DL_LIBS})
 
 if(BUILD_DEEP_GEMM)
   target_compile_definitions(th_common_decoding

@@ -137,6 +137,10 @@ from .hang_detector import (HangDetector, distributed_warmup_guard,
                             hard_kill_on_rank_crash, propagate_hard_kill,
                             start_rank_crash_kill_watchdog)
 from .hang_diagnostics import create_executor_hang_diagnostics
+from .idle_notification_runtime import (IdleNotificationRuntime,
+                                        IdleNotificationUndelivered,
+                                        can_park_idle_requests,
+                                        prepare_idle_notification)
 from .iteration_stats import IterationStatsRecord
 from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from .kv_cache.mamba_cache_manager import (BaseMambaCacheManager,
@@ -2152,6 +2156,7 @@ class PyExecutor:
         self.worker_started = False
         self.worker_lock = threading.Lock()
         self._broadcast_mpi_comm = None
+        self._idle_notification_runtime: IdleNotificationRuntime | None = None
         # Idle-time MPI progress pump for the sample-state relay thread, built
         # by start_worker(); see pp_utils.make_mpi_progress_pump. The stop
         # Event retires the pump and the quiesced Event acknowledges that the
@@ -2670,16 +2675,24 @@ class PyExecutor:
 
     def _event_loop_wrapper(self) -> None:
         crashed = False
+        stranded = False
         watchdog = None
         self._event_loop_completed = False
         try:
-            self._apply_dynamo_recompile_limit()
             # Skip line profiler during warmup/memory estimation phase to avoid
             # saving incomplete results that would be overwritten anyway
             enable_profiler = bool(os.environ.get(
                 "TLLM_LINE_PROFILER_PATH")) and not self.is_warmup
-            with host_profiler_context(enable=enable_profiler), \
+            notification_runtime = getattr(self, "_idle_notification_runtime",
+                                           None)
+            notification = (notification_runtime.worker(self) if
+                            notification_runtime is not None else nullcontext())
+            with notification, \
+                 host_profiler_context(enable=enable_profiler), \
                  customized_gc_thresholds(self.garbage_collection_gen0_threshold):
+                # Inside the idle notification worker, which owns the prepared
+                # runtime from the thread's start: a raise here still closes it.
+                self._apply_dynamo_recompile_limit()
                 run_with_frame_stack_reserve(self.event_loop)
         except Exception as e:
             # A raise AFTER the loop reached its own normal-exit `break` (from
@@ -2702,6 +2715,14 @@ class PyExecutor:
                 # A callback can fail outside the synchronized start/poll gates.
                 # Mark retention before cleanup wakes shutdown callers.
                 self._kv_connector_failed = True
+            if isinstance(e, IdleNotificationUndelivered):
+                # The loop completed, but idle notification could not confirm
+                # its last notices to a remote follower, and not every rank
+                # reached teardown: that follower may wait forever, so contain
+                # the job as for a crash. Unlike a crash's, this kill does not
+                # stand down once a client has the error: delivering it does
+                # not reach that follower.
+                crashed = stranded = True
             if crashed:
                 # Armed BEFORE the error is reported and logged and before
                 # cleanup: cleanup can block without bound on a send handle
@@ -2709,7 +2730,8 @@ class PyExecutor:
                 # delayed or never fire.
                 watchdog = start_rank_crash_kill_watchdog(
                     self.dist.world_size,
-                    error_delivered=self._event_loop_error_delivered,
+                    error_delivered=(None if stranded else
+                                     self._event_loop_error_delivered),
                 )
                 # One of the executor's own error exits: an out-of-memory
                 # crash is reported in every monitor mode but off, on its own
@@ -2779,7 +2801,8 @@ class PyExecutor:
                     hard_kill_on_rank_crash(
                         self.dist.world_size,
                         deadline=deadline,
-                        error_delivered=self._event_loop_error_delivered)
+                        error_delivered=(None if stranded else
+                                         self._event_loop_error_delivered))
 
     @property
     def is_warmup(self) -> bool:
@@ -2991,8 +3014,15 @@ class PyExecutor:
                 "Remove sleep_config to keep the current configuration.")
 
     def start_worker(self):
-        with self.worker_lock:
+        with self.worker_lock, ExitStack() as unstarted:
             if not self.worker_started:
+                self._idle_notification_runtime = prepare_idle_notification(
+                    self)
+                if self._idle_notification_runtime is not None:
+                    # Until the worker thread runs, whose loop then owns the
+                    # runtime, a failed start releases it here.
+                    unstarted.callback(
+                        self._idle_notification_runtime.close_unstarted, self)
                 if self.checkpoint is not None:
                     self.checkpoint.start()
                 # Model/KV-cache/transceiver construction can create threads
@@ -3075,6 +3105,7 @@ class PyExecutor:
                 self.worker_thread = threading.Thread(
                     target=self._event_loop_wrapper, daemon=True)
                 self.worker_thread.start()
+                unstarted.pop_all()
                 self.worker_started = True
             # Start the sampler's async worker, if it is enabled
             if (isinstance(self.sampler, AsyncWorkerMixin)
@@ -10991,11 +11022,37 @@ class PyExecutor:
         pending_cancel_holds_vote = (
             self.canceled_req_ids and self.kv_cache_transceiver is not None
             and self.disagg.requires_gen_cancellation_consensus)
+        notification_enabled = getattr(self, "_idle_notification_runtime",
+                                       None) is not None
         idle = (not control_pending and total_num_live_requests == 0
-                and len(waiting_queue) == 0 and not pending_cancel_holds_vote
-                and not self.is_shutdown
-                and not self._has_pending_connector_transfers()
-                and not pending_retirement)
+                and len(waiting_queue) == 0)
+        # Without attention DP each rank reads its own live and waiting
+        # requests, and a fatal error clears them on its own rank only
+        # (_handle_errors), so the ranks' readings can differ. Every rank's
+        # fetch then starts with rank 0's count probe, and the vote follows
+        # only when that probe proposes to wait for a request
+        # (IdleRequestNotification.count): every rank follows rank 0's
+        # proposal, and a rank that still holds requests votes busy.
+        idle_vote = None
+        if notification_enabled and not self.enable_attention_dp:
+            holds_requests = (total_num_live_requests != 0
+                              or len(waiting_queue) != 0)
+
+            def idle_vote() -> bool:
+                return can_park_idle_requests(self, holds_requests)
+
+        if idle:
+            if notification_enabled and self.enable_attention_dp:
+                # With attention DP the live count and the waiting queue are
+                # the group's, and a fatal error is synchronized or raises, so
+                # every rank reaches this vote together. The vote counts a
+                # held cancellation, transfers, retirement and a shutdown as
+                # busy.
+                idle = can_park_idle_requests(self)
+            else:
+                idle = (not self.is_shutdown and not pending_cancel_holds_vote
+                        and not self._has_pending_connector_transfers()
+                        and not pending_retirement)
         # Only trust the hint on the busy path; `idle`, `control_pending` and
         # the hint are identical on all ranks, so every rank takes the same
         # branch. A connector delivers prefix-load completions through this
@@ -11032,6 +11089,7 @@ class PyExecutor:
         else:
             timeout = datetime.timedelta(0)
 
+        idle_fetch = idle_take = None
         # Don't block while a benchmark stage drains; wake up periodically
         # to report a stage that never reaches its budget.
         if (self._benchmark_sweep and self.is_benchmark_disagg
@@ -11064,18 +11122,41 @@ class PyExecutor:
             }
             if idle_tick is not None:
                 fetch_kwargs["idle_tick"] = idle_tick
-            self._fetch_may_block = (timeout is None
-                                     or timeout.total_seconds() > 0)
-            try:
-                with self.hang_detector.pause():
-                    # Zero queue timeout does not disable waiting to fill a batch.
-                    # Retirement, shutdown and a draining benchmark stage must
-                    # keep progressing without arrivals.
-                    new_requests.extend(
-                        self.executor_request_queue.get_from_request_queue(
-                            timeout, **fetch_kwargs))
-            finally:
-                self._fetch_may_block = False
+            if notification_enabled and (timeout is None
+                                         or timeout.total_seconds() > 0):
+                # Defer the complete original fetch, including its one
+                # batch deadline and its wait bound (a tracked KV send's
+                # poll interval, an idle heartbeat's). A timeout=0 "probe"
+                # still waits for a batch and would introduce a second
+                # deadline on an empty queue. Followers park before either
+                # queue wait instead, until the fetch returns.
+                def idle_fetch() -> list[RequestQueueItem]:
+                    self._fetch_may_block = True
+                    try:
+                        return self.executor_request_queue.get_from_request_queue(
+                            timeout, **fetch_kwargs)
+                    finally:
+                        self._fetch_may_block = False
+
+                def idle_take() -> list[RequestQueueItem]:
+                    # The busy path's fetch, when the vote after rank 0's
+                    # proposal finds a rank busy.
+                    return self.executor_request_queue.get_from_request_queue(
+                        datetime.timedelta(0),
+                        wait_for_batch=fetch_kwargs["wait_for_batch"])
+            else:
+                self._fetch_may_block = (timeout is None
+                                         or timeout.total_seconds() > 0)
+                try:
+                    with self.hang_detector.pause():
+                        # Zero queue timeout does not disable waiting to fill a
+                        # batch. Retirement, shutdown and a draining benchmark
+                        # stage must keep progressing without arrivals.
+                        new_requests.extend(
+                            self.executor_request_queue.get_from_request_queue(
+                                timeout, **fetch_kwargs))
+                finally:
+                    self._fetch_may_block = False
 
         if connector is not None and not self.enable_attention_dp and self.dist.rank == 0:
             completed = connector.take_finished_prefix_loads()
@@ -11114,6 +11195,23 @@ class PyExecutor:
         if use_hint and new_requests_hint > 0:
             # Every rank agrees rank 0 holds requests: skip the count probe.
             broadcast_kwargs["known_nonempty"] = True
+        if notification_enabled:
+            broadcast_kwargs["idle_fetch"] = idle_fetch
+            if idle_fetch is not None:
+                # Checked last, just before the proposal: a request that the
+                # fetch takes without waiting is fetched the ordinary way, and
+                # no rank parks. A fetch that would wait to fill a batch stays
+                # deferred, so the followers park through the batch wait.
+                broadcast_kwargs["idle_ready"] = lambda: (
+                    self.executor_request_queue.can_fetch_without_waiting(
+                        wait_for_batch=fetch_kwargs["wait_for_batch"]))
+            if idle_vote is not None:
+                # Every rank takes the protocol's route and its CPU transport,
+                # whatever its own reading: rank 0's proposal decides whether
+                # this pass votes, and then whether the followers park.
+                broadcast_kwargs["prefer_cpu"] = True
+                broadcast_kwargs["idle_vote"] = idle_vote
+                broadcast_kwargs["idle_take"] = idle_take
         new_requests = self.request_broadcaster.broadcast(
             new_requests, **broadcast_kwargs)
         if isinstance(waiting_queue, GenAdmissionWaitingQueue):
