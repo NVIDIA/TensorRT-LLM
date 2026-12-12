@@ -15,6 +15,8 @@ l0_l40s:
       stage: pre_merge
       backend: pytorch
   tests:
+  - unittest/_torch/moe/impls/test_trtllm_cutlass_grouped_gemm.py::test_cutlass_w4a8_sharded_vanilla_scales unittest/_torch/moe/impls/test_trtllm_cutlass_grouped_gemm.py::test_cutlass_w4a8_undeclared_pre_quant_scale unittest/_torch/moe/impls/test_trtllm_cutlass_grouped_gemm.py::test_cutlass_w4a8_without_pre_quant_scale
+  - unittest/_torch/modules/test_linear_uneven_tp.py::TestW4A8AWQMLP::test_fp32_group_scale_normalization unittest/_torch/modules/test_linear_uneven_tp.py::TestW4A8AWQMLP::test_fused_pre_quant_scale_reload unittest/_torch/modules/test_linear_uneven_tp.py::TestW4A8AWQMLP::test_optional_pre_quant_scale unittest/_torch/modules/test_linear_uneven_tp.py::TestW4A8AWQMLP::test_required_pre_quant_scale
   # ------------- PyTorch tests ---------------
   # Multimodal modeling tests
   - unittest/_torch/modeling/test_modeling_siglip.py
@@ -79,6 +81,7 @@ l0_l40s:
       stage: post_merge
       backend: pytorch
   tests:
+  - unittest/_torch/moe/impls/test_trtllm_cutlass_grouped_gemm.py::test_vanilla_w4a8_without_pre_quant_scale
   # Whisper (encoder-decoder) — customer-side deployment targets L40S/H200
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_beam_search[fp32-kv-v2-graphs-off-beam2]
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_beam_search[bf16-kv-v2-decoder-graphs-on-beam2]

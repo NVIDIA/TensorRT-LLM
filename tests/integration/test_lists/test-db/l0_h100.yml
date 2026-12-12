@@ -70,10 +70,8 @@ l0_h100:
   # ------------- MoE: test_moe_impl (by impl) ---------------
   # Any CUDA GPU: MegaMoE CuteDSL's input staging captured in a CUDA graph.
   - unittest/_torch/moe/test_moe_impl.py::test_megamoe_staging_cuda_graph_replay_resets_rows_an_eager_launch_wrote
-  - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_without_pre_quant_scale
-  - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_undeclared_pre_quant_scale
-  - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_sharded_vanilla_scales
-  - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_sm89_without_pre_quant_scale
+  - unittest/_torch/moe/impls/test_trtllm_cutlass_grouped_gemm.py::test_cutlass_w4a8_sharded_vanilla_scales unittest/_torch/moe/impls/test_trtllm_cutlass_grouped_gemm.py::test_cutlass_w4a8_sm89_without_pre_quant_scale unittest/_torch/moe/impls/test_trtllm_cutlass_grouped_gemm.py::test_cutlass_w4a8_undeclared_pre_quant_scale unittest/_torch/moe/impls/test_trtllm_cutlass_grouped_gemm.py::test_cutlass_w4a8_without_pre_quant_scale
+  - unittest/_torch/modules/test_linear_uneven_tp.py::TestW4A8AWQMLP::test_fp32_group_scale_normalization unittest/_torch/modules/test_linear_uneven_tp.py::TestW4A8AWQMLP::test_fused_pre_quant_scale_reload unittest/_torch/modules/test_linear_uneven_tp.py::TestW4A8AWQMLP::test_optional_pre_quant_scale unittest/_torch/modules/test_linear_uneven_tp.py::TestW4A8AWQMLP::test_required_pre_quant_scale
   # ------------- Kimi K3 MoE unit tests ---------------
   # Any-CUDA (Triton trtllm::situ_and_mul op + torch reference, requires_cuda
   # only; not SM100/SM103-gated), so they run on Hopper rather than consuming
@@ -287,6 +285,7 @@ l0_h100:
   # ------------- PyTorch tests ---------------
   - unittest/_torch/modeling_v2/weight_layout/moe/test_moe_weight_pack_parity.py::test_triton_mxfp4_matches_kernel_layouts[hopper-w8-cuda]
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "(trtllm.cutlass.grouped_gemm. or deepgemm.cuda.hopper_grouped_gemm. or trtllm.triton.fp8_act_grouped_gemm. or trtllm.triton.grouped_gemm.) and not None"
+  - unittest/_torch/moe/impls/test_trtllm_cutlass_grouped_gemm.py::test_vanilla_w4a8_without_pre_quant_scale unittest/_torch/moe/impls/test_trtllm_cutlass_grouped_gemm.py::test_w4a8_reference_sm89_rounding unittest/_torch/moe/impls/test_trtllm_cutlass_grouped_gemm.py::test_w4a8_reference_sm89_swiglu_rounding
   # Encoder-decoder full matrix (dtype, model-size, kv-v2, overlap variants);
   # the representative pre-merge subset runs on L40S (l0_l40s.yml).
   - llmapi/test_llm_api_pytorch_bart.py::test_bart_pytorch_generate_encoder_decoder_end_to_end[fp16-kv-v2-cuda-graph-on-greedy-bart-large-cnn]

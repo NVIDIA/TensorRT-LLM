@@ -2001,9 +2001,13 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
         if module.sm_version == 89:
             preprocessor = preprocess_weights_for_mixed_gemm
 
-            w31_weight_shard = packer(
-                unpacker(w31_weight_shard.cpu()).T.contiguous()).to(
-                    w31_weight_shard.device)
+            if module.weight_loading_mode == MoEWeightLoadingMode.VANILLA:
+                w31_weight_shard = w31_weight_shard.cpu().T.contiguous().view(
+                    torch.int8)
+            else:
+                w31_weight_shard = packer(
+                    unpacker(w31_weight_shard.cpu()).T.contiguous()).to(
+                        w31_weight_shard.device)
             w31_weight_shard = preprocessor(w31_weight_shard, torch.quint4x2,
                                             torch.float8_e4m3fn,
                                             89).view(dst_w3_w1_weight.shape)
@@ -2047,9 +2051,14 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
         if module.sm_version == 89:
             preprocessor = preprocess_weights_for_mixed_gemm
 
-            w2_weight_shard = packer(
-                unpacker(w2_weight_shard.cpu().contiguous()).T.contiguous()).to(
-                    w2_weight_shard.device)
+            if module.weight_loading_mode == MoEWeightLoadingMode.VANILLA:
+                w2_weight_shard = w2_weight_shard.cpu().T.contiguous().view(
+                    torch.int8)
+            else:
+                w2_weight_shard = packer(
+                    unpacker(
+                        w2_weight_shard.cpu().contiguous()).T.contiguous()).to(
+                            w2_weight_shard.device)
             w2_weight_shard = preprocessor(w2_weight_shard, torch.quint4x2,
                                            torch.float8_e4m3fn,
                                            89).view(dst_w2_weight.shape)
@@ -2078,8 +2087,7 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
 
         # fc31 scales
         w4a8_custom = module.weight_loading_mode == MoEWeightLoadingMode.W4A8_CUSTOM
-        has_pre_quant_scale = (module.sm_version != 90
-                               or module.quant_config.pre_quant_scale
+        has_pre_quant_scale = (module.quant_config.pre_quant_scale
                                or 'pre_quant_scale'
                                not in module.quant_config.model_fields_set)
         if w4a8_custom:
@@ -2119,7 +2127,7 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
                 torch.stack([
                     torch.stack(all_w3_input_scales),
                     torch.stack(all_w1_input_scales)
-                ]).to(module.dtype),
+                ]).float(),
                 dim=0,
             ).values
             input_scale_reciprocals = 1 / all_w3_w1_input_scales_greater.reshape(
@@ -2169,7 +2177,7 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
             all_w3_w1_weight_scale_2 = torch.stack([
                 torch.stack(all_w3_weight_scale_2),
                 torch.stack(all_w1_weight_scale_2)
-            ]).to(module.dtype)
+            ]).float()
             all_w3_w1_weight_scale_2_greater = torch.max(
                 all_w3_w1_weight_scale_2, dim=0).values
 
@@ -2202,17 +2210,15 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
         all_w3_w1_scales = torch.cat(
             [torch.stack(all_w3_scales),
              torch.stack(all_w1_scales)], dim=-2)
-        if module.sm_version == 89:
-            w3_w1_scales = all_w3_w1_scales.to(torch.float16).view(module.dtype)
-        else:
-            w3_w1_scales = all_w3_w1_scales.to(torch.bfloat16).view(
-                module.dtype)
+        scale_dtype = torch.float16 if module.sm_version == 89 else torch.bfloat16
+        w3_w1_scales = all_w3_w1_scales
         if module.weight_loading_mode == MoEWeightLoadingMode.VANILLA:
-            w3_w1_scales = w3_w1_scales.permute(1, 2, 0)
+            w3_w1_scales = w3_w1_scales.float().permute(1, 2, 0)
             w3_w1_scales /= all_w3_w1_weight_scale_2_greater.reshape(
                 module.expert_size_per_partition).float()
             w3_w1_scales = w3_w1_scales.permute(2, 0, 1)
 
+        w3_w1_scales = w3_w1_scales.to(scale_dtype)
         w3_w1_s_shape = w3_w1_scales.shape
         w3_w1_scales_interleaved = w3_w1_scales.reshape(
             w3_w1_s_shape[0], w3_w1_s_shape[1],
@@ -2222,7 +2228,7 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
             w3_w1_s_shape[0], w3_w1_s_shape[2] // module.interleave[0],
             w3_w1_s_shape[1] * module.interleave[0])
         module.fc31_weight_scale.data.copy_(
-            w3_w1_scales_interleaved.contiguous())
+            w3_w1_scales_interleaved.contiguous().view(module.dtype))
 
         # fc2 scales
         all_w2_input_scales = [
@@ -2230,8 +2236,7 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
                               device=self.device)
             for expert_id in module.initial_local_expert_ids
         ]
-        all_w2_input_scales_max = torch.stack(all_w2_input_scales).to(
-            module.dtype).max()
+        all_w2_input_scales_max = torch.stack(all_w2_input_scales).float().max()
 
         if w4a8_custom:
             # In custom W4A8 ckpt, per-tensor input_scale and per-channel pre_quant_scale are fused into input_scale
@@ -2243,8 +2248,7 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
                 (torch.ones_like(module.fc2_alpha, device=self.device) *
                  all_w2_input_scales_max).float())
         else:
-            all_w2_input_scales = torch.stack(all_w2_input_scales).to(
-                module.dtype)
+            all_w2_input_scales = torch.stack(all_w2_input_scales).float()
             input_scale_reciprocals = 1 / all_w2_input_scales.reshape(
                 module.expert_size_per_partition, 1, 1).float()
             if has_pre_quant_scale:
@@ -2270,8 +2274,7 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
                                   device=self.device)
                 for expert_id in module.initial_local_expert_ids
             ]
-            all_w2_weight_scale_2 = torch.stack(all_w2_weight_scale_2).to(
-                module.dtype)
+            all_w2_weight_scale_2 = torch.stack(all_w2_weight_scale_2).float()
             all_w2_weight_scale_2_mul_input_scales = (
                 all_w2_weight_scale_2.reshape(module.expert_size_per_partition,
                                               1) *
@@ -2288,19 +2291,15 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
                               device=self.device)
             for expert_id in module.initial_local_expert_ids
         ]
-        if module.sm_version == 89:
-            w2_scales = torch.stack(all_w2_scales).to(torch.float16).view(
-                module.dtype)
-        else:
-            w2_scales = torch.stack(all_w2_scales).to(torch.bfloat16).view(
-                module.dtype)
+        w2_scales = torch.stack(all_w2_scales)
 
         if module.weight_loading_mode == MoEWeightLoadingMode.VANILLA:
-            w2_scales = w2_scales.permute(1, 2, 0)
+            w2_scales = w2_scales.float().permute(1, 2, 0)
             all_w2_weight_scale_2 = all_w2_weight_scale_2.reshape(
                 module.expert_size_per_partition)
             w2_scales /= (all_w2_weight_scale_2.float())
             w2_scales = w2_scales.permute(2, 0, 1)
+        w2_scales = w2_scales.to(scale_dtype)
         w2_s_shape = w2_scales.shape
         w2_scales_interleaved = w2_scales.reshape(
             w2_s_shape[0], w2_s_shape[1],
@@ -2309,7 +2308,8 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
         w2_scales_interleaved = w2_scales_interleaved.reshape(
             w2_s_shape[0], w2_s_shape[2] // module.interleave[1],
             w2_s_shape[1] * module.interleave[1])
-        module.fc2_weight_scale.data.copy_(w2_scales_interleaved.contiguous())
+        module.fc2_weight_scale.data.copy_(
+            w2_scales_interleaved.contiguous().view(module.dtype))
 
 
 class WFP4A16FusedMoEMethod(FusedMoEMethodBase):
