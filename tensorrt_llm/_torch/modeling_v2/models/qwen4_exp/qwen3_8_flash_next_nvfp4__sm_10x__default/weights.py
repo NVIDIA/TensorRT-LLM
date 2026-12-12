@@ -457,12 +457,45 @@ def _group_interleave_perm(rows: int, group: int, device, *, gate_first: bool) -
     return idx.transpose(0, 1).reshape(-1)
 
 
+def resolve_dep_cutedsl_moe(dp_size: int) -> bool:
+    """Resolve once at model load whether DEP CuTeDSL MoE weights/runners are used.
+
+    Requires an attention-DP deployment (`dp_size > 1`, so TP1 / TEP never materialize
+    CuTeDSL-only primary weights while `moe_fold` runs trtllm-gen) and SM103 capability
+    when CUDA is available so SM107 never materializes SM103-only CuTeDSL weights.
+    """
+    if dp_size <= 1:
+        return False
+    raw = os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "").strip().lower()
+    if raw:
+        want = raw in ("1", "true", "yes", "on")
+    else:
+        a2a = os.environ.get("TRTLLM_QWEN4_EXP_DP_MOE_A2A", "").strip().lower()
+        want = dp_size in (16, 32) and a2a in ("", "fp4")
+    if not want:
+        return False
+    if torch.cuda.is_available() and torch.cuda.get_device_capability() != (10, 3):
+        return False
+    return True
+
+
+def _use_cutedsl_weights(d) -> bool:
+    if getattr(d, "force_trtllm_gen", False):
+        return False
+    if d.trunk_moe_backend == "CUTEDSL":
+        return True
+    resolved = getattr(d, "dep_cutedsl_moe", None)
+    if resolved is not None:
+        return bool(resolved)
+    return resolve_dep_cutedsl_moe(getattr(d, "dp_size", 1))
+
+
 def _fc1_perm(rows: int, device, d) -> torch.Tensor:
     """The FC1 row gather of the trunk's routed backend. trtllm-gen: interleave then
     32-row block shuffle, composed into one gather. CuteDSL interleaves the two
     operands in the group size and order required by the FC1 epilogue."""
-    if d.trunk_moe_backend == "CUTEDSL":
-        if d.cutedsl_rubin_layout:
+    if _use_cutedsl_weights(d):
+        if getattr(d, "cutedsl_rubin_layout", False):
             return _group_interleave_perm(rows, 16, device, gate_first=True)
         return _group_interleave_perm(rows, _CUTEDSL_GATE_UP_GROUP, device, gate_first=False)
     return _interleave_perm(rows, device)[_block32_perm(rows, device)]
@@ -525,7 +558,7 @@ def _expert_fc1_s(t: tuple[torch.Tensor, ...], d) -> torch.Tensor:
 def _expert_fc2_w(t: torch.Tensor, d) -> torch.Tensor:
     """`down_proj` packed nibbles -> one expert's FC2 operand (no interleave): the
     32-row block shuffle on trtllm-gen, checkpoint row order on CuteDSL."""
-    if d.trunk_moe_backend == "CUTEDSL":
+    if _use_cutedsl_weights(d):
         return t.contiguous()
     return torch.index_select(t, 0, _block32_perm(t.shape[0], t.device)).contiguous()
 
@@ -535,7 +568,7 @@ def _expert_fc2_s(t: torch.Tensor, d) -> torch.Tensor:
     order, then the swizzle."""
     s = t.view(torch.uint8)
     rows, cols = s.shape
-    if d.trunk_moe_backend != "CUTEDSL":
+    if not _use_cutedsl_weights(d):
         s = torch.index_select(s, 0, _block32_perm(rows, s.device))
     return _swizzle(s).reshape(rows, cols)
 
@@ -649,7 +682,7 @@ def _mtp_fc2_s(t: torch.Tensor, d) -> torch.Tensor:
 
 #: The layout argument of the draft experts' NVFP4 copy: the draft MoE runs it on trtllm-gen
 #: whatever the trunk's routed backend is.
-_TRTLLM_GEN_LAYOUT = SimpleNamespace(trunk_moe_backend="TRTLLM")
+_TRTLLM_GEN_LAYOUT = SimpleNamespace(trunk_moe_backend="TRTLLM", force_trtllm_gen=True)
 
 #: `448 * 6`: an NVFP4 global scale is this over the tensor's amax (modelopt's recipe).
 NVFP4_AMAX_TO_GLOBAL = 448.0 * 6.0
@@ -781,8 +814,86 @@ def _mtp_window(d) -> tuple[int, int]:
 
 
 def _routing_space(d) -> tuple[int, int]:
-    """Every expert: what the replicated per-tensor scalars cover."""
+    """Every trunk physical expert slot: what the replicated per-tensor scalars cover."""
+    return 0, getattr(d, "physical_experts", d.num_experts)
+
+
+def _mtp_routing_space(d) -> tuple[int, int]:
+    """Every logical expert of the draft layer (MTP is never EPLB544-expanded)."""
     return 0, d.num_experts
+
+
+_EPLB_PERM_CACHE = None
+_EPLB544_CACHE = None
+
+
+def _eplb544_for(d):
+    e = _eplb544()
+    if (
+        e is not None
+        and getattr(d, "moe_ep_size", None) == int(e["num_ranks"])
+        and getattr(d, "num_experts", None) == int(e["logical_experts"])
+    ):
+        if not _use_cutedsl_weights(d):
+            raise ValueError(
+                "TRTLLM_QWEN4_EXP_EPLB544_JSON requires DEP CuTeDSL MoE "
+                "(TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE=1); trtllm-gen fallback routes logical logits "
+                "directly without physical-slot remapping"
+            )
+        return e
+    return None
+
+
+def _eplb544():
+    """Load optional static offline EPLB544 placement (`TRTLLM_QWEN4_EXP_EPLB544_JSON`).
+
+    Placement guarantees vs. `catalog/moe/eplb.py` (`moe_config.load_balancer`, declined at
+    `modeling.py` because dynamic runtime weight migration is incompatible with captured
+    static-slot A2A dispatch/route CUDA graphs):
+    - `EPLB544_JSON` defines an immutable load-time mapping from 512 logical experts onto 544
+      physical slots (32 redundant hot-expert replicas distributed across EP ranks, fixed for the
+      lifetime of the engine so CUDA-graph dispatch/route kernels never repack weights).
+    - `weights.py` (`_experts`) owns physical weight materialization into `[0, physical_experts)`
+      slots per rank; `modeling.py` owns logical-to-physical ID remapping at runtime
+      (`_eplb544_map_ids` for stock dispatch / CuTeDSL execution, and per-layer `lut_buf` inside
+      `dep_a2a_dispatch_fused` for fused 2-kernel A2A dispatch).
+    """
+    global _EPLB544_CACHE
+    path = os.environ.get("TRTLLM_QWEN4_EXP_EPLB544_JSON", "").strip()
+    if _EPLB544_CACHE is not None and _EPLB544_CACHE[0] == path:
+        return _EPLB544_CACHE[1]
+    if not path:
+        _EPLB544_CACHE = ("", None)
+        return None
+    import json as _j544
+
+    with open(path) as _f544:
+        data = _j544.load(_f544)
+    _EPLB544_CACHE = (path, data)
+    return data
+
+
+def _eplb_perm() -> list[list[int]] | None:
+    """Optional zero-overhead static per-layer 1-to-1 expert permutation
+    (`TRTLLM_QWEN4_EXP_EPLB_PERM_JSON`).
+
+    Unlike `EPLB544_JSON` (which expands logical->physical slots with replicas), this permutes
+    the 512 logical experts in place at load time (`weights.py` `_experts` + router row permute)
+    so runtime routing requires no LUT remapping across backends.
+    """
+    global _EPLB_PERM_CACHE
+    if _EPLB_PERM_CACHE is not None:
+        return None if _EPLB_PERM_CACHE is False else _EPLB_PERM_CACHE
+    import json as _je
+
+    p = os.environ.get("TRTLLM_QWEN4_EXP_EPLB_PERM_JSON", "").strip()
+    if not p:
+        _EPLB_PERM_CACHE = False
+        return None
+    data = _je.load(open(p))
+    perms = data["perm"] if isinstance(data, dict) else data
+    _EPLB_PERM_CACHE = perms
+    return perms
 
 
 def _experts(prefix, *suffixes, window):
@@ -793,9 +904,25 @@ def _experts(prefix, *suffixes, window):
     def build(d, i):
         start, count = window(d)
         base = prefix(i)
+        e544 = (
+            _eplb544_for(d)
+            if (i is not None and window in (_trunk_window, _routing_space))
+            else None
+        )
+        perms = (
+            e544["slot_to_logical"]
+            if e544 is not None
+            else (
+                _eplb_perm()
+                if (i is not None and window in (_trunk_window, _routing_space))
+                else None
+            )
+        )
+        perm_i = perms[i] if (perms is not None and i < len(perms)) else None
         out = []
         for local in range(count):
-            keys = tuple(f"{base}.experts.{start + local}.{s}" for s in suffixes)
+            orig_e = perm_i[start + local] if perm_i is not None else (start + local)
+            keys = tuple(f"{base}.experts.{orig_e}.{s}" for s in suffixes)
             out.append((keys if len(keys) > 1 else keys[0], (local,)))
         return out
 
@@ -1082,7 +1209,7 @@ class Qwen4ExpDefaultWeights:
         # (`d.in_proj_split`), each checkpoint block copied into its own row range.
         W(
             "in_proj_w",
-            shape=lambda d: (sum(d.in_proj_split), d.hidden),
+            shape=lambda d: ((sum(d.in_proj_split) + 7) // 8 * 8, d.hidden),
             src=_in_proj,
             layers=_gdn_layers,
         ),
@@ -1208,7 +1335,7 @@ class Qwen4ExpDefaultWeights:
         *(
             W(
                 name,
-                shape=lambda d: (d.num_experts,),
+                shape=lambda d: (getattr(d, "physical_experts", d.num_experts),),
                 dtype=f32,
                 src=_experts(_trunk_mlp, suffix, window=_routing_space),
             )
@@ -1509,7 +1636,7 @@ class Qwen4ExpDefaultWeights:
                 f"mtp_{name}",
                 shape=lambda dims: (dims.num_experts,),
                 dtype=f32,
-                src=_experts(_mtp_mlp, suffix, window=_routing_space),
+                src=_experts(_mtp_mlp, suffix, window=_mtp_routing_space),
                 layers=_mtp_nvfp4_only,
             )
             for name, suffix in _EXPERT_SCALARS
@@ -1548,9 +1675,17 @@ class Qwen4ExpDefaultWeights:
         checkpoint, so a key that belongs to a real weight can never land here."""
         out = set()
         start, count = _trunk_window(d)
+        _e544_u = _eplb544_for(d)
+        perms = _e544_u["slot_to_logical"] if _e544_u is not None else _eplb_perm()
         for i in range(d.num_layers):
+            owned = (
+                set(perms[i][start : start + count])
+                if (perms is not None and i < len(perms))
+                else None
+            )
             for e in range(d.num_experts):
-                if not start <= e < start + count:
+                in_win = (e in owned) if owned is not None else (start <= e < start + count)
+                if not in_win:
                     out.update(f"{_trunk_mlp(i)}.experts.{e}.{t}" for t in _NVFP4_EXPERT_TENSORS)
         if not d.mtp_enabled:
             return out | {k for k in keys if k.startswith(f"{_MTP}.")}
@@ -1643,6 +1778,11 @@ class Qwen4ExpDefaultWeights:
         if core.w["ple_table"].dtype == torch.bfloat16:
             core.w["ple_tscale"].fill_(1)
             manifest["ple_tscale"] = []
+        in_proj_width = sum(d.in_proj_split)
+        for i in _gdn_layers(d):
+            in_proj_param = core.w[f"l{i}_in_proj_w"]
+            if in_proj_param.shape[0] > in_proj_width and not in_proj_param.is_meta:
+                in_proj_param.data[in_proj_width:].zero_()
         consumed: set = set()
 
         def fill(param: nn.Parameter, ckpt_key, index, cut, transform) -> None:
@@ -1665,6 +1805,19 @@ class Qwen4ExpDefaultWeights:
                 continue
             for ckpt_key, index, cut, transform in sources:
                 fill(core.w[param_key], ckpt_key, index, cut, transform)
+            if (
+                param_key.startswith("l")
+                and param_key.endswith("_router")
+                and param_key[1:-7].isdigit()
+            ):
+                _perms_r = None if _eplb544_for(d) is not None else _eplb_perm()
+                if _perms_r is not None:
+                    _li = int(param_key[1:-7])
+                    if _li < len(_perms_r):
+                        _idx = torch.tensor(
+                            _perms_r[_li], dtype=torch.long, device=core.w[param_key].device
+                        )
+                        core.w[param_key].data.copy_(core.w[param_key].data.index_select(0, _idx))
             if param_key.endswith(_RELEASE_AFTER):
                 torch.cuda.empty_cache()
 
@@ -1758,7 +1911,17 @@ def rank_dims(
         mapping.moe_ep_size,
         mapping.tp_size,
     )
-    local_experts = num_experts // mapping.moe_ep_size
+    _e544_d = _eplb544()
+    if (
+        _e544_d is not None
+        and mapping.moe_ep_size == int(_e544_d["num_ranks"])
+        and num_experts == int(_e544_d["logical_experts"])
+    ):
+        local_experts = int(_e544_d["slots_per_rank"])
+        physical_experts = int(_e544_d["physical_experts"])
+    else:
+        local_experts = num_experts // mapping.moe_ep_size
+        physical_experts = num_experts
     mtp_local_experts = num_experts // mapping.tp_size
     # Each expert's intermediate over the MoE TP ranks (tp4; one rank, the whole of it,
     # otherwise). A share holds whole group-16 scale vectors, so `down_proj`'s scale
@@ -1807,7 +1970,13 @@ def rank_dims(
         in_proj_split=(2 * key_dim + value_dim, value_dim, num_v_heads, num_v_heads),
         conv_kernel=cfg.linear_conv_kernel_dim,
         # --- MoE ---
+        moe_ep_size=mapping.moe_ep_size,
+        dp_size=mapping.tp_size if mapping.enable_attention_dp else 1,
+        dep_cutedsl_moe=resolve_dep_cutedsl_moe(
+            mapping.tp_size if mapping.enable_attention_dp else 1
+        ),
         num_experts=num_experts,
+        physical_experts=physical_experts,
         expert_split="ep" if mapping.moe_tp_size == 1 else "tp",
         local_experts=local_experts,
         expert_offset=local_experts * mapping.moe_ep_rank,

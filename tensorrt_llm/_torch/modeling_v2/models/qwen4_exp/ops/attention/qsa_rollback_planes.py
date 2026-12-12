@@ -39,41 +39,75 @@ def _verify(requests: int, p: int) -> dict:
 
 
 @triton.jit
-def _gather_kernel(ptrs, page_strides, pages, within, out, rows, ROW: tl.constexpr):
+def _gather_kernel(
+    ptrs, page_strides, pages, within, out, rows, ROW: tl.constexpr, COMPACT: tl.constexpr = False
+):
     plane = tl.program_id(0)
     r = tl.program_id(1)
-    base = tl.load(ptrs + plane).to(tl.pointer_type(tl.bfloat16))
-    stride = tl.load(page_strides + plane)
     page = tl.load(pages + r)
     tok = tl.load(within + r)
     offs = tl.arange(0, ROW)
-    vals = tl.load(base + page * stride + tok * ROW + offs)
-    tl.store(out + (plane.to(tl.int64) * rows + r) * ROW + offs, vals)
+    if COMPACT:
+        base = tl.load(ptrs + plane).to(tl.pointer_type(tl.float8e4nv))
+        stride = tl.load(page_strides + plane)
+        is_end = (page >= 0) & ((tok % 4) == 3)
+        vals = tl.load(
+            base + page * stride + (tok // 4) * ROW + offs,
+            mask=is_end,
+            other=0.0,
+        )
+        tl.store(out + (plane.to(tl.int64) * rows + r) * ROW + offs, vals)
+    else:
+        base = tl.load(ptrs + plane).to(tl.pointer_type(tl.bfloat16))
+        stride = tl.load(page_strides + plane)
+        vals = tl.load(base + page * stride + tok * ROW + offs)
+        tl.store(out + (plane.to(tl.int64) * rows + r) * ROW + offs, vals)
 
 
 @triton.jit
-def _restore_kernel(ptrs, page_strides, pages, within, rejected, old, rows, ROW: tl.constexpr):
+def _restore_kernel(
+    ptrs,
+    page_strides,
+    pages,
+    within,
+    rejected,
+    old,
+    rows,
+    ROW: tl.constexpr,
+    COMPACT: tl.constexpr = False,
+):
     plane = tl.program_id(0)
     r = tl.program_id(1)
     if tl.load(rejected + r) != 0:
-        base = tl.load(ptrs + plane).to(tl.pointer_type(tl.bfloat16))
-        stride = tl.load(page_strides + plane)
         page = tl.load(pages + r)
         tok = tl.load(within + r)
         offs = tl.arange(0, ROW)
-        vals = tl.load(old + (plane.to(tl.int64) * rows + r) * ROW + offs)
-        tl.store(base + page * stride + tok * ROW + offs, vals)
+        if COMPACT:
+            if (page >= 0) & ((tok % 4) == 3):
+                base = tl.load(ptrs + plane).to(tl.pointer_type(tl.float8e4nv))
+                stride = tl.load(page_strides + plane)
+                vals = tl.load(old + (plane.to(tl.int64) * rows + r) * ROW + offs)
+                tl.store(base + page * stride + (tok // 4) * ROW + offs, vals)
+        else:
+            base = tl.load(ptrs + plane).to(tl.pointer_type(tl.bfloat16))
+            stride = tl.load(page_strides + plane)
+            vals = tl.load(old + (plane.to(tl.int64) * rows + r) * ROW + offs)
+            tl.store(base + page * stride + tok * ROW + offs, vals)
 
 
 def plane_table(planes: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
     """`(base addresses, page strides)` of the planes, int64 on their device (built once per
-    cache-manager bind: the planes do not move)."""
+    cache-manager bind: the planes do not move). Supports legacy bf16 and C1 compact e4m3."""
     dev = planes[0].device
+    dt = planes[0].dtype
+    assert dt in (torch.bfloat16, torch.float8_e4m3fn), (
+        f"index planes must be bf16 or compact float8_e4m3fn, got {dt}"
+    )
     for t in planes:
-        assert t.dtype == torch.bfloat16 and t.dim() == 4, "index planes [pages, tpb, H, D] bf16"
-        assert t.shape[2] * t.shape[3] == ROW, "one 128-wide row a token"
+        assert t.dtype == dt and t.dim() == 4, f"index planes [pages, tpb/groups, H, D] {dt}"
+        assert t.shape[2] * t.shape[3] == ROW, "one 128-wide row a token/anchor"
         assert t.stride(1) == ROW and t.stride(2) == t.shape[3] and t.stride(3) == 1, (
-            "contiguous [tpb, H, D] tail"
+            "contiguous [tpb/groups, H, D] tail"
         )
     ptrs = torch.tensor([t.data_ptr() for t in planes], dtype=torch.int64, device=dev)
     strides = torch.tensor([t.stride(0) for t in planes], dtype=torch.int64, device=dev)
@@ -128,12 +162,23 @@ class QsaRollbackGather(OpWrapper):
     side-plane layout at 256 / 1024 rows.
     """
 
-    def __call__(self, ptrs, page_strides, pages, within, num_planes: int) -> torch.Tensor:
+    def __call__(
+        self, ptrs, page_strides, pages, within, num_planes: int, compact: bool = False
+    ) -> torch.Tensor:
         rows = pages.shape[0]
-        out = torch.empty([num_planes, rows, ROW], dtype=torch.bfloat16, device=pages.device)
+        dt = torch.float8_e4m3fn if compact else torch.bfloat16
+        out = torch.empty([num_planes, rows, ROW], dtype=dt, device=pages.device)
         if rows:
             _gather_kernel[(num_planes, rows)](
-                ptrs, page_strides, pages, within, out, rows, ROW=ROW, num_warps=1
+                ptrs,
+                page_strides,
+                pages,
+                within,
+                out,
+                rows,
+                ROW=ROW,
+                COMPACT=bool(compact),
+                num_warps=1,
             )
         return out
 
@@ -146,7 +191,9 @@ class QsaRollbackGather(OpWrapper):
         """
         return torch.stack([t[pages, within].reshape(-1, ROW) for t in planes[:num_planes]])
 
-    def is_valid(self, ptrs, page_strides, pages, within, num_planes: int) -> None:
+    def is_valid(
+        self, ptrs, page_strides, pages, within, num_planes: int, compact: bool = False
+    ) -> None:
         assert ptrs.dtype == torch.int64 and ptrs.numel() == num_planes, (
             "ptrs must be plane_table's int64 table of exactly num_planes addresses; a "
             "num_planes past it reads addresses beyond the table"
@@ -203,11 +250,23 @@ class QsaRollbackRestore(OpWrapper):
     measured wrong in `test_guard_refuses_a_strided_old`).
     """
 
-    def __call__(self, ptrs, page_strides, pages, within, rejected, old) -> None:
+    def __call__(
+        self, ptrs, page_strides, pages, within, rejected, old, compact: bool = False
+    ) -> None:
         num_planes, rows, _ = old.shape
+        is_compact = bool(compact) or old.dtype == torch.float8_e4m3fn
         if rows:
             _restore_kernel[(num_planes, rows)](
-                ptrs, page_strides, pages, within, rejected, old, rows, ROW=ROW, num_warps=1
+                ptrs,
+                page_strides,
+                pages,
+                within,
+                rejected,
+                old,
+                rows,
+                ROW=ROW,
+                COMPACT=is_compact,
+                num_warps=1,
             )
 
     def reference(self, planes, pages, within, rejected, old) -> torch.Tensor:
@@ -221,10 +280,14 @@ class QsaRollbackRestore(OpWrapper):
         now = torch.stack([t[pages, within].reshape(-1, ROW) for t in planes[: old.shape[0]]])
         return torch.where(rejected.bool()[None, :, None], old, now)
 
-    def is_valid(self, ptrs, page_strides, pages, within, rejected, old) -> None:
-        assert old.dtype == torch.bfloat16 and old.dim() == 3 and old.shape[2] == ROW, (
-            "old must be qsa_rollback_gather's [L, R, 128] bf16 output"
-        )
+    def is_valid(
+        self, ptrs, page_strides, pages, within, rejected, old, compact: bool = False
+    ) -> None:
+        assert (
+            old.dtype in (torch.bfloat16, torch.float8_e4m3fn)
+            and old.dim() == 3
+            and old.shape[2] == ROW
+        ), "old must be qsa_rollback_gather's [L, R, 128] bf16 or compact e4m3 output"
         assert old.is_contiguous(), (
             "old must be contiguous; the kernel reads it as dense [L, R, 128] and a strided "
             "view restores the wrong values"

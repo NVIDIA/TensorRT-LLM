@@ -10,6 +10,7 @@ not serve fall back under `auto`. The tp1 engine choices are exercised in
 `tests/unittest/_torch/modeling_v2/test_modeling_v2_routing.py`.
 """
 
+import sys
 from dataclasses import replace
 
 import pytest
@@ -510,6 +511,28 @@ def test_the_tp1_cutedsl_backend_matches_on_both_served_archs(monkeypatch):
     _claimed(config)
 
 
+def test_the_lamport_round_trip_routes_on_sm103_only(monkeypatch):
+    """`TRTLLM_QWEN4_EXP_DP_MOE_COMM=lamport` at dep4: the post-load build refuses every device
+    but SM103, where routing could no longer fall back, so routing declines first. The NCCL
+    round trip still routes on SM107, and its check asks the device nothing."""
+    config = _model_config(**_LAYOUTS["dep4"])
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DP_MOE_COMM", "lamport")
+    _claimed(config)
+    asked = []  # the functions that query the device
+
+    def capability(*args, **kwargs):
+        asked.append(sys._getframe(1).f_code.co_name)
+        return archs.SM_107
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", capability)
+    _declined(config, match="certified on SM103 only")
+    assert "check_deployment" in asked
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DP_MOE_COMM", "nccl")
+    del asked[:]
+    _claimed(config)
+    assert "check_deployment" not in asked, "the NCCL round trip's check asks the device nothing"
+
+
 def test_a_float32_state_cache_declines():
     _declined(
         _model_config(**_LAYOUTS["dep4"]),
@@ -594,9 +617,121 @@ def test_a_misspelled_ple_host_table_mode_fails_at_routing(monkeypatch):
 # --- the family's GPUs and fast paths (`archs.py`) ------------------------------------
 
 
+_SM103_ONLY = ("qsa_fp8_verify",)
+
+
 def test_the_gpus_the_family_serves_and_each_fast_path_runs_on():
     assert {f"sm_{a}{b}" for a, b in archs.SERVED} == {a.value for a in archs.SERVED_ARCHS}
     assert archs.served_names() == "sm_103, sm_107" and not archs.served((10, 0))
     for name, capabilities in archs.FAST_PATHS.items():
         assert capabilities <= archs.SERVED, name
-        assert archs.fast_path(name, archs.SM_107), name
+        # On sm_107 every fast path runs except the bitmap-union e4m3 verify kernel
+        # (measured on GB300 only).
+        assert archs.fast_path(name, archs.SM_107) is (name not in _SM103_ONLY), name
+
+
+_DEP16 = dict(
+    world_size=16,
+    tp_size=16,
+    moe_tp_size=1,
+    moe_ep_size=16,
+    enable_attention_dp=True,
+    gpus_per_node=4,
+)
+
+
+def test_dep16_and_cutedsl_routing_gates(monkeypatch):
+    """DEP16 / DEP CuTeDSL MoE declines unsupported platforms and layouts before weights load."""
+    from tensorrt_llm import _utils as tllm_utils
+    from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
+
+    monkeypatch.setenv(routing.DEP16_ENV, "1")
+    monkeypatch.delenv("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", raising=False)
+    monkeypatch.delenv("TRTLLM_QWEN4_EXP_DP_MOE_A2A", raising=False)
+    monkeypatch.delenv("TRTLLM_QWEN4_EXP_EPLB544_JSON", raising=False)
+    monkeypatch.setattr(tllm_utils, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(NVLinkOneSided, "is_platform_supported", classmethod(lambda cls: True))
+
+    # Default dep16 with SM103 + MPI + MNNVL routes cleanly.
+    _claimed(_model_config(**_DEP16))
+
+    # Missing MPI or MNNVL declines before weights load.
+    monkeypatch.setattr(tllm_utils, "mpi_disabled", lambda: True)
+    _declined(_model_config(**_DEP16), match="requires MPI")
+    monkeypatch.setattr(tllm_utils, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(NVLinkOneSided, "is_platform_supported", classmethod(lambda cls: False))
+    _declined(_model_config(**_DEP16), match="requires MNNVL")
+    monkeypatch.setattr(NVLinkOneSided, "is_platform_supported", classmethod(lambda cls: True))
+
+    # SM107 declines DEP CuTeDSL MoE by default, but accepts dep16 with DP_MOE_A2A=0 (round trip).
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))
+    _declined(_model_config(**_DEP16), match="requires SM103")
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DP_MOE_A2A", "0")
+    _claimed(_model_config(**_DEP16))
+
+    # Explicit DEP_CUTEDSL_MOE=1 declines on non-DP layouts and when DP_MOE_A2A=0.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 3))
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "1")
+    _declined(_model_config(**_DEP16), match="requires fp4 NVLink all-to-all")
+    _declined(_model_config(), match="dp_size > 1")
+    _declined(_model_config(**_LAYOUTS["tep4"]), match="dp_size > 1")
+
+
+def test_eplb544_routing_gates(monkeypatch, tmp_path):
+    """Static EPLB544 requires DEP CuTeDSL MoE with fp4 A2A and physical_experts > logical."""
+    import json
+
+    from tensorrt_llm import _utils as tllm_utils
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default import (
+        weights as _weights,
+    )
+    from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
+
+    monkeypatch.setenv(routing.DEP16_ENV, "1")
+    monkeypatch.delenv("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", raising=False)
+    monkeypatch.delenv("TRTLLM_QWEN4_EXP_DP_MOE_A2A", raising=False)
+    monkeypatch.setattr(_weights, "_EPLB544_CACHE", None)
+    monkeypatch.setattr(tllm_utils, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(NVLinkOneSided, "is_platform_supported", classmethod(lambda cls: True))
+
+    f16 = tmp_path / "eplb16.json"
+    f16.write_text(json.dumps({"num_ranks": 16, "logical_experts": 512, "physical_experts": 544}))
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_EPLB544_JSON", str(f16))
+    _claimed(_model_config(**_DEP16))
+
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "0")
+    _declined(_model_config(**_DEP16), match="static EPLB544 requires DEP")
+    monkeypatch.delenv("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", raising=False)
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DP_MOE_A2A", "bf16")
+    _declined(_model_config(**_DEP16), match="static EPLB544 requires DEP")
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DP_MOE_A2A", "0")
+    _declined(_model_config(**_DEP16), match="static EPLB544 requires DEP")
+    monkeypatch.delenv("TRTLLM_QWEN4_EXP_DP_MOE_A2A", raising=False)
+
+    f8 = tmp_path / "eplb8.json"
+    f8.write_text(json.dumps({"num_ranks": 8, "logical_experts": 512, "physical_experts": 544}))
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_EPLB544_JSON", str(f8))
+    _declined(_model_config(**_DEP8), match="static EPLB544 requires DEP")
+
+    f_eq = tmp_path / "eplb_eq.json"
+    f_eq.write_text(json.dumps({"num_ranks": 16, "logical_experts": 512, "physical_experts": 512}))
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_EPLB544_JSON", str(f_eq))
+    _declined(_model_config(**_DEP16), match="physical_experts=512 <= logical_experts=512")
+
+
+def test_dp_a2a_levers_wanted_defaults(monkeypatch):
+    """Unset LEVERS defaults to all 7 at dep16/dep32 fp4, order at bf16, and none at dep4/dep8."""
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default import (
+        modeling as _modeling,
+    )
+
+    monkeypatch.delenv(_modeling.DP_MOE_A2A_LEVERS_ENV, raising=False)
+    assert _modeling._dp_a2a_levers_wanted(16, True) == frozenset(_modeling._DP_MOE_A2A_LEVERS)
+    assert _modeling._dp_a2a_levers_wanted(32, True) == frozenset(_modeling._DP_MOE_A2A_LEVERS)
+    assert _modeling._dp_a2a_levers_wanted(16, False) == frozenset(("order",))
+    assert _modeling._dp_a2a_levers_wanted(8, True) == frozenset()
+    assert _modeling._dp_a2a_levers_wanted(4, True) == frozenset()
+    monkeypatch.setenv(_modeling.DP_MOE_A2A_LEVERS_ENV, "all")
+    assert _modeling._dp_a2a_levers_wanted(8, True) == frozenset(_modeling._DP_MOE_A2A_LEVERS)
+    monkeypatch.setenv(_modeling.DP_MOE_A2A_LEVERS_ENV, "0")
+    assert _modeling._dp_a2a_levers_wanted(16, True) == frozenset()

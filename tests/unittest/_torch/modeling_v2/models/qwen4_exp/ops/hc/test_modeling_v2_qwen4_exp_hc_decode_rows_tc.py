@@ -75,8 +75,10 @@ def _site(o, site, rows_path: bool):
     n_cols = RANK if site == "norm" else RANK + C
     gs = o["gscale"] if site == "inject" else None
     if rows_path:
+        # Past MAX_ROWS rows the two-group form (`groups=2`), the only one serving them.
+        groups = 1 if o["hc"].shape[0] <= rows_mod.MAX_ROWS else 2
         hc, low, inj_out, rstd = first_op(
-            o["hc"], blk, inj, o["norm"], o["first"], C, n_cols, EPS, **kw
+            o["hc"], blk, inj, o["norm"], o["first"], C, n_cols, EPS, **kw, groups=groups
         )
         mixed, xq, _ = mix_op(low, rstd, o["up"], hc, o["norm"], C, gs)
         return hc, mixed, inj_out, xq

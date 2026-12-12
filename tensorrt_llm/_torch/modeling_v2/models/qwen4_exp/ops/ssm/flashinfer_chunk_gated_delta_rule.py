@@ -21,6 +21,8 @@ carrying nothing instead of reading its slot, so the caller need not zero the sl
 
 from __future__ import annotations
 
+import os
+from collections import OrderedDict
 from typing import Optional, Tuple
 
 import torch
@@ -33,6 +35,7 @@ from tensorrt_llm._torch.modules.fla.flashinfer_chunk import (
     chunk_gated_delta_rule as _fi_chunk_gated_delta_rule,
 )
 from tensorrt_llm._torch.modules.fla.fused_state_io import cast_scatter_fp32_vk_to_vk
+from tensorrt_llm.logger import logger
 
 #: qwen3.8-flash-next-nvfp4's Gated DeltaNet at tp1: (H, HV, K, V) -- 16 q/k
 #: heads, 48 v heads, head dims 128.
@@ -186,8 +189,9 @@ def _zero_fresh_states_kernel(
 
 
 def _chunk_inplace(
-    q, k, v, g, beta, scale, pool, indices, has_initial_state, cu_seqlens, output, linear_gate
-) -> torch.Tensor:
+    q, k, v, g, beta, scale, pool, indices, has_initial_state, cu_seqlens, output, linear_gate,
+    all_carried=False,
+) -> torch.Tensor:  # fmt: skip
     """The short in-place indexed call: the fresh sequences' pool rows zeroed (one launch),
     then FlashInfer's chunked kernel (`use_cp=False`) reading and writing the named rows of
     the pool itself (`state_indices`, `output_state` the pool): no packed copy in or out."""
@@ -195,10 +199,13 @@ def _chunk_inplace(
 
     num_seqs = indices.shape[0]
     _, h, v_dim, k_dim = pool.shape
-    _zero_fresh_states_kernel[(num_seqs, h, triton.cdiv(v_dim * k_dim, _GATHER_BLOCK))](
-        pool, indices, has_initial_state, *pool.stride(),
-        K=k_dim, PLANE=v_dim * k_dim, BLOCK=_GATHER_BLOCK, num_warps=4,
-    )  # fmt: skip
+    # `all_carried`: the caller knows on the host that every sequence carries a state, so
+    # the launch that zeroes the fresh ones would touch nothing.
+    if not all_carried:
+        _zero_fresh_states_kernel[(num_seqs, h, triton.cdiv(v_dim * k_dim, _GATHER_BLOCK))](
+            pool, indices, has_initial_state, *pool.stride(),
+            K=k_dim, PLANE=v_dim * k_dim, BLOCK=_GATHER_BLOCK, num_warps=4,
+        )  # fmt: skip
     q3, k3, v3 = q.squeeze(0).contiguous(), k.squeeze(0).contiguous(), v.squeeze(0).contiguous()
     out = (
         output.squeeze(0)
@@ -224,6 +231,179 @@ def _chunk_inplace(
     return out.unsqueeze(0)
 
 
+_ASYM_STREAMS: dict[int, torch.cuda.Stream] = {}
+_ASYM_STATE_BUFS: dict[int, tuple] = {}
+_ASYM_CU_BUFS: OrderedDict[tuple, tuple] = OrderedDict()
+_ASYM_LOGGED: set[tuple] = set()
+_ASYM_MIN_TOKENS = 10240
+
+
+#: Opt-in asymmetric 4-chunk context GDN overlap for single-request long chunks (default off;
+#: set =1 only for isolated single-sequence prefill benchmarking).
+_CTX_GDN_ASYM_CP = os.environ.get("TRTLLM_QWEN4_EXP_CTX_GDN_ASYM_CP", "0") == "1"
+
+
+def _try_asym_cp_gdn_unbal(q3, k3, v3, g2, beta2, scale, packed, out, final, cu_seqlens) -> bool:
+    """Unbalanced 4-chunk asymmetric overlap GDN CP for single-sequence long CTX chunks (SM10x, HV=48, D=128).
+    Stage 1 concurrently runs Chunk 0 [0:L0] (L0 ≈ T/3, 48 CTAs) on main_stream and
+    TPrecompute + MNPrecompute on Chunks 1&2 [L0:L0+2*Lm] (Lm ≈ 2T/9, 96 CTAs) on side_stream (144/152 SMs).
+    Bridge computes exact H_2, H_3 via SM100 fixup (all internal bridge states kept strictly in FP32).
+    Stage 2 runs ONE nseq=3 chunk_gated_delta_rule_sm100 on Chunks 1,2,3 (144/152 SMs)."""
+    if not _CTX_GDN_ASYM_CP:
+        return False
+    if cu_seqlens.numel() != 2:
+        return False
+    T, HV, D = v3.shape
+    if (
+        T < _ASYM_MIN_TOKENS
+        or HV != 48
+        or D != 128
+        or q3.shape[2] != 128
+        or k3.shape[2] != 128
+        or q3.dtype != torch.bfloat16
+        or k3.dtype != torch.bfloat16
+        or v3.dtype != torch.bfloat16
+        or not out.is_contiguous()
+    ):
+        return False
+    if torch.cuda.is_current_stream_capturing():
+        return False
+    dev = q3.device
+    if torch.cuda.get_device_capability(dev)[0] != 10:
+        return False
+    L0 = ((T // 3) // 64) * 64
+    Lm = (((T - L0) // 3) // 64) * 64
+    mid_len = 2 * Lm
+    rem_len = T - L0
+    if L0 < 64 or Lm < 64 or (T - L0 - mid_len) < 64:
+        return False
+
+    from flashinfer.gdn_kernels.blackwell.gdn_cp_prefill import (
+        cp_delta_rule_fixup_dsl_sm100,
+        cp_delta_rule_mn_precompute_dsl_sm100,
+        cp_delta_rule_t_precompute_dsl_sm100,
+    )
+    from flashinfer.gdn_kernels.blackwell.gdn_prefill import chunk_gated_delta_rule_sm100
+
+    sc = (D**-0.5) if scale is None else float(scale)
+    di = dev.index if dev.index is not None else 0
+    side_stream = _ASYM_STREAMS.get(di)
+    if side_stream is None:
+        side_stream = _ASYM_STREAMS[di] = torch.cuda.Stream(device=dev)
+
+    # Per-device FP32 state buffers (shape independent of T -> zero thrashing on variable AgentX chunks)
+    st_bufs = _ASYM_STATE_BUFS.get(di)
+    if st_bufs is None:
+        h1_buf = torch.empty((1, HV, D, D), dtype=torch.float32, device=dev)
+        h_s2_in = torch.empty((3, HV, D, D), dtype=torch.float32, device=dev)
+        h_s2_out = torch.empty((3, HV, D, D), dtype=torch.float32, device=dev)
+        st_bufs = _ASYM_STATE_BUFS[di] = (h1_buf, h_s2_in, h_s2_out)
+    h1_buf, h_s2_in, h_s2_out = st_bufs
+
+    bkey = (di, T, L0, Lm)
+    cu_bufs = _ASYM_CU_BUFS.get(bkey)
+    if cu_bufs is None:
+        if len(_ASYM_CU_BUFS) >= 64:
+            _ASYM_CU_BUFS.popitem(last=False)
+        cu0 = torch.tensor([0, L0], dtype=torch.int32, device=dev)
+        cu_mid = torch.tensor([0, mid_len], dtype=torch.int32, device=dev)
+        cu_s2 = torch.tensor([0, Lm, 2 * Lm, rem_len], dtype=torch.int32, device=dev)
+        cu_bufs = _ASYM_CU_BUFS[bkey] = (cu0, cu_mid, cu_s2)
+    else:
+        _ASYM_CU_BUFS.move_to_end(bkey)
+    cu0, cu_mid, cu_s2 = cu_bufs
+
+    lkey = (di, T)
+    if lkey not in _ASYM_LOGGED:
+        _ASYM_LOGGED.add(lkey)
+        logger.info(
+            f"ctx gdn asym 4-chunk CP (fp32 state bridge) engaged: T={T} L0={L0} Lm={Lm} Lt={T - L0 - 2 * Lm}"
+        )
+
+    init_fp32 = packed if packed.dtype == torch.float32 else packed.float()
+    g2c = g2.contiguous()
+    b2c = beta2.contiguous()
+    main_stream = torch.cuda.current_stream(dev)
+    side_stream.wait_stream(main_stream)
+
+    k_mid = k3[L0 : L0 + mid_len]
+    v_mid = v3[L0 : L0 + mid_len]
+    g_mid = g2c[L0 : L0 + mid_len]
+    b_mid = b2c[L0 : L0 + mid_len]
+    cu_mid.record_stream(side_stream)
+    k_mid.record_stream(side_stream)
+    v_mid.record_stream(side_stream)
+    g_mid.record_stream(side_stream)
+    b_mid.record_stream(side_stream)
+    with torch.cuda.stream(side_stream):
+        t_mid = cp_delta_rule_t_precompute_dsl_sm100(
+            k_mid,
+            b_mid,
+            cu_mid,
+            mid_len,
+            max_seqlen=mid_len,
+            _skip_check=True,
+            _device=dev,
+        )
+        tr_mid, st_mid = cp_delta_rule_mn_precompute_dsl_sm100(
+            k_mid,
+            v_mid,
+            t_mid,
+            g_mid,
+            cu_mid,
+            mid_len,
+            cp_chunk_len=Lm,
+            max_seqlen=mid_len,
+            _skip_check=True,
+            _device=dev,
+        )
+        t_mid.record_stream(side_stream)
+        tr_mid.record_stream(main_stream)
+        st_mid.record_stream(main_stream)
+
+    chunk_gated_delta_rule_sm100(
+        q3[:L0],
+        k3[:L0],
+        v3[:L0],
+        g2c[:L0],
+        b2c[:L0],
+        output=out[:L0],
+        cu_seqlens=cu0,
+        initial_state=init_fp32,
+        output_state=h1_buf,
+        scale=sc,
+    )
+
+    main_stream.wait_stream(side_stream)
+    fixed = cp_delta_rule_fixup_dsl_sm100(
+        tr_mid,
+        st_mid,
+        cu_mid,
+        mid_len,
+        cp_chunk_len=Lm,
+        initial_state=h1_buf,
+        output_state=None,
+        _skip_check=True,
+        _device=dev,
+    )
+    h_s2_in[0].copy_(h1_buf[0])
+    h_s2_in[1:].copy_(fixed)
+    chunk_gated_delta_rule_sm100(
+        q3[L0:],
+        k3[L0:],
+        v3[L0:],
+        g2c[L0:],
+        b2c[L0:],
+        output=out[L0:],
+        cu_seqlens=cu_s2,
+        initial_state=h_s2_in,
+        output_state=h_s2_out,
+        scale=sc,
+    )
+    final[0].copy_(h_s2_out[-1].to(packed.dtype))
+    return True
+
+
 def _chunk_carried(
     q, k, v, g, beta, scale, pool, indices, has_initial_state, cu_seqlens, output, linear_gate
 ) -> torch.Tensor:
@@ -241,13 +421,66 @@ def _chunk_carried(
         else q3.new_empty(q3.shape[0], v3.shape[1], v3.shape[2])
     )
     final = torch.empty_like(packed)
+    g2 = g.squeeze(0) if linear_gate else torch.exp(g.squeeze(0))
+    beta2 = beta.squeeze(0).to(torch.float32)
+    if not _try_asym_cp_gdn_unbal(q3, k3, v3, g2, beta2, scale, packed, out, final, cu_seqlens):
+        flashinfer.chunk_gated_delta_rule(
+            q=q3,
+            k=k3,
+            v=v3,
+            g=g2,
+            beta=beta2,
+            scale=scale,
+            initial_state=packed,
+            output_final_state=True,
+            cu_seqlens=cu_seqlens,
+            use_qk_l2norm_in_kernel=False,
+            output=out,
+            output_state=final,
+        )
+    cast_scatter_fp32_vk_to_vk(final, pool, indices)
+    return out.unsqueeze(0)
+
+
+def flashinfer_chunk_gdn_inforward_split(
+    q, k, v, g, beta, pool, *, cu_seqlens, gather, has_initial_state, main_rows, live,
+    tail_tok, cu_tail, tail_slots, stage, stage_rows, stage_idx, output,
+    tail_lo=-1, tail_hi=-1,
+) -> torch.Tensor:  # fmt: skip
+    """A context-only chunk whose planned sequences end with an in-forward snapshot split
+    (`GDNMambaMetadata.inforward_split`): what two context iterations compute, the chunk up to
+    the snapshot point P and then the tail `[P, prompt end)`, in one forward.
+
+    `cu_seqlens` cuts every planned sequence at P, its tail a sequence of its own that starts
+    from zeros (`has_initial_state` false at its row of `gather`) and whose result is
+    discarded. The first pass is `_chunk_carried` over those sequences with the final states
+    of the real ones (`main_rows`) scattered to their slots `live`: the state at P. That
+    state is copied to the staging rows (`tail_slots`, int64, to `stage_rows`) and the tails
+    (`tail_tok` rows, `cu_tail`) are recomputed from it THERE by `_chunk_inplace`
+    (`stage_idx`: the staging rows in the pool's index dtype), the call a tail iteration of
+    its own makes, their outputs replacing the first pass's. Every tail carries a state, so
+    the launch that zeroes fresh ones is skipped. When exactly one sequence is split its
+    tail is the row slice `[tail_lo, tail_hi)`, read and written in place of five gathers
+    and a scatter; `(-1, -1)` takes the gathers.
+
+    On return each planned slot holds the state at P, which the cache manager commits, and
+    `stage[stage_rows]` the state at the prompt end, which it copies back into the slot
+    after the commit (`finish_inforward_snapshots`). `g` is the linear gate.
+    """
+    import flashinfer
+
+    q3, k3, v3 = q.squeeze(0).contiguous(), k.squeeze(0).contiguous(), v.squeeze(0).contiguous()
+    g3, beta3 = g.squeeze(0), beta.squeeze(0).to(torch.float32)
+    packed = _gather_carried_states(pool, gather, has_initial_state)
+    out = output.squeeze(0)
+    final = torch.empty_like(packed)
     flashinfer.chunk_gated_delta_rule(
         q=q3,
         k=k3,
         v=v3,
-        g=g.squeeze(0) if linear_gate else torch.exp(g.squeeze(0)),
-        beta=beta.squeeze(0).to(torch.float32),
-        scale=scale,
+        g=g3,
+        beta=beta3,
+        scale=None,
         initial_state=packed,
         output_final_state=True,
         cu_seqlens=cu_seqlens,
@@ -255,8 +488,29 @@ def _chunk_carried(
         output=out,
         output_state=final,
     )
-    cast_scatter_fp32_vk_to_vk(final, pool, indices)
-    return out.unsqueeze(0)
+    cast_scatter_fp32_vk_to_vk(final.index_select(0, main_rows), pool, live)
+    # The slots now hold the state at P and keep it: the tail advances the staged copy.
+    stage.index_copy_(0, stage_rows, pool.index_select(0, tail_slots))
+    if tail_lo >= 0:
+        _chunk_inplace(
+            q3[tail_lo:tail_hi].unsqueeze(0), k3[tail_lo:tail_hi].unsqueeze(0),
+            v3[tail_lo:tail_hi].unsqueeze(0), g3[tail_lo:tail_hi].unsqueeze(0),
+            beta3[tail_lo:tail_hi].unsqueeze(0),
+            None, stage, stage_idx, None, cu_tail, out[tail_lo:tail_hi].unsqueeze(0), True,
+            all_carried=True,
+        )  # fmt: skip
+    else:
+        tail_out = _chunk_inplace(
+            q3.index_select(0, tail_tok).unsqueeze(0),
+            k3.index_select(0, tail_tok).unsqueeze(0),
+            v3.index_select(0, tail_tok).unsqueeze(0),
+            g3.index_select(0, tail_tok).unsqueeze(0),
+            beta3.index_select(0, tail_tok).unsqueeze(0),
+            None, stage, stage_idx, None, cu_tail, None, True,
+            all_carried=True,
+        )  # fmt: skip
+        out.index_copy_(0, tail_tok, tail_out.squeeze(0))
+    return output
 
 
 class FlashinferChunkGatedDeltaRule(OpWrapper):

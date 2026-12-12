@@ -452,6 +452,11 @@ def test_another_moe_backend_or_gpu_or_no_gdn_replay_declines(on_sm103, monkeypa
     with pytest.raises(ValueError, match=f"{M.MOE_COMM_METHOD_ENV}=NVLINK_TWO_SIDED at dep4"):
         modeling_v2_resolve(_routed_config("dep4"), _llm_args("require"))
     # `ALLGATHER`, in any case, is the default round trip.
+    for nvfp4_only in ("dep16", "dep32"):
+        with pytest.raises(M.NoTarget, match=f"{nvfp4_only} is served by the NVFP4 target only"):
+            M.ModelingV2Qwen38FlashNextFp8Sm10xDefault.check_deployment(
+                _routed_config("dep4"), _llm_args("require"), nvfp4_only
+            )
     monkeypatch.setenv(M.MOE_COMM_METHOD_ENV, "allgather")
     _admitted(_routed_config("dep4"))
     monkeypatch.delenv(M.MOE_COMM_METHOD_ENV)

@@ -1245,3 +1245,206 @@ def test_ring_budget_keeps_the_tuned_stage_counts():
         7,
     ]
     assert [stages_for(n, budget) for n in (16, 32)] == [5, 5]
+
+
+@pytest.mark.parametrize(
+    "m,top_k,n_max,flat_outputs",
+    [(16, 10, 16, False), (16, 10, 16, True), (42, 8, 32, False)],
+)
+def test_ownk_routing_matches_host_tables(m, top_k, n_max, flat_outputs, state):
+    """Owned-expert packed routing (``ownk_lg``) writes the exact BF16 weights, int32 segment
+    permutation table, and gemm2 rows of the host-table engine without reading host tables."""
+    import tensorrt_llm  # noqa: F401
+    from tensorrt_llm._torch.kernels.blackwell.moe_nvfp4_engine import moe_nvfp4_engine
+
+    ex = _experts()
+    gen = torch.Generator(device="cuda").manual_seed(20261210 + m * 13 + top_k)
+    x = torch.randn(m, H, device="cuda", generator=gen).to(torch.bfloat16)
+    xq, xsf = torch.ops.trtllm.fp4_quantize(
+        x, torch.tensor([ex.x_scale], device="cuda"), 16, False, False
+    )
+    xsf = xsf.view(torch.uint8).reshape(m, -1)
+    prob = torch.full((E,), 0.5 / (E - E_LOCAL), device="cuda")
+    prob[:E_LOCAL] = 0.5 / E_LOCAL
+    ids = (
+        torch.multinomial(prob.unsqueeze(0).repeat(m, 1), top_k, replacement=False, generator=gen)
+        .int()
+        .contiguous()
+    )
+    wts = (
+        torch.softmax(torch.randn(m, top_k, device="cuda", generator=gen), -1)
+        .to(torch.bfloat16)
+        .contiguous()
+    )
+
+    ownk_lg = torch.zeros((m, 24), dtype=torch.int16, device="cuda")
+    ownk_lg[:, :top_k] = ids.to(torch.int16)
+    ownk_lg[:, top_k : 2 * top_k] = wts.view(torch.int16)
+
+    ref, _, _, ref_e2p = _engine(ex, xq, xsf, ids, n_max, n_max, state, tile_k=512)
+    cap = ref.shape[0]
+    h = torch.zeros((cap, INTER // 2), dtype=torch.uint8, device="cuda")
+    hsf = torch.zeros((cap * INTER // 16,), dtype=torch.uint8, device="cuda")
+    out = torch.full((cap, H), -7, dtype=torch.int16, device="cuda").view(torch.bfloat16)
+    dummy = torch.full((1,), -7, dtype=torch.int32, device="cuda")
+    if flat_outputs:
+        ownk_e2p = torch.full((m * top_k,), -7, dtype=torch.int32, device="cuda")
+        ownk_wts = torch.full((m * top_k,), -7, dtype=torch.int16, device="cuda").view(
+            torch.bfloat16
+        )
+    else:
+        ownk_e2p = torch.full((m, top_k), -7, dtype=torch.int32, device="cuda")
+        ownk_wts = torch.full((m, top_k), -7, dtype=torch.int16, device="cuda").view(torch.bfloat16)
+
+    moe_nvfp4_engine(
+        xq,
+        xsf,
+        dummy,
+        dummy,
+        dummy,
+        dummy,
+        ex.w31,
+        ex.w31s.view(torch.uint8),
+        ex.w2,
+        ex.w2s.view(torch.uint8),
+        ex.scale_c,
+        ex.alpha1,
+        ex.alpha2,
+        h,
+        hsf,
+        out,
+        state,
+        tile=n_max,
+        n_max=n_max,
+        tile_k=512,
+        ownk_lg=ownk_lg,
+        ownk_local_start=0,
+        ownk_e2p=ownk_e2p,
+        ownk_wts=ownk_wts,
+    )
+    torch.cuda.synchronize()
+
+    assert torch.equal(ownk_wts.reshape(-1).view(torch.int16), wts.reshape(-1).view(torch.int16))
+    assert torch.equal(ownk_e2p.reshape(-1), ref_e2p)
+    rows = ref_e2p[ref_e2p >= 0].long()
+    assert torch.equal(out[rows].view(torch.int16), ref[rows].view(torch.int16))
+
+
+def test_ownk_routing_validates_layout_and_output_contracts():
+    """``moe_nvfp4_engine`` rejects padded-row ``ownk_lg`` views, undersized or non-contiguous
+    outputs, and device/dtype mismatches before launching the kernel."""
+    from tensorrt_llm._torch.kernels.blackwell.moe_nvfp4_engine import moe_nvfp4_engine
+
+    dev = torch.device("cuda")
+    m, top_k, e_local, h_dim, inter = 2, 10, 4, 512, 256
+    xq = torch.empty((m, h_dim // 2), dtype=torch.uint8, device=dev)
+    xsf = torch.empty((m, h_dim // 16), dtype=torch.uint8, device=dev)
+    dummy = torch.empty((1,), dtype=torch.int32, device=dev)
+    w31 = torch.empty((e_local, 2 * inter, h_dim // 2), dtype=torch.uint8, device=dev)
+    w31_sf = torch.empty((e_local, 2 * inter, h_dim // 16), dtype=torch.uint8, device=dev)
+    w2 = torch.empty((e_local, h_dim, inter // 2), dtype=torch.uint8, device=dev)
+    w2_sf = torch.empty((e_local, h_dim, inter // 16), dtype=torch.uint8, device=dev)
+    sc = torch.empty((e_local,), dtype=torch.float32, device=dev)
+    h = torch.empty((16, inter // 2), dtype=torch.uint8, device=dev)
+    hsf = torch.empty((16 * inter // 16,), dtype=torch.uint8, device=dev)
+    out = torch.empty((16, h_dim), dtype=torch.bfloat16, device=dev)
+    state = torch.empty((8,), dtype=torch.int32, device=dev)
+
+    valid_lg = torch.zeros((m, 24), dtype=torch.int16, device=dev)
+    valid_e2p = torch.empty((m, top_k), dtype=torch.int32, device=dev)
+    valid_wts = torch.empty((m, top_k), dtype=torch.bfloat16, device=dev)
+
+    def _call(ownk_lg=valid_lg, ownk_e2p=valid_e2p, ownk_wts=valid_wts, xq_in=xq, **extra):
+        moe_nvfp4_engine(
+            xq_in,
+            xsf,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            w31,
+            w31_sf,
+            w2,
+            w2_sf,
+            sc,
+            sc,
+            sc,
+            h,
+            hsf,
+            out,
+            state,
+            tile=16,
+            n_max=16,
+            tile_k=256,
+            ownk_lg=ownk_lg,
+            ownk_local_start=0,
+            ownk_e2p=ownk_e2p,
+            ownk_wts=ownk_wts,
+            **extra,
+        )
+
+    # Padded two-row view [2, 24] with row stride 32 (and single-row padded view [1, 24])
+    padded_lg = torch.zeros((m, 32), dtype=torch.int16, device=dev)[:, :24]
+    assert padded_lg.shape == (m, 24) and padded_lg.stride() == (32, 1)
+    with pytest.raises(ValueError, match="stride"):
+        _call(ownk_lg=padded_lg)
+    with pytest.raises(ValueError, match="stride"):
+        _call(ownk_lg=padded_lg[:1])
+
+    # Undersized 2D and 1D outputs
+    with pytest.raises(ValueError, match="ownk_e2p"):
+        _call(ownk_e2p=torch.empty((m - 1, top_k), dtype=torch.int32, device=dev))
+    with pytest.raises(ValueError, match="ownk_e2p"):
+        _call(
+            ownk_e2p=torch.empty((m * top_k - 1,), dtype=torch.int32, device=dev),
+            ownk_wts=torch.empty((m * top_k,), dtype=torch.bfloat16, device=dev),
+        )
+    with pytest.raises(ValueError, match="ownk_wts"):
+        _call(ownk_wts=torch.empty((m - 1, top_k), dtype=torch.bfloat16, device=dev))
+    with pytest.raises(ValueError, match="ownk_wts"):
+        _call(ownk_wts=torch.empty((m, top_k - 2), dtype=torch.bfloat16, device=dev))
+    with pytest.raises(ValueError, match="ownk_wts"):
+        _call(
+            ownk_e2p=torch.empty((m * top_k,), dtype=torch.int32, device=dev),
+            ownk_wts=torch.empty((m * top_k - 1,), dtype=torch.bfloat16, device=dev),
+        )
+
+    # Padded / non-contiguous output views
+    padded_e2p = torch.empty((m, 16), dtype=torch.int32, device=dev)[:, :top_k]
+    with pytest.raises(ValueError, match="stride"):
+        _call(ownk_e2p=padded_e2p)
+    padded_wts = torch.empty((m, 16), dtype=torch.bfloat16, device=dev)[:, :top_k]
+    with pytest.raises(ValueError, match="stride"):
+        _call(ownk_wts=padded_wts)
+    with pytest.raises(ValueError, match="stride"):
+        _call(
+            ownk_e2p=torch.empty((m * top_k * 2,), dtype=torch.int32, device=dev)[::2],
+            ownk_wts=torch.empty((m * top_k,), dtype=torch.bfloat16, device=dev),
+        )
+
+    # Device, dtype, missing output, row-count, and top-K bounds
+    with pytest.raises(ValueError, match="ownk_lg"):
+        _call(ownk_lg=torch.zeros((m, 24), dtype=torch.int16, device="cpu"))
+    with pytest.raises(ValueError, match="ownk_e2p"):
+        _call(ownk_e2p=torch.empty((m, top_k), dtype=torch.int32, device="cpu"))
+    with pytest.raises(ValueError, match="ownk_wts"):
+        _call(ownk_wts=torch.empty((m, top_k), dtype=torch.bfloat16, device="cpu"))
+    with pytest.raises(ValueError, match="torch.int32"):
+        _call(ownk_e2p=torch.empty((m, top_k), dtype=torch.int64, device=dev))
+    with pytest.raises(ValueError, match="torch.bfloat16"):
+        _call(ownk_wts=torch.empty((m, top_k), dtype=torch.float16, device=dev))
+    with pytest.raises(ValueError, match="non-None"):
+        _call(ownk_wts=None)
+    with pytest.raises(ValueError, match="non-None"):
+        _call(ownk_e2p=None)
+    with pytest.raises(ValueError, match="exceeds xq rows"):
+        _call(
+            ownk_lg=torch.zeros((m + 1, 24), dtype=torch.int16, device=dev),
+            ownk_e2p=torch.empty((m + 1, top_k), dtype=torch.int32, device=dev),
+            ownk_wts=torch.empty((m + 1, top_k), dtype=torch.bfloat16, device=dev),
+        )
+    with pytest.raises(ValueError, match="exceeds packed ownk_lg capacity"):
+        _call(
+            ownk_e2p=torch.empty((m, 13), dtype=torch.int32, device=dev),
+            ownk_wts=torch.empty((m, 13), dtype=torch.bfloat16, device=dev),
+        )

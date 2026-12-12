@@ -78,6 +78,117 @@ def _hc_inject_rstd_kernel(
     tl.store(rstd_ptr + row * HC_COUNT + stream, rstd)
 
 
+@triton.jit
+def _fused_unperm_hc_inject_rstd_inplace_kernel(
+    y_ptr,  # [permuted_rows, H] bf16
+    e2p_ptr,  # [T, TOPK] int32
+    tw_ptr,  # [T, TOPK] fp32
+    shared_ptr,  # [T, H] bf16
+    gate_ptr,  # [T, 1] bf16
+    hc_ptr,  # [T, 4*H] bf16 (updated IN-PLACE)
+    inj_ptr,  # [T, 4] bf16
+    rstd_ptr,  # [T, 4] fp32
+    stride_y,
+    stride_sh,
+    stride_gt,
+    stride_hc,
+    stride_inj,
+    eps,
+    TOPK: tl.constexpr,
+    HC_COUNT: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Fused MoE unpermute + shared expert combine + HC_COUNT-stream HC inject (in-place) + rstd.
+    Eliminates the 126 MB `routed_out` global write+read and 4x reloads of routed/shared."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < HIDDEN
+
+    acc = tl.zeros([BLOCK], dtype=tl.float32)
+    base_k = row * TOPK
+    for k in tl.static_range(TOPK):
+        p_idx = tl.load(e2p_ptr + base_k + k).to(tl.int64)
+        valid = p_idx >= 0
+        safe_p = tl.where(valid, p_idx, 0)
+        w = tl.load(tw_ptr + base_k + k).to(tl.float32)
+        yk = tl.load(y_ptr + safe_p * stride_y + cols, mask=mask & valid, other=0.0).to(tl.float32)
+        acc += w * yk
+    routed = acc.to(hc_ptr.dtype.element_ty).to(tl.float32)
+
+    sg = tl.sigmoid(tl.load(gate_ptr + row * stride_gt).to(tl.float32))
+    sh = tl.load(shared_ptr + row * stride_sh + cols, mask=mask, other=0.0).to(tl.float32)
+    b = (routed + sg * sh).to(hc_ptr.dtype.element_ty).to(tl.float32)
+
+    hc_row = hc_ptr + row * stride_hc
+    inj_row = inj_ptr + row * stride_inj
+    for s in tl.static_range(HC_COUNT):
+        g = tl.load(inj_row + s).to(tl.float32)
+        offs = s * HIDDEN + cols
+        x = tl.load(hc_row + offs, mask=mask, other=0.0).to(tl.float32)
+        xr = (x + b * g).to(hc_ptr.dtype.element_ty)
+        tl.store(hc_row + offs, xr, mask=mask)
+        xf = xr.to(tl.float32)
+        rstd = tl.rsqrt(tl.sum(xf * xf, axis=0) / HIDDEN + eps)
+        tl.store(rstd_ptr + row * HC_COUNT + s, rstd)
+
+
+def hc_fused_unperm_inject_rstd_inplace(
+    permuted_y: torch.Tensor,
+    expanded_to_permuted: torch.Tensor,
+    topk_scales: torch.Tensor,
+    shared: torch.Tensor,
+    gate_logits: torch.Tensor,
+    hc: torch.Tensor,
+    inject: torch.Tensor,
+    eps: float,
+    hc_count: int = 4,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fused CuteDSL MoE unpermute + shared-expert combine + in-place HC inject + rstd."""
+    rows, width = hc.shape
+    assert hc_count >= 1 and width % hc_count == 0, f"bad hc width {width} for hc_count={hc_count}"
+    hidden = width // hc_count
+    topk = topk_scales.shape[1]
+    assert inject.shape == (rows, hc_count), (
+        f"inject shape {tuple(inject.shape)} vs {(rows, hc_count)}"
+    )
+    assert (
+        permuted_y.stride(-1) == 1
+        and shared.stride(-1) == 1
+        and hc.stride(-1) == 1
+        and inject.stride(-1) == 1
+        and expanded_to_permuted.is_contiguous()
+        and topk_scales.is_contiguous()
+    ), (
+        "hc_fused_unperm_inject_rstd_inplace requires unit last-dim strides and contiguous routing tensors"
+    )
+    rstd = torch.empty((rows, hc_count), dtype=torch.float32, device=hc.device)
+    if rows > 0:
+        block = triton.next_power_of_2(hidden)
+        _fused_unperm_hc_inject_rstd_inplace_kernel[(rows,)](
+            permuted_y,
+            expanded_to_permuted,
+            topk_scales,
+            shared,
+            gate_logits,
+            hc,
+            inject,
+            rstd,
+            permuted_y.stride(0),
+            shared.stride(0),
+            gate_logits.stride(0),
+            hc.stride(0),
+            inject.stride(0),
+            eps,
+            TOPK=topk,
+            HC_COUNT=hc_count,
+            HIDDEN=hidden,
+            BLOCK=block,
+            num_warps=4,
+        )
+    return hc, rstd
+
+
 class Qwen4ExpHcInjectRstd(OpWrapper):
     """With `C = hc_count`, `H = width // C`, every tensor 2-D `[T, ...]`::
 

@@ -212,19 +212,50 @@ def _check_pool(t, what, lead, tail, dtype=None) -> None:
     assert dtype is None or t.dtype == dtype, f"{what} is {t.dtype}, expected {dtype}"
 
 
-def check_position_plane(g: PoolGeometry, position) -> None:
+def check_position_plane(g: PoolGeometry, position, *, compact_index: bool = False) -> None:
+    if compact_index:
+        assert position is None, "compact QSA index mode (C1) allocates no QSA position plane"
+        return
     shape = (g.tokens_per_block, QSA_POSITION_AXES)
     _check_pool(position, "QSA position plane", 1, shape, torch.int32)
 
 
-def check_attention_pools(g: PoolGeometry, layer: int, index_cache, pool) -> None:
+def check_attention_pools(
+    g: PoolGeometry, layer: int, index_cache, pool, *, compact_index: bool = False
+) -> None:
     """QSA index plane and paged K/V for one attention layer."""
-    index_shape = (g.tokens_per_block, g.index_kv_heads, g.index_head_dim)
-    _check_pool(index_cache, f"layer {layer}: QSA index plane", 1, index_shape, g.dtype)
+    if compact_index:
+        index_shape = (g.tokens_per_block // 4, g.index_kv_heads, g.index_head_dim)
+        _check_pool(
+            index_cache,
+            f"layer {layer}: compact QSA index plane",
+            1,
+            index_shape,
+            torch.float8_e4m3fn,
+        )
+    else:
+        index_shape = (g.tokens_per_block, g.index_kv_heads, g.index_head_dim)
+        _check_pool(index_cache, f"layer {layer}: QSA index plane", 1, index_shape, g.dtype)
     # The sparse path needs adjacent HND K/V role planes: [pages, 2, H, block, D].
     kv_shape = (g.heads_kv, g.tokens_per_block, g.kv_width)
     _check_pool(pool, f"layer {layer}: paged K/V", 2, kv_shape, g.kv_dtype)
     assert pool.shape[1] == 2, f"layer {layer}: paged K/V has {pool.shape[1]} role planes, not 2"
+
+
+def check_qsa_tail_pools(
+    g: PoolGeometry,
+    num_tail_layers: int,
+    tail_k,
+    tail_pos,
+    num_state_slots: int,
+) -> None:
+    """Compact QSA per-sequence tail buffers in PG1 (C1)."""
+    _check_pool(tail_k, "QSA index tail K", 1, (num_tail_layers, 3, g.index_head_dim), g.dtype)
+    _check_pool(tail_pos, "QSA index tail pos", 1, (num_tail_layers, 4), torch.int32)
+    assert tail_k.shape[0] == num_state_slots and tail_pos.shape[0] == num_state_slots, (
+        f"QSA tail slots mismatch: tail_k={tail_k.shape[0]}, tail_pos={tail_pos.shape[0]}, "
+        f"expected {num_state_slots}"
+    )
 
 
 def check_kv_scale_planes(g: PoolGeometry, layer: int, pool, scales) -> None:
@@ -408,8 +439,9 @@ class RankPools(NamedTuple):
 def kv_planes(cm, g: PoolGeometry, layer: int, index_cache) -> KvPlanes:
     """One layer's paged K/V views from `cm`, checked against the contract: the data planes, and
     under NVFP4 the block-scale planes that go with them."""
+    compact_index = bool(getattr(cm, "hot_compact_index", False))
     pool = cm.get_buffers(layer, kv_layout="HND")
-    check_attention_pools(g, layer, index_cache, pool)
+    check_attention_pools(g, layer, index_cache, pool, compact_index=compact_index)
     if not g.kv_block_scales:
         return KvPlanes(pool[:, 0], pool[:, 1])
     require(cm, ("get_block_scale_buffers",), "reads an NVFP4 pool's e4m3 block-scale planes")
@@ -436,11 +468,12 @@ def take_pools(cm, g: PoolGeometry, attn_layers, gdn_layers, ple_layer: int) -> 
         ("get_conv_states", "get_ssm_states", "conv_section_dims", "ple_layer_cache"),
         "reads the recurrent, conv and PLE pools",
     )
+    compact_index = bool(getattr(cm, "hot_compact_index", False))
     # thop_attention addresses the pool by the layer's pool offset, not its ordinal among
     # attention layers.
     pool_idx = {i: cm.layer_offsets[i] for i in attn_layers}
     position_cache = cm.get_qsa_position_buffer()
-    check_position_plane(g, position_cache)
+    check_position_plane(g, position_cache, compact_index=compact_index)
     index_cache, kv = {}, {}
     for i in attn_layers:
         index_cache[i] = cm.get_index_k_buffer(i)
@@ -459,6 +492,15 @@ def take_pools(cm, g: PoolGeometry, attn_layers, gdn_layers, ple_layer: int) -> 
     )
     ple_conv, ple_ngram = ple_cache
     check_ple_pools(g, ple_conv, ple_ngram, conv[gdn_layers[0]])
+    if compact_index:
+        tail_cache = cm.qsa_tail_cache()
+        assert tail_cache is not None, (
+            "C1 hot_compact_index enabled, but qsa_tail_cache() returned None"
+        )
+        tail_k, tail_pos = tail_cache
+        check_qsa_tail_pools(
+            g, cm._qsa_tail_num_layers, tail_k, tail_pos, conv[gdn_layers[0]].shape[0]
+        )
     return RankPools(pool_idx, index_cache, position_cache, kv, conv, ssm, (ple_conv, ple_ngram))
 
 
@@ -477,6 +519,7 @@ __all__ = [
     "check_kv_scale_planes",
     "check_ple_pools",
     "check_position_plane",
+    "check_qsa_tail_pools",
     "check_recurrent_pools",
     "check_replay_history",
     "check_replay_state",
