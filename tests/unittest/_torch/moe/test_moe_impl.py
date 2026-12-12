@@ -4390,43 +4390,55 @@ def test_megamoe_deepgemm_primes_each_geometry_once_per_process(monkeypatch):
     assert all(layer._kernels_primed for layer in (first, same_geometry, other_geometry))
 
 
+@pytest.mark.cpu_only
 def test_megamoe_deepgemm_mpi_bootstrap_replaces_outer_launcher_world(monkeypatch):
     """A launcher env describing another world must not seed this MPI world.
 
     A disaggregated launcher can export its outer RANK/WORLD_SIZE into each
-    server, whose model runs in its own MPI world. The bootstrap must then
-    rendezvous over MPI and overwrite the stale variables.
+    server, whose model runs in its own split MPI communicator. The bootstrap
+    must rendezvous over that model communicator with a fresh TCPStore without
+    mutating the process environment and bind NCCL to the executor's selected GPU.
     """
+    import tensorrt_llm._utils as utils
+
     mpi_comm = MagicMock()
-    mpi_comm.Get_rank.return_value = 2
+    mpi_comm.Get_rank.return_value = 1
     mpi_comm.Get_size.return_value = 4
-    mpi_comm.bcast.return_value = ("model-host", 29501)
-    local_mpi_comm = MagicMock()
-    local_mpi_comm.Get_rank.return_value = 2
-    mpi_comm.Split_type.return_value = local_mpi_comm
-    mpi = SimpleNamespace(COMM_WORLD=mpi_comm, COMM_TYPE_SHARED=1)
+    mpi_comm.bcast.return_value = ("model-host", 29501, False, None)
+    store = MagicMock()
+    tcp_store = MagicMock(return_value=store)
     init_process_group = MagicMock()
 
-    monkeypatch.setitem(sys.modules, "mpi4py", SimpleNamespace(MPI=mpi))
+    monkeypatch.setattr(utils, "mpi_comm", lambda: mpi_comm)
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(dist, "TCPStore", tcp_store)
     monkeypatch.setattr(dist, "init_process_group", init_process_group)
-    monkeypatch.setattr(torch.cuda, "is_available", (lambda: False))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 8)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 5)
     monkeypatch.setenv("MASTER_ADDR", "outer-host")
     monkeypatch.setenv("MASTER_PORT", "29400")
-    monkeypatch.setenv("RANK", "1")
-    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setenv("RANK", "5")
+    monkeypatch.setenv("WORLD_SIZE", "8")
 
     MegaMoEDeepGemm._maybe_init_dist_from_mpi()
 
     mpi_comm.bcast.assert_called_once_with(None, root=0)
-    assert os.environ["MASTER_ADDR"] == "model-host"
-    assert os.environ["MASTER_PORT"] == "29501"
-    assert os.environ["RANK"] == "2"
-    assert os.environ["WORLD_SIZE"] == "4"
+    tcp_store.assert_called_once()
+    assert tcp_store.call_args.args == ("model-host", 29501, 4)
+    assert tcp_store.call_args.kwargs["is_master"] is False
+    assert tcp_store.call_args.kwargs["timeout"] == ANY
+    assert os.environ["MASTER_ADDR"] == "outer-host"
+    assert os.environ["MASTER_PORT"] == "29400"
+    assert os.environ["RANK"] == "5"
+    assert os.environ["WORLD_SIZE"] == "8"
     init_process_group.assert_called_once_with(
         backend="nccl",
-        rank=2,
+        store=store,
+        rank=1,
         world_size=4,
-        device_id=None,
+        device_id=torch.device("cuda", 5),
     )
 
 

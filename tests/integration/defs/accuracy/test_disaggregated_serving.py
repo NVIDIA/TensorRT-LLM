@@ -3199,18 +3199,18 @@ class TestDeepSeekV4FlashDSpark(LlmapiAccuracyTestHarness):
                 "num_instances": 1
             },
         }
-        # MegaMoE CuTe DSL builds its EP ProcessGroup by reusing MASTER_ADDR
-        # / MASTER_PORT when both are set (ensure_cutedsl_torch_distributed in
-        # tensorrt_llm/_torch/distributed/initialization.py), and only falls
-        # back to picking a free port when they are not. Under a launcher that
-        # exports them -- Slurm in CI -- the context and generation workers are
-        # two independent 4-rank jobs on one node that both inherit the *same*
-        # endpoint, so neither group ever forms: CI showed 68 failed bootstraps
-        # against a single host:port and the generation worker never
-        # registered. Hand each worker its own port so the two rendezvous
-        # cannot collide. The DeepGEMM sibling avoids this by requiring
-        # RANK/WORLD_SIZE to be set too before trusting the launcher's
-        # endpoint.
+        # Historically, MegaMoE CuTe DSL built its EP ProcessGroup by reusing
+        # MASTER_ADDR / MASTER_PORT when both were set, so under Slurm in CI
+        # two independent 4-rank context/generation workers on one node
+        # collided on the inherited endpoint (68 failed bootstraps, and the
+        # generation worker never registered). Both CuTe DSL and DeepGEMM
+        # (`ensure_cutedsl_torch_distributed` and
+        # `ensure_deepgemm_torch_distributed` in
+        # tensorrt_llm/_torch/distributed/initialization.py) now host a fresh
+        # OS-assigned TCPStore on port 0 broadcast over the model MPI
+        # communicator (DeepGEMM may reuse a matching launcher's MASTER_ADDR
+        # on port 0, not its MASTER_PORT). Keep distinct MASTER_PORT values
+        # here for any other env-based rendezvous consumers in this test.
         ctx_master_port, gen_master_port = pick_distinct_free_ports(2)
 
         # Same long-init reason as TestDeepSeekV4Flash above, plus DSpark
