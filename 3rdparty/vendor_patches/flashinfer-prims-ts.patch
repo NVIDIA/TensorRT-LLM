@@ -141,7 +141,7 @@ index 0000000000000000000000000000000000000000..05bfc98dc25fc40549609cb5aae3f76e
 +
 +    return wrapper
 diff --git a/common/hardware.py b/common/hardware.py
-index c8568640502fdd0512e0db2d696fac65fc5c825f..4a7f9233dd8c95e2f9a2ffb94aee98256ed8948e 100644
+index c8568640502fdd0512e0db2d696fac65fc5c825f..e12fab38134d533c6960c4331f941b215f59766f 100644
 --- a/common/hardware.py
 +++ b/common/hardware.py
 @@ -1,3 +1,5 @@
@@ -150,7 +150,7 @@ index c8568640502fdd0512e0db2d696fac65fc5c825f..4a7f9233dd8c95e2f9a2ffb94aee9825
  # Copyright (c) 2026 by FlashInfer team.
  #
  # Licensed under the Apache License, Version 2.0 (the "License");
-@@ -15,6 +17,21 @@
+@@ -15,19 +17,33 @@
  """Device-local occupancy probes shared by PrimTS attention planners."""
  
  import functools
@@ -172,6 +172,44 @@ index c8568640502fdd0512e0db2d696fac65fc5c825f..4a7f9233dd8c95e2f9a2ffb94aee9825
  
  
  @functools.cache
+ def cluster_limits(device_index: int) -> tuple[int, int]:
+     """Return single-CTA occupancy and the largest launchable CTA cluster."""
+-    import torch
+     import cutlass.utils as utils
++    import torch
+     from cuda.bindings import driver as cuda_drv
+ 
+-    with torch.cuda.device(device_index):
+-        # HardwareInfo must first see a live primary context. Do this only on
+-        # cache misses; new plan shapes reuse the device's occupancy result.
+-        torch.empty(0, device="cuda")
++    from tensorrt_llm._torch.cute_dsl_utils import ensure_cuda_context
++
++    with ensure_cuda_context(device_index), torch.cuda.device(device_index):
+         stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
+         info = utils.HardwareInfo(device_index)
+         single_cta = info.get_max_active_clusters(1, stream)
+@@ -62,16 +78,18 @@ def is_sm107_compile_target() -> bool:
+ 
+ @functools.cache
+ def query_max_active_clusters(device_index: int, cluster_size: int) -> int:
+-    import torch
+     import cutlass.utils as utils
++    import torch
+     from cuda.bindings import driver as cuda_drv
+ 
++    from tensorrt_llm._torch.cute_dsl_utils import ensure_cuda_context
++
+     single_cta, max_cluster_size = cluster_limits(device_index)
+     if cluster_size == 1:
+         return single_cta
+     if cluster_size > max_cluster_size:
+         return 0
+-    with torch.cuda.device(device_index):
++    with ensure_cuda_context(device_index), torch.cuda.device(device_index):
+         stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
+         return int(
+             utils.HardwareInfo(device_index).get_max_active_clusters(
 diff --git a/common/tensors.py b/common/tensors.py
 index bd878c4aed023a3cec1b94c65bc89b0bcc3fa41a..5682a9487b8938fd8d923d13d7ed2c07b699565e 100644
 --- a/common/tensors.py

@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import functools
 import math
 import platform
@@ -269,6 +270,104 @@ def reserved_max_active_clusters(full: int, cluster_size: int,
     return max(1, full - math.ceil(reserve / max(1, cluster_size)))
 
 
+def _cuda_driver_check(result, operation: str):
+    from cuda.bindings import driver
+
+    err = result[0]
+    if err != driver.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"{operation} failed with CUDA error {err}")
+    if len(result) == 1:
+        return None
+    if len(result) == 2:
+        return result[1]
+    return result[1:]
+
+
+def _has_current_cuda_context() -> bool:
+    import torch
+
+    if not torch.cuda.is_available():
+        return True
+    try:
+        from cuda.bindings import driver
+    except ImportError:
+        return True
+    err, current_ctx = driver.cuCtxGetCurrent()
+    return (err == driver.CUresult.CUDA_SUCCESS and current_ctx is not None
+            and int(current_ctx) != 0)
+
+
+@contextlib.contextmanager
+def ensure_cuda_context(device_id: int = 0):
+    """Ensure a CUDA context for ``device_id`` is current on this thread.
+
+    CuTe DSL's ``HardwareInfo`` calls CUDA driver APIs such as
+    ``cuKernelGetFunction`` that require an active context on the calling
+    thread. No-op when CUDA is unavailable, when ``device_id`` is not a valid
+    device ordinal, or when the calling thread already has an active context on
+    ``device_id`` (preserving green contexts and CUDA graph capture). Otherwise
+    retains and pushes ``device_id``'s primary context for the scope and
+    restores the caller's prior context on exit.
+    """
+    import torch
+
+    if not torch.cuda.is_available():
+        yield
+        return
+    if (not isinstance(device_id, int) or isinstance(device_id, bool)
+            or not (0 <= device_id < torch.cuda.device_count())):
+        yield
+        return
+    try:
+        from cuda.bindings import driver
+    except ImportError:
+        yield
+        return
+
+    err, current_ctx = driver.cuCtxGetCurrent()
+    if (err == driver.CUresult.CUDA_SUCCESS and current_ctx is not None
+            and int(current_ctx) != 0):
+        dev_err, current_dev = driver.cuCtxGetDevice()
+        if (dev_err == driver.CUresult.CUDA_SUCCESS
+                and int(current_dev) == device_id):
+            yield
+            return
+
+    _cuda_driver_check(driver.cuInit(0), "cuInit")
+    cu_device = _cuda_driver_check(driver.cuDeviceGet(device_id), "cuDeviceGet")
+    primary_ctx = _cuda_driver_check(driver.cuDevicePrimaryCtxRetain(cu_device),
+                                     "cuDevicePrimaryCtxRetain")
+    pushed = False
+    body_exc = None
+    try:
+        _cuda_driver_check(driver.cuCtxPushCurrent(primary_ctx),
+                           "cuCtxPushCurrent")
+        pushed = True
+        yield
+    except BaseException as exc:
+        body_exc = exc
+        raise
+    finally:
+        cleanup_errors = []
+        if pushed:
+            try:
+                _cuda_driver_check(driver.cuCtxPopCurrent(), "cuCtxPopCurrent")
+            except RuntimeError as exc:
+                cleanup_errors.append(exc)
+        try:
+            _cuda_driver_check(driver.cuDevicePrimaryCtxRelease(cu_device),
+                               "cuDevicePrimaryCtxRelease")
+        except RuntimeError as exc:
+            cleanup_errors.append(exc)
+        if cleanup_errors:
+            cleanup_exc = (cleanup_errors[0] if len(cleanup_errors) == 1 else
+                           RuntimeError("; ".join(
+                               str(item) for item in cleanup_errors)))
+            if body_exc is not None:
+                raise cleanup_exc from body_exc
+            raise cleanup_exc
+
+
 def _install_sm_reserve() -> None:
     if not IS_CUTLASS_DSL_AVAILABLE:
         return
@@ -283,7 +382,11 @@ def _install_sm_reserve() -> None:
 
     def get_max_active_clusters(self, cluster_size: int, *args,
                                 **kwargs) -> int:
-        full = original(self, cluster_size, *args, **kwargs)
+        if _has_current_cuda_context():
+            full = original(self, cluster_size, *args, **kwargs)
+        else:
+            with ensure_cuda_context(getattr(self, "device_id", 0)):
+                full = original(self, cluster_size, *args, **kwargs)
         return reserved_max_active_clusters(full, cluster_size, sm_reserve())
 
     get_max_active_clusters._trtllm_sm_reserve_hook = True
