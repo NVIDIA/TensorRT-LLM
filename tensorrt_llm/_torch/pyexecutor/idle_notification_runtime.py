@@ -1162,7 +1162,7 @@ def _follower_address(
         if found is None:
             why = "no card verdict"
         elif card is None:
-            why = "on no RDMA card"
+            why = "not a card's GID or its IPoIB interface's first address"
         elif not card.tier:
             why = f"on {card.device}, not this rank's card: {card.why}"
         else:

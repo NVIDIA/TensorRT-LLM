@@ -84,12 +84,12 @@ _NOTICE_MAGIC = b"TIN1"
 _HELLO_MAGIC = b"TIH1"
 _PAD = bytes(3)
 _EPOCHS = 1 << 32
-# Linux's get-interface-address ioctl: an interface's primary IPv4 address.
+# Linux's get-interface-address ioctl: an interface's first IPv4 address.
 _GET_IFACE_ADDR_IOCTL = 0x8915
 
 
 def _interface_addresses() -> dict[str, str]:
-    """Each interface's primary IPv4 address (Linux's get-interface-address ioctl); others are left out."""
+    """Each interface's first IPv4 address (Linux's get-interface-address ioctl); others are left out."""
     import fcntl
 
     out = {}
@@ -958,7 +958,7 @@ def card_address(card: Card, addresses: dict[str, str] | None = None) -> str | N
 
     Args:
         card: A card from :func:`topology`.
-        addresses: Each interface's primary IPv4 address; ``None`` reads them.
+        addresses: Each interface's first IPv4 address; ``None`` reads them.
     """
     if card.address is not None:
         try:
@@ -977,11 +977,12 @@ def card_holding(
 
     A RoCE card holds it when it has the address's GID: a topology read with
     ``local_ip=address`` gives every such card that address. Any card holds it
-    when one of its network devices has it as its primary IPv4 address (an
-    IPoIB interface).
+    when one of its network devices has it as its first IPv4 address: an
+    IPoIB interface's first address, the one NIQL describes the card with. A
+    later address of that interface is not one the card holds.
 
     Args:
-        addresses: Each interface's primary IPv4 address; ``None`` reads them.
+        addresses: Each interface's first IPv4 address; ``None`` reads them.
     """
     for card in found.cards:
         if card.address == address:

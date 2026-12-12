@@ -6118,7 +6118,8 @@ def test_only_a_follower_without_rdma_needs_a_socket_address(monkeypatch, fabric
     info = Mock()
     monkeypatch.setattr(logger, "info", info)
     note = (
-        "its address-map entry 127.0.0.1 is refused (on no RDMA card); "
+        "its address-map entry 127.0.0.1 is refused (not a card's GID or its IPoIB interface's "
+        "first address); "
         + (
             "its card mlx5_0 has no IPv4 address"
             if fabric
@@ -6542,18 +6543,29 @@ def test_two_ranks_on_one_host_take_their_own_cards_addresses(monkeypatch, shape
             "its address-map entry 198.51.100.5 is refused (on mlx5_3, not this rank's card: "
             "default-route)",
         ),
+        # ibp3s0's second address (after 172.16.1.5, which the interfaces' read gives): a card's
+        # IPoIB address is its interface's first, the one NIQL describes the card with. Refused.
+        (
+            "172.16.1.6",
+            "172.16.1.5",
+            "its card mlx5_0 (tier 2)",
+            "its address-map entry 172.16.1.6 is refused (not a card's GID or its IPoIB "
+            "interface's first address)",
+        ),
         # On no card at all, loopback included: refused.
         (
             "203.0.113.9",
             "172.16.1.5",
             "its card mlx5_0 (tier 2)",
-            "its address-map entry 203.0.113.9 is refused (on no RDMA card)",
+            "its address-map entry 203.0.113.9 is refused (not a card's GID or its IPoIB "
+            "interface's first address)",
         ),
         (
             "127.0.0.1",
             "172.16.1.5",
             "its card mlx5_0 (tier 2)",
-            "its address-map entry 127.0.0.1 is refused (on no RDMA card)",
+            "its address-map entry 127.0.0.1 is refused (not a card's GID or its IPoIB "
+            "interface's first address)",
         ),
         # Not an address: refused, and the card's address serves.
         (
