@@ -2438,6 +2438,15 @@ def legacy_recurrent_manager_arguments(
             {"model_type": "kimi_linear"},
         )
     if is_nemotron_hybrid(config):
+        from tensorrt_llm._torch.modules.mamba.exact_replay import exact_replay_requested
+
+        if getattr(config, "chunk_size", None) is not None and exact_replay_requested():
+            logger.warning_once(
+                "Deterministic Mamba2 keeps the default prefill and decode "
+                f"kernels because {kv_cache_manager_cls.__name__} is not the "
+                "Python V2 hybrid cache manager.",
+                key="mamba2_exact_replay_manager",
+            )
         stochastic_rounding = getattr(quant_config, "mamba_ssm_stochastic_rounding", False)
         family_kwargs: Dict[str, object] = {
             "model_type": "nemotron_hybrid",
