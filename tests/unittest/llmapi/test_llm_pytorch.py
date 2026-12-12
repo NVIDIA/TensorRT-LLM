@@ -1,10 +1,19 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+"""LLM API tests of the PyTorch backend on one GPU.
+
+Building an LLM dominates these tests, so tests that need the same LLM share
+one: each class builds its LLM once (class-scoped fixture) and shuts it down
+when its last test finishes, so at most one shared LLM holds GPU memory at a
+time. Tests that need an LLM of their own build it in a ``with`` block, so it
+is shut down when the test ends instead of when it is garbage-collected.
+"""
 
 import asyncio
+import os
 import pathlib
 from contextlib import contextmanager, nullcontext
-from typing import Generator
+from typing import Generator, Optional
 
 import pytest
 import torch
@@ -30,35 +39,142 @@ from tensorrt_llm.llmapi import KvCacheConfig
 from tensorrt_llm.llmapi.llm_args import NGramDecodingConfig
 from tensorrt_llm.sampling_params import EmbeddingBias, SamplingParams
 
-from .llm_test_utils import (global_kvcache_config, llm_test_harness, prompts,
-                             run_llm_abort_request,
+from .llm_test_utils import (check_logits_processor, global_kvcache_config,
+                             llm_check_output, prompts, run_llm_abort_request,
                              sampling_params_for_aborting_request,
                              tinyllama_logits_processor_test_harness)
 from .model_paths import llama_model_path
 
 
+def _warm_up_request_path(llm: LLM,
+                          sampling_params: Optional[SamplingParams] = None
+                          ) -> None:
+    """Send one short request so that the LLM starts its request-path threads.
+
+    Called by the class-scoped fixtures before the tests run, so that the
+    threadleak check of the first test does not count those threads.
+
+    Args:
+        llm: The LLM to warm up.
+        sampling_params: Parameters of the request; one token by default. An
+            LLM built with max_beam_width > 1 needs a request at that width.
+    """
+    llm.generate(prompts[0], sampling_params or SamplingParams(max_tokens=1))
+
+
+@contextmanager
+def _shared_llm(warm_up_params: Optional[SamplingParams] = None,
+                **llm_kwargs) -> Generator[LLM, None, None]:
+    """Build an LLM that several tests share, warmed up; shut down on exit."""
+    with LLM(model=llama_model_path,
+             kv_cache_config=global_kvcache_config,
+             **llm_kwargs) as llm:
+        _warm_up_request_path(llm, warm_up_params)
+        yield llm
+
+
+def _biased_word_id(tokenizer) -> int:
+    return tokenizer.encode("Z", add_special_tokens=False)[-1]
+
+
 @force_ampere
-@pytest.mark.parametrize("enable_chunked_prefill", [False, True])
-def test_tinyllama_logits_processor(enable_chunked_prefill):
-    tinyllama_logits_processor_test_harness(
-        backend="pytorch", enable_chunked_prefill=enable_chunked_prefill)
+def test_tinyllama_logits_processor_chunked_prefill():
+    """Check the logits processor with chunked prefill, on an LLM of its own.
+
+    The long prompt is chunked at max_num_tokens=256. Without chunked prefill
+    the check runs on the shared LLM (TestSharedLlm.test_logits_processor).
+    """
+    tinyllama_logits_processor_test_harness(backend="pytorch",
+                                            enable_chunked_prefill=True)
+
+
+def _abort_request_max_beam_width(sampling_params: SamplingParams) -> int:
+    """Beam width an LLM needs to serve these abort-request sampling params."""
+    if not sampling_params.use_beam_search:
+        return 1
+    if sampling_params.best_of is None:
+        return sampling_params.n
+    return sampling_params.best_of
+
+
+_ABORT_REQUEST_BEAM_WIDTHS = {
+    _abort_request_max_beam_width(sp)
+    for sp in sampling_params_for_aborting_request if sp.use_beam_search
+}
+# The beam-search cases share one LLM, so they must need the same beam width.
+assert len(_ABORT_REQUEST_BEAM_WIDTHS) == 1, _ABORT_REQUEST_BEAM_WIDTHS
+_ABORT_REQUEST_BEAM_WIDTH = _ABORT_REQUEST_BEAM_WIDTHS.pop()
+
+
+def _ray_variant_requested(config: pytest.Config) -> bool:
+    """Whether mpi_ray_parity tests run as their [ray] variant.
+
+    Mirrors pytest_generate_tests in tests/unittest/conftest.py. Its LLM patch
+    (_maybe_force_ray) is function-scoped, so it does not reach LLMs built by
+    class-scoped fixtures; those pass the orchestrator themselves.
+    """
+    return bool(
+        config.getoption("--run-ray")
+        or os.environ.get("TLLM_RUN_RAY_TESTS") == "1")
+
+
+@contextmanager
+def _abort_request_llm(max_beam_width: int,
+                       ray: bool) -> Generator[LLM, None, None]:
+    """Build the LLM that the abort-request checks of one beam width share."""
+    llm_kwargs = {}
+    if ray:
+        llm_kwargs["orchestrator_type"] = "ray"
+    warm_up_params = None
+    if max_beam_width > 1:
+        llm_kwargs["max_beam_width"] = max_beam_width
+        # Requests must run at exactly max_beam_width.
+        warm_up_params = SamplingParams(max_tokens=1,
+                                        n=max_beam_width,
+                                        use_beam_search=True)
+    with _shared_llm(warm_up_params, **llm_kwargs) as llm:
+        yield llm
 
 
 @force_ampere
 @pytest.mark.mpi_ray_parity
-@pytest.mark.parametrize("sampling_params",
-                         sampling_params_for_aborting_request)
-def test_llm_abort_request(sampling_params):
-    llm_kwargs = {}
-    if sampling_params.use_beam_search:
-        if sampling_params.best_of is None:
-            llm_kwargs["max_beam_width"] = sampling_params.n
-        else:
-            llm_kwargs["max_beam_width"] = sampling_params.best_of
-    llm = LLM(model=llama_model_path,
-              kv_cache_config=global_kvcache_config,
-              **llm_kwargs)
-    run_llm_abort_request(llm=llm, sampling_params=sampling_params)
+class TestLlmAbortRequest:
+    """Abort checks without beam search, on one shared LLM."""
+
+    @pytest.fixture(scope="class")
+    def llm(self, request: pytest.FixtureRequest) -> Generator[LLM, None, None]:
+        with _abort_request_llm(max_beam_width=1,
+                                ray=_ray_variant_requested(
+                                    request.config)) as llm:
+            yield llm
+
+    @pytest.mark.parametrize("sampling_params", [
+        sp
+        for sp in sampling_params_for_aborting_request if not sp.use_beam_search
+    ])
+    def test_llm_abort_request(self, llm: LLM,
+                               sampling_params: SamplingParams) -> None:
+        run_llm_abort_request(llm=llm, sampling_params=sampling_params)
+
+
+@force_ampere
+@pytest.mark.mpi_ray_parity
+class TestLlmAbortRequestBeamSearch:
+    """Abort checks with beam search, on one shared beam-search LLM."""
+
+    @pytest.fixture(scope="class")
+    def llm(self, request: pytest.FixtureRequest) -> Generator[LLM, None, None]:
+        with _abort_request_llm(max_beam_width=_ABORT_REQUEST_BEAM_WIDTH,
+                                ray=_ray_variant_requested(
+                                    request.config)) as llm:
+            yield llm
+
+    @pytest.mark.parametrize("sampling_params", [
+        sp for sp in sampling_params_for_aborting_request if sp.use_beam_search
+    ])
+    def test_llm_abort_request(self, llm: LLM,
+                               sampling_params: SamplingParams) -> None:
+        run_llm_abort_request(llm=llm, sampling_params=sampling_params)
 
 
 @force_ampere
@@ -89,14 +205,23 @@ def test_llm_abort_queued_request() -> None:
         asyncio.run(asyncio.wait_for(run(llm), timeout=120))
 
 
-@force_ampere
-class TestLlmInputValidation:
+class TestSharedLlm:
+    """Checks that need nothing but the default LLM, on one shared LLM.
+
+    The logits processor, input validation, and embedding bias in
+    TorchSampler. The embedding-bias cases run on every architecture (the
+    H100 stage runs them with the Ray orchestrator); the other checks are
+    Ampere-only, as before.
+    """
 
     @pytest.fixture(scope="class")
     def llm(self) -> Generator[LLM, None, None]:
-        with LLM(model=llama_model_path,
-                 kv_cache_config=global_kvcache_config) as llm:
+        with _shared_llm() as llm:
             yield llm
+
+    @force_ampere
+    def test_logits_processor(self, llm: LLM) -> None:
+        check_logits_processor(llm)
 
     @staticmethod
     @contextmanager
@@ -105,6 +230,7 @@ class TestLlmInputValidation:
             yield
         assert "Token ID out of range" in str(exc_info.value)
 
+    @force_ampere
     @pytest.mark.threadleak(enabled=False)
     def test_llm_invalid_input_token(self, llm: LLM):
         prompts = [
@@ -116,6 +242,7 @@ class TestLlmInputValidation:
                 sampling_params=SamplingParams(max_tokens=5),
             )
 
+    @force_ampere
     @pytest.mark.threadleak(enabled=False)
     def test_llm_invalid_input_token_async(self, llm: LLM):
         prompts = [
@@ -141,6 +268,7 @@ class TestLlmInputValidation:
                         )
                         futures[collect_idx].result()
 
+    @force_ampere
     @pytest.mark.threadleak(enabled=False)
     @pytest.mark.parametrize(
         "embedding_bias_in, error_regex",
@@ -193,6 +321,7 @@ class TestLlmInputValidation:
         # ensure engine remains responsive
         llm.generate(prompts)
 
+    @force_ampere
     @pytest.mark.threadleak(enabled=False)
     @pytest.mark.parametrize(
         "embedding_bias_in, error_regex",
@@ -227,66 +356,82 @@ class TestLlmInputValidation:
         # ensure engine remains responsive
         llm.generate(prompts)
 
+    @pytest.mark.parametrize("sparse", [True, False])
+    def test_embedding_bias_with_torch_sampler_strategies(
+            self, llm: LLM, sparse: bool):
+        """Test embedding bias application in TorchSampler."""
+        tokenizer = AutoTokenizer.from_pretrained(llama_model_path)
+        biased_word_id = _biased_word_id(tokenizer)
+        if sparse:
+            embedding_bias = ((biased_word_id,
+                               torch.finfo(torch.float32).max), )
+        else:
+            vocab_size_padded = AutoConfig.from_pretrained(
+                llama_model_path).vocab_size
+            embedding_bias = torch.zeros(vocab_size_padded)
+            embedding_bias[biased_word_id] = torch.finfo(torch.float32).max
 
-@pytest.mark.parametrize("sparse", [True, False])
-def test_embedding_bias_with_torch_sampler_strategies(sparse: bool):
-    """Test embedding bias application in TorchSampler."""
-    tokenizer = AutoTokenizer.from_pretrained(llama_model_path)
-    biased_word_id = tokenizer.encode("Z", add_special_tokens=False)[-1]
-    if sparse:
-        embedding_bias = ((biased_word_id, torch.finfo(torch.float32).max), )
-    else:
-        vocab_size_padded = AutoConfig.from_pretrained(
-            llama_model_path).vocab_size
-        embedding_bias = torch.zeros(vocab_size_padded)
-        embedding_bias[biased_word_id] = torch.finfo(torch.float32).max
+        max_tokens = 6
+        # Greedy sampling for simplicity.
+        sampling_params = SamplingParams(max_tokens=max_tokens,
+                                         embedding_bias=embedding_bias)
 
-    max_tokens = 6
-    sampling_kwargs = {
-        "max_tokens": max_tokens,
-        "embedding_bias": embedding_bias,
-    }
+        # The biased token's decoded text (e.g. with or without a leading
+        # space) is tokenizer-specific, so derive the expected repeated-token
+        # output rather than hardcoding a particular tokenizer's rendering.
+        expected_output = tokenizer.decode([biased_word_id] * max_tokens)
 
-    # All test cases use greedy sampling for simplicity
-
-    sampling_params = SamplingParams(**sampling_kwargs)
-
-    # The biased token's decoded text (e.g. with or without a leading space)
-    # is tokenizer-specific, so derive the expected repeated-token output
-    # rather than hardcoding a particular tokenizer's rendering.
-    expected_output = tokenizer.decode([biased_word_id] * max_tokens)
-
-    llm_test_harness(
-        llama_model_path,
-        prompts,
-        [expected_output],
-        sampling_params=sampling_params,
-        backend="pytorch",
-    )
+        llm_check_output(llm,
+                         prompts, [expected_output],
+                         sampling_params=sampling_params)
 
 
-@pytest.mark.parametrize("use_speculative", [True, False])
-def test_min_tokens(use_speculative: bool):
-    """Check min_tokens is respected."""
-    llm_common_config = dict(
-        model=llama_model_path,
-        max_batch_size=2,
-        kv_cache_config=global_kvcache_config,
-        max_num_tokens=2048,
-    )
+_MIN_TOKENS_LLM_KWARGS = dict(max_batch_size=2, max_num_tokens=2048)
 
-    if use_speculative:
-        spec_config = NGramDecodingConfig(
-            max_draft_len=4,
-            max_matching_ngram_size=2,
-            is_keep_all=True,
-            is_use_oldest=True,
-            is_public_pool=True,
+
+class TestMinTokens:
+    """min_tokens checks without speculation, on one shared LLM."""
+
+    @pytest.fixture(scope="class")
+    def llm(self) -> Generator[LLM, None, None]:
+        with _shared_llm(**_MIN_TOKENS_LLM_KWARGS) as llm:
+            yield llm
+
+    def test_min_tokens(self, llm: LLM):
+        """Check min_tokens is respected."""
+        _check_min_tokens(llm)
+
+    def test_min_tokens_long_prompt(self, llm: LLM):
+        """Check min_tokens is respected when prompt is longer than min_tokens.
+
+        Regression test for NVBug 5823135: the min-length EOS suppression
+        compared total token count (prompt + generated) against the raw
+        min_tokens value instead of comparing generated token count only.
+        When prompt_len >= min_tokens the EOS suppression was never activated,
+        allowing early termination.
+        """
+        min_tok = 50
+        max_tok = 100
+        # Prompt long enough so that prompt_len > min_tok.  "Hello " tokenises
+        # to ~1-2 tokens with most tokenizers, so 200 repetitions ≈ 200-400
+        # tokens >> min_tok.
+        long_prompt = "Hello " * 200
+
+        sampling_params = SamplingParams(
+            max_tokens=max_tok,
+            min_tokens=min_tok,
+            temperature=1,
         )
-        llm = LLM(**llm_common_config, speculative_config=spec_config)
-    else:
-        llm = LLM(**llm_common_config)
+        res = llm.generate(long_prompt, sampling_params=sampling_params)
 
+        assert len(res.outputs) == 1
+        generated_len = len(res.outputs[0].token_ids)
+        assert generated_len >= min_tok, (
+            f"Generated only {generated_len} tokens with min_tokens={min_tok} "
+            f"and a long prompt.  Bug 5823135 regression.")
+
+
+def _check_min_tokens(llm: LLM) -> None:
     output_len = 2000
     sampling_params = SamplingParams(max_tokens=output_len,
                                      min_tokens=output_len,
@@ -297,41 +442,23 @@ def test_min_tokens(use_speculative: bool):
     assert len(res.outputs[0].token_ids) == output_len
 
 
-def test_min_tokens_long_prompt():
-    """Check min_tokens is respected when prompt is longer than min_tokens.
+def test_min_tokens_speculative():
+    """Check min_tokens is respected with NGram speculative decoding.
 
-    Regression test for NVBug 5823135: the min-length EOS suppression compared
-    total token count (prompt + generated) against the raw min_tokens value
-    instead of comparing generated token count only.  When prompt_len >=
-    min_tokens the EOS suppression was never activated, allowing early
-    termination.
+    The speculative LLM is built here; without speculation see TestMinTokens.
     """
-    min_tok = 50
-    max_tok = 100
-    # Prompt long enough so that prompt_len > min_tok.  "Hello " tokenises
-    # to ~1-2 tokens with most tokenizers, so 200 repetitions ≈ 200-400
-    # tokens >> min_tok.
-    long_prompt = "Hello " * 200
-
-    llm = LLM(
-        model=llama_model_path,
-        max_batch_size=2,
-        kv_cache_config=global_kvcache_config,
-        max_num_tokens=2048,
+    spec_config = NGramDecodingConfig(
+        max_draft_len=4,
+        max_matching_ngram_size=2,
+        is_keep_all=True,
+        is_use_oldest=True,
+        is_public_pool=True,
     )
-
-    sampling_params = SamplingParams(
-        max_tokens=max_tok,
-        min_tokens=min_tok,
-        temperature=1,
-    )
-    res = llm.generate(long_prompt, sampling_params=sampling_params)
-
-    assert len(res.outputs) == 1
-    generated_len = len(res.outputs[0].token_ids)
-    assert generated_len >= min_tok, (
-        f"Generated only {generated_len} tokens with min_tokens={min_tok} "
-        f"and a long prompt.  Bug 5823135 regression.")
+    with LLM(model=llama_model_path,
+             kv_cache_config=global_kvcache_config,
+             speculative_config=spec_config,
+             **_MIN_TOKENS_LLM_KWARGS) as llm:
+        _check_min_tokens(llm)
 
 
 _LAST_VOCAB_TOKEN_ID = 255
