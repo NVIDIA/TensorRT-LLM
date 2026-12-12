@@ -64,3 +64,27 @@ class PyExecutorRequestRegistry(ActiveRequestRegistry):
 
     def canceled_request_ids(self) -> Collection[int]:
         return self._executor.canceled_req_ids
+
+    def has_queued_requests(self) -> bool:
+        # A resource governor request waits on its own queue until the next loop
+        # head drains it, whatever the fetch takes. Its put ends a later wait, but
+        # one that came before the wait shows only here.
+        if self._executor._resource_governor_work_pending():
+            return True
+        # With a control request pending, the fetch takes no new request: under
+        # attention DP it may take nothing, and otherwise only cancellations.
+        if self._executor.control_requests:
+            return False
+        # Requests that came behind a control request wait in request_accumulated
+        # once it fires; the next fetch takes them, and no put rings for them.
+        if self._executor.request_accumulated:
+            return True
+        # Read on every idle pass, so without the queue's lock: a put that races
+        # the read shows on the next pass.
+        return self._executor.executor_request_queue.request_queue_size_snapshot() > 0
+
+    def holds_drain_cancellations(self) -> bool:
+        return self._executor._holds_drain_cancellations()
+
+    def holds_encoder_steps(self) -> bool:
+        return bool(getattr(self._executor, "pending_encoder_steps", None))

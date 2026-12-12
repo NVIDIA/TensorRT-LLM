@@ -71,9 +71,14 @@ class FakeExecutorEffects(ExecutorEffects):
 class FakeRequestRegistry(ActiveRequestRegistry):
     """Registry over a caller-owned active list, read live on every call."""
 
-    def __init__(self, active_requests: List[LlmRequest], canceled_request_ids=()) -> None:
+    def __init__(
+        self, active_requests: List[LlmRequest], canceled_request_ids=(), queued: bool = False
+    ) -> None:
         self.active = active_requests
         self.canceled = list(canceled_request_ids)
+        self.queued = queued
+        self.held_drain_cancellations = False
+        self.held_encoder_steps = False
         self.removed: List[LlmRequest] = []
 
     def active_requests(self) -> Sequence[LlmRequest]:
@@ -88,3 +93,12 @@ class FakeRequestRegistry(ActiveRequestRegistry):
 
     def canceled_request_ids(self) -> Collection[int]:
         return self.canceled
+
+    def has_queued_requests(self) -> bool:
+        return self.queued
+
+    def holds_drain_cancellations(self) -> bool:
+        return self.held_drain_cancellations
+
+    def holds_encoder_steps(self) -> bool:
+        return self.held_encoder_steps

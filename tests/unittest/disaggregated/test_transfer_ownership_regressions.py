@@ -1676,13 +1676,35 @@ def _make_legacy_sender(*, instance_rank: int = 0) -> transfer_mod.Sender:
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("diagnostics_enabled", [False, True])
-@pytest.mark.parametrize("perf_enabled", [False, True])
+@pytest.mark.parametrize(
+    "diagnostics_enabled, perf_enabled, pending_piece, last_registered",
+    [
+        (False, False, False, True),
+        (False, True, False, True),
+        (True, False, False, True),
+        (True, True, False, True),
+        # The ring's other branches, once each: another piece of the session is still pending,
+        # or the session's last piece is still to come.
+        (False, False, True, True),
+        (False, False, False, False),
+    ],
+)
 def test_kv_payload_snapshot_is_shared_and_survives_same_peer_redispatch(
     monkeypatch: pytest.MonkeyPatch,
     diagnostics_enabled: bool,
     perf_enabled: bool,
+    pending_piece: bool,
+    last_registered: bool,
 ) -> None:
+    """A write reports its bytes, and the worker rings once a write settles its session.
+
+    The write reports the bytes of the descriptor it completed, and its payload sizes are taken
+    once and shared with a later write of the same peer. The worker rings the executor's
+    doorbell once a write settles its session, which the send status poll then reads, and not
+    after a write that leaves another piece of the session pending, or that a later piece of
+    the session is still to follow. Fail-before (rings): no test saw the worker's ring; then a
+    piece decided before its session's last piece was registered rang too.
+    """
     rid = 108
     peer_rank = 2
     sender = _make_owned_sender()
@@ -1788,10 +1810,18 @@ def test_kv_payload_snapshot_is_shared_and_survives_same_peer_redispatch(
     monkeypatch.setattr(transfer_mod.cudart, "cudaSetDevice", Mock())
     monkeypatch.setattr(transfer_mod, "CUASSERT", Mock())
 
+    if pending_piece:
+        task._logical_outcomes.add_task()  # another piece of the session, still pending
+    if last_registered:
+        task._logical_outcomes.mark_registered()  # no other piece of the session is to come
+    rings = []
+    monkeypatch.setattr(transfer_mod.TRANSFER_PROGRESS, "ring", lambda: rings.append(1))
+
     sender._enqueue(write_meta)
     sender._send_task_queues[0].put(None)
     sender._process_task_queue(0)
 
+    assert rings == ([1] if last_registered and not pending_piece else [])
     result = transfer_mod._KV_RESULT_FRAME.unpack(dealer.send.call_args.args[0][1])
     # Successful wire reports attest the completed descriptor's bytes even
     # when neither diagnostics nor performance logging is enabled.
@@ -1880,6 +1910,7 @@ def test_writer_result_correlation_uses_session_provenance_not_wire_id(
                 )
             ),
             process_kv_agent_result=Mock(),
+            settled=False,
         )
     )
     receiver = object.__new__(Receiver)
@@ -2574,11 +2605,20 @@ def test_bounce_sender_reports_physical_failure_only_after_drain(monkeypatch, sc
         sender._deliver_kv_to_agent(write_to(74, 5))
         assert dealer.send.call_count == 2
         assert _kv_result_code(dealer.send.call_args.args[0]) is AgentResult.SUCCESS
+        # Each settlement step the send status poll must see rings the executor's doorbell: the
+        # backend's completion, and the final report that a retry gets through. A poll that
+        # changes nothing rings nothing.
+        rings = []
+        monkeypatch.setattr(transfer_mod.TRANSFER_PROGRESS, "ring", lambda: rings.append(1))
         sender._poll_in_doubt_transfers(thread)
-        assert dealer.send.call_count == 2
+        assert dealer.send.call_count == 2 and rings == []
         assert KvCacheTransceiverV2._retirement_blocked(gen_session)
         status.wait_for_bounce_scatter_drain.return_value = True
+        dealer.send.side_effect = [ConnectionResetError("the receiver is restarting"), None]
         sender._poll_in_doubt_transfers(thread)
+        assert rings == [1] and sender._pending_settlements[thread]
+        sender._poll_in_doubt_transfers(thread)
+        assert rings == [1, 1]
         settlement = dealer.send.call_args.args[0]
         assert _kv_result_code(settlement) is AgentResult.FAILED_QUIESCED
         assert not sender._pending_settlements[thread]
@@ -3851,7 +3891,10 @@ def test_failed_aux_receive_bounds_its_wait_for_a_silent_aux_writer(
         session.process_kv_agent_result(peer, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
     session.process_aux_agent_result(3, AgentResult.FAILED)
 
+    # The idle pace polls at once, which starts the wait, and then wakes when it ends.
+    assert gen.next_progress_deadline() == 500.0
     assert gen.check_gen_transfer_status(0) == ([], [], [])  # the wait starts here
+    assert gen.next_progress_deadline() == 500.0 + 2 * timeout_s
     clock["t"] += 2 * timeout_s
     assert session.cancel()
     assert gen.check_gen_transfer_status(None) == ([], [], [])
@@ -3873,6 +3916,86 @@ def test_failed_aux_receive_bounds_its_wait_for_a_silent_aux_writer(
         # The lost writer may still write the slot, so it is never handed out again.
         with pytest.raises(ValueError, match="No free auxiliary buffer slots"):
             aux.alloc_slot()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("first", [AgentResult.SUCCESS, AgentResult.FAILED], ids=["ok", "failed"])
+def test_the_receivers_listener_rings_for_a_failure_and_the_last_result(monkeypatch, first):
+    """The receiver's real listener rings for a writer's failure and for the last result.
+
+    For a receive from two writers, a success that leaves the other writer to report rings
+    nothing, since the receive status poll would read nothing new. The last result rings, and so
+    does a failure, with a writer still out. After a failure, the other writer's last result rings
+    too: it ends the failed receive's hold, which the next poll retires, and nothing else rings
+    for that.
+    """
+    rings = []
+    monkeypatch.setattr(transfer_mod.TRANSFER_PROGRESS, "ring", lambda: rings.append(1))
+    rid = 143
+    receiver, session, _, _ = _two_writer_receive_failed_by_one(rid, first_result=False)
+    listeners = []
+    receiver._messenger = SimpleNamespace(start_listener=listeners.append)
+    receiver._start_listener()
+    (listen,) = listeners
+
+    def result(peer_rank, outcome):
+        return [
+            b"ctx",
+            *transfer_mod._make_kv_result_msg(
+                peer_rank, rid, 0, True, outcome, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+            ),
+        ]
+
+    assert listen(result(3, first)) is True
+    if first is AgentResult.FAILED:
+        assert rings == [1] and session.has_failed()
+        assert session.failed_receive_awaits_writers()
+        assert listen(result(4, AgentResult.SUCCESS)) is True
+        assert rings == [1, 1] and not session.failed_receive_awaits_writers()
+        return
+    assert rings == [] and not session.settled
+    assert listen(result(4, AgentResult.SUCCESS)) is True
+    assert rings == [1] and session.settled
+
+
+@pytest.mark.cpu_only
+def test_the_receivers_listener_rings_when_aux_completes_the_receive(monkeypatch):
+    """The listener rings for the AUX result that completes a generation-first receive.
+
+    Such a receive completes only once its AUX results land: its KV results leave it
+    transferring, and the receive status poll reads the AUX result that completes it.
+    Fail-before: an AUX branch that returned without the ring passed every test, and so
+    did one that rang before it published the completion.
+    """
+    # The rings before the AUX result that completes the receive are not under test here.
+    monkeypatch.setattr(transfer_mod.TRANSFER_PROGRESS, "ring", lambda: None)
+    monkeypatch.setattr(transfer_mod.tensorrt_llm.bindings, "global_steady_clock_now", lambda: 0)
+    aux = transfer_mod.AuxBuffer(max_slot_num=1, beam_width=1, max_draft_len=1)
+    rid = 144
+    receiver, session, _, _ = _two_writer_receive_failed_by_one(
+        rid, first_result=False, aux_buffer=aux
+    )
+    listeners = []
+    receiver._messenger = SimpleNamespace(start_listener=listeners.append)
+    receiver._start_listener()
+    (listen,) = listeners
+    for peer in (3, 4):
+        kv = transfer_mod._make_kv_result_msg(
+            peer, rid, 0, True, AgentResult.SUCCESS, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+        )
+        assert listen([b"ctx", *kv]) is True
+    assert session.status == SessionStatus.TRANSFERRING
+    assert listen([b"ctx", *transfer_mod._make_aux_result_msg(3, rid, AgentResult.SUCCESS)])
+    assert session.status == SessionStatus.TRANSFERRING
+    # The ring comes once the completion is published: the executor it wakes reads TRANSFERRED,
+    # rather than read TRANSFERRING and park again with no later ring.
+    statuses = []
+    monkeypatch.setattr(
+        transfer_mod.TRANSFER_PROGRESS, "ring", lambda: statuses.append(session.status)
+    )
+    assert listen([b"ctx", *transfer_mod._make_aux_result_msg(4, rid, AgentResult.SUCCESS)])
+    assert session.status == SessionStatus.TRANSFERRED
+    assert statuses == [SessionStatus.TRANSFERRED]
 
 
 @pytest.mark.cpu_only
@@ -5153,6 +5276,41 @@ def test_bounce_pieces_after_a_session_error_settle_once_and_admit_nothing():
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("aux", [False, True], ids=["context_first", "generation_first"])
+def test_a_send_settles_only_once_every_piece_it_expects_is_registered(aux):
+    """A send settles only once every piece it expects is registered.
+
+    A chunked send registers its pieces one at a time. A first piece decided before the last
+    one is registered leaves the session unsettled, so the worker does not ring for it: the send
+    status poll reads nothing new until the last piece. Once every piece the session expects is
+    registered (generation-first, its auxiliary piece too), deciding the last one settles it; a
+    piece that fails settles it at once. Fail-before: the first piece's decision settled the
+    session, and the worker rang for a piece the poll could not see.
+    """
+    rid = 160
+    _, ctx = _make_bounce_ctx(rid, aux=aux)
+    ctx.send(_sole_piece(is_last=False))
+    first = ctx.kv_tasks[0]
+    first.complete()
+    assert not first.session_settled, "a first piece settled the session before its last"
+    ctx.send(_sole_piece())
+    last = ctx.kv_tasks[1]
+    last.complete()
+    if aux:
+        assert not last.session_settled, "the session settled before its auxiliary piece"
+        aux_task = ctx.send_aux()
+        assert not aux_task.session_settled
+        aux_task.complete()
+        assert aux_task.session_settled
+    assert first.session_settled and last.session_settled
+
+    _, failing = _make_bounce_ctx(rid + 1, aux=aux)
+    failing.send(_sole_piece(is_last=False))
+    failing.kv_tasks[0].fail(RuntimeError("a piece's write failed"))
+    assert failing.kv_tasks[0].session_settled
+
+
+@pytest.mark.cpu_only
 def test_unchanged_failing_descriptor_rebuilds_the_agent_once(monkeypatch):
     sender = _make_owned_sender()
     sender._enforce_physical_ownership = False
@@ -5586,3 +5744,68 @@ def test_interrupted_bounce_request_fan_out_stops_awaiting_only_unasked_writers(
         session.process_kv_agent_result(rank, 0, True, AgentResult.SUCCESS, tokens[rank])
     slot.apply_reuse_decision(session.close())
     assert slot.is_reusable
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("retiring", ["nothing", "group_vote", "peer_intent", "cancelled_fence"])
+def test_a_retiring_cancelled_receive_bounds_the_idle_pacing_wait(monkeypatch, retiring) -> None:
+    """A retiring cancelled receive bounds the idle pacing's wait by its fixed sleep.
+
+    It retires at a poll that finds its CUDA fences done, every writer told and
+    every rank's safe vote, and a peer's intent waits for this rank's next poll.
+    Nothing rings for those.
+    """
+    transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
+    transceiver._recv_sessions = {}
+    transceiver._cancelled_receive_fences = {}
+    monkeypatch.setattr(transceiver_mod, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    if retiring == "group_vote":
+        transceiver._cancelled_gen_receives[7] = Mock()
+    elif retiring == "peer_intent":
+        transceiver._receive_cancellation_intents[7] = False
+    elif retiring == "cancelled_fence":
+        transceiver._cancelled_receive_fences[7] = {3: Mock()}
+
+    expected = None if retiring == "nothing" else 100.0 + transceiver_mod._POLLED_RETRY_S
+    assert transceiver.next_progress_deadline() == expected
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("sessions", ["holding_first", "holding_last", "holding_only"])
+def test_a_receive_holding_resources_keeps_an_earlier_writer_deadline(
+    monkeypatch, sessions
+) -> None:
+    """A receive holding resources leaves an earlier writer deadline standing.
+
+    A failed receive that still holds resources asks for the next poll within
+    the fixed pacing's 1 ms, and another failed receive whose writer wait the
+    next poll starts asks for it at once: the earlier wins, whichever session
+    comes first. Alone, the receive holding resources still asks for the next
+    poll within 1 ms, which re-sends its cancellation. Fail-before: the
+    receive holding resources returned its 1 ms at once, over the other's
+    deadline.
+    """
+    transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
+    transceiver._cancelled_receive_fences = {}
+    monkeypatch.setattr(transceiver_mod, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    holding, waiting = Mock(spec=RxSession), Mock(spec=RxSession)
+    for session in (holding, waiting):
+        session.has_failed.return_value = True
+    holding.writer_wait_deadline.return_value = None
+    waiting.writer_wait_deadline.return_value = 100.0  # the next poll starts its wait
+    order = {
+        "holding_first": [holding, waiting],
+        "holding_last": [waiting, holding],
+        "holding_only": [holding],
+    }[sessions]
+    transceiver._recv_sessions = dict(enumerate(order))
+    monkeypatch.setattr(
+        KvCacheTransceiverV2,
+        "_ownership_blocks_retirement",
+        staticmethod(lambda session: session is holding),
+    )
+
+    expected = 100.0 + transceiver_mod._POLLED_RETRY_S if sessions == "holding_only" else 100.0
+    assert transceiver.next_progress_deadline() == expected

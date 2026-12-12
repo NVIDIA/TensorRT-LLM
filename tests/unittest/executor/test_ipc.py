@@ -305,6 +305,68 @@ class TestIpcBasics:
                 use_hmac_encryption=True,  # But encryption enabled
             )
 
+    def test_a_pickled_message_that_fails_the_hmac_check_raises_frame_auth_error(self):
+        """A pickled message with a broken HMAC raises FrameAuthError.
+
+        FrameAuthError is a RuntimeError with the message the check always gave, and the queue
+        still takes the next message.
+        """
+        from tensorrt_llm.executor.zmq_wire.transport import FrameAuthError
+
+        server = ZeroMqQueue(
+            address=None,
+            socket_type=zmq.PAIR,
+            is_server=True,
+            is_async=False,
+            name="test_hmac_server",
+            use_hmac_encryption=True,
+        )
+        client = ZeroMqQueue(
+            address=server.address,
+            socket_type=zmq.PAIR,
+            is_server=False,
+            is_async=False,
+            name="test_hmac_client",
+            use_hmac_encryption=True,
+        )
+        try:
+            forged = bytearray(client._prepare_data({"message": "forged"}))
+            forged[-1] ^= 1
+            client.send_raw(bytes(forged))
+            client.put({"message": "hello"})
+            with pytest.raises(FrameAuthError, match="^HMAC verification failed$") as failed:
+                server.get(timeout=5)
+            assert isinstance(failed.value, RuntimeError)
+            assert server.get(timeout=5) == {"message": "hello"}
+        finally:
+            for queue in (client, server):
+                queue.socket.setsockopt(zmq.LINGER, 0)
+                queue.close()
+
+    def test_encoded_size_is_the_size_of_the_frame_put_sends(self):
+        """encoded_size() is the length of the one signed frame that put() sends."""
+        context = zmq.Context()
+        raw = context.socket(zmq.PAIR)
+        port = raw.bind_to_random_port("tcp://127.0.0.1")
+        client = ZeroMqQueue(
+            address=(f"tcp://127.0.0.1:{port}", b"k" * 32),
+            socket_type=zmq.PAIR,
+            is_server=False,
+            is_async=False,
+            name="test_size_client",
+            use_hmac_encryption=True,
+        )
+        try:
+            obj = {"message": "hello", "value": 2**64 - 1}
+            client.put(obj)
+            assert raw.poll(timeout=5000)
+            assert len(raw.recv()) == ZeroMqQueue.encoded_size(obj)
+        finally:
+            client.socket.setsockopt(zmq.LINGER, 0)
+            client.close()
+            raw.close(linger=0)
+            context.term()
+
     def test_put_noblock_retry(self):
         """Test put_noblock with retry mechanism."""
         server = ZeroMqQueue(
@@ -424,6 +486,60 @@ class TestIpcBasics:
     def test_close_keeps_an_explicit_linger(self):
         """A LINGER chosen by the caller is not replaced by the close default."""
         assert self._close_within(self._orphaned_sender(linger_ms=0), timeout=10) < 0.5
+
+    def test_socket_options_hold_for_a_peer_accepted_after_the_bind(self):
+        """socket_options hold for every peer that the server accepts after its bind.
+
+        The queue sets them after its unlimited high-water marks and before it binds: a frame
+        within MAXMSGSIZE is queued, and a peer that sends a larger one is disconnected before
+        the frame is queued.
+        """
+        from queue import Empty
+
+        from zmq.utils.monitor import recv_monitor_message
+
+        limit = 64
+        server = ZeroMqQueue(
+            is_server=True,
+            name="test_options_server",
+            socket_options={zmq.RCVHWM: 1, zmq.MAXMSGSIZE: limit},
+        )
+        monitor = server.socket.get_monitor_socket(zmq.EVENT_ACCEPTED | zmq.EVENT_DISCONNECTED)
+        client = ZeroMqQueue(address=server.address, is_server=False, name="test_options_client")
+        peer_context = zmq.Context()
+        peer = peer_context.socket(zmq.PAIR)
+
+        def wait_for(event: int) -> None:
+            while monitor.poll(timeout=5000):
+                if recv_monitor_message(monitor)["event"] == event:
+                    return
+            pytest.fail(f"no socket event {event} within 5 s")
+
+        try:
+            assert server.socket.getsockopt(zmq.RCVHWM) == 1
+            assert server.socket.getsockopt(zmq.MAXMSGSIZE) == limit
+            client.put(1)  # a few pickled bytes and the 32-byte HMAC
+            assert server.get(timeout=5) == 1
+            client.socket.setsockopt(zmq.LINGER, 0)
+            client.close()
+            wait_for(zmq.EVENT_DISCONNECTED)
+            # A peer the server accepts only now, with a frame one byte over the limit.
+            peer.connect(server.address[0])
+            wait_for(zmq.EVENT_ACCEPTED)
+            peer.send(b"\0" * (limit + 1))
+            wait_for(zmq.EVENT_DISCONNECTED)
+            with pytest.raises(Empty):
+                server.get(timeout=0)
+        finally:
+            peer.close(linger=0)
+            peer_context.term()
+            if client.socket is not None:
+                client.socket.setsockopt(zmq.LINGER, 0)
+            client.close()
+            server.socket.disable_monitor()
+            monitor.close(linger=0)
+            server.socket.setsockopt(zmq.LINGER, 0)
+            server.close()
 
 
 class TestIpcAsyncBasics:

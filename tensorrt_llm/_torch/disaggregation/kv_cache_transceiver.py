@@ -363,6 +363,18 @@ class KvCacheTransceiver(ABC):
         return True
 
     @property
+    def rings_transfer_progress(self) -> bool:
+        """Return whether this runtime rings TRANSFER_PROGRESS on every change its
+        status polls and cancellation report, so the executor's idle pacing can
+        wait for those changes instead of polling for them."""
+        return False
+
+    def next_progress_deadline(self) -> Optional[float]:
+        """The earliest ``time.monotonic()`` at which a status poll can report a
+        change that nothing rings TRANSFER_PROGRESS for; None without one."""
+        return None
+
+    @property
     def reads_unique_tokens(self) -> bool:
         """Return whether this runtime reads a request's unique tokens (its block-reuse key)."""
         return True

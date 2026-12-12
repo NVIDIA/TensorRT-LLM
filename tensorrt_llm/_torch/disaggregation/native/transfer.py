@@ -97,6 +97,7 @@ from tensorrt_llm._torch.disaggregation.native.perf_logger import PerfTimer, per
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo, validate_protocol_version
 from tensorrt_llm._torch.disaggregation.native.utils import get_local_ip
 from tensorrt_llm._torch.disaggregation.nixl.agent import NixlTransferAgent
+from tensorrt_llm._torch.disaggregation.progress import TRANSFER_PROGRESS
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
 from tensorrt_llm._torch.disaggregation.resource.page import CacheKind
 from tensorrt_llm._torch.disaggregation.resource.utils import (
@@ -464,6 +465,9 @@ class _LogicalOutcomes:
         self._terminal: Optional[_LogicalOutcome] = None
         self._results: list[Optional[_LogicalOutcome]] = []
         self._sealed = False
+        # Whether every expected KV and AUX piece is registered (mark_registered), with or
+        # without a retirement deadline.
+        self._registered = False
         if retirement is not None:
             retirement.bind_timeout_outcome(self._timeout_locked)
 
@@ -502,6 +506,15 @@ class _LogicalOutcomes:
         with self._lock:
             self._sealed = True
             self._complete_session_locked()
+
+    def mark_registered(self) -> None:
+        """Record that every expected KV and AUX piece has been registered, for ``settled_in_full``.
+
+        ``seal`` declares it under a retirement deadline, where it also completes the pieces and
+        refuses later ones; this only records it, with or without a deadline.
+        """
+        with self._lock:
+            self._registered = True
 
     def _complete_session_locked(self) -> None:
         if (
@@ -542,6 +555,20 @@ class _LogicalOutcomes:
         self._end(_LogicalOutcome(SessionStatus.CANCELLED, by_peer=by_peer))
 
     @property
+    def settled(self) -> bool:
+        """Whether nothing registered is pending: every result is decided, or the session ended."""
+        with self._lock:
+            return self._terminal is not None or all(result is not None for result in self._results)
+
+    @property
+    def settled_in_full(self) -> bool:
+        """Whether every expected piece is registered and decided, or the session ended."""
+        with self._lock:
+            return self._terminal is not None or (
+                self._registered and all(result is not None for result in self._results)
+            )
+
+    @property
     def failed(self) -> bool:
         """Whether the first terminal decision was a failure; a later cancel does not change it."""
         with self._lock:
@@ -574,6 +601,12 @@ class _LogicalTask:
     @property
     def logical_outcome(self) -> Optional[_LogicalOutcome]:
         return self._logical_outcomes.get(self._logical_index)
+
+    @property
+    def session_settled(self) -> bool:
+        """Whether nothing of this task's session is left: every piece it expects is registered and
+        decided, or it ended."""
+        return self._logical_outcomes.settled_in_full
 
 
 class AgentResult(Enum):
@@ -2142,6 +2175,12 @@ class Sender(SenderBase):
                         f"unique_rid={write_meta.unique_rid}: {e}"
                     )
                     write_meta.task.fail(e)
+                if write_meta.task.session_settled:
+                    # Once per session: the item decided the last of the pieces
+                    # its session expects, or ended the session, which the
+                    # executor's send status poll reads. A piece decided while a
+                    # later one is still to come changes nothing it reads.
+                    TRANSFER_PROGRESS.ring()
         finally:
             # Clean up this thread's DEALER sockets. threading.local storage
             # is only accessible from the owning thread, so shutdown must
@@ -2185,7 +2224,13 @@ class Sender(SenderBase):
             pending.initial_report = None
 
     def _poll_in_doubt_transfers(self, thread_idx: int) -> None:
-        pending_transfers = self._pending_settlements[thread_idx]
+        if self._settle_in_doubt_transfers(self._pending_settlements[thread_idx]):
+            # A settled operation drains its owner, which the send status poll reads.
+            TRANSFER_PROGRESS.ring()
+
+    def _settle_in_doubt_transfers(self, pending_transfers: dict) -> bool:
+        """Settle what the backend finished; returns whether any operation settled."""
+        settled = False
         for key, pending in list(pending_transfers.items()):
             meta = pending.write_meta
             try:
@@ -2201,6 +2246,7 @@ class Sender(SenderBase):
                     )
                     if not pending.backend_done:
                         continue
+                    settled = True
                 if meta.meta_type == WriteMetaType.AUX:
                     # Without ownership, a receiver takes a drained auxiliary
                     # write's FAILED as that writer's terminal report.
@@ -2236,6 +2282,8 @@ class Sender(SenderBase):
                 else:
                     meta.task.transferred_count += 1
             del pending_transfers[key]
+            settled = True
+        return settled
 
     @staticmethod
     @nvtx_range("_make_agent_request")
@@ -3104,6 +3152,10 @@ class Sender(SenderBase):
                         logger.error(f"Sender: error handling CANCEL_SESSION: {e}")
                 case _:
                     logger.error(f"Sender received unknown message type: {msg[0]}")
+            # A message changes what the executor's send status poll and
+            # transfer deadlines read: a peer's readiness, a cancellation, a
+            # dispatch or its rejection.
+            TRANSFER_PROGRESS.ring()
 
         self._messenger.start_listener(handle_message)
 
@@ -4004,8 +4056,9 @@ class TxSession(TxSessionBase):
             task.bind_logical_outcomes(self._logical_outcomes)
             self.kv_tasks.append(task)
             self._has_last_slice |= chunk.is_last
-            if self._retirement is not None and self._has_last_slice:
-                if not self._need_aux or self.aux_task is not None:
+            if self._has_last_slice and (not self._need_aux or self.aux_task is not None):
+                self._logical_outcomes.mark_registered()
+                if self._retirement is not None:
                     self._logical_outcomes.seal()
             req_info_snapshot = dict(self._sender._get_req_info(task._unique_rid) or {})
         self._sender.dispatch_task(task, req_info_snapshot)
@@ -4034,8 +4087,10 @@ class TxSession(TxSessionBase):
                 task._enforce_physical_ownership = self._enforce_physical_ownership
                 task.bind_logical_outcomes(self._logical_outcomes)
                 self.aux_task = task
-                if self._retirement is not None and self._has_last_slice:
-                    self._logical_outcomes.seal()
+                if self._has_last_slice:
+                    self._logical_outcomes.mark_registered()
+                    if self._retirement is not None:
+                        self._logical_outcomes.seal()
         self._report_unsubmitted_aux_failures(aux_failures)
         if terminal_error is not None:
             raise terminal_error
@@ -5302,7 +5357,8 @@ class Receiver(ReceiverBase):
                     return False
                 case MessageType.KV_AGENT_RESULT:
                     try:
-                        self._process_kv_agent_result(send_id, msg)
+                        if self._process_kv_agent_result(send_id, msg) is False:
+                            return True
                     except Exception as e:
                         logger.error(f"Receiver: error handling KV_AGENT_RESULT: {e}")
                 case MessageType.AUX_AGENT_RESULT:
@@ -5322,6 +5378,11 @@ class Receiver(ReceiverBase):
                         logger.error(f"Receiver: error handling CANCEL_SESSION: {e}")
                 case _:
                     logger.error(f"Receiver received unknown message type: {msg[0]}")
+            # A session's last result, an aux result, a settlement or a
+            # cancellation changes what the executor's receive status poll and
+            # cancellation read. The aux result rings after its handler has
+            # published it under the session's lock.
+            TRANSFER_PROGRESS.ring()
             return True
 
         self._messenger.start_listener(handle_message)
@@ -5404,6 +5465,10 @@ class Receiver(ReceiverBase):
             kv_result_report_token,
             transfer_size=transfer_size,
         )
+        # Once per session: the executor's receive status poll reads a writer's
+        # failure, in-doubt report or settlement, and the result that leaves the
+        # session nothing pending; an earlier success changes nothing it reads.
+        return agent_result != AgentResult.SUCCESS or session.settled
 
     def _process_aux_agent_result(self, _send_id: bytes, message: list[bytes]):
         _msg_type, peer_rank, unique_rid, status = decode_message(message)
@@ -5553,6 +5618,11 @@ class RxSession(RxSessionBase):
         if params.ctx_request_id is not None:
             return params.ctx_request_id
         return self.request_id
+
+    @property
+    def settled(self) -> bool:
+        """Whether nothing of this receive is pending: every writer's result is decided, or it ended."""
+        return self._logical_outcomes.settled
 
     @contextmanager
     def _ownership_evidence_guard(self) -> Iterator[None]:
@@ -6327,6 +6397,53 @@ class RxSession(RxSessionBase):
     # A failed receive waits at most this many transfer timeouts for its remaining writers.
     _WRITER_WAIT_TIMEOUT_MULTIPLIER = 2
 
+    def writer_wait_deadline(self, now: float) -> Optional[float]:
+        """When ``failed_receive_awaits_writers`` stops holding this receive.
+
+        Args:
+            now: The caller's ``time.monotonic()``.
+
+        Returns:
+            None if it does not hold the receive or no clock ends the hold
+            (``_writer_hold``); ``now`` if the next poll starts the wait.
+        """
+        if not self._writer_hold()[1]:
+            return None
+        if self._writer_wait_start is None:
+            return now
+        return self._writer_wait_start + self._timeout_s * self._WRITER_WAIT_TIMEOUT_MULTIPLIER
+
+    def _writer_hold(self) -> tuple[bool, bool]:
+        """Whether this failed receive is held for its writers, and whether a clock ends the hold.
+
+        A bounce writer's drain holds the receive with no clock: a deadline cannot
+        prove that its scatter stopped. So does a hold without a transfer timeout.
+        Otherwise the hold lasts while some writer has yet to report (an AUX
+        writer, or a KV writer, a legacy one by its quiesce) and ends
+        ``_WRITER_WAIT_TIMEOUT_MULTIPLIER`` transfer timeouts after it started.
+        """
+        if self._bounce_writers_pending():
+            return self.has_failed(), False
+        if self._enforce_physical_ownership or not self._logical_outcomes.failed:
+            return False, False
+        aux_outstanding = self._terminal_aux_awaits_writers()
+        # A bounce AUX writer reports only after its scatter drained.
+        if aux_outstanding and self._uses_legacy_bounce:
+            return True, False
+        if self._writer_wait_expired:
+            return False, False
+        if not aux_outstanding and not any(
+            self._legacy_outstanding_writers(task)
+            if (self._legacy_quiesced_writers or task._unsubmitted_writers)
+            and task._kv_result_report_tokens
+            else task.reports_outstanding
+            for task in self._kv_tasks
+        ):
+            return False, False
+        if self._timeout_s is None or self._timeout_s <= 0:
+            return True, False
+        return True, True
+
     def failed_receive_awaits_writers(self) -> bool:
         """Whether this failed receive must stay open for writers that have not stopped.
 
@@ -6342,35 +6459,17 @@ class RxSession(RxSessionBase):
         refuses while ``has_transferring_tasks``). A receive cancelled before it failed is
         not held. Polled from the executor thread.
         """
-        # A deadline cannot prove that a failed bounce writer stopped scattering.
-        if self._bounce_writers_pending():
-            return self.has_failed()
-        if self._enforce_physical_ownership or not self._logical_outcomes.failed:
-            return False
-        aux_outstanding = self._terminal_aux_awaits_writers()
-        # A bounce AUX writer reports only after its scatter drained.
-        if aux_outstanding and self._uses_legacy_bounce:
-            return True
-        if self._writer_wait_expired:
-            return False
-        if not aux_outstanding and not any(
-            self._legacy_outstanding_writers(task)
-            if (self._legacy_quiesced_writers or task._unsubmitted_writers)
-            and task._kv_result_report_tokens
-            else task.reports_outstanding
-            for task in self._kv_tasks
-        ):
-            return False
-        if self._timeout_s is None or self._timeout_s <= 0:
-            return True
+        held, timed = self._writer_hold()
+        if not timed:
+            return held
         now = time.monotonic()
         if self._writer_wait_start is None:
             self._writer_wait_start = now
         waited_s = now - self._writer_wait_start
         if waited_s <= self._timeout_s * self._WRITER_WAIT_TIMEOUT_MULTIPLIER:
             return True
+        self._aux_slot_quarantined = self._terminal_aux_awaits_writers()
         self._writer_wait_expired = True
-        self._aux_slot_quarantined = aux_outstanding
         logger.warning(
             f"RxSession {self.disagg_request_id}: a writer has not reported {waited_s:.0f}s "
             "after the receive failed; retiring it without that writer's result"

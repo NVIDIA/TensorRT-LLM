@@ -1047,3 +1047,56 @@ class TestAgingPriorityWaitingQueue:
             "waiting_queue_max_wait_s" in str(call.args[0]) for call in warning.call_args_list
         )
         assert warned == warns
+
+
+class TestSecondsUntilReorder:
+    """When a waiting queue next reorders by the clock alone, so that a pacing loop wakes then."""
+
+    @pytest.mark.parametrize(
+        "make", [FCFSWaitingQueue, PriorityWaitingQueue], ids=["fcfs", "priority"]
+    )
+    def test_a_queue_ordered_by_its_entries_never_reorders_by_the_clock(self, make):
+        queue = make()
+        queue.add_requests(
+            [create_priority_request_item(1, 0.2), create_priority_request_item(2, 0.9)]
+        )
+        assert queue.seconds_until_reorder() is None
+
+    def test_the_wait_cap_reorders_when_the_oldest_waiting_request_reaches_it(self):
+        queue = AgingPriorityWaitingQueue(max_wait_s=60.0)
+        assert queue.seconds_until_reorder() is None  # no clock yet
+        queue.set_now(10.0)
+        assert queue.seconds_until_reorder() is None  # nothing waits
+        queue.add_requests(
+            [
+                create_aging_request_item(1, 0.9, 5.0),
+                create_aging_request_item(2, 0.1, 2.0),  # the oldest: it ages at 62
+                create_aging_request_item(3, 0.5),  # no arrival stamp: it never ages
+            ]
+        )
+        assert queue.seconds_until_reorder() == pytest.approx(52.0)
+        queue.set_now(62.0)
+        assert queue.peek_request().id == 2  # aged: ahead of the higher priorities
+        assert queue.seconds_until_reorder() == pytest.approx(3.0)  # request 1 ages at 65
+        assert queue.pop_request().id == 2
+        first = queue.pop_request()
+        assert first.id == 1
+        assert queue.seconds_until_reorder() is None  # only the unstamped request waits
+        queue.prepend_request(first)  # put back with its arrival
+        assert queue.seconds_until_reorder() == pytest.approx(3.0)
+
+    def test_a_request_popped_before_it_aged_no_longer_counts(self):
+        """The oldest stamped request is popped before it ages, and its arrival entry stays at the
+        front of the arrival heap; a later stamped request still waits, so the next reordering is
+        when that one ages."""
+        queue = AgingPriorityWaitingQueue(max_wait_s=60.0)
+        queue.set_now(10.0)
+        queue.add_requests(
+            [
+                create_aging_request_item(1, 0.9, 2.0),  # the oldest, and first to pop
+                create_aging_request_item(2, 0.1, 5.0),  # it ages at 65
+            ]
+        )
+        assert queue.seconds_until_reorder() == pytest.approx(52.0)
+        assert queue.pop_request().id == 1
+        assert queue.seconds_until_reorder() == pytest.approx(55.0)

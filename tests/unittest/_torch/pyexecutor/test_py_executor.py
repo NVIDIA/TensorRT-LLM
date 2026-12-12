@@ -2734,10 +2734,180 @@ class TestIdleDisaggLoopPacing:
         executor.async_transfer_manager = Mock()
         executor.async_transfer_manager.has_any_inflight_requests.return_value = ctx_inflight
         executor.active_requests = [self._make_request(**request_kwargs)]
+        executor.executor_request_queue = Mock(**{"request_queue_size_snapshot.return_value": 0})
+        executor.control_requests = []
+        executor.request_accumulated = []
 
         executor.disagg.pace_idle()
 
         assert sleep.called is expect_sleep
+
+    def test_does_not_pace_while_a_request_is_queued(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A request already queued is work the next iteration fetches."""
+        sleep = Mock()
+        monkeypatch.setattr(
+            "tensorrt_llm._torch.disaggregation.orchestration.coordinator.time.sleep", sleep
+        )
+        executor = object.__new__(PyExecutor)
+        executor.kv_cache_transceiver = Mock()
+        executor.async_transfer_manager = Mock()
+        executor.async_transfer_manager.has_any_inflight_requests.return_value = True
+        executor.active_requests = []
+        executor.executor_request_queue = Mock(**{"request_queue_size_snapshot.return_value": 1})
+        executor.control_requests = []
+        executor.request_accumulated = []
+
+        executor.disagg.pace_idle()
+
+        sleep.assert_not_called()
+
+    def test_does_not_pace_while_requests_wait_behind_a_fired_control(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Requests that came behind a control request wait in request_accumulated
+        once it fires. The next fetch takes them, and no put rings for them, so
+        they are queued work too."""
+        sleep = Mock()
+        monkeypatch.setattr(
+            "tensorrt_llm._torch.disaggregation.orchestration.coordinator.time.sleep", sleep
+        )
+        executor = object.__new__(PyExecutor)
+        executor.kv_cache_transceiver = Mock()
+        executor.async_transfer_manager = Mock()
+        executor.async_transfer_manager.has_any_inflight_requests.return_value = True
+        executor.active_requests = []
+        executor.executor_request_queue = Mock(**{"request_queue_size_snapshot.return_value": 0})
+        executor.control_requests = []
+        executor.request_accumulated = [Mock()]
+
+        executor.disagg.pace_idle()
+
+        sleep.assert_not_called()
+
+    def test_paces_while_a_pending_control_holds_back_a_queued_request(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With a control request pending the fetch takes no new request, so a
+        queued one would never leave the queue: it must not skip the sleep, or
+        the loop spins until the control fires."""
+        sleep = Mock()
+        monkeypatch.setattr(
+            "tensorrt_llm._torch.disaggregation.orchestration.coordinator.time.sleep", sleep
+        )
+        executor = object.__new__(PyExecutor)
+        executor.kv_cache_transceiver = Mock()
+        executor.kv_cache_transceiver.supports_idle_request_cancellation.return_value = False
+        executor.async_transfer_manager = Mock()
+        executor.async_transfer_manager.has_any_inflight_requests.return_value = True
+        executor.active_requests = []
+        executor.executor_request_queue = Mock(**{"request_queue_size_snapshot.return_value": 1})
+        executor.control_requests = [Mock(control_requires_drain=True)]
+        # Requests behind the control wait for it too: the fetch takes none of them yet.
+        executor.request_accumulated = [Mock()]
+
+        executor.disagg.pace_idle()
+
+        sleep.assert_called_once_with(0.001)
+
+    @staticmethod
+    def _held_drain_executor(
+        item, *, attention_dp: bool = False, idle_cancellation: bool = True
+    ) -> PyExecutor:
+        """Rank 0 of an executor that paces on progress, with a context send retained (request 7,
+        client 70) and a drain control pending, holding ``item`` behind the control."""
+        retained = Mock(
+            py_request_id=7,
+            is_child=False,
+            py_client_id=70,
+            py_kv_transfer_timed_out=False,
+            py_kv_transfer_start_time=None,
+        )
+        executor = object.__new__(PyExecutor)
+        executor.dist = types.SimpleNamespace(rank=0, world_size=1)
+        executor.enable_attention_dp = attention_dp
+        executor.kv_connector_manager = None
+        executor.kv_cache_transceiver = Mock(kv_transfer_timeout_ms=None)
+        executor.kv_cache_transceiver.next_progress_deadline.return_value = None
+        executor.kv_cache_transceiver.supports_idle_request_cancellation.return_value = (
+            idle_cancellation
+        )
+        executor.async_transfer_manager = Mock()
+        executor.async_transfer_manager.has_any_inflight_requests.return_value = True
+        executor.async_transfer_manager.requests_in_transfer.return_value = {7: retained}
+        executor.active_requests = []
+        executor.waiting_queue = []
+        executor.executor_request_queue = Mock(**{"request_queue_size_snapshot.return_value": 0})
+        executor.control_requests = [Mock(control_requires_drain=True)]
+        executor.request_accumulated = [item]
+        executor._paces_on_transfer_progress = True
+        return executor
+
+    @pytest.mark.parametrize(
+        "held, parks",
+        [
+            pytest.param(dict(id=7, cancel_context_client_id=None), False, id="cancels_retained"),
+            pytest.param(dict(id=99, cancel_context_client_id=70), False, id="cancels_by_client"),
+            pytest.param(
+                dict(id=8, cancel_context_client_id=None), True, id="cancels_a_later_submit"
+            ),
+        ],
+    )
+    def test_a_cancellation_held_behind_a_drain_keeps_the_fixed_pace(
+        self, monkeypatch: pytest.MonkeyPatch, held: dict, parks: bool
+    ) -> None:
+        """A cancellation fetched with or after a drain control waits behind it, and nothing rings
+        for it: the drain's next fetch takes it if it cancels work already on this side of the
+        control. While rank 0 holds such a cancellation, the pace keeps the fixed 1 ms sleep rather
+        than park until unrelated progress or a deadline. A cancellation of a submit behind the
+        control stays with that submit, so the pace still parks. Fail-before: every case parked."""
+        from tensorrt_llm._torch.disaggregation.orchestration import (
+            coordinator as coordinator_module,
+        )
+
+        sleep, park = Mock(), Mock(return_value=False)
+        monkeypatch.setattr(coordinator_module.time, "sleep", sleep)
+        monkeypatch.setattr(coordinator_module.TRANSFER_PROGRESS, "wait", park)
+        # The coordinator paces on progress only where this process's doorbell has started (it
+        # reads TRANSFER_PROGRESS.started when it is built), so report it started, as the
+        # executor's setup leaves it, rather than depend on an earlier test having started it.
+        monkeypatch.setattr(
+            type(coordinator_module.TRANSFER_PROGRESS), "started", property(lambda _: True)
+        )
+        executor = self._held_drain_executor(Mock(is_canceled_request=True, **held))
+        executor.disagg._progress_seen = coordinator_module.TRANSFER_PROGRESS.rings()
+
+        executor.disagg.pace_idle()
+
+        assert park.called is parks
+        assert sleep.call_args_list == ([] if parks else [((0.001,),)])
+
+    @pytest.mark.parametrize(
+        "attention_dp, idle_cancellation, item_id, held",
+        [
+            pytest.param(False, True, 7, True, id="cancels_retained"),
+            pytest.param(False, True, 8, False, id="cancels_a_later_submit"),
+            # Another rank's request may be the one cancelled: only the fetch's allgather shows.
+            pytest.param(True, True, 8, True, id="attention_dp_drain_fetch_runs"),
+            pytest.param(True, False, 8, False, id="attention_dp_no_drain_fetch"),
+        ],
+    )
+    def test_a_held_drain_cancellation_rules_a_group_park_out(
+        self, attention_dp: bool, idle_cancellation: bool, item_id: int, held: bool
+    ) -> None:
+        """In a group, rank 0's held cancellation is work that only polling advances: its pace vote
+        rules the park out, and every rank keeps the fixed pacing. With attention DP every held
+        cancellation counts while the drain's fetch runs, since only that fetch's allgather shows
+        whose request it cancels; where the fetch does not run, none does."""
+        item = Mock(is_canceled_request=True, id=item_id, cancel_context_client_id=None)
+        executor = self._held_drain_executor(
+            item, attention_dp=attention_dp, idle_cancellation=idle_cancellation
+        )
+        assert executor._holds_drain_cancellations() is held
+        bits, _ = executor.disagg.pace_vote()
+        assert bool(bits & 4) is held
+        # Rank 0 alone holds the buffer; ordinary requests behind the control never count.
+        executor.request_accumulated = [Mock(is_canceled_request=False, id=7)]
+        assert executor._holds_drain_cancellations() is False
 
 
 class TestDeferUnreadyGenReceivesGate:
@@ -3993,6 +4163,9 @@ class _CleanupStub:
 
     _executor_loop_cleanup = PyExecutor._executor_loop_cleanup
     _flush_staged_responses = PyExecutor._flush_staged_responses
+    _wake_on_resource_governor_queue = PyExecutor._wake_on_resource_governor_queue
+    _resource_governor_woken = None
+    _resource_governor_watched_fd = None
 
 
 class TestExecutorLoopCleanup:
@@ -4018,6 +4191,46 @@ class TestExecutorLoopCleanup:
 
         assert stub.is_shutdown is True
         assert "notify_all" in stub._events
+
+    @pytest.mark.parametrize("kind", ["in_process", "zeromq"])
+    def test_the_resource_governor_wake_leaves_with_the_loop(self, monkeypatch, kind):
+        """The loop's exit takes the governor's wake off the doorbell: the
+        in-process queue's ring, or the watch on the multi-process queue's
+        socket, whose number a later file may reuse."""
+        from tensorrt_llm._torch.pyexecutor import py_executor
+
+        doorbell = Mock()
+        monkeypatch.setattr(py_executor, "TRANSFER_PROGRESS", doorbell)
+        queue = Mock(spec=["set_ring"] if kind == "in_process" else ["fileno"])
+        if kind == "zeromq":
+            queue.fileno.return_value = 42
+        stub = _CleanupStub()
+        stub._wake_on_resource_governor_queue(queue)  # a loop head's drain
+
+        stub._executor_loop_cleanup()
+
+        if kind == "in_process":
+            rings = [ring.args for ring in queue.set_ring.call_args_list]
+            assert rings == [(doorbell.ring,), (None,)]
+        else:
+            doorbell.watch.assert_called_once_with(42)
+            doorbell.unwatch.assert_called_once_with(42)
+
+    def test_the_pacing_deadlines_and_fence_helper_leave_with_the_loop(self, monkeypatch):
+        """The loop's exit drops the deadlines its executor registered with the process's
+        doorbell, and ends the executor's fence helper once its queued fences have rung: a
+        rebound executor paces under a new token, with a helper of its own."""
+        from tensorrt_llm._torch.pyexecutor import py_executor
+
+        doorbell = Mock()
+        monkeypatch.setattr(py_executor, "TRANSFER_PROGRESS", doorbell)
+        stub = _CleanupStub()
+        stub._pacing_owner = owner = object()
+
+        stub._executor_loop_cleanup()
+
+        doorbell.drop_deadlines.assert_called_once_with(float("inf"), owner)
+        doorbell.release.assert_called_once_with(owner)
 
 
 _STATE_GENERATION_IN_PROGRESS = LlmRequestState.GENERATION_IN_PROGRESS

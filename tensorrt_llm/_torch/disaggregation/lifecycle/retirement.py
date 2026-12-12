@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Callable, Literal
 
 from tensorrt_llm import logger
+from tensorrt_llm._torch.disaggregation.progress import TRANSFER_PROGRESS
 
 
 @dataclass(frozen=True)
@@ -228,6 +229,9 @@ class RetirementDeadline:
                     # close or the first fatal decision from that nested check.
                     if self._closed or self.controller.fatal is not None:
                         return
+                # The latched timeout fails the session's logical outcome, which
+                # the executor's status poll reads.
+                TRANSFER_PROGRESS.ring()
         if self._claims and self._drain_started is not None:
             deadline = self._drain_started + self.grace_s
             if now >= deadline:

@@ -87,3 +87,26 @@ class ActiveRequestRegistry(Protocol):
         ...
 
     def canceled_request_ids(self) -> Collection[int]: ...
+
+    def has_queued_requests(self) -> bool:
+        """Whether this rank's request queue holds a request its next fetch takes.
+
+        A resource governor request that the next loop head drains counts too.
+        """
+        ...
+
+    def holds_drain_cancellations(self) -> bool:
+        """Whether this rank holds a cancellation that a pending drain's next fetch may take.
+
+        It waits behind the drain's control, and nothing rings for it: only
+        polling advances it.
+        """
+        ...
+
+    def holds_encoder_steps(self) -> bool:
+        """Whether an encoder step this rank submitted waits to be published.
+
+        A later pass's poll publishes it once its ready event has completed,
+        and nothing rings for that: only polling advances it.
+        """
+        ...

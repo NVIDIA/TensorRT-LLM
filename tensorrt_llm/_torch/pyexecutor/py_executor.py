@@ -83,11 +83,12 @@ from ..disaggregation.orchestration.admission import \
 from ..disaggregation.orchestration.cancellation import ReceiveCancellation
 from ..disaggregation.orchestration.coordinator import (
     DisaggTransferCoordinator, NoopDisaggCoordinator,
-    is_gen_only_no_context_benchmark, transfer_window_bypass_eligible,
-    uses_async_gen_transfer)
+    is_gen_only_no_context_benchmark, paces_on_transfer_progress,
+    transfer_window_bypass_eligible, uses_async_gen_transfer)
 from ..disaggregation.orchestration.pp_termination import \
     DisaggPPTerminationHandler
 from ..disaggregation.orchestration.transfer_manager import AsyncTransferManager
+from ..disaggregation.progress import TRANSFER_PROGRESS
 from ..distributed import Distributed
 from ..distributed.communicator import ReduceOp
 from ..distributed.mpi_polling import recv_until, try_recv
@@ -137,6 +138,11 @@ from .hang_detector import (HangDetector, distributed_warmup_guard,
                             hard_kill_on_rank_crash, propagate_hard_kill,
                             start_rank_crash_kill_watchdog)
 from .hang_diagnostics import create_executor_hang_diagnostics
+from .idle_notification_runtime import (IdleNotificationRuntime,
+                                        IdleNotificationUndelivered,
+                                        can_park_idle_requests,
+                                        idle_notification_opted_out,
+                                        prepare_idle_notification)
 from .iteration_stats import IterationStatsRecord
 from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from .kv_cache.mamba_cache_manager import (BaseMambaCacheManager,
@@ -157,6 +163,7 @@ from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, REQUEST_TYPE_MAPPING,
                           release_consumed_mm_items)
 # yapf: enable
 from .model_engine import ModelEngine
+from .pace_group import group_pace
 from .perf_metrics_manager import PerfMetricsManager, arm_gpu_timestamps
 from .pp_utils import (MpiProgressPump, PPCommTag, get_with_mpi_progress,
                        make_mpi_progress_exit_hook, make_mpi_progress_pump)
@@ -352,6 +359,55 @@ def _dspark_exact_secondary_padding_ready(
 # a request's KV blocks, but finite: a lost transfer must not park a refit
 # forever.
 _CONTROL_DRAIN_TRANSFER_TIMEOUT_S = 30.0
+
+# How long after a clock event (_wake_on_clock_due) the idle pacing's wait ends:
+# the fixed pacing's sleep, so the pass after the wake already sees the event.
+_CLOCK_WAKE_MARGIN_S = 0.001
+
+
+def _pacing_waits_on_clock(executor) -> bool:
+    """Whether an idle pacing of ``executor`` may wait for transfer progress, alone or as a group."""
+    return (getattr(executor, "_paces_on_transfer_progress", False)
+            or getattr(executor, "_pace_group_eligible", False))
+
+
+def _wake_on_clock_due(executor,
+                       delay: Optional[float],
+                       observed_at: Optional[float] = None) -> None:
+    """End ``executor``'s idle pacing waits ``delay`` seconds after ``observed_at``; None: no event.
+
+    Timed generation admission and the wait cap reorder the waiting queue as
+    time passes (``seconds_until_reorder``), and GEN slot preemption resumes a
+    paused request when its pause runs out (``seconds_until_resume``). Nothing
+    rings then, so the next such event is a deadline for the pacing's wait
+    (``TRANSFER_PROGRESS.wake_by``, the executor's ``clock`` slot), as the
+    control drain's is, and the pass after the wake acts on it. A deadline
+    registered earlier under the executor's current pacing token, for an
+    instant no later than this one, stands while it is still to come, or
+    once it passed after this observation (its event came after the clock
+    this pass acts on); otherwise this one replaces it. One registered under
+    an earlier token (the executor was rebound, and its loop's exit dropped
+    that token's deadlines) never stands. The pass it ends registers the
+    next. The doorbell takes no deadline until it starts.
+
+    ``observed_at`` is this rank's ``time.monotonic()`` at the clock
+    observation the delay counts from (``RequestBroadcaster.rank0_local``:
+    rank 0's own read, the broadcast's receipt elsewhere), so the deadline
+    does not move later by the time the pass took to get here; None counts
+    from now. A deadline that has already passed ends the next wait at once.
+    """
+    if delay is None:
+        return
+    now = time.monotonic()
+    start = now if observed_at is None else observed_at
+    due = start + delay + _CLOCK_WAKE_MARGIN_S
+    owner = getattr(executor, "_pacing_owner", None)
+    registered = getattr(executor, "_clock_wake", None)
+    if (registered is not None and registered[0] is owner
+            and start < registered[1] <= due):
+        return
+    TRANSFER_PROGRESS.wake_by(due, owner, "clock")
+    executor._clock_wake = (owner, due)
 
 
 class _ADPForwardIntent(IntEnum):
@@ -782,6 +838,8 @@ class _ADPLoopHeadResult:
     any_timeout: bool
     rank_states: List
     timed_out_requests: List[LlmRequest]
+    # Every rank's pace vote, when a pace group is up (the same on every rank).
+    pace_votes: Optional[List[Tuple[int, int]]] = None
 
 
 @dataclasses.dataclass
@@ -1038,6 +1096,18 @@ class PyExecutor:
     _pin_remask_thread: Optional[threading.Thread] = None
     # Whether the waiting queue's wait cap needs rank 0's clock on every rank.
     _waiting_queue_needs_clock = False
+    # The resource governor queue whose requests end the idle pacing's wait,
+    # and the descriptor the doorbell watches for it, if it needs one
+    # (_wake_on_resource_governor_queue).
+    _resource_governor_woken: object = None
+    _resource_governor_watched_fd: Optional[int] = None
+    # The pacing token and the deadline that the idle pacing's wait last
+    # registered for a clock event under it (_wake_on_clock_due).
+    _clock_wake: Optional[Tuple[object, float]] = None
+    # This executor's token for the deadlines it registers with the process's
+    # doorbell, whose waits see only their own executor's
+    # (TRANSFER_PROGRESS.wake_by); None for one assembled without __init__.
+    _pacing_owner: object = None
     # Whether the ADP rank-state allgather carries rank 0's pending-request
     # count for the busy-path fetch; set at construction.
     _fetch_hint_enabled = False
@@ -1304,6 +1374,8 @@ class PyExecutor:
         self._profile_controller.reset_iterations()
 
         self._metrics = {}
+        # The coordinator takes this executor's pacing token when it is built.
+        self._pacing_owner = object()
         self._disagg_coordinator = None
         self._ctx_mla_kv_len_cap = "unset"
         # related modules
@@ -1925,6 +1997,31 @@ class PyExecutor:
         # clock, so that every rank pops the same order.
         self._waiting_queue_needs_clock = waiting_queue_max_wait_s is not None
 
+        # The idle pacing waits for transfer progress instead of sleeping 1 ms
+        # where every change it waits for rings TRANSFER_PROGRESS or has a
+        # deadline (paces_on_transfer_progress). Timed generation admission and
+        # the waiting queue's wait cap reorder the waiting queue as time passes,
+        # and GEN slot preemption resumes paused requests on the clock: each
+        # pass takes the next such event as a deadline (_wake_on_clock_due). The
+        # resource governor's requests end the wait too
+        # (_wake_on_resource_governor_queue). An encoder step's completion rings
+        # nothing, so the pacing keeps the 1 ms sleep while one waits to be
+        # published (the request registry's holds_encoder_steps).
+        self._paces_on_transfer_progress = (paces_on_transfer_progress(
+            self.kv_cache_transceiver, self.dist, self.kv_connector_manager
+            is not None) and TRANSFER_PROGRESS.start())
+        # On more ranks, the group pace does the same once MPI idle
+        # notification is active (pace_group.group_pace starts the doorbell).
+        # A rank that opts out of idle notification never paces as a group,
+        # so it keeps the stock request queue.
+        self._pace_group_eligible = (paces_on_transfer_progress(
+            self.kv_cache_transceiver,
+            self.dist,
+            self.kv_connector_manager is not None,
+            group=True,
+            attention_dp=self.enable_attention_dp)
+                                     and not idle_notification_opted_out())
+
         # request fetcher initialization
         self._set_global_steady_clock_offset()
         self.executor_request_queue = ExecutorRequestQueue(
@@ -1934,6 +2031,10 @@ class PyExecutor:
             batch_wait_timeout_ms=self.batch_wait_timeout_ms,
             stamp_admission_times=self._gen_admission.enabled
             or self._waiting_queue_needs_clock,
+            ring_on_put=(TRANSFER_PROGRESS.ring
+                         if self._paces_on_transfer_progress else None),
+            # The group pace sets the ring only once its group is up.
+            ringable=self._pace_group_eligible,
         )
         if self._ctx_batch_wait_skip:
             self.executor_request_queue.skip_batch_wait_when = self._holds_context_work
@@ -2152,6 +2253,7 @@ class PyExecutor:
         self.worker_started = False
         self.worker_lock = threading.Lock()
         self._broadcast_mpi_comm = None
+        self._idle_notification_runtime: IdleNotificationRuntime | None = None
         # Idle-time MPI progress pump for the sample-state relay thread, built
         # by start_worker(); see pp_utils.make_mpi_progress_pump. The stop
         # Event retires the pump and the quiesced Event acknowledges that the
@@ -2670,16 +2772,24 @@ class PyExecutor:
 
     def _event_loop_wrapper(self) -> None:
         crashed = False
+        stranded = False
         watchdog = None
         self._event_loop_completed = False
         try:
-            self._apply_dynamo_recompile_limit()
             # Skip line profiler during warmup/memory estimation phase to avoid
             # saving incomplete results that would be overwritten anyway
             enable_profiler = bool(os.environ.get(
                 "TLLM_LINE_PROFILER_PATH")) and not self.is_warmup
-            with host_profiler_context(enable=enable_profiler), \
+            notification_runtime = getattr(self, "_idle_notification_runtime",
+                                           None)
+            notification = (notification_runtime.worker(self) if
+                            notification_runtime is not None else nullcontext())
+            with notification, group_pace(self), \
+                 host_profiler_context(enable=enable_profiler), \
                  customized_gc_thresholds(self.garbage_collection_gen0_threshold):
+                # Inside the idle notification worker, which owns the prepared
+                # runtime from the thread's start: a raise here still closes it.
+                self._apply_dynamo_recompile_limit()
                 run_with_frame_stack_reserve(self.event_loop)
         except Exception as e:
             # A raise AFTER the loop reached its own normal-exit `break` (from
@@ -2702,6 +2812,14 @@ class PyExecutor:
                 # A callback can fail outside the synchronized start/poll gates.
                 # Mark retention before cleanup wakes shutdown callers.
                 self._kv_connector_failed = True
+            if isinstance(e, IdleNotificationUndelivered):
+                # The loop completed, but idle notification could not confirm
+                # its last notices to a remote follower, and not every rank
+                # reached teardown: that follower may wait forever, so contain
+                # the job as for a crash. Unlike a crash's, this kill does not
+                # stand down once a client has the error: delivering it does
+                # not reach that follower.
+                crashed = stranded = True
             if crashed:
                 # Armed BEFORE the error is reported and logged and before
                 # cleanup: cleanup can block without bound on a send handle
@@ -2709,7 +2827,8 @@ class PyExecutor:
                 # delayed or never fire.
                 watchdog = start_rank_crash_kill_watchdog(
                     self.dist.world_size,
-                    error_delivered=self._event_loop_error_delivered,
+                    error_delivered=(None if stranded else
+                                     self._event_loop_error_delivered),
                 )
                 # One of the executor's own error exits: an out-of-memory
                 # crash is reported in every monitor mode but off, on its own
@@ -2779,7 +2898,8 @@ class PyExecutor:
                     hard_kill_on_rank_crash(
                         self.dist.world_size,
                         deadline=deadline,
-                        error_delivered=self._event_loop_error_delivered)
+                        error_delivered=(None if stranded else
+                                         self._event_loop_error_delivered))
 
     @property
     def is_warmup(self) -> bool:
@@ -2991,8 +3111,15 @@ class PyExecutor:
                 "Remove sleep_config to keep the current configuration.")
 
     def start_worker(self):
-        with self.worker_lock:
+        with self.worker_lock, ExitStack() as unstarted:
             if not self.worker_started:
+                self._idle_notification_runtime = prepare_idle_notification(
+                    self)
+                if self._idle_notification_runtime is not None:
+                    # Until the worker thread runs, whose loop then owns the
+                    # runtime, a failed start releases it here.
+                    unstarted.callback(
+                        self._idle_notification_runtime.close_unstarted, self)
                 if self.checkpoint is not None:
                     self.checkpoint.start()
                 # Model/KV-cache/transceiver construction can create threads
@@ -3075,6 +3202,7 @@ class PyExecutor:
                 self.worker_thread = threading.Thread(
                     target=self._event_loop_wrapper, daemon=True)
                 self.worker_thread.start()
+                unstarted.pop_all()
                 self.worker_started = True
             # Start the sampler's async worker, if it is enabled
             if (isinstance(self.sampler, AsyncWorkerMixin)
@@ -4376,7 +4504,8 @@ class PyExecutor:
         ``queue`` is an IpcQueue (multi-process / proxy path) or an
         IntraProcessQueue (single-process / BaseWorker path). The resource
         governor enablement flag must already have been established during
-        construction before the worker thread starts.
+        construction before the worker thread starts. The loop's next drain of
+        the new queue lets its requests end the idle pacing's wait.
         """
         self._resource_governor_queue = queue
 
@@ -5514,6 +5643,18 @@ class PyExecutor:
         keepalive = getattr(self, "_gpu_keepalive", None)
         if keepalive is not None:
             keepalive.close()
+
+        # The resource governor's wake leaves with the loop that drained its
+        # queue: a descriptor the doorbell still watched would read the events
+        # of a later file that reuses its number as rings.
+        if getattr(self, "_resource_governor_woken", None) is not None:
+            self._wake_on_resource_governor_queue(None)
+        # So do the deadlines it registered with the doorbell, which is the
+        # process's and may outlive this executor, and its fence helper.
+        owner = getattr(self, "_pacing_owner", None)
+        if owner is not None:
+            TRANSFER_PROGRESS.drop_deadlines(math.inf, owner)
+            TRANSFER_PROGRESS.release(owner)
 
         for i in range(self.num_micro_batches):
             try:
@@ -7044,11 +7185,17 @@ class PyExecutor:
             # Vote over TP x CP. The helix CP ranks of one DP rank run each
             # forward together, but their batch sizes can differ: one CP rank
             # can pad a dummy request that its peer failed to allocate. With
-            # cp_size == 1 this is the TP gather.
+            # cp_size == 1 this is the TP gather. With CP, the pace group's
+            # votes ride it too: it reaches every rank, and the loop head's TP
+            # allgather reaches only this rank's CP slice.
+            pace_columns = (self.disagg.pace_vote_columns()
+                            if self.dist.cp_size > 1 else [])
             rows = self.dist.tp_cp_allgather_int64(
-                [scheduled_batch.batch_size] + mm_column)
+                [scheduled_batch.batch_size] + mm_column + pace_columns)
             if mm_column:
-                self._mm_encoder_work_possible = bool(rows[:, -1].any())
+                self._mm_encoder_work_possible = bool(rows[:, 1].any())
+            if pace_columns:
+                self.disagg.take_pace_vote_columns(rows[:, 1 + len(mm_column):])
             batch_sizes = rows[:, 0]
             can_queue = bool(batch_sizes.all())
             # Rows are TP-major, CP-minor. The CP peers of this DP rank decide
@@ -7281,6 +7428,11 @@ class PyExecutor:
             and not getattr(self, "disable_overlap_scheduler", True)
             and self._dist_size(getattr(self, "dist", None), "pp_size") == 1
             and getattr(self, "kv_connector_manager", None) is None)
+
+        def pause_hang_detector():
+            detector = getattr(self, "hang_detector", None)
+            return nullcontext() if detector is None else detector.pause()
+
         return DisaggTransferCoordinator(
             transceiver=transceiver,
             transfer_manager=getattr(self, "async_transfer_manager", None),
@@ -7296,7 +7448,11 @@ class PyExecutor:
             is_kv_manager_v2=is_kv_manager_v2,
             defer_unready_gen_receives=defer_unready_gen_receives,
             enable_transfer_metrics=getattr(self, "enable_iter_perf_stats",
-                                            False))
+                                            False),
+            paces_on_progress=getattr(self, "_paces_on_transfer_progress",
+                                      False),
+            pause_hang_detector=pause_hang_detector,
+            pacing_owner=getattr(self, "_pacing_owner", None))
 
     @staticmethod
     def _dist_size(dist, name: str) -> int:
@@ -8388,15 +8544,17 @@ class PyExecutor:
         """Packed loop-head exchange (enable_packed_sync, "Group A").
 
         One int64 tensor all-gather carries, per rank, the disagg transfer
-        error vote counts, the KV-transfer timeout vote and the attention-DP
-        RankState that _fetch_new_requests would otherwise gather itself.
+        error vote counts, the KV-transfer timeout vote, the pace vote while a
+        pace group is up, and the attention-DP RankState that
+        _fetch_new_requests would otherwise gather itself.
         Replaces the coordinator's handle_errors_synced (steady state) and
         handle_timeouts_synced and the RankState all-gather.
         Local state is always *sent*; whether anything happens is decided by
         the gathered vectors in _adp_apply_loop_head_actions.
         """
-        # The head of the coordinator's handle_errors_synced: context sends
-        # that failed after leaving the transfer manager join the vote.
+        # The head of the coordinator's handle_errors_synced: the pass starts,
+        # and context sends that failed after leaving the transfer manager
+        # join the vote.
         local_vote = self.disagg.local_error_vote()
         n_error_ids = len(local_vote["error_ids"])
         n_blocked_ids = len(local_vote["blocked_ids"])
@@ -8418,6 +8576,11 @@ class PyExecutor:
                 len(self.request_accumulated) +
                 self.executor_request_queue.get_request_queue_size())
         extra_ints = [n_error_ids, n_blocked_ids, has_kv_timeout]
+        # The pace vote handle_errors_synced's TP allgather would carry. Every
+        # rank appends it or none does, so the vectors keep one width.
+        pace = self.disagg.loop_head_pace_vote()
+        if pace is not None:
+            extra_ints += list(pace)
         rank_states, vectors = self.adp_router.gather_all_rank_states_with_extras(
             self.active_requests,
             extra_ints,
@@ -8425,12 +8588,15 @@ class PyExecutor:
             num_pending_new_requests=num_pending_new_requests)
         any_error = any(vector[0] > 0 for vector in vectors)
         any_timeout = any(vector[2] > 0 for vector in vectors)
+        pace_votes = ([(int(vector[3]), int(vector[4]))
+                       for vector in vectors] if pace is not None else None)
 
         return _ADPLoopHeadResult(vectors=vectors,
                                   any_error=any_error,
                                   any_timeout=any_timeout,
                                   rank_states=rank_states,
-                                  timed_out_requests=timed_out)
+                                  timed_out_requests=timed_out,
+                                  pace_votes=pace_votes)
 
     def _adp_apply_loop_head_actions(self, result: _ADPLoopHeadResult) -> bool:
         """Apply the voted loop-head actions (enable_packed_sync).
@@ -8443,11 +8609,16 @@ class PyExecutor:
         today's routing inputs. Otherwise the states are stashed for it. On a
         timeout vote the coordinator fails this rank's drained buffer (an
         empty list on ranks without a timeout, like handle_timeouts_synced).
-        Returns the coordinator's flush-before-idle-fetch flag.
+        Without an error vote, a pace group takes this pass's verdict from the
+        gathered pace votes; on one, handle_errors_synced's own TP allgather
+        carries them again. Returns the coordinator's flush-before-idle-fetch
+        flag.
         """
         flush_transfer_errors = False
         if result.any_error:
             flush_transfer_errors = self.disagg.handle_errors_synced()
+        elif result.pace_votes is not None:
+            self.disagg.take_loop_head_pace_votes(result.pace_votes)
         if result.any_timeout:
             self.disagg.fail_timed_out_synced(result.timed_out_requests)
         if result.any_error or result.any_timeout:
@@ -9091,6 +9262,9 @@ class PyExecutor:
             if deadline is None:
                 deadline = time.monotonic() + _CONTROL_DRAIN_TRANSFER_TIMEOUT_S
                 self._control_drain_transfer_deadline = deadline
+                # The idle pacing may wait for transfer progress: end its waits
+                # by this deadline, which only this loop checks.
+                TRANSFER_PROGRESS.wake_by(deadline, self._pacing_owner, "drain")
                 self._control_drain_deadline_warned = False
             if time.monotonic() < deadline:
                 return False
@@ -9209,11 +9383,13 @@ class PyExecutor:
         serializing and deserializing an empty Python list on every iteration.
         """
         if self.dist.rank == 0:
-            if self._resource_governor_queue is not None:
-                resource_governor_requests = self._resource_governor_queue.drain(
-                )
+            queue = self._resource_governor_queue
+            if queue is not None:
+                resource_governor_requests = queue.drain()
             else:
                 resource_governor_requests = []
+            if getattr(self, "_paces_on_transfer_progress", False):
+                self._wake_on_resource_governor_queue(queue)
             count = len(resource_governor_requests)
         else:
             resource_governor_requests = None
@@ -9232,6 +9408,43 @@ class PyExecutor:
                     request.messages, len(request.messages_to_retain))
             else:
                 raise ValueError(f"Invalid request type: {type(request)}.")
+
+    def _wake_on_resource_governor_queue(self, queue) -> None:
+        """Let a resource governor request end the idle pacing's wait, as a request put does.
+
+        Rank 0 drains the governor's queue at each loop head, and the pacing on a
+        single-rank world can wait for a transfer's progress alone. An in-process
+        queue rings the pacing's doorbell after each put. The multi-process
+        queue's puts come from another process and arrive on its ZeroMQ socket,
+        so the doorbell watches that socket's descriptor instead. Runs on the
+        loop thread, which owns that socket, after each drain; a swapped queue
+        (set_resource_governor_queue) takes over at the next drain. A group pace
+        needs MPI idle notification, which does not run with the governor.
+        """
+        if queue is self._resource_governor_woken:
+            return
+        previous = self._resource_governor_woken
+        if previous is not None and hasattr(previous, "set_ring"):
+            previous.set_ring(None)
+        if self._resource_governor_watched_fd is not None:
+            TRANSFER_PROGRESS.unwatch(self._resource_governor_watched_fd)
+            self._resource_governor_watched_fd = None
+        self._resource_governor_woken = queue
+        if queue is None:
+            return
+        if hasattr(queue, "set_ring"):
+            queue.set_ring(TRANSFER_PROGRESS.ring)
+        else:
+            fd = queue.fileno()
+            TRANSFER_PROGRESS.watch(fd)
+            self._resource_governor_watched_fd = fd
+
+    def _resource_governor_work_pending(self) -> bool:
+        """Whether rank 0's resource governor queue holds a request that the next loop head drains."""
+        queue = getattr(self, "_resource_governor_queue", None)
+        return bool(queue is not None
+                    and getattr(self, "_resource_governor_enabled", False)
+                    and self.dist.rank == 0 and queue.poll(0))
 
     def _can_pause_for_rebalance(self) -> bool:
         """Gate KV pool rebalance to the cases the hook supports.
@@ -10050,8 +10263,11 @@ class PyExecutor:
                             scheduled_batch)
 
                 if defer_kv_close:
-                    # Closes left by the previous iteration's terminations.
-                    self.kv_cache_manager.flush_deferred_closes()
+                    # Closes left by the previous iteration's terminations,
+                    # after the scheduler ran: the pass that frees their KV
+                    # must not leave a request it may fit waiting in a pace.
+                    if self.kv_cache_manager.flush_deferred_closes():
+                        self.disagg.note_kv_released()
 
                 # Staged responses go out now, so the response threads work
                 # while this thread waits on the sampler event below.
@@ -10893,15 +11109,66 @@ class PyExecutor:
                                    None) or 1000
         return datetime.timedelta(milliseconds=poll_interval_ms)
 
-    def _fetch_drain_cancellations(
-            self, waiting_queue: WaitingQueue) -> List[RequestQueueItem]:
-        """Fetch only cancellations for work already on this side of the control."""
+    def _drain_cancellation_targets(self, waiting_queue: WaitingQueue):
+        """This rank's ids that a cancellation behind a drain control may name.
+
+        Its waiting, active and retained requests' ids, and its retained
+        requests' client ids.
+        """
         retained = self.async_transfer_manager.requests_in_transfer().values()
         request_ids = {item.id for item in waiting_queue}
         request_ids.update(
             req.parent_request_id if req.is_child else req.py_request_id
             for req in itertools.chain(self.active_requests, retained))
         client_ids = {req.py_client_id for req in retained}
+        return request_ids, client_ids
+
+    def _cancels_drain_target(self, item: RequestQueueItem, request_ids,
+                              client_ids) -> bool:
+        """Whether ``item`` cancels work already on this side of the control."""
+        matches_existing = (item.id in request_ids
+                            if item.cancel_context_client_id is None else
+                            item.cancel_context_client_id in client_ids)
+        return item.is_canceled_request and matches_existing
+
+    def _holds_drain_cancellations(self) -> bool:
+        """Whether rank 0 holds a cancellation that a pending drain's next fetch may take.
+
+        Such a cancellation came with or after the control and waits in
+        ``request_accumulated``. Nothing rings for it: only the next fetch
+        (``_fetch_drain_cancellations``) advances it. With attention DP that
+        fetch also takes cancellations of other ranks' requests, which only its
+        allgather shows, so every held cancellation counts while the drain's
+        fetch runs; a cancellation that it then defers only keeps the fixed
+        pacing.
+        """
+        controls = getattr(self, "control_requests", None)
+        if (not controls or not controls[0].control_requires_drain
+                or self.dist.rank != 0):
+            return False
+        held = [
+            item for item in self.request_accumulated
+            if item.is_canceled_request
+        ]
+        if not held:
+            return False
+        if self.enable_attention_dp:
+            # As _fetch_and_enqueue_requests: the drain's fetch runs only then.
+            transceiver = self.kv_cache_transceiver
+            return (self.kv_connector_manager is None
+                    and transceiver is not None and
+                    transceiver.supports_idle_request_cancellation() is True)
+        waiting = self.waiting_queue if self.waiting_queue is not None else ()
+        request_ids, client_ids = self._drain_cancellation_targets(waiting)
+        return any(
+            self._cancels_drain_target(item, request_ids, client_ids)
+            for item in held)
+
+    def _fetch_drain_cancellations(
+            self, waiting_queue: WaitingQueue) -> List[RequestQueueItem]:
+        """Fetch only cancellations for work already on this side of the control."""
+        request_ids, client_ids = self._drain_cancellation_targets(
+            waiting_queue)
         if self.enable_attention_dp:
             # Every bridge rank enters this fixed drain-fetch slot, including
             # empty ranks. Rank zero need not own the request being cancelled.
@@ -10916,10 +11183,7 @@ class PyExecutor:
         cancellations = []
         deferred = []
         for item in self.request_accumulated:
-            matches_existing = (item.id in request_ids
-                                if item.cancel_context_client_id is None else
-                                item.cancel_context_client_id in client_ids)
-            if item.is_canceled_request and matches_existing:
+            if self._cancels_drain_target(item, request_ids, client_ids):
                 cancellations.append(item)
             else:
                 # In particular, a cancel for a submit behind the control must
@@ -10991,11 +11255,37 @@ class PyExecutor:
         pending_cancel_holds_vote = (
             self.canceled_req_ids and self.kv_cache_transceiver is not None
             and self.disagg.requires_gen_cancellation_consensus)
+        notification_enabled = getattr(self, "_idle_notification_runtime",
+                                       None) is not None
         idle = (not control_pending and total_num_live_requests == 0
-                and len(waiting_queue) == 0 and not pending_cancel_holds_vote
-                and not self.is_shutdown
-                and not self._has_pending_connector_transfers()
-                and not pending_retirement)
+                and len(waiting_queue) == 0)
+        # Without attention DP each rank reads its own live and waiting
+        # requests, and a fatal error clears them on its own rank only
+        # (_handle_errors), so the ranks' readings can differ. Every rank's
+        # fetch then starts with rank 0's count probe, and the vote follows
+        # only when that probe proposes to wait for a request
+        # (IdleRequestNotification.count): every rank follows rank 0's
+        # proposal, and a rank that still holds requests votes busy.
+        idle_vote = None
+        if notification_enabled and not self.enable_attention_dp:
+            holds_requests = (total_num_live_requests != 0
+                              or len(waiting_queue) != 0)
+
+            def idle_vote() -> bool:
+                return can_park_idle_requests(self, holds_requests)
+
+        if idle:
+            if notification_enabled and self.enable_attention_dp:
+                # With attention DP the live count and the waiting queue are
+                # the group's, and a fatal error is synchronized or raises, so
+                # every rank reaches this vote together. The vote counts a
+                # held cancellation, transfers, retirement and a shutdown as
+                # busy.
+                idle = can_park_idle_requests(self)
+            else:
+                idle = (not self.is_shutdown and not pending_cancel_holds_vote
+                        and not self._has_pending_connector_transfers()
+                        and not pending_retirement)
         # Only trust the hint on the busy path; `idle`, `control_pending` and
         # the hint are identical on all ranks, so every rank takes the same
         # branch. A connector delivers prefix-load completions through this
@@ -11032,6 +11322,7 @@ class PyExecutor:
         else:
             timeout = datetime.timedelta(0)
 
+        idle_fetch = idle_take = None
         # Don't block while a benchmark stage drains; wake up periodically
         # to report a stage that never reaches its budget.
         if (self._benchmark_sweep and self.is_benchmark_disagg
@@ -11064,18 +11355,41 @@ class PyExecutor:
             }
             if idle_tick is not None:
                 fetch_kwargs["idle_tick"] = idle_tick
-            self._fetch_may_block = (timeout is None
-                                     or timeout.total_seconds() > 0)
-            try:
-                with self.hang_detector.pause():
-                    # Zero queue timeout does not disable waiting to fill a batch.
-                    # Retirement, shutdown and a draining benchmark stage must
-                    # keep progressing without arrivals.
-                    new_requests.extend(
-                        self.executor_request_queue.get_from_request_queue(
-                            timeout, **fetch_kwargs))
-            finally:
-                self._fetch_may_block = False
+            if notification_enabled and (timeout is None
+                                         or timeout.total_seconds() > 0):
+                # Defer the complete original fetch, including its one
+                # batch deadline and its wait bound (a tracked KV send's
+                # poll interval, an idle heartbeat's). A timeout=0 "probe"
+                # still waits for a batch and would introduce a second
+                # deadline on an empty queue. Followers park before either
+                # queue wait instead, until the fetch returns.
+                def idle_fetch() -> list[RequestQueueItem]:
+                    self._fetch_may_block = True
+                    try:
+                        return self.executor_request_queue.get_from_request_queue(
+                            timeout, **fetch_kwargs)
+                    finally:
+                        self._fetch_may_block = False
+
+                def idle_take() -> list[RequestQueueItem]:
+                    # The busy path's fetch, when the vote after rank 0's
+                    # proposal finds a rank busy.
+                    return self.executor_request_queue.get_from_request_queue(
+                        datetime.timedelta(0),
+                        wait_for_batch=fetch_kwargs["wait_for_batch"])
+            else:
+                self._fetch_may_block = (timeout is None
+                                         or timeout.total_seconds() > 0)
+                try:
+                    with self.hang_detector.pause():
+                        # Zero queue timeout does not disable waiting to fill a
+                        # batch. Retirement, shutdown and a draining benchmark
+                        # stage must keep progressing without arrivals.
+                        new_requests.extend(
+                            self.executor_request_queue.get_from_request_queue(
+                                timeout, **fetch_kwargs))
+                finally:
+                    self._fetch_may_block = False
 
         if connector is not None and not self.enable_attention_dp and self.dist.rank == 0:
             completed = connector.take_finished_prefix_loads()
@@ -11114,21 +11428,47 @@ class PyExecutor:
         if use_hint and new_requests_hint > 0:
             # Every rank agrees rank 0 holds requests: skip the count probe.
             broadcast_kwargs["known_nonempty"] = True
+        if notification_enabled:
+            broadcast_kwargs["idle_fetch"] = idle_fetch
+            if idle_fetch is not None:
+                # Checked last, just before the proposal: a request that the
+                # fetch takes without waiting is fetched the ordinary way, and
+                # no rank parks. A fetch that would wait to fill a batch stays
+                # deferred, so the followers park through the batch wait.
+                broadcast_kwargs["idle_ready"] = lambda: (
+                    self.executor_request_queue.can_fetch_without_waiting(
+                        wait_for_batch=fetch_kwargs["wait_for_batch"]))
+            if idle_vote is not None:
+                # Every rank takes the protocol's route and its CPU transport,
+                # whatever its own reading: rank 0's proposal decides whether
+                # this pass votes, and then whether the followers park.
+                broadcast_kwargs["prefer_cpu"] = True
+                broadcast_kwargs["idle_vote"] = idle_vote
+                broadcast_kwargs["idle_take"] = idle_take
         new_requests = self.request_broadcaster.broadcast(
             new_requests, **broadcast_kwargs)
+        # This rank's local time of the queue's clock observation, which its
+        # next reordering's delay counts from (_wake_on_clock_due).
+        observed_at = None
         if isinstance(waiting_queue, GenAdmissionWaitingQueue):
             if self._gen_admission.needs_clock:
                 waiting_queue.set_now(self.request_broadcaster.rank0_now,
                                       self.request_broadcaster.rank0_aux)
+                observed_at = self.request_broadcaster.rank0_local
             else:
-                waiting_queue.set_now(time.monotonic())
+                observed_at = time.monotonic()
+                waiting_queue.set_now(observed_at)
         elif self._waiting_queue_needs_clock:
             waiting_queue.set_now(self.request_broadcaster.rank0_now)
+            observed_at = self.request_broadcaster.rank0_local
 
         # Validate and filter requests
         new_requests = self._handle_special_queue_items(new_requests)
 
         waiting_queue.add_requests(new_requests)
+        if _pacing_waits_on_clock(self):
+            _wake_on_clock_due(self, waiting_queue.seconds_until_reorder(),
+                               observed_at)
         if (idle and not new_requests and not self.control_requests
                 and self.enable_iter_perf_stats):
             pending_stats_work = (self._stats_has_pending_work
@@ -11896,6 +12236,9 @@ class PyExecutor:
                 total_num_active_requests, waiting_queue)
             self.scheduler.set_gen_paused_ids(preemption.paused_ids,
                                               preemption.resumed_ids)
+            if _pacing_waits_on_clock(self):
+                _wake_on_clock_due(self, preemption.seconds_until_resume(),
+                                   self.request_broadcaster.rank0_local)
             if self.dist.rank == 0:
                 preemption.maybe_log()
 

@@ -586,6 +586,7 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
             get_status_dump=Mock(),
             reads_unique_tokens=False,
             set_execution_stream=lambda stream: False,
+            rings_transfer_progress=False,
         )
         if has_transceiver
         else None

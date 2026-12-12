@@ -550,3 +550,33 @@ def test_unrelated_unscheduled_decodes_keep_pause_budget(settings, force_resume,
         assert not p.paused_ids
     assert {rid: r.pauses for rid, r in p._reqs.items()} == before
     assert p._victim(reqs, 1) is not None
+
+
+def test_the_next_forced_resume_is_the_earliest_paused_requests_due():
+    """A paused request resumes without a free slot once its pause runs out, so a pacing loop wakes
+    then (seconds_until_resume, on step's clock)."""
+    p = policy()
+    reqs = running(p, 4)
+    at_risk = queue([(1.0, 9.2)])
+    assert p.seconds_until_resume() is None  # nothing paused
+    assert p.step(reqs, 101.0, 4, 4, at_risk) == 3 and p.paused_ids
+    assert p.seconds_until_resume() == pytest.approx(p.max_pause_s)  # paused at 101, due at 108
+    assert p.step(reqs, 107.5, 4, 5, queue()) == 4 and p.paused_ids
+    assert p.seconds_until_resume() == pytest.approx(0.5)
+    assert p.step(reqs, 108.5, 4, 5, queue()) == 5 and not p.paused_ids  # forced
+    assert p.seconds_until_resume() is None
+
+
+def test_the_next_forced_resume_is_the_earliest_of_the_pause_and_laxity_dues():
+    """Two paused requests: one is due at its pause limit, the other at its laxity's margin, which
+    comes before its own pause limit. The next forced resume is the earlier of the two dues; once
+    that request has resumed, the other's is next."""
+    p, reqs = slo_requests([(401, 10), (161, 10)])
+    for req in reqs:
+        p._pause(req)  # both at 10.0, the last observation
+    assert [p._resume_at(p._reqs[i]) for i in range(2)] == pytest.approx([17.0, 13.8])
+    assert p._reqs[1].paused_t + p.max_pause_s == pytest.approx(17.0)  # its own pause limit
+    assert p.seconds_until_resume() == pytest.approx(3.8)
+    p._now = 13.81
+    assert p._resume(0) == 1 and p.paused_ids == {0}  # forced: no free slot
+    assert p.seconds_until_resume() == pytest.approx(17.0 - 13.81)

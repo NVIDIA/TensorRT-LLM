@@ -2004,6 +2004,60 @@ class TestBroadcasterClock:
         assert list(values) == [0, 0, -1]
         assert b.rank0_aux == pytest.approx(0.17) and b.rank0_now == pytest.approx(1.0)
 
+    def test_sync_clock_records_this_ranks_time_of_rank0s_read(self, monkeypatch):
+        """``rank0_local`` is this rank's time.monotonic() when it took ``rank0_now``: rank 0's own
+        read, and the receipt elsewhere, on the count's header and on the single round alike, and
+        again on each later broadcast."""
+        from tensorrt_llm._torch.pyexecutor import request_utils
+
+        # The local clock moves on during each collective, so only a read after the receipt
+        # gives 77.0; one before it gives 70.0, rank 0's own read.
+        clock = {"now": 70.0}
+        monkeypatch.setattr(request_utils, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
+
+        def received(value, at=77.0):
+            def collective(*args, **kwargs):
+                clock["now"] = at
+                return value(*args, **kwargs) if callable(value) else value
+
+            return collective
+
+        root = self._dist(rank=0)
+        root.broadcast_int64 = Mock(side_effect=received(lambda header, root, prefer_cpu: header))
+        b = RequestBroadcaster(root, self._hang_detector(), sync_clock=True)
+        b.broadcast([])
+        assert (b.rank0_now, b.rank0_local) == (70.0, 70.0)
+
+        clock["now"] = 70.0
+        single_root = self._dist(rank=0)
+        single_root.supports_single_round_broadcast = True
+        single_root.broadcast_or_none_with_header = Mock(
+            side_effect=received(lambda payloads, header, root: (header, None))
+        )
+        b = RequestBroadcaster(single_root, self._hang_detector(), sync_clock=True)
+        assert b.broadcast([]) == []
+        assert (b.rank0_now, b.rank0_local) == (70.0, 70.0)
+
+        clock["now"] = 70.0
+        other = self._dist(rank=1)
+        other.broadcast_int64 = Mock(side_effect=received([0, 1_000_000, -1]))
+        b = RequestBroadcaster(other, self._hang_detector(), sync_clock=True)
+        b.broadcast([])
+        assert (b.rank0_now, b.rank0_local) == (pytest.approx(1.0), 77.0)
+        # The next broadcast takes both again: a later read of rank 0's, received later here.
+        clock["now"] = 80.0
+        other.broadcast_int64.side_effect = received([0, 3_000_000, -1], at=88.0)
+        b.broadcast([])
+        assert (b.rank0_now, b.rank0_local) == (pytest.approx(3.0), 88.0)
+
+        clock["now"] = 70.0
+        single = self._dist(rank=1)
+        single.supports_single_round_broadcast = True
+        single.broadcast_or_none_with_header = Mock(side_effect=received(((5_000_000, -1), None)))
+        b = RequestBroadcaster(single, self._hang_detector(), sync_clock=True)
+        assert b.broadcast([]) == []
+        assert (b.rank0_now, b.rank0_local) == (pytest.approx(5.0), 77.0)
+
 
 @pytest.mark.parametrize("route", ["local", "pickle", "cloudpickle", "ipc"])
 def test_typed_request_inputs_transport_and_child_policy(route: str) -> None:
