@@ -415,6 +415,8 @@ class ModelingV2Inkling2SmallNvfp4Sm103Tep4(
         dims = self.model.dims
         self.logit_softcap = dims.logit_softcap
         self.unpadded_vocab_size = dims.unpadded_vocab_size
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     #: The engine builds the KV cache manager with the short-convolution windows.
     runtime_hooks = RuntimeHooks(kv_cache_manager_cls=Inkling2KVCacheManager)
