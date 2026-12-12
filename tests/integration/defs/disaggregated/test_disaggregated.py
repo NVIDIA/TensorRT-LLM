@@ -2549,7 +2549,8 @@ def run_disaggregated_aiperf(config_file,
         output_tokens: Mean output tokens to generate
         concurrency: Number of concurrent requests
         endpoint_type: 'chat' or 'completions'
-        request_count: Total requests (if None, uses concurrency*1024 or num_dataset_entries)
+        request_count: Total requests (if None, max(10, concurrency * 2) over a
+            64-prompt pool)
         warmup_request_count: Number of warmup requests
         streaming: Whether to use streaming mode
         random_seed: Random seed for reproducibility
@@ -2630,12 +2631,18 @@ def run_disaggregated_aiperf(config_file,
             str(warmup_request_count),
         ])
 
-        # Use request-count or num-dataset-entries
-        if request_count is not None:
-            aiperf_cmd.extend(['--request-count', str(request_count)])
-        else:
-            # Default: use num-dataset-entries for compatibility
-            aiperf_cmd.extend(['--num-dataset-entries', '64'])
+        # Pass both counts. Without --num-dataset-entries, aiperf builds one
+        # unique synthetic prompt per request before the first request is sent
+        # (up to 60k 8K-token prompts for the QA stress configs); without
+        # --request-count it sends only 10 requests. The default request count
+        # scales with concurrency, and the prompt pool stays small.
+        expected_records = (request_count if request_count is not None else max(
+            10, concurrency * 2))
+        aiperf_cmd.extend([
+            '--request-count',
+            str(expected_records), '--num-dataset-entries',
+            '100' if request_count is not None else '64'
+        ])
 
         if cancellation_rate is not None:
             aiperf_cmd.extend(
@@ -2675,13 +2682,6 @@ def run_disaggregated_aiperf(config_file,
         # of requests, so this is the only check that catches a mid-run error
         # storm on this path (the fatal-pattern scan above is hang/OOM only).
         if max_error_rate is not None:
-            # aiperf 0.8.0 derives the request count from concurrency when
-            # --request-count is not passed (max(10, concurrency * 2) for
-            # synthetic datasets; --num-dataset-entries only sizes the prompt
-            # pool). Mirror that so the completeness check also covers the
-            # default request mode instead of silently disabling.
-            expected_records = (request_count if request_count is not None else
-                                max(10, concurrency * 2))
             enforce_aiperf_error_rate(artifact_dir,
                                       max_error_rate,
                                       expected_records=expected_records)

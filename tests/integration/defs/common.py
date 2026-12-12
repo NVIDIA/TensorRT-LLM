@@ -543,11 +543,10 @@ def enforce_aiperf_error_rate(artifact_dir,
     (HTTP 499 / RequestCancellationError) are excluded from both the numerator
     and the denominator — stress tests cancel a fraction of requests on purpose.
 
-    Record schema validated against aiperf==0.8.0 (the pin in
-    requirements-dev.txt): each JSONL line is a MetricRecordInfo object
-    ({"metadata", "metrics", "error"}), and both cancellation construction
-    sites in aiperf's aiohttp client emit exactly error.code == 499 with
-    error.type == "RequestCancellationError". Reference gate output from the
+    Each JSONL line is a MetricRecordInfo object ({"metadata", "metrics",
+    "error"}). Only profiling requests count toward the error rate and
+    expected record count. Records without a benchmark phase also count for
+    compatibility with exports that omit it. Reference gate output from the
     35000-request DeepSeek R1 FP4 validation run (cancellation_rate=10):
     [aiperf-gate] non-cancellation errors: 0/31561 (0.00%), cancelled: 3439.
 
@@ -584,9 +583,13 @@ def enforce_aiperf_error_rate(artifact_dir,
             if not isinstance(record, dict) or ("metrics" not in record
                                                 and "error" not in record):
                 # Non-request records would inflate the denominator and
-                # under-report the rate. The aiperf==0.8.0 record export is
+                # under-report the rate. The aiperf record export is
                 # request-only, but stay robust to future metadata additions.
                 non_request += 1
+                continue
+            metadata = record.get("metadata") or {}
+            phase = metadata.get("benchmark_phase")
+            if phase is not None and phase != "profiling":
                 continue
             total += 1
             error = record.get("error")
@@ -594,7 +597,6 @@ def enforce_aiperf_error_rate(artifact_dir,
             # independently of the error object's code/type, so a cancelled
             # request is excluded even if a future aiperf changes the error
             # shape (or omits the error object for cancellations entirely).
-            metadata = record.get("metadata") or {}
             was_cancelled = bool(metadata.get("was_cancelled"))
             if not error:
                 if was_cancelled:

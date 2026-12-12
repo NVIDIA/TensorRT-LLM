@@ -78,7 +78,9 @@ opentelemetry-sdk>=1.26.0
 opentelemetry-api>=1.26.0
 opentelemetry-exporter-otlp>=1.26.0
 rapidfuzz==3.14.5
-aiperf==0.8.0; python_version < "3.14"
+# AIPerf 0.13.0 supports Python 3.11 through 3.13 and accepts aiohttp>=3.14.4.
+# AIPerf 0.11.0 supports Python 3.10 with an incompatible aiohttp~=3.13.3 pin.
+aiperf==0.13.0; python_version >= "3.11" and python_version < "3.14"
 nanobind>=2.9.0
 nixl-cu13==1.5.2
 cupti-python>=13.0,<13.5

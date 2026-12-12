@@ -179,3 +179,23 @@ def test_non_request_records_excluded_from_denominator(tmp_path: Path) -> None:
     # lines would dilute it to ~1% if they were counted as requests.
     with pytest.raises(AssertionError, match="exceeds threshold"):
         enforce_aiperf_error_rate(artifact_dir, 0.05, expected_records=100)
+
+
+def test_warmup_records_excluded(tmp_path: Path) -> None:
+    """Warmup requests contribute neither errors nor completed records."""
+    records = []
+    for phase, error in (
+        [("warmup", None)] * 29
+        + [("warmup", _SERVER_500)]
+        + [("profiling", None)] * 9
+        + [("profiling", _SERVER_500)]
+    ):
+        rec = _record(error)
+        rec["metadata"]["benchmark_phase"] = phase
+        records.append(rec)
+    artifact_dir = _write_export(tmp_path, records)
+    # Counting all requests would report 2/40 (5%) and pass the 6% gate.
+    with pytest.raises(AssertionError, match=r"1 non-cancellation errors out of 10 requests"):
+        enforce_aiperf_error_rate(artifact_dir, 0.06, expected_records=10)
+    with pytest.raises(AssertionError, match=r"accounting is \W*incomplete"):
+        enforce_aiperf_error_rate(artifact_dir, 0.06, expected_records=20)

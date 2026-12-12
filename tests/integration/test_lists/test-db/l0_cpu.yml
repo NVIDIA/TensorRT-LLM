@@ -29,6 +29,7 @@ l0_cpu:
   - disaggregated/test_aiperf_gate.py::test_gate_disabled_paths_not_affected
   - disaggregated/test_aiperf_gate.py::test_was_cancelled_metadata_fallback
   - disaggregated/test_aiperf_gate.py::test_non_request_records_excluded_from_denominator
+  - disaggregated/test_aiperf_gate.py::test_warmup_records_excluded
   - disaggregated/test_server_start_timeout.py::test_resolve_server_start_timeout
   - disaggregated/test_server_start_timeout.py::test_start_etcd_rejects_foreign_health_endpoint
   - disaggregated/test_server_start_timeout.py::test_wait_for_disagg_server_ready_fails_fast_on_exited_process

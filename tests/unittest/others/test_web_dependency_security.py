@@ -65,6 +65,27 @@ def test_web_framework_security_floors() -> None:
     assert Version("0.50.0") not in starlette.specifier
 
 
+def test_aiohttp_constraint_floor() -> None:
+    # constraints.txt carries the aiohttp 3.14.4 advisory WAR
+    # (GHSA-jm3w-gw2p-xjfj); it applies on every Python version.
+    aiohttp = _requirement("aiohttp", "constraints.txt")
+
+    assert aiohttp.marker is None
+    assert _minimum_version(aiohttp) >= Version("3.14.4")
+    assert Version("3.13.3") not in aiohttp.specifier
+
+
+@pytest.mark.parametrize(
+    "python_version, should_install",
+    [("3.10", False), ("3.11", True), ("3.13", True), ("3.14", False)],
+)
+def test_aiperf_python_compatibility(python_version: str, should_install: bool) -> None:
+    aiperf = _requirement("aiperf", "requirements-dev.txt")
+
+    assert aiperf.marker is not None
+    assert aiperf.marker.evaluate({"python_version": python_version}) is should_install
+
+
 def test_openai_floor_is_at_least_1_108_1() -> None:
     # Checks the requirement floor only. tensorrt_llm/serve imports Responses API types from
     # openai at module load. The newest, PartReasoningText (response_content_part_added_event /
