@@ -14,6 +14,7 @@ This feature is in **beta** stage. APIs, supported models, and optimization opti
 - [FP8 and MXFP8 in the cuDNN Backend](#fp8-and-mxfp8-in-the-cudnn-backend)
 - [MXFP8 and NVFP4 in the `CUTEDSL` and `FlashInfer` backends](#mxfp8-and-nvfp4-in-the-cutedsl-and-flashinfer-backends)
 - [DeCo-Attention in the `CUTEDSL` backend](#deco-attention-in-the-cutedsl-backend)
+  - [Tuning DeCo-Attention](#tuning-deco-attention)
 - [Layer and step exclusions](#layer-and-step-exclusions)
 - [Interaction With Other Features](#interaction-with-other-features)
 
@@ -25,7 +26,7 @@ Quantized attention is configured through `VisualGenArgs.attention_config.quant_
 
 ### Recipes
 
-A recipe names its algorithm and the Q/K and V formats; the fields column lists the other fields the recipe takes and their accepted values. Only the combinations below are accepted; `AttentionConfig` validates the recipe against the selected backend at construction time and raises `ValueError` otherwise (`tensorrt_llm/visual_gen/args.py`, `_validate_quant_attention_config`). An algorithm with options of its own is selected by `algorithm` and has a config of its own, described in its section below.
+A recipe names its algorithm and its Q/K and V formats. The Fields column lists the other fields the recipe takes and their accepted values. `AttentionConfig` validates the combination against the selected backend at construction time.
 
 | Backend | `qk_dtype` | `v_dtype` | Fields | Common name |
 |---|---|---|---|---|
@@ -42,8 +43,7 @@ A recipe names its algorithm and the Q/K and V formats; the fields column lists 
 | `CUTEDSL` | `bf16` | `fp8` | — | QK16PV8 |
 | `CUTEDSL` | `mxfp8` | `fp8` | `v_scale_granularity`: `per_tensor`, `per_channel` | MXFP8 Q/K |
 | `CUTEDSL` | `nvfp4` | `fp8` | `v_scale_granularity`: `per_tensor`, `per_channel` | NVFP4 Q/K |
-| `CUTEDSL` | `nvfp4` | `fp8` | — | DeCo-Attention with FP8 PV, NVFP4 Q/K with compensation channels (`algorithm: deco_attention`) |
-| `CUTEDSL` | `nvfp4` | `nvfp4` | — | DeCo-Attention with NVFP4 PV for SM120 (`algorithm: deco_attention`) |
+| `CUTEDSL` | `nvfp4` (default) or `mxfp8` (SM100/SM103/SM107) | `fp8` (default) or `nvfp4` (SM120 only) | `q_channels`, `k_channels` in nonnegative multiples of 16 or `null`<br>`basis`: `"shared"` (default), `"separate"`<br>`qk_smoothing`: `false` (default) or `true`<br>`q_sample_rate`, `k_sample_rate` in (0, 1]<br>`min_sample_rows` ≥ 1 (integer) | DeCo-Attention (`algorithm: deco_attention`). See [`DeCoQuantAttentionConfig` field defaults](#configuration-surface). |
 | `FLASHINFER` | `mxfp8` | `fp8` | — | MXFP8 Q/K |
 | `FLASHINFER` | `nvfp4` | `fp8` | — | NVFP4 Q/K |
 | `FLASHINFER` | `nvfp4` | `nvfp4` | — | NVFP4 Attention |
@@ -63,25 +63,54 @@ Video quality is generally more sensitive to BMM1 accuracy than BMM2 accuracy, s
 - The `CUDNN` backend requires Q/K and V to use the same format. Use `fp8` for per-tensor scaling or `mxfp8` for block scaling.
 - For VC-Attention (`algorithm: vc_attention`), `repair_budget: 0.005` (0.5% of the tokens as repair rows) runs faster than the default tile means at unchanged quality; `0.005` to `0.02` is the useful range.
 - For `CUTEDSL` MXFP8 or NVFP4 recipes, `v_scale_granularity: per_channel` uses a separate V scale per head and channel, while `v_scale_granularity: per_tensor` uses one tensor-wide V scale. Try the per-channel variant when the tensor-wide scale loses quality.
-- For DeCo-Attention (`algorithm: deco_attention`), `v_dtype: fp8` keeps V at 8 bits; where `v_dtype: nvfp4` is available, it also runs BMM2 at 4 bits.
+- DeCo-Attention (`algorithm: deco_attention`) defaults to NVFP4 Q/K with FP8 PV and a shared compensation basis on all supported GPUs. It also takes `basis: separate`, `qk_smoothing: true` and, on SM100/SM103/SM107, MXFP8 Q/K. See [Tuning DeCo-Attention](#tuning-deco-attention) for quality and latency trade-offs.
 
 After a recipe meets the quality target, benchmark its end-to-end throughput with the production workload.
 
 ### Configuration Surface
 
+#### Common fields (all attention configs)
+
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `qk_dtype` | `"bf16" \| "fp8" \| "mxfp8" \| "nvfp4"` | `"bf16"` | Q/K element format for BMM1. `bf16` leaves Q/K unquantized. `SageQuantAttentionConfig`: `"int8" \| "fp8"`, unset by default and resolved to the GPU's recommended recipe (int8 on SM90 and SM100, fp8 on SM103); `VCQuantAttentionConfig`: `"bf16" \| "fp8"`; `DeCoQuantAttentionConfig`: `"nvfp4"`. |
-| `v_dtype` | `"fp8" \| "mxfp8" \| "nvfp4"` | `"fp8"` | V element or block-scaled format for BMM2. `SageQuantAttentionConfig` and `VCQuantAttentionConfig`: `"fp8"`; `DeCoQuantAttentionConfig`: `"fp8" \| "nvfp4"`. |
-| `algorithm` | `"default" \| "sage_attention" \| "vc_attention" \| "deco_attention"` | `"default"` | Selects the config class. `default`, or unset, is a `QuantAttentionConfig`, a recipe given by `qk_dtype`, `v_dtype` and `v_scale_granularity`; the other values select the config of an algorithm with fields of its own, described in its section below. |
-| `v_scale_granularity` | `"per_tensor" \| "per_channel"` | `"per_tensor"` | Granularity of the V scale: one tensor-wide V scale, or one scale per head and channel. Only the `CUTEDSL` MXFP8 and NVFP4 recipes take `per_channel`; the other recipes fix their V scale, see the recipe table. `QuantAttentionConfig` only. |
-| `q_block_size` | int ≥ 1 | unset | Q tokens per SageAttention quantization block; unset, that of the GPU's recommended recipe (2 on SM90, 1 on SM100 and SM103). `SageQuantAttentionConfig` only. |
-| `k_block_size` | int ≥ 1 | unset | K tokens per SageAttention quantization block; unset, 16. `SageQuantAttentionConfig` only. |
-| `smooth_k` | bool | `False` | SageAttention only. Subtract the per-channel K mean before quantizing K. |
-| `smooth_v` | bool | `False` | SageAttention only. Subtract the per-channel V mean before quantizing V and add it back to the output. Requires the PrimTS kernels, and attention calls they cannot serve raise an error; see [SageAttention in the `TRTLLM` backend](#sageattention-in-the-trtllm-backend). |
-| `repair_budget` | float in `[0, 1)` | `0.0` | Fraction of tokens VC-Attention appends as V repair rows instead of restoring tile means. `0` restores the means. `VCQuantAttentionConfig` only. |
-| `ignore` | list of strings | `[]` | Attention module paths that keep their native BF16/FP16 dtype at every step. Uses the same patterns as Linear exclusions. Every config. |
-| `ignore_steps` | list of integers ≥ 0 | `[]` | Steps that use the selected backend's native BF16/FP16 attention for every layer. Step 0 is the first denoising step. Every config. |
+| `algorithm` | `"default" \| "sage_attention" \| "vc_attention" \| "deco_attention"` | `"default"` | Selects the config class. `default` (or unset) uses `QuantAttentionConfig`; the other values select an algorithm-specific config class below. |
+| `qk_dtype` | `"bf16" \| "fp8" \| "int8" \| "mxfp8" \| "nvfp4"` | config-dependent | Q/K format for BMM1. `QuantAttentionConfig`: `"bf16"` (default), `"fp8"`, `"mxfp8"`, `"nvfp4"`; `SageQuantAttentionConfig`: `"int8"` or `"fp8"` (unset resolves to GPU recommendation: `int8` on SM90/SM100, `fp8` on SM103); `VCQuantAttentionConfig`: `"bf16"` or `"fp8"`; `DeCoQuantAttentionConfig`: `"nvfp4"` (default) or `"mxfp8"` (SM100/SM103/SM107). |
+| `v_dtype` | `"fp8" \| "mxfp8" \| "nvfp4"` | `"fp8"` | V format for BMM2. `SageQuantAttentionConfig` and `VCQuantAttentionConfig` use `"fp8"`; `DeCoQuantAttentionConfig` accepts `"fp8"` on all supported GPUs and `"nvfp4"` on SM120 only. |
+| `ignore` | list of strings | `[]` | Attention module paths that keep native BF16/FP16 at every step. Uses the same patterns as Linear exclusions. |
+| `ignore_steps` | list of integers ≥ 0 | `[]` | Denoising steps that use native BF16/FP16 attention for every layer (step 0 is the first step). |
+
+#### Default dense recipes (`QuantAttentionConfig`, `algorithm: default`)
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `v_scale_granularity` | `"per_tensor" \| "per_channel"` | `"per_tensor"` | Granularity of the V scale: one tensor-wide V scale, or one scale per head and channel. Applies only to `CUTEDSL` MXFP8 and NVFP4 recipes; other recipes fix their V scale. |
+
+#### SageAttention (`SageQuantAttentionConfig`, `algorithm: sage_attention`)
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `q_block_size` | int ≥ 1 | unset | Q tokens per quantization block (unset resolves to 2 on SM90, 1 on SM100/SM103). |
+| `k_block_size` | int ≥ 1 | unset | K tokens per quantization block (unset resolves to 16). |
+| `smooth_k` | bool | `False` | Subtract the per-channel K mean before quantizing K. |
+| `smooth_v` | bool | `False` | Subtract the per-channel V mean before quantizing V and add it back to the output. Requires PrimTS kernels; see [SageAttention in the `TRTLLM` backend](#sageattention-in-the-trtllm-backend). |
+
+#### VC-Attention (`VCQuantAttentionConfig`, `algorithm: vc_attention`)
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `repair_budget` | float in `[0, 1)` | `0.0` | Fraction of tokens appended as V repair rows instead of restoring tile means (`0` restores tile means). |
+
+#### DeCo-Attention (`DeCoQuantAttentionConfig`, `algorithm: deco_attention`)
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `q_channels` | int ≥ 0, multiple of 16, or `null` | `null` | Compensation channels for the Q-residual term (`null` selects the GPU/`qk_dtype` default; `0` drops the term). |
+| `k_channels` | int ≥ 0, multiple of 16, or `null` | `null` | Compensation channels for the K-residual term (`null` selects the GPU/`qk_dtype` default; `0` drops the term). |
+| `basis` | `"shared" \| "separate"` | `"shared"` | `shared`: one basis from the trace-normalized Q + K Gram sum; `separate`: the Q-residual basis from the K Gram matrix and the K-residual basis from the Q Gram matrix. |
+| `qk_smoothing` | bool | `False` | Fuse K-smoothing (subtracting sampled K channel mean) and per-channel RMS Q/K equalization (clamped to `[1/32, 32]`) before Hadamard rotation. |
+| `q_sample_rate` | float in `(0, 1]` | `1/64` | Fraction of the sequence length used for the Q Gram sample budget. |
+| `k_sample_rate` | float in `(0, 1]` | `1/64` | Fraction of the sequence length used for the K Gram sample budget. |
+| `min_sample_rows` | int ≥ 1 | `1024` | Minimum sample budget per Gram matrix. |
 
 A configuration written for an earlier release maps onto these fields as follows: a recipe with nonzero `q_block_size`/`k_block_size` adds `algorithm: sage_attention`; `v_block_size: 1` becomes `v_scale_granularity: per_channel` and `v_block_size: 0` is dropped; `vc_attention: true` becomes `algorithm: vc_attention` and `vc_repair_budget` becomes `repair_budget`; `deco_attention: true` becomes `algorithm: deco_attention`.
 
@@ -220,7 +249,7 @@ Omit `quant_attention_config` to use the same backend for unquantized FP16 or BF
 
 **Requirements and behavior.**
 
-- Quantized cuDNN attention requires an SM100, SM103 or SM107 GPU.
+- Quantized cuDNN attention runs on SM100, SM103, and SM107 Blackwell GPUs (`fp8` and `mxfp8`) and on SM120 GPUs such as RTX PRO 6000 Blackwell (per-tensor `fp8` only; MXFP8 is not validated on SM120). On SM120 the backend uses the cuDNN Frontend FROST FP8 engine (cuDNN Frontend 1.28 or later), which Frontend gates behind `CUDNN_FRONTEND_ENABLE_FROST_ENGINES`. The backend sets that variable only while it builds the FP8 attention graph and restores it afterwards. If you set it yourself to a truthy value, your value is kept; setting it to `0` makes the backend raise an error. FROST compiles its kernels the first time an attention shape is seen, so the first request at a new shape is much slower (about 457 s versus 42 s in a Wan2.2 test on RTX PRO 6000); later requests run at full speed. The `modeling_v2` cuDNN runner (`TLLM_VISUALGEN_MODELING2_H3=1`) does not yet have this SM120 handling and still requires SM100, SM103, or SM107.
 - The cuDNN backend requires cuDNN 9.1 or later. MXFP8 additionally requires cuDNN 9.21 or later.
 - Quantized attention supports head dimensions of 32, 64, 96, and 128.
 - Self-attention, cross-attention, MHA, GQA, MQA, full attention, and causal attention are supported. Key padding masks are not supported.
@@ -321,21 +350,39 @@ attention_config:
 
 ## DeCo-Attention in the `CUTEDSL` backend
 
-**What it does.** DeCo-Attention runs BMM1 on 4-bit Q/K and adds an estimate of the first-order quantization error of the scores back inside the same matrix product. Its preparation runs on the GPU before every attention call; it needs no calibration data and no change to the checkpoint.
+**What it does.** DeCo-Attention runs BMM1 on block-scaled low-precision Q/K (`nvfp4` or `mxfp8`) and adds an estimate of the first-order quantization error of the scores back inside the same matrix product. Its preparation runs on the GPU before every attention call; it needs no calibration data and no change to the checkpoint.
 
 | Operand | Preparation |
 |---------|-------------|
-| Q, K | Rotated with a fixed sign-randomized Hadamard matrix and quantized to NVFP4. The 32 directions per head that hold most of the energy of Q and K, estimated on a sample of the tokens, give 2 × 32 compensation channels next to the 128 rotated ones, so BMM1 is one NVFP4 product over 192 channels. |
+| Q, K | Optionally smoothed (`qk_smoothing: true`: K channel mean subtracted, followed by per-channel RMS Q/K equalization clamped to `[1/32, 32]`), rotated with a fixed sign-randomized Hadamard matrix, and quantized to `nvfp4` (16-element UE4M3 blocks) or `mxfp8` (32-element UE8M0 blocks). Two compensation terms follow the 128 rotated channels: the Q-residual term on `q_channels` directions and the K-residual term on `k_channels` directions, estimated from sampled Q and K rows. BMM1 runs over 192 or 256 channels for `nvfp4`, and over 128, 160 (SM100/SM103) or 192 channels for `mxfp8`. |
 | V | Smoothed: the means of V over blocks of keys are subtracted before quantization and added back weighted by the attention weights. `v_dtype: fp8` stores E4M3 with 128-key blocks, `v_dtype: nvfp4` stores NVFP4 with 16-key blocks; BMM2 runs in the format of V. |
 
 **Requirements and behavior.**
 
-- **GPUs.** SM100, SM103, SM107 and SM120; `v_dtype: nvfp4` on SM120 only. Other GPUs and backends reject the recipe when the model is built.
+- **GPUs.** SM100, SM103, SM107 and SM120; `qk_dtype: mxfp8` on SM100, SM103 and SM107 only; `v_dtype: nvfp4` on SM120 only. `basis: separate` and `qk_smoothing: true` are supported on all four architectures. Other GPUs and backends reject the recipe when the model is built.
 - **Calls on the kernels.** Self-attention with head dimension 128, as many K/V heads as Q heads, BF16 inputs and at least 8192 rows. The backend runs every other call unquantized on `VANILLA`: cross-attention, a causal mask, another dtype, a shorter sequence such as the text of a token refiner, and every call of a layer with another head dimension or K/V head count. A model whose sequence has a fixed length and one modality needs no code for the recipe. A model whose sequence carries padding or packs several modalities passes the key padding mask and the token tags of the next two items, as MiniMax-H3 and HunyuanVideo 1.5 do. The recipe is validated on Wan2.2, HunyuanVideo 1.5 and MiniMax-H3; a model whose self-attention has fewer than 8192 tokens, such as FLUX or Qwen-Image at common image sizes, runs it on `VANILLA`. The backend logs the first call that it runs on `VANILLA` and why, once per reason.
 - **Padding.** A self-attention call marks its tokens with `key_padding_mask` (`[B, S]`, true for a token). Padded rows get no attention weight, whatever they hold, and return zeros. The tokens of every sample come first and its padding after them (`requires_trailing_padding`): the backend reads the mask as the count of tokens of every sample, on the kernels and on `VANILLA` alike, so a mask with padding between tokens is attended as if those tokens came first. Samples of a batch may hold different numbers of tokens. MiniMax-H3 rejects a packed sequence with padding between its tokens under this recipe.
-- **Joint sequences.** A model whose sequence packs text or audio tokens with the video tokens passes the modality of every position (`token_tags`). Half of the sampled tokens then come from the text and audio tokens, for every sample from its own tokens; without tags the sample is uniform.
-- **Fixed options.** The recipe sets every scaling granularity and smooths V itself with fixed parameters, so `DeCoQuantAttentionConfig` has no scaling or smoothing fields. The compensation rank is fixed at 32. It does not compose with sparse attention (see [Interaction With Other Features](#interaction-with-other-features)).
-- **CUDA graphs.** The kernels are JIT-compiled on first use and keep no state between calls. A capture follows an eager forward of the same shape, which the CUDA graph runner's warm-up provides; a kernel variant or the inputs of a shape first met under capture raise an error. Every kernel compilation is logged with its key and its time. The token counts and the sampled tokens of a call are computed on the device, so a captured call follows the content of its mask and tags tensors on replay.
+- **Joint sequences.** For each sample with `token_tags`, DeCo averages the outer products of sampled visual rows and, separately, of all valid text and audio rows pooled together. Visual tokens take 70% of each Q or K Gram matrix when both groups are present. Text and audio tokens together take 30%. The split does not depend on prompt length. A sample with only one valid group gives that group the full weight, including video-only self-attention. Untagged sequences use uniform sampling.
+- **Fixed options.** The recipe sets its scaling granularity and smooths V itself with fixed parameters, so `DeCoQuantAttentionConfig` has no block size, `smooth_k`, `smooth_v` or VC-Attention fields. It does not compose with sparse attention (see [Interaction With Other Features](#interaction-with-other-features)).
+- **CUDA graphs.** VisualGen warms up with an eager call of the same shape and configuration, then captures with `torch.cuda.graph`. The eager call compiles the kernels and prepares the rotation matrix and sampling data. Custom callers should also use a PyTorch-managed graph to keep intermediate tensors alive through replay. On replay, DeCo reads the current masks and modality tags and computes valid token counts and sampled rows on the device.
+
+The [Configuration Surface](#configuration-surface) table lists the fields of `DeCoQuantAttentionConfig`, their defaults and accepted values. Select it in YAML with `algorithm: deco_attention`. It also supports the common [layer and step exclusions](#layer-and-step-exclusions).
+
+The supported GPU, precision, and compensation-channel combinations are:
+
+| GPU | `qk_dtype` | `v_dtype` | `q_channels + k_channels` | Default `q_channels` / `k_channels` |
+|---|---|---|---|---|
+| SM100, SM103 | `nvfp4` | `fp8` | at most 128 | `32` / `32` |
+| SM107 | `nvfp4` | `fp8` | at most 128 | `64` / `64` |
+| SM120 | `nvfp4` | `fp8` (default), `nvfp4` | at most 64 | `32` / `32` |
+| SM100, SM103 | `mxfp8` | `fp8` | at most 64 | `16` / `16` |
+| SM107 | `mxfp8` | `fp8` | at most 64 | `32` / `32` |
+
+Config validation runs before model construction without querying the GPU, so when only one of `q_channels` / `k_channels` is set, the unset term is checked against the widest GPU's default (`64` for `nvfp4`, `32` for `mxfp8`); set both counts explicitly for asymmetric pairs such as `qk_dtype: mxfp8, q_channels: 48, k_channels: 16`.
+
+- **Compensation channels and bases.** Each residual uses a multiple of 16 channels. Set either count to zero to drop that term. `basis: shared` (default) uses one eigendecomposition on the sum of the trace-normalized Q and K Gram matrices. `basis: separate` takes the Q-residual basis from the K Gram matrix and the K-residual basis from the Q Gram matrix, and two active terms take a second eigendecomposition.
+- **Q/K smoothing.** `qk_smoothing: true` subtracts the sampled K channel mean (using the same 70%/30% modality weights on tagged sequences) and applies per-channel RMS Q/K equalization clamped to `[1/32, 32]` inside the preparation kernels, including for `(0, 0)` uncompensated ranks, with no attention-kernel overhead.
+- **Sampling.** For a padded sequence of length `S`, the default budget is `min(S, max(1024, floor(S / 64)))`. For example, with 65,536 positions, 200 valid text or audio tokens and sufficient visual tokens, each Gram matrix uses 1,024 visual rows and all 200 text or audio rows. Padding is excluded from both groups.
 
 **Configuration.**
 
@@ -347,24 +394,31 @@ args = VisualGenArgs(
     model="Wan-AI/Wan2.2-T2V-A14B-Diffusers",
     attention_config=AttentionConfig(
         backend="CUTEDSL",
-        quant_attention_config=DeCoQuantAttentionConfig(
-            qk_dtype="nvfp4",
-            v_dtype="fp8",
-        ),
+        quant_attention_config=DeCoQuantAttentionConfig(),
     ),
 )
 ```
+
+The equivalent YAML uses FP8 PV and the compensation channel counts shown above.
 
 ```yaml
 attention_config:
   backend: CUTEDSL
   quant_attention_config:
     algorithm: deco_attention
-    qk_dtype: nvfp4
-    v_dtype: fp8
 ```
 
-For NVFP4 PV, set `v_dtype` to `nvfp4`.
+### Tuning DeCo-Attention
+
+Start with the minimal YAML above and check that the target layer runs DeCo. Self-attention below 8,192 tokens uses `VANILLA`. Compare each change against the default using the same prompts, seeds, resolution and denoising steps. Measure LPIPS against BF16 and time both preparation and the full self-attention call.
+
+| Goal | What to change under `quant_attention_config` |
+|---|---|
+| Flexibly trade QK width vs fidelity | Tune `q_channels` and `k_channels` in multiples of 16 within the GPU/`qk_dtype` ceiling (NVFP4: up to 128 total on SM100/SM103/SM107 and 64 on SM120; MXFP8: up to 64 total on SM100/SM103/SM107). Even splits work well: for example, raise NVFP4 from `32/32` to `64/64` on SM100/SM103 for higher fidelity, lower NVFP4 from `64/64` to `32/32` on SM107 for lower latency, or switch to `qk_dtype: mxfp8` (`16/16`, `32/32`, or uncompensated `0/0`) when higher Q/K precision is needed. |
+| Mitigate channel outliers or large K offsets | Set `qk_smoothing: true` to fuse K-centering and per-channel RMS Q/K equalization (clamped to `[1/32, 32]`) into preparation. Works for both compensated and `(0, 0)` ranks with no attention-kernel overhead. |
+| Handle asymmetric Q/K distributions (e.g., multimodal sequences) | Set `basis: separate` so each residual term projects onto the leading eigenvectors of the other operand's Gram matrix. When K spans a wider or more diverse distribution than Q, also raise `k_sample_rate` (or `q_sample_rate` symmetrically) for denser Gram estimation. |
+| Reduce preparation time | Lower `q_sample_rate` and `k_sample_rate` together. With the default `min_sample_rows: 1024`, halving both rates from 1/64 to `0.0078125` (1/128) cuts each sample budget from 2,048 to 1,024 at a padded length of 131,072. At 65,536 both rates give 1,024, so a smaller budget also requires lowering `min_sample_rows`. |
+| Prioritize throughput on RTX Blackwell (SM120) | Try `v_dtype: nvfp4`. Compare outputs per second at your production batch size and LPIPS against the `v_dtype: fp8` default. |
 
 ## Layer and step exclusions
 

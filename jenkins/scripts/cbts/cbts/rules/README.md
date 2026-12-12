@@ -80,10 +80,10 @@ it does not infer a complete graph of runtime docstring consumers.
 ## WaivesRule
 
 Reads `+`/`-` lines from the diff, normalizes each to a test id, then for
-each id calls `YAMLIndex.find_match_for_waive` to walk the pytest parent
-chain (function → class → file → dir) until a YAML entry matches. The
-matched level becomes that block's Layer 3 filter prefix; stages whose
-`mako` matches the block's `condition` go into `affected_stages`.
+each id walks the pytest parent chain (function → class → file → dir).
+The first matching level in each test-db context becomes the Layer 3 filter
+prefix for that context's matching blocks. Stages whose `mako` matches a
+selected block's `condition` go into `affected_stages`.
 
 Outcomes:
 
@@ -126,6 +126,9 @@ For each file under `tests/` in the diff:
    A complete set of direct `test_*.py` importers becomes the anchors; an
    ambiguous, dynamic, transitive, or non-test importer retains the directory
    fallback.
+   For a changed `test_*.py` module, directly importing L0 test modules add
+   file-level anchors alongside the changed file's own anchors. This covers
+   tests that also provide shared code to separately registered tests.
    ModelingV2 tests also have explicit groups spanning component directories.
    For the named test and helper inputs, a whole-file fallback adds their
    group to the ordinary anchors. Function/class anchors retain precise
@@ -633,7 +636,7 @@ and `OUT_OF_SCOPE_DIRECTORY_FILENAMES` in `out_of_scope.py` list the policies.
 | `iter_diff_post_line_numbers(diff)` | testdef | Yields post-image line numbers for AST scope mapping; `-` lines anchor to the next surviving line. |
 | `iter_diff_added_post_line_numbers(diff)` | testdef | Same, but `+` lines only — for callers reading meaning off the post-image. |
 | `iter_diff_pre_image(diff)` | testdef | Yields `(sign, body)` reconstructing each hunk's pre-image (`-` + context); `("@", "")` marks a hunk boundary. |
-| `lookup_ids_into_block_filters` | waives, testlist | Runs `find_match_for_waive` over a set of test ids; returns block_filters and miss set. |
+| `lookup_ids_into_block_filters` | waives, testlist | Resolves test IDs to block filters and misses. Waives use per-context matching. |
 | `lookup_paths_into_block_filters` | testdef | Runs `find_match_for_path` over a set of anchors; returns block_filters and miss set. |
 | `resolve_affected_stages` | all narrowing rules | Maps `block_filters` keys to stage names via `stages_by_yaml_stem`. |
 | `stages_by_yaml_stem` | all rules | Builds `{yaml_stem: [Stage, ...]}` index from the parsed Groovy stages. |

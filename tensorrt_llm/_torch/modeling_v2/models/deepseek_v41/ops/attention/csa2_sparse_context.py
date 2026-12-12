@@ -72,6 +72,34 @@ def _valid_common(q, bank, indices, lens, q_scale, bmm1, bmm2, sink) -> None:
     assert sink.dtype == torch.float32 and sink.numel() == HEADS and sink.is_contiguous()
 
 
+class Csa2SparseContext(OpWrapper):
+    """`out [n, 64, 512] bf16`: each query's 64 heads attend to the bank rows `indices[t, :lens[t]]`, with the sink
+    in the softmax denominator."""
+
+    ARCHS = frozenset({Arch.SM_103})
+    CELLS = (
+        Cell(
+            why="64 queries, 160 keys each, of a 300-row bank", spec=dict(n=64, rows=300, keys=160)
+        ),
+        Cell(
+            why="1024 queries, 640 key slots (128 window + 512 selected), ragged lengths",
+            spec=dict(n=1024, rows=4000, keys=640),
+        ),
+    )
+    note = "Q, K and the probabilities are E4M3 in the kernel (P x448), so the gate is a relative RMS error of 6%."
+
+    def __call__(self, q, bank, indices, lens, q_scale, bmm1, bmm2, sink) -> torch.Tensor:
+        out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
+        torch.ops.trtllm.csa2_sparse_context(bank, q, q_scale, indices, lens, bmm1, bmm2, sink, out)
+        return out
+
+    def reference(self, q, bank, indices, lens, q_scale, bmm1, bmm2, sink) -> torch.Tensor:
+        return _attend(q, bank, indices, lens, q_scale, bmm1, bmm2, sink).to(torch.bfloat16)
+
+    def is_valid(self, q, bank, indices, lens, q_scale, bmm1, bmm2, sink) -> None:
+        _valid_common(q, bank, indices, lens, q_scale, bmm1, bmm2, sink)
+
+
 class Csa2SparseContextOAInput(OpWrapper):
     """`(data E4M3 [groups, n, 64 / groups * 512], scale fp32 [groups, 64 / groups * 4, pad4(n)])`: each query's 64
     heads attend to the bank rows `indices[t, :lens[t]]`, with the sink in the softmax denominator; the result is
@@ -131,4 +159,5 @@ class Csa2SparseContextOAInput(OpWrapper):
         )
 
 
+csa2_sparse_context = Csa2SparseContext()
 csa2_sparse_context_o_a_input = Csa2SparseContextOAInput()

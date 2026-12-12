@@ -65,6 +65,7 @@ from .modeling_multimodal_utils import (
     _concat_embeddings,
     _normalize_encoder_embeddings,
     _store_chunked_prefill_embeddings,
+    apply_prompt_embeds_overlay,
     find_input_mm_embeds,
     fuse_input_embeds,
     get_multimodal_embeddings,
@@ -927,6 +928,9 @@ class MultimodalModelMixin:
     supports_encoder_cache: ClassVar[bool] = False
     """Whether the model's production forward path uses the persistent encoder cache."""
 
+    fuses_prompt_embeds: ClassVar[bool] = True
+    """Whether ``forward`` takes ``prompt_embeds_overlay`` and applies it after multimodal fusion."""
+
     supports_mm_encoder_item_scheduling: ClassVar[bool] = False
     """Whether the model supports item-level MM encoder scheduling: it implements the item-encode
     forward and pairs with a processor that overrides
@@ -1414,6 +1418,15 @@ class MultimodalModelMixin:
         raise NotImplementedError
 
     @property
+    def slices_attached_embeddings(self) -> bool:
+        """Whether input preparation may attach only a forward's rows of an attachment.
+
+        A model whose gather recomputes the row layout of raw requests in the
+        same batch after the executor counted it opts out.
+        """
+        return True
+
+    @property
     def embedding_dtype(self) -> torch.dtype:
         """Return the dtype of each cached multimodal embedding row."""
         raise NotImplementedError
@@ -1628,6 +1641,16 @@ class MultimodalModelMixin:
         except AttributeError:
             raise NotImplementedError from None
 
+    # Wrappers opt in once ``forward`` applies ``prompt_embeds_overlay`` after
+    # multimodal fusion and the ids they pass on handle prompt-embedding rows.
+    supports_prompt_embeds: ClassVar[bool] = False
+
+    def prompt_embeds_config_unsupported_reason(self) -> Optional[str]:
+        """Refuse what the language model refuses."""
+        from .modeling_utils import prompt_embeds_unsupported_reason
+
+        return prompt_embeds_unsupported_reason(self.language_model)
+
     @property
     def runtime_hooks(self) -> RuntimeHooks:
         """Return the inner language model's step-loop hooks."""
@@ -1722,6 +1745,7 @@ class MultimodalModelMixin:
     ) -> torch.Tensor:
         """Prepare multimodal inputs and dispatch them to the language model."""
         multimodal_params = kwargs.pop("multimodal_params", [])
+        prompt_embeds_overlay = kwargs.pop("prompt_embeds_overlay", None)
         mm_inputs = self.prepare_multimodal_inputs(
             input_ids=input_ids,
             positions=position_ids,
@@ -1740,6 +1764,17 @@ class MultimodalModelMixin:
             mm_inputs = PreparedLlmInputs(
                 input_ids=None,
                 inputs_embeds=inputs_embeds,
+                extra_embeds=mm_inputs.extra_embeds,
+            )
+        if prompt_embeds_overlay is not None:
+            mm_inputs = PreparedLlmInputs(
+                input_ids=None,
+                inputs_embeds=apply_prompt_embeds_overlay(
+                    self.text_embedding_layer,
+                    input_ids,
+                    mm_inputs.inputs_embeds,
+                    prompt_embeds_overlay,
+                ),
                 extra_embeds=mm_inputs.extra_embeds,
             )
 

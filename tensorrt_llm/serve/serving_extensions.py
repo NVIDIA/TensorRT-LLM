@@ -151,6 +151,10 @@ class ServingExtension:
         ``model_type`` this extension is registered for.
         """
 
+    def apply_chat_extensions_with_resources(self, request, res: Any) -> None:
+        """Like :meth:`apply_chat_extensions`, with render resources ``res`` when needed."""
+        self.apply_chat_extensions(request)
+
     def required_tool_choice_mode(self) -> Optional[RequiredToolChoiceMode]:
         """Return the required-tool policy; boolean permission selects template enforcement."""
         return "template" if self.allows_required_tool_choice() else None
@@ -202,6 +206,14 @@ class ServingExtension:
         token instead of a structural tag.
         """
         return None
+
+    def decision_unavailable_reason(self) -> Optional[str]:
+        """Return why this model cannot serve first-token decision reads, or None if supported."""
+        return None
+
+    def decision_chat_template_kwargs(self) -> Dict[str, Any]:
+        """Extra chat-template kwargs needed so the generation prompt lands at the answer token."""
+        return {}
 
 
 _BY_MODEL_TYPE: Dict[str, ServingExtension] = {}

@@ -52,6 +52,29 @@ def _text_config(model_config: ModelConfig):
     return getattr(cfg, "text_config", None) or cfg
 
 
+def serves_images(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = None) -> bool:
+    """Whether this deployment takes image input: a checkpoint with a vision tower, served with the image encoder."""
+    vision = getattr(model_config.pretrained_config, "vision_config", None)
+    if vision is None or getattr(vision, "num_hidden_layers", 0) <= 0:
+        return False
+    return not (
+        getattr(model_config, "disable_mm_encoder", False)
+        or (llm_args is not None and getattr(llm_args, "disable_mm_encoder", False))
+    )
+
+
+def bounded_replay_on_generation(
+    model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = None
+) -> bool:
+    """Whether disaggregated remote-tail replay (`bounded_replay_on_generation`) is enabled."""
+    return bool(
+        (llm_args is not None and getattr(llm_args, "bounded_replay_on_generation", False))
+        or (getattr(model_config, "extra_attrs", None) or {}).get(
+            "bounded_replay_on_generation", False
+        )
+    )
+
+
 def checkpoint_dir(model_config: ModelConfig) -> Optional[str]:
     """The checkpoint directory the config was loaded from, as stock reads it."""
     cfg = model_config.pretrained_config
@@ -84,9 +107,50 @@ def _backend(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs]) -> Opt
 
 def _balancer(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs]):
     moe_config = _moe_config(llm_args)
-    if moe_config is not None:
-        return getattr(moe_config, "load_balancer", None)
-    return getattr(model_config, "moe_load_balancer", None)
+    lb = getattr(moe_config, "load_balancer", None) if moe_config is not None else None
+    return lb if lb is not None else getattr(model_config, "moe_load_balancer", None)
+
+
+def _mm_encoder_only(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs]) -> bool:
+    return bool(
+        getattr(model_config, "mm_encoder_only", False)
+        or (llm_args is not None and getattr(llm_args, "mm_encoder_only", False))
+    )
+
+
+def _encoder_dp_size(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs]):
+    for cfg in (llm_args, model_config):
+        mm = getattr(cfg, "multimodal_config", None) if cfg is not None else None
+        dp = getattr(mm, "encoder_data_parallel_size", None)
+        if dp is not None:
+            return dp
+    return None
+
+
+def _low_precision_moe_combine(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs]) -> bool:
+    moe_config = _moe_config(llm_args)
+    return bool(
+        getattr(moe_config, "use_low_precision_moe_combine", False)
+        or getattr(model_config, "use_low_precision_moe_combine", False)
+    )
+
+
+def _is_megamoe(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs]) -> bool:
+    backend = _backend(model_config, llm_args)
+    resolved = (
+        backend if backend not in (None, "AUTO") else getattr(model_config, "moe_backend", None)
+    )
+    return str(resolved or "").upper() == _MEGAMOE_BACKEND
+
+
+def _split_desc(model_config: ModelConfig) -> str:
+    m = getattr(model_config, "mapping", None)
+    if m is None:
+        return ""
+    return (
+        f"world_size={m.world_size} tp={m.tp_size} pp={m.pp_size} cp={m.cp_size} "
+        f"attention_dp={m.enable_attention_dp} moe_tp={m.moe_tp_size} moe_ep={m.moe_ep_size}"
+    )
 
 
 def _common_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs]) -> List[str]:
@@ -114,6 +178,17 @@ def _common_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs])
         if getattr(llm_args, "orchestrator_type", None) == "ray":
             refused.append(
                 "orchestrator_type ray (the targets' collectives and Engram exchange run on the MPI session)"
+            )
+    if _mm_encoder_only(model_config, llm_args):
+        refused.append(
+            "mm_encoder_only (the deepseek_v41 targets serve full LLM or image+text deployments)"
+        )
+    if serves_images(model_config, llm_args):
+        dp_size = _encoder_dp_size(model_config, llm_args)
+        if dp_size is not None:
+            refused.append(
+                f"multimodal_config.encoder_data_parallel_size={dp_size} (the deepseek_v41 image "
+                "targets run the vision encoder locally per rank)"
             )
     if getattr(model_config, "lora_config", None) is not None or (
         llm_args is not None and getattr(llm_args, "lora_config", None) is not None
@@ -234,6 +309,11 @@ def dep2_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = N
     """What the dep2 target (context role: 2 ranks, attention DP, CuTe-DSL grouped-GEMM experts over its own NVLink
     one-sided all-to-all) does not run."""
     refused = _common_refused(model_config, llm_args)
+    rt = remote_tail_refusal(
+        bounded_replay_on_generation(model_config, llm_args), True, _split_desc(model_config)
+    )
+    if rt is not None:
+        refused.append(rt)
     spec_config = getattr(model_config, "spec_config", None)
     if spec_config is not None:
         refused.append(
@@ -244,8 +324,7 @@ def dep2_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = N
         refused.append("enable_lm_head_tp_in_adp (dep2 keeps the lm_head whole under attention DP)")
     refused += _backend_refused(model_config, llm_args, ("CUTEDSL",), "dep2's MoE")
     refused += _balancer_refused(model_config, llm_args, "dep2's MoE")
-    moe_config = _moe_config(llm_args)
-    if getattr(moe_config, "use_low_precision_moe_combine", False):
+    if _low_precision_moe_combine(model_config, llm_args):
         refused.append(
             "moe_config.use_low_precision_moe_combine (dep2's all-to-all combines in bf16)"
         )
@@ -268,17 +347,17 @@ def dep_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = No
     """What the dep target (generation role: 8 or 32 ranks, attention DP; the TRTLLM fp4 runner over the NVLink
     one-sided all-to-all, or the fused MegaMoE kernel) does not run."""
     refused = _common_refused(model_config, llm_args) + _spec_refused(model_config, "dep")
-    backend = _backend(model_config, llm_args)
-    refused += _backend_refused(model_config, llm_args, ("TRTLLM", _MEGAMOE_BACKEND), "dep's MoE")
-    moe_config = _moe_config(llm_args)
-    megamoe = (backend if backend is not None else getattr(model_config, "moe_backend", None)) == (
-        _MEGAMOE_BACKEND
+    rt = remote_tail_refusal(
+        bounded_replay_on_generation(model_config, llm_args), False, _split_desc(model_config)
     )
-    if megamoe:
+    if rt is not None:
+        refused.append(rt)
+    refused += _backend_refused(model_config, llm_args, ("TRTLLM", _MEGAMOE_BACKEND), "dep's MoE")
+    if _is_megamoe(model_config, llm_args):
         refused += _megamoe_refused(model_config, llm_args)
     else:
         refused += _balancer_refused(model_config, llm_args, "dep's TRTLLM-runner MoE")
-        if getattr(moe_config, "use_low_precision_moe_combine", False):
+        if _low_precision_moe_combine(model_config, llm_args):
             refused.append(
                 "moe_config.use_low_precision_moe_combine (dep's TRTLLM-runner MoE combines in bf16)"
             )
@@ -395,6 +474,11 @@ def tep8_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = N
     """What the tep8 target (generation role: 8 ranks of tensor-parallel attention, the TRTLLM fp4 runner over moe
     tp4 x ep2) does not run."""
     refused = _common_refused(model_config, llm_args) + _spec_refused(model_config, "tep8")
+    rt = remote_tail_refusal(
+        bounded_replay_on_generation(model_config, llm_args), False, _split_desc(model_config)
+    )
+    if rt is not None:
+        refused.append(rt)
     refused += _backend_refused(model_config, llm_args, ("TRTLLM",), "tep8's MoE")
     sparse = _sparse_config(model_config, llm_args)
     q_split = getattr(sparse, "q_split_threshold", _Q_SPLIT_THRESHOLD)
@@ -412,4 +496,135 @@ def tep8_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = N
             f"moe_intermediate_size {inter} (tep8 splits the experts' intermediate dimension over tp {tp})"
         )
     refused += _tep8_allreduce_refused(model_config, llm_args)
+    return refused
+
+
+# Measured layouts of the default fallback target: (world_size, attention_dp, moe_tp, moe_ep).
+DEFAULT_LAYOUTS = frozenset(
+    {
+        (4, True, 1, 4),  # dep4
+        (6, True, 1, 6),  # dep6
+        (16, True, 1, 16),  # dep16
+        (4, False, 1, 4),  # tp4 + ep4
+        (4, False, 4, 1),  # tp4, experts split by intermediate
+        (4, False, 2, 2),  # tp4, experts tp2 x ep2
+        (8, False, 1, 8),  # tp8 + ep8
+        (8, False, 8, 1),  # tp8, experts split by intermediate
+        (8, False, 2, 4),  # tp8, experts tp2 x ep4
+    }
+)
+_ATTENTION_TP = (4, 8)
+
+
+def remote_tail_refusal(bounded_replay: bool, dep2: bool, split: str) -> Optional[str]:
+    """Why no target runs this side of `bounded_replay_on_generation`, or None.
+    `dep2` is the context-only worker (context role: decoder weights omitted); `dep`/`tep8` are the generation side."""
+    if not bounded_replay:
+        return None
+    from tensorrt_llm._torch.configs.deepseek_v41 import decoder_bounded_replay_enabled
+
+    from .ops.attention.csa2_remote_tail import csa2_context_decoder_skipping, csa2_disagg_role
+
+    if not decoder_bounded_replay_enabled():
+        return (
+            "bounded_replay_on_generation requires decoder bounded replay to be enabled "
+            "(TRTLLM_V41_DECODER_BOUNDED_REPLAY)"
+        )
+    context_only = csa2_context_decoder_skipping(True)
+    if dep2 and not context_only:
+        return (
+            f"bounded_replay_on_generation at parallel layout {split} with TRTLLM_DISAGG_ROLE="
+            f"{csa2_disagg_role()!r}; the dep2 target runs it as the context-only worker (the context role, "
+            "trtllm-serve --server_role CONTEXT), the generation-side tail replay is the dep / tep8 targets'"
+        )
+    if not dep2 and context_only:
+        return (
+            f"bounded_replay_on_generation on the context role at parallel layout {split}; the context-only worker "
+            "(decoder weights omitted) is the dep2 target's"
+        )
+    return None
+
+
+def default_refused(
+    model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = None
+) -> List[str]:
+    """What the default fallback target (`flash_nvfp4__sm_103__default`) does not run."""
+    refused = _common_refused(model_config, llm_args) + _spec_refused(model_config, "default")
+    mapping = model_config.mapping
+    layout = (
+        mapping.world_size,
+        bool(mapping.enable_attention_dp),
+        mapping.moe_tp_size,
+        mapping.moe_ep_size,
+    )
+    if getattr(mapping, "enable_lm_head_tp_in_adp", False) and not mapping.enable_attention_dp:
+        refused.append("enable_lm_head_tp_in_adp without attention DP")
+    if mapping.tp_size != mapping.world_size:
+        refused.append(f"tp_size {mapping.tp_size} != world_size {mapping.world_size}")
+    if not mapping.enable_attention_dp and mapping.tp_size not in _ATTENTION_TP:
+        refused.append(
+            f"attention TP over {mapping.tp_size} ranks (the default target splits the 64 heads and 8 output "
+            f"groups over {', '.join(map(str, _ATTENTION_TP))} ranks, or runs attention DP)"
+        )
+    if layout not in DEFAULT_LAYOUTS:
+        refused.append(
+            "a layout the default target has not been measured at (it is gated on dep4, dep6, dep16, tp4 with "
+            "moe ep4, tp4 or tp2 x ep2, and tp8 with moe ep8, tp8 or tp2 x ep4)"
+        )
+    if bounded_replay_on_generation(model_config, llm_args):
+        refused.append(
+            "bounded_replay_on_generation (the default target has no remote-tail replay)"
+        )
+    if serves_images(model_config, llm_args):
+        refused.append(
+            "a checkpoint with a vision tower served with its image encoder (the default target has no image "
+            "class; set disable_mm_encoder=True to run it on text requests)"
+        )
+    megamoe = _is_megamoe(model_config, llm_args)
+    if mapping.enable_attention_dp:
+        pure_ep = mapping.moe_tp_size == 1 and mapping.moe_ep_size == mapping.world_size
+        if megamoe and not pure_ep:
+            refused.append(f"moe_config.backend {_MEGAMOE_BACKEND} outside pure expert parallelism")
+        else:
+            refused += _backend_refused(
+                model_config, llm_args, ("TRTLLM", _MEGAMOE_BACKEND), "default's attention-DP MoE"
+            )
+        if megamoe:
+            refused += _megamoe_refused(model_config, llm_args)
+        else:
+            refused += _balancer_refused(model_config, llm_args, "default's TRTLLM-runner MoE")
+            if _low_precision_moe_combine(model_config, llm_args):
+                refused.append(
+                    "moe_config.use_low_precision_moe_combine (default's TRTLLM-runner MoE combines in bf16)"
+                )
+            refused += _env_refused(_ONE_SIDED_A2A_ENV, "default's all-to-all")
+        if _no_mnnvl():
+            refused.append(
+                "a platform without MNNVL (default's attention-DP experts and Engram exchange run over NVLink peer "
+                "memory)"
+            )
+        heads = getattr(_text_config(model_config), "num_attention_heads", None)
+        if heads is not None and heads != 64:
+            refused.append(
+                f"num_attention_heads {heads} (default's attention-DP kernels run 64 query heads)"
+            )
+    else:
+        refused += _backend_refused(
+            model_config, llm_args, ("TRTLLM",), "default's attention-TP MoE"
+        )
+        sparse = _sparse_config(model_config, llm_args)
+        q_split = getattr(sparse, "q_split_threshold", _Q_SPLIT_THRESHOLD)
+        if getattr(sparse, "algorithm", None) == "csa2" and q_split != _Q_SPLIT_THRESHOLD:
+            refused.append(
+                f"sparse_attention_config.q_split_threshold {q_split} (default's prefill indexer does not split its "
+                "queries across ranks)"
+            )
+        refused += _balancer_refused(model_config, llm_args, "default's attention-TP MoE")
+        inter = int(getattr(_text_config(model_config), "moe_intermediate_size", 0) or 0)
+        tp = mapping.tp_size
+        if tp and inter % tp:
+            refused.append(
+                f"moe_intermediate_size {inter} (default splits the experts' intermediate dimension over tp {tp})"
+            )
+        refused += _tep8_allreduce_refused(model_config, llm_args)
     return refused

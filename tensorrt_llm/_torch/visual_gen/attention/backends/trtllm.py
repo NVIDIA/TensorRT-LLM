@@ -121,8 +121,15 @@ def prepare_vc_operands(
         return vc_quantize_repair(k, v, budget=repair_budget, q=vc_q)
     if preprocessor is None:
         raise ValueError("the tile-mean VC-Attention recipe needs a preprocessor")
+    qk_kwargs = {"qk_dtype": torch.float8_e4m3fn} if qk_fp8 else {}
     return preprocessor.prepare(
-        k, v, q=vc_q, denoise_step=denoise_step, grouped_tokens=grouped_tokens, mode=mode
+        k,
+        v,
+        q=vc_q,
+        denoise_step=denoise_step,
+        grouped_tokens=grouped_tokens,
+        mode=mode,
+        **qk_kwargs,
     )
 
 

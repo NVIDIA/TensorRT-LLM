@@ -150,11 +150,13 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from tensorrt_llm._torch import cute_dsl_utils
 from tensorrt_llm._torch.attention.backends.fmha.phased import get_spec_decoding_position_offsets
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import (
     NoTarget,
     engine_kv_cache_quant_algo,
@@ -359,6 +361,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.fp4_block_scale_mo
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.fp4_moe_renorm_cute_dsl import (
     fp4_moe_renorm_cute_dsl,
+    prepare_cute_dsl_moe_runners,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.fp8_block_scale_moe_runner import (
     fp8_block_scale_moe_runner,
@@ -433,6 +436,7 @@ from tensorrt_llm._torch.speculative import get_spec_worker, should_use_separate
 from tensorrt_llm._torch.utils import ActivationType, is_gdn_replay_enabled
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
+from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -1048,9 +1052,9 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         mapping = model_config.mapping
         # One rank holds the whole model (tp1), which takes forms of its own (module docstring).
         self.one_rank = mapping.world_size == 1
-        assert archs.served(torch.cuda.get_device_capability()), (
-            f"target serves {archs.served_names()}, running on "
-            f"sm_{''.join(map(str, torch.cuda.get_device_capability()))}"
+        capability = torch.cuda.get_device_capability()
+        assert archs.served(capability), (
+            f"target serves {archs.served_names()}, running on sm_{''.join(map(str, capability))}"
         )
         assert getattr(cfg, "model_type", None) == "qwen4_exp_text", (
             f"the core must be built on the normalized text config; got model_type "
@@ -1197,10 +1201,13 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             f"CuteDSL expert pipeline is certified at max_draft_len up to {_CUTEDSL_MAX_DRAFT_LEN}"
         )
         # Without the CuTe DSL MoE every launch runs on trtllm-gen.
-        cute_dsl_moe = archs.fast_path("cute_dsl_moe", torch.cuda.get_device_capability())
+        cute_dsl_moe = archs.fast_path("cute_dsl_moe", capability)
+        self.cutedsl_rubin_layout = (
+            self.trunk_moe_backend == "CUTEDSL" and capability == archs.SM_107
+        )
         assert self.trunk_moe_backend != "CUTEDSL" or cute_dsl_moe, (
             "moe_config.backend=CUTEDSL: the CuTe DSL MoE does not run on "
-            f"sm_{''.join(map(str, torch.cuda.get_device_capability()))}; "
+            f"sm_{''.join(map(str, capability))}; "
             "use moe_config.backend=TRTLLM"
         )
         # At one rank the CuteDSL-layout copy of the experts for prefill-sized launches
@@ -1208,7 +1215,9 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         prefill_copy = _moe_prefill_copy(
             self.one_rank, self.trunk_moe_backend, model_config.max_num_tokens
         )
-        self.moe_prefill_copy = cute_dsl_moe and prefill_copy
+        # Keep the second expert copy on SM103 only. On Rubin, the explicit
+        # CUTEDSL backend uses a single copy in the Rubin layout.
+        self.moe_prefill_copy = capability == archs.SM_103 and prefill_copy
         # Cached native NVFP4 operands or the one-rank FP8 conversion, built once because
         # the shell's post-load walk reaches `post_load_weights` again.
         self._mtp_moe_nvfp4 = None
@@ -1294,6 +1303,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
 
         # Derived once after load (`post_load_weights`).
         self._moe_scalars: list | None = None
+        self._cute_dsl_moe_runners = None
         self._gdn_gating: dict | None = None
         self._cos_sin: torch.Tensor | None = None
         self._hc_first: dict | None = None
@@ -1434,6 +1444,10 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         self._build_dense_copies(device)
         # The CPU-only load checks build the targets over host weights; they launch nothing.
         if device.type == "cuda":
+            if self.moe_prefill_copy or self.cutedsl_rubin_layout:
+                self._cute_dsl_moe_runners = prepare_cute_dsl_moe_runners(
+                    self.num_experts, self.topk, rubin=self.cutedsl_rubin_layout
+                )
             # Every first-half variant `_hc_mixer` launches up to `_HC_TC_FIRST_MAX_ROWS` rows,
             # compiled here so that no serving step (or graph capture) meets a compile.
             hc_tc_first_precompile(self.stream, self.hc_lowrank, self.hc_count, device)
@@ -3003,6 +3017,7 @@ def _routed_experts(core, x, L: _LayerWeights, fp4=None, router_mm=cublas_mm) ->
             core.num_experts,
             core.topk,
             memset_stream=core._moe_memset_stream,
+            runners=core._cute_dsl_moe_runners,
         )
     sf_cols = x.shape[1] // _SF_VEC
     parts = []
@@ -3042,7 +3057,29 @@ def _cute_dsl_routed(core, L, logits, xq, xsf, routed_out) -> torch.Tensor:
     Renormalize routing, the sort into per-expert row tiles, FC1 gathering its rows from the
     unpermuted NVFP4 activation `xq` / `xsf` (linear scales) with SwiGLU and the requantize to
     the layer's one FC2 input scale fused, FC2, and the routing-weighted unpermute in a fixed
-    slot order, which writes every row of `routed_out` `[T, hidden]` and returns it."""
+    slot order on SM103. On SM107 the Rubin runner fuses the weighted sum into
+    FC2. Both write `routed_out` `[T, hidden]`."""
+    if core.cutedsl_rubin_layout:
+        memset_stream = (
+            None if torch.cuda.is_current_stream_capturing() else core._moe_memset_stream
+        )
+        return fp4_moe_renorm_cute_dsl(
+            logits,
+            xq,
+            xsf,
+            L.fc1_w,
+            L.fc1_s,
+            L.alpha1,
+            L.fc2_w,
+            L.fc2_s,
+            L.alpha2,
+            L.global_sf,
+            core.num_experts,
+            core.topk,
+            memset_stream=memset_stream,
+            runners=core._cute_dsl_moe_runners,
+            out=routed_out,
+        )
     # fp32 weights: the dtype the unpermute scales by.
     topk_ids, topk_w = renorm_moe_routing_op(logits, topk=core.topk, output_dtype=torch.float32)
     # The sort pads each expert's (token, expert) pairs to whole tiles and emits the tile
@@ -3826,6 +3863,18 @@ class _PrefillStep(NamedTuple):
     live_cols: int | None = None
 
 
+def _prefill_cuda_graph_supported(feature: PrefillCudaGraph) -> bool:
+    """The breakable prefill graph under attention TP.
+
+    'piecewise' makes the engine torch.compile the model, which the target does not implement.
+    Under attention DP the engine pads every rank to one prefill bucket, so a rank holding only
+    generation requests is handed more rows than its batch, which the target's decode step
+    refuses.
+    """
+    return feature.backend == PrefillCudaGraphBackend.BREAKABLE and not feature.attention_dp
+
+
+@PrefillCudaGraph.supported(when=_prefill_cuda_graph_supported)
 class PrefillTarget:
     """Any batch with context rows (`num_contexts > 0`), possibly with generation rows
     beside them."""
@@ -4813,6 +4862,13 @@ class PrefillTarget:
 # ------------------------------------------------------------------- decode ---
 
 
+def _decode_left_uncompiled(feature: PrefillCudaGraph) -> bool:
+    """A prefill graph that leaves the steps without context rows uncompiled; the target does not run under
+    torch.compile."""
+    return not feature.compiles_decode
+
+
+@PrefillCudaGraph.supported(when=_decode_left_uncompiled)
 class DecodeTarget:
     """Generation-only batches (no context rows): one token per sequence, every op inside
     the captured decode graph."""
@@ -6839,6 +6895,9 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
 ):
     """Qwen3.8-Flash-Next-NVFP4 at tp1, tp2, tep2, dep2, tp4, tep4, dep4, or dep8 across nodes."""
 
+    #: The step targets ``_select_target`` hands the steps to.
+    step_targets = (PrefillTarget, DecodeTarget)
+
     # At tp1 one-engine speculative decoding takes the engine's fast paths (greedy and
     # temperature-only sampling CUDA graph variants, the overlap loop on the execution stream,
     # hoisted position ids, the MTP-Eagle draft loop's step-0 epilogue, the recorded steady
@@ -6911,7 +6970,6 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
         mapping = model_config.mapping
         one_rank = mapping.world_size == 1
         spec = model_config.spec_config
-        prefill_graph = str(llm_args.prefill_cuda_graph_backend.value)
         # The draft loop runs the checkpoint's single MTP module as one linear chain, verified
         # at one width, `max_draft_len + 1` rows a request.
         if spec is not None:
@@ -6939,13 +6997,6 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
                     "acceptance_rate_threshold), but this target's verify step runs at the one "
                     "width max_draft_len + 1"
                 )
-        if mapping.enable_attention_dp and prefill_graph == "breakable":
-            raise NoTarget(
-                f"prefill_cuda_graph_backend='breakable' with attention DP ({layout}): the engine "
-                "pads every rank to one prefill bucket, so a rank holding only generation "
-                "requests is handed more rows than its batch, which the target's decode step "
-                "refuses"
-            )
         kv_cache_quant_algo = engine_kv_cache_quant_algo(model_config, llm_args)
         if kv_cache_quant_algo not in (None, QuantAlgo.FP8, QuantAlgo.NVFP4):
             raise NoTarget(
@@ -6958,7 +7009,8 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
             )
         # The CuteDSL expert pipeline runs every expert at once (one rank only), where it is built.
         requested = str(model_config.moe_backend_requested).upper()
-        cute_dsl = one_rank and archs.fast_path("cute_dsl_moe", torch.cuda.get_device_capability())
+        capability = torch.cuda.get_device_capability()
+        cute_dsl = one_rank and archs.fast_path("cute_dsl_moe", capability)
         moe_backends = [
             name for name, runs in _TRUNK_MOE_BACKENDS.items() if cute_dsl or runs != "CUTEDSL"
         ]
@@ -6967,6 +7019,12 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
                 f"moe_config.backend={model_config.moe_backend_requested!r}; at {layout} the "
                 f"target runs the trunk's routed experts on {', '.join(moe_backends)}"
             )
+        if (
+            requested == "CUTEDSL"
+            and capability == archs.SM_107
+            and not cute_dsl_utils.IS_CUTLASS_DSL_RUBIN_AVAILABLE
+        ):
+            raise NoTarget("moe_config.backend=CUTEDSL on SM107 requires CuTe DSL Rubin helpers")
         state_dtype = effective_mamba_ssm_cache_dtype(
             model_config, llm_args.kv_cache_config.mamba_ssm_cache_dtype
         )
@@ -7003,12 +7061,6 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
             raise NoTarget(
                 "multimodal_config.vision_gpu_normalize: the input processor then ships uint8 "
                 "pixels, and the vision tower runs at the bf16 activation dtype"
-            )
-        if prefill_graph == "piecewise":
-            raise NoTarget(
-                "prefill_cuda_graph_backend='piecewise' makes the engine torch.compile the model, "
-                "which the target does not implement; 'breakable' runs the prefill step as a "
-                "breakable CUDA graph"
             )
         mm_config = llm_args.multimodal_config
         if mm_config is not None and mm_config.encoder_attention_backend:

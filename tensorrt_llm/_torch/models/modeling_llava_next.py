@@ -241,6 +241,10 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
             mm_lengths_per_frame = [mm_feature_length]
         elif isinstance(mm_features, list):
             # 1 prompt + N media
+            if not mm_features or any(f.dim() not in (2, 3)
+                                      for f in mm_features):
+                raise ValueError(
+                    "Multimodal features must be 2-D or 3-D tensors")
             num_frames = len(mm_features) if mm_features[0].dim() == 2 else sum(
                 [f.shape[0] for f in mm_features])
             mm_lengths_per_split = [

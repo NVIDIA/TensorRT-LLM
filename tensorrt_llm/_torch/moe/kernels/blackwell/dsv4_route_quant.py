@@ -1317,6 +1317,22 @@ def _is_same_tensor_view(a: torch.Tensor, b: torch.Tensor) -> bool:
     )
 
 
+def _deferred_router_logits(deferred_router) -> torch.Tensor:
+    """The FP32 ``[tokens, experts]`` logits of a ``DeferredRouterGemm``: its router GEMM, run apart
+    (as dsv4_route_nvfp4_quant does when it cannot fuse it)."""
+    router_x, weight = deferred_router.x, deferred_router.weight
+    if router_x.shape[0] == 0:
+        return router_x.new_empty((0, weight.shape[0]), dtype=torch.float32)
+    if router_x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16:
+        return torch.ops.trtllm.dsv3_router_gemm_op(
+            router_x.contiguous(),
+            weight.contiguous().t(),
+            bias=None,
+            out_dtype=torch.float32,
+        )
+    return torch.nn.functional.linear(router_x, weight).float()
+
+
 def dsv4_route_nvfp4_quant(
     router_logits: Union[torch.Tensor, "RouterLogitPartials"],  # noqa: F821
     selection_bias: torch.Tensor,
@@ -1336,6 +1352,7 @@ def dsv4_route_nvfp4_quant(
     dynamic_ep: Optional[tuple[int, int]] = None,
     one_cluster: bool = False,
     live_row_word: Optional[torch.Tensor] = None,
+    native_sm103: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """DeepSeek-V4 routing and NVFP4 input quantization in one launch, bitwise ``routing.apply``
     then ``fp4_quantize``; ``with_routing_tables`` also returns ``run_moe``'s routing tables for
@@ -1508,18 +1525,7 @@ def dsv4_route_nvfp4_quant(
                 rows = slice(0, num_tokens)
                 return ids, weights[rows], x_fp4[rows].view(torch.uint8), x_sf[rows], None
             return ids, weights, x_fp4.view(torch.uint8), x_sf, None
-        router_x = deferred_router.x
-        if num_tokens == 0:
-            logits = router_x.new_empty((0, num_experts), dtype=torch.float32)
-        elif router_x.dtype == torch.bfloat16 and deferred_router.weight.dtype == torch.bfloat16:
-            logits = torch.ops.trtllm.dsv3_router_gemm_op(
-                router_x.contiguous(),
-                deferred_router.weight.contiguous().t(),
-                bias=None,
-                out_dtype=torch.float32,
-            )
-        else:
-            logits = torch.nn.functional.linear(router_x, deferred_router.weight).float()
+        logits = _deferred_router_logits(deferred_router)
     if (
         one_cluster
         and tables is not None
@@ -1546,6 +1552,74 @@ def dsv4_route_nvfp4_quant(
     ):
         return ids, weights, x_fp4.view(torch.uint8), x_sf, tables
     if num_tokens > 0:
+        if (
+            native_sm103
+            and not with_routing_tables
+            and mxfp8 is None
+            and num_tokens <= 256
+            and splits in (1, 2, 4, 8, 10)
+            and 32 <= num_experts <= 1024
+            and num_experts % 32 == 0
+            and 1 <= top_k <= 32
+            and top_k <= num_experts
+            and hidden_size >= 64
+            and hidden_size % 64 == 0
+            and weights_dtype in (torch.float32, torch.bfloat16)
+            and (staged_ids is None or staged_ids.dtype in (torch.int32, torch.int64))
+        ):
+            from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.decode_moe import (
+                sm103_lowm_moe_supported,
+            )
+
+            if sm103_lowm_moe_supported(device):
+                split_stride = logits.stride(0) if splits > 1 else 0
+                row_stride = logits.stride(1) if splits > 1 else logits.stride(0)
+                if (
+                    logits.dtype == torch.float32
+                    and logits.stride(-1) == 1
+                    and split_stride % 2 == 0
+                    and row_stride % 2 == 0
+                    and selection_bias.dtype == torch.float32
+                    and selection_bias.is_contiguous()
+                    and x.dtype == torch.bfloat16
+                    and x.is_contiguous()
+                    and x.data_ptr() % 32 == 0
+                    and logits.data_ptr() % 8 == 0
+                    and selection_bias.data_ptr() % 8 == 0
+                    and x_fp4.data_ptr() % 8 == 0
+                    and x_sf.data_ptr() % 4 == 0
+                ):
+                    torch.ops.trtllm.sm103_lowm_route_quant(
+                        logits,
+                        selection_bias,
+                        x,
+                        global_scale.view(1),
+                        ids,
+                        weights,
+                        x_fp4,
+                        x_sf,
+                        staged_ids,
+                        slot_of_expert,
+                        count_hist,
+                        count_flag,
+                        count_bound,
+                        count_rows,
+                        int(count_row_offset),
+                        None if live_row_word is None else live_row_word.view(1).contiguous(),
+                        float(routed_scaling_factor),
+                        bool(replicas),
+                        bool(TRTLLM_ENABLE_PDL),
+                    )
+                    if staged is not None:
+                        rows = slice(0, num_tokens)
+                        return (
+                            ids,
+                            weights[rows],
+                            x_fp4[rows].view(torch.uint8),
+                            x_sf[rows],
+                            None,
+                        )
+                    return ids, weights, x_fp4.view(torch.uint8), x_sf, tables
         _compile(
             num_experts,
             top_k,
@@ -1596,7 +1670,7 @@ def dsv4_route_nvfp4_quant(
 
 
 def dsv4_route(
-    router_logits: torch.Tensor,
+    router_logits: Union[torch.Tensor, "RouterLogitPartials"],  # noqa: F821
     selection_bias: torch.Tensor,
     top_k: int,
     routed_scaling_factor: float,
@@ -1612,10 +1686,29 @@ def dsv4_route(
     ``weights_dtype``, for an input already quantized; ``with_routing_tables`` also returns
     ``run_moe``'s routing tables for ``routing_tiles`` (as ``dsv4_route_nvfp4_quant``, also for
     ``one_cluster``). It launches as a programmatic dependent of the router GEMM."""
-    if not isinstance(router_logits, torch.Tensor):
+    from tensorrt_llm._torch.custom_ops.router_logit_partials import RouterLogitPartials
+
+    if isinstance(router_logits, RouterLogitPartials):
+        from .dsv4_fused_router_quant import DeferredRouterGemm
+
+        if isinstance(router_logits, DeferredRouterGemm):
+            # Its parts are the BF16 router input, not logits: this launch has no fused GEMM.
+            router_logits = _deferred_router_logits(router_logits)
+    logits, splits = router_logits, 1
+    if isinstance(router_logits, RouterLogitPartials):
+        logits, splits = router_logits.parts, router_logits.parts.shape[0]
+        if splits < 1:
+            raise ValueError("router logit partials need at least one split")
+        if logits.stride(1) != logits.shape[2]:
+            raise ValueError("router logit partials need each row contiguous over the experts")
+        if splits == 1:
+            logits = logits[0]
+    elif not isinstance(router_logits, torch.Tensor):
         raise TypeError("dsv4_route takes [tokens, experts] router logits")
-    num_tokens, num_experts = router_logits.shape
-    device = router_logits.device
+    elif logits.dim() != 2:
+        raise ValueError("dsv4_route takes [tokens, experts] router logits")
+    num_tokens, num_experts = logits.shape[-2:]
+    device = logits.device
     ids = torch.empty((num_tokens, top_k), dtype=torch.int32, device=device)
     weights = torch.empty((num_tokens, top_k), dtype=weights_dtype, device=device)
     local_start, num_local = _local_range(local_experts, num_experts)
@@ -1628,10 +1721,11 @@ def dsv4_route(
     routing_tiles = routing_tiles if with_routing_tables else ()
     if (
         one_cluster
+        and splits == 1
         and tables is not None
         and route_one.applies(num_tokens, num_experts, top_k, routing_tiles)
         and route_one.route_one(
-            router_logits,
+            logits,
             selection_bias,
             routed_scaling_factor,
             ids,
@@ -1654,12 +1748,13 @@ def dsv4_route(
             weights_dtype,
             routing_tiles,
             quant=False,
+            splits=splits,
             num_local=num_local,
             pdl=TRTLLM_ENABLE_PDL,
             cta_scoring=_cta_scoring(num_tokens, num_experts),
             dynamic_ep=tuple(dynamic_ep) if dynamic_ep else (0, 0),
         )(
-            router_logits,
+            logits,
             selection_bias,
             None,
             None,

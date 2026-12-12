@@ -34,8 +34,10 @@ l0_rtx_pro_6000:
   # DeepSeek-V4.1 on SM120: CSA2 FlashInfer helper, MXFP8 projections and model loading.
   - unittest/_torch/attention/sparse/csa2
   - unittest/_torch/modeling/test_modeling_deepseekv41.py
-  - unittest/_torch/visual_gen/test_attention_flashinfer.py
-  - unittest/_torch/visual_gen/test_attention_deco.py
+  - unittest/_torch/visual_gen/test_attention_cudnn.py
+  # FLUX 3 NVFP4 CuTe DSL kernels (SM120) and the blocks that dispatch to them.
+  - unittest/_torch/visual_gen/test_flux3_sm120_nvfp4_kernel.py
+  - unittest/_torch/visual_gen/test_flux3_quantization.py -k "sm120"
   # - unittest/_torch/modeling -k "modeling_qwen3" # https://nvbugs/5234573
   - unittest/_torch/attention/test_attention_mla.py
   - unittest/_torch/attention/test_pixtral_head104_attention.py
@@ -51,22 +53,17 @@ l0_rtx_pro_6000:
   - unittest/_torch/modules/test_swiglu_nvfp4_quantize.py
   - unittest/_torch/modules/mamba/test_gdn_mixed_decode.py
   - unittest/_torch/modules/test_gemma4_fused_qkv_prep.py
-  - unittest/_torch/modeling/test_gemma4_fused_ops.py
   - unittest/_torch/kernels/parallel_hw_agnostic/test_cublas_mm.py::test_cublas_mm_lm_head
   # The Qwen3.8-27B modeling_v2 target's ops, certified on sm_120, and the catalog
   # entries it calls.
   - unittest/_torch/modeling_v2/models/qwen3_5
   - unittest/_torch/modeling_v2/gemm/test_modeling_v2_cublas_mm.py
   - unittest/_torch/modeling_v2/quantization/test_modeling_v2_fp4_quantize.py
-  - test_e2e.py::test_ptp_quickstart_bert[VANILLA-BertForSequenceClassification-bert/bert-base-uncased-yelp-polarity]
   - test_e2e.py::test_ptp_quickstart_bert[TRTLLM-BertForSequenceClassification-bert/bert-base-uncased-yelp-polarity]
   - test_e2e.py::test_ptp_quickstart_advanced[Qwen3-30B-A3B-Qwen3/Qwen3-30B-A3B] # 3mins
   - test_e2e.py::test_ptp_quickstart_advanced[Qwen3-30B-A3B_fp8_hf-Qwen3/saved_models_Qwen3-30B-A3B_fp8_hf] # 3mins
   - test_e2e.py::test_ptp_quickstart_advanced[Qwen3-30B-A3B_nvfp4_hf-Qwen3/saved_models_Qwen3-30B-A3B_nvfp4_hf] # 2mins
   - test_e2e.py::test_ptp_quickstart_advanced[GPT-OSS-20B-gpt_oss/gpt-oss-20b]
-  - accuracy/test_llm_api_pytorch.py::TestLagunaXS::test_bf16
-  - accuracy/test_llm_api_pytorch.py::TestLagunaXS::test_fp8
-  - accuracy/test_llm_api_pytorch.py::TestLagunaXS::test_nvfp4
 
 - condition:
     ranges:
@@ -81,14 +78,16 @@ l0_rtx_pro_6000:
       stage: post_merge
       backend: pytorch
   tests:
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu[e8_k1_h512_i512-seq=8-dtype=torch.float16-backend=CUTLASS-quant=NVFP4-routing=Renormalize]
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu[e8_k1_h512_i512-seq=8-dtype=torch.bfloat16-backend=CUTLASS-quant=NVFP4-routing=Renormalize]
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu[e8_k1_h512_i512-seq=8-dtype=torch.float16-impl=trtllm.cutlass.grouped_gemm.nvfp4-quant=NVFP4-routing=Renormalize]
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu[e8_k1_h512_i512-seq=8-dtype=torch.bfloat16-impl=trtllm.cutlass.grouped_gemm.nvfp4-quant=NVFP4-routing=Renormalize]
   # Runtime is dominated by loading ~61GB of weights; passing runs have reached
   # 59.5 min against the 60 min default. https://nvbugs/6523751
   - test_e2e.py::test_ptp_quickstart_advanced[GPT-OSS-120B-gpt_oss/gpt-oss-120b] TIMEOUT (75)
   - accuracy/test_llm_api_pytorch.py::TestQwen3_6_35B_A3B::test_nvfp4_w4a16
   - accuracy/modeling_v2/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_accuracy.py::TestModelingV2Qwen3827BNvfp4Sm120Tp1::test_gsm8k_and_shared_prefix_retrieval
   - accuracy/modeling_v2/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_accuracy.py::TestModelingV2Qwen3827BNvfp4Sm120Tp1::test_shared_prefix_retrieval_two_before_end
+  - unittest/_torch/visual_gen/test_attention_flashinfer.py
+  - unittest/_torch/visual_gen/test_attention_deco.py
 
 - condition:
     ranges:

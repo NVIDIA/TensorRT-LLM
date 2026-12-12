@@ -28,7 +28,7 @@ from collections import OrderedDict, defaultdict
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List, Optional, Union
+from typing import TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List, Optional, Set, Union
 
 import msgpack
 import numpy as np
@@ -66,6 +66,7 @@ from tensorrt_llm._torch.disaggregation.lifecycle.retirement import (
     RetirementDeadline,
     RetirementWatchdog,
 )
+from tensorrt_llm._torch.disaggregation.native import fabric_writer
 from tensorrt_llm._torch.disaggregation.native.auxiliary import (
     AuxBuffer,
     build_aux_transfer_layout,
@@ -125,6 +126,11 @@ _FALLBACK_TX_WAIT_SLICE_S = 1.0
 _FALLBACK_TX_OVERALL_TIMEOUT_S = 60.0
 # Consecutive failed metadata loads for one peer before the local agent is rebuilt.
 _PEER_LOAD_ATTEMPTS_BEFORE_RECOVERY = 3
+_PEER_DISCONNECT_BACKOFF_INITIAL_S = 1.0
+_PEER_DISCONNECT_BACKOFF_MAX_S = 60.0
+_PEER_DISCONNECT_PROBE_HOLD_MULTIPLIER = 9.0
+_PEER_INCOMPATIBILITY_RECHECK_S = 5.0
+_NIXL_REMOTE_DISCONNECT_STATUS = "NIXL_ERR_REMOTE_DISCONNECT"
 _RANK_INFO_AUTH_CONTEXT = b"trtllm-rank-info-request-v1\0"
 _RANK_INFO_NONCE_BYTES = 32
 _RANK_INFO_AUTH_TAG_BYTES = 32
@@ -405,6 +411,9 @@ class MessageType:
     AUTHENTICATION_CHALLENGE = b"AUTHENTICATION_CHALLENGE"
     AUTHENTICATION_ERROR = b"AUTHENTICATION_ERROR"
     REGISTER_RANK_INFO = b"REGISTER_RANK_INFO"
+    REGISTER_RANK_INFO_ACK = b"REGISTER_RANK_INFO_ACK"
+    REGISTER_RANK_INFO_ERROR = b"REGISTER_RANK_INFO_ERROR"
+    REGISTER_RANK_INFO_RETRYABLE_ERROR = b"REGISTER_RANK_INFO_RETRYABLE_ERROR"
     AUX_AGENT_RESULT = b"AUX_AGENT_RESULT"
     CANCEL_SESSION = b"CANCEL_SESSION"
     SESSION_QUIESCED = b"SESSION_QUIESCED"
@@ -418,6 +427,10 @@ class PeerIncompatibleError(ValueError):
     fail only the requests targeting that peer instead of crashing the
     executor loop.
     """
+
+
+class PeerRegistrationError(RuntimeError):
+    """Context peer registration did not complete and can be retried."""
 
 
 class TaskStatus(Enum):
@@ -829,6 +842,11 @@ class _SessionQuiescence:
     endpoint: Optional[str]
 
 
+# Sender.shutdown with the fabric writer: how long send workers still inside a fabric job get to
+# finish after the writer drained before the process fail-stops.
+_SENDER_FABRIC_WORKER_DRAIN_S = 60.0
+
+
 class Sender(SenderBase):
     # Time-to-live for orphaned RecvReqInfo entries (seconds).
     # In gen-first ADP broadcast, non-assigned DP ranks accumulate
@@ -839,6 +857,8 @@ class Sender(SenderBase):
     # long after the context side gave up on it (its request may wait in the generation queue
     # for minutes), so this outlives the stale-request-info TTL.
     _RETIRED_SESSION_TTL_S = 600.0
+    # Fabric batch writer (native/fabric_writer.py); None = transfer agent only.
+    _fabric = None
 
     def __init__(
         self,
@@ -904,6 +924,15 @@ class Sender(SenderBase):
         self._peer_load_failures: dict[str, int] = {}
         # Peer name -> descriptor whose failed loads already rebuilt the agent once.
         self._peer_rebuild_descriptors: dict[str, bytes] = {}
+        self._peer_disconnect_failures: dict[str, int] = {}
+        self._peer_disconnect_heard_seq: dict[str, int] = {}
+        self._peer_heard_seq: dict[str, int] = {}
+        self._peer_instance_names: dict[str, str] = {}
+        self._peer_probing: set[str] = set()
+        self._instance_probing: set[str] = set()
+        self._instance_disconnect_failures: dict[str, int] = {}
+        self._instance_probe_hold_until: dict[str, float] = {}
+        self._fenced_probe_statuses: dict[int, tuple[str, list[bool]]] = {}
         self._peer_transfer_counts: dict[str, int] = {}
         self._peer_refresh_enabled = (
             _ucx_peer_refresh_supported()
@@ -916,6 +945,10 @@ class Sender(SenderBase):
         self._ownership_poison_lock = (
             threading.Lock() if retirement_watchdog is None else retirement_watchdog.lock
         )
+        # Copy-engine writes into peers' imported KV pools (None = transfer agent only).
+        self._fabric = fabric_writer.FabricWriter.create(agent, self._device_id)
+        # Idents of the send workers inside a fabric job, its wait or its transfer-agent fallback.
+        self._fabric_job_threads: Set[int] = set()
         self._num_threads = KV_TRANSFER_NUM_THREADS
         self._send_task_queues: List[queue.Queue] = [
             queue.Queue() for _ in range(self._num_threads)
@@ -1368,7 +1401,15 @@ class Sender(SenderBase):
         if pending is None or self._agent_failed or self._shutdown_requested:
             return
         descriptor, retry_at = pending
-        if self._peer_transfer_counts.get(name) or time.monotonic() < retry_at:
+        now = time.monotonic()
+        disconnects = getattr(self, "_peer_disconnect_failures", {})
+        if disconnects.get(name, 0) > 0:
+            instance = self._peer_instance_key(name)
+            if instance in getattr(self, "_instance_probing", ()):
+                return
+            if now < getattr(self, "_instance_probe_hold_until", {}).get(instance, 0.0):
+                return
+        if self._peer_transfer_counts.get(name) or now < retry_at:
             return
         try:
             if name in self._loaded_remote_agents:
@@ -1376,6 +1417,16 @@ class Sender(SenderBase):
                 self._loaded_remote_agents.discard(name)
             self._agent.load_remote_agent(name, descriptor)
         except RuntimeError as error:
+            disconnected = disconnects.get(name, 0) > 0
+            heard = disconnected and self._peer_heard_since_last_failure_locked(name)
+            if disconnected:
+                self.__dict__.setdefault("_peer_disconnect_heard_seq", {})[name] = getattr(
+                    self, "_peer_heard_seq", {}
+                ).get(name, 0)
+            if disconnected and not heard:
+                logger.warning(f"Reloading NIXL peer {name} after a disconnect failed: {error}")
+                self._defer_disconnected_peer_locked(name, descriptor)
+                return
             self._deferred_remote_agents[name] = (descriptor, time.monotonic() + 1.0)
             failures = self.__dict__.setdefault("_peer_load_failures", {})
             failures[name] = failures.get(name, 0) + 1
@@ -1424,27 +1475,184 @@ class Sender(SenderBase):
             return True
         return fence_unless_receiving(fence)
 
+    @staticmethod
+    def _is_remote_disconnect_detail(detail: Optional[str]) -> bool:
+        return detail is not None and _NIXL_REMOTE_DISCONNECT_STATUS in detail
+
+    def _note_peer_heard(self, name: str) -> None:
+        heard = self.__dict__.setdefault("_peer_heard_seq", {})
+        heard[name] = heard.get(name, 0) + 1
+
+    def _peer_heard_since_last_failure_locked(self, name: str) -> bool:
+        heard_seq = getattr(self, "_peer_heard_seq", {}).get(name, 0)
+        last_failure_seq = getattr(self, "_peer_disconnect_heard_seq", {}).get(name, 0)
+        return heard_seq > last_failure_seq
+
+    def _peer_instance_key(self, name: str) -> str:
+        return getattr(self, "_peer_instance_names", {}).get(name, name)
+
+    def _clear_peer_disconnect_failures_locked(
+        self,
+        names: set[str],
+        succeeded_generation: int,
+        *,
+        probed_names: Optional[set[str] | frozenset[str]] = None,
+    ) -> None:
+        if succeeded_generation != self._agent_generation or self._agent_failed:
+            return
+        failures = getattr(self, "_peer_disconnect_failures", None)
+        heard_seq = getattr(self, "_peer_disconnect_heard_seq", None)
+        instance_failures = getattr(self, "_instance_disconnect_failures", None)
+        instance_holds = getattr(self, "_instance_probe_hold_until", None)
+        for name in names:
+            if name in self._deferred_remote_agents:
+                continue
+            if failures is not None:
+                failures.pop(name, None)
+            if heard_seq is not None:
+                heard_seq.pop(name, None)
+            if probed_names is not None and name in probed_names:
+                instance = self._peer_instance_key(name)
+                if instance_failures is not None:
+                    instance_failures.pop(instance, None)
+                if instance_holds is not None:
+                    instance_holds.pop(instance, None)
+
+    def _forget_peer_disconnect_locked(self, name: str) -> None:
+        failures = getattr(self, "_peer_disconnect_failures", None)
+        if failures is not None:
+            failures.pop(name, None)
+        heard = getattr(self, "_peer_disconnect_heard_seq", None)
+        if heard is not None:
+            heard.pop(name, None)
+        pending = self._deferred_remote_agents.get(name)
+        if pending is not None:
+            self._deferred_remote_agents[name] = (pending[0], 0.0)
+        instance = self._peer_instance_key(name)
+        instance_failures = getattr(self, "_instance_disconnect_failures", None)
+        if instance_failures is not None:
+            instance_failures.pop(instance, None)
+        instance_holds = getattr(self, "_instance_probe_hold_until", None)
+        if instance_holds is not None:
+            instance_holds.pop(instance, None)
+
+    def _defer_disconnected_peer_locked(
+        self, name: str, descriptor: bytes, *, wait_s: float = 0.0
+    ) -> None:
+        now = time.monotonic()
+        failures = self.__dict__.setdefault("_peer_disconnect_failures", {})
+        attempt = failures.get(name, 0) + 1
+        failures[name] = attempt
+        heard_seq = getattr(self, "_peer_heard_seq", {}).get(name, 0)
+        self.__dict__.setdefault("_peer_disconnect_heard_seq", {})[name] = heard_seq
+        backoff_s = min(
+            _PEER_DISCONNECT_BACKOFF_INITIAL_S * (1 << min(attempt - 1, 16)),
+            _PEER_DISCONNECT_BACKOFF_MAX_S,
+        )
+        instance = self._peer_instance_key(name)
+        instance_failures = self.__dict__.setdefault("_instance_disconnect_failures", {})
+        instance_attempt = instance_failures.get(instance, 0) + 1
+        instance_failures[instance] = instance_attempt
+        hold_s = (
+            _PEER_DISCONNECT_PROBE_HOLD_MULTIPLIER * wait_s
+            if instance_attempt >= 2 and wait_s > 0.0
+            else 0.0
+        )
+        if hold_s > 0.0:
+            holds = self.__dict__.setdefault("_instance_probe_hold_until", {})
+            holds[instance] = max(holds.get(instance, 0.0), now + hold_s)
+        if attempt == 1:
+            logger.warning(
+                f"NIXL peer {name} disconnected; scheduling peer metadata refresh in "
+                f"{max(backoff_s, hold_s):.1f}s"
+            )
+        self._deferred_remote_agents[name] = (descriptor, now + backoff_s)
+
+    def _handle_peer_disconnect_locked(
+        self, name: str, failed_generation: int, *, wait_s: float = 0.0
+    ) -> None:
+        if (
+            failed_generation != self._agent_generation
+            or self._agent_failed
+            or self._shutdown_requested
+            or name in self._deferred_remote_agents
+        ):
+            return
+        descriptor = self._remote_agent_descriptors.get(name)
+        if descriptor is None:
+            return
+        self._defer_disconnected_peer_locked(name, descriptor, wait_s=wait_s)
+
     @contextmanager
-    def _peer_transfers(self, requests: tuple[TransferRequest, ...]):
+    def _peer_transfers(
+        self,
+        requests: tuple[TransferRequest, ...],
+        *,
+        on_release: Optional[Callable[[], None]] = None,
+    ) -> Iterator[frozenset[str]]:
+        """Track per-peer active transfers; ``on_release`` runs under ``_loaded_remote_agents_lock``
+        after counts and probe leases are released and before drained peers reload."""
         names = {request.remote_name for request in requests}
+        probed: set[str] = set()
+        probed_instances: set[str] = set()
         with self._loaded_remote_agents_lock:
+            probing = self.__dict__.setdefault("_peer_probing", set())
+            instance_probing = self.__dict__.setdefault("_instance_probing", set())
+            disconnect_failures = getattr(self, "_peer_disconnect_failures", {})
+            instance_holds = getattr(self, "_instance_probe_hold_until", {})
+            now = time.monotonic()
             for name in names:
+                instance = self._peer_instance_key(name)
+                if name in probing or (
+                    disconnect_failures.get(name, 0) > 0 and instance in instance_probing
+                ):
+                    raise _TransferNotSubmittedError(
+                        f"NIXL peer {name} is probing after disconnect"
+                    )
+                if disconnect_failures.get(name, 0) > 0 and now < instance_holds.get(instance, 0.0):
+                    raise _TransferNotSubmittedError(
+                        f"NIXL peer {name} is awaiting disconnect probe backoff"
+                    )
                 self._load_deferred_peer_locked(name)
                 if name in self._deferred_remote_agents:
                     raise _TransferNotSubmittedError(
                         f"NIXL peer {name} is awaiting metadata refresh"
                     )
             for name in names:
+                if disconnect_failures.get(name, 0) > 0:
+                    instance = self._peer_instance_key(name)
+                    if self._peer_transfer_counts.get(name, 0) > 0 or instance in probed_instances:
+                        raise _TransferNotSubmittedError(
+                            f"NIXL peer {name} is probing after disconnect"
+                        )
+                    probed.add(name)
+                    probed_instances.add(instance)
+            for name in probed:
+                probing.add(name)
+            for instance in probed_instances:
+                instance_probing.add(instance)
+            for name in names:
                 self._peer_transfer_counts[name] = self._peer_transfer_counts.get(name, 0) + 1
         try:
-            yield
+            yield frozenset(probed)
         finally:
             with self._loaded_remote_agents_lock:
+                drained: list[str] = []
                 for name in names:
                     self._peer_transfer_counts[name] -= 1
                     if self._peer_transfer_counts[name] == 0:
                         del self._peer_transfer_counts[name]
-                        self._load_deferred_peer_locked(name)
+                        drained.append(name)
+                probing = getattr(self, "_peer_probing", None)
+                if probing is not None:
+                    probing.difference_update(probed)
+                instance_probing = getattr(self, "_instance_probing", None)
+                if instance_probing is not None:
+                    instance_probing.difference_update(probed_instances)
+                if on_release is not None:
+                    on_release()
+                for name in drained:
+                    self._load_deferred_peer_locked(name)
 
     def _submit_direct_transfer(
         self,
@@ -1458,7 +1666,48 @@ class Sender(SenderBase):
         recover = self._recover_agent
         assert recover is not None
         retirement_event = None
-        with self._peer_transfers(requests), self._agent_operation_gate.transfer():
+        disconnected_peer: Optional[str] = None
+        disconnected_wait_s = 0.0
+        timed_out_probe_peer: Optional[str] = None
+        timed_out_probe_wait_s = 0.0
+        fenced_probe_outcome: Optional[list[bool]] = None
+        succeeded_peers: set[str] = set()
+        peer_state_generation: Optional[int] = None
+        probed_peers: set[str] = set()
+
+        def finalize_peer_state() -> None:
+            if peer_state_generation is not None:
+                failed = {
+                    peer for peer in (disconnected_peer, timed_out_probe_peer) if peer is not None
+                }
+                cleared = succeeded_peers - failed if failed else succeeded_peers
+                if cleared:
+                    self._clear_peer_disconnect_failures_locked(
+                        cleared, peer_state_generation, probed_names=probed_peers
+                    )
+                if disconnected_peer is not None:
+                    self._handle_peer_disconnect_locked(
+                        disconnected_peer, peer_state_generation, wait_s=disconnected_wait_s
+                    )
+            if (
+                timed_out_probe_peer is not None
+                and not self._shutdown_requested
+                and not (fenced_probe_outcome is not None and fenced_probe_outcome[0])
+            ):
+                if (
+                    timed_out_probe_peer not in self._deferred_remote_agents
+                    and (descriptor := self._remote_agent_descriptors.get(timed_out_probe_peer))
+                    is not None
+                ):
+                    self._defer_disconnected_peer_locked(
+                        timed_out_probe_peer, descriptor, wait_s=timed_out_probe_wait_s
+                    )
+
+        with (
+            self._peer_transfers(requests, on_release=finalize_peer_state) as active_probes,
+            self._agent_operation_gate.transfer(),
+        ):
+            probed_peers.update(active_probes)
             generation = self._agent_generation
             if agent_generation is not None and agent_generation != generation:
                 return False, "transfer belongs to a retired NIXL agent generation"
@@ -1509,6 +1758,9 @@ class Sender(SenderBase):
                                 break
                         status = None
                         retired = True
+                        fenced_during_wait = False
+                        wait_s = 0.0
+                        submit_started_at = time.monotonic()
                         try:
                             status = self._agent.submit_transfer_requests(member)
                             if index == 0 and on_submitted is not None:
@@ -1518,9 +1770,16 @@ class Sender(SenderBase):
                                 timeout_ms=max(1, int(self._retirement_timeout_s * 1000)),
                                 stop_requested=lambda: self._agent_failed,
                             )
+                            wait_s = max(0.0, time.monotonic() - submit_started_at)
+                            poll_slice_s = min(0.1, self._retirement_timeout_s / 2.0)
+                            fenced_during_wait = (
+                                self._agent_failed
+                                and wait_s < self._retirement_timeout_s - poll_slice_s
+                            )
                             if not completed:
                                 detail = status.last_status_str()
                         except RuntimeError as error:
+                            wait_s = max(0.0, time.monotonic() - submit_started_at)
                             completed, detail = False, str(error)
                         finally:
                             if status is not None:
@@ -1532,6 +1791,15 @@ class Sender(SenderBase):
                                     except RuntimeError:
                                         retired = False
                             if not retired:
+                                if (
+                                    status is not None
+                                    and fenced_during_wait
+                                    and member.remote_name in probed_peers
+                                ):
+                                    fenced_probe_outcome = [False]
+                                    self.__dict__.setdefault("_fenced_probe_statuses", {})[
+                                        id(status)
+                                    ] = (member.remote_name, fenced_probe_outcome)
                                 retirement_event = threading.Event()
                                 self._unreleased_statuses.append((status, task, retirement_event))
                                 with self._admission_lock:
@@ -1539,7 +1807,16 @@ class Sender(SenderBase):
                                 completed, detail = False, "NIXL request awaits agent teardown"
                             del status
                         if not completed:
+                            if retired and self._is_remote_disconnect_detail(detail):
+                                disconnected_peer = member.remote_name
+                                disconnected_wait_s = wait_s
+                                peer_state_generation = generation
+                            elif not retired and member.remote_name in probed_peers:
+                                timed_out_probe_peer = member.remote_name
+                                timed_out_probe_wait_s = wait_s
                             break
+                        succeeded_peers.add(member.remote_name)
+                        peer_state_generation = generation
                 finally:
                     if retirement_event is None:
                         with task.lock:
@@ -1573,12 +1850,24 @@ class Sender(SenderBase):
         self,
         task: SendTaskBase,
         peer_rank: int,
-        request: TransferRequest | _TransferRequestGroup,
+        request: TransferRequest | _TransferRequestGroup | fabric_writer.FabricJob,
         on_submitted: Optional[Callable[[], None]] = None,
         *,
         agent_generation: Optional[int] = None,
         session: Optional["TxSession"] = None,
     ) -> tuple[bool, Optional[str]]:
+        if isinstance(request, fabric_writer.FabricJob):
+            # A failed fabric write re-enters this path with its transfer-agent request, so the
+            # retry takes the same admission, agent generation check, recovery fencing and bounce
+            # drain settlement as any write.
+            request.resubmit = lambda fallback: self._submit_transfer(
+                task,
+                peer_rank,
+                fallback,
+                agent_generation=agent_generation,
+                session=session,
+            )
+            return self._submit_fabric_job(task, peer_rank, request, on_submitted, session)
         requests = request.requests if isinstance(request, _TransferRequestGroup) else (request,)
         owned = self._owns_task(task)
         if not owned and getattr(self, "_recover_agent", None) is not None:
@@ -1720,6 +2009,80 @@ class Sender(SenderBase):
         if not task.retire_backend_done_physical_operation(peer_rank):
             return False, "quiescence deadline expired before backend completion"
         return True, None
+
+    def _submit_fabric_job(
+        self,
+        task: SendTaskBase,
+        peer_rank: int,
+        job: fabric_writer.FabricJob,
+        on_submitted: Optional[Callable[[], None]],
+        session: Optional["TxSession"],
+    ) -> tuple[bool, Optional[str]]:
+        """Run a fabric job (built only for tasks without physical ownership) to completion.
+
+        The job takes the same session admission and in-flight reservation as a transfer-agent
+        write and holds them until its copies and any retry end, so a cancellation never sees its
+        pages as free while a copy may still land in them.
+        """
+        threads = self._fabric_job_threads
+        ident = threading.get_ident()
+        # Register before the shutdown check: shutdown sets the flag before it waits for the
+        # registered threads, so this job is either refused here or drained by shutdown.
+        threads.add(ident)
+        try:
+            try:
+                if self._shutdown_requested:
+                    raise _TransferNotSubmittedError("NIXL transfer admission is closed")
+                with session.lock if session is not None else nullcontext():
+                    if session is not None and (
+                        getattr(session, "_closed", False) is True
+                        or getattr(session, "_routed_cancelled", False) is True
+                    ):
+                        raise _TransferNotSubmittedError(
+                            "NIXL transfer session is closed or fenced"
+                        )
+                    _admit_kv_write_locked(session, task, peer_rank)
+                    with task.lock:
+                        task._native_inflight += 1
+            except BaseException:
+                self._fabric.discard(job)
+                raise
+            try:
+                status = self._fabric.submit(job)
+                if on_submitted is not None:
+                    with disagg_diagnostics.suppress_diagnostic_errors():
+                        on_submitted()
+                try:
+                    completed = status.wait()
+                except (_DestinationDrainUnproven, _TransferNotSubmittedError):
+                    raise
+                except Exception as error:
+                    if job.fallback_started:
+                        # The transfer-agent retry may have posted a write: not a rejection.
+                        raise
+                    # Only a quiesced job retries through the transfer agent, so no copy is in
+                    # flight.
+                    raise _TransferNotSubmittedError(
+                        "NIXL fabric retry rejected before backend submission"
+                    ) from error
+                detail = None if completed else status.last_status_str()
+                if not completed and status.unquiesced:
+                    # Without physical ownership a failed result lets both sides release the
+                    # request's pages while a copy may still land in them: stop instead.
+                    fabric_writer.fail_stop(
+                        f"unquiesced write for request {getattr(task, '_unique_rid', '?')}: {detail}"
+                    )
+                return completed, detail
+            except _TransferNotSubmittedError:
+                # No copy and no retry write is in flight, so the peer may be settled.
+                with session.lock if session is not None else nullcontext():
+                    _withdraw_kv_write_locked(session, task, peer_rank)
+                raise
+            finally:
+                with task.lock:
+                    task._native_inflight -= 1
+        finally:
+            threads.discard(ident)
 
     def _process_task_queue(self, thread_idx: int):
         device_id = self._device_id
@@ -1924,6 +2287,30 @@ class Sender(SenderBase):
             )
         return requests[0] if len(requests) == 1 else _TransferRequestGroup(tuple(requests))
 
+    def _build_kv_request(self, write_meta: WriteMeta, owned: bool):
+        """The KV write as a fabric job when eligible, else the transfer-agent request.
+
+        Fabric writes serve only device-to-device writes of tasks without physical ownership
+        enforcement; every other write keeps the transfer agent.
+        """
+
+        def make_agent_request():
+            return Sender._make_agent_request(write_meta, device_id=self._device_id)
+
+        if (
+            self._fabric is not None
+            and not owned
+            and len(write_meta.transfer_groups) <= 1
+            and all(
+                group.src_memory_type == "VRAM" and group.dst_memory_type == "VRAM"
+                for group in write_meta.transfer_groups
+            )
+        ):
+            job = self._fabric.prepare(write_meta, make_agent_request)
+            if job is not None:
+                return job
+        return make_agent_request()
+
     @nvtx_range("_deliver_kv_to_agent")
     def _deliver_kv_to_agent(self, write_meta: WriteMeta):
         assert write_meta.src_ptrs.size == write_meta.dst_ptrs.size == write_meta.sizes.size, (
@@ -2014,7 +2401,7 @@ class Sender(SenderBase):
             submission_callback = emit_submitted
         if write_meta.src_ptrs.size > 0:
             try:
-                request = Sender._make_agent_request(write_meta, device_id=self._device_id)
+                request = self._build_kv_request(write_meta, owned)
             except Exception as e:
                 # Report the failure instead of letting it escape: without a result the receiver
                 # waits until its transfer timeout. Nothing was submitted yet.
@@ -2078,6 +2465,9 @@ class Sender(SenderBase):
                     logger.error(detail)
                     error = RuntimeError(detail)
                     task.fail(error)
+                    if self._fabric is not None:
+                        # The peer may be gone: stop pinning its KV pool now rather than once idle.
+                        self._fabric.unmap_peer(write_meta.peer_name, "had a write fail")
             except _DestinationDrainUnproven as error:
                 logger.error(
                     f"KV write for {write_meta.unique_rid} still lacks bounce drain evidence: {error}"
@@ -2717,56 +3107,100 @@ class Sender(SenderBase):
 
         self._messenger.start_listener(handle_message)
 
-    def _register_peer_rank(self, _send_id: bytes, message: list[bytes]):
-        if self._shutdown_requested:
+    def _send_register_rank_reply(self, send_id: bytes, reply: bytes) -> None:
+        if not send_id:
             return
-        torch.cuda.set_device(self._device_id)
-        CUASSERT(cudart.cudaSetDevice(self._device_id))
-        ri: RankInfo = RankInfo.from_bytes(message[1])
-        agent_name = ri.instance_name + str(ri.instance_rank)
-        logger.debug(f"Loading remote transfer agent descriptor for peer '{agent_name}'")
-        # NIXL serializes descriptor load against submit internally. This lock
-        # closes the load-vs-shutdown window. Native direct senders also use
-        # peer leases to drain writes before replacing connection metadata.
-        with self._loaded_remote_agents_lock:
+        messenger = getattr(self, "_messenger", None)
+        if messenger is not None:
+            try:
+                messenger.send([send_id, reply])
+            except Exception as e:
+                logger.warning(f"Sender: failed to send REGISTER_RANK_INFO reply: {e}")
+
+    def _register_peer_rank(self, send_id: bytes, message: list[bytes]):
+        reply = MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR
+        try:
             if self._shutdown_requested:
                 return
-            self._registrar.register(ri.instance_name, ri.instance_rank, ri)
-            refresh_enabled = (
-                getattr(self, "_peer_refresh_enabled", False)
-                or getattr(self, "_recover_agent", None) is not None
-            )
-            peer_supports_bounce = getattr(self._agent, "peer_supports_bounce", None)
-            bounce_peer = (
-                getattr(self._agent, "bounce_enabled", False) is True
-                and agent_name in self._loaded_remote_agents
-                and (peer_supports_bounce is None or peer_supports_bounce(agent_name) is True)
-            )
-            if (
-                bounce_peer
-                and self._remote_agent_descriptors.get(agent_name) == ri.transfer_engine_info
-            ):
-                return
-            if not refresh_enabled or bounce_peer:
-                self._agent.load_remote_agent(agent_name, ri.transfer_engine_info)
-                self._loaded_remote_agents.add(agent_name)
-                if refresh_enabled:
-                    self._remote_agent_descriptors[agent_name] = ri.transfer_engine_info
-            else:
-                descriptor = ri.transfer_engine_info
-                pending = self._deferred_remote_agents.get(agent_name)
+            torch.cuda.set_device(self._device_id)
+            CUASSERT(cudart.cudaSetDevice(self._device_id))
+            try:
+                ri: RankInfo = RankInfo.from_bytes(message[1])
+            except ValueError:
+                reply = MessageType.REGISTER_RANK_INFO_ERROR
+                raise
+            agent_name = ri.instance_name + str(ri.instance_rank)
+            self._note_peer_heard(agent_name)
+            logger.debug(f"Loading remote transfer agent descriptor for peer '{agent_name}'")
+            # NIXL serializes descriptor load against submit internally. This lock
+            # closes the load-vs-shutdown window. Native direct senders also use
+            # peer leases to drain writes before replacing connection metadata.
+            with self._loaded_remote_agents_lock:
+                if self._shutdown_requested:
+                    return
+                try:
+                    self._registrar.register(ri.instance_name, ri.instance_rank, ri)
+                except ValueError:
+                    reply = MessageType.REGISTER_RANK_INFO_ERROR
+                    raise
+                self.__dict__.setdefault("_peer_instance_names", {})[agent_name] = ri.instance_name
+                refresh_enabled = (
+                    getattr(self, "_peer_refresh_enabled", False)
+                    or getattr(self, "_recover_agent", None) is not None
+                )
+                if self._fabric is not None:
+                    # The fabric mapping is independent of the transfer-agent descriptor, which may
+                    # load later (deferred refresh) or already be current.
+                    self._fabric.add_peer(agent_name, ri.fabric_export)
+                peer_supports_bounce = getattr(self._agent, "peer_supports_bounce", None)
+                bounce_peer = (
+                    getattr(self._agent, "bounce_enabled", False) is True
+                    and agent_name in self._loaded_remote_agents
+                    and (peer_supports_bounce is None or peer_supports_bounce(agent_name) is True)
+                )
                 if (
-                    pending is not None
-                    or self._remote_agent_descriptors.get(agent_name) != descriptor
+                    bounce_peer
+                    and self._remote_agent_descriptors.get(agent_name) == ri.transfer_engine_info
                 ):
-                    if pending is None or pending[0] != descriptor:
-                        self._deferred_remote_agents[agent_name] = (descriptor, 0.0)
-                        # Earlier failures describe a descriptor the peer replaced.
-                        getattr(self, "_peer_load_failures", {}).pop(agent_name, None)
-                    self._load_deferred_peer_locked(agent_name)
-        logger.debug(
-            f"Completed handling REGISTER_RANK_INFO for instance='{ri.instance_name}', rank={ri.instance_rank}"
-        )
+                    reply = MessageType.REGISTER_RANK_INFO_ACK
+                    return
+                if not refresh_enabled or bounce_peer:
+                    self._agent.load_remote_agent(agent_name, ri.transfer_engine_info)
+                    self._loaded_remote_agents.add(agent_name)
+                    if refresh_enabled:
+                        self._remote_agent_descriptors[agent_name] = ri.transfer_engine_info
+                else:
+                    descriptor = ri.transfer_engine_info
+                    pending = self._deferred_remote_agents.get(agent_name)
+                    if (
+                        pending is not None
+                        or self._remote_agent_descriptors.get(agent_name) != descriptor
+                    ):
+                        if pending is None or pending[0] != descriptor:
+                            self._deferred_remote_agents[agent_name] = (descriptor, 0.0)
+                            # Earlier failures describe a descriptor the peer replaced.
+                            getattr(self, "_peer_load_failures", {}).pop(agent_name, None)
+                            disconnects = getattr(self, "_peer_disconnect_failures", None)
+                            if disconnects is not None:
+                                disconnects.pop(agent_name, None)
+                            getattr(self, "_peer_disconnect_heard_seq", {}).pop(agent_name, None)
+                            if not any(
+                                self._peer_instance_key(peer) == ri.instance_name
+                                for peer in (disconnects or ())
+                            ):
+                                getattr(self, "_instance_disconnect_failures", {}).pop(
+                                    ri.instance_name, None
+                                )
+                                getattr(self, "_instance_probe_hold_until", {}).pop(
+                                    ri.instance_name, None
+                                )
+                        self._load_deferred_peer_locked(agent_name)
+            reply = MessageType.REGISTER_RANK_INFO_ACK
+            logger.debug(
+                f"Completed handling REGISTER_RANK_INFO for instance='{ri.instance_name}', rank={ri.instance_rank}"
+            )
+        finally:
+            self._send_register_rank_reply(send_id, reply)
 
     def _handle_cancel_session(self, message: list[bytes]):
         unique_rid = int(message[1])
@@ -2914,6 +3348,7 @@ class Sender(SenderBase):
         if len(message) != 3:
             raise ValueError("REQUEST_DATA must carry a KV result report token")
         info.kv_result_report_token = _check_kv_result_report_token(message[2])
+        self._note_peer_heard(info.instance_name + str(info.instance_rank))
         # _sessions_lock prevents a race between session lookup and req_info save.
         # session.lock atomically saves peer info and snapshots tasks against send().
         received_timestamp = None
@@ -3281,6 +3716,31 @@ class Sender(SenderBase):
             q.put(None)
         for t in self._worker_threads:
             t.join(timeout=5)
+        if self._fabric is not None:
+            self._fabric.shutdown()
+            # A worker still inside a fabric job at the join above may, once the writer drained,
+            # fall back to the transfer agent: such a worker must finish before the agents are
+            # invalidated and the registrations released, and one that does not fail-stops. Any
+            # other live worker (one blocked in an ordinary transfer-agent write) is left
+            # behind, as without the writer.
+            fabric_threads = self._fabric_job_threads
+
+            def in_fabric_job(t: threading.Thread) -> bool:
+                return t.is_alive() and t.ident in fabric_threads
+
+            deadline = time.monotonic() + _SENDER_FABRIC_WORKER_DRAIN_S
+            while any(in_fabric_job(t) for t in self._worker_threads):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                for t in self._worker_threads:
+                    if in_fabric_job(t):
+                        t.join(timeout=min(left, 0.05))
+            stuck = [t.name for t in self._worker_threads if in_fabric_job(t)]
+            if stuck:
+                fabric_writer.fail_stop(
+                    f"sender workers {stuck} still in a fabric job after the fabric writer drained"
+                )
 
         # Snapshot under lock as defense in depth.
         with self._loaded_remote_agents_lock:
@@ -4185,6 +4645,9 @@ class KVRecvTask(_LogicalTask):
 
 
 class Receiver(ReceiverBase):
+    # Set once this rank's KV pool fabric export is attached to its RankInfo (or not wanted).
+    _fabric_export_done = True
+
     def __init__(
         self,
         peer_registrar: PeerRegistrar,
@@ -4208,7 +4671,7 @@ class Receiver(ReceiverBase):
         # compatibility check. Requests targeting such a peer fail fast
         # without re-validating. Executor-thread-only access, no lock (same
         # discipline as _sender_ep_instance_map).
-        self._incompatible_peers: dict[str, str] = {}
+        self._incompatible_peers: dict[str, tuple[float, str]] = {}
         # Context-first protection has a narrower profile than legacy transfers;
         # its failures must not poison unrelated requests to the same endpoint.
         self._context_first_incompatible_peers: dict[str, str] = {}
@@ -4224,9 +4687,22 @@ class Receiver(ReceiverBase):
         self._ownership_admission_lock = threading.Lock()
         self._recovery_sender: Optional[weakref.ReferenceType[Sender]] = None
         self._ownership_poisoned: Optional[Exception] = None
+        self._fabric_export_lock = threading.Lock()
+        self._fabric_export_done = not fabric_writer.fabric_write_enabled()
 
         self._start_listener()
         logger.info(f"Receiver init with endpoint: {self._messenger.endpoint}")
+
+    def _ensure_fabric_export(self) -> None:
+        """Attach the KV pool fabric export to this rank's info before it first registers."""
+        if self._fabric_export_done:
+            return
+        with self._fabric_export_lock:
+            if self._fabric_export_done:
+                return
+            rank_info = self._registrar.self_rank_info
+            rank_info.fabric_export = fabric_writer.export_rank_pools(rank_info)
+            self._fabric_export_done = True
 
     @property
     def endpoint(self):
@@ -4410,7 +4886,7 @@ class Receiver(ReceiverBase):
                     )
                     self._context_first_incompatible_peers[info_endpoint] = message
                     raise PeerIncompatibleError(message) from error
-        except (PeerIncompatibleError, RankInfoAuthenticationError) as e:
+        except (PeerIncompatibleError, PeerRegistrationError, RankInfoAuthenticationError) as e:
             # Fail only this request via the normal transfer-error path
             # (task ERROR -> session ERROR -> WaitResult.FAILED ->
             # DISAGG_TRANS_ERROR), so one incompatible context peer does not
@@ -4612,10 +5088,11 @@ class Receiver(ReceiverBase):
 
     def _get_sender_info(self, params: DisaggregatedParams) -> RankInfo:
         info_endpoint = self._extract_info_endpoint(params)
-        if info_endpoint in self._incompatible_peers:
-            # Known-incompatible peer: fail fast without another
-            # REQUEST_INSTANCE_INFO round-trip or re-validation.
-            raise PeerIncompatibleError(self._incompatible_peers[info_endpoint])
+        cached_rejection = self._incompatible_peers.get(info_endpoint)
+        if cached_rejection is not None:
+            recheck_at, message = cached_rejection
+            if time.monotonic() < recheck_at:
+                raise PeerIncompatibleError(message)
         if self._should_register_peer(params):
             logger.info(f"Registering peer in first request to endpoint '{info_endpoint}'")
             messenger = ZMQMessenger(mode="DEALER", endpoint=info_endpoint)
@@ -4673,14 +5150,19 @@ class Receiver(ReceiverBase):
             finally:
                 messenger.stop()
 
-            # Peer compatibility gates on the receiver side.
-            # The sender-side check (PeerRegistrar.register) runs in the
-            # sender's listener thread, where exceptions are only logged, so
-            # reject here — before REGISTER_RANK_INFO is even sent, so no
-            # dealers are connected and no partial registration happens for
-            # the bad peer. The failure is converted to PeerIncompatibleError
-            # (handled in dispatch_task) so only requests targeting this peer
-            # fail, and cached so later requests fail fast.
+            # Peer compatibility gates: preflight CTX rank 0's RankInfo before
+            # opening dealers, then verify every CTX rank accepts
+            # REGISTER_RANK_INFO so an incompatible non-zero stage cannot slip
+            # into _sender_ep_instance_map.
+            def _record_incompatible(reason: object) -> PeerIncompatibleError:
+                msg = (
+                    f"context peer at '{info_endpoint}' is incompatible: {reason} "
+                    f"(rechecked on a request after {_PEER_INCOMPATIBILITY_RECHECK_S:g}s)"
+                )
+                recheck_at = time.monotonic() + _PEER_INCOMPATIBILITY_RECHECK_S
+                self._incompatible_peers[info_endpoint] = (recheck_at, msg)
+                return PeerIncompatibleError(msg)
+
             try:
                 # from_bytes rejects a peer on another protocol version.
                 sender_info = RankInfo.from_bytes(message[0])
@@ -4699,27 +5181,61 @@ class Receiver(ReceiverBase):
                 self._registrar.validate_draft_layers_compatible(sender_info)
                 self._registrar.validate_view_head_geometry(sender_info)
             except ValueError as e:
-                msg = (
-                    f"context peer at '{info_endpoint}' is incompatible: {e} "
-                    "(cached: all further requests to this context peer fail "
-                    "fast; restart this generation worker to re-validate, "
-                    "e.g. after redeploying a compatible server on the same "
-                    "endpoint)"
-                )
-                self._incompatible_peers[info_endpoint] = msg
-                raise PeerIncompatibleError(msg) from e
+                raise _record_incompatible(e) from e
 
+            self._ensure_fabric_export()
             while True:
                 # Agent recovery replaces the local descriptor and clears this cache under
                 # _sessions_lock; a registration that raced it is sent again.
                 with self._sessions_lock:
                     generation = self._local_agent_generation()
                     registration = self._registrar.self_rank_info.to_bytes()
-                for endpoint in sender_info.sender_endpoints:
-                    dealer = self._get_or_connect_dealer(endpoint)
-                    dealer.send([MessageType.REGISTER_RANK_INFO, registration])
+                pending_dealers: list[tuple[str, ZMQMessenger]] = []
+                try:
+                    for endpoint in sender_info.sender_endpoints:
+                        dealer = ZMQMessenger(mode="DEALER", endpoint=endpoint)
+                        pending_dealers.append((endpoint, dealer))
+                        dealer.send([MessageType.REGISTER_RANK_INFO, registration])
+                    for endpoint, dealer in pending_dealers:
+                        try:
+                            reply = dealer.receive(
+                                timeout_ms=max(0, int((deadline - time.monotonic()) * 1000))
+                            )
+                        except TimeoutError as error:
+                            raise PeerRegistrationError(
+                                f"Peer registration timed out for sender endpoint '{endpoint}'; "
+                                "retry the request and verify peer availability"
+                            ) from error
+                        if reply == [MessageType.REGISTER_RANK_INFO_ACK]:
+                            continue
+                        if reply == [MessageType.REGISTER_RANK_INFO_ERROR]:
+                            raise _record_incompatible(
+                                f"sender rank at '{endpoint}' rejected registration; "
+                                "see context worker logs"
+                            )
+                        if reply == [MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]:
+                            raise PeerRegistrationError(
+                                f"Peer registration failed transiently on sender endpoint '{endpoint}': "
+                                "retry the request and see context worker logs"
+                            )
+                        raise PeerRegistrationError(
+                            f"Unexpected REGISTER_RANK_INFO reply from sender endpoint '{endpoint}'"
+                        )
+                finally:
+                    # Handshake dealers are ephemeral: closing them on every exit
+                    # keeps the long-lived request/cancel dealers in self._dealers
+                    # untouched on agent-recovery re-registration and prevents any
+                    # late reply from a failed attempt from poisoning retries.
+                    for endpoint, dealer in pending_dealers:
+                        try:
+                            dealer.stop()
+                        except Exception as e:
+                            logger.warning(
+                                f"Failed to stop registration dealer for endpoint '{endpoint}': {e}"
+                            )
                 with self._sessions_lock:
                     if self._local_agent_generation() == generation:
+                        self._incompatible_peers.pop(info_endpoint, None)
                         self._sender_ep_instance_map[info_endpoint] = sender_info
                         return sender_info
 
@@ -6118,8 +6634,29 @@ def _create_nixl_agent(
     world_size: int,
     agent_buffer_size_mb: int = 0,
     agent_bounce_params: Optional[Dict[str, str]] = None,
+    progress_thread_delay_us: Optional[int] = None,
+    num_workers: Optional[int] = None,
+    enable_numa_affinity: bool = False,
 ) -> NixlTransferAgent:
     num_threads = int(os.environ.get("TRTLLM_NIXL_NUM_THREADS", "8"))
+    normalize = getattr(NixlTransferAgent, "normalize_backend", None)
+    raw_backend = os.environ.get("TRTLLM_NIXL_KVCACHE_BACKEND", "UCX")
+    backend = normalize(raw_backend) if normalize is not None else "UCX"
+    if progress_thread_delay_us is None:
+        effective_delay_us = 0 if backend == "LIBFABRIC" else 2000
+    else:
+        effective_delay_us = progress_thread_delay_us
+        if backend == "LIBFABRIC" and effective_delay_us > 0:
+            logger.warning(
+                f"nixl_progress_thread_delay_us={effective_delay_us} on LIBFABRIC sleeps for "
+                f"{effective_delay_us} us on each idle progress-thread pass, which can add "
+                "transfer latency; consider setting it to 0 or None on LIBFABRIC/EFA."
+            )
+    resolved_num_workers = num_workers
+    if num_workers is not None and backend == "UCX" and num_threads > 0:
+        # CacheTransceiverConfig.nixl_num_workers specifies shared UCX workers; add num_threads
+        # dedicated workers so NIXL UCX's nixlUcxEngine builds the requested shared worker count.
+        resolved_num_workers = num_threads + num_workers
     kwargs = {}
     if "TRTLLM_NIXL_SPLIT_BATCH_SIZE" in os.environ:
         kwargs["split_batch_size"] = int(os.environ["TRTLLM_NIXL_SPLIT_BATCH_SIZE"])
@@ -6131,6 +6668,9 @@ def _create_nixl_agent(
         world_size=world_size,
         agent_buffer_size_mb=agent_buffer_size_mb,
         agent_bounce_params=agent_bounce_params,
+        progress_thread_delay_us=effective_delay_us,
+        num_workers=resolved_num_workers,
+        enable_numa_affinity=enable_numa_affinity,
         **kwargs,
     )
 
@@ -6171,6 +6711,13 @@ class TransferWorkerConfig:
     # trailing _BYTES, lowercased); dict > env > default. Ignored when
     # agent_buffer_size_mb == 0.
     agent_bounce_params: Optional[Dict[str, str]] = None
+    # NIXL progress thread event-wait delay in microseconds (None = 2000 on UCX, 0 on LIBFABRIC).
+    agent_progress_thread_delay_us: Optional[int] = None
+    # Number of shared UCX workers for the C++ NIXL agent (None = env / backend default).
+    agent_num_workers: Optional[int] = None
+    # Pin NIXL agent/backend initialization to the active GPU's local host NUMA node (only applied
+    # when worker-level TLLM_NUMA_AWARE_WORKER_AFFINITY is opted out, e.g. =0).
+    agent_enable_numa_affinity: bool = False
     rank_info_auth_key: Optional[bytes] = field(default=None, repr=False)
     recovery_fatal_callback: Optional[Callable[[QuiescenceFatalEvent], None]] = None
 
@@ -6201,6 +6748,7 @@ class TransferWorker:
             self._aux_buffer.meta if self._aux_buffer is not None else None,
         )
         self._rank_info.context_first_ownership = config.context_first_ownership
+        fabric_writer.note_worker_init()
         self._setup_peer_infrastructure(kvm)
         self._setup_transfer_engine()
         if self._retirement_watchdog is not None:
@@ -6337,12 +6885,27 @@ class TransferWorker:
 
     def _new_agent(self):
         mapping = self._config.kv_cache_manager.mapping
+        effective_enable_numa = False
+        if self._config.agent_enable_numa_affinity:
+            worker_affinity = os.environ.get("TLLM_NUMA_AWARE_WORKER_AFFINITY")
+            if worker_affinity in (None, "1"):
+                logger.warning_once(
+                    "enable_nixl_numa_affinity=True has no effect while worker NUMA affinity "
+                    "is active (TLLM_NUMA_AWARE_WORKER_AFFINITY is unset or '1'); set "
+                    "TLLM_NUMA_AWARE_WORKER_AFFINITY=0 to apply NIXL-only NUMA pinning.",
+                    key="nixl_numa_affinity_worker_policy_active",
+                )
+            else:
+                effective_enable_numa = True
         return _create_nixl_agent(
             self._rank_info.instance_name + str(self._rank_info.instance_rank),
             rank=mapping.rank,
             world_size=mapping.world_size,
             agent_buffer_size_mb=self._config.agent_buffer_size_mb,
             agent_bounce_params=self._config.agent_bounce_params,
+            progress_thread_delay_us=self._config.agent_progress_thread_delay_us,
+            num_workers=self._config.agent_num_workers,
+            enable_numa_affinity=effective_enable_numa,
         )
 
     def _setup_transfer_engine(self):
@@ -6526,13 +7089,22 @@ class TransferWorker:
             pending = []
             active = False
             for status, task, retired in sender._unreleased_statuses:
+                succeeded = False
                 try:
                     if status.in_progress:
-                        status.wait(timeout_ms=0)
+                        succeeded = status.wait(timeout_ms=0) is True
                     released = not status.in_progress and status.release()
                 except RuntimeError:
                     released = False
                 if released:
+                    fenced_probe = getattr(sender, "_fenced_probe_statuses", {}).pop(
+                        id(status), None
+                    )
+                    if fenced_probe is not None:
+                        probe_peer, probe_outcome = fenced_probe
+                        probe_outcome[0] = succeeded
+                        if succeeded:
+                            sender._forget_peer_disconnect_locked(probe_peer)
                     with task.lock:
                         task._native_inflight -= 1
                     retired.set()
@@ -6557,6 +7129,7 @@ class TransferWorker:
                     # Only terminal handles may reach teardown. Interrupted writes
                     # remain rooted and are polled above until they are terminal.
                     _retire_unreleased_statuses(sender._unreleased_statuses)
+                    getattr(sender, "_fenced_probe_statuses", {}).clear()
                     if sender._shutdown_requested:
                         self._registered_mem.clear()
                         return True
@@ -6573,7 +7146,19 @@ class TransferWorker:
                                 _retry_at,
                             ) in sender._deferred_remote_agents.items()
                         }
+                        now = time.monotonic()
+                        disconnect_failures = getattr(sender, "_peer_disconnect_failures", {})
+                        instance_holds = getattr(sender, "_instance_probe_hold_until", {})
                         for name, descriptor in descriptors.items():
+                            pending = sender._deferred_remote_agents.get(name)
+                            if pending is not None and disconnect_failures.get(name, 0) > 0:
+                                effective_retry_at = max(
+                                    pending[1],
+                                    instance_holds.get(sender._peer_instance_key(name), 0.0),
+                                )
+                                if now < effective_retry_at:
+                                    sender._loaded_remote_agents.discard(name)
+                                    continue
                             try:
                                 agent.load_remote_agent(name, descriptor)
                             except RuntimeError as error:
@@ -6586,6 +7171,7 @@ class TransferWorker:
                                 sender._deferred_remote_agents.pop(name, None)
                                 sender._loaded_remote_agents.add(name)
                                 getattr(sender, "_peer_rebuild_descriptors", {}).pop(name, None)
+                                getattr(sender, "_peer_load_failures", {}).pop(name, None)
                         descriptor = bytes(agent.get_local_agent_desc())
                         check_deadline()
                     except Exception:
@@ -6646,6 +7232,28 @@ class TransferWorker:
     def page_table(self):
         assert self._rank_info is not None
         return self._rank_info.page_table
+
+    def set_scatter_order_stream(self, stream_handle: int) -> bool:
+        """Order the transfer-agent bounce receive scatters on ``stream_handle`` (a cudaStream_t).
+
+        Only meaningful with the C++ transfer-agent bounce active; otherwise a no-op that returns
+        False. The scatter then runs between the model forwards enqueued on that stream instead of
+        concurrently with them.
+        """
+        agent = self._agent
+        if (
+            agent is None
+            or self._config.agent_buffer_size_mb <= 0
+            or not getattr(agent, "bounce_enabled", False)
+        ):
+            return False
+        armed = bool(agent.set_scatter_order_stream(int(stream_handle)))
+        logger.info(
+            f"TransferWorker: bounce receive scatters "
+            f"{'ordered on the execution stream' if armed else 'stay on private copy streams'} "
+            f"(agent={agent.name})"
+        )
+        return armed
 
     def prepare_shutdown(self) -> None:
         """Stop listeners and transfers, refusing active owners; retain registrations."""

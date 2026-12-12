@@ -13,7 +13,7 @@ Example usage::
        "unittest/_torch/sampler/test_beam_search.py"
    python scripts/test_to_stage_mapping.py --tests test_beam_search
    python scripts/test_to_stage_mapping.py --stages \\
-       A100X-PyTorch-Post-Merge-1
+       DGX_A100-PyTorch-Post-Merge-1
 
 Stage names passed to ``--stages`` must exactly match a key of the stage map in
 ``jenkins/L0_Test.groovy``. Unrecognized names, and known names that map to no
