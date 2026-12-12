@@ -536,6 +536,15 @@ use the checkpoint's MXFP8 attention and capture projections. Set `bf16` to
 disable these attention-DP MXFP8 projections. The sharded attention-TP fast
 path uses the attention modules' native FP8 weights separately.
 
+### DSpark draft attention on GB300
+
+Native BF16 draft attention is enabled by default on GB300 (SM103) for
+eligible eight-head attention at per-rank batch sizes 1–4 and 8 or larger.
+Set `TRTLLM_ENABLE_DSPARK_SM103_H8=0` before creating the engine to use CuTe DSL
+attention. Other devices, builds without the SM103 kernel, and calls outside
+the kernel's supported shapes or layouts use the existing CuTe DSL path.
+CUDA Graph replay uses the path selected at capture time.
+
 ### DSpark stage-0 token table
 
 Set `TRTLLM_DSPARK_STAGE0_TABLE=1` to enable the optional DeepSeek-V4.1 stage-0
