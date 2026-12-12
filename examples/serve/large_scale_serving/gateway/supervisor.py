@@ -1,0 +1,1116 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Slurm/fleetctl/serve.sh supervision, preemption recovery, and per-instance relay."""
+
+import asyncio
+import json
+import os
+import re
+import time
+
+from .fleet import SUPERVISOR_LOCK_POLL, PoolView, instance_label, pool_tag
+from .protocol import DEFAULT_POOL, LOG, PENDING_VISIBILITY_GRACE, fmt_time, in_thread
+
+
+async def run_serve_sh(fleet, *serve_args):
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            fleet.args.serve_sh,
+            *serve_args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+    except OSError as exc:
+        # --no-relay skips the start-up check that this path exists, so a
+        # missing or unexecutable serve.sh first shows up here. Returning like
+        # any other failure keeps it local: raising would abandon the rest of
+        # the sweep, and every backend after this one would go unexamined
+        # while having already spent its retry budget.
+        LOG.error("cannot run %s: %s", fleet.args.serve_sh, exc)
+        return None, ""
+    out, _ = await proc.communicate()
+    return proc.returncode, out.decode(errors="replace").strip()
+
+
+async def run_fleetctl(fleet, *fleetctl_args):
+    """Invoke fleetctl, the only thing that knows the configured fleet."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            fleet.args.fleetctl,
+            "--config",
+            fleet.args.fleet_config,
+            *fleetctl_args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+    except OSError as exc:
+        LOG.error("cannot run %s: %s", fleet.args.fleetctl, exc)
+        return None, ""
+    out, _ = await proc.communicate()
+    return proc.returncode, out.decode(errors="replace").strip()
+
+
+SLURM_WRAPPER = ""
+
+
+async def run_slurm_command(*command):
+    """Ask the scheduler something, wherever the scheduler happens to be.
+
+    `SLURM_WRAPPER` is empty when the gateway runs on the cluster, which is the
+    case this started as. Off-cluster there is no squeue to exec, and the
+    failure is silent in the worst way: the query returns "cannot tell", and
+    every caller correctly declines to act on an answer it did not get.
+    """
+    if SLURM_WRAPPER:
+        command = (SLURM_WRAPPER,) + command
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+        )
+    except OSError as exc:
+        LOG.error("cannot run %s: %s", command[0], exc)
+        return None, ""
+    out, _ = await proc.communicate()
+    return proc.returncode, out.decode(errors="replace").strip()
+
+
+async def slurm_job_status(job_id):
+    """Return (state, reason), ("GONE", ""), or None on query failure."""
+    code, out = await run_slurm_command("squeue", "-h", "-j", job_id, "-o", "%T|%r")
+    if code is not None and code != 0 and "invalid job id" in out.lower():
+        return "GONE", ""
+    if code is None or code != 0:
+        LOG.warning("cannot query successor %s: %s", job_id, out)
+        return None
+    if not out:
+        return "GONE", ""
+    state, _, reason = out.splitlines()[0].partition("|")
+    return state.strip().upper(), reason.strip()
+
+
+# job id -> the PreemptTime last reported for it, so each notice is logged once.
+_PREEMPTION_NOTED = {}
+
+# The same, for the relay declining to replace a job Slurm requeues.
+_REQUEUE_NOTED = {}
+
+# job id -> the end time its registration advertised when the relay declined it for a requeue.
+_REQUEUE_EXPECTED = {}
+
+_SLURM_UNSET = ("None", "Unknown", "N/A", "(null)")
+
+
+async def slurm_preemption(job_id):
+    """(when Slurm signalled the job's current run for preemption, Requeue=1), or None.
+
+    A preempted job is not killed at once. Slurm sends SIGTERM, which ends the
+    serving attempt, and takes the allocation back when the grace period runs
+    out, so the allocation looks retained and idle in between. PreemptTime is
+    when the signal went out; a notice earlier than the run's StartTime belongs
+    to a run before a requeue, not to this one. Requeue decides what the end of
+    the grace period does: with PreemptMode=REQUEUE, as on these clusters, a
+    job that allows it goes back to the queue under the same id, and one that
+    does not is cancelled. None also when the scheduler cannot be asked, which
+    leaves the caller to act as it would without the question.
+    """
+    code, out = await run_slurm_command("scontrol", "show", "job", str(job_id))
+    if code != 0:
+        return None
+    fields = dict(re.findall(r"\b(PreemptTime|StartTime|Requeue)=(\S+)", out))
+    notice = fields.get("PreemptTime")
+    if not notice or notice in _SLURM_UNSET:
+        return None
+    start = fields.get("StartTime")
+    if start and start not in _SLURM_UNSET and notice < start:
+        return None
+    return notice, fields.get("Requeue") == "1"
+
+
+async def slurm_preemption_notice(job_id):
+    """When Slurm signalled the job's current run for preemption, or None."""
+    found = await slurm_preemption(job_id)
+    return found[0] if found is not None else None
+
+
+async def find_untracked_job(fleet):
+    """Newest queued job for this deployment that the fleet has no handle on."""
+    name = os.path.basename(os.path.normpath(fleet.args.fleet_dir))
+    code, out = await run_slurm_command(
+        "squeue", "--me", "--noheader", "--name", name, "--format", "%i", "--sort", "-V"
+    )
+    if code != 0:
+        LOG.error("cannot reconcile %s by job name (rc=%s): %s", name, code, out)
+        return None
+    known = set(fleet.backends) | ({fleet.pending[0]} if fleet.pending else set())
+    return next((job_id for job_id in out.split() if job_id not in known), None)
+
+
+async def submit_successor(fleet, now, label):
+    fleet.last_submit = now
+    code, out = await run_serve_sh(fleet, "submit", "--yaml", fleet.args.yaml, "--label", label)
+    match = re.search(r"Submitted batch job (\d+)", out)
+    if code == 0 and match:
+        fleet.pending = (match.group(1), now)
+        LOG.info("successor submitted: job %s", match.group(1))
+        return True
+    LOG.error("submit failed (rc=%d): %s", code, out)
+    job_id = await find_untracked_job(fleet)
+    if job_id is None:
+        return False
+    fleet.pending = (job_id, now)
+    LOG.warning("adopted %s: submit reported failure but the job exists", job_id)
+    return True
+
+
+async def release_job(fleet, job_id, run_dir):
+    """Stop one serving job. `quit` needs a live control dir; else scancel."""
+    if run_dir:
+        code, out = await run_serve_sh(fleet, "quit", run_dir)
+        if code == 0:
+            LOG.info("released %s via quit (%s)", job_id, run_dir)
+            return True
+        LOG.warning("quit %s failed (rc=%s): %s; falling back to scancel", job_id, code, out)
+    code, out = await run_slurm_command("scancel", job_id)
+    if code == 0:
+        LOG.info("released %s via scancel", job_id)
+        return True
+    LOG.error("scancel %s failed (rc=%s): %s", job_id, code, out)
+    return False
+
+
+async def start_server(fleet):
+    """POST /_gateway/start_server: get a serving job going if there is none."""
+    fleet.stopped = False
+    if fleet.backends or fleet.pending:
+        # Name the job being adopted: the one still loading if there is one,
+        # else the one taking traffic, else whatever registered.
+        if fleet.pending:
+            job_id = fleet.pending[0]
+        else:
+            job_id = fleet.active or sorted(fleet.backends)[0]
+        LOG.info("start_server: a serving job is already present (%s)", job_id)
+        return 200, {"action": "adopted", "job_id": job_id, "active": fleet.active}
+    if await submit_successor(fleet, time.time(), "start"):
+        return 200, {
+            "action": "submitted",
+            "job_id": fleet.pending[0],
+            "active": None,
+            "message": "queued; poll /_gateway/health until status is ok",
+        }
+    return 503, {
+        "action": "submit_failed",
+        "job_id": None,
+        "active": None,
+        "message": "sbatch refused the job; the gateway log has its output",
+    }
+
+
+async def stop_server(fleet):
+    """POST /_gateway/stop_server: release every serving job, keep the gateway."""
+    targets = []
+    if fleet.pending and fleet.pending[0] not in fleet.backends:
+        # Submitted but never registered, so scancel is the only handle on it.
+        targets.append((fleet.pending[0], ""))
+    targets.extend((job_id, b.run_dir) for job_id, b in sorted(fleet.backends.items()))
+    fleet.pending = None
+    # The supervisor resubmits whenever a fleet that once had a backend goes
+    # empty, which is exactly what is about to happen. Recorded in its own flag
+    # rather than by clearing ever_active: the job being released stays
+    # discoverable until its heartbeat goes stale, so it can win one more
+    # election on the way down -- and elect() sets ever_active back to True.
+    fleet.stopped = True
+
+    inflight = sum(fleet.inflight.get(job_id, 0) for job_id, _ in targets)
+    fleet.draining.clear()
+    fleet.superseded.clear()
+    # Stop routing before the servers go down: a clean 503 beats a truncated
+    # response mid-stream.
+    fleet.active = None
+
+    outcomes = await asyncio.gather(
+        *[release_job(fleet, job_id, run_dir) for job_id, run_dir in targets],
+        return_exceptions=True,
+    )
+    released, failed = [], []
+    for (job_id, _), outcome in zip(targets, outcomes):
+        if isinstance(outcome, BaseException):
+            LOG.error("releasing %s raised: %r", job_id, outcome)
+        (released if outcome is True else failed).append(job_id)
+
+    LOG.info(
+        "stop_server: released %s (interrupted %d request(s))%s",
+        ", ".join(released) or "nothing",
+        inflight,
+        "; FAILED on %s" % ", ".join(failed) if failed else "",
+    )
+    message = (
+        "could not stop %s; check it with squeue and scancel it by hand" % ", ".join(failed)
+        if failed
+        else "POST /_gateway/start_server to bring a serving job back"
+    )
+    return (502 if failed else 200), {
+        "action": "stopped",
+        "released": released,
+        "failed": failed,
+        "interrupted_requests": inflight,
+        "message": message,
+    }
+
+
+def attempt_failed(backend):
+    """True when a deployment has declared its own server dead.
+
+    serve.sh writes this state itself and keeps the allocation, waiting for a
+    `restart` control file that nothing writes on its own. Read from the state
+    rather than inferred from probes: a failed probe can be a network blip,
+    while this string is the deployment saying so.
+    """
+    return " exited with status " in backend.state or backend.state.startswith("stopped;")
+
+
+async def supervise_pending(fleet, now):
+    """Keep a submitted successor tracked until it is actually healthy."""
+    if not fleet.pending:
+        return
+    job_id, submitted_at = fleet.pending
+    backend = fleet.backends.get(job_id)
+    if backend is not None:
+        if not backend.healthy and attempt_failed(backend):
+            LOG.warning("successor %s failed to start; restarting its retained allocation", job_id)
+            code, out = await run_serve_sh(fleet, "restart", backend.run_dir)
+            if code == 0:
+                fleet.pending = (job_id, now)
+            else:
+                LOG.error("restart %s failed (rc=%d): %s", job_id, code, out)
+                cancel_code, cancel_out = await run_slurm_command("scancel", job_id)
+                if cancel_code == 0:
+                    fleet.pending = None
+                else:
+                    LOG.error("scancel %s failed (rc=%s): %s", job_id, cancel_code, cancel_out)
+        return
+
+    # sbatch can take a moment to publish a new job into squeue. Do not mistake
+    # that visibility gap for an immediate terminal failure.
+    if now - submitted_at < PENDING_VISIBILITY_GRACE:
+        return
+    status = await slurm_job_status(job_id)
+    if status is None:
+        return
+    state, reason = status
+    terminal = {
+        "BOOT_FAIL",
+        "CANCELLED",
+        "DEADLINE",
+        "FAILED",
+        "NODE_FAIL",
+        "OUT_OF_MEMORY",
+        "TIMEOUT",
+    }
+    if state == "GONE" or state in terminal:
+        LOG.warning("successor %s is no longer runnable (%s); retrying", job_id, state)
+        fleet.pending = None
+        return
+
+    # Slurm reports RUNNING as soon as it hands the node over, which is before
+    # the prolog finishes and therefore before the batch script exists to
+    # register anything. Restart the grace clock instead of reading that as a
+    # launcher failure: node setup here regularly outlasts
+    # PENDING_VISIBILITY_GRACE, and cancelling mid-prolog throws away a
+    # successor that was about to come up -- repeatedly, since every retry
+    # meets the same prolog. A prolog cannot stall forever, because Slurm caps
+    # it with PrologEpilogTimeout and fails the job into a terminal state the
+    # branch above already handles.
+    if state == "RUNNING" and "prolog" in reason.lower():
+        LOG.info("successor %s is still in prolog; deferring its failure check", job_id)
+        fleet.pending = (job_id, now)
+        return
+
+    if state == "RUNNING" and job_id not in fleet.seen_running:
+        fleet.seen_running.add(job_id)
+        fleet.pending = (job_id, now)
+        return
+
+    # A RUNNING job reaches its serving command and registers before it starts
+    # loading the model. If it remains invisible here, the launcher failed
+    # before that point. Held jobs cannot make progress either. Cancel before
+    # retrying so a delayed job cannot later appear as a duplicate successor.
+    should_cancel = state == "RUNNING" or "held" in reason.lower()
+    if should_cancel:
+        LOG.warning(
+            "successor %s is %s without registering (%s); cancelling and retrying",
+            job_id,
+            state,
+            reason or "no reason",
+        )
+        code, out = await run_slurm_command("scancel", job_id)
+        if code == 0:
+            fleet.pending = None
+        else:
+            LOG.error("scancel %s failed (rc=%s): %s", job_id, code, out)
+
+
+async def supervisor_loop(fleet):
+    """Sweep the fleet's lifecycle, but only while holding the supervisor lock.
+
+    Two gateways overlap for the length of a handover and both run this. Only
+    one of them may act, so everything `supervise` does is behind the lock,
+    while the loops either side of this one -- discovery, probing, routing --
+    are read-only and run in both.
+
+    A gateway that cannot get the lock keeps asking rather than giving up, and
+    that polling *is* the takeover: the predecessor releases at handover step 7,
+    or dies and the kernel releases on its behalf, and one poll later the
+    successor is supervising. Nothing is handed over explicitly, so there is no
+    message that can be lost and no state that can disagree.
+    """
+    lock = fleet.supervisor_lock
+    if getattr(fleet.args, "router_only", False):
+        LOG.info("--router-only: routing now, supervising once %s comes free", lock.path)
+    while True:
+        try:
+            if not lock.held and not lock.retired:
+                # On a thread, for the same reason a discovery sweep is: the
+                # lock file sits in the fleet directory, on the shared
+                # filesystem every serving job writes to, and an open() there
+                # can stall long enough to be felt on the request path.
+                await in_thread(lock.acquire)
+            if lock.held:
+                await supervise(fleet)
+        except Exception:
+            LOG.exception("supervisor failed")
+        # Poll quickly while waiting for the lock, sweep at the configured
+        # interval while holding it. A retired gateway asks for nothing and is
+        # only still here to finish draining.
+        delay = fleet.args.supervisor_interval
+        if not lock.held and not lock.retired:
+            delay = min(SUPERVISOR_LOCK_POLL, delay)
+        await asyncio.sleep(delay)
+
+
+async def revive_dead_backends(fleet, now):
+    """Restart an in-service deployment that exited but kept its allocation.
+
+    `supervise_pending` already does exactly this, but only for a successor the
+    gateway itself submitted -- so a backend that served for hours and then had
+    its server killed sat dead indefinitely, holding eight idle nodes, while
+    the controller waited for a `restart` nobody was going to write. Twice in
+    one night that cost tens of minutes of a quarter of the fleet.
+
+    Restarting in place reuses the existing allocation and takes about ten
+    seconds, against roughly fifteen minutes and eight more nodes to roll.
+
+    Deliberately conservative, because this is the routing process taking a
+    lifecycle action:
+      - only on the deployment's own "exited" state, never on probe failure;
+      - never while a roll is in flight (`draining`, plus `superseded` when
+        relay is on), or the gateway would fight fleetctl over the same job;
+      - only while the heartbeat is fresh, since a controller that is gone
+        cannot see the file;
+      - capped per job, so a deployment that cannot start is left alone and
+        reported instead of being restarted forever.
+    """
+    if fleet.args.revive_limit <= 0:
+        return
+    tag = pool_tag(fleet)
+    pending_job = fleet.pending[0] if fleet.pending else None
+    for job_id, backend in sorted(fleet.backends.items()):
+        if job_id == pending_job:
+            continue  # supervise_pending owns this one
+        # `superseded` only gates revive when a roll can actually happen. It
+        # means "a longer-lived backend exists", which under --no-relay is true
+        # of every instance but one and never clears: the promotion to
+        # `draining` that would discard it is behind the same --no-relay
+        # return. Consulting it there disabled revive fleet-wide -- 10 of 14
+        # healthy backends were permanently disqualified, and three died
+        # holding eight nodes each until a human rolled them by hand. This is
+        # the same "superseded by definition" trap that `serving_candidates`
+        # documents for routing.
+        if job_id in fleet.draining or (not fleet.args.no_relay and job_id in fleet.superseded):
+            continue
+        if backend.healthy or not attempt_failed(backend):
+            continue
+        if now - backend.heartbeat > fleet.args.stale_after:
+            continue  # controller is not there to act
+        tries, last = fleet.revived.get(job_id, (0, 0.0))
+        if now - last < fleet.args.revive_cooldown:
+            continue
+        # A preemption notice is what ended this attempt, and the scheduler
+        # takes the allocation back when the grace period runs out. Reviving
+        # there admits ten minutes of new requests that are then all cut
+        # mid-stream together; Slurm requeues the job on its own afterwards.
+        notice = await slurm_preemption_notice(job_id)
+        if notice is not None:
+            if _PREEMPTION_NOTED.get(job_id) != notice:
+                _PREEMPTION_NOTED[job_id] = notice
+                LOG.warning(
+                    "%s%s exited after Slurm signalled it for preemption at %s; "
+                    "not restarting an allocation the scheduler is taking back",
+                    tag,
+                    job_id,
+                    notice,
+                )
+            continue
+        if tries >= fleet.args.revive_limit:
+            if tries == fleet.args.revive_limit:
+                LOG.error(
+                    "%s%s exited %d times; leaving it alone -- roll or investigate it by hand",
+                    tag,
+                    job_id,
+                    tries,
+                )
+                fleet.revived[job_id] = (tries + 1, now)
+            continue
+        LOG.warning(
+            "%s%s is not serving (%s); restarting its retained allocation (attempt %d of %d)",
+            tag,
+            job_id,
+            backend.state,
+            tries + 1,
+            fleet.args.revive_limit,
+        )
+        fleet.revived[job_id] = (tries + 1, now)
+        code, out = await run_serve_sh(fleet, "restart", backend.run_dir)
+        if code != 0:
+            LOG.error("%srestart %s failed (rc=%d): %s", tag, job_id, code, out)
+
+
+# What fleetctl prints for each job it submits.
+SUBMITTED_JOB = re.compile(r"submitted job (\d+)")
+
+# Scheduler states in which a submitted successor is still on its way to
+# registering. Anything else -- ended, cancelled, failed, or gone from the
+# queue -- means it is not coming, and the relay may submit another.
+COMING_STATES = frozenset(
+    ("PENDING", "CONFIGURING", "RUNNING", "REQUEUED", "REQUEUE_HOLD", "REQUEUE_FED", "SUSPENDED")
+)
+
+# A recorded successor older than this is not trusted on load: no relay
+# waits that long, and the record would only suppress a submission.
+RELAY_JOB_MAX_AGE = 6 * 3600.0
+
+
+def relay_jobs_path(args):
+    """`relay_jobs.json` beside the users file, where pools.conf and gateway.pid live."""
+    return os.path.join(os.path.dirname(os.path.abspath(args.users)), "relay_jobs.json")
+
+
+def _pool_states(root):
+    """(pool name, the object holding that pool's lifecycle state) for every pool."""
+    yield DEFAULT_POOL, root
+    for name, pool in getattr(root, "pools", {}).items():
+        yield name, pool
+
+
+def load_relay_jobs(root, now=None):
+    """Restore the successors a predecessor gateway submitted and saw no registration for.
+
+    Without this a handed-over gateway starts with nothing recorded and, for a
+    label whose successor is still queued, submits another at once: on 10-14
+    13:21Z it resubmitted hs1 within a second of taking over, and only the
+    external dedupe pass cancelled the copy.
+    """
+    path = relay_jobs_path(root.args)
+    try:
+        with open(path) as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as exc:
+        LOG.warning("ignoring %s: %s", path, exc)
+        return
+    now = time.time() if now is None else now
+    pools = data.get("pools") if isinstance(data, dict) else None
+    if not isinstance(pools, dict):
+        LOG.warning("ignoring %s: no pools mapping", path)
+        return
+    for name, state in _pool_states(root):
+        entries = pools.get(name)
+        if not isinstance(entries, dict):
+            continue
+        for label, entry in entries.items():
+            try:
+                job_id, submitted = str(entry[0]), float(entry[1])
+            except (TypeError, ValueError, IndexError, KeyError):
+                continue
+            if now - submitted <= RELAY_JOB_MAX_AGE:
+                state.relay_jobs[label] = (job_id, submitted)
+    restored = sum(len(state.relay_jobs) for _, state in _pool_states(root))
+    if restored:
+        LOG.info("relay: %d submitted successor(s) restored from %s", restored, path)
+
+
+def write_relay_jobs(path, data):
+    """Replace the record in one rename, so a reader never sees half of it."""
+    temporary = "%s.tmp.%d" % (path, os.getpid())
+    with open(temporary, "w") as handle:
+        json.dump(data, handle, indent=1)
+    os.replace(temporary, path)
+
+
+async def save_relay_jobs(fleet):
+    """Write every pool's submitted successors, whichever pool's sweep changed them."""
+    root = fleet.fleet if isinstance(fleet, PoolView) else fleet
+    data = {
+        "version": 1,
+        "pools": {
+            name: {label: list(entry) for label, entry in state.relay_jobs.items()}
+            for name, state in _pool_states(root)
+        },
+    }
+    try:
+        await in_thread(write_relay_jobs, relay_jobs_path(root.args), data)
+    except OSError as exc:
+        # Only a handover loses by this: the running process keeps its record.
+        LOG.warning("cannot record relay jobs: %s", exc)
+
+
+def reclaim_due(fleet, inflight, deadline, now):
+    """Why a draining backend may be released now ("drained" or "deadline"), or None to keep it.
+
+    A backend that never published an end_time yields deadline < 0, so a bare
+    `now <= deadline` is false immediately and the quit would kill whatever is
+    still streaming. Without a real deadline there is nothing to time out
+    against, so the drain is waited for instead.
+
+    Drained early is not yet safe to release either. A paced handover empties a
+    predecessor minutes after its successor turns healthy, and in production (10-20
+    16:08Z) the predecessor was reclaimed at once; the successor then crashed
+    (an illegal memory access, 16:12Z) and nothing was left to fail back to for
+    25 min. Kept until the active backend has been healthy for
+    --reclaim-after, an idle predecessor is that fallback: the election
+    re-elects it and cancels its drain if the successor goes down.
+    """
+    if inflight and (deadline <= 0 or now <= deadline):
+        return None
+    if not inflight and deadline > 0 and now <= deadline:
+        hold = getattr(fleet.args, "reclaim_after", 0.0) or 0.0
+        winner = fleet.backends.get(fleet.active) if fleet.active else None
+        stable = (
+            now - winner.healthy_since
+            if winner is not None and winner.healthy and winner.healthy_since
+            else 0.0
+        )
+        if stable < hold:
+            return None
+    return "drained" if not inflight else "deadline"
+
+
+async def relay_per_instance(fleet, now):
+    """Roll each instance before its own wall clock, independently.
+
+    The single-lineage relay above asks one question -- is `active` about to
+    expire -- and submits one successor. That is right for a deployment with
+    one instance and wrong for this fleet, where several serve at once and each
+    has its own end time; the expiring one is usually not `active`.
+
+    So the question is asked per instance label instead. `fleetctl up --only
+    <label> --force` is what submits, rather than `serve.sh submit --yaml`:
+    fleetctl is the only thing that knows the configured shape of a named
+    instance, and --force is required because the instance still has a job --
+    the overlap is the entire point. Retirement is not done here: marking the
+    predecessor superseded lets the existing drain and reclaim take it, which
+    already waits for the successor to hold up and for in-flight requests to
+    finish.
+
+    A submitted job takes minutes to register, and much longer when the
+    scheduler holds it, so "is there a newer sibling yet" stays false for a
+    while. Each submission is therefore tracked by its job id (`relay_jobs`,
+    persisted for handovers) until it registers, and no other is submitted for
+    the label while the scheduler still has that one coming. The per-label
+    cooldown remains for submissions fleetctl reported no job id for. Both are
+    keyed per label, so one instance rolling cannot block another.
+    """
+    tag = pool_tag(fleet)
+    by_label = {}
+    for job_id, backend in fleet.backends.items():
+        label = instance_label(backend.run_dir)
+        if not label:
+            continue
+        by_label.setdefault(label, []).append((job_id, backend))
+
+    changed = False
+    for label, members in sorted(by_label.items()):
+        # Newest by end time is the one that will still be here; anything older
+        # of the same label is what it replaces.
+        members.sort(key=lambda kv: kv[1].end_time)
+        newest_id, newest = members[-1]
+        older = members[:-1]
+
+        # The successor this relay submitted is serving: the record has done
+        # its job. Checked by job id, before any timing test, because the
+        # member it became is the next one to be relayed -- a record left
+        # behind would read as "already submitted" two hours later and
+        # suppress that relay.
+        #
+        # Serving, not merely registered. A job writes its registration as
+        # soon as its controller starts, and while it loads, its heartbeat can
+        # lapse past --stale-after, so it drops out of the table and comes back
+        # (observed 10-15: 1019556 appeared and went every 40-50 s). Dropped on the
+        # first appearance, the record was gone at the next lapse; the label
+        # then showed one member and no submitted successor, and a duplicate
+        # went out every --min-submit-interval (11 in two hours, all cancelled
+        # by the dedupe pass). Kept until the successor is healthy, a lapse
+        # finds the record, and the scheduler still has the job coming.
+        submitted = fleet.relay_jobs.get(label)
+        if submitted is not None and any(
+            job_id == submitted[0] and backend.healthy for job_id, backend in members
+        ):
+            fleet.relay_jobs.pop(label, None)
+            submitted = None
+            changed = True
+
+        if older and newest.healthy:
+            for job_id, _ in older:
+                if job_id in fleet.superseded or job_id in fleet.draining:
+                    continue
+                fleet.superseded.add(job_id)
+                LOG.info(
+                    "%ssuperseded %s; %s is the newer %s and is serving",
+                    tag,
+                    job_id,
+                    newest_id,
+                    label,
+                )
+
+        if newest.end_time <= 0:
+            continue  # no wall clock to relay against; recover_lost_backends still covers it
+        remaining = newest.end_time - now
+        if remaining >= fleet.args.lead_time:
+            continue
+        if len(members) > 1:
+            continue  # a successor for this label already exists
+        if submitted is not None:
+            # Submitted, not yet registered. The cooldown alone resubmitted
+            # every --min-submit-interval while a successor sat in the queue,
+            # and a successor queues for as long as the QoS node cap says --
+            # three spare 12-node jobs on 10-13 took the short QoS to 60 of
+            # its 64 nodes. Only a successor the scheduler no longer has
+            # coming earns a replacement.
+            status = await slurm_job_status(submitted[0])
+            if status is None:
+                continue  # cannot tell; a blind submit is how duplicates start
+            if status[0] in COMING_STATES:
+                continue
+            if status[0] == "COMPLETING":
+                # A requeue passes through COMPLETING on its way back to
+                # PENDING: Slurm's own after a node failure, or a placement
+                # gate's requeuehold. In production 11-09 15:01Z a gate requeued
+                # successor 692585 off a dead KV rack pair; read as "never
+                # registered", its record was dropped and 692651 submitted a
+                # second later, two successors for one instance. Whether it is
+                # coming is known once it settles: PENDING again, or gone.
+                continue
+            # Only the record goes here. Whether a successor is submitted is
+            # decided below (cooldown, preemption), and the submit logs itself:
+            # in production 10-15 22:38Z this line said "submitting another" for h00
+            # and h01, which the preemption check then rightly did not do.
+            LOG.warning(
+                "%ssuccessor %s for %s is %s and never registered; dropping its record",
+                tag,
+                submitted[0],
+                label,
+                status[0].lower(),
+            )
+            fleet.relay_jobs.pop(label, None)
+            changed = True
+        last = fleet.relaying.get(label, 0.0)
+        if now - last < fleet.args.min_submit_interval:
+            continue
+        fleet.relaying[label] = now
+        # A preemption notice ends a job early by moving its end time into the
+        # grace period, which reads here exactly like a wall clock coming up.
+        # A job Slurm requeues comes back by itself under the same id, so a
+        # successor would be a second job for the label: in production 10-15 h00 and
+        # h01 were each preempted, relayed (1025629, 1026331) and requeued,
+        # and both successors were cancelled by hand. Asked after the
+        # cooldown, so a job in its grace period costs one query per interval.
+        # A job Slurm cancels instead still gets its successor now, the
+        # earliest it can start loading.
+        #
+        # The decision is kept for as long as the registration advertises the
+        # same moved end time. When the grace period runs out, Slurm requeues
+        # the job and stops reporting the notice, while the registration
+        # stays in the table a few seconds more: in production 10-16 03:48:46Z, 21 s
+        # after h00's grace ended, the same check found no notice and
+        # submitted 1036853, 20 minutes after it had declined. A new run
+        # registers a new end time, which ends the decision.
+        if _REQUEUE_EXPECTED.get(newest_id) == newest.end_time:
+            continue
+        # A process that took over by handover has no such memory. A backend
+        # past its end time whose job the scheduler holds again (requeued,
+        # pending) is coming back by itself. Only asked once the end time has
+        # passed, which a backend on its wall clock never shows here.
+        if remaining <= 0:
+            status = await slurm_job_status(newest_id)
+            if status is not None and status[0] in COMING_STATES and status[0] != "RUNNING":
+                _REQUEUE_EXPECTED[newest_id] = newest.end_time
+                LOG.warning(
+                    "%s%s (%s) is past its end and Slurm holds it again (%s); "
+                    "not submitting a successor",
+                    tag,
+                    label,
+                    newest_id,
+                    status[0].lower(),
+                )
+                continue
+        preemption = await slurm_preemption(newest_id)
+        if preemption is not None and preemption[1]:
+            _REQUEUE_EXPECTED[newest_id] = newest.end_time
+            if _REQUEUE_NOTED.get(newest_id) != preemption[0]:
+                _REQUEUE_NOTED[newest_id] = preemption[0]
+                LOG.warning(
+                    "%s%s (%s) was signalled for preemption at %s and Slurm requeues it; "
+                    "not submitting a successor",
+                    tag,
+                    label,
+                    newest_id,
+                    preemption[0],
+                )
+            continue
+        LOG.info(
+            "%s%s (%s) ends in %ds; submitting its successor", tag, label, newest_id, int(remaining)
+        )
+        code, out = await run_fleetctl(fleet, "up", "--only", label, "--force")
+        if code != 0:
+            # `out` as-is, like the recovery path below: an undefined helper
+            # here raised NameError exactly when a successor submit failed,
+            # replacing fleetctl's reason with a traceback and skipping the
+            # rest of that supervise tick.
+            LOG.error(
+                "%srelay submit for %s failed (rc=%s): %s", tag, label, code, out or "(no output)"
+            )
+            continue
+        jobs = SUBMITTED_JOB.findall(out or "")
+        if jobs:
+            fleet.relay_jobs[label] = (jobs[-1], now)
+            changed = True
+            LOG.info("%srelay for %s submitted job %s", tag, label, jobs[-1])
+        else:
+            # Nothing to track, so this label falls back to the cooldown alone.
+            LOG.warning("%srelay for %s: no job id in fleetctl's output: %s", tag, label, out)
+    if changed:
+        await save_relay_jobs(fleet)
+
+
+async def recover_lost_backends(fleet, now):
+    """Bring back instances the scheduler is not going to bring back itself.
+
+    revive_dead_backends cannot cover preemption. It acts on the deployment's
+    own "exited" state, written by a controller that is still running -- and
+    preemption takes the controller with it. All three ways a node is lost end
+    with the backend simply absent: SIGTERM and "allocation gone" delete the
+    registration through clear_fleet, and SIGKILL leaves one that goes stale.
+    Nothing in the table is left to iterate, so recovery works off `fleet.lost`
+    instead.
+
+    The hard part is not noticing, it is not fighting SLURM. `PreemptMode` here
+    is REQUEUE, so a preempted job usually comes back on its own, keeping its
+    job id -- and resubmitting on top of that both duplicates the instance and
+    throws away the PreemptExemptTime already earned. So nothing is submitted
+    until the scheduler says it has no record of the job at all, which is the
+    one state that means nobody else is going to bring it back.
+
+    The action is `fleetctl up`, not a direct submit, because fleetctl is what
+    knows the configured fleet -- and it reconciles against squeue itself, so
+    an instance the scheduler is still holding is skipped there too. That makes
+    this idempotent: the worst a spurious call does is print what is already
+    running.
+    """
+    if not fleet.args.fleet_config or fleet.args.recover_limit <= 0:
+        return
+    if now - fleet.last_recovery < fleet.args.recover_cooldown:
+        return
+    tag = pool_tag(fleet)
+    due = [
+        (j, rec)
+        for j, rec in sorted(fleet.lost.items())
+        if now - rec[1] >= fleet.args.recover_grace
+    ]
+    if not due:
+        return
+
+    orphaned = []
+    for job_id, (run_dir, _) in due:
+        status = await slurm_job_status(job_id)
+        if status is None:
+            continue  # cannot tell; ask again next sweep
+        if status[0] != "GONE":
+            continue  # requeued or still queued: not ours
+        tries, _ = fleet.recovered.get(job_id, (0, 0.0))
+        if tries >= fleet.args.recover_limit:
+            if tries == fleet.args.recover_limit:
+                LOG.error(
+                    "%s%s never came back after %d recovery attempts; leaving it to an operator",
+                    tag,
+                    job_id,
+                    tries,
+                )
+                fleet.recovered[job_id] = (tries + 1, now)
+            continue
+        orphaned.append((job_id, run_dir, tries))
+    if not orphaned:
+        return
+
+    labels = sorted(
+        {label for label in (instance_label(run_dir) for _, run_dir, _ in orphaned) if label}
+    )
+    LOG.warning(
+        "%sscheduler has no record of %s (was %s); reconciling the fleet",
+        tag,
+        ", ".join(job_id for job_id, _, _ in orphaned),
+        ", ".join(labels) if labels else "unlabelled",
+    )
+    # Counted before the call, so a fleetctl that cannot run still spends the
+    # budget rather than being retried every cooldown forever.
+    for job_id, _, tries in orphaned:
+        fleet.recovered[job_id] = (tries + 1, now)
+    fleet.last_recovery = now
+    code, out = await run_fleetctl(fleet, "up")
+    if code == 0:
+        for job_id, _, _ in orphaned:
+            fleet.lost.pop(job_id, None)
+        LOG.info("%sfleetctl up: %s", tag, out or "(no output)")
+    else:
+        # Left in `lost` on purpose: a scheduler that was busy this minute may
+        # not be the next, and the attempt counter bounds the retries.
+        LOG.error("%sfleetctl up failed (rc=%s): %s", tag, code, out)
+
+
+async def check_recovery(fleet):
+    """check_recovery_pool() for each supervised pool, against its own fleet config."""
+    if not getattr(fleet, "pools", None):
+        await check_recovery_pool(fleet)
+        return
+    for view in fleet.supervised_views():
+        await check_recovery_pool(view)
+
+
+async def check_recovery_pool(fleet):
+    """Prove at startup that recovery could actually run -- both halves of it.
+
+    The failure this catches is quiet and slow: recovery has to reach the
+    cluster's scheduler, and a gateway running anywhere else cannot. Pointed at
+    a local fleetctl from off-cluster it execs fine and then fails on squeue --
+    which nobody sees until the first preemption, hours later, by which time
+    the fleet has been shrinking unattended. Two calls here turn that into a
+    line in the startup log.
+
+    Two, not one, because recovery is a query and an action and they travel by
+    different routes. `fleetctl up` is the action; asking whether the job is
+    really gone is the query, and it runs squeue directly rather than through
+    fleetctl. Wrapping only the action leaves the gateway announcing that
+    recovery is ready and then never recovering anything, because the query it
+    gates on can never answer. That is the exact failure this probe existed to
+    prevent, reintroduced one level down.
+
+    A warning rather than a refusal: the scheduler being briefly unreachable is
+    not a reason to decline to route traffic, and recovery retries anyway.
+    """
+    if not fleet.args.fleet_config:
+        return
+    tag = pool_tag(fleet)
+
+    code, out = await run_fleetctl(fleet, "status")
+    if code != 0:
+        LOG.warning(
+            "%spreemption recovery is configured but `%s --config %s status` failed (rc=%s): %s",
+            tag,
+            fleet.args.fleetctl,
+            fleet.args.fleet_config,
+            code,
+            (out or "")[-300:],
+        )
+        LOG.warning(
+            "nothing will bring a preempted instance back until this works. "
+            "fleetctl runs squeue and sbatch, so it has to run on the cluster's "
+            "login node -- from elsewhere, point --fleetctl at a wrapper that "
+            "ssh-es there and give --fleet-config the path as that host sees it."
+        )
+        return
+
+    code, out = await run_slurm_command("squeue", "--me", "--noheader", "--format", "%i")
+    if code != 0:
+        LOG.warning(
+            "%spreemption recovery can submit but cannot ask whether a job is gone: "
+            "squeue failed (rc=%s): %s",
+            tag,
+            code,
+            (out or "")[-300:],
+        )
+        LOG.warning(
+            "a lost instance is only replaced once the scheduler says it has no record "
+            "of the job, so this leaves recovery permanently undecided -- it will never "
+            "act, and never say why. Off-cluster, point --slurm-wrapper at slurm-remote "
+            "with SLURM_SSH_HOST set."
+        )
+        return
+
+    LOG.info(
+        "%spreemption recovery ready: %s %s (scheduler reachable via %s)",
+        tag,
+        fleet.args.fleetctl,
+        fleet.args.fleet_config,
+        fleet.args.slurm_wrapper or "local squeue",
+    )
+
+
+async def supervise(fleet):
+    """One lifecycle sweep, pool by pool.
+
+    With no extra pool this is the sweep it always was, over the Fleet itself.
+    With extra pools, each supervised pool is swept through its own PoolView:
+    its own backends, its own fleet config, its own relay labels -- GLM's i00
+    and K3's i00 are two instances, and one sweep over both would have the
+    longer-lived one supersede, drain and quit the other. A pool with no fleet
+    config is never swept at all.
+
+    Each pool's sweep is contained: a failure acting on one fleet's jobs must
+    not cost the other fleets their supervision.
+    """
+    if not getattr(fleet, "pools", None):
+        await _supervise_pool(fleet)
+        return
+    for view in fleet.supervised_views():
+        try:
+            await _supervise_pool(view)
+        except Exception:
+            LOG.exception("%ssupervisor failed", pool_tag(view))
+
+
+async def _supervise_pool(fleet):
+    now = time.time()
+    await supervise_pending(fleet, now)
+    await revive_dead_backends(fleet, now)
+    # Ahead of the --no-relay return below, deliberately. Relay is about a job
+    # reaching its own wall clock, which a proxy-only gateway has no business
+    # preempting; losing a node to the scheduler is the opposite situation --
+    # nothing else is watching for it, and the fleet only shrinks until
+    # somebody notices.
+    await recover_lost_backends(fleet, now)
+
+    # Relay: submit the next job early enough that it finishes loading weights
+    # before this one hits the wall clock.
+    if fleet.args.relay_per_instance:
+        await relay_per_instance(fleet, now)
+
+    tag = pool_tag(fleet)
+    # The single-lineage relay below resubmits --yaml, a serve.sh deployment
+    # file that only the default pool has.
+    lineage = getattr(fleet, "single_lineage", True)
+    backend = fleet.backends.get(fleet.active) if fleet.active else None
+    if (
+        lineage
+        and backend is not None
+        and not fleet.args.no_relay
+        and not fleet.args.relay_per_instance
+    ):
+        remaining = backend.end_time - now
+        # A submitted/loading successor is represented by `pending`. An older
+        # job that took traffic and then failed remains discoverable so it can
+        # recover, but must not block a replacement successor forever.
+        successors = [
+            j for j, candidate in fleet.backends.items() if j != fleet.active and candidate.healthy
+        ]
+        if backend.end_time <= 0:
+            # Registration could not determine the wall clock. Routing still
+            # works; relaying on `0 - now` would read as "already expired" and
+            # submit a job every single sweep.
+            LOG.warning("backend %s has no end time; relay disabled for it", fleet.active)
+        elif remaining < fleet.args.lead_time and not successors and not fleet.pending:
+            LOG.info("%s ends in %ds; submitting successor", fleet.active, int(remaining))
+            await submit_successor(fleet, now, "relay")
+    elif (
+        lineage
+        and not fleet.args.no_relay
+        and fleet.ever_active
+        and not fleet.stopped
+        and not fleet.backends
+        and not fleet.pending
+        and now - fleet.last_submit >= fleet.args.min_submit_interval
+    ):
+        # Recovery cannot depend on a live active backend: a cancelled pending
+        # job may disappear just as its predecessor reaches the wall clock.
+        LOG.warning("fleet lost every backend; submitting recovery successor")
+        await submit_successor(fleet, now, "recovery")
+
+    # Reclaim, and the drain that prepares for it, are two halves of the same
+    # authority, and --no-relay withholds it. Draining a backend that will
+    # never be reclaimed only takes it out of rotation for nothing -- which is
+    # exactly what it did to every instance but the longest-lived one once
+    # routing began serving them all at once.
+    # Per-instance relay needs the same authority: it marks predecessors
+    # superseded and relies on the drain below to retire them.
+    if fleet.args.no_relay and not fleet.args.relay_per_instance:
+        return
+
+    # Promote superseded backends to draining, but only once the successor has
+    # held up. Handing over routing is reversible and happens the instant the
+    # successor is healthy; releasing the predecessor's allocation is not, so it
+    # waits. Without this, a successor that passes one probe and then dies takes
+    # the predecessor down with it and leaves nothing serving until the next job
+    # finishes loading.
+    winner = fleet.backends.get(fleet.active) if fleet.active else None
+    if winner is not None and fleet.superseded:
+        stable_for = now - winner.healthy_since if winner.healthy_since else 0
+        if winner.healthy and stable_for >= fleet.args.promote_after:
+            for job_id in sorted(fleet.superseded):
+                fleet.superseded.discard(job_id)
+                if job_id == fleet.active:
+                    LOG.warning("%srefusing to drain active backend %s", tag, job_id)
+                    continue
+                backend = fleet.backends.get(job_id)
+                if backend is None:
+                    continue
+                deadline = backend.end_time - 60
+                # A relay predecessor ends within the lead time anyway. A
+                # superseded backend with days left is a duplicate of its
+                # label, and with its own end as the reclaim deadline its pins
+                # never moved (they move --request-margin before it): production,
+                # a second h00 (1036853) superseded at 04:16Z went on serving
+                # ~40 requests/min with 12 nodes, a week from its deadline.
+                # Capped at the lead time, it drains like a predecessor.
+                if backend.end_time > 0:
+                    deadline = min(deadline, now + fleet.args.lead_time)
+                fleet.draining[job_id] = deadline
+                LOG.info(
+                    "%sdraining %s (%s stable %ds, inflight=%d, reclaim by %s)",
+                    tag,
+                    job_id,
+                    fleet.active,
+                    int(stable_for),
+                    fleet.inflight.get(job_id, 0),
+                    fmt_time(deadline),
+                )
+
+    # Reclaim: the drained job is already past being useful, and its allocation
+    # is worth releasing a little early.
+    for job_id, deadline in list(fleet.draining.items()):
+        if job_id == fleet.active:
+            LOG.warning("%scancelled stale drain of active backend %s", tag, job_id)
+            fleet.draining.pop(job_id, None)
+            continue
+        backend = fleet.backends.get(job_id)
+        if backend is None:
+            fleet.draining.pop(job_id, None)
+            continue
+        inflight = fleet.inflight.get(job_id, 0)
+        why = reclaim_due(fleet, inflight, deadline, now)
+        if why is None:
+            continue
+        LOG.info("%sreclaiming %s (%s, inflight=%d)", tag, job_id, why, inflight)
+        code, out = await run_serve_sh(fleet, "quit", backend.run_dir)
+        if code != 0:
+            LOG.error("%squit %s failed (rc=%d): %s", tag, job_id, code, out)
+        fleet.draining.pop(job_id, None)

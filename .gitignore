@@ -141,3 +141,19 @@ tensorrt_llm/contracts/engine/v1/_generated
 
 # Standalone static mock interface check output
 mock_interface_report.json
+
+# Large-scale serving gateway example runtime outputs and site-specific configs
+examples/serve/large_scale_serving/_reports/
+examples/serve/large_scale_serving/_reports_pending/
+examples/serve/large_scale_serving/generated/
+examples/serve/large_scale_serving/slurm/generated/
+examples/serve/large_scale_serving/.engine_index/
+examples/serve/large_scale_serving/var/
+examples/serve/large_scale_serving/var-*/
+examples/serve/large_scale_serving/deployments/*.yaml
+examples/serve/large_scale_serving/deployments/server_configs/*.yaml
+examples/serve/large_scale_serving/deployments/gateway_users.txt
+!examples/serve/large_scale_serving/deployments/*.example.yaml
+!examples/serve/large_scale_serving/deployments/server_configs/*.example.yaml
+examples/serve/large_scale_serving/**/*.bak
+examples/serve/large_scale_serving/**/*.bak-*
