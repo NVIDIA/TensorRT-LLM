@@ -287,7 +287,7 @@ class SamplingParams:
                                   When set to K>0, return top-K log probabilities + the actual prompt token's log probability (last entry) if it's not in the Top-K. Defaults to None.
         prompt_logprobs_simple_format (bool): If True (and `prompt_logprobs == 0`), return prompt logprobs as a flat `list[float]` instead of the default `list[dict[int, Logprob]]` format. Incompatible with `prompt_logprobs is None or prompt_logprobs > 0`. Defaults to False.
         return_context_logits (bool): Controls if Result should contain the context logits. Defaults to False.
-        return_generation_logits (bool): Controls if Result should contain the generation logits. Defaults to False.
+        return_generation_logits (bool): Controls if Result should contain the generation logits (under NGram or user-provided speculative drafting, records one row per decoding step rather than one per emitted token when drafts are accepted). Defaults to False.
         exclude_input_from_output (bool): Controls if output tokens in Result should include the input tokens. Defaults to True.
         return_encoder_output (bool): Controls if Result should contain encoder output hidden states (for encoder-only and encoder-decoder models). Defaults to False.
         return_perf_metrics (bool): Controls if Result should contain the performance metrics for this request. Defaults to False.

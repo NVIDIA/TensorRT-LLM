@@ -14536,14 +14536,18 @@ class PyExecutor:
 
                 # A forward that sampled greedy tokens in place of the logits
                 # returns no logits; no request of such a batch asks for them.
+                full_context_logits = batch_outputs.pop(FULL_CONTEXT_LOGITS_KEY,
+                                                        None)
+                if full_context_logits is not None and full_context_logits.is_cuda:
+                    full_context_logits.record_stream(
+                        torch.cuda.current_stream())
                 HandleLogits()(scheduled_batch.context_requests,
                                scheduled_batch.generation_requests,
                                batch_outputs.get("logits"),
                                beam_width,
                                num_context_logits_prefix_sum,
                                context_logits_handled=context_logits_handled,
-                               full_context_logits=batch_outputs.get(
-                                   FULL_CONTEXT_LOGITS_KEY))
+                               full_context_logits=full_context_logits)
 
                 HandleAdditionalOutputs()(scheduled_batch.context_requests,
                                           scheduled_batch.generation_requests,

@@ -5,8 +5,11 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import unittest
+import weakref
 from collections import OrderedDict
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
@@ -46,6 +49,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
     from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager
 
 _TWO_MODEL_SPEC_MODE = SimpleNamespace(use_one_engine=lambda: False)
@@ -1382,6 +1386,7 @@ def test_full_context_rows_reach_their_own_requests() -> None:
             py_use_chunked_generation_logits=False,
             py_logits_post_processors=None,
             py_guided_decoding_params=guided,
+            py_draft_tokens=[],
             state=None,
             py_result=SimpleNamespace(append_context_logits=append_context_logits),
         )
@@ -1423,3 +1428,407 @@ def test_full_context_rows_reach_their_own_requests() -> None:
     for requests, expected in (([plain], False), ([plain, guided], True)):
         batch = SimpleNamespace(context_requests=requests, all_requests=lambda r=requests: r)
         assert decoder_runner_module._needs_sampling_row_copy(batch) is expected
+
+
+def _make_ngram_runner_and_requests(
+    *,
+    include_non_requesting: bool,
+    gen_specs: list[tuple[list[int], list[int]]],
+) -> tuple[
+    DecoderRunner,
+    Mock,
+    list[LlmRequest],
+    LlmRequest,
+    list[LlmRequest],
+]:
+    import tensorrt_llm
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
+    from tensorrt_llm.llmapi.llm_args import NGramDecodingConfig
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    spec_config = NGramDecodingConfig(max_draft_len=2, max_matching_ngram_size=2)
+    engine, _, resources, _, _ = _make_decoder_runner(
+        None, is_spec_decode=True, without_logits=False, spec_config=spec_config
+    )
+    engine._inputs.preprocess_inputs = lambda model_inputs, **kwargs: model_inputs
+    engine._forward_step = partial(DecoderRunner._forward_step, engine)
+    engine._execute_logit_post_processors = partial(
+        DecoderRunner._execute_logit_post_processors, engine
+    )
+    sampling_cfg = tensorrt_llm.bindings.SamplingConfig(SamplingParams()._get_sampling_config())
+
+    def make_req(
+        request_id: int,
+        tokens: list[int],
+        *,
+        return_context_logits: bool = False,
+        return_generation_logits: bool = False,
+        draft_tokens: list[int] | None = None,
+    ) -> LlmRequest:
+        req = LlmRequest(
+            request_id=request_id,
+            max_new_tokens=4,
+            input_tokens=tokens,
+            sampling_config=sampling_cfg,
+            is_streaming=False,
+            return_context_logits=return_context_logits,
+            return_generation_logits=return_generation_logits,
+            return_logits_device_memory=False,
+            use_chunked_generation_logits=False,
+        )
+        if draft_tokens is not None:
+            req.state = LlmRequestState.GENERATION_IN_PROGRESS
+            req.py_draft_tokens = list(draft_tokens)
+        return req
+
+    contexts: list[LlmRequest] = []
+    if include_non_requesting:
+        contexts.append(make_req(1, [1, 2, 3]))
+    scoring_ctx = make_req(2, [4, 5, 6, 7], return_context_logits=True)
+    contexts.append(scoring_ctx)
+    if include_non_requesting:
+        contexts.append(make_req(3, [8, 9]))
+
+    generations = [
+        make_req(
+            10 + idx,
+            tokens,
+            return_generation_logits=(idx == len(gen_specs) - 1),
+            draft_tokens=drafts,
+        )
+        for idx, (tokens, drafts) in enumerate(gen_specs)
+    ]
+    return engine, resources, contexts, scoring_ctx, generations
+
+
+def _sample_and_select_logits(
+    batch: ScheduledRequests,
+    outputs: dict[str, object],
+) -> tuple[list[int], torch.Tensor]:
+    from tensorrt_llm._torch.pyexecutor.context_logits_plan import FULL_CONTEXT_LOGITS_KEY
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.pyexecutor.sampler.sampler import TorchSampler
+
+    full_logits = outputs.get(FULL_CONTEXT_LOGITS_KEY)
+    full_logits_ref = weakref.ref(full_logits) if isinstance(full_logits, torch.Tensor) else None
+    del full_logits
+
+    captured: dict[str, object] = {}
+
+    def sample_async(
+        scheduled_batch: ScheduledRequests,
+        batch_outputs: dict[str, object],
+        num_context_logits_prefix_sum: list[int],
+    ) -> object:
+        raw_logits = batch_outputs["logits"]
+        assert isinstance(raw_logits, torch.Tensor)
+        _, _, selected_logits = TorchSampler._select_generated_logits(
+            scheduled_batch,
+            raw_logits,
+            num_context_logits_prefix_sum=num_context_logits_prefix_sum,
+        )
+        captured["prefix_sum"] = list(num_context_logits_prefix_sum)
+        captured["selected_logits"] = selected_logits
+        return object()
+
+    def fail_on_error(error_msg: str) -> None:
+        raise AssertionError(error_msg)
+
+    executor = SimpleNamespace(
+        _maybe_record_hang_diagnostic_phase=lambda phase, scheduled_batch: None,
+        _handle_errors=fail_on_error,
+        sampler=SimpleNamespace(
+            beam_width=TorchSampler.beam_width,
+            sample_async=sample_async,
+        ),
+    )
+    PyExecutor._sample_async(executor, batch, outputs)
+
+    assert FULL_CONTEXT_LOGITS_KEY not in outputs
+    if full_logits_ref is not None:
+        gc.collect()
+        assert full_logits_ref() is None
+
+    prefix_sum = captured["prefix_sum"]
+    selected_logits = captured["selected_logits"]
+    assert isinstance(prefix_sum, list)
+    assert isinstance(selected_logits, torch.Tensor)
+    return prefix_sum, selected_logits
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("include_non_requesting", "with_processor"),
+    [
+        (True, True),
+        (False, False),
+    ],
+)
+def test_spec_decode_gather_ids_preserves_context_logits_and_offsets(
+    include_non_requesting: bool, with_processor: bool
+) -> None:
+    """Draft-token gather keeps packed context/generation ownership and avoids speculative processor edits."""
+    from tensorrt_llm._torch.pyexecutor.context_logits_plan import FULL_CONTEXT_LOGITS_KEY
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
+        _NO_EXTRA_INPUTS,
+        HostInputs,
+    )
+    from tensorrt_llm._torch.speculative import SpecMetadata
+    from tensorrt_llm._torch.speculative.ngram import NGramDrafter, NGramPoolManager
+    from tensorrt_llm.llmapi.thinking_budget import ThinkingBudgetLogitsProcessor
+
+    engine, resources, contexts, scoring_ctx, generations = _make_ngram_runner_and_requests(
+        include_non_requesting=include_non_requesting,
+        gen_specs=[([1, 3], [3, 3]), ([4, 0], [])],
+    )
+    gen_with_drafts, gen_plain = generations
+
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = contexts
+    batch.generation_requests = generations
+
+    # Run production drafter padding and host input packing to obtain packed gather_ids.
+    spec_config = engine._config.spec_config
+    drafter = NGramDrafter(spec_config, NGramPoolManager(spec_config, max_num_requests=8))
+    drafter.pad_draft_tokens_for_cuda_graph(batch, resource_manager=None)
+    assert len(gen_with_drafts.py_draft_tokens) == 2
+    assert len(gen_plain.py_draft_tokens) == 2
+
+    host = HostInputs(
+        use_mrope=False,
+        mrope_dummy_seq_slot=0,
+        extra_inputs=_NO_EXTRA_INPUTS,
+        context_prompt_lookahead=None,
+    )
+    engine._inputs._pack_context_requests(host, batch)
+    host.lists.extend_requests.extend(generations)
+    engine._inputs._pack_extend_requests(
+        host,
+        frozenset(),
+        None,
+        spec_config.tokens_per_gen_step,
+        spec_config,
+        enable_spec_decode=True,
+    )
+    total_rows = len(host.lists.input_ids)
+    gather_ids = torch.tensor(host.lists.gather_ids, dtype=torch.long)
+
+    recorded_edits: dict[int, list[torch.Tensor]] = {}
+    budget_processor = ThinkingBudgetLogitsProcessor(
+        thinking_token_budget=2,
+        reasoning_start_token_ids=[1],
+        reasoning_end_token_ids=[2],
+    )
+    budget_rows: list[torch.Tensor] = []
+
+    def budget_wrapper(
+        request_id: int,
+        logits: torch.Tensor,
+        token_ids: list[list[int]],
+        stream_ptr: int | None,
+        client_id: int | None,
+    ) -> None:
+        assert request_id == gen_with_drafts.py_request_id
+        budget_rows.append(logits.clone())
+        budget_processor(request_id, logits, token_ids, stream_ptr, client_id)
+
+    def make_marker(
+        expected_id: int, fill_value: float
+    ) -> Callable[[int, torch.Tensor, list[list[int]], int | None, int | None], None]:
+        def edit_logits(
+            request_id: int,
+            logits: torch.Tensor,
+            token_ids: list[list[int]],
+            stream_ptr: int | None,
+            client_id: int | None,
+        ) -> None:
+            assert request_id == expected_id
+            recorded_edits.setdefault(request_id, []).append(logits.clone())
+            logits.fill_(fill_value)
+
+        return edit_logits
+
+    if with_processor:
+        scoring_ctx.py_logits_post_processors = [make_marker(scoring_ctx.py_request_id, -1.0)]
+        gen_with_drafts.py_logits_post_processors = [budget_wrapper]
+        gen_plain.py_logits_post_processors = [make_marker(gen_plain.py_request_id, -3.0)]
+
+    full_logits = torch.arange(total_rows * 5, dtype=torch.float32).reshape(total_rows, 5)
+    spec_metadata = SpecMetadata(
+        max_num_requests=8,
+        max_draft_len=2,
+        max_total_draft_tokens=2,
+        spec_dec_mode=spec_config.spec_dec_mode,
+        gather_ids=gather_ids,
+    )
+    engine._metadata.spec_metadata = spec_metadata
+    engine._metadata.setup_speculative = Mock(return_value=spec_metadata)
+    engine._inputs.prepare_inputs.return_value = PreparedInputs(
+        {
+            "input_ids": torch.tensor(host.lists.input_ids, dtype=torch.int32),
+            "spec_metadata": spec_metadata,
+        }
+    )
+
+    def model_forward(
+        *, is_dummy: bool, return_context_logits: bool, **kwargs: object
+    ) -> dict[str, torch.Tensor]:
+        assert return_context_logits is True
+        return {"logits": full_logits.clone()}
+
+    engine._model_forward = model_forward
+
+    with (
+        patch("tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs.torch.cuda.Event"),
+        patch("tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner.update_spec_metadata"),
+    ):
+        outputs = engine.forward(
+            ScheduledInputs(
+                batch=batch,
+                gather_context_logits=True,
+                enable_spec_decode=True,
+                runtime_draft_len=2,
+            ),
+            resource_manager=resources,
+        )
+
+    assert outputs.get("context_logits_handled") is True
+    assert FULL_CONTEXT_LOGITS_KEY in outputs
+
+    scoring_idx = contexts.index(scoring_ctx)
+    scoring_begin = sum(req.context_chunk_size for req in contexts[:scoring_idx])
+    scoring_end = scoring_begin + scoring_ctx.context_chunk_size
+    gen_plain_idx = len(contexts) + 1 + len(gen_with_drafts.py_draft_tokens)
+
+    expected_sampling = full_logits[gather_ids].clone()
+    if with_processor:
+        assert len(recorded_edits[scoring_ctx.py_request_id]) == 1
+        torch.testing.assert_close(
+            recorded_edits[scoring_ctx.py_request_id][0],
+            full_logits[scoring_end - 1].view(1, 1, -1),
+        )
+        expected_sampling[scoring_idx].fill_(-1.0)
+
+        # Stateful processor runs once on the base sampling row, never on tentative drafts.
+        assert len(budget_rows) == 1
+        torch.testing.assert_close(
+            budget_rows[0],
+            full_logits[int(gather_ids[len(contexts)])].view(1, 1, -1),
+        )
+
+        assert len(recorded_edits[gen_plain.py_request_id]) == 1
+        torch.testing.assert_close(
+            recorded_edits[gen_plain.py_request_id][0],
+            full_logits[int(gather_ids[gen_plain_idx])].view(1, 1, -1),
+        )
+        expected_sampling[gen_plain_idx].fill_(-3.0)
+
+    torch.testing.assert_close(outputs["logits"], expected_sampling)
+
+    prefix_sum, selected_logits = _sample_and_select_logits(batch, outputs)
+    assert prefix_sum == list(range(len(contexts) + 1))
+    torch.testing.assert_close(selected_logits, expected_sampling)
+
+    assert scoring_ctx.py_result.context_logits is not None
+    torch.testing.assert_close(
+        scoring_ctx.py_result.context_logits, full_logits[scoring_begin:scoring_end]
+    )
+    (diff_logits,) = scoring_ctx.py_result.get_diff().context_logits_list
+    assert diff_logits.data_ptr() == scoring_ctx.py_result.context_logits.data_ptr()
+    for req in contexts:
+        if req is not scoring_ctx:
+            assert req.py_result.context_logits is None
+
+    assert gen_with_drafts.py_result.generation_logits is None
+    assert gen_plain.py_result.generation_logits is not None
+    torch.testing.assert_close(
+        gen_plain.py_result.generation_logits,
+        expected_sampling[gen_plain_idx : gen_plain_idx + 1].unsqueeze(1),
+    )
+
+    if with_processor:
+        # Target token sampled from the base row differs from the first draft
+        # proposal, so both drafts are rejected; advancing with that token
+        # reaches budget=2 and must still force the closing token id (2).
+        sampled_token = int(outputs["logits"][len(contexts)].argmax().item())
+        assert sampled_token != gen_with_drafts.py_draft_tokens[0]
+        gen_with_drafts.add_new_token(sampled_token, 0)
+        next_batch = ScheduledRequests()
+        next_batch.generation_requests = [gen_with_drafts]
+        next_logits = torch.zeros((3, 5), dtype=torch.float32)
+        DecoderRunner._execute_logit_post_processors(engine, next_batch, {"logits": next_logits})
+        assert int(next_logits[0].argmax().item()) == 2
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("returns_full_context_logits", [False, True])
+def test_spec_decode_disabled_step_aligns_context_logits_rows(
+    returns_full_context_logits: bool,
+) -> None:
+    """When a speculative engine runs a step with enable_spec_decode=False, context and generation rows stay aligned."""
+    from tensorrt_llm._torch.pyexecutor.context_logits_plan import FULL_CONTEXT_LOGITS_KEY
+
+    engine, resources, contexts, scoring_ctx, generations = _make_ngram_runner_and_requests(
+        include_non_requesting=not returns_full_context_logits,
+        gen_specs=[([4, 0], [])],
+    )
+    if returns_full_context_logits:
+        engine._model.returns_full_context_logits = True
+    (gen_plain,) = generations
+
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = contexts
+    batch.generation_requests = generations
+
+    total_rows = sum(req.context_chunk_size for req in contexts) + len(generations)
+    full_logits = torch.arange(total_rows * 5, dtype=torch.float32).reshape(total_rows, 5)
+    engine._inputs.prepare_inputs.return_value = PreparedInputs(
+        {"input_ids": torch.arange(total_rows)}
+    )
+    engine._model_forward = lambda *, is_dummy, return_context_logits, **kwargs: {
+        "logits": full_logits.clone()
+    }
+
+    with patch("tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs.torch.cuda.Event"):
+        outputs = engine.forward(
+            ScheduledInputs(
+                batch=batch,
+                gather_context_logits=True,
+                enable_spec_decode=False,
+                runtime_draft_len=0,
+            ),
+            resource_manager=resources,
+        )
+
+    assert outputs.get("context_logits_handled") is True
+    ctx_ends: list[int] = []
+    offset = 0
+    for req in contexts:
+        offset += req.context_chunk_size
+        ctx_ends.append(offset - 1)
+    expected_rows = ctx_ends + list(range(offset, total_rows))
+    torch.testing.assert_close(outputs["logits"], full_logits[expected_rows])
+    if returns_full_context_logits:
+        assert FULL_CONTEXT_LOGITS_KEY not in outputs
+    else:
+        assert FULL_CONTEXT_LOGITS_KEY in outputs
+
+    prefix_sum, selected_logits = _sample_and_select_logits(batch, outputs)
+    assert prefix_sum == list(range(len(contexts) + 1))
+    torch.testing.assert_close(selected_logits, full_logits[expected_rows])
+
+    for req in contexts:
+        if req is not scoring_ctx:
+            assert req.py_result.context_logits is None
+    assert scoring_ctx.py_result.context_logits is not None
+    scoring_idx = contexts.index(scoring_ctx)
+    scoring_begin = sum(req.context_chunk_size for req in contexts[:scoring_idx])
+    scoring_slice = slice(scoring_begin, scoring_begin + scoring_ctx.context_chunk_size)
+    torch.testing.assert_close(scoring_ctx.py_result.context_logits, full_logits[scoring_slice])
+    (diff_logits,) = scoring_ctx.py_result.get_diff().context_logits_list
+    assert diff_logits.data_ptr() == scoring_ctx.py_result.context_logits.data_ptr()
+    assert gen_plain.py_result.generation_logits is not None
+    gen_row = total_rows - 1
+    torch.testing.assert_close(
+        gen_plain.py_result.generation_logits, full_logits[gen_row : gen_row + 1].unsqueeze(1)
+    )
