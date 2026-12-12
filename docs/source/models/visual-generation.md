@@ -53,8 +53,10 @@ TensorRT-LLM **VisualGen** provides a unified inference stack for diffusion mode
 | `nvidia/Cosmos3-Edge-FP8` | Text-to-Image, Text-to-Video, Image-to-Video (static ModelOpt FP8, W8A8/W8A16 step policy) |
 | `hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v` | Text-to-Video |
 | `hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-720p_t2v` | Text-to-Video |
-| `MiniMaxAI/MiniMax-H3` | Text-to-Video, First/Last-Frame-to-Video, Reference-to-Video (all with Audio) |
+| `MiniMaxAI/MiniMax-H3`\* | Text-to-Video, First/Last-Frame-to-Video, Reference-to-Video (all with Audio) |
 | `zai-org/GLM-Image` | Text-to-Image |
+
+\* The published [MiniMax-H3 checkpoint license](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) restricts use by territory. Obtain legal approval before downloading or running the weights.
 
 
 Models are auto-detected from the checkpoint directory. Diffusers-format models are detected via `model_index.json` (or `modular_model_index.json` for modular pipelines); LTX-2 monolithic safetensors checkpoints are detected via embedded metadata. The `AutoPipeline` registry selects the appropriate pipeline class automatically.
@@ -73,8 +75,8 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 | **FastWan 2.2** | Yes | Yes | No | No | No | No | No | No | No | Yes | Yes | Yes | No | No | No | No | No |
 | **LTX-2** | Yes | Yes | Yes | Yes | No | No | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No | No | Yes |
 | **LTX-2.3** | Yes | Yes | No | No | No | No | No | Yes | Yes | Yes | Yes | Yes | No | No | No | No | No |
-| **MiniMax-H3** | Yes | Yes | No | No | No | Yes | No | Yes | Yes | No | Yes | Yes | No | No | Yes | Yes | No |
-| **FastH3** | Yes | Yes | No | No | No | No | No | No | No | No | Yes | Yes | No | No | No | No | No |
+| **MiniMax-H3**† | Yes | Yes | No | No | No | Yes | No | Yes | Yes | No | Yes | Yes | No | No | Yes | Yes | No |
+| **FastH3**‡ | Yes | Yes | No | No | No | No | No | No | No | No | Yes | Yes | No | No | No | No | No |
 | **Qwen-Image** | Yes | Yes | Yes | Yes | No | No | Yes | Yes | No | Yes | Yes | Yes | Yes | Yes | No | No | No |
 | **Qwen-Image-Layered** | Yes | No | No | Yes | No | No | No | No | No | Yes | Yes | Yes | No | No | No | No | No |
 | **Qwen-Image-Edit-2511** | Yes | Yes | No | No | No | No | Yes | Yes | No | Yes | Yes | Yes | No | No | No | No | No |
@@ -87,6 +89,10 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 \*\* SeaCache on Cosmos3: single-GPU base (non-distilled) checkpoints, multi-frame video generation without audio, action or transfer controls; see [SeaCache](#seacache).
 
 \*\*\* With CUDA graphs on, Cache-DiT caches blocks only on FLUX.1 and FLUX.2, which capture each block as its own graph. Other models capture the whole transformer forward, so Cache-DiT caches nothing; disable `cuda_graph_config.enable` to use Cache-DiT with them. See [VisualGen CUDA Graphs](../features/visualgen-cuda-graph.md).
+
+† MiniMax-H3 Ulysses supports `VANILLA`, `FA4`, unquantized `FLASHINFER`, `TRTLLM` without a quantized recipe or `skip_softmax`, and `CUTEDSL` with DeCo-Attention (`algorithm: deco_attention`); other recipes fail at load. On `TRTLLM` sparse routes, a per-tensor FP8 recipe runs routed calls unquantized; use a block-scaled Sage recipe to quantize Q/K/V. `TRTLLM` attention on MiniMax-H3 is restricted to SM100 and SM103.
+
+‡ FastH3 runs text-to-video only on one GPU with VSA (`TRTLLM` by default, or `CUTEDSL` on Blackwell up to 4096 tiles) using the checkpoint's `fastvideo_inference.json` schedule.
 
 SOL-Attn is a runtime sparse-attention feature of the `TRTLLM` and `CUTEDSL` backends (bfloat16 self-attention with `head_dim=128` on SM100/SM103); it needs no dedicated checkpoint. Video Sparse Attention (VSA) requires a VSA-fine-tuned checkpoint and is therefore listed as its own model, `Wan 2.1 VSA`. See [VisualGen Sparse Attention](../features/visualgen-sparse-attention.md) for both.
 
@@ -176,52 +182,6 @@ FLUX.2, FLUX 3 and Qwen-Image-Edit accept a list of reference images on `image_r
 
 The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/serve/`](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/visual_gen/serve) for request examples.
 
-## MiniMax-H3 Notes
-
-Base H3 and FastH3 use V1 by default during rollout. Set `TLLM_VISUALGEN_MODELING2_H3=1` before starting VisualGen to use V2.
-
-MiniMax-H3 parallel VAE uses independent spatial tiles via
-`parallel_config.parallel_vae_size`, with size from 1 through the world size (`tp_size * ulysses_size`).
-Tile geometry and blending follow the loaded Diffusers VAE.
-
-Tensor parallelism shards the DiT attention and gated MLP weights via
-`parallel_config.tp_size`. The text encoder, AdaLN modulation, and media
-input/output projections remain replicated. TP can be combined with Ulysses;
-Ulysses supports VANILLA, FA4, TRTLLM, FLASHINFER, and CUTEDSL with DeCo-Attention (`algorithm: deco_attention`). CFG, ring, and Attention2D parallelism
-are not supported. See the
-[2-GPU TP config](../../../examples/visual_gen/configs/minimax-h3-bf16-tp2.yaml).
-
-- Text-to-video (T2VA), first/last-frame-to-video (FL2VA), and reference-to-video
-  with audio (Ref2VA) are supported on one GPU. Enable Ref2VA with
-  `pipeline_config: {workflow: ref2va}`; it requires `transformer_ref/` weights.
-  Pass image, video, and audio inputs through the existing reference slots with
-  role `reference`. Audio requires an image or video reference. See the
-  [Ref2VA example](../../../examples/visual_gen/README.md#minimax-h3-reference-to-video-and-audio)
-  for input limits, ordering, and media dependencies.
-- MiniMax-H3 currently restricts TRTLLM attention to SM100 or SM103. This is a
-  model-specific restriction, not a general VisualGen backend requirement.
-- DeCo-Attention (`algorithm: deco_attention`) runs on the V1 pipeline only during the
-  rollout; V2 rejects it when the attention is built.
-- For H3 TRTLLM attention with sparse routes, choose a block-scaled Sage recipe to quantize Q/K/V. The block-sparse runner uses the input dtype on routed calls with a per-tensor FP8 recipe. See [VisualGen quantized attention](../features/visualgen-quantized-attention.md).
-- The published [MiniMax-H3 checkpoint license](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE)
-  restricts use by territory. Obtain legal approval before downloading or running the weights.
-
-- FastH3 uses the MiniMax-H3 transformer architecture with a
-  distilled 8-step V2 checkpoint. Model-specific VSA is the supported inference path
-  for this checkpoint and is selected by default with the TRTLLM backend and the
-  checkpoint's sparsity (80% for V2). Explicit incompatible backends
-  or sparse attention algorithms are rejected. Dense attention omits the trained
-  compression gate and is not equivalent to this checkpoint's VSA inference.
-  The example reads nine sigma-grid points (eight transformer forwards) from
-  `fastvideo_inference.json` and uses its trained DMD ladder with video/audio
-  scheduler shifts of 10/3. Changing only the step count is not equivalent.
-  For single-GPU text-to-video with audio, see
-  `fasth3-bf16-trtllm-vsa-1gpu.yaml`. To use CUTEDSL instead, set
-  `attention_config.backend: CUTEDSL` in that config.
-  Both backends preserve the trained compression gate and dense text/audio routes.
-  CUTEDSL VSA requires supported Blackwell hardware and at most 4096 tiles;
-  unsupported shapes fail explicitly rather than silently running dense attention.
-
 ## FLUX 3 Notes
 
 - FLUX 3 encodes the prompt as given, without prompt upsampling. Write full scene captions, or
@@ -230,6 +190,13 @@ are not supported. See the
   Loading by Hugging Face ID downloads both variants. To download one, fetch
   `modular_model_index.json`, `transformer/config.json`, `text_encoder/*`, `vae/*` and
   `variants/<variant>/*`, then pass the local directory.
+- `nvfp4` and `fp8r` checkpoints, and load-time `FP8_PER_CHANNEL_PER_TOKEN`, run fused GEMM
+  kernels on SM100/SM103/SM107 (these need `TRTLLM_ENABLE_PDL=1`, the default) and, for `nvfp4`,
+  on SM120/SM121 at `tp_size` 1. `TRTLLM_DISABLE_FLUX3_FUSED_KERNELS=1` turns them and the
+  fused AdaLN off.
+- `TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE=1` autotunes the fused `fp8r` GEMMs during warmup and caches the
+  tactics in `TRTLLM_FLUX3_PRIMS_TS_CACHE_DIR` (default `~/.cache/tensorrt_llm/flux3_prims_ts`),
+  which every rank must be able to read.
 - SOL-Attn is recommended with `tau: 1.0` and `disabled_until_timestep: 0.96`. It requires
   `parallel_config.ulysses_size: 1`.
 - For VC-Attention, set `algorithm: vc_attention` with `repair_budget: 0.005` to run faster
@@ -600,7 +567,7 @@ for tiny Wan/FLUX checkpoints, and checkpoint-backed H3 restoration of video,
 audio, and parameter addresses. Full-model sleep coverage is FP8 text-to-video/audio
 with pinned backing; keyframe-conditioned, Ref2VA, and non-FP8 sleep configurations remain
 unvalidated. The checkpoint-backed regression is
-`tests/integration/defs/visual_gen/test_minimax_h3_sleep.py`.
+`tests/integration/defs/visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_minimax_h3_sleep.py`.
 
 ## Developer Guide
 

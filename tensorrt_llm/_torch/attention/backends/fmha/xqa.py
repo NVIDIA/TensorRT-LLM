@@ -23,11 +23,13 @@ from tensorrt_llm.bindings.internal import thop
 
 from .native import NativeFmha
 from .phased import FmhaParams
+from .registry import fmha_lib
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 
 
+@fmha_lib("xqa")
 class XqaFmha(NativeFmha):
     """XQA generation kernels; the op runs an MHA call on MMHA when XQA has no perf gain or declines it."""
 

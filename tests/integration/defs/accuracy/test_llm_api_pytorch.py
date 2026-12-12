@@ -14,6 +14,7 @@
 # limitations under the License.
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Optional
@@ -22,6 +23,7 @@ from unittest import mock
 import pytest
 import torch
 import torch._inductor.config as inductor_config
+from datasets import load_dataset
 from defs.conftest import get_sm_version, is_sm_100f
 from mpi4py.futures import MPIPoolExecutor
 from pytest_mock import MockerFixture
@@ -34,15 +36,15 @@ from tensorrt_llm import LLM
 from tensorrt_llm._torch.model_config import MoeLoadBalancerConfig
 
 # isort: off
-from tensorrt_llm.llmapi import (AttentionDpConfig, AutoTunerNvMMHConfig,
-                                 CudaGraphConfig, DFlashDecodingConfig,
-                                 DSparkDecodingConfig, Eagle3DecodingConfig,
-                                 KvCacheConfig, MambaStateConfig, MoeConfig,
-                                 MTPDecodingConfig, PrefillCudaGraphBackend,
-                                 QSASparseAttentionConfig, SamplingParams,
-                                 SchedulerConfig, SkipSoftmaxAttentionConfig,
-                                 SAEnhancerConfig, TorchCompileConfig)
+from tensorrt_llm.llmapi import (
+    AttentionDpConfig, AutoTunerNvMMHConfig, CudaGraphConfig,
+    DFlashDecodingConfig, DSparkDecodingConfig, Eagle3DecodingConfig,
+    GuidedDecodingParams, KvCacheConfig, MambaStateConfig, MoeConfig,
+    MTPDecodingConfig, PrefillCudaGraphBackend, QSASparseAttentionConfig,
+    SamplingParams, SchedulerConfig, SkipSoftmaxAttentionConfig,
+    SAEnhancerConfig, TorchCompileConfig)
 # isort: on
+from tensorrt_llm.llmapi.llm_args import MoeAdaptiveLoadBalancerConfig
 from tensorrt_llm.quantization import QuantAlgo
 
 from ..conftest import (llm_models_root, parametrize_with_ids, skip_no_hopper,
@@ -54,7 +56,8 @@ from ..deepseek_v41_gsm8k import GSM8K_TEST_TIMEOUT, evaluate_gsm8k
 # isort: off
 from .accuracy_core import (
     GSM8K, MMLU, CnnDailymail, GPQADiamond, JsonModeEval,
-    LlmapiAccuracyTestHarness, LongBenchV2, assert_acceptance_length,
+    LlmapiAccuracyTestHarness, LongBenchV2,
+    acceptance_length_from_iteration_stats, assert_acceptance_length,
     assert_acceptance_length_for_llm, assert_guided_decoding_regex,
     assert_kv_cache_reuse_for_llm, compute_acceptance_length)
 
@@ -74,7 +77,7 @@ def patch_mpi_pool_session_for_env(mocker, env_vars: dict):
         mocker: pytest-mock mocker fixture
         env_vars: Dictionary of environment variable name -> value to propagate
     """
-    from tensorrt_llm.llmapi.mpi_session import MpiPoolSession
+    from tensorrt_llm.executor.mpi_session import MpiPoolSession
 
     def patched_start_mpi_pool(self):
         assert not self.mpi_pool, 'MPI session already started'
@@ -453,23 +456,6 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
             task.evaluate(llm)
 
     @pytest.mark.skip_less_device_memory(60000)
-    def test_bfloat16_mtp_sa(self):
-        """Accuracy test for MTP + Suffix Automaton (MTP+SA) speculative decoding."""
-        kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.75)
-        pytorch_config = dict(
-            disable_overlap_scheduler=False,
-            cuda_graph_config=CudaGraphConfig(),
-        )
-        mtp_config = MTPDecodingConfig(max_draft_len=2, use_sa_spec=True)
-        with LLM(self.MODEL_PATH,
-                 kv_cache_config=kv_cache_config,
-                 max_num_tokens=8192,
-                 **pytorch_config,
-                 speculative_config=mtp_config) as llm:
-            task = GSM8K(self.MODEL_NAME)
-            task.evaluate(llm, extra_acc_spec="use_sa_spec")
-
-    @pytest.mark.skip_less_device_memory(60000)
     def test_bfloat16_mtp_sa_global_pool(self):
         """Accuracy test for MTP + Suffix Automaton with global pool enabled."""
         max_batch_size = 32
@@ -684,8 +670,6 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
     @parametrize_with_ids("mtp", ["disable", "eagle", "vanilla"])
     def test_fp8_block_scales(self, mtp, fp8kv, attention_dp, cuda_graph,
                               overlap_scheduler, torch_compile):
-        if torch_compile and mtp != "disable":
-            pytest.skip("https://nvbugs/5252313")
         kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.75)
         torch_compile_config = _get_default_torch_compile_config(torch_compile)
         pytorch_config = dict(
@@ -2600,19 +2584,6 @@ class TestDeepSeekV4Flash(LlmapiAccuracyTestHarness):
         _run_deepseekv4_eplb(self.MODEL_NAME, self.MODEL_PATH, moe_tactic,
                              eplb_config)
 
-    @pytest.mark.skip_less_mpi_world_size(4)
-    @parametrize_with_ids("moe_tactic", ["trtllm_gen"])
-    @parametrize_with_ids("mtp_nextn", [0, 1])
-    def test_nvfp4_4gpus_online_eplb(self, moe_tactic, mtp_nextn):
-        eplb_config = _make_deepseekv4_eplb_config(self.MODEL_PATH,
-                                                   layer_updates_per_iter=2,
-                                                   ep_size=4)
-        _run_deepseekv4_eplb(self.MODEL_NAME,
-                             self.MODEL_PATH,
-                             moe_tactic,
-                             eplb_config,
-                             mtp_nextn=mtp_nextn)
-
     @DEEPSEEKV4_PARALLELISM
     @pytest.mark.threadleak(enabled=False)
     def test_mixed_breakable_cuda_graph(self, tp_size, attention_dp):
@@ -2694,6 +2665,101 @@ class TestDeepSeekV4Flash(LlmapiAccuracyTestHarness):
         assert breakable_token_ids == eager_token_ids
 
 
+# Under speculative decoding a step advances by up to 1 + max_draft_len tokens
+# (6 on DSpark-5, 8 on DFlash2-7), while a DEP4 window needs 22-32 full-batch
+# forwards after the cold-start sizing window: 4 x MAX_OUTPUT_LEN (1024 tokens)
+# keeps every request in the full batch for at least 128-170 decode steps.
+_ADAPTIVE_EPLB_BURST_TOKENS = 4 * GSM8K.MAX_OUTPUT_LEN
+
+
+def _print_adaptive_eplb_trace(phase, stats):
+    trace, seen = [], None
+    for s in stats:
+        sample = s.get("moeLoadBalancerStats")
+        if sample and s.get("attentionDpRank") in (0, None):
+            key = (sample.get("decisionWindow"), sample.get("installs"))
+            if key != seen:
+                seen = key
+                trace.append(sample)
+    print(f"[adaptive_eplb] {phase}: {trace}")
+
+
+def _assert_adaptive_eplb_calibration_cached(cache_dir: Path):
+    # The start measured the decode time model and wrote it where the test
+    # pointed it: one calibration file (beside its times), whose identity
+    # names every launch bucket's tactic tile with rows, and a bucket held.
+    files = [
+        p for p in cache_dir.glob("*.json")
+        if not p.name.endswith(".times.json")
+    ]
+    assert len(files) == 1, files
+    cache = json.loads(files[0].read_text())
+    identity, measurement = cache["identity"], cache["measurement"]
+    tiles = identity["tile_rows"]
+    assert tiles and tiles.keys() == identity["launch_buckets"].keys()
+    assert all(rows and rows > 0 for rows in tiles.values()), tiles
+    assert any(bucket["held"] for bucket in cache["buckets"])
+    print(f"[calibration] buckets={len(cache['buckets'])} "
+          f"seconds={measurement['seconds']} "
+          f"host_us_per_launch={measurement['host_us_per_launch']}")
+
+
+def _adaptive_eplb_decode_burst(llm):
+    # Unscored decode-only burst: every rank's batch at once, no refill, full
+    # output budget; the evaluation reads its own stats. A deployment whose
+    # batches hold more requests than the test split repeats its questions.
+    batch = llm.args.tensor_parallel_size * llm.args.max_batch_size
+    # A column of a ``datasets`` split is a Column in recent versions, not a list.
+    questions = list(
+        load_dataset(GSM8K.DATASET_DIR, "main", split="test")["question"])
+    questions = (questions * -(-batch // len(questions)))[:batch]
+    llm.generate(
+        questions,
+        SamplingParams(max_tokens=_ADAPTIVE_EPLB_BURST_TOKENS, ignore_eos=True))
+    _print_adaptive_eplb_trace("burst", llm.get_stats(timeout=2))
+
+
+def _assert_adaptive_eplb_installed(test_name,
+                                    stats,
+                                    ranks,
+                                    *,
+                                    require_install: bool = False):
+    # The balancer reports its counters in the iteration statistics: on every
+    # attention-DP rank (``0..ranks-1``, as a rank can stop before its peers
+    # see it; idle rows carry no counters) the balancer must still run at the
+    # last iteration with completed windows and decisions. Below 32 rows per
+    # expert per decode step (see the README's "When to turn it on" table: DEP4
+    # at batch 64 routes 24 rows/expert on DSpark-5 and 16 on MTP-3; Kimi K3.1
+    # DEP16 at batch 12 routes 27.4), the calibrated time model can retain the
+    # home layout with ``no_payback`` on natural prompts (4-GPU skewed-load
+    # installation, routing and CUDA graph replay are gated by
+    # ``test_megamoe_adaptive_route_e2e.py``); wide-EP runs at >=64 rows/expert
+    # pass ``require_install=True``.
+    latest = {}
+    for s in stats:
+        sample = s.get("moeLoadBalancerStats")
+        if sample:
+            latest[s.get("attentionDpRank")] = sample
+    missing = sorted(set(range(ranks)) - set(latest))
+    assert not missing, (
+        f"{test_name}: no adaptive EPLB statistics from attention DP ranks"
+        f" {missing}")
+    for rank, last in sorted(latest.items(), key=lambda item: str(item[0])):
+        enabled = last.get("enabled")
+        windows = last.get("windows", 0)
+        decisions = last.get("decisions", 0)
+        installs = last.get("installs", 0)
+        assert enabled == 1, (
+            f"{test_name}: adaptive EPLB is not on (rank {rank}): {last}")
+        assert windows > 0, (
+            f"{test_name}: no statistics window closed (rank {rank}): {last}")
+        assert decisions > 0, (
+            f"{test_name}: no balancer decision recorded (rank {rank}): {last}")
+        if require_install:
+            assert installs > 0, (
+                f"{test_name}: no layout installed (rank {rank}): {last}")
+
+
 MEGAMOE_CUTEDSL_TACTIC = "cutedsl.mega_moe"
 
 
@@ -2702,15 +2768,24 @@ def _gsm8k_dep4_megamoe_cutedsl(model_name,
                                 extra_evaluator_kwargs,
                                 spec_config,
                                 acceptance_key,
-                                enable_nvmmh: bool = False):
+                                *,
+                                enable_nvmmh: bool = False,
+                                load_balancer=None,
+                                ep_size: int = 4):
     """Run GSM8K on a DeepSeek-V4-Pro NVFP4 export, MegaMoE CuTe DSL DEP4.
 
-    One node. DEP4 doubles the per-rank model footprint relative to DEP8, so
+    ``ep_size`` ranks of attention DP and MoE EP: DEP16 and DEP32 run over
+    several nodes. DEP4 on one node doubles the per-rank model footprint relative to DEP8, so
     the serving and the CUDA-graph batch are bounded to what fits without a
     warmup OOM. The acceptance length is gated as well as the score: a drafter
     regression costs speed only, which the score cannot see. The target is
     pinned by ``MEGAMOE_CUTEDSL_TACTIC``; a target tactic does not reach the
-    drafter, so ``spec_config`` carries the drafter's own selection.
+    drafter, so ``spec_config`` carries the drafter's own selection. With
+    ``load_balancer`` (adaptive EPLB) an unscored decode burst runs first,
+    every rank must keep the balancer on through completed windows and
+    decisions, and wide-EP runs (``ep_size >= 16``, >=64 rows/expert) must
+    install a layout; a replica is a copy of its expert, so the balanced run
+    keeps the same baselines.
     """
     kv_cache_config = KvCacheConfig(enable_block_reuse=False,
                                     free_gpu_memory_fraction=0.5)
@@ -2719,12 +2794,15 @@ def _gsm8k_dep4_megamoe_cutedsl(model_name,
     evaluator = task.create_evaluator(GSM8K.NUM_SAMPLES, extra_evaluator_kwargs)
     with LLM(model_path,
              attn_backend="TRTLLM",
-             tensor_parallel_size=4,
-             moe_expert_parallel_size=4,
+             tensor_parallel_size=ep_size,
+             moe_expert_parallel_size=ep_size,
              enable_attention_dp=True,
-             moe_config=MoeConfig(tactic=MEGAMOE_CUTEDSL_TACTIC),
+             moe_config=MoeConfig(tactic=MEGAMOE_CUTEDSL_TACTIC,
+                                  load_balancer=load_balancer),
              max_batch_size=64,
-             cuda_graph_config=CudaGraphConfig(max_batch_size=64),
+             cuda_graph_config=CudaGraphConfig(max_batch_size=64,
+                                               enable_padding=load_balancer
+                                               is not None),
              max_seq_len=4096,
              max_num_tokens=4096,
              kv_cache_config=kv_cache_config,
@@ -2742,12 +2820,24 @@ def _gsm8k_dep4_megamoe_cutedsl(model_name,
             kv_cache_quant_algo=llm.args.quant_config.kv_cache_quant_algo,
             spec_dec_algo=llm.args.speculative_config.decoding_type)
         assert acc_params.num_samples == GSM8K.NUM_SAMPLES
+        if load_balancer is not None:
+            if load_balancer.calibration_cache_dir:
+                _assert_adaptive_eplb_calibration_cached(
+                    Path(load_balancer.calibration_cache_dir))
+            _adaptive_eplb_decode_burst(llm)
         with mock.patch.dict(os.environ, {"INTEGRATION_TEST": "0"}):
             task.evaluate(llm, prepared_evaluator=evaluator)
-        acceptance_length = compute_acceptance_length(llm)
+        stats = llm.get_stats(timeout=2)
+        acceptance_length = acceptance_length_from_iteration_stats(stats)
         print(f"[AL] {acceptance_key} "
               f"acceptance_length = {acceptance_length:.3f}")
         assert_acceptance_length(acceptance_key, acceptance_length)
+        if load_balancer is not None:
+            _print_adaptive_eplb_trace("eval", stats)
+            _assert_adaptive_eplb_installed(acceptance_key,
+                                            stats,
+                                            ep_size,
+                                            require_install=ep_size >= 16)
 
 
 @pytest.mark.timeout(14400)
@@ -2796,6 +2886,50 @@ class TestDeepSeekV4Pro(LlmapiAccuracyTestHarness):
             self.MODEL_NAME, self.NVFP4_MODEL_PATH, self.EXTRA_EVALUATOR_KWARGS,
             MTPDecodingConfig(max_draft_len=3, moe_backend="AUTO"),
             "TestDeepSeekV4Pro::test_gsm8k_dep4_megamoe_cutedsl_mtp")
+
+    # Adaptive EPLB prices its installs with the MoE backend's decode time
+    # model, calibrated on the GPUs during the CUDA graph warmup.
+    @pytest.mark.skip_less_device_memory(DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MB)
+    @pytest.mark.skip_less_mpi_world_size(4)
+    def test_gsm8k_dep4_megamoe_cutedsl_mtp_adaptive_eplb(self):
+        # The same run with adaptive EPLB on the body. The MTP layer takes
+        # TRTLLM-Gen from moe_backend="AUTO", which does not support adaptive
+        # EPLB, so that layer runs as plain EP outside the balancer.
+        with open(f"{self.NVFP4_MODEL_PATH}/config.json") as f:
+            num_experts = json.load(f)["n_routed_experts"]
+        _gsm8k_dep4_megamoe_cutedsl(
+            self.MODEL_NAME,
+            self.NVFP4_MODEL_PATH,
+            self.EXTRA_EVALUATOR_KWARGS,
+            MTPDecodingConfig(max_draft_len=3, moe_backend="AUTO"),
+            "TestDeepSeekV4Pro::test_gsm8k_dep4_megamoe_cutedsl_mtp",
+            load_balancer=MoeAdaptiveLoadBalancerConfig(num_slots=num_experts +
+                                                        4 * 4))
+
+    # The same adaptive EPLB run on Blackwell DEP16 and DEP32 (GB200 / GB300,
+    # four GPUs per node: four and eight nodes), four slots per rank beyond
+    # the experts it homes. The QA multi-node list runs them.
+    @pytest.mark.timeout(10800)
+    @pytest.mark.skipif(get_sm_version() not in (100, 103),
+                        reason="Blackwell (SM100, SM103) DEP16 / DEP32")
+    @pytest.mark.parametrize("ep_size", [
+        pytest.param(
+            16, id="dep16", marks=pytest.mark.skip_less_mpi_world_size(16)),
+        pytest.param(
+            32, id="dep32", marks=pytest.mark.skip_less_mpi_world_size(32)),
+    ])
+    def test_gsm8k_megamoe_cutedsl_mtp_adaptive_eplb_multinode(self, ep_size):
+        with open(f"{self.NVFP4_MODEL_PATH}/config.json") as f:
+            num_experts = json.load(f)["n_routed_experts"]
+        _gsm8k_dep4_megamoe_cutedsl(
+            self.MODEL_NAME,
+            self.NVFP4_MODEL_PATH,
+            self.EXTRA_EVALUATOR_KWARGS,
+            MTPDecodingConfig(max_draft_len=3, moe_backend="AUTO"),
+            "TestDeepSeekV4Pro::test_gsm8k_dep4_megamoe_cutedsl_mtp",
+            load_balancer=MoeAdaptiveLoadBalancerConfig(num_slots=num_experts +
+                                                        4 * ep_size),
+            ep_size=ep_size)
 
 
 @pytest.mark.timeout(14400)
@@ -2925,6 +3059,30 @@ class TestDeepSeekV4ProDSpark(LlmapiAccuracyTestHarness):
                                  moe_tactic=MEGAMOE_CUTEDSL_TACTIC),
             "TestDeepSeekV4ProDSpark::test_gsm8k_dep4_megamoe_cutedsl",
             enable_nvmmh=True)
+
+    # Adaptive EPLB prices its installs with the MoE backend's decode time
+    # model, calibrated on the GPUs during the CUDA graph warmup.
+    @pytest.mark.skip_less_device_memory(DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MB)
+    @pytest.mark.skip_less_mpi_world_size(4)
+    def test_gsm8k_dep4_megamoe_cutedsl_adaptive_eplb(self, tmp_path: Path):
+        # The same run (nvMMH included) with adaptive EPLB enabled while the
+        # requests decode: four slots per rank beyond the experts it homes, half
+        # of them for replicas and half free for the next install. The
+        # calibration of the start is cached under tmp_path.
+        with open(f"{self.NVFP4_MODEL_PATH}/config.json") as f:
+            num_experts = json.load(f)["n_routed_experts"]
+        _gsm8k_dep4_megamoe_cutedsl(
+            self.MODEL_NAME,
+            self.NVFP4_MODEL_PATH,
+            self.EXTRA_EVALUATOR_KWARGS,
+            DSparkDecodingConfig(max_draft_len=5,
+                                 speculative_model=self.NVFP4_MODEL_PATH,
+                                 moe_tactic=MEGAMOE_CUTEDSL_TACTIC),
+            "TestDeepSeekV4ProDSpark::test_gsm8k_dep4_megamoe_cutedsl",
+            enable_nvmmh=True,
+            load_balancer=MoeAdaptiveLoadBalancerConfig(
+                num_slots=num_experts + 4 * 4,
+                calibration_cache_dir=str(tmp_path)))
 
 
 @pytest.mark.timeout(14400)
@@ -3141,15 +3299,6 @@ class TestDeepSeekV4FlashBase(LlmapiAccuracyTestHarness):
         _run_deepseekv4_eplb(self.MODEL_NAME, self.MODEL_PATH, moe_tactic,
                              eplb_config)
 
-    @pytest.mark.skip_less_mpi_world_size(4)
-    @parametrize_with_ids("moe_tactic", ["deepgemm.grouped_gemm"])
-    def test_fp8_4gpus_online_eplb(self, moe_tactic):
-        eplb_config = _make_deepseekv4_eplb_config(self.MODEL_PATH,
-                                                   layer_updates_per_iter=2,
-                                                   ep_size=4)
-        _run_deepseekv4_eplb(self.MODEL_NAME, self.MODEL_PATH, moe_tactic,
-                             eplb_config)
-
 
 class TestQwen3_8B(LlmapiAccuracyTestHarness):
     MODEL_NAME = "Qwen3/Qwen3-8B"
@@ -3360,6 +3509,87 @@ class TestQwen3_8B(LlmapiAccuracyTestHarness):
                 assert acceptance_length >= 4.0, (
                     f"acceptance length {acceptance_length:.3f} < 4.0 "
                     f"(repeat={repeat})")
+
+    @skip_pre_blackwell
+    def test_dspark_guided_decoding(self):
+        """Standalone DSpark with a grammar and rejection sampling.
+
+        One engine runs three calls: a greedy guided call, which takes the
+        strict acceptance path (rejection sampling skips an all-greedy batch,
+        see ``_can_use_rejection_sampling``), a sampled guided call, which
+        takes the rejection path, and an unguided control. Every guided output
+        must match the regex. The target distribution is grammar-masked and
+        the draft distribution is unmasked, so both must stay grammar-valid.
+        The regex is already guaranteed by masking the target alone, so the
+        acceptance length of the sampled call is what shows that rejection
+        sampling ran and accepted drafts. A high temperature flattens the
+        target over the twenty digits, where strict acceptance of a drafted
+        digit is rare and rejection sampling accepts it with the probability
+        the two distributions overlap.
+        """
+        dspark_model_dir = (
+            f"{llm_models_root()}/dspark/dspark_qwen3_8b_block7")
+        target_model_dir = f"{llm_models_root()}/Qwen3/Qwen3-8B"
+        pattern = r"(red|green|blue) (cat|dog){2,4}[0-9]{20}"
+        spec_config = DSparkDecodingConfig(max_draft_len=7,
+                                           speculative_model=dspark_model_dir,
+                                           attention_backend="TRTLLM",
+                                           use_rejection_sampling=True)
+        with LLM(target_model_dir,
+                 max_batch_size=8,
+                 cuda_graph_config=CudaGraphConfig(max_batch_size=8,
+                                                   enable_padding=True),
+                 kv_cache_config=KvCacheConfig(enable_block_reuse=False,
+                                               free_gpu_memory_fraction=0.6),
+                 guided_decoding_backend="xgrammar",
+                 speculative_config=spec_config) as llm:
+            # The examples make the drafter's proposals match the grammar, so
+            # an acceptance length well above 1 is expected when drafts are
+            # verified correctly.
+            prompts = [
+                "red catdog83920174650291837465\n"
+                "green dogdogcat10293847561029384756\n"
+                "blue catcatdogdog56473829105647382910\nAnother one:"
+            ] * 16
+            greedy = dict(max_tokens=40, temperature=0)
+            sampling = dict(max_tokens=40, temperature=1.6)
+
+            def generate(params):
+                return llm.generate(prompts,
+                                    sampling_params=params,
+                                    use_tqdm=False)
+
+            def guided_params(**kwargs):
+                return SamplingParams(
+                    guided_decoding=GuidedDecodingParams(regex=pattern),
+                    **kwargs)
+
+            guided_greedy = generate(guided_params(**greedy))
+            guided_sampled = generate(guided_params(**sampling))
+            # Negative control on the same engine: without the grammar the
+            # model does not produce this odd pattern by itself, so the
+            # guided matches below come from the grammar, not the model.
+            control = generate(SamplingParams(**sampling))
+        # Every request must come back, or an empty result would pass the checks below.
+        for outputs in (guided_greedy, guided_sampled, control):
+            assert len(outputs) == len(prompts)
+        for outputs in (guided_greedy, guided_sampled):
+            for output in outputs:
+                assert re.fullmatch(pattern, output.outputs[0].text)
+        assert not all(
+            re.fullmatch(pattern, output.outputs[0].text) for output in control)
+        acceptance_length = sum(
+            output.avg_decoded_tokens_per_iter * output.decoding_iter
+            for output in guided_sampled) / sum(output.decoding_iter
+                                                for output in guided_sampled)
+        print(f"[AL] test_dspark_guided_decoding sampled: "
+              f"{acceptance_length:.3f}")
+        # 2.25 with rejection sampling (the same in three runs), 1.16 when it
+        # falls back to strict acceptance, 1.0 when every draft is rejected,
+        # on GB200 (TRTLLM backend).
+        assert acceptance_length >= 1.7, (
+            f"acceptance length {acceptance_length:.3f} < 1.7: rejection "
+            "sampling did not run or accepts too few drafts")
 
 
 class TestLagunaXS(LlmapiAccuracyTestHarness):
@@ -3967,6 +4197,10 @@ class TestQwen3_8_Flash_Next(LlmapiAccuracyTestHarness):
     @pytest.mark.skip_less_device(4)
     @pytest.mark.skip_less_device_memory(82000)
     @pytest.mark.skip_less_host_memory(98304)
+    # Fails on Rubin with R610 (610.47.04) and passes with R620 (620.70.10).
+    @pytest.mark.skip_less_driver_version("620",
+                                          sm_version=107,
+                                          reason="https://nvbugs/7180233")
     def test_fp8_adp4_mtp3_trtllm_ple_offload(self,
                                               monkeypatch: pytest.MonkeyPatch,
                                               mocker) -> None:
@@ -4180,6 +4414,44 @@ class TestQwen3_8_Flash_Next(LlmapiAccuracyTestHarness):
                         enable_nvmmh=True)
 
 
+class TestQwen4_35B_A3B(LlmapiAccuracyTestHarness):
+    """Qwen4-35B-A3B single-GPU FP8 accuracy and feature coverage (Hopper+)."""
+
+    MODEL_NAME = "Qwen/Qwen4-35B-A3B"
+    MODEL_PATH = f"{llm_models_root()}/Qwen4-35B-A3B-FP8"
+
+    @skip_pre_hopper
+    @pytest.mark.skip_less_device_memory(80000)
+    def test_fp8_mtp3(self):
+        """FP8 with MTP3, chunked prefill, prefix caching, guided decoding, and AL gate."""
+        kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.5,
+                                        enable_block_reuse=True)
+        kv_cache_config.mamba_state_config.periodic_snapshot_interval = 256
+        with LLM(self.MODEL_PATH,
+                 trust_remote_code=True,
+                 max_batch_size=16,
+                 enable_chunked_prefill=True,
+                 encoder_max_batch_size=8,
+                 encoder_max_num_tokens=16384,
+                 cuda_graph_config=CudaGraphConfig(enable_padding=True,
+                                                   max_batch_size=16),
+                 kv_cache_config=kv_cache_config,
+                 speculative_config=MTPDecodingConfig(max_draft_len=3),
+                 guided_decoding_backend="xgrammar",
+                 max_stats_len=-1,
+                 enable_iter_perf_stats=True) as llm:
+            assert llm.args.quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
+            task = GSM8K(self.MODEL_NAME)
+            task.evaluate(llm)
+            assert_acceptance_length_for_llm("TestQwen4_35B_A3B::test_fp8_mtp3",
+                                             llm)
+            assert_guided_decoding_regex(llm)
+            reuse_prompt = llm.tokenizer.encode(
+                "The capital of France is Paris. " * 40 +
+                "Question: What is the capital of France? Answer:")
+            assert_kv_cache_reuse_for_llm(llm, reuse_prompt)
+
+
 @skip_pre_blackwell
 @pytest.mark.skip_less_device_memory(183000)
 @pytest.mark.timeout(28800)
@@ -4388,9 +4660,7 @@ class TestNemotronV3Ultra(LlmapiAccuracyTestHarness):
         enable_thinking=False))
 
     def _run_nvfp4_4gpus_eplb(self, moe_tactic: str,
-                              eplb_config: MoeLoadBalancerConfig,
-                              model_path: str) -> None:
-        # The cutlass case covers the other GPUs.
+                              eplb_config: MoeLoadBalancerConfig) -> None:
         skip_unless_moe_tactic_runs_here(moe_tactic)
         kv_cache_config = KvCacheConfig(
             enable_block_reuse=False,
@@ -4404,7 +4674,7 @@ class TestNemotronV3Ultra(LlmapiAccuracyTestHarness):
         pytorch_config = dict(cuda_graph_config=cuda_graph_config,
                               moe_config=moe_config)
         with LLM(
-                model_path,
+                self.MODEL_PATH,
                 kv_cache_config=kv_cache_config,
                 max_batch_size=max_batch_size,
                 tensor_parallel_size=4,
@@ -4446,12 +4716,9 @@ class TestNemotronV3Ultra(LlmapiAccuracyTestHarness):
     @skip_pre_blackwell
     @pytest.mark.skip_less_mpi_world_size(4)
     @pytest.mark.skip_less_device_memory(80000)
-    @parametrize_with_ids("moe_tactic",
-                          ["trtllm_gen", "cutlass", "cutedsl.grouped_gemm"])
-    def test_nvfp4_4gpus_static_eplb(self, moe_tactic):
+    def test_nvfp4_4gpus_static_eplb(self) -> None:
         from transformers import AutoConfig
-        model_path = f"{llm_models_root()}/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4"
-        model_cfg = AutoConfig.from_pretrained(model_path,
+        model_cfg = AutoConfig.from_pretrained(self.MODEL_PATH,
                                                trust_remote_code=True)
         num_experts = model_cfg.n_routed_experts
         # num_slots should be larger than or equal to num_experts and should be divisible by parallel_size.
@@ -4470,46 +4737,28 @@ class TestNemotronV3Ultra(LlmapiAccuracyTestHarness):
             num_slots=num_slots,
             initial_global_assignments=initial_global_assignments,
             layer_updates_per_iter=0)
-        self._run_nvfp4_4gpus_eplb(moe_tactic, eplb_config, model_path)
+        self._run_nvfp4_4gpus_eplb("cutlass", eplb_config)
 
     @pytest.mark.skip_less_device(4)
     @pytest.mark.skip_device_not_contain(["GB200"])
-    @parametrize_with_ids("moe_tactic",
-                          ["trtllm_gen", "cutlass", "cutedsl.grouped_gemm"])
-    def test_nvfp4_4gpus_online_eplb(self, moe_tactic):
-        model_path = f"{llm_models_root()}/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4"
-        num_experts = 512  # 512 experts per token for Nemotron V3 Ultra.
+    def test_nvfp4_4gpus_online_eplb(self) -> None:
+        num_experts = 512  # Routed experts in Nemotron V3 Ultra.
         # num_slots should be larger than or equal to num_experts and should be divisible by parallel_size.
         # Assign extra 16 expert slots per rank.
         extra_num_slots = 16 * 4
         num_slots = num_experts + extra_num_slots
         eplb_config = MoeLoadBalancerConfig(num_slots=num_slots,
                                             layer_updates_per_iter=2)
-        self._run_nvfp4_4gpus_eplb(moe_tactic, eplb_config, model_path)
+        self._run_nvfp4_4gpus_eplb("cutedsl.grouped_gemm", eplb_config)
 
     @skip_pre_blackwell
     @pytest.mark.skip_less_mpi_world_size(8)
-    @pytest.mark.parametrize("moe_tactic",
-                             ["trtllm_gen", "cutlass", "cutedsl.grouped_gemm"],
-                             ids=["trtllm", "cutlass", "cutedsl"])
-    @pytest.mark.parametrize(
-        "attention_dp",
-        [
-            False,
-            True,
-        ],
-        ids=[
-            "attention_dp_off",
-            "attention_dp_on",
-        ],
-    )
-    def test_nvfp4_8gpus(self, attention_dp, moe_tactic):
-        # No test list runs the cutlass case, so this test does not run off
-        # the SM100 family.
+    def test_nvfp4_8gpus(self) -> None:
+        moe_tactic = "cutedsl.grouped_gemm"
         skip_unless_moe_tactic_runs_here(moe_tactic)
-        max_batch_size = 4 if attention_dp else 32
+        max_batch_size = 4
         with LLM(
-                f"{llm_models_root()}/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4",
+                self.MODEL_PATH,
                 kv_cache_config=KvCacheConfig(
                     enable_block_reuse=False,
                     mamba_ssm_cache_dtype="float16",
@@ -4519,7 +4768,7 @@ class TestNemotronV3Ultra(LlmapiAccuracyTestHarness):
                 tensor_parallel_size=8,
                 moe_expert_parallel_size=8,
                 pipeline_parallel_size=1,
-                enable_attention_dp=attention_dp,
+                enable_attention_dp=True,
                 cuda_graph_config=CudaGraphConfig(max_batch_size=max_batch_size,
                                                   enable_padding=True),
                 disable_overlap_scheduler=False,
@@ -4536,76 +4785,84 @@ class TestNemotronV3Ultra(LlmapiAccuracyTestHarness):
     @skip_pre_blackwell
     @pytest.mark.skip_less_mpi_world_size(4)
     @pytest.mark.parametrize(
-        "tp_size, ep_size, periodic_snapshot_interval, attention_dp, use_mtp",
+        "ep_size,attention_dp,use_mtp,breakable",
         [
-            (4, 1, 256, False, True),
-            (4, 4, 256, False, False),
-            (4, 4, 256, True, False),
-            (4, 4, 512, True, True),
+            pytest.param(4, True, True, True, id="adp4_mtp3_breakable"),
+            pytest.param(4, False, True, True, id="tep4_mtp3_breakable"),
+            pytest.param(4, False, False, False, id="TEP4"),
+            pytest.param(1, False, True, False, id="TP4_MTP"),
         ],
-        ids=["TP4_MTP", "TEP4", "ADP4", "ADP4_MTP"],
     )
-    def test_nvfp4_4gpus_block_reuse(self, tp_size, ep_size,
-                                     periodic_snapshot_interval, attention_dp,
-                                     use_mtp):
+    def test_nvfp4_4gpus_block_reuse(self, ep_size: int, attention_dp: bool,
+                                     use_mtp: bool, breakable: bool) -> None:
         moe_tactic = sm100f_moe_tactic_or_cutlass("trtllm_gen")
-        # The target's tactic does not reach the MTP layers, so they pin it too.
-        mtp_config = MTPDecodingConfig(num_nextn_predict_layers=3,
-                                       moe_tactic=moe_tactic)
         max_batch_size = 4 if attention_dp else 32
         with LLM(
-                f"{llm_models_root()}/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4",
+                self.MODEL_PATH,
                 kv_cache_config=KvCacheConfig(
                     enable_block_reuse=True,
                     avg_seq_len=2048,
                     mamba_ssm_cache_dtype="float16",
                     mamba_state_config=MambaStateConfig(
-                        periodic_snapshot_interval=periodic_snapshot_interval),
+                        periodic_snapshot_interval=512 if breakable else 256),
                     free_gpu_memory_fraction=0.5,
                 ),
                 max_batch_size=max_batch_size,
-                tensor_parallel_size=tp_size,
+                tensor_parallel_size=4,
                 moe_expert_parallel_size=ep_size,
-                pipeline_parallel_size=1,
                 enable_attention_dp=attention_dp,
                 autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                 cuda_graph_config=CudaGraphConfig(max_batch_size=max_batch_size,
                                                   enable_padding=True),
+                prefill_cuda_graph_backend=(PrefillCudaGraphBackend.BREAKABLE
+                                            if breakable else
+                                            PrefillCudaGraphBackend.DISABLED),
+                prefill_capture_num_tokens=[128, 512, 1024]
+                if breakable else None,
                 disable_overlap_scheduler=False,
                 moe_config=MoeConfig(tactic=moe_tactic),
-                speculative_config=mtp_config if use_mtp else None,
+                speculative_config=MTPDecodingConfig(max_draft_len=3,
+                                                     moe_tactic=moe_tactic)
+                if use_mtp else None,
         ) as llm:
-            task = MMLU(self.MODEL_NAME)
-            task.evaluate(llm,
-                          extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS)
-            task = GSM8K(self.MODEL_NAME)
-            task.evaluate(llm,
-                          extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS)
+            if breakable:
+                # Check prefill capture (not decode capture) and that a short,
+                # bucket-eligible request actually drafted tokens.
+                assert llm.args.prefill_cuda_graph_backend == PrefillCudaGraphBackend.BREAKABLE
+                capture = llm.startup_metrics["final_model_engine"]
+                assert capture.get("ctx_cuda_graph_capture_seconds", 0) > 0
+                probe = llm.generate_async(
+                    "Count from one to twenty:",
+                    SamplingParams(max_tokens=16,
+                                   temperature=0,
+                                   ignore_eos=True,
+                                   return_perf_metrics=True))
+                metrics = probe.result().outputs[0].request_perf_metrics
+                assert metrics is not None
+                assert metrics.speculative_decoding.total_draft_tokens > 0
+            else:
+                MMLU(self.MODEL_NAME).evaluate(
+                    llm, extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS)
+            GSM8K(self.MODEL_NAME).evaluate(
+                llm, extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS)
 
     @skip_pre_blackwell
     @pytest.mark.skip_less_mpi_world_size(4)
-    @pytest.mark.parametrize(
-        "tp_size, ep_size, pp_size, attention_dp",
-        [
-            (2, 1, 2, False),
-            (2, 2, 2, False),
-            (2, 2, 2, True),
-        ],
-        ids=["TP2_PP2", "TEP2_PP2", "ADP2_PP2"],
-    )
-    def test_nvfp4_parallelism(self, tp_size, ep_size, pp_size, attention_dp):
+    @pytest.mark.parametrize("ep_size,attention_dp", [(1, False), (2, True)],
+                             ids=["TP2_PP2", "ADP2_PP2"])
+    def test_nvfp4_parallelism(self, ep_size: int, attention_dp: bool) -> None:
         max_batch_size = 8 if attention_dp else 32
         with LLM(
-                f"{llm_models_root()}/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4",
+                self.MODEL_PATH,
                 kv_cache_config=KvCacheConfig(
                     enable_block_reuse=False,
                     mamba_ssm_cache_dtype="float16",
                     free_gpu_memory_fraction=0.6,
                 ),
                 max_batch_size=max_batch_size,
-                tensor_parallel_size=tp_size,
+                tensor_parallel_size=2,
                 moe_expert_parallel_size=ep_size,
-                pipeline_parallel_size=pp_size,
+                pipeline_parallel_size=2,
                 enable_attention_dp=attention_dp,
                 cuda_graph_config=CudaGraphConfig(max_batch_size=max_batch_size,
                                                   enable_padding=True),

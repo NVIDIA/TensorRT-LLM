@@ -154,6 +154,32 @@ def test_first_token_follows_the_target(vocab: int) -> None:
     assert tv < 0.02, f"total-variation distance {tv:.4f} from the target"
 
 
+def test_unmasked_proposal_with_grammar_masked_target_stays_lossless() -> None:
+    """Rejection sampling with a grammar-masked target p and an unmasked proposal q, as in guided
+    DSpark. Trial tokens fall outside the grammar and are rejected; every emitted token is allowed
+    and the first follows the masked target."""
+    rows, vocab = 32768, 32
+    draft_probs, _, target_probs = _request(2, vocab, seed=9)
+    allowed = torch.zeros(vocab, dtype=torch.bool, device=DEV)
+    allowed[::3] = True
+    target_probs = target_probs * allowed
+    target_probs = target_probs / target_probs.sum(dim=-1, keepdim=True)
+    gen = torch.Generator(device=DEV).manual_seed(13)
+    trial_tokens = torch.stack(
+        [torch.multinomial(draft_probs[i], rows, True, generator=gen) for i in range(2)], dim=-1
+    )
+    # Most trial tokens lie outside the grammar, where p is 0: the out-of-support rejection path.
+    assert (~allowed[trial_tokens.long()]).any()
+    draft_probs, target_probs = _repeat(rows, draft_probs, target_probs)
+    tokens, num_tokens = rejection_sampling_one_model(
+        draft_probs, trial_tokens.int(), target_probs, *_independent_trials(rows)
+    )
+    emitted = torch.arange(3, device=DEV) < num_tokens.unsqueeze(-1)
+    assert allowed[tokens.long()[emitted]].all()
+    tv = _tv(tokens[:, 0], target_probs[0, 0])
+    assert tv < 0.02, f"total-variation distance {tv:.4f} from the masked target"
+
+
 def test_acceptance_rate_is_the_overlap() -> None:
     """A draft token sampled from q is accepted with probability sum(min(p, q))."""
     rows, vocab = 32768, 64

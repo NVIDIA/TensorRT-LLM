@@ -24,8 +24,10 @@ import tempfile
 import threading
 import time
 import weakref
+from copy import copy
+from dataclasses import replace
 from queue import Empty, Queue
-from typing import Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple, Union
 
 import torch
 import zmq
@@ -41,13 +43,12 @@ from tensorrt_llm.logger import logger
 
 from ..._torch.pyexecutor.llm_request import release_undelivered_response
 from ..._utils import customized_gc_thresholds, mpi_rank, nvtx_range_debug
-from ...executor.executor import GenerationExecutor
-from ...executor.ipc import FusedIpcQueue, IpcQueue
-from ...executor.postproc_worker import PostprocWorker
-from ...executor.prompt_tail import PromptTailPolicy
+from ...executor.ipc import FusedIpcQueue, IpcQueue, RawServeEngineFrame
+from ...executor.mpi_session import (MpiCommSession, MpiPoolSession, MpiSession,
+                                     RemoteMpiCommSessionClient,
+                                     validate_session_world_size)
 from ...executor.request import (CancellingRequest, GenerationRequest,
                                  StartProfileRequest, StopProfileRequest)
-from ...executor.result import GenerationResult, IterationResult
 from ...executor.rpc import RPCClient
 from ...executor.rpc.rpc_common import RPCError, get_unique_ipc_addr
 # yapf: disable
@@ -63,13 +64,22 @@ from ...executor.utils import (EngineDeadError, ErrorResponse, PackedResponses,
 from ...executor.worker import GenerationExecutorWorker, worker_main
 from ...executor.worker_process_monitor import (WorkerProcessIdentity,
                                                 WorkerProcessMonitor)
+from ...executor.zmq_wire.transport import (StrictProtoWireError,
+                                            get_zmq_wire_mode)
 from ..llm_args import TorchLlmArgs
-from ..mpi_session import (MpiCommSession, MpiPoolSession, MpiSession,
-                           RemoteMpiCommSessionClient,
-                           validate_session_world_size)
+from ..thinking_budget import ThinkingBudgetLogitsProcessor
 from ..tracer import enable_llm_tracer, get_tracer, global_tracer
 from ..utils import (AsyncQueue, ManagedThread, _SyncQueue, enable_llm_debug,
                      logger_debug, print_colored)
+from .executor import GenerationExecutor
+from .postproc_worker import PostprocWorker
+from .prompt_tail import PromptTailPolicy
+from .result import GenerationResult, IterationResult
+
+if TYPE_CHECKING:
+    from ...executor.zmq_wire.control import ZmqControlClient
+    from .frontend_postproc import FrontendPostprocPool
+    from .zmq_wire import ProxyThinkingBudget
 
 __all__ = [
     "GenerationExecutorProxy",
@@ -91,6 +101,12 @@ class _RequestSender:
     request queue's socket, which is not thread-safe, and it also sends the
     worker's shutdown sentinel.
 
+    With TLLM_ENGINE_PROTO_MODE=auto|strict, ``send`` also takes signed
+    serve_engine.v1 frames (RawServeEngineFrame). Consecutive CLIENT_MESSAGE
+    SubmitBatch frames sharing the same sub_tag are merged into a single signed
+    SubmitBatch frame; other raw frames are sent individually in order with the
+    pickled payloads around them.
+
     Trade-off: the sender thread must take the GIL before it can send. While
     the submitting thread keeps running Python, for example a busy
     trtllm-serve event loop, a lone request can wait up to the interpreter's
@@ -99,10 +115,19 @@ class _RequestSender:
 
     MAX_BATCH_SIZE = 1024
 
-    def __init__(self, request_queue: IpcQueue, error_queue: Queue):
+    def __init__(self,
+                 request_queue: IpcQueue,
+                 error_queue: Queue,
+                 serve_engine_wire_mode: str = "off",
+                 *,
+                 batch_requests: bool = True):
+        self._batch_limit = self.MAX_BATCH_SIZE if batch_requests else 1
         self._request_queue = request_queue
         self._error_queue = error_queue
-        self._pending = collections.deque()
+        self._serve_engine_wire_mode = serve_engine_wire_mode
+        self._pending: collections.deque[
+            Tuple[Union[bytes, RawServeEngineFrame],
+                  Optional[Callable[[], None]]]] = (collections.deque())
         self._cond = threading.Condition()
         self._closed = False
         self._send_sentinel = False
@@ -113,21 +138,48 @@ class _RequestSender:
         # interpreter teardown, when module globals may already be None.
         self._is_finalizing = sys.is_finalizing
 
-    def send(self, payload: bytes) -> None:
-        """Queue a pickled request for the worker.
+    @staticmethod
+    def _invoke_on_drop(on_drop: Optional[Callable[[], None]]) -> None:
+        if on_drop is None:
+            return
+        try:
+            on_drop()
+        except Exception as exc:
+            logger.warning(
+                f"_RequestSender on_drop cleanup callback failed: {exc}")
+
+    def send(
+        self,
+        payload: Union[bytes, RawServeEngineFrame],
+        *,
+        on_drop: Optional[Callable[[], None]] = None,
+    ) -> bool:
+        """Queue a pickled request or a serve_engine.v1 frame for the worker.
 
         Payloads sent after ``close`` are dropped: the proxy is shutting down.
+        When ``on_drop`` is supplied, it is called if the payload is rejected
+        after ``close`` or fails to send on the background thread.
+
+        Returns:
+            True if queued for delivery, False if dropped because the sender is
+            already closed.
         """
         with self._cond:
             if self._closed:
-                return
-            if self._thread is None:
-                self._thread = threading.Thread(target=self._run,
-                                                daemon=True,
-                                                name="proxy_request_sender")
-                self._thread.start()
-            self._pending.append(payload)
-            self._cond.notify()
+                dropped = True
+            else:
+                dropped = False
+                if self._thread is None:
+                    self._thread = threading.Thread(target=self._run,
+                                                    daemon=True,
+                                                    name="proxy_request_sender")
+                    self._thread.start()
+                self._pending.append((payload, on_drop))
+                self._cond.notify()
+        if dropped:
+            self._invoke_on_drop(on_drop)
+            return False
+        return True
 
     def close(self,
               timeout: Optional[float] = None,
@@ -159,8 +211,16 @@ class _RequestSender:
         if thread is not None:
             thread.join(timeout)
             if not thread.is_alive():
-                self._thread = None
+                with self._cond:
+                    if self._thread is thread:
+                        self._thread = None
         return caller_sends_sentinel
+
+    def is_alive(self) -> bool:
+        """Return whether the background sender thread is still running."""
+        with self._cond:
+            thread = self._thread
+        return thread is not None and thread.is_alive()
 
     def _run(self) -> None:
         while True:
@@ -171,43 +231,169 @@ class _RequestSender:
                     self._stopping = True
                     send_sentinel = self._send_sentinel
                     break
-                batch = [
-                    self._pending.popleft()
-                    for _ in range(min(len(self._pending), self.MAX_BATCH_SIZE))
-                ]
-            try:
-                self._request_queue.put(batch)
-            except Exception as e:
-                # The payloads are already pickled, so this is a transport
-                # error, which the proxy treats as fatal.
-                self._error_queue.put_nowait(e)
+                raw_frames: List[RawServeEngineFrame] = []
+                raw_on_drops: List[Optional[Callable[[], None]]] = []
+                batch: List[bytes] = []
+                batch_on_drops: List[Callable[[], None]] = []
+                if isinstance(self._pending[0][0], RawServeEngineFrame):
+                    while (self._pending and len(raw_frames) < self._batch_limit
+                           and isinstance(self._pending[0][0],
+                                          RawServeEngineFrame)):
+                        item_frame, item_on_drop = self._pending.popleft()
+                        raw_frames.append(item_frame)
+                        raw_on_drops.append(item_on_drop)
+                else:
+                    while (self._pending and len(batch) < self._batch_limit
+                           and not isinstance(self._pending[0][0],
+                                              RawServeEngineFrame)):
+                        item_payload, item_on_drop = self._pending.popleft()
+                        batch.append(item_payload)
+                        if item_on_drop is not None:
+                            batch_on_drops.append(item_on_drop)
+            if raw_frames:
+                merged_data: Optional[bytes] = None
+                if len(raw_frames) > 1:
+                    zmq_q = getattr(self._request_queue, "queue",
+                                    self._request_queue)
+                    hmac_key = getattr(zmq_q, "hmac_key", None)
+                    if hmac_key:
+                        from .zmq_wire import merge_raw_submit_frames
+                        try:
+                            merged_data = merge_raw_submit_frames(
+                                raw_frames, hmac_key)
+                        except Exception as merge_exc:
+                            logger.warning(
+                                "Failed to merge serve_engine.v1 SubmitBatch "
+                                f"frames; sending individually: {merge_exc}")
+                            merged_data = None
+                if merged_data is not None:
+                    try:
+                        self._request_queue.send_raw(merged_data)
+                    except Exception as e:
+                        for cb in raw_on_drops:
+                            self._invoke_on_drop(cb)
+                        self._error_queue.put_nowait(e)
+                else:
+                    for idx, frame in enumerate(raw_frames):
+                        try:
+                            self._request_queue.send_raw(frame.data)
+                        except Exception as e:
+                            self._invoke_on_drop(raw_on_drops[idx])
+                            self._error_queue.put_nowait(e)
+            else:
+                try:
+                    self._request_queue.put(batch)
+                except Exception as e:
+                    for cb in batch_on_drops:
+                        self._invoke_on_drop(cb)
+                    # The payloads are already serialized, so this is a transport
+                    # error, which the proxy treats as fatal.
+                    self._error_queue.put_nowait(e)
         if send_sentinel:
             # A bare None, not a batch: the worker stops at a top-level None.
             try:
-                self._request_queue.put_noblock(None, retry=4)
+                _send_shutdown_sentinel(self._request_queue,
+                                        self._serve_engine_wire_mode)
             except Exception as e:
                 self._error_queue.put_nowait(e)
 
 
-def _create_request_sender(request_queue: IpcQueue,
-                           error_queue: Queue) -> Optional[_RequestSender]:
-    """Return a batching request sender if TRTLLM_PROXY_BATCH_REQUESTS=1."""
-    if os.getenv("TRTLLM_PROXY_BATCH_REQUESTS", "0") != "1":
+def _send_shutdown_sentinel(request_queue: IpcQueue,
+                            serve_engine_wire_mode: str) -> None:
+    """Tell the rank-0 worker to stop reading requests."""
+    if serve_engine_wire_mode == "off":
+        request_queue.put_noblock(None, retry=4)
+        return
+    from ...executor.zmq_wire.worker_bridge import (
+        dump_wire_stats_if_configured, send_shutdown_sentinel)
+    try:
+        delivered = send_shutdown_sentinel(
+            request_queue, strict=(serve_engine_wire_mode == "strict"))
+    finally:
+        dump_wire_stats_if_configured()
+    if not delivered:
+        logger.warning(
+            "Failed to deliver serve_engine.v1 shutdown sentinel on request "
+            "queue; rank-0 worker may have already exited")
+        return
+
+
+def _create_request_sender(
+        request_queue: IpcQueue,
+        error_queue: Queue,
+        serve_engine_wire_mode: str = "off",
+        *,
+        frontend_postproc: bool = False) -> Optional[_RequestSender]:
+    """Use one writer for batching, frontend postprocessing, and strict-mode continuations."""
+    batch_requests = os.getenv("TRTLLM_PROXY_BATCH_REQUESTS", "0") == "1"
+    if not (batch_requests or frontend_postproc
+            or serve_engine_wire_mode == "strict"):
         return None
-    return _RequestSender(request_queue, error_queue)
+    return _RequestSender(request_queue,
+                          error_queue,
+                          serve_engine_wire_mode,
+                          batch_requests=batch_requests)
+
+
+def _serve_engine_postproc_config(
+    config: PostprocWorkerConfig, serve_engine_wire_mode: str
+) -> tuple[PostprocWorkerConfig, PostprocWorkerConfig]:
+    """Keep wire-mode postprocessing on the frontend."""
+    if serve_engine_wire_mode != "off" and config.enabled:
+        return config, replace(config, num_postprocess_workers=0)
+    return config, config
+
+
+def _validate_serve_engine_prompt_tail(
+        prompt_tail_tokens: Optional[int], serve_engine_wire_mode: str,
+        peer_protocol_minor: Optional[int]) -> None:
+    """Require a v1.2 peer for prompt-tail trimming in strict mode."""
+    if (serve_engine_wire_mode == "strict" and prompt_tail_tokens
+            and (peer_protocol_minor is None or peer_protocol_minor < 2)):
+        raise ValueError(
+            "gen_prompt_tail_tokens in strict mode requires protocol v1.2")
 
 
 class GenerationExecutorProxy(GenerationExecutor):
     READY_SIGNAL = b"READY"
     WORKER_PROCESS_IDENTITIES_SIGNAL = b"WORKER_PROCESS_IDENTITIES"
-    # Set when TRTLLM_PROXY_BATCH_REQUESTS=1; requests are put on
-    # ``request_queue`` directly otherwise.
+    # Owns writes when the dispatcher can send requests or batching is enabled.
     _request_sender: Optional[_RequestSender] = None
     # Total wait for the worker futures in an orderly shutdown. Generous
     # enough for the teardown of a large engine.
     _WORKER_SHUTDOWN_TIMEOUT_S = 180.0
+    # Bound wait for the result dispatcher thread during normal teardown so a
+    # worker exiting before delivering a shutdown sentinel cannot deadlock.
+    _DISPATCH_SHUTDOWN_TIMEOUT_S = 10.0
+    # Poll slice for result_queue.get() so dispatch_result_thread observes
+    # stop_event promptly when a worker exits without sending a sentinel.
+    _DISPATCH_RESULT_POLL_TIMEOUT_S = 0.2
     # Set from gen_prompt_tail_tokens; None sends full prompts.
     _prompt_tail: Optional[PromptTailPolicy] = None
+    # TLLM_ENGINE_PROTO_MODE mode, read once in __init__.
+    _serve_engine_wire_mode: str = "off"
+    # Frontend lane id (0 for the launcher proxy; 1..N-1 for attached frontends).
+    _frontend_id: int = 0
+    # Per-instance wire sequence tracking key (None for bare __new__() test instances).
+    _wire_session_key: object = None
+    # Per-engine response SHM token published by rank 0 in READY (swept on safe teardown).
+    _worker_response_shm_token: Optional[str] = None
+    # Set True if the OS process monitor observed rank 0 exit.
+    _rank0_process_dead: bool = False
+    # Handles whose per-row decode error was already logged (cleared on completion).
+    _wire_decode_logged_handles: Optional[set[int]] = None
+    # Deferred shutdown sentinel send error recorded in pre_shutdown() and
+    # raised at the end of shutdown() after full resource teardown completes.
+    _shutdown_sentinel_error: Optional[BaseException] = None
+    doing_shutdown: bool = False
+    _frontend_postproc_pool: Optional["FrontendPostprocPool"] = None
+    _proto_control_client: Optional["ZmqControlClient"] = None
+    _proto_admin_client: Optional["ZmqControlClient"] = None
+    peer_protocol_minor: Optional[int] = None
+    _engine_max_seq_len: Optional[int] = None
+    _engine_cp_size: int = 1
+    _engine_max_seq_len_counts_whole_sequence: bool = False
+    _FRONTEND_POSTPROC_SHUTDOWN_TIMEOUT_S = 5.0
 
     def __init__(
         self,
@@ -219,10 +405,44 @@ class GenerationExecutorProxy(GenerationExecutor):
         postproc_worker_config: Optional[PostprocWorkerConfig] = None,
         is_llm_executor: Optional[bool] = None,
     ) -> None:
+        # Set first: __del__ -> shutdown() reads these even if __init__ raises.
+        self.workers_started = False
+        self._request_sender = None
+        self._multi_frontend_ipc_dir: Optional[str] = None
+        self._worker_response_shm_token: Optional[str] = None
+        self._rank0_process_dead: bool = False
+        self._wire_decode_logged_handles: set[int] = set()
+        self._shutdown_sentinel_error: Optional[BaseException] = None
         proxy_start = time.perf_counter()
         logger.info(f"[startup][pid={os.getpid()}] executor_proxy: start")
         postproc_worker_config = postproc_worker_config or PostprocWorkerConfig(
         )
+        self._serve_engine_wire_mode = get_zmq_wire_mode()
+        self._wire_session_key = object()
+        if self._serve_engine_wire_mode != "off":
+            from .zmq_wire import reset_proxy_wire_state
+            reset_proxy_wire_state(0, session_key=self._wire_session_key)
+        postproc_worker_config, worker_postproc_config = _serve_engine_postproc_config(
+            postproc_worker_config, self._serve_engine_wire_mode)
+        _llm_args = worker_kwargs.get("llm_args", None)
+        prompt_tail = (_llm_args.gen_prompt_tail_tokens if isinstance(
+            _llm_args, TorchLlmArgs) else None)
+        self._engine_max_seq_len = getattr(_llm_args, "max_seq_len", None)
+        _parallel_config = getattr(_llm_args, "parallel_config", None)
+        self._engine_cp_size = (getattr(_parallel_config, "cp_size", None)
+                                or getattr(_llm_args, "context_parallel_size",
+                                           None) or 1)
+        _cp_config = (getattr(_parallel_config, "cp_config", None)
+                      or getattr(_llm_args, "cp_config", None))
+        _cp_type = (_cp_config.get("cp_type") if isinstance(_cp_config, dict)
+                    else getattr(_cp_config, "cp_type", None))
+        _is_helix = self._engine_cp_size > 1 and (
+            getattr(_cp_type, "name", None) == "HELIX"
+            or str(_cp_type).lower() == "helix")
+        _kv_cache_config = getattr(_llm_args, "kv_cache_config", None)
+        self._engine_max_seq_len_counts_whole_sequence = bool(
+            _is_helix and getattr(_kv_cache_config, "use_kv_cache_manager_v2",
+                                  None) is True)
         super().__init__(
             num_postprocess_workers=postproc_worker_config.
             num_postprocess_workers,
@@ -231,7 +451,8 @@ class GenerationExecutorProxy(GenerationExecutor):
             is_llm_executor=is_llm_executor,
         )
 
-        self.workers_started = False
+        if self._serve_engine_wire_mode != "off":
+            self._configure_frontend_postproc(postproc_worker_config)
         self.worker_cls = worker_cls
 
         mpi_process_pre_spawned: bool = get_spawn_proxy_process_env()
@@ -265,6 +486,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                 "yellow")
 
         self._results: Dict[int, GenerationResult] = {}
+        self._thinking_requests: dict[int, ProxyThinkingBudget] = {}
+        self._thinking_lock = threading.Lock()
         # Sticky engine-dead flag: once a worker death is recorded, pending and
         # new requests fail fast with EngineDeadError instead of blocking on a
         # response queue whose producer is gone.
@@ -272,12 +495,9 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         self.model_world_size = model_world_size
 
-        _llm_args = worker_kwargs.get("llm_args", None)
         self.garbage_collection_gen0_threshold = _llm_args.garbage_collection_gen0_threshold if _llm_args is not None else None
         self._enable_resource_governor = bool(
             getattr(_llm_args, "enable_resource_governor", False))
-        prompt_tail = (_llm_args.gen_prompt_tail_tokens if isinstance(
-            _llm_args, TorchLlmArgs) else None)
         if prompt_tail:
             self._prompt_tail = PromptTailPolicy(prompt_tail)
             logger.info(f"prompt tail trimming on, tail={prompt_tail}")
@@ -288,7 +508,6 @@ class GenerationExecutorProxy(GenerationExecutor):
         # multi_frontend_attach_info().
         self._num_frontends = (_llm_args.num_serve_frontends
                                if _llm_args is not None else 1)
-        self._multi_frontend_ipc_dir: Optional[str] = None
         self._multi_frontend_hmac: Optional[bytes] = None
         if self._num_frontends > 1:
             if self._enable_resource_governor:
@@ -306,10 +525,15 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         worker_kwargs = dict(**worker_kwargs,
                              worker_queues=self._setup_queues(),
-                             postproc_worker_config=postproc_worker_config,
+                             postproc_worker_config=worker_postproc_config,
                              is_llm_executor=False,
                              rpc_addr=self.rpc_addr,
                              hmac_key=self.hmac_key)
+
+        self._control_addr = None
+        if self._serve_engine_wire_mode != "off":
+            self._control_addr = get_unique_ipc_addr()
+            worker_kwargs["control_addr"] = self._control_addr
 
         if "log_level" not in worker_kwargs:
             worker_kwargs["log_level"] = logger.level
@@ -328,6 +552,19 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         # Create RPC client after workers are started (worker starts RPC server)
         self.rpc_client = RPCClient(self.rpc_addr, hmac_key=self.hmac_key)
+        try:
+            if self._control_addr is not None:
+                self._connect_control(self._control_addr, self.hmac_key)
+            _validate_serve_engine_prompt_tail(prompt_tail,
+                                               self._serve_engine_wire_mode,
+                                               self.peer_protocol_minor)
+        except (StrictProtoWireError, ValueError):
+            try:
+                self.shutdown()
+            except Exception as exc:  # noqa: BLE001 - preserve the negotiation error
+                logger.error(
+                    f"Shutdown after control negotiation failed: {exc}")
+            raise
 
         # Event used to wake the error monitor thread for a clean shutdown
         # instead of polling with sleep loops.
@@ -380,6 +617,88 @@ class GenerationExecutorProxy(GenerationExecutor):
         except AttributeError:
             atexit.register(self.pre_shutdown)
 
+    def _configure_frontend_postproc(self,
+                                     config: PostprocWorkerConfig) -> None:
+        self.postproc_config = config
+        self.num_postprocess_workers = config.num_postprocess_workers
+        if config.enabled:
+            from .frontend_postproc import FrontendPostprocPool
+            self._frontend_postproc_pool = FrontendPostprocPool(config)
+
+    def _connect_control(self, addr: str, hmac_key: bytes) -> None:
+        from google.protobuf.message import DecodeError
+
+        from ...contracts.engine.v1.bindings import PROTOCOL_MAJOR, control_pb2
+        from ...executor.zmq_wire.control import ControlMethod, ZmqControlClient
+        from ...executor.zmq_wire.transport import ServeEngineZmqError
+
+        self._proto_control_client = ZmqControlClient(addr, hmac_key)
+        # Without a confirmed handshake, restrict requests to the baseline.
+        self.peer_protocol_minor = 1
+        try:
+            info = self._proto_control_client.call(ControlMethod.GET_INFO,
+                                                   control_pb2.GetInfoRequest(),
+                                                   timeout=1.0)
+        except (OSError, RequestError, ServeEngineZmqError, DecodeError,
+                zmq.ZMQError) as exc:
+            self._proto_control_client.close()
+            self._proto_control_client = None
+            logger.warning(
+                f"Unable to negotiate engine control protocol: {exc}")
+            return
+        assert isinstance(info, control_pb2.GetInfoResponse)
+        if info.server.version.major != PROTOCOL_MAJOR:
+            self._proto_control_client.close()
+            self._proto_control_client = None
+            raise StrictProtoWireError(
+                f"Unsupported engine protocol major {info.server.version.major}"
+            )
+        # The client serializes round trips on its DEALER socket. Keep admin
+        # round trips from blocking read-only RPCs in this frontend as well.
+        self._proto_admin_client = ZmqControlClient(addr, hmac_key)
+        self.peer_protocol_minor = info.server.version.minor
+        if info.capabilities.model.max_seq_len:
+            self._engine_max_seq_len = info.capabilities.model.max_seq_len
+        if info.capabilities.parallel.cp:
+            self._engine_cp_size = info.capabilities.parallel.cp
+
+    def _close_frontend_services(self,
+                                 error: Optional[EngineDeadError] = None
+                                 ) -> None:
+        pool = self._frontend_postproc_pool
+        if pool is not None:
+            if error is None:
+                error = EngineDeadError(RuntimeError("Frontend shut down"))
+            pool.shutdown(timeout=self._FRONTEND_POSTPROC_SHUTDOWN_TIMEOUT_S,
+                          error=error)
+            # Requests with no responses yet never reached the pool.
+            for result in list(self._results.values()):
+                pool.fail(result, error, self._retire_postprocessed_result)
+            self._frontend_postproc_pool = None
+        if self._proto_admin_client is not None:
+            self._proto_admin_client.close()
+            self._proto_admin_client = None
+        if self._proto_control_client is not None:
+            self._proto_control_client.close()
+            self._proto_control_client = None
+
+    def _retire_postprocessed_result(self, client_id: int,
+                                     result: GenerationResult) -> None:
+        lock = getattr(self, "_thinking_lock", None)
+        if lock is not None:
+            with lock:
+                thinking = self._thinking_requests.pop(client_id, None)
+                active_id = (thinking.active_id
+                             if thinking is not None else client_id)
+                if self._results.get(active_id) is result:
+                    self._results.pop(active_id, None)
+                    if self._wire_decode_logged_handles is not None:
+                        self._wire_decode_logged_handles.discard(active_id)
+        elif self._results.get(client_id) is result:
+            self._results.pop(client_id, None)
+            if self._wire_decode_logged_handles is not None:
+                self._wire_decode_logged_handles.discard(client_id)
+
     def _check_mpi_futures(self) -> bool:
         """Check if any MPI worker future has completed (crashed/exited).
 
@@ -405,6 +724,8 @@ class GenerationExecutorProxy(GenerationExecutor):
         """Check OS process handles and MPI futures for worker death."""
         dead_worker = self._worker_process_monitor.find_dead_worker()
         if dead_worker is not None:
+            if dead_worker.rank == 0:
+                self._rank0_process_dead = True
             self._set_fatal_error(
                 RuntimeError("MPI worker rank "
                              f"{dead_worker.rank} (pid {dead_worker.pid}) "
@@ -478,12 +799,17 @@ class GenerationExecutorProxy(GenerationExecutor):
             return
         self._engine_dead = True
         dead_error = EngineDeadError(error)
+        pool = self._frontend_postproc_pool
         # Snapshot to avoid mutation-during-iteration; best-effort per result.
         # Use put() (not put_nowait()) so the async _SyncQueue path also wakes
         # the awaiting event loop, not just the sync Queue path.
         for result in list(self._results.values()):
             try:
-                result.queue.put(dead_error)
+                if pool is not None:
+                    pool.fail(result, dead_error,
+                              self._retire_postprocessed_result)
+                else:
+                    result.queue.put(dead_error)
             except Exception:  # noqa: BLE001 - a full/closed queue must not stop the sweep
                 pass
         # Release the session's exit joins here, not at teardown: interpreter
@@ -498,6 +824,9 @@ class GenerationExecutorProxy(GenerationExecutor):
             except Exception as e:  # noqa: BLE001 - best-effort cleanup
                 logger.debug(
                     f"MPI session exit-join release failed (ignored): {e!r}")
+        # Unlink any outstanding request-side SHM segments whose worker died
+        # before reading the queued frame.
+        self._cleanup_proxy_pending_shm()
 
     def _handle_worker_death(self, error: BaseException) -> None:
         """Event-driven worker-death handler.
@@ -581,6 +910,11 @@ class GenerationExecutorProxy(GenerationExecutor):
             # fine. Wakes immediately if _shutdown_event is set.
             self._shutdown_event.wait(timeout=5.0)
 
+    def _serve_engine_queue_kwargs(self) -> dict[str, bool]:
+        return dict(
+            serve_engine_wire_enabled=self._serve_engine_wire_mode != "off",
+            serve_engine_wire_strict=self._serve_engine_wire_mode == "strict")
+
     def _setup_queues(self) -> WorkerCommIpcAddrs:
         frontend_result_addrs = None
         if self._num_frontends > 1:
@@ -596,29 +930,40 @@ class GenerationExecutorProxy(GenerationExecutor):
             self.request_queue = IpcQueue(request_addr,
                                           is_server=False,
                                           socket_type=zmq.PUSH,
-                                          name="proxy_request_queue")
+                                          name="proxy_request_queue",
+                                          **self._serve_engine_queue_kwargs())
             self._request_sender = _create_request_sender(
-                self.request_queue, self._error_queue)
-            self.result_queue = FusedIpcQueue(frontend_result_addrs[0],
-                                              is_server=True,
-                                              fuse_message=False,
-                                              socket_type=zmq.PULL,
-                                              name="proxy_result_queue")
+                self.request_queue,
+                self._error_queue,
+                self._serve_engine_wire_mode,
+                frontend_postproc=self._frontend_postproc_pool is not None)
+            self.result_queue = FusedIpcQueue(
+                frontend_result_addrs[0],
+                is_server=True,
+                fuse_message=False,
+                socket_type=zmq.PULL,
+                name="proxy_result_queue",
+                **self._serve_engine_queue_kwargs())
         else:
             request_addr = None
             self.request_queue = IpcQueue(is_server=True,
-                                          name="proxy_request_queue")
+                                          name="proxy_request_queue",
+                                          **self._serve_engine_queue_kwargs())
             self._request_sender = _create_request_sender(
-                self.request_queue, self._error_queue)
+                self.request_queue,
+                self._error_queue,
+                self._serve_engine_wire_mode,
+                frontend_postproc=self._frontend_postproc_pool is not None)
             # TODO[chunweiy]: Unify IpcQueue and FusedIpcQueue
             # Use PULL mode when enable_postprocess_parallel as there are
             # multiple senders from multiple processes.
             self.result_queue = FusedIpcQueue(
                 is_server=True,
                 fuse_message=False,
-                socket_type=zmq.PULL
-                if self.enable_postprocess_parallel else zmq.PAIR,
-                name="proxy_result_queue")
+                socket_type=zmq.PULL if self.enable_postprocess_parallel
+                and self._frontend_postproc_pool is None else zmq.PAIR,
+                name="proxy_result_queue",
+                **self._serve_engine_queue_kwargs())
         self.worker_init_status_queue = IpcQueue(
             is_server=True,
             socket_type=zmq.ROUTER,
@@ -662,7 +1007,7 @@ class GenerationExecutorProxy(GenerationExecutor):
             return None
         ipc_dir = self._multi_frontend_ipc_dir
         hmac_key = self._multi_frontend_hmac
-        return {
+        attach_info = {
             "mode":
             "classic",
             "request_addr":
@@ -686,6 +1031,9 @@ class GenerationExecutorProxy(GenerationExecutor):
             "prompt_tail_tokens":
             self._prompt_tail.tail if self._prompt_tail is not None else 0,
         }
+        if self._control_addr is not None:
+            attach_info["control_addr"] = self._control_addr
+        return attach_info
 
     @property
     def resource_governor_queue(self):
@@ -700,7 +1048,15 @@ class GenerationExecutorProxy(GenerationExecutor):
         # NOTE, it just sends a cancelling request to the request queue, but it
         # may take a while for the request to be cancelled in the worker and
         # send back a finished result.
-        self._send_request(CancellingRequest(request_id))
+        if not getattr(self, "_thinking_requests", None):
+            self._send_request(CancellingRequest(request_id))
+            return
+        with self._thinking_lock:
+            thinking = self._thinking_requests.get(request_id)
+            if thinking is not None:
+                thinking.aborted = True
+                request_id = thinking.active_id
+            self._send_request(CancellingRequest(request_id))
 
     # Per-call timeouts for the synchronous worker round-trip. The stop
     # path can take up to 30s because PyExecutor.stop_profile itself
@@ -749,6 +1105,13 @@ class GenerationExecutorProxy(GenerationExecutor):
                     f"worker ack after {timeout:.1f}s. The chrome trace "
                     "may not be on disk yet.")
                 return
+            if isinstance(ack, RawServeEngineFrame):
+                from ...executor.zmq_wire.worker_bridge import \
+                    decode_profile_ack_raw_frame
+                ack = decode_profile_ack_raw_frame(
+                    ack.data,
+                    self.profile_ack_queue.hmac_key,
+                    verify_hmac=False)
             kind, error_msg = ack
             if kind != expected_kind:
                 # Out-of-order ack from a previous call; discard and keep
@@ -769,8 +1132,10 @@ class GenerationExecutorProxy(GenerationExecutor):
         single thread, so no additional locking is needed.
         """
         if self.profile_ack_queue is None:
-            self.profile_ack_queue = IpcQueue(is_server=True,
-                                              name="proxy_profile_ack_queue")
+            self.profile_ack_queue = IpcQueue(
+                is_server=True,
+                name="proxy_profile_ack_queue",
+                **self._serve_engine_queue_kwargs())
         return self.profile_ack_queue.address
 
     def _profile_control_call(self, kind: str, request, timeout: float) -> None:
@@ -833,6 +1198,19 @@ class GenerationExecutorProxy(GenerationExecutor):
         ``RuntimeError`` from ``_wait_profile_ack`` so the HTTP layer
         still sees worker rejections.
         """
+        if self._proto_admin_client is not None:
+            from ...contracts.engine.v1.bindings import control_pb2
+            from ...executor.zmq_wire.control import ControlMethod
+
+            command = control_pb2.StartProfileCommand(output_dir=output_dir,
+                                                      num_steps=num_steps,
+                                                      start_step=start_step,
+                                                      activities=activities)
+            self._proto_admin_client.call(
+                ControlMethod.ADMIN,
+                control_pb2.AdminRequest(start_profile=command),
+                timeout=self._START_PROFILE_ACK_TIMEOUT_S)
+            return
         request = StartProfileRequest(output_dir=output_dir,
                                       num_steps=num_steps,
                                       start_step=start_step,
@@ -853,15 +1231,86 @@ class GenerationExecutorProxy(GenerationExecutor):
         onto ``_profile_control_executor`` so the calling thread never
         touches the ZMQ sockets.
         """
+        if self._proto_admin_client is not None:
+            from ...contracts.engine.v1.bindings import control_pb2
+            from ...executor.zmq_wire.control import ControlMethod
+
+            self._proto_admin_client.call(
+                ControlMethod.ADMIN,
+                control_pb2.AdminRequest(
+                    stop_profile=control_pb2.StopProfileCommand()),
+                timeout=self._STOP_PROFILE_ACK_TIMEOUT_S)
+            return
         self._submit_profile_control("stop", StopProfileRequest(),
                                      self._STOP_PROFILE_ACK_TIMEOUT_S)
+
+    def _get_result_queue_item(self) -> tuple[bool, object]:
+        """Receive one item from ``result_queue`` with a bounded poll when supported.
+
+        Returns ``(has_item, item)``. Returning ``(False, None)`` on poll timeout
+        lets ``ManagedThread`` re-check ``stop_event`` and exit before teardown
+        closes ``result_queue``.
+        """
+        result_queue = self.result_queue
+        if isinstance(result_queue, (FusedIpcQueue, IpcQueue)):
+            try:
+                return True, result_queue.get(
+                    timeout=self._DISPATCH_RESULT_POLL_TIMEOUT_S)
+            except Empty:
+                return False, None
+        return True, result_queue.get()
 
     def dispatch_result_task(self) -> bool:
         # TODO[chunweiy]: convert the dispatch_result_task to async, that should
         # benefit from zmq.asyncio.Context
-        if (res := self.result_queue.get()) is None:
+        has_item, res = self._get_result_queue_item()
+        if not has_item:
+            return True
+        if res is None:
             return False  # shutdown the thread
+        from_proto_frame = isinstance(res, RawServeEngineFrame)
+        if from_proto_frame:
+            row_errors: list[tuple[int, Exception]] = []
+            from .zmq_wire import proxy_decode_raw_frame
+            res = proxy_decode_raw_frame(res.data,
+                                         self.result_queue.queue.hmac_key,
+                                         frontend_id=self._frontend_id,
+                                         results_map=self._results,
+                                         session_key=getattr(
+                                             self, "_wire_session_key", None),
+                                         verify_hmac=False,
+                                         failed_handles_out=row_errors)
+            if row_errors:
+                logged_handles = self._wire_decode_logged_handles
+                if logged_handles is None:
+                    logged_handles = set()
+                    self._wire_decode_logged_handles = logged_handles
+                for bad_handle, row_exc in row_errors:
+                    if bad_handle not in self._results:
+                        continue
+                    if bad_handle not in logged_handles:
+                        logged_handles.add(bad_handle)
+                        logger.error(
+                            "Failed to decode serve_engine.v1 response row "
+                            f"for request {bad_handle}: {row_exc}")
+                    # Only send a cancel from the dispatcher thread when
+                    # _request_sender serializes writes to request_queue.
+                    if self._request_sender is not None:
+                        try:
+                            self.abort_request(bad_handle)
+                        except Exception as abort_exc:
+                            logger.debug(
+                                f"Failed to abort request {bad_handle} after "
+                                f"decode error (ignored): {abort_exc}")
+            if res is None:
+                return False  # shutdown sentinel
 
+        clear_pending_shm = None
+        if not from_proto_frame and self._serve_engine_wire_mode != "off":
+            from .zmq_wire import clear_proxy_pending_shm_handle
+            clear_pending_shm = clear_proxy_pending_shm_handle
+
+        frontend_postproc = getattr(self, "_frontend_postproc_pool", None)
         async_queues = []
         event_loop = None
 
@@ -870,6 +1319,11 @@ class GenerationExecutorProxy(GenerationExecutor):
             nonlocal event_loop
             nonlocal async_queues
 
+            if clear_pending_shm is not None and client_id is not None:
+                clear_pending_shm(self._frontend_id,
+                                  int(client_id),
+                                  session_key=self._wire_session_key)
+
             # The result may already be finalized and popped below — e.g. a
             # `terminate` verdict sent a final Output while the
             # engine still has in-flight responses (abort is async). Drop such
@@ -877,6 +1331,45 @@ class GenerationExecutorProxy(GenerationExecutor):
             result = self._results.get(client_id)
             if result is None:
                 release_undelivered_response(res)
+                return
+            thinking_requests = getattr(self, "_thinking_requests", None)
+            thinking = thinking_requests.get(
+                result.request_id) if thinking_requests else None
+            if thinking is not None:
+                with self._thinking_lock:
+                    if self._results.get(client_id) is not result:
+                        release_undelivered_response(res)
+                        return
+                    res, cancel, continuation = thinking.consume(res)
+                    if cancel:
+                        self._send_request(CancellingRequest(client_id))
+                    if continuation is not None:
+                        next_id = self._get_next_client_id()
+                        continuation.set_id(next_id)
+                        self._results[next_id] = result
+                        thinking.active_id = next_id
+                        self._results.pop(client_id, None)
+                        try:
+                            if self._send_request(continuation) is False:
+                                raise StrictProtoWireError(
+                                    "Proxy request sender rejected continuation during shutdown"
+                                )
+                        except (OSError, StrictProtoWireError,
+                                zmq.ZMQError) as exc:
+                            self._results.pop(next_id, None)
+                            self._results[client_id] = result
+                            thinking.active_id = client_id
+                            res = ErrorResponse(client_id, str(exc),
+                                                result.request_id)
+                    if res is None:
+                        return
+                    if (frontend_postproc is None
+                            and (isinstance(res, ErrorResponse)
+                                 or res.has_error() or res.result.is_final)):
+                        self._thinking_requests.pop(result.request_id, None)
+            if frontend_postproc is not None:
+                frontend_postproc.submit(res, result,
+                                         self._retire_postprocessed_result)
                 return
             queue = result.queue
             if isinstance(queue, _SyncQueue):
@@ -894,6 +1387,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                     ErrorResponse) or (isinstance(res, PostprocWorker.Output)
                                        and res.is_final):
                 self._results.pop(client_id, None)
+                if self._wire_decode_logged_handles is not None:
+                    self._wire_decode_logged_handles.discard(client_id)
 
         res = res if isinstance(res, list) else [res]
 
@@ -1073,6 +1568,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                 self._fail_initialization(
                     wrap_worker_startup_error("Executor worker returned error",
                                               info), ready_signal)
+            if len(status) >= 4 and isinstance(status[3], str) and status[3]:
+                self._worker_response_shm_token = status[3]
 
         # Register the fast-death callback only after the world reported
         # ready: on an already-completed future, add_done_callback() runs the
@@ -1135,7 +1632,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         reference with a factory, so identify pool-backed sessions by excluding
         the external communication session types.
         """
-        if self._can_monitor_worker_processes() and len(status) == 3:
+        if self._can_monitor_worker_processes() and len(status) >= 3:
             worker_process_identities: List[WorkerProcessIdentity] = status[2]
             self._worker_process_monitor.register(worker_process_identities)
 
@@ -1187,9 +1684,18 @@ class GenerationExecutorProxy(GenerationExecutor):
         # case (a); keep both behaviours explicit.
         send_sentinel = not self.mpi_futures or any(not f.done()
                                                     for f in self.mpi_futures)
-        self._close_request_sender(send_sentinel=send_sentinel)
+        try:
+            self._close_request_sender(send_sentinel=send_sentinel)
+        except Exception as exc:
+            # Record sentinel send error so shutdown() still runs full
+            # resource teardown (sockets, IPC dir, wire state, MPI session)
+            # before surfacing the error.
+            if getattr(self, "_shutdown_sentinel_error", None) is None:
+                self._shutdown_sentinel_error = exc
+            logger.error(
+                f"Failed to send shutdown sentinel during pre_shutdown: {exc}")
 
-    def _send_request(self, request) -> None:
+    def _send_request(self, request: object) -> bool:
         """Send a request to the rank-0 worker.
 
         With TRTLLM_PROXY_BATCH_REQUESTS=1 the request is pickled here, on the
@@ -1197,11 +1703,48 @@ class GenerationExecutorProxy(GenerationExecutor):
         it is put on ``request_queue`` directly. Either way the worker receives
         the request as it is now, and a request that cannot be pickled raises
         here.
+
+        With TLLM_ENGINE_PROTO_MODE=auto|strict the request is sent as a
+        serve_engine.v1 frame instead when it can be encoded. Frontend
+        postprocessing keeps PostprocParams local.
+
+        Returns:
+            True if the request was sent or queued for delivery, False if it was
+            dropped by a closed ``_request_sender`` during shutdown.
         """
+        if self._serve_engine_wire_mode != "off":
+            original_request = None
+            if (self._frontend_postproc_pool is not None
+                    and isinstance(request, GenerationRequest)
+                    and request.postproc_params is not None):
+                original_request = request
+                request = copy(request)
+                request.postproc_params = None
+            from .zmq_wire import proxy_send_request
+            if proxy_send_request(self.request_queue,
+                                  request,
+                                  mode=self._serve_engine_wire_mode,
+                                  frontend_id=getattr(self, "_frontend_id", 0),
+                                  request_sender=self._request_sender,
+                                  session_key=getattr(self, "_wire_session_key",
+                                                      None),
+                                  peer_protocol_minor=self.peer_protocol_minor,
+                                  original_request=original_request):
+                return True
+            # In strict mode a False return only occurs when a closed
+            # _RequestSender dropped the frame during shutdown; never fall back
+            # to pickle.
+            if self._serve_engine_wire_mode == "strict":
+                return False
+            if self._request_sender is not None and getattr(
+                    self._request_sender, "_closed", False):
+                return False
         if self._request_sender is None:
             self.request_queue.put(request)
-        else:
-            self._request_sender.send(pickle.dumps(request))
+            return True
+        accepted = self._request_sender.send(
+            pickle.dumps(request, pickle.HIGHEST_PROTOCOL))
+        return accepted is not False
 
     def _close_request_sender(self, send_sentinel: bool = False) -> None:
         """Stop the request sender, if any, then send the shutdown sentinel if asked.
@@ -1210,11 +1753,14 @@ class GenerationExecutorProxy(GenerationExecutor):
         that has been writing ``request_queue``: the sender thread once it has
         started, the caller otherwise.
         """
-        if self._request_sender is not None:
-            send_sentinel = self._request_sender.close(
-                timeout=5.0, send_sentinel=send_sentinel)
+        sender: Optional[_RequestSender] = getattr(self, "_request_sender",
+                                                   None)
+        if sender is not None:
+            send_sentinel = sender.close(timeout=5.0,
+                                         send_sentinel=send_sentinel)
         if send_sentinel:
-            self.request_queue.put_noblock(None, retry=4)
+            _send_shutdown_sentinel(self.request_queue,
+                                    self._serve_engine_wire_mode)
 
     def _get_next_client_id(self) -> int:
         client_id = super()._get_next_client_id()
@@ -1225,7 +1771,7 @@ class GenerationExecutorProxy(GenerationExecutor):
             client_id = namespace_client_id(0, client_id)
         return client_id
 
-    def _cleanup_multi_frontend_ipc_dir(self):
+    def _cleanup_multi_frontend_ipc_dir(self) -> None:
         """Remove the launcher-owned multi-frontend ipc directory.
 
         Unlinking ipc socket paths does not disturb established zmq
@@ -1236,10 +1782,83 @@ class GenerationExecutorProxy(GenerationExecutor):
             shutil.rmtree(ipc_dir, ignore_errors=True)
             self._multi_frontend_ipc_dir = None
 
+    def _cleanup_proxy_pending_shm(self) -> None:
+        if self._serve_engine_wire_mode != "off":
+            session_key = getattr(self, "_wire_session_key", None)
+            if session_key is not None:
+                if sys is None or sys.is_finalizing():
+                    return
+                from .zmq_wire import cleanup_proxy_pending_shm
+                cleanup_proxy_pending_shm(getattr(self, "_frontend_id", 0),
+                                          session_key=session_key)
+
+    def _reset_proxy_wire_state(self,
+                                *,
+                                unlink_pending_shm: bool = True) -> None:
+        logged_handles = getattr(self, "_wire_decode_logged_handles", None)
+        if logged_handles is not None:
+            logged_handles.clear()
+        if self._serve_engine_wire_mode != "off":
+            session_key = getattr(self, "_wire_session_key", None)
+            if session_key is not None:
+                if sys is None or sys.is_finalizing():
+                    return
+                from .zmq_wire import reset_proxy_wire_state
+                reset_proxy_wire_state(getattr(self, "_frontend_id", 0),
+                                       session_key=session_key,
+                                       unlink_pending_shm=unlink_pending_shm)
+
+    def _sweep_worker_response_shm(self) -> None:
+        token = getattr(self, "_worker_response_shm_token", None)
+        if not token or self._serve_engine_wire_mode == "off":
+            return
+        if sys is None or sys.is_finalizing():
+            return
+        self._worker_response_shm_token = None
+        try:
+            from ...contracts.engine.v1.wire_codec import sweep_shm_token
+            sweep_shm_token(token)
+        except Exception as exc:
+            logger.debug(
+                f"Failed to sweep worker response SHM token (ignored): {exc}")
+
+    def _request_sender_still_alive(self) -> bool:
+        sender: Optional[_RequestSender] = getattr(self, "_request_sender",
+                                                   None)
+        if sender is None:
+            return False
+        is_alive = getattr(sender, "is_alive", None)
+        if callable(is_alive):
+            return bool(is_alive())
+        thread = getattr(sender, "_thread", None)
+        return thread is not None and thread.is_alive()
+
+    def _abandon_request_queue_if_sender_alive(self) -> bool:
+        if not self._request_sender_still_alive():
+            return False
+        logger.warning(
+            "Proxy request sender thread is still alive at teardown; "
+            "skipping request_queue.close() to avoid closing a ZMQ socket "
+            "from another thread")
+        req_q = getattr(self, "request_queue", None)
+        abandon = getattr(req_q, "abandon_on_del", None)
+        if callable(abandon):
+            abandon()
+        return True
+
     def shutdown(self):
-        if not self.workers_started:
-            self._close_request_sender()
+        if not getattr(self, "workers_started", False):
+            self._close_frontend_services()
+            sentinel_err: Optional[BaseException] = None
+            try:
+                self._close_request_sender()
+            except Exception as exc:
+                sentinel_err = exc
+            self._abandon_request_queue_if_sender_alive()
             self._cleanup_multi_frontend_ipc_dir()
+            self._reset_proxy_wire_state()
+            if sentinel_err is not None:
+                raise sentinel_err
             return
 
         if not self.doing_shutdown:
@@ -1291,14 +1910,22 @@ class GenerationExecutorProxy(GenerationExecutor):
                 threading.current_thread() is not self._error_monitor_thread):
             self._error_monitor_thread.join(timeout=5)
 
+        dispatcher_still_alive = False
         if self.dispatch_result_thread is not None and self.dispatch_result_thread.is_alive(
         ):
             self.dispatch_result_thread.stop()
-            # With the engine dead, the shutdown sentinel will never arrive
-            # and the dispatcher may be blocked in a ZMQ recv forever: bound
-            # the join and leak the daemon thread.
-            self.dispatch_result_thread.join(
-                timeout=5.0 if self._engine_dead else None)
+            # Bound the join even when _engine_dead is False: if a worker exits
+            # before delivering the shutdown sentinel, a blocking ZMQ recv would
+            # otherwise deadlock teardown.
+            dispatch_timeout = (5.0 if self._engine_dead else
+                                self._DISPATCH_SHUTDOWN_TIMEOUT_S)
+            self.dispatch_result_thread.join(timeout=dispatch_timeout)
+            if self.dispatch_result_thread.is_alive():
+                dispatcher_still_alive = True
+                logger.warning(
+                    "Proxy result dispatcher thread did not exit within "
+                    f"{dispatch_timeout:.1f}s; skipping result_queue.close() "
+                    "to avoid closing a ZMQ socket from another thread")
 
         # Drain the profile-control executor before closing its sockets.
         # ``shutdown(wait=True)`` blocks until any in-flight
@@ -1311,6 +1938,7 @@ class GenerationExecutorProxy(GenerationExecutor):
             self._profile_control_executor = None
 
         # step3: finish all remaining work
+        self._close_frontend_services()
 
         # close the RPC client
         if self.rpc_client is not None:
@@ -1318,9 +1946,15 @@ class GenerationExecutorProxy(GenerationExecutor):
             self.rpc_client = None
 
         # close all the sockets
-        self.request_queue.close()
+        if not self._abandon_request_queue_if_sender_alive():
+            self.request_queue.close()
         self.worker_init_status_queue.close()
-        self.result_queue.close()
+        if not dispatcher_still_alive:
+            self.result_queue.close()
+        else:
+            abandon = getattr(self.result_queue, "abandon_on_del", None)
+            if callable(abandon):
+                abandon()
         if self._resource_governor_queue is not None:
             self._resource_governor_queue.close()
         self._cleanup_multi_frontend_ipc_dir()
@@ -1328,6 +1962,16 @@ class GenerationExecutorProxy(GenerationExecutor):
         # owning ``_profile_control_executor`` was just drained above.
         if self.profile_ack_queue is not None:
             self.profile_ack_queue.close()
+        self._reset_proxy_wire_state()
+
+        mpi_futures = getattr(self, "mpi_futures", None)
+        rank0_gone = bool(getattr(self, "_rank0_process_dead",
+                                  False)) or (bool(mpi_futures)
+                                              and all(f.done()
+                                                      for f in mpi_futures))
+        if (not dispatcher_still_alive and rank0_gone
+                and getattr(self, "_num_frontends", 1) <= 1):
+            self._sweep_worker_response_shm()
 
         self.workers_started = False
         if self._owns_mpi_session:
@@ -1336,12 +1980,23 @@ class GenerationExecutorProxy(GenerationExecutor):
                 self.mpi_session.abandon()
             else:
                 self.mpi_session.shutdown()
+                if (not dispatcher_still_alive
+                        and getattr(self, "_num_frontends", 1) <= 1
+                        and not isinstance(self.mpi_session,
+                                           RemoteMpiCommSessionClient)):
+                    self._sweep_worker_response_shm()
 
         # Process the errors in-case error during shutting down the threads
-        self._handle_background_error()
+        try:
+            self._handle_background_error()
+        finally:
+            if enable_llm_debug():
+                print_alive_threads()
 
-        if enable_llm_debug():
-            print_alive_threads()
+        sentinel_err = getattr(self, "_shutdown_sentinel_error", None)
+        if sentinel_err is not None:
+            self._shutdown_sentinel_error = None
+            raise sentinel_err
 
     def submit(self, request: GenerationRequest) -> GenerationResult:
         """Low-level API to the executor.
@@ -1350,42 +2005,109 @@ class GenerationExecutorProxy(GenerationExecutor):
         Forwards the request to the workers through the request queue.
         """
 
-        # Sticky fast-fail: don't accept new work once the engine is known dead.
-        if self._engine_dead or self._fatal_error is not None:
+        if self.doing_shutdown or self._engine_dead or self._fatal_error is not None:
             raise EngineDeadError(self._fatal_error)
 
         self._start_dispatch_threads()
 
         request.set_id(self._get_next_client_id())
         logprob_params = self._get_logprob_params(request)
+        wire_request = request
+        thinking = None
+        sp = getattr(request, "sampling_params", None)
+        processor = getattr(sp, "logits_processor", None)
+        if getattr(self, "_serve_engine_wire_mode",
+                   "off") == "strict" and isinstance(
+                       processor, ThinkingBudgetLogitsProcessor):
+            if processor.thinking_token_budget < 0:
+                wire_request = copy(request)
+                wire_request.sampling_params = copy(request.sampling_params)
+                wire_request.sampling_params.logits_processor = None
+            else:
+                from .zmq_wire import ProxyThinkingBudget
+                effective_max_tokens = sp.max_tokens
+                if effective_max_tokens is not None:
+                    effective_max_tokens -= len(sp._decoder_output_token_prefix)
+                if self._engine_max_seq_len:
+                    cp_size = getattr(self, "_engine_cp_size", 1) or 1
+                    prompt_len = len(request.prompt_token_ids)
+                    if getattr(self,
+                               "_engine_max_seq_len_counts_whole_sequence",
+                               False):
+                        budgeted_prompt_len = prompt_len
+                    else:
+                        budgeted_prompt_len = int(prompt_len / cp_size)
+                    available = self._engine_max_seq_len - budgeted_prompt_len
+                    effective_max_tokens = (
+                        available if effective_max_tokens is None else min(
+                            effective_max_tokens, available))
+                thinking = ProxyThinkingBudget(request, processor,
+                                               effective_max_tokens)
+                wire_request = thinking.request
 
-        result = GenerationResult(
-            request,
-            background_error_handler=self._handle_background_error,
-            executor=self,
-            disaggregated_params=request.disaggregated_params,
-            logprob_params=logprob_params)
-        self._results[request.id] = result
+        prev_wire_generated_only = getattr(request, "_wire_generated_only",
+                                           False)
+        if wire_request is not request:
+            request._wire_generated_only = True
 
-        # Close the submit-vs-death race: _mark_engine_dead() runs on the
-        # error-monitor thread and its one-shot sweep snapshots _results, so a
-        # result registered just after that snapshot would never be unblocked
-        # and would hang forever on a dead worker. Re-check after registering
-        # and fail fast if the engine died in that window.
-        if self._engine_dead or self._fatal_error is not None:
-            self._results.pop(request.id, None)
-            raise EngineDeadError(self._fatal_error)
+        result = None
+        sent = False
+        try:
+            result = GenerationResult(
+                request,
+                background_error_handler=self._handle_background_error,
+                executor=self,
+                disaggregated_params=request.disaggregated_params,
+                logprob_params=logprob_params)
+            lock = getattr(self, "_thinking_lock", None)
+            if lock is not None:
+                with lock:
+                    if self.doing_shutdown:
+                        raise EngineDeadError(
+                            RuntimeError("Frontend is shutting down"))
+                    self._results[request.id] = result
+                    if thinking is not None:
+                        self._thinking_requests[request.id] = thinking
+            else:
+                if self.doing_shutdown:
+                    raise EngineDeadError(
+                        RuntimeError("Frontend is shutting down"))
+                self._results[request.id] = result
 
-        # Requests that read their full prompt keep it (see prompt_tail.py).
-        if self._prompt_tail is not None:
-            tail = self._prompt_tail(request)
-            if tail:
-                request._prompt_tail_tokens = tail
+            # Close the submit-vs-death race: _mark_engine_dead() runs on the
+            # error-monitor thread and its one-shot sweep snapshots _results, so a
+            # result registered just after that snapshot would never be unblocked
+            # and would hang forever on a dead worker. Re-check after registering
+            # and fail fast if the engine died in that window.
+            if self._engine_dead or self._fatal_error is not None:
+                raise EngineDeadError(self._fatal_error)
 
-        with nvtx_range_debug("request_queue.put"):
-            self._send_request(request)
+            # Requests that read their full prompt keep it (see prompt_tail.py).
+            prompt_tail = getattr(self, "_prompt_tail", None)
+            if prompt_tail is not None:
+                tail = prompt_tail(request)
+                if tail:
+                    wire_request._prompt_tail_tokens = tail
+
+            with nvtx_range_debug("request_queue.put"):
+                sent = self._send_request(wire_request) is not False
+        finally:
+            # A request that never reached the worker gets no response.
+            if not sent:
+                if result is not None:
+                    self._retire_postprocessed_result(request.id, result)
+                if hasattr(request, "_wire_generated_only"):
+                    request._wire_generated_only = prev_wire_generated_only
 
         self._handle_background_error()
+
+        if not sent:
+            if self._engine_dead or self._fatal_error is not None:
+                raise EngineDeadError(
+                    self._fatal_error or
+                    "Proxy request sender rejected submission during shutdown")
+            raise RuntimeError(
+                "Proxy request sender rejected submission during shutdown")
 
         return result
 
@@ -1428,6 +2150,14 @@ class GenerationExecutorProxy(GenerationExecutor):
                 ``wakeup``), or if ``unique_reply_rank`` or ``target_ranks``
                 are provided.
         """
+        if self._proto_admin_client is not None and method in ("sleep",
+                                                               "wakeup"):
+            _check_collective_rpc_guard(self.model_world_size,
+                                        unique_reply_rank,
+                                        target_ranks,
+                                        method=method)
+            return self._collective_memory_control(method, args, kwargs or {},
+                                                   non_block)
         if self.rpc_client is None:
             raise RuntimeError(
                 "RPC client is not initialised — collective_rpc() cannot be "
@@ -1442,6 +2172,95 @@ class GenerationExecutorProxy(GenerationExecutor):
             return [remote_call.remote_future()]
         return [remote_call.remote()]
 
+    def _collective_memory_control(self, method: str, args: tuple, kwargs: dict,
+                                   non_block: bool) -> list:
+        from ...contracts.engine.v1.bindings import control_pb2
+        from ...executor.zmq_wire.control import ControlMethod
+
+        # The rank-0 worker coordinates these commands with peer ranks.
+        command_kwargs = dict(kwargs)
+        tag_arg = f"{method}_tags"
+        if tag_arg in command_kwargs:
+            command_kwargs["tags"] = command_kwargs.pop(tag_arg)
+        if args:
+            if len(args) != 1 or command_kwargs:
+                raise TypeError(f"{method} expects one list of memory tags")
+            command_kwargs["tags"] = args[0]
+        if "tags" in command_kwargs:
+            explicit_tags = command_kwargs["tags"]
+            if explicit_tags is None:
+                command_kwargs.pop("tags")
+            else:
+                tag_list = list(explicit_tags)
+                if not tag_list:
+                    # Protobuf omits empty repeated fields (server treats empty as all
+                    # runtime tags). Keep an explicit empty list a no-op like legacy RPC.
+                    if not non_block:
+                        return [None]
+                    done = concurrent.futures.Future()
+                    done.set_result(None)
+                    return [done]
+                command_kwargs["tags"] = tag_list
+        if method == "sleep":
+            request = control_pb2.AdminRequest(sleep=control_pb2.SleepCommand(
+                **command_kwargs))
+        else:
+            request = control_pb2.AdminRequest(wakeup=control_pb2.WakeupCommand(
+                **command_kwargs))
+        client = self._proto_admin_client
+        assert client is not None
+        if not non_block:
+            client.call(ControlMethod.ADMIN, request, timeout=180.0)
+            return [None]
+
+        future = client.submit(ControlMethod.ADMIN, request, timeout=180.0)
+        result = concurrent.futures.Future()
+
+        def complete(response: concurrent.futures.Future) -> None:
+            if result.set_running_or_notify_cancel():
+                if response.cancelled():
+                    result.set_exception(concurrent.futures.CancelledError())
+                elif (error := response.exception()) is not None:
+                    result.set_exception(error)
+                else:
+                    result.set_result(None)
+
+        future.add_done_callback(complete)
+        return [result]
+
+    def _poll_control_stats(self, timeout: Optional[float], *,
+                            kv_events: bool) -> list[dict]:
+        from ...contracts.engine.v1.bindings import control_pb2, stats_pb2
+        from ...executor.zmq_wire.control import ControlMethod
+        from ...executor.zmq_wire.control_stats import (
+            iteration_stats_to_native, kv_event_to_native)
+
+        client = self._proto_control_client
+        assert client is not None
+        deadline = time.monotonic() + (timeout or 0)
+        while True:
+            call_timeout = max(1.0, deadline - time.monotonic())
+            if kv_events:
+                response = client.call(ControlMethod.GET_KV_EVENTS,
+                                       control_pb2.GetKvEventsRequest(),
+                                       timeout=call_timeout)
+                assert isinstance(response, stats_pb2.KvEventBatch)
+                rows = [kv_event_to_native(event) for event in response.events]
+            else:
+                response = client.call(
+                    ControlMethod.GET_ITERATION_STATS,
+                    control_pb2.GetIterationStatsRequest(consume=True),
+                    timeout=call_timeout)
+                assert isinstance(response,
+                                  control_pb2.GetIterationStatsResponse)
+                rows = [
+                    iteration_stats_to_native(stat) for stat in response.stats
+                ]
+            remaining = deadline - time.monotonic()
+            if rows or remaining <= 0:
+                return rows
+            time.sleep(min(0.1, remaining))
+
     def get_stats(self, timeout: float) -> List[dict]:
         """Get iteration statistics from the runtime via RPC.
 
@@ -1451,6 +2270,9 @@ class GenerationExecutorProxy(GenerationExecutor):
         Returns:
             List[dict]: A list of runtime stats as dict.
         """
+        if getattr(self, "_proto_control_client", None) is not None:
+            return self._poll_control_stats(timeout, kv_events=False)
+
         if self.rpc_client is None:
             logger.warning("RPC client not initialized, cannot get stats")
             return []
@@ -1461,8 +2283,38 @@ class GenerationExecutorProxy(GenerationExecutor):
             timeout=None if timeout is None else timeout + 1.0)
         return [json.loads(s) if isinstance(s, str) else s for s in stats]
 
+    get_iteration_stats = get_stats
+
     def get_kv_cache_capacity(self) -> dict:
         """Get static primary/GPU KV cache capacity from the runtime via RPC."""
+        if getattr(self, "_proto_control_client", None) is not None:
+            from ...contracts.engine.v1.bindings import control_pb2
+            from ...executor.zmq_wire.control import (ControlMethod,
+                                                      ZmqControlError)
+
+            try:
+                capacity = self._proto_control_client.call(
+                    ControlMethod.GET_KV_CAPACITY,
+                    control_pb2.GetKvCapacityRequest(),
+                    timeout=1.0)
+            except (ZmqControlError, TimeoutError, zmq.ZMQError) as exc:
+                logger.debug(
+                    f"Error fetching KV capacity via control RPC: {exc}")
+                return {}
+            assert isinstance(capacity, control_pb2.KvCapacityResponse)
+            if not (capacity.max_blocks or capacity.tokens_per_block):
+                return {}
+            result = {
+                "maxNumBlocks": capacity.max_blocks,
+                "tokensPerBlock": capacity.tokens_per_block,
+                "maxNumTokens": capacity.max_tokens,
+            }
+            if capacity.kv_events_enabled:
+                result["kvEventsEnabled"] = True
+            if capacity.host_blocks:
+                result["hostBlocks"] = capacity.host_blocks
+            return result
+
         if self.rpc_client is None:
             logger.warning(
                 "RPC client not initialized, cannot get kv cache capacity")
@@ -1495,6 +2347,50 @@ class GenerationExecutorProxy(GenerationExecutor):
 
     def get_kv_cache_load(self) -> dict:
         """Get a primary/GPU KV cache load snapshot via RPC."""
+        if getattr(self, "_proto_control_client", None) is not None:
+            from ...contracts.engine.v1.bindings import control_pb2
+            from ...executor.zmq_wire.control import (ControlMethod,
+                                                      ZmqControlError)
+
+            try:
+                load = self._proto_control_client.call(
+                    ControlMethod.GET_LOAD,
+                    control_pb2.GetLoadRequest(),
+                    timeout=1.0)
+            except (ZmqControlError, TimeoutError, zmq.ZMQError) as exc:
+                logger.debug(f"Error fetching KV load via control RPC: {exc}")
+                return {}
+            assert isinstance(load, control_pb2.LoadInfo)
+            if not load.ListFields():
+                return {}
+            return {
+                "timestampUnixNanos":
+                load.sampled_at_unix_nanos,
+                "usedKvBlocks":
+                load.kv_blocks_used,
+                "totalKvBlocks":
+                load.kv_blocks_total,
+                "freeKvBlocks":
+                load.kv_blocks_free if load.HasField("kv_blocks_free") else max(
+                    0, load.kv_blocks_total - load.kv_blocks_used),
+                "inflightHandles":
+                load.inflight_handles,
+                "runningRequests":
+                load.running_requests,
+                "waitingRequests":
+                load.queued_requests,
+                "ranks": [{
+                    "rank": rank.dp_rank,
+                    "timestampUnixNanos": rank.sampled_at_unix_nanos,
+                    "usedKvBlocks": rank.kv_blocks_used,
+                    "totalKvBlocks": rank.kv_blocks_total,
+                    "runningRequests": rank.running_requests,
+                    "queuedRequests": rank.queued_requests,
+                    "runningTokens": rank.running_tokens,
+                    "waitingTokens": rank.waiting_tokens,
+                } for rank in load.per_dp_rank],
+            }
+
         if self.rpc_client is None:
             logger.warning(
                 "RPC client not initialized, cannot get kv cache load")
@@ -1525,6 +2421,15 @@ class GenerationExecutorProxy(GenerationExecutor):
 
     def get_data_transceiver_state(self) -> bytes:
         """Get serialized DataTransceiverState from worker runtime via RPC."""
+        if getattr(self, "_proto_control_client", None) is not None:
+            from ...contracts.engine.v1.bindings import control_pb2
+            from ...executor.zmq_wire.control import ControlMethod
+
+            response = self._proto_control_client.call(
+                ControlMethod.GET_TRANSCEIVER_STATE,
+                control_pb2.GetTransceiverStateRequest())
+            assert isinstance(response, control_pb2.GetTransceiverStateResponse)
+            return response.state
         if self.rpc_client is None:
             return b""
         try:
@@ -1571,14 +2476,17 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         if self._iter_stats_result is None:
             logger.warning("Iteration statistics are not available yet.")
-            from ...executor.executor import empty_async_iterable
+            from .executor import empty_async_iterable
             return empty_async_iterable()
 
         # Fetch stats via RPC and populate the result
         try:
-            stats = self.rpc_client.fetch_stats_wait_async(
-                timeout=timeout).remote(
-                    timeout=None if timeout is None else timeout + 1.0)
+            if getattr(self, "_proto_control_client", None) is not None:
+                stats = [json.dumps(row) for row in self.get_stats(timeout)]
+            else:
+                stats = self.rpc_client.fetch_stats_wait_async(
+                    timeout=timeout).remote(
+                        timeout=None if timeout is None else timeout + 1.0)
         except Exception as e:
             logger.debug(f"Error fetching stats via RPC: {e}")
             stats = []
@@ -1598,6 +2506,15 @@ class GenerationExecutorProxy(GenerationExecutor):
         Returns:
             List[dict]: A list of runtime events as dict.
         """
+        if getattr(self, "_proto_control_client", None) is not None:
+            from ...executor.zmq_wire.control import ZmqControlError
+
+            try:
+                return self._poll_control_stats(timeout, kv_events=True)
+            except (ZmqControlError, TimeoutError, zmq.ZMQError) as exc:
+                logger.error(f"Error fetching KV events via control RPC: {exc}")
+                return []
+
         if self.rpc_client is None:
             logger.warning("RPC client not initialized, cannot get kv events")
             return []
@@ -1623,13 +2540,18 @@ class GenerationExecutorProxy(GenerationExecutor):
         self._maybe_initialize_iteration_results()
 
         if self._iter_kv_events_result is None:
-            from ...executor.executor import empty_async_iterable
+            from .executor import empty_async_iterable
             return empty_async_iterable()
 
         # Fetch kv events via RPC and populate the result
         try:
-            events = self.rpc_client.fetch_kv_cache_events_wait_async(
-                timeout=timeout).remote()
+            if getattr(self, "_proto_control_client", None) is not None:
+                events = [
+                    json.dumps(row) for row in self.get_kv_events(timeout)
+                ]
+            else:
+                events = self.rpc_client.fetch_kv_cache_events_wait_async(
+                    timeout=timeout).remote()
         except Exception as e:
             logger.debug(f"Error fetching kv events via RPC: {e}")
             events = []
@@ -1639,6 +2561,8 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         self._iter_kv_events_result.set_timeout(timeout)
         return self._iter_kv_events_result
+
+    aget_iteration_stats = aget_stats
 
     def __del__(self):
         self.shutdown()
@@ -1671,6 +2595,19 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         postproc_worker_config: Optional[PostprocWorkerConfig] = None,
         is_llm_executor: Optional[bool] = None,
     ) -> None:
+        # Set minimal cleanup attributes first: __del__ -> shutdown() runs even
+        # when __init__ raises early (e.g. strict mode with postproc workers).
+        self.workers_started = False
+        self.doing_shutdown = False
+        self._results: Dict[int, GenerationResult] = {}
+        self._request_sender = None
+        self.rpc_client: Optional[RPCClient] = None
+        self._worker_process_monitor: Optional[WorkerProcessMonitor] = None
+        self._frontend_id = frontend_id
+        self._serve_engine_wire_mode = "off"
+        self._wire_session_key: object = None
+        self._worker_response_shm_token: Optional[str] = None
+        self._wire_decode_logged_handles: set[int] = set()
         num_lanes = len(attach_info["result_addrs"])
         if not 0 < frontend_id < num_lanes:
             raise ValueError(
@@ -1678,6 +2615,18 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                 f"use ids 1..{num_lanes - 1} (id 0 is the launcher)")
         postproc_worker_config = postproc_worker_config or PostprocWorkerConfig(
         )
+        self._serve_engine_wire_mode = get_zmq_wire_mode()
+        self._wire_session_key = object()
+        if self._serve_engine_wire_mode != "off":
+            from .zmq_wire import reset_proxy_wire_state
+            reset_proxy_wire_state(frontend_id,
+                                   session_key=self._wire_session_key)
+        prompt_tail = attach_info.get("prompt_tail_tokens", 0)
+        self.peer_protocol_minor = 1
+        if not attach_info.get("control_addr"):
+            _validate_serve_engine_prompt_tail(prompt_tail,
+                                               self._serve_engine_wire_mode,
+                                               self.peer_protocol_minor)
         # Deliberately skip GenerationExecutorProxy.__init__: it creates an
         # MPI session, launches workers, and registers the pre_shutdown
         # atexit hook that emits the engine shutdown sentinel.
@@ -1688,6 +2637,8 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
             postprocess_tokenizer_dir=postproc_worker_config.
             postprocess_tokenizer_dir,
             is_llm_executor=is_llm_executor)
+        if self._serve_engine_wire_mode != "off":
+            self._configure_frontend_postproc(postproc_worker_config)
 
         # State consumed by methods inherited from GenerationExecutorProxy
         # (submit / check_health / collective_rpc). The engine lives with
@@ -1698,44 +2649,73 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         self.model_world_size = attach_info.get("model_world_size", 1)
         self._worker_process_monitor = WorkerProcessMonitor()
 
-        self._frontend_id = frontend_id
         self._num_frontends = num_lanes
         # The launcher's validated prompt-tail setting.
-        prompt_tail = attach_info.get("prompt_tail_tokens", 0)
         if prompt_tail:
             self._prompt_tail = PromptTailPolicy(prompt_tail)
             logger.info(f"prompt tail trimming on, tail={prompt_tail} "
                         f"(frontend {frontend_id})")
-        self._results: Dict[int, GenerationResult] = {}
+        self._thinking_requests: dict[int, ProxyThinkingBudget] = {}
+        self._thinking_lock = threading.Lock()
         self.garbage_collection_gen0_threshold = None
-        self.workers_started = False
         self.dispatch_result_thread: Optional[ManagedThread] = None
         # Must be None: OpenAIServer reads the resource_governor_queue
         # property at init; the governor lives with the launcher only.
         self._resource_governor_queue = None
 
         hmac_key = bytes.fromhex(attach_info["hmac_key"])
-        self.request_queue = IpcQueue(
-            (attach_info["request_addr"], hmac_key),
-            is_server=False,
-            socket_type=zmq.PUSH,
-            name=f"frontend_{frontend_id}_request_queue")
-        self._request_sender = _create_request_sender(self.request_queue,
-                                                      self._error_queue)
-        self.result_queue = FusedIpcQueue(
-            (attach_info["result_addrs"][frontend_id], hmac_key),
-            is_server=True,
-            fuse_message=False,
-            socket_type=zmq.PULL,
-            name=f"frontend_{frontend_id}_result_queue")
+        self.request_queue = None
+        self._request_sender = None
+        self.result_queue = None
+        self.rpc_client = None
+        try:
+            self.request_queue = IpcQueue(
+                (attach_info["request_addr"], hmac_key),
+                is_server=False,
+                socket_type=zmq.PUSH,
+                name=f"frontend_{frontend_id}_request_queue",
+                **self._serve_engine_queue_kwargs())
+            self._request_sender = _create_request_sender(
+                self.request_queue,
+                self._error_queue,
+                self._serve_engine_wire_mode,
+                frontend_postproc=self._frontend_postproc_pool is not None)
+            self.result_queue = FusedIpcQueue(
+                (attach_info["result_addrs"][frontend_id], hmac_key),
+                is_server=True,
+                fuse_message=False,
+                socket_type=zmq.PULL,
+                name=f"frontend_{frontend_id}_result_queue",
+                **self._serve_engine_queue_kwargs())
 
-        # Stats / KV events / disagg params share the rank0 worker's stats
-        # RPC server with the launcher (ROUTER socket, multi-client).
-        self.rpc_client: Optional[RPCClient] = None
-        if attach_info.get("rpc_addr"):
-            self.rpc_client = RPCClient(attach_info["rpc_addr"],
-                                        hmac_key=bytes.fromhex(
-                                            attach_info["rpc_hmac_key"]))
+            # Stats / KV events / disagg params share the rank0 worker's stats
+            # RPC server with the launcher (ROUTER socket, multi-client).
+            if self._serve_engine_wire_mode != "off" and attach_info.get(
+                    "control_addr"):
+                self._connect_control(
+                    attach_info["control_addr"],
+                    bytes.fromhex(attach_info["rpc_hmac_key"]))
+                _validate_serve_engine_prompt_tail(prompt_tail,
+                                                   self._serve_engine_wire_mode,
+                                                   self.peer_protocol_minor)
+            if attach_info.get("rpc_addr"):
+                self.rpc_client = RPCClient(attach_info["rpc_addr"],
+                                            hmac_key=bytes.fromhex(
+                                                attach_info["rpc_hmac_key"]))
+        except Exception:
+            try:
+                self.shutdown()
+            except Exception as exc:  # noqa: BLE001 - preserve the init error
+                logger.error(
+                    f"Shutdown after attached frontend init failure failed: {exc}"
+                )
+            for queue in (self.request_queue, self.result_queue):
+                if queue is not None:
+                    try:
+                        queue.close()
+                    except Exception:  # noqa: BLE001 - best-effort cleanup
+                        pass
+            raise
 
     def _get_next_client_id(self) -> int:
         # Embed the frontend id in the top bits so the worker routes the
@@ -1767,16 +2747,54 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         # Abort this frontend's in-flight requests so the engine frees their
         # slots. Never send the None engine-shutdown sentinel: the launcher
         # frontend owns the engine lifecycle (see the class docstring).
-        self._abort_all_requests()
+        if getattr(self, "_results", None):
+            self._abort_all_requests()
 
     def shutdown(self):
-        self.pre_shutdown()
+        try:
+            self.pre_shutdown()
+        finally:
+            # Drain submitted postprocessing tasks, then fail requests whose
+            # terminal reply did not arrive before the pool closed.
+            error = EngineDeadError(RuntimeError("Attached frontend shut down"))
+            self._close_frontend_services(error)
+            if hasattr(self, "_thinking_lock"):
+                with self._thinking_lock:
+                    pending = list(self._results.values())
+                    self._results.clear()
+                    self._thinking_requests.clear()
+                for result in pending:
+                    try:
+                        result.queue.put(error)
+                    except AsyncQueue.EventLoopShutdownError:
+                        logger.debug(
+                            f"Event loop closed for request {result.request_id}"
+                        )
         # Send the cancels queued by pre_shutdown before the lane goes idle.
-        self._close_request_sender()
+        close_err: Optional[BaseException] = None
+        try:
+            self._close_request_sender()
+        except Exception as exc:
+            close_err = exc
+        self._abandon_request_queue_if_sender_alive()
         if self.rpc_client is not None:
             self.rpc_client.close()
             self.rpc_client = None
-        self._worker_process_monitor.close()
+        if self._worker_process_monitor is not None:
+            self._worker_process_monitor.close()
+        # Drain any queued background errors before checking engine liveness so
+        # callers shutting down without an intervening check_health() still
+        # reclaim orphaned request SHM when the worker has died.
+        if getattr(self, "_error_queue", None) is not None:
+            self._drain_error_queue()
+        # Keep queued request SHM segments readable while the worker process is
+        # still alive; only unlink orphaned segments when the engine is known dead.
+        engine_dead = bool(
+            getattr(self, "_engine_dead", False)
+            or getattr(self, "_fatal_error", None) is not None)
+        self._reset_proxy_wire_state(unlink_pending_shm=engine_dead)
+        if close_err is not None:
+            raise close_err
         # The dispatch thread blocks on result_queue.get(); it is a daemon
         # ManagedThread that exits with the process or on the worker's
         # per-lane None sentinel at engine teardown. Closing its socket from

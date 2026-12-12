@@ -2690,3 +2690,22 @@ class TestNemotronEpdEvs:
             model.llm.forward.call_args.kwargs["inputs_embeds"],
             torch.cat([expected, torch.tensor([[20.0, -20.0]])]),
         )
+
+
+@pytest.mark.parametrize(
+    ("video_pruning_rate", "has_vision_encoder", "slices"),
+    [(0.0, True, True), (0.5, False, True), (0.5, True, False)],
+    ids=["no_evs", "evs_prefill_worker", "evs_with_encoder"],
+)
+def test_nemotron_nano_slices_attachments_unless_evs_meets_raw_videos(
+    video_pruning_rate: float, has_vision_encoder: bool, slices: bool
+) -> None:
+    """EVS recounts a raw video's rows only in the forward, after input
+    preparation sliced any attachment batched with it by the executor's
+    pre-EVS counters, so a worker that encodes videos opts out."""
+    model = object.__new__(NemotronHMultimodalModel)
+    torch.nn.Module.__init__(model)
+    model.video_pruning_rate = video_pruning_rate
+    model.vision_encoder = torch.nn.Identity() if has_vision_encoder else None
+
+    assert model.slices_attached_embeddings is slices

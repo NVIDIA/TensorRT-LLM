@@ -21,8 +21,9 @@ The cancellation/cleanup seam uses real PyExecutor methods on a model-free shell
 The context-first profile uses BF16 K/V storage with every TP rank active.
 Generic V2 NVFP4 key/scale storage isolates lifecycle coverage from the unfinished
 dense FP4 MLA manager/serving integration and its extra high-precision-tail roles.
-FP4 transport settings stay unchanged; context-first explicitly selects its required
-UCX backend. No replacement starts after fail-stop.
+UCX_TLS and FP4 NIXL backend selection stay unchanged; context-first explicitly selects
+its required UCX backend, and both profiles pin UCX_NET_DEVICES=lo for same-host MPI
+workers. No replacement starts after fail-stop.
 """
 
 from __future__ import annotations
@@ -631,6 +632,8 @@ def _worker(args: argparse.Namespace) -> None:
     executor._is_kv_manager_v2 = True
     executor.gather_all_responses = False
     executor._disagg_pp_termination_handler = None
+    executor._pending_transfer_responses = []
+    executor._pending_response_terminations = []
     executor._response_channel = ResponseChannel()
     world.Barrier()
     if rank == 1 and not context_first:
@@ -1271,6 +1274,7 @@ def _run_transfer_lifecycle_gpu(
         TRTLLM_USE_PY_NIXL_KVCACHE="0",
         TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP="0",
         TRTLLM_DISAGG_LAYERWISE="0",
+        UCX_NET_DEVICES="lo",
     )
     if context_first:
         environment["TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT"] = "1"
