@@ -2002,24 +2002,87 @@ class TorchDist(Distributed):
             result = reduced.cpu().item()
         return int(result) if isinstance(obj, int) else result
 
+    def _cpu_scalar_allreduce(self, obj: int | float, op: ReduceOp, group=None):
+        """Reduce a Python scalar on the CPU/Gloo path with a rank-uniform dtype.
+
+        A rank-local ``torch.tensor(obj)`` cannot be used here: Python int and
+        float map to int64 and float32, and Gloo requires every participant to
+        use the same wire dtype and byte width. The dtype is therefore agreed
+        by a tiny MAX reduction of a per-rank flag *before* the value
+        reduction, so every rank takes the same path and no rank can hang.
+
+        All-integral votes stay in int64 (exact beyond float64's 2**53 limit);
+        if any rank supplies a float, every rank reduces in float64 and
+        returns a float. Bitwise ops are rejected when any rank is a float.
+        A scalar that neither dtype can hold also fails on every rank, before
+        the value collective, so a rank-local conversion error cannot leave
+        its peers stuck in a collective.
+
+        Protocol/version note: this path performs an extra metadata all_reduce
+        (int32x3 MAX) before the value all_reduce. All ranks in the same active
+        process group must use the same protocol version/code; mixed old/new
+        ranks will desynchronize collectives. There is no in-call version
+        handshake. If deploying across versions, drain/recreate process groups
+        so every participant runs the same implementation.
+        """
+        if not isinstance(op, ReduceOp):
+            raise TypeError(f"op must be a ReduceOp, got {type(op).__name__}")
+        is_float = int(isinstance(obj, float) and not isinstance(obj, bool))
+
+        def unrepresentable(dtype):
+            try:
+                torch.tensor([obj], dtype=dtype)
+                return 0
+            except (RuntimeError, OverflowError, TypeError, ValueError):
+                return 1
+
+        # MAX over "bad" flags means "any rank failed", which is what must
+        # abort the collective; agreement uses the same reduction.
+        flags = torch.tensor(
+            [
+                is_float,
+                unrepresentable(torch.int64),
+                unrepresentable(torch.float64)
+            ],
+            dtype=torch.int32,
+        )
+        dist.all_reduce(flags, op=reduce_op_to_torch(ReduceOp.MAX), group=group)
+        any_float = bool(flags[0].item())
+
+        if bool(flags[2].item() if any_float else flags[1].item()):
+            raise ValueError(
+                "scalar value is not representable in the negotiated dtype on every rank"
+            )
+        if op in (ReduceOp.BAND, ReduceOp.BOR, ReduceOp.BXOR) and any_float:
+            raise ValueError(
+                f"bitwise reduction {op.name} requires integer scalars on every rank"
+            )
+
+        dtype = torch.float64 if any_float else torch.int64
+        value = torch.tensor([obj], dtype=dtype)
+        dist.all_reduce(value, op=reduce_op_to_torch(op), group=group)
+        result = value.item()
+        return float(result) if any_float else int(result)
+
     @log_op
     def allreduce(
         self,
         obj: int | float | torch.Tensor,
         op: ReduceOp = ReduceOp.SUM,
     ):
+        # NOTE: Python int/float scalars use a rank-uniform metadata negotiation
+        # on the CPU fallback (extra collective before the value reduction).
+        # All participating ranks must call with the same kind (all scalars via
+        # this path, or all tensors via the tensor path); mixing a scalar rank
+        # with a tensor rank is not supported and will desynchronize collectives.
         is_base_type = isinstance(obj, int) or isinstance(obj, float)
         if is_base_type:
             vote_pg = self._cuda_obj_pg("world")
             if op in self._CUDA_SCALAR_REDUCE_OPS and vote_pg is not None:
                 return self._cuda_allreduce_scalar(obj, op, vote_pg)
-            obj = torch.tensor(obj)
+            return self._cpu_scalar_allreduce(obj, op)
 
         dist.all_reduce(obj, op=reduce_op_to_torch(op))
-
-        if is_base_type:
-            obj = obj.item()
-
         return obj
 
     @log_op
@@ -2028,20 +2091,23 @@ class TorchDist(Distributed):
         obj: int | float | torch.Tensor,
         op: ReduceOp = ReduceOp.SUM,
     ):
+        # NOTE: Python int/float scalars use a rank-uniform metadata negotiation
+        # on the CPU fallback (extra collective before the value reduction).
+        # All participating ranks must call with the same kind (all scalars via
+        # this path, or all tensors via the tensor path); mixing a scalar rank
+        # with a tensor rank is not supported and will desynchronize collectives.
         is_base_type = isinstance(obj, int) or isinstance(obj, float)
         if is_base_type:
             vote_pg = self._cuda_obj_pg("tp")
             if op in self._CUDA_SCALAR_REDUCE_OPS and vote_pg is not None:
                 return self._cuda_allreduce_scalar(obj, op, vote_pg)
-            obj = torch.tensor(obj)
+            return self._cpu_scalar_allreduce(obj,
+                                              op,
+                                              group=self.mapping.tp_group_pg)
 
         dist.all_reduce(obj,
                         op=reduce_op_to_torch(op),
                         group=self.mapping.tp_group_pg)
-
-        if is_base_type:
-            obj = obj.item()
-
         return obj
 
     @log_op
