@@ -430,6 +430,68 @@ def test_image_pipeline_rejects_unsupported_configuration(field, value, message)
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("backend", "capability", "accepted"),
+    [
+        ("TRTLLM", (10, 0), True),
+        ("TRTLLM", (10, 3), True),
+        ("TRTLLM", (9, 0), False),
+        ("VANILLA", None, True),
+    ],
+)
+def test_image_pipeline_attention_architecture_gate(monkeypatch, backend, capability, accepted):
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_image import (
+        pipeline as impl,
+    )
+
+    pipeline = MiniMaxH3ImagePipeline.__new__(MiniMaxH3ImagePipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.pipeline_config = DiffusionPipelineConfig(
+        attention=AttentionConfig(backend=backend),
+        model_configs={
+            "transformer": _image_config(_class_name="MiniMaxH3ImageTransformer2DModel")
+        },
+    )
+    query = Mock(return_value=capability)
+    if backend == "VANILLA":
+        query.side_effect = AssertionError("VANILLA must not query CUDA capability")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", query)
+    constructor = Mock(return_value=torch.nn.Identity())
+    monkeypatch.setattr(impl, "MiniMaxH3ImageTransformer2DModel", constructor)
+    if accepted:
+        pipeline._init_transformer()
+        constructor.assert_called_once()
+    else:
+        with pytest.raises(NotImplementedError, match="SM100 or SM103"):
+            pipeline._init_transformer()
+        constructor.assert_not_called()
+    assert query.call_count == (1 if backend == "TRTLLM" else 0)
+
+
+@pytest.mark.cpu_only
+def test_image_rope_survives_meta_materialization(monkeypatch):
+    from tensorrt_llm._torch.models.modeling_utils import MetaInitMode
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.linear import (
+        Linear,
+    )
+    from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
+
+    with MetaInitMode():
+        model = MiniMaxH3ImageTransformer2DModel(_image_config())
+    rope = model.rope
+    assert rope.inv_freq.device.type == "cpu"
+    expected = rope.inv_freq.clone()
+    loader = PipelineLoader.__new__(PipelineLoader)
+    loader.device = torch.device("cpu")
+    loader._materialize_meta_tensors(model)
+    # This test isolates non-checkpoint buffers from Linear's weight repacking.
+    monkeypatch.setattr(Linear, "post_load_weights", lambda self: None)
+    model.post_load_weights()
+    assert model.rope is rope
+    torch.testing.assert_close(model.rope.inv_freq, expected, atol=0, rtol=0)
+
+
+@pytest.mark.cpu_only
 def test_image_pipeline_warmup_and_null_area(monkeypatch):
     pipeline = MiniMaxH3ImagePipeline.__new__(MiniMaxH3ImagePipeline)
     torch.nn.Module.__init__(pipeline)
