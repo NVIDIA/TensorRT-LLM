@@ -26,8 +26,13 @@ from typing import Dict, List, Optional, Tuple
 import torch
 
 from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
-from tensorrt_llm._torch.moe.fused_moe.deep_ep_utils import buffer_pool, deep_ep_installed
-from tensorrt_llm._utils import is_sm_120f
+from tensorrt_llm._torch.moe.fused_moe.deep_ep_utils import (
+    DeepEPBootstrapError,
+    buffer_pool,
+    deep_ep_installed,
+    deep_ep_preflight,
+)
+from tensorrt_llm._utils import get_sm_version, is_sm_120f
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
@@ -69,44 +74,66 @@ class DeepEPLowLatency(Communication):
         use_low_precision_combine: bool = False,
         moe_max_num_tokens: Optional[int] = None,
     ):
-        super().__init__(mapping)
+        with deep_ep_preflight(mapping):
+            super().__init__(mapping)
 
-        # Validate hidden_size against kernel constraints
-        if hidden_size not in self.SUPPORTED_HIDDEN_SIZES:
-            raise RuntimeError(
-                f"DeepEPLowLatency does not support hidden_size={hidden_size}. "
-                f"Supported hidden sizes: {sorted(self.SUPPORTED_HIDDEN_SIZES)}"
+            # Validate hidden_size against kernel constraints
+            if hidden_size not in self.SUPPORTED_HIDDEN_SIZES:
+                raise RuntimeError(
+                    f"DeepEPLowLatency does not support hidden_size={hidden_size}. "
+                    f"Supported hidden sizes: {sorted(self.SUPPORTED_HIDDEN_SIZES)}"
+                )
+
+            ep_size = mapping.moe_ep_size
+            if ep_size > 8 and ep_size % 8:
+                raise RuntimeError(
+                    f"DeepEPLowLatency needs moe_ep_size <= 8 or a multiple of 8, got {ep_size}."
+                )
+            if num_slots % ep_size:
+                raise RuntimeError(
+                    f"DeepEPLowLatency needs num_slots ({num_slots}) divisible by moe_ep_size ({ep_size})."
+                )
+            pooled_ref = buffer_pool.low_latency_buffers.get(mapping)
+            pooled = pooled_ref() if pooled_ref is not None else None
+            if pooled is not None and pooled.num_experts not in (None, num_slots):
+                raise RuntimeError(
+                    f"The pooled DeepEP low-latency buffer serves {pooled.num_experts} experts, not {num_slots}."
+                )
+
+            # Store needed parameters
+            self.num_slots = num_slots
+            self.hidden_size = hidden_size
+            self.weight_dtype = weight_dtype
+            self.quant_config = quant_config
+            self.moe_max_num_tokens = moe_max_num_tokens
+
+            self.expert_size_per_partition = expert_size_per_partition
+            self.use_low_precision_combine = (
+                use_low_precision_combine and self.supports_low_precision_combine()
+            )
+            # Read from environment variable, same as wideEP
+            self.enable_postquant_alltoall = (
+                os.environ.get("TRTLLM_MOE_POST_QUANT_ALLTOALLV", "1") == "1"
             )
 
-        # Store needed parameters
-        self.num_slots = num_slots
-        self.hidden_size = hidden_size
-        self.weight_dtype = weight_dtype
-        self.quant_config = quant_config
-        self.moe_max_num_tokens = moe_max_num_tokens
+            # Calculate deep_ep_max_num_tokens
+            assert moe_max_num_tokens is not None
+            default_limit = min(max_num_tokens, moe_max_num_tokens)
+            self.deep_ep_max_num_tokens = int(
+                os.environ.get("TRTLLM_DEEP_EP_TOKEN_LIMIT", str(default_limit))
+            )
 
-        self.expert_size_per_partition = expert_size_per_partition
-        self.use_low_precision_combine = (
-            use_low_precision_combine and self.supports_low_precision_combine()
-        )
-        # Read from environment variable, same as wideEP
-        self.enable_postquant_alltoall = (
-            os.environ.get("TRTLLM_MOE_POST_QUANT_ALLTOALLV", "1") == "1"
-        )
+            # Set nvshmem queue pair depth larger than the number of on-flight WRs
+            # (ref: https://github.com/deepseek-ai/DeepEP/issues/427)
+            os.environ["NVSHMEM_QP_DEPTH"] = str(max(128, 2 * (self.deep_ep_max_num_tokens + 1)))
 
-        # Calculate deep_ep_max_num_tokens
-        assert moe_max_num_tokens is not None
-        default_limit = min(max_num_tokens, moe_max_num_tokens)
-        self.deep_ep_max_num_tokens = int(
-            os.environ.get("TRTLLM_DEEP_EP_TOKEN_LIMIT", str(default_limit))
-        )
-
-        # Set nvshmem queue pair depth larger than the number of on-flight WRs
-        # (ref: https://github.com/deepseek-ai/DeepEP/issues/427)
-        os.environ["NVSHMEM_QP_DEPTH"] = str(max(128, 2 * (self.deep_ep_max_num_tokens + 1)))
-
-        self.deep_ep_buffer = buffer_pool.get_low_latency_buffer(mapping)
-        self.deep_ep_buffer.reserve(self.deep_ep_max_num_tokens, hidden_size, num_slots)
+        try:
+            self.deep_ep_buffer = buffer_pool.get_low_latency_buffer(mapping)
+            self.deep_ep_buffer.reserve(self.deep_ep_max_num_tokens, hidden_size, num_slots)
+        except Exception as exc:
+            raise DeepEPBootstrapError(
+                "DeepEP-LL collective setup failed; backend fallback is unsafe"
+            ) from exc
         self._adapter_free_placeholder_cache: Dict[
             Tuple[torch.device, int, torch.dtype], Tuple[torch.Tensor, torch.Tensor]
         ] = {}
@@ -124,7 +151,7 @@ class DeepEPLowLatency(Communication):
     @staticmethod
     def is_platform_supported() -> bool:
         """Check if DeepEP Low Latency is supported on the current platform."""
-        if not deep_ep_installed:
+        if not deep_ep_installed or get_sm_version() < 90:
             return False
         # SM120/121 (RTX PRO 6000 Blackwell): no NVSwitch -> NVSHMEM-LL deadlocks.
         if is_sm_120f():
