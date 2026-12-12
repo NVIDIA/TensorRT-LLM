@@ -526,6 +526,9 @@ def _two_ranks_share_a_pool(rank: int, group, root: str) -> None:
     theirs = [10 * (peer + 1) + i for i in range(8)]
     assert pool.region(1, peer, 16, 8).tolist() == theirs
     assert pool.region(2, rank, 0, 4).tolist() == [7 + rank] * 4
+    # The whole slot 1 of the peer's buffer holds this rank's push inside this rank's region.
+    start = rank * pool.region_nbytes + 16
+    assert pool.peer_slot(peer, 1)[start : start + 8].tolist() == mine
     # The same bytes by their position in this rank's block file. The pool tensor starts 512
     # bytes in, slot 1 at 3072, slot 2 at 6144; rank 1's region is 1536 bytes into a slot.
     #   rank 0 holds rank 1's push at 512 + 3072 + 1536 + 16, its own at 512 + 6144
@@ -980,6 +983,24 @@ def test_reserve_carves_with_the_pools_alignment(gloo_world, fake_symm):
     pool = SymmMemPool(gloo_world, "cpu", align=512)
     assert pool.reserve(700, slots=1) is True
     assert pool.layout == PoolLayout(world_size=1, slots=1, region_nbytes=1024, align=512)
+
+
+def test_peer_slot_is_a_whole_slot_of_a_reserved_pool(gloo_world, fake_symm):
+    pool = SymmMemPool(gloo_world, "cpu")
+    with pytest.raises(RuntimeError, match=r"reserve\(\) first"):
+        pool.peer_slot(0, 0)
+    assert pool.reserve(1000, slots=2) is True
+    # Slot 1 from its first region on, for the regions of every rank.
+    slot = pool.peer_slot(0, 1)
+    assert slot.shape == (pool.slot_nbytes,) and slot.dtype == torch.uint8
+    assert slot.data_ptr() == pool.region(1, 0, 0, 1).data_ptr()
+    with pytest.raises(ValueError, match="out of range for 1"):
+        pool.peer_slot(1, 0)
+    with pytest.raises(ValueError, match="slot 2 out of range"):
+        pool.peer_slot(0, 2)
+    pool.release()
+    with pytest.raises(RuntimeError, match=r"reserve\(\) first"):
+        pool.peer_slot(0, 0)
 
 
 def test_the_stand_in_follows_torchs_symmetric_memory_api():
