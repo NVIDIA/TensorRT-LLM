@@ -151,6 +151,30 @@ def test_gate_up_slot_rows_limits() -> None:
     not torch.cuda.is_available() or get_sm_version() != 100,
     reason="The MiniMax-H3 FFN SwiGLU CuTe kernel requires SM100",
 )
+def test_gate_up_keeps_no_slot_size_unless_both_compile(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = ffn_swiglu_cute_module
+    device = torch.device("cuda", torch.cuda.current_device())
+    monkeypatch.setattr(module, "_compiled", {})
+    kernels: list[object] = []
+
+    def compile_all_but_the_second(*_args: object, **_kwargs: object) -> object:
+        kernels.append(object())
+        if len(kernels) == 2:
+            raise RuntimeError("the second slot size does not compile")
+        return kernels[-1]
+
+    monkeypatch.setattr(module.cute, "compile", compile_all_but_the_second)
+    with pytest.raises(RuntimeError, match="the second slot size does not compile"):
+        module._get_compiled(device, 512)
+    assert module._compiled == {}
+    assert module._get_compiled(device, 256) is kernels[3]
+    assert module._compiled == {(device.index, 512): kernels[2], (device.index, 256): kernels[3]}
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or get_sm_version() != 100,
+    reason="The MiniMax-H3 FFN SwiGLU CuTe kernel requires SM100",
+)
 # 4,300 rows end in a 204-row slot of either size: a full 128-row tile and a partial one.
 @pytest.mark.parametrize("rows", [1280, 4300])
 def test_gate_up_slot_sizes_give_the_same_bits(monkeypatch: pytest.MonkeyPatch, rows: int) -> None:
