@@ -1730,9 +1730,12 @@ class BaseLLM:
                 assert multimodal_params is not None
                 typed_layout = self.input_processor.get_disagg_prefill_inputs(
                     prompt_token_ids, multimodal_params)
-            # A built-in list compares as it is; checking and copying each
-            # token would cost milliseconds on a long prompt.
-            ids = prompt_token_ids
+            # A prepared prompt is compared as supplied: the prefill builder
+            # returns the layout's own IDs. A built-in list compares as it is;
+            # checking and copying each token would cost milliseconds on a
+            # long prompt.
+            ids = (inputs["prompt_token_ids"]
+                   if prepared is not None else prompt_token_ids)
             if type(ids) is not list:
                 ids = self._normalize_token_ids(ids, "prompt_token_ids")
             if (ids != layout.prompt_token_ids or

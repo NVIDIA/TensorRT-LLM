@@ -470,6 +470,12 @@ def test_prefill_consumes_encoder_layout_and_rejects_stale_positions(video_hando
         4,
         4,
     ]
+    # A prepared prompt is compared with the encoder's, not replaced by it.
+    prepared = [token_ids[0] + 1, *token_ids[1:]]
+    with pytest.raises(ValueError, match="processed prompt"):
+        llm._preprocess(PreprocessedInputs(prepared), SamplingParams(max_tokens=1), handoff)
+    prepared = PreprocessedInputs(list(token_ids))
+    assert llm._preprocess(prepared, SamplingParams(max_tokens=1), handoff)[0] == token_ids
     # An older encoder omits layout; rebuilding this video cannot match its mRoPE.
     handoff.multimodal_input_layout = None
     with pytest.raises(ValueError, match="mRoPE.*prompt"):
