@@ -151,7 +151,7 @@ def session_alert(cfg: MonitorConfig, now: float | None = None) -> Event | None:
             )
         handover = newest.get("handover") or {}
         allocation = str(newest.get("slurm_job") or "")
-        if handover and not handover.get("successor"):
+        if handover and not handover.get("successor") and not handover.get("queued_successor"):
             left = float(newest.get("ends_at_epoch") or now) - now
             return Event(
                 "SESSION_ENDING",

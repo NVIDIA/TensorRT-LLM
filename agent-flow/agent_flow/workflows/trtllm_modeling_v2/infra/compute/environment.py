@@ -34,6 +34,17 @@ from .sessions import (
 #: The wrapper that makes a pre-launched MPI world work: rank 0 runs the leader and the task,
 #: every other rank a worker.
 LLMAPI_LAUNCH = "trtllm-llmapi-launch"
+#: Run the rest of a step's words with ``TRITON_CACHE_DIR`` narrowed to the node the rank runs on.
+#: Ranks on several nodes compiling one Triton kernel into one directory on shared storage race
+#: (``OSError: [Errno 521]``) and kill the engine; on one node they share it safely.
+NODE_TRITON_CACHE = (
+    "bash -c "
+    + shlex.quote(
+        'export TRITON_CACHE_DIR="$TRITON_CACHE_DIR/${SLURMD_NODENAME:-$(hostname)}" '
+        '&& exec env "$@"'
+    )
+    + " node-cache"
+)
 
 #: Set at one rank (:attr:`RunEnvironment.launch_env`): the LLM API then runs its worker in its
 #: own process instead of spawning it over MPI.
@@ -52,16 +63,27 @@ SINGLE_PROCESS_WORKER_ENV = "TLLM_WORKER_USE_SINGLE_PROCESS"
 MPI_SETTINGS_KEPT: tuple[str, ...] = (
     "OMPI_ALLOW_RUN_AS_ROOT",
     "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM",
+    "PRTE_ALLOW_RUN_AS_ROOT",
+    "PRTE_ALLOW_RUN_AS_ROOT_CONFIRM",
 )
 #: The prefixes of MPI variables a run's environment may declare and keep through the scrub.
-_DECLARED_MPI_PREFIXES: tuple[str, ...] = ("OMPI_MCA_", "PMIX_MCA_", "OMPI_ALLOW_")
+_DECLARED_MPI_PREFIXES: tuple[str, ...] = (
+    "OMPI_MCA_",
+    "PMIX_MCA_",
+    "PRTE_MCA_",
+    "OMPI_ALLOW_",
+    "PRTE_ALLOW_",
+)
 
 
 def single_task_scrub(keep: Sequence[str] = ()) -> str:
     """The shell loop that unsets the MPI bootstrap environment, but ``keep`` and the settings."""
     kept = ["SLURM_PROCID", "SLURM_LOCALID", *MPI_SETTINGS_KEPT, *sorted(set(keep))]
     tests = " && ".join(f'[ "$v" != {name} ]' for name in dict.fromkeys(kept))
-    return f'for v in ${{!PMI@}} ${{!PMIX@}} ${{!MPI@}} ${{!OMPI@}} ${{!SLURM@}}; do {tests} && unset "$v"; done'
+    return (
+        "for v in ${!PMI@} ${!PMIX@} ${!PRTE@} ${!MPI@} ${!OMPI@} ${!SLURM@}; "
+        f'do {tests} && unset "$v"; done'
+    )
 
 
 SINGLE_TASK_MPI_SCRUB = single_task_scrub()
@@ -167,8 +189,9 @@ class RunEnvironment:
         """``argv`` as ``ranks`` tasks of one world on ``nodes`` of the job's hosts (``steps.py``)."""
         declared = {**replace(self, world_size=ranks).launch_env, **(env or {})}
         if declared.get("TMPDIR"):
-            # Nodes compiling one Triton kernel in one shared directory race and kill the engine.
+            # One directory a node under TMPDIR, wherever TMPDIR is (NODE_TRITON_CACHE).
             declared["TRITON_CACHE_DIR"] = os.path.join(declared["TMPDIR"], "triton-cache")
+            argv = f"{NODE_TRITON_CACHE} {argv}"
         path = [os.path.dirname(self.python)] if os.path.isabs(self.python) else []
         if declared.get("PATH"):
             path.append(declared.pop("PATH"))

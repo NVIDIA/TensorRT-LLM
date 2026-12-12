@@ -13,6 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from ..infra.compute import ledger
 from ..infra.compute.commands import CommandResult, CommandSpec, LocalCommandExecutor
 from ..infra.compute.environment import RunEnvironment
 
@@ -80,8 +81,17 @@ MODEL_CORES_ENV = "MV2FLOW_MODEL_CORES"
 
 
 def observe_model_cores(directory: Path) -> Path:
-    """Allocate a fresh report directory for one model launch."""
-    return Path(tempfile.mkdtemp(dir=directory, prefix="model-cores."))
+    """Allocate a fresh report directory for one model launch.
+
+    Under an acceptance's job ledger it is named by the ledger: a restart that reattaches
+    to the launch's job reads the records that job left there.
+    """
+    fixed = ledger.name(12)
+    if fixed is None:
+        return Path(tempfile.mkdtemp(dir=directory, prefix="model-cores."))
+    path = Path(directory) / f"model-cores.{fixed}"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def check_model_cores(directory: Path, target_rel: str, ranks: int) -> tuple[bool, str]:

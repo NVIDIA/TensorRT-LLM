@@ -327,7 +327,7 @@ accuracy:
 # session or the environment, and a role with no stated model stops the run before any worker starts.
 # `roles.<name>` overrides `defaults` per field: backend (claude-code | codex, default claude-code),
 # model, reasoning_effort, extra_mcp_servers. A role on another backend than defaults states its own
-# model. Models are pinned once for probes, primers and all stages; an unset effort is the backend's.
+# model. Models are pinned once for probes and all stages; an unset effort is the backend's.
 # agents:
 #   defaults: {backend: claude-code, model: <your-model-id>, reasoning_effort: <your-effort>}
 #   roles:

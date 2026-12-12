@@ -343,8 +343,7 @@ def test_a_dependent_starts_with_the_receipt(tmp_path, task_file, monkeypatch):
     workflow = _workflow(tmp_path)
     script = Script(None, planner=planner, assembler=assembler)
     _install(monkeypatch, workflow, script)
-    with workflow:
-        workflow.run(task_file)
+    workflow.run(task_file)
 
     ws = tmp_path / "ws"
     receipt = r.read(ws / "tasks", "core")

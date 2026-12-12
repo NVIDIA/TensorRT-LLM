@@ -12,9 +12,10 @@ is missing.
 from __future__ import annotations
 
 import ast
+import fnmatch
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -41,6 +42,7 @@ from .accuracy import REFERENCES_DIR
 ACCURACY_REFERENCES_DIR = REFERENCES_DIR
 ACCURACY_TESTS_DIR = "tests/integration/defs/accuracy"
 TEST_DB_DIR = "tests/integration/test_lists/test-db"
+CI_SELECTION_TEST = f"{CATALOG_TESTS_DIR}/test_modeling_v2_ci_selection.py"
 
 _MODEL_OPS_IMPORT = re.compile(
     r"tensorrt_llm\._torch\.modeling_v2\.models\.[a-z0-9_]+\."
@@ -336,6 +338,20 @@ def _test_check(repo_root: Path, tests_dir: str, label: str, name: str) -> Check
     )
 
 
+#: Why a target's own ``ops/`` entry is not held to a test file named by it.
+TARGET_LOCAL_TEST_ADVISORY = (
+    "advisory for a target's own entry: every test under its target's tests directory runs "
+    "at delivery, whatever it is named"
+)
+
+
+def _advisory(check: Check) -> Check:
+    """``check`` reported, not owed: a failure passes and says why (:data:`TARGET_LOCAL_TEST_ADVISORY`)."""
+    if check.passed:
+        return check
+    return replace(check, passed=True, waived=TARGET_LOCAL_TEST_ADVISORY)
+
+
 def check_catalog_tests(repo_root: Path, entries: Iterable[tuple[str, str]]) -> list[Check]:
     """Every shared entry has its GPU test, under the name CI matches, driving its cells.
 
@@ -357,9 +373,14 @@ def check_catalog_tests(repo_root: Path, entries: Iterable[tuple[str, str]]) -> 
 def check_model_op_tests(
     repo_root: Path, target_rel: str, ops: Iterable[tuple[str, str, str]]
 ) -> list[Check]:
-    """Every own ``ops/`` entry has its GPU test under the target's mirror of the tests tree."""
+    """Every own ``ops/`` entry has its GPU test under the target's mirror of the tests tree.
+
+    A family's entries are held to it, as shared ones are. A target's own are reported
+    only (:data:`TARGET_LOCAL_TEST_ADVISORY`): their tests may be grouped by domain.
+    """
     own = Path(target_rel.rstrip("/")).name
-    return [
+    local = Path(target_rel.rstrip("/")).parent != Path(MODELING_V2_PACKAGE) / "models"
+    checks = [
         _test_check(
             repo_root,
             entry_tests_dir(category, name, repo_root, owner_rel=target_rel),
@@ -369,6 +390,7 @@ def check_model_op_tests(
         for target_dir, category, name in ops
         if target_dir == own
     ]
+    return [_advisory(check) for check in checks] if local else checks
 
 
 def _family_cache_manager(parts: tuple[str, ...], tree: ast.Module) -> bool:
@@ -559,6 +581,7 @@ def _dependency_checks(repo_root: Path, target_rel: str) -> list[Check]:
         checks.append(
             Check(f"entry:{rel}", not problems, "; ".join(problems) or _contract_detail(contract))
         )
+        own = entry.is_relative_to(target / MODEL_OPS_DIRNAME)
         if entry.is_relative_to(catalog):
             category = entry.parent.name
             label = f"test:{category}/{entry.stem}"
@@ -573,7 +596,8 @@ def _dependency_checks(repo_root: Path, target_rel: str) -> list[Check]:
                 repo_root,
                 owner_rel=str(owner.relative_to(repo_root)),
             )
-        checks.append(_test_check(repo_root, tests_dir, label, entry.stem))
+        test = _test_check(repo_root, tests_dir, label, entry.stem)
+        checks.append(_advisory(test) if own else test)
     return checks
 
 
@@ -938,6 +962,120 @@ def check_test_registration(repo_root: Path, accuracy_test: str) -> list[Check]:
     return checks
 
 
+def _at_or_under_test_db(path: str, where: str) -> bool:
+    where = where.rstrip("/")
+    return path == where or path.startswith(f"{where}/")
+
+
+def _unit_entry_runs(entry: str, path: str) -> bool:
+    """Whether a raw ``test-db`` line runs unit-test file ``path`` (``unittest/...``)."""
+    where, *options = entry.split()
+    if not _at_or_under_test_db(path, where.split("::")[0]):
+        return False
+    for token in options:
+        if token.startswith("--ignore=") and _at_or_under_test_db(path, token[len("--ignore=") :]):
+            return False
+        if token.startswith("--ignore-glob=") and fnmatch.fnmatch(
+            path, token[len("--ignore-glob=") :]
+        ):
+            return False
+    return True
+
+
+def _no_ci_stage_prefixes(repo_root: Path) -> set[str]:
+    """Read ``_NO_CI_STAGE`` keys from ``test_modeling_v2_ci_selection.py`` when present."""
+    path = repo_root / CI_SELECTION_TEST
+    if not path.is_file():
+        return set()
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError):
+        return set()
+    for node in tree.body:
+        target_name = None
+        value = None
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            target_name, value = node.targets[0].id, node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            target_name, value = node.target.id, node.value
+        if target_name == "_NO_CI_STAGE" and isinstance(value, ast.Dict):
+            return {
+                k.value
+                for k in value.keys
+                if isinstance(k, ast.Constant) and isinstance(k.value, str)
+            }
+    return set()
+
+
+def check_unit_test_registration(repo_root: Path, family: str) -> list[Check]:
+    """Every unit test under ``models/<family>/`` is reached by ``test-db`` or ``_NO_CI_STAGE``."""
+    family_tests = repo_root / CATALOG_TESTS_DIR / "models" / family
+    if not family_tests.is_dir():
+        return []
+    unit_root = repo_root / "tests"
+    files = [p.relative_to(unit_root).as_posix() for p in sorted(family_tests.rglob("test_*.py"))]
+    if not files:
+        return []
+    exempt = _no_ci_stage_prefixes(repo_root)
+    db = repo_root / TEST_DB_DIR
+    entries: list[str] = []
+    if db.is_dir():
+        for yml in sorted(db.glob("*.yml")):
+            try:
+                parsed = yaml.safe_load(yml.read_text(encoding="utf-8"))
+            except (OSError, yaml.YAMLError) as exc:
+                return [Check("tests:unit-test-db", False, f"{yml.name}: invalid YAML: {exc}")]
+            for block in _iter_test_db_blocks(parsed):
+                for item in block.get("tests") or ():
+                    if isinstance(item, str) and item.strip():
+                        entries.append(item.strip())
+    family_prefix = f"unittest/_torch/modeling_v2/models/{family}"
+    stale_exempt = sorted(
+        where
+        for where in exempt
+        if _at_or_under_test_db(where, family_prefix)
+        and (
+            not any(_at_or_under_test_db(f, where) for f in files)
+            or any(
+                _unit_entry_runs(e, f)
+                for e in entries
+                for f in files
+                if _at_or_under_test_db(f, where)
+            )
+        )
+    )
+    unreached = [
+        f
+        for f in files
+        if not any(_at_or_under_test_db(f, w) for w in exempt)
+        and not any(_unit_entry_runs(e, f) for e in entries)
+    ]
+    problems: list[str] = []
+    if unreached:
+        problems.append(
+            f"no {TEST_DB_DIR}/*.yml entry runs {len(unreached)} unit test file(s) "
+            f"(test_every_test_is_in_a_test_list): {', '.join(unreached[:8])}"
+            + (f" (+{len(unreached) - 8} more)" if len(unreached) > 8 else "")
+        )
+    if stale_exempt:
+        problems.append(
+            f"_NO_CI_STAGE entries with no test or also listed in test-db: {', '.join(stale_exempt)}"
+        )
+    return [
+        Check(
+            name="tests:unit-test-db",
+            passed=not problems,
+            detail="; ".join(problems)
+            if problems
+            else f"all {len(files)} unit test module(s) under models/{family} are covered by test-db or _NO_CI_STAGE",
+        )
+    ]
+
+
 #: Where test-db entries name tests from: the integration defs root, and the unit tests below it.
 _TEST_DB_ROOTS: tuple[tuple[str, str], ...] = (
     (f"{Path(ACCURACY_TESTS_DIR).parent.as_posix()}/", ""),
@@ -1048,7 +1186,7 @@ def check_tree_committed(repo_root: Path, paths: Sequence[str]) -> list[Check]:
         return []
     try:
         result = subprocess.run(
-            ["git", "status", "--porcelain", "--", *paths],
+            ["git", "-c", "core.checkStat=minimal", "status", "--porcelain", "--", *paths],
             cwd=repo_root,
             capture_output=True,
             text=True,
@@ -1150,6 +1288,8 @@ def verify_delivery(
         if ci_nodes is None
         else check_ci_test_registration(root, ci_nodes)
     )
+    if (root / CI_SELECTION_TEST).is_file():
+        checks.extend(check_unit_test_registration(root, family))
     checks.extend(check_tree_committed(root, (target_rel, MODELING_V2_PACKAGE, CATALOG_TESTS_DIR)))
     if commit_policy is not None:
         checks.extend(check_commit_hygiene(root, commit_policy))
@@ -1174,6 +1314,7 @@ __all__ = [
     "check_ci_test_registration",
     "check_test_registration",
     "check_tree_committed",
+    "check_unit_test_registration",
     "entry_contract",
     "imported_model_ops",
     "verify_delivery",

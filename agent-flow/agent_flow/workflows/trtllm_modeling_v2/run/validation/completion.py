@@ -93,11 +93,20 @@ def assess(
 
 
 def run_deliver_phase(
-    workflow, state: WorkflowState, log, assessment: Callable[[Sequence[str]], Completion]
+    workflow,
+    state: WorkflowState,
+    log,
+    assessment: Callable[[Sequence[str]], Completion],
+    *,
+    require_tests: bool = False,
 ) -> bool:
     """Run delivered tests, then re-read the same completion policy on the final tree."""
     print_rule("[bold magenta]deliver[/bold magenta]", log)
     report = delivery_report(workflow, run_tests=True)
+    if require_tests and not any(c.name == "tests" for c in report.checks):
+        report = DeliveryReport(
+            (*report.checks, DeliveryCheck("tests", False, "no delivered tests measured at HEAD"))
+        )
     workflow.journal.section("delivery checks", f"```\n{report.render()}\n```")
     coverage = requirements_mod.feature_checks(workflow.task_data, workflow._contract)
     workflow.journal.section(
@@ -149,7 +158,9 @@ def delivery_failures(workflow) -> list[str]:
 
 #: The delivery checks that set the target up for CI: its accuracy test, the test list that
 #: runs it and its anchor's row. A run whose every unit is ``smoke`` or ``bringup`` owes none.
-CI_DELIVERY_CHECKS = frozenset({"accuracy:reference", "tests:accuracy-file", "tests:test-db"})
+CI_DELIVERY_CHECKS = frozenset(
+    {"accuracy:reference", "tests:accuracy-file", "tests:test-db", "tests:unit-test-db"}
+)
 _NO_CI_PROFILES = (PROFILE_SMOKE, PROFILE_BRINGUP)
 #: The most test modules of its own a target delivers that a reviewer accepts (10-15,
 #: consolidated by domain, is the aim): delivery warns past it and never fails on it.

@@ -1510,18 +1510,28 @@ def observed(llm: Any, run: Callable[[], DatasetOutcome]) -> DatasetOutcome:
 
 
 def request_lengths(outputs: Iterable[Any]) -> dict[str, int] | None:
-    """How many requests ``outputs`` hold, and the longest prompt and request, in tokens.
+    """How many requests ``outputs`` hold, the longest prompt and request, and how many were cut.
 
     A request's length is its prompt and its longest completion together. An output
     with no prompt token ids or no completion is not counted; ``None`` when none is.
+    ``cut`` counts the requests whose first completion stopped at its output limit
+    (``finish_reason == "length"``): a score with many is a protocol to check.
     """
+    outputs = list(outputs)
     lengths = [n for n in map(request_length, outputs) if n is not None]
     if not lengths:
         return None
+    cut = sum(
+        1
+        for output in outputs
+        if request_length(output) is not None
+        and getattr(output.outputs[0], "finish_reason", None) == "length"
+    )
     return {
         "requests": len(lengths),
         "longest_prompt": max(n.prompt for n in lengths),
         "longest": max(n.total for n in lengths),
+        "cut": cut,
     }
 
 

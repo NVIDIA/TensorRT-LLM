@@ -218,6 +218,39 @@ def test_native_mistral_metadata_drives_intake_and_model_loading(tmp_path):
     assert not derive.inspect_checkpoint(checkpoint).native_mistral
 
 
+def test_a_drafter_shipped_in_mtp_config_is_a_dspark_drafter(tmp_path):
+    from agent_flow.workflows.trtllm_modeling_v2.run.startup import preflight
+
+    checkpoint = _checkpoint(tmp_path)
+    config = json.loads((checkpoint / "config.json").read_text())
+    del config["num_nextn_predict_layers"]
+    # As Inkling-2-Mini declares the drafter it ships in mtp.safetensors.
+    config["mtp_config"] = {
+        "num_hidden_layers": 3,
+        "block_size": 8,
+        "markov_head_type": "rnn_hidden",
+    }
+    (checkpoint / "config.json").write_text(json.dumps(config))
+    facts = derive.inspect_checkpoint(checkpoint)
+    assert (facts.speculator, facts.draft_len) == ("dspark", 7)
+    result = derive.derive_spec(
+        checkpoint, yaml.safe_load(_site(tmp_path).read_text()), derive.parse_goal("tp1")
+    )
+    assert result.spec["features"] == ["dspark", "multimodal"]
+    assert result.llm_api_options["dspark"]["speculative_config"] == {
+        "decoding_type": "DSpark",
+        "max_draft_len": 7,
+    }
+    task = {"checkpoint_path": str(checkpoint), "parallel": "tp1"}
+    preflight.check_checkpoint_fit({**task, "features": ["dspark"]}, 1)
+    with pytest.raises(preflight.SpecInconsistencyError, match="build dspark, not mtp"):
+        preflight.check_checkpoint_fit({**task, "features": ["mtp"]}, 1)
+    del config["mtp_config"]
+    (checkpoint / "config.json").write_text(json.dumps(config))
+    with pytest.raises(preflight.SpecInconsistencyError, match="config.json states none"):
+        preflight.check_checkpoint_fit({**task, "features": ["dspark"]}, 1)
+
+
 def test_the_goal_overrides_what_the_checkpoint_and_the_site_say(tmp_path):
     goal = (
         "-mtp multimodal:smoke tp1 dep4 isl=1024 osl=256 arch=sm_103 disagg@dep4 kv=bf16/fp8 "
@@ -392,3 +425,103 @@ def test_derive_keeps_partial_deployment_for_schema_validation(tmp_path: Path) -
     )
     with pytest.raises(task_schema.TaskSchemaError, match="deployment.config"):
         task_schema.load_and_validate_task_yaml(_write(tmp_path, spec))
+
+
+def _family_test(repo: Path, target: str, body: str) -> None:
+    """A family accuracy test module of ``repo``'s ``newmodel`` family, and the routing to it."""
+    routing = repo / "tensorrt_llm/_torch/modeling_v2/models/newmodel/routing.py"
+    routing.parent.mkdir(parents=True, exist_ok=True)
+    routing.write_text('@routes("NewModelForCausalLM")\ndef route(): ...\n')
+    test = repo / f"tests/integration/defs/accuracy/modeling_v2/newmodel/{target}/test_accuracy.py"
+    test.parent.mkdir(parents=True, exist_ok=True)
+    test.write_text(body)
+
+
+_CHAT = """
+class TestOne:
+    EXTRA_EVALUATOR_KWARGS = dict(apply_chat_template=True, fewshot_as_multiturn=True)
+    GSM8K_MAX_OUTPUT_LEN = 4096
+
+    def test_gsm8k(self, mocker):
+        mocker.patch.object(GSM8K, "MAX_OUTPUT_LEN", self.GSM8K_MAX_OUTPUT_LEN)
+        mocker.patch.dict(GSM8K.EVALUATE_KWARGS, {"scores_filter": "exact_match,flexible-extract"})
+        GSM8K("m").evaluate(llm, extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS)
+"""
+
+
+def test_derive_scores_as_the_familys_accuracy_test_and_says_what_it_cannot_carry(tmp_path):
+    _family_test(tmp_path / "repo", "newmodel_a__sm_100__tp1", _CHAT)
+    spec_path = _derive(tmp_path, "tp1 -spec -multimodal")
+    accuracy = yaml.safe_load(spec_path.read_text())["accuracy"]
+    assert accuracy["evaluator_kwargs"] == {
+        "apply_chat_template": True,
+        "fewshot_as_multiturn": True,
+    }
+    report = (spec_path.parent / derive.REPORT_FILENAME).read_text()
+    assert "an output budget of 4096 tokens" in report
+    assert "`exact_match,flexible-extract`" in report and "## Check before trusting" in report
+
+
+def test_derive_copies_no_protocol_when_the_familys_tests_disagree_or_the_site_names_one(
+    tmp_path,
+):
+    repo = tmp_path / "repo"
+    _family_test(repo, "newmodel_a__sm_100__tp1", _CHAT)
+    # Another test of the family scores GSM8K with accuracy_core's defaults.
+    _family_test(
+        repo, "newmodel_b__sm_100__tp1", "def test_gsm8k():\n    GSM8K('m').evaluate(llm)\n"
+    )
+    spec_path = _derive(tmp_path, "tp1 -spec -multimodal")
+    assert "evaluator_kwargs" not in yaml.safe_load(spec_path.read_text())["accuracy"]
+    assert "different evaluator settings" in (spec_path.parent / derive.REPORT_FILENAME).read_text()
+    site = {"accuracy": {"protocol": {"chat_template": True}}}
+    spec_path = _derive(tmp_path, "tp1 -spec -multimodal", clean=True, defaults=site)
+    accuracy = yaml.safe_load(spec_path.read_text())["accuracy"]
+    assert accuracy["evaluator_kwargs"] == {"apply_chat_template": True}
+
+
+def test_derive_recognizes_embedded_dfly_drafter_in_composite_checkpoint(tmp_path):
+    from agent_flow.workflows.trtllm_modeling_v2.run.startup import preflight
+
+    ckpt = tmp_path / "hy4f"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["HYV4FlashForConditionalGeneration"],
+                "model_type": "hy_v4_flash",
+                "dfly_num_hidden_layers": 5,
+                "dfly_mask_token_id": 120009,
+                "dfly_target_kv_layers": [25, 29, 33, 37, 41],
+                "text_config": {
+                    "num_hidden_layers": 42,
+                    "num_attention_heads": 32,
+                    "num_key_value_heads": 32,
+                    "n_routed_experts": 512,
+                    "quantization_config": {
+                        "quant_method": "fp8",
+                        "weight_block_size": [128, 128],
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    facts = derive.inspect_checkpoint(ckpt)
+    assert facts.speculator == "dflash" and facts.draft_len == 5
+    result = derive.derive_spec(
+        ckpt,
+        yaml.safe_load(_site(tmp_path).read_text()),
+        derive.parse_goal("tep4 model_key=tencent/Hy4-flash-FP8"),
+    )
+    assert result.spec["features"] == ["dflash"]
+    assert result.llm_api_options["dflash"]["speculative_config"] == {
+        "decoding_type": "DFlash",
+        "max_draft_len": 5,
+        "mask_token_id": 120009,
+        "target_layer_ids": [25, 29, 33, 37, 41],
+    }
+    task = {"checkpoint_path": str(ckpt), "parallel": "tep4"}
+    preflight.check_checkpoint_fit({**task, "features": ["dflash"]}, 4)
+    with pytest.raises(preflight.SpecInconsistencyError, match="build dflash, not mtp"):
+        preflight.check_checkpoint_fit({**task, "features": ["mtp"]}, 4)

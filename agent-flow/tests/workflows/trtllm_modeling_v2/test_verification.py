@@ -260,6 +260,29 @@ def test_a_changed_entry_changes_the_check_and_its_purpose_does_not(tmp_path):
     assert first["core:e2e@tep4"].inputs == second["core:e2e@tep4"].inputs
 
 
+def test_transport_and_cache_env_settings_do_not_invalidate_check_inputs(tmp_path):
+    base_spec = _spec(tmp_path)
+    first = _contract(_load(tmp_path, base_spec))
+
+    infra_spec = _spec(tmp_path)
+    infra_spec["environment"]["env"].update(
+        {
+            "OMPI_MCA_btl_tcp_if_include": "bond0",
+            "PRTE_ALLOW_RUN_AS_ROOT": "1",
+            "PMIX_MCA_gds": "hash",
+            "TMPDIR": "/var/tmp/run",
+            "PIP_CACHE_DIR": "/scratch/pip",
+        }
+    )
+    with_infra = _contract(_load(tmp_path, infra_spec))
+    assert with_infra["core:e2e@tep4"].inputs == first["core:e2e@tep4"].inputs
+
+    semantic_spec = _spec(tmp_path)
+    semantic_spec["environment"]["env"]["TRTLLM_HY4F_ENGRAM_HOST_TABLE"] = "rank"
+    with_semantic = _contract(_load(tmp_path, semantic_spec))
+    assert with_semantic["core:e2e@tep4"].inputs != first["core:e2e@tep4"].inputs
+
+
 def test_the_bring_up_holds_the_flows_own_engine_checks_only(tmp_path):
     tests = _tests()
     tests["core"]["routing"]["stage"] = "landing"
@@ -701,6 +724,20 @@ def _tree_runner(repo: Path = Path(__file__).resolve().parents[4]):
     sys.modules[spec.name] = module  # its dataclasses look their module up by name
     spec.loader.exec_module(module)
     return module
+
+
+def test_a_case_scores_gsm8k_under_the_inferencex_protocol_when_its_test_names_it(tmp_path):
+    # A model that reasons first is scored as InferenceX does: the chat template, a 12288-token
+    # budget and strict-match, which accuracy_core's GSM8KInferenceX task carries itself.
+    tests = {"core": {"e2e": {"datasets": ["generate", "gsm8k_inferencex"]}}}
+    data = _load(tmp_path, _spec(tmp_path, tests))
+    case = e2e.build_case(_environment(), data, _test(data, "core", "e2e"), "dep4", [])
+    [benchmark] = [d for d in case["datasets"] if d["kind"] == "benchmark"]
+    assert (benchmark["name"], benchmark["task"]) == ("gsm8k_inferencex", "GSM8KInferenceX")
+    parsed = _tree_runner().parse_cases(e2e.build_cases(data, "Qwen/Qwen3-8B", [case]))[0]
+    assert [d["task"] for d in parsed["datasets"] if d["kind"] == "benchmark"] == [
+        "GSM8KInferenceX"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1394,6 +1431,16 @@ def test_a_checkpoint_outside_the_models_root_is_said_when_the_test_is_written(t
     assert "`model_dir` in" in said and "which CI cannot resolve" in said
 
 
+def test_a_benchmark_says_how_many_answers_stopped_at_the_output_limit() -> None:
+    line = {"dataset": "gsm8k", "kind": "benchmark", "passed": True, "score": 52.0}
+    assert "output limit" not in e2e.describe({**line, "tokens": {"requests": 1319, "cut": 0}})
+    said = e2e.describe({**line, "tokens": {"requests": 1319, "cut": 628}})
+    assert said.endswith("[628 of 1319 answers stopped at the output limit]")
+    # The boot prompts may stop there by design: only a benchmark says it.
+    boot = {"dataset": "generate", "kind": "generate", "passed": True}
+    assert "output limit" not in e2e.describe({**boot, "tokens": {"requests": 3, "cut": 3}})
+
+
 def test_a_check_runs_its_case_and_a_placeholder_row_becomes_its_first_score(tmp_path):
     data = _load(tmp_path, _spec(tmp_path))
     _row(Path(data["trtllm_repo_path"]), "gsm8k", 10.0)
@@ -1646,22 +1693,6 @@ def test_the_check_runner_runs_a_pytest_test_as_its_check(tmp_path, suffix):
     assert result.name == "long_ctx" and result.passed == (not suffix), result.detail
     if suffix:
         assert TARGET.replace("/", ".") + suffix in result.detail
-
-
-def test_a_second_cell_on_the_same_commit_updates_the_best_count(tmp_path, monkeypatch):
-    workflow = _workflow(tmp_path, _load(tmp_path, _spec(tmp_path)))
-    first, second = (
-        contract_mod.Check("core", "e2e", member, "delivery") for member in ("tep4", "dep4")
-    )
-    workflow._contract = contract_mod.Contract((first, second))
-    monkeypatch.setattr(workflow, "_milestone_commit", lambda *args: "abc")
-    pointed = []
-    monkeypatch.setattr(workflow, "_point_branch", lambda *args: pointed.append(args) or "best")
-    for count in (1, 2):
-        holding = (first, second)[:count]
-        workflow._mark_cells("tree", contract_mod.Evaluation(holding, (), ()))
-        assert contract_mod.load_cells(workflow.workspace)["best"]["cells"] == count
-    assert len(pointed) == 1
 
 
 def test_dry_run_reports_the_selected_pytest_parameter_ids(tmp_path):
@@ -2059,8 +2090,7 @@ def test_bootstrap_prints_and_journals_landing_budget(tmp_path):
     workflow.journal = SimpleNamespace(section=lambda title, body: sections.append((title, body)))
     console = Console(record=True, width=200)
 
-    bootstrap._note_coverage(workflow, console)
-    bootstrap._write_contract(workflow)
+    bootstrap._write_contract(workflow, console)
 
     printed = console.export_text()
     assert "3 landing (~45 min est. run time" in printed
@@ -2539,6 +2569,26 @@ def test_build_case_forwards_model_name_to_external_reference_lookup_and_dataset
         model_name="org/override-model",
     )
     assert explicit["datasets"][0]["evaluator_kwargs"]["dataset_path"] == "/custom/mmlu"
+
+    # A host-local `accuracy.dataset_path` outside `LLM_MODELS_ROOT` for a known benchmark
+    # (`gsm8k`) is served through `staged_models_root_env` and omitted from `e2e_cases.yaml`.
+    local_spec = _spec(tmp_path, members=["tp1"])
+    local_spec["features"] = ["dflash"]
+    local_spec["accuracy"]["dataset_path"] = "/scratch/user/run/datasets/gsm8k"
+    local_data = _load(tmp_path, local_spec)
+    dflash_case = e2e.build_case(
+        _environment(),
+        local_data,
+        _test(local_data, "dflash", "e2e"),
+        "tp1",
+        ["dflash"],
+    )
+    by_name = {d["name"]: d for d in dflash_case["datasets"]}
+    assert "dataset_path" not in by_name["gsm8k"]["evaluator_kwargs"]
+    assert by_name["acceptance"]["workload"]["dataset"]["source"] == (
+        "${LLM_MODELS_ROOT}/datasets/openai/gsm8k"
+    )
+    assert by_name["acceptance"]["workload"]["dataset"]["config"] == "main"
 
 
 def test_named_serve_tests_use_unique_workdirs_and_apply_test_env(tmp_path: Path) -> None:

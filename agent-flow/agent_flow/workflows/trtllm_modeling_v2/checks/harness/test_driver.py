@@ -130,7 +130,8 @@ def env_digest(env: dict) -> str:
 def _git(repo: str, *args: str) -> str | None:
     try:
         done = subprocess.run(
-            ["git", "--no-optional-locks", "-C", repo, *args],
+            # checkStat=minimal: see infra/git.py; a rank in a container sees another owner.
+            ["git", "--no-optional-locks", "-c", "core.checkStat=minimal", "-C", repo, *args],
             capture_output=True,
             text=True,
             timeout=60,

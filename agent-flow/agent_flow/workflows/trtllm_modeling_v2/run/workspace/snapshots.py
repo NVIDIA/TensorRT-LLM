@@ -44,6 +44,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping
 from ...checks import check_runtime
 from ...checks import verdict as check_result
 from ...checks.harness import workload_io
+from ...infra.compute import ledger
 from ...infra.compute.provenance import checkout_root
 from ...infra.git import git_output, link_native, repo_lock
 from .integration import _CHECKOUT, SPARSE_ON, _drop_cone, _last_line, cone
@@ -304,7 +305,7 @@ class CheckTree:
         inside = check_runtime.in_tree(runner, self.tree)
 
         def run(command: str, env: Mapping[str, str] | None = None, timeout: int = 1800) -> Any:
-            reads = self.tree.parent / READS_DIRNAME / uuid.uuid4().hex
+            reads = self.tree.parent / READS_DIRNAME / (ledger.name(32) or uuid.uuid4().hex)
             hook = shlex.quote(str(check_runtime.RANK_HOOK_DIR))
             prefix = (
                 f"export {READS_DIR_ENV}={shlex.quote(str(reads))} "
@@ -420,14 +421,16 @@ class CheckTree:
     ) -> check_result.GateResult:
         """``measure()`` stamped; a void result is measured again, :data:`VOID_RERUNS` times at most.
 
-        ``note`` hears why each void one is measured again.
+        ``note`` hears why each void one is measured again. Under an acceptance's job
+        ledger a void result is returned as it is: measuring again would submit again.
         """
-        for attempt in range(VOID_RERUNS + 1):
+        reruns = 0 if ledger.active() is not None else VOID_RERUNS
+        for attempt in range(reruns + 1):
             with self._lock:
                 self.commands.clear()
                 self.reads = set()
             result = self.stamp(measure())
-            if not result.void or attempt == VOID_RERUNS:
+            if not result.void or attempt == reruns:
                 return result
             label = f"{result.name}@{result.member}" if result.member else result.name
             note(f"{label} on {self.commit[:10]} was void ({result.void}); measuring it again")

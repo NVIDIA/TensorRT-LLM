@@ -510,10 +510,6 @@ def next_to_start(
 ORCHESTRATOR_STATUSES = frozenset({"running", "done", "failed", "split"})
 #: How many worker runs one task id gets: the first, and each retry the planner asks for.
 MAX_ATTEMPTS = 3
-#: The longest goal a planner should write or rewrite: what to do and how it is
-#: judged. Evidence, logs and the operator's messages stay in files the goal cites.
-#: A longer one is adopted, and the planner is told (:func:`long_goals`).
-MAX_GOAL_CHARS = 2000
 
 
 def apply_revision(
@@ -575,20 +571,6 @@ def apply_revision(
     return (current, errors) if errors else (candidate, [])
 
 
-def long_goals(current: Graph, proposed: Graph) -> list[str]:
-    """The goals ``proposed`` writes or changes past :data:`MAX_GOAL_CHARS`, one note each."""
-    known = current.by_id()
-    return [
-        f"task {task.id!r}: its goal is {len(task.goal)} characters, over {MAX_GOAL_CHARS}; "
-        "it was adopted, but every worker turn of the task carries it: keep a goal to what to "
-        "do and how it is judged, and cite evidence, logs and operator messages by the path of "
-        "the file that holds them"
-        for task in proposed.tasks
-        if len(task.goal) > MAX_GOAL_CHARS
-        and (task.id not in known or known[task.id].goal != task.goal)
-    ]
-
-
 def stalled(revisions_since_progress: int, cap: int) -> bool:
     """The planner has revised ``cap`` times without progress.
 
@@ -603,7 +585,6 @@ __all__ = [
     "GRAPH_FILENAME",
     "Graph",
     "KINDS",
-    "MAX_GOAL_CHARS",
     "Revision",
     "Task",
     "WORKER_TAGS",
@@ -611,7 +592,6 @@ __all__ = [
     "builds_on",
     "critical_path_minutes",
     "inside",
-    "long_goals",
     "next_to_start",
     "own_paths",
     "ready",

@@ -9,6 +9,7 @@ import dataclasses
 import errno
 import json
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -62,7 +63,6 @@ from agent_flow.workflows.trtllm_modeling_v2.infra.monitor.heartbeat import (
     ORCHESTRATOR_HEARTBEAT,
 )
 from agent_flow.workflows.trtllm_modeling_v2.infra.monitor.status import load_config
-from agent_flow.workflows.trtllm_modeling_v2.operators.inventory import Inventory
 from agent_flow.workflows.trtllm_modeling_v2.run.records.state import STAGE_PREFLIGHT
 from agent_flow.workflows.trtllm_modeling_v2.run.startup import bootstrap as preflight_stage
 from agent_flow.workflows.trtllm_modeling_v2.run.validation import contract as c
@@ -514,6 +514,40 @@ def test_a_successor_that_stops_heart_beating_is_dropped_and_jobs_start_again(
     assert _spool_scheduler_rc(spool, "next") == 0
 
 
+def test_drained_handover_session_yields_to_queued_successor_only_when_no_gpu_job_fits(tmp_path):
+    task, spool = _handover_task(tmp_path), tmp_path / "gates-3"
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "task.yaml").write_text(yaml.safe_dump(task), encoding="utf-8")
+    cfg = status.load_config(workspace)
+
+    old = _sched(spool, job="1130840", ends_in=1800)
+    old.device_memory_mib = lambda: {"0": 0}
+    paths = SpoolPaths(spool)
+    ack = paths.handover_ack("1130840")
+    ack.parent.mkdir(parents=True, exist_ok=True)
+    ack.write_text(json.dumps({"successor": "1130846"}), encoding="utf-8")
+
+    # With an ack on disk, monitor knows a successor is already queued; with empty pending/,
+    # the drained session stays up so short worker tests can still run.
+    old.tick()
+    assert old.handover["queued_successor"] == "1130846"
+    assert status.poll_once(cfg) is None
+    assert old._yield_to_queued_successor(old.clock()) is None
+
+    # A short fitting GPU job (wall=5m < 30m remaining) is admitted rather than yielding early.
+    (paths.pending / "short-fit.sh").write_text("#!/bin/bash\n#spool: gpus=1 wall=5m\ntrue\n")
+    (paths.pending / "oversized-gate.sh").write_text("#!/bin/bash\n#spool: gpus=1 wall=2h\ntrue\n")
+    _spool_scheduler_pump(old, lambda: _spool_scheduler_rc(spool, "short-fit") is not None)
+    assert _spool_scheduler_rc(spool, "short-fit") == 0
+
+    # Once all fitting work is done and only oversized GPU work remains in pending/, serve() exits 0
+    # and removes its watcher record so QoS-capped clusters can start the queued successor.
+    assert old.serve() == 0
+    assert not (paths.watchers / f"{old.watcher_id}.json").exists()
+    assert "queued successor 1130846" in paths.status.read_text(encoding="utf-8")
+
+
 def test_monitor_cli_tells_a_busy_orchestrator_from_one_that_has_exited(
     tmp_path, monkeypatch, capsys
 ):
@@ -751,7 +785,7 @@ def test_ranks_that_resolved_different_checkouts_are_refused(_spool_tree_spool, 
 
 
 def test_a_spool_run_puts_its_commands_in_the_spool(tmp_path, task_file, monkeypatch):
-    """`--dry-run` stops once preflight has resolved the executor; the survey's probe is stubbed.
+    """`--dry-run` stops once preflight has resolved the executor without probing the spool.
 
     It stops before the first agent turn and leaves the checkpoint at preflight, so the real
     run re-runs it.
@@ -761,19 +795,20 @@ def test_a_spool_run_puts_its_commands_in_the_spool(tmp_path, task_file, monkeyp
     spec = yaml.safe_load(task_file.read_text())
     spec["environment"].update(kind="session_spool", spool=str(spool))
     task_file.write_text(yaml.safe_dump(spec), encoding="utf-8")
-    monkeypatch.setattr(preflight_stage, "run_inventory_probe", lambda *a, **k: Inventory())
     workflow = TrtllmModelingV2Workflow(
         workspace=tmp_path / "ws",
         command_runner=healthy_smi(),
         dry_run=True,
     )
     calls = _install(monkeypatch, workflow, Script(None))
-    with workflow:
-        workflow.run(task_file)
+    workflow.run(task_file)
 
     assert calls == [] and _state(tmp_path).stage == STAGE_PREFLIGHT
     assert isinstance(workflow._command_executor, SpoolCommandExecutor)
     assert workflow._command_executor.root == spool
+    assert not list((spool / "pending").glob("*.sh"))
+    for removed in ("surface.md", "prior_art.md", "tree_map.md"):
+        assert not (tmp_path / "ws" / removed).exists()
 
     # And the gate runner really goes there: nothing is watching, so it
     # times out, but the work landed as a file.
@@ -825,8 +860,31 @@ def test_every_command_scrubs_the_allocations_launcher_environment():
         assert f"-u {name}" in command, name
     assert command.index(MULTI_TASK_SLURM_SCRUB) < command.index("mpirun")
     single = env.command("/p probe.py", single_process=True)
-    assert "${!PMIX@}" in single
+    assert "${!PMIX@}" in single and "${!PRTE@}" in single
+    assert "PRTE_ALLOW_RUN_AS_ROOT" in single
     assert "exec /p probe.py" in single
+
+    scrubbed = _spool_scheduler_scheduler.scrub_environment(
+        {
+            "PMIX_NAMESPACE": "slurm.pmix.1.0",
+            "PRTE_LAUNCHED": "1",
+            "OMPI_COMM_WORLD_SIZE": "4",
+            "SLURM_PROCID": "0",
+            "OMPI_ALLOW_RUN_AS_ROOT": "1",
+            "PRTE_ALLOW_RUN_AS_ROOT": "1",
+            "PRTE_ALLOW_RUN_AS_ROOT_CONFIRM": "1",
+            "OMPI_MCA_btl_tcp_if_include": "bond0",
+            "PMIX_MCA_gds": "hash",
+        }
+    )
+    assert scrubbed == {
+        "OMPI_ALLOW_RUN_AS_ROOT": "1",
+        "PRTE_ALLOW_RUN_AS_ROOT": "1",
+        "PRTE_ALLOW_RUN_AS_ROOT_CONFIRM": "1",
+        "OMPI_MCA_btl_tcp_if_include": "bond0",
+        "PMIX_MCA_gds": "hash",
+    }
+    assert not _spool_scheduler_scheduler.is_mpi_attached(scrubbed)
 
 
 def test_spool_exports_preserve_shell_quotes():
@@ -996,3 +1054,97 @@ def test_the_first_units_inner_checks_go_ahead_of_every_other():
     ]
     # Outside a check: the scheduler's default, a worker's own jobs.
     assert priority.current_job_priority() == 0
+
+
+# ----------------------------------------------------------------- the job ledger
+
+
+def _beating(spool: Path) -> None:
+    """``spool`` as a live session leaves it: a watcher heart-beat now."""
+    paths = SpoolPaths(spool)
+    paths.ensure()
+    (paths.watchers / "w.json").write_text(json.dumps({"alive_epoch": time.time()}))
+
+
+def _finish(spool: Path, name: str, rc: int = 0) -> None:
+    """What the session leaves once job ``name`` ended: its record, log and receipt."""
+    paths = SpoolPaths(spool)
+    script = (paths.pending / f"{name}.sh").read_text()
+    token = re.search(r"token=(\S+)", script).group(1)
+    (paths.pending / f"{name}.sh").rename(paths.done / f"{name}.sh")
+    paths.record(name).write_text(json.dumps({"name": name, "token": token, "rc": rc}))
+    paths.log(name).write_text("ran once\n")
+    paths.receipt(name).write_text(f"{rc}\n")
+
+
+def test_a_restarted_check_waits_for_the_job_it_submitted_instead_of_submitting_again(
+    tmp_path, monkeypatch
+):
+    from agent_flow.workflows.trtllm_modeling_v2.infra.compute import ledger
+    from agent_flow.workflows.trtllm_modeling_v2.infra.compute.commands import CommandSpec
+    from agent_flow.workflows.trtllm_modeling_v2.infra.compute.executor import SpoolCommandExecutor
+
+    spool = tmp_path / "spool"
+    _beating(spool)
+    evidence = tmp_path / "evidence" / "jobs"
+    queued: list[str] = []
+    real_queue = spoolctl.queue_job
+
+    def queue(root, name, script, **kwargs):
+        queued.append(name)
+        real_queue(root, name, script, **kwargs)
+        _finish(root, name)
+        raise KeyboardInterrupt  # the process is lost once its job is queued
+
+    def attempt() -> tuple[str, object]:
+        # Each attempt is a new process: a new ledger and executor over the same directory.
+        jobs = ledger.JobLedger(evidence)
+        executor = SpoolCommandExecutor(spool, name_prefix="gate", poll_s=0.01)
+        with jobs.scope("check-core:e2e@tep8"):
+            report = ledger.name(12)  # a name the check draws before its job
+            return report, executor.execute(CommandSpec(argv=f"run-case --report {report}"))
+
+    monkeypatch.setattr(spoolctl, "queue_job", queue)
+    with pytest.raises(KeyboardInterrupt):
+        attempt()
+    monkeypatch.setattr(spoolctl, "queue_job", real_queue)
+    report, result = attempt()
+    assert len(queued) == 1, queued
+    assert result.returncode == 0 and result.stdout == "ran once\n"
+    with ledger.JobLedger(evidence).scope("check-core:e2e@tep8") as again:
+        assert report == again.name(12)  # the same names, so the same command
+    assert not list(SpoolPaths(spool).pending.glob("*.sh"))
+
+
+def test_a_recorded_job_its_spool_does_not_hold_is_unknown_and_not_resubmitted(
+    tmp_path, monkeypatch
+):
+    from agent_flow.workflows.trtllm_modeling_v2.infra.compute import ledger
+    from agent_flow.workflows.trtllm_modeling_v2.infra.compute.commands import CommandSpec
+    from agent_flow.workflows.trtllm_modeling_v2.infra.compute.executor import SpoolCommandExecutor
+
+    spool = tmp_path / "spool"
+    _beating(spool)
+    jobs = ledger.JobLedger(tmp_path / "jobs")
+    executor = SpoolCommandExecutor(spool, name_prefix="gate", poll_s=0.01)
+    real_queue = spoolctl.queue_job
+
+    def lost_before_queuing(*args, **kwargs):
+        raise KeyboardInterrupt  # recorded, then lost before the script reached the spool
+
+    monkeypatch.setattr(spoolctl, "queue_job", lost_before_queuing)
+    with pytest.raises(KeyboardInterrupt), jobs.scope("check-core:e2e@tp1"):
+        executor.execute(CommandSpec(argv="run-case"))
+    monkeypatch.setattr(spoolctl, "queue_job", real_queue)
+    with (
+        pytest.raises(ledger.JobUnknown, match="nothing resubmitted"),
+        jobs.scope("check-core:e2e@tp1"),
+    ):
+        executor.execute(CommandSpec(argv="run-case"))
+    assert not list(SpoolPaths(spool).pending.glob("*.sh"))
+    # Another command under the same record is unknown too, never a new job.
+    with (
+        pytest.raises(ledger.JobUnknown, match="another command"),
+        jobs.scope("check-core:e2e@tp1"),
+    ):
+        executor.execute(CommandSpec(argv="another-case"))

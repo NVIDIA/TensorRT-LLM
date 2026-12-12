@@ -5,18 +5,26 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import yaml
 
 from agent_flow.workflows.trtllm_modeling_v2.infra.compute.commands import CommandResult
-from agent_flow.workflows.trtllm_modeling_v2.operators import prior_art
-from agent_flow.workflows.trtllm_modeling_v2.run.startup import bootstrap
-from agent_flow.workflows.trtllm_modeling_v2.run.workflow import TrtllmModelingV2Workflow
 
-from ._helpers import Script, _install, _state, _workflow, _write_vocabulary
+from ._helpers import (
+    TARGET_REL,
+    Script,
+    _install,
+    _state,
+    _workflow,
+    _write_vocabulary,
+    unit_tasks,
+    write_graph,
+)
 
 
 def test_the_feature_skill_names_only_paths_the_tree_has():
@@ -52,61 +60,91 @@ def test_preflight_failure_ends_the_run_before_any_agent(tmp_path, task_file, mo
 
     workflow = _workflow(tmp_path, command_runner=broken)
     calls = _install(monkeypatch, workflow, Script(None))
-    with workflow:
-        workflow.run(task_file)
+    workflow.run(task_file)
     assert calls == []
     assert "preflight failed" in (tmp_path / "ws" / "journal.md").read_text()
 
 
-def test_a_survey_that_writes_what_the_tree_has_is_sent_back_once(tmp_path, task_file, monkeypatch):
-    """The review holds the draft to the dispatch's prior art; the re-draft is taken as it is."""
-    monkeypatch.setattr(TrtllmModelingV2Workflow, "survey_first", True)
-    lead = prior_art.Candidate(
-        path="tensorrt_llm/_torch/attention/backends/sparse/qsa/kernels.py",
-        kind="attention backend",
-        matched=("gqa", "sparse", "topk"),
-        score=9.0,
-        names=("triton_qsa_paged_sparse_gqa",),
-    )
+@pytest.mark.parametrize("survey", [False, True], ids=["direct-assembly", "survey-then-kernel"])
+def test_only_the_planner_dispatches_workers(tmp_path, task_file, monkeypatch, survey):
+    wf = _workflow(tmp_path, event_window_s=0)
+    ws = wf.workspace
+    best = {"sha": "feed123", "cells": 1, "ref": "previous-best", "at": 1} if survey else None
+    legacy = json.dumps({"cells": {"retired@tp4": {"sha": "feed123"}}, "best": best})
+    if best:
+        (ws / "cells.json").write_text(legacy)
+        (ws / "coverage.yaml").write_text("retired: []\n")
+    point_branch = Mock(wraps=wf._point_branch)
+    monkeypatch.setattr(wf, "_point_branch", point_branch)
+    survey_task = {"id": "survey", "kind": "survey", "goal": "Check which entries can be reused"}
 
-    def take(workflow, config):
-        workflow._prior_art = prior_art.PriorArt(words=lead.matched, candidates=[lead])
-        workflow._engine_limits = []
-        workflow._prior_art_block = prior_art.survey_block(workflow._prior_art, [])
-
-    monkeypatch.setattr(bootstrap, "_take_prior_art", take)
-    workspace = tmp_path / "ws"
-    prompts = []
+    def planner(turn, prompt):
+        if turn == 1 and survey:
+            write_graph(prompt, [survey_task])
+        elif turn == 1 + int(survey):
+            tasks = unit_tasks(ws)
+            if survey:
+                assert "2 proposed kernel row(s)" in prompt
+                tasks[0]["depends_on"] = ["certify-norm"]
+                tasks += [
+                    survey_task,
+                    {
+                        "id": "certify-norm",
+                        "kind": "kernel",
+                        "ref": "2",
+                        "goal": "Certify the new geometry",
+                        "touches": [f"{TARGET_REL}/ops/norm/chosen.py"],
+                        "depends_on": ["survey"],
+                    },
+                ]
+            write_graph(prompt, tasks)
+        else:
+            return {"decision": "DONE", "summary": "check the contract"}
+        return {"decision": "GRAPH_UPDATED", "summary": "plan required work"}
 
     def surveyor(turn, prompt):
-        prompts.append(prompt)
-        tried = (
-            "no trtllm op or _torch/modules callable"
-            if turn == 1
-            else ("qsa/kernels.py takes power-of-two heads only")
+        assert str(wf.task_data["trtllm_repo_path"]) in prompt
+        for removed in ("surface.md", "prior_art.md", "tree_map.md", "Surface survey"):
+            assert removed not in prompt
+        _write_vocabulary(
+            ws,
+            [
+                {"n": 1, "mode": "onboard", "target": "ops/norm/alternative"},
+                {"n": 2, "mode": "onboard", "target": "ops/norm/chosen"},
+            ],
         )
-        _write_vocabulary(workspace, [{"n": 1, "mode": "onboard", "target": "ops/norm/rms"}])
-        doc = yaml.safe_load((workspace / "vocabulary.yaml").read_text())
-        doc["steps"].append(
-            {
-                "step": "sparse GQA attention over the selected regions",
-                "values": {"topk": 512},
-                "state": "GAP",
-                "tier": 5,
-                "tried": tried,
-            }
-        )
-        (workspace / "vocabulary.yaml").write_text(yaml.safe_dump(doc), encoding="utf-8")
-        return {"decision": "DRAFT_READY", "summary": f"draft {turn}"}
+        return {"decision": "DRAFT_READY", "summary": "two candidates"}
 
-    workflow = _workflow(tmp_path)
-    calls = _install(monkeypatch, workflow, Script(None, surveyor=surveyor))
-    with workflow:
-        workflow.run(task_file)
-    assert [name for name, _ in calls].count("surveyor") == 2
-    assert "Prior art and engine limits" in prompts[0] and "Survey review" not in prompts[0]
-    assert "## Survey review: re-draft" in prompts[1] and "runs once" in prompts[1]
-    assert "qsa/kernels.py" in prompts[1]
-    assert (workspace / "survey_review.md").is_file()
-    assert "survey review: sent back with 1 finding(s)" in (workspace / "journal.md").read_text()
+    calls = _install(monkeypatch, wf, Script(None, planner=planner, surveyor=surveyor))
+    wf.run(task_file)
     assert _state(tmp_path).verdict == "delivered"
+    for removed in ("surface.md", "prior_art.md", "tree_map.md"):
+        assert not (ws / removed).exists()
+    report = json.loads((ws / "metrics.json").read_text())
+    assert report["cells"] == {
+        "states": {"core@tp1": "holding"},
+        "holding": ["core@tp1"],
+        "best": best,
+    }
+    assert report["uncovered_features"] == []
+    assert {call.args[0] for call in point_branch.call_args_list} == {"bringup", "correct"}
+    assert report["milestones"]["bringup"]["sha"] == "c0ffee1"
+    journal = (ws / "journal.md").read_text()
+    assert "cells (latest required checks): core@tp1: holding" in journal
+    if best:
+        assert (ws / "cells.json").read_text() == legacy
+        assert (ws / "coverage.yaml").read_text() == "retired: []\n"
+        assert "historical best: `feed123` (branch `previous-best`)" in journal
+    else:
+        assert not (ws / "cells.json").exists() and not (ws / "coverage.yaml").exists()
+        assert "historical best:" not in journal
+    assert calls[0][0] == "planner"
+    assert sum(role == "surveyor" for role, _ in calls) == int(survey)
+    kernels = [text for role, text in calls if role == "kernel_writer"]
+    assert len(kernels) == int(survey)
+    if survey:
+        assert "ops/norm/chosen" in kernels[0]
+    else:
+        assert not (ws / "vocabulary.yaml").exists()
+    tasks = yaml.safe_load((ws / "graph.yaml").read_text())["tasks"]
+    assert {t["id"] for t in tasks} == ({"survey", "certify-norm", "core"} if survey else {"core"})

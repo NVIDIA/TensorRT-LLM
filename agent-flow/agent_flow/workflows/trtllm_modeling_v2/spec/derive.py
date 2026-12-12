@@ -32,6 +32,7 @@ from typing import Any, Mapping
 import yaml
 
 from ..operators import tree_anchors
+from . import recipe as recipe_mod
 from .schema_keys import reject_unknown_keys
 from .task_schema import (
     DEPLOYMENT_FILES,
@@ -331,13 +332,38 @@ def read_config(checkpoint: str | Path) -> dict[str, Any] | None:
     return _text_config(data)
 
 
+def _positive(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
 def draft_layers(config: Mapping[str, Any]) -> int:
     """How many draft (MTP) layers the checkpoint carries; 0 for none."""
     for key in DRAFT_LAYER_KEYS:
-        value = config.get(key)
-        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-            return value
+        if _positive(config.get(key)):
+            return config[key]
     return 0
+
+
+def checkpoint_drafter(config: Mapping[str, Any]) -> tuple[str | None, int | None]:
+    """The drafter the checkpoint carries: ``("dspark" | "dflash" | "mtp", draft length)``, else ``(None, None)``.
+
+    A DSpark drafter is named by ``dspark_*`` keys, or ships beside the weights in an
+    ``mtp_config`` block with a Markov head (``markov_head_type``, as Inkling-2's
+    ``mtp.safetensors``). Such a block verifies ``block_size`` tokens: the last accepted
+    token and ``block_size - 1`` drafts. An embedded DFly/DFlash drafter is named by
+    ``dfly_num_hidden_layers`` (as in Hy4-Flash).
+    """
+    if any(str(k).startswith("dspark") for k in config):
+        return "dspark", _positive(config.get("dspark_block_size")) or None
+    block = config.get("mtp_config")
+    if isinstance(block, Mapping) and block.get("markov_head_type"):
+        size = _positive(block.get("block_size"))
+        return "dspark", size - 1 if size > 1 else None
+    dfly = _positive(config.get("dfly_num_hidden_layers"))
+    if dfly:
+        return "dflash", dfly
+    layers = draft_layers(config)
+    return ("mtp", layers) if layers else (None, None)
 
 
 @dataclass(frozen=True)
@@ -377,11 +403,7 @@ def inspect_checkpoint(path: Path) -> CheckpointFacts:
     method = str(quant.get("quant_method") or "").lower()
     if not quant_algo and method == "fp8":
         quant_algo = "FP8_BLOCK_SCALES" if quant.get("weight_block_size") else "FP8"
-    speculator, draft_len = None, None
-    if any(str(k).startswith("dspark") for k in config):
-        speculator, draft_len = "dspark", config.get("dspark_block_size")
-    elif draft_layers(config):
-        speculator, draft_len = "mtp", draft_layers(config)
+    speculator, draft_len = checkpoint_drafter(config)
     name = config.get("_name_or_path")
     return CheckpointFacts(
         config=config,
@@ -393,7 +415,7 @@ def inspect_checkpoint(path: Path) -> CheckpointFacts:
         if quant and not quant_algo
         else None,
         speculator=speculator,
-        draft_len=int(draft_len) if isinstance(draft_len, int) and draft_len > 0 else None,
+        draft_len=draft_len,
         towers=tuple(k for k in ("vision_config", "audio_config") if k in config),
         hybrid=hybrid_marker(config),
         name=str(name) if isinstance(name, str) and _REPO_NAME.match(name) else None,
@@ -459,6 +481,9 @@ class Derivation:
     questions: list[str] = field(default_factory=list)
     #: The checkpoint, site and goal it was derived from, and when.
     derived: dict[str, str] = field(default_factory=dict)
+    #: What to check before trusting the spec's accuracy verdicts; unlike a question, it
+    #: stops nothing.
+    hints: list[str] = field(default_factory=list)
 
 
 def derive_spec(
@@ -473,6 +498,7 @@ def derive_spec(
     defaults = dict(site.get("defaults") or {})
     unstated: list[tuple[str, Any, str]] = []
     questions: list[str] = []
+    hints: list[str] = []
 
     def note(where: str, value: Any, source: str) -> Any:
         unstated.append((where, value, source))
@@ -619,6 +645,11 @@ def derive_spec(
         )
     if (anchor.get("protocol") or {}).get("chat_template"):
         accuracy["evaluator_kwargs"] = {"apply_chat_template": True}
+    else:
+        copied, source, said = recipe_mod.hints(site["trtllm_repo_path"], facts.architecture)
+        if copied:
+            accuracy["evaluator_kwargs"] = note("accuracy.evaluator_kwargs", copied, source)
+        hints.extend(said)
     if max_seq_len:
         accuracy["max_seq_len"] = max_seq_len
     if max_batch_size:
@@ -690,7 +721,9 @@ def derive_spec(
         spec["profile"] = {"default": spec.get("profile") or PROFILE_STANDARD, **chosen}
     # The chunk size is the chunked variant's, not core's.
     params = {k: v for k, v in goal.params.items() if not (chunked and k == "chunk_tokens")}
-    options = _llm_api_options(runtime, built, kv_dtype, params, snapshot, max_batch_size)
+    options = _llm_api_options(
+        runtime, built, kv_dtype, params, snapshot, max_batch_size, facts.config
+    )
     if facts.native_mistral:
         for settings in options.values():
             settings["checkpoint_format"] = "mistral"
@@ -705,7 +738,7 @@ def derive_spec(
         "goal": goal.text,
         "at": stamp,
     }
-    return Derivation(spec, options, unstated, questions, derived)
+    return Derivation(spec, options, unstated, questions, derived, hints)
 
 
 def _parallel(
@@ -753,6 +786,7 @@ def _llm_api_options(
     params: Mapping[str, Any],
     snapshot: int | None,
     max_batch_size: Any,
+    config: Mapping[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Each unit's LLM-API options: the runtime switches, the KV cache, and its speculator.
 
@@ -793,6 +827,14 @@ def _llm_api_options(
             }
             if params.get("drafter"):
                 draft["speculative_model"] = str(params["drafter"])
+            elif unit == "dflash" and config:
+                if _positive(config.get("dfly_mask_token_id")):
+                    draft["mask_token_id"] = int(config["dfly_mask_token_id"])
+                layer_ids = config.get("dfly_target_kv_layers") or config.get(
+                    "dfly_target_index_layer"
+                )
+                if isinstance(layer_ids, list) and layer_ids:
+                    draft["target_layer_ids"] = [int(i) for i in layer_ids]
         options[unit] = {**base, **({"speculative_config": dict(draft)} if draft else {})}
     return options
 
@@ -896,6 +938,9 @@ def render_report(derivation: Derivation, spec_path: Path) -> str:
         lines.append(f"| `{where}` | {source} | `{shown}` |")
     lines += ["", f"## Open questions ({len(derivation.questions)})", ""]
     lines += [f"- {q}" for q in derivation.questions] or ["None."]
+    if derivation.hints:
+        lines += ["", f"## Check before trusting a score ({len(derivation.hints)})", ""]
+        lines += [f"- {h}" for h in derivation.hints]
     return "\n".join(lines) + "\n"
 
 
@@ -980,6 +1025,7 @@ __all__ = [
     "Derivation",
     "Goal",
     "derive_spec",
+    "checkpoint_drafter",
     "draft_layers",
     "inspect_checkpoint",
     "parse_goal",

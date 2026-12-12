@@ -677,7 +677,14 @@ def test_indirect_entries_must_have_contracts_and_collected_tests(tmp_path, loca
             "\n".join(line for line in _ENTRY.splitlines() if not line.startswith(marker)),
             encoding="utf-8",
         )
-    failures = _verify(root).failures
+    report = _verify(root)
+    if defect == "test" and location == "helper":
+        # A target's own entry is reported, not owed, without a test named by it.
+        assert report.passed
+        [check] = [c for c in report.checks if c.name.endswith("/ops/moe/router")]
+        assert check.waived == delivery.TARGET_LOCAL_TEST_ADVISORY and "missing:" in check.detail
+        return
+    failures = report.failures
     assert failures
     assert any(
         "missing:" in check.detail if defect == "test" else f"no {defect.upper()}" in check.detail
@@ -726,7 +733,10 @@ def test_target_initializer_and_optional_weights_dependencies_are_checked(tmp_pa
     )
     test = root / catalog_paths.model_ops_tests_dir(TARGET_REL) / "moe/test_modeling_v2_router.py"
     test.unlink()
-    assert any("router" in check.detail for check in _verify(root).failures)
+    report = _verify(root)
+    assert report.passed
+    [check] = [c for c in report.checks if c.name.endswith("/ops/moe/router")]
+    assert check.waived and "router" in check.detail
 
 
 _SNAPSHOTS = {
@@ -1135,14 +1145,13 @@ def test_new_test_layout_does_not_accept_missing_or_unexercised_tests(
             tmp_path, _LAYOUT_TARGET, [("layout_target", "moe", "probe")]
         )
     )
-    assert len(checks) == 1 and not checks[0].passed, checks
     expected = "missing:" if defect == "rank-body-only" else "never reads the entry's .CELLS"
-    assert expected in checks[0].detail
-    dependency_failures = [
-        check for check in delivery._dependency_checks(tmp_path, _LAYOUT_TARGET) if not check.passed
-    ]
-    assert len(dependency_failures) == 1, dependency_failures
-    assert expected in dependency_failures[0].detail
+    assert len(checks) == 1 and expected in checks[0].detail, checks
+    assert checks[0].passed is not shared and bool(checks[0].waived) is not shared
+    dependency = delivery._dependency_checks(tmp_path, _LAYOUT_TARGET)
+    said = [check for check in dependency if expected in check.detail]
+    assert len(said) == 1 and said[0].passed is not shared, said
+    assert [check for check in dependency if not check.passed] == ([] if not shared else said)
 
 
 @pytest.mark.parametrize(
@@ -1177,7 +1186,7 @@ def test_new_model_op_uses_existing_component_directory(tmp_path: Path, componen
     [check] = delivery.check_model_op_tests(
         tmp_path, _LAYOUT_TARGET, [("layout_target", "comm", "new_collective")]
     )
-    assert not check.passed and check.detail == f"missing: {expected}"
+    assert check.passed and check.waived and check.detail == f"missing: {expected}"
     _write_entry(tmp_path / _LAYOUT_TARGET / "ops/comm/new_collective.py", tmp_path / expected)
     [check] = delivery.check_model_op_tests(
         tmp_path, _LAYOUT_TARGET, [("layout_target", "comm", "new_collective")]
@@ -1214,7 +1223,8 @@ def test_new_moe_entry_uses_contract_directory(tmp_path: Path, owner: str) -> No
         paths = catalog_paths.shared_entry_paths(f"moe/{name}", tmp_path)
         [check] = delivery.check_catalog_tests(tmp_path, [("moe", name)])
     assert paths == (source, expected)
-    assert not check.passed and check.detail == f"missing: {expected}"
+    assert check.detail == f"missing: {expected}"
+    assert check.passed is (owner == "target") and bool(check.waived) is (owner == "target")
 
     _write_entry(tmp_path / source, tmp_path / expected)
     if owner_rel:
@@ -1353,3 +1363,109 @@ def test_small_e2e_registrations_validate_every_selector_component(
         db.write_text(f"- {selector}\n")
         result = registration()
         assert not result.passed and selector in result.detail
+
+
+def test_the_serve_driver_names_the_tree_its_server_imported(tmp_path, monkeypatch, capsys):
+    """A passing serve gate names the tree the server imported.
+
+    The server writes its own log and the gate reads the driver's output. Without the driver
+    repeating the import hooks' lines, the gate named no tree and accept refused it ("it
+    imported no commit it named").
+    """
+    tree = tmp_path / "snapshot"
+    resolve = f"[mv2flow-resolve] module=tensorrt_llm origin={tree}/tensorrt_llm/__init__.py\n"
+    log = tmp_path / "server.log"
+
+    class Server:
+        returncode = 0
+
+        def poll(self):
+            return None
+
+    def start(argv, path, env):
+        path.write_text(f"boot\n{resolve}ready\n", encoding="utf-8")
+        return Server()
+
+    monkeypatch.setattr(serve_driver.runtime, "start_server", start)
+    monkeypatch.setattr(serve_driver.runtime, "free_port", lambda: 8000)
+    monkeypatch.setattr(serve_driver.runtime, "wait_healthy", lambda *a: 2.0)
+    monkeypatch.setattr(serve_driver, "_holders", lambda world: set())
+    monkeypatch.setattr(serve_driver, "stop", lambda *a: {"returncode": 0})
+    monkeypatch.setattr(serve_driver, "ask", lambda *a: {"index": 0, "status": 200, "text": "ok"})
+    serve_driver.run({"model": "/ckpt", "server_log": str(log), "requests": [{"id": "a"}]})
+    out = capsys.readouterr().out
+    assert resolve in out and out.index(resolve) < out.index(serve_driver.SERVER_MARKER)
+    from agent_flow.workflows.trtllm_modeling_v2.run.workspace.snapshots import CheckTree
+
+    pin = CheckTree("1" * 40, tree)
+    assert pin.observe(out) and pin.imported() == ("1" * 40,)
+
+
+def test_unit_test_registration_honors_ignores_and_no_ci_stage_exemptions(tmp_path):
+    from agent_flow.workflows.trtllm_modeling_v2.checks import delivery
+
+    repo = tmp_path / "repo"
+    unit_dir = repo / "tests/unittest/_torch/modeling_v2/models/hyv4_flash/tgt"
+    unit_dir.mkdir(parents=True)
+    for name in ("test_a.py", "test_host_offload.py", "test_rubin_only.py"):
+        (unit_dir / name).write_text("def test_ok(): pass\n", encoding="utf-8")
+
+    ci_sel = repo / delivery.CI_SELECTION_TEST
+    ci_sel.parent.mkdir(parents=True, exist_ok=True)
+    ci_sel.write_text(
+        '_NO_CI_STAGE = {"unittest/_torch/modeling_v2/models/hyv4_flash/tgt/test_rubin_only.py": "sm_107"}\n',
+        encoding="utf-8",
+    )
+
+    db = repo / delivery.TEST_DB_DIR
+    db.mkdir(parents=True)
+    yml = db / "l0_gb300.yml"
+    yml.write_text(
+        yaml.safe_dump(
+            {
+                "version": "0.0.1",
+                "l0_gb300": [
+                    {
+                        "condition": {"terms": {"stage": "pre_merge"}},
+                        "tests": [
+                            "unittest/_torch/modeling_v2/models/hyv4_flash/tgt "
+                            "--ignore=unittest/_torch/modeling_v2/models/hyv4_flash/tgt/test_host_offload.py "
+                            "--ignore=unittest/_torch/modeling_v2/models/hyv4_flash/tgt/test_rubin_only.py "
+                            "TIMEOUT (15)"
+                        ],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # `test_host_offload.py` is ignored by the directory entry and listed nowhere else -> fails.
+    res = delivery.check_unit_test_registration(repo, "hyv4_flash")
+    assert len(res) == 1 and not res[0].passed
+    assert "test_host_offload.py" in res[0].detail
+    assert "test_rubin_only.py" not in res[0].detail
+
+    # Adding the multi-GPU entry for `test_host_offload.py` covers all 3 modules cleanly.
+    yml.write_text(
+        yaml.safe_dump(
+            {
+                "version": "0.0.1",
+                "l0_gb300": [
+                    {
+                        "condition": {"terms": {"stage": "pre_merge"}},
+                        "tests": [
+                            "unittest/_torch/modeling_v2/models/hyv4_flash/tgt "
+                            "--ignore=unittest/_torch/modeling_v2/models/hyv4_flash/tgt/test_host_offload.py "
+                            "--ignore=unittest/_torch/modeling_v2/models/hyv4_flash/tgt/test_rubin_only.py "
+                            "TIMEOUT (15)",
+                            "unittest/_torch/modeling_v2/models/hyv4_flash/tgt/test_host_offload.py TIMEOUT (10)",
+                        ],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_ok = delivery.check_unit_test_registration(repo, "hyv4_flash")
+    assert len(res_ok) == 1 and res_ok[0].passed
