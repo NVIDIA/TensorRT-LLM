@@ -348,11 +348,13 @@ def _serve(
     cached_tokens=_CACHED_TOKENS,
     allow_request_chat_template=False,
     cache_transceiver_config: CacheTransceiverConfig | None = None,
+    calls=None,
 ):
     """Chat, Messages and Responses routes of one server.
 
     Returns (client, prompts sent to the engine). ``cached_tokens`` is the engine's count of
-    reused prompt tokens, or a function of the prompt token ids that gives it.
+    reused prompt tokens, or a function of the prompt token ids that gives it. ``calls``, if
+    given, collects the other keyword arguments of each engine call.
     """
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -362,10 +364,13 @@ def _serve(
     prompts = []
 
     def generate_async(*, inputs, disaggregated_params=None, **kwargs):
+        if calls is not None:
+            calls.append(kwargs)
         if isinstance(inputs, dict):
-            ids = inputs.get("prompt_token_ids") or tokenize_prompt(
-                tokenizer, inputs["prompt"], add_special_tokens=False
-            )
+            # A relayed prompt can be an int32 array: check for None, not truthiness.
+            ids = inputs.get("prompt_token_ids")
+            if ids is None:
+                ids = tokenize_prompt(tokenizer, inputs["prompt"], add_special_tokens=False)
         else:
             ids = list(inputs)
         prompts.append(ids)
@@ -768,3 +773,48 @@ def test_kimi_k3_leaves_out_its_channel_opener_on_both_routes(tmp_path, text_onl
         "<|open|>response<|sep|>",
     )
     assert responses[0] == chat[0] == len(chat_prompt) - 3
+
+
+@pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+@pytest.mark.parametrize("as_b64", [False, True])
+@pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/responses"])
+def test_the_engine_keeps_the_int32_prompt_only_for_a_relayed_context_response(
+    serve, route, as_b64, stream, request_type
+):
+    """The relay reuses the array the request encoded for its worker; no other request keeps it.
+
+    Only a context-only response carries the prompt, and a streamed one never carries the base64
+    prompt, so no other request keeps the array, even when it asks for that encoding.
+    """
+    calls = []
+    client, prompts = serve(
+        "qwen3", calls=calls, cache_transceiver_config=CacheTransceiverConfig(backend="DEFAULT")
+    )
+    body = {
+        "model": "test-model",
+        "stream": stream,
+        "disaggregated_params": {
+            "request_type": request_type,
+            "return_prompt_token_ids_b64": as_b64,
+        },
+    }
+    if route == "/v1/responses":
+        body.update(input=_QUESTION, store=False)
+    else:
+        body.update(messages=[{"role": "user", "content": _QUESTION}])
+
+    response = client.post(route, json=body)
+
+    relayed = as_b64 and not stream and request_type == "context_only"
+    assert response.status_code == 200, response.text
+    assert [call["_keep_prompt_int32"] for call in calls] == [relayed]
+    if not stream:
+        payload = response.json()
+        assert bool(payload.get("prompt_token_ids_b64")) is relayed
+        if relayed:
+            # The relayed bytes are the prompt the engine got, and they replace the list.
+            (prompt,) = prompts
+            sent = base64.b64decode(payload["prompt_token_ids_b64"])
+            assert struct.unpack(f"<{len(prompt)}i", sent) == tuple(prompt)
+            assert payload.get("prompt_token_ids") is None

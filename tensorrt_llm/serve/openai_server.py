@@ -523,6 +523,51 @@ def _parser_extracts_forced_tool_calls(tool_parser_name) -> bool:
                 and getattr(parser_cls, "extracts_forced_tool_calls", False))
 
 
+def _decode_prompt_token_ids_b64(prompt_token_ids_b64: str):
+    """The orchestrator's relayed prompt (``prompt_token_ids_b64``) as int32.
+
+    Returns a read-only int32 array over the decoded bytes, with no Python int
+    per token.
+    """
+    import numpy as np
+    return np.frombuffer(base64.b64decode(prompt_token_ids_b64), dtype=np.int32)
+
+
+def _relays_prompt_token_ids_b64(request) -> bool:
+    """Whether this response returns its prompt as base64 int32 bytes.
+
+    The disaggregated orchestrator asks a context server for that encoding
+    (``return_prompt_token_ids_b64``). Only a context-only response carries
+    the prompt, and a streamed response never does, so a request keeps its
+    int32 array only when the relay will send it.
+    """
+    params = request.disaggregated_params
+    return bool(params is not None and params.request_type == "context_only"
+                and params.return_prompt_token_ids_b64 and not request.stream)
+
+
+def _encode_prompt_token_ids_b64(promise, prompt_token_ids) -> str:
+    """Base64 of the prompt as int32, for the disaggregated orchestrator.
+
+    Reuses the int32 bytes the request kept when it was submitted with
+    ``_keep_prompt_int32``, so a context server converts its prompt from
+    Python ints once, not twice.
+    """
+    import numpy as np
+    to_int32 = getattr(promise, "_prompt_token_ids_int32", None)
+    ids = to_int32() if to_int32 is not None else None
+    if ids is None:
+        ids = np.asarray(prompt_token_ids, dtype=np.int32)
+    return base64.b64encode(ids.tobytes()).decode("ascii")
+
+
+def _num_prompt_tokens(promise) -> int:
+    """Prompt length, without building the list of an int32-buffer prompt."""
+    count = getattr(promise, "_num_prompt_tokens", None)
+    num = count() if callable(count) else None
+    return num if isinstance(num, int) else len(promise.prompt_token_ids)
+
+
 def _build_forced_tool_call_decoding(tools, tool_parser_name, forced_tool_name):
     r"""Build the begin-prefix and guided-decoding params for a named tool_choice.
 
@@ -3018,11 +3063,18 @@ class OpenAIServer(_VideoRoutesMixin):
                     raise
 
             # Decode base64 int32 prompt_token_ids relayed by the orchestrator.
+            # A generation-only relay resolves no media, so it keeps them as
+            # the int32 array: the request takes a flat array straight into its
+            # int32 wire buffer, so neither this process nor the pickle to the
+            # worker builds one Python int per token. Any other request gets
+            # the list: expanding its media placeholders copies the ids into a
+            # list, which the executor takes only as Python ints.
             if request.prompt_token_ids is None and request.prompt_token_ids_b64:
-                import numpy as np
-                request.prompt_token_ids = np.frombuffer(
-                    base64.b64decode(request.prompt_token_ids_b64),
-                    dtype=np.int32).tolist()
+                prompt_token_ids = _decode_prompt_token_ids_b64(
+                    request.prompt_token_ids_b64)
+                if resolve_media:
+                    prompt_token_ids = prompt_token_ids.tolist()
+                request.prompt_token_ids = prompt_token_ids
 
             rendered_prompt = None
             if request.prompt_token_ids is not None:
@@ -3219,6 +3271,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 trace_headers=trace_headers,
                 scheduling_params=scheduling_params,
                 **self._priority_kwargs(request),
+                _keep_prompt_int32=_relays_prompt_token_ids_b64(request),
             )
             _record_input_processing("total", input_started)
             input_started = None
@@ -3235,7 +3288,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 raw_request.state.executor_client_id = promise.request_id
             if not self.postproc_worker_enabled:
                 postproc_args.tokenizer = self.tokenizer
-                postproc_args.num_prompt_tokens = len(promise.prompt_token_ids)
+                postproc_args.num_prompt_tokens = _num_prompt_tokens(promise)
 
             if request.stream:
                 response_generator = chat_stream_generator(
@@ -3249,13 +3302,10 @@ class OpenAIServer(_VideoRoutesMixin):
                 # int32 buffer (one string) so the disagg orchestrator relays it
                 # without materializing the int list on its event loop. The encode
                 # runs here on the context worker (1-of-N), not the orchestrator.
-                if (request.disaggregated_params is not None and
-                        request.disaggregated_params.return_prompt_token_ids_b64
+                if (_relays_prompt_token_ids_b64(request)
                         and response.prompt_token_ids is not None):
-                    import numpy as np
-                    response.prompt_token_ids_b64 = base64.b64encode(
-                        np.asarray(response.prompt_token_ids,
-                                   dtype=np.int32).tobytes()).decode("ascii")
+                    response.prompt_token_ids_b64 = _encode_prompt_token_ids_b64(
+                        promise, response.prompt_token_ids)
                     response.prompt_token_ids = None
                 return JSONResponse(content=response.model_dump())
         except CppExecutorError:
@@ -3938,8 +3988,8 @@ class OpenAIServer(_VideoRoutesMixin):
                     self.await_disconnected(raw_request, promise))
                 if not self.postproc_worker_enabled:
                     postproc_args.tokenizer = self.tokenizer
-                    postproc_args.num_prompt_tokens = len(
-                        promise.prompt_token_ids)
+                    postproc_args.num_prompt_tokens = _num_prompt_tokens(
+                        promise)
                 promises.append(promise)
                 postproc_params_collection.append(
                     None if self.postproc_worker_enabled else postproc_params)
@@ -4123,7 +4173,7 @@ class OpenAIServer(_VideoRoutesMixin):
             input_started = None
 
             if not self.postproc_worker_enabled:
-                postproc_args.num_prompt_tokens = len(promise.prompt_token_ids)
+                postproc_args.num_prompt_tokens = _num_prompt_tokens(promise)
 
             # Disconnect cancellation
             asyncio.create_task(self.await_disconnected(raw_request, promise))
@@ -4437,13 +4487,14 @@ class OpenAIServer(_VideoRoutesMixin):
                 kv_hints=request.kv_hints,
                 _postproc_params=postproc_params
                 if self.postproc_worker_enabled else None,
+                _keep_prompt_int32=_relays_prompt_token_ids_b64(request),
             )
             _record_input_processing("total", input_started)
             input_started = None
 
             if not self.postproc_worker_enabled:
                 # Set by the executor only for postprocessing it runs itself.
-                postproc_args.num_prompt_tokens = len(promise.prompt_token_ids)
+                postproc_args.num_prompt_tokens = _num_prompt_tokens(promise)
                 postproc_args.tokenizer = self.tokenizer
 
             if self.postproc_worker_enabled and request.store:
@@ -4465,13 +4516,10 @@ class OpenAIServer(_VideoRoutesMixin):
                 response = await create_response(promise, postproc_params)
                 # Context-only: the orchestrator may ask for the prompt as a
                 # base64 int32 buffer, as on the chat path.
-                if (request.disaggregated_params is not None and
-                        request.disaggregated_params.return_prompt_token_ids_b64
+                if (_relays_prompt_token_ids_b64(request)
                         and response.prompt_token_ids is not None):
-                    import numpy as np
-                    response.prompt_token_ids_b64 = base64.b64encode(
-                        np.asarray(response.prompt_token_ids,
-                                   dtype=np.int32).tobytes()).decode("ascii")
+                    response.prompt_token_ids_b64 = _encode_prompt_token_ids_b64(
+                        promise, response.prompt_token_ids)
                     response.prompt_token_ids = None
                 # by_alias: e.g. text.format.schema goes out under its wire name.
                 return JSONResponse(content=response.model_dump(by_alias=True))

@@ -15,6 +15,7 @@ from typing import (TYPE_CHECKING, Any, Callable, Dict, List, Literal,
                     NamedTuple, Optional, Union)
 from weakref import WeakMethod
 
+import numpy as np
 import torch
 
 from tensorrt_llm.llmapi import tracing
@@ -735,12 +736,12 @@ class GenerationResultBase:
                 # count prompt tokens. It reports cached tokens only for a
                 # request's finished first candidate, which is where
                 # `record_stats` counts the prompt too.
-                prompt_token_ids = getattr(self, "prompt_token_ids", None)
                 if (MetricNames.PROMPT_CACHE_CACHED_TOKENS in response.metrics
-                        and MetricNames.PROMPT_TOKENS not in self.metrics_dict
-                        and prompt_token_ids):
-                    self.metrics_dict[MetricNames.PROMPT_TOKENS] = len(
-                        prompt_token_ids)
+                        and MetricNames.PROMPT_TOKENS not in self.metrics_dict):
+                    num_prompt_tokens = self._num_prompt_tokens()
+                    if num_prompt_tokens:
+                        self.metrics_dict[
+                            MetricNames.PROMPT_TOKENS] = num_prompt_tokens
 
             if self._done:
                 req_perf_metrics_dict = _build_perf_metrics_dict(
@@ -1462,6 +1463,13 @@ class GenerationResult(GenerationResultBase):
     @property
     def prompt_token_ids(self) -> List[int]:
         return self._generation_request.prompt_token_ids
+
+    def _prompt_token_ids_int32(self) -> Optional[np.ndarray]:
+        """The flat prompt as int32; see GenerationRequest.prompt_token_ids_int32.
+
+        Private, so RequestOutput's public API stays the same.
+        """
+        return self._generation_request.prompt_token_ids_int32()
 
     def abort(self) -> None:
         """Abort the generation request.

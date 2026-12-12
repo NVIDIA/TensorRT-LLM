@@ -1438,6 +1438,27 @@ def test_multi_token_stop_and_bad_words_rebuild_like_the_pickle_path() -> None:
     assert sorted(rebuilt._get_bad_words()) == sorted(sp._get_bad_words())
 
 
+def test_relayed_int32_prompt_rebuilds_like_a_list() -> None:
+    """A prompt built from trtllm-serve's relayed int32 array reaches rank 0 like a list.
+
+    The request holds the read-only array as its int32 buffer, and the codec reads the list form.
+    """
+    import numpy as np
+
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    ids = [5, 6, 7, 2**31 - 1]
+    relayed = np.frombuffer(np.asarray(ids, dtype=np.int32).tobytes(), dtype=np.int32)
+    req = GenerationRequest(relayed, sampling_params=SamplingParams(max_tokens=8)).set_id(91)
+    decoded = _send_real_request(req)
+    assert isinstance(decoded, GenerationRequest)
+    assert list(decoded.prompt_token_ids) == ids
+    assert decoded.num_prompt_tokens == len(ids)
+    # The proxy's request keeps its int32 prompt for a context server's relay.
+    np.testing.assert_array_equal(req.prompt_token_ids_int32(), relayed)
+
+
 def test_worker_fails_only_the_request_it_cannot_rebuild(monkeypatch: pytest.MonkeyPatch) -> None:
     from tensorrt_llm.executor.ipc import RawServeEngineFrame
     from tensorrt_llm.executor.request import GenerationRequest
