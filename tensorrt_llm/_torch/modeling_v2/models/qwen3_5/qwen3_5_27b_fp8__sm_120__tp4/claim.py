@@ -116,3 +116,15 @@ def check_options(options: Sm120Tp4Options | None, spec_config, vocab_size: int)
                 )
     if options.draft_vocab_file is not None:
         load_draft_vocab(options.draft_vocab_file, vocab_size)
+    if options.host_allreduce:
+        sm_count = _sm_count()
+        if options.host_allreduce_num_blocks > sm_count:
+            raise ValueError(
+                f"host_allreduce_num_blocks={options.host_allreduce_num_blocks} exceeds the "
+                f"{sm_count} SMs of this GPU; the spinning kernel can stall when its blocks are "
+                "not all resident"
+            )
+
+
+def _sm_count() -> int:
+    return torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count

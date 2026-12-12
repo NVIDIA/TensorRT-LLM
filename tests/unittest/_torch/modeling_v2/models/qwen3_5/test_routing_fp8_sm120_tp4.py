@@ -6,6 +6,8 @@ The target claims exactly one deployment; every other configuration must resolve
 before it existed (the NVFP4 tp1 target or the built-in implementation).
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from _torch.modeling_v2.models.qwen3_5._qwen38_configs import _llm_args as _nvfp4_llm_args
@@ -46,6 +48,12 @@ def _qualified(target) -> str:
 def _on_sm120(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (12, 0))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda *a, **k: SimpleNamespace(name="sm120", multi_processor_count=84),
+    )
 
 
 _TP4 = dict(world_size=4, tp_size=4, rank=0, gpus_per_node=4)
@@ -231,6 +239,24 @@ def test_options_need_modeling_v2_set_explicitly():
     config = _config(**{OPTIONS_KEY: dict(ba_kernel=True)})
     with pytest.raises(ValueError, match="set explicitly"):
         modeling_v2_resolve(config, _args(mode=None))
+
+
+def test_host_allreduce_blocks_up_to_sm_count_route():
+    options = dict(host_allreduce=True, host_allreduce_num_blocks=64)
+    assert modeling_v2_resolve(_config(**{OPTIONS_KEY: options}), _args("auto")) is not None
+
+
+def test_host_allreduce_blocks_above_sm_count_is_an_error(monkeypatch):
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda *a, **k: SimpleNamespace(name="sm120", multi_processor_count=48),
+    )
+    options = dict(host_allreduce=True, host_allreduce_num_blocks=60)
+    with pytest.raises(ValueError, match="host_allreduce_num_blocks=60 exceeds the 48 SMs"):
+        modeling_v2_resolve(_config(**{OPTIONS_KEY: options}), _args("auto"))
+    off = dict(host_allreduce=False, host_allreduce_num_blocks=60)
+    assert modeling_v2_resolve(_config(**{OPTIONS_KEY: off}), _args("auto")) is not None
 
 
 @pytest.mark.parametrize("option", [dict(replay_value_tile=32), "draft_vocab_file"])
