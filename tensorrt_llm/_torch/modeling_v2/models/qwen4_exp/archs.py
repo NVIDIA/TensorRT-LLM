@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """The GPUs the qwen4_exp targets serve, and the GPUs each fast path launches on.
 
-A fast path is a GPU-specific kernel with a general kernel beside it in the same op; the op
-takes the general kernel where `fast_path` is false. A kernel with no general kernel beside it
-(the row-tile pass) runs on every GPU in `SERVED`.
+A fast path is a GPU-specific kernel (or launch of one) with a general kernel beside it in the
+same op; the op takes the general kernel where `fast_path` is false. A kernel with no general
+kernel beside it (the row-tile pass) runs on every GPU in `SERVED`.
 """
 
 from __future__ import annotations
@@ -21,7 +21,14 @@ SERVED = frozenset({SM_103, SM_107})
 #: `ARCHS` of the family's op entries.
 SERVED_ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
-FastPath = Literal["qsa_nvfp4_verify", "qsa_index_scores", "qsa_grouped_decode", "cute_dsl_moe"]
+FastPath = Literal[
+    "qsa_nvfp4_verify",
+    "qsa_index_scores",
+    "qsa_grouped_decode",
+    "cute_dsl_moe",
+    "gated_norm_16_row_prefill",
+    "silu_and_mul_multirow",
+]
 
 FAST_PATHS: dict[FastPath, frozenset[tuple[int, int]]] = {
     "qsa_nvfp4_verify": SERVED,
@@ -29,6 +36,9 @@ FAST_PATHS: dict[FastPath, frozenset[tuple[int, int]]] = {
     "qsa_grouped_decode": SERVED,
     # Its grouped-GEMM runners are built for sm_100 and sm_103 only.
     "cute_dsl_moe": frozenset({SM_103}),
+    # The GPUs on which these run faster than their op's general launch.
+    "gated_norm_16_row_prefill": frozenset({SM_107}),
+    "silu_and_mul_multirow": frozenset({SM_103, SM_107}),
 }
 
 
