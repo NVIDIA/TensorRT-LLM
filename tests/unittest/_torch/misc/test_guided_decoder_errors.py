@@ -385,6 +385,7 @@ def test_each_loop_fails_a_nonfinite_logits_request_once_its_batch_is_synchroniz
             sample_state=sample_async(batches[0], None),
             guided_batch_id=1,
             microbatch_id=0,
+            guided_decoder_failures=[],
         )
         PyExecutor._handle_executed_batch(executor, executed_batch)
 

@@ -1568,10 +1568,8 @@ def test_nonfinite_logits_group_is_not_handed_off_or_saved_before_it_fails() -> 
     executor._start_connector_async_save.assert_called_once_with(other)
 
     executor._handle_nonfinite_logits(state)
-    assert [(rid, r.error_msg) for rid, r in executor.responses] == [
-        (0, NONFINITE_LOGITS_ERROR),
-        (1, NONFINITE_LOGITS_ERROR),
-    ]
+    # The group's error is published once, under the parent's id.
+    assert [(rid, r.error_msg) for rid, r in executor.responses] == [(0, NONFINITE_LOGITS_ERROR)]
     # The overlap batch scheduled before the failure still holds the group.
     executor._start_connector_async_save.reset_mock()
     executor._send_kv_async(requests)
