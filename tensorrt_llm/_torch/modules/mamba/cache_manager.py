@@ -190,6 +190,8 @@ class Mamba2State:
         self.intermediate_ssm: torch.Tensor | None = None
         self.intermediate_conv: torch.Tensor | None = None
         self.intermediate_indices: torch.Tensor | None = None
+        self._bank_intermediate_indices: tuple[torch.Tensor, ...] = ()
+        self._num_intermediate_banks: int = 0
         self.rand_seed: torch.Tensor | None = None
         self._seed_request_counter = 0
         self._seed_rank_offset = 0
@@ -211,9 +213,22 @@ class Mamba2State:
 
         if context.spec_config is not None:
             tokens_per_step = context.spec_config.tokens_per_gen_step
+            # Non-last PP stages keep one intermediate bank per in-flight microbatch so
+            # subsequent microbatches do not overwrite uncommitted verify states before
+            # acceptance returns from the last PP stage. Disaggregated context-only
+            # workers never commit generation microbatches and keep a single bank.
+            num_banks = (
+                context.mapping.pp_size
+                if (
+                    context.mapping.pp_size > 1
+                    and not context.mapping.is_last_pp_rank()
+                    and not context.is_context_only
+                )
+                else 1
+            )
             common_shape = [
                 len(context.mamba_pp_layers),
-                context.max_batch_size,
+                context.max_batch_size * num_banks,
                 tokens_per_step,
             ]
             self.intermediate_ssm = torch.zeros(
@@ -229,6 +244,29 @@ class Mamba2State:
             self.intermediate_indices = torch.arange(
                 context.max_batch_size, dtype=torch.int32, device=device
             )
+            self._bank_intermediate_indices = tuple(
+                torch.arange(
+                    bank * context.max_batch_size,
+                    (bank + 1) * context.max_batch_size,
+                    dtype=torch.int32,
+                    device=device,
+                )
+                for bank in range(num_banks)
+            )
+            self._num_intermediate_banks = num_banks
+            if num_banks > 1:
+                bank_bytes = self.intermediate_ssm.nbytes + self.intermediate_conv.nbytes
+                logger.info(
+                    "Allocated %d PP speculative Mamba2 scratch banks on rank %d "
+                    "(%.2f MiB total for %d local Mamba layers, max_batch_size=%d, "
+                    "tokens_per_step=%d).",
+                    num_banks,
+                    context.mapping.rank,
+                    bank_bytes / (1024 * 1024),
+                    len(context.mamba_pp_layers),
+                    context.max_batch_size,
+                    tokens_per_step,
+                )
         self._seed_rank_offset = (
             context.mapping.tp_rank * 1_000_003
             + context.mapping.pp_rank * 1_000_033
@@ -262,6 +300,24 @@ class Mamba2State:
             fields["mamba_ssm_rand_seed"] = self.rand_seed
         return fields
 
+    def select_intermediate_bank(self, bank_id: int) -> None:
+        """Point the fixed-address intermediate index buffer at ``bank_id``."""
+        if self.intermediate_indices is None or self._num_intermediate_banks <= 1:
+            return
+        if not 0 <= bank_id < self._num_intermediate_banks:
+            raise ValueError(
+                f"intermediate bank_id {bank_id} out of range [0, {self._num_intermediate_banks})"
+            )
+        self.intermediate_indices.copy_(self._bank_intermediate_indices[bank_id], non_blocking=True)
+
+    def intermediate_indices_for_bank(self, bank_id: int) -> torch.Tensor:
+        """Return the intermediate row indices belonging to microbatch ``bank_id``."""
+        if not 0 <= bank_id < self._num_intermediate_banks:
+            raise ValueError(
+                f"intermediate bank_id {bank_id} out of range [0, {self._num_intermediate_banks})"
+            )
+        return self._bank_intermediate_indices[bank_id]
+
     def shutdown(self) -> None:
         self._ssm_states = ()
         self._conv_states = ()
@@ -270,6 +326,8 @@ class Mamba2State:
         self.intermediate_ssm = None
         self.intermediate_conv = None
         self.intermediate_indices = None
+        self._bank_intermediate_indices = ()
+        self._num_intermediate_banks = 0
         self.rand_seed = None
 
     def update(self, batch: MambaAcceptanceBatch) -> None:

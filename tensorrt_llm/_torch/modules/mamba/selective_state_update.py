@@ -67,7 +67,6 @@ def _selective_scan_update_kernel(
     state_batch_indices_ptr,
     pad_slot_id,
     intermediate_states_buffer,
-    cache_steps,
     retrieve_parent_token_ptr,
     intermediate_state_indices_ptr,
     # Matrix dimensions
@@ -113,6 +112,11 @@ def _selective_scan_update_kernel(
     stride_out_T,
     stride_out_head,
     stride_out_dim,
+    stride_inter_batch,
+    stride_inter_step,
+    stride_inter_head,
+    stride_inter_dim,
+    stride_inter_dstate,
     stride_retrieve_parent_token_batch,
     stride_retrieve_parent_token_T,
     # Meta-parameters
@@ -184,7 +188,7 @@ def _selective_scan_update_kernel(
         elif HAS_STATE_BATCH_INDICES:
             cache_idx = state_batch_idx
         else:
-            cache_idx = pid_b
+            cache_idx = pid_b.to(tl.int64)
 
     if LAUNCH_WITH_PDL:
         tl.extra.cuda.gdc_wait()
@@ -199,12 +203,13 @@ def _selective_scan_update_kernel(
                 parent_step_idx = tl.load(parent_ptr).to(tl.int32)
 
                 if parent_step_idx >= 0 and parent_step_idx < T:
-                    step_offset = parent_step_idx * nheads * dim * dstate
                     cache_ptr = (
                         intermediate_states_buffer +
-                        cache_idx * cache_steps * nheads * dim * dstate +
-                        step_offset + pid_h * dim * dstate +
-                        offs_m[:, None] * dstate + offs_n[None, :])
+                        cache_idx * stride_inter_batch +
+                        parent_step_idx.to(tl.int64) * stride_inter_step +
+                        pid_h * stride_inter_head +
+                        offs_m[:, None] * stride_inter_dim +
+                        offs_n[None, :] * stride_inter_dstate)
                     state = tl.load(cache_ptr, mask=mask,
                                     other=0.0).to(tl.float32)
 
@@ -252,13 +257,13 @@ def _selective_scan_update_kernel(
         if CACHE_INTERMEDIATE_STATES:
             if HAS_STATE_BATCH_INDICES:
                 if state_batch_idx != pad_slot_id:
-                    cache_ptr_base = (
-                        intermediate_states_buffer +
-                        cache_idx * cache_steps * nheads * dim * dstate +
-                        current_step_idx * nheads * dim * dstate +
-                        pid_h * dim * dstate)
-                    cache_ptrs = cache_ptr_base + (offs_m[:, None] * dstate +
-                                                   offs_n[None, :])
+                    cache_ptr_base = (intermediate_states_buffer +
+                                      cache_idx * stride_inter_batch +
+                                      current_step_idx * stride_inter_step +
+                                      pid_h * stride_inter_head)
+                    cache_ptrs = cache_ptr_base + (
+                        offs_m[:, None] * stride_inter_dim +
+                        offs_n[None, :] * stride_inter_dstate)
                     tl.store(cache_ptrs,
                              state.to(cache_ptrs.dtype.element_ty),
                              mask=mask)
@@ -325,8 +330,11 @@ def selective_state_update(
         out: Preallocated ssm output tensor. Assume same shape as x.
              In-place updated.
         disable_state_update: If True, don't write back to state (for speculative verify)
-        intermediate_states_buffer: Buffer to cache intermediate states
-        cache_steps: Total number of steps in the buffer
+        intermediate_states_buffer: Buffer to cache intermediate states with shape
+            (cache_rows, allocated_steps, nheads, dim, dstate)
+        cache_steps: Optional; kept for API compatibility. Row/step addressing uses
+            intermediate_states_buffer strides directly, while the kernel processes
+            x.shape[1] runtime steps.
         retrieve_parent_token: (batch, T) tensor of parent token indices for EAGLE tree attention
         intermediate_state_indices: (batch,) tensor of indices for intermediate_states_buffer operations.
             If provided, uses these indices instead of state_batch_indices for the buffer.
@@ -392,6 +400,26 @@ def selective_state_update(
     if state_batch_indices is not None:
         assert state_batch_indices.shape == (batch, )
     assert out.shape == x.shape
+    if intermediate_states_buffer is not None:
+        assert intermediate_states_buffer.dim() == 5, (
+            "intermediate_states_buffer must be 5D "
+            "(cache_rows, cache_steps, nheads, dim, dstate)")
+        assert intermediate_states_buffer.shape[1] >= T, (
+            f"intermediate_states_buffer step dim "
+            f"({intermediate_states_buffer.shape[1]}) must be >= T ({T})")
+        assert intermediate_states_buffer.shape[2:] == (nheads, dim, dstate), (
+            f"intermediate_states_buffer trailing shape "
+            f"{tuple(intermediate_states_buffer.shape[2:])} "
+            f"must match {(nheads, dim, dstate)}")
+        inter_strides = (
+            intermediate_states_buffer.stride(0),
+            intermediate_states_buffer.stride(1),
+            intermediate_states_buffer.stride(2),
+            intermediate_states_buffer.stride(3),
+            intermediate_states_buffer.stride(4),
+        )
+    else:
+        inter_strides = (0, 0, 0, 0, 0)
 
     grid = lambda META: (triton.cdiv(dim, META["BLOCK_SIZE_M"]), batch, nheads)
     z_strides = ((z.stride(0), z.stride(1), z.stride(2),
@@ -425,7 +453,6 @@ def selective_state_update(
             state_batch_indices,
             pad_slot_id,
             intermediate_states_buffer,
-            cache_steps if cache_steps is not None else 0,
             retrieve_parent_token,
             intermediate_state_indices,
             batch,
@@ -468,6 +495,11 @@ def selective_state_update(
             out.stride(1),
             out.stride(2),
             out.stride(3),
+            inter_strides[0],
+            inter_strides[1],
+            inter_strides[2],
+            inter_strides[3],
+            inter_strides[4],
             retrieve_parent_token_strides[0],
             retrieve_parent_token_strides[1],
             dt_softplus,

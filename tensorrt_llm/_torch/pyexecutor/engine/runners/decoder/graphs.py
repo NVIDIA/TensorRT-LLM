@@ -793,10 +793,18 @@ class DecoderCudaGraphs:
         # Non-linear tree decoding expands runtime_draft_len to the total
         # tree width after graph selection. Only linear-tree zero-draft
         # iterations can therefore safely reuse a zero-draft graph.
+        # Non-last PP stages with banked speculative Mamba state retire only
+        # semantic generation_requests by row position, so skip single-token
+        # context promotion symmetrically across PP ranks and run mixed
+        # zero-draft batches eagerly instead of shifting row ownership.
         can_promote_spec_decode = not enable_spec_decode or (
             runtime_draft_len == 0
             and self._config.spec_config is not None
             and self._config.spec_config.is_linear_tree
+            and not (
+                self.mapping.pp_size > 1
+                and getattr(kv_cache_manager, "uses_pp_speculative_state_banks", False) is True
+            )
         )
         # TODO: Generalize these conservative gates as actual-draft, beam, and
         # context-parallel providers for decoder-only LLMs gain support for

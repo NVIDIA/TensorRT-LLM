@@ -25,10 +25,12 @@ from typing import (
     List,
     Literal,
     Optional,
+    Protocol,
     Sequence,
     Tuple,
     Union,
     cast,
+    runtime_checkable,
 )
 
 import torch
@@ -86,6 +88,7 @@ from .common import (
     MambaStateLayout,
     _estimate_mamba_hybrid_cache_cost,
     _get_num_cuda_graph_padding_dummy_slots,
+    _is_disagg_context_server,
     _mamba_effective_tp_size,
     _mamba_regular_snapshot_interval,
     _mamba_snapshot_rule_counts,
@@ -99,6 +102,15 @@ if TYPE_CHECKING:
     from tensorrt_llm.sampling_params import SamplingParams
 
 GB = 1 << 30
+
+
+@runtime_checkable
+class _BankedSpeculativeMambaState(Protocol):
+    """Recurrent state providing per-microbatch intermediate scratch banks for PP."""
+
+    def select_intermediate_bank(self, bank_id: int) -> None: ...
+
+    def intermediate_indices_for_bank(self, bank_id: int) -> torch.Tensor: ...
 
 
 def _equal_state_slices(capacity: int, num_states: int) -> List[KVCacheDesc]:
@@ -414,6 +426,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             spec_config=spec_config,
             conv_section_dims=tuple(self.conv_section_dims),
             conv_state_layout=conv_state_layout,
+            is_context_only=_is_disagg_context_server(kwargs.get("is_disagg", False)),
         )
         self._speculative_state: MambaState | None = self._initialize_spec_state()
         if isinstance(num_kv_heads, int):
@@ -1709,6 +1722,153 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     def _update_model_state(self, batch: MambaAcceptanceBatch) -> None:
         """Apply acceptance to the selected model state."""
         self._speculative_state.update(batch)
+
+    def _banked_speculative_state(self) -> _BankedSpeculativeMambaState | None:
+        state = self._speculative_state
+        if isinstance(state, _BankedSpeculativeMambaState):
+            return state
+        return None
+
+    def _is_context_only_layout(self) -> bool:
+        layout = getattr(self, "_state_layout", None)
+        return bool(getattr(self, "_context_only", False)) or (
+            layout is not None and layout.is_context_only
+        )
+
+    def _has_non_last_pp_mamba_layers(self) -> bool:
+        """Whether the global PP partition places any base Mamba layer before the last stage."""
+        layout = getattr(self, "_state_layout", None)
+        if layout is None or layout.mapping.pp_size <= 1:
+            return False
+        mapping = layout.mapping
+        mamba_mask = layout.layer_mask
+        total_layers = len(mamba_mask)
+        base_num_layers = (
+            sum(mapping.pp_partition)
+            if mapping.pp_partition is not None and total_layers > sum(mapping.pp_partition)
+            else total_layers
+        )
+        return any(
+            is_mamba and mapping.pp_rank_of_layer(layer_idx, base_num_layers) < mapping.pp_size - 1
+            for layer_idx, is_mamba in enumerate(mamba_mask[:base_num_layers])
+        )
+
+    @property
+    def supports_pp_speculative_state_commit(self) -> bool:
+        """Whether this rank's local Mamba state supports deferred PP commit.
+
+        Evaluates local layer/state eligibility only; the executor gates usage
+        on ``pp_size > 1`` and ``not mapping.is_last_pp_rank()``.
+        """
+        return (
+            not self._is_context_only_layout()
+            and self.local_num_mamba_layers > 0
+            and self.spec_config is not None
+            and self._banked_speculative_state() is not None
+        )
+
+    @property
+    def uses_pp_speculative_state_banks(self) -> bool:
+        """Whether any non-last PP stage allocates pp_size-banked speculative Mamba scratch.
+
+        Evaluated from the global layer mask and mapping so every PP rank reaches the
+        same microbatch-bound decision, including the last stage and stages without local
+        Mamba layers.
+        """
+        if (
+            self._is_context_only_layout()
+            or self.spec_config is None
+            or self._banked_speculative_state() is None
+        ):
+            return False
+        return self._has_non_last_pp_mamba_layers()
+
+    @property
+    def requires_context_only_requests(self) -> bool:
+        """Whether this context-only worker omits multi-bank PP Mamba commit state.
+
+        Non-last PP stages on disaggregated context workers keep a single scratch
+        bank and disable deferred commit, so admission must reject multi-step
+        decode requests before they can enter speculative verification.
+        """
+        return (
+            self._is_context_only_layout()
+            and self.spec_config is not None
+            and self._banked_speculative_state() is not None
+            and self._has_non_last_pp_mamba_layers()
+        )
+
+    def select_pp_speculative_bank(self, bank_id: int) -> None:
+        """Select the intermediate scratch bank for an in-flight PP microbatch."""
+        if not self.supports_pp_speculative_state_commit:
+            return
+        state = self._banked_speculative_state()
+        if state is not None:
+            state.select_intermediate_bank(bank_id)
+
+    def commit_pp_speculative_states(
+        self,
+        bank_id: int,
+        generation_requests: Sequence[LlmRequest],
+        num_accepted_tokens: Sequence[int],
+    ) -> None:
+        """Promote accepted intermediate states for a non-last PP microbatch."""
+        if not self.supports_pp_speculative_state_commit or not generation_requests:
+            return
+        state = self._banked_speculative_state()
+        spec_config = self.spec_config
+        if state is None or spec_config is None:
+            return
+        max_steps = spec_config.tokens_per_gen_step
+        bank_indices = state.intermediate_indices_for_bank(bank_id)
+        device = bank_indices.device
+        src_rows: list[int] = []
+        dst_slots: list[int] = []
+        accepted_list: list[int] = []
+        for row_idx, (req, accepted) in enumerate(
+            zip(generation_requests, num_accepted_tokens, strict=True)
+        ):
+            if req.is_dummy:
+                continue
+            kv_cache = self.kv_cache_map.get(req.py_request_id)
+            if kv_cache is None or not kv_cache.is_active:
+                continue
+            dst_slot = kv_cache.get_ssm_block_base_index(self.ssm_layer_group_id)
+            if dst_slot < 0:
+                continue
+            if not 1 <= accepted <= max_steps:
+                raise ValueError(
+                    f"PP speculative commit received num_accepted_tokens={accepted} "
+                    f"outside [1, {max_steps}] for request {req.py_request_id}"
+                )
+            src_rows.append(row_idx)
+            dst_slots.append(dst_slot)
+            accepted_list.append(int(accepted))
+        if not src_rows:
+            return
+        pin = device.type == "cuda" and prefer_pinned()
+        src_row_t = torch.tensor(src_rows, dtype=torch.long, pin_memory=pin).to(
+            device, non_blocking=True
+        )
+        src_state_indices = bank_indices.index_select(0, src_row_t)
+        dst_state_indices = torch.tensor(dst_slots, dtype=torch.int32, pin_memory=pin).to(
+            device, non_blocking=True
+        )
+        accepted_t = torch.tensor(accepted_list, dtype=torch.int32, pin_memory=pin).to(
+            device, non_blocking=True
+        )
+        self._update_model_state(
+            MambaAcceptanceBatch(
+                attention_metadata=None,
+                num_contexts=0,
+                num_generations=len(src_rows),
+                num_accepted_tokens=accepted_t,
+                accepted_positions=accepted_t - 1,
+                source_state_indices=src_state_indices,
+                destination_state_indices=dst_state_indices,
+                is_dummy_request=None,
+            )
+        )
 
     @override
     def try_commit_blocks(self, request: LlmRequest, kv_cache=None) -> None:

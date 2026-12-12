@@ -140,6 +140,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     MambaAcceptanceBatch,
+    MambaStateLayout,
     _stack_state_views,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.regions import (
@@ -8816,6 +8817,279 @@ def test_v2_hybrid_dynamic_tree_promotes_accepted_leaf_state(monkeypatch):
         torch.equal(positions, torch.tensor([4, 7], dtype=torch.int32))
         for positions in promoted_positions
     )
+
+
+def _make_pp_mamba_state_manager(
+    *,
+    mapping: Mapping,
+    device: str,
+    max_batch: int = 2,
+    max_draft_len: int = 2,
+    is_context_only: bool = False,
+) -> tuple[Mamba2State, MambaHybridCacheManagerV2, torch.Tensor, torch.Tensor]:
+    slots = 6
+    conv = torch.zeros((slots, 4, 3), dtype=torch.float32, device=device)
+    ssm = torch.zeros((slots, 2, 4, 4), dtype=torch.float32, device=device)
+    spec_config = MTPDecodingConfig(max_draft_len=max_draft_len)
+    state = Mamba2State()
+    layout = MambaStateLayout(
+        layer_mask=(True,),
+        pp_layers=(0,),
+        mamba_pp_layers=(0,),
+        mapping=mapping,
+        conv_state_shape=(4, 3),
+        ssm_state_shape=(2, 4, 4),
+        conv_state_dtype=torch.float32,
+        ssm_state_dtype=torch.float32,
+        n_groups_per_rank=2,
+        max_batch_size=max_batch,
+        state_index_capacity=slots,
+        slot_capacity=slots,
+        spec_config=spec_config,
+        is_context_only=is_context_only,
+    )
+    state.bind(layout, [ssm], [conv])
+    mgr = object.__new__(MambaHybridCacheManagerV2)
+    mgr.local_num_mamba_layers = 1
+    mgr.spec_config = spec_config
+    mgr._speculative_state = state
+    mgr._state_layout = layout
+    mgr.ssm_layer_group_id = 0
+    mgr.kv_cache_map = {}
+    return state, mgr, conv, ssm
+
+
+def _register_pp_mamba_slot(
+    mgr: MambaHybridCacheManagerV2, req_id: int, slot: int, *, active: bool = True
+) -> SimpleNamespace:
+    mgr.kv_cache_map[req_id] = SimpleNamespace(
+        is_active=active, get_ssm_block_base_index=lambda _gid, _s=slot: _s
+    )
+    return SimpleNamespace(py_request_id=req_id, is_dummy=False, py_seq_slot=req_id)
+
+
+@pytest.mark.cpu_only
+def test_mamba2_state_pp_bank_allocation_and_interleaved_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-last PP ranks isolate in-flight microbatch banks and promote accepted states."""
+
+    def cpu_promote(dst, src, src_idx, pos, dst_idx):
+        for layer in range(dst.shape[0]):
+            for i in range(src_idx.shape[0]):
+                dst[layer, int(dst_idx[i])].copy_(src[layer, int(src_idx[i]), int(pos[i])])
+
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager._promote_mamba_state_triton",
+        cpu_promote,
+    )
+
+    # PP1 and the last PP stage keep a single intermediate bank (no extra memory overhead).
+    for mapping in (
+        Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+        Mapping(world_size=2, rank=1, tp_size=1, pp_size=2),
+    ):
+        state, _, _, _ = _make_pp_mamba_state_manager(mapping=mapping, device="cpu")
+        assert state.intermediate_ssm is not None and state.intermediate_ssm.shape[1] == 2
+        assert state.intermediate_conv is not None and state.intermediate_conv.shape[1] == 2
+
+    pp0 = Mapping(world_size=2, rank=0, tp_size=1, pp_size=2)
+    state, mgr, conv, ssm = _make_pp_mamba_state_manager(mapping=pp0, device="cpu")
+    assert mgr.supports_pp_speculative_state_commit is True
+    assert state.intermediate_ssm is not None and state.intermediate_ssm.shape[1] == 4
+    assert state.intermediate_conv is not None and state.intermediate_conv.shape[1] == 4
+    assert state.intermediate_indices is not None
+    fixed_ptr = state.intermediate_indices.data_ptr()
+
+    for bad in (-1, 2):
+        with pytest.raises(ValueError, match="out of range"):
+            state.select_intermediate_bank(bad)
+    with pytest.raises(ValueError, match="out of range"):
+        state.intermediate_indices_for_bank(2)
+
+    mb0_reqs = [_register_pp_mamba_slot(mgr, 0, 4), _register_pp_mamba_slot(mgr, 1, 1)]
+    mb1_reqs = [_register_pp_mamba_slot(mgr, 2, 5), _register_pp_mamba_slot(mgr, 3, 2)]
+    dummy_req = SimpleNamespace(py_request_id=99, is_dummy=True, py_seq_slot=0)
+    inactive_req = _register_pp_mamba_slot(mgr, 4, 3, active=False)
+
+    def write_bank(bank_id: int, ssm_base: float, conv_base: float) -> None:
+        mgr.select_pp_speculative_bank(bank_id)
+        assert state.intermediate_indices.data_ptr() == fixed_ptr
+        assert state.intermediate_indices.tolist() == [bank_id * 2, bank_id * 2 + 1]
+        for r in range(2):
+            row = int(state.intermediate_indices[r])
+            for step in range(3):
+                state.intermediate_ssm[0, row, step].fill_(ssm_base + r * 10 + step)
+                state.intermediate_conv[0, row, step].fill_(conv_base + r * 10 + step)
+
+    # Interleaved PP2 schedule: mb0 (bank 0) and mb1 (bank 1) verify before either commits,
+    # then mb0 commits and reuses bank 0 while mb1 is still uncommitted in bank 1.
+    write_bank(0, 100.0, 200.0)
+    write_bank(1, 300.0, 400.0)
+    assert torch.count_nonzero(ssm).item() == 0 and torch.count_nonzero(conv).item() == 0
+
+    mgr.commit_pp_speculative_states(0, mb0_reqs, [2, 1])
+    torch.testing.assert_close(ssm[4], torch.full_like(ssm[4], 101.0))
+    torch.testing.assert_close(conv[4], torch.full_like(conv[4], 201.0))
+    torch.testing.assert_close(ssm[1], torch.full_like(ssm[1], 110.0))
+    torch.testing.assert_close(conv[1], torch.full_like(conv[1], 210.0))
+
+    write_bank(0, 500.0, 600.0)
+    mgr.commit_pp_speculative_states(1, mb1_reqs, [3, 2])
+    torch.testing.assert_close(ssm[5], torch.full_like(ssm[5], 302.0))
+    torch.testing.assert_close(conv[5], torch.full_like(conv[5], 402.0))
+    torch.testing.assert_close(ssm[2], torch.full_like(ssm[2], 311.0))
+    torch.testing.assert_close(conv[2], torch.full_like(conv[2], 411.0))
+
+    mgr.commit_pp_speculative_states(0, mb0_reqs, [1, 3])
+    torch.testing.assert_close(ssm[4], torch.full_like(ssm[4], 500.0))
+    torch.testing.assert_close(conv[4], torch.full_like(conv[4], 600.0))
+    torch.testing.assert_close(ssm[1], torch.full_like(ssm[1], 512.0))
+    torch.testing.assert_close(conv[1], torch.full_like(conv[1], 612.0))
+
+    mgr.commit_pp_speculative_states(0, [dummy_req, inactive_req], [1, 1])
+    assert torch.count_nonzero(ssm[3]).item() == 0 and torch.count_nonzero(conv[3]).item() == 0
+    for bad_acc in (0, 4):
+        with pytest.raises(ValueError, match=r"outside \[1, 3\]"):
+            mgr.commit_pp_speculative_states(0, [mb0_reqs[0]], [bad_acc])
+
+
+@pytest.mark.cpu_only
+def test_mamba2_state_pp_context_only_and_commits_every_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Context-only disagg workers keep one scratch bank and disable PP commit/step commit."""
+    from tensorrt_llm._torch.modules.mamba.cache_manager import ReplayHistory
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
+        _is_disagg_context_server,
+    )
+
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    assert _is_disagg_context_server(True) is True
+    assert _is_disagg_context_server(False) is False
+
+    pp0 = Mapping(world_size=2, rank=0, tp_size=1, pp_size=2)
+    ctx_state, ctx_mgr, _, _ = _make_pp_mamba_state_manager(
+        mapping=pp0,
+        device="cpu",
+        max_batch=3,
+        is_context_only=_is_disagg_context_server(True),
+    )
+    assert ctx_state._num_intermediate_banks == 1
+    assert ctx_state.intermediate_ssm is not None and ctx_state.intermediate_ssm.shape[1] == 3
+    assert ctx_state.intermediate_conv is not None and ctx_state.intermediate_conv.shape[1] == 3
+    assert ctx_mgr.supports_pp_speculative_state_commit is False
+    assert ctx_mgr.uses_pp_speculative_state_banks is False
+    assert ctx_mgr.commits_every_generation_step is False
+    assert ctx_mgr.requires_context_only_requests is True
+
+    # Non-replay Mamba2State updates width-1 (runtime_draft_len == 0) decode steps
+    # in place, so commits_every_generation_step stays False across PP=1 and PP>1.
+    for mapping in (
+        Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+        Mapping(world_size=2, rank=0, tp_size=1, pp_size=2),
+        Mapping(world_size=2, rank=1, tp_size=1, pp_size=2),
+    ):
+        _, mgr, _, _ = _make_pp_mamba_state_manager(mapping=mapping, device="cpu")
+        assert mgr.commits_every_generation_step is False
+        assert mgr.requires_context_only_requests is False
+
+    _, replay_mgr, _, _ = _make_pp_mamba_state_manager(mapping=pp0, device="cpu")
+    replay_mgr._speculative_state = ReplayHistory(tokens_per_gen_step=3)
+    assert replay_mgr.commits_every_generation_step is False
+    assert replay_mgr.requires_context_only_requests is False
+
+    _, nospec_mgr, _, _ = _make_pp_mamba_state_manager(mapping=pp0, device="cpu")
+    nospec_mgr.spec_config = None
+    assert nospec_mgr.commits_every_generation_step is False
+    assert nospec_mgr.requires_context_only_requests is False
+
+
+@skip_no_cuda
+def test_mamba2_state_pp_bank_promotion_cuda() -> None:
+    """Exercise real CUDA Triton state promotion across interleaved non-last PP banks."""
+    pp0 = Mapping(world_size=2, rank=0, tp_size=1, pp_size=2)
+    state, mgr, conv, ssm = _make_pp_mamba_state_manager(mapping=pp0, device="cuda")
+    assert state.intermediate_ssm is not None and state.intermediate_conv is not None
+    assert state.intermediate_indices is not None
+    fixed_ptr = state.intermediate_indices.data_ptr()
+
+    req_mb0 = _register_pp_mamba_slot(mgr, 0, 4)
+    req_mb1 = _register_pp_mamba_slot(mgr, 1, 2)
+    for bank_id, s_base, c_base in ((0, 10.0, 20.0), (1, 30.0, 40.0)):
+        mgr.select_pp_speculative_bank(bank_id)
+        assert state.intermediate_indices.data_ptr() == fixed_ptr
+        for step in range(3):
+            state.intermediate_ssm[0, bank_id * 2, step].fill_(s_base + step)
+            state.intermediate_conv[0, bank_id * 2, step].fill_(c_base + step)
+
+    mgr.commit_pp_speculative_states(0, [req_mb0], [2])
+    mgr.commit_pp_speculative_states(1, [req_mb1], [3])
+    torch.cuda.synchronize()
+    torch.testing.assert_close(ssm[4], torch.full_like(ssm[4], 11.0))
+    torch.testing.assert_close(conv[4], torch.full_like(conv[4], 21.0))
+    torch.testing.assert_close(ssm[2], torch.full_like(ssm[2], 32.0))
+    torch.testing.assert_close(conv[2], torch.full_like(conv[2], 42.0))
+
+    # Real CUDA native SSU with shortened dynamic draft lengths (T=1 or T=2 on 3-step storage)
+    # and fixed full MTP2 (T=3 control): bank 1 must never corrupt pending bank 0 states
+    # even when a caller passes runtime width as cache_steps.
+    from tensorrt_llm._torch.modules.mamba.selective_state_update import (
+        selective_state_update as selective_state_update_native,
+    )
+
+    nheads, dim, dstate = 2, 4, 4
+    req_mb0_b = _register_pp_mamba_slot(mgr, 2, 1)
+    req_mb1_b = _register_pp_mamba_slot(mgr, 3, 5)
+    for mb1_width, passed_cs in ((3, 3), (2, 2), (1, 1)):
+        ssm.zero_()
+        state.intermediate_ssm.fill_(-999.0)
+        state.intermediate_conv.fill_(-888.0)
+
+        def run_native_ssu(bank_id: int, req_slots: list[int], width: int, cs: int, val: float):
+            mgr.select_pp_speculative_bank(bank_id)
+            x = torch.full((2, width, nheads, dim), val, dtype=torch.float32, device="cuda")
+            dt = torch.ones_like(x)
+            A = torch.zeros((nheads, dim, dstate), dtype=torch.float32, device="cuda")
+            B = torch.ones((2, width, 1, dstate), dtype=torch.float32, device="cuda")
+            C = torch.ones_like(B)
+            out = torch.empty_like(x)
+            selective_state_update_native(
+                ssm,
+                x,
+                dt,
+                A,
+                B,
+                C,
+                D=torch.zeros((nheads, dim), dtype=torch.float32, device="cuda"),
+                dt_bias=torch.zeros((nheads, dim), dtype=torch.float32, device="cuda"),
+                state_batch_indices=torch.tensor(req_slots, dtype=torch.int32, device="cuda"),
+                out=out,
+                disable_state_update=True,
+                intermediate_states_buffer=state.intermediate_ssm[0],
+                cache_steps=cs,
+                intermediate_state_indices=state.intermediate_indices[:2],
+            )
+            torch.cuda.synchronize()
+
+        # Bank 0 verifies full width T=3 with value 2.0 (step k -> 2*(k+1): [2, 4, 6]).
+        run_native_ssu(0, [4, 1], 3, 3, 2.0)
+        before_inter = state.intermediate_ssm[0].clone()
+        # Bank 1 verifies with value 10.0 at full (T=3) or shortened (T=1 or T=2) width.
+        run_native_ssu(1, [2, 5], mb1_width, passed_cs, 10.0)
+
+        assert torch.equal(state.intermediate_ssm[0, :2], before_inter[:2])
+        changed = (state.intermediate_ssm[0] != before_inter).flatten(2).any(dim=2)
+        assert {tuple(p) for p in changed.nonzero().tolist()} == {
+            (row, step) for row in (2, 3) for step in range(mb1_width)
+        }
+        mgr.commit_pp_speculative_states(0, [req_mb0, req_mb0_b], [3, 2])
+        mgr.commit_pp_speculative_states(1, [req_mb1, req_mb1_b], [mb1_width, 1])
+        torch.cuda.synchronize()
+        torch.testing.assert_close(ssm[4], torch.full_like(ssm[4], 6.0))
+        torch.testing.assert_close(ssm[1], torch.full_like(ssm[1], 4.0))
+        torch.testing.assert_close(ssm[2], torch.full_like(ssm[2], 10.0 * mb1_width))
+        torch.testing.assert_close(ssm[5], torch.full_like(ssm[5], 10.0))
 
 
 @skip_no_cuda

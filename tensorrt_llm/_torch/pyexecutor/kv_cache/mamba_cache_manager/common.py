@@ -92,6 +92,7 @@ class MambaStateLayout:
     spec_config: object | None
     conv_section_dims: tuple[int, ...] = field(default_factory=tuple)
     conv_state_layout: Literal["x_b_c", "q_k_v"] = "x_b_c"
+    is_context_only: bool = False
 
     def with_slot_capacity(self, slot_capacity: int) -> "MambaStateLayout":
         """Return the post-allocation context for tensor-view binding."""
@@ -434,7 +435,7 @@ def _promote_mamba_state_triton(
             state's bytes -- the case that defeats torch.compile / aot_autograd
             (dtype-view mutation) and Inductor codegen (``XBLOCK`` on the uint8
             pool).
-        intermediate: ``[num_layers, max_batch_size, T, *state_shape]`` dense.
+        intermediate: ``[num_layers, max_batch_size * num_banks, T, *state_shape]`` dense.
         src_state_indices, accepted_position_source, dst_state_indices:
             ``[num_gens]`` int.
         position_source_is_token_count: Whether ``accepted_position_source``

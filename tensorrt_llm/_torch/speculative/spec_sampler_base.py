@@ -452,14 +452,14 @@ class SampleStateTensorsSpec(SampleStateTensors):
 class SampleStateSpec(SampleState):
     """Sample state for speculative decoding."""
 
-    device: SampleStateTensorsSpec
-    host: SampleStateTensorsSpec
+    device: Optional[SampleStateTensorsSpec] = None
+    host: Optional[SampleStateTensorsSpec] = None
     # Per-request draft-token counts of the step this state samples, captured
-    # in sample_async before dummy draft tokens are added (index-aligned with
-    # `requests`; 0 for finished-context requests). update_requests pairs
-    # them with py_num_accepted_draft_tokens: reading py_draft_tokens there
-    # instead would see the NEXT step's buffer, which update_requests itself
-    # installs.
+    # in sample_async (or _forward_step_inter_pp on non-last PP ranks) before
+    # dummy draft tokens are added (index-aligned with `requests`; 0 for
+    # finished-context requests). update_requests pairs them with
+    # py_num_accepted_draft_tokens: reading py_draft_tokens there instead would
+    # see the NEXT step's buffer, which update_requests itself installs.
     draft_lens: Optional[list[int]] = None
 
 
