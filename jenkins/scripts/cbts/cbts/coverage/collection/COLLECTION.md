@@ -21,17 +21,12 @@ One set per test: **which configured Python functions it entered**.
 
 No line numbers, no call counts, no call graph.
 
-The default runtime config collects `tensorrt_llm/**/*.py` (from the checkout and the installed
-wheel), `examples/**/*.py`, `scripts/**/*.py`, `tests/test_common/**/*.py`, the checkout's root
-`conftest.py`, and every `tests/**/conftest.py`.
-`[run] source` bounds the physical source trees; the bootstrap resolves `%(repository_root)s` from
-its own checkout location. That root maps checkout paths to stable
-repository-relative names; `include` selects those names using `fnmatch` patterns (`*` also matches
-directory separators). Installed wheel paths still map to `tensorrt_llm/...`, so wheel and checkout
-copies merge into the same file identity. Other Python files under `tests/` are excluded.
-
-Collection scope is independent of selection eligibility: the coverage selector still accepts only
-core Python residuals. Extra rows accumulate evidence for future support.
+The default runtime config collects Python under the checkout and the installed `tensorrt_llm`
+wheel, excluding the collector implementation and injectors themselves. Source roots bound physical paths; include patterns match repository-relative paths. Wheel paths map
+to `tensorrt_llm/...` and merge with checkout paths. Collection does not imply that every file can
+be safely used for selection: shared pytest state and incomplete attribution still need safeguards.
+Expanding the scope can change the per-test footprint heuristic and must be evaluated alongside
+selection rates, database size, and collection overhead.
 
 ## 2. How
 
@@ -163,7 +158,6 @@ These rows describe execution, not every test that depends on a shared fixture. 
 | Blind spot                                     | Reason                                                                                                                                                     |
 |------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | C++ / nanobind implementations                 | PY_START only sees Python frames; the C++ side of KV cache manager, scheduler and decoder is invisible                                                     |
-| Other test bodies and helpers                  | Under `tests/`, the default include patterns select only `test_common/` and `conftest.py`                                                                  |
 | Ray stages                                     | excluded from coverage collection                                                                                                                          |
 | Multi-node stages                              | excluded; the channel design is single-producer, so a multi-node stage would need its address published somewhere shared                                  |
 | A channel failure inside an inner-pytest batch | `test_unittests_v2` has no `cbts_plugin` (§3's `inner_pytest` row), so nothing records a taint if a subscriber it spawns falls behind                      |

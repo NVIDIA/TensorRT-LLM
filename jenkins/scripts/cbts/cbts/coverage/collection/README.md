@@ -65,8 +65,8 @@ machinery / pytest actually load by bare name live outside the `cbts` package, i
 | `../../command/coverage/collection/pystart_report.py` | The CLI (`cbts.command coverage collection pystart-report`): unions compact databases and emits `--out-sqlite` (the selector artifact), `--out-dir` (a summary; add `--full-html` for per-file pages) and `--out-json` (the full `test -> [file::qualname]` map). |
 | `coveragerc.template`, `make_coveragerc.sh` | The runtime rcfile: `[run] source`, `include` and `data_file`, with `@...@` placeholders substituted into `$JOB_WORKSPACE/.coveragerc`. |
 
-The default scope covers library Python from both the installed wheel and checkout, all Python
-under `examples/`, `scripts/` and `tests/test_common/`, and the root and `tests/` conftest files.
+The default scope covers Python in the checkout and the installed library wheel, excluding the
+collector implementation and its injectors.
 The Python bootstrap resolves `%(repository_root)s` from its own location in the checkout, so K8s
 and SLURM use the checkout visible to their test process. Include patterns match repository-relative
 paths with `fnmatch` semantics (`*` also matches `/`). Extending collection does not extend the
@@ -294,9 +294,7 @@ through `pystart_report.py` and uploads
 `meta` table carrying the coverage rate) and `cbts_report/index.html` (the summary). Add
 `--full-html` to also generate the split HTML report.
 
-For a coverage-rate report, pass the checkout as `--source-root`. The report reads include patterns
-from the same template as the collector, so its denominator covers the same library, examples,
-scripts, test_common and conftest scope.
+For a coverage-rate report, pass the checkout as `--source-root`. The report reads include patterns from the same template as the collector, so its denominator covers the same repository scope.
 
 Every database uses schema version 5. `case_stage` stores a bare test ID beside its stage ID, and
 logical views reconstruct the selector's `<stage>/<test>` key. Integer IDs are local to a database,
