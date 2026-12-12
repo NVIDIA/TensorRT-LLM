@@ -4,7 +4,7 @@
 import math
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from queue import Empty, Queue
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -143,6 +143,15 @@ class GuidedRequests:
                    num_contexts=scheduled_requests.num_context_requests,
                    num_generations=scheduled_requests.num_generation_requests,
                    max_num_draft_tokens=max_num_draft_tokens)
+
+    def clone(self) -> "GuidedRequests":
+        requests = [
+            replace(req,
+                    draft_tokens=(req.draft_tokens.copy()
+                                  if req.draft_tokens is not None else None))
+            for req in self.requests
+        ]
+        return replace(self, requests=requests)
 
     @property
     def num_bitmask_tokens(self) -> int:
@@ -1274,6 +1283,7 @@ class CapturableGuidedDecoder(GuidedDecoder):
         # self.requests should be accessed by normal host code;
         # self.requests_hostfunc should be accessed by hostfunc (CUDA callback).
         self.requests_hostfunc: Optional[GuidedRequests] = None
+        self._last_target_requests_hostfunc: Optional[GuidedRequests] = None
         self.queue = Queue()
         # The batches handed over through self.queue are numbered on the
         # host thread (GuidedRequests.batch_id), and the build host function
@@ -1333,6 +1343,7 @@ class CapturableGuidedDecoder(GuidedDecoder):
         self.queue = Queue()
         self.requests = None
         self.requests_hostfunc = None
+        self._last_target_requests_hostfunc = None
 
     def _skip_inactive(self) -> bool:
         """Return True if the current forward has no guided work.
@@ -1376,21 +1387,23 @@ class CapturableGuidedDecoder(GuidedDecoder):
         # currently, it is in DecoderInputPreparer.preprocess_inputs.
 
     def _hand_over_batch(self, has_new_tokens: bool) -> None:
-        """Queue self.requests for the host functions under the next batch number."""
+        """Queue a snapshot of self.requests under the next batch number."""
         self._num_added_batches += 1
         self.requests.batch_id = self._num_added_batches
-        self.queue.put((self.requests, has_new_tokens))
+        self.queue.put((self.requests.clone(), has_new_tokens))
 
     @hostfunc
     @nvtx_range("Guided.hostfunc.fetch_batch")
     def fetch_batch(self) -> None:
-        # CUDA graph warmup calls model forward for multiple times for one prepared inputs
-        if self.queue.empty():
-            return
-        self.requests_hostfunc, has_new_tokens = self.queue.get()
-        if not has_new_tokens:
-            return
-        self._read_new_tokens(self.requests_hostfunc)
+        if not self.queue.empty():
+            target_requests, has_new_tokens = self.queue.get()
+            if has_new_tokens:
+                self._read_new_tokens(target_requests)
+            self._last_target_requests_hostfunc = target_requests
+
+        # Warmup can reuse a batch after the draft callbacks have modified it.
+        if self._last_target_requests_hostfunc is not None:
+            self.requests_hostfunc = self._last_target_requests_hostfunc.clone()
 
     def _read_new_tokens(self, requests: GuidedRequests) -> None:
         for req in requests.valid_requests():
@@ -1507,6 +1520,11 @@ class CapturableGuidedDecoder(GuidedDecoder):
                                                                 batch_size].tolist(
                                                                 )
         for i, req in enumerate(self.requests_hostfunc.requests):
+            if draft_step == 0:
+                assert not req.is_draft
+                req.cast_to_draft()
+            else:
+                assert req.is_draft
             if req.guided_decoding_params is None or (slot :=
                                                       req.seq_slot) is None:
                 continue
@@ -1519,10 +1537,6 @@ class CapturableGuidedDecoder(GuidedDecoder):
                 req.num_accepted_draft_tokens = min(
                     num_accepted_tokens_list[i],
                     self.num_advanced_tokens[slot]) - 1
-                assert not req.is_draft
-                req.cast_to_draft()
-            else:
-                assert req.is_draft
 
     @nvtx_range("GuidedDecoder.add_accepted_batch")
     def add_accepted_batch(self, num_accepted_tokens: torch.Tensor) -> None:

@@ -19,15 +19,22 @@ The vocabulary is one token per byte (token id = byte value) plus an EOS token (
 
 import json
 import math
+from queue import Queue
 from typing import List, NamedTuple
+from unittest.mock import Mock
 
 import llguidance
 import numpy as np
 import pytest
 import torch
 
+from tensorrt_llm._torch import hostfunc as hostfunc_module
 from tensorrt_llm._torch.pyexecutor import guided_decoder as guided_decoder_module
-from tensorrt_llm._torch.pyexecutor.grammar_matcher import LLGuidanceMatcherFactory
+from tensorrt_llm._torch.pyexecutor.grammar_matcher import (
+    GrammarMatcher,
+    GrammarMatcherFactory,
+    LLGuidanceMatcherFactory,
+)
 from tensorrt_llm._torch.pyexecutor.guided_decoder import (
     CapturableGuidedDecoder,
     GuidedDecoder,
@@ -764,6 +771,164 @@ def test_disagg_init_failure_fails_only_that_request():
     assert decoder.token_mask_host[:3].tolist() == [0, 0, 0]
     assert decoder.token_mask_host[3].item() == 1
     assert decoder._build(requests) == []  # reported once
+
+
+@pytest.fixture
+def cpu_capturable_decoder(monkeypatch: pytest.MonkeyPatch) -> CapturableGuidedDecoder:
+    monkeypatch.setattr(
+        hostfunc_module,
+        "launch_hostfunc",
+        lambda callback, *args, **kwargs: callback(*args, **kwargs),
+    )
+    # The constructor allocates CUDA buffers. The callbacks only need host state.
+    decoder = CapturableGuidedDecoder.__new__(CapturableGuidedDecoder)
+    decoder.queue = Queue()
+    decoder._num_added_batches = 0
+    decoder.requests_hostfunc = None
+    decoder._last_target_requests_hostfunc = None
+    return decoder
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("max_num_draft_tokens", "expected_token_mask"),
+    [pytest.param(2, [0, 1], id="two-requests"), pytest.param(1, [0, 1, 0], id="three-requests")],
+)
+def test_capturable_draft_bitmask_mixed_batch(
+    cpu_capturable_decoder: CapturableGuidedDecoder,
+    max_num_draft_tokens: int,
+    expected_token_mask: list[int],
+) -> None:
+    decoder = cpu_capturable_decoder
+    batch_size = len(expected_token_mask)
+    requests = _batch(
+        *(
+            GuidedRequest(seq_slot=slot, is_generation_in_progress_state=True)
+            for slot in range(batch_size)
+        ),
+        num_draft=max_num_draft_tokens,
+    )
+    batch = requests.requests
+    constrained = batch[1]
+    constrained.guided_decoding_params = _regex("[a-z]+")
+    constrained.request_id = 7
+    constrained.new_token = 11
+    constrained.draft_tokens = [12]
+
+    decoder.requests_hostfunc = requests
+    decoder.vocab_size_padded = 64
+    num_rows = requests.num_bitmask_tokens
+    decoder.bitmask_host = torch.zeros((num_rows, decoder.bitmask_size), dtype=torch.int32)
+    decoder.token_mask_host = torch.full((num_rows,), -1, dtype=torch.int32)
+    decoder.new_tokens = torch.empty((max_num_draft_tokens + 1, batch_size), dtype=torch.int32)
+    decoder.num_accepted_tokens = torch.full((batch_size,), 2, dtype=torch.int32)
+    decoder.num_advanced_tokens = [2] * batch_size
+    decoder.num_guided_tokens = [0] * batch_size
+    decoder.num_advanced_draft_tokens = [0] * batch_size
+    decoder.is_draft_terminated = [False] * batch_size
+    decoder.init_failed_requests = []
+    decoder._split = None
+    decoder._filled_rows = [[] for _ in batch]
+    decoder._native_batch_fill = False
+    decoder._native_cooldown = 0
+    decoder.grammar_matcher_factory = Mock(spec=GrammarMatcherFactory, batch_thread_cost_s=None)
+
+    def fill_bitmask(bitmask: torch.Tensor, row: int) -> None:
+        bitmask[row, 0] = 1
+
+    matcher = Mock(spec=GrammarMatcher)
+    matcher.accept_token.return_value = True
+    matcher.is_terminated.return_value = False
+    matcher.fill_next_token_bitmask.side_effect = fill_bitmask
+    decoder.grammar_matchers = [None] * batch_size
+    decoder.grammar_matchers[1] = matcher
+
+    for draft_step in range(max_num_draft_tokens):
+        decoder.new_tokens[0] = torch.arange(batch_size, dtype=torch.int32) + 20 + draft_step
+        decoder.fetch_draft_batch(draft_step=draft_step)
+
+        assert decoder._build(requests) == []
+        assert decoder.token_mask_host[:batch_size].tolist() == expected_token_mask
+        assert requests.num_bitmask_tokens == batch_size
+        assert decoder.bitmask_host[1].tolist() == [1, 0]
+        assert all(req.is_draft for req in requests)
+        assert constrained.new_token == 21 + draft_step
+        assert constrained.num_accepted_draft_tokens == 1
+        assert batch[0].new_token is None
+        assert batch[0].num_accepted_draft_tokens is None
+
+
+@pytest.mark.cpu_only
+def test_capturable_warmup_restores_target_batch(
+    cpu_capturable_decoder: CapturableGuidedDecoder,
+) -> None:
+    decoder = cpu_capturable_decoder
+    decoder.requests = _batch(
+        GuidedRequest(seq_slot=0, is_generation_in_progress_state=True),
+        GuidedRequest(
+            guided_decoding_params=_regex("[a-z]+"), is_generation_in_progress_state=True
+        ),
+        num_draft=1,
+    )
+    decoder.new_tokens = torch.tensor([[20, 21], [22, 23]], dtype=torch.int32)
+    decoder.num_accepted_tokens = torch.ones(2, dtype=torch.int32)
+    decoder._hand_over_batch(has_new_tokens=False)
+
+    decoder.fetch_batch()
+    decoder.fetch_draft_batch(draft_step=0)
+    assert decoder.requests_hostfunc.num_bitmask_tokens == 2
+    assert all(req.is_draft for req in decoder.requests_hostfunc)
+
+    assert decoder.queue.empty()
+    decoder.fetch_batch()
+    assert decoder.requests.num_bitmask_tokens == 4
+    assert decoder.requests_hostfunc.num_bitmask_tokens == 4
+    decoder.fetch_draft_batch(draft_step=0)
+    assert decoder.requests_hostfunc.num_bitmask_tokens == 2
+
+    decoder.stream = Mock()
+    decoder.reset_warmup_state()
+    decoder.fetch_batch()
+    assert decoder.requests_hostfunc is None
+
+
+@pytest.mark.cpu_only
+def test_capturable_target_snapshot_preserves_fetched_tokens(
+    cpu_capturable_decoder: CapturableGuidedDecoder,
+) -> None:
+    decoder = cpu_capturable_decoder
+    params = _regex("[a-z]+")
+    request = _generation_step(params, [11], [[12]], 1).requests[0]
+    request.prev_seq_slot = 0
+    context = GuidedRequest(
+        guided_decoding_params=params,
+        request_id=101,
+        seq_slot=1,
+        prev_seq_slot=1,
+        is_context_init_state=True,
+        is_last_context_chunk=True,
+        new_token=5,
+        draft_tokens=[],
+    )
+    decoder.requests = GuidedRequests(
+        [context, request], num_contexts=1, num_generations=1, max_num_draft_tokens=1
+    )
+    decoder.new_tokens = torch.tensor([[20, -1], [21, -1]], dtype=torch.int32)
+    decoder._hand_over_batch(has_new_tokens=True)
+
+    decoder.fetch_batch()
+    fetched_context, fetched = decoder.requests_hostfunc.requests
+    assert (fetched_context.new_token, fetched_context.draft_tokens) == (5, [])
+    assert (fetched.new_token, fetched.draft_tokens) == (20, [21])
+    assert (request.new_token, request.draft_tokens) == (11, [12])
+    fetched.draft_tokens.append(22)
+    decoder.new_tokens.fill_(0)
+
+    decoder.fetch_batch()
+    restored_context, restored = decoder.requests_hostfunc.requests
+    assert (restored_context.new_token, restored_context.draft_tokens) == (5, [])
+    assert (restored.new_token, restored.draft_tokens) == (20, [21])
+    assert decoder.requests_hostfunc.batch_id == decoder.last_added_batch_id == 1
 
 
 # The CUDA driver runs the host functions on a thread of its own, which the threading module registers as a dummy
