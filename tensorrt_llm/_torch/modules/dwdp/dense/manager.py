@@ -29,15 +29,17 @@ does not depend on ``DwdpManager``.
   the shared copy stream; after an aborted forward H0 runs the dense WAR barrier first, and the
   expert prefetch restarts its own sequence.  ``DwdpManager.cleanup`` releases dense before the
   expert teardown; this manager never releases the weight manager.
-* Standalone (``DenseMode.STANDALONE``, an attention-DP instance with ``tp_size > 1`` and no
-  expert DWDP).  The executor creator creates and registers the manager before the model is
-  built and calls :meth:`DenseDwdpManager.setup` once the weights are loaded.  Setup runs over an
-  MPI sub-communicator of the attention-DP group (:func:`standalone_group`), which it frees when
-  it ends, with a :class:`StandaloneTransfer`: the manager's own copy stream and
-  ``DwdpConfig.copy_mode`` (batched when unset).  Priming enqueues ``L(first), L(second)`` before
-  every forward.  With the SM gather (``copy_mode`` gather) the manager keeps the gather's
-  resident SMs out of the persistent compute grids from registration to exit.  The executor holds the
-  manager in its serving phase only and exits it at shutdown.
+* Standalone (``DenseMode.STANDALONE``, no expert DWDP): an attention-DP instance with
+  ``tp_size > 1``, or a Ulysses context-parallel one with ``cp_size > 1`` at ``tp_size`` 1; the
+  dense group is the ranks that hold the same dense weights (:func:`dense_group`).  The executor
+  creator creates and registers the manager before the model is built and calls
+  :meth:`DenseDwdpManager.setup` once the weights are loaded.  Setup runs over an MPI
+  sub-communicator of the dense group (:func:`standalone_group`), which it frees when it ends,
+  with a :class:`StandaloneTransfer`: the manager's own copy stream and ``DwdpConfig.copy_mode``
+  (when unset, the SM gather, or batched if the build lacks it).  Priming enqueues
+  ``L(first), L(second)`` before every forward.  With the SM gather the manager keeps the
+  gather's resident SMs out of the persistent compute grids from registration to exit.  The
+  executor holds the manager in its serving phase only and exits it at shutdown.
 
 The module imports no executor or model code.
 """
@@ -47,7 +49,7 @@ from __future__ import annotations
 import traceback
 import weakref
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import torch
 from torch import nn
@@ -189,15 +191,49 @@ class StandaloneTransfer:
         return self._mode is CopyMode.GATHER and self._use_tma
 
 
+class DenseGroup(NamedTuple):
+    """The standalone dense group of a mapping: the ranks that hold the same dense weights."""
+
+    ranks: tuple[int, ...]
+    """Global ranks, in group rank order."""
+
+    rank: int
+    """This rank in the group."""
+
+    name: str
+    """How messages name the group."""
+
+    @property
+    def size(self) -> int:
+        """Ranks in the group."""
+        return len(self.ranks)
+
+
+def dense_group(mapping: Mapping | None) -> DenseGroup | None:
+    """The standalone dense group of ``mapping``, or None for a layout standalone cannot serve.
+
+    An attention-DP instance (``enable_attention_dp``, ``tp_size > 1``, ``cp_size`` 1) replicates
+    the dense weights over its tp group; a Ulysses context-parallel one (``cp_size > 1``,
+    ``tp_size`` 1, no attention DP) over its CP group, whose ranks split the rows of every layer
+    and hold whole dense weights.
+    """
+    if mapping is None:
+        return None
+    if mapping.enable_attention_dp and mapping.tp_size > 1 and mapping.cp_size == 1:
+        return DenseGroup(tuple(mapping.tp_group), mapping.tp_rank, "attention-DP")
+    if mapping.has_cp_ulysses() and mapping.tp_size == 1 and not mapping.enable_attention_dp:
+        return DenseGroup(tuple(mapping.cp_group), mapping.cp_rank, "Ulysses CP")
+    return None
+
+
 def standalone_group(mapping: Mapping) -> MPI.Intracomm:
-    """The standalone dense group: an MPI sub-communicator over ``mapping.tp_group``.
+    """The standalone dense group: an MPI sub-communicator over ``dense_group(mapping).ranks``.
 
     Built the way ``MPIDist.tp_comm`` builds its communicator, but a communicator of its own,
     created with :data:`STANDALONE_GROUP_TAG`: the dense setup collectives never interleave with
-    the executor's tp collectives, and the caller frees it when setup ends.  Its rank and size are
-    ``mapping.tp_rank`` and ``mapping.tp_size``, and it has the ``GroupComm`` calls setup makes
-    plus ``Free``.  Creating it is a collective over the tp group: every rank of the group must
-    call it.
+    the executor's collectives, and the caller frees it when setup ends.  Its rank and size are
+    those of :func:`dense_group`, and it has the ``GroupComm`` calls setup makes plus ``Free``.
+    Creating it is a collective over the group: every rank of the group must call it.
 
     Raises:
         RuntimeError: MPI is disabled (``TLLM_DISABLE_MPI=1``); the gate rejects such a launch
@@ -206,10 +242,13 @@ def standalone_group(mapping: Mapping) -> MPI.Intracomm:
     if mpi_disabled():
         raise RuntimeError(
             "standalone dense DWDP needs the MPI backend: its group is an MPI sub-communicator "
-            "over the attention-DP group, but TLLM_DISABLE_MPI=1"
+            "over the dense group, but TLLM_DISABLE_MPI=1"
         )
+    group = dense_group(mapping)
+    if group is None:
+        raise ValueError(f"no standalone dense group for {_describe_mapping(mapping)}")
     comm = mpi_comm()
-    return comm.Create_group(comm.group.Incl(mapping.tp_group), tag=STANDALONE_GROUP_TAG)
+    return comm.Create_group(comm.group.Incl(list(group.ranks)), tag=STANDALONE_GROUP_TAG)
 
 
 class DenseDwdpManager:
@@ -225,7 +264,8 @@ class DenseDwdpManager:
         mode: ``DenseMode.ATTACHED`` (with expert DWDP; ``DwdpManager`` sets dense DWDP up and
             attaches the runtime) or ``DenseMode.STANDALONE`` (:meth:`setup` sets it up).
         mapping: Standalone only, and required there: the instance's mapping, with
-            ``enable_attention_dp`` and ``tp_size > 1``; the dense group is its tp group.
+            a dense group (:func:`dense_group`): an attention-DP instance with ``tp_size > 1``, or
+            a Ulysses context-parallel one at ``tp_size`` 1.
         config: Standalone only: the launch's settings (``DenseConfig.from_dwdp_config``), whose
             ``standalone_copy_mode()`` is the transfer; ``DenseConfig(enabled=True)``, batched
             copies, if None.
@@ -244,10 +284,11 @@ class DenseDwdpManager:
     ) -> None:
         mode = DenseMode(mode)
         if mode is DenseMode.STANDALONE:
-            if mapping is None or not mapping.enable_attention_dp or mapping.tp_size <= 1:
+            if dense_group(mapping) is None:
                 raise ValueError(
                     "a standalone DenseDwdpManager needs the mapping of an attention-DP "
-                    "instance with tp_size > 1 (enable_attention_dp=True), got "
+                    "instance with tp_size > 1 (enable_attention_dp=True) or of a Ulysses "
+                    "context-parallel one with cp_size > 1 at tp_size 1, got "
                     f"{_describe_mapping(mapping)}"
                 )
         elif mapping is not None or config is not None:
@@ -271,6 +312,11 @@ class DenseDwdpManager:
         # registered (set_sm_reserve); 0 when it reserves none.
         self._reserved_sms = 0
         self._closed = False
+
+    def __deepcopy__(self, memo: dict) -> DenseDwdpManager:
+        """Return self: ModelLoader deep-copies ModelConfig.extra_attrs before model init,
+        and the model must hold the registered manager that setup commits."""
+        return self
 
     # ------------------------------------------------------------------
     # Global registration
@@ -463,24 +509,24 @@ class DenseDwdpManager:
                 device_id,
                 use_tma=mode is CopyMode.GATHER and fabric_gather.use_tma(config.gather_kernel),
             )
-        mapping = self._mapping
+        group = dense_group(self._mapping)
         copy_mode = select_copy_mode(
             use_gather=transfer.use_gather, use_batched=transfer.use_batched_prefetch
         )
         logger.info(
-            f"{LOG_PREFIX} standalone setup: rank {mapping.tp_rank} of the {mapping.tp_size}-rank "
-            f"attention-DP group, {copy_mode.value} copies on the dense copy stream"
+            f"{LOG_PREFIX} standalone setup: rank {group.rank} of the {group.size}-rank "
+            f"{group.name} group, {copy_mode.value} copies on the dense copy stream"
         )
-        group = None
+        created = None
         if comm is None:
-            group = comm = standalone_group(mapping)
+            created = comm = standalone_group(self._mapping)
         try:
             dense = setup_dense_dwdp(
                 model,
                 transfer,
                 comm,
-                dwdp_rank=mapping.tp_rank,
-                dwdp_size=mapping.tp_size,
+                dwdp_rank=group.rank,
+                dwdp_size=group.size,
                 device_id=device_id,
                 moe_layers=None,
                 config=config,
@@ -495,8 +541,8 @@ class DenseDwdpManager:
                 if transfer.use_gather:
                     fabric_gather.apply_compute_side_defaults()
         finally:
-            if group is not None:
-                _free_group(group)
+            if created is not None:
+                _free_group(created)
         return dense
 
     # ------------------------------------------------------------------
@@ -606,6 +652,6 @@ def _describe_mapping(mapping: Mapping | None) -> str:
     if mapping is None:
         return "no mapping"
     return (
-        f"a mapping with enable_attention_dp={mapping.enable_attention_dp} and "
-        f"tp_size={mapping.tp_size}"
+        f"a mapping with enable_attention_dp={mapping.enable_attention_dp}, "
+        f"tp_size={mapping.tp_size} and cp_size={mapping.cp_size}"
     )

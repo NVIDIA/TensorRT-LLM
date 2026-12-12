@@ -61,7 +61,8 @@ class _Launch(NamedTuple):
     ``mpi`` or the ``gather_op``, with ``dwdp`` fields changed, and the gate's verdict.
 
     With ``error`` the gate must reject the launch with it in its message, else accept it with
-    ``warning`` in its only warning, or with no warning.
+    ``warning`` in its only warning, or with no warning, and ``info`` in its only info log, or
+    with no info log.
     """
 
     mode: DenseMode
@@ -69,6 +70,7 @@ class _Launch(NamedTuple):
     warning: str = ""
     dwdp: dict = {}
     lacks: str = ""
+    info: str = ""
 
     def check(self, monkeypatch: pytest.MonkeyPatch) -> DenseMode:
         handle_type = _HANDLE_TYPE.CU_MEM_HANDLE_TYPE_FABRIC
@@ -92,9 +94,15 @@ _FABRIC = (
     "CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR handles"
 )
 
+_BATCHED_FALLBACK = (
+    "dwdp_config.copy_mode is unset and this build does not register "
+    "trtllm::dwdp_fabric_gather: the dense copies are batched"
+)
+
 LAUNCHES = {
     "attached": _Launch(ATTACHED),
-    "standalone": _Launch(STANDALONE),
+    "standalone": _Launch(STANDALONE, warning=_GATHER),
+    "unset-missing-gather": _Launch(STANDALONE, info=_BATCHED_FALLBACK, lacks="gather_op"),
     "attached-peer_handle_type": _Launch(ATTACHED, _FABRIC, lacks="fabric"),
     "standalone-peer_handle_type": _Launch(STANDALONE, _FABRIC, lacks="fabric"),
     # The standalone dense group is an MPI sub-communicator; attached runs on the DWDP group.
@@ -119,8 +127,8 @@ LAUNCHES = {
 
 @pytest.mark.parametrize("launch", LAUNCHES.values(), ids=LAUNCHES)
 def test_dense_gate(monkeypatch: pytest.MonkeyPatch, launch: _Launch) -> None:
-    warnings = []
-    monkeypatch.setattr(gate, "logger", SimpleNamespace(warning=warnings.append))
+    warnings, infos = [], []
+    monkeypatch.setattr(gate, "logger", SimpleNamespace(warning=warnings.append, info=infos.append))
     if launch.error:
         with pytest.raises(ValueError, match=re.escape(launch.error)) as error:
             launch.check(monkeypatch)
@@ -131,6 +139,7 @@ def test_dense_gate(monkeypatch: pytest.MonkeyPatch, launch: _Launch) -> None:
     else:
         assert launch.check(monkeypatch) is launch.mode
     assert len(warnings) == bool(launch.warning) and all(launch.warning in w for w in warnings)
+    assert len(infos) == bool(launch.info) and all(launch.info in i for i in infos)
 
 
 def test_the_gather_warning_names_each_compute_side_default() -> None:

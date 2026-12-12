@@ -435,3 +435,26 @@ def test_untransformed_weights_raise(strict: bool) -> None:
     model.layers[4].linear_attn.o_proj._weights_transformed = False
     with pytest.raises(DenseLayoutError, match="_weights_transformed=False"):
         collect(model, make_config(strict=strict))
+
+
+def test_named_root_triple_selects_only_named_parameters_and_buffers() -> None:
+    """A (path, module, names) root walks only that module's named parameters and buffers."""
+    table = nn.Module()
+    table.register_parameter("l0_attn", nn.Parameter(torch.randn(16, 256, dtype=torch.bfloat16)))
+    table.register_buffer("l0_scale", torch.randn(16, 256, dtype=torch.bfloat16))
+    table.register_parameter("l0_other", nn.Parameter(torch.randn(16, 256, dtype=torch.bfloat16)))
+    table.l0_attr = torch.randn(16, 256, dtype=torch.bfloat16)
+
+    class _FlatLayer:
+        def dense_dwdp_roots(self, segment: str) -> list[tuple]:
+            return [("table", table, ("l0_attn", "l0_scale"))] if segment == "attn" else []
+
+    layout = collect_dense_layout(
+        [(0, _FlatLayer())],
+        make_config(segments=("attn",)),
+        num_ranks=2,
+        device=torch.device("cpu"),
+        attr_allow=frozenset({"l0_attr"}),
+        exclude=frozenset(),
+    )
+    assert anchor_paths(layout, 0, ATTN) == [["table.l0_attn"], ["table.l0_scale"]]

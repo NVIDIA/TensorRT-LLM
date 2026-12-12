@@ -3348,6 +3348,14 @@ _STANDALONE_LAUNCH = {
     "tensor_parallel_size": 4,
     "enable_attention_dp": True,
 }
+_ULYSSES_STANDALONE_LAUNCH = {
+    "dwdp_config": _DENSE_ONLY,
+    "cuda_graph_config": None,
+    "tensor_parallel_size": 1,
+    "context_parallel_size": 8,
+    "cp_config": {"cp_type": "ULYSSES"},
+    "enable_attention_dp": False,
+}
 
 
 @pytest.mark.parametrize(
@@ -3388,6 +3396,51 @@ def test_dwdp_launch_rules_match_runtime(
     else:
         with pytest.raises(ValueError, match=error):
             TorchLlmArgs(model="/tmp/dummy_model", skip_tokenizer_init=True, **launch)
+
+    for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
+        validator = Draft202012Validator(schemas[filename])
+        assert validator.is_valid(launch) == (error is None), filename
+        if filename == generator.DISAGG_SCHEMA:
+            for section in ("context_servers", "generation_servers"):
+                assert validator.is_valid({section: launch}) == (error is None), section
+
+
+@pytest.mark.parametrize(
+    ("launch", "error"),
+    [
+        (_ULYSSES_STANDALONE_LAUNCH, None),
+        (
+            {**_ULYSSES_STANDALONE_LAUNCH, "enable_attention_dp": True},
+            "enable_attention_dp=False with Ulysses",
+        ),
+        (
+            {**_ULYSSES_STANDALONE_LAUNCH, "tensor_parallel_size": 2},
+            "tensor_parallel_size=1 with Ulysses",
+        ),
+        (
+            {**_ULYSSES_STANDALONE_LAUNCH, "cp_config": {"cp_type": "HELIX"}},
+            "cp_config.cp_type=ULYSSES",
+        ),
+    ],
+)
+def test_dwdp_ulysses_standalone_schema_rules_match_validator(
+    schemas: dict[str, dict], launch: dict[str, object], error: str | None
+) -> None:
+    """Both schemas mirror validate_dwdp_launch() for standalone Ulysses CP launches."""
+    from tensorrt_llm.llmapi.llm_args import CpConfig, DwdpConfig, TorchLlmArgs
+
+    base = TorchLlmArgs(model="/tmp/dummy_model", skip_tokenizer_init=True, cuda_graph_config=None)
+    updates = {
+        **launch,
+        "dwdp_config": DwdpConfig(**launch["dwdp_config"]),
+        "cp_config": CpConfig(**launch["cp_config"]),
+    }
+    candidate = base.model_copy(update=updates)
+    if error is None:
+        candidate.validate_dwdp_launch()
+    else:
+        with pytest.raises(ValueError, match=error):
+            candidate.validate_dwdp_launch()
 
     for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
         validator = Draft202012Validator(schemas[filename])
