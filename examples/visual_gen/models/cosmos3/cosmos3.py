@@ -409,7 +409,8 @@ def main():
         "--action_chunk_size",
         type=int,
         default=None,
-        help="Action tokens to generate. Defaults to the domain preset or model default.",
+        help="Action rows; the rollout is one frame longer. Defaults to the rows of "
+        "--action_json in forward_dynamics, else the domain preset or model default.",
     )
     parser.add_argument(
         "--action_json",

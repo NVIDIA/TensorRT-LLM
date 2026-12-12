@@ -81,6 +81,31 @@ def _warn_if_set_with_no_semantic(
         )
 
 
+def _reject_seconds_where_declared(
+    extra_params: Optional[Dict[str, Any]],
+    extra_param_specs: Optional[Dict[str, Any]],
+) -> None:
+    """Raise when ``seconds`` cannot give the length of a request.
+
+    Call it for a request that gave its length as ``seconds`` without
+    ``num_frames``. It raises when a parameter declared ``rejects_seconds`` is
+    set, by the request or by the pipeline's defaults: ``extra_params`` is the
+    merged mapping.
+    """
+    if not extra_params or not extra_param_specs:
+        return
+    triggered = sorted(
+        key
+        for key, spec in extra_param_specs.items()
+        if getattr(spec, "rejects_seconds", False) and extra_params.get(key) is not None
+    )
+    if triggered:
+        raise ValueError(
+            f"'seconds' cannot give the length of this request: {', '.join(triggered)} is "
+            "set, by the request or by the model's defaults. Pass 'num_frames' instead."
+        )
+
+
 def _merge_extra_params(
     params: VisualGenParams,
     request_extras: Optional[Dict[str, Any]],
@@ -592,6 +617,12 @@ def parse_visual_gen_params(
     _warn_if_set_with_no_semantic(request, getattr(generator, "model", None))
     _decode_inline_media(request.extra_params, generator.extra_param_specs)
     _merge_extra_params(params, request.extra_params, generator.extra_param_specs)
+    if (
+        isinstance(request, VideoGenerationRequest)
+        and request.num_frames is None
+        and request.seconds is not None
+    ):
+        _reject_seconds_where_declared(params.extra_params, generator.extra_param_specs)
 
     return params
 

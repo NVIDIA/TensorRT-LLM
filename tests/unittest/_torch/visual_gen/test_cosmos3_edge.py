@@ -867,6 +867,30 @@ class TestEdgePolicyReferenceInput:
 
 
 class TestEdgeDefaults:
+    UNSET_REQUEST_FIELDS = dict.fromkeys(
+        (
+            "image",
+            "height",
+            "width",
+            "num_frames",
+            "num_inference_steps",
+            "guidance_scale",
+            "max_sequence_length",
+            "frame_rate",
+            "use_system_prompt",
+            "video",
+            "flow_shift",
+            "domain_id",
+            "raw_action_dim",
+            "action_chunk_size",
+            "use_state",
+            "action_resolution",
+            "action_fps",
+            "transfer_config",
+        )
+    )
+    """The ``_resolve_request`` arguments a request left unset."""
+
     def test_generation_defaults_matrix(self):
         edge_video = COSMOS3_DEFAULTS[NEMOTRON_DENSE_RECIPE.name]["video"]
         assert edge_video is EDGE_VIDEO_DEFAULTS
@@ -977,28 +1001,11 @@ class TestEdgeDefaults:
         monkeypatch.setattr(pipeline_module, "action_reference_size", lambda **kwargs: (480, 640))
 
         request = pipeline._resolve_request(
-            image=None,
-            height=None,
-            width=None,
-            num_frames=None,
-            num_inference_steps=None,
-            guidance_scale=None,
-            max_sequence_length=None,
-            frame_rate=None,
-            use_system_prompt=None,
+            **self.UNSET_REQUEST_FIELDS,
             enable_audio=False,
             output_type="video",
-            video=None,
-            flow_shift=None,
             action_mode=ACTION_MODE_POLICY,
             domain_name="bridge_orig_lerobot",
-            domain_id=None,
-            raw_action_dim=None,
-            action_chunk_size=None,
-            use_state=None,
-            action_resolution=None,
-            action_fps=None,
-            transfer_config=None,
         )
 
         assert request.num_inference_steps == ACTION_GENERATION_DEFAULTS["num_inference_steps"]
@@ -1007,6 +1014,39 @@ class TestEdgeDefaults:
         assert request.domain_name == "bridge_orig_lerobot"
         assert request.action_chunk_size == 16
         assert request.frame_rate == 5.0
+
+    @pytest.mark.parametrize(
+        "length,expected",
+        [
+            # (num_frames, action_chunk_size, action_extra_frames)
+            ({}, (9, 8, 0)),  # the rows sent
+            ({"num_frames": 5}, (5, 4, 0)),
+            ({"num_frames": 7}, (7, 6, 2)),  # generated at 9 frames
+        ],
+    )
+    def test_action_length_and_size_come_from_the_request(self, monkeypatch, length, expected):
+        """The request's own length, its action rows and its reference's size reach the
+        resolver, whose answer the pipeline uses."""
+        pipeline = _bare_pipeline(QWEN3_RECIPE.name)
+        pipeline.action_gen = True
+        monkeypatch.setattr(pipeline, "_scheduler_for", lambda *args, **kwargs: object())
+        monkeypatch.setattr(pipeline_module, "action_reference_size", lambda **kwargs: (1080, 1920))
+        request = pipeline._resolve_request(
+            **{**self.UNSET_REQUEST_FIELDS, **length},
+            enable_audio=False,
+            output_type="video",
+            action_mode=ACTION_MODE_FORWARD_DYNAMICS,
+            domain_name="av",
+            action=[[0.0] * 9 for _ in range(8)],
+        )
+
+        assert (
+            request.num_frames,
+            request.action_chunk_size,
+            request.action_extra_frames,
+        ) == expected
+        assert (request.height, request.width) == (480, 832)
+        assert (request.action_content_height, request.action_content_width) == (468, 832)
 
     def test_guidance_interval_resolves_for_visual_and_audio_modes(self) -> None:
         pipeline = _bare_pipeline(QWEN3_RECIPE.name)
@@ -1060,6 +1100,125 @@ class TestEdgeDefaults:
         pipeline._run_warmup(height=480, width=832, num_frames=121, steps=2)
         assert captured["guidance_scale"] == 5.0
         assert captured["max_sequence_length"] == 4096
+
+
+class TestActionGeneratedLength:
+    """An action request of a length the video VAE does not produce is generated longer
+    and cut back: what each stage of the pipeline does with the extra frames."""
+
+    LATENT_CHANNELS = 2
+
+    def _pipeline(self) -> Cosmos3OmniMoTPipeline:
+        pipeline = _bare_pipeline(QWEN3_RECIPE.name)
+        pipeline.vae_scale_factor_temporal = 4
+        pipeline.vae_scale_factor_spatial = 16
+        pipeline.transformer = SimpleNamespace(latent_channel_size=self.LATENT_CHANNELS)
+        pipeline.pipeline_config = SimpleNamespace(torch_dtype=torch.float32)
+        return pipeline
+
+    def test_reference_clip_is_extended_with_its_last_frame(self):
+        pipeline = self._pipeline()
+        frames = torch.randint(
+            0, 256, (3, 4, 6, 3), dtype=torch.uint8, generator=torch.Generator().manual_seed(0)
+        )
+        clip = pipeline._condition_frames_to_video_tensor(frames)
+        extended = pipeline._condition_frames_to_video_tensor(frames, extra_frames=2)
+        assert extended.shape == (1, 3, 5, 4, 6)
+        assert torch.equal(extended[:, :, :3], clip)
+        assert torch.equal(extended[:, :, 3:], clip[:, :, -1:].expand(-1, -1, 2, -1, -1))
+
+    @pytest.mark.parametrize(
+        "mode, encoded_frames, conditioned_latents",
+        [
+            (ACTION_MODE_POLICY, 1, 1),
+            (ACTION_MODE_FORWARD_DYNAMICS, 1, 1),
+            (ACTION_MODE_INVERSE_DYNAMICS, 13, 4),
+        ],
+    )
+    def test_only_the_conditioning_frames_are_encoded(
+        self, mode, encoded_frames, conditioned_latents
+    ):
+        """Policy and forward dynamics condition on latent frame 0 alone, so their
+        first frame is encoded once however long the request is; inverse dynamics
+        encodes its whole clip."""
+        pipeline = self._pipeline()
+        seen = []
+
+        def encode(video):
+            seen.append(video.shape[2])
+            latent_frames = (video.shape[2] - 1) // 4 + 1
+            return torch.full((1, self.LATENT_CHANNELS, latent_frames, 2, 3), 7.0)
+
+        pipeline._encode_video_tensor = encode
+        latents, velocity_mask, condition = pipeline._prepare_latents_action_video(
+            torch.zeros(1, 3, encoded_frames, 32, 48),
+            mode,
+            13,
+            torch.Generator().manual_seed(0),
+            content_h=32,
+            content_w=48,
+        )
+
+        assert seen == [encoded_frames]
+        assert latents.shape == (1, self.LATENT_CHANNELS, 4, 2, 3)
+        assert condition.shape[2] == conditioned_latents
+        assert torch.all(latents[:, :, :conditioned_latents] == 7.0)
+        assert torch.all(latents[:, :, conditioned_latents:] != 7.0)
+        assert torch.all(velocity_mask[:, :, :conditioned_latents] == 0.0)
+        assert torch.all(velocity_mask[:, :, conditioned_latents:] == 1.0)
+        # The per-step re-anchoring leaves the generated frames alone.
+        anchored = velocity_mask * latents + (1.0 - velocity_mask) * condition
+        assert torch.equal(anchored, latents)
+
+    def test_a_clip_of_another_length_is_rejected(self):
+        pipeline = self._pipeline()
+        pipeline._encode_video_tensor = lambda video: torch.zeros(
+            1, self.LATENT_CHANNELS, (video.shape[2] - 1) // 4 + 1, 2, 3
+        )
+        with pytest.raises(ValueError, match="action video latent shape mismatch"):
+            pipeline._prepare_latents_action_video(
+                torch.zeros(1, 3, 9, 32, 48),
+                ACTION_MODE_INVERSE_DYNAMICS,
+                13,
+                torch.Generator().manual_seed(0),
+                content_h=32,
+                content_w=48,
+            )
+
+    def test_output_is_cut_back_to_the_request(self):
+        """Seven frames and six rows asked for, nine frames and eight rows (after one
+        state row) generated."""
+        pipeline = self._pipeline()
+        generated = torch.arange(9).view(1, 9, 1, 1, 1).expand(1, 9, 2, 2, 3)
+        pipeline.decode_latents = lambda latents, decode_fn: generated
+        request = SimpleNamespace(
+            action_extra_frames=2,
+            num_frames=7,
+            action_chunk_size=6,
+            do_action=True,
+            is_t2i=False,
+            frame_rate=10.0,
+        )
+        prepared = SimpleNamespace(image_latent=None, action_state_rows=1, raw_action_dim=2)
+        timer = SimpleNamespace(
+            mark_post_start=lambda: None, mark_end=lambda: None, fill=lambda output: output
+        )
+
+        output = pipeline._decode_request_output(
+            request,
+            prepared,
+            latents=torch.zeros(1),
+            audio_latents=None,
+            action_latents=torch.arange(9.0).view(1, 9, 1).expand(1, 9, 4),
+            do_audio=False,
+            use_guardrails=False,
+            pipeline_start=0.0,
+            timer=timer,
+        )
+
+        assert output.video[0, :, 0, 0, 0].tolist() == list(range(7))
+        assert output.action.shape == (1, 6, 2)
+        assert output.action[0, :, 0].tolist() == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
 
 
 class TestSamplingRecipeMatrix:

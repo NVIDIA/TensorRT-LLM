@@ -69,7 +69,7 @@ from tensorrt_llm.sampling_params import (EmbeddingBias, SamplingParams,
 from tensorrt_llm.scheduling_params import AgentHierarchy
 from tensorrt_llm.serve.serving_extensions import (structured_output_format_for,
                                                    validate_tools_for)
-from tensorrt_llm.visual_gen.params import MediaRole
+from tensorrt_llm.visual_gen.params import _MAX_NUM_FRAMES, MediaRole
 
 _LOGIT_BIAS_MIN = -100.0
 _LOGIT_BIAS_MAX = 100.0
@@ -2807,9 +2807,8 @@ class VideoGenerationRequest(OpenAIBaseModel):
     # Upper bounds keep request-boundary protection against requests
     # that can exhaust GPU memory or pin the server on unbounded work.
     # The numbers are generous (a minute of video at 120 fps) so common
-    # workloads pass; clients that need larger budgets can lift the cap
-    # at deployment time.
-    num_frames: Optional[int] = Field(default=None, gt=0, le=7200)
+    # workloads pass.
+    num_frames: Optional[int] = Field(default=None, gt=0, le=_MAX_NUM_FRAMES)
     seconds: Optional[float] = Field(default=None, gt=0, le=60.0)
     frame_rate: Optional[float] = Field(default=None,
                                         alias="fps",

@@ -110,6 +110,17 @@ def action_start_frame_offset(mode: str, action_length: int, video_length: int) 
     )
 
 
+def action_generated_frames(num_frames: int, temporal_compression_factor: int) -> int:
+    """Frames generated for an action request that returns ``num_frames`` frames.
+
+    The video VAE produces one frame plus a multiple of ``temporal_compression_factor``,
+    so a request of any other length is generated at the next such length and its output
+    is cut back to ``num_frames``.
+    """
+    latent_steps = -(-(num_frames - 1) // temporal_compression_factor)
+    return latent_steps * temporal_compression_factor + 1
+
+
 def build_action_condition_mask(
     mode: str,
     action_length: int,
@@ -151,6 +162,20 @@ def pad_action_to_dim(action: torch.Tensor, action_dim: int) -> torch.Tensor:
     return torch.cat([action, padding], dim=-1)
 
 
+def action_row_count(action: Any) -> int:
+    """Rows ``T`` of an action trajectory of shape ``[T, D]`` or ``[1, T, D]``."""
+    shape = tuple(action.shape) if isinstance(action, torch.Tensor) else np.shape(action)
+    if len(shape) == 3 and shape[0] == 1:
+        shape = shape[1:]
+    if len(shape) != 2:
+        raise ValueError(f"Cosmos3 action must have shape [T, D], got {tuple(shape)}.")
+    if shape[0] == 0:
+        raise ValueError(
+            f"Cosmos3 action trajectory must have at least one timestep, got shape {tuple(shape)}."
+        )
+    return int(shape[0])
+
+
 def load_action_tensor(action: Any = None) -> torch.Tensor:
     if action is None:
         raise ValueError(
@@ -160,16 +185,8 @@ def load_action_tensor(action: Any = None) -> torch.Tensor:
         tensor = action.detach().to(dtype=torch.float32)
     else:
         tensor = torch.as_tensor(np.asarray(action), dtype=torch.float32)
-    if tensor.ndim == 3 and tensor.shape[0] == 1:
-        tensor = tensor.squeeze(0)
-    if tensor.ndim != 2:
-        raise ValueError(f"Cosmos3 action must have shape [T, D], got {tuple(tensor.shape)}.")
-    if tensor.shape[0] == 0:
-        raise ValueError(
-            f"Cosmos3 action trajectory must have at least one timestep, got shape "
-            f"{tuple(tensor.shape)}."
-        )
-    return tensor
+    action_row_count(tensor)
+    return tensor.squeeze(0) if tensor.ndim == 3 else tensor
 
 
 def load_action_state(action: Any = None) -> torch.Tensor:
@@ -383,6 +400,7 @@ def prepare_action_latents(
     dtype: torch.dtype,
     action_input: Any = None,
     use_state: bool = False,
+    extra_rows: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
     """Prepare action latents and conditioning masks for a denoise request.
 
@@ -390,7 +408,9 @@ def prepare_action_latents(
         mode: Cosmos3 action mode. ``forward_dynamics`` conditions all action
             tokens on ``action_input``; ``policy`` and ``inverse_dynamics`` start
             from action noise and predict the raw action dimensions.
-        action_chunk_size: Number of future action tokens to generate.
+        action_chunk_size: Number of action rows the request returns. A
+            ``forward_dynamics`` trajectory is cut to this many rows, or
+            extended to it by repeating its last row.
         raw_action_dim: Number of semantic action dimensions before padding.
             Required for ``policy`` and ``inverse_dynamics``. For
             ``forward_dynamics``, omitted values are inferred from
@@ -404,25 +424,29 @@ def prepare_action_latents(
             state with shape ``[D]`` or ``[1, D]``.
         use_state: Whether policy mode prepends and conditions one current-state
             row. The row is internal context, not a predicted action.
+        extra_rows: Rows generated after the ``action_chunk_size`` the request
+            returns, for a request whose video is generated longer than it is
+            returned. A ``forward_dynamics`` trajectory repeats its last
+            returned row there.
 
     Returns:
         Tuple of ``(action_latents, action_velocity_mask, clean_action,
-        raw_action_dim)``. With ``use_state=True``, the tensors have
-        ``action_chunk_size + 1`` rows; otherwise they have
-        ``action_chunk_size`` rows.
+        raw_action_dim)``. The tensors have ``action_chunk_size + extra_rows``
+        rows, after one state row when ``use_state=True``.
     """
     if use_state and mode != ACTION_MODE_POLICY:
         raise ValueError("Cosmos3 use_state is supported only for policy action mode.")
 
     state_rows = 1 if use_state else 0
-    action_length = action_chunk_size + state_rows
+    generated_rows = action_chunk_size + extra_rows
+    action_length = generated_rows + state_rows
     if mode == ACTION_MODE_FORWARD_DYNAMICS:
         action = load_action_tensor(action_input)
-        if action.shape[0] < action_chunk_size:
-            pad = action[-1:].repeat(action_chunk_size - action.shape[0], 1)
-            action = torch.cat([action, pad], dim=0)
-        elif action.shape[0] > action_chunk_size:
+        if action.shape[0] > action_chunk_size:
             action = action[:action_chunk_size]
+        if action.shape[0] < generated_rows:
+            pad = action[-1:].repeat(generated_rows - action.shape[0], 1)
+            action = torch.cat([action, pad], dim=0)
         if raw_action_dim is None:
             raw_action_dim = int(action.shape[-1])
         elif int(raw_action_dim) != int(action.shape[-1]):

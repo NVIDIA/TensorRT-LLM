@@ -395,6 +395,15 @@ Action requests return both the rollout video and action trajectory in a tensor
 payload. Leave `format` as `auto` or request `safetensors` / `pt` explicitly;
 `mp4` and `avi` cannot carry the action tensor and are rejected.
 
+The length of an action request is given in frames: a request that sends
+`seconds` without `num_frames` is rejected. `num_frames` sets the length. Without
+it the length is one frame more than `extra_params.action_chunk_size`, else one
+more than the rows of the `action` trajectory in forward dynamics, else the
+default of the checkpoint or the embodiment. The `action_chunk_size` entry of
+[`VisualGen.extra_param_specs`](#model-specific-extra_params) states the full
+rule, including the action rows a given `num_frames` takes. Every length from 2
+frames up is returned as requested; a request longer than 7200 frames is rejected.
+
 Policy predicts an action trajectory and rollout from the first frame plus an
 instruction:
 
@@ -549,7 +558,7 @@ You can customize these by:
 ### Video Generation
 - `prompt`: Text description (required)
 - `size` / `width` / `height`: same convention as image
-- `seconds`: Duration in seconds (engine multiplies by `frame_rate` to derive `num_frames` when the latter is absent)
+- `seconds`: Duration in seconds (engine multiplies by `frame_rate` to derive `num_frames` when the latter is absent). Rejected without `num_frames` when the request sets an `extra_params` key whose spec has `rejects_seconds`, such as Cosmos3 `action_mode`
 - `frame_rate` (canonical) or `fps` (alias): frames per second
 - `num_frames`: when set, wins over the `seconds * frame_rate` derivation
 - `seed`, `num_inference_steps`, `guidance_scale`, `max_sequence_length`, `negative_prompt`: per-request denoise controls

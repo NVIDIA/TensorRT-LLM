@@ -147,7 +147,9 @@ tuned on; they give noticeably cleaner output than a one-line summary.
 `--negative_prompt` defaults to `cosmos3_negative_prompt.json` in this directory.
 The bundled Action prompts contain the caption metadata for their documented
 domain and 16:9 reference. Update the nested timing and canvas fields along with
-the action text when using a different domain or reference aspect ratio.
+the action text when using a different domain, reference aspect ratio or request
+length: `action_forward_dynamics.json` describes the 6 s of a 60-row `av`
+trajectory.
 
 ## Usage
 
@@ -276,7 +278,9 @@ python cosmos3.py --model nvidia/Cosmos3-Edge-Policy-DROID \
 
 # Action — forward dynamics (first frame + action trajectory -> rollout video)
 # action_trajectory.json is a [T, D] list of lists; D is the embodiment's action
-# width (9 for av) and a mismatch is rejected.
+# width (9 for av) and a mismatch is rejected. The rollout is T + 1 frames long
+# unless --action_chunk_size says otherwise; the bundled prompt's timing fields
+# describe T = 60.
 python cosmos3.py --model nvidia/Cosmos3-Nano \
     --prompt_file prompts/action_forward_dynamics.json \
     --visual_gen_args ../../configs/cosmos3-nano-1gpu.yaml \

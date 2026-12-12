@@ -465,13 +465,30 @@ class TestInferModeResolution:
         assert got["width"] == QWEN3_IMAGE_DEFAULTS["width"]
 
     def test_action_keeps_every_mode_field_unset(self):
-        """Action resolves its own canvas, steps, guidance and frame rate from
-        the embodiment preset. Filling them from the video table here would run
-        every action request at 720p, 35 steps and guidance 6 (CFG on)."""
+        """Action resolves its own canvas, length, steps, guidance and frame rate
+        from the embodiment preset. Filling them from the video table here would run
+        every action request at 720p, video length, 35 steps and guidance 6 (CFG on)."""
         req = _fake_request("video", extra_params={"action_mode": "policy"})
+        assert req.params.num_frames == QWEN3_VIDEO_DEFAULTS["num_frames"]
         got = self._captured_forward_kwargs(_bare_pipeline(), req)
-        for field in ("height", "width", "num_inference_steps", "guidance_scale", "frame_rate"):
+        for field in (
+            "height",
+            "width",
+            "num_frames",
+            "num_inference_steps",
+            "guidance_scale",
+            "frame_rate",
+        ):
             assert got[field] is None, field
+
+    def test_action_keeps_an_explicit_length(self):
+        req = _fake_request(
+            "video",
+            num_frames=QWEN3_VIDEO_DEFAULTS["num_frames"],
+            extra_params={"action_mode": "policy"},
+        )
+        got = self._captured_forward_kwargs(_bare_pipeline(), req)
+        assert got["num_frames"] == QWEN3_VIDEO_DEFAULTS["num_frames"]
 
     def test_deprecated_view_point_warns_and_is_not_forwarded(self):
         req = _fake_request(
@@ -487,11 +504,12 @@ class TestInferModeResolution:
         assert "deprecated and ignored" in warning.call_args.args[0]
         assert "view_point" not in got
 
-    def test_video_keeps_its_materialised_frame_rate(self):
-        """Only action drops it: the serve layer derives num_frames from
-        seconds x frame_rate, so the video default has to stay materialised."""
+    def test_video_keeps_its_materialised_frame_rate_and_length(self):
+        """Only action drops them: the serve layer derives num_frames from
+        seconds x frame_rate, so the video defaults have to stay materialised."""
         got = self._captured_forward_kwargs(_bare_pipeline(), _fake_request("video"))
         assert got["frame_rate"] == QWEN3_VIDEO_DEFAULTS["frame_rate"]
+        assert got["num_frames"] == QWEN3_VIDEO_DEFAULTS["num_frames"]
 
     def test_action_keeps_an_explicit_frame_rate(self):
         """Dropping the materialised default is what lets the embodiment preset
@@ -640,6 +658,22 @@ class TestDefaultMarksThroughRealPath:
 
         for field in self.MODE_FIELDS:
             assert captured[field] == QWEN3_IMAGE_DEFAULTS[field]
+
+    def test_full_chain_action_drops_the_merged_length(self):
+        """default_params -> action mode -> merge -> infer: the video table's
+        ``num_frames`` is filled in but never set by the caller, so it is not
+        forwarded as the action request's length."""
+        pipeline = _bare_pipeline()
+        params = self._visual_gen(pipeline).default_params
+        params.extra_params["action_mode"] = "policy"
+        req = self._merge(pipeline, params)
+        assert req.params.num_frames == QWEN3_VIDEO_DEFAULTS["num_frames"]
+
+        captured = {}
+        pipeline.forward = lambda **kwargs: captured.update(kwargs)
+        pipeline.infer(req)
+
+        assert captured["num_frames"] is None
 
 
 class TestPipelineSchedulerLoading:
