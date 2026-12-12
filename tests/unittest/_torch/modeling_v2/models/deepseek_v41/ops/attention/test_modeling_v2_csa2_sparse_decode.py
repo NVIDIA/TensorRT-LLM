@@ -583,6 +583,23 @@ def test_staged_context_cells(cell, certifying):  # noqa: F811
 
 
 @STAGED
+def test_staged_context_keeps_the_native_backend_under_a_provider_override(monkeypatch):
+    """`TRTLLM_CSA2_COMPUTE_BACKEND=prims_ts` does not reach the operator's stock backend, which it
+    builds, from an empty cache, as the native FP8 provider: the cell still matches its reference."""
+    import importlib
+
+    staged = importlib.import_module(
+        "tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_staged_context"
+    )
+    monkeypatch.setenv("TRTLLM_CSA2_COMPUTE_BACKEND", "prims_ts")
+    monkeypatch.setattr(staged, "_BACKENDS", {})
+    _, args = _staged_case(csa2_staged_context.CELLS[0].spec)
+    assert _rel(csa2_staged_context(*args), csa2_staged_context.reference(*args)) < 6e-2
+    (attn,) = staged._BACKENDS.values()
+    assert attn.compute_backend == "trtllm" and attn.native_fp8
+
+
+@STAGED
 def test_main_rows_walk_the_page_table():
     c, args = _staged_case(dict(heads=8, lengths=(37, 90), topk=512, hist=(300, 1500)))
     logical = args[5]

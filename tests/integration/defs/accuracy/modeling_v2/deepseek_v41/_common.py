@@ -152,7 +152,7 @@ class _AttentionDpGenerationGate(_DeepseekV41Gate):
             max_num_tokens=8192,
             max_seq_len=10240,
             kv_cache_config=KvCacheConfig(
-                dtype="fp8",
+                dtype="fp8_ds_mla",
                 tokens_per_block=128,
                 enable_block_reuse=False,
                 free_gpu_memory_fraction=0.6,
@@ -187,7 +187,7 @@ class _AttentionDpGenerationGate(_DeepseekV41Gate):
             max_num_tokens=8192,
             max_seq_len=8192,
             kv_cache_config=KvCacheConfig(
-                dtype="fp8",
+                dtype="fp8_ds_mla",
                 tokens_per_block=128,
                 enable_block_reuse=False,
                 free_gpu_memory_fraction=0.6,

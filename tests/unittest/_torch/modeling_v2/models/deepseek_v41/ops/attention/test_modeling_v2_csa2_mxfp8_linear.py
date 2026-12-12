@@ -112,6 +112,26 @@ def test_cells(cell, certifying):  # noqa: F811
         assert _rel(g, r) < gate, _rel(g, r)
 
 
+@SM103
+@torch.inference_mode()
+def test_capture_launches_the_dense_gemm_its_warmup_compiled():
+    """A decode-graph capture of the 64-head q_b (N 32768, K 1280) at 128 rows launches the dense CuTe GEMM that its
+    eager warm-up step of the same rows compiled, as the engine's decode-graph warm-up and capture do."""
+    gen = torch.Generator(device=DEV).manual_seed(5)
+    m, n, k = 128, 32768, 1280
+    w, scale, sw = _weights(n, k, gen)
+    x = torch.randn(m, k, generator=gen, device=DEV).bfloat16()
+    args = (x, w, scale, sw, torch.ones(1, device=DEV), 0, None, None)
+    with flashinfer_mxfp8_decode_graph_capture():
+        eager = csa2_mxfp8_linear(*args)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = csa2_mxfp8_linear(*args)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(captured, eager)
+
+
 @pytest.mark.parametrize("m", [2, 14])
 @pytest.mark.parametrize(
     "form",

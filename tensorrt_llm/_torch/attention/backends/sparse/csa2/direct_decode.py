@@ -3,9 +3,9 @@
 """Direct sparse decode attention over CSA2's persistent caches for small generation batches.
 
 One CuTe DSL launch computes the sparse attention of every query row straight from the packed
-caches: the selected SWA rows (E4M3 with power-of-two scales per 32 channels) and main rows
-(E2M1 with E4M3 scales per 16 channels) are decoded into BF16 in shared memory -- exactly, both
-formats are subsets of BF16 -- and attended by the BF16 query. Neither an FP8 staging pool nor
+caches: the selected SWA rows (E4M3 with power-of-two scales per 32 channels, or unit-scale E4M3)
+and main rows (E2M1 with E4M3 scales per 16 channels) are decoded into BF16 in shared memory --
+exactly, every format is a subset of BF16 -- and attended by the BF16 query. Neither an FP8 staging pool nor
 a per-forward staging scale is involved.
 
 Work split: one cluster of up to 8 CTAs per query row. CTA ``c`` owns an equal share of the
@@ -51,14 +51,30 @@ from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._utils import is_blackwell_datacenter
 from tensorrt_llm.math_utils import ceil_div, pad_up
 
+from .params import q_fp8_scale_exponent, swa_fp8_scale_exponent
+
 #: Largest query-row count per rank the direct decode serves (a cluster of up to 8 CTAs per row).
 MAX_ROWS = 16
 HEAD_DIM = 512
 SWA_ROW_BYTES = 528
+SWA_FP8_ROW_BYTES = 512
 MAIN_ROW_BYTES = 288
 _THREADS = 256
 _KEY_ROW = 2 * HEAD_DIM + 16  # bytes per BF16 key row in shared memory (16 B bank shift)
+_KEY_ROW_FP8 = HEAD_DIM + 16  # bytes per E4M3 key row in shared memory (16 B bank shift)
 LOG2E = 1.4426950408889634
+
+
+def _pow2_f16_pair(exponent: int) -> int:
+    """Both halves of a 32-bit word set to ``2**exponent`` as normal FP16."""
+    half = (exponent + 15) << 10
+    return half | (half << 16)
+
+
+def _pow2_bf16_pair(exponent: int) -> int:
+    """Both halves of a 32-bit word set to ``2**exponent`` as normal BF16."""
+    half = (exponent + 127) << 7
+    return half | (half << 16)
 
 
 def direct_decode_device_supported(device: torch.device) -> bool:
@@ -103,6 +119,7 @@ def smem_layout(
     cluster: int,
     send_heads: int = 0,
     bulk: bool = False,
+    fp8: bool = False,
 ) -> dict:
     """Byte offsets of one CTA's shared memory. ``recv`` holds every source CTA's partial output
     for this CTA's channels (``cluster`` blocks of ``block`` bytes: FP32 [heads, 512 / cluster]
@@ -114,11 +131,24 @@ def smem_layout(
     source sends; the source lays its blocks out in ``out`` and copies each to its owner's
     ``recv``, completing on the owner's barrier at ``mbar``."""
     keys = main_keys + swa_keys
+    key_row = _KEY_ROW_FP8 if fp8 else _KEY_ROW
+    early_main_rows = pad_up(main_keys, 32) if (fp8 and main_keys > 0) else main_keys
+    k_rows = (
+        max(
+            pad_up(keys, 32),
+            early_main_rows,
+            main_keys + pad_up(swa_keys, 32) if swa_keys > 0 else 0,
+        )
+        if fp8
+        else keys
+    )
     part = max(main_keys, swa_keys, 16)
-    prow = 2 * part + 16
-    sp = keys * _KEY_ROW
+    part_p = pad_up(max(part, 32), 32) if fp8 else part
+    prow = (part_p + 16) if fp8 else (2 * part + 16)
+    sp = k_rows * key_row
     q = sp + (8 // (heads // 16)) * heads * part * 4
-    p = q + heads * _KEY_ROW
+    q8 = q + heads * _KEY_ROW
+    p = q8 + (heads * _KEY_ROW_FP8 if fp8 else 0)
     work = pad_up(p + heads * prow, 16)
     sent = (send_heads or heads) if bulk else heads
     ml_off = sent * (HEAD_DIM // cluster) * 4
@@ -126,7 +156,7 @@ def smem_layout(
     recv_bytes = cluster * block
     extras = keys * 12 + heads * 20 + 6 * 128 + 64 * 4
     if bulk and work + 2 * recv_bytes + 16 + extras > _SMEM_LIMIT:
-        return smem_layout(heads, main_keys, swa_keys, cluster)
+        return smem_layout(heads, main_keys, swa_keys, cluster, fp8=fp8)
     dedicated = work + recv_bytes + extras <= _SMEM_LIMIT
     recv = work if dedicated else 0
     out = mbar = 0
@@ -137,8 +167,12 @@ def smem_layout(
     else:
         total_bytes = recv + recv_bytes if dedicated else pad_up(max(work, recv_bytes), 16)
     return {
+        "k_rows": k_rows,
+        "early_main_rows": early_main_rows,
+        "key_row": key_row,
         "sp": sp,
         "q": q,
+        "q8": q8,
         "p": p,
         "prow": prow,
         "block": block,
@@ -153,11 +187,14 @@ def smem_layout(
     }
 
 
-def _keys_as_m_smem_layout(keys: int) -> dict:
+def _keys_as_m_smem_layout(keys: int, fp8: bool = False) -> dict:
     """Byte offsets of the keys-as-M attention's shared memory."""
-    prow = 2 * keys + 16
-    q = keys * _KEY_ROW
-    p = q + 8 * _KEY_ROW
+    key_row = _KEY_ROW_FP8 if fp8 else _KEY_ROW
+    k_rows = pad_up(keys, 32) if fp8 else keys
+    prow = (k_rows + 16) if fp8 else (2 * keys + 16)
+    q = k_rows * key_row
+    q8 = q + 8 * _KEY_ROW
+    p = q8 + (8 * _KEY_ROW_FP8 if fp8 else 0)
     red = pad_up(p + 8 * prow, 16)
     fac = red + 2 * 8 * 8 * 4
     recv = pad_up(fac + 8 * 9 * 4, 128)
@@ -168,8 +205,11 @@ def _keys_as_m_smem_layout(keys: int) -> dict:
     total_bytes = mbar + 24
     extras = keys * 12 + 16 * 20 + 6 * 128 + 64 * 4
     return {
+        "k_rows": k_rows,
+        "key_row": key_row,
         "sp": 0,
         "q": q,
+        "q8": q8,
         "p": p,
         "prow": prow,
         "red": red,
@@ -202,8 +242,10 @@ def _uses_keys_as_m(q_heads: int, swa_width: int, main_width: int, device_index:
     )
 
 
-def main_rows_bytes(q_heads: int, swa_width: int, main_width: int, device: torch.device) -> int:
-    """Bytes per query row of the BF16 main-row image ``direct_sparse_decode`` stores
+def main_rows_bytes(
+    q_heads: int, swa_width: int, main_width: int, device: torch.device, *, saturate: bool = False
+) -> int:
+    """Bytes per query row of the decoded main-row image ``direct_sparse_decode`` stores
     (``rows_out``) or loads (``rows_in``) for this geometry; 0 when the launch has none (only
     SM100/SM103 keys-as-M launches have one)."""
     if not (
@@ -213,7 +255,11 @@ def main_rows_bytes(q_heads: int, swa_width: int, main_width: int, device: torch
     ):
         return 0
     cluster = plan_split(swa_width, main_width)
-    return cluster * cta_keys(swa_width, main_width, cluster)[0] * _KEY_ROW
+    return (
+        cluster
+        * cta_keys(swa_width, main_width, cluster)[0]
+        * (_KEY_ROW_FP8 if saturate else _KEY_ROW)
+    )
 
 
 # 58% (132 KB) shared-memory carveout: the keys-as-M CTA starts beside the projection GEMMs' CTAs.
@@ -432,6 +478,18 @@ def _kernel_type():
         )
 
     @dsl_user_op
+    def ld_shared_v4(addr: Int32, *, loc=None, ip=None):
+        out = asm(
+            llvm.StructType.get_literal([T.i32()] * 4),
+            [Int32(addr).ir_value(loc=loc, ip=ip)],
+            "ld.shared.v4.b32 {$0, $1, $2, $3}, [$4];",
+            "=r,=r,=r,=r,r,~{memory}",
+            loc=loc,
+            ip=ip,
+        )
+        return words(out, 4, loc, ip)
+
+    @dsl_user_op
     def st_shared_v4(
         addr: Int32, w0: Int32, w1: Int32, w2: Int32, w3: Int32, *, loc=None, ip=None
     ) -> None:
@@ -496,6 +554,17 @@ def _kernel_type():
         )
 
     @dsl_user_op
+    def st_shared_b8(addr: Int32, w: Int32, *, loc=None, ip=None) -> None:
+        asm(
+            None,
+            [Int32(addr).ir_value(loc=loc, ip=ip), Int32(w).ir_value(loc=loc, ip=ip)],
+            "st.shared.u8 [$0], $1;",
+            "r,r,~{memory}",
+            loc=loc,
+            ip=ip,
+        )
+
+    @dsl_user_op
     def mapa(addr: Int32, rank: Int32, *, loc=None, ip=None) -> Int32:
         return Int32(
             asm(
@@ -527,12 +596,39 @@ def _kernel_type():
         return words(out, 4, loc, ip)
 
     @dsl_user_op
+    def ldmatrix_m16n16_x2_trans_b8(addr: Int32, *, loc=None, ip=None):
+        out = asm(
+            llvm.StructType.get_literal([T.i32()] * 4),
+            [Int32(addr).ir_value(loc=loc, ip=ip)],
+            "ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8 {$0, $1, $2, $3}, [$4];",
+            "=r,=r,=r,=r,r,~{memory}",
+            loc=loc,
+            ip=ip,
+        )
+        return words(out, 4, loc, ip)
+
+    @dsl_user_op
     def mma_bf16(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3, *, loc=None, ip=None):
         out = asm(
             llvm.StructType.get_literal([T.f32()] * 4),
             [Int32(v).ir_value(loc=loc, ip=ip) for v in (a0, a1, a2, a3, b0, b1)]
             + [Float32(v).ir_value(loc=loc, ip=ip) for v in (c0, c1, c2, c3)],
             "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, {$10, $11, $12, $13};",
+            "=f,=f,=f,=f,r,r,r,r,r,r,f,f,f,f",
+            side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+        return floats(out, 4, loc, ip)
+
+    @dsl_user_op
+    def mma_e4m3(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3, *, loc=None, ip=None):
+        out = asm(
+            llvm.StructType.get_literal([T.f32()] * 4),
+            [Int32(v).ir_value(loc=loc, ip=ip) for v in (a0, a1, a2, a3, b0, b1)]
+            + [Float32(v).ir_value(loc=loc, ip=ip) for v in (c0, c1, c2, c3)],
+            "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
             "{$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, {$10, $11, $12, $13};",
             "=f,=f,=f,=f,r,r,r,r,r,r,f,f,f,f",
             side_effects=False,
@@ -567,6 +663,41 @@ def _kernel_type():
                 "{\n\t.reg .b16 b, lo, hi;\n\t.reg .b32 h;\n\tcvt.u16.u32 b, $1;\n\t"
                 "cvt.rn.f16x2.e4m3x2 h, b;\n\tmov.b32 {lo, hi}, h;\n\tcvt.f32.f16 $0, lo;\n\t}",
                 "=f,r",
+                side_effects=False,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def e4m3_scale_f16x2(
+        byte: Int32, inv_scale_f16x2: int, scaled: bool, *, loc=None, ip=None
+    ) -> Int32:
+        """E4M3 byte broadcast to FP16x2, optionally scaled by ``2**-e`` (exact for ``e >= -4``)."""
+        if scaled:
+            return Int32(
+                asm(
+                    T.i32(),
+                    [
+                        Int32(byte).ir_value(loc=loc, ip=ip),
+                        Int32(inv_scale_f16x2).ir_value(loc=loc, ip=ip),
+                    ],
+                    "{\n\t.reg .b16 b;\n\t.reg .b32 h;\n\tcvt.u16.u32 b, $1;\n\t"
+                    "cvt.rn.f16x2.e4m3x2 h, b;\n\tprmt.b32 h, h, h, 0x1010;\n\t"
+                    "mul.rn.f16x2 $0, h, $2;\n\t}",
+                    "=r,r,r",
+                    side_effects=False,
+                    loc=loc,
+                    ip=ip,
+                )
+            )
+        return Int32(
+            asm(
+                T.i32(),
+                [Int32(byte).ir_value(loc=loc, ip=ip)],
+                "{\n\t.reg .b16 b;\n\t.reg .b32 h;\n\tcvt.u16.u32 b, $1;\n\t"
+                "cvt.rn.f16x2.e4m3x2 h, b;\n\tprmt.b32 $0, h, h, 0x1010;\n\t}",
+                "=r,r",
                 side_effects=False,
                 loc=loc,
                 ip=ip,
@@ -618,6 +749,191 @@ def _kernel_type():
             ip=ip,
         )
         return words(out, 4, loc, ip)
+
+    @dsl_user_op
+    def e4m3_byte(x: Float32, *, loc=None, ip=None) -> Int32:
+        """FP32 -> RN/satfinite E4M3 byte in the low 8 bits of a 32-bit word."""
+        return Int32(
+            asm(
+                T.i32(),
+                [Float32(x).ir_value(loc=loc, ip=ip)],
+                "{\n\t.reg .b16 q;\n\t.reg .f32 z;\n\tmov.f32 z, 0f00000000;\n\t"
+                "cvt.rn.satfinite.e4m3x2.f32 q, z, $1;\n\tcvt.u32.u16 $0, q;\n\t}",
+                "=r,f",
+                side_effects=False,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def bf16x2_to_e4m3x2(
+        w: Int32, inv_scale_bf16x2: int, scaled: bool, *, loc=None, ip=None
+    ) -> Int32:
+        """Two BF16 halves -> two RN/satfinite E4M3 bytes in the low 16 bits."""
+        if scaled:
+            return Int32(
+                asm(
+                    T.i32(),
+                    [
+                        Int32(w).ir_value(loc=loc, ip=ip),
+                        Int32(inv_scale_bf16x2).ir_value(loc=loc, ip=ip),
+                    ],
+                    "{\n\t.reg .b32 t;\n\t.reg .b16 q;\n\tmul.rn.bf16x2 t, $1, $2;\n\t"
+                    "cvt.rn.satfinite.e4m3x2.bf16x2 q, t;\n\tcvt.u32.u16 $0, q;\n\t}",
+                    "=r,r,r",
+                    side_effects=False,
+                    loc=loc,
+                    ip=ip,
+                )
+            )
+        return Int32(
+            asm(
+                T.i32(),
+                [Int32(w).ir_value(loc=loc, ip=ip)],
+                "{\n\t.reg .b16 q;\n\tcvt.rn.satfinite.e4m3x2.bf16x2 q, $1;\n\t"
+                "cvt.u32.u16 $0, q;\n\t}",
+                "=r,r",
+                side_effects=False,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def bf16x4_to_e4m3x4(
+        w0: Int32, w1: Int32, inv_scale_bf16x2: int, scaled: bool, *, loc=None, ip=None
+    ) -> Int32:
+        """Two BF16 pairs (4 channels) -> four RN/satfinite E4M3 bytes in one 32-bit word."""
+        if scaled:
+            return Int32(
+                asm(
+                    T.i32(),
+                    [
+                        Int32(w0).ir_value(loc=loc, ip=ip),
+                        Int32(w1).ir_value(loc=loc, ip=ip),
+                        Int32(inv_scale_bf16x2).ir_value(loc=loc, ip=ip),
+                    ],
+                    "{\n\t.reg .b32 t0, t1;\n\t.reg .b16 lo, hi;\n\t"
+                    "mul.rn.bf16x2 t0, $1, $3;\n\tmul.rn.bf16x2 t1, $2, $3;\n\t"
+                    "cvt.rn.satfinite.e4m3x2.bf16x2 lo, t0;\n\t"
+                    "cvt.rn.satfinite.e4m3x2.bf16x2 hi, t1;\n\tmov.b32 $0, {lo, hi};\n\t}",
+                    "=r,r,r,r",
+                    side_effects=False,
+                    loc=loc,
+                    ip=ip,
+                )
+            )
+        return Int32(
+            asm(
+                T.i32(),
+                [Int32(w0).ir_value(loc=loc, ip=ip), Int32(w1).ir_value(loc=loc, ip=ip)],
+                "{\n\t.reg .b16 lo, hi;\n\t"
+                "cvt.rn.satfinite.e4m3x2.bf16x2 lo, $1;\n\t"
+                "cvt.rn.satfinite.e4m3x2.bf16x2 hi, $2;\n\tmov.b32 $0, {lo, hi};\n\t}",
+                "=r,r,r",
+                side_effects=False,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def main_decode8_to_e4m3_f16(w: Int32, scale_f16x2: Int32, *, loc=None, ip=None):
+        """Eight E2M1 channels times ``scale_f16x2`` -> two 32-bit words of 8 E4M3 bytes.
+        Exact for ``swa_scale_exponent >= -4``, where every intermediate fits in normal FP16."""
+        out = asm(
+            llvm.StructType.get_literal([T.i32()] * 2),
+            [Int32(w).ir_value(loc=loc, ip=ip), Int32(scale_f16x2).ir_value(loc=loc, ip=ip)],
+            "{\n\t.reg .b8 b0, b1, b2, b3;\n\t.reg .b16 q0, q1, q2, q3;\n\t"
+            ".reg .b32 h0, h1, h2, h3;\n\t"
+            "mov.b32 {b0, b1, b2, b3}, $2;\n\t"
+            "cvt.rn.f16x2.e2m1x2 h0, b0;\n\tcvt.rn.f16x2.e2m1x2 h1, b1;\n\t"
+            "cvt.rn.f16x2.e2m1x2 h2, b2;\n\tcvt.rn.f16x2.e2m1x2 h3, b3;\n\t"
+            "mul.rn.f16x2 h0, h0, $3;\n\tmul.rn.f16x2 h1, h1, $3;\n\t"
+            "mul.rn.f16x2 h2, h2, $3;\n\tmul.rn.f16x2 h3, h3, $3;\n\t"
+            "cvt.rn.satfinite.e4m3x2.f16x2 q0, h0;\n\tcvt.rn.satfinite.e4m3x2.f16x2 q1, h1;\n\t"
+            "cvt.rn.satfinite.e4m3x2.f16x2 q2, h2;\n\tcvt.rn.satfinite.e4m3x2.f16x2 q3, h3;\n\t"
+            "mov.b32 $0, {q0, q1};\n\tmov.b32 $1, {q2, q3};\n\t}",
+            "=r,=r,r,r",
+            side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+        return words(out, 2, loc, ip)
+
+    @dsl_user_op
+    def main_decode8_to_e4m3_f32(w: Int32, scale: Float32, fmul2: bool, *, loc=None, ip=None):
+        """FP32-scaled E2M1 -> E4M3 decode for ``swa_scale_exponent < -4``."""
+        mul_block = (
+            "mov.b64 s2, {$3, $3};\n\t"
+            "mov.b64 p0, {f0, f1};\n\tmul.rn.f32x2 p0, p0, s2;\n\tmov.b64 {f0, f1}, p0;\n\t"
+            "mov.b64 p1, {f2, f3};\n\tmul.rn.f32x2 p1, p1, s2;\n\tmov.b64 {f2, f3}, p1;\n\t"
+            "mov.b64 p2, {f4, f5};\n\tmul.rn.f32x2 p2, p2, s2;\n\tmov.b64 {f4, f5}, p2;\n\t"
+            "mov.b64 p3, {f6, f7};\n\tmul.rn.f32x2 p3, p3, s2;\n\tmov.b64 {f6, f7}, p3;\n\t"
+            if fmul2
+            else "mul.rn.f32 f0, f0, $3;\n\tmul.rn.f32 f1, f1, $3;\n\t"
+            "mul.rn.f32 f2, f2, $3;\n\tmul.rn.f32 f3, f3, $3;\n\t"
+            "mul.rn.f32 f4, f4, $3;\n\tmul.rn.f32 f5, f5, $3;\n\t"
+            "mul.rn.f32 f6, f6, $3;\n\tmul.rn.f32 f7, f7, $3;\n\t"
+        )
+        decls = ".reg .b64 s2, p0, p1, p2, p3;\n\t" if fmul2 else ""
+        out = asm(
+            llvm.StructType.get_literal([T.i32()] * 2),
+            [Int32(w).ir_value(loc=loc, ip=ip), Float32(scale).ir_value(loc=loc, ip=ip)],
+            "{\n\t.reg .b8 b0, b1, b2, b3;\n\t"
+            ".reg .b16 q0, q1, q2, q3, x0, x1, x2, x3, x4, x5, x6, x7;\n\t"
+            ".reg .b32 h0, h1, h2, h3;\n\t.reg .f32 f0, f1, f2, f3, f4, f5, f6, f7;\n\t"
+            + decls
+            + "mov.b32 {b0, b1, b2, b3}, $2;\n\t"
+            "cvt.rn.f16x2.e2m1x2 h0, b0;\n\tcvt.rn.f16x2.e2m1x2 h1, b1;\n\t"
+            "cvt.rn.f16x2.e2m1x2 h2, b2;\n\tcvt.rn.f16x2.e2m1x2 h3, b3;\n\t"
+            "mov.b32 {x0, x1}, h0;\n\tmov.b32 {x2, x3}, h1;\n\t"
+            "mov.b32 {x4, x5}, h2;\n\tmov.b32 {x6, x7}, h3;\n\t"
+            "cvt.f32.f16 f0, x0;\n\tcvt.f32.f16 f1, x1;\n\tcvt.f32.f16 f2, x2;\n\tcvt.f32.f16 f3, x3;\n\t"
+            "cvt.f32.f16 f4, x4;\n\tcvt.f32.f16 f5, x5;\n\tcvt.f32.f16 f6, x6;\n\tcvt.f32.f16 f7, x7;\n\t"
+            + mul_block
+            + "cvt.rn.satfinite.e4m3x2.f32 q0, f1, f0;\n\tcvt.rn.satfinite.e4m3x2.f32 q1, f3, f2;\n\t"
+            "cvt.rn.satfinite.e4m3x2.f32 q2, f5, f4;\n\tcvt.rn.satfinite.e4m3x2.f32 q3, f7, f6;\n\t"
+            "mov.b32 $0, {q0, q1};\n\tmov.b32 $1, {q2, q3};\n\t}",
+            "=r,=r,r,f",
+            side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+        return words(out, 2, loc, ip)
+
+    @dsl_user_op
+    def swa_decode4_to_e4m3(w: Int32, scale: Float32, fmul2: bool, *, loc=None, ip=None) -> Int32:
+        """Four scaled-SWA E4M3 channels times ``scale`` -> four unit-scale E4M3 bytes."""
+        mul_block = (
+            "mov.b64 s2, {$2, $2};\n\t"
+            "mov.b64 p0, {f0, f1};\n\tmul.rn.f32x2 p0, p0, s2;\n\tmov.b64 {f0, f1}, p0;\n\t"
+            "mov.b64 p1, {f2, f3};\n\tmul.rn.f32x2 p1, p1, s2;\n\tmov.b64 {f2, f3}, p1;\n\t"
+            if fmul2
+            else "mul.rn.f32 f0, f0, $2;\n\tmul.rn.f32 f1, f1, $2;\n\t"
+            "mul.rn.f32 f2, f2, $2;\n\tmul.rn.f32 f3, f3, $2;\n\t"
+        )
+        decls = ".reg .b64 s2, p0, p1;\n\t" if fmul2 else ""
+        return Int32(
+            asm(
+                T.i32(),
+                [Int32(w).ir_value(loc=loc, ip=ip), Float32(scale).ir_value(loc=loc, ip=ip)],
+                "{\n\t.reg .b16 lo, hi, q0, q1, x0, x1, x2, x3;\n\t"
+                ".reg .b32 h0, h1;\n\t.reg .f32 f0, f1, f2, f3;\n\t"
+                + decls
+                + "mov.b32 {lo, hi}, $1;\n\tcvt.rn.f16x2.e4m3x2 h0, lo;\n\tcvt.rn.f16x2.e4m3x2 h1, hi;\n\t"
+                "mov.b32 {x0, x1}, h0;\n\tmov.b32 {x2, x3}, h1;\n\t"
+                "cvt.f32.f16 f0, x0;\n\tcvt.f32.f16 f1, x1;\n\tcvt.f32.f16 f2, x2;\n\tcvt.f32.f16 f3, x3;\n\t"
+                + mul_block
+                + "cvt.rn.satfinite.e4m3x2.f32 q0, f1, f0;\n\tcvt.rn.satfinite.e4m3x2.f32 q1, f3, f2;\n\t"
+                "mov.b32 $0, {q0, q1};\n\t}",
+                "=r,r,f",
+                side_effects=False,
+                loc=loc,
+                ip=ip,
+            )
+        )
 
     @dsl_user_op
     def swa_decode4_x2(w: Int32, scale: Float32, *, loc=None, ip=None):
@@ -1091,6 +1407,10 @@ def _kernel_type():
             late_coefs: bool = False,
             rows_out: bool = False,
             rows_in: bool = False,
+            swa_scaled: bool = True,
+            swa_scale_exponent: int = 0,
+            saturate: bool = False,
+            q_scale_exponent: int = 0,
         ):
             self.q_heads = q_heads or heads
             self.heads = heads
@@ -1107,6 +1427,23 @@ def _kernel_type():
             # Widest load (bytes) every row's payload start is aligned to.
             self.swa_vec = swa_vec
             self.main_vec = main_vec
+            # SWA rows carry UE8M0 scales per 32 channels (528 B) or are E4M3(x / 2**e) (512 B).
+            self.swa_scaled = swa_scaled
+            self.swa_scale_exponent = 0 if swa_scaled else swa_scale_exponent
+            # ``saturate`` (PrimTS): attend directly in E4M3 via ``m16n8k32`` FP8 MMA. SWA_FP8
+            # rows copy straight into shared memory with zero decode; MAIN decodes directly to
+            # E4M3 at 2**e in the SWA rows' domain; scaled SWA records round at unit scale; and
+            # the RoPE'd query rounds to E4M3 at 2**q_scale_exponent. Softmax probabilities store
+            # as E4M3(256 * exp2(s - m)), compensated in the epilogue with 2**e / 256.
+            self.fp8_mma = saturate
+            self.main_f16_path = saturate and self.swa_scale_exponent >= -4
+            self.main_inv_scale = 2.0**-self.swa_scale_exponent
+            self.main_inv_scale_f16x2 = (
+                _pow2_f16_pair(-self.swa_scale_exponent) if self.main_f16_path else 0
+            )
+            self.q_scale_exponent = q_scale_exponent if saturate else 0
+            self.q_inv_scale_bf16x2 = _pow2_bf16_pair(-self.q_scale_exponent) if saturate else 0
+            self.out_scale = (2.0**self.swa_scale_exponent / 256.0) if saturate else 1.0
             self.inputs_ready = inputs_ready
             self.main_ready = main_ready and main_width > 0
             self.keys_as_m = keys_as_m
@@ -1126,7 +1463,7 @@ def _kernel_type():
             self.rows_out = rows_out and keys_as_m and not self.main_ready
             self.rows_in = rows_in and keys_as_m and self.main_ready
             if keys_as_m:
-                self.layout = _keys_as_m_smem_layout(self.keys)
+                self.layout = _keys_as_m_smem_layout(self.keys, fp8=saturate)
             else:
                 self.layout = smem_layout(
                     heads,
@@ -1135,6 +1472,7 @@ def _kernel_type():
                     cluster,
                     send_heads=min(self.q_heads, heads),
                     bulk=bulk_exchange,
+                    fp8=saturate,
                 )
             self.bulk = self.layout["bulk"]
             self.fmul2 = fmul2
@@ -1392,7 +1730,8 @@ def _kernel_type():
                             else:
                                 for wi in cutlass.range_constexpr(4):
                                     data[i, wi] = ld_global_b32(src + 4 * wi)
-                            scale_byte[i] = ld_global_u8(row_base + Int64(HEAD_DIM + lane // 2))
+                            if const_expr(self.swa_scaled):
+                                scale_byte[i] = ld_global_u8(row_base + Int64(HEAD_DIM + lane // 2))
                             kinds[i] = Int32(1)
                     if const_expr(want & 2):
                         if kind == 2:
@@ -1428,41 +1767,73 @@ def _kernel_type():
             per_warp: cutlass.Constexpr = ceil_div(count, 8)
             for i in cutlass.range_constexpr(per_warp):
                 r = first + warp + 8 * i
-                dst = k_addr + r * _KEY_ROW + 32 * lane
-                if const_expr(want & 1):
-                    if kinds[i] == 1:
-                        s = swa_scale(scale_byte[i])
-                        o0, o1 = self._swa4(data[i, 0], s)
-                        o2, o3 = self._swa4(data[i, 1], s)
-                        o4, o5 = self._swa4(data[i, 2], s)
-                        o6, o7 = self._swa4(data[i, 3], s)
-                        st_shared_v4(dst, o0, o1, o2, o3)
-                        st_shared_v4(dst + 16, o4, o5, o6, o7)
-                if const_expr(want & 2):
-                    if kinds[i] == 2:
-                        s = e4m3_scale(scale_byte[i])
-                        o0, o1, o2, o3 = self._main8(data[i, 0], s)
-                        o4, o5, o6, o7 = self._main8(data[i, 1], s)
-                        st_shared_v4(dst, o0, o1, o2, o3)
-                        st_shared_v4(dst + 16, o4, o5, o6, o7)
-                if const_expr(want & 4):
-                    if kinds[i] == 0:
-                        st_shared_v4(dst, Int32(0), Int32(0), Int32(0), Int32(0))
-                        st_shared_v4(dst + 16, Int32(0), Int32(0), Int32(0), Int32(0))
+                if const_expr(self.fp8_mma):
+                    dst = k_addr + r * _KEY_ROW_FP8 + 16 * lane
+                    if const_expr(want & 1):
+                        if kinds[i] == 1:
+                            if const_expr(self.swa_scaled):
+                                s = swa_scale(scale_byte[i])
+                                o0 = swa_decode4_to_e4m3(data[i, 0], s, self.fmul2)
+                                o1 = swa_decode4_to_e4m3(data[i, 1], s, self.fmul2)
+                                o2 = swa_decode4_to_e4m3(data[i, 2], s, self.fmul2)
+                                o3 = swa_decode4_to_e4m3(data[i, 3], s, self.fmul2)
+                                st_shared_v4(dst, o0, o1, o2, o3)
+                            else:
+                                st_shared_v4(dst, data[i, 0], data[i, 1], data[i, 2], data[i, 3])
+                    if const_expr(want & 2):
+                        if kinds[i] == 2:
+                            if const_expr(self.main_f16_path):
+                                s16 = e4m3_scale_f16x2(
+                                    scale_byte[i],
+                                    self.main_inv_scale_f16x2,
+                                    self.swa_scale_exponent != 0,
+                                )
+                                o0, o1 = main_decode8_to_e4m3_f16(data[i, 0], s16)
+                                o2, o3 = main_decode8_to_e4m3_f16(data[i, 1], s16)
+                            else:
+                                s = e4m3_scale(scale_byte[i]) * Float32(self.main_inv_scale)
+                                o0, o1 = main_decode8_to_e4m3_f32(data[i, 0], s, self.fmul2)
+                                o2, o3 = main_decode8_to_e4m3_f32(data[i, 1], s, self.fmul2)
+                            st_shared_v4(dst, o0, o1, o2, o3)
+                    if const_expr(want & 4):
+                        if kinds[i] == 0:
+                            st_shared_v4(dst, Int32(0), Int32(0), Int32(0), Int32(0))
+                else:
+                    dst = k_addr + r * _KEY_ROW + 32 * lane
+                    if const_expr(want & 1):
+                        if kinds[i] == 1:
+                            s = Float32(2.0**self.swa_scale_exponent)
+                            if const_expr(self.swa_scaled):
+                                s = swa_scale(scale_byte[i])
+                            o0, o1 = self._swa4(data[i, 0], s)
+                            o2, o3 = self._swa4(data[i, 1], s)
+                            o4, o5 = self._swa4(data[i, 2], s)
+                            o6, o7 = self._swa4(data[i, 3], s)
+                            st_shared_v4(dst, o0, o1, o2, o3)
+                            st_shared_v4(dst + 16, o4, o5, o6, o7)
+                    if const_expr(want & 2):
+                        if kinds[i] == 2:
+                            s = e4m3_scale(scale_byte[i])
+                            o0, o1, o2, o3 = self._main8(data[i, 0], s)
+                            o4, o5, o6, o7 = self._main8(data[i, 1], s)
+                            st_shared_v4(dst, o0, o1, o2, o3)
+                            st_shared_v4(dst + 16, o4, o5, o6, o7)
+                    if const_expr(want & 4):
+                        if kinds[i] == 0:
+                            st_shared_v4(dst, Int32(0), Int32(0), Int32(0), Int32(0))
+                            st_shared_v4(dst + 16, Int32(0), Int32(0), Int32(0), Int32(0))
 
         @cute.jit
         def _main8(self, w, s):
             if const_expr(self.fmul2):
                 return main_decode8_x2(w, s)
-            else:
-                return main_decode8(w, s)
+            return main_decode8(w, s)
 
         @cute.jit
         def _swa4(self, w, s):
             if const_expr(self.fmul2):
                 return swa_decode4_x2(w, s)
-            else:
-                return swa_decode4(w, s)
+            return swa_decode4(w, s)
 
         @cute.jit
         def _part(
@@ -1502,46 +1873,93 @@ def _kernel_type():
             acc = cute.make_rmem_tensor(cute.make_layout((n_tiles, 4), stride=(4, 1)), Float32)
             acc.fill(0.0)
             b_key = lane % 8 + 8 * (lane // 16)
-            b_col = 8 * ((lane // 8) % 2)
-            for kk in cutlass.range_constexpr(k_slice // 16):
-                d0 = ks * k_slice + 16 * kk
-                a0, a1, a2, a3 = ldmatrix_x4(q_addr + a_row * _KEY_ROW + (d0 + a_col) * 2, False)
-                for np in cutlass.range_constexpr(n_tiles // 2):
-                    b0, b1, b2, b3 = ldmatrix_x4(
-                        k_addr + (key0 + 16 * np + b_key) * _KEY_ROW + (d0 + b_col) * 2, False
+            if const_expr(self.fp8_mma):
+                a_col_b = 16 * (lane // 16)
+                b_col_b = 16 * ((lane // 8) % 2)
+                for kk in cutlass.range_constexpr(k_slice // 32):
+                    d0 = ks * k_slice + 32 * kk
+                    a0, a1, a2, a3 = ldmatrix_x4(
+                        q_addr + a_row * _KEY_ROW_FP8 + d0 + a_col_b, False
                     )
-                    c0, c1, c2, c3 = mma_bf16(
-                        a0,
-                        a1,
-                        a2,
-                        a3,
-                        b0,
-                        b1,
-                        acc[2 * np, 0],
-                        acc[2 * np, 1],
-                        acc[2 * np, 2],
-                        acc[2 * np, 3],
+                    for np in cutlass.range_constexpr(n_tiles // 2):
+                        b0, b1, b2, b3 = ldmatrix_x4(
+                            k_addr + (key0 + 16 * np + b_key) * _KEY_ROW_FP8 + d0 + b_col_b, False
+                        )
+                        c0, c1, c2, c3 = mma_e4m3(
+                            a0,
+                            a1,
+                            a2,
+                            a3,
+                            b0,
+                            b1,
+                            acc[2 * np, 0],
+                            acc[2 * np, 1],
+                            acc[2 * np, 2],
+                            acc[2 * np, 3],
+                        )
+                        acc[2 * np, 0] = c0
+                        acc[2 * np, 1] = c1
+                        acc[2 * np, 2] = c2
+                        acc[2 * np, 3] = c3
+                        e0, e1, e2, e3 = mma_e4m3(
+                            a0,
+                            a1,
+                            a2,
+                            a3,
+                            b2,
+                            b3,
+                            acc[2 * np + 1, 0],
+                            acc[2 * np + 1, 1],
+                            acc[2 * np + 1, 2],
+                            acc[2 * np + 1, 3],
+                        )
+                        acc[2 * np + 1, 0] = e0
+                        acc[2 * np + 1, 1] = e1
+                        acc[2 * np + 1, 2] = e2
+                        acc[2 * np + 1, 3] = e3
+            else:
+                b_col = 8 * ((lane // 8) % 2)
+                for kk in cutlass.range_constexpr(k_slice // 16):
+                    d0 = ks * k_slice + 16 * kk
+                    a0, a1, a2, a3 = ldmatrix_x4(
+                        q_addr + a_row * _KEY_ROW + (d0 + a_col) * 2, False
                     )
-                    acc[2 * np, 0] = c0
-                    acc[2 * np, 1] = c1
-                    acc[2 * np, 2] = c2
-                    acc[2 * np, 3] = c3
-                    e0, e1, e2, e3 = mma_bf16(
-                        a0,
-                        a1,
-                        a2,
-                        a3,
-                        b2,
-                        b3,
-                        acc[2 * np + 1, 0],
-                        acc[2 * np + 1, 1],
-                        acc[2 * np + 1, 2],
-                        acc[2 * np + 1, 3],
-                    )
-                    acc[2 * np + 1, 0] = e0
-                    acc[2 * np + 1, 1] = e1
-                    acc[2 * np + 1, 2] = e2
-                    acc[2 * np + 1, 3] = e3
+                    for np in cutlass.range_constexpr(n_tiles // 2):
+                        b0, b1, b2, b3 = ldmatrix_x4(
+                            k_addr + (key0 + 16 * np + b_key) * _KEY_ROW + (d0 + b_col) * 2, False
+                        )
+                        c0, c1, c2, c3 = mma_bf16(
+                            a0,
+                            a1,
+                            a2,
+                            a3,
+                            b0,
+                            b1,
+                            acc[2 * np, 0],
+                            acc[2 * np, 1],
+                            acc[2 * np, 2],
+                            acc[2 * np, 3],
+                        )
+                        acc[2 * np, 0] = c0
+                        acc[2 * np, 1] = c1
+                        acc[2 * np, 2] = c2
+                        acc[2 * np, 3] = c3
+                        e0, e1, e2, e3 = mma_bf16(
+                            a0,
+                            a1,
+                            a2,
+                            a3,
+                            b2,
+                            b3,
+                            acc[2 * np + 1, 0],
+                            acc[2 * np + 1, 1],
+                            acc[2 * np + 1, 2],
+                            acc[2 * np + 1, 3],
+                        )
+                        acc[2 * np + 1, 0] = e0
+                        acc[2 * np + 1, 1] = e1
+                        acc[2 * np + 1, 2] = e2
+                        acc[2 * np + 1, 3] = e3
             part_addr = sp_addr + ks * (heads * nkeys * 4)
             for n in cutlass.range_constexpr(n_tiles):
                 h0 = 16 * ht + g
@@ -1563,8 +1981,9 @@ def _kernel_type():
                     st_shared_f32(sp_addr + idx * 4, value)
             cute.arch.sync_threads()
 
-            # Softmax numerators per head (a warp per head, heads / 8 each), BF16 probabilities.
-            per_lane: cutlass.Constexpr = ceil_div(nkeys, 32)
+            # Softmax numerators per head (a warp per head, heads / 8 each).
+            part_pad: cutlass.Constexpr = pad_up(nkeys, 32) if self.fp8_mma else nkeys
+            per_lane: cutlass.Constexpr = ceil_div(part_pad, 32)
             for hh in cutlass.range_constexpr(heads // 8):
                 h = warp * (heads // 8) + hh
                 vals = cute.make_rmem_tensor(cute.make_layout((per_lane,)), Float32)
@@ -1585,8 +2004,15 @@ def _kernel_type():
                     j = lane + 32 * i
                     p = exp2(vals[i] - safe)
                     total = total + p
-                    if j < nkeys:
-                        st_shared_b16(p_addr + h * prow + 2 * j, bf16_bits(p))
+                    if const_expr(self.fp8_mma):
+                        if j < part_pad:
+                            st_shared_b8(
+                                p_addr + h * prow + j,
+                                e4m3_byte(p * Float32(256.0)) if j < nkeys else Int32(0),
+                            )
+                    else:
+                        if j < nkeys:
+                            st_shared_b16(p_addr + h * prow + 2 * j, bf16_bits(p))
                 for mask in (16, 8, 4, 2, 1):
                     total = shfl_sum(total, mask)
                 if lane == 0:
@@ -1596,47 +2022,91 @@ def _kernel_type():
 
             # O = P V: every warp a (head tile, channel slice).
             d_slice: cutlass.Constexpr = HEAD_DIM // self.ksplit
-            v_key = lane % 8 + 8 * ((lane // 8) % 2)
-            v_col = 8 * (lane // 16)
-            for kk in cutlass.range_constexpr(nkeys // 16):
-                a0, a1, a2, a3 = ldmatrix_x4(p_addr + a_row * prow + (16 * kk + a_col) * 2, False)
-                for np in cutlass.range_constexpr(d_slice // 16):
-                    n0 = ks * d_slice + 16 * np
-                    b0, b1, b2, b3 = ldmatrix_x4(
-                        k_addr + (key0 + 16 * kk + v_key) * _KEY_ROW + (n0 + v_col) * 2, True
+            if const_expr(self.fp8_mma):
+                a_col_b = 16 * (lane // 16)
+                for kk in cutlass.range_constexpr(part_pad // 32):
+                    a0, a1, a2, a3 = ldmatrix_x4(p_addr + a_row * prow + 32 * kk + a_col_b, False)
+                    for np in cutlass.range_constexpr(d_slice // 16):
+                        n0 = ks * d_slice + 16 * np
+                        b0, b1, b2, b3 = ldmatrix_m16n16_x2_trans_b8(
+                            k_addr + (key0 + 32 * kk + lane) * _KEY_ROW_FP8 + n0
+                        )
+                        c0, c1, c2, c3 = mma_e4m3(
+                            a0,
+                            a1,
+                            a2,
+                            a3,
+                            b0,
+                            b2,
+                            oacc[2 * np, 0],
+                            oacc[2 * np, 1],
+                            oacc[2 * np, 2],
+                            oacc[2 * np, 3],
+                        )
+                        oacc[2 * np, 0] = c0
+                        oacc[2 * np, 1] = c1
+                        oacc[2 * np, 2] = c2
+                        oacc[2 * np, 3] = c3
+                        e0, e1, e2, e3 = mma_e4m3(
+                            a0,
+                            a1,
+                            a2,
+                            a3,
+                            b1,
+                            b3,
+                            oacc[2 * np + 1, 0],
+                            oacc[2 * np + 1, 1],
+                            oacc[2 * np + 1, 2],
+                            oacc[2 * np + 1, 3],
+                        )
+                        oacc[2 * np + 1, 0] = e0
+                        oacc[2 * np + 1, 1] = e1
+                        oacc[2 * np + 1, 2] = e2
+                        oacc[2 * np + 1, 3] = e3
+            else:
+                v_key = lane % 8 + 8 * ((lane // 8) % 2)
+                v_col = 8 * (lane // 16)
+                for kk in cutlass.range_constexpr(nkeys // 16):
+                    a0, a1, a2, a3 = ldmatrix_x4(
+                        p_addr + a_row * prow + (16 * kk + a_col) * 2, False
                     )
-                    c0, c1, c2, c3 = mma_bf16(
-                        a0,
-                        a1,
-                        a2,
-                        a3,
-                        b0,
-                        b1,
-                        oacc[2 * np, 0],
-                        oacc[2 * np, 1],
-                        oacc[2 * np, 2],
-                        oacc[2 * np, 3],
-                    )
-                    oacc[2 * np, 0] = c0
-                    oacc[2 * np, 1] = c1
-                    oacc[2 * np, 2] = c2
-                    oacc[2 * np, 3] = c3
-                    e0, e1, e2, e3 = mma_bf16(
-                        a0,
-                        a1,
-                        a2,
-                        a3,
-                        b2,
-                        b3,
-                        oacc[2 * np + 1, 0],
-                        oacc[2 * np + 1, 1],
-                        oacc[2 * np + 1, 2],
-                        oacc[2 * np + 1, 3],
-                    )
-                    oacc[2 * np + 1, 0] = e0
-                    oacc[2 * np + 1, 1] = e1
-                    oacc[2 * np + 1, 2] = e2
-                    oacc[2 * np + 1, 3] = e3
+                    for np in cutlass.range_constexpr(d_slice // 16):
+                        n0 = ks * d_slice + 16 * np
+                        b0, b1, b2, b3 = ldmatrix_x4(
+                            k_addr + (key0 + 16 * kk + v_key) * _KEY_ROW + (n0 + v_col) * 2, True
+                        )
+                        c0, c1, c2, c3 = mma_bf16(
+                            a0,
+                            a1,
+                            a2,
+                            a3,
+                            b0,
+                            b1,
+                            oacc[2 * np, 0],
+                            oacc[2 * np, 1],
+                            oacc[2 * np, 2],
+                            oacc[2 * np, 3],
+                        )
+                        oacc[2 * np, 0] = c0
+                        oacc[2 * np, 1] = c1
+                        oacc[2 * np, 2] = c2
+                        oacc[2 * np, 3] = c3
+                        e0, e1, e2, e3 = mma_bf16(
+                            a0,
+                            a1,
+                            a2,
+                            a3,
+                            b2,
+                            b3,
+                            oacc[2 * np + 1, 0],
+                            oacc[2 * np + 1, 1],
+                            oacc[2 * np + 1, 2],
+                            oacc[2 * np + 1, 3],
+                        )
+                        oacc[2 * np + 1, 0] = e0
+                        oacc[2 * np + 1, 1] = e1
+                        oacc[2 * np + 1, 2] = e2
+                        oacc[2 * np + 1, 3] = e3
 
         @cute.kernel
         def kernel(
@@ -1700,6 +2170,8 @@ def _kernel_type():
             k_addr = base
             sp_addr = base + lay["sp"]
             q_addr = base + lay["q"]
+            q8_addr = base + lay["q8"]
+            q_mma_addr = q8_addr if self.fp8_mma else q_addr
             p_addr = base + lay["p"]
             recv_addr = base + lay["recv"]
             block: cutlass.Constexpr = lay["block"]
@@ -1720,7 +2192,7 @@ def _kernel_type():
                     mbar_init_expect(mbar_addr, 8 * (block - 64))
                     mbar_init_expect(mbar_addr + 8, 8 * 64)
                 cluster_arrive_relaxed()
-            cta_image_bytes: cutlass.Constexpr = main_keys * _KEY_ROW
+            cta_image_bytes: cutlass.Constexpr = main_keys * lay["key_row"]
             image_src = Int64(main_rows.toint()) + Int64(row * cluster + rank) * Int64(
                 cta_image_bytes
             )
@@ -1867,18 +2339,33 @@ def _kernel_type():
                     main_keys,
                     6,
                 )
+                if const_expr(self.fp8_mma and lay["early_main_rows"] > main_keys):
+                    # Early MAIN PV reads full 32-row FP8 tiles before SWA rows are written;
+                    # zero the tail rows [main_keys, pad_up(main_keys, 32)) so no V lane is
+                    # uninitialized (SWA decode later overwrites any rows overlapping SWA).
+                    pad_chunks: cutlass.Constexpr = (lay["early_main_rows"] - main_keys) * 32
+                    for i in cutlass.range_constexpr(ceil_div(pad_chunks, _THREADS)):
+                        c = tidx + _THREADS * i
+                        if c < pad_chunks:
+                            st_shared_v4(
+                                k_addr + (main_keys + c // 32) * _KEY_ROW_FP8 + (c % 32) * 16,
+                                Int32(0),
+                                Int32(0),
+                                Int32(0),
+                                Int32(0),
+                            )
                 if const_expr(self.late_coefs):
                     self._store_coefs(tidx, sSink, sRope, sink_v, rope_v)
                 cp_async_wait_all()
                 cute.arch.sync_threads()
-                if const_expr(self.q_rope):
-                    self._rope_query(tidx, q_addr, sRope)
+                if const_expr(self.q_rope or self.fp8_mma):
+                    self._prepare_query(tidx, q_addr, q8_addr, sRope)
                     cute.arch.sync_threads()
                 self._part(
                     tidx,
                     warp,
                     lane,
-                    q_addr,
+                    q_mma_addr,
                     k_addr,
                     sp_addr,
                     p_addr,
@@ -2007,20 +2494,34 @@ def _kernel_type():
                     keys,
                     7,
                 )
+            if const_expr(self.fp8_mma and lay["k_rows"] > keys):
+                pad_chunks: cutlass.Constexpr = (lay["k_rows"] - keys) * 32
+                for i in cutlass.range_constexpr(ceil_div(pad_chunks, _THREADS)):
+                    c = tidx + _THREADS * i
+                    if c < pad_chunks:
+                        st_shared_v4(
+                            k_addr + (keys + c // 32) * _KEY_ROW_FP8 + (c % 32) * 16,
+                            Int32(0),
+                            Int32(0),
+                            Int32(0),
+                            Int32(0),
+                        )
             if const_expr(self.late_coefs and not self.pre_main):
                 self._store_coefs(tidx, sSink, sRope, sink_v, rope_v)
             if const_expr(self.rows_out):
                 # The main rows leave through the async proxy (one bulk copy, behind this sync).
                 fence_proxy_async_shared()
             cp_async_wait_all()
-            if const_expr(self.rows_in):
+            if const_expr(self.rows_in and not (self.q_rope or self.fp8_mma)):
                 mbar_wait0(mbar_addr + 16)
             cute.arch.sync_threads()
             if const_expr(self.rows_out):
                 if tidx == 0:
                     bulk_store_global(image_src, k_addr, cta_image_bytes)
-            if const_expr(self.q_rope and not self.pre_main):
-                self._rope_query(tidx, q_addr, sRope)
+            if const_expr((self.q_rope or self.fp8_mma) and not self.pre_main):
+                self._prepare_query(tidx, q_addr, q8_addr, sRope)
+                if const_expr(self.rows_in):
+                    mbar_wait0(mbar_addr + 16)
                 cute.arch.sync_threads()
             if const_expr(self.keys_as_m):
                 self._keys_as_m_attention(
@@ -2031,6 +2532,7 @@ def _kernel_type():
                     row,
                     k_addr,
                     q_addr,
+                    q_mma_addr,
                     base,
                     sKind,
                     sSink,
@@ -2047,7 +2549,7 @@ def _kernel_type():
                         tidx,
                         warp,
                         lane,
-                        q_addr,
+                        q_mma_addr,
                         k_addr,
                         sp_addr,
                         p_addr,
@@ -2064,7 +2566,7 @@ def _kernel_type():
                         tidx,
                         warp,
                         lane,
-                        q_addr,
+                        q_mma_addr,
                         k_addr,
                         sp_addr,
                         p_addr,
@@ -2218,22 +2720,37 @@ def _kernel_type():
         def _s_chain(self, acc, slot: cutlass.Constexpr, a_row, b_row, chain):
             """Accumulator chain ``chain`` of a key tile's S^T (k steps ``chain + 4i``, in order)
             into ``acc[slot]``."""
-            for i in cutlass.range_constexpr(HEAD_DIM // 64):
+            steps: cutlass.Constexpr = HEAD_DIM // 128 if self.fp8_mma else HEAD_DIM // 64
+            for i in cutlass.range_constexpr(steps):
                 j = chain + 4 * i
                 qa0, qa1, qa2, qa3 = ldmatrix_x4(a_row + 32 * j, False)
                 qb0, qb1 = ldmatrix_x2(b_row + 32 * j)
-                r0, r1, r2, r3 = mma_bf16(
-                    qa0,
-                    qa1,
-                    qa2,
-                    qa3,
-                    qb0,
-                    qb1,
-                    acc[slot, 0],
-                    acc[slot, 1],
-                    acc[slot, 2],
-                    acc[slot, 3],
-                )
+                if const_expr(self.fp8_mma):
+                    r0, r1, r2, r3 = mma_e4m3(
+                        qa0,
+                        qa1,
+                        qa2,
+                        qa3,
+                        qb0,
+                        qb1,
+                        acc[slot, 0],
+                        acc[slot, 1],
+                        acc[slot, 2],
+                        acc[slot, 3],
+                    )
+                else:
+                    r0, r1, r2, r3 = mma_bf16(
+                        qa0,
+                        qa1,
+                        qa2,
+                        qa3,
+                        qb0,
+                        qb1,
+                        acc[slot, 0],
+                        acc[slot, 1],
+                        acc[slot, 2],
+                        acc[slot, 3],
+                    )
                 acc[slot, 0] = r0
                 acc[slot, 1] = r1
                 acc[slot, 2] = r2
@@ -2271,6 +2788,7 @@ def _kernel_type():
             row,
             k_addr,
             q_addr,
+            q_mma_addr,
             base,
             sKind,
             sSink,
@@ -2281,6 +2799,8 @@ def _kernel_type():
             """Keys-as-M attention of the 8 query heads over this CTA's key rows, then the merge."""
             kt: cutlass.Constexpr = self.keys // 16
             lay = self.layout
+            key_row: cutlass.Constexpr = lay["key_row"]
+            k_rows: cutlass.Constexpr = lay["k_rows"]
             prow: cutlass.Constexpr = lay["prow"]
             block: cutlass.Constexpr = lay["block"]
             ml_off: cutlass.Constexpr = lay["ml_off"]
@@ -2299,17 +2819,17 @@ def _kernel_type():
             v3 = Float32(NEG_INF)
             acc = cute.make_rmem_tensor(cute.make_layout((4, 4), stride=(4, 1)), Float32)
             acc.fill(0.0)
-            a_lane = (lane % 16) * _KEY_ROW + 16 * (lane // 16)
-            b_row = q_addr + (lane % 8) * _KEY_ROW + 16 * ((lane // 8) % 2)
+            a_lane = (lane % 16) * key_row + 16 * (lane // 16)
+            b_row = q_mma_addr + (lane % 8) * key_row + 16 * ((lane // 8) % 2)
             if const_expr(kt <= 2):
                 # Few tiles: chain c > 0 of tile t (v = 3t + c - 1) runs on warp (kt + v) % 8 and
                 # passes its partial through the query rows once every MMA has read them.
                 if warp < kt:
-                    self._s_chain(acc, 0, k_addr + 16 * warp * _KEY_ROW + a_lane, b_row, 0)
+                    self._s_chain(acc, 0, k_addr + 16 * warp * key_row + a_lane, b_row, 0)
                 v = (warp + 8 - kt) % 8
                 if v < 3 * kt:
                     self._s_chain(
-                        acc, 1, k_addr + 16 * (v // 3) * _KEY_ROW + a_lane, b_row, 1 + v % 3
+                        acc, 1, k_addr + 16 * (v // 3) * key_row + a_lane, b_row, 1 + v % 3
                     )
                 cute.arch.sync_threads()
                 if v < 3 * kt:
@@ -2327,14 +2847,38 @@ def _kernel_type():
                         acc[c, 2] = p2
                         acc[c, 3] = p3
             elif warp < kt:
-                a_row = k_addr + 16 * warp * _KEY_ROW + a_lane
-                for j in cutlass.range_constexpr(HEAD_DIM // 16):
+                a_row = k_addr + 16 * warp * key_row + a_lane
+                k_steps: cutlass.Constexpr = HEAD_DIM // 32 if self.fp8_mma else HEAD_DIM // 16
+                for j in cutlass.range_constexpr(k_steps):
                     qa0, qa1, qa2, qa3 = ldmatrix_x4(a_row + 32 * j, False)
                     qb0, qb1 = ldmatrix_x2(b_row + 32 * j)
                     c = j % 4
-                    r0, r1, r2, r3 = mma_bf16(
-                        qa0, qa1, qa2, qa3, qb0, qb1, acc[c, 0], acc[c, 1], acc[c, 2], acc[c, 3]
-                    )
+                    if const_expr(self.fp8_mma):
+                        r0, r1, r2, r3 = mma_e4m3(
+                            qa0,
+                            qa1,
+                            qa2,
+                            qa3,
+                            qb0,
+                            qb1,
+                            acc[c, 0],
+                            acc[c, 1],
+                            acc[c, 2],
+                            acc[c, 3],
+                        )
+                    else:
+                        r0, r1, r2, r3 = mma_bf16(
+                            qa0,
+                            qa1,
+                            qa2,
+                            qa3,
+                            qb0,
+                            qb1,
+                            acc[c, 0],
+                            acc[c, 1],
+                            acc[c, 2],
+                            acc[c, 3],
+                        )
                     acc[c, 0] = r0
                     acc[c, 1] = r1
                     acc[c, 2] = r2
@@ -2359,7 +2903,7 @@ def _kernel_type():
                     st_shared_f32(red_max + (warp * 8 + 2 * t) * 4, wm_a)
                     st_shared_f32(red_max + (warp * 8 + 2 * t + 1) * 4, wm_b)
             cute.arch.sync_threads()
-            # ---- numerators against the CTA's maximum per head; BF16 probabilities ----
+            # ---- numerators against the CTA's maximum per head ----
             if warp < kt:
                 cm_a = Float32(NEG_INF)
                 cm_b = Float32(NEG_INF)
@@ -2374,10 +2918,20 @@ def _kernel_type():
                 p1 = exp2(v1 - cm_b)
                 p2 = exp2(v2 - cm_a)
                 p3 = exp2(v3 - cm_b)
-                st_shared_b16(p_addr + (2 * t) * prow + 2 * key_lo, bf16_bits(p0))
-                st_shared_b16(p_addr + (2 * t + 1) * prow + 2 * key_lo, bf16_bits(p1))
-                st_shared_b16(p_addr + (2 * t) * prow + 2 * key_hi, bf16_bits(p2))
-                st_shared_b16(p_addr + (2 * t + 1) * prow + 2 * key_hi, bf16_bits(p3))
+                if const_expr(self.fp8_mma):
+                    st_shared_b8(p_addr + (2 * t) * prow + key_lo, e4m3_byte(p0 * Float32(256.0)))
+                    st_shared_b8(
+                        p_addr + (2 * t + 1) * prow + key_lo, e4m3_byte(p1 * Float32(256.0))
+                    )
+                    st_shared_b8(p_addr + (2 * t) * prow + key_hi, e4m3_byte(p2 * Float32(256.0)))
+                    st_shared_b8(
+                        p_addr + (2 * t + 1) * prow + key_hi, e4m3_byte(p3 * Float32(256.0))
+                    )
+                else:
+                    st_shared_b16(p_addr + (2 * t) * prow + 2 * key_lo, bf16_bits(p0))
+                    st_shared_b16(p_addr + (2 * t + 1) * prow + 2 * key_lo, bf16_bits(p1))
+                    st_shared_b16(p_addr + (2 * t) * prow + 2 * key_hi, bf16_bits(p2))
+                    st_shared_b16(p_addr + (2 * t + 1) * prow + 2 * key_hi, bf16_bits(p3))
                 ps_a = p0 + p2
                 ps_b = p1 + p3
                 for mask in (4, 8, 16):
@@ -2386,6 +2940,12 @@ def _kernel_type():
                 if g == 0:
                     st_shared_f32(red_sum + (warp * 8 + 2 * t) * 4, ps_a)
                     st_shared_f32(red_sum + (warp * 8 + 2 * t + 1) * 4, ps_b)
+            if const_expr(self.fp8_mma and k_rows > self.keys):
+                pad_cols: cutlass.Constexpr = k_rows - self.keys
+                if tidx < 8 * pad_cols:
+                    st_shared_b8(
+                        p_addr + (tidx // pad_cols) * prow + self.keys + tidx % pad_cols, Int32(0)
+                    )
             cute.arch.sync_threads()
             # Every CTA's mbarrier is initialized (cluster barrier phase 1): this CTA's (max, sum) per
             # head and then its partial outputs go out as soon as each is final.
@@ -2405,45 +2965,80 @@ def _kernel_type():
             # ---- O^T for channels 64w .. 64w + 63 over every key row, to their owner (rank w) ----
             oc = cute.make_rmem_tensor(cute.make_layout((4, 4), stride=(4, 1)), Float32)
             oc.fill(0.0)
-            pb = cute.make_rmem_tensor(cute.make_layout((kt, 2), stride=(2, 1)), Int32)
+            kt_pv: cutlass.Constexpr = k_rows // 32 if self.fp8_mma else kt
+            pb = cute.make_rmem_tensor(cute.make_layout((kt_pv, 2), stride=(2, 1)), Int32)
             pb_row = p_addr + (lane % 8) * prow + 16 * ((lane // 8) % 2)
-            v_row = k_addr + (lane % 8 + 8 * (lane // 16)) * _KEY_ROW + 16 * ((lane // 8) % 2)
-            for ks in cutlass.range_constexpr(kt):
+            for ks in cutlass.range_constexpr(kt_pv):
                 pb0, pb1 = ldmatrix_x2(pb_row + 32 * ks)
                 pb[ks, 0] = pb0
                 pb[ks, 1] = pb1
             # In two halves of 32 channels: the first half's bytes travel under the second's MMAs.
-            for half in cutlass.range_constexpr(2):
-                for ks in cutlass.range_constexpr(kt):
+            if const_expr(self.fp8_mma):
+                v_row = k_addr + lane * _KEY_ROW_FP8
+                for half in cutlass.range_constexpr(2):
+                    for ks in cutlass.range_constexpr(kt_pv):
+                        for i in cutlass.range_constexpr(2 * half, 2 * half + 2):
+                            pa0, pa1, pa2, pa3 = ldmatrix_m16n16_x2_trans_b8(
+                                v_row + (32 * ks) * _KEY_ROW_FP8 + 64 * warp + 16 * i
+                            )
+                            c0, c1, c2, c3 = mma_e4m3(
+                                pa0,
+                                pa1,
+                                pa2,
+                                pa3,
+                                pb[ks, 0],
+                                pb[ks, 1],
+                                oc[i, 0],
+                                oc[i, 1],
+                                oc[i, 2],
+                                oc[i, 3],
+                            )
+                            oc[i, 0] = c0
+                            oc[i, 1] = c1
+                            oc[i, 2] = c2
+                            oc[i, 3] = c3
                     for i in cutlass.range_constexpr(2 * half, 2 * half + 2):
-                        pa0, pa1, pa2, pa3 = ldmatrix_x4(
-                            v_row + (16 * ks) * _KEY_ROW + 2 * (64 * warp + 16 * i), True
-                        )
-                        c0, c1, c2, c3 = mma_bf16(
-                            pa0,
-                            pa1,
-                            pa2,
-                            pa3,
-                            pb[ks, 0],
-                            pb[ks, 1],
+                        st_async_f32x4(
+                            mapa(send + (i * 32 + lane) * 16, warp),
+                            mapa(mbar, warp),
                             oc[i, 0],
                             oc[i, 1],
                             oc[i, 2],
                             oc[i, 3],
                         )
-                        oc[i, 0] = c0
-                        oc[i, 1] = c1
-                        oc[i, 2] = c2
-                        oc[i, 3] = c3
-                for i in cutlass.range_constexpr(2 * half, 2 * half + 2):
-                    st_async_f32x4(
-                        mapa(send + (i * 32 + lane) * 16, warp),
-                        mapa(mbar, warp),
-                        oc[i, 0],
-                        oc[i, 1],
-                        oc[i, 2],
-                        oc[i, 3],
-                    )
+            else:
+                v_row = k_addr + (lane % 8 + 8 * (lane // 16)) * _KEY_ROW + 16 * ((lane // 8) % 2)
+                for half in cutlass.range_constexpr(2):
+                    for ks in cutlass.range_constexpr(kt_pv):
+                        for i in cutlass.range_constexpr(2 * half, 2 * half + 2):
+                            pa0, pa1, pa2, pa3 = ldmatrix_x4(
+                                v_row + (16 * ks) * _KEY_ROW + 2 * (64 * warp + 16 * i), True
+                            )
+                            c0, c1, c2, c3 = mma_bf16(
+                                pa0,
+                                pa1,
+                                pa2,
+                                pa3,
+                                pb[ks, 0],
+                                pb[ks, 1],
+                                oc[i, 0],
+                                oc[i, 1],
+                                oc[i, 2],
+                                oc[i, 3],
+                            )
+                            oc[i, 0] = c0
+                            oc[i, 1] = c1
+                            oc[i, 2] = c2
+                            oc[i, 3] = c3
+                    for i in cutlass.range_constexpr(2 * half, 2 * half + 2):
+                        st_async_f32x4(
+                            mapa(send + (i * 32 + lane) * 16, warp),
+                            mapa(mbar, warp),
+                            oc[i, 0],
+                            oc[i, 1],
+                            oc[i, 2],
+                            oc[i, 3],
+                        )
             # Phase 2 (waited at the end): no CTA exits while another may still store into it.
             cluster_arrive_relaxed()
             # ---- per head: the sources' weights against the cluster maximum (with the sink) ----
@@ -2467,7 +3062,7 @@ def _kernel_type():
                 for k in cutlass.range_constexpr(8):
                     den = den + shfl_idx8(part, k)
                 if fs_src == 0:
-                    st_shared_f32(fac + (fh * 9 + 8) * 4, Float32(1.0) / den)
+                    st_shared_f32(fac + (fh * 9 + 8) * 4, Float32(self.out_scale) / den)
             cute.arch.sync_threads()
             mbar_wait0(mbar)
             # ---- this CTA's channels 64 rank .. 64 rank + 63 of every head ----
@@ -2545,24 +3140,63 @@ def _kernel_type():
                 v1 = v1 + f * x1
                 v2 = v2 + f * x2
                 v3 = v3 + f * x3
-            inv = Float32(1.0) / denom
+            inv = Float32(self.out_scale) / denom
             return bf16_pair(v0 * inv, v1 * inv), bf16_pair(v2 * inv, v3 * inv)
 
         @cute.jit
-        def _rope_query(self, tidx, q_addr, sRope):
+        def _prepare_query(self, tidx, q_addr, q8_addr, sRope):
+            """The query's RoPE (``q_rope``) and E4M3 packing into ``q8_addr`` (``fp8_mma``).
+            With ``fp8_mma``, ``_rope_query`` writes the rotated channels' E4M3 bytes directly to
+            ``q8_addr`` while the plain channels pack from ``q_addr`` to ``q8_addr``, so one
+            barrier after this call orders both."""
+            if const_expr(self.q_rope):
+                self._rope_query(tidx, q_addr, q8_addr, sRope)
+            if const_expr(self.fp8_mma):
+                # Chunks of 16 channels (32 B BF16 -> 16 B E4M3), 32 per head.
+                q_rows: cutlass.Constexpr = 8 if self.keys_as_m else self.heads
+                plain_chunks: cutlass.Constexpr = 28 if self.q_rope else 32
+                scaled: cutlass.Constexpr = self.q_scale_exponent != 0
+                for i in cutlass.range_constexpr(ceil_div(q_rows * 32, _THREADS)):
+                    c = tidx + _THREADS * i
+                    if c < q_rows * 32:
+                        h = c // 32
+                        ch = c % 32
+                        if ch < plain_chunks or h >= self.q_heads:
+                            src = q_addr + h * _KEY_ROW + ch * 32
+                            dst = q8_addr + h * _KEY_ROW_FP8 + ch * 16
+                            a0, a1, a2, a3 = ld_shared_v4(src)
+                            b0, b1, b2, b3 = ld_shared_v4(src + 16)
+                            o0 = bf16x4_to_e4m3x4(a0, a1, self.q_inv_scale_bf16x2, scaled)
+                            o1 = bf16x4_to_e4m3x4(a2, a3, self.q_inv_scale_bf16x2, scaled)
+                            o2 = bf16x4_to_e4m3x4(b0, b1, self.q_inv_scale_bf16x2, scaled)
+                            o3 = bf16x4_to_e4m3x4(b2, b3, self.q_inv_scale_bf16x2, scaled)
+                            st_shared_v4(dst, o0, o1, o2, o3)
+
+        @cute.jit
+        def _rope_query(self, tidx, q_addr, q8_addr, sRope):
             """The query's interleaved RoPE on its last 64 channels, in shared memory, as
-            mla_rope_inplace computes it (FP32, one BF16 rounding)."""
+            mla_rope_inplace computes it (FP32, one BF16 rounding), packed into ``q8_addr`` when
+            ``fp8_mma`` is set."""
             rope_n: cutlass.Constexpr = ceil_div(self.q_heads * 32, _THREADS)
             for i in cutlass.range_constexpr(rope_n):
                 pair = tidx + _THREADS * i
-                addr = q_addr + (pair // 32) * _KEY_ROW + (HEAD_DIM - 64 + 2 * (pair % 32)) * 2
+                h = pair // 32
+                p = pair % 32
+                addr = q_addr + h * _KEY_ROW + (HEAD_DIM - 64 + 2 * p) * 2
                 a, b = bf16_halves(ld_shared_b32(addr))
-                c = sRope[pair % 32]
-                sn = sRope[32 + pair % 32]
+                c = sRope[p]
+                sn = sRope[32 + p]
                 # mla_rope_inplace's contraction (verified bitwise on 51M values).
                 x = fma_rn(c, a, -mul_rn(sn, b))
                 y = fma_rn(sn, a, mul_rn(c, b))
-                st_shared_b32(addr, bf16_pair(x, y))
+                word = bf16_pair(x, y)
+                if const_expr(self.fp8_mma):
+                    q8_pair = bf16x2_to_e4m3x2(
+                        word, self.q_inv_scale_bf16x2, self.q_scale_exponent != 0
+                    )
+                    st_shared_b16(q8_addr + h * _KEY_ROW_FP8 + HEAD_DIM - 64 + 2 * p, q8_pair)
+                else:
+                    st_shared_b32(addr, word)
 
     return DirectSparseDecode
 
@@ -2601,12 +3235,14 @@ def direct_sparse_decode(
     bulk_exchange: bool = True,
     rows_out: torch.Tensor | None = None,
     rows_in: torch.Tensor | None = None,
+    saturate: bool = False,
 ) -> torch.Tensor:
     """Sparse attention of ``q [T, H, 512]`` (BF16) over its selected packed cache rows.
 
-    ``swa_pool [*, 528]`` / ``main_pool [*, 288]`` are uint8 rows (unit column stride, any row
-    stride); ``swa_indices [T, Ws]`` are SWA slots and ``main_indices [T, Wm]`` main slots, or
-    logical positions mapped in-kernel when ``main_mapping = (page_table, page_size,
+    ``swa_pool [*, 528]`` (scaled) or ``[*, 512]`` (unit-scale E4M3) / ``main_pool [*, 288]`` are
+    uint8 rows (unit column stride, any row stride); ``swa_indices [T, Ws]`` are SWA slots and
+    ``main_indices [T, Wm]`` main slots, or logical positions mapped in-kernel when
+    ``main_mapping = (page_table, page_size,
     max_positions, requests, visible)`` is given (CSA2's owner page-table rules). ``sink [H]``
     FP32 logits, ``scale`` the softmax scale. Returns BF16 ``[T, H, 512]`` (``output`` if given).
     ``inputs_ready`` means the query and SWA slots were final before the preceding launch started.
@@ -2630,6 +3266,13 @@ def direct_sparse_decode(
     ``main_ready``): the launch also stores its decoded main rows; ``rows_in`` (same layout, with
     ``main_ready``): a later launch over the same main slots of the same pool takes them from there
     instead of decoding them (same values).
+
+    ``saturate`` attends directly in E4M3 via ``m16n8k32`` FP8 MMA as PrimTS's packed kernels
+    see the operands: ``swa_fp8`` rows copy straight into shared memory, MAIN decodes directly to
+    E4M3 at ``2**e`` (``e`` the swa_fp8 storage exponent, 0 with scaled SWA records), scaled SWA
+    records round at unit scale, the RoPE'd query rounds at ``2**e_q`` (``q_fp8_scale_exponent``),
+    and softmax probabilities quantize as ``E4M3(256 * exp2(s - m))`` with ``2**e / 256`` applied
+    in the epilogue, matching both saturation and underflow.
     """
     import cuda.bindings.driver as cuda
     import cutlass
@@ -2644,8 +3287,9 @@ def direct_sparse_decode(
             f"CSA2 direct decode serves 1-{MAX_ROWS} query rows of 8, 16, 32 or 64 heads"
         )
     has_main = main_indices is not None and main_indices.shape[1] > 0
+    swa_scaled = swa_pool.ndim != 2 or swa_pool.shape[1] != SWA_FP8_ROW_BYTES
     for pool, width in (
-        (swa_pool, SWA_ROW_BYTES),
+        (swa_pool, SWA_ROW_BYTES if swa_scaled else SWA_FP8_ROW_BYTES),
         (main_pool if has_main else None, MAIN_ROW_BYTES),
     ):
         if pool is not None and (
@@ -2731,7 +3375,9 @@ def direct_sparse_decode(
         or not slots_out.is_contiguous()
     ):
         raise ValueError("CSA2 direct decode slot export needs mapped main rows and int64 [T, Wm]")
-    row_image_bytes = main_rows_bytes(q_heads, swa_width, main_width, q.device)
+    row_image_bytes = main_rows_bytes(
+        q_heads, swa_width, main_width, q.device, saturate=bool(saturate)
+    )
     for name, rows_io, ready in (("rows_out", rows_out, False), ("rows_in", rows_in, True)):
         if rows_io is None:
             continue
@@ -2752,6 +3398,8 @@ def direct_sparse_decode(
     # Paired FP32 decode and late sink/RoPE coefficients: SM100/SM103, and SM107's keys-as-M.
     fmul2 = late_coefs = datacenter or keys_as_m
     main_prewait = bool(main_ready) and not inputs_ready and datacenter
+    swa_exp = 0 if swa_scaled else swa_fp8_scale_exponent()
+    q_exp = q_fp8_scale_exponent() if saturate else 0
     config = (
         heads,
         swa_width,
@@ -2777,10 +3425,15 @@ def direct_sparse_decode(
         late_coefs,
         rows_out is not None,
         rows_in is not None,
+        swa_scaled,
+        swa_exp,
+        bool(saturate),
+        q_exp,
     )
     key = (q.device.index, *config)
     swa_index_type = cutlass.Int64 if swa_index64 else cutlass.Int32
     main_index_type = cutlass.Int64 if main_index64 else cutlass.Int32
+    eff_scale = scale * (2.0 ** (q_exp + swa_exp)) if saturate else scale
     # Fixed pointer alignments keep one compiled signature; the kernel addresses raw bytes
     # with the vector widths derived above.
     args = (
@@ -2810,7 +3463,7 @@ def direct_sparse_decode(
         cutlass.Int64(max_positions),
         cutlass.Int64(swa_pool.shape[0]),
         cutlass.Int64(main_pool.shape[0] if has_main else 0),
-        cutlass.Float32(scale * LOG2E),
+        cutlass.Float32(eff_scale * LOG2E),
         _pointer(q_positions, cutlass.Int32, 4),
         _pointer(q_table, cutlass.Float32, 4),
         _pointer(slots_out, cutlass.Int64, 8),

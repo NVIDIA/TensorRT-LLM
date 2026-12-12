@@ -5168,6 +5168,7 @@ class Receiver(ReceiverBase):
                 sender_info = RankInfo.from_bytes(message[0])
                 validate_protocol_version(sender_info)
                 self._registrar.validate_bounded_replay_compatible(sender_info)
+                self._registrar.validate_swa_scale_compatible(sender_info)
                 MambaPolicy.validate_peer_compatible(
                     self._registrar.self_rank_info,
                     sender_info,
@@ -5180,6 +5181,8 @@ class Receiver(ReceiverBase):
                 )
                 self._registrar.validate_draft_layers_compatible(sender_info)
                 self._registrar.validate_view_head_geometry(sender_info)
+                # Replicated views, such as CSA2's SWA rows, which the head geometry check skips.
+                self._registrar.validate_replicated_region_sizes(sender_info)
             except ValueError as e:
                 raise _record_incompatible(e) from e
 

@@ -119,12 +119,22 @@ def route(
             "(DeepSeek-V4.1-Flash-NVFP4)"
         )
 
-    # The pools are the engine's CSA2CacheManager's, in the byte formats the
-    # target's ops write (an fp8 sliding window, fp4 compressed rows).
-    if kv_cache_quant_algo != QuantAlgo.FP8:
+    # The pools are the engine's CSA2CacheManager's, in the byte formats the target's ops write:
+    # a sliding window of 528-byte fp8 records with a UE8M0 scale per 32 channels, and fp4
+    # compressed rows. The manager allocates those records for kv_cache_config.dtype
+    # 'fp8_ds_mla', and for 'auto' with an FP8 KV-cache checkpoint; dtype 'fp8' gives it
+    # 512-byte E4M3 rows instead (resolve_swa_cache_format).
+    dtype = llm_args.kv_cache_config.dtype
+    if dtype == "fp8":
+        raise NoTarget(
+            "kv_cache_config.dtype='fp8', whose SWA cache holds 512-byte E4M3 rows; the "
+            "deepseek_v41 targets read 528-byte scaled SWA records "
+            "(kv_cache_config.dtype='fp8_ds_mla')"
+        )
+    if dtype != "fp8_ds_mla" and kv_cache_quant_algo != QuantAlgo.FP8:
         raise NoTarget(
             f"KV cache {kv_cache_quant_algo or 'bf16'}; the deepseek_v41 targets run an fp8 "
-            "KV cache (kv_cache_config.dtype='fp8')"
+            "KV cache of 528-byte scaled SWA records (kv_cache_config.dtype='fp8_ds_mla')"
         )
     sparse = getattr(model_config, "sparse_attention_config", None) or getattr(
         llm_args, "sparse_attention_config", None
