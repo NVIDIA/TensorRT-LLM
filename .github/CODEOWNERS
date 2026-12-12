@@ -568,6 +568,14 @@
 /tests/unittest/_torch/modeling_v2/models/mistral_large4 @yizhang-nv @yt0428 @NVIDIA/trt-llm-modeling-fallback
 /tests/integration/defs/accuracy/modeling_v2/mistral_large4 @yizhang-nv @yt0428 @NVIDIA/trt-llm-modeling-fallback
 
+# Moduleperf V2 subgraph recipes: perf-devs co-own with the model family owners above.
+# The rest of moduleperf is owned by the /tests/microbenchmarks rule (GENERAL PERF).
+# Last-match-wins: these rules must stay BELOW that rule.
+/tests/microbenchmarks/moduleperf/recipes/*inkling* @NVIDIA/trt-llm-perf-devs @NVIDIA/trt-llm-modeling_v2-dev
+/tests/microbenchmarks/moduleperf/recipes/*beam* @NVIDIA/trt-llm-perf-devs @NVIDIA/trt-llm-modeling_v2-dev
+/tests/microbenchmarks/moduleperf/recipes/*glm5* @NVIDIA/trt-llm-perf-devs @zhaoyangwang-nvidia @kaiyux
+/tests/microbenchmarks/moduleperf/recipes/*minimax* @NVIDIA/trt-llm-perf-devs @peihu-nv
+
 # DeepSeek-V4.1
 /tensorrt_llm/_torch/modeling_v2/models/deepseek_v41 @hbao-maker @NVIDIA/trt-llm-modeling-fallback
 /tests/unittest/_torch/modeling_v2/models/deepseek_v41 @hbao-maker @NVIDIA/trt-llm-modeling-fallback
