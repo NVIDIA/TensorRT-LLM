@@ -4320,6 +4320,14 @@ class Eagle3DecodingConfig(EagleDecodingConfig):
         description="Optional Suffix Automaton configuration. When set, "
         "combines SA drafting with Eagle3 speculative decoding.")
 
+    draft_sliding_window: Optional[PositiveInt] = Field(
+        default=None,
+        status="prototype",
+        description="Sliding-window size, in tokens, for the Eagle3 draft "
+        "layer's attention. When unset, the draft layer attends the full "
+        "context. Set it to the window the draft checkpoint was trained "
+        "with, such as the checkpoint's sliding_window.")
+
 
 class SaveHiddenStatesDecodingConfig(DecodingBaseConfig):
     decoding_type: Literal["SaveState"] = Field(default="SaveState")

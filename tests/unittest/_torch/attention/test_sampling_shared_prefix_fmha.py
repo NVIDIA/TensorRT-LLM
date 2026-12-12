@@ -44,9 +44,41 @@ def _fa4_available():
     return fa4_supported(128, torch.bfloat16)
 
 
+def _triton_available():
+    if not torch.cuda.is_available():
+        return False
+    from tensorrt_llm._torch.attention.backends.fmha.shared_prefix_triton import triton_supported
+
+    return triton_supported(128, torch.bfloat16)
+
+
 needs_fa4 = pytest.mark.skipif(
     not _fa4_available(), reason="needs SM90 or SM100 and FlashAttention-4"
 )
+needs_kernel = pytest.mark.skipif(
+    not (_fa4_available() or _triton_available()),
+    reason="needs a GPU with FlashAttention-4 (SM90, SM100) or Triton bf16 tensor cores",
+)
+BACKENDS = ["fa4", "triton"]
+
+
+def _require_backend(backend, prefix_splits=1, tail_splits=1):
+    """Skip a case of a backend the GPU cannot run, or a split-KV tail of the Triton backend."""
+    if backend == "fa4" and not _fa4_available():
+        pytest.skip("needs SM90 or SM100 and FlashAttention-4")
+    if backend == "triton" and not _triton_available():
+        pytest.skip("needs a GPU Triton supports with bf16 tensor cores")
+    if backend == "triton" and tail_splits > 1:
+        pytest.skip("the Triton tail has no split-KV")
+
+
+def _backend_classes(backend):
+    from tensorrt_llm._torch.attention.backends.fmha import shared_prefix_fa4 as fa4
+    from tensorrt_llm._torch.attention.backends.fmha import shared_prefix_triton as triton_kernels
+
+    if backend == "triton":
+        return triton_kernels.TritonPrefix, triton_kernels.TritonTail
+    return fa4.Fa4Prefix, fa4.Fa4Tail
 
 
 @pytest.fixture(autouse=True)
@@ -366,6 +398,28 @@ def _eligible_meta(manager, beam_width=1):
     )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_kernel_backend_follows_the_env(monkeypatch):
+    """``auto`` takes FlashAttention-4 where it runs and Triton otherwise; ``fa4`` and ``triton`` force
+    one (None when it cannot run); a dtype or head size neither runs gets no backend."""
+    fa4, triton = _fa4_available(), _triton_available()
+    expected = {
+        "auto": "fa4" if fa4 else ("triton" if triton else None),
+        "fa4": "fa4" if fa4 else None,
+        "triton": "triton" if triton else None,
+    }
+    for choice, backend in expected.items():
+        monkeypatch.setenv(lib.BACKEND_ENV, choice)
+        assert lib._kernel_backend(128, torch.bfloat16, None) == backend, choice
+    monkeypatch.delenv(lib.BACKEND_ENV)
+    assert lib._kernel_backend(128, torch.bfloat16, None) == expected["auto"]
+    assert lib._kernel_backend(128, torch.float16, None) is None
+    assert lib._kernel_backend(96, torch.bfloat16, None) is None
+    monkeypatch.setenv(lib.BACKEND_ENV, "flashinfer")
+    with pytest.raises(ValueError, match=lib.BACKEND_ENV):
+        lib._kernel_backend(128, torch.bfloat16, None)
+
+
 def test_beam_search_batches_and_a_v1_manager_are_declined():
     """n-sample batches on the V2 manager only: with ``beam_width > 1`` or a V1 manager (no index
     mapper) the library plans nothing and the regular kernel runs."""
@@ -447,7 +501,7 @@ def _planner_meta(host, request_ids, slot_of, kv_lens, tpb, *, q_len, caches, in
     )
 
 
-@needs_fa4
+@needs_kernel
 def test_plan_takes_the_attention_shape_of_its_executor():
     """Two models of different attention shapes in one process (one after the other, or side by
     side) each plan with the shape of their own KV cache and query heads per KV head: step buffers
@@ -471,7 +525,7 @@ def test_plan_takes_the_attention_shape_of_its_executor():
         assert state.buffers.prefix.q.shape[1:] == (num_heads, head_dim)
 
 
-@needs_fa4
+@needs_kernel
 def test_a_layer_of_another_shape_than_the_plan_takes_the_regular_kernel():
     """A layer whose (heads, KV heads, head size) differ from the plan's declines the batch, so the
     step buffers are never used with another shape; layers of the plan's shape take it."""
@@ -516,7 +570,7 @@ def test_a_layer_of_another_shape_than_the_plan_takes_the_regular_kernel():
     assert not supported(20, 20, 64)
 
 
-@needs_fa4
+@needs_kernel
 def test_planner_reads_kv_manager_v2_block_table():
     """V2 keeps base page indices by request slot; the planner rescales them to the pages of the
     layer's ``get_buffers`` view and uploads the grouping to the step buffers."""
@@ -547,7 +601,7 @@ def test_planner_reads_kv_manager_v2_block_table():
     assert buffers.empty.tolist() == [False, False, True]
 
 
-@needs_fa4
+@needs_kernel
 @pytest.mark.parametrize("new_request_ids", [True, False], ids=["new_requests", "same_requests"])
 def test_planner_follows_new_pages_in_recycled_slots(new_request_ids):
     """Rows whose slots, first pages and lengths stay the same but whose shared pages change get a new
@@ -597,7 +651,7 @@ def test_planner_follows_new_pages_in_recycled_slots(new_request_ids):
     assert state.plan.grouping.prefix_indices.tolist() == fresh.prefix_indices.tolist()
 
 
-@needs_fa4
+@needs_kernel
 def test_planner_declines_short_drafts_and_eager_batches_without_sharing(monkeypatch):
     tpb = 4
     host = torch.zeros(1, 3, 2, 4, dtype=torch.int32)
@@ -647,7 +701,7 @@ class _Attn(SimpleNamespace):  # weak-referenceable, like the real attention lay
         return self.head_dim
 
 
-@needs_fa4
+@needs_kernel
 def test_library_cuda_graph_replay_matches_eager_across_steps(monkeypatch):
     """Capture one CUDA graph around the library's generation call of a layer (``run_generation``:
     per-step tail tables, K/V write, FA4 prefix, tail and merge) and replay it over steps whose
@@ -807,10 +861,10 @@ def test_library_cuda_graph_replay_matches_eager_across_steps(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# FlashAttention-4 kernels (SM90, SM100)
+# Shared-prefix kernels: FlashAttention-4 (SM90, SM100) and Triton (any bf16 tensor-core GPU)
 # --------------------------------------------------------------------------- #
 def _spec_case(num_heads, num_kv_heads, head_dim, q_len, shuffled, placeholder_rows, seed,
-               overshoot, massive=False):  # fmt: skip
+               overshoot, massive=False, prefix_pages=4, max_cached=90):  # fmt: skip
     """Tables, tensors and float64 reference of one speculative step: 3 groups of 5 rows sharing 4
     pages each, plus ``placeholder_rows`` rows without a shared prefix.
 
@@ -820,13 +874,15 @@ def _spec_case(num_heads, num_kv_heads, head_dim, q_len, shuffled, placeholder_r
     """
     device = torch.device("cuda")
     gen = torch.Generator().manual_seed(seed)
-    tpb, groups, per_group, prefix_pages = 32, 3, 5, 4
+    tpb, groups, per_group = 32, 3, 5
     sharing_rows = groups * per_group
     rows = sharing_rows + placeholder_rows
     # Tail lengths hitting page boundaries (-q_len, -1, 0, +1 around multiples of tpb) and random ones.
     special = [tpb - q_len, tpb - 1, tpb, tpb + 1, 2 * tpb - q_len, 0, 1]
     cached = [
-        special[r % len(special)] if r % 2 == 0 else int(torch.randint(0, 90, (1,), generator=gen))
+        special[r % len(special)]
+        if r % 2 == 0
+        else int(torch.randint(0, max_cached, (1,), generator=gen))
         for r in range(rows)
     ]
     cached = [max(c, 0) if r < sharing_rows else max(c, 0) + 70 for r, c in enumerate(cached)]
@@ -904,15 +960,13 @@ def _spec_case(num_heads, num_kv_heads, head_dim, q_len, shuffled, placeholder_r
     )  # fmt: skip
 
 
-def _make_prefix(case, num_heads, head_dim, q_len, splits=1):
-    from tensorrt_llm._torch.attention.backends.fmha.shared_prefix_fa4 import (
-        Fa4Prefix,
-        prefix_request_tables,
-    )
+def _make_prefix(case, num_heads, head_dim, q_len, splits=1, backend="fa4"):
+    from tensorrt_llm._torch.attention.backends.fmha.shared_prefix_fa4 import prefix_request_tables
 
+    Fa4Prefix, _ = _backend_classes(backend)
     groups = case["grouping"].num_groups
     requests = Fa4Prefix.num_requests_for(groups + 1, case["ntok"], q_len) * splits
-    max_pages = 8
+    max_pages = max(8, case["prefix_pages"])
     prefix = Fa4Prefix(case["ntok"], num_heads, head_dim, q_len, requests, max_pages,
                        torch.bfloat16, torch.device("cuda"), case["tpb"], splits=splits)  # fmt: skip
     tables = prefix_request_tables(
@@ -923,15 +977,15 @@ def _make_prefix(case, num_heads, head_dim, q_len, splits=1):
     return prefix
 
 
-def _make_tail(case, num_heads, head_dim, q_len, kv_factor=2, splits=1):
-    """``Fa4Tail`` of a case with its step tables built from a device block-offset table (batch
-    order, ``kv_factor`` entries per pool-view page, a row's shared pages first)."""
-    from tensorrt_llm._torch.attention.backends.fmha.shared_prefix_fa4 import Fa4Tail
-
+def _make_tail(case, num_heads, head_dim, q_len, kv_factor=2, splits=1, backend="fa4"):
+    """The tail of a case (``Fa4Tail`` or ``TritonTail``) with its step tables built from a device
+    block-offset table (batch order, ``kv_factor`` entries per pool-view page, a row's shared pages
+    first)."""
+    _, Fa4Tail = _backend_classes(backend)
     device = torch.device("cuda")
     rows, tpb, prefix_pages = case["rows"], case["tpb"], case["prefix_pages"]
     perm = case["perm"].tolist()
-    max_blocks = 64
+    max_blocks = max(64, prefix_pages + max(len(own) for own in case["own"]) + 2)
     offsets = torch.full((rows, max_blocks), -7, dtype=torch.int32)
     shared, kv_lens = [], [0] * rows
     for i in range(rows):
@@ -973,7 +1027,8 @@ def _run(case, pool, q, k, v, out, prefix, tail, head_dim):
                            prefix=prefix, tail=tail, sm_scale=1.0 / math.sqrt(head_dim))  # fmt: skip
 
 
-@needs_fa4
+@needs_kernel
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize(
     "num_heads,num_kv_heads,head_dim,q_len,shuffled,placeholder_rows,overshoot,massive",
     [
@@ -987,22 +1042,26 @@ def _run(case, pool, q, k, v, out, prefix, tail, head_dim):
     "prefix_splits,tail_splits,min_split_tokens",
     [(1, 1, 512), (3, 1, 32), (1, 4, 32), (8, 16, 32)],
 )
-def test_fa4_shared_prefix_attention_matches_dense_and_writes_kv(
-    num_heads, num_kv_heads, head_dim, q_len, shuffled, placeholder_rows, overshoot, massive,
-    prefix_splits, tail_splits, min_split_tokens, monkeypatch,
+def test_shared_prefix_attention_matches_dense_and_writes_kv(
+    backend, num_heads, num_kv_heads, head_dim, q_len, shuffled, placeholder_rows, overshoot,
+    massive, prefix_splits, tail_splits, min_split_tokens, monkeypatch,
 ):  # fmt: skip
-    """FlashAttention-4 for the shared pages (whole, or split into runs, some empty: 4 shared pages
-    split 8 ways) and the private pages + their merge against the float64 reference (also with
-    massive activations), and the step's K/V written at cached + j."""
+    """The kernels (FlashAttention-4, or Triton, whose tail has no split-KV) for the shared pages
+    (whole, or split into runs, some empty: 4 shared pages split 8 ways) and the private pages + their
+    merge against the float64 reference (also with massive activations), and the step's K/V written at
+    cached + j."""
     from tensorrt_llm._torch.attention.backends.fmha import flash_attn4_kernels as fa4_kernels
 
+    _require_backend(backend, prefix_splits, tail_splits)
     # One page (32 tokens) per run/chunk at least: the 4 shared pages really split.
     monkeypatch.setattr(fa4_kernels, "MIN_SPLIT_TOKENS", min_split_tokens)
     for seed in range(2):
         case = _spec_case(num_heads, num_kv_heads, head_dim, q_len, shuffled, placeholder_rows,
                           seed, overshoot, massive=massive)  # fmt: skip
-        prefix = _make_prefix(case, num_heads, head_dim, q_len, splits=prefix_splits)
-        tail = _make_tail(case, num_heads, head_dim, q_len, splits=tail_splits)
+        prefix = _make_prefix(
+            case, num_heads, head_dim, q_len, splits=prefix_splits, backend=backend
+        )
+        tail = _make_tail(case, num_heads, head_dim, q_len, splits=tail_splits, backend=backend)
         pool = case["pool"]
         before = pool.clone()
         out = torch.empty_like(case["q"])
@@ -1028,16 +1087,38 @@ def test_fa4_shared_prefix_attention_matches_dense_and_writes_kv(
         assert torch.equal(pool, expect)
 
 
-@needs_fa4
+@needs_kernel
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("prefix_splits", [1, 4])
+def test_shared_prefix_attention_matches_dense_at_long_context(backend, prefix_splits):
+    """Epic-sized shapes (20 MHA heads of size 128, 9 query tokens): 4,096 shared tokens per group
+    and private tails up to 2,000 tokens, whole or with the prefix cut into 4 runs, against the
+    float64 reference."""
+    _require_backend(backend, prefix_splits)
+    num_heads, head_dim, q_len = 20, 128, 9
+    case = _spec_case(num_heads, num_heads, head_dim, q_len, True, 2, 3, False,
+                      prefix_pages=128, max_cached=2000)  # fmt: skip
+    prefix = _make_prefix(case, num_heads, head_dim, q_len, splits=prefix_splits, backend=backend)
+    tail = _make_tail(case, num_heads, head_dim, q_len, backend=backend)
+    out = torch.empty_like(case["q"])
+    _run(case, case["pool"], case["q"], case["k"], case["v"], out, prefix, tail, head_dim)
+    torch.cuda.synchronize()
+    err = (out.double() - case["ref"]).abs().amax() / case["ref"].abs().amax()
+    assert float(err) < 2e-2, f"rel err {float(err)}"
+
+
+@needs_kernel
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("q_len", [9])
-def test_fa4_shared_prefix_attention_graph_replay_is_bit_exact(q_len):
+def test_shared_prefix_attention_graph_replay_is_bit_exact(backend, q_len):
     """One CUDA graph of a layer, replayed on new inputs, equals eager calls on the same buffers bit
     for bit."""
+    _require_backend(backend)
     device = torch.device("cuda")
     num_heads, num_kv_heads, head_dim = 20, 20, 128
     case = _spec_case(num_heads, num_kv_heads, head_dim, q_len, True, 2, 7, True)
-    prefix = _make_prefix(case, num_heads, head_dim, q_len)
-    tail = _make_tail(case, num_heads, head_dim, q_len)
+    prefix = _make_prefix(case, num_heads, head_dim, q_len, backend=backend)
+    tail = _make_tail(case, num_heads, head_dim, q_len, backend=backend)
     q, k, v = case["q"].clone(), case["k"].clone(), case["v"].clone()
     pool = case["pool"].clone()
     out_graph = torch.zeros_like(q)
@@ -1182,7 +1263,7 @@ def _eagle3_llm(model, prompts, n, max_tokens, draft_len, block_reuse=True):
     )
 
 
-@pytest.mark.skipif(not _fa4_available(), reason="needs SM90 or SM100 and FlashAttention-4")
+@needs_kernel
 @_eagle3_models("qwen2.5_7b")
 @pytest.mark.threadleak(enabled=False)
 def test_eagle3_n_sampling_with_library_keeps_acceptance_e2e(model):
@@ -1212,12 +1293,13 @@ def test_eagle3_n_sampling_with_library_keeps_acceptance_e2e(model):
     assert abs(on - off) <= 0.05 * off, (on, off)
 
 
-@pytest.mark.skipif(not _fa4_available(), reason="needs SM90 or SM100 and FlashAttention-4")
+@needs_kernel
 @_eagle3_models("qwen3_8b", "qwen2.5_7b")
 @pytest.mark.threadleak(enabled=False)
-def test_eagle3_greedy_n_sampling_matches_fa4_e2e(model):
-    """Greedy EAGLE-3 (8 draft tokens) n-sample children with the library and with FlashAttention-4
-    alone (the kernel the library takes the rows from) give the same first 16 tokens. The prompts
+def test_eagle3_greedy_n_sampling_matches_regular_attention_e2e(model):
+    """Greedy EAGLE-3 (8 draft tokens) n-sample children with the library and without it (the
+    regular kernels, with FlashAttention-4 decode attention where the GPU runs it) give the same
+    first 16 tokens. The prompts
     repeat a 64-token pattern, which the model continues with a clear margin: on the regular kernel
     without speculation the top-2 logprob gap of every one of the first 16 greedy tokens is at least
     0.5 nats (output logprobs are not available with speculative decoding), so a bf16 rounding
@@ -1242,8 +1324,9 @@ def test_eagle3_greedy_n_sampling_matches_fa4_e2e(model):
                 outputs = llm.generate(prompts, sampling_params=sampling)
         return [[tuple(c.token_ids) for c in out.outputs] for out in outputs]
 
-    reference = run({"TLLM_FMHA_LIBS": "+flash_attn4_generation"})
-    candidate = run({**_LIBRARY_ENV, "TLLM_FMHA_LIBS": f"+{lib.LIB_NAME},+flash_attn4_generation"})
+    fa4_decode = ",+flash_attn4_generation" if _fa4_available() else ""
+    reference = run({"TLLM_FMHA_LIBS": fa4_decode.lstrip(",")} if fa4_decode else {})
+    candidate = run({**_LIBRARY_ENV, "TLLM_FMHA_LIBS": f"+{lib.LIB_NAME}{fa4_decode}"})
     for ref_samples, cand_samples in zip(reference, candidate):
         assert len(cand_samples) == n
         for ref_tokens, cand_tokens in zip(ref_samples, cand_samples):

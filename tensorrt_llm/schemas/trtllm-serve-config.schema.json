@@ -2984,6 +2984,21 @@
           "description": "Developer interface: dynamically adjust draft length based on active batch size in runtime.Maps batch size to draft lengths.For example: draft_len_schedule = {4:4, 8:2, 32:1} - Batch sizes 1-4:   use draft_len=4 - Batch sizes 5-8:   use draft_len=2 - Batch sizes 9-32:  use draft_len=1 - Batch sizes 33+:   use draft_len=0 (implicit, speculation disabled). Mutually exclusive with max_concurrency since draft_len_schedule implicitly support max concurrency control.",
           "title": "Draft Len Schedule"
         },
+        "draft_sliding_window": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Sliding-window size, in tokens, for the Eagle3 draft layer's attention. When unset, the draft layer attends the full context. Set it to the window the draft checkpoint was trained with, such as the checkpoint's sliding_window.",
+          "status": "prototype",
+          "title": "Draft Sliding Window"
+        },
         "dynamic_tree_max_topK": {
           "anyOf": [
             {

@@ -455,6 +455,19 @@ def restore_attn_metadata_after_draft_replay(attn_metadata, saved_state):
         saved_state.get('saved_backend_state'))
 
 
+def advance_draft_runtime_kv_lens(attn_metadata, num_rows: int) -> None:
+    """Advance the host KV lengths of the first ``num_rows`` rows by one token.
+
+    A draft loop advances the device lengths (``kv_lens_cuda``) after each draft
+    step. The single-token decode kernels size their shared memory from the
+    largest host length (``kv_lens_runtime``) and index it with the device
+    lengths, so the host lengths have to move with them and stay an upper bound.
+    """
+    runtime = getattr(attn_metadata, "kv_lens_runtime", None)
+    if runtime is not None:
+        runtime[:num_rows] += 1
+
+
 def get_force_num_accepted_tokens() -> int:
     """
     Read and parse the TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS environment

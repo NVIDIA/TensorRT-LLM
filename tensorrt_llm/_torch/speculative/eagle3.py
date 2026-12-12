@@ -29,6 +29,7 @@ from ..pyexecutor.scheduler import ScheduledRequests
 from .fused_accept import step0_epilogue
 from .interface import (INVALID_PROMPT_LOOKAHEAD_TOKEN, DraftRowPick,
                         SpecMetadata, SpecWorkerBase,
+                        advance_draft_runtime_kv_lens,
                         supports_sharded_target_sampling)
 from .kept_rows import (DraftKeptRows, generation_only_on_every_rank,
                         kept_row_ids)
@@ -1306,6 +1307,8 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                             runtime_draft_len -
                             num_accepted_tokens[num_contexts:])
                         attn_metadata.kv_lens_cuda[:num_contexts] += 1
+                        advance_draft_runtime_kv_lens(attn_metadata,
+                                                      num_contexts)
 
                     if has_kv_cache:
                         self._prepare_flash_mla_generation_layout(
@@ -1328,6 +1331,8 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                             inputs["kv_lens_increment"] = batch_size
                         else:
                             attn_metadata.kv_lens_cuda[:batch_size] += 1
+                        advance_draft_runtime_kv_lens(attn_metadata,
+                                                      batch_size)
                         attn_metadata.update_for_spec_dec()
         next_new_tokens = None
         if token_buffer is not None:
