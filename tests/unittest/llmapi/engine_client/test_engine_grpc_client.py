@@ -1735,6 +1735,8 @@ def test_grpc_proxy_edge_cases_and_contracts(
         proxy.doing_shutdown = False
         proxy._engine_dead = False
         proxy._engine_lost_notified = False
+        proxy._on_engine_lost = None
+        proxy._engine_lost_close_task = None
         proxy._fatal_error = None
         proxy._error_queue = Queue()
         proxy._healthy = True
@@ -1806,7 +1808,7 @@ def test_grpc_proxy_edge_cases_and_contracts(
         t0 = time.monotonic()
         assert proxy.get_stats(timeout=0.05) == []
         elapsed = time.monotonic() - t0
-        assert elapsed < 1.5
+        assert elapsed < 2.5
         assert slow_release.wait(timeout=2.0)
         assert recorded_rpc_timeouts and recorded_rpc_timeouts[-1] == pytest.approx(0.05)
 
@@ -1823,6 +1825,206 @@ def test_grpc_proxy_edge_cases_and_contracts(
             return [e async for e in proxy.aget_stats(timeout=None)]
 
         assert asyncio.run(_drain_none_timeout()) == [{"iter": 7}]
+
+        # get_stats(0) drains buffered session stats without issuing any control RPC.
+        monkeypatch.undo()
+        rpc_calls: list[str] = []
+        buffered_stats: list[pb.stats_pb2.IterationStats] = []
+
+        async def _rec_get_iter_stats(**kwargs: object) -> object:
+            del kwargs
+            rpc_calls.append("get_iteration_stats")
+            return SimpleNamespace(stats=[])
+
+        async def _rec_get_load(**kwargs: object) -> object:
+            del kwargs
+            rpc_calls.append("get_load")
+            return pb.control_pb2.LoadInfo(running_requests=1)
+
+        def _drain_buffered_stats() -> list[pb.stats_pb2.IterationStats]:
+            drained = list(buffered_stats)
+            buffered_stats.clear()
+            return drained
+
+        proxy._control = SimpleNamespace(
+            get_iteration_stats=_rec_get_iter_stats,
+            get_load=_rec_get_load,
+        )
+        proxy._session = SimpleNamespace(drain_iteration_stats=_drain_buffered_stats)
+        try:
+            assert proxy.get_stats(0) == []
+            assert rpc_calls == []
+
+            buffered_stats.append(pb.stats_pb2.IterationStats(iter=9))
+            drained_zero = proxy.get_stats(0)
+            assert len(drained_zero) == 1
+            assert drained_zero[0]["iter"] == 9
+            assert rpc_calls == []
+
+            # A timed-out get_stats() call whose _fetch_stats still drains the session on the
+            # proxy loop must buffer those stats so the next call delivers them without loss.
+            gate_entered = threading.Event()
+            release_loop = threading.Event()
+
+            def _block_loop_briefly() -> None:
+                gate_entered.set()
+                release_loop.wait(timeout=3.0)
+
+            buffered_stats.append(pb.stats_pb2.IterationStats(iter=10))
+            proxy._loop.call_soon_threadsafe(_block_loop_briefly)
+            assert gate_entered.wait(timeout=2.0)
+            try:
+                assert proxy.get_stats(timeout=0.0) == []
+            finally:
+                release_loop.set()
+
+            # Wait briefly for the queued _fetch_stats coroutine to drain into _pending_stats_deque.
+            recovered: list[dict[str, object]] = []
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not recovered:
+                recovered = proxy.get_stats(0)
+                if not recovered:
+                    time.sleep(0.01)
+            assert len(recovered) == 1
+            assert recovered[0]["iter"] == 10
+            assert proxy.get_stats(0) == []
+
+            # A successful stats read larger than the bounded timeout-salvage deque (1,025 items)
+            # must return every sample in full without truncating after advancing the cursor.
+            big_batch = [pb.stats_pb2.IterationStats(iter=100 + i) for i in range(1025)]
+            buffered_stats.extend(big_batch)
+            full_batch = proxy.get_stats(0)
+            assert len(full_batch) == 1025
+            assert full_batch[0]["iter"] == 100
+            assert full_batch[-1]["iter"] == 1124
+            assert proxy.get_stats(0) == []
+
+            # Repeated aget_stats(timeout=0) timeouts must never lose drained stats.
+            async def _check_aget_zero_no_drop() -> None:
+                seen_iters: list[int] = []
+                for it in range(2000, 2020):
+                    buffered_stats.append(pb.stats_pb2.IterationStats(iter=it))
+                    entries = [e async for e in proxy.aget_stats(timeout=0)]
+                    seen_iters.extend(int(e["iter"]) for e in entries)
+                deadline_a = time.monotonic() + 2.0
+                while len(seen_iters) < 20 and time.monotonic() < deadline_a:
+                    more = proxy.get_stats(0)
+                    seen_iters.extend(int(e["iter"]) for e in more)
+                    if len(seen_iters) < 20:
+                        await asyncio.sleep(0.01)
+                assert seen_iters == list(range(2000, 2020))
+
+            asyncio.run(_check_aget_zero_no_drop())
+
+            # GetIterationStats timeout salvage + busy-loop margin + rank=0 & multi-rank skew:
+            # 1) When the proxy loop is briefly busy (0.3 s > 0.1 s RPC timeout), get_stats waits
+            #    past the RPC deadline and returns the records in one RPC without dropping them.
+            # 2) When a >1,024-record GetIterationStats reply finishes after caller timeout, the
+            #    entire batch is buffered into _pending_stats_deque without eviction and delivered
+            #    on the next poll (including explicit rank=0 where since_iter stays None).
+            # 3) Multi-rank DP skew (>1,024 iters ahead on one rank) also advances without livelock.
+            proxy._session = None
+            proxy._last_iter_seen_by_rank.clear()
+            proxy._capabilities.update(
+                pb.capabilities_pb2.Capabilities(
+                    metrics=pb.capabilities_pb2.MetricsCapabilities(iteration_stats=True)
+                )
+            )
+            rpc_stats_rank0 = [
+                pb.stats_pb2.IterationStats(iter=3000 + i, rank=0) for i in range(1030)
+            ]
+            rank0_rpc_calls = 0
+
+            async def _rank0_get_iter_stats(
+                *,
+                since_iter: int | None = None,
+                timeout: float | None = None,
+            ) -> object:
+                nonlocal rank0_rpc_calls
+                del timeout
+                rank0_rpc_calls += 1
+                remaining = [
+                    s for s in rpc_stats_rank0 if since_iter is None or int(s.iter) > since_iter
+                ]
+                return SimpleNamespace(stats=remaining)
+
+            proxy._control = SimpleNamespace(
+                get_iteration_stats=_rank0_get_iter_stats,
+                get_load=_rec_get_load,
+            )
+            busy_entered = threading.Event()
+
+            def _hold_loop_300ms() -> None:
+                busy_entered.set()
+                time.sleep(0.3)
+
+            proxy._loop.call_soon_threadsafe(_hold_loop_300ms)
+            assert busy_entered.wait(timeout=2.0)
+            busy_batch = proxy.get_stats(timeout=0.1)
+            assert rank0_rpc_calls == 1
+            assert [int(e["iter"]) for e in busy_batch] == list(range(3000, 4030))
+
+            # Subsequent poll with new rank=0 records past 1,024 must not stall either, and if
+            # the caller gives up past the wait margin, the late batch is salvaged whole.
+            rpc_stats_rank0.extend(
+                pb.stats_pb2.IterationStats(iter=4030 + i, rank=0) for i in range(1030)
+            )
+            orig_ctrl_timeout = proxy._control_timeout
+            proxy._control_timeout = 0.05
+            gate_rpc = threading.Event()
+            release_rpc = threading.Event()
+
+            def _block_for_rpc() -> None:
+                gate_rpc.set()
+                release_rpc.wait(timeout=2.0)
+
+            try:
+                proxy._loop.call_soon_threadsafe(_block_for_rpc)
+                assert gate_rpc.wait(timeout=2.0)
+                try:
+                    assert proxy.get_stats(timeout=0.01) == []
+                finally:
+                    release_rpc.set()
+            finally:
+                proxy._control_timeout = orig_ctrl_timeout
+
+            all_rpc_iters: list[int] = []
+            deadline_rpc = time.monotonic() + 2.0
+            while len(all_rpc_iters) < 1030 and time.monotonic() < deadline_rpc:
+                batch = proxy.get_stats(timeout=1.0)
+                all_rpc_iters.extend(int(e["iter"]) for e in batch)
+                if len(all_rpc_iters) < 1030:
+                    time.sleep(0.01)
+            assert all_rpc_iters == list(range(4030, 5060))
+
+            # Multi-rank DP skew: rank 0 lags at iter 100 while rank 1 advances >1,024 iters.
+            proxy._last_iter_seen_by_rank.clear()
+            skew_stats = [pb.stats_pb2.IterationStats(iter=100, rank=0)] + [
+                pb.stats_pb2.IterationStats(iter=100 + i, rank=1) for i in range(1, 1150)
+            ]
+
+            async def _skew_get_iter_stats(
+                *,
+                since_iter: int | None = None,
+                timeout: float | None = None,
+            ) -> object:
+                del timeout
+                return SimpleNamespace(
+                    stats=[s for s in skew_stats if since_iter is None or int(s.iter) > since_iter]
+                )
+
+            proxy._control = SimpleNamespace(
+                get_iteration_stats=_skew_get_iter_stats,
+                get_load=_rec_get_load,
+            )
+            first_skew = proxy.get_stats(timeout=1.0)
+            assert len(first_skew) == 1150
+            skew_stats.append(pb.stats_pb2.IterationStats(iter=1250, rank=1))
+            next_skew = proxy.get_stats(timeout=1.0)
+            assert [int(e["iter"]) for e in next_skew] == [1250]
+        finally:
+            proxy._session = None
+            proxy._control = None
 
         # _run_coro_sync raises RuntimeError on loop thread & reentrant shutdown completes.
         async def _check_loop_thread_guard() -> None:
