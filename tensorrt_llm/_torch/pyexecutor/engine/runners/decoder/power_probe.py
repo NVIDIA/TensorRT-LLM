@@ -423,29 +423,37 @@ def _probe_batch(
         yield None
         return
 
-    with (
-        graphs.no_cuda_graph(),
-        dummy_requests.release_batch_context(warmup_request, resource_manager) as batch,
-    ):
-        ctx = _allreduce_min(
-            dist, mapping, dummy_requests.uniform_decode_token_num(resource_manager, ctx)
-        )
-        graphs._prepare_capture_batch(
-            batch,
-            resource_manager,
-            enable_spec_decode=enable_spec_decode,
-            runtime_draft_len=draft_len,
-        )
-
-        def _one_pass() -> None:
-            graphs.forward_discarded_warmup(
+    batch_exc: Exception | None = None
+    try:
+        with (
+            graphs.no_cuda_graph(),
+            dummy_requests.release_batch_context(warmup_request, resource_manager) as batch,
+        ):
+            ctx = _allreduce_min(
+                dist, mapping, dummy_requests.uniform_decode_token_num(resource_manager, ctx)
+            )
+            graphs._prepare_capture_batch(
                 batch,
                 resource_manager,
                 enable_spec_decode=enable_spec_decode,
                 runtime_draft_len=draft_len,
             )
 
-        yield _one_pass, ctx
+            def _one_pass() -> None:
+                graphs.forward_discarded_warmup(
+                    batch,
+                    resource_manager,
+                    enable_spec_decode=enable_spec_decode,
+                    runtime_draft_len=draft_len,
+                )
+
+            yield _one_pass, ctx
+    except Exception as exc:  # noqa: BLE001
+        batch_exc = exc
+    if not _all_ranks_ok(dist, mapping, batch_exc is None):
+        if batch_exc is not None:
+            raise batch_exc
+        raise RuntimeError("ReactGraph power probe batch release failed on another rank.")
 
 
 def _timed_pass_s(
