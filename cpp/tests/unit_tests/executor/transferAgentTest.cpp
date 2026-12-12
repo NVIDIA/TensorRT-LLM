@@ -458,6 +458,46 @@ TEST_P(TransferAgentTest, SyncMessage)
     xferAgent1->invalidateRemoteAgent(agent0);
 }
 
+TEST_P(TransferAgentTest, RequestBoundSyncMessage)
+{
+    if (backend != "nixl")
+    {
+        GTEST_SKIP() << "NIXL request-bound completion";
+    }
+    std::string const agent0{"agent0"}, agent1{"agent1"};
+    BaseAgentConfig config0{agent0, true, false, true}, config1{agent1, true, false, true};
+    auto sender = makeTransferAgent(config0);
+    auto receiver = makeTransferAgent(config1);
+    ASSERT_TRUE(sender);
+    ASSERT_TRUE(receiver);
+
+    std::vector<char> source(100, 10);
+    std::vector<char> destination(100, 1);
+    RegisteredHostMemory senderMemory(MemoryDescs{MemoryType::kDRAM, {MemoryDesc{source}}}, sender.get());
+    RegisteredHostMemory receiverMemory(MemoryDescs{MemoryType::kDRAM, {MemoryDesc{destination}}}, receiver.get());
+    sender->loadRemoteAgent(agent1, receiver->getLocalConnectionInfo());
+    while (!sender->checkRemoteDescs(agent1, receiverMemory.getDescs()))
+    {
+    }
+
+    auto const message = std::string("completion-owned-by-transfer");
+    TransferRequest request{TransferOp::kWRITE, senderMemory.getDescs(), receiverMemory.getDescs(), agent1, message};
+    auto status = sender->submitTransferRequests(request);
+    ASSERT_TRUE(status);
+    ASSERT_EQ(status->wait(), TransferState::kSUCCESS);
+
+    auto notifications = receiver->getNotifiedSyncMessages();
+    auto const notificationDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (notifications.empty() && std::chrono::steady_clock::now() < notificationDeadline)
+    {
+        notifications = receiver->getNotifiedSyncMessages();
+    }
+    ASSERT_EQ(notifications[agent0], std::vector<SyncMessage>{message});
+    EXPECT_EQ(source, destination);
+
+    sender->invalidateRemoteAgent(agent1);
+}
+
 // A status whose transfer completed successfully must remain safe to query and destroy
 // after its owning agent is destroyed.
 TEST_P(TransferAgentTest, StatusOutlivesAgent)
