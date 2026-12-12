@@ -695,6 +695,10 @@ def test_shared_ulysses_ce_source_selects_legacy_and_catalog_consumers(
     } <= selected
     quality = "visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py"
     assert any(entry.startswith(quality) for entry in selected)
+    assert (
+        "examples/visual_gen/test_visual_gen_multi_gpu.py::test_wan22_t2v_ce_lpips_against_golden"
+        in selected
+    )
     assert unit + "multi_gpu/test_flux_ulysses.py" not in selected
     assert unit + "modeling_v2/catalog/attention/test_cute_fmha.py" not in selected
 

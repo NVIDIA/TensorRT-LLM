@@ -260,7 +260,7 @@ def _wan22_reference_media_worker(rank, kwargs, tllm_site):
         WAN22_LPIPS_NUM_INFERENCE_STEPS,
         WAN22_LPIPS_GUIDANCE_SCALE,
         WAN22_LPIPS_SEED,
-        attention_backend=WAN22_MULTI_GPU_LPIPS_ATTENTION_BACKEND,
+        attention_backend=kwargs["attention_backend"],
         parallel=None,
         fully_eager=True,
     )
@@ -268,12 +268,12 @@ def _wan22_reference_media_worker(rank, kwargs, tllm_site):
     _save_lpips_video_mp4(video, kwargs["reference_path"], frame_rate=WAN22_LPIPS_FRAME_RATE)
 
 
-@pytest.fixture(scope="session")
-def wan22_within_build_reference(tmp_path_factory):
-    """Fully-eager single-GPU WAN2.2 reference video cut at the current build.
+def _wan22_within_build_reference(
+    tmp_path_factory: pytest.TempPathFactory, attention_backend: str
+) -> Path:
+    """Generate a fully-eager single-GPU Wan2.2 reference at the current build.
 
-    Session-scoped: one extra generation amortized over every multi-GPU/TP
-    variant in the session. Scoring each variant against this reference
+    Scoring a matching-backend variant against this reference
     (instead of only the frozen golden) isolates the parallelism invariant
     from whole-build numerics drift: both sides of the comparison shift
     together when bf16 numerics legitimately change (nvbug 6655990).
@@ -289,16 +289,39 @@ def wan22_within_build_reference(tmp_path_factory):
     )
     reference_path = (
         tmp_path_factory.mktemp("wan22_within_build_ref")
-        / "wan22_t2v_fa4_fully_eager_within_build_reference.mp4"
+        / f"wan22_t2v_{attention_backend.lower()}_fully_eager_within_build_reference.mp4"
     )
     mp.spawn(
         _wan22_reference_media_worker,
-        args=({"model_path": model_path, "reference_path": str(reference_path)}, tllm_site),
+        args=(
+            {
+                "model_path": model_path,
+                "reference_path": str(reference_path),
+                "attention_backend": attention_backend,
+            },
+            tllm_site,
+        ),
         nprocs=1,
         join=True,
     )
     assert reference_path.is_file(), f"Reference generation did not produce {reference_path}"
     return reference_path
+
+
+@pytest.fixture(scope="session")
+def wan22_within_build_reference(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Share one FA4 reference across the existing multi-GPU and TP tests."""
+    return _wan22_within_build_reference(
+        tmp_path_factory, WAN22_MULTI_GPU_LPIPS_ATTENTION_BACKEND
+    )
+
+
+@pytest.fixture(scope="session")
+def wan22_vanilla_within_build_reference(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Use the same Vanilla backend as the head-group CE quality test."""
+    if torch.cuda.device_count() < 4:
+        pytest.skip("Head-group CE quality comparison requires four GPUs")
+    return _wan22_within_build_reference(tmp_path_factory, "VANILLA")
 
 
 def _wan22_lpips_distributed_worker(rank: int, world_size: int, **kwargs) -> None:
@@ -443,11 +466,17 @@ def test_wan22_t2v_lpips_against_golden_tp(
     )
 
 
-def test_wan22_t2v_ce_lpips_against_golden(_visual_gen_deps: object, tmp_path: Path) -> None:
+def test_wan22_t2v_ce_lpips_against_golden(
+    _visual_gen_deps: object,
+    tmp_path: Path,
+    wan22_vanilla_within_build_reference: Path,
+) -> None:
     _run_wan22_t2v_lpips_case(
         tmp_path,
         "ulysses4_ce_1_rest",
         {"ulysses_size": 4, "ulysses_head_plan": "1,rest"},
+        wan22_vanilla_within_build_reference,
+        WAN_MULTI_GPU_EXACT_WITHIN_BUILD_LPIPS_THRESHOLD,
         attention_backend="VANILLA",
         golden_video="wan22_t2v_lpips_golden_video.mp4",
         # Match the existing single-GPU Wan2.2 check against this frozen golden.

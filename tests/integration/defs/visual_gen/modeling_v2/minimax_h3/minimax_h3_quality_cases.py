@@ -550,6 +550,7 @@ def check_diffusers_lpips_and_audio_reference(
 
 
 MINIMAX_H3_MULTI_GPU_LPIPS_THRESHOLD = 0.30
+MINIMAX_H3_CE_NATIVE_LPIPS_THRESHOLD = 0.05
 
 
 def check_text_encoder_tp_lpips(tmp_path, monkeypatch, world_size):
@@ -677,6 +678,14 @@ def check_ulysses_parallel_vae_lpips(tmp_path, ulysses_size, vae_size, backend):
         assert score < MINIMAX_H3_MULTI_GPU_LPIPS_THRESHOLD, (
             f"H3 parallelism changed output: mean LPIPS={score:.6f} "
             f">= {MINIMAX_H3_MULTI_GPU_LPIPS_THRESHOLD}"
+        )
+    if configurations[-1][2] is not None:
+        native = videos[2].permute(0, 1, 4, 2, 3).float().div(255)
+        ce_native_score = _mean_lpips_distance(videos[3], native)
+        print(f"H3 head-group CE vs native Ulysses: mean LPIPS={ce_native_score:.6f}")
+        assert ce_native_score < MINIMAX_H3_CE_NATIVE_LPIPS_THRESHOLD, (
+            f"H3 CE changed native Ulysses output: mean LPIPS={ce_native_score:.6f} "
+            f">= {MINIMAX_H3_CE_NATIVE_LPIPS_THRESHOLD}"
         )
 
 

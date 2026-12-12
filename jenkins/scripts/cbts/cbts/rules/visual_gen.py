@@ -87,6 +87,7 @@ _VG_CE_SOURCE_EXTRA_TESTS = {
 _VG_CE_SOURCE_TESTS = {
     source: {
         "unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py",
+        "examples/visual_gen/test_visual_gen_multi_gpu.py::test_wan22_t2v_ce_lpips_against_golden",
         *(f"unittest/_torch/visual_gen/{test}" for test in tests),
     }
     for source, tests in _VG_CE_SOURCE_EXTRA_TESTS.items()
