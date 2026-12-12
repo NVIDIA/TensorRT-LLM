@@ -34,6 +34,7 @@ l0_gb300_multi_gpus:
   - unittest/_torch/modeling_v2/models/kimi_k31/ops -m "gpu2 or gpu4"
   - unittest/_torch/modeling_v2/models/kimi_k31/kernels -m "gpu2 or gpu4"
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/comm
+  - unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_10x__default/ops/comm
   # DeepSeek-V4.1-Flash's engine collectives (ops/comm: 4 ranks, skipped below 4 GPUs).
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/comm TIMEOUT (30)
   # Its four-rank Engram exchange (l0_b300's single-GPU ops/engram entry ignores it).
@@ -91,6 +92,11 @@ l0_gb300_multi_gpus:
   - accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_103__dep/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm103Dep::test_accuracy[dep4-quick]
   - accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_103__tp/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm103Tp::test_accuracy[tp4-quick]
   - accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_103__tp/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm103Tp::test_llguidance
+  # Unified default target post-merge 4-GPU e2e gates (dep4, tp4, and dep4 lm_head TP
+  # fallback; core-e2e-tep4 runs pre-merge in l0_gb300).
+  - accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_10x__default/test_e2e.py::TestModelingV2MistralLarge4Nvfp4Sm10xDefault::test_e2e[core-e2e-dep4]
+  - accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_10x__default/test_e2e.py::TestModelingV2MistralLarge4Nvfp4Sm10xDefault::test_e2e[core-e2e-tp4]
+  - accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_10x__default/test_e2e.py::TestModelingV2MistralLarge4Nvfp4Sm10xDefault::test_e2e[core-fallback_dep4_lm_head_tp-dep4]
   # DeepSeek-V4.1-Flash MegaMoE entries: the 4-rank EP4 matrix (cute_dsl_megamoe_nvfp4, megamoe_workspace and the
   # megamoe_* entries as the composition a target runs). It launches its own mpirun, so it runs alone.
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_cute_dsl_megamoe_nvfp4.py TIMEOUT (60)
