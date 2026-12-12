@@ -91,6 +91,7 @@ l0_a100:
     - unittest/_torch/sampler/test_penalties_e2e.py
     - unittest/_torch/sampler/test_watermark.py
     - unittest/_torch/sampler/test_logits_logprobs.py
+    - unittest/_torch/sampler/test_nonblocking_compile.py
     - unittest/_torch/disaggregation/test_disagg_index_mapper_early_release.py
     - unittest/_torch/pyexecutor/kv_cache/sharing
     - unittest/_torch/pyexecutor/kv_cache/test_kv_cache_v2_branch_snapshot.py
