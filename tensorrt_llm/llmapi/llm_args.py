@@ -516,6 +516,11 @@ class EncodeCudaGraphConfig(BaseCudaGraphConfig):
         llm = LLM(model, encode_only=True, cuda_graph_config=cuda_graph_config)
         # token_type_ids: one value per token, prompts packed in order.
         outputs = llm.encode(prompts, token_type_ids=token_type_ids)
+
+    The bucket rules above apply to ordinary token encoder graphs. FlashInfer
+    multi-item graphs capture the ordered packed request widths in
+    ``multi_item_seq_lens``. With ``enable_padding``, the runner rounds up each
+    request width before looking for a matching layout.
     """
 
     mode: Literal["encode"] = Field(
@@ -529,7 +534,8 @@ class EncodeCudaGraphConfig(BaseCudaGraphConfig):
         "in a batch) to create encoder CUDA graphs for. Required for an "
         "encoder that packs a variable number of tokens per request; ignored "
         "by an encoder whose input is a fixed-shape per-request feature "
-        "tensor, which derives this from the model.")
+        "tensor, which derives this from the model. Multi-item graphs use "
+        "`multi_item_seq_lens` for their capture widths.")
 
     max_num_token: NonNegativeInt = Field(
         default=0,
@@ -546,7 +552,8 @@ class EncodeCudaGraphConfig(BaseCudaGraphConfig):
         "graphs for. Required for an encoder that packs a variable number of "
         "tokens per request; ignored by an encoder whose input is a "
         "fixed-shape per-request feature tensor, which derives this from the "
-        "model.")
+        "model. For multi-item graphs, this list is optional and supplies "
+        "per-request padding buckets.")
 
     max_seq_len: NonNegativeInt = Field(
         default=0,
@@ -555,6 +562,19 @@ class EncodeCudaGraphConfig(BaseCudaGraphConfig):
         "`seq_lens` is provided, must equal max(seq_lens); otherwise "
         "`seq_lens` is generated from this value. Ignored by a fixed-shape "
         "feature encoder.")
+
+    multi_item_seq_lens: Optional[List[Annotated[
+        List[Annotated[int, Field(ge=4, le=65535)]],
+        Field(min_length=1)]]] = Field(
+            default=None,
+            min_length=1,
+            status="prototype",
+            telemetry=False,
+            description="Ordered per-request token widths for startup graphs "
+            "for FlashInfer multi-item encode with per-token logits. "
+            "Use enable_padding to pad shorter requests to the slot widths. "
+            "Give each worker the same layouts to share the warmup configuration."
+        )
 
     extra_model_inputs: List[EncodeExtraInputSpec] = Field(
         default_factory=list,
@@ -9344,9 +9364,9 @@ class TorchLlmArgs(BaseLlmArgs):
             encoder_keys = {
                 "num_tokens", "max_num_token", "seq_lens", "max_seq_len"
             }
-            v = dict(v)
-            v["mode"] = "encode" if any(k in v and v[k] not in (None, 0)
-                                        for k in encoder_keys) else "decode"
+            is_encoder = "multi_item_seq_lens" in v or any(
+                v.get(key) not in (None, 0) for key in encoder_keys)
+            v = dict(v, mode="encode" if is_encoder else "decode")
         return v
 
     multimodal_config: MultimodalConfig = Field(

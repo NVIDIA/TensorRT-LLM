@@ -2641,10 +2641,28 @@ _ENCODER_SOURCE_SEQ_LENS = "_encoder_source_seq_lens"
 _ENCODER_SOURCE_TO_SLOT = "_encoder_source_to_slot"
 
 
+@dataclass(frozen=True)
+class MultiItemEncoderKey:
+    """Ordered physical request widths for a packed multi-item encoder graph."""
+
+    seq_lens: Tuple[int, ...]
+
+    @property
+    def bucket_shape(self) -> EncoderKeyType:
+        """Aggregate dimensions used for buffers and profiling."""
+        widths = self.seq_lens
+        return len(widths), sum(widths), max(widths)
+
+
+EncoderGraphKey: TypeAlias = EncoderKeyType | MultiItemEncoderKey
+
+
 def _encoder_graph_workflow_metadata(
-        runner: "EncoderCUDAGraphRunner", key: EncoderKeyType,
+        runner: "EncoderCUDAGraphRunner", key: EncoderGraphKey,
         inputs: dict[str, Any], operation: str) -> dict[str, MetadataValue]:
     """Observe encoder buckets and retained unpadded host sequence lengths."""
+    if isinstance(key, MultiItemEncoderKey):
+        key = key.bucket_shape
     fields: dict[str, MetadataValue] = {
         "workflow.graph.kind":
         "encoder",
@@ -2693,7 +2711,7 @@ def _encoder_graph_workflow_metadata(
 
 
 def _encoder_capture_workflow_metadata(
-        runner: "EncoderCUDAGraphRunner", key: EncoderKeyType,
+        runner: "EncoderCUDAGraphRunner", key: EncoderGraphKey,
         forward_fn: Callable, inputs: dict[str, Any],
         **_kwargs: object) -> dict[str, MetadataValue]:
     """Describe encoder capture buckets and available source lengths."""
@@ -2703,7 +2721,7 @@ def _encoder_capture_workflow_metadata(
 
 
 def _encoder_replay_workflow_metadata(
-        runner: "EncoderCUDAGraphRunner", key: EncoderKeyType,
+        runner: "EncoderCUDAGraphRunner", key: EncoderGraphKey,
         inputs: dict[str, Any], **_kwargs: object) -> dict[str, MetadataValue]:
     return _encoder_graph_workflow_metadata(runner, key, inputs, "replay")
 
@@ -2736,6 +2754,7 @@ class EncoderCUDAGraphRunnerConfig:
     # Each gets a device buffer (+ pinned host staging) sized at its bucket maximum.
     cuda_graph_extra_inputs: List[EncodeExtraInputSpec] = field(
         default_factory=list)
+    multi_item_seq_lens: Tuple[Tuple[int, ...], ...] = ()
 
 
 class EncoderCUDAGraphRunner:
@@ -2748,6 +2767,9 @@ class EncoderCUDAGraphRunner:
 
     Restricted to `TrtllmAttentionMetadata`: FlashInfer's per-batch planner
     state is not compatible with CUDA graph capture/replay.
+
+    Fixed-layout multi-item FlashInfer graphs are an exception. Each ordered
+    layout retains its own plan and metadata.
     """
 
     WARMUP_STEPS = 1
@@ -2821,10 +2843,15 @@ class EncoderCUDAGraphRunner:
         for key in sorted(self.capture_keys):
             self._capture_keys_by_batch_size.setdefault(key[0], []).append(key)
 
-        self.graphs: Dict[EncoderKeyType, torch.cuda.CUDAGraph] = {}
-        self.graph_outputs: Dict[EncoderKeyType, Callable[[],
-                                                          Optional[Any]]] = {}
-        self.graph_metadata: Dict[EncoderKeyType, Dict[str, Any]] = {}
+        self.multi_item_bucket_widths = sorted(
+            set(self.supported_seq_lens) | {
+                width
+                for layout in config.multi_item_seq_lens
+                for width in layout
+            })
+        self.graphs: Dict[EncoderGraphKey, torch.cuda.CUDAGraph] = {}
+        self.graph_outputs: Dict[EncoderGraphKey, Any] = {}
+        self.graph_metadata: Dict[EncoderGraphKey, Dict[str, Any]] = {}
         self.memory_pool = None
 
         self.shared_static_tensors: Dict[str, torch.Tensor] = {}
@@ -2944,7 +2971,11 @@ class EncoderCUDAGraphRunner:
                        pin_memory=prefer_pinned()),
         }
 
-        self._create_extra_input_buffers(max_total_tokens, max_batch_size)
+        if self.extra_input_specs:
+            layouts = self.config.multi_item_seq_lens
+            self._create_extra_input_buffers(
+                max(max_total_tokens, max(map(sum, layouts), default=0)),
+                max(max_batch_size, max(map(len, layouts), default=0)))
 
         # Cached arange used by replay() to build packed position_ids in-place via slice copies.
         self._arange_max = torch.arange(max_total_tokens, dtype=torch.int32)
@@ -2989,6 +3020,17 @@ class EncoderCUDAGraphRunner:
         # Unreachable: the spec validator pins the symbolic dim to the known set.
         raise ValueError(
             f"EncodeExtraInputSpec.shape uses unknown symbolic dim {sym!r}")
+
+    def _extra_input_views(self,
+                           key: EncoderKeyType) -> Dict[str, torch.Tensor]:
+        """Slice the stable extra inputs to the current graph shape."""
+        views = {}
+        for spec in self.extra_input_specs:
+            _, axis = spec.symbolic_dim()
+            views[spec.name] = torch.narrow(
+                self.shared_static_tensors[spec.name], axis, 0,
+                self._extra_input_padded_size(spec, key))
+        return views
 
     @staticmethod
     def _round_up(value: int, supported: List[int]) -> int:
@@ -3364,6 +3406,23 @@ class EncoderCUDAGraphRunner:
         self.retire_staging()
         return self.graph_metadata[key]["attn_metadata"]
 
+    def multi_item_graph_metadata(
+        self, seq_lens: List[int]
+    ) -> Tuple[Optional[Any], Optional[MultiItemEncoderKey]]:
+        """Look up the captured plan for the rounded ordered request widths."""
+        if not self.enabled or not self.config.multi_item_seq_lens:
+            return None, None
+
+        widths = tuple(seq_lens)
+        if self.padding_enabled:
+            widths = tuple(
+                self._round_up(length, self.multi_item_bucket_widths)
+                for length in widths)
+        key = MultiItemEncoderKey(widths)
+        if key not in self.graphs:
+            return None, None
+        return self.graph_metadata[key]["attn_metadata"], key
+
     def captured_graph_metadata(
         self,
         inputs: Dict[str, Any],
@@ -3494,7 +3553,7 @@ class EncoderCUDAGraphRunner:
             return any(self._contains_nested_tensor(v) for v in x)
         return False
 
-    def needs_capture(self, key: EncoderKeyType) -> bool:
+    def needs_capture(self, key: EncoderGraphKey) -> bool:
         return self._capture_allowed and key not in self.graphs
 
     def _stage_inputs(self, key: EncoderKeyType, inputs: Dict[str,
@@ -3678,18 +3737,26 @@ class EncoderCUDAGraphRunner:
                            metadata_factory=_encoder_capture_workflow_metadata)
     def capture(
         self,
-        key: EncoderKeyType,
+        key: EncoderGraphKey,
         forward_fn: Callable[[Dict[str, Any]], Any],
         inputs: Dict[str, Any],
     ) -> Any:
         """Warm up and/or capture the forward pass for a graph key."""
-        capture_inputs, capture_h2d = (self._prepare_feature_capture(
-            key, inputs) if self.feature_mode else self._prepare_token_capture(
-                key, inputs))
-
-        self.graph_metadata[key] = {
-            "attn_metadata": capture_inputs["attn_metadata"]
-        }
+        if isinstance(key, MultiItemEncoderKey):
+            # EncoderRunner has already staged the packed tokens and bound the
+            # fixed FlashInfer sequence layout.
+            capture_inputs, capture_h2d = inputs, None
+            if self.extra_input_specs:
+                capture_inputs = {
+                    **inputs,
+                    **self._extra_input_views(key.bucket_shape)
+                }
+        elif self.feature_mode:
+            capture_inputs, capture_h2d = self._prepare_feature_capture(
+                key, inputs)
+        else:
+            capture_inputs, capture_h2d = self._prepare_token_capture(
+                key, inputs)
 
         output = None
         with with_multi_stream(True), piecewise_cuda_graph(False):
@@ -3704,8 +3771,24 @@ class EncoderCUDAGraphRunner:
                     output = forward_fn(capture_inputs)
                 else:
                     with discard_nccl_window_tensor_outputs(capture_inputs):
-                        forward_fn(capture_inputs)
+                        output = forward_fn(capture_inputs)
 
+            if isinstance(key, MultiItemEncoderKey):
+                logits = output.get("logits") if isinstance(output,
+                                                            dict) else None
+                if (not isinstance(logits, torch.Tensor)
+                        or self._contains_nested_tensor(output)
+                        or logits.ndim == 0
+                        or logits.shape[0] != sum(key.seq_lens)):
+                    logger.warning(
+                        "Multi-item encoder CUDA graphs require dense per-token logits; "
+                        "falling back to eager.")
+                    return None
+                del logits
+
+            self.graph_metadata[key] = {
+                "attn_metadata": capture_inputs["attn_metadata"]
+            }
             if self.is_warmup_only:
                 return output
 
@@ -3759,16 +3842,9 @@ class EncoderCUDAGraphRunner:
             self.shared_static_tensors_cpu["position_ids"]
             [:, :padded_num_tokens],
         }
-        # Narrow each extra input along its symbolic axis to this bucket's
-        # padded size so the captured graph sees the shape it will see at replay.
-        for spec in self.extra_input_specs:
-            _, axis = self._extra_input_symbolic(spec)
-            padded_size = self._extra_input_padded_size(spec, key)
-            sliced_static_tensors[spec.name] = torch.narrow(
-                self.shared_static_tensors[spec.name], axis, 0, padded_size)
-
         capture_inputs = dict(inputs)
         capture_inputs.update(sliced_static_tensors)
+        capture_inputs.update(self._extra_input_views(key))
         attn_md = capture_inputs["attn_metadata"]
 
         def copy_inputs() -> None:
@@ -3885,10 +3961,19 @@ class EncoderCUDAGraphRunner:
                            metadata_factory=_encoder_replay_workflow_metadata)
     def replay(
         self,
-        key: EncoderKeyType,
+        key: EncoderGraphKey,
         inputs: Dict[str, Any],
     ) -> Any:
         """Replay a captured graph with current inputs."""
+        if isinstance(key, MultiItemEncoderKey):
+            if self.extra_input_specs:
+                self.retire_staging()
+                self._stage_extra_inputs(key.bucket_shape,
+                                         inputs["model_inputs"])
+                return self._replay_staged(key)
+            self.graphs[key].replay()
+            return self.graph_outputs[key]
+
         if self.feature_mode:
             # Feature mode stages through its own double-buffered pinned
             # mirrors and guards them with per-mirror events; `retire_staging`
@@ -3907,6 +3992,9 @@ class EncoderCUDAGraphRunner:
             stored_meta["attn_metadata"]._seq_lens_cuda.copy_(
                 stored_meta["attn_metadata"]._seq_lens, non_blocking=True)
 
+        return self._replay_staged(key)
+
+    def _replay_staged(self, key: EncoderGraphKey) -> Any:
         self.graphs[key].replay()
         self._staging_retirement_event = torch.cuda.Event()
         self._staging_retirement_event.record(torch.cuda.current_stream())
