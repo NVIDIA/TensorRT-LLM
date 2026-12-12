@@ -54,6 +54,7 @@ from .ops.ssm.causal_conv1d_update import causal_conv1d_update
 from .ops.ssm.causal_conv1d_verify import causal_conv1d_verify
 from .ops.ssm.cached_replay import cached_replay
 from .ops.ssm.gdn_decode import gdn_decode
+from .ops.ssm._fla.index import seed_chunk_plan
 from .ops.ssm.gdn_prefill import gdn_prefill
 from .drafter.config import DrafterDims
 from .drafter.model import Qwen3DFlashDrafter
@@ -370,6 +371,10 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         st.all_initial = P == 0 or bool(mm.has_initial_states_cpu[:P].all())
         st.qsl_p = mm.query_start_loc[: P + 1] if P else None
         st.qsl_long_p = mm.query_start_loc_long[: P + 1] if P else None
+        if P:
+            # The Triton chunked scan plans its chunks from the sequence lengths. Hand it the scheduler's host
+            # lengths now: left to itself it reads cu_seqlens back from the device (two blocking copies per step).
+            seed_chunk_plan(st.qsl_long_p, md.seq_lens[:P].tolist())
         st.batch = AttentionBatch(
             kv_lens=md.kv_lens_cuda_runtime,
             host_kv_lens=md.kv_lens_runtime,
