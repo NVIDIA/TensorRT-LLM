@@ -2676,6 +2676,9 @@ class KVCacheManagerV2(BaseResourceManager):
     # The lender sharing.attach_lender installs, one per manager for its life; None without one.
     # On the class so it exists without running __init__.
     _sharing = None
+    # TRTLLM_KV_FRESH_PAGE_FILL's value, None when the fill is off; on the class so it exists
+    # without running __init__.
+    _fresh_page_fill = None
     # Branch snapshots (block_reuse_config.enable_branch_snapshot); declared on
     # the class for instances built without running __init__.
     _commit_branch_snapshots = False
@@ -8710,27 +8713,43 @@ class KVCacheManagerV2(BaseResourceManager):
         The delta is computed from ``_allocated_draft_lens`` (recorded by
         ``try_allocate_generation``) vs the current draft length (post-padding).
         """
-        allocated = self._allocated_draft_lens.get(request.py_request_id)
-        if allocated is None:
-            return
-        current_draft_len = get_draft_token_length(request)
-        delta = current_draft_len - allocated
-        if delta <= 0:
-            return
-        kv_cache = self.kv_cache_map[request.py_request_id]
-        new_capacity = kv_cache.capacity + delta
-        success = kv_cache.resize(new_capacity)
-        if not success:
+        if not self.try_extend_capacity_for_tokens(request):
+            delta = (
+                get_draft_token_length(request) - self._allocated_draft_lens[request.py_request_id]
+            )
+            new_capacity = self.kv_cache_map[request.py_request_id].capacity + delta
             raise ValueError(
                 f"Failed to extend capacity of KV cache for request "
                 f"{request.py_request_id} by {delta} tokens "
                 f"(target capacity {new_capacity})"
             )
+
+    def try_extend_capacity_for_tokens(self, request: LlmRequest) -> bool:
+        """Extend like ``extend_capacity_for_tokens``, returning False if the pool is full.
+
+        A failed extension leaves the request's capacity and draft widths unchanged.
+        """
+        allocated = self._allocated_draft_lens.get(request.py_request_id)
+        if allocated is None:
+            return True
+        current_draft_len = get_draft_token_length(request)
+        delta = current_draft_len - allocated
+        if delta <= 0:
+            return True
+        kv_cache = self.kv_cache_map[request.py_request_id]
+        if not kv_cache.resize(kv_cache.capacity + delta):
+            return False
+        self._fill_fresh_kv_pages(request.py_request_id)
         self._allocated_draft_lens[request.py_request_id] = current_draft_len
         # The padding widens the newest in-flight allocation.
         inflight = self._inflight_draft_lens.get(request.py_request_id)
         if inflight:
             inflight[-1] = current_draft_len
+        return True
+
+    def allocated_draft_slots(self, request: LlmRequest) -> Optional[int]:
+        """Draft slots of the request's newest generation allocation, or None without one."""
+        return self._allocated_draft_lens.get(request.py_request_id)
 
     def suspend_request(self, req: LlmRequest) -> None:
         """Suspend a request's KV cache, allowing pages to migrate to a secondary tier."""
@@ -12319,9 +12338,15 @@ class KVCacheManagerV2(BaseResourceManager):
                     f"to capacity {new_capacity} and history length "
                     f"{history_length} tokens at generation update"
                 )
-            # Inline check: without a lender this per-request hot path makes no extra call.
-            if new_capacity is not None and self._sharing is not None:
-                self._after_shrink(req.py_request_id, kv_cache)
+            # Inline checks: without a lender or the fresh-page fill this per-request hot path
+            # makes no extra call.
+            if new_capacity is not None:
+                if self._sharing is not None:
+                    self._after_shrink(req.py_request_id, kv_cache)
+                if self._fresh_page_fill is not None:
+                    # A fill follows every resize, so a page released here and handed back later
+                    # is filled again.
+                    self._fill_fresh_kv_pages(req.py_request_id)
             self._allocated_draft_lens.pop(req.py_request_id, None)
             self.try_commit_generation_blocks(req)
 

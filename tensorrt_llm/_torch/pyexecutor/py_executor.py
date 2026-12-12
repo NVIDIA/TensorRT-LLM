@@ -109,7 +109,8 @@ from ..moe.fused_moe.moe_warmup_placement import \
 from ..speculative.drafter import Drafter
 from ..speculative.spec_sampler_base import SpecSampler
 from ..speculative.speculation_gate import SpeculationGate
-from ..speculative.utils import get_static_draft_len, update_draft_len
+from ..speculative.utils import (get_draft_len_for_buffer_width,
+                                 get_static_draft_len, update_draft_len)
 from .adp_iter_stats import ADPIterStatsBuffer
 from .benchmark_request_stages import (BenchmarkRequestStage,
                                        parse_benchmark_request_stages)
@@ -5161,6 +5162,73 @@ class PyExecutor:
             (ifb.num_deferred_gen_receives, ifb.gen_receive_ready_wait_ms
              ) = disagg.take_gen_receive_counters()
 
+    def _grow_kv_for_longer_drafts(self,
+                                   scheduled_batch: ScheduledRequests) -> None:
+        """Give drafts padded past a request's scheduled width their KV slots.
+
+        The V2 scheduler sizes a generation step's KV growth from the drafts a
+        request holds when it is scheduled, and the step's draft length is
+        picked afterwards. A request that accepts padded positions it has no
+        slots for outgrows its capacity. Each request is compared with its own
+        allocation, because one can hold fewer drafts than the step uses even
+        when the length did not change, for example after it was suspended
+        while the length grew. If the pool cannot hold the extra slots, the
+        step drafts the longest length every request was sized for.
+
+        Ranks that run a forward together need the same draft length, but
+        with attention DP or context parallelism each rank grows its own
+        pool, so one can run out where the others do not. The caller runs
+        this only for a batch every rank queues, so the TP and CP ranks of a
+        stage reach the reduction together and draft the shortest length any
+        of them holds. Pipeline stages are left out: the first stage
+        schedules for all of them and every stage gets the same token
+        capacity, so they grow alike, while a reduction across stages could
+        wait on a stage that is still on an earlier microbatch.
+        """
+        if not self._is_kv_manager_v2:
+            return
+        if self.speculation_permanently_disabled:
+            # A rank that drafts nothing holds every slot it needs and must
+            # not narrow its peers.
+            draft_len = self.model_engine.max_draft_len
+        elif self._extend_kv_to_drafts(scheduled_batch):
+            draft_len = self.runtime_draft_len
+        else:
+            draft_len = self._allocated_draft_len(scheduled_batch)
+        if self.dist is not None and self.dist.tp_size * self.dist.cp_size > 1:
+            draft_len = int(self.dist.tp_cp_allgather_int64([draft_len]).min())
+        if draft_len >= self.runtime_draft_len:
+            return
+        # Requests extended past the length the step drafts give the unused
+        # slots back when the step is reconciled.
+        self.runtime_draft_len = update_draft_len(self.model_engine,
+                                                  scheduled_batch,
+                                                  draft_len=draft_len)
+
+    def _extend_kv_to_drafts(self, scheduled_batch: ScheduledRequests) -> bool:
+        """Extend each generation request's KV to its drafts; False if one does not fit."""
+        for manager in (self.kv_cache_manager, self.draft_kv_cache_manager):
+            if manager is None:
+                continue
+            for request in scheduled_batch.generation_requests:
+                if not manager.try_extend_capacity_for_tokens(request):
+                    return False
+        return True
+
+    def _allocated_draft_len(self, scheduled_batch: ScheduledRequests) -> int:
+        """The longest draft length every generation request has KV slots for."""
+        allocated_slots = [
+            slots
+            for manager in (self.kv_cache_manager, self.draft_kv_cache_manager)
+            if manager is not None
+            for request in scheduled_batch.generation_requests
+            if (slots := manager.allocated_draft_slots(request)) is not None
+        ]
+        if not allocated_slots:
+            return self.runtime_draft_len
+        return get_draft_len_for_buffer_width(self.model_engine.spec_config,
+                                              min(allocated_slots))
+
     def _update_batch_acceptance_rate(
             self,
             scheduled_batch: ScheduledRequests,
@@ -6869,6 +6937,10 @@ class PyExecutor:
                 scheduled_batch,
                 speculation_permanently_disabled=self.
                 speculation_permanently_disabled)
+            if (spec_config is not None
+                    and spec_config.draft_len_schedule is not None
+                    and spec_config.spec_dec_mode.support_dynamic_draft_len()):
+                self._grow_kv_for_longer_drafts(scheduled_batch)
             return
 
         self.model_engine.cuda_graph_runner.set_policy_iteration(

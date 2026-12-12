@@ -1525,6 +1525,14 @@ class KVCacheManager(BaseResourceManager):
     def extend_capacity_for_tokens(self, request: LlmRequest) -> None:
         """No-op for V1; interface kept consistent with V2."""
 
+    def try_extend_capacity_for_tokens(self, request: LlmRequest) -> bool:
+        """No-op for V1; interface kept consistent with V2."""
+        return True
+
+    def allocated_draft_slots(self, request: LlmRequest) -> Optional[int]:
+        """None for V1, which reserves the drafts once their length is known."""
+        return None
+
     def _kv_connector_should_add_sequence(self, request: LlmRequest) -> bool:
         return self.kv_connector_manager is None or self.kv_connector_manager.should_add_sequence(
             request)
