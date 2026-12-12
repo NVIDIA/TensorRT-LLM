@@ -743,27 +743,39 @@ class DeepseekV4WeightLoader:
         local_ids = getattr(module, "initial_local_expert_ids", None)
         if local_ids is None:
             local_ids = getattr(getattr(module, "backend", None), "initial_local_expert_ids", ())
-        local_ids = set(local_ids)
-        if not local_ids:
+        needed_ids = set(local_ids)
+        if not needed_ids:
             return module_weights
-        local_weights = {
-            k: v
-            for k, v in module_weights.items()
-            if k.split(".", 1)[0].isdigit() and int(k.split(".", 1)[0]) in local_ids
-        }
-        if not local_weights:
-            return None
         quant_method = getattr(module, "quant_method", None) or getattr(
             getattr(module, "backend", None), "quant_method", None
         )
+        load_balancer = getattr(module, "layer_load_balancer", None)
+        if (
+            load_balancer is not None
+            and hasattr(quant_method, "need_load_shared_weights")
+            and quant_method.need_load_shared_weights(module)
+        ):
+            needed_ids.update(load_balancer.get_load_expert_ids())
         scale_suffix = (
             "weight_scale_inv"
             if isinstance(quant_method, WFP4A16FusedMoEMethod)
             else "weight_scale"
         )
+        unused_scale_suffix = (
+            "weight_scale" if scale_suffix == "weight_scale_inv" else "weight_scale_inv"
+        )
+        local_weights = {
+            k: v
+            for k, v in module_weights.items()
+            if k.split(".", 1)[0].isdigit()
+            and int(k.split(".", 1)[0]) in needed_ids
+            and not k.endswith(f".{unused_scale_suffix}")
+        }
+        if not local_weights:
+            return None
         expected = [
             f"{eid}.{proj}.{kind}"
-            for eid in sorted(local_ids)
+            for eid in sorted(needed_ids)
             for proj in ("w1", "w2", "w3")
             for kind in ("weight", scale_suffix)
         ]
@@ -773,7 +785,7 @@ class DeepseekV4WeightLoader:
         bucket = moe_staging.setdefault(stage_key, {})
         for k, v in local_weights.items():
             t = v if isinstance(v, torch.Tensor) else v[:]
-            bucket[k] = t.detach().cpu().clone()
+            bucket[k] = t.detach().to(device="cpu", copy=True)
         if all(k in bucket for k in expected):
             return moe_staging.pop(stage_key)
         return None
