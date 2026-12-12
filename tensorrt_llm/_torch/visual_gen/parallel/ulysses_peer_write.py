@@ -93,6 +93,41 @@ their own output (attention, GEMM), and check the generated code when the graph 
 exchange changes: ``TORCH_LOGS=output_code`` must show no ``# reuse`` of a buffer assigned from
 these operators.
 
+Copy-engine return of the first heads
+-------------------------------------
+``start_ce_output`` and ``finish_ce_output`` together are ``exchange_output`` for a caller that
+attends its heads in two groups, the first holding all heads but the last ones:
+
+    write Q/K/V -> barrier(0) -> attention of the first heads -> start_ce_output
+        -> attention of the remaining heads -> finish_ce_output -> consumer of the output
+
+``start_ce_output`` queues, on a side stream and behind an event recorded on the compute stream
+after the first attention, one pitched copy-engine copy per peer that owns rows of that output.
+A copy engine runs while the remaining heads attend, which a store kernel cannot (attention
+occupies every SM). ``finish_ce_output`` stores with the output kernel what no copy carries
+(the remaining heads, and this rank's own rows of the first heads), then makes the compute
+stream wait for the event recorded behind the copies on the side stream, then queues
+``barrier(1)``.
+
+How the output reaches the owners is the sender's business alone: a receiver waits for
+``barrier(1)`` either way, so the barrier sequence, and with it the protocol between the ranks,
+is that of ``exchange_output``.
+
+What "the copies are complete" means, and why an event is enough: a CUDA event recorded on a
+stream completes when the work queued before it on that stream has completed, and a memcpy has
+completed when its destination bytes are written, also in a peer's memory (``CeTransport``
+relies on exactly this when it queues a signal behind a copy on the copy stream, and when it
+joins the copy streams before its completion barrier). The barrier kernel therefore starts on
+this rank only after the copies, and a peer's barrier completes only after this rank's barrier
+has started, so the reader on every peer runs after the copies. The two protocol arguments
+above are unchanged: every store and every copy of this rank still lies between its
+``barrier(0)`` and its ``barrier(1)``. No extra signal channel is needed, and no rank waits on
+the host.
+
+The source of the copies is the caller's tensor. The exchange keeps a reference until the
+compute stream waits for the copies, so the allocator cannot hand its memory to a later tensor
+of that stream while the side stream still reads it.
+
 Lifecycle and allocation
 ------------------------
 ``prepare`` is collective and allocates nothing: the ranks agree there whether the group can use
@@ -122,6 +157,7 @@ import torch.distributed as dist
 
 from tensorrt_llm.logger import logger
 
+from ._ulysses_peer_write_ce import memcpy_2d, plan_ce_copies, plan_output_part_launch
 from ._ulysses_peer_write_kernels import (
     BF16_BYTES,
     MAX_PEERS,
@@ -167,6 +203,21 @@ class _Plan:
     output: torch.Tensor  # [1, rows, heads, D]
 
 
+# A copy-engine copy with its destination resolved: (destination address, destination pitch,
+# source offset, source pitch, width, height) in bytes, ready for ``memcpy_2d``.
+_CeCopy = tuple[int, int, int, int, int, int]
+
+
+@dataclass(frozen=True)
+class _CeOutput:
+    """An output return that ``start_ce_output`` queued and ``finish_ce_output`` completes."""
+
+    source: torch.Tensor  # alive until the compute stream waits for the copies
+    source_rows: int
+    heads: int
+    event: torch.cuda.Event | None  # behind the copies; None when no peer owns a source row
+
+
 class UlyssesPeerWrite:
     """Reusable peer-write exchange for the sequential attention calls of one pipeline.
 
@@ -197,6 +248,10 @@ class UlyssesPeerWrite:
         """int: Exchanges (Q/K/V and output) this rank has finished."""
         self.pushed = 0
         """int: Q/K/V exchanges of this rank whose stores a producer kernel made (``push_qkv``)."""
+        self.ce_outputs = 0
+        """int: Attention calls of this rank whose first heads a copy engine returned."""
+        self.last_ce_copies = 0
+        """int: Copy-engine copies the last such call queued (one per peer with source rows)."""
         self.reallocations = 0
         self.last_qkv_word_bytes = 0
         self.last_output_word_bytes = 0
@@ -206,6 +261,10 @@ class UlyssesPeerWrite:
         self._targets: dict[int, list[torch.Tensor]] = {}
         self._push_views: dict[tuple[int, int, int], list[torch.Tensor]] = {}
         self._launches: dict[tuple, PeerWriteLaunch] = {}
+        self._part_targets: dict[tuple[int, int], list[torch.Tensor]] = {}
+        self._ce_copies: dict[tuple, tuple[_CeCopy, ...]] = {}
+        self._ce_stream: torch.cuda.Stream | None = None
+        self._ce_output: _CeOutput | None = None
         self._active: _Plan | None = None
         self._in_flight = ""
         self._stream: torch.cuda.Stream | None = None
@@ -554,6 +613,12 @@ class UlyssesPeerWrite:
                 f"Ulysses peer write: exchange_output without exchange_qkv on rank {self.rank}. "
                 "Restart the process group."
             )
+        if self._ce_output is not None:
+            raise RuntimeError(
+                "Ulysses peer write: exchange_output was called while copy-engine copies of "
+                f"the same attention output are pending on rank {self.rank}; finish_ce_output "
+                "completes them. Restart the process group."
+            )
         local_heads = plan.heads // self.size
         sequence = self.size * plan.rows
         expected = (1, sequence, local_heads, plan.head_dim)
@@ -601,9 +666,320 @@ class UlyssesPeerWrite:
             launch_output(self._anchor(output, word_bytes), self._slot_targets(word_bytes), launch)
             pool.barrier(_OUTPUT_CHANNEL)
             self.last_output_word_bytes = word_bytes
+        return self._complete(plan)
+
+    def _complete(self, plan: _Plan) -> torch.Tensor:
+        """Close the attention call whose output barrier was just queued; return its rows."""
         self._active = None
         self.completed += 1
         return plan.output.view(plan.output.shape)
+
+    # --- copy-engine return of the first heads ------------------------------------------------
+
+    def start_ce_output(self, first: torch.Tensor) -> None:
+        """Start returning the attention output of this rank's first heads by copy engine.
+
+        Call it right after the attention of those heads was queued and before the attention
+        of the remaining heads: the copies then run while the remaining heads attend.
+        ``finish_ce_output`` must follow, on the same stream. See the module docstring.
+
+        Like ``exchange_output`` this is the second half of an attention call that every rank
+        makes. An exception leaves the exchange refusing further calls.
+
+        Args:
+            first: Attention output of local heads ``0 .. n - 1`` of the tensors the last
+                Q/K/V exchange returned, BF16 ``[1, source rows, n, dim]`` with ``n`` below
+                the heads of a rank. Rows first, the heads adjacent in a row, any row pitch.
+                ``source rows`` is the whole sequence, or its leading part when the caller
+                computes the last query rows of all heads separately and hands them to
+                ``finish_ce_output``. It must not alias the exchanged Q/K/V.
+        """
+        pool = self._usable_pool()
+        plan = self._active
+        if plan is None:
+            raise RuntimeError(
+                f"Ulysses peer write: start_ce_output without exchange_qkv on rank {self.rank}. "
+                "Restart the process group."
+            )
+        if self._ce_output is not None:
+            raise RuntimeError(
+                "Ulysses peer write: start_ce_output was called twice without "
+                f"finish_ce_output on rank {self.rank}. Restart the process group."
+            )
+        local_heads = plan.heads // self.size
+        sequence = self.size * plan.rows
+        with self._critical("returning the attention output by copy engine"):
+            if (
+                first.ndim != 4
+                or first.shape[0] != 1
+                or not 1 <= first.shape[1] <= sequence
+                or not 1 <= first.shape[2] < local_heads
+                or first.shape[3] != plan.head_dim
+                or first.dtype != torch.bfloat16
+                or first.device != plan.output.device
+            ):
+                raise ValueError(
+                    "Ulysses peer write expects the BF16 attention output of a rank's first "
+                    f"heads, [1, 1..{sequence}, 1..{local_heads - 1}, {plan.head_dim}] on "
+                    f"{plan.output.device}, got {tuple(first.shape)} {first.dtype} on "
+                    f"{first.device}"
+                )
+            _, source_rows, heads, dim = first.shape
+            # A row of the source is one run of bytes for the copy engine.
+            if (
+                (dim > 1 and first.stride(3) != 1)
+                or (heads > 1 and first.stride(2) != dim)
+                or (source_rows > 1 and first.stride(1) < heads * dim)
+            ):
+                first = first.contiguous()
+            self._join_stream()
+            row_stride = self._stride(first, 1, heads * dim)
+            key = (plan.rows, plan.heads, dim, heads, source_rows, row_stride)
+            copies = self._ce_copies.get(key)
+            if copies is None:
+                copies = self._plan_ce_copies(pool, plan, heads, source_rows, row_stride)
+            event = self._queue_ce_copies(copies, first.data_ptr())
+            self.last_ce_copies = len(copies)
+        self._ce_output = _CeOutput(first, source_rows, heads, event)
+
+    def finish_ce_output(
+        self, last: torch.Tensor, tail: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Store what ``start_ce_output`` left out, wait for its copies, then the barrier.
+
+        Args:
+            last: Attention output of the remaining local heads ``n ..``, BF16
+                ``[1, size * rows, heads / size - n, dim]``, rows first, any row and head
+                strides. When ``start_ce_output`` got fewer rows than the sequence, only the
+                same leading rows of ``last`` are used and the others may hold anything.
+            tail: The query rows that ``start_ce_output`` did not get, for all local heads:
+                BF16 ``[1, size * rows - source rows, heads / size, dim]``. ``None`` exactly
+                when ``start_ce_output`` got the whole sequence.
+
+        Returns:
+            What ``exchange_output`` returns: BF16 ``[1, rows, heads, dim]``, contiguous. A
+            borrowed view, valid until this rank's next Q/K/V exchange.
+        """
+        pool = self._usable_pool()
+        plan, pending = self._active, self._ce_output
+        if plan is None or pending is None:
+            raise RuntimeError(
+                f"Ulysses peer write: finish_ce_output without start_ce_output on rank "
+                f"{self.rank}. Restart the process group."
+            )
+        local_heads = plan.heads // self.size
+        sequence = self.size * plan.rows
+        tail_rows = sequence - pending.source_rows
+        expected = (1, sequence, local_heads - pending.heads, plan.head_dim)
+        expected_tail = (1, tail_rows, local_heads, plan.head_dim) if tail_rows else None
+        with self._critical("exchanging the attention output"):
+            got_tail = None if tail is None else tuple(tail.shape)
+            if (
+                tuple(last.shape) != expected
+                or got_tail != expected_tail
+                or any(
+                    t.dtype != torch.bfloat16 or t.device != plan.output.device
+                    for t in (last, tail)
+                    if t is not None
+                )
+            ):
+                raise ValueError(
+                    f"Ulysses peer write expects the BF16 attention output {expected} of the "
+                    f"remaining heads and the last query rows {expected_tail} on "
+                    f"{plan.output.device}, got {tuple(last.shape)} {last.dtype} and {got_tail}"
+                )
+            self._join_stream()
+            # The remaining heads of every owner's rows. With a tail, the rows of ``last``
+            # behind the source rows hold nothing; the tail store below overwrites them.
+            self._store_output_part(
+                plan, last, first_head=pending.heads, first_owner=0, owners=self.size
+            )
+            # The first heads of this rank's own rows, which no copy carries.
+            start = self.rank * plan.rows
+            height = min(start + plan.rows, pending.source_rows) - start
+            if height > 0:
+                self._store_output_part(
+                    plan,
+                    pending.source.narrow(1, start, height),
+                    first_head=0,
+                    first_owner=self.rank,
+                    owners=1,
+                )
+            row = pending.source_rows
+            while tail is not None and row < sequence:
+                # One store per owner the tail reaches: the last one, unless a rank owns fewer
+                # rows than the tail has.
+                owner = row // plan.rows
+                stop = min((owner + 1) * plan.rows, sequence)
+                self._store_output_part(
+                    plan,
+                    tail.narrow(1, row - pending.source_rows, stop - row),
+                    first_head=0,
+                    first_owner=owner,
+                    owners=1,
+                    first_row=row - owner * plan.rows,
+                )
+                row = stop
+            if pending.event is not None:
+                compute = self._stream
+                assert compute is not None
+                compute.wait_event(pending.event)
+            pool.barrier(_OUTPUT_CHANNEL)
+        # The compute stream now waits for the copies: nothing queued later can reuse the
+        # source's memory before they have read it.
+        self._ce_output = None
+        self.ce_outputs += 1
+        if self.ce_outputs == 1 and self.rank == 0:
+            # How the output travelled is invisible in the result: without this line a log
+            # cannot show that a copy engine ever returned one.
+            logger.info(
+                f"Ulysses peer-write exchange for {self.group.group_name}: copy-engine copies "
+                f"returned the attention output of {pending.heads} of {local_heads} local heads "
+                f"for the first time ({plan.rows} rows per rank, {self.last_ce_copies} copies, "
+                f"{tail_rows} query rows stored separately)."
+            )
+        return self._complete(plan)
+
+    @torch.inference_mode(False)
+    def _plan_ce_copies(
+        self, pool: SymmMemPool, plan: _Plan, heads: int, source_rows: int, row_stride: int
+    ) -> tuple[_CeCopy, ...]:
+        """Resolve and cache the copies of one source geometry against the mapped slots."""
+        copies = plan_ce_copies(
+            rank=self.rank,
+            size=self.size,
+            rows=plan.rows,
+            heads=plan.heads,
+            head_dim=plan.head_dim,
+            first_head=0,
+            num_heads=heads,
+            source_rows=source_rows,
+            src_row_stride=row_stride,
+            dst_offset=self._output_offset(),
+        )
+        resolved = tuple(
+            (
+                pool.peer_slot(copy.owner, 0).data_ptr() + copy.dst_offset,
+                copy.dst_pitch,
+                copy.src_offset,
+                copy.src_pitch,
+                copy.width,
+                copy.height,
+            )
+            for copy in copies
+        )
+        if len(self._ce_copies) >= _MAX_PLANS:
+            self._ce_copies.clear()
+        key = (plan.rows, plan.heads, plan.head_dim, heads, source_rows, row_stride)
+        self._ce_copies[key] = resolved
+        return resolved
+
+    def _side_stream(self) -> torch.cuda.Stream:
+        """The stream of this rank's copy-engine copies, created at its first use."""
+        stream = self._ce_stream
+        if stream is None:
+            # The priority that CeTransport gives its copy streams.
+            stream = torch.cuda.Stream(device=self.device, priority=-1)
+            self._ce_stream = stream
+        return stream
+
+    def _queue_ce_copies(self, copies: tuple[_CeCopy, ...], source: int) -> torch.cuda.Event | None:
+        """Queue the copies behind everything on the compute stream; return the event behind them.
+
+        Peer copies of one GPU run one at a time whatever stream they are on, so they share one
+        side stream. ``None`` when there is nothing to copy.
+        """
+        if not copies:
+            return None
+        compute = self._stream
+        assert compute is not None
+        # Behind the attention that produces the source, and behind barrier(0), which every
+        # peer queues after the consumer of its previous output.
+        ready = compute.record_event()
+        stream = self._side_stream()
+        stream.wait_event(ready)
+        handle = stream.cuda_stream
+        for dst, dst_pitch, src_offset, src_pitch, width, height in copies:
+            memcpy_2d(dst, dst_pitch, source + src_offset, src_pitch, width, height, handle)
+        return stream.record_event()
+
+    def _store_output_part(
+        self,
+        plan: _Plan,
+        source: torch.Tensor,
+        *,
+        first_head: int,
+        first_owner: int,
+        owners: int,
+        first_row: int = 0,
+    ) -> None:
+        """Store a head range of ``source`` into ``owners`` consecutive row owners.
+
+        ``source`` is ``[1, owners * rows, heads of the range, dim]``, rows first; each owner
+        gets ``rows`` rows from its local row ``first_row`` on. All of an owner's rows when
+        ``owners`` is the whole group.
+        """
+        heads = source.shape[2]
+        rows = plan.rows if owners == self.size else source.shape[1]
+        if source.stride(3) != 1 and plan.head_dim > 1:
+            source = source.contiguous()
+        row_stride = self._stride(source, 1, heads * plan.head_dim)
+        head_stride = self._stride(source, 2, plan.head_dim)
+        word_bytes = self._word_bytes([source], (row_stride, head_stride))
+        key = (
+            "output_part",
+            plan.rows,
+            plan.heads,
+            plan.head_dim,
+            word_bytes,
+            row_stride,
+            head_stride,
+            first_head,
+            heads,
+            owners,
+            rows,
+            first_row,
+        )
+        launch = self._launches.get(key)
+        if launch is None:
+            launch = plan_output_part_launch(
+                rank=self.rank,
+                size=self.size,
+                heads=plan.heads,
+                head_dim=plan.head_dim,
+                first_head=first_head,
+                num_heads=heads,
+                owners=owners,
+                rows=rows,
+                first_row=first_row,
+                src_row_stride=row_stride,
+                src_head_stride=head_stride,
+                dst_offset=self._output_offset(),
+                word_bytes=word_bytes,
+            )
+            self._cache_launch(key, launch)
+        launch_output(
+            self._anchor(source, word_bytes), self._owner_targets(word_bytes, first_owner), launch
+        )
+        self.last_output_word_bytes = word_bytes
+
+    def _owner_targets(self, word_bytes: int, first_owner: int) -> list[torch.Tensor]:
+        """The kernels' destination pointers with ``first_owner``'s slot first.
+
+        The output kernel picks a destination by position, so a store that serves the owners
+        from ``first_owner`` on gets their slots at the front. The entries behind them are
+        never selected.
+        """
+        targets = self._slot_targets(word_bytes)
+        if first_owner == 0:
+            return targets
+        key = (word_bytes, first_owner)
+        rotated = self._part_targets.get(key)
+        if rotated is None:
+            rotated = targets[first_owner : self.size]
+            rotated = rotated + [rotated[0]] * (MAX_PEERS - len(rotated))
+            self._part_targets[key] = rotated
+        return rotated
 
     # --- sources ----------------------------------------------------------------------------
 
@@ -659,6 +1035,8 @@ class UlyssesPeerWrite:
         self._targets.clear()
         self._push_views.clear()
         self._launches.clear()
+        self._part_targets.clear()
+        self._ce_copies.clear()
 
     def _cache_launch(self, key: tuple, launch: PeerWriteLaunch) -> None:
         """Keep a planned launch for the next call of its geometry, within ``_MAX_LAUNCHES``."""
@@ -793,6 +1171,8 @@ class UlyssesPeerWrite:
             unavailable_reason=self.unavailable_reason,
             completed=self.completed,
             pushed=self.pushed,
+            ce_outputs=self.ce_outputs,
+            last_ce_copies=self.last_ce_copies,
             reallocations=self.reallocations,
             slot_nbytes=pool.slot_nbytes if pool is not None else 0,
             cached_shapes=sorted(self._plans),
@@ -809,6 +1189,8 @@ class UlyssesPeerWrite:
         """
         self._drop_views()
         self._active = None
+        self._ce_output = None
+        self._ce_stream = None
         self._stream = None
         self._prepared = False
         self.unavailable_reason = None

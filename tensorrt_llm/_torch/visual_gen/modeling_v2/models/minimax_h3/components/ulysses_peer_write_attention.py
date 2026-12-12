@@ -24,6 +24,13 @@ store launch of the exchange. ``_select_peer_push`` decides this per layer at co
 where the kernel is compiled, and ``h3_qkv_qk_norm_rope_push.decline_reason`` per call; a layer
 or a call that cannot push projects Q/K/V locally and hands them to the exchange.
 
+An FA4 layer of the wrapper with at least two heads a rank also returns the output of all its
+heads but the last to the peers that own its rows by copy engine, while the last head attends
+(``_peer_write_attend_ce_output``); the output store kernel carries what is left.
+``_select_ce_output`` decides this per layer at construction and
+``H3FA4Attention.last_head_apart_decline`` per sequence length; a layer or a length that does
+not qualify attends all heads in one call and returns the whole output with the store kernel.
+
 Only a pipeline prepares the exchange (``H3PipelineBase.post_load_weights``), so a model built
 without one keeps the all-to-all exchange. There is no CUDA-graph check for the same reason:
 MiniMax-H3 pipelines refuse CUDA graphs.
@@ -55,6 +62,7 @@ _PEER_WRITE_KWARGS = frozenset({"batch_size", "seq_len", "seq_len_kv", "key_padd
 # What a declining layer or call keeps: the first half of its one log line.
 _KEEPS_ALL_TO_ALL = "keeps the all-to-all exchange"
 _KEEPS_LOCAL_QKV = "projects Q/K/V locally instead of storing them from the QKV GEMM"
+_KEEPS_OUTPUT_STORE = "returns its whole output with the store kernel"
 
 
 def _log_decline(group: Any, keeps: str, reason: str) -> None:
@@ -114,7 +122,13 @@ class H3UlyssesPeerWriteAttention(H3UlyssesAttention):
     """Sync Ulysses around an H3 adapter with the peer-write exchange where a call can use it."""
 
     def __init__(
-        self, inner: Any, group: Any, exchange: UlyssesPeerWrite, *, peer_push: bool = False
+        self,
+        inner: Any,
+        group: Any,
+        exchange: UlyssesPeerWrite,
+        *,
+        peer_push: bool = False,
+        ce_output: bool = False,
     ) -> None:
         """Initialize the wrapper.
 
@@ -125,10 +139,17 @@ class H3UlyssesPeerWriteAttention(H3UlyssesAttention):
             exchange: The group's peer-write exchange.
             peer_push: Whether the layer's QKV GEMM stores Q/K/V into the head owners
                 (``forward_push``).
+            ce_output: Whether the output of all local heads but the last returns by copy
+                engine. Needs an adapter with ``forward_last_head_apart`` and
+                ``last_head_apart_decline``.
         """
         super().__init__(inner, group)
         self.peer_write = exchange
         self.peer_push = peer_push
+        self.ce_output = ce_output
+        # Per Q shape, key rows and device: why a call returns its whole output with the store
+        # kernel (None: the copy engine returns the first heads).
+        self._ce_output_declines: dict[tuple, str | None] = {}
 
     def _inputs_decline(
         self, batch: int, rows: int, device: torch.device, kwargs: dict[str, Any]
@@ -193,9 +214,54 @@ class H3UlyssesPeerWriteAttention(H3UlyssesAttention):
         seq = rows * self.size
         q, k, v = qkv.unbind(0)
         kwargs.update(batch_size=batch, seq_len=seq, seq_len_kv=seq)
+        if self.ce_output:
+            return self._peer_write_attend_ce_output(q, k, v, kwargs)
         out = self.inner.forward(q=q, k=k, v=v, **kwargs)
         out = out.reshape(batch, seq, self.inner.num_heads, self.inner.head_dim)
         return ulysses_peer_write_output(self.peer_write, out)
+
+    @torch.compiler.disable
+    def _peer_write_attend_ce_output(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, kwargs: dict[str, Any]
+    ) -> torch.Tensor:
+        """Attention with the last local head apart; the others' output returns by copy engine.
+
+        The inner adapter attends local heads ``0 .. n - 2`` of this rank's planes, the
+        exchange queues copy-engine copies of that output to the peers that own its rows on a
+        side stream, the adapter attends head ``n - 1`` meanwhile, and the exchange stores that
+        head, this rank's own rows of the first heads and the query rows the adapter computed
+        for all heads in a call of their own, makes the compute stream wait for the copies and
+        queues the output barrier. The receive buffers end up as ``ulysses_peer_write_output``
+        leaves them and the barrier is the same one, so the returned view and its lifetime are
+        the same. Nothing here waits on the host.
+
+        Compiler-disabled as a whole: the attention kernel is compiler-disabled already, so a
+        compiled block breaks its graph here whether or not the copies are queued in between,
+        and the next graph receives the returned view as an input instead of as an operator
+        result.
+
+        A call whose attention would not give the same bits with the last head apart (FA4
+        splits the keys of a short sequence over all local heads), or would take one more FA4
+        round that way, keeps the single attention call and the store kernel for its whole
+        output: this path changes how the output travels, never its bits. The adapter decides
+        from the shapes and the GPU model, which the ranks share, and the exchange issues the
+        same two barriers either way.
+        """
+        exchange = self.peer_write
+        # One answer per shape: the adapter asks the device for its architecture and SM count.
+        shape = (q.shape, k.shape[1], q.device)
+        if shape not in self._ce_output_declines:
+            self._ce_output_declines[shape] = self.inner.last_head_apart_decline(q, k)
+        reason = self._ce_output_declines[shape]
+        if reason is not None:
+            _log_decline(self.group, _KEEPS_OUTPUT_STORE, f"{reason} (calls of such lengths only)")
+            out = self.inner.forward(q=q, k=k, v=v, **kwargs)
+            out = out.reshape(q.shape[0], q.shape[1], self.inner.num_heads, self.inner.head_dim)
+            return ulysses_peer_write_output(exchange, out)
+        last, tail = self.inner.forward_last_head_apart(
+            q=q, k=k, v=v, between=exchange.start_ce_output, **kwargs
+        )
+        return exchange.finish_ce_output(last, tail)
 
     def forward_push(
         self,
@@ -314,6 +380,19 @@ def _select_peer_push(inner: Any, exchange: UlyssesPeerWrite, fused_qkv_epilogue
     return False
 
 
+def _select_ce_output(inner: Any) -> bool:
+    """Whether a peer-write layer returns the output of its first heads by copy engine.
+
+    FA4 is the adapter that can attend its last head apart, and a rank with one head has no
+    head group to return ahead of it. How the output travels is the sending rank's business:
+    the receive buffers and the barrier are the same either way.
+
+    Args:
+        inner: Local-head H3 attention adapter.
+    """
+    return type(inner) is H3FA4Attention and inner.num_heads >= 2
+
+
 def wrap_peer_write_attention(
     inner: Any, group: Any, runtime: H3AttentionRuntime, *, fused_qkv_epilogue: bool
 ) -> H3UlyssesPeerWriteAttention | None:
@@ -330,5 +409,9 @@ def wrap_peer_write_attention(
         return None
     exchange = runtime.get_resource(H3UlyssesPeerWriteExchanges).get_exchange(group)
     return H3UlyssesPeerWriteAttention(
-        inner, group, exchange, peer_push=_select_peer_push(inner, exchange, fused_qkv_epilogue)
+        inner,
+        group,
+        exchange,
+        peer_push=_select_peer_push(inner, exchange, fused_qkv_epilogue),
+        ce_output=_select_ce_output(inner),
     )

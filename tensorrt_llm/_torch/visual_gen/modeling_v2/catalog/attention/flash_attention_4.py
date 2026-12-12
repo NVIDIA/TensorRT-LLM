@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+from collections.abc import Callable
 
 import torch
 
@@ -99,7 +100,81 @@ def _tail_split_rows(q: torch.Tensor, k: torch.Tensor, causal: bool) -> int:
     return main_rows if rounds_main < rounds_single else 0
 
 
-def _call_fa4(q, k, v, softmax_scale, causal, seqused_k, out=None):
+def _splits_keys(heads: int, query_rows: int, key_rows: int, num_sms: int) -> bool:
+    """Whether FA4 on SM100 splits the keys of a non-causal call of one sequence on its own.
+
+    FA4's rule (``num_splits_heuristic``): a call with more than four 128-key tiles whose
+    (head, 256 query rows) blocks fill at most half of the SMs runs every block once per key
+    range on the idle SMs and adds the ranges up in FP32, ``SMs // blocks`` ranges at most.
+    """
+    query_blocks = heads * -(-query_rows // _FA4_SM100_QUERY_ROWS_PER_CTA)
+    return key_rows >= _FA4_MIN_KEY_ROWS_TO_SPLIT and num_sms // query_blocks >= 2
+
+
+def _apart_adds_a_round(heads: int, query_rows: int, num_sms: int) -> bool:
+    """Whether two calls, the last head apart, take more FA4 rounds than one call over all heads.
+
+    A call of ``blocks`` (head, 256 query rows) blocks with one key range takes
+    ``ceil(blocks / SMs)`` rounds (see ``_tail_split_rows``), and each call rounds up on its
+    own. With ``B`` blocks a head the two calls take ``ceil((heads - 1) * B / SMs) +
+    ceil(B / SMs)`` rounds against ``ceil(heads * B / SMs)``: never fewer, and one more unless
+    the partial rounds of the two groups add up to more than one round or one of them is
+    whole. They are equal when ``B`` is a multiple of the SM count.
+    """
+    blocks = -(-query_rows // _FA4_SM100_QUERY_ROWS_PER_CTA)
+    apart = -(-(heads - 1) * blocks // num_sms) + -(-blocks // num_sms)
+    return apart > -(-heads * blocks // num_sms)
+
+
+def _last_head_apart_changes_bits(q: torch.Tensor, k: torch.Tensor) -> str | None:
+    """Why ``_run_fa4_last_head_apart`` would not return the bits of ``_run_fa4``, or None.
+
+    The two head groups always keep one key range per row. The single call does so unless
+    FA4 splits its keys, which happens for short sequences only: then the same values are
+    added up in another order. A call that takes the tail split of its query rows never
+    splits the keys of its main call (the main blocks alone fill more than half of the SMs),
+    and its tail call is the same call on both paths, so all query rows are counted here.
+    Reads the shapes and the GPU model only: ranks that share both answer alike. FA4 has no
+    kernel for a tensor that is not on a GPU, so there is nothing to decline for one.
+    """
+    if not q.is_cuda:
+        return None
+    if torch.cuda.get_device_capability(q.device) != (10, 0):
+        return "FA4's key split is known for SM100 only"
+    num_sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+    if _splits_keys(q.size(0) * q.size(2), q.size(1), k.size(1), num_sms):
+        return (
+            "FA4 splits the keys of a call this short over idle SMs, and the last head "
+            "attended apart would add up a row's key ranges in another order"
+        )
+    return None
+
+
+def _last_head_apart_decline(q: torch.Tensor, k: torch.Tensor) -> str | None:
+    """Why a caller should keep ``_run_fa4`` over ``_run_fa4_last_head_apart``, or None.
+
+    Two reasons, both from the shapes and the GPU model only, so ranks that share both answer
+    alike: the single call would give other bits (``_last_head_apart_changes_bits``), or the
+    two head groups would take one more FA4 round than the single call
+    (``_apart_adds_a_round``, counted over the rows the head groups get: all rows, or the
+    main rows when the call takes the tail split). The second is about time only: the bits
+    are the same either way.
+    """
+    reason = _last_head_apart_changes_bits(q, k)
+    if reason is not None or not q.is_cuda:
+        return reason
+    num_sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+    rows = _tail_split_rows(q, k, False) or q.size(1)
+    if _apart_adds_a_round(q.size(0) * q.size(2), rows, num_sms):
+        return (
+            "at this length the last head attended apart would take one more FA4 round than "
+            "the call over all heads"
+        )
+    return None
+
+
+def _call_fa4(q, k, v, softmax_scale, causal, seqused_k, out=None, num_splits=0):
+    # num_splits: 0 lets FA4 decide whether to split the keys over idle SMs, 1 forbids it.
     output, lse, *_ = _flash_attn_fwd(
         q,
         k,
@@ -115,7 +190,7 @@ def _call_fa4(q, k, v, softmax_scale, causal, seqused_k, out=None):
         mask_mod=None,
         block_sparse_tensors=None,
         return_lse=True,
-        num_splits=0,
+        num_splits=num_splits,
         out=out,
     )
     return output, lse
@@ -144,6 +219,59 @@ def _run_fa4(q, k, v, softmax_scale, causal, seqused_k):
         q[:, main_rows:], k, v, softmax_scale, causal, tail_lengths, out=output[:, main_rows:]
     )
     return output, torch.cat((lse_main, lse_tail), dim=-1)
+
+
+@torch.compiler.disable
+def _run_fa4_last_head_apart(q, k, v, softmax_scale, seqused_k, between):
+    if _flash_attn_fwd is None:
+        raise ImportError(
+            f"FlashAttention 4 is not available. Import error: {_flash_attn_fwd_import_error}"
+        ) from _flash_attn_fwd_import_error
+    heads = q.size(2)
+    if q.size(0) != 1 or heads < 2 or k.size(2) != heads or v.size(2) != heads:
+        raise ValueError(
+            "FA4 attends the last head apart only for one sequence with at least two heads and "
+            f"as many key heads as query heads, got Q {tuple(q.shape)} and K {tuple(k.shape)}."
+        )
+    first = heads - 1
+    # The query rows are split where the single call over all heads splits them, so the tail
+    # below is that call's tail, and neither head group gets a tail of its own.
+    main_rows = _tail_split_rows(q, k, False)
+    rows = main_rows or q.size(1)
+    # A group of fewer heads leaves SMs idle, which FA4 would fill by splitting the keys. That
+    # changes the summation order of a row, and the last head has a whole round to itself
+    # anyway, so both groups keep one key range per row, as the call over all heads has
+    # whenever its blocks cover more than half of the SMs. Where it has not, the caller keeps
+    # the single call (_last_head_apart_decline).
+    first_out, _ = _call_fa4(
+        q[:, :rows, :first],
+        k[:, :, :first],
+        v[:, :, :first],
+        softmax_scale,
+        False,
+        seqused_k,
+        num_splits=1,
+    )
+    between(first_out)
+    last = q.new_empty(1, q.size(1), 1, v.size(3))
+    _call_fa4(
+        q[:, :rows, first:],
+        k[:, :, first:],
+        v[:, :, first:],
+        softmax_scale,
+        False,
+        seqused_k,
+        out=last[:, :rows],
+        num_splits=1,
+    )
+    if main_rows == 0:
+        return last, None
+    # As in _run_fa4: the tail always passes key lengths, so it compiles one variant.
+    tail_lengths = seqused_k
+    if tail_lengths is None:
+        tail_lengths = torch.full((1,), k.size(1), dtype=torch.int32, device=q.device)
+    tail, _ = _call_fa4(q[:, main_rows:], k, v, softmax_scale, False, tail_lengths)
+    return last, tail
 
 
 class FlashAttention4(OpWrapper):
@@ -200,6 +328,68 @@ class FlashAttention4(OpWrapper):
         ):
             raise ValueError("FA4 requires matching FP16 or BF16 Q/K/V tensors.")
         return _run_fa4(q, k, v, softmax_scale, causal, seqused_k)
+
+    def last_head_apart(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        softmax_scale: float,
+        between: Callable[[torch.Tensor], None],
+        seqused_k: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Non-causal self-attention of one sequence with the last head attended apart.
+
+        For a caller that has work to queue between the two head groups, such as returning
+        the first group's output while the last head attends. Q/K/V are read through head
+        slices of the given tensors, without a copy. Every head gets the values the single
+        call computes for it, and the same bits whenever that call keeps one key range per
+        row, which it does once its query blocks cover more than half of the SMs. A caller
+        that needs the bits asks ``last_head_apart_decline`` first.
+
+        Args:
+            q: Queries ``[1, Sq, H, D]`` with at least two heads.
+            k: Keys ``[1, Sk, H, D]``.
+            v: Values ``[1, Sk, H, Dv]``.
+            softmax_scale: Scale of the logits.
+            between: Called once with the output of heads ``0 .. H - 2`` right after that
+                attention was queued, before the last head's.
+            seqused_k: Valid key length ``[1]``, int32, or None for all keys.
+
+        Returns:
+            ``(last, tail)``. Without a tail split of the query rows (``tail`` is None),
+            ``between`` got ``[1, Sq, H - 1, Dv]`` and ``last`` is the last head's
+            ``[1, Sq, 1, Dv]``. With one, ``between`` got the first ``Sq - T`` rows, only the
+            same rows of ``last`` are written, and ``tail`` holds the last ``T`` query rows
+            of all heads, ``[1, T, H, Dv]``.
+        """
+        if (
+            q.dtype not in (torch.float16, torch.bfloat16)
+            or q.dtype != k.dtype
+            or q.dtype != v.dtype
+        ):
+            raise ValueError("FA4 requires matching FP16 or BF16 Q/K/V tensors.")
+        return _run_fa4_last_head_apart(q, k, v, softmax_scale, seqused_k, between)
+
+    def last_head_apart_decline(self, q: torch.Tensor, k: torch.Tensor) -> str | None:
+        """Why a caller should keep the single call over ``last_head_apart``, or None.
+
+        The single call over all heads splits its keys over idle SMs for short sequences
+        (more than four key blocks, query blocks on at most half of the SMs), which the two
+        head groups never do: other bits. And at most lengths the two head groups take one
+        more FA4 round than the single call: the same bits, later. From the shapes and the
+        GPU model only: ranks that share both answer alike.
+
+        Args:
+            q: Queries ``[1, Sq, H, D]``.
+            k: Keys ``[1, Sk, H, D]``.
+
+        Returns:
+            None when every head gets the single call's bits in as many FA4 rounds, else the
+            reason as a sentence part that does not depend on the shapes.
+        """
+        return _last_head_apart_decline(q, k)
 
     def reference(
         self,

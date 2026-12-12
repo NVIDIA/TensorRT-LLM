@@ -18,6 +18,9 @@ from tensorrt_llm._torch.visual_gen.config import (
     create_attention_metadata_state,
 )
 from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
+from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import (
+    flash_attention_4 as fa4_module,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.comm.ulysses_peer_write import (
     ulysses_peer_write_qkv,
 )
@@ -271,6 +274,11 @@ def _logic_peer_write_transformer(rank: int, world_size: int) -> None:
                 )
         assert exchange.completed >= 2 * len(wrappers), exchange.facts()
         assert unprepared.completed == 0
+        # With two heads a rank the layers would return their first head by copy engine. At
+        # these few rows the last head apart takes one more FA4 round, so every call keeps
+        # the single attention call and the store kernel.
+        assert all(wrapper.ce_output for wrapper in wrappers)
+        assert exchange.ce_outputs == 0, exchange.facts()
         dist.barrier()
     finally:
         candidate.cleanup()
@@ -429,3 +437,113 @@ def test_attention_layer_with_push_matches_the_all_to_all_exchange(
     world_size: int, run_ranks
 ) -> None:
     run_ranks(world_size, _logic_attention_layer_push)
+
+
+# ---------------------------------------------------------------------------------------------
+# The attention output returned by copy engine behind the last head
+# ---------------------------------------------------------------------------------------------
+
+
+def _logic_ce_output(rank: int, world_size: int, push: bool) -> None:
+    """The wrapper that returns the output of its first heads by copy engine, bit for bit
+    against the all-to-all exchange, as is the wrapper that returns its whole output with the
+    store kernel. With ``push`` the QKV GEMM of both stores Q/K/V into the head owners."""
+    device = torch.device("cuda", rank)
+    group = dist.group.WORLD
+    local_heads = NUM_HEADS // world_size
+    runtime = H3AttentionRuntime()
+    exchange = prepared_exchange(runtime, group)
+    try:
+        inner = H3FA4Attention(num_heads=local_heads, head_dim=HEAD_DIM)
+        stock = H3UlyssesAttention(inner, group)
+        plain = H3UlyssesPeerWriteAttention(inner, group, exchange, peer_push=push)
+        candidate = H3UlyssesPeerWriteAttention(
+            inner, group, exchange, peer_push=push, ce_output=True
+        )
+        plain_forward = plain.forward_push if push else plain.forward
+        candidate_forward = candidate.forward_push if push else candidate.forward
+        compiled = torch.compile(candidate_forward)
+        if push:
+            # As a layer does when it is built: the kernel is compiled before the first exchange.
+            assert h3_qkv_qk_norm_rope_push.warm(group_size=world_size)
+            weights = gpu_weights(device)
+            projection = (
+                weights["qkv_proj.weight"],
+                weights["norm_q.weight"],
+                weights["norm_k.weight"],
+            )
+        sms = torch.cuda.get_device_properties(device).multi_processor_count
+        boundary = sms * fa4_module._FA4_SM100_QUERY_ROWS_PER_CTA
+        by_copy_engine = 0
+        # One query block per SM for every head, just below the round boundary (no tail split)
+        # and just above it (tail split): the two head groups then take as many FA4 rounds as
+        # the single call, at every group size, and the copy engine returns the first heads.
+        # 1,024 rows are few: FA4 splits the keys of such a call, or the last head apart adds a
+        # round, and the layer keeps the single call and the store kernel.
+        for sequence in (1024, boundary - 16, boundary + 8):
+            rows = sequence // world_size
+            # The shape the adapter sees, without its memory.
+            shape = torch.empty(1, 1, 1, HEAD_DIM, dtype=torch.bfloat16, device=device)
+            shape = shape.expand(1, sequence, local_heads, HEAD_DIM)
+            main = fa4_module._tail_split_rows(shape, shape, False) or sequence
+            declined = fa4_module._splits_keys(
+                local_heads, sequence, sequence, sms
+            ) or fa4_module._apart_adds_a_round(local_heads, main, sms)
+            if push:
+                # The layer input and the projection weights stand in for Q/K/V; the all-to-all
+                # exchange gets the Q/K/V of the local fused kernel.
+                x, cos, sin = gpu_rows(rank, rows, device)
+                arguments = (x[None], (cos, sin), *projection)
+                with torch.inference_mode():
+                    q, k, v = (
+                        t.view(1, rows, NUM_HEADS, HEAD_DIM)
+                        for t in h3_qkv_qk_norm_rope(x, *projection, cos, sin)
+                    )
+            else:
+                arguments = q, k, v = rank_inputs(rank, rows, NUM_HEADS, HEAD_DIM, 64)
+            mask = torch.ones(1, sequence, dtype=torch.bool, device=device)
+            mask[:, sequence - 3 :] = False
+
+            def call(forward, kwargs):
+                # forward_push takes the adapter's optional inputs as one dict.
+                result = (
+                    forward(*arguments, dict(kwargs)) if push else forward(*arguments, **kwargs)
+                )
+                assert result is not None, "the QKV push declined"
+                return result
+
+            for kwargs in ({}, {"key_padding_mask": mask}):
+                with torch.inference_mode():
+                    expected = stock.forward(q, k, v, **dict(kwargs))
+                    poison(exchange)
+                    # A borrowed view: compare before the next exchange.
+                    actual = call(plain_forward, kwargs)
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                    for forward in (candidate_forward, compiled, compiled):
+                        poison(exchange)
+                        before, pushed = exchange.ce_outputs, exchange.pushed
+                        actual = call(forward, kwargs)
+                        # The copy engine ran: the store kernel alone returns the same bits.
+                        # Where the rule declines, it did not.
+                        assert exchange.ce_outputs == before + (not declined), exchange.facts()
+                        assert exchange.pushed == pushed + push, exchange.facts()
+                        if not declined:
+                            by_copy_engine += 1
+                            # One copy for each peer; the store kernel carries this rank's rows.
+                            assert exchange.last_ce_copies == world_size - 1, exchange.facts()
+                        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        # Every call at the two lengths derived from the SM count, and none of the references.
+        assert by_copy_engine >= 12
+        assert exchange.ce_outputs == by_copy_engine, exchange.facts()
+        del actual
+        dist.barrier()
+    finally:
+        runtime.cleanup()
+
+
+@pytest.mark.no_xdist
+@pytest.mark.parametrize(
+    ("world_size", "push"), [(2, False), (4, True)], ids=["2gpu-peer_write", "4gpu-push"]
+)
+def test_ce_output_matches_the_store_kernel(world_size: int, push: bool, run_ranks) -> None:
+    run_ranks(world_size, _logic_ce_output, push)
