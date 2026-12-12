@@ -648,7 +648,7 @@ class TestKimiK3StrictGrammar:
         strict["function"]["strict"] = True
         loose = {
             "type": "function",
-            "function": {"name": "search", "parameters": {"type": "object"}},
+            "function": {"name": "search", "parameters": {"type": "object"}, "strict": False},
         }
         fmt = self.build(monkeypatch, [strict, loose])
         assert fmt["type"] == "triggered_tags"
@@ -678,6 +678,59 @@ class TestKimiK3StrictGrammar:
         assert strict_tag["end"] == "<|close|>json<|sep|><|close|>call<|sep|>"
         assert loose_tag["content"] == {"type": "any_text"}
         assert loose_tag["end"] == "<|close|>call<|sep|>"
+
+    def test_omitted_strict_defaults_on_and_false_opts_out(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tensorrt_llm.serve.openai_server import _build_tool_strict_guided_decoding_params
+
+        monkeypatch.setenv("TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR", "1")
+        omitted = ChatCompletionToolsParam.model_validate(WEATHER_TOOL)
+        opted_out = ChatCompletionToolsParam.model_validate(
+            {
+                "type": "function",
+                "function": {"name": "search", "parameters": {"type": "object"}, "strict": False},
+            }
+        )
+        assert omitted.function.strict is None
+
+        # Omitted strict activates the kimi_k3 schema grammar on xgrammar.
+        guided = _build_tool_strict_guided_decoding_params(
+            [omitted], "kimi_k3", guided_decoding_backend="xgrammar"
+        )
+        assert guided is not None and guided.structural_tag is not None
+        tag = json.loads(guided.structural_tag)["format"]["tags"][0]["content"]["tags"][0]
+        assert (
+            tag["content"]["elements"][2]["json_schema"] == WEATHER_TOOL["function"]["parameters"]
+        )
+
+        # Non-xgrammar or unset backend skips the server-default grammar.
+        assert (
+            _build_tool_strict_guided_decoding_params(
+                [omitted], "kimi_k3", guided_decoding_backend="llguidance"
+            )
+            is None
+        )
+        assert (
+            _build_tool_strict_guided_decoding_params(
+                [omitted], "kimi_k3", guided_decoding_backend=None
+            )
+            is None
+        )
+
+        # Explicit strict=False on all tools disables the grammar.
+        assert _build_tool_strict_guided_decoding_params([opted_out], "kimi_k3") is None
+
+        # Non-custom parsers skip construction entirely when no tool has strict=True.
+        from unittest.mock import patch
+
+        from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
+
+        qwen3_cls = ToolParserFactory.parsers["qwen3"]
+        with patch.object(
+            qwen3_cls, "__init__", side_effect=AssertionError("should not construct")
+        ):
+            assert _build_tool_strict_guided_decoding_params([omitted], "qwen3") is None
 
     def test_tool_name_attribute_escaping_round_trip(self, monkeypatch: pytest.MonkeyPatch) -> None:
         name = 'we"ird&name'

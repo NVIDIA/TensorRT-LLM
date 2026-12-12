@@ -3256,6 +3256,7 @@ def _serve_coordinator_and_fleet(disagg_cfg, config_file,
     # startup.
     coord_socket = None
     fleet = []
+    gc_was_enabled = gc.isenabled()
     # The socket lives in a new directory that only this user can enter; the
     # permissions uvicorn sets on the socket file itself do not widen that.
     coord_uds_dir = _make_coordinator_uds_dir(public_port) if use_uds else None
@@ -3311,6 +3312,8 @@ def _serve_coordinator_and_fleet(disagg_cfg, config_file,
             request_timeout_secs=request_timeout)
         logger.info(f"Coordinator serving on {public_host}:{coord_port} "
                     f"(uds={coord_uds}) (fleet on public port {public_port})")
+        if os.getenv("TRTLLM_DISAGG_SERVER_DISABLE_GC", "1") == "1":
+            gc.disable()
         set_lifecycle_phase("serving")
 
         async def _serve_and_monitor():
@@ -3348,6 +3351,8 @@ def _serve_coordinator_and_fleet(disagg_cfg, config_file,
 
         asyncio.run(_serve_and_monitor())
     finally:
+        if gc_was_enabled and not gc.isenabled():
+            gc.enable()
         if coord_socket is not None:
             coord_socket.close()
         for process in fleet:

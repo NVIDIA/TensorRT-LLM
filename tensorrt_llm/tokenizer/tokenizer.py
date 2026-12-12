@@ -560,8 +560,21 @@ class TransformersTokenizer(TokenizerBase):
             last_new_tokens + pending_tokens,
             skip_special_tokens=skip_special_tokens,
             spaces_between_special_tokens=spaces_between_special_tokens)
-        if not flush and (len(curr_new_text.rstrip()) <= len(
-                last_new_text.rstrip()) or curr_new_text.endswith("�")):
+        if clean_up_tokenization_spaces is None:
+            clean_up_tokenization_spaces = self.clean_up_tokenization_spaces
+        # Kimi's byte decoder preserves trailing whitespace; emit it immediately
+        # unless tokenization-space cleanup needs lookahead across chunks.
+        tok_type = type(self.tokenizer)
+        byte_level_kimi = (not clean_up_tokenization_spaces
+                           and tok_type.__name__ == "TikTokenTokenizer" and
+                           tok_type.__module__.endswith(".tokenization_kimi")
+                           and hasattr(self.tokenizer, "byte_decoder"))
+        compare_curr = curr_new_text if byte_level_kimi else curr_new_text.rstrip(
+        )
+        compare_last = last_new_text if byte_level_kimi else last_new_text.rstrip(
+        )
+        if not flush and (len(compare_curr) <= len(compare_last)
+                          or curr_new_text.endswith("�")):
             return prev_text, {
                 'last_new_tokens': last_new_tokens,
                 'pending_tokens': pending_tokens
@@ -569,8 +582,6 @@ class TransformersTokenizer(TokenizerBase):
 
         # Remove the part of last_new_text
         curr_new_text = curr_new_text[len(last_new_text):]
-        if clean_up_tokenization_spaces is None:
-            clean_up_tokenization_spaces = self.clean_up_tokenization_spaces
         if clean_up_tokenization_spaces:
             curr_new_text = self.clean_up_tokenization(curr_new_text)
         return prev_text + curr_new_text, {'last_new_tokens': pending_tokens}
