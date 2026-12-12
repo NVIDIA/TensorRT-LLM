@@ -8,6 +8,7 @@ from tensorrt_llm.logger import logger
 from ..openai_protocol import ChatCompletionToolsParam as Tool
 from .base_tool_parser import BaseToolParser
 from .core_types import StreamingParseResult, StructureInfo, ToolCallItem, _GetInfoFunc
+from .utils import iter_regex_delimited_spans
 
 
 class DeepSeekV32Parser(BaseToolParser):
@@ -79,9 +80,8 @@ class DeepSeekV32Parser(BaseToolParser):
         self.eot_token = "</｜DSML｜function_calls>"  # nosec B105
         self.invoke_begin_regex = r'<｜DSML｜invoke\s+name="([^"]+)"\s*>'
         self.invoke_end_token = "</｜DSML｜invoke>"  # nosec B105
-        self.parameter_regex = (
-            r'<｜DSML｜parameter\s+name="([^"]+)"\s+string="([^"]+)"\s*>(.*?)</｜DSML｜parameter>'
-        )
+        self.param_begin_regex = r'<｜DSML｜parameter\s+name="([^"]+)"\s+string="([^"]+)"\s*>'
+        self.param_end_token = "</｜DSML｜parameter>"  # nosec B105
         self._last_arguments = ""
         self.current_tool_id = -1
         # Between a block's opening and closing tags, the newlines that separate
@@ -128,8 +128,11 @@ class DeepSeekV32Parser(BaseToolParser):
 
         # Fall back to XML parameter tag parsing (original format)
         parameters = {}
-        param_matches = re.findall(self.parameter_regex, invoke_content, re.DOTALL)
-        for param_name, param_type, param_value in param_matches:
+        param_open_re = re.compile(self.param_begin_regex)
+        for match, param_value, _ in iter_regex_delimited_spans(
+            invoke_content, param_open_re, self.param_end_token
+        ):
+            param_name, param_type = match.group(1), match.group(2)
             # Convert value based on type
             if param_type == "true":  # string type
                 # Taken as written: the encoder renders a string value verbatim
@@ -170,11 +173,11 @@ class DeepSeekV32Parser(BaseToolParser):
                 block_end = len(text)
             function_calls_content = text[block_start:block_end]
 
-            # Find all invoke blocks
-            invoke_pattern = self.invoke_begin_regex + r"(.*?)" + re.escape(self.invoke_end_token)
-            invoke_matches = re.findall(invoke_pattern, function_calls_content, re.DOTALL)
-
-            for func_name, invoke_content in invoke_matches:
+            invoke_open_re = re.compile(self.invoke_begin_regex)
+            for match, invoke_content, _ in iter_regex_delimited_spans(
+                function_calls_content, invoke_open_re, self.invoke_end_token
+            ):
+                func_name = match.group(1)
                 # Parse parameters from XML format
                 func_args = self._parse_parameters_from_xml(invoke_content)
                 # construct match_result for parse_base_json

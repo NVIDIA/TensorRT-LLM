@@ -6,7 +6,7 @@ import json
 import re
 from json import JSONDecodeError, JSONDecoder
 from json.decoder import WHITESPACE
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Dict, Iterator, Optional, Tuple
 from urllib.parse import unquote
 
 import partial_json_parser
@@ -207,3 +207,40 @@ def infer_type_from_json_schema(
         return "array"
 
     return None
+
+
+def iter_delimited_spans(text: str, open_token: str,
+                         close_token: str) -> Iterator[Tuple[int, int, str]]:
+    """Yield ``(start, end, body)`` for each non-overlapping open..close span."""
+    pos = 0
+    open_len = len(open_token)
+    close_len = len(close_token)
+    while True:
+        start = text.find(open_token, pos)
+        if start == -1:
+            break
+        body_start = start + open_len
+        close_idx = text.find(close_token, body_start)
+        if close_idx == -1:
+            break
+        end = close_idx + close_len
+        yield start, end, text[body_start:close_idx]
+        pos = end
+
+
+def iter_regex_delimited_spans(
+        text: str, open_pattern: re.Pattern[str],
+        close_token: str) -> Iterator[Tuple[re.Match[str], str, int]]:
+    """Yield ``(open_match, body, end)`` for each non-overlapping opener..closer span."""
+    pos = 0
+    close_len = len(close_token)
+    while True:
+        match = open_pattern.search(text, pos)
+        if match is None:
+            break
+        close_idx = text.find(close_token, match.end())
+        if close_idx == -1:
+            break
+        end = close_idx + close_len
+        yield match, text[match.end():close_idx], end
+        pos = end

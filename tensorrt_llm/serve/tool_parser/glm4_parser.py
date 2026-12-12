@@ -27,7 +27,7 @@ from tensorrt_llm.serve.tool_parser.core_types import (
     _GetInfoFunc,
 )
 
-from .utils import infer_type_from_json_schema
+from .utils import infer_type_from_json_schema, iter_delimited_spans
 
 _ARG_KEY = "<arg_key>"
 _ARG_KEY_END = "</arg_key>"
@@ -180,7 +180,6 @@ class Glm4ToolParser(BaseToolParser):
         super().__init__()
         self.bot_token = "<tool_call>"  # nosec B105
         self.eot_token = "</tool_call>"  # nosec B105
-        self.func_call_regex = re.compile(r"<tool_call>.*?</tool_call>", re.DOTALL)
         # Where the `</tool_call>` of the call open at the buffer start may begin.
         self._close_search_from = 0
 
@@ -281,11 +280,11 @@ class Glm4ToolParser(BaseToolParser):
         if self.bot_token not in text:
             return StreamingParseResult(normal_text=text, calls=[])
         normal_parts, calls, last_end = [], [], 0
-        for match in self.func_call_regex.finditer(text):
-            segment_calls, released = self._parse_call_segment(match.group(0), tools)
-            normal_parts += [text[last_end : match.start()], released]
+        for start, end, _ in iter_delimited_spans(text, self.bot_token, self.eot_token):
+            segment_calls, released = self._parse_call_segment(text[start:end], tools)
+            normal_parts += [text[last_end:start], released]
             calls += segment_calls
-            last_end = match.end()
+            last_end = end
         normal_parts.append(text[last_end:])
         return StreamingParseResult(normal_text="".join(normal_parts).strip(), calls=calls)
 

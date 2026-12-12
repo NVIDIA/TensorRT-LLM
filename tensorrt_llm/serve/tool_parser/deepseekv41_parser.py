@@ -21,7 +21,5 @@ class DeepSeekV41Parser(DeepSeekV32Parser):
         self.eot_token = "</｜DSML｜ calls>"  # nosec B105
         self.invoke_begin_regex = r'<｜DSML｜ invoke\s+name="([^"]+)"\s*>'
         self.invoke_end_token = "</｜DSML｜ invoke>"  # nosec B105
-        self.parameter_regex = (
-            r'<｜DSML｜ parameter\s+name="([^"]+)"\s+string="([^"]+)"\s*>'
-            r"(.*?)</｜DSML｜ parameter>"
-        )
+        self.param_begin_regex = r'<｜DSML｜ parameter\s+name="([^"]+)"\s+string="([^"]+)"\s*>'
+        self.param_end_token = "</｜DSML｜ parameter>"  # nosec B105

@@ -122,12 +122,7 @@ class PoolsideV1ToolParser(BaseToolParser):
         super().__init__()
         self.bot_token = TOOL_CALL_START
         self.eot_token = TOOL_CALL_END
-        # Match each <arg_key>...</arg_key> / <arg_value>...</arg_value> pair,
-        # allowing either real whitespace or a literal "\n" between the tags.
-        self.func_arg_regex = re.compile(
-            rf"{ARG_KEY_START}(.*?){ARG_KEY_END}(?:\\n|\s)*{ARG_VALUE_START}(.*?){ARG_VALUE_END}",
-            re.DOTALL,
-        )
+        self._key_val_boundary = re.compile(rf"{ARG_KEY_END}(?:\\n|\s)*{ARG_VALUE_START}")
 
     def has_tool_call(self, text: str) -> bool:
         return self.bot_token in text
@@ -248,7 +243,7 @@ class PoolsideV1ToolParser(BaseToolParser):
             return None
 
         arguments = self._parse_argument_pairs(
-            self.func_arg_regex.findall(func_args), func_name, tools
+            self._iter_argument_pairs(func_args), func_name, tools
         )
         tool_indices = self._get_tool_indices(tools)
         tool_index = tool_indices.get(func_name, -1)
@@ -260,6 +255,25 @@ class PoolsideV1ToolParser(BaseToolParser):
             name=func_name,
             parameters=json.dumps(arguments, ensure_ascii=False),
         )
+
+    def _iter_argument_pairs(self, func_args: str):
+        pos = 0
+        key_open_len = len(ARG_KEY_START)
+        val_close_len = len(ARG_VALUE_END)
+        while True:
+            key_start = func_args.find(ARG_KEY_START, pos)
+            if key_start == -1:
+                break
+            key_body_start = key_start + key_open_len
+            boundary = self._key_val_boundary.search(func_args, key_body_start)
+            if boundary is None:
+                break
+            val_body_start = boundary.end()
+            val_end = func_args.find(ARG_VALUE_END, val_body_start)
+            if val_end == -1:
+                break
+            yield func_args[key_body_start : boundary.start()], func_args[val_body_start:val_end]
+            pos = val_end + val_close_len
 
     def _parse_argument_pairs(self, pairs, func_name: str, tools: list[Tool]) -> dict[str, Any]:
         """Convert regex argument key/value matches into a Python dict.
