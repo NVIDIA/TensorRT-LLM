@@ -31,14 +31,6 @@ from tensorrt_llm.inputs.chat_template_guard import \
 from tensorrt_llm.inputs.content_format import (ContentFormat,
                                                 detect_content_format)
 from tensorrt_llm.inputs.data import prompt_inputs
-from tensorrt_llm.inputs.media_io import (MEDIA_IO_REGISTRY, BaseMediaIO,
-                                          VideoMediaIO,
-                                          _decode_base64_with_limit,
-                                          _load_and_convert_image,
-                                          _normalize_file_uri,
-                                          _safe_aiohttp_get, _safe_request_get)
-from tensorrt_llm.inputs.media_io import \
-    convert_image_mode as convert_image_mode
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.multimodal_data import \
     BaseModalityData as BaseModalityData
@@ -53,6 +45,13 @@ from tensorrt_llm.tokenizer import TokenizerBase, TransformersTokenizer
 from tensorrt_llm.tokenizer.deepseek_v4 import DeepseekV4Tokenizer
 from tensorrt_llm.tokenizer.deepseek_v32 import DeepseekV32Tokenizer
 from tensorrt_llm.tokenizer.deepseek_v41 import DeepseekV41Tokenizer
+
+from .media_io import (MEDIA_IO_REGISTRY, BaseMediaIO, VideoMediaIO,
+                       _decode_base64_with_limit, _load_and_convert_image,
+                       _normalize_file_uri, _safe_aiohttp_get,
+                       _safe_request_get)
+from .media_io import convert_image_mode as convert_image_mode
+from .media_io import read_media_bytes
 
 logger = logging.get_logger(__name__)
 
@@ -622,17 +621,10 @@ def load_image(image: Union[str, Image.Image],
     if isinstance(image, Image.Image):
         return image.convert('RGB')
 
-    parsed_url = urlparse(image)
-
-    if parsed_url.scheme in ["http", "https"]:
-        resp = _safe_request_get(image, stream=True)
-        image = _load_and_convert_image(resp.raw)
-    elif parsed_url.scheme == "data":
-        image = load_base64_image(parsed_url)
-    elif parsed_url.scheme in ("", "file"):
+    if isinstance(image, str) and urlparse(image).scheme in ("", "file"):
         image = _load_and_convert_image(Path(_normalize_file_uri(image)))
     else:
-        raise ValueError(f"Unsupported URL scheme: {parsed_url.scheme!r}")
+        image = _load_and_convert_image(BytesIO(read_media_bytes(image)))
 
     if format == "pt":
         return ToTensor()(image).to(device=device)
@@ -649,19 +641,10 @@ async def async_load_image(
     if isinstance(image, Image.Image):
         return image.convert('RGB')
 
-    parsed_url = urlparse(image)
-
-    if parsed_url.scheme in ["http", "https"]:
-        content = await _safe_aiohttp_get(image)
-        image = await asyncio.to_thread(_load_and_convert_image,
-                                        BytesIO(content))
-    elif parsed_url.scheme == "data":
-        image = await asyncio.to_thread(load_base64_image, parsed_url)
-    elif parsed_url.scheme in ("", "file"):
-        image = await asyncio.to_thread(_load_and_convert_image,
-                                        Path(_normalize_file_uri(image)))
-    else:
-        raise ValueError(f"Unsupported URL scheme: {parsed_url.scheme!r}")
+    if urlparse(image).scheme not in ("http", "https"):
+        return await asyncio.to_thread(load_image, image, format, device)
+    content = await _safe_aiohttp_get(image)
+    image = await asyncio.to_thread(_load_and_convert_image, BytesIO(content))
 
     if format == "pt":
         return await asyncio.to_thread(lambda: ToTensor()
@@ -688,33 +671,23 @@ def load_video(video: str,
                format: str = "np",
                device: str = "cpu",
                extract_audio: bool = False) -> VideoData:
-    """Load video frames with the shared source-byte cache identity.
+    """Load video frames and record the digest of the encoded source.
 
     Encoded video inputs share the serving loader's size limit. Local files
     are read fully into memory during decoding. Local-file I/O failures raise
     ValueError, with the original OSError as their cause.
     """
-    # Decode through `VideoMediaIO`, the loader `trtllm-serve` uses, so the
-    # same video gets the same source-byte anchor (`raw_bytes_hash`) and
-    # therefore the same multimodal hash offline and in serving.
     video_io = VideoMediaIO(num_frames=num_frames,
                             fps=fps,
                             format=format,
                             device=device,
                             extract_audio=extract_audio)
-    parsed_url = urlparse(video)
-    if parsed_url.scheme in ["http", "https"]:
-        resp = _safe_request_get(video, stream=False)
-        return video_io.load_bytes(resp.content)
-    elif parsed_url.scheme in ("", "file"):
-        try:
-            return video_io.load_file(video)
-        except OSError as error:
-            raise ValueError(f"Video '{video}' could not be opened.") from error
-    elif parsed_url.scheme == "data":
+    scheme = urlparse(video).scheme
+    if scheme in ("", "file"):
+        return video_io.load_file(video)
+    if scheme == "data":
         return video_io.load_bytes(load_base64_video(video))
-    else:
-        raise ValueError(f"Unsupported video scheme: {parsed_url.scheme}")
+    return video_io.load_bytes(read_media_bytes(video))
 
 
 async def async_load_video(video: str,
@@ -732,26 +705,17 @@ async def async_load_video(video: str,
     assert format in ("pt", "np",
                       "pil"), "format must be one of 'pt', 'np', 'pil'"
 
-    # See `load_video`: share the serving decode path so hashes agree.
+    if urlparse(video).scheme == "data":
+        return await VideoMediaIO._run_in_executor(load_video, video,
+                                                   num_frames, fps, format,
+                                                   device, extract_audio)
+
     video_io = VideoMediaIO(num_frames=num_frames,
                             fps=fps,
                             format=format,
                             device=device,
                             extract_audio=extract_audio)
-    parsed_url = urlparse(video)
-    if parsed_url.scheme in ["http", "https"]:
-        video_data = await _safe_aiohttp_get(video)
-        return await asyncio.to_thread(video_io.load_bytes, video_data)
-    elif parsed_url.scheme == "data":
-        decoded_video = await asyncio.to_thread(load_base64_video, video)
-        return await asyncio.to_thread(video_io.load_bytes, decoded_video)
-    elif parsed_url.scheme in ("", "file"):
-        try:
-            return await asyncio.to_thread(video_io.load_file, video)
-        except OSError as error:
-            raise ValueError(f"Video '{video}' could not be opened.") from error
-    else:
-        raise ValueError(f"Unsupported URL scheme: {parsed_url.scheme!r}")
+    return await video_io.async_load(video)
 
 
 def load_audio(
@@ -759,18 +723,13 @@ def load_audio(
     format: str = "pt",
     device: str = "cpu",
 ) -> Tuple[np.ndarray, int]:
-    parsed_url = urlparse(audio)
-    if parsed_url.scheme in ["http", "https"]:
-        resp = _safe_request_get(audio, stream=False)
-        audio = BytesIO(resp.content)
-    elif parsed_url.scheme in ("", "file"):
-        audio = _normalize_file_uri(
-            audio) if parsed_url.scheme == "file" else audio
-    else:
-        raise ValueError(f"Unsupported URL scheme: {parsed_url.scheme!r}")
-
-    audio = soundfile.read(audio)
-    return audio
+    scheme = urlparse(audio).scheme
+    if scheme == "data":
+        raise ValueError(f"Unsupported URL scheme: {scheme!r}")
+    if scheme in ("", "file"):
+        return soundfile.read(
+            _normalize_file_uri(audio) if scheme == "file" else audio)
+    return soundfile.read(BytesIO(read_media_bytes(audio)))
 
 
 async def async_load_audio(
@@ -780,21 +739,12 @@ async def async_load_audio(
     is_base64: bool = False,
 ) -> Tuple[np.ndarray, int]:
     if is_base64:
-        raw_bytes = base64.b64decode(audio)
-        return soundfile.read(BytesIO(raw_bytes))
-
-    parsed_url = urlparse(audio)
-
-    if parsed_url.scheme in ["http", "https"]:
-        audio_data = await _safe_aiohttp_get(audio)
-        audio = BytesIO(audio_data)
-    elif parsed_url.scheme in ("", "file"):
-        audio = _normalize_file_uri(
-            audio) if parsed_url.scheme == "file" else audio
-    else:
-        raise ValueError(f"Unsupported URL scheme: {parsed_url.scheme!r}")
-
-    return await asyncio.to_thread(soundfile.read, audio)
+        return await asyncio.to_thread(
+            lambda: soundfile.read(BytesIO(base64.b64decode(audio))))
+    if urlparse(audio).scheme not in ("http", "https"):
+        return await asyncio.to_thread(load_audio, audio, format, device)
+    audio_data = await _safe_aiohttp_get(audio)
+    return await asyncio.to_thread(soundfile.read, BytesIO(audio_data))
 
 
 def encode_base64_content_from_url(content_url: str) -> str:
@@ -941,6 +891,9 @@ class MultimodalDataTracker:
         # `add_data` (skipping `is_embedding=True` items — the interleave
         # manifest addresses raw payload only).
         self._item_order: list[dict[str, Union[str, int]]] = []
+        # Message index of each item, for templates that regroup per message.
+        self._item_message: list[int] = []
+        self._message_index = 0
         # The same entries for every item, embeddings included, in send
         # order; `index` counts both kinds. Placeholder insertion follows it.
         self._placeholder_order: list[dict[str, Union[str, int]]] = []
@@ -1073,6 +1026,7 @@ class MultimodalDataTracker:
         placeholder = retrieve_multimodal_placeholder(self._model_type,
                                                       media_type, current_count)
         if not is_embedding:
+            self._item_message.append(self._message_index)
             self._item_order.append({
                 "modality": media_type,
                 "index": len(self._data[media_type]),
@@ -1108,12 +1062,12 @@ class MultimodalDataTracker:
 
         Items are recorded in chat-part send order. When the model's chat
         template regroups placeholders by modality (declared via
-        `MultimodalPlaceholderMetadata.prompt_modality_order`), sort by
-        that priority so the returned list matches what the template
-        actually emits — preserving per-modality send order as the tie
-        break.
+        `MultimodalPlaceholderMetadata.prompt_modality_order`), sort the
+        items of each chat message by that priority so the returned list
+        matches what the template actually emits — preserving per-modality
+        send order as the tie break.
         """
-        return self._in_prompt_order(self._item_order)
+        return self._in_prompt_order(self._item_order, self._item_message)
 
     def placeholder_order(self,
                           start: int = 0) -> List[Dict[str, Union[str, int]]]:
@@ -1130,19 +1084,30 @@ class MultimodalDataTracker:
         return len(self._placeholder_order)
 
     def _in_prompt_order(
-        self, entries: List[Dict[str, Union[str, int]]]
+        self,
+        entries: List[Dict[str, Union[str, int]]],
+        messages: Optional[List[int]] = None
     ) -> List[Dict[str, Union[str, int]]]:
-        """Sort entries by the template's modality order, if it declares one."""
+        """Sort entries by the template's modality order, if it declares one.
+
+        `messages` holds the chat message of each entry; the entries are then
+        sorted inside their message only.
+        """
         prompt_order = MULTIMODAL_PLACEHOLDER_REGISTRY.get_prompt_modality_order(
             self._model_type)
         if not prompt_order:
             return list(entries)
         rank = {m: i for i, m in enumerate(prompt_order)}
-        return sorted(
-            entries,
-            key=lambda e:
-            (rank.get(e["modality"], len(prompt_order)), e["index"]),
+        ordered = sorted(
+            zip(messages or [0] * len(entries), entries),
+            key=lambda e: (e[0], rank.get(e[1]["modality"], len(prompt_order)),
+                           e[1]["index"]),
         )
+        return [entry for _, entry in ordered]
+
+    def next_message(self) -> None:
+        """Start the items of the next chat message."""
+        self._message_index += 1
 
 
 def add_multimodal_placeholders(
@@ -1877,6 +1842,19 @@ def default_multimodal_input_loader(
         "format": image_data_format
     } if image_data_format is not None else {}
 
+    def load_item(item: str | Path | bytes | Image.Image, kind: str) -> Any:
+        if isinstance(item, Image.Image):
+            return load_image(item, device=device, **format_kwargs)
+        source = read_media_bytes(item)
+        if kind == "audio":
+            return soundfile.read(BytesIO(source))
+        loader = MEDIA_IO_REGISTRY["image"].create(
+            {
+                "device": device,
+                **format_kwargs
+            }, None)
+        return loader.load_bytes(source)
+
     def convert_to_conversation_message(
         prompt: str,
         media: Union[Any, List[Any]],
@@ -1893,8 +1871,7 @@ def default_multimodal_input_loader(
                 if not isinstance(media, list):
                     media = [media]
             else:
-                _load = lambda mm: load_image(
-                    mm, device=device, **format_kwargs)
+                _load = lambda mm: load_item(mm, "image")
 
             mm_data = [
                 MultimodalData(modality=modality,
@@ -1934,25 +1911,24 @@ def default_multimodal_input_loader(
                 raise ValueError(
                     "External embedding is not supported for image_audio modality yet."
                 )
-            # Use different load_xxx functions to match the modality.
             mm_data = []
             for m in media:
-                data = None
-                _modal = None
-                if _modal is None:
+                source = m if isinstance(m,
+                                         Image.Image) else read_media_bytes(m)
+                try:
+                    data = load_item(source, "image")
+                    _modal = "image"
+                except (OSError, ValueError) as image_error:
+                    if isinstance(m, str) and urlparse(m).scheme == "data":
+                        raise ValueError(
+                            f"Unknown matching modality: {modality}"
+                        ) from image_error
                     try:
-                        data = load_image(m, device=device, **format_kwargs)
-                        _modal = "image"
-                    except Exception:
-                        pass
-                if _modal is None:
-                    try:
-                        data = load_audio(m, device=device)
+                        data = load_item(source, "audio")
                         _modal = "audio"
-                    except Exception:
-                        pass
-                if _modal is None:
-                    raise ValueError(f"Unknown matching modality: {modality}")
+                    except (soundfile.LibsndfileError, ValueError) as exc:
+                        raise ValueError(
+                            f"Unknown matching modality: {modality}") from exc
                 mm_data.append(
                     MultimodalData(modality=_modal,
                                    data=data,
@@ -1964,7 +1940,7 @@ def default_multimodal_input_loader(
                     mm_data.append(
                         MultimodalData(
                             modality="image",
-                            data=load_image(m, device=device, **format_kwargs),
+                            data=load_item(m, "image"),
                             is_embedding=False,
                         ))
         else:
@@ -2072,12 +2048,10 @@ def default_multimodal_input_loader(
                     "multi_modal_embeddings"] = mm_data_tracker.retrieve_all_sync(
                     )
             else:
+                if native_mm_data is None:
+                    native_mm_data, _ = mm_data_tracker.retrieve_all_sync()
                 if native_mm_data is not None:
                     input["multi_modal_data"] = native_mm_data
-                else:
-                    input[
-                        "multi_modal_data"], _ = mm_data_tracker.retrieve_all_sync(
-                        )
             item_order = mm_data_tracker.item_order()
             if item_order:
                 input["mm_item_order"] = item_order

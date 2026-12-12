@@ -11,13 +11,14 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import torch
 import torch.nn as nn
 from einops import rearrange
-from PIL import Image
 from torchvision.transforms.functional import to_pil_image as _to_pil_image
 from transformers import (AutoProcessor, AutoTokenizer, PretrainedConfig,
                           PreTrainedModel)
 from transformers.models.auto import CONFIG_MAPPING
 
-from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
+    MultimodalParams)
 
 from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        BaseMultimodalInputProcessor, ContentFormat,
@@ -597,8 +598,6 @@ class HCXVisionInputProcessor(BaseMultimodalDummyInputsBuilder,
 
         self.tllm_multimodal_token_id = self.config.language_config[
             "vocab_size"] + 1
-        self.vision_query_lengths = None
-        self._vision_query_generator = None
 
     @property
     def config(self) -> PretrainedConfig:
@@ -623,60 +622,8 @@ class HCXVisionInputProcessor(BaseMultimodalDummyInputsBuilder,
     def get_vocab_size(self):
         return self.config.language_config["vocab_size"]
 
-    def get_num_tokens_per_image(
-        self,
-        image: Image.Image,
-        **kwargs,
-    ):
-        """
-        Get the number of tokens per image.
-
-        This method must be called after __call__ is executed.
-        Uses a generator pattern to safely iterate through vision_query_lengths.
-
-        Args:
-            image: PIL Image to get token count for
-            **kwargs: Additional arguments for processor (unused)
-
-        Returns:
-            int: Number of tokens for the image
-
-        Raises:
-            RuntimeError: If called before __call__ is executed
-            IndexError: If called more times than there are images
-        """
-        if self.vision_query_lengths is None:
-            raise RuntimeError(
-                "get_num_tokens_per_image() must be called after __call__() is executed. "
-                "vision_query_lengths is not available.")
-
-        # Initialize generator if not already done
-        if self._vision_query_generator is None:
-            self._vision_query_generator = self._create_vision_query_generator()
-
-        try:
-            return next(self._vision_query_generator)
-        except StopIteration:
-            raise IndexError(
-                "get_num_tokens_per_image() called more times than the number of images processed. "
-                "No more vision query lengths available.")
-
     def get_mm_token_ids(self):
         return torch.tensor([self.tllm_multimodal_token_id])
-
-    def _create_vision_query_generator(self):
-        """Create a generator that yields vision query lengths for each image."""
-        if self.vision_query_lengths is None:
-            return
-
-        # Flatten all vision query lengths from all batches
-        for batch_vision_queries in self.vision_query_lengths:
-            for query_length in batch_vision_queries:
-                yield query_length
-
-    def _reset_vision_query_generator(self):
-        """Reset the vision query generator."""
-        self._vision_query_generator = None
 
     def _post_process(self,
                       input_ids: torch.Tensor,
@@ -749,10 +696,6 @@ class HCXVisionInputProcessor(BaseMultimodalDummyInputsBuilder,
                 is_video_list=is_video_list,
                 **mm_processor_kwargs,
             )
-            self.vision_query_lengths = preprocessed_image.get(
-                "vision_query_lengths", None)
-            # Reset generator when new vision_query_lengths are available
-            self._reset_vision_query_generator()
 
         input_ids = self.tokenizer.encode(text_prompt,
                                           add_special_tokens=False,
@@ -781,7 +724,19 @@ class HCXVisionInputProcessor(BaseMultimodalDummyInputsBuilder,
         if not preprocessed_image:
             return fused_input_ids.to(torch.int32).tolist(), {}
 
-        multimodal_data = {}
+        lengths = preprocessed_image["vision_query_lengths"][0]
+        # A pad token before an image or the decoder length cut can drop slots.
+        if int((fused_input_ids == self.tllm_multimodal_token_id
+                ).sum()) != sum(lengths):
+            raise ValueError(
+                "The prompt keeps fewer image slots than its images need")
+        multimodal_data = {
+            MULTIMODAL_ENCODER_ITEM_METADATA_KEY:
+            MultimodalItemMetadata(
+                [("image", i) for i in range(len(lengths))],
+                output_embedding_lengths=lengths,
+            )
+        }
         multimodal_data["image"] = {
             "pixel_values":
             torch.stack(preprocessed_image['pixel_values'][0],

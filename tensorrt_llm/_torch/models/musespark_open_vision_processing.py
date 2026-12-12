@@ -874,14 +874,8 @@ def video_grid_thw(
 ) -> tuple[int, int, int]:
     """The `grid_thw` :func:`preprocess_video` will produce, from geometry alone.
 
-    The runtime asks how many prompt tokens a video will occupy *before* it is
-    preprocessed, once per item per request. Answering by calling
-    :func:`preprocess_video` would resize and patchify every frame to count
-    them; answering with a second copy of the sampling rule would drift from it.
-    So both go through the same three decisions -- which frames survive
-    sampling, how many of those survive alignment, and what token budget the
-    canvas is fitted to -- and only the pixel work is left to
-    :func:`preprocess_video`.
+    Uses the same frame sampling, alignment and canvas budget as
+    :func:`preprocess_video` without decoding or resizing frames.
     """
     config = _cfg(cfg)
     if num_frames <= 0:

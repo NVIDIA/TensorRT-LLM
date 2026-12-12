@@ -3,8 +3,9 @@
 """Python extensions for executor requests."""
 
 import operator
+import uuid
 from copy import copy, deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import (TYPE_CHECKING, Any, Dict, Iterable, List, Literal, Optional,
                     Sequence, Union, cast)
 
@@ -15,10 +16,15 @@ import tensorrt_llm.bindings
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.bindings import executor as tllm_executor
+from tensorrt_llm.disaggregated_params import DisaggregatedParams
 from tensorrt_llm.executor.logprobs import SimpleTokenLogprobs, TokenLogprobs
-from tensorrt_llm.inputs.multimodal import (MultimodalEncoderRequestState,
-                                            MultimodalParams,
-                                            get_multimodal_item_metadata)
+from tensorrt_llm.executor.request import GenerationRequest
+from tensorrt_llm.inputs.multimodal import (
+    _MM_METADATA_ONLY_KEYS, _MM_SPAN_FIELDS, _MM_TOKEN_LAYOUT_FIELDS,
+    MultimodalEncoderRequestState, MultimodalParams, _conflicting_mm_field,
+    _mm_token_layout, _validate_multimodal_positions_and_lengths,
+    _validate_multimodal_run_order, _validate_multimodal_runs,
+    get_multimodal_item_metadata, warn_unkeyed_multimodal_request)
 from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
 from tensorrt_llm.kv_hints.protocol import KvHintsSnapshot
 from tensorrt_llm.logger import logger
@@ -902,6 +908,7 @@ class LlmResult:
         self.is_final = is_final
         # Whether the request ended after its context (prefill) pass.
         self.ends_after_context = False
+        self.unkeyed_request = False
         # Whether the request asked for perf metrics.
         self.return_perf_metrics = False
         self.cached_tokens = 0
@@ -1086,14 +1093,34 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # when the request is next scheduled.
         self.py_mm_encoder_event: Optional[torch.cuda.Event] = None
 
+        self.py_disaggregated_params = kwargs.pop("py_disaggregated_params",
+                                                  None)
         if parent_request is not None:
             if llm_request is not None or child_id is None:
                 raise ValueError(
                     "Child construction requires a parent and child_id only.")
             super().__init__(parent_request, child_id)
+            if hasattr(parent_request, "_unkeyed_mm_hashes"):
+                self._unkeyed_mm_hashes = parent_request._unkeyed_mm_hashes
         elif llm_request is not None:
             super().__init__(llm_request)
         else:
+            try:
+                reason = _missing_mm_identity(kwargs, mm_data or {},
+                                              self.py_disaggregated_params)
+            except (TypeError, ValueError, RuntimeError) as error:
+                # Admission rejects only the request with malformed metadata.
+                _validation_error = _validation_error or error
+                reason = None
+            if reason:
+                warn_unkeyed_multimodal_request(reason)
+                if not _is_private_cache_salt(kwargs.get("cache_salt")):
+                    kwargs["cache_salt"] = new_private_cache_salt()
+                hashes = kwargs.get("multimodal_hashes")
+                if hashes and any(len(digest) != 8 for digest in hashes):
+                    # V1 requires eight-word digests in its native block keys.
+                    # Keep the supplied values for admission's handoff check.
+                    self._unkeyed_mm_hashes = kwargs.pop("multimodal_hashes")
             super().__init__(*args,
                              return_perf_metrics=return_perf_metrics,
                              **kwargs)
@@ -1202,7 +1229,6 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
 
         self.py_logprobs_mode = LogprobMode(
             logprobs_mode)  # handle passed a raw string
-        self.py_disaggregated_params = None
         self.py_conversation_params = None
         # Prompt tokens beyond the conversation's previous turn, set by the
         # conversation-aware attention-DP router; None when not estimated.
@@ -1506,6 +1532,8 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         )
         if getattr(self, "py_csa2_remote_tail_mode", None) == "source":
             llm_result.remote_tail_start = self.py_csa2_remote_tail_start
+        if self.py_llm_request_type == LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY:
+            llm_result.unkeyed_request = is_unkeyed_request(self)
         llm_result.cached_tokens = self.cached_tokens
         if is_final and not self.is_generation_only_request:
             # A generation-only request runs no context pass here.
@@ -2027,6 +2055,166 @@ def _normalize_embedding_bias(embedding_bias: torch.Tensor | None,
                   if val != 0])
 
 
+def _has_media_payload(value: Any) -> bool:
+    if isinstance(value, torch.Tensor):
+        return value.numel() > 0
+    if isinstance(value, np.ndarray):
+        return value.size > 0
+    if isinstance(value, dict):
+        return any(_has_media_payload(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_has_media_payload(item) for item in value)
+    return value is not None
+
+
+def new_private_cache_salt() -> str:
+    # V1 can publish salts in cache events. Keep the private scope outside
+    # the length accepted by public requests.
+    return uuid.uuid4().hex.ljust(GenerationRequest.MAX_CACHE_SALT_LEN + 1, ".")
+
+
+def _is_private_cache_salt(salt: str | None) -> bool:
+    return isinstance(salt,
+                      str) and len(salt) > GenerationRequest.MAX_CACHE_SALT_LEN
+
+
+def is_unkeyed_request(request) -> bool:
+    """Recognize the private salt on Python and native KV connector requests."""
+    return _is_private_cache_salt(getattr(request, "cache_salt", None))
+
+
+def _missing_mm_identity(fields: dict, data: dict,
+                         params: DisaggregatedParams | None) -> str | None:
+    hashes = fields.get("multimodal_hashes")
+    if hashes and all(len(digest) == 8 for digest in hashes):
+        if all(
+                fields.get(name) is not None
+                for name in _MM_TOKEN_LAYOUT_FIELDS):
+            return None
+        return "missing exact multimodal token runs"
+
+    missing = "missing an eight-word digest per multimodal item"
+    if hashes is not None or any(
+            fields.get(name) for name in _MM_TOKEN_LAYOUT_FIELDS):
+        return missing
+    if fields.get("llm_request_type"
+                  ) == LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY:
+        if (data.get("mrope_config")
+                or (params is not None and
+                    (params.multimodal_positions is not None
+                     or params.multimodal_hashes is not None
+                     or params.mrope_position_ids_handle is not None
+                     or params.mrope_position_deltas_handle is not None))):
+            return missing
+    if data:
+        # A prepared decoder may have only the per-item geometry or embedding
+        # mask left. Text-only preparation can carry an all-zero mask.
+        cumsum = data.get("multimodal_embed_mask_cumsum")
+        if data.get("multimodal_embedding_metadata") or (
+                cumsum is not None and torch.as_tensor(cumsum).any()):
+            return missing
+        metadata = get_multimodal_item_metadata(data)
+        if metadata is not None and metadata.item_refs:
+            return missing
+        if any(
+                _has_media_payload(value) for key, value in data.items()
+                if key not in _MM_METADATA_ONLY_KEYS):
+            return missing
+    if params is not None and any((
+            params.multimodal_positions,
+            params.multimodal_lengths,
+            params.multimodal_hashes,
+            params.multimodal_embedding_handles,
+            params.multimodal_input_layout,
+    )):
+        return missing
+    return None
+
+
+def _check_mm_identity(req: LlmRequest, prompt_len: int) -> None:
+    """Validate the supplied media identity and its placement in the decoder prompt."""
+    hashes = getattr(req, "_unkeyed_mm_hashes", req.multimodal_hashes)
+    params = req.py_disaggregated_params
+    layout = params.multimodal_input_layout if params is not None else None
+    # The KV key reads the spans the request binds. A request without spans is
+    # checked against the handoff layout.
+    source = req if req.multimodal_positions is not None or layout is None else layout
+    bound = _mm_token_layout(source)
+    positions, lengths, offsets, starts, sizes = (getattr(
+        bound, name) for name in _MM_TOKEN_LAYOUT_FIELDS)
+    if params is not None:
+        conflict = _conflicting_mm_field(req, params, _MM_SPAN_FIELDS)
+        if params.multimodal_hashes is not None and hashes is not None and params.multimodal_hashes != hashes:
+            conflict = "multimodal_hashes"
+        elif layout is not None and conflict is None:
+            conflict = (_conflicting_mm_field(bound, layout) or
+                        _conflicting_mm_field(params, layout, _MM_SPAN_FIELDS))
+        if conflict:
+            raise ValueError(
+                f"Multimodal handoff differs from the bound identity: {conflict}"
+            )
+
+    if positions is not None and lengths is not None:
+        _validate_multimodal_positions_and_lengths(
+            positions, lengths,
+            len(hashes) if hashes else len(positions), "multimodal items")
+        # Run fields come all together or not at all, as the KV key needs.
+        _validate_multimodal_runs(len(positions), lengths, offsets, starts,
+                                  sizes, "multimodal items")
+    _validate_multimodal_run_order(positions, offsets, starts, sizes,
+                                   prompt_len)
+    if starts is None or sizes is None:
+        return
+
+    data = req.py_multimodal_data or {}
+    cumsum = data.get("multimodal_embed_mask_cumsum")
+    if cumsum is not None:
+        slots = np.zeros(prompt_len, dtype=bool)
+        for start, size in zip(starts, sizes):
+            slots[start:start + size] = True
+        specials = data.get("special_token_offsets")
+        if specials is not None and len(specials):
+            slots[np.flatnonzero(slots)[specials]] = False
+        if not np.array_equal(cumsum, slots.cumsum()):
+            raise ValueError(
+                "Multimodal token runs do not cover the prompt embedding slots")
+
+
+def _multimodal_input_fields(
+        mm_input: tllm_executor.MultimodalInput | None) -> dict:
+    if mm_input is None:
+        return {}
+    return {
+        name: getattr(mm_input, name)
+        for name in ("multimodal_hashes", "multimodal_uuids",
+                     *_MM_TOKEN_LAYOUT_FIELDS)
+    }
+
+
+def with_private_cache_salt(request: ExecutorRequest) -> ExecutorRequest:
+    """Give an unkeyed submission one private scope before routing or broadcasting it."""
+    native = request.request
+    data = request.inputs.multimodal_data
+    params = request.inputs.disaggregated_params
+    mm_input = native.multimodal_input
+    if mm_input is None and not data and params is None and native.mrope_config is None:
+        return request
+    fields = _multimodal_input_fields(mm_input)
+    fields["llm_request_type"] = REQUEST_TYPE_MAPPING[native.request_type]
+    if native.mrope_config is not None:
+        data = {**(data or {}), "mrope_config": native.mrope_config}
+    try:
+        if not _missing_mm_identity(fields, data or {}, params):
+            return request
+    except (TypeError, ValueError, RuntimeError):
+        # Admission handles malformed metadata on the individual request.
+        pass
+    # The same bound Request can be enqueued more than once.
+    return ExecutorRequest(
+        native,
+        replace(request.inputs, private_cache_salt=new_private_cache_salt()))
+
+
 def executor_request_to_llm_request(
     req_id: int,
     executor_request: ExecutorRequest | tllm_executor.Request,
@@ -2072,30 +2260,13 @@ def executor_request_to_llm_request(
     stop_words_list = [list(word) for word in executor_request.stop_words
                        ] if executor_request.stop_words else None
 
-    # Extract multimodal fields from executor request
-    multimodal_hashes = None
-    multimodal_positions = None
-    multimodal_lengths = None
-    multimodal_uuids = None
-    multimodal_item_run_cu_offsets = None
-    multimodal_run_positions = None
-    multimodal_run_lengths = None
-    if executor_request.multimodal_input is not None:
-        multimodal_hashes = executor_request.multimodal_input.multimodal_hashes
-        multimodal_positions = executor_request.multimodal_input.multimodal_positions
-        multimodal_lengths = executor_request.multimodal_input.multimodal_lengths
-        multimodal_uuids = executor_request.multimodal_input.multimodal_uuids
-        multimodal_item_run_cu_offsets = (
-            executor_request.multimodal_input.multimodal_item_run_cu_offsets)
-        multimodal_run_positions = (
-            executor_request.multimodal_input.multimodal_run_positions)
-        multimodal_run_lengths = (
-            executor_request.multimodal_input.multimodal_run_lengths)
-
     # Python multimodal data is the canonical source for mRoPE model inputs.
     # Preserve input-processor values and fill only missing entries when a
     # directly constructed executor request carries the public MropeConfig.
     py_multimodal_data = inputs.multimodal_data
+    if (llm_request_type == LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
+            and not py_multimodal_data):
+        py_multimodal_data = None
     if executor_request.mrope_config is not None:
         if py_multimodal_data is None:
             py_multimodal_data = {}
@@ -2168,13 +2339,7 @@ def executor_request_to_llm_request(
         embedding_bias=embedding_bias,
         stop_words_list=stop_words_list,
         position_ids=position_ids,
-        multimodal_hashes=multimodal_hashes,
-        multimodal_positions=multimodal_positions,
-        multimodal_lengths=multimodal_lengths,
-        multimodal_uuids=multimodal_uuids,
-        multimodal_item_run_cu_offsets=multimodal_item_run_cu_offsets,
-        multimodal_run_positions=multimodal_run_positions,
-        multimodal_run_lengths=multimodal_run_lengths,
+        **_multimodal_input_fields(executor_request.multimodal_input),
         lora_task_id=executor_request.lora_config.task_id
         if executor_request.lora_config is not None else None,
         lora_weights=executor_request.lora_config.weights
@@ -2214,10 +2379,11 @@ def executor_request_to_llm_request(
         priority=executor_request.priority,
         llm_request_type=llm_request_type,
         context_phase_params=executor_request.context_phase_params,
-        cache_salt=executor_request.cache_salt,
+        cache_salt=envelope.cache_salt,
         track_unique_tokens=track_unique_tokens,
         arrival_time=inputs.arrival_time,
         py_multimodal_data=py_multimodal_data,
+        py_disaggregated_params=inputs.disaggregated_params,
         kv_cache_retention_config=executor_request.kv_cache_retention_config,
         agent_hierarchy=agent_hierarchy,
         logprobs_mode=inputs.logprobs_mode,
@@ -2243,7 +2409,6 @@ def executor_request_to_llm_request(
     llm_request.py_no_repeat_ngram_size = ngram_size if ngram_size else None
 
     llm_request.py_original_end_id = inputs.original_end_id
-    llm_request.py_disaggregated_params = inputs.disaggregated_params
     llm_request.py_conversation_params = inputs.conversation_params
     # Published by the attention-DP router before this conversion, if at all.
     llm_request.py_uncached_prefill_tokens = inputs.uncached_prefill_tokens

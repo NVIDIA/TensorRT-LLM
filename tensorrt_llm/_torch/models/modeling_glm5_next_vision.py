@@ -835,49 +835,8 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         return int(unwrap_glm5_next_text_config(self._config).vocab_size)
 
     def get_mm_token_ids(self) -> torch.Tensor:
-        """In-vocab ``<|image|>`` / ``<|video|>`` ids: the frontend's
-        out-of-vocabulary fallback (``ids >= vocab_size``) would find no
-        multimodal positions and the engine would skip fusion (Qwen2-VL
-        precedent). The begin/end delimiters stay ordinary text."""
-        ids = [
-            int(tid)
-            for tid in (
-                getattr(self._config, "image_token_id", None),
-                getattr(self._config, "video_token_id", None),
-            )
-            if tid is not None
-        ]
-        return torch.tensor(ids, dtype=torch.int32)
-
-    @property
-    def spatial_merge_unit(self) -> int:
-        return self._merge_size**2
-
-    def get_num_tokens_per_video(
-        self,
-        *,
-        video: List[Any],
-        video_metadata: Optional[dict] = None,
-        video_grid_thw: Optional[torch.Tensor] = None,
-        **kwargs,
-    ) -> int:
-        """Embedding rows one video contributes: ``video_grid_thw.prod() /
-        merge_size**2`` after the HF video processor's temporal pairing.
-
-        The framework passes the processor-produced ``video_grid_thw`` when it
-        has it (Qwen3-VL precedent); otherwise the frames are run through the
-        HF video processor. (The processor's own
-        ``_get_num_multimodal_tokens(video_sizes=...)`` counts frames before
-        pairing and would overstate the video by ``temporal_patch_size``.)
-        """
-        if video_grid_thw is None:
-            meta = dict(video_metadata or {})
-            meta["total_num_frames"] = len(video)
-            video_grid_thw = self.processor.video_processor(
-                videos=[video], video_metadata=[meta], do_sample_frames=False, return_tensors="pt"
-            )["video_grid_thw"]
-        grid = torch.as_tensor(video_grid_thw)
-        return int(grid.prod(dim=-1).sum().item()) // self.spatial_merge_unit
+        """Images and individual video frames expand to the same image token."""
+        return torch.tensor([self.config.image_token_id], dtype=torch.int32)
 
     def get_mm_item_metadata(
         self,
@@ -893,11 +852,19 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             bucket = multimodal_data.get(modality)
             if bucket and (grid := bucket.get(f"{modality}_grid_thw")) is not None:
                 costs[modality] = grid.prod(dim=-1).tolist()
-        if all(0 <= i < len(costs.get(m, ())) for m, i in metadata.item_refs):
-            return replace(
-                metadata, encoder_token_lengths=[costs[m][i] for m, i in metadata.item_refs]
-            )
-        return metadata
+        if not all(0 <= i < len(costs.get(m, ())) for m, i in metadata.item_refs):
+            return metadata
+        encoder_lengths = [costs[m][i] for m, i in metadata.item_refs]
+        return replace(
+            metadata,
+            encoder_token_lengths=encoder_lengths,
+            output_embedding_lengths=metadata.output_embedding_lengths
+            or [length // self.spatial_merge_unit for length in encoder_lengths],
+        )
+
+    @property
+    def spatial_merge_unit(self) -> int:
+        return self._merge_size**2
 
     # -- profiling dummies ----------------------------------------------------
     def _max_grid_side(self, max_patches: int) -> int:
@@ -1032,6 +999,19 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
                 "pixel_values_videos": processed["pixel_values_videos"].to(self._dtype),
                 "video_grid_thw": processed["video_grid_thw"],
             }
+        if images and video_datas:
+            # Images and video frames expand to one token; the text markers
+            # give the prompt order.
+            processor: Any = self.processor  # The class comes from the checkpoint.
+            image_token, video_token = processor.image_token, processor.video_token
+            seen = {"image": 0, "video": 0}
+            refs = []
+            pattern = f"{re.escape(image_token)}|{re.escape(video_token)}"
+            for marker in re.findall(pattern, text_prompt):
+                modality = "image" if marker == image_token else "video"
+                refs.append((modality, seen[modality]))
+                seen[modality] += 1
+            multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(refs)
         fused_input_ids = processed["input_ids"][0]
         return fused_input_ids.to(torch.int32).tolist(), {"multimodal_data": multimodal_data}
 
@@ -1088,10 +1068,10 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
             logger.info("Glm5NextVLM: multimodal encoder disabled; serving text-only requests.")
 
         # device='cpu' keeps the constant real under meta-device construction.
+        # The HF processor rewrites each `<|video|>` into per-frame image
+        # tokens, so the expanded prompt holds no video token to fuse.
         self._mm_token_ids = torch.tensor(
-            [int(config.image_token_id), int(config.video_token_id)],
-            dtype=torch.int32,
-            device="cpu",
+            [int(config.image_token_id)], dtype=torch.int32, device="cpu"
         )
         self.post_config()
 

@@ -5,7 +5,14 @@ import copy
 from typing import List, Optional, Tuple, Union
 
 import torch
-from transformers import AutoConfig, AutoTokenizer, PretrainedConfig, PreTrainedModel
+import transformers
+from transformers import (
+    AutoConfig,
+    AutoTokenizer,
+    PretrainedConfig,
+    PreTrainedModel,
+    PreTrainedTokenizerBase,
+)
 from transformers.models.auto import CONFIG_MAPPING
 
 from tensorrt_llm._torch.models.checkpoints.base_weight_mapper import BaseWeightMapper
@@ -138,7 +145,7 @@ class Exaone4_5InputProcessor(Qwen2VLInputProcessorBase):
         )
 
     @torch.inference_mode()
-    def __call__(
+    def call_with_text_prompt(
         self,
         inputs: TextPrompt,
         sampling_params: SamplingParams,
@@ -148,6 +155,16 @@ class Exaone4_5InputProcessor(Qwen2VLInputProcessorBase):
             inputs.get("multi_modal_data", {}),
             inputs.get("mm_processor_kwargs", {}),
         )
+        # Before transformers 5.8, AutoProcessor has no EXAONE 4.5 processor
+        # and returns the tokenizer, which reads no media.
+        if isinstance(self.processor, PreTrainedTokenizerBase) and (
+            mm_data.get("image") or mm_data.get("video")
+        ):
+            raise ValueError(
+                "EXAONE 4.5 image and video inputs need its HF processor "
+                f"(transformers >= 5.8); transformers {transformers.__version__} "
+                f"loaded {type(self.processor).__name__}"
+            )
         processed_inputs = self._preprocess(text_prompt, mm_data, mm_processor_kwargs)
 
         multimodal_data = {}

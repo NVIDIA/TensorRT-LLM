@@ -34,6 +34,7 @@ forwards without loading a checkpoint.
 """
 
 import os
+import sys
 import tempfile
 import unittest
 from copy import deepcopy
@@ -340,49 +341,116 @@ def test_kimi_k25_forward_with_attached_embeddings():
 
 @pytest.mark.cpu_only
 def test_kimi_video_chunk_token_budgets():
-    from PIL import Image
-
-    class KimiK25VisionProcessor:
-        __module__ = "kimi_k25_vision_processing"
-
-        def media_tokens_calculator(self, media):
-            assert all(isinstance(frame, Image.Image) for frame in media["video_chunk"])
-            return 11
-
-    class CustomProcessor(KimiK25VisionProcessor):
-        pass
-
-    cfg = dict(
-        config_type="media_proc.processors.moonvit.MoonViTMediaProcessorConfig",
-        temporal_merge_kernel_size=4,
-        patch_size=2,
-        merge_kernel_size=2,
-        patch_limit_on_one_side=256,
-        in_patch_limit=64,
-        in_patch_limit_each_frame=8,
-        in_patch_limit_video=None,
-        fixed_output_tokens=None,
-    )
-    frames = [np.zeros((16, 32, 3), dtype=np.uint8)] * 4 + [np.zeros((24, 16, 3), dtype=np.uint8)]
     processor = KimiK25InputProcessor.__new__(KimiK25InputProcessor)
-    vision = KimiK25VisionProcessor()
-    processor._processor = SimpleNamespace(image_processor=vision)
-    with mock.patch.object(Image, "fromarray", side_effect=AssertionError("copied video pixels")):
-        for overrides, expected in [
-            ({}, 4),
-            ({"in_patch_limit_each_frame": None, "in_patch_limit_video": 48}, 15),
-            ({"in_patch_limit_each_frame": None, "patch_limit_on_one_side": 4}, 6),
-            ({"fixed_output_tokens": 5}, 10),
-        ]:
-            vision.media_proc_cfg = {**cfg, **overrides}
-            assert processor.get_num_tokens_per_video(video=frames) == expected
+    processor._config = SimpleNamespace()
+    processor._media_placeholder_token_id = 99
+    processor._tokenizer = mock.Mock(return_value={"input_ids": torch.tensor([[99, 99, 99]])})
+    vision = mock.Mock(media_proc_cfg={"temporal_merge_kernel_size": 4})
+    vision.preprocess.return_value = {"grid_thws": torch.tensor([[4, 4, 6], [1, 2, 2], [1, 4, 2]])}
+    processor._processor = SimpleNamespace(image_processor=vision, media_processor=vision)
+    frames = np.zeros((5, 16, 32, 3), dtype=np.uint8)
 
-    vision.media_tokens_calculator = mock.Mock(return_value=13)
-    assert processor.get_num_tokens_per_video(video=frames) == 26
-    custom = CustomProcessor()
-    custom.media_proc_cfg = cfg
-    processor._processor.image_processor = custom
-    assert processor.get_num_tokens_per_video(video=frames) == 22
+    ids, extra = processor.call_with_text_prompt(
+        {
+            "prompt": "<|kimi_k25_video_placeholder|>" * 2,
+            "multi_modal_data": {"video": [frames, frames[:1]]},
+        },
+        sampling_params=None,
+    )
+
+    chunks = vision.preprocess.call_args.args[0]
+    assert [len(chunk["video_chunk"]) for chunk in chunks] == [4, 1, 1]
+    metadata = MultimodalParams(multimodal_data=extra["multimodal_data"]).item_metadata
+    assert metadata is not None
+    assert metadata.item_refs == (("video", 0), ("video", 1))
+    assert metadata.output_embedding_lengths == (7, 2)
+    assert ids == [99] * 9
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("opening", ["media_begin", "media_start"])
+def test_kimi_chat_template_image_with_video(opening):
+    processor = KimiK25InputProcessor.__new__(KimiK25InputProcessor)
+    processor._config = SimpleNamespace()
+    processor._media_placeholder_token_id = 99
+    processor._tokenizer = mock.Mock(return_value={"input_ids": torch.tensor([[99, 99]])})
+    vision = mock.Mock(media_proc_cfg={})
+    vision.preprocess.return_value = {"grid_thws": torch.tensor([[1, 2, 4], [1, 2, 2]])}
+    processor._processor = SimpleNamespace(image_processor=vision, media_processor=vision)
+    image_marker = f"<|{opening}|>image<|media_content|><|media_pad|><|media_end|>"
+    frame = np.zeros((16, 32, 3), dtype=np.uint8)
+
+    ids, extra = processor.call_with_text_prompt(
+        {
+            "prompt": f"<|kimi_k25_video_placeholder|> then {image_marker}",
+            "multi_modal_data": {"image": [frame], "video": [[frame]]},
+        },
+        sampling_params=None,
+    )
+
+    assert processor._tokenizer.call_args.args[0].endswith(f" then {image_marker}")
+    metadata = MultimodalParams(multimodal_data=extra["multimodal_data"]).item_metadata
+    assert metadata is not None
+    assert metadata.item_refs == (("video", 0), ("image", 0))
+    assert metadata.output_embedding_lengths == (2, 1)
+    assert ids == [99] * 3
+
+    # Two shared markers do not say which one is the video.
+    with pytest.raises(ValueError, match="pass mm_item_order or mark each video with"):
+        processor.call_with_text_prompt(
+            {
+                "prompt": f"<|{opening}|><|media_pad|><|media_end|>" * 2,
+                "multi_modal_data": {"image": [frame], "video": [[frame]]},
+            },
+            sampling_params=None,
+        )
+
+
+@pytest.mark.cpu_only
+def test_kimi_failed_opencv_decode_removes_its_temporary_file(monkeypatch, tmp_path):
+    import cv2
+
+    from tensorrt_llm._torch.models import modeling_kimi_k25
+
+    class FailingCapture:
+        def __init__(self, path):
+            assert os.path.getsize(path) == 4
+
+        def get(self, prop):
+            raise cv2.error("decode failed")
+
+        def release(self):
+            raise cv2.error("release failed")  # The file goes all the same.
+
+    monkeypatch.setitem(sys.modules, "decord", None)  # Take the OpenCV path.
+    monkeypatch.setattr(cv2, "VideoCapture", FailingCapture)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    with pytest.raises(cv2.error, match="release failed"):
+        modeling_kimi_k25._decode_video(b"clip", 2.0)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.cpu_only
+def test_kimi_rejects_images_without_placeholders():
+    processor = KimiK25InputProcessor.__new__(KimiK25InputProcessor)
+    processor._config = SimpleNamespace()
+    processor._media_placeholder_token_id = 99
+    processor._processor = mock.Mock(
+        return_value={
+            "input_ids": torch.tensor([[7, 99]]),
+            "grid_thws": torch.tensor([[1, 2, 2], [1, 2, 2]]),
+        }
+    )
+    image = np.zeros((16, 16, 3), dtype=np.uint8)
+
+    with pytest.raises(ValueError, match="1 media placeholders for 2 media chunks"):
+        processor.call_with_text_prompt(
+            {
+                "prompt": "<|media_begin|>image<|media_content|><|media_pad|><|media_end|>",
+                "multi_modal_data": {"image": [image, image]},
+            },
+            sampling_params=None,
+        )
 
 
 class TestKimiK25Structure(unittest.TestCase):
@@ -571,65 +639,35 @@ class TestKimiK25Structure(unittest.TestCase):
     @unittest.skipUnless(
         os.path.isdir(_KIMI_K25_MODEL_DIR), f"Model dir not found: {_KIMI_K25_MODEL_DIR}"
     )
-    def test_input_processor_num_tokens_per_image(self):
-        """get_num_tokens_per_image computes correct token count."""
-        from PIL import Image
-
-        tokenizer = AutoTokenizer.from_pretrained(_KIMI_K25_MODEL_DIR, trust_remote_code=True)
-        processor = create_input_processor(_KIMI_K25_MODEL_DIR, tokenizer=tokenizer)
-
-        # 224x224 image with patch_size=14, merge_kernel_size=2:
-        # patches = (224/14)^2 = 256, after merge = 256/4 = 64
-        img = Image.new("RGB", (224, 224), color=(128, 128, 128))
-        num_tokens = processor.get_num_tokens_per_image(image=img)
-        self.assertEqual(num_tokens, 64)
-
-        # 448x448 image: patches = (448/14)^2 = 1024, after merge = 256
-        img2 = Image.new("RGB", (448, 448), color=(128, 128, 128))
-        num_tokens2 = processor.get_num_tokens_per_image(image=img2)
-        self.assertEqual(num_tokens2, 256)
-
-    @unittest.skipUnless(
-        os.path.isdir(_KIMI_K25_MODEL_DIR), f"Model dir not found: {_KIMI_K25_MODEL_DIR}"
-    )
+    @pytest.mark.cpu_only
     def test_input_processor_num_tokens_various_resolutions(self):
-        """Token count for non-square and large images exercises NaViT resize."""
+        """The expanded prompt follows NaViT resizing and spatial merging."""
         from PIL import Image
 
         tokenizer = AutoTokenizer.from_pretrained(_KIMI_K25_MODEL_DIR, trust_remote_code=True)
         processor = create_input_processor(_KIMI_K25_MODEL_DIR, tokenizer=tokenizer)
+        counts = {}
+        for size in [(224, 224), (448, 448), (896, 448), (448, 896), (2048, 2048), (28, 28)]:
+            ids, _ = processor(
+                {
+                    "prompt": "<|media_begin|><|media_pad|><|media_end|>",
+                    "multi_modal_data": {"image": [Image.new("RGB", size)]},
+                },
+                sampling_params=None,
+            )
+            counts[size] = ids.count(163605)
 
-        # Non-square: wide image (896x448)
-        img_wide = Image.new("RGB", (896, 448), color=(100, 150, 200))
-        tokens_wide = processor.get_num_tokens_per_image(image=img_wide)
-        self.assertGreater(tokens_wide, 0)
-
-        # Non-square: tall image (448x896)
-        img_tall = Image.new("RGB", (448, 896), color=(200, 150, 100))
-        tokens_tall = processor.get_num_tokens_per_image(image=img_tall)
-        self.assertGreater(tokens_tall, 0)
-
-        # Wide and tall should produce the same token count (symmetric)
-        self.assertEqual(tokens_wide, tokens_tall)
-
-        # Large image: should be downscaled by NaViT resize
-        # in_patch_limit=16384, patch_limit_on_one_side=512
-        img_large = Image.new("RGB", (2048, 2048), color=(50, 50, 50))
-        tokens_large = processor.get_num_tokens_per_image(image=img_large)
-        self.assertGreater(tokens_large, 0)
-        # After NaViT downscale + merge, should not exceed the patch limit
-        # Max patches per side = 512, after merge = 256 per side
-        # So max tokens = 256 * 256 = 65536 (theoretical upper bound)
-        self.assertLessEqual(tokens_large, 256 * 256)
-
-        # Small image: 28x28 (minimum: 1 patch after merge)
-        img_tiny = Image.new("RGB", (28, 28), color=(255, 255, 255))
-        tokens_tiny = processor.get_num_tokens_per_image(image=img_tiny)
-        self.assertGreaterEqual(tokens_tiny, 1)
+        self.assertEqual(counts[224, 224], 64)
+        self.assertEqual(counts[448, 448], 256)
+        self.assertGreater(counts[896, 448], 0)
+        self.assertEqual(counts[896, 448], counts[448, 896])
+        self.assertTrue(0 < counts[2048, 2048] <= 256 * 256)
+        self.assertGreaterEqual(counts[28, 28], 1)
 
     @unittest.skipUnless(
         os.path.isdir(_KIMI_K25_MODEL_DIR), f"Model dir not found: {_KIMI_K25_MODEL_DIR}"
     )
+    @pytest.mark.cpu_only
     def test_input_processor_multi_image(self):
         """Input processor handles multi-image input and expands placeholders correctly."""
         from PIL import Image
@@ -640,8 +678,7 @@ class TestKimiK25Structure(unittest.TestCase):
         img1 = Image.new("RGB", (224, 224), color=(128, 0, 0))
         img2 = Image.new("RGB", (448, 448), color=(0, 128, 0))
 
-        expected_tokens_img1 = processor.get_num_tokens_per_image(image=img1)
-        expected_tokens_img2 = processor.get_num_tokens_per_image(image=img2)
+        expected_tokens_img1, expected_tokens_img2 = 64, 256
 
         # Build prompt with two images via multi_modal_data
         prompt = (
@@ -681,6 +718,111 @@ class TestKimiK25Structure(unittest.TestCase):
     @unittest.skipUnless(
         os.path.isdir(_KIMI_K25_MODEL_DIR), f"Model dir not found: {_KIMI_K25_MODEL_DIR}"
     )
+    @pytest.mark.cpu_only
+    def test_mixed_media_digest_owns_its_expanded_tokens(self):
+        from PIL import Image
+
+        from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+
+        tokenizer = AutoTokenizer.from_pretrained(_KIMI_K25_MODEL_DIR, trust_remote_code=True)
+        assert tokenizer is not None
+        processor = create_input_processor(_KIMI_K25_MODEL_DIR, tokenizer=tokenizer)
+        assert isinstance(processor, KimiK25InputProcessor)
+        wrapped = create_input_processor_with_hash(processor)
+        marker = "<|media_begin|><|media_pad|><|media_end|>"
+        media = {
+            "image": [Image.new("RGB", (224, 224))],
+            "video": [[Image.new("RGB", (448, 448))] * 4],
+        }
+        lengths = {}
+        for modality in media:
+            ids, _ = wrapped(
+                {"prompt": marker, "multi_modal_data": {modality: media[modality]}}, None
+            )
+            lengths[modality] = ids.count(processor._media_placeholder_token_id)
+        self.assertNotEqual(lengths["image"], lengths["video"])
+
+        order = ("video", "image")
+        _, extra = wrapped(
+            {
+                "prompt_token_ids": tokenizer.encode(marker * 2, add_special_tokens=False),
+                "multi_modal_data": media,
+                "multi_modal_uuids": {m: [m] for m in order},
+                "mm_item_order": [{"modality": m, "index": 0} for m in order],
+            },
+            None,
+        )
+        record = extra["multimodal_input"]
+        self.assertEqual(record.multimodal_uuids, list(order))
+        self.assertEqual(record.multimodal_run_lengths, [lengths[m] for m in order])
+
+    @unittest.skipUnless(
+        os.path.isdir(_KIMI_K25_MODEL_DIR), f"Model dir not found: {_KIMI_K25_MODEL_DIR}"
+    )
+    @pytest.mark.cpu_only
+    def test_kimi_uses_a_prompt_with_one_marker_per_video_chunk_as_written(self):
+        from PIL import Image
+
+        from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+
+        tokenizer = AutoTokenizer.from_pretrained(_KIMI_K25_MODEL_DIR, trust_remote_code=True)
+        processor = create_input_processor(_KIMI_K25_MODEL_DIR, tokenizer=tokenizer)
+        wrapped = create_input_processor_with_hash(processor)
+        pad = processor._media_placeholder_token_id
+        placeholder = "<|kimi_k25_video_placeholder|>"
+        chunk = "<|media_begin|>video<|media_content|><|media_pad|><|media_end|>"
+        clip = [Image.new("RGB", (448, 448))] * 4  # Four frames make one chunk.
+
+        def run(prompt, frames):
+            ids, extra = wrapped({"prompt": prompt, "multi_modal_data": {"video": [frames]}}, None)
+            return ids, extra["multimodal_input"].multimodal_hashes
+
+        ids, digests = run(placeholder, clip)
+        self.assertEqual(run("<|media_pad|>", clip), ([pad] * ids.count(pad), digests))
+        written = f"00:00:00.000{chunk}00:00:02.000{chunk}00:00:04.000{chunk}"
+        self.assertEqual(run(written, clip * 3), run(placeholder, clip * 3))
+
+        # One marker cannot hold three chunks.
+        with self.assertRaisesRegex(ValueError, "1 media placeholders for 3 media chunks"):
+            run("<|media_pad|>", clip * 3)
+        # Next to a video placeholder, the shared marker holds the other clip.
+        framed = "<|media_begin|><|media_pad|><|media_end|>"
+        marked = [
+            wrapped({"prompt": prompt, "multi_modal_data": {"video": [clip, clip * 3]}}, None)[0]
+            for prompt in (placeholder * 2, placeholder + framed)
+        ]
+        self.assertEqual(*marked)
+
+        def two(prompt, second=clip, **order):
+            request = {"prompt": prompt, "multi_modal_data": {"video": [clip, second]}, **order}
+            ids, extra = wrapped(request, None)
+            record = extra["multimodal_input"]
+            return ids.count(pad), record.multimodal_hashes, record.multimodal_lengths
+
+        # A marker for the first video only: the other one follows as written.
+        for marker in (placeholder, framed):
+            self.assertEqual(two(marker + "<|media_pad|>"), two(placeholder * 2))
+        self.assertEqual(
+            two(placeholder + "<|media_pad|>" * 3, clip * 3), two(placeholder * 2, clip * 3)
+        )
+        # An item order names the video of the marker and of the written chunk.
+        order = {"mm_item_order": [{"modality": "video", "index": i} for i in (1, 0)]}
+        self.assertEqual(
+            two(placeholder + "<|media_pad|>", clip * 3, **order),
+            two(placeholder * 2, clip * 3, **order),
+        )
+        # Any other prompt marks every item or none of them. A pad before the
+        # marker would take the chunk of the first video.
+        rule = "1 media markers for 2 media items; mark every image and video"
+        with self.assertRaisesRegex(ValueError, rule):
+            two("<|media_pad|>" + placeholder)
+        with self.assertRaisesRegex(ValueError, "2 media placeholders for 4 media chunks"):
+            two(placeholder + "<|media_pad|>", clip * 3)
+
+    @unittest.skipUnless(
+        os.path.isdir(_KIMI_K25_MODEL_DIR), f"Model dir not found: {_KIMI_K25_MODEL_DIR}"
+    )
+    @pytest.mark.cpu_only
     def test_input_processor_video(self):
         """Input processor handles video input and produces video multimodal data.
 
@@ -689,6 +831,8 @@ class TestKimiK25Structure(unittest.TestCase):
         decord or cv2, then passes them to the HF processor as video_chunk
         items (bypassing the HF processor's mecord dependency).
         """
+        from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+
         tokenizer = AutoTokenizer.from_pretrained(_KIMI_K25_MODEL_DIR, trust_remote_code=True)
         processor = create_input_processor(_KIMI_K25_MODEL_DIR, tokenizer=tokenizer)
 
@@ -698,7 +842,7 @@ class TestKimiK25Structure(unittest.TestCase):
 
         try:
             # Use the video_placeholder token. The input processor's
-            # _decode_video_to_chunks splits the video into temporal chunks
+            # decoder splits the video into temporal chunks
             # and replaces the placeholder with per-chunk timestamp prompts,
             # each containing <|media_pad|>.
             prompt = "<|kimi_k25_video_placeholder|>Describe this video."
@@ -725,6 +869,18 @@ class TestKimiK25Structure(unittest.TestCase):
                 "Expected 'image' key in multimodal_data for video input (MoonViT3d unified path)",
             )
             self.assertIn("pixel_values", mm_data["image"])
+
+            with open(video_path, "rb") as clip:
+                wrapped_ids, wrapped_extra = create_input_processor_with_hash(processor)(
+                    {"prompt": prompt, "multi_modal_data": {"video": clip.read()}}, None
+                )
+            self.assertEqual(wrapped_ids, token_ids)
+            torch.testing.assert_close(
+                wrapped_extra["multimodal_data"]["image"]["pixel_values"],
+                mm_data["image"]["pixel_values"],
+                rtol=0,
+                atol=0,
+            )
 
             # The expanded token_ids should contain placeholder tokens
             placeholder_count = sum(1 for t in token_ids if t == 163605)
@@ -1050,7 +1206,7 @@ class TestKimiK25E2ESmoke(unittest.TestCase):
             # Build prompt with chat template directly via tokenizer,
             # bypassing default_multimodal_input_loader which doesn't
             # support video file paths. The input processor's __call__
-            # will handle decoding via _decode_video_to_chunks.
+            # handles the clip's native frame sampling.
             text = self._tokenizer.apply_chat_template(
                 [
                     {
@@ -1070,24 +1226,9 @@ class TestKimiK25E2ESmoke(unittest.TestCase):
             # This test passes a video file path (str) rather than pre-decoded
             # PIL frames, on purpose: it exercises the same code path used by
             # trtllm-serve when a client uploads a raw video to the OpenAI API
-            # (KimiK25InputProcessor._decode_video_to_chunks handles file paths
-            # / bytes natively).
-            #
-            # The framework's multimodal hashing path
-            # (tensorrt_llm/inputs/multimodal.py:785, find_mm_token_lengths)
-            # supports VideoData and List[PIL.Image] but not file paths — it
-            # asserts the video item is a list. Once an earlier image test in
-            # this shared-LLM class sets multimodal_hashing_supported to True,
-            # the framework would skip the first-try fallback and raise on
-            # this assert. Resetting to None puts the framework back in the
-            # first-try state, so it falls back (registry.py:929) to calling
-            # KimiK25InputProcessor directly, which handles the file path.
-            saved = self.llm.input_processor.multimodal_hashing_supported
-            self.llm.input_processor.multimodal_hashing_supported = None
-            try:
-                result = self.llm.generate(inp, sampling_params=SamplingParams(max_tokens=4096))
-            finally:
-                self.llm.input_processor.multimodal_hashing_supported = saved
+            # (KimiK25InputProcessor.decode_videos handles file paths / bytes
+            # natively).
+            result = self.llm.generate(inp, sampling_params=SamplingParams(max_tokens=4096))
             video_out = result.outputs[0].text
             print(f"[url-video] {video_out!r}")
             self.assertGreater(len(video_out), 0, "Video produced empty output")

@@ -197,8 +197,8 @@ def test_qwen3_vl_attached_embeddings_are_keyed_by_content() -> None:
     first = torch.full((3, width), 0.5, dtype=torch.bfloat16)
     second = torch.full((2, width), -0.5, dtype=torch.bfloat16)
 
-    _, extra_processed_inputs = _attach(processor, inputs,
-                                        _qwen_items(config, first, second))
+    prompt_ids, extra_processed_inputs = _attach(
+        processor, inputs, _qwen_items(config, first, second))
     multimodal_input = extra_processed_inputs["multimodal_input"]
     hashes = multimodal_input.multimodal_hashes
 
@@ -221,9 +221,18 @@ def test_qwen3_vl_attached_embeddings_are_keyed_by_content() -> None:
                                                      second + 1))[1]
     assert changed["multimodal_input"].multimodal_hashes[0] == hashes[0]
     assert changed["multimodal_input"].multimodal_hashes[1] != hashes[1]
+    # Settings that cannot be hashed leave the request without digests, so
+    # it runs in a private cache scope instead of failing. Its items stay
+    # placed.
+    unkeyed_inputs = {**inputs, "mm_processor_kwargs": {"opaque": object()}}
+    unkeyed_ids, unkeyed = _attach(processor, unkeyed_inputs,
+                                   _qwen_items(config, first, second))
+    assert unkeyed_ids == prompt_ids
+    assert unkeyed["multimodal_input"].multimodal_hashes == []
+    assert unkeyed["multimodal_input"].multimodal_run_positions == [2, 7]
 
 
-def test_qwen3_vl_attached_embedding_uuid_joins_its_hash() -> None:
+def test_qwen3_vl_attached_embedding_uuid_is_hashed_with_content() -> None:
     hidden_size = 8
     config = _make_qwen3_vl_config(hidden_size)
     embedding_width = hidden_size * (
@@ -247,7 +256,7 @@ def test_qwen3_vl_attached_embedding_uuid_joins_its_hash() -> None:
             "image": ["user-b"]
         }
     }, _qwen_items(config, embedding))[1]["multimodal_input"]
-    other_rows = _attach(processor, {
+    other_embedding = _attach(processor, {
         "prompt": prompt,
         "multi_modal_uuids": uuids
     }, _qwen_items(config, embedding + 1))[1]["multimodal_input"]
@@ -266,8 +275,8 @@ def test_qwen3_vl_attached_embedding_uuid_joins_its_hash() -> None:
     assert with_uuid.multimodal_uuids == ["user-a"]
     assert with_uuid.multimodal_hashes != plain.multimodal_hashes
     assert other_uuid.multimodal_hashes != with_uuid.multimodal_hashes
-    # The UUID joins the content; it does not replace it.
-    assert other_rows.multimodal_hashes != with_uuid.multimodal_hashes
+    # The UUID is hashed with the content; it does not replace it.
+    assert other_embedding.multimodal_hashes != with_uuid.multimodal_hashes
     assert from_token_ids.multimodal_uuids == ["user-a"]
     assert from_token_ids.multimodal_hashes == with_uuid.multimodal_hashes
 
@@ -343,7 +352,12 @@ def test_llava_next_attached_embeddings_are_keyed_per_image() -> None:
     hidden_size = 8
     image_token_index = 32
     processor = _make_llava_next_processor(hidden_size, image_token_index)
-    inputs = {"prompt_token_ids": [1, image_token_index, 5, image_token_index]}
+    inputs = {
+        "prompt_token_ids": [1, image_token_index, 5, image_token_index],
+        "multi_modal_uuids": {
+            "image": ["first", "second"]
+        },
+    }
     first = torch.zeros(3, hidden_size)
     second = torch.ones(3, hidden_size)
 
@@ -358,13 +372,31 @@ def test_llava_next_attached_embeddings_are_keyed_per_image() -> None:
     assert multimodal_input.multimodal_lengths == [3, 3]
     # The processor also takes the images as one tensor split per placeholder.
     concatenated = _attach(processor, inputs, torch.cat([first, second]))[1]
+    assert concatenated["multimodal_input"].multimodal_uuids == [
+        "first", "second"
+    ]
     assert (concatenated["multimodal_input"].multimodal_hashes ==
             multimodal_input.multimodal_hashes)
+    with pytest.raises(ValueError,
+                       match="UUID list length.*doesn't match.*image"):
+        _attach(processor, {
+            **inputs, "multi_modal_uuids": {
+                "image": ["first"]
+            }
+        }, torch.cat([first, second]))
     changed = _attach(processor, inputs, [first, second + 1])[1]
     assert (changed["multimodal_input"].multimodal_hashes[0] ==
             multimodal_input.multimodal_hashes[0])
     assert (changed["multimodal_input"].multimodal_hashes[1]
             != multimodal_input.multimodal_hashes[1])
+    # Each image is keyed with its own UUID.
+    renamed = _attach(processor, {
+        **inputs, "multi_modal_uuids": {
+            "image": ["first", "other"]
+        }
+    }, [first, second])[1]["multimodal_input"]
+    assert renamed.multimodal_hashes[0] == multimodal_input.multimodal_hashes[0]
+    assert renamed.multimodal_hashes[1] != multimodal_input.multimodal_hashes[1]
     # Images of different sizes keep their own row counts.
     uneven = _attach(processor, inputs,
                      [first[:2], second])[1]["multimodal_input"]

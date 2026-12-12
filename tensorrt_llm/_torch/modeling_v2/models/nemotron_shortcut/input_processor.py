@@ -13,6 +13,7 @@ from typing import Any
 
 import numpy as np
 import torch
+from blake3 import blake3
 from PIL import Image
 from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig, PreTrainedTokenizerBase
 
@@ -26,7 +27,7 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalItemMetadata,
     MultimodalItemPartition,
 )
-from tensorrt_llm.inputs.multimodal_data import VideoData
+from tensorrt_llm.inputs.multimodal_data import VideoData, serialize_item
 from tensorrt_llm.inputs.registry import (
     BaseMultimodalDummyInputsBuilder,
     BaseMultimodalInputProcessor,
@@ -96,7 +97,6 @@ class ShortcutInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         if isinstance(config, NemotronShortcutTextConfig):
             config = config.get_media_config()
         super().__init__(model_path, config, tokenizer, trust_remote_code, **kwargs)
-        self.multimodal_hashing_supported = True
         self.video_pruning_rate = video_pruning_rate or 0.0
         self._supports_video = getattr(config, "video_temporal_patch_size", None) == 1
         if self.video_pruning_rate and "video" not in self.supported_modalities:
@@ -163,6 +163,11 @@ class ShortcutInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         if "video" not in self.supported_modalities:
             return {}
         return {"video": {"num_frames": _MAX_VIDEO_FRAMES, "fps": _DEFAULT_VIDEO_FPS}}
+
+    def get_cache_fingerprint(self) -> bytes:
+        # EVS drops video patches, which changes the encoder output and the item length.
+        settings = serialize_item(("video_pruning_rate", self.video_pruning_rate))
+        return blake3(super().get_cache_fingerprint() + settings).digest()
 
     @cached_property
     def _video_prompt_processor(self) -> Any:
@@ -323,6 +328,16 @@ class ShortcutInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
 
     def get_mm_special_token_ids(self) -> torch.Tensor:
         return torch.tensor(self._token_ids[1:])
+
+    def get_mm_framing_token_ids(self):
+        # An image and a video start at their first patch, with no opening
+        # token, and close with the image end token of the last block. With
+        # EVS a video holds embedding slots only, so it has no closing either.
+        end = [self._token_ids[2]]
+        return {
+            "image": ([[]], [end]),
+            "video": ([[]], [[] if self.video_pruning_rate else end]),
+        }
 
     def get_num_tokens_per_image(self, *, image: ImageInput, **kwargs: Any) -> int:
         h, w = self._resized(image)

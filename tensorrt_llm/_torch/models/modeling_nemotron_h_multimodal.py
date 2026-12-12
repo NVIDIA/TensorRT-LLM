@@ -4,6 +4,7 @@ import math
 import re
 from dataclasses import dataclass, replace
 from functools import partial
+from itertools import accumulate
 from types import SimpleNamespace
 from typing import (
     TYPE_CHECKING,
@@ -23,21 +24,19 @@ import numpy as np
 import torch
 import torch.nn as nn
 import transformers
+from blake3 import blake3
 from einops import rearrange as einops_rearrange
 from PIL import Image
 
 from tensorrt_llm._torch.models.checkpoints import NemotronHHfWeightMapper
 from tensorrt_llm._torch.models.checkpoints.base_weight_mapper import BaseWeightMapper
 from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalItemMetadata,
     MultimodalItemPartition,
     MultimodalParams,
-    _as_cpu_tensor,
-    _compute_mm_masks,
-    _find_mm_token_runs_from_mask,
-    _find_mm_token_start_pos_from_masks,
-    find_mm_token_lengths,
 )
+from tensorrt_llm.inputs.multimodal_data import serialize_item
 
 from ...inputs import (
     AudioData,
@@ -49,7 +48,6 @@ from ...inputs import (
     TextPrompt,
     TokensPrompt,
     compute_retained_tokens_count,
-    compute_retained_tokens_from_tubelet_budget,
     compute_retention_mask,
     register_input_processor,
     support_multimodal_disaggregated,
@@ -1159,6 +1157,11 @@ class NemotronHMultimodalInputProcessor(
 ):
     supports_token_id_mm_expansion: ClassVar[bool] = True
 
+    # A digest and the length of the last request's text without its image
+    # markers, and its token count. The text itself is not kept. A concurrent
+    # request can replace the entry, which costs a tokenization.
+    _text_length_memo: Optional[Tuple[bytes, int, int]] = None
+
     @property
     def supported_modalities(self) -> frozenset[str]:
         modalities = super().supported_modalities
@@ -1231,7 +1234,7 @@ class NemotronHMultimodalInputProcessor(
         self,
         model_path: str,
         config: transformers.PretrainedConfig,
-        tokenizer: transformers.AutoTokenizer,
+        tokenizer: transformers.PreTrainedTokenizerBase | None,
         trust_remote_code: bool = True,
         **kwargs,
     ):
@@ -1406,7 +1409,7 @@ class NemotronHMultimodalInputProcessor(
         return self._config
 
     @property
-    def tokenizer(self) -> transformers.AutoTokenizer:
+    def tokenizer(self) -> transformers.PreTrainedTokenizerBase:
         return self._tokenizer
 
     @property
@@ -1421,6 +1424,11 @@ class NemotronHMultimodalInputProcessor(
     def dtype(self) -> torch.dtype:
         return self._dtype
 
+    def get_cache_fingerprint(self) -> bytes:
+        # EVS drops video tokens, which changes the encoder output and the token count.
+        settings = serialize_item(("video_pruning_rate", self.video_pruning_rate))
+        return blake3(super().get_cache_fingerprint() + settings).digest()
+
     def get_vocab_size(self):
         return self.config.llm_config.vocab_size
 
@@ -1430,6 +1438,19 @@ class NemotronHMultimodalInputProcessor(
         if self._sound_start_token_id is not None:
             ids.extend([self._sound_start_token_id, self._sound_end_token_id])
         return torch.tensor(ids)
+
+    def get_mm_framing_token_ids(self):
+        image = (self._img_start_token_ids,), (self._img_end_token_ids,)
+        framing = {"image": image, "video": image}
+        if self._sound_start_token_id is not None:
+            # One token per sound marker, as the special token IDs above assume.
+            sound = ([self._sound_start_token_id],), ([self._sound_end_token_id],)
+            # A video whose audio the processor includes ends with the sound closing.
+            framing.update(audio=sound, video=(image[0], image[1] + sound[1]))
+        if self.video_pruning_rate > 0:
+            # With EVS only the first framed part of a video holds embedding slots.
+            del framing["video"]
+        return framing
 
     def get_mm_token_ids(self):
         ids = [self.img_context_token_id]
@@ -1462,175 +1483,6 @@ class NemotronHMultimodalInputProcessor(
         parts.extend([self._sound_context_token] * num_audios)
         return "".join(parts)
 
-    def get_num_tokens_per_image(
-        self,
-        *,
-        image: Union[Image.Image, torch.Tensor],
-        **kwargs,
-    ):
-        # Dynamic resolution path — only when max_num_tiles is not
-        # explicitly overridden (e.g. for video frames which use
-        # VIDEO_MAX_NUM_TILES and rely on the InternVL tiling logic
-        # in the HF processor, not the dynamic tiler).
-        if self.dynamic_tiler is not None and "max_num_tiles" not in kwargs:
-            budget = self.dynamic_tiler._max_num_patches
-            params, _ = self.dynamic_tiler.process_media(image, budget)
-            num_image_tokens = params.num_embeddings
-            num_image_tokens += len(self._img_start_token_ids) + len(self._img_end_token_ids)
-            return num_image_tokens
-
-        # The logic is copied and modified from HuggingFace ImageProcessor.
-
-        def _get_internvl_target_ratios(
-            min_num: int,
-            max_num: int,
-        ) -> list[tuple[int, int]]:
-            target_ratios = {
-                (i, j)
-                for n in range(min_num, max_num + 1)
-                for i in range(1, n + 1)
-                for j in range(1, n + 1)
-                if min_num <= i * j <= max_num
-            }
-            return sorted(target_ratios, key=lambda x: x[0] * x[1])
-
-        def _find_closest_aspect_ratio(aspect_ratio, target_ratios, width, height, image_size):
-            best_ratio_diff = float("inf")
-            best_ratio = (1, 1)
-            area = width * height
-            for ratio in target_ratios:
-                target_aspect_ratio = ratio[0] / ratio[1]
-                ratio_diff = abs(aspect_ratio - target_aspect_ratio)
-                if ratio_diff < best_ratio_diff:
-                    best_ratio_diff = ratio_diff
-                    best_ratio = ratio
-                elif ratio_diff == best_ratio_diff:
-                    image_area = image_size * image_size
-                    ratio_prod = ratio[0] * ratio[1]
-                    if area > 0.5 * image_area * ratio_prod:
-                        best_ratio = ratio
-            return best_ratio
-
-        def _calculate_targets(
-            orig_width: int,
-            orig_height: int,
-            target_ratios: list[tuple[int, int]],
-            image_size: int,
-        ) -> int:
-            aspect_ratio = orig_width / orig_height
-
-            # find the closest aspect ratio to the target
-            target_aspect_ratio = _find_closest_aspect_ratio(
-                aspect_ratio,
-                target_ratios,
-                width=orig_width,
-                height=orig_height,
-                image_size=image_size,
-            )
-            blocks = target_aspect_ratio[0] * target_aspect_ratio[1]
-
-            return blocks
-
-        image_width, image_height = _get_media_dimensions(image)
-        if "max_num_tiles" in kwargs:
-            max_num_tiles = kwargs["max_num_tiles"]
-        else:
-            max_num_tiles = self.processor.max_num_tiles
-        target_ratios = _get_internvl_target_ratios(1, max_num_tiles)
-        blocks = _calculate_targets(image_width, image_height, target_ratios, self.image_size)
-        if self.processor.use_thumbnail and blocks != 1:
-            blocks += 1
-        num_image_tokens = self.num_image_token * blocks
-        num_image_tokens += len(self._img_start_token_ids) + len(self._img_end_token_ids)
-        return num_image_tokens
-
-    def _get_video_tokens_per_frame(
-        self, orig_w: Optional[int] = None, orig_h: Optional[int] = None
-    ) -> int:
-        """Token count per video frame (or tubelet).
-
-        This accounts for `video_target_num_patches`, which may change the frame size.
-
-        When `video_maintain_aspect_ratio` is enabled, the result depends on the source frame
-        dimensions, so callers should pass the real `orig_w` and `orig_h`.
-
-        Falls back to `self.image_size` (square) when not provided - correct only for square inputs.
-        """
-        if self.video_target_num_patches is not None:
-            if orig_w is None:
-                orig_w = self.image_size
-            if orig_h is None:
-                orig_h = self.image_size
-            _, _, feature_size = get_video_target_size_and_feature_size(
-                orig_w=orig_w,
-                orig_h=orig_h,
-                target_patches=self.video_target_num_patches,
-                maintain_aspect_ratio=self.video_maintain_aspect_ratio,
-                patch_size=self.patch_size,
-                downsample_ratio=self.downsample_ratio,
-            )
-            return feature_size
-        return self.num_image_token
-
-    # TODO(TRTLLM-12465): Accept a VideoData container here instead of passing
-    # frames, metadata, and audio as separate arguments.
-    def get_num_tokens_per_video(
-        self,
-        *,
-        video: List[Union[Image.Image, torch.Tensor, np.ndarray]],
-        video_pruning_rate: Optional[float] = None,
-        video_metadata: Optional[dict] = None,
-        video_audio: Optional[AudioData] = None,
-        **kwargs,
-    ):
-        # Use VIDEO_PRUNING_RATIO if not explicitly provided
-        if video_pruning_rate is None:
-            video_pruning_rate = self.video_pruning_rate
-
-        T = self.video_temporal_patch_size
-        num_frames = len(video)
-        num_tubelets = math.ceil(num_frames / T) if T > 1 else num_frames
-        # Use actual frame dimensions so aspect-ratio-preserving resize is computed correctly
-        # (instead of assuming square frames).
-        frame = video[0]
-        frame_w, frame_h = _get_media_dimensions(frame)
-        tokens_per_unit = self._get_video_tokens_per_frame(orig_w=frame_w, orig_h=frame_h)
-
-        num_special_tokens_per_frame = 2  # <img> and </img>
-        if video_pruning_rate > 0:
-            # `tokens_per_unit` already reflects the actual per-tubelet
-            # post-pixel-shuffle spatial grid the vision encoder sees — it
-            # comes from `_get_video_tokens_per_frame`, which is
-            # video_target_num_patches / aspect-preserving / image_size
-            # fallback aware. That's the same grid
-            # `_process_videos_frames` feeds to the encoder, so retention
-            # computed from it matches the encoder's actual EVS output.
-            # `compute_retained_tokens_from_tubelet_budget` is the shared
-            # helper `compute_retained_tokens_count` delegates to, so the
-            # two paths stay in sync by construction.
-            evs_tokens = compute_retained_tokens_from_tubelet_budget(
-                num_tubelets=num_tubelets,
-                tokens_per_tubelet=tokens_per_unit,
-                pruning_ratio=video_pruning_rate,
-            )
-            num_total_tokens = evs_tokens + num_tubelets * num_special_tokens_per_frame
-        else:
-            # No pruning: tokens_per_unit * num_tubelets + special tokens.
-            num_total_tokens = num_tubelets * (tokens_per_unit + num_special_tokens_per_frame)
-
-        # If audio was extracted from this video, the prompt carries
-        # <so_start><so_embedding>*M<so_end> appended after the video frames
-        # (see _expand_video_placeholders_in_token_ids and the slow-path
-        # _extract_audio_from_video). Account for those tokens so
-        # total_mm_tokens_in_request matches the actual mm-token count in the
-        # tokenized prompt and len(mm_embed) at forward time.
-        if video_audio is not None and self._audio_extractor is not None:
-            num_total_tokens += self.get_num_tokens_per_audio(
-                audio=(video_audio.samples, video_audio.sample_rate)
-            )
-
-        return num_total_tokens
-
     # ------------------------------------------------------------------
     # Tokenized+MM fast path: expand placeholder tokens in token IDs
     # ------------------------------------------------------------------
@@ -1659,8 +1511,7 @@ class NemotronHMultimodalInputProcessor(
             num_mm_tokens_per_placeholder (List[int]): For each MM placeholder
                 in `prompt_token_ids`, specifies the total number of MM tokens
                 (including modality-specific start/end special tokens) that
-                the placeholder should expand to. Produced by
-                `find_mm_token_lengths`.
+                the placeholder should expand to in the processed prompt.
             hf_processor_mm_kwargs (Optional[Dict[str, Any]]): Optional
                 dictionary of HF processor kwargs. Not currently consulted by
                 the Nemotron H expansion (kept for interface compatibility with
@@ -1772,8 +1623,7 @@ class NemotronHMultimodalInputProcessor(
         Replaces each occurrence of `context_token_id` in `prompt_token_ids`
         with `start_token_ids + [context_token_id] * (N - num_start - num_end) + end_token_ids`,
         where `N = num_mm_tokens_per_placeholder[i]` is the total expanded
-        length (including start / end special tokens) reported by the
-        corresponding `get_num_tokens_per_<modality>`.
+        length supplied for that placeholder, including its start and end tokens.
 
         Args:
             prompt_token_ids: Input prompt token IDs with single-token
@@ -1933,8 +1783,7 @@ class NemotronHMultimodalInputProcessor(
                 `<video>` placeholders.
             num_mm_tokens_per_placeholder (List[int]): For each video
                 placeholder, the total number of MM tokens produced by
-                `get_num_tokens_per_video`. Currently used only for sanity /
-                iteration; per-frame counts are recomputed from `mm_data`.
+                the processor. Video expansion reads the frame data directly.
             mm_data (Optional[Dict[str, Any]]): The original
                 `multi_modal_data` dict, threaded through by the fast-path
                 pipeline as a dedicated argument on
@@ -1973,11 +1822,6 @@ class NemotronHMultimodalInputProcessor(
         # Surrounding context (prefix, frame separators, <img>/</img>) is
         # byte-for-byte identical; only the per-tubelet MM content differs.
         #
-        # Per-tubelet img_context counts come from
-        # `_compute_token_numbers_per_video`, which matches what the
-        # vision encoder actually produces post-EVS (single-tile
-        # per-tubelet spatial grid). `get_num_tokens_per_video` — used by
-        # `find_mm_token_lengths` — must agree with this.
         video_expansions: List[List[int]] = []
         video_evs_expansions: Optional[List[List[int]]] = [] if evs_enabled else None
         for video_data in videos:
@@ -1986,8 +1830,7 @@ class NemotronHMultimodalInputProcessor(
             #     `.audio` attributes) — the production case (openai_server
             #     wraps video inputs this way).
             #   - A plain list of frames (no metadata) — the defensive
-            #     fallback when callers pass raw frames directly, matching
-            #     the pattern in `find_mm_token_lengths` in multimodal.py.
+            #     fallback when callers pass raw frames directly.
             # `getattr` with a default handles both uniformly.
             frames = getattr(video_data, "frames", video_data)
             metadata = getattr(video_data, "metadata", None)
@@ -2023,14 +1866,14 @@ class NemotronHMultimodalInputProcessor(
             # If audio was extracted from this video, append <so_start><so_embedding>*M<so_end>
             # so the prompt has placeholder slots for audio embeddings produced by
             # _interleave_video_audio_embeddings at forward time. Reuse
-            # get_num_tokens_per_audio (which returns M + 2) and derive M; this keeps
-            # the count consistent with get_num_tokens_per_video's accounting and avoids
+            # _get_num_tokens_per_audio for M; this keeps
+            # the count consistent with audio expansion and avoids
             # an unnecessary librosa.resample (we only need the resampled length, not
             # the resampled samples themselves).
             # Audio is NOT pruned by EVS, so both streams need identical audio slots.
             if audio is not None and self._audio_extractor is not None:
-                num_audio_context = (
-                    self.get_num_tokens_per_audio(audio=(audio.samples, audio.sample_rate)) - 2
+                num_audio_context = self._get_num_tokens_per_audio(
+                    audio=(audio.samples, audio.sample_rate)
                 )
                 audio_ids = (
                     [self._sound_start_token_id]
@@ -2140,6 +1983,7 @@ class NemotronHMultimodalInputProcessor(
         appended to `expanded` and `video_evs_expansions[i]` to `evs`.
         """
         text = self.tokenizer.decode(prompt_token_ids, skip_special_tokens=False)
+        assert isinstance(text, str)
         placeholder = self.video_context_token  # "<video>"
         segments = text.split(placeholder)
         num_placeholders = len(segments) - 1
@@ -2187,35 +2031,73 @@ class NemotronHMultimodalInputProcessor(
 
         return processed_images, processed_query
 
+    def _plan_dynamic_images(
+        self,
+        images: Sequence[Image.Image | torch.Tensor],
+        prompt: str | Sequence[int],
+    ) -> Tuple[List[Tuple[int, int]], List[int]]:
+        """Return the target (height, width) and the token count of each image.
+
+        The text of the request and its other images decide the size of an
+        image. The plan reads the image dimensions only, so the item key and
+        the processor get one plan from the request's inputs. `prompt` is the
+        text of the request with its image markers, or its token IDs.
+        """
+        if isinstance(prompt, str):
+            sans_images = prompt.replace(self.img_context_token, "")
+            # The item key and the processor plan the same text: tokenize it once.
+            text_key = (
+                blake3(sans_images.encode("utf-8", "surrogatepass")).digest(),
+                len(sans_images),
+            )
+            memo = self._text_length_memo
+            if memo is None or memo[:2] != text_key:
+                length = len(self.tokenizer.encode(sans_images, add_special_tokens=False))
+                self._text_length_memo = memo = (*text_key, length)
+            text_prompt_length = memo[2]
+        else:
+            text_prompt_length = len(prompt) - len(images)
+        tiler = self.dynamic_tiler
+        budget = tiler.max_num_tokens_available(text_prompt_length)
+        pixels = tiler.patch_pixel_size
+        params_list = tiler.compute_params(images, budget)
+        return (
+            [(p.patch_size[1] * pixels, p.patch_size[0] * pixels) for p in params_list],
+            [p.num_embeddings for p in params_list],
+        )
+
+    def get_mm_item_hash_inputs(
+        self,
+        modality: str,
+        items: Sequence[Any],
+        inputs: Mapping[str, Any],
+    ) -> List[Dict[str, Any]]:
+        settings = super().get_mm_item_hash_inputs(modality, items, inputs)
+        # The processor plans from the token IDs when the request carries them.
+        prompt = inputs.get("prompt_token_ids")
+        if prompt is None:
+            prompt = inputs.get("prompt")
+        if modality == "image" and self.dynamic_tiler is not None and prompt is not None:
+            # The encoder gets raw pixels and this size, which the request decides.
+            for entry, size in zip(settings, self._plan_dynamic_images(items, prompt)[0]):
+                entry["image_sizes"] = size
+        return settings
+
     def _process_images_dynamic(
-        self, images: List[Image.Image | torch.Tensor], text_prompt: str
+        self,
+        images: List[Image.Image | torch.Tensor],
+        text_prompt: str,
+        prompt_token_ids: list[int] | None = None,
     ) -> Tuple[Dict[str, Any], str]:
         """Process images using dynamic resolution tiling.
 
         Converts images to raw tensors and computes target sizes; resize,
         normalize, and patch rearrangement are deferred to the vision encoder.
         """
-        tiler = self.dynamic_tiler
-
-        images = [_media_to_raw_chw(img) for img in images]
-
-        # Compute text-only length for token budgeting.
-        sans_images = text_prompt.replace(self.img_context_token, "")
-        text_ids = self.tokenizer.encode(sans_images, add_special_tokens=False)
-        text_prompt_length = len(text_ids)
-
-        budget = tiler.max_num_tokens_available(text_prompt_length)
-        params_list = tiler.compute_params(images, budget)
-
-        raw_tensors = []
-        image_sizes = []
-        num_tokens_per_image = []
-        for params in params_list:
-            target_w = params.patch_size[0] * tiler.patch_pixel_size
-            target_h = params.patch_size[1] * tiler.patch_pixel_size
-            raw_tensors.append(params.media)
-            image_sizes.append((target_h, target_w))
-            num_tokens_per_image.append(params.num_embeddings)
+        raw_tensors = [_media_to_raw_chw(img) for img in images]
+        image_sizes, num_tokens_per_image = self._plan_dynamic_images(
+            raw_tensors, text_prompt if prompt_token_ids is None else prompt_token_ids
+        )
 
         # Build text prompt with per-image token counts.
         parts = text_prompt.split(self.img_context_token)
@@ -2470,6 +2352,36 @@ class NemotronHMultimodalInputProcessor(
             num_tokens_per_frame_lst.append(num_tokens_per_frame)
         return num_tokens_per_frame_lst
 
+    def _prompt_item_refs(self, prompt: str, mm_data: Dict[str, Any]) -> List[Tuple[str, int]]:
+        """Return the media items in the order of their markers in the prompt."""
+        markers = {
+            "image": self.img_context_token,
+            "video": self.video_context_token,
+            "audio": self._sound_context_token,
+        }
+        items = sorted(
+            (match.start(), modality, i)
+            for modality, marker in markers.items()
+            if mm_data.get(modality) is not None
+            for i, match in enumerate(re.finditer(re.escape(marker), prompt))
+        )
+        return [(modality, i) for _, modality, i in items]
+
+    def call_with_token_ids(
+        self, inputs: TextPrompt, sampling_params: SamplingParams
+    ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
+        media = inputs["multi_modal_data"]
+        if (
+            media.get("image") is not None
+            and media.get("video") is not None
+            and media.get("audio") is None
+        ):
+            # Images and video frames share a feature token. Expand their distinct
+            # placeholders in the caller's prompt, keeping the IDs for tiling.
+            prompt = self.tokenizer.decode(inputs["prompt_token_ids"], skip_special_tokens=False)
+            return self.call_with_text_prompt({**inputs, "prompt": prompt}, sampling_params)
+        return super().call_with_token_ids(inputs, sampling_params)
+
     @torch.inference_mode()
     def call_with_text_prompt(
         self, inputs: TextPrompt, sampling_params: SamplingParams
@@ -2480,18 +2392,36 @@ class NemotronHMultimodalInputProcessor(
         # at the end. Single-modality requests take the same path (one
         # expansion → tokenize), so single-modality behavior is unchanged.
         text_prompt, mm_data = inputs.get("prompt"), inputs.get("multi_modal_data", {})
+        if (
+            self.video_pruning_rate > 0
+            and sum(mm_data.get(m) is not None for m in ("image", "video", "audio")) > 1
+        ):
+            # Reject before encoding; forward would fail the whole batch.
+            raise ValueError(
+                "EVS video pruning is not supported for mixed-modality "
+                "requests (image/video/audio in the same prompt); set "
+                "video_pruning_rate to 0 to serve them."
+            )
         images = mm_data.get("image", None)
         videos = mm_data.get("video", None)
         audios = mm_data.get("audio", None)
 
         multimodal_data: Dict[str, Any] = {}
+        extra: ExtraProcessedInputs = {"multimodal_data": multimodal_data}
+        output_lengths = {}
         prompt = text_prompt
 
         if images is not None:
             if self.dynamic_tiler is not None:
-                image_data, prompt = self._process_images_dynamic(images, prompt)
+                image_data, prompt = self._process_images_dynamic(
+                    images, prompt, inputs.get("prompt_token_ids")
+                )
+                output_lengths["image"] = image_data["num_tokens_per_image"]
             else:
                 processed_images, prompt = self._process_images(images, prompt)
+                output_lengths["image"] = (
+                    processed_images["num_patches"] * self.num_image_token
+                ).tolist()
                 image_data = {
                     "pixel_values": processed_images["pixel_values"].to(self.dtype),
                     "num_patches": processed_images["num_patches"].sum(dim=0, keepdim=True),
@@ -2531,12 +2461,45 @@ class NemotronHMultimodalInputProcessor(
                 "video_size": processed_images["video_size"],
                 "evs_ids": evs_ids,
             }
+            output_lengths["video"] = [sum(counts) for counts in num_tokens_per_frame_lst]
             if audio_data is not None:
+                audio_lengths = audio_data["audio_output_lengths"].split(
+                    audio_data["audio_num_clips"].tolist()
+                )
+                streams = iter(audio_lengths)
+                for i, stream in enumerate(video_audios):
+                    if stream is not None:
+                        output_lengths["video"][i] += int(next(streams).sum())
                 video_data["audio"] = audio_data
+            if evs_ids is not None and images is None and audios is None:
+                # The prompt holds one framed part per pair of frame label and slot
+                # count. Each part is a run that ends at its closing token; the
+                # sound of a video follows its last part and ends that run.
+                framing = len(self._img_start_token_ids) + len(self._img_end_token_ids)
+                runs = [
+                    [framing + count for _, count in zip(labels, counts)]
+                    for labels, counts in zip(frame_separators_lst, num_tokens_per_frame_lst)
+                ]
+                for run, counts, slots, stream in zip(
+                    runs, num_tokens_per_frame_lst, output_lengths["video"], video_audios
+                ):
+                    # A video without a frame label wrote no part and is not placed.
+                    if run and audio_data is not None and stream is not None:
+                        run[-1] += 1 + slots - sum(counts) + 1
+                extra["multimodal_item_run_cu_offsets"] = list(
+                    accumulate(map(len, runs), initial=0)
+                )
+                extra["multimodal_run_lengths"] = [size for run in runs for size in run]
             multimodal_data["video"] = video_data
 
         if audios is not None:
             audio_data, prompt = self._process_audio(prompt, audios)
+            output_lengths["audio"] = [
+                int(lengths.sum())
+                for lengths in audio_data["audio_output_lengths"].split(
+                    audio_data["audio_num_clips"].tolist()
+                )
+            ]
             multimodal_data["audio"] = audio_data
 
         input_ids = self.tokenizer.encode(prompt, add_special_tokens=False, return_tensors="pt")
@@ -2545,15 +2508,27 @@ class NemotronHMultimodalInputProcessor(
 
         # Legacy `modality_type` disambiguates the single-modality bucket for
         # code paths (EVS merge, encoder-only EPD) that predate the mixin's
-        # per-modality dispatch. Mixed requests carry `mm_item_order` from
-        # chat parsing, which the mixin uses instead.
+        # per-modality dispatch. Mixed requests use the item metadata instead.
         modalities = [m for m in ("image", "video", "audio") if m in multimodal_data]
         if len(modalities) == 1:
             m = modalities[0]
             multimodal_data["modality_type"] = m
             if self.video_pruning_rate > 0 and m != "video":
                 multimodal_data[m]["evs_ids"] = input_ids[0].to(torch.int32)
-        return input_ids[0].to(torch.int32).tolist(), {"multimodal_data": multimodal_data}
+        manifest = inputs.get("mm_item_order")
+        if len(modalities) > 1:
+            # The markers give the prompt order. The wrapper checks the
+            # caller's item order against it.
+            refs = self._prompt_item_refs(text_prompt, mm_data)
+        elif manifest:
+            refs = [(entry["modality"], entry["index"]) for entry in manifest]
+        else:
+            refs = [(modalities[0], i) for i in range(len(output_lengths[modalities[0]]))]
+        if refs:
+            multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+                refs, output_embedding_lengths=[output_lengths[m][i] for m, i in refs]
+            )
+        return input_ids[0].to(torch.int32).tolist(), extra
 
     def build_disagg_prefill_multimodal_inputs(
         self,
@@ -2582,12 +2557,10 @@ class NemotronHMultimodalInputProcessor(
                 "Nemotron H multimodal handoff does not support audio-only inputs"
             )
 
-        num_mm_tokens_by_key = find_mm_token_lengths(mm_data, self)
-        num_mm_tokens = [length for lengths in num_mm_tokens_by_key.values() for length in lengths]
-        if len(num_mm_tokens) != len(mm_handles):
-            raise RuntimeError(
-                f"Expected {len(num_mm_tokens)} multimodal handles, got {len(mm_handles)}."
-            )
+        media = mm_data[modalities[0]]
+        item_count = len(media) if isinstance(media, list) else 1
+        if item_count != len(mm_handles):
+            raise RuntimeError(f"Expected {item_count} multimodal handles, got {len(mm_handles)}.")
 
         expected_hidden_size = self.config.llm_config.hidden_size
         multimodal_embedding_lengths: List[int] = []
@@ -2608,6 +2581,10 @@ class NemotronHMultimodalInputProcessor(
             prompt_token_ids = self.tokenizer.encode(text_prompt, add_special_tokens=False)
         prompt_token_ids = list(prompt_token_ids)
 
+        # Image expansion includes the start/end markers. Video expansion
+        # already emits the actual per-tubelet sequences from the input.
+        framing = len(self._img_start_token_ids) + len(self._img_end_token_ids)
+        num_mm_tokens = [length + framing for length in multimodal_embedding_lengths]
         expanded_ids, updates = self.expand_prompt_token_ids_for_mm(
             prompt_token_ids,
             num_mm_tokens,
@@ -2615,6 +2592,7 @@ class NemotronHMultimodalInputProcessor(
             mm_data=mm_data,
         )
 
+        item_run_cu_offsets = run_lengths = None
         if modalities[0] == "video":
             retained_counts = [
                 handle.get("metadata", {}).get("retained_token_counts") for handle in mm_handles
@@ -2642,6 +2620,9 @@ class NemotronHMultimodalInputProcessor(
                     counts.extend(item_counts)
                 if updates is None or "video" not in updates:
                     raise ValueError("EVS handoff requires the video placeholder layout.")
+                item_run_cu_offsets = list(accumulate(map(len, retained_counts), initial=0))
+                # Each tubelet is a run that ends at its closing token.
+                run_lengths = [framing + count for count in counts]
                 evs_ids = updates["video"]["evs_ids"].tolist()
                 if evs_ids.count(self.video_context_token_id) != len(counts):
                     raise ValueError(
@@ -2657,39 +2638,33 @@ class NemotronHMultimodalInputProcessor(
             elif any(counts is not None for counts in retained_counts):
                 raise ValueError("EVS must be enabled on both encoder and prefill workers.")
 
-        input_ids_tensor = _as_cpu_tensor(expanded_ids)
-        mm_mask, embed_mask, special_mask = _compute_mm_masks(
-            input_ids_tensor,
-            vocab_size=self.get_vocab_size(),
-            mm_token_ids=self.get_mm_token_ids(),
-            mm_special_token_ids=self.get_mm_special_token_ids(),
+        metadata = MultimodalItemMetadata(
+            [(modalities[0], i) for i in range(len(mm_handles))],
+            output_embedding_lengths=multimodal_embedding_lengths,
         )
-        if int(embed_mask.sum().item()) != sum(multimodal_embedding_lengths):
+        spans = self.find_mm_item_positions(
+            expanded_ids,
+            metadata.item_refs,
+            metadata,
+            item_run_cu_offsets=item_run_cu_offsets,
+            run_lengths=run_lengths,
+        )
+        if spans is None:
             raise RuntimeError(
-                "Multimodal embedding length mismatch: "
-                f"prompt has {int(embed_mask.sum().item())} embedding slots, "
-                f"handles provide {sum(multimodal_embedding_lengths)}."
+                f"Cannot match {expanded_ids.count(self.img_context_token_id)} prompt image/video "
+                f"embedding slots to per-handle embedding lengths {multimodal_embedding_lengths}."
             )
-        mm_token_offsets, special_token_offsets = _find_mm_token_start_pos_from_masks(
-            mm_mask, special_mask, num_mm_tokens
-        )
-        item_run_cu_offsets, run_positions, run_lengths = _find_mm_token_runs_from_mask(
-            mm_mask, num_mm_tokens
-        )
-
+        _, layout = spans
         return expanded_ids, MultimodalParams.from_embeddings(
             mm_handles,
-            MultimodalItemMetadata(
-                [(modalities[0], i) for i in range(len(mm_handles))],
-                output_embedding_lengths=multimodal_embedding_lengths,
-            ),
+            metadata,
             multimodal_hashes=mm_hashes,
-            multimodal_lengths=num_mm_tokens,
-            multimodal_positions=mm_token_offsets,
-            multimodal_item_run_cu_offsets=item_run_cu_offsets,
-            multimodal_run_positions=run_positions,
-            multimodal_run_lengths=run_lengths,
-            special_token_offsets=special_token_offsets,
+            multimodal_lengths=layout.multimodal_lengths,
+            multimodal_positions=layout.multimodal_positions,
+            multimodal_item_run_cu_offsets=layout.multimodal_item_run_cu_offsets,
+            multimodal_run_positions=layout.multimodal_run_positions,
+            multimodal_run_lengths=layout.multimodal_run_lengths,
+            special_token_offsets=layout.special_token_offsets,
         )
 
     def _prepare_audio_features(
@@ -2822,15 +2797,15 @@ class NemotronHMultimodalInputProcessor(
                 audio_idx += 1
         return "".join(parts)
 
-    def get_num_tokens_per_audio(
+    def _get_num_tokens_per_audio(
         self,
         *,
         audio: Union[np.ndarray, Tuple[np.ndarray, int]],
         **kwargs,
     ) -> int:
-        """Return the total number of MM tokens for a single audio item.
+        """Return the number of audio feature tokens for a single audio item.
 
-        The count includes the `<so_start>` and `<so_end>` special tokens.
+        The count excludes the `<so_start>` and `<so_end>` special tokens.
         The audio is resampled to the extractor's sampling rate when
         provided as a `(np.ndarray, int)` tuple, so the returned count matches
         what `extractor.audio_token_count` would produce in the full path
@@ -2842,13 +2817,12 @@ class NemotronHMultimodalInputProcessor(
                 rate), or a `(samples, sample_rate)` tuple. If the provided
                 sample rate differs from the extractor's, the audio is
                 resampled before counting tokens.
-            **kwargs: Ignored; accepted for interface compatibility with
-                other `get_num_tokens_per_*` methods.
+            **kwargs: Additional processor arguments are ignored.
 
         Returns:
-            int: The total number of MM tokens (feature tokens + 2 for
-                `<so_start>` and `<so_end>`) that a single audio item expands
-                to in the prompt.
+            int: The number of `<so_embedding>` tokens that a single audio
+                item expands to in the prompt, between `<so_start>` and
+                `<so_end>`.
         """
         if self._audio_extractor is None:
             raise ValueError(
@@ -2870,9 +2844,7 @@ class NemotronHMultimodalInputProcessor(
         if orig_sr != target_sr:
             audio_length = math.ceil(audio_length * (target_sr / orig_sr))
 
-        num_context_tokens = extractor.audio_token_count(audio_length)
-        # +2 for <so_start> and <so_end>
-        return num_context_tokens + 2
+        return extractor.audio_token_count(audio_length)
 
     @staticmethod
     def _resample_audios(
@@ -2891,7 +2863,7 @@ class NemotronHMultimodalInputProcessor(
                 import librosa
 
                 # We use `fix=True` (even though it's currently the default) to guarantee that the
-                # output length matches what we calculate in `get_num_tokens_per_audio`.
+                # output length matches what we calculate in `_get_num_tokens_per_audio`.
                 audio_data = librosa.resample(
                     audio_data, orig_sr=orig_sr, target_sr=target_sr, fix=True
                 )

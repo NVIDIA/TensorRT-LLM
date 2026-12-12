@@ -339,6 +339,12 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
         input_processor = create_input_processor(model_path, tokenizer=tokenizer)
         return input_processor
 
+    def load_inputs(self, modality: str, prompts: List[str], **loader_kwargs):
+        """Build the requests of one scenario. The input loader needs media."""
+        if modality == "text":
+            return list(prompts)
+        return default_multimodal_input_loader(modality=modality, prompts=prompts, **loader_kwargs)
+
     def get_raw_trtllm_inputs(self, modality: str, prompt: List[str], media: List[str]):
         """Get inputs formatted for TensorRT-LLM model."""
         model_path = getattr(
@@ -349,7 +355,7 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
             .get("_name_or_path", ""),
         )
         processor = self.get_input_processor(model_path)
-        inputs = default_multimodal_input_loader(
+        inputs = self.load_inputs(
             tokenizer=processor.tokenizer,
             model_dir=model_path,
             model_type=self.get_model_type(),
@@ -475,7 +481,7 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
             .get("_name_or_path", ""),
         )
         hf_processor = AutoProcessor.from_pretrained(model_path, use_fast=True)
-        inputs = default_multimodal_input_loader(
+        inputs = self.load_inputs(
             tokenizer=hf_processor.tokenizer,
             model_dir=model_path,
             model_type=self.get_model_type(),

@@ -2,16 +2,24 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Tests for MultimodalRuntimeData cumsum math and the flat-mask producer."""
 
+import asyncio
+import copy
+import os
+import sys
+from concurrent.futures import ProcessPoolExecutor
+from decimal import Decimal
+from multiprocessing import get_context
+from pathlib import Path
 from types import SimpleNamespace
 from typing import get_args
-from unittest.mock import patch
 
 import numpy as np
 import pytest
 import torch
+from blake3 import blake3
 from PIL import Image
 
-from tensorrt_llm.inputs.media_io import MEDIA_IO_REGISTRY, MediaModality
+from tensorrt_llm.inputs.media_io import MEDIA_IO_REGISTRY, BaseMediaIO, ImageMediaIO, MediaModality
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalInput,
@@ -19,12 +27,11 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalItemPartition,
     MultimodalParams,
     MultimodalRuntimeData,
-    _find_mm_embedding_lengths_from_masks,
-    find_mm_token_lengths,
     select_multimodal_fields,
 )
-from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES, AudioData, VideoData
+from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES, AudioData, ImageData, VideoData
 from tensorrt_llm.inputs.registry import (
+    BaseMultimodalInputProcessor,
     create_input_processor_with_hash,
     maybe_compute_mm_embed_cumsum,
 )
@@ -163,9 +170,23 @@ def test_media_modalities_match_io_and_validation_contract() -> None:
     assert set(MEDIA_MODALITIES) == set(MEDIA_IO_REGISTRY)
 
 
-class _ItemMetadataFakeProcessor:
-    multimodal_hashing_supported = False
+class _KwargsHashFakeProcessor(SimpleNamespace, BaseMultimodalInputProcessor):
+    processor = config = tokenizer = dtype = None
 
+    def call_with_text_prompt(self, inputs, sampling_params):
+        return [10, 101, 102, 20], {"multimodal_data": {"image": {}}}
+
+    def get_vocab_size(self):
+        return 100
+
+    def get_mm_token_ids(self):
+        return None
+
+    def get_mm_special_token_ids(self):
+        return None
+
+
+class _ItemMetadataFakeProcessor(_KwargsHashFakeProcessor):
     def __init__(self, existing_embedding_lengths):
         self.existing_embedding_lengths = existing_embedding_lengths
 
@@ -189,14 +210,185 @@ class _ItemMetadataFakeProcessor:
             output_embedding_lengths=[2],
         )
 
-    def get_vocab_size(self):
-        return 100
 
-    def get_mm_token_ids(self):
-        return None
+@pytest.mark.parametrize("async_builder", [False, True])
+def test_prompt_builder_hashes_current_image(tmp_path, async_builder):
+    from tensorrt_llm.inputs.utils import (
+        async_build_multimodal_prompt,
+        default_multimodal_input_loader,
+    )
 
-    def get_mm_special_token_ids(self):
-        return None
+    path = tmp_path / "image.png"
+    Image.new("RGB", (3, 2), (11, 22, 33)).save(path)
+    common = dict(tokenizer=None, model_type="llava_llama", media=[str(path)])
+    if async_builder:
+        with (
+            ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as pool,
+            BaseMediaIO.use_executor(pool),
+        ):
+            request = asyncio.run(
+                async_build_multimodal_prompt(**common, processor=None, prompt="describe")
+            )
+    else:
+        (request,) = default_multimodal_input_loader(
+            **common, model_dir="", modality="image", prompts=["describe"]
+        )
+    process = create_input_processor_with_hash(_ItemMetadataFakeProcessor([2]))
+    image = request["multi_modal_data"]["image"][0]
+    assert isinstance(image, Image.Image)
+    _, first = process(request, None)
+    image.putpixel((0, 0), (11, 22, 99))
+    _, second = process(request, None)
+    assert (
+        first["multimodal_input"].multimodal_hashes != second["multimodal_input"].multimodal_hashes
+    )
+
+
+def test_uuid_count_is_checked_before_processing(mocker):
+    preprocess = mocker.spy(_ItemMetadataFakeProcessor, "__call__")
+    process = create_input_processor_with_hash(_ItemMetadataFakeProcessor([2]))
+    inputs = {
+        "prompt": "Describe the image.",
+        "multi_modal_data": {"image": [Image.new("RGB", (2, 2))]},
+        "multi_modal_uuids": {"image": ["first", "second"]},
+    }
+    with pytest.raises(ValueError, match="UUID list length.*doesn't match.*image"):
+        process(inputs, None)
+    preprocess.assert_not_called()
+
+    inputs["multi_modal_uuids"] = {"image": ["first"]}
+    inputs["mm_processor_kwargs"] = {"custom_setting": object()}
+    ids, extra = process(inputs, None)
+    preprocess.assert_called_once()
+    assert ids == [101, 102] and extra["multimodal_data"]
+    assert extra["multimodal_input"].multimodal_hashes == []
+
+
+@pytest.mark.parametrize(
+    "modality,batch",
+    [
+        ("video", np.arange(96, dtype=np.uint8).reshape(2, 2, 2, 4, 3)),
+        ("audio", np.linspace(-1, 1, 16, dtype=np.float32).reshape(2, 8)),
+    ],
+)
+def test_batch_array_of_clips_is_keyed_per_clip(modality: str, batch: np.ndarray) -> None:
+    class Processor(_KwargsHashFakeProcessor):
+        def __call__(self, inputs: dict, sampling_params: object) -> tuple[list[int], dict]:
+            # Processors read the payload clip by clip.
+            refs = [(modality, i) for i, _ in enumerate(inputs["multi_modal_data"][modality])]
+            metadata = MultimodalItemMetadata(refs, output_embedding_lengths=[1] * len(refs))
+            return [10, 101, 20, 102, 30], {
+                "multimodal_data": {modality: {}, MULTIMODAL_ENCODER_ITEM_METADATA_KEY: metadata}
+            }
+
+    process = create_input_processor_with_hash(Processor())
+
+    def identity(clips: object) -> tuple:
+        inputs = {
+            "prompt": "unused",
+            "multi_modal_data": {modality: clips},
+            "multi_modal_uuids": {modality: ["first", "second"]},
+        }
+        items = process(inputs, None)[1]["multimodal_input"]
+        return items.multimodal_hashes, items.multimodal_uuids, items.multimodal_positions
+
+    hashes, uuids, positions = identity(batch)
+    assert (hashes, uuids, positions) == identity(list(batch))
+    assert hashes[0] != hashes[1] and uuids == ["first", "second"] and positions == [1, 3]
+
+
+def test_whisper_request_returns_encoder_features_without_decoder_identity(mocker):
+    from tensorrt_llm._torch.models.modeling_whisper import WhisperInputProcessor
+    from tensorrt_llm.llmapi.llm import BaseLLM
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    processor = WhisperInputProcessor.__new__(WhisperInputProcessor)
+    processor.config = SimpleNamespace(max_target_positions=448)
+    processor._decoder_prompt = [50258, 50259, 50359, 50363]
+    processor.sampling_rate = 16000
+    processor.n_samples = 4
+    processor.encoder_output_len = 2
+    samples = np.array([0.25, -0.5], dtype=np.float32)
+    request = {"prompt": "", "multi_modal_data": {"audio": [(samples, 16000)]}}
+
+    llm = mocker.Mock(spec=BaseLLM)
+    llm.args = SimpleNamespace(kv_cache_config=SimpleNamespace(enable_block_reuse=True))
+    llm.input_processor = processor
+    llm._copy_prompt_inputs.side_effect = BaseLLM._copy_prompt_inputs
+    llm._is_encoder_decoder_model.return_value = True
+
+    ids, _, params, encoder_ids = BaseLLM._preprocess(llm, request, SamplingParams(max_tokens=1))
+
+    assert ids == processor._decoder_prompt
+    assert params is not None and params.multimodal_data is not None
+    assert encoder_ids is None and params.multimodal_input is None
+    assert set(params.multimodal_data) == {"audio"}
+    params.to_tensor("multimodal_data")
+    audio = params.multimodal_data["audio"]
+    assert audio["encoder_output_len"] == 2
+    torch.testing.assert_close(audio["encoder_input_features"], torch.tensor([[0.25, -0.5, 0, 0]]))
+
+
+@pytest.mark.parametrize("filename", ["oriented.jpg", "transparent.png"])
+def test_raw_image_locator_matches_server_pixels_and_identity(
+    tmp_path, filename, mocker, monkeypatch
+):
+    from tensorrt_llm.inputs import media_io
+
+    path = tmp_path / filename
+    if path.suffix == ".jpg":
+        exif = Image.Exif()
+        exif[274] = 6  # Rotate 90 degrees when honoring EXIF orientation.
+        Image.new("RGB", (4, 2), (15, 50, 90)).save(path, exif=exif)
+    else:
+        Image.new("RGBA", (4, 2), (10, 30, 50, 0)).save(path)
+    fetch = mocker.spy(media_io, "_safe_read_local_file")
+    # The server's image loader returns the image with the digest of its bytes.
+    loaded = ImageMediaIO().sourced().load_file(str(path))
+    server_image = loaded.image
+    assert fetch.call_count == 1
+
+    class Processor(_ItemMetadataFakeProcessor):
+        def __call__(self, inputs, sampling_params):
+            (image,) = inputs["multi_modal_data"]["image"]
+            assert image.mode == "RGB" and image.size == (4, 2)
+            np.testing.assert_array_equal(np.asarray(image), np.asarray(server_image))
+            return super().__call__(inputs, sampling_params)
+
+    process = create_input_processor_with_hash(Processor([2]))
+
+    def identity(payload):
+        _, extra = process({"prompt": "", "multi_modal_data": {"image": payload}}, None)
+        return extra["multimodal_input"].multimodal_hashes
+
+    expected = identity([loaded])
+    assert fetch.call_count == 1
+    # The decoded image alone is identified by its pixels.
+    assert identity([server_image]) != expected
+    for payload in (path, (path,), path.read_bytes()):
+        fetch.reset_mock()
+        assert identity(payload) == expected
+        assert fetch.call_count == (0 if isinstance(payload, bytes) else 1)
+    # A relative path is a local file even when its name looks like a URL.
+    monkeypatch.chdir(tmp_path)
+    path.rename(f"cam:1{path.suffix}")
+    assert identity(Path(f"cam:1{path.suffix}")) == expected
+
+
+def test_plain_input_processor_gets_media_unread(tmp_path):
+    def plain(inputs, sampling_params):
+        return [1], {"image": inputs["multi_modal_data"]["image"]}
+
+    missing = tmp_path / "missing.png"
+    process = create_input_processor_with_hash(plain)
+    assert process({"prompt": "", "multi_modal_data": {"image": [missing]}}, None) == (
+        [1],
+        {"image": [missing]},
+    )
+    # An image that a loader returned with its source digest arrives plain.
+    image = Image.new("RGB", (2, 2))
+    loaded = {"image": [ImageData(image, "00")]}
+    assert process({"prompt": "", "multi_modal_data": loaded}, None)[1]["image"][0] is image
 
 
 def test_mm_item_metadata_is_materialized_when_embedding_lengths_match():
@@ -407,8 +599,6 @@ def test_item_metadata_roundtrips_with_shared_tensor_handles() -> None:
 
 @pytest.mark.parametrize("precomputed", [False, True])
 def test_generic_metadata_keeps_mixed_order_without_encoder_costs(precomputed) -> None:
-    from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
-
     class Processor(_ItemMetadataFakeProcessor):
         get_mm_item_metadata = BaseMultimodalInputProcessor.get_mm_item_metadata
 
@@ -478,35 +668,22 @@ def test_existing_mm_cumsum_preserves_storage_and_backfills_block_alignment(
 def test_tokenized_multimodal_builds_metadata_from_final_embedding_slots():
     """Final expanded prompt layout wins over dummy-placeholder metadata."""
 
-    class FakeProcessor:
-        multimodal_hashing_supported = True
-
+    class FakeProcessor(_KwargsHashFakeProcessor):
         def get_text_with_mm_placeholders(self, mm_counts):
             assert mm_counts == {"image": 1}
             return "<image>"
 
         def __call__(self, inputs, sampling_params):
-            # Tokenized fast path: multimodal_hashing_process forwards the raw
-            # request dict (prompt_token_ids + multi_modal_data), with no
-            # synthesized "prompt" text key. The real call_with_token_ids
-            # returns the EXPANDED token ids (placeholder tokens replaced with
-            # MM feature tokens) alongside stale dummy-placeholder metadata, and
-            # downstream mask math runs on that post-expansion layout. Mirror it
-            # by routing through this processor's own expansion hook.
+            # The processor expands the original token IDs before the wrapper derives item lengths.
             assert inputs["prompt_token_ids"] == [10, 98, 20]
             expanded_ids, _ = self.expand_prompt_token_ids_for_mm(inputs["prompt_token_ids"], [4])
             return expanded_ids, {
                 "multimodal_data": {
-                    # Stale dummy-placeholder value; recomputed to [3] downstream.
                     MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
                         [("image", 0)], output_embedding_lengths=None
                     ),
                 }
             }
-
-        def get_num_tokens_per_image(self, *, image):
-            torch.testing.assert_close(image, torch.tensor([1]))
-            return 4
 
         def expand_prompt_token_ids_for_mm(self, prompt_token_ids, num_mm_tokens, **kwargs):
             assert prompt_token_ids == [10, 98, 20]
@@ -536,25 +713,6 @@ def test_tokenized_multimodal_builds_metadata_from_final_embedding_slots():
     assert extra["multimodal_data"][
         MULTIMODAL_ENCODER_ITEM_METADATA_KEY
     ].output_embedding_lengths == (3,)
-
-
-class _KwargsHashFakeProcessor:
-    multimodal_hashing_supported = True
-
-    def __call__(self, inputs, sampling_params):
-        return [10, 101, 102, 20], {"multimodal_data": {}}
-
-    def get_num_tokens_per_image(self, *, image):
-        return 2
-
-    def get_vocab_size(self):
-        return 100
-
-    def get_mm_token_ids(self):
-        return None
-
-    def get_mm_special_token_ids(self):
-        return None
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -587,118 +745,79 @@ def test_reject_mixed_media_representations(modality, caller, decoded, kinds, re
         wrapped({"prompt": "two items", "multi_modal_data": {modality: items}}, None)
 
 
-_CONTENT_HASH_SNAPSHOT = {
-    "image": [
-        1704823964,
-        362764787,
-        1556099772,
-        -86050102,
-        551081767,
-        1806967272,
-        -1857978322,
-        -1074313326,
-    ],
-    "video": [
-        -839685430,
-        -760767140,
-        -2055508912,
-        -1577466732,
-        1582489614,
-        1138227298,
-        1889150221,
-        1556646618,
-    ],
-    "audio": [
-        -1693994058,
-        897664400,
-        754889986,
-        -1726904048,
-        -495512501,
-        952543145,
-        -87795905,
-        -419978698,
-    ],
-}
-_UUID_HASH_SNAPSHOT = {
-    "image": [
-        1777607066,
-        -1240710263,
-        -116192886,
-        1440160746,
-        120140059,
-        -2062281779,
-        960024653,
-        2041693752,
-    ],
-    "video": [
-        2070136680,
-        -523271134,
-        1570526135,
-        1209057230,
-        1458965967,
-        334689758,
-        1673654996,
-        -1634814920,
-    ],
-    "audio": [
-        -1172540155,
-        -1149723152,
-        1994549875,
-        -2028680509,
-        93572480,
-        1551260061,
-        -1949652498,
-        -1123551599,
-    ],
-}
-
-
-def test_hashing_probe_latches_off_only_when_the_basic_path_alone_succeeds() -> None:
+def test_unplaceable_media_is_rejected_even_if_hashing_fails() -> None:
     class Processor(_KwargsHashFakeProcessor):
-        multimodal_hashing_supported = None
-        reject = True
-        concurrent_probe = False
+        media_tokens = True
+        hash_error = False
 
         def __call__(self, inputs: dict, sampling_params: object) -> tuple[list[int], dict]:
-            if self.reject:
-                raise ValueError("prompt too long")
-            if self.concurrent_probe:
-                # A concurrent first-time probe succeeds while this fallback runs.
-                self.multimodal_hashing_supported = True
-            return [10, 101, 102, 20], {"multimodal_data": {"image": {}}}
+            ids = [10, 101, 102, 20] if self.media_tokens else [10, 20]
+            return ids, {"multimodal_data": {"image": {}}}
+
+        def get_mm_item_hash_inputs(self, *args) -> list[dict]:
+            if self.hash_error:
+                # Any error of the hook counts, not only a value error.
+                raise KeyError("geometry unavailable")
+            return super().get_mm_item_hash_inputs(*args)
 
     processor = Processor()
     wrapped = create_input_processor_with_hash(processor)
     inputs = {"prompt": "unused", "multi_modal_data": {"image": [np.array([1], dtype=np.uint8)]}}
-    two_uuids = {**inputs, "multi_modal_uuids": {"image": ["a", "b"]}}
-    # A request both paths reject says nothing about hashing support.
-    with pytest.raises(ValueError, match="prompt too long"):
+    # Items missing from the prompt are rejected. Hashing runs first, but its
+    # error is reported after the span check, so it cannot turn the rejection
+    # into a private request.
+    processor.media_tokens, processor.hash_error = False, True
+    with pytest.raises(
+        ValueError, match=r"Processor cannot place the media items \[\('image', 0\)\]"
+    ):
         wrapped(inputs, None)
-    assert processor.multimodal_hashing_supported is None
-    processor.reject = False
+    # A hashing error leaves only that request without digests. Its item
+    # stays placed.
+    processor.media_tokens = True
     _, extra = wrapped(inputs, None)
-    assert processor.multimodal_hashing_supported is True
+    placed = extra["multimodal_input"]
+    assert placed.multimodal_hashes == []
+    assert (placed.multimodal_run_positions, placed.multimodal_run_lengths) == ([1], [2])
+    processor.hash_error = False
+    _, extra = wrapped(inputs, None)
     assert extra["multimodal_input"].multimodal_hashes
-    # Two UUIDs for one image fail the hashing path only.
-    processor.multimodal_hashing_supported = None
-    wrapped(two_uuids, None)
-    assert processor.multimodal_hashing_supported is False
-    # A concurrent probe's success stands.
-    processor.multimodal_hashing_supported = None
-    processor.concurrent_probe = True
-    wrapped(two_uuids, None)
-    assert processor.multimodal_hashing_supported is True
+    # An empty payload of another modality does not turn item identity off.
+    media = {**inputs["multi_modal_data"], "image_embeds": []}
+    _, extra = wrapped({**inputs, "multi_modal_data": media}, None)
+    assert extra["multimodal_input"].multimodal_hashes
+    # Mixed media without an item order cannot be placed either.
+    video = VideoData(frames=[np.full((2, 2, 3), 2, dtype=np.uint8)], metadata={})
+    mixed = {
+        "prompt": "unused",
+        "multi_modal_data": {**inputs["multi_modal_data"], "video": [video]},
+    }
+    with pytest.raises(ValueError, match="cannot place the media items"):
+        wrapped(mixed, None)
 
 
-def test_mixed_hashing_uses_processor_metadata_without_frontend_order() -> None:
+@pytest.mark.parametrize("extra", [{}, {"multimodal_data": {}}])
+def test_media_the_processor_does_not_use_is_rejected(extra: dict) -> None:
     class Processor(_KwargsHashFakeProcessor):
-        multimodal_hashing_supported = None
+        def __call__(self, inputs: dict, sampling_params: object) -> tuple[list[int], dict]:
+            # The prompt keeps two placeholders of the media left out.
+            return [10, 101, 20, 102], copy.deepcopy(extra)
 
+    wrapped = create_input_processor_with_hash(Processor())
+    video = VideoData(frames=[np.full((2, 2, 3), 2, dtype=np.uint8)], metadata={})
+    with pytest.raises(ValueError, match=r"Processor did not use the \['video'\] input"):
+        wrapped({"prompt": "unused", "multi_modal_data": {"video": [video]}}, None)
+    ids, _ = wrapped({"prompt": "unused", "multi_modal_data": {"video": []}}, None)
+    assert ids == [10, 101, 20, 102]
+
+
+def test_mixed_hashing_uses_processor_metadata_without_frontend_order(mocker) -> None:
+    from tensorrt_llm.inputs import registry
+
+    classify_tokens = mocker.spy(registry, "_compute_mm_masks")
+
+    class Processor(_KwargsHashFakeProcessor):
         def __call__(self, inputs: dict, sampling_params: object) -> tuple[list[int], dict]:
             return [10, 101, 102, 20, 101, 102, 30], {"multimodal_data": {"image": {}, "video": {}}}
-
-        def get_num_tokens_per_video(self, *, video: VideoData, **kwargs: object) -> int:
-            return 2
 
         def get_mm_item_metadata(
             self,
@@ -713,35 +832,58 @@ def test_mixed_hashing_uses_processor_metadata_without_frontend_order() -> None:
     inputs = {
         "prompt": "unused",
         "multi_modal_data": {
-            "image": [np.array([1], dtype=np.uint8)],
+            "image": [Image.new("RGB", (2, 2))],
             "video": [VideoData(frames=[np.full((2, 2, 3), 2, dtype=np.uint8)], metadata={})],
         },
     }
 
-    # Exercise both the first hashing probe and a subsequent enabled request.
-    for _ in range(2):
-        _, extra = wrapped(inputs, None)
-        assert processor.multimodal_hashing_supported is True
-        mm_input = extra["multimodal_input"]
-        assert mm_input.multimodal_hashes == [
-            _CONTENT_HASH_SNAPSHOT["video"],
-            _CONTENT_HASH_SNAPSHOT["image"],
-        ]
-        assert mm_input.multimodal_positions == [1, 4]
-        metadata = extra["multimodal_data"][MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
-        assert metadata.item_refs == (("video", 0), ("image", 0))
-        assert metadata.encoder_token_lengths == (16, 8)
-        assert metadata.output_embedding_lengths == (2, 2)
+    _, extra = wrapped(inputs, None)
+    assert classify_tokens.call_count == 1
+    mm_input = extra["multimodal_input"]
+    assert mm_input.multimodal_positions == [1, 4]
+    metadata = extra["multimodal_data"][MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
+    assert metadata.item_refs == (("video", 0), ("image", 0))
+    assert metadata.encoder_token_lengths == (16, 8)
+    assert metadata.output_embedding_lengths == (2, 2)
 
 
-@pytest.mark.parametrize("hashing_enabled", [False, True])
+def test_media_scales_are_checked_per_modality_with_reuse_disabled(mocker, tmp_path) -> None:
+    from tensorrt_llm.inputs import registry
+    from tensorrt_llm.llmapi.llm import BaseLLM
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    llm = mocker.Mock(spec=BaseLLM)
+    llm.args = SimpleNamespace(kv_cache_config=SimpleNamespace(enable_block_reuse=False))
+    llm.input_processor = _KwargsHashFakeProcessor()
+    llm._copy_prompt_inputs.side_effect = BaseLLM._copy_prompt_inputs
+    llm._is_encoder_decoder_model.return_value = False
+    image = torch.zeros(3, 4, 8)
+    frame = Image.new("RGB", (8, 4))
+    media = {"image": [image], "video": [VideoData([frame], {})]}
+    order = [{"modality": modality, "index": 0} for modality in media]
+    inputs = {"prompt": "", "multi_modal_data": media, "mm_item_order": order}
+    ids, _, _, _ = BaseLLM._preprocess(llm, inputs, SamplingParams())
+    assert ids == [10, 101, 102, 20]
+
+    # A PNG path is checked as the PIL image it decodes to.
+    path = tmp_path / "frame.png"
+    frame.save(path)
+    media["image"] = [image, path]
+    with pytest.raises(ValueError, match="image inputs in one request must use one"):
+        BaseLLM._preprocess(llm, inputs, SamplingParams())
+
+    # An encoded clip is checked as the frames it decodes to.
+    mocker.patch.object(registry.VideoMediaIO, "load_bytes", return_value=VideoData([frame], {}))
+    media["image"] = [image]
+    media["video"] = [VideoData([image], {}), b"clip"]
+    order.append({"modality": "video", "index": 1})
+    with pytest.raises(ValueError, match="video inputs in one request must use one"):
+        BaseLLM._preprocess(llm, inputs, SamplingParams())
+
+
 @pytest.mark.parametrize("hook_returns_metadata", [False, True])
-def test_mm_item_metadata_rejects_conflicting_prompt_order(
-    hashing_enabled: bool, hook_returns_metadata: bool
-) -> None:
+def test_mm_item_metadata_rejects_conflicting_prompt_order(hook_returns_metadata: bool) -> None:
     class Processor(_KwargsHashFakeProcessor):
-        multimodal_hashing_supported = hashing_enabled
-
         def __call__(self, inputs: dict, sampling_params: object) -> tuple[list[int], dict]:
             return [10, 101, 102, 20, 101, 102, 30], {
                 "multimodal_data": {
@@ -752,9 +894,6 @@ def test_mm_item_metadata_rejects_conflicting_prompt_order(
                     ),
                 }
             }
-
-        def get_num_tokens_per_video(self, *, video: list[np.ndarray], **kwargs: object) -> int:
-            return 2
 
         def get_mm_item_metadata(
             self, prompt_token_ids: list[int], multimodal_data: dict, mm_item_order=None
@@ -781,7 +920,26 @@ def test_mm_item_metadata_rejects_conflicting_prompt_order(
     metadata = extra["multimodal_data"][MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
     assert metadata.item_refs == (("video", 0), ("image", 0))
     assert metadata.output_embedding_lengths == (2, 2)
-    assert processor.multimodal_hashing_supported is hashing_enabled
+
+
+@pytest.mark.parametrize(
+    "order", [[{"modality": "image", "index": 3}], [{"modality": "video", "index": 0}]]
+)
+def test_item_order_is_checked_before_the_processor_reads_it(order: list[dict]) -> None:
+    class Processor(_KwargsHashFakeProcessor):
+        def __call__(self, inputs: dict, sampling_params: object) -> tuple[list[int], dict]:
+            # Index the items by the caller's order, as Nemotron-H does.
+            lengths = {"image": [2]}
+            assert [lengths[entry["modality"]][entry["index"]] for entry in inputs["mm_item_order"]]
+            return [10, 101, 102, 20], {"multimodal_data": {"image": {}}}
+
+    inputs = {
+        "prompt": "unused",
+        "multi_modal_data": {"image": [Image.new("RGB", (2, 2))]},
+        "mm_item_order": order,
+    }
+    with pytest.raises(ValueError, match="item references do not match the provided media"):
+        create_input_processor_with_hash(Processor())(inputs, None)
 
 
 def _process_mm_contract(
@@ -790,7 +948,6 @@ def _process_mm_contract(
     explicit_ids: list[int] | None,
     special_ids: list[int] | None,
     *,
-    hashing_enabled: bool = True,
     use_uuids: bool = False,
     frontend_order: bool = True,
 ) -> tuple[list[int], dict]:
@@ -798,7 +955,6 @@ def _process_mm_contract(
     num_items = len(item_refs)
 
     class Processor(_KwargsHashFakeProcessor):
-        multimodal_hashing_supported = hashing_enabled
         mm_bidirectional_blocks = True
 
         def __call__(self, inputs: dict, sampling_params: object) -> tuple[list[int], dict]:
@@ -810,15 +966,6 @@ def _process_mm_contract(
                     ),
                 }
             }
-
-        def get_num_tokens_per_image(self, *, image: np.ndarray) -> int:
-            return 2 + len(special_ids or [])
-
-        def get_num_tokens_per_video(self, *, video: list[np.ndarray], **kwargs: object) -> int:
-            return 2
-
-        def get_num_tokens_per_audio(self, *, audio: AudioData) -> int:
-            return 2
 
         def get_mm_token_ids(self) -> torch.Tensor | None:
             return torch.tensor(explicit_ids) if explicit_ids is not None else None
@@ -852,7 +999,6 @@ def _process_mm_contract(
     return create_input_processor_with_hash(Processor())(inputs, None)
 
 
-@pytest.mark.parametrize("hashing_enabled", [False, True], ids=["fallback", "hashing"])
 @pytest.mark.parametrize(
     "modalities,token_ids,explicit_ids,special_ids,expected_cumsum,expected_runs",
     [
@@ -893,12 +1039,9 @@ def test_multimodal_input_contract_snapshot(
     special_ids: list[int] | None,
     expected_cumsum: list[int],
     expected_runs: tuple[list[int], list[int], list[int]],
-    hashing_enabled: bool,
 ) -> None:
     """Pin framework metadata independently of model-specific media encoding."""
-    actual_token_ids, extra = _process_mm_contract(
-        modalities, token_ids, explicit_ids, special_ids, hashing_enabled=hashing_enabled
-    )
+    actual_token_ids, extra = _process_mm_contract(modalities, token_ids, explicit_ids, special_ids)
     item_refs = [(modality, 0) for modality in modalities]
     num_items = len(item_refs)
 
@@ -913,13 +1056,8 @@ def test_multimodal_input_contract_snapshot(
     assert data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] == MultimodalItemMetadata(
         item_refs, [4] * num_items, [2] * num_items
     )
-    if not hashing_enabled:
-        assert "multimodal_input" not in extra
-        return
 
     mm_input = extra["multimodal_input"]
-    hashes = _CONTENT_HASH_SNAPSHOT
-    assert mm_input.multimodal_hashes == [hashes[modality] for modality in modalities]
     assert mm_input.multimodal_uuids is None
     assert mm_input.multimodal_positions == [1 + 3 * index for index in range(num_items)]
     assert mm_input.multimodal_lengths == [2 + len(special_ids or [])] * num_items
@@ -945,8 +1083,15 @@ def test_hashes_and_uuids_follow_common_item_refs(use_uuids: bool, frontend_orde
         frontend_order=frontend_order,
     )
     mm_input = extra["multimodal_input"]
-    hashes = _UUID_HASH_SNAPSHOT if use_uuids else _CONTENT_HASH_SNAPSHOT
-    assert mm_input.multimodal_hashes == [hashes[modality] for modality in modalities]
+    # Each item keeps the digest it gets alone, in prompt order.
+    alone = {
+        modality: _process_mm_contract(
+            [modality], [10, 101, 102, 20], [101, 102], None, use_uuids=use_uuids
+        )[1]["multimodal_input"].multimodal_hashes[0]
+        for modality in modalities
+    }
+    assert len({tuple(digest) for digest in alone.values()}) == len(modalities)
+    assert mm_input.multimodal_hashes == [alone[modality] for modality in modalities]
     assert mm_input.multimodal_uuids == (
         [f"{modality}-id" for modality in modalities] if use_uuids else None
     )
@@ -956,174 +1101,450 @@ def test_hashes_and_uuids_follow_common_item_refs(use_uuids: bool, frontend_orde
     )
 
 
-def test_mm_processor_kwargs_hash_is_stable_for_canonical_values():
-    input_processor = create_input_processor_with_hash(
-        _KwargsHashFakeProcessor(),
-        encoder_cache_enabled=True,
-    )
-    mm_data = {"image": [torch.tensor([1])]}
+def test_processor_settings_scope_item_identity(monkeypatch, tmp_path):
+    from tensorrt_llm.inputs import media_io
 
-    _, first = input_processor(
-        {
-            "prompt": "unused",
-            "multi_modal_data": mm_data,
-            "mm_processor_kwargs": {
-                "b": [2, 3],
-                "a": torch.tensor([1]),
-            },
-        },
-        sampling_params=None,
-    )
-    _, second = input_processor(
-        {
-            "prompt": "unused",
-            "multi_modal_data": mm_data,
-            "mm_processor_kwargs": {
-                "a": torch.tensor([1]),
-                "b": [2, 3],
-            },
-        },
-        sampling_params=None,
-    )
+    class Processor(_KwargsHashFakeProcessor):
+        grid = (1, 32, 64)
+        steps = []
 
-    assert first["multimodal_data"]["mm_processor_kwargs_hash"] is not None
-    assert (
-        first["multimodal_data"]["mm_processor_kwargs_hash"]
-        == second["multimodal_data"]["mm_processor_kwargs_hash"]
-    )
+        def get_mm_item_hash_inputs(self, *args):
+            self.steps.append("identify")
+            return super().get_mm_item_hash_inputs(*args)
 
-
-def test_unserializable_mm_processor_kwargs_disable_persistent_cache_keying():
-    input_processor = create_input_processor_with_hash(
-        _KwargsHashFakeProcessor(),
-        encoder_cache_enabled=True,
-    )
-
-    _, extra = input_processor(
-        {
-            "prompt": "unused",
-            "multi_modal_data": {"image": [torch.tensor([1])]},
-            "mm_processor_kwargs": {"custom": object()},
-        },
-        sampling_params=None,
-    )
-
-    assert extra["multimodal_data"]["mm_processor_kwargs_hash"] is None
-
-
-def test_disabled_encoder_cache_skips_mm_processor_kwargs_hash():
-    input_processor = create_input_processor_with_hash(_KwargsHashFakeProcessor())
-
-    with patch("tensorrt_llm.inputs.registry._hash_mm_processor_kwargs") as kwargs_hash:
-        _, extra = input_processor(
-            {
-                "prompt": "unused",
-                "multi_modal_data": {"image": [torch.tensor([1])]},
-                "mm_processor_kwargs": {"image_sizes": torch.tensor([1, 2])},
-            },
-            sampling_params=None,
-        )
-
-    kwargs_hash.assert_not_called()
-    assert "mm_processor_kwargs_hash" not in extra["multimodal_data"]
-
-
-def test_multimodal_embedding_lengths_exclude_special_tokens():
-    """Embedding lengths omit multimodal wrapper tokens used only in prompts."""
-    mm_mask = torch.tensor([False, True, True, True, True, True, False, True, True, True, True])
-    embed_mask = torch.tensor(
-        [
-            False,
-            False,
-            True,
-            True,
-            False,
-            True,
-            False,
-            True,
-            False,
-            True,
-            True,
-        ]
-    )
-
-    embedding_lengths = _find_mm_embedding_lengths_from_masks(mm_mask, embed_mask, [5, 4])
-
-    assert embedding_lengths == [3, 3]
-
-
-def test_find_mm_token_lengths_passes_all_grid_rows_for_single_video():
-    """A single logical video can have multiple processor grid rows."""
-
-    class FakeVideoProcessor:
-        def get_num_tokens_per_video(self, *, video, video_grid_thw=None):
-            assert video == ["frame"]
-            assert isinstance(video_grid_thw, torch.Tensor)
-            assert video_grid_thw.device.type == "cpu"
-            torch.testing.assert_close(
-                video_grid_thw,
-                torch.tensor([[1, 8, 10], [1, 8, 10]]),
-                rtol=0,
-                atol=0,
+        def __call__(self, inputs, sampling_params):
+            self.steps.append("process")
+            ids, extra = super().__call__(inputs, sampling_params)
+            ((modality, items),) = inputs["multi_modal_data"].items()
+            count = len(items)
+            extra["multimodal_data"][modality] = {f"{modality}_grid_thw": [self.grid] * count}
+            extra["multimodal_data"][MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+                [(modality, i) for i in range(count)], output_embedding_lengths=[2] * count
             )
-            return 40
+            return ids * count, extra
 
-    assert find_mm_token_lengths(
-        {"video": [["frame"]]},
-        FakeVideoProcessor(),
-        multimodal_data={"video": {"video_grid_thw": [[1, 8, 10], [1, 8, 10]]}},
-    ) == {"video": [40]}
+    processor = Processor()
+    process = create_input_processor_with_hash(processor)
+    request = {
+        "prompt": "unused",
+        "multi_modal_data": {"image": [torch.tensor([1])]},
+    }
 
+    def identity(settings):
+        _, extra = process({**request, "mm_processor_kwargs": settings}, None)
+        return extra["multimodal_input"].multimodal_hashes
 
-def test_find_mm_token_lengths_preserves_2d_grid_rows_per_video():
-    """One-row-per-video grids stay as [1, 3] CPU tensors."""
-
-    class FakeVideoProcessor:
-        def get_num_tokens_per_video(self, *, video, video_grid_thw=None):
-            assert isinstance(video_grid_thw, torch.Tensor)
-            assert video_grid_thw.device.type == "cpu"
-            assert tuple(video_grid_thw.shape) == (1, 3)
-            return int(video_grid_thw[0, 0].item())
-
-    assert find_mm_token_lengths(
-        {"video": [["frame0"], ["frame1"]]},
-        FakeVideoProcessor(),
-        multimodal_data={"video": {"video_grid_thw": torch.tensor([[1, 8, 10], [2, 8, 10]])}},
-    ) == {"video": [1, 2]}
-
-
-def test_find_mm_token_lengths_accepts_stacked_numpy_video_frames():
-    """VideoMediaIO's optimized numpy format is normalized to frame lists."""
-
-    class FakeVideoProcessor:
-        def get_num_tokens_per_video(self, *, video, **kwargs):
-            assert isinstance(video, list)
-            assert len(video) == 2
-            assert all(isinstance(frame, np.ndarray) for frame in video)
-            assert all(frame.shape == (4, 6, 3) for frame in video)
-            return len(video)
-
-    video = VideoData(
-        frames=np.zeros((2, 4, 6, 3), dtype=np.uint8),
-        metadata={},
+    assert identity({"a": torch.tensor([1]), "b": [2, 3]}) == identity(
+        {"b": [2, 3], "a": torch.tensor([1])}
     )
+    # Settings that cannot be hashed leave only that request without an identity.
+    nested = []
+    for _ in range(sys.getrecursionlimit()):
+        nested = [nested]
+    for custom in (object(), 10**700, nested):
+        _, unkeyed = process({**request, "mm_processor_kwargs": {"custom": custom}}, None)
+        assert unkeyed["multimodal_input"].multimodal_hashes == []
+    assert identity({"do_normalize": True}) != identity({"do_normalize": False})
+    settings = identity({"images_kwargs": {"device": torch.device("cpu"), "dtype": torch.bfloat16}})
+    assert settings == identity({"images_kwargs": {"device": "cpu", "dtype": "torch.bfloat16"}})
+    assert settings != identity({"images_kwargs": {"device": "cpu", "dtype": torch.float32}})
+    first = identity({})
+    # The identity holds request inputs only: it is computed before the
+    # processor runs, and the processed output cannot change it.
+    assert processor.steps[-2:] == ["identify", "process"]
+    processor.grid = (1, 64, 32)
+    assert identity({}) == first
+    request["multi_modal_data"]["image"][0] = request["multi_modal_data"]["image"][0].numpy()
+    assert identity({}) != first
+    image = torch.tensor([0.25])
+    request["multi_modal_data"]["image"] = [image, image]
+    homogeneous = identity({})
+    request["multi_modal_data"]["image"][1] = torch.tensor([0.75])
+    changed_sibling = identity({})
+    assert changed_sibling[0] == homogeneous[0]
+    assert changed_sibling[1] != homogeneous[1]
+    # A setting the processor resolves for one item changes only that item's key.
+    with monkeypatch.context() as patch:
+        patch.setattr(processor, "get_mm_item_hash_inputs", lambda *_: [{}, {"scale": 2}])
+        resolved = identity({})
+        patch.setattr(processor, "get_mm_item_hash_inputs", lambda *_: [{}, {}])
+        assert identity({})[0] == resolved[0]
+        assert identity({})[1] != resolved[1]
+        # A value without a canonical encoding keeps its item out of shared entries.
+        patch.setattr(processor, "get_mm_item_hash_inputs", lambda *_: [{}, {"scale": Decimal(2)}])
+        unshared = identity({})
+        assert unshared[0] == resolved[0] and unshared[1] != identity({})[1]
+    # A file is identified by its bytes, as a video is. A decoded copy of it is
+    # identified by its pixels.
+    jpeg = tmp_path / "image.jpg"
+    Image.new("RGB", (8, 8), (10, 20, 30)).save(jpeg)
+    request["multi_modal_data"]["image"] = [jpeg]
+    from_file = identity({})
+    request["multi_modal_data"]["image"] = [jpeg.read_bytes()]
+    assert identity({}) == from_file
+    with Image.open(jpeg) as opened:
+        request["multi_modal_data"]["image"] = [opened.convert("RGB")]
+    assert identity({}) != from_file
 
-    assert find_mm_token_lengths(
-        {"video": [video]},
-        FakeVideoProcessor(),
-    ) == {"video": [2]}
+    # A channel-ambiguous clip can inherit its layout from the first clip.
+    clips = {
+        name: VideoData(np.zeros((2, height, width, 3), dtype=np.uint8), {})
+        for name, height, width in ((b"target", 3, 3), (b"peer", 64, 64), (b"wide", 40, 48))
+    }
+
+    def decode_video(source, *args, raw_bytes_hash, **kwargs):
+        clips[source].raw_bytes_hash = raw_bytes_hash
+        return clips[source]
+
+    monkeypatch.setattr(media_io, "_select_cv2_stream_buffered_backend", lambda: 1)
+    monkeypatch.setattr(media_io, "_load_video_by_cv2", decode_video)
+    path = tmp_path / "clip"
+    path.write_bytes(b"target")
+    request["multi_modal_data"] = {"video": [path]}
+    raw_key = identity({})
+    request["multi_modal_data"] = {"video": [media_io.VideoMediaIO().load_file(str(path))]}
+    assert identity({}) == raw_key
+    clips[b"target"].metadata["frames_indices"] = [0, 1]
+    request["multi_modal_data"] = {"video": [path]}
+    assert identity({}) != raw_key
+    for target, *peers in (clips.values(), clips.keys()):
+        request["multi_modal_data"] = {"video": [target]}
+        solo = identity({})[0]
+        paired = []
+        for peer in peers:
+            request["multi_modal_data"]["video"] = [peer, target]
+            paired.append(identity({})[1])
+        assert paired[0] == paired[1] != solo
+    # A processor can turn CHW tensor frames into HWC before the channel axis is
+    # inferred, so a frame 3 pixels high is ambiguous there too.
+    low, tall = (VideoData([torch.zeros(3, h, 8, dtype=torch.uint8)] * 2, {}) for h in (3, 64))
+    request["multi_modal_data"] = {"video": [low]}
+    solo = identity({})[0]
+    request["multi_modal_data"] = {"video": [tall, low]}
+    assert identity({})[1] != solo
+
+    request["multi_modal_data"] = {"video": [b"target"]}
+    request["multi_modal_uuids"] = {"video": ["clip"]}
+    first = identity({})
+    # A UUID is hashed with the encoded clip: equal frames from other bytes differ.
+    target = clips[b"target"]
+    clips[b"copy"] = VideoData(target.frames.copy(), dict(target.metadata))
+    request["multi_modal_data"] = {"video": [b"copy"]}
+    assert identity({}) != first
+    request["multi_modal_data"] = {"video": [b"target"]}
+    request["multi_modal_uuids"] = {"video": ["other"]}
+    assert identity({}) != first
+    request["multi_modal_uuids"] = {"video": ["clip"]}
+    assert identity({}) == first
+    target.metadata["frames_indices"] = [2, 3]
+    assert identity({}) != first
 
 
-def test_find_mm_token_lengths_rejects_undecoded_video_string():
-    class FakeVideoProcessor:
-        def get_num_tokens_per_video(self, *, video, **kwargs):
-            raise AssertionError("Processor must not receive undecoded video")
+def test_clip_decoded_by_the_processor_is_keyed_by_its_source_bytes() -> None:
+    clip = VideoData(np.zeros((2, 4, 4, 3), dtype=np.uint8), {"frames_indices": [0, 1]})
 
-    with pytest.raises(ValueError, match="decoded frames"):
-        find_mm_token_lengths(
-            {"video": ["video.mp4"]},
-            FakeVideoProcessor(),
-        )
+    class Processor(_KwargsHashFakeProcessor):
+        # Decodes encoded clips with its own sampling, as Kimi K2.5 does.
+        def decode_videos(self, inputs):
+            if inputs["multi_modal_data"]["video"] == [b"encoded"]:
+                inputs = {**inputs, "multi_modal_data": {"video": [clip]}}
+            return inputs
+
+    process = create_input_processor_with_hash(Processor())
+
+    def identity(video):
+        _, extra = process({"prompt": "unused", "multi_modal_data": {"video": [video]}}, None)
+        return extra["multimodal_input"].multimodal_hashes
+
+    # The key reads the source digest and the metadata, not every frame.
+    loaded = VideoData(clip.frames, clip.metadata, raw_bytes_hash=blake3(b"encoded").hexdigest())
+    assert identity(b"encoded") == identity(loaded) != identity(clip)
+    assert clip.raw_bytes_hash is None
+
+
+def test_clip_decoded_by_the_processor_has_no_encoded_size_limit(tmp_path, monkeypatch) -> None:
+    clip = VideoData(np.zeros((2, 4, 4, 3), dtype=np.uint8), {"frames_indices": [0, 1]})
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(b"encoded")
+    monkeypatch.setattr("tensorrt_llm.inputs.media_io._MAX_RESPONSE_BYTES", 4)
+
+    class Processor(_KwargsHashFakeProcessor):
+        def decode_videos(self, inputs):
+            videos = inputs["multi_modal_data"]["video"]
+            if videos[0] is clip:
+                return inputs
+            self.sources = list(videos)
+            return {**inputs, "multi_modal_data": {"video": [clip]}}
+
+    def opened(*args, **kwargs):
+        raise AssertionError("File was read into memory")
+
+    def process(decodes_video_bytes, source=path):
+        processor = Processor()
+        processor.decodes_video_bytes = decodes_video_bytes
+        request = {"prompt": "unused", "multi_modal_data": {"video": [source]}}
+        with monkeypatch.context() as context:
+            context.setattr(Path, "open", opened)
+            extra = create_input_processor_with_hash(processor)(request, None)[1]
+        return processor.sources, extra["multimodal_input"].multimodal_hashes
+
+    def assert_not_opened(decodes_video_bytes):
+        with pytest.raises(ValueError, match="maximum allowed size"):
+            process(decodes_video_bytes)
+
+    # The standard decoder would reject this file, so it is not opened.
+    assert_not_opened(False)
+    # A processor with its own decoder gets the path of a local file, which is
+    # hashed without loading it, and has the key of the same clip as bytes.
+    sources, digests = process(True)
+    assert sources == [os.path.realpath(path)] and len(digests) == 1
+    assert process(True, b"encoded") == ([b"encoded"], digests)
+    assert process(True, path.as_uri()) == (sources, digests)
+    # Kimi K2.5 decodes clips itself. Kimi K3 derives from it but takes images only.
+    from tensorrt_llm._torch.models.modeling_kimi_k3_vl import KimiK3InputProcessor
+    from tensorrt_llm._torch.models.modeling_kimi_k25 import KimiK25InputProcessor
+
+    assert KimiK25InputProcessor.decodes_video_bytes is True
+    assert_not_opened(KimiK3InputProcessor.decodes_video_bytes)
+
+
+@pytest.mark.parametrize("case", ["fifo", "changed", "undecoded"])
+def test_local_clip_of_a_decoding_processor_is_rejected(case, tmp_path) -> None:
+    clip = VideoData(np.zeros((2, 4, 4, 3), dtype=np.uint8), {"frames_indices": [0, 1]})
+    path = tmp_path / "clip.mp4"
+    if case == "fifo":
+        os.mkfifo(path)
+    else:
+        path.write_bytes(b"encoded")
+
+    class Processor(_KwargsHashFakeProcessor):
+        decodes_video_bytes = True
+
+        def decode_videos(self, inputs):
+            if case == "changed":
+                path.write_bytes(b"another clip")
+            if case != "undecoded":
+                inputs = {**inputs, "multi_modal_data": {"video": [clip]}}
+            return inputs
+
+    request = {"prompt": "unused", "multi_modal_data": {"video": [path]}}
+    message = "not a regular file" if case == "fifo" else "changed during the request or was not"
+    with pytest.raises(ValueError, match=message):
+        create_input_processor_with_hash(Processor())(request, None)
+
+
+def test_processor_fingerprint_keeps_its_checkpoint_snapshot(tmp_path, monkeypatch):
+    def processor(path=tmp_path, **settings):
+        result = _KwargsHashFakeProcessor(_model_path=path, **settings)
+        return create_input_processor_with_hash(result)
+
+    def image_key(process):
+        _, extra = process({"prompt": "", "multi_modal_data": {"image": [np.zeros(1)]}}, None)
+        return extra["multimodal_input"].multimodal_hashes
+
+    config = tmp_path / "preprocessor_config.json"
+    config.write_text('{"do_normalize":true}')
+    original = processor()
+    first = image_key(original)
+    monkeypatch.setattr("transformers.__version__", "99.0.0")
+    monkeypatch.setattr("tensorrt_llm.version.__version__", "99.0.0")
+    alias = tmp_path / "other-mount"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    assert image_key(processor(alias)) == first
+    # A config loaded from a hub snapshot carries its commit; the files decide.
+    snapshot = SimpleNamespace(_commit_hash="0123abcd")
+    assert image_key(processor(config=snapshot)) == first
+    assert image_key(processor(_use_fast=False)) != first
+    assert image_key(processor(get_cache_fingerprint=lambda: b"custom settings")) != first
+    config.write_text('{"do_normalize":false}')
+    assert image_key(original) == first
+    assert image_key(processor()) != first
+
+
+_IMAGE, _IMAGE_1 = ("image", 0), ("image", 1)
+_VIDEO, _VIDEO_1 = ("video", 0), ("video", 1)
+_AUDIO = ("audio", 0)
+
+
+@pytest.mark.parametrize(
+    "ids,refs,counts,options,expected",
+    [
+        # Distinct markers can recover a different prompt order from grouped inputs.
+        (
+            [6, 6, 0, 7, 0, 5],
+            [_IMAGE, _VIDEO, _AUDIO],
+            None,
+            {"ordered": False},
+            [(_VIDEO, [(0, 2)]), (_IMAGE, [(3, 1)]), (_AUDIO, [(5, 1)])],
+        ),
+        (
+            [7, 7, 0, 7],
+            [_VIDEO, _IMAGE],
+            [2, 1],
+            {"video_token_id": 7},
+            [(_VIDEO, [(0, 2)]), (_IMAGE, [(3, 1)])],
+        ),
+        ([7, 1, 7], [_IMAGE, _VIDEO], None, {"video_token_id": 7, "ordered": False}, None),
+        (
+            [6, 6, 1, 6, 1, 6, 6],
+            [_VIDEO, _VIDEO_1],
+            [3, 2],
+            {},
+            [(_VIDEO, [(0, 2), (3, 1)]), (_VIDEO_1, [(5, 2)])],
+        ),
+        ([0, 7, 7, 7], [_IMAGE, _IMAGE_1], [1, 2], {}, [(_IMAGE, [(1, 1)]), (_IMAGE_1, [(2, 2)])]),
+        ([6], [_IMAGE], [1], {}, None),
+        ([6, 1, 6, 6], [_VIDEO, _VIDEO_1], None, {}, None),
+        ([7, 7, 7], [_IMAGE, _IMAGE_1], None, {}, None),
+        ([1, 2, 3], [], None, {}, None),
+        ([1, 2, 3], [_IMAGE], [2], {}, None),
+        # A detached framing token requires the producer's run counts, for
+        # one image, for images that text separates and for a video.
+        ([8, 1, 8, 7, 9], [_IMAGE], None, {}, None),
+        ([8, 1, 8, 7, 9, 0, 8, 7, 9], [_IMAGE, _IMAGE_1], [1, 1], {}, None),
+        ([9, 1, 8, 6, 9], [_VIDEO], None, {}, None),
+        (
+            [8, 1, 8, 7, 9],
+            [_IMAGE],
+            None,
+            {"item_run_cu_offsets": [0, 2]},
+            [(_IMAGE, [(0, 1), (2, 3)])],
+        ),
+        # With the token count of each run from the producer, a run ends after
+        # that count. A framing token directly after it is text. An embedding
+        # slot there, or a run shorter than its count, is not placed.
+        (
+            [8, 7, 9, 1, 8, 9, 9],
+            [_IMAGE],
+            [1],
+            {"item_run_cu_offsets": [0, 2], "run_lengths": [3, 2]},
+            [(_IMAGE, [(0, 3), (4, 2)])],
+        ),
+        (
+            [8, 7, 9, 1, 8, 9, 7],
+            [_IMAGE],
+            None,
+            {"item_run_cu_offsets": [0, 2], "run_lengths": [3, 2]},
+            None,
+        ),
+        (
+            [8, 7, 9, 1, 8],
+            [_IMAGE],
+            [1],
+            {"item_run_cu_offsets": [0, 2], "run_lengths": [3, 2]},
+            None,
+        ),
+        ([1, 7, 7, 8, 7, 9, 2], [_IMAGE], [3], {}, [(_IMAGE, [(1, 5)])]),
+        (
+            [0, 8, 7, 7, 8, 7, 0, 7, 8, 7, 7],
+            [_IMAGE, _IMAGE_1],
+            [3, 3],
+            {},
+            [(_IMAGE, [(1, 5)]), (_IMAGE_1, [(7, 4)])],
+        ),
+        (
+            [8, 6, 9, 0, 8, 6, 9, 8, 7, 9],
+            [_VIDEO, _IMAGE],
+            [2, 1],
+            {},
+            [(_VIDEO, [(0, 3), (4, 3)]), (_IMAGE, [(7, 3)])],
+        ),
+        # Adjacent items meet where one closing touches the next opening. Items
+        # that open in more than one way need a framing declaration.
+        *[
+            ([8, 7, *boundary, 7, 7, 9], [_IMAGE, _IMAGE_1], [1, 2], options, expected)
+            for boundary, options, expected in (
+                ([9, 8], {}, [(_IMAGE, [(0, 3)]), (_IMAGE_1, [(3, 4)])]),
+                ([9, 10], {}, None),
+                (
+                    [9, 10],
+                    {"framing": {"image": ([[8], [10]], [[9]])}},
+                    [(_IMAGE, [(0, 3)]), (_IMAGE_1, [(3, 4)])],
+                ),
+                ([8, 9], {}, None),
+                ([8], {}, None),
+                ([9], {}, None),
+                ([9, 9, 10], {}, None),
+            )
+        ],
+        # An empty declared sequence is a side without a token: the item starts
+        # at its first slot or ends at its last one, and a framing token typed
+        # directly next to it stays text.
+        (
+            [9, 7, 7, 8, 7, 9, 8, 2],
+            [_IMAGE],
+            [3],
+            {"framing": {"image": ([[]], [[9]])}},
+            [(_IMAGE, [(1, 5)])],
+        ),
+        (
+            [7, 9, 8, 7, 7, 9],
+            [_IMAGE, _IMAGE_1],
+            [1, 2],
+            {"framing": {"image": ([[]], [[9]])}},
+            [(_IMAGE, [(0, 2)]), (_IMAGE_1, [(3, 3)])],
+        ),
+        ([6, 6, 9, 2], [_VIDEO], None, {"framing": {"video": ([[]], [[]])}}, [(_VIDEO, [(0, 2)])]),
+        # An item that lost its declared closing, as when the prompt was truncated
+        # inside it, is not placed; the token typed before it does not close it.
+        ([9, 7, 7, 8, 7], [_IMAGE], [3], {"framing": {"image": ([[]], [[9]])}}, None),
+    ],
+)
+def test_item_spans_from_expanded_prompt(ids, refs, counts, options, expected):
+    processor = _KwargsHashFakeProcessor(
+        config=SimpleNamespace(
+            image_token_id=7, video_token_id=options.get("video_token_id", 6), audio_token_id=5
+        ),
+        get_vocab_size=lambda: 12,
+        get_mm_token_ids=lambda: torch.tensor([5, 6, 7]),
+        get_mm_special_token_ids=lambda: torch.tensor([8, 9, 10, 11]),
+        get_mm_framing_token_ids=lambda: options.get("framing", {}),
+    )
+    metadata = MultimodalItemMetadata(refs, output_embedding_lengths=counts)
+    result = processor.find_mm_item_positions(
+        ids,
+        refs,
+        metadata,
+        ordered=options.get("ordered", True),
+        item_run_cu_offsets=options.get("item_run_cu_offsets"),
+        run_lengths=options.get("run_lengths"),
+    )
+    if expected is None:
+        assert result is None
+        return
+    ordered_refs, layout = result
+    offsets = layout.multimodal_item_run_cu_offsets
+    assert offsets is not None
+    assert layout.multimodal_run_positions is not None and layout.multimodal_run_lengths is not None
+    runs = list(zip(layout.multimodal_run_positions, layout.multimodal_run_lengths, strict=True))
+    assert [
+        (ref, runs[a:b]) for ref, a, b in zip(ordered_refs, offsets[:-1], offsets[1:], strict=True)
+    ] == expected
+    assert layout.multimodal_positions == [spans[0][0] for _, spans in expected]
+    assert layout.multimodal_lengths == [
+        sum(length for _, length in spans) for _, spans in expected
+    ]
+    # Tokens 8 and above are framing tokens; the others are embedding slots.
+    slots = [sum(t < 8 for pos, n in spans for t in ids[pos : pos + n]) for _, spans in expected]
+    assert layout.multimodal_embedding_lengths == slots
+    assert counts is None or counts == slots
+    owned_ids = [
+        token for _, spans in expected for pos, length in spans for token in ids[pos : pos + length]
+    ]
+    assert layout.special_token_offsets == [i for i, token in enumerate(owned_ids) if token >= 8]
+
+
+def test_item_spans_reject_non_integer_token_ids():
+    """Spans keep the integer check that the prompt layout made on every token."""
+    processor = _KwargsHashFakeProcessor(
+        config=SimpleNamespace(image_token_id=7),
+        get_vocab_size=lambda: 12,
+        get_mm_token_ids=lambda: torch.tensor([7]),
+    )
+    _, spans = processor.find_mm_item_positions([1, 7, 7, 2], [_IMAGE], None)
+    assert spans.multimodal_run_positions == [1]
+    with pytest.raises(TypeError, match="prompt_token_ids must contain only integers"):
+        processor.find_mm_item_positions([1.0, 7.0, 7.0, 2.0], [_IMAGE], None)
 
 
 def test_attached_embeddings_share_item_metadata_and_prompt_layout():

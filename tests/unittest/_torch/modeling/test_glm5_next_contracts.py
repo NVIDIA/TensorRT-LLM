@@ -30,6 +30,7 @@ from tensorrt_llm._torch.models.modeling_glm5_next import (
     glm5_next_tp_reduces,
 )
 from tensorrt_llm._torch.models.modeling_glm5_next_vision import (
+    Glm5NextInputProcessor,
     Glm5NextVisionModelBase,
     Glm5NextVLM,
 )
@@ -98,6 +99,10 @@ def test_registered_vlm_text_forward():
                 parameter.normal_(0, 0.05)
 
     assert isinstance(model.llm, Glm5NextForCausalLM)
+    # The model fuses exactly the token ids that the input processor declares.
+    processor = object.__new__(Glm5NextInputProcessor)
+    processor._config = config
+    assert model.multimodal_token_ids.tolist() == processor.get_mm_token_ids().tolist()
     assert len(model.llm.model.layers) == 1
     layer = model.llm.model.layers[0].self_attn
     assert isinstance(layer, Glm5NextSparseAttention)
@@ -374,6 +379,33 @@ def test_mixed_processor_kwargs(overrides, image_rescale, video_rescale, sample_
     assert kwargs["videos_kwargs"] is not overrides.get("videos_kwargs")
 
 
+@pytest.mark.cpu_only
+def test_mixed_items_follow_the_prompt_markers():
+    from PIL import Image
+
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+    from tensorrt_llm.inputs.multimodal import get_multimodal_item_metadata
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+    from tensorrt_llm.llmapi import SamplingParams
+
+    processor = Glm5NextInputProcessor("unused", _config(), tokenizer=Mock())
+    processor._processor = Mock(
+        image_token="<|image|>",
+        video_token="<|video|>",
+        return_value={"input_ids": torch.tensor([[1, 2]])},
+    )
+    video = VideoData(frames=[torch.zeros(3, 28, 28)] * 2, metadata={})
+    _, extra = processor.call_with_text_prompt(
+        {
+            "prompt": "<|video|>then<|image|><|video|>",
+            "multi_modal_data": {"image": [Image.new("RGB", (28, 28))], "video": [video, video]},
+        },
+        SamplingParams(),
+    )
+    metadata = get_multimodal_item_metadata(extra["multimodal_data"])
+    assert metadata.item_refs == (("video", 0), ("image", 0), ("video", 1))
+
+
 @pytest.fixture
 def glm_processor():
     native = pytest.importorskip("transformers.models.glm5_next.processing_glm5_next")
@@ -395,11 +427,15 @@ def glm_processor():
     config.image_token_id = tokenizer.convert_tokens_to_ids("<|image|>")
     config.text_config.vocab_size = len(tokenizer)
     processor = Glm5NextInputProcessor("unused", config, tokenizer=tokenizer)
-    processor._processor = native.Glm5NextProcessor(
+    hf_processor = native.Glm5NextProcessor(
         image_processor=Glm5NextImageProcessor(do_resize=False),
         video_processor=Glm5NextVideoProcessor(do_resize=False),
         tokenizer=tokenizer,
     )
+    processor._processor = hf_processor
+    processor.config.image_token_id = hf_processor.image_token_id
+    processor.config.video_token_id = hf_processor.video_token_id
+    processor.config.text_config.vocab_size = len(tokenizer)
     return processor
 
 
@@ -409,6 +445,7 @@ def test_mixed_processor_matches_separate_inputs(glm_processor, tensor_images):
     from PIL import Image
 
     from tensorrt_llm.inputs.multimodal_data import VideoData
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
     from tensorrt_llm.llmapi import SamplingParams
 
     pil_image = Image.new("RGB", (28, 28), (64, 128, 192))
@@ -424,9 +461,12 @@ def test_mixed_processor_matches_separate_inputs(glm_processor, tensor_images):
             )
         ],
     }
-    _, mixed = glm_processor.call_with_text_prompt(
-        {"prompt": "<|image|><|video|>", "multi_modal_data": media}, SamplingParams()
-    )
+    request = {
+        "prompt": "<|video|><|image|>",
+        "multi_modal_data": media,
+        "mm_item_order": [{"modality": m, "index": 0} for m in ("video", "image")],
+    }
+    _, mixed = glm_processor(request, SamplingParams())
     for modality in ("image", "video"):
         _, separate = glm_processor.call_with_text_prompt(
             {"prompt": f"<|{modality}|>", "multi_modal_data": {modality: media[modality]}},
@@ -436,6 +476,11 @@ def test_mixed_processor_matches_separate_inputs(glm_processor, tensor_images):
             torch.testing.assert_close(
                 mixed["multimodal_data"][modality][key], expected, rtol=0, atol=0
             )
+
+    # With matching representations the wrapper can bind both occurrences for reuse.
+    request["multi_modal_data"] = {**media, "image": [media["video"][0].frames[0]]}
+    _, hashed = create_input_processor_with_hash(glm_processor)(request, SamplingParams())
+    assert hashed["multimodal_input"].multimodal_run_lengths == [1, 1]
 
 
 @pytest.mark.cpu_only
@@ -604,6 +649,8 @@ def test_vision_item_costs_follow_local_indices() -> None:
     metadata = processor.get_mm_item_metadata([], data)
     assert metadata is not None
     assert metadata.encoder_token_lengths == (12, 8, 16)
+    # The identity search reads these lengths to place each item.
+    assert metadata.output_embedding_lengths == (3, 2, 4)
 
     data["video"] = {}
     assert processor.get_mm_item_metadata([], data) == record

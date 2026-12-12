@@ -5,6 +5,7 @@ import functools
 import importlib
 import math
 import random
+import re
 from types import SimpleNamespace
 from unittest import mock
 
@@ -13,6 +14,7 @@ import pytest
 import torch
 import transformers
 from PIL import Image
+from utils.llm_data import get_checkpoint
 
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_multimodal_utils import fuse_input_embeds
@@ -28,13 +30,12 @@ from tensorrt_llm._torch.models.modeling_nemotron_h_multimodal import (
     get_video_target_size_and_feature_size,
     video_to_pixel_values,
 )
+from tensorrt_llm.inputs import create_input_processor, create_input_processor_with_hash
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalItemMetadata,
     MultimodalParams,
     MultimodalRuntimeData,
-    _compute_mm_masks,
-    _find_mm_token_start_pos_from_masks,
 )
 from tensorrt_llm.inputs.multimodal_data import AudioData, VideoData
 
@@ -195,6 +196,14 @@ def _make_processor(**overrides):
     return _make_nano_processor(sound_config=None, **overrides)
 
 
+def test_video_pruning_rate_changes_the_cache_fingerprint():
+    proc = _make_processor()
+    proc.video_pruning_rate = 0.0
+    without_evs = proc.get_cache_fingerprint()
+    proc.video_pruning_rate = 0.5
+    assert proc.get_cache_fingerprint() != without_evs
+
+
 def _make_nano_processor(*, sound_config, **overrides):
     """Shared factory for NemotronHMultimodalInputProcessor with mocked heavy deps.
 
@@ -208,9 +217,11 @@ def _make_nano_processor(*, sound_config, **overrides):
 
     tokenizer = mock.Mock()
     tokenizer.encode = mock.Mock(
-        side_effect=lambda text, **kw: torch.tensor(list(range(len(text)))).unsqueeze(0)
-        if kw.get("return_tensors") == "pt"
-        else list(range(len(text)))
+        side_effect=lambda text, **kw: (
+            torch.tensor(list(range(len(text)))).unsqueeze(0)
+            if kw.get("return_tensors") == "pt"
+            else list(range(len(text)))
+        )
     )
 
     config = mock.Mock()
@@ -255,15 +266,7 @@ def _make_nano_processor(*, sound_config, **overrides):
             tokenizer=tokenizer,
         )
 
-    # Default the start/end wrapper ID lists to single-element lists.
-    # Real production tokenizers register <img>/</img> as added special tokens
-    # with single IDs, so this matches reality. Without the override, the
-    # mock tokenizer's `list(range(len(text)))` encoding yields multi-token
-    # IDs (5 for "<img>", 6 for "</img>") which leak into
-    # `get_num_tokens_per_image`'s `+= len(start) + len(end)` accounting and
-    # break tests that pre-date the multi-token wrapper fix. Test classes that
-    # specifically exercise multi-token wrappers can still override these
-    # attributes after construction.
+    # Use distinct image framing IDs, as the production tokenizer does.
     proc._img_start_token_ids = [500]
     proc._img_end_token_ids = [501]
     proc.image_start_token_id = 500
@@ -288,58 +291,20 @@ def _make_nano_processor(*, sound_config, **overrides):
 class TestNemotronHMultimodalInputProcessor:
     """Verify token counts produced by NemotronHMultimodalInputProcessor methods."""
 
-    # NOTE: there are always 2 special tokens added to the count.
     @pytest.mark.parametrize(
-        "img_size, expected_tokens",
-        [
-            # budget = max_num_patches = 256 (default from _make_processor overrides below).
-            # (320, 320): closest_patch = round(320 / 16 + 0.5) = 21 for both -> patches = 441.
-            #   factor = min(sqrt(256 / 441), 1.0) = 0.762...
-            #   target = floor(0.762 * 21) = (16, 16), already even.
-            #   num_emb = 16 * 16 / 4 = 64.
-            pytest.param((320, 320), 66),
-            # (160, 160): closest_patch = round(160 / 16 + 0.5) = 11 -> patches = 121.
-            #   factor = min(sqrt(256 / 121), 1.0) = 1.0
-            #   target = (11, 11) -> round to even -> (10, 10).
-            #   num_emb = 10 * 10 / 4 = 25.
-            pytest.param((160, 160), 27),
-            # (480, 160): closest_patch_w = round(480 / 16+0.5) = 31, h = 11 -> patches = 341.
-            #   factor = min(sqrt(256 / 341), 1.0) = 0.866...
-            #   target_w = floor(0.866 * 31) = 26, target_h = floor(0.866 * 11) = 9.
-            #   26 is even. 9 is odd -> try 10: 26*10 = 260 > 256, so round down: h=8.
-            #   min_patches=4 < 26 * 8 = 208, no upscale needed.
-            #   But budget=max_num_patches=256 feeds process_media where budget is in
-            #   pre-pixel-shuffle patches.
-            #   Re-check: get_num_tokens_per_image uses budget=_max_num_patches=256, which is the
-            #   raw patch budget.
-            #   Actual result: num_emb = 56 + 2 special = 58.
-            pytest.param((480, 160), 58),
-        ],
+        "img_size, expected_features", [((320, 320), 64), ((160, 160), 25), ((480, 160), 56)]
     )
-    def test_get_num_tokens_per_image_dynamic(self, img_size, expected_tokens):
+    def test_expanded_image_with_dynamic_resolution(self, img_size, expected_features):
         proc = _make_processor(max_num_patches=256, min_num_patches=4)
-        img = Image.new("RGB", img_size)
-        assert proc.get_num_tokens_per_image(image=img) == expected_tokens
-
-    @pytest.mark.parametrize(
-        "img_size, expected_tokens",
-        [
-            pytest.param((320, 320), 66),
-            pytest.param((160, 160), 27),
-            pytest.param((480, 160), 58),
-        ],
-    )
-    def test_get_num_tokens_per_image_with_audio_config(self, img_size, expected_tokens):
-        """Audio config must not inflate image token counts.
-
-        Regression test: get_mm_special_token_ids() returns 4 tokens when
-        audio is enabled (img_start, img_end, sound_start, sound_end), but
-        only the 2 image-specific tokens (<img>, </img>) are inserted per
-        image.  The token count must be identical with or without audio.
-        """
-        proc = _make_audio_processor(max_num_patches=256, min_num_patches=4)
-        img = Image.new("RGB", img_size)
-        assert proc.get_num_tokens_per_image(image=img) == expected_tokens
+        image = Image.new("RGB", img_size)
+        data, expanded = proc._process_images_dynamic([image], proc.img_context_token)
+        assert data["num_tokens_per_image"] == [expected_features]
+        assert (
+            expanded
+            == proc.img_start_token
+            + proc.img_context_token * expected_features
+            + proc.img_end_token
+        )
 
     @pytest.mark.parametrize("num_images", [1, 2, 3])
     def test_process_images_dynamic_token_count(self, num_images):
@@ -379,6 +344,27 @@ class TestNemotronHMultimodalInputProcessor:
         data_long, _ = processor._process_images_dynamic([img], long_prompt)
 
         assert data_short["num_tokens_per_image"][0] > data_long["num_tokens_per_image"][0]
+        tokenized, _ = processor._process_images_dynamic(
+            [img], processor.img_context_token, [1] * 900 + [processor.img_context_token_id, 2]
+        )
+        assert tokenized["image_sizes"] == data_long["image_sizes"]
+        # The item key holds the size of the same plan, computed from the request's
+        # inputs before the processor runs. The text is tokenized once for both.
+        tokenizations = processor.tokenizer.encode.call_count
+        (entry,) = processor.get_mm_item_hash_inputs("image", [img], {"prompt": long_prompt})
+        assert entry == {"image_sizes": data_long["image_sizes"][0]}
+        assert processor.tokenizer.encode.call_count == tokenizations
+        (entry,) = processor.get_mm_item_hash_inputs("image", [img], {"prompt": short_prompt})
+        assert entry == {"image_sizes": data_short["image_sizes"][0]}
+        # The processor remembers a digest of that text, its length and its
+        # token count, not the text.
+        digest, length, count = processor._text_length_memo
+        assert (type(digest), len(digest), length, count) == (bytes, 32, 2, 2)
+        token_ids = [1] * 900 + [processor.img_context_token_id, 2]
+        (entry,) = processor.get_mm_item_hash_inputs(
+            "image", [img], {"prompt_token_ids": token_ids}
+        )
+        assert entry == {"image_sizes": tokenized["image_sizes"][0]}
 
     def test_process_images_dynamic_mismatched_placeholders_raises(self):
         """Mismatch between <image> placeholders and image count should raise."""
@@ -818,77 +804,44 @@ class TestBuildTubeletSeparators:
             assert sep.rstrip().endswith(":")
 
 
-class TestGetNumTokensPerVideoTemporal:
-    """Test get_num_tokens_per_video with temporal compression."""
+def _expanded_video_layout(proc, frames, metadata=None, audio=None, run_counts=None):
+    # Ordinary frame separator text must have a distinct token in this mock tokenizer.
+    proc.tokenizer.encode.side_effect = lambda *args, **kwargs: [100]
+    proc._video_placeholder_token_ids = [proc.video_context_token_id]
+    video = VideoData(
+        frames=frames,
+        metadata=metadata or {"fps": 30.0, "frames_indices": list(range(len(frames)))},
+        audio=audio,
+    )
+    ids, _ = proc._expand_video_placeholders_in_token_ids(
+        [proc.video_context_token_id], [], {"video": [video]}
+    )
+    refs, layout = proc.find_mm_item_positions(
+        ids, [("video", 0)], None, item_run_cu_offsets=run_counts
+    )
+    assert refs == (("video", 0),)
+    return layout
 
-    # Use non-square frames to exercise the aspect-ratio-dependent code path
-    # inside _get_video_tokens_per_frame.
-    FRAME_SIZE = (480, 270)  # 16:9 landscape
 
-    def test_temporal_compression_reduces_tokens(self):
-        """With `video_temporal_patch_size=2`, token count should be about half of T=1."""
-        proc_t1 = _make_processor(max_num_patches=256, min_num_patches=4)
-        # Override temporal config for T=1 (default).
-        proc_t1.video_temporal_patch_size = 1
-        proc_t1.video_target_num_patches = 256
-        proc_t1.video_maintain_aspect_ratio = True
-
-        proc_t2 = _make_processor(max_num_patches=256, min_num_patches=4)
-        proc_t2.video_temporal_patch_size = 2
-        proc_t2.video_target_num_patches = 256
-        proc_t2.video_maintain_aspect_ratio = True
-
-        frames = [Image.new("RGB", self.FRAME_SIZE) for _ in range(4)]
-        tokens_t1 = proc_t1.get_num_tokens_per_video(video=frames)
-        tokens_t2 = proc_t2.get_num_tokens_per_video(video=frames)
-
-        # T=2 should have fewer tokens (half the tubelets).
-        assert tokens_t2 < tokens_t1
-        # With 4 frames: T=1 -> 4 tubelets, T=2 -> 2 tubelets.
-        # So tokens_t2 should be roughly half of tokens_t1.
-        assert tokens_t2 == pytest.approx(tokens_t1 / 2, rel=0.1)
-
-    def test_odd_frame_count_rounds_up(self):
-        """5 frames with T=2 -> ceil(5/2)=3 tubelets."""
-        w, h = self.FRAME_SIZE
-        proc = _make_processor(max_num_patches=256, min_num_patches=4)
-        proc.video_temporal_patch_size = 2
-        proc.video_target_num_patches = 256
-        proc.video_maintain_aspect_ratio = True
-
-        frames = [Image.new("RGB", self.FRAME_SIZE) for _ in range(5)]
-        tokens = proc.get_num_tokens_per_video(video=frames)
-
-        # Compute expected: 3 tubelets * (tokens_per_frame + special_tokens).
-        tokens_per_frame = proc._get_video_tokens_per_frame(orig_w=w, orig_h=h)
-        num_special = len(proc.get_mm_special_token_ids())
-        expected = 3 * (tokens_per_frame + num_special)
-        assert tokens == expected
-
-    def test_predicted_vs_actual_token_count(self):
-        w, h = self.FRAME_SIZE
-        proc = _make_processor(max_num_patches=256, min_num_patches=4)
-        proc.video_temporal_patch_size = 2
-        proc.video_target_num_patches = 256
-        proc.video_maintain_aspect_ratio = True
-
-        frames = np.zeros((8, h, w, 3), dtype=np.uint8)
+class TestExpandedVideoTemporal:
+    @pytest.mark.parametrize("temporal_size,num_frames", [(1, 4), (2, 4), (2, 5), (2, 8)])
+    def test_tubelet_spans_follow_processed_frame_counts(self, temporal_size, num_frames):
+        proc = _make_processor(
+            max_num_patches=256,
+            min_num_patches=4,
+            video_temporal_patch_size=temporal_size,
+            video_target_num_patches=256,
+            video_maintain_aspect_ratio=True,
+        )
+        frames = np.zeros((num_frames, 270, 480, 3), dtype=np.uint8)
         frames.setflags(write=False)
-
-        # Predicted count (used for token budget accounting).
-        predicted = proc.get_num_tokens_per_video(video=frames)
-
-        # Actual count from the preprocessing pipeline.
+        layout = _expanded_video_layout(proc, frames)
         preprocessed = proc._process_videos_frames([frames])
-        video_size_lst = preprocessed["video_size"]
-        assert proc._compute_video_shape_descriptor(frames) == video_size_lst[0]
-        actual_tokens_per_frame_lst = proc._compute_token_numbers_per_video(video_size_lst)
-        T = proc.video_temporal_patch_size
-        num_tubelets = math.ceil(len(frames) / T) if T > 1 else len(frames)
-        num_special = len(proc.get_mm_special_token_ids())
-        actual = sum(actual_tokens_per_frame_lst[0]) + num_tubelets * num_special
-
-        assert predicted == actual
+        assert proc._compute_video_shape_descriptor(frames) == preprocessed["video_size"][0]
+        features = proc._compute_token_numbers_per_video(preprocessed["video_size"])[0]
+        assert len(features) == math.ceil(num_frames / temporal_size)
+        assert layout.multimodal_run_lengths == [count + 2 for count in features]
+        assert layout.multimodal_embedding_lengths == [sum(features)]
 
 
 # Arbitrary token IDs used across the merge_evs tests.
@@ -1598,12 +1551,12 @@ class TestAudioTokenCountPrediction:
 
         audio_data = np.random.randn(audio_length).astype(np.float32)
 
-        # Path 1: prediction (get_num_tokens_per_audio — uses math.ceil).
-        predicted = proc.get_num_tokens_per_audio(audio=(audio_data, orig_sr))
+        # Compute the count used for audio embedded inside a video.
+        predicted = proc._get_num_tokens_per_audio(audio=(audio_data, orig_sr))
 
         # Path 2: actual resampling then token count.
         [resampled] = proc._resample_audios([(audio_data, orig_sr)], target_sr)
-        actual = extractor.audio_token_count(len(resampled)) + 2  # +2 for wrapping tokens
+        actual = extractor.audio_token_count(len(resampled))
 
         assert predicted == actual, (
             f"orig_sr={orig_sr}, target_sr={target_sr}, audio_length={audio_length}: "
@@ -2147,94 +2100,44 @@ class TestGetNumTokensPerAudio:
         audio_input = (
             (audio, proc._audio_extractor.sampling_rate) if wrap_with_sample_rate else audio
         )
-        expected = proc._audio_extractor.audio_token_count(16000) + 2
-        assert proc.get_num_tokens_per_audio(audio=audio_input) == expected
+        expected = proc._audio_extractor.audio_token_count(16000)
+        assert proc._get_num_tokens_per_audio(audio=audio_input) == expected
 
     def test_no_audio_config_raises(self):
         # Kept separate: uses `_make_processor` (no sound_config) — fundamentally
         # different setup from the happy-path cases above.
         proc = _make_processor()
         with pytest.raises(ValueError, match="sound_config"):
-            proc.get_num_tokens_per_audio(audio=np.zeros(100))
+            proc._get_num_tokens_per_audio(audio=np.zeros(100))
 
 
-class TestGetNumTokensPerVideoInvariants:
-    """A regression test for the exact invariant that was broken before the
-    `get_num_tokens_per_video` fix: `find_mm_token_lengths` (via
-    `get_num_tokens_per_video`) and `_compute_token_numbers_per_video` must
-    report counts that agree on per-video totals, because
-    `_find_mm_token_start_pos_from_masks` later asserts
-    `len(mm_positions) == sum(num_mm_tokens)`, where `len(mm_positions)` is
-    driven by the expansion (built from `_compute_token_numbers_per_video`)
-    and `sum(num_mm_tokens)` comes from `find_mm_token_lengths` /
-    `get_num_tokens_per_video`.
+class TestExpandedVideoLayout:
+    """Pruned and full-resolution videos retain each tubelet's framing in the prompt."""
 
-    Before the fix, `get_num_tokens_per_video`'s EVS branch routed the
-    frame through `get_num_tokens_per_image`'s dynamic-tiler logic, which
-    returned a multi-block count that the vision encoder never actually
-    produces — so `find_mm_token_lengths` over-reported the total and the
-    fast path's `_find_mm_token_start_pos_from_masks` assertion failed.
-
-    This test parametrizes over the knobs that gate branching in both
-    functions (`video_target_num_patches`, `video_maintain_aspect_ratio`)
-    plus the EVS pruning rate and a couple of frame aspect ratios. If
-    anyone ever re-introduces a divergence between the two computation
-    paths, this test catches it.
-    """
-
-    @pytest.mark.parametrize("video_pruning_rate", [0.0, 0.3, 0.5, 0.7])
-    @pytest.mark.parametrize("video_target_num_patches", [None, 256, 1024])
-    @pytest.mark.parametrize("maintain_aspect_ratio", [False, True])
-    @pytest.mark.parametrize("frame_dims", [(512, 512), (1920, 1080), (640, 360)])
-    def test_get_num_tokens_per_video_agrees_with_compute_token_numbers_per_video(
-        self,
-        video_pruning_rate,
-        video_target_num_patches,
-        maintain_aspect_ratio,
-        frame_dims,
-    ):
+    @pytest.mark.parametrize("video_pruning_rate", [0.0, 0.5])
+    def test_video_spans_match_tubelet_features(self, video_pruning_rate):
         proc = _make_nano_processor(
             sound_config=None,
-            video_target_num_patches=video_target_num_patches,
-            video_maintain_aspect_ratio=maintain_aspect_ratio,
+            video_target_num_patches=256,
+            video_maintain_aspect_ratio=True,
             video_temporal_patch_size=2,
         )
         proc.video_pruning_rate = video_pruning_rate
 
         num_frames = 10  # with T=2 -> 5 tubelets
-        w, h = frame_dims
-        frames = [Image.new("RGB", (w, h)) for _ in range(num_frames)]
-
+        frames = [Image.new("RGB", (640, 360))] * num_frames
         video_size = proc._compute_video_shape_descriptor(frames)
         per_tubelet = proc._compute_token_numbers_per_video([video_size])[0]
-        num_tubelets = len(per_tubelet)
-        # `get_num_tokens_per_video` hardcodes
-        # `num_special_tokens_per_frame = 2` (<img> and </img>) and adds it
-        # per tubelet on top of the retained feature tokens.
-        expected_total = sum(per_tubelet) + num_tubelets * 2
-        actual_total = proc.get_num_tokens_per_video(video=frames)
-        assert actual_total == expected_total, (
-            f"Drift between get_num_tokens_per_video={actual_total} and "
-            f"sum(_compute_token_numbers_per_video) + 2*num_tubelets="
-            f"{expected_total} "
-            f"(pruning={video_pruning_rate}, "
-            f"target_patches={video_target_num_patches}, "
-            f"maintain_aspect_ratio={maintain_aspect_ratio}, "
-            f"frame_dims={frame_dims})"
-        )
+        # With EVS only the first framed part holds embedding slots, so the
+        # processor gives the number of framed parts of the video as run counts.
+        run_counts = [0, len(per_tubelet)] if video_pruning_rate else None
+        layout = _expanded_video_layout(proc, frames, run_counts=run_counts)
+        assert layout.multimodal_run_lengths == [count + 2 for count in per_tubelet]
+        assert layout.multimodal_embedding_lengths == [sum(per_tubelet)]
 
 
 class TestMultiTokenWrappersConsistency:
-    """End-to-end regression for multi-token BPE wrappers (`<img>`, `</img>`).
-
-    `get_num_tokens_per_image` adds `len(_img_start_token_ids) +
-    len(_img_end_token_ids)` so multi-token BPE wrappers are correctly counted.
-    For that count to line up at the assertion in `_find_mm_token_start_pos_from_masks`
-    (`len(mm_positions) == sum(num_mm_tokens)`), `get_mm_special_token_ids`
-    must include **every** ID in those wrapper lists — not just the [0]
-    aliases. Otherwise trailing wrapper tokens are seen as plain text and the
-    counts diverge.
-    """
+    """All BPE tokens in each multimodal framing sequence belong to its item."""
 
     @staticmethod
     def _make_multi_token_wrapper_processor():
@@ -2269,71 +2172,21 @@ class TestMultiTokenWrappersConsistency:
         assert proc.image_start_token_id in special_ids
         assert proc.image_end_token_id in special_ids
 
-    def test_mm_token_start_pos_matches_get_num_tokens_per_image(self):
-        """End-to-end invariant: with multi-token wrappers, the count
-        reported by get_num_tokens_per_image must equal the number of mm
-        positions _find_mm_token_start_pos_from_masks extracts from the expanded prompt.
-        Before the get_mm_special_token_ids fix, only the first BPE token of
-        each wrapper was masked as special and this assertion was off by
-        `(len(start) - 1) + (len(end) - 1)` per image."""
+    def test_image_span_contains_all_wrapper_tokens(self):
         proc = self._make_multi_token_wrapper_processor()
-        img_ctx = proc.img_context_token_id  # 20
-
-        # Build a single-image prompt: [text..., <image>, text...]
-        prompt = [1, 2, img_ctx, 3]
-
-        # Use the real per-image count (includes feature tokens + wrappers).
-        num_per_image = proc.get_num_tokens_per_image(image=Image.new("RGB", (320, 320)))
-        expanded = proc._expand_image_placeholders_in_token_ids(prompt, [num_per_image])
-
-        # Mirror the fast path's mask + start-position computation. The
-        # legacy public `find_mm_token_positions` was split into private
-        # helpers `_compute_mm_masks` + `_find_mm_token_start_pos_from_masks`;
-        # the latter still owns the `mm_positions.numel() == sum(num_mm_tokens)`
-        # assertion that triggers when wrappers BPE-split and only the [0]
-        # alias is in `mm_special_token_ids`.
-        input_ids_tensor = torch.tensor(expanded)
-        mm_mask, _embed_mask, special_mask = _compute_mm_masks(
-            input_ids=input_ids_tensor,
-            vocab_size=None,
-            mm_token_ids=proc.get_mm_token_ids(),
-            mm_special_token_ids=proc.get_mm_special_token_ids(),
-        )
-        start_positions, _ = _find_mm_token_start_pos_from_masks(
-            mm_mask=mm_mask,
-            special_mask=special_mask,
-            num_mm_tokens=[num_per_image],
-        )
-
-        # _find_mm_token_start_pos_from_masks internally asserts
-        #   mm_positions.numel() == sum(num_mm_tokens)
-        # so reaching here without an exception is the regression check. Also
-        # sanity-check the start position lands at the expected offset.
-        assert len(start_positions) == 1
-        # The image expansion starts after the two leading prompt tokens.
-        assert start_positions[0] == 2
+        prompt = [1, 2, proc.img_context_token_id, 3]
+        features = 64
+        length = features + len(proc._img_start_token_ids) + len(proc._img_end_token_ids)
+        expanded = proc._expand_image_placeholders_in_token_ids(prompt, [length])
+        _, layout = proc.find_mm_item_positions(expanded, [("image", 0)], None)
+        assert layout.multimodal_run_positions == [2]
+        assert layout.multimodal_run_lengths == [length]
+        assert layout.multimodal_embedding_lengths == [features]
 
 
 @pytest.mark.skipif(not importlib.util.find_spec("librosa"), reason="librosa not installed")
 class TestFastPathVideoWithExtractedAudio:
-    """Fast-path-only tests for handling audio extracted from video.
-
-    These exercise the tokenized+MM fast path
-    (`_expand_video_placeholders_in_token_ids` and the `video_audio` kwarg of
-    `get_num_tokens_per_video`). The slow text path (`_extract_audio_from_video`
-    -> `_prepare_audio_features` -> `_expand_audio_placeholders`) is covered by
-    `TestAudioInputProcessor`.
-
-    When `--media_io_kwargs '{"video": {"extract_audio": true}}'` is set, the
-    video loader stores the extracted stream as `VideoData.audio`.
-    The fast-path video branch must append `<so_start><so_embedding>*M<so_end>`
-    after the per-video frame tokens so the prompt has placeholder slots for the
-    audio embeddings produced by `_interleave_video_audio_embeddings` at forward
-    time. `get_num_tokens_per_video` must include those tokens in its count so
-    `find_mm_token_lengths` reports a total that matches the actual mm-token
-    count in the tokenized prompt (otherwise `_find_mm_token_start_pos_from_masks` asserts
-    `sum(num_mm_tokens) == len(mm_positions)` and the request fails).
-    """
+    """Video spans include the audio extracted from the same source item."""
 
     @staticmethod
     def _make_video_audio_processor():
@@ -2396,12 +2249,10 @@ class TestFastPathVideoWithExtractedAudio:
         audio = self._audio_data()
         mm_data = {"video": [SimpleNamespace(frames=frames, metadata=metadata, audio=audio)]}
 
-        # Match accounting in get_num_tokens_per_video: per-frame video tokens
-        # (256 + <img>/</img>) plus audio M+2 (start/end).
+        # Each frame contributes 256 features and two framing tokens.
         per_frame = 256 + 2
-        audio_total = proc.get_num_tokens_per_audio(
-            audio=(audio.samples, audio.sample_rate)
-        )  # = M + 2
+        # M audio tokens and the two wrapping tokens.
+        audio_total = proc._get_num_tokens_per_audio(audio=(audio.samples, audio.sample_rate)) + 2
         total_mm = num_frames * per_frame + audio_total
 
         expanded, evs_ids = proc._expand_video_placeholders_in_token_ids(
@@ -2458,64 +2309,138 @@ class TestFastPathVideoWithExtractedAudio:
         assert proc._sound_end_token_id not in expanded
         assert proc._sound_context_token_id not in expanded
 
-    def test_get_num_tokens_per_video_includes_audio_when_video_has_audio(self):
-        """`get_num_tokens_per_video` must add `M + 2` to its return value when
-        the video carries extracted audio. Without this,
-        `find_mm_token_lengths` under-reports total mm-tokens and the fast path's
-        `_find_mm_token_start_pos_from_masks` assertion fires."""
+    @pytest.mark.parametrize("with_audio", [False, True])
+    def test_video_span_includes_extracted_audio(self, with_audio):
         proc = self._make_video_audio_processor()
-        num_frames = 2
-        frames = [Image.new("RGB", (512, 512)) for _ in range(num_frames)]
-        metadata = self._video_metadata(num_frames=num_frames)
-        audio = self._audio_data()
-
-        video_only = proc.get_num_tokens_per_video(video=frames)
-        with_audio = proc.get_num_tokens_per_video(
-            video=frames, video_metadata=metadata, video_audio=audio
+        frames = [Image.new("RGB", (512, 512))] * 2
+        audio = self._audio_data() if with_audio else None
+        layout = _expanded_video_layout(proc, frames, self._video_metadata(), audio)
+        audio_features = (
+            proc._audio_extractor.audio_token_count(len(audio.samples)) if audio is not None else 0
         )
-        audio_alone = proc.get_num_tokens_per_audio(audio=(audio.samples, audio.sample_rate))
+        assert layout.multimodal_embedding_lengths == [512 + audio_features]
+        assert layout.multimodal_lengths == [516 + (audio_features + 2 if with_audio else 0)]
 
-        assert with_audio == video_only + audio_alone
-        # Without structured audio, the count must
-        # match the video-only path exactly (no implicit audio accounting).
-        assert proc.get_num_tokens_per_video(video=frames, video_metadata=None) == video_only
-        assert (
-            proc.get_num_tokens_per_video(video=frames, video_metadata={"fps": 30.0}) == video_only
-        )
-
-    def test_expansion_length_matches_get_num_tokens_per_video(self):
-        """End-to-end invariant: the number of mm-tokens the fast-path expansion
-        emits for a single video must equal what `get_num_tokens_per_video` /
-        `find_mm_token_lengths` reports for that video — both with and without
-        extracted audio. If these drift, `_find_mm_token_start_pos_from_masks`'s
-        `sum(num_mm_tokens) == len(mm_positions)` assertion fails."""
-        proc = self._make_video_audio_processor()
-        vid_ctx = proc.video_context_token_id
-        num_frames = 2
-        frames = [Image.new("RGB", (512, 512)) for _ in range(num_frames)]
-        metadata = self._video_metadata(num_frames=num_frames)
-        audio = self._audio_data()
-        mm_data = {"video": [SimpleNamespace(frames=frames, metadata=metadata, audio=audio)]}
-
-        declared = proc.get_num_tokens_per_video(
-            video=frames, video_metadata=metadata, video_audio=audio
-        )
-        prompt = [1, vid_ctx, 2]
-        expanded, _ = proc._expand_video_placeholders_in_token_ids(prompt, [declared], mm_data)
-
-        # Count mm-token IDs present in the expansion (mirrors
-        # _find_mm_token_start_pos_from_masks's mask, which catches both context tokens and
-        # special wrappers via mm_token_ids / mm_special_token_ids).
-        mm_token_ids = {
-            proc.img_context_token_id,
-            proc._sound_context_token_id,
-            500,  # <img> from _make_fast_path_audio_processor
-            501,  # </img>
-            proc._sound_start_token_id,
-            proc._sound_end_token_id,
+    @pytest.mark.parametrize("audio_index", [0, 1])
+    def test_evs_video_runs_with_one_audio_stream(self, audio_index):
+        proc = _make_fast_path_audio_processor(video_target_num_patches=4)
+        proc.video_pruning_rate = 0.5
+        tokens = {
+            proc.img_context_token: proc.img_context_token_id,
+            proc.img_start_token: proc.image_start_token_id,
+            proc.img_end_token: proc.image_end_token_id,
+            proc._sound_context_token: proc._sound_context_token_id,
+            proc._sound_start: proc._sound_start_token_id,
+            proc._sound_end: proc._sound_end_token_id,
         }
-        actual_mm = sum(1 for t in expanded if t in mm_token_ids)
-        assert actual_mm == declared
+
+        def encode(text, **kwargs):
+            ids = [tokens.get(part, 100) for part in re.findall(r"<[^>]+>|[^<]+", text)]
+            return torch.tensor([ids]) if kwargs.get("return_tensors") == "pt" else ids
+
+        proc.tokenizer.encode.side_effect = encode
+        frames = [Image.new("RGB", (64, 64))] * 2
+        audio = self._audio_data()
+        videos = [
+            VideoData(frames, self._video_metadata(), audio=audio if i == audio_index else None)
+            for i in range(2)
+        ]
+        refs = (("video", 0), ("video", 1))
+        ids, extra = proc.call_with_token_ids(
+            {"prompt_token_ids": [21, 55, 21], "multi_modal_data": {"video": videos}}, None
+        )
+        metadata = proc.get_mm_item_metadata(ids, extra["multimodal_data"])
+        _, layout = proc.find_mm_item_positions(
+            ids, refs, metadata, item_run_cu_offsets=extra.get("multimodal_item_run_cu_offsets")
+        )
+        assert layout.multimodal_item_run_cu_offsets == [0, 2, 4]
+        lengths = layout.multimodal_embedding_lengths
+        audio_features = proc._audio_extractor.audio_token_count(len(audio.samples))
+        assert lengths[audio_index] - lengths[1 - audio_index] == audio_features
+
+    def test_one_evs_video_is_placed_by_its_run_count(self):
+        proc = _make_fast_path_audio_processor(video_target_num_patches=4)
+        proc.video_pruning_rate = 0.5
+        tokens = {proc.img_context_token: 20, proc.img_start_token: 500, proc.img_end_token: 501}
+
+        def encode(text, **kwargs):
+            ids = [tokens.get(part, 100) for part in re.findall(r"<[^>]+>|[^<]+", text)]
+            return torch.tensor([ids]) if kwargs.get("return_tensors") == "pt" else ids
+
+        proc.tokenizer.encode.side_effect = encode
+        video = VideoData([Image.new("RGB", (64, 64))] * 2, self._video_metadata())
+        ids, extra = proc.call_with_token_ids(
+            {"prompt_token_ids": [21], "multi_modal_data": {"video": [video]}}, None
+        )
+        refs = (("video", 0),)
+        metadata = proc.get_mm_item_metadata(ids, extra["multimodal_data"])
+        counts = extra.get("multimodal_item_run_cu_offsets")
+        _, layout = proc.find_mm_item_positions(ids, refs, metadata, item_run_cu_offsets=counts)
+        assert layout.multimodal_item_run_cu_offsets == [0, 2]
+        # A framing token typed apart from the two frames is not a run of the video.
+        typed = [500, 100, *ids]
+        assert (
+            proc.find_mm_item_positions(typed, refs, metadata, item_run_cu_offsets=counts) is None
+        )
+        # The text path writes one framed part per sampling index, also for two frames.
+        video = VideoData(video.frames, self._video_metadata(1))
+        ids, extra = proc.call_with_text_prompt(
+            {"prompt": "<video>", "multi_modal_data": {"video": [video]}}, None
+        )
+        counts = extra["multimodal_item_run_cu_offsets"]
+        assert counts == [0, 1]
+        metadata = proc.get_mm_item_metadata(ids, extra["multimodal_data"])
+        assert proc.find_mm_item_positions(ids, refs, metadata, item_run_cu_offsets=counts)
+
+    @pytest.mark.parametrize("with_audio", [False, True])
+    def test_evs_video_ends_at_the_closing_token_the_processor_wrote(self, with_audio):
+        proc = _make_fast_path_audio_processor(video_target_num_patches=4)
+        proc.video_pruning_rate = 0.5
+        tokens = {
+            proc.img_context_token: 20,
+            proc.img_start_token: 500,
+            proc.img_end_token: 501,
+            proc._sound_context_token: 30,
+            proc._sound_start: 200,
+            proc._sound_end: 201,
+        }
+
+        def encode(text, **kwargs):
+            ids = [tokens.get(part, 100) for part in re.findall(r"<[^>]+>|[^<]+", text)]
+            return torch.tensor([ids]) if kwargs.get("return_tensors") == "pt" else ids
+
+        proc.tokenizer.encode.side_effect = encode
+        audio = self._audio_data() if with_audio else None
+        video = VideoData([Image.new("RGB", (64, 64))] * 2, self._video_metadata(), audio=audio)
+        media = {"multi_modal_data": {"video": [video]}}
+        process = create_input_processor_with_hash(proc)
+        ids, extra = process({"prompt_token_ids": [21], **media}, None)
+        ordinary = extra["multimodal_input"]
+        # The ordinary layout: two framed parts, the sound in the last one.
+        assert ordinary.multimodal_item_run_cu_offsets == [0, 2]
+        last = ordinary.multimodal_run_positions[-1] + ordinary.multimodal_run_lengths[-1]
+        assert last == len(ids) and ids[-1] == (201 if with_audio else 501)
+        # A framing token typed directly after the video is text: the item
+        # still ends at the closing token that the processor wrote.
+        for typed in ([501], [500], [201, 501]):
+            typed_ids, typed_extra = process({"prompt_token_ids": [21, *typed], **media}, None)
+            assert typed_ids == [*ids, *typed]
+            assert typed_extra["multimodal_input"] == ordinary
+        # An embedding slot after the reported end is not text.
+        with pytest.raises(ValueError, match="cannot place"):
+            process({"prompt_token_ids": [21, 20], **media}, None)
+        # The text path reports the same end for its one framed part.
+        video = VideoData(video.frames, self._video_metadata(1), audio=audio)
+        media = {"multi_modal_data": {"video": [video]}}
+        ids, extra = process({"prompt": "<video>", **media}, None)
+        typed_ids, typed_extra = process({"prompt": "<video></img>", **media}, None)
+        assert typed_ids == [*ids, 501]
+        assert typed_extra["multimodal_input"] == extra["multimodal_input"]
+        assert extra["multimodal_input"].multimodal_item_run_cu_offsets == [0, 1]
+        # A video without a frame label wrote no part: it is not placed.
+        video = VideoData(video.frames, {**video.metadata, "frames_indices": []}, audio=audio)
+        with pytest.raises(ValueError, match="cannot place"):
+            process({"prompt": "<video>", "multi_modal_data": {"video": [video]}}, None)
 
 
 class TestNemotronEpdEvs:
@@ -2528,9 +2453,6 @@ class TestNemotronEpdEvs:
         processor.video_pruning_rate = 0.5
         processor._video_placeholder_token_ids = [600]
         processor._add_video_prefix = False
-        processor.get_num_tokens_per_video = mock.Mock(
-            side_effect=[sum(item) + 2 * len(item) for item in counts]
-        )
         processor._compute_token_numbers_per_video = mock.Mock(
             side_effect=[[[sum(item), *([0] * (len(item) - 1))]] for item in counts]
         )
@@ -2542,7 +2464,13 @@ class TestNemotronEpdEvs:
 
     @pytest.mark.parametrize(
         "counts,single_video",
-        [([[2, 1]], True), ([[3, 0]], False), ([[2, 1, 1], [1, 2]], False)],
+        [
+            ([[2, 1]], True),
+            ([[3, 0]], False),
+            ([[2, 1, 1], [1, 2]], False),
+            ([[3, 0], [1, 2]], False),
+            ([[2, 1], [0, 3]], False),
+        ],
     )
     @pytest.mark.parametrize("tokenized", [False, True])
     def test_handoff_rebuilds_pruned_video_layout(
@@ -2575,16 +2503,58 @@ class TestNemotronEpdEvs:
                 expected.extend([100, 500, *([20] * count), 501])
         expected.append(102)
         assert prompt_token_ids == expected
+        assert params.item_metadata is not None
         assert params.item_metadata.output_embedding_lengths == tuple(map(sum, counts))
+        assert params.multimodal_input is not None
         assert params.multimodal_input.multimodal_lengths == [
             sum(item) + 2 * len(item) for item in counts
         ]
         assert params.multimodal_input.multimodal_item_run_cu_offsets == [
             sum(len(item) for item in counts[:i]) for i in range(len(counts) + 1)
         ]
+        assert params.multimodal_input.multimodal_run_positions == [
+            i for i, token in enumerate(expected) if token == 500
+        ]
         assert params.multimodal_input.multimodal_run_lengths == [
             count + 2 for item in counts for count in item
         ]
+
+    def test_handoff_takes_a_served_video(self, tmp_path) -> None:
+        import cv2
+
+        from tensorrt_llm.serve.chat_utils import _make_media_io
+
+        path = tmp_path / "clip.mp4"
+        writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 30, (32, 32))
+        assert writer.isOpened(), "OpenCV cannot open the mp4v video writer"
+        for i in range(3):
+            writer.write(np.full((32, 32, 3), 40 * i, dtype=np.uint8))
+        writer.release()
+        # The E->P prefill worker gets the video as the trtllm-serve loader returns it.
+        video = _make_media_io("video", None, None).load_bytes(path.read_bytes())
+        processor = self._processor([[2, 1]])
+        _, params = processor.build_disagg_prefill_multimodal_inputs(
+            {"prompt_token_ids": [101, 600, 102], "multi_modal_data": {"video": [video]}},
+            [{"tensor_size": [3, 2], "metadata": {"retained_token_counts": [2, 1]}}],
+            mm_hashes=[[0] * 8],
+        )
+        assert params.multimodal_input.multimodal_run_lengths == [4, 3]
+
+    def test_handoff_ends_the_video_at_its_closing_token(self) -> None:
+        layouts = []
+        # The second prompt types a closing token directly after the video.
+        for tokens in ([101, 600, 102], [101, 600, 501, 102]):
+            _, params = self._processor([[2, 1]]).build_disagg_prefill_multimodal_inputs(
+                {
+                    "prompt_token_ids": tokens,
+                    "multi_modal_data": {"video": [[Image.new("RGB", (32, 32))] * 3]},
+                },
+                [{"tensor_size": [3, 2], "metadata": {"retained_token_counts": [2, 1]}}],
+                mm_hashes=[[0] * 8],
+            )
+            layouts.append(params.multimodal_input)
+        assert layouts[0] == layouts[1]
+        assert layouts[1].multimodal_run_lengths == [4, 3]
 
     @pytest.mark.parametrize("item_counts", [None, [3], [-1, 4], [2, 2], [True, 2], [1.0, 2]])
     def test_handoff_rejects_invalid_retained_counts(
@@ -2709,3 +2679,145 @@ def test_nemotron_nano_slices_attachments_unless_evs_meets_raw_videos(
     model.vision_encoder = torch.nn.Identity() if has_vision_encoder else None
 
     assert model.slices_attached_embeddings is slices
+
+
+@pytest.mark.parametrize(
+    "ids,refs,lengths,starts",
+    [
+        # <image><so_embedding>
+        ([19, 18, 18, 18, 20, 28, 27, 27, 29], [("image", 0), ("audio", 0)], [3, 2], [0, 5]),
+        # <image><image><so_embedding>
+        (
+            [19, 18, 20, 19, 18, 18, 20, 28, 27, 29],
+            [("image", 0), ("image", 1), ("audio", 0)],
+            [1, 2, 1],
+            [0, 3, 7],
+        ),
+        # A video that ends with its audio stream, then an image.
+        ([19, 18, 20, 28, 27, 29, 19, 18, 18, 20], [("video", 0), ("image", 0)], [2, 2], [0, 6]),
+        # <so_embedding><image>
+        ([28, 27, 29, 19, 18, 20], [("audio", 0), ("image", 0)], [1, 1], [0, 3]),
+        # <video><image> on a checkpoint without sound tokens.
+        ([19, 18, 20, 19, 18, 18, 20], [("video", 0), ("image", 0)], [1, 2], [0, 3]),
+    ],
+)
+def test_touching_items_are_cut_by_the_declared_framing(ids, refs, lengths, starts):
+    processor = object.__new__(NemotronHMultimodalInputProcessor)
+    processor._config = SimpleNamespace(llm_config=SimpleNamespace(vocab_size=1000))
+    processor.img_context_token_id = 18
+    processor._img_start_token_ids, processor._img_end_token_ids = [19], [20]
+    sound = (27, 28, 29) if 27 in ids else (None, None, None)
+    processor._sound_context_token_id = sound[0]
+    processor._sound_start_token_id, processor._sound_end_token_id = sound[1:]
+    processor.video_pruning_rate = 0.0
+    metadata = MultimodalItemMetadata(refs, output_embedding_lengths=lengths)
+
+    placed = processor.find_mm_item_positions(ids, refs, metadata)
+    assert placed is not None
+    assert placed[1].multimodal_positions == starts
+    assert placed[1].multimodal_lengths == [b - a for a, b in zip(starts, [*starts[1:], len(ids)])]
+    # A closing token typed between the two items belongs to neither and stays text.
+    cut = starts[1]
+    typed = processor.find_mm_item_positions([*ids[:cut], 20, *ids[cut:]], refs, metadata)
+    assert typed[1].multimodal_positions == [starts[0], *(start + 1 for start in starts[1:])]
+    assert typed[1].multimodal_lengths == placed[1].multimodal_lengths
+
+
+@pytest.mark.parametrize(
+    "ids,refs,lengths,runs",
+    [
+        # <img> typed directly before and after one image, </img> apart from it.
+        ([19, 19, 18, 18, 20, 19, 5, 20], [("image", 0)], [2], [[(1, 4)]]),
+        # </img> typed before two touching images, <img> apart between two images.
+        (
+            [20, 19, 18, 20, 19, 18, 18, 20],
+            [("image", 0), ("image", 1)],
+            [1, 2],
+            [[(1, 3)], [(4, 4)]],
+        ),
+        (
+            [19, 18, 20, 5, 19, 5, 19, 18, 20],
+            [("image", 0), ("image", 1)],
+            [1, 1],
+            [[(0, 3)], [(6, 3)]],
+        ),
+        # <img> typed before and <so_end> after touching items of two modalities.
+        (
+            [19, 19, 18, 20, 28, 27, 29, 29],
+            [("image", 0), ("audio", 0)],
+            [1, 1],
+            [[(1, 3)], [(4, 3)]],
+        ),
+        # <img> typed before the frame label (5) of a video that touches an image.
+        (
+            [19, 5, 19, 18, 18, 20, 19, 18, 20],
+            [("video", 0), ("image", 0)],
+            [2, 1],
+            [[(2, 4)], [(6, 3)]],
+        ),
+        # </img> typed after a video of two frames.
+        ([5, 19, 18, 20, 5, 19, 18, 20, 20], [("video", 0)], [2], [[(1, 3), (5, 3)]]),
+    ],
+)
+def test_typed_framing_token_stays_out_of_the_item(ids, refs, lengths, runs):
+    processor = object.__new__(NemotronHMultimodalInputProcessor)
+    processor._config = SimpleNamespace(llm_config=SimpleNamespace(vocab_size=1000))
+    processor.img_context_token_id = 18
+    processor._img_start_token_ids, processor._img_end_token_ids = [19], [20]
+    processor._sound_context_token_id = 27
+    processor._sound_start_token_id, processor._sound_end_token_id = 28, 29
+    processor.video_pruning_rate = 0.0
+    metadata = MultimodalItemMetadata(refs, output_embedding_lengths=lengths)
+
+    spans = processor.find_mm_item_positions(ids, refs, metadata)[1]
+    flat = list(zip(spans.multimodal_run_positions, spans.multimodal_run_lengths))
+    bounds = spans.multimodal_item_run_cu_offsets
+    # Each item owns its own (start, length) runs; a typed token is in none of them.
+    assert [flat[a:b] for a, b in zip(bounds, bounds[1:])] == runs
+    # The offsets of the framing tokens count within the item runs.
+    owned = [p for start, size in flat for p in range(start, start + size)]
+    assert spans.special_token_offsets == [n for n, p in enumerate(owned) if ids[p] not in (18, 27)]
+
+
+def test_tokenized_image_and_video_preserve_prompt_order():
+    model_path = get_checkpoint("NVIDIA-Nemotron-Nano-12B-v2-VL-BF16")
+    tokenizer = transformers.AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+    assert tokenizer is not None
+    processor = create_input_processor(model_path, tokenizer=tokenizer)
+    process = create_input_processor_with_hash(processor)
+    prompt = "First <video> then <image>."
+    frame = Image.new("RGB", (64, 64))
+    inputs = {
+        "multi_modal_data": {
+            "image": [frame],
+            "video": [VideoData([frame], {"fps": 1.0, "frames_indices": [0]})],
+        },
+    }
+    order = [{"modality": "video", "index": 0}, {"modality": "image", "index": 0}]
+    ids, extra = process({"prompt": prompt, "mm_item_order": order, **inputs}, None)
+    tokens = tokenizer.encode(prompt, add_special_tokens=False)
+    expanded, token_extra = process({"prompt_token_ids": tokens, **inputs}, None)
+    assert expanded == ids
+    identity = token_extra["multimodal_input"]
+    assert identity == extra["multimodal_input"]
+    assert len(identity.multimodal_hashes) == 2
+    assert identity.multimodal_hashes[0] != identity.multimodal_hashes[1]
+    # The digests follow the prompt, not the order of the media mapping.
+    media = dict(reversed(inputs["multi_modal_data"].items()))
+    reordered = process({"prompt_token_ids": tokens, "multi_modal_data": media}, None)[1]
+    assert reordered["multimodal_input"] == identity
+    # The markers give the order. An image-first item order, as a chat with a
+    # video turn before an image turn produces, is rejected, and a request
+    # without one is placed by its markers.
+    for request in ({"prompt_token_ids": tokens}, {"prompt": prompt}):
+        with pytest.raises(ValueError, match="prompt item order"):
+            process({**request, "mm_item_order": order[::-1], **inputs}, None)
+    _, plain = process({"prompt": prompt, **inputs}, None)
+    assert plain["multimodal_input"] == identity
+    metadata = plain["multimodal_data"][MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
+    assert metadata.item_refs == (("video", 0), ("image", 0))
+    # EVS cannot prune a mixed request, so it is rejected before encoding.
+    processor.video_pruning_rate = 0.5
+    for request in ({"prompt": prompt, "mm_item_order": order}, {"prompt_token_ids": tokens}):
+        with pytest.raises(ValueError, match="EVS video pruning"):
+            process({**request, **inputs}, None)

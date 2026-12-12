@@ -62,8 +62,8 @@ the implementation steps below.
 [3] Worker fan-out  (TP / PP / CP)
     Each worker rebuilds local tensor views via to_tensor("multimodal_data").
     multimodal_input (hashes / positions / lengths) is forwarded to the C++
-    executor to drive KV-cache hash matching, then cleared from the request's
-    Params. Persistent encoder caching reconstructs it lazily when needed.
+    executor to drive KV-cache hash matching. The request's Params keep it
+    until the request ends, and the encoder cache keys items by its digests.
     Live encoder_state cache references and CUDA events stay in the executor.
 
 [4] Per-iteration staging  (model engine)
@@ -511,10 +511,10 @@ Send a chat completion with a real image; confirm coherent output. (TODO: 2ez4bz
 
 **Chunked-prefill cache verification (mandatory).** Re-run with a deliberately small `--max_num_tokens` to force the prefill of one image to span multiple chunks, then grep the server log for these two lines:
 
-- `Multimodal hashing failed:` → the input processor's hash path fell back; KV-cache reuse across requests with the same image is broken (Contract 3 hash invariant).
+- `This multimodal request runs without shared KV block reuse:` indicates the request lacks a usable media identity. The reason follows the warning, which is emitted once per process.
 - `Multimodal runtime data missing or incomplete, will not cache embeddings.` → the encoder-output cache is being skipped, so the encoder is being re-run on every chunked-prefill iteration of the same request (Phase 2 Required: encoder output length must match MM placeholder count).
 
-A clean serving log shows neither line. If either appears, fix it before declaring the model done — these are silent perf cliffs, not crashes.
+For a model that supports shared image KV reuse, send the same image and prompt twice with reuse enabled. Place the image first and include a complete KV block after it. Verify that `usage.prompt_tokens_details.cached_tokens` on the second response reaches past the image.
 
 For EPD: run `MultimodalEncoder` and `LLM` as separate process groups; verify embeddings cross via `disaggregated_params.multimodal_embedding_handles`.
 
@@ -566,5 +566,5 @@ Follow `CONTRIBUTING.md`. Title `[JIRA/NVBUG/None][type] description`, `git comm
 - [ ] Prequantized assertions use the correct `QuantAlgo` variant for the checkpoint (flat FP8 vs `FP8_BLOCK_SCALES`; FP4 vs `NVFP4`).
 - [ ] Rows added to **Supported Models** + **Multimodal Feature Support Matrix**.
 - [ ] `examples/llm-api/quickstart_multimodal.py` round-trip passes for every modality the model supports (`--modality image|video|audio|...`); then `trtllm-serve` round-trip verified with a real image prompt; EPD round-trip verified if applicable.
-- [ ] Chunked-prefill verification: ran `trtllm-serve` with low `--max_num_tokens` and confirmed the log contains neither `Multimodal hashing failed:` nor `Multimodal runtime data missing or incomplete, will not cache embeddings.`
+- [ ] Ran the chunked-prefill cache verification above and checked the repeated request's cached-token count when the model supports image KV reuse.
 - [ ] `/bot run` triggered and multimodal stages pass.

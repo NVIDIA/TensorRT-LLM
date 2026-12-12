@@ -15,6 +15,7 @@ from typing import (TYPE_CHECKING, Any, Callable, Dict, List, Literal,
                     NamedTuple, Optional, Union)
 from weakref import WeakMethod
 
+import numpy as np
 import torch
 
 from tensorrt_llm.llmapi import tracing
@@ -720,14 +721,11 @@ class GenerationResultBase:
 
             self._outputs[
                 0].request_perf_metrics = response.request_perf_metrics
-            if not self._outputs[0].disaggregated_params:
-                disaggregated_params = response.disaggregated_params
-
-                # Generation only response has no disaggregated_params attached
-                if not disaggregated_params:
-                    disaggregated_params = self.disaggregated_params
-
-                self._outputs[0].disaggregated_params = disaggregated_params
+            returned_params = response.disaggregated_params or self._outputs[
+                0].disaggregated_params
+            if returned_params is not None:
+                self._disaggregated_params = returned_params
+            self._outputs[0].disaggregated_params = self.disaggregated_params
 
             if response.metrics:
                 self.metrics_dict.update(response.metrics)
@@ -810,14 +808,17 @@ class GenerationResultBase:
                     ctx_usage=ctx_usage,
                 )
             if context_phase_params is not None:
-                existing_disagg_params = self.disaggregated_params
+                existing_disagg_params = self.disaggregated_params or DisaggregatedParams(
+                )
+                unkeyed = getattr(response_result, "unkeyed_request", False)
+                hashes = None if unkeyed else existing_disagg_params.multimodal_hashes
                 remote_tail_start = getattr(response_result,
                                             "remote_tail_start", None)
                 # Use `replace` to preserve things like `mrope_position_ids_handle` and
                 # `mrope_position_deltas_handle`. However, explicitly set
                 # `multimodal_embedding_handles=None` since they should no longer be needed.
                 self._disaggregated_params = dataclasses.replace(
-                    existing_disagg_params or DisaggregatedParams(),
+                    existing_disagg_params,
                     request_type="context_only",
                     first_gen_tokens=[] if remote_tail_start is not None else
                     context_phase_params.first_gen_tokens,
@@ -829,12 +830,29 @@ class GenerationResultBase:
                     ctx_info_endpoint=context_phase_params.disagg_info_endpoint,
                     remote_tail_start=remote_tail_start,
                     multimodal_embedding_handles=None,
-                    multimodal_input_layout=None,
+                    # Empty spans distinguish unkeyed media from a text-only handoff.
+                    multimodal_positions=[]
+                    if unkeyed else existing_disagg_params.multimodal_positions,
+                    multimodal_lengths=[]
+                    if unkeyed else existing_disagg_params.multimodal_lengths,
+                    multimodal_hashes=hashes,
+                    multimodal_input_layout=(
+                        existing_disagg_params.multimodal_input_layout
+                        if hashes else None),
                     prompt_embeds=getattr(
                         getattr(self, "_generation_request", None),
                         "prompt_embeds", None)
                     or getattr(existing_disagg_params, "prompt_embeds", None),
                 )
+
+            if (mm_embedding_handles :=
+                    getattr(response_result, "mm_embedding_handles",
+                            None)) is not None:
+                self._disaggregated_params = dataclasses.replace(
+                    self._disaggregated_params
+                    or DisaggregatedParams(multimodal_hashes=getattr(
+                        self, "_multimodal_hashes", None)),
+                    multimodal_embedding_handles=mm_embedding_handles)
 
             finish_reasons = response_result.finish_reasons
             # output_token_ids = (beams, tokens). Read the attribute once: on
@@ -899,17 +917,6 @@ class GenerationResultBase:
                     context_logits :=
                     response_result.context_logits) is not None:
                 self._context_logits = context_logits
-
-            if (mm_embedding_handles :=
-                    getattr(response_result, "mm_embedding_handles",
-                            None)) is not None:
-                if self._disaggregated_params is not None:
-                    self._disaggregated_params.multimodal_embedding_handles = mm_embedding_handles
-                    self._disaggregated_params.multimodal_hashes = self._multimodal_hashes
-                else:
-                    self._disaggregated_params = DisaggregatedParams(
-                        multimodal_embedding_handles=mm_embedding_handles,
-                        multimodal_hashes=self._multimodal_hashes)
 
             # Handle mrope handles for both:
             # 1. Regular mm_embedding case (disaggregated_params was just created/updated above)
@@ -1439,20 +1446,51 @@ class GenerationResult(GenerationResultBase):
         self._executor: Optional[weakref.ReferenceType[
             "GenerationExecutor"]] = weakref.ref(executor) if executor else None
 
-        mm_input = getattr(
-            getattr(generation_request, "multimodal_params", None),
-            "multimodal_input", None)
-        self._multimodal_hashes = getattr(mm_input, "multimodal_hashes", None)
-        mm_positions = getattr(mm_input, "multimodal_positions", None)
-        mm_lengths = getattr(mm_input, "multimodal_lengths", None)
-        if (self._disaggregated_params is not None
-                and self._disaggregated_params.request_type == "context_only"
-                and mm_positions is not None):
-            # Seed before postprocessing workers receive the request metadata.
+        params = getattr(generation_request, "multimodal_params", None)
+        mm_input = params.multimodal_input if params is not None else None
+        self._multimodal_hashes = [
+            list(digest) for digest in mm_input.multimodal_hashes
+        ] if mm_input else None
+        if mm_input is not None and disaggregated_params is not None:
+            layout = disaggregated_params.multimodal_input_layout
+            if disaggregated_params.request_type == "context_only":
+                # Decode must use the token layout bound by this context worker.
+                from ...inputs.multimodal import MultimodalInputLayout
+
+                lengths = list(mm_input.multimodal_lengths)
+                assert params is not None and params.multimodal_data is not None
+                specials = params.multimodal_data.get("special_token_offsets")
+                metadata = params.item_metadata
+                embedding_lengths = (metadata.output_embedding_lengths
+                                     if metadata is not None else None)
+                if embedding_lengths is not None:
+                    embedding_lengths = list(embedding_lengths)
+                elif specials is not None and len(specials):
+                    # The offsets mark a set of positions; count them in order.
+                    ends = np.cumsum(lengths)
+                    embedding_lengths = np.diff(
+                        ends - np.searchsorted(np.unique(specials), ends),
+                        prepend=0).tolist()
+                else:
+                    embedding_lengths = lengths
+                layout = MultimodalInputLayout(
+                    prompt_token_ids=list(generation_request.prompt_token_ids),
+                    multimodal_lengths=lengths,
+                    multimodal_positions=list(mm_input.multimodal_positions),
+                    multimodal_embedding_lengths=embedding_lengths,
+                    special_token_offsets=list(specials)
+                    if specials is not None else None,
+                    **{
+                        name: list(values)
+                        for name, values in mm_input.run_metadata().items()
+                    },
+                )
             self._disaggregated_params = dataclasses.replace(
-                self._disaggregated_params,
-                multimodal_positions=list(mm_positions),
-                multimodal_lengths=list(mm_lengths),
+                disaggregated_params,
+                multimodal_hashes=self._multimodal_hashes,
+                multimodal_positions=list(mm_input.multimodal_positions),
+                multimodal_lengths=list(mm_input.multimodal_lengths),
+                multimodal_input_layout=layout,
             )
 
     @property

@@ -28,6 +28,25 @@ example_videos = [
 ]
 
 
+def _assert_handoff_layout(encoder, disagg_params, modality, num_tokens):
+    """The encoder handoff covers each media token of the prompt once."""
+    layout = disagg_params.multimodal_input_layout
+    assert layout.multimodal_embedding_lengths == [num_tokens]
+    marker = getattr(encoder.input_processor.config, f"{modality}_token_id")
+    positions = [
+        i for i, token in enumerate(layout.prompt_token_ids) if token == marker
+    ]
+    covered = [
+        i for start, length in zip(layout.multimodal_run_positions,
+                                   layout.multimodal_run_lengths)
+        for i in range(start, start + length)
+    ]
+    assert covered == positions
+    assert len(covered) == num_tokens
+    (digest, ) = disagg_params.multimodal_hashes
+    assert len(digest) == 8
+
+
 @pytest.fixture(scope="function")
 def multimodal_model_configs():
     """Get multimodal model configurations for testing."""
@@ -44,11 +63,12 @@ def multimodal_model_configs():
 @pytest.mark.parametrize("model_key", [
     "qwen3-vl",
 ])
-def test_get_num_tokens_per_image(model_key, multimodal_model_configs):
-    """Test that get_num_tokens_per_image predicts the correct number of tokens.
+def test_item_metadata_matches_image_encoder_output(model_key,
+                                                    multimodal_model_configs):
+    """Test that the item metadata predicts the correct number of image tokens.
 
-    This test verifies that the get_num_tokens_per_image method correctly predicts
-    the number of image tokens by comparing against actual encoder output shapes.
+    This test verifies that get_mm_item_metadata correctly predicts the number
+    of image tokens by comparing against actual encoder output shapes.
     Tests all example images in a single test run.
     """
     # Get model configuration
@@ -121,10 +141,11 @@ def test_get_num_tokens_per_image(model_key, multimodal_model_configs):
             # The first dimension should be the number of image tokens
             actual_num_tokens = actual_embedding.shape[0]
 
-            # Get predicted number of tokens using get_num_tokens_per_image
+            # Get predicted number of tokens from the item metadata
             if model_type == 'qwen3_vl':
-                predicted_num_tokens = input_processor.get_num_tokens_per_image(
-                    image=test_image)
+                ids, extra = input_processor(inputs[image_idx], None)
+                predicted_num_tokens = input_processor.get_mm_item_metadata(
+                    ids, extra["multimodal_data"]).output_embedding_lengths[0]
             else:
                 raise ValueError(f"Unsupported model type: {model_type}")
 
@@ -136,6 +157,8 @@ def test_get_num_tokens_per_image(model_key, multimodal_model_configs):
             # Additional validation: ensure we got reasonable token counts
             assert actual_num_tokens > 0, f"Got zero image tokens for {model_key} image {image_idx}"
             assert actual_embedding.ndim >= 2, f"Expected at least 2D embedding, got {actual_embedding.ndim}D"
+            _assert_handoff_layout(encoder, disagg_params, "image",
+                                   actual_num_tokens)
 
     finally:
         # Cleanup resources
@@ -146,11 +169,12 @@ def test_get_num_tokens_per_image(model_key, multimodal_model_configs):
 @pytest.mark.parametrize("model_key", [
     "qwen3-vl",
 ])
-def test_get_num_tokens_per_video(model_key, multimodal_model_configs):
-    """Test that get_num_tokens_per_video predicts the correct number of tokens.
+def test_item_metadata_matches_video_encoder_output(model_key,
+                                                    multimodal_model_configs):
+    """Test that the item metadata predicts the correct number of video tokens.
 
-    This test verifies that the get_num_tokens_per_video method correctly predicts
-    the number of video tokens by comparing against actual encoder output shapes.
+    This test verifies that get_mm_item_metadata correctly predicts the number
+    of video tokens by comparing against actual encoder output shapes.
     Tests all example videos in a single test run.
     """
     # Get model configuration
@@ -224,13 +248,11 @@ def test_get_num_tokens_per_video(model_key, multimodal_model_configs):
             # The first dimension should be the number of image tokens
             actual_num_tokens = actual_embedding.shape[0]
 
-            # Get predicted number of tokens using get_num_tokens_per_video
+            # Get predicted number of tokens from the item metadata
             if model_type == 'qwen3_vl':
-                processed_inputs = input_processor._preprocess(
-                    "dummy", {"video": [video_data]}, {})
-                predicted_num_tokens = input_processor.get_num_tokens_per_video(
-                    video=video_data.frames,
-                    video_grid_thw=processed_inputs["video_grid_thw"])
+                ids, extra = input_processor(inputs[video_idx], None)
+                predicted_num_tokens = input_processor.get_mm_item_metadata(
+                    ids, extra["multimodal_data"]).output_embedding_lengths[0]
             else:
                 raise ValueError(f"Unsupported model type: {model_type}")
 
@@ -242,6 +264,8 @@ def test_get_num_tokens_per_video(model_key, multimodal_model_configs):
             # Additional validation: ensure we got reasonable token counts
             assert actual_num_tokens > 0, f"Got zero video tokens for {model_key} video {video_idx}"
             assert actual_embedding.ndim >= 2, f"Expected at least 2D embedding, got {actual_embedding.ndim}D"
+            _assert_handoff_layout(encoder, disagg_params, "video",
+                                   actual_num_tokens)
 
     finally:
         # Cleanup resources

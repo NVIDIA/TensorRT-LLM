@@ -2962,21 +2962,12 @@ class OpenAIServer(_VideoRoutesMixin):
             disaggregated_params = to_llm_disaggregated_params(
                 request.disaggregated_params)
 
-            # A generation-only worker already has prompt_token_ids with the
-            # placeholders expanded and the KV behind them over the
-            # transceiver, so the media still on the relayed messages is not
-            # its to resolve.
-            #
-            # Decided before the fetch rather than after it: resolving
-            # downloads and decodes every item a second time, and fails
-            # outright on a reference only the context worker could read --
-            # a node-local path, or a single-use or expired URL.
-            #
-            # prompt_token_ids_b64 counts too; it is decoded into
-            # prompt_token_ids further below.
-            resolve_media = not (disaggregated_params is not None
-                                 and disaggregated_params.request_type
-                                 == "generation_only" and
+            # HTTP P/D carries expanded IDs and KV transfer state. Resolving a
+            # second copy of the media cannot identify the context worker's input.
+            generation_only = (disaggregated_params is not None
+                               and disaggregated_params.request_type
+                               == "generation_only")
+            resolve_media = not (generation_only and
                                  (request.prompt_token_ids is not None
                                   or request.prompt_token_ids_b64))
 
@@ -3016,6 +3007,13 @@ class OpenAIServer(_VideoRoutesMixin):
                     # parked.
                     await mm_coroutines
                     raise
+
+            # Preserve the presence of media when HTTP relays only expanded tokens.
+            if (disaggregated_params is not None and generation_only
+                    and disaggregated_params.multimodal_positions is None
+                    and any(msg.get("media") for msg in conversation)):
+                disaggregated_params.multimodal_positions = []
+                disaggregated_params.multimodal_lengths = []
 
             # Decode base64 int32 prompt_token_ids relayed by the orchestrator.
             if request.prompt_token_ids is None and request.prompt_token_ids_b64:

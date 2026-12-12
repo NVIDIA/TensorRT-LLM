@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import torch
+from blake3 import blake3
 
 from tensorrt_llm.inputs import MultimodalDataTracker
 from tensorrt_llm.inputs.media_io import AudioMediaIO
@@ -625,6 +626,33 @@ class TestMmItemOrderReturn:
         _, _, _, item_order = parse_chat_messages_coroutines(messages, _StubConfig(), None)
         assert item_order == expected
 
+    def test_item_order_regroups_modalities_within_each_message(self) -> None:
+        # The Nemotron-H template emits image, then video, within each message.
+        messages = [
+            {"role": "user", "content": [{"type": "video_url", "video_url": {"url": "a"}}]},
+            {"role": "assistant", "content": "ok"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "video_url", "video_url": {"url": "b"}},
+                    {"type": "image_url", "image_url": {"url": "c"}},
+                ],
+            },
+        ]
+        conversation, _, _, item_order = parse_chat_messages_coroutines(
+            messages, None, model_type_override="NemotronH_Nano_VL_V2"
+        )
+        assert [(e["modality"], e["index"]) for e in item_order] == [
+            ("video", 0),
+            ("image", 0),
+            ("video", 1),
+        ]
+        # Each message gets the placeholders of its own items.
+        placeholders = [e["placeholder"] for e in item_order]
+        assert conversation[0]["content"].count(placeholders[0]) == 1
+        assert placeholders[1] not in conversation[0]["content"]
+        assert placeholders[1] in conversation[2]["content"]
+
 
 class TestParseChatMessageContentPart:
     """Unit tests for parse_chat_message_content_part."""
@@ -956,7 +984,9 @@ class TestRequestLocalMediaPaths:
     async def _load(url, kind="image_url"):
         tracker = MultimodalDataTracker(model_type="dummy")
         part = {"type": kind, kind: {"url": url}}
-        return await parse_chat_message_content_part(part, tracker)["data"]
+        loaded = await parse_chat_message_content_part(part, tracker)["data"]
+        # The chat loader returns an image with the digest of its encoded bytes.
+        return getattr(loaded, "image", loaded)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("form", ["file_uri", "bare_path"])
@@ -1035,6 +1065,11 @@ class TestRequestLocalMediaPaths:
             encoded = base64.b64encode(buf.getvalue()).decode("ascii")
         image = await self._load(f"data:image/png;base64,{encoded}")
         assert image.size == (8, 8)
+        # The image is identified by the digest of the bytes it was decoded from.
+        tracker = MultimodalDataTracker(model_type="dummy")
+        part = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}}
+        loaded = await parse_chat_message_content_part(part, tracker)["data"]
+        assert loaded.raw_bytes_hash == blake3(base64.b64decode(encoded)).hexdigest()
 
     @pytest.mark.asyncio
     async def test_remote_url_not_checked_as_local(self, monkeypatch):
@@ -1070,6 +1105,27 @@ class TestRequestLocalMediaPaths:
         samples, sample_rate = await self._load(str(path), kind="audio_url")
         assert sample_rate == 16000
         assert len(samples) == 160
+
+    @pytest.mark.asyncio
+    async def test_video_loaded_inside_allowed_directory(self, monkeypatch, media_dirs):
+        import cv2
+        import numpy as np
+        from blake3 import blake3
+
+        from tensorrt_llm.inputs.multimodal_data import VideoData
+
+        allowed, _ = media_dirs
+        monkeypatch.setenv(self._ENV, str(allowed))
+        path = allowed / "clip.mp4"
+        writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 30, (8, 8))
+        assert writer.isOpened(), "OpenCV cannot open the mp4v video writer"
+        for _ in range(2):
+            writer.write(np.zeros((8, 8, 3), dtype=np.uint8))
+        writer.release()
+        video = await self._load(str(path), kind="video_url")
+        # Processors and handoff builders get a VideoData keyed by its source bytes.
+        assert isinstance(video, VideoData)
+        assert video.raw_bytes_hash == blake3(path.read_bytes()).hexdigest()
 
     @pytest.mark.asyncio
     async def test_symlink_inside_allowed_directory_loaded(self, monkeypatch, media_dirs):
@@ -1127,22 +1183,17 @@ class TestRequestLocalMediaPaths:
 
     @pytest.mark.asyncio
     @pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="the check reads /proc/self/fd")
-    @pytest.mark.parametrize("descriptor_dir", ["/proc/self/fd", None])
     async def test_a_non_regular_file_outside_the_root_gets_the_location_refusal(
-        self, monkeypatch, media_dirs, descriptor_dir
+        self, monkeypatch, media_dirs
     ):
         """A file reached through a swapped directory is refused for its location.
 
-        The refusal is the same whatever the file is, and whichever way decoders
-        reach the descriptor.
+        The refusal is the same whatever the file is.
         """
         import posixpath
 
-        from tensorrt_llm.inputs import media_io
-
         allowed, other = media_dirs
         monkeypatch.setenv(self._ENV, str(allowed))
-        monkeypatch.setattr(media_io, "_DESCRIPTOR_DIR", descriptor_dir)
         sub = allowed / "sub"
         sub.mkdir()
         (sub / "pipe.png").write_bytes(b"")
@@ -1194,13 +1245,30 @@ class TestRequestLocalMediaPaths:
         assert image.size == (8, 8)
 
     @pytest.mark.asyncio
-    async def test_loaded_without_descriptor_directory(self, monkeypatch, media_dirs):
-        """Without /proc/self/fd the open file is read into memory and decoded from bytes."""
+    async def test_file_that_grows_after_the_size_check_is_refused(self, monkeypatch, media_dirs):
+        """The size limit holds for the bytes read, not only for the size seen at open."""
+        from tensorrt_llm.inputs import media_io
+
         allowed, _ = media_dirs
         monkeypatch.setenv(self._ENV, str(allowed))
-        monkeypatch.setattr("tensorrt_llm.inputs.media_io._DESCRIPTOR_DIR", None)
-        image = await self._load(f"file://{allowed}/img.png")
-        assert image.size == (8, 8)
+        path = allowed / "img.png"
+        monkeypatch.setattr(media_io, "_MAX_RESPONSE_BYTES", path.stat().st_size)
+        real_open = media_io.open_allowed_local_media
+
+        def open_then_grow(url):
+            fd = real_open(url)
+            with open(path, "ab") as grown:
+                grown.write(b"\0")
+            return fd
+
+        monkeypatch.setattr(media_io, "open_allowed_local_media", open_then_grow)
+        with (
+            monkeypatch.context() as patched,
+            pytest.raises(ValueError, match="exceeds maximum allowed size"),
+        ):
+            # The size seen on the open file is checked before any byte is read.
+            patched.setattr(os, "read", lambda *_: pytest.fail("read an oversized file"))
+            await self._load(f"file://{path}")
 
     @pytest.mark.asyncio
     async def test_misconfigured_directory_refused_generically(

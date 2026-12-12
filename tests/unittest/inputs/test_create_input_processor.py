@@ -157,7 +157,7 @@ def test_full_request_encoder_accepts_preprocessed_refs_without_output_lengths(
             return [1, 9, 9, 9, 9, 9, 2], {"multimodal_data": {"image": {"pixels": pixels}}}
 
         def get_mm_item_metadata(self, prompt_token_ids, multimodal_data, mm_item_order=None):
-            return MultimodalItemMetadata([("image", 0), ("image", 1)])
+            return MultimodalItemMetadata([("image", 0)])
 
     monkeypatch.setitem(
         INPUT_PROCESSOR_REGISTRY._input_processors_cls_by_model_type,
@@ -167,27 +167,32 @@ def test_full_request_encoder_accepts_preprocessed_refs_without_output_lengths(
     llm = object.__new__(BaseLLM)
     llm.shutdown = Mock()
     llm.input_processor = create_input_processor("/ckpt", None)
-    llm.input_processor.multimodal_hashing_supported = False
     llm._encode_only = False
     llm._hf_model_config = llm._post_processor_hook = None
     llm.args = SimpleNamespace(
-        mm_encoder_only=False, multimodal_config=None, return_perf_metrics=False
+        mm_encoder_only=False,
+        multimodal_config=None,
+        return_perf_metrics=False,
+        kv_cache_config=SimpleNamespace(enable_block_reuse=False),
     )
     llm._executor = Mock()
     llm._executor.is_shutdown.return_value = False
     llm._prepare_sampling_params = Mock(return_value=SamplingParams(max_tokens=1))
     llm._check_arguments = Mock()
     raw = {
-        "prompt": "<image><image>",
-        "multi_modal_data": {"image": [torch.tensor([[10, 11, 0]]), torch.tensor([[20, 21, 22]])]},
+        "prompt": "<image>",
+        "multi_modal_data": {"image": [torch.tensor([[10, 11, 0, 20, 21, 22]])]},
     }
 
     for inputs in (raw, llm.preprocess(raw)):
         llm.generate_async(inputs)
         request = llm._executor.generate_async.call_args.kwargs["multimodal_params"]
         request.to_tensor("multimodal_data")
-        assert request.item_metadata == MultimodalItemMetadata([("image", 0), ("image", 1)])
-        # The middle chunk contains the last embedding of one image and the first of the next.
+        # One item owns every placeholder, so it is placed without a declared length.
+        assert request.item_metadata == MultimodalItemMetadata(
+            [("image", 0)], output_embedding_lengths=[5]
+        )
+        # The middle chunk starts and ends inside the item.
         cumsum = request.multimodal_data["multimodal_embed_mask_cumsum"]
         request.multimodal_runtime = MultimodalRuntimeData(2, 4, cumsum)
         embeddings = get_multimodal_embeddings(
