@@ -1226,8 +1226,8 @@ class TestKimiK25E2ESmoke(unittest.TestCase):
             # This test passes a video file path (str) rather than pre-decoded
             # PIL frames, on purpose: it exercises the same code path used by
             # trtllm-serve when a client uploads a raw video to the OpenAI API
-            # (KimiK25InputProcessor._decode_video_to_chunks handles file paths
-            # / bytes natively).
+            # (KimiK25InputProcessor.decode_videos handles file paths / bytes
+            # natively).
             #
             # Earlier image tests in this shared-LLM class set
             # multimodal_hashing_supported. Reset it so this request starts
