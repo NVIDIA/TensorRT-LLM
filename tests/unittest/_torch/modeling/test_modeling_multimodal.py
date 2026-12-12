@@ -13,10 +13,14 @@ from typing import Dict, List, Optional, Tuple, Type
 import torch
 from _torch.helpers import create_mock_cuda_graph_runner
 from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig, PreTrainedModel
+from typing_extensions import NotRequired, TypedDict
 from utils.llm_data import llm_models_root
 
 import tensorrt_llm
-from tensorrt_llm._torch.attention.backends.interface import AttentionRuntimeFeatures
+from tensorrt_llm._torch.attention.backends.interface import (
+    AttentionMetadata,
+    AttentionRuntimeFeatures,
+)
 from tensorrt_llm._torch.attention.backends.utils import get_attention_backend
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.model_config import ModelConfig
@@ -39,6 +43,15 @@ from tensorrt_llm.inputs import (
 from tensorrt_llm.inputs.multimodal import MultimodalParams, MultimodalRuntimeData
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
+
+
+class MultimodalForwardInputs(TypedDict):
+    input_ids: torch.Tensor
+    position_ids: torch.Tensor
+    attn_metadata: AttentionMetadata
+    multimodal_params: list[MultimodalParams]
+    mrope_delta_read_seq_slots: NotRequired[torch.Tensor]
+    mrope_delta_write_seq_slots: NotRequired[torch.Tensor]
 
 
 @dataclass(repr=False)
@@ -87,6 +100,8 @@ class MultimodalScenario:
 
 
 class TestModelingMultimodal(unittest.TestCase, ABC):
+    cuda_graph_use_mrope = False
+
     @abstractmethod
     def get_model_config(self) -> Dict:
         """Return the model configuration dictionary."""
@@ -369,12 +384,12 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
 
     def get_trtllm_inputs(
         self,
-        input_ids,
-        multimodal_params_list,
+        input_ids: torch.Tensor,
+        multimodal_params_list: list[MultimodalParams],
         is_gen: bool = False,
-        num_cached_tokens_per_seq: Optional[List[int]] = None,
-        total_prompt_len: Optional[int] = None,
-    ):
+        num_cached_tokens_per_seq: int | list[int] | None = None,
+        total_prompt_len: int | None = None,
+    ) -> MultimodalForwardInputs:
         """Prepare inputs for TensorRT-LLM model forward pass.
 
         `total_prompt_len`: full request prompt length. Required for chunked
@@ -387,6 +402,8 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
             raise ValueError("attn_metadata must be initialized before calling get_trtllm_inputs")
 
         request_ids = [1]
+        if isinstance(num_cached_tokens_per_seq, int):
+            num_cached_tokens_per_seq = [num_cached_tokens_per_seq]
         prompt_lens = [input_ids.size(-1)]
         if is_gen:
             gen_input_ids = torch.tensor([900], dtype=torch.int, device="cuda")
@@ -510,13 +527,15 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
         # keep it in the inputs to satisfy the new HF reference path.
         return processor_inputs
 
-    def run_trtllm_forward(self, trtllm_inputs, use_cuda_graph: bool = False):
+    def run_trtllm_forward(
+        self, trtllm_inputs: MultimodalForwardInputs, use_cuda_graph: bool = False
+    ) -> torch.Tensor:
         """Run forward pass on TensorRT-LLM model."""
         if not use_cuda_graph:
             trtllm_inputs["attn_metadata"].prepare()
             return self.trtllm_model.forward(**trtllm_inputs)
         else:
-            graph_runner = create_mock_cuda_graph_runner(1)
+            graph_runner = create_mock_cuda_graph_runner(1, use_mrope=self.cuda_graph_use_mrope)
             trtllm_inputs["attn_metadata"] = trtllm_inputs[
                 "attn_metadata"
             ].create_cuda_graph_metadata(1)

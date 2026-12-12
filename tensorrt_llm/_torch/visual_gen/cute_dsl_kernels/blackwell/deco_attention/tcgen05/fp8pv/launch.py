@@ -84,13 +84,22 @@ def _get_compiled(
     pdl: bool,
     lens: bool,
     rescale_threshold: float,
+    qk_dtype: str = "nvfp4",
 ) -> Callable:
-    """Return the kernel compiled for args, kept per key: the device and its SM count, the channels of the QK build,
-    the cluster shape (CTA pairs or single CTAs), the launch kind (main or split launch, as a programmatic dependent
-    or not), with or without lengths, and the rescale threshold."""
+    """Return the kernel compiled for args, kept per key."""
     return compiled(
         _compiled,
-        (device.index, sm_count, qk_channels, cluster_m, split, pdl, lens, rescale_threshold),
+        (
+            device.index,
+            sm_count,
+            qk_channels,
+            qk_dtype,
+            cluster_m,
+            split,
+            pdl,
+            lens,
+            rescale_threshold,
+        ),
         lambda: (
             PingPongAttention(
                 sm_count,
@@ -100,6 +109,7 @@ def _get_compiled(
                 pdl=pdl,
                 lens=lens,
                 rescale_threshold=rescale_threshold,
+                qk_dtype=qk_dtype,
             ),
             *args,
         ),
@@ -149,26 +159,33 @@ def run(
     qk_channels: int,
     lens: torch.Tensor | None,
     rescale_threshold: float,
+    qk_dtype: str = "nvfp4",
 ) -> None:
-    """Run the NVFP4 Q'K' + FP8 PV attention on the operands of the preparation into BF16 o [B, S, H, 128].
+    """Run the Q'K' (NVFP4 or MXFP8) + FP8 PV attention on the operands of the preparation into BF16 o.
 
-    * qk_channels: the channels of the QK build of the operands (constants.qk_channels). rescale_threshold: one of
-      constants.RESCALE_THRESHOLDS["fp8"].
-    * buffers: the buffers of the call, the layout of this package. score_scale is the multiplier of the raw scores
-      in log2 units, a power of two of at least 2^softmax.MIN_SCORE_LOG2, and stays on the device like v8_scale.
-    * Every launch goes to the current stream; nothing here reads a device value or allocates (graph-capturable).
-    * lens: None, or the int32 valid prefix lengths [B] of the preparation, read in place by the kernel variant with
-      lengths; the launch plan follows the padded sequence either way.
+    The kernel takes its score scale (at least 2^MIN_SCORE_LOG2) and v8_scale on the device, allocates nothing and
+    reads no device value back, so prepare and attention capture into one CUDA graph once the configuration has been
+    compiled.
     """
     q4, k4, q_sf, k_sf, v8, v_mean, score_scale, v8_scale = (
         buffers[n] for n in ("q4", "k4", "q_sf", "k_sf", "v8", "v_mean", "score_scale", "v8_scale")
     )
-    qk_ptrs = (
-        gmem_ptr(cutlass.Float4E2M1FN, q4),
-        gmem_ptr(cutlass.Float4E2M1FN, k4),
-        gmem_ptr(cutlass.Float8E4M3FN, q_sf),
-        gmem_ptr(cutlass.Float8E4M3FN, k_sf),
-    )
+    if qk_dtype == "mxfp8":
+        qk_ptrs = (
+            gmem_ptr(cutlass.Float8E4M3FN, q4),
+            gmem_ptr(cutlass.Float8E4M3FN, k4),
+            gmem_ptr(cutlass.Float8E8M0FNU, q_sf),
+            gmem_ptr(cutlass.Float8E8M0FNU, k_sf),
+        )
+    elif qk_dtype == "nvfp4":
+        qk_ptrs = (
+            gmem_ptr(cutlass.Float4E2M1FN, q4),
+            gmem_ptr(cutlass.Float4E2M1FN, k4),
+            gmem_ptr(cutlass.Float8E4M3FN, q_sf),
+            gmem_ptr(cutlass.Float8E4M3FN, k_sf),
+        )
+    else:
+        raise ValueError(f"unsupported QK format {qk_dtype!r}")
     b, s, h, _ = q4.shape
     dev = q4.device
     stream = current_stream(dev)
@@ -213,6 +230,7 @@ def run(
             pdl=pdl,
             lens=lens is not None,
             rescale_threshold=rescale_threshold,
+            qk_dtype=qk_dtype,
         )(*args)
     if "split_flags" in buffers:
         # last partial wave: every remaining unit split into n_parts KV pieces (at most one piece per SM)
@@ -228,4 +246,5 @@ def run(
             pdl=pdl and n_full > 0,
             lens=lens is not None,
             rescale_threshold=rescale_threshold,
+            qk_dtype=qk_dtype,
         )(*args)

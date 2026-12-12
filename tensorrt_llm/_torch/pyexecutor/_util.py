@@ -32,8 +32,9 @@ import tensorrt_llm
 import tensorrt_llm.bindings.executor as trtllm
 from tensorrt_llm._errors import ResourceError, UnsupportedError
 from tensorrt_llm._utils import (confidential_compute_enabled, get_sm_version,
-                                 is_sm_100f, prefer_pinned,
-                                 str_dtype_to_binding, torch_dtype_to_str)
+                                 is_sm_100f, normalize_disagg_role,
+                                 prefer_pinned, str_dtype_to_binding,
+                                 torch_dtype_to_str)
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 
 # isort: off
@@ -82,7 +83,8 @@ from ..speculative import (draft_prompt_lookahead, get_draft_block_width,
                            get_spec_decoder, should_use_separate_draft_kv_cache)
 from ..speculative.dflash_attention import (DFLASH_FOLDED_DECODE_LOWERING,
                                             dflash_trtllm_supports_page_size)
-from ..speculative.spec_sampler_base import SpecSampler
+from ..speculative.spec_sampler_base import (
+    SpecSampler, model_target_logprobs_unsupported_reason)
 from ..virtual_memory import preserve_contents
 from . import config_utils
 from .config_utils import (MambaKVCacheParams, _is_sliding_attention_layer,
@@ -5553,6 +5555,10 @@ def _create_kv_cache_manager(
             manager_extra_kwargs["bounded_replay_on_generation"] = (
                 _model_config.extra_attrs.get("bounded_replay_on_generation",
                                               False))
+        elif (getattr(sparse_attention_config, "algorithm", None) == "dsa"
+              and issubclass(kv_cache_manager_cls, KVCacheManagerV2)):
+            manager_extra_kwargs[
+                "modeling_v2_target"] = _model_config.modeling_v2_target
         kv_cache_manager = construct_manager(
             kv_cache_config,
             tensorrt_llm.bindings.internal.batch_manager.CacheType.SELFKONLY,
@@ -5922,6 +5928,15 @@ def validate_seq_slot_pool_covers_admission(max_num_sequences: int,
         "shortfall means one of them was re-derived from max_batch_size.")
 
 
+def _disagg_role(llm_args: Optional[TorchLlmArgs]) -> str:
+    overrides = llm_args.env_overrides if llm_args is not None else None
+    role = (overrides or {}).get("TRTLLM_DISAGG_ROLE")
+    if role is None:
+        role = os.environ.get("TRTLLM_DISAGG_ROLE")
+    return "context" if normalize_disagg_role(
+        role) == "context" else "generation"
+
+
 def create_py_executor_resources(
     *,
     dist,
@@ -6208,6 +6223,12 @@ def create_py_executor_resources(
             "scheduler_config.max_gen_init_admissions_per_pass is ignored: it "
             "needs the KV cache manager V2 scheduler")
 
+    if (not isinstance(kv_cache_manager, KVCacheManagerV2)
+            and scheduler_config is not None
+            and scheduler_config.context_chunk_cap is not None):
+        logger.warning(
+            "scheduler_config.context_chunk_cap applies only to the KV cache "
+            "manager V2 scheduler; it is ignored.")
     if isinstance(kv_cache_manager, KVCacheManagerV2):
         # V2: interleaved scheduler handles both capacity and budget
         draft_kv_cache_manager = resources.get(
@@ -6256,6 +6277,12 @@ def create_py_executor_resources(
             and is_disagg,
             srpt_aging=model_hooks.ctx_srpt_aging,
             ctx_oop_retry_gate=model_hooks.ctx_oop_retry_gate,
+            context_chunk_cap=(scheduler_config.context_chunk_cap
+                               if scheduler_config is not None else None),
+            # Non-ADP disaggregated context servers probe prefix reuse directly.
+            context_demotion_probe=(is_disagg
+                                    and _disagg_role(llm_args) == "context"
+                                    and not mapping.enable_attention_dp),
         )
     elif (scheduler_config is not None
           and scheduler_config.use_python_scheduler):
@@ -6577,6 +6604,11 @@ def instantiate_sampler(
         sampler = get_spec_decoder(sampler_args, engine.spec_config)
         runtime_hooks = runtime_hooks_of(engine.model)
         if isinstance(sampler, SpecSampler):
+            # Answered once, here: a closure over the engine would keep the model's weights reachable from
+            # the sampler after the executor shuts down.
+            logprobs_reason = model_target_logprobs_unsupported_reason(
+                engine.model)
+            sampler.bind_model_logprobs_check(lambda: logprobs_reason)
             if runtime_hooks.spec_step_fold is not None:
                 sampler.bind_spec_step_fold(runtime_hooks.spec_step_fold)
             sampler.d2h_side_stream_copies = runtime_hooks.sampler_d2h_side_stream

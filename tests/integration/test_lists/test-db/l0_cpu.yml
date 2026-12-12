@@ -125,6 +125,7 @@ l0_cpu:
   - unittest/_torch/misc/test_grammar_matcher.py
   - unittest/_torch/misc/test_guided_decoder_bitmask.py
   - unittest/_torch/misc/test_tekken_guided_decoding.py
+  - unittest/_torch/misc/test_fast_custom_op_grad_mode.py
   - unittest/_torch/models/checkpoints
   - unittest/_torch/modules
   - unittest/_torch/moe
@@ -303,8 +304,10 @@ l0_cpu:
   - unittest/llmapi/apps/test_single_tool_call_stop.py
   - unittest/llmapi/apps/test_tool_parsers.py
   - unittest/llmapi/apps/test_web_search_shared.py
+  - unittest/llmapi/engine_client/test_engine_grpc_client.py
   - unittest/llmapi/test_iteration_logging.py
   - unittest/llmapi/test_bench_async.py
+  - unittest/llmapi/test_bench_dataset.py
   - unittest/llmapi/test_config_overrides.py
   - unittest/llmapi/test_additional_model_outputs.py -m "gpu1"
   - unittest/llmapi/test_executor.py
@@ -538,6 +541,7 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/gpt_oss/gpt_oss_120b__sm_10x__default/test_modeling_v2_gpt_oss_default_shards.py
   - unittest/_torch/modeling_v2/models/gpt_oss/gpt_oss_120b__sm_10x__default/test_modeling_v2_weight_table.py
   - unittest/_torch/modeling_v2/models/inkling2/test_config.py
+  - unittest/_torch/modeling_v2/models/inkling2/test_routing.py
   - unittest/_torch/modeling_v2/models/inkling2/inkling_2_small_nvfp4__sm_103__tep4/test_cache.py
   - unittest/_torch/modeling_v2/models/inkling2/inkling_2_small_nvfp4__sm_103__tep4/test_modeling.py
   - unittest/_torch/modeling_v2/models/inkling2/inkling_2_small_nvfp4__sm_103__tep4/test_weights.py

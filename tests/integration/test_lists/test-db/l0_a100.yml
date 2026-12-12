@@ -29,7 +29,6 @@ l0_a100:
     - unittest/llmapi/test_llm_scheduled_pooling.py
     - unittest/llmapi/test_llm_encode_multi_item.py
     - unittest/llmapi/test_flashinfer_workspace.py ISOLATION
-    - unittest/_torch/visual_gen/test_attention_flashinfer.py
     - unittest/llmapi/test_mpi_session.py ISOLATION
     - unittest/llmapi/test_memory_profiling.py::test_profile_kvcache # profile kvcache for vision encoder
     - unittest/llmapi/test_memory_profiling.py::test_pyexecutor_and_kvcache_share_execution_stream # test that PyExecutor and KVCacheManager share the same execution_stream
@@ -72,21 +71,15 @@ l0_a100:
     - unittest/utils/test_util.py
     - unittest/_torch/modeling/test_modeling_mistral.py
     - unittest/_torch/modeling/test_modeling_bart.py
-    - unittest/_torch/modeling/test_modeling_phi3.py
     - unittest/_torch/modeling/test_modeling_pixtral.py
-    - unittest/_torch/modeling/test_modeling_cohere2.py
-    # The 8B real-checkpoint classes are covered by the accuracy tests instead.
-    - unittest/_torch/modeling/test_modeling_apertus.py -k "not TestApertus8BInstruct and not TestApertus1p5_8B"
+    - unittest/_torch/modeling/test_modeling_apertus.py
     - unittest/_torch/modeling/test_modeling_parakeet.py
     - unittest/_torch/modeling/test_modeling_radio.py
-    - unittest/_torch/modeling/test_modeling_glm.py
     - unittest/_torch/modeling/test_modeling_minicpmv4_6.py
     - unittest/_torch/modeling/test_multimodal_encoder_mixin.py
     - unittest/_torch/modeling/test_modeling_qwen3.py
     - unittest/_torch/modeling/test_modeling_qwen3_5_vl.py
-    - unittest/_torch/modeling/test_modeling_qwen3_5_vl_moe.py
     - unittest/_torch/modeling/test_modeling_qwen3vl.py
-    - unittest/_torch/modeling/test_modeling_qwen3vl_moe.py
     - unittest/_torch/modeling/test_modeling_out_of_tree.py
     - unittest/_torch/modeling/test_modeling_speculative.py
     - unittest/_torch/sampler/test_token_ban.py
@@ -190,7 +183,6 @@ l0_a100:
     - unittest/visual_gen/test_executor_shared_tensor_ipc.py
     - unittest/visual_gen/test_iteration_stats.py
     - unittest/visual_gen/test_media_encoding.py
-    - unittest/_torch/visual_gen/test_qwen_image_pipeline.py
     - unittest/_torch/visual_gen/test_qwen_image_pipeline_config.py
     - unittest/_torch/visual_gen/test_qwen_image_layered_pipeline_config.py
     # llmapi
@@ -355,6 +347,8 @@ l0_a100:
   # Post-merge real-scheduler smoke for the gen-only benchmark insufficient-KV fail-fast;
   # the CPU tests under unittest/_torch/disaggregation guard the error chain pre-merge.
   - disaggregated/test_disaggregated.py::test_disaggregated_benchmark_gen_only_insufficient_kv
+  - unittest/_torch/visual_gen/test_qwen_image_pipeline.py
+  - unittest/_torch/visual_gen/test_attention_flashinfer.py
 - condition:
     ranges:
       system_gpu_count:
