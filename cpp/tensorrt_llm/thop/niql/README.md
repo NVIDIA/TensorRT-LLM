@@ -61,7 +61,8 @@ cc -O2 -std=c11 -fPIC -fvisibility=hidden -pthread -I include -c src/*.c
   than its type is `-EINVAL`. A result struct's `size` says how much room the caller has: the getters (`*_info_get`,
   `*_stats_get`, `niql_remote_domain_info`, `niql_timer_stats_get`) fill up to it and set it to the bytes filled;
   the calls that describe or decide need the whole struct (`niql_endpoint_describe`, `niql_pair_select`,
-  `niql_slice_policy_from`, `niql_remote_egress_route`; `niql_remote_topology` and `niql_remote_path_check` exactly
+  `niql_slice_policy_from`, `niql_remote_egress_route`, `niql_remote_egress_route_from`; `niql_remote_topology` and
+  `niql_remote_path_check` exactly
   their size), else `-EINVAL`. Each call's header comment says which.
 - Results are `int32_t` unless the header says `int64_t`. A wait returns `NIQL_WOKEN` (0) or `NIQL_CHANGED` (1);
   other calls return 0 or the count their header names (a timer arm: the timers armed; a batch: the sends that
@@ -155,7 +156,10 @@ the port and, for a pinned end, the output device, so a rule that selects by any
 connection; a kernel that cannot take those attributes (before Linux 4.17) gets the UDP query's answer, and the
 call returns 1 to say so. `niql_remote_egress_route` makes the same lookup and also names the network device the
 route leaves through, which need not hold the source address; on such a kernel it asks for the route without those
-attributes, and returns 1. `niql_remote_netdev_rules` judges a network device by name as `niql_remote_path_rules`
+attributes, and returns 1. `niql_remote_egress_route_from` (ABI 2.7) asks for the route of a socket bound to a source
+address: the lookup carries that source, so the kernel's source rules (`ip rule from`, a VRF's) answer as they do for
+the connection, and the kernel refuses a source that is not this host's (Linux: `-ENETUNREACH`, as for a route it
+lacks). `niql_remote_netdev_rules` judges a network device by name as `niql_remote_path_rules`
 judges the device it finds for an address, so a caller screens the output device too, even one that holds no
 address. IPv4 only. With a sys_root (tests), the host's addresses come from `<sys_root>/niql-ifaddrs`.
 

@@ -896,6 +896,14 @@ copy_str(char *dst, size_t cap, const char *src, const char **field) {
     *field = dst;
 }
 
+void
+niqlr_domain_defaults(niql_remote_domain_opts *o) {
+    memset(o, 0, sizeof *o);
+    o->size = sizeof *o;
+    o->cpu = o->comp_vector = o->gid_index = -1;
+    o->rnr_retry = o->ack_timeout = o->retry_cnt = -1;
+}
+
 int32_t
 niql_remote_domain_open(const niql_remote_domain_opts *opts, niql_remote_domain **out) {
     if (!out) {
@@ -908,7 +916,9 @@ niql_remote_domain_open(const niql_remote_domain_opts *opts, niql_remote_domain 
         if (opts->size < sizeof o) {
             return -EINVAL;
         }
-        memcpy(&o, opts, sizeof o);
+        memcpy(&o, opts, sizeof o); /* a caller's struct as given: its zeros are choices */
+    } else {
+        niqlr_domain_defaults(&o); /* rc8.32 (#23525 N6): NULL is all defaults, -1 where it says */
     }
     o.size = sizeof o;
     if (!o.transports) {
@@ -1707,6 +1717,7 @@ static int
 egress_tcp_lookup(uint32_t peer,
                   uint16_t port,
                   const char *oif,
+                  uint32_t from,
                   int *oif_ix,
                   uint32_t *src,
                   int *out_oif) {
@@ -1717,7 +1728,7 @@ egress_tcp_lookup(uint32_t peer,
     if (oif_ix) {
         *oif_ix = (int)ifx;
     }
-    return niqlr_sys_route_tcp(peer, port, (int)ifx, 0, src, out_oif);
+    return niqlr_sys_route_tcp(peer, port, (int)ifx, from, src, out_oif);
 }
 
 int32_t
@@ -1739,7 +1750,7 @@ niql_remote_egress_tcp(const char *peer_ipv4,
         return -ENOSPC;
     }
     uint32_t s = 0;
-    r = egress_tcp_lookup(peer.s_addr, port, oif, NULL, &s, NULL);
+    r = egress_tcp_lookup(peer.s_addr, port, oif, 0, NULL, &s, NULL);
     if (r == 1) { /* the kernel cannot take the TCP attributes: the UDP query's answer */
         int e = niql_remote_egress_addr(peer_ipv4, src, cap);
         return e < 0 ? e : 1;
@@ -1759,6 +1770,15 @@ niql_remote_egress_route(const char *peer_ipv4,
                          uint16_t port,
                          const char *oif,
                          niql_remote_egress *out) {
+    return niql_remote_egress_route_from(peer_ipv4, port, oif, NULL, out);
+}
+
+int32_t
+niql_remote_egress_route_from(const char *peer_ipv4,
+                              uint16_t port,
+                              const char *oif,
+                              const char *src_ipv4,
+                              niql_remote_egress *out) {
     if (!out || out->size < sizeof *out) {
         return -EINVAL;
     }
@@ -1766,20 +1786,26 @@ niql_remote_egress_route(const char *peer_ipv4,
     if (!peer_ipv4) {
         return -EINVAL;
     }
-    struct in_addr peer;
+    struct in_addr peer, from = {.s_addr = 0};
     int r = parse_ipv4(peer_ipv4, &peer);
     if (r < 0) {
         return r;
     }
+    if (src_ipv4 && *src_ipv4) { /* rc8.32 (#21362 I2): the socket's bound source (0.0.0.0: none) */
+        r = parse_ipv4(src_ipv4, &from);
+        if (r < 0) {
+            return r;
+        }
+    }
     uint32_t s = 0;
     int ifx = 0, oix = 0;
-    r = egress_tcp_lookup(peer.s_addr, port, oif, &oix, &s, &ifx);
+    r = egress_tcp_lookup(peer.s_addr, port, oif, from.s_addr, &oix, &s, &ifx);
     if (r == 1) {
         /* The kernel cannot take the TCP attributes: its route for any protocol out of the pinned
-         * device (oix, the index the TCP lookup resolved), as the pinned socket's goes; with none,
-         * the one the UDP query's source follows. 1 again: no route lookup here (the Darwin test
-         * backend), so the UDP query's source, and no device. */
-        int e = niqlr_sys_route_any(peer.s_addr, oix, &s, &ifx);
+         * device (oix, the index the TCP lookup resolved) and from the bound source, as that
+         * socket's goes; with neither, the one the UDP query's source follows. 1 again: no route
+         * lookup here (the Darwin test backend), so the UDP query's source, and no device. */
+        int e = niqlr_sys_route_any(peer.s_addr, oix, from.s_addr, &s, &ifx);
         if (e == 1) {
             e = niql_remote_egress_addr(peer_ipv4, out->src, sizeof out->src);
             return e < 0 ? e : 1;
@@ -3761,7 +3787,7 @@ mq_time(niql_remote *const *eps,
                 mq_verdict(&out[at[q]], x, k, deadline);
             } else {
                 x->state = MQ_GAP;
-                x->due = t1 + gap;
+                x->due = niql__add_sat(t1, gap); /* rc8.32 (#23525 N9): a huge gap_ns, no wrap */
             }
         }
     }

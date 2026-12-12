@@ -171,9 +171,14 @@ NIQL_HIDDEN int
 niqlr_sys_cpu_numa(const char *root, int cpu);
 NIQL_HIDDEN int
 niqlr_sys_dev_numa(const char *root, const char *dev);
-/* Device names under /sys/class/infiniband, sorted; returns the count. */
+/* Every device name under /sys/class/infiniband, sorted, in *out (allocated, empty for an empty
+ * class; NULL when the class is absent or on an error; the caller frees it): the count, 0 when the
+ * class is absent, or -errno (-ENOMEM, or the listing's).
+ * rc8.32: every device is listed; rc8.31 stopped at its caller's 256 (the team's LB, 64) in
+ * directory order and said nothing, so a host with more (SR-IOV's virtual functions) could miss the
+ * card it should choose. */
 NIQL_HIDDEN int
-niqlr_sys_devices(const char *root, char names[][64], int max);
+niqlr_sys_devices(const char *root, char (**out)[64]);
 /* Port state: 1 ACTIVE, 0 not, -errno. *link: 1 IB, 2 Ethernet, 0 unknown. */
 NIQL_HIDDEN int
 niqlr_sys_port_active(const char *root, const char *dev, int port, int *link);
@@ -270,11 +275,12 @@ niqlr_sys_route_tcp(uint32_t dst,
 /* niql_remote_egress_route's lookup where the kernel cannot take the TCP route attributes: its
  * route to dst (network order) for any protocol, an RTM_GETROUTE with the destination and, for a
  * pinned end, oif (an interface index; 0: any), as a socket bound to that device is routed (with no
- * oif, the route a connected UDP socket's source follows): the source in *src and the interface it
- * leaves on in *out_oif (0 unnamed). 0; 1 off Linux (no route lookup); -errno as
+ * oif, the route a connected UDP socket's source follows), and from a bound source from (network
+ * order; 0: none; rc8.32, #21362 I2), as niqlr_sys_route_tcp asks: the source in *src and the
+ * interface it leaves on in *out_oif (0 unnamed). 0; 1 off Linux (no route lookup); -errno as
  * niqlr_sys_route_tcp. */
 NIQL_HIDDEN int
-niqlr_sys_route_any(uint32_t dst, int oif, uint32_t *src, int *out_oif);
+niqlr_sys_route_any(uint32_t dst, int oif, uint32_t from, uint32_t *src, int *out_oif);
 /* A netdev's interface index (/sys/class/net/<netdev>/ifindex under root), -1 unreadable (and off
  * Linux). */
 NIQL_HIDDEN long
@@ -313,6 +319,11 @@ niqlr_sys_card_netdevs(const char *root, const char *dev, char (*names)[32], int
 /* NIQL_REMOTE_RULE_DEFAULT resolved: NIQL_REMOTE_RULE_EVIDENCE; any other rule as given. */
 NIQL_HIDDEN uint32_t
 niqlr_rule(uint32_t rule);
+/* rc8.32 (#23525 N6): the options niql_remote_domain_open takes for NULL ("all defaults"): size
+ * set, zeros, and -1 where the default is -1 (cpu, comp_vector, gid_index, rnr_retry, ack_timeout,
+ * retry_cnt). A caller's struct is taken as given: its zeros are choices. */
+NIQL_HIDDEN void
+niqlr_domain_defaults(niql_remote_domain_opts *o);
 /* NIQL_REMOTE_PIN_DEFAULT resolved: NIQL_REMOTE_PIN_AUTO; any other value as given. */
 NIQL_HIDDEN uint32_t
 niqlr_pin(uint32_t pin);
@@ -604,7 +615,9 @@ niqlr_verbs_loop_open(niql_remote_domain *d,
 /* Copy len bytes from src + src_off to dst + dst_off through the card: post the receive, then the
  * SEND, then park until the receive completes (check; arm; re-check; park on the channel; drain).
  * 0; -ETIMEDOUT (the copy may still land: close the loop before reusing dst); -ECONNRESET (an error
- * completion; the loop is dead); -EIO; -EINVAL. */
+ * completion, or a dead loop's next copy); -EPROTO (a completion out of order; the loop is dead);
+ * -EIO; -EINVAL; or a post's -errno. A refused receive post leaves the loop as it was; a refused
+ * SEND post (its receive already posted, which cannot be taken back) leaves it dead: close it. */
 NIQL_HIDDEN int
 niqlr_verbs_loop_copy(niqlr_verbs_loop *lp,
                       size_t src_off,
