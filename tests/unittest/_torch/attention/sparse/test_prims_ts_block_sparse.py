@@ -482,6 +482,53 @@ def test_block_sparse_plan_cache_lives_on_the_metadata(monkeypatch) -> None:
     second._forward_contiguous(q, k, v, other_metadata, args)
     assert factory.call_count == 2
 
+    # CUDA plans share one caller-owned workspace across distinct keys on the metadata.
+    ws_size = Mock(side_effect=[256, 128])
+    monkeypatch.setattr(block_sparse_fmha, "_get_prims_ts_block_sparse_workspace_size", ws_size)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    allocated = []
+    real_empty = torch.empty
+
+    def fake_cuda_empty(*size, dtype=None, device=None, **kwargs):
+        if device is not None and torch.device(device).type == "cuda":
+            buf = real_empty(*size, dtype=dtype, device="cpu")
+            allocated.append(buf)
+            return buf
+        return real_empty(*size, dtype=dtype, device=device, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", fake_cuda_empty)
+    cuda_wrapper = Mock()
+    monkeypatch.setattr(block_sparse_fmha, "_BlockSparseTSWrapper", Mock(return_value=cuda_wrapper))
+    cuda_metadata = SimpleNamespace(fmha_plan_caches={})
+    cuda_device = torch.device("cuda", 0)
+    key_a = first._make_plan_key(
+        SimpleNamespace(device=cuda_device, dtype=torch.bfloat16),
+        _get_block_sparse_inputs(args),
+        batch_size=2,
+        seq_len_q=64,
+        kv_capacity=256,
+        page_size=None,
+        mask_type="dense",
+    )
+    key_b = first._make_plan_key(
+        SimpleNamespace(device=cuda_device, dtype=torch.bfloat16),
+        _get_block_sparse_inputs(args),
+        batch_size=1,
+        seq_len_q=64,
+        kv_capacity=256,
+        page_size=None,
+        mask_type="dense",
+    )
+    first._get_or_plan_wrapper(key_a, cuda_metadata)
+    first._get_or_plan_wrapper(key_b, cuda_metadata)
+    assert len(allocated) == 1
+    assert cuda_wrapper.plan.call_count == 2
+    assert (
+        cuda_wrapper.plan.call_args_list[0].kwargs["workspace_buffer"]
+        is cuda_wrapper.plan.call_args_list[1].kwargs["workspace_buffer"]
+        is allocated[0]
+    )
+
 
 def _set_sage_recipe(args: AttentionForwardArgs) -> None:
     args.sage_attn_num_elts_per_blk_q = 1

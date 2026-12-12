@@ -26,6 +26,15 @@ import torch
 from flashinfer.utils import ceil_div
 
 from ...common.scales import GlobalScale, normalize_scale, scale_types
+from ...common.workspace import (
+    WorkspaceSection,
+    align_up,
+    append_workspace_section,
+    get_cached_constant_tensor,
+    get_cached_strided_offsets,
+    validate_workspace_buffer,
+    workspace_section_view,
+)
 from ..sage.config import (
     SageAttentionConfig,
     sage_scale_shapes,
@@ -116,11 +125,15 @@ class BlockSparsePlanState:
     compiled: Callable[..., object]
 
     # All plan-stream work happens-before run after waiting on this event.
-    ready_event: torch.cuda.Event
+    # Caller-workspace plans issue no plan-stream GPU work (cached constants
+    # synchronize on first creation), so ready_event is None and cross-stream
+    # CUDA graphs never capture an external event owned by the plan.
+    ready_event: torch.cuda.Event | None
     ready_stream_handle: int
     share_pattern_across_kv_heads: bool = False
     sm_scale: GlobalScale = 1.0
     output_scale: GlobalScale = 1.0
+    owns_workspace: bool = True
 
 
 class PlanLockOwner(Protocol):
@@ -138,13 +151,15 @@ def allocate_dummy_kv_valid_bits(
     seq_len_kv: int,
     device: torch.device,
 ) -> torch.Tensor:
-    """Allocate the shape-correct placeholder required by the prepare ABI."""
+    """Return a read-only cached zero placeholder matching the prepare ABI."""
 
-    return torch.zeros(
-        (batch_size, (seq_len_kv + 31) // 32),
+    words = (seq_len_kv + 31) // 32
+    return get_cached_constant_tensor(
+        device,
+        numel=batch_size * words,
         dtype=torch.uint32,
-        device=device,
-    )
+        fill_value=0,
+    ).view(batch_size, words)
 
 
 def allocate_route_storage(
@@ -152,8 +167,9 @@ def allocate_route_storage(
     device: torch.device,
     route_layout: BlockSparseRouteLayout,
     uniform_row_route_capacity: int,
+    route_workspace: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Allocate uniform plan-owned route slices and mutable route scratch."""
+    """Return read-only uniform route offsets and mutable route scratch."""
 
     expected_capacity = route_layout.num_rows * uniform_row_route_capacity
     if expected_capacity != route_layout.route_metadata_capacity:
@@ -163,18 +179,39 @@ def allocate_route_storage(
             "block-sparse route capacity must fit in signed int32: "
             f"got {expected_capacity}"
         )
-    offsets_i64 = torch.arange(
-        route_layout.num_rows + 1,
-        dtype=torch.int64,
-        device=device,
-    ) * int(uniform_row_route_capacity)
-    row_route_offsets = offsets_i64.to(torch.int32)
-    route_workspace = torch.empty(
-        route_layout.workspace_size_words,
-        dtype=torch.int32,
-        device=device,
+    row_route_offsets = get_cached_strided_offsets(
+        device,
+        count=route_layout.num_rows + 1,
+        stride=int(uniform_row_route_capacity),
     )
+    if route_workspace is None:
+        route_workspace = torch.empty(
+            route_layout.workspace_size_words,
+            dtype=torch.int32,
+            device=device,
+        )
     return row_route_offsets, route_workspace
+
+
+def resolve_block_sparse_workspace_sections(
+    *,
+    route_words: int,
+    sage_words: int,
+) -> tuple[WorkspaceSection | None, WorkspaceSection | None, int]:
+    """Lay out mutable block-sparse route and Sage scale scratch sections."""
+
+    byte_end = 0
+    route_section: WorkspaceSection | None = None
+    sage_section: WorkspaceSection | None = None
+    if route_words > 0:
+        route_section, byte_end = append_workspace_section(
+            byte_end, (route_words,), torch.int32
+        )
+    if sage_words > 0:
+        sage_section, byte_end = append_workspace_section(
+            byte_end, (sage_words,), torch.float32
+        )
+    return route_section, sage_section, align_up(byte_end) if byte_end > 0 else 0
 
 
 def block_sparse_route_capacity(
@@ -221,6 +258,7 @@ def build_block_sparse_plan_state(
     sm_scale: GlobalScale | None = None,
     output_scale: GlobalScale = 1.0,
     enable_pdl: bool = False,
+    workspace_buffer: torch.Tensor | None = None,
 ) -> BlockSparsePlanState:
     """Build one format- and route-specialized plan atomically."""
 
@@ -289,14 +327,8 @@ def build_block_sparse_plan_state(
         row_route_offsets = None
         route_workspace = None
         sage_scales = None
-        if spec.sage_scales is not None:
-            sage_scales = torch.empty(
-                spec.sage_scales.total_words(static.batch_size * static.num_kv_heads),
-                dtype=torch.float32,
-                device=device,
-            )
-        if static.use_block_sparse:
-            route_layout = BlockSparseRouteLayout.create(
+        route_layout = (
+            BlockSparseRouteLayout.create(
                 kv_route_size=static.kv_route_size,
                 kv_block_size=static.kv_block_size,
                 page_size=static.page_size,
@@ -304,6 +336,47 @@ def build_block_sparse_plan_state(
                 route_metadata_capacity=num_rows * max_row_route_capacity,
                 num_rows=num_rows,
             )
+            if static.use_block_sparse
+            else None
+        )
+        route_words = (
+            route_layout.workspace_size_words if route_layout is not None else 0
+        )
+        sage_words = (
+            spec.sage_scales.total_words(static.batch_size * static.num_kv_heads)
+            if spec.sage_scales is not None
+            else 0
+        )
+        route_section, sage_section, total_workspace_bytes = (
+            resolve_block_sparse_workspace_sections(
+                route_words=route_words,
+                sage_words=sage_words,
+            )
+        )
+        owns_workspace = False
+        if total_workspace_bytes > 0:
+            if workspace_buffer is not None:
+                validate_workspace_buffer(
+                    workspace_buffer,
+                    device=device,
+                    required_bytes=total_workspace_bytes,
+                )
+                if route_section is not None:
+                    route_workspace = workspace_section_view(
+                        workspace_buffer, route_section
+                    )
+                if sage_section is not None:
+                    sage_scales = workspace_section_view(workspace_buffer, sage_section)
+            else:
+                owns_workspace = True
+                if sage_words > 0:
+                    sage_scales = torch.empty(
+                        sage_words,
+                        dtype=torch.float32,
+                        device=device,
+                    )
+        if static.use_block_sparse:
+            assert route_layout is not None
             if not static.use_kv_valid_bits:
                 dummy_kv_valid_bits = allocate_dummy_kv_valid_bits(
                     batch_size=static.batch_size,
@@ -314,8 +387,13 @@ def build_block_sparse_plan_state(
                 device=device,
                 route_layout=route_layout,
                 uniform_row_route_capacity=max_row_route_capacity,
+                route_workspace=route_workspace,
             )
-        ready_event = record_block_sparse_plan_ready_event(plan_stream)
+        ready_event = (
+            record_block_sparse_plan_ready_event(plan_stream)
+            if owns_workspace
+            else None
+        )
 
     return BlockSparsePlanState(
         use_block_sparse=static.use_block_sparse,
@@ -351,6 +429,7 @@ def build_block_sparse_plan_state(
         ready_event=ready_event,
         ready_stream_handle=plan_stream.cuda_stream,
         share_pattern_across_kv_heads=static.share_pattern_across_kv_heads,
+        owns_workspace=owns_workspace,
     )
 
 
@@ -386,13 +465,12 @@ def wait_and_record_block_sparse_plan(
 
     if stream.device != state.device:
         raise ValueError("run stream must share the planned CUDA device")
-    if stream.cuda_stream != state.ready_stream_handle:
+    if (
+        state.ready_event is not None
+        and stream.cuda_stream != state.ready_stream_handle
+    ):
         stream.wait_event(state.ready_event)
 
-    if state.dummy_kv_valid_bits is not None:
-        state.dummy_kv_valid_bits.record_stream(stream)
-    if state.row_route_offsets is not None:
-        state.row_route_offsets.record_stream(stream)
     if state.route_workspace is not None:
         state.route_workspace.record_stream(stream)
     if state.sage_scales is not None:
@@ -403,8 +481,10 @@ __all__ = [
     "BlockSparsePlanState",
     "allocate_dummy_kv_valid_bits",
     "allocate_route_storage",
+    "block_sparse_route_capacity",
     "build_block_sparse_plan_state",
     "record_block_sparse_plan_ready_event",
+    "resolve_block_sparse_workspace_sections",
     "serialize_plan",
     "wait_and_record_block_sparse_plan",
 ]

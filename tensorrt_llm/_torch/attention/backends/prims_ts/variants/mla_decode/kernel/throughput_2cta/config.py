@@ -53,6 +53,41 @@ OUTPUT_TMA_STAGES = 2
 OUTPUT_TMA_STAGE_BYTES = 64 * 256
 
 
+@dataclass(frozen=True)
+class SparseSchedule:
+    """Sparse-plan loader, pipeline and epilogue choices of one 2CTA kernel.
+
+    One immutable value per plan; it is part of the kernel's compile identity
+    and is validated when the kernel's configuration is built
+    (:func:`make_mla_decode_config`; ``MlaDecodeTs.make_config`` also requires
+    a single KV split for Dv panels).
+
+    - ``gather_warps``: warps that issue the sparse gathers. 1 keeps the
+      pool's default loader (the native FP8 split K/V pipeline for sparse
+      E4M3); 4 or 8 select multi-warp BF16 combined loading.
+    - ``kv_stages``: whole-tile K/V stages; 0 keeps the loader's default.
+    - ``k_stages``: K stages among the native FP8 split pipeline's
+      ``kv_stages`` (2 or 3; the rest hold V).
+    - ``dv_panels``: D256 output panels per row, each owned by its own 2CTA
+      cluster (1 or 2).
+    - ``quantized_output_from_registers``: fused quantized output stored from
+      registers instead of the staged output tile.
+    - ``fold_output_norm``: fold the row normalization into the quantizer
+      (applied by the FP8 split schedule's fused quantized epilogue only).
+    - ``uniform_pages`` / ``balanced_registers``: the multi-warp BF16 uniform
+      page cache and the sparse FP8 register split.
+    """
+
+    gather_warps: int = 1
+    kv_stages: int = 0
+    k_stages: int = 2
+    dv_panels: int = 1
+    quantized_output_from_registers: bool = False
+    fold_output_norm: bool = False
+    uniform_pages: bool = False
+    balanced_registers: bool = False
+
+
 @dataclass
 class MlaDecodeConfig(Nvfp4KVConfig):
     """MLA decode kernel configuration.
@@ -83,6 +118,9 @@ class MlaDecodeConfig(Nvfp4KVConfig):
     iterations_qk_rope: int = 1  # rope_dim / mma_qk_tiler_k = 64/64
     iterations_qk: int = 9  # latent + rope
     iterations_pv_k: int = 4  # mma_qk_tiler[1] / mma_pv_tiler[2] = 128/32
+    # Two D256 output panels per row, one 2CTA cluster each (grid Z = panel,
+    # one O stage, panel 0 writes the LSE); SparseSchedule.dv_panels == 2.
+    split_dv: bool = False
     iterations_pv_n: int = 2  # latent_dim / mma_pv_tiler[1] = 512/256
     # BF16 keeps the hardware-legal K64/PV-K32 transactions, but publishes two
     # consecutive transactions under one TMA/UMMA pipeline stage.  This
@@ -96,6 +134,8 @@ class MlaDecodeConfig(Nvfp4KVConfig):
 
     # Final quantized output can use a staged TMA store on padding warp 10.
     use_tma_output: bool = False
+    # Fused quantized output: fold the row normalization into the quantizer.
+    fold_output_norm: bool = False
     # Final BF16 sparse output: each correction warp stages its 32-row boxes
     # in swizzled SMEM and issues its own TMA stores.
     stage_bf16_output: bool = False
@@ -367,10 +407,7 @@ def make_mla_decode_config(
     mask_type: MaskType | str = MaskType.CAUSAL,
     cp_world: int = 1,
     cp_interleave_size: int = 1,
-    sparse_gather_warps: int = 1,
-    sparse_kv_stages: int = 0,
-    cache_uniform_sparse_pages: bool = False,
-    balance_sparse_registers: bool = False,
+    sparse_schedule: SparseSchedule | None = None,
     fuse_output_quant: bool = False,
     softmax_rescale_threshold_log2: float = 0.0,
     kv_cache_format: str = "native",
@@ -378,6 +415,16 @@ def make_mla_decode_config(
     lse_base_on_e: bool = False,
 ) -> MlaDecodeConfig:
     """Create and populate a MlaDecodeConfig from problem parameters."""
+    sparse_schedule = sparse_schedule or SparseSchedule()
+    sparse_gather_warps = sparse_schedule.gather_warps
+    sparse_kv_stages = sparse_schedule.kv_stages
+    quantized_output_from_registers = sparse_schedule.quantized_output_from_registers
+    if sparse_schedule.dv_panels not in (1, 2):
+        raise ValueError(
+            f"2CTA sparse MLA supports one or two D256 Dv panels, "
+            f"got {sparse_schedule.dv_panels}"
+        )
+    split_dv = sparse_schedule.dv_panels == 2
     validate_nvfp4_kv_formats(
         kv_cache_format, extra_kv_cache_format, rope_dim, qkv_dtype, page_size
     )
@@ -472,7 +519,8 @@ def make_mla_decode_config(
         cfg.softmax_reg_num = 160
         cfg.correction_reg_num = 160
         cfg.other_reg_num = 32
-        cfg.mma_o_stage = 2
+        # Each PV panel owns one TMEM accumulator. Reuse waits for correction.
+        cfg.mma_o_stage = 1 if split_dv else 2
         cfg.epilogue_sync_bar_id = 4
         if page_size == 1:
             # Independent QK/PV streams retain two whole K/V tiles each. A
@@ -525,20 +573,60 @@ def make_mla_decode_config(
         cfg.correction_reg_num = 160 if sparse_gather_warps == 8 else 192
         cfg.other_reg_num = 64
 
-    split_fp8_kv_stages = (
+    native_fp8_split = (
         qkv_dtype == "e4m3"
         and page_size == 1
         and sparse_gather_warps == 1
         and not has_nvfp4_kv
-        and not fuse_output_quant
     )
+    if split_dv and not (
+        native_fp8_split
+        and not rope_dim
+        and not is_persistent
+        and not fuse_output_quant
+        and mma_pv_tiler_mn[1] == 256
+    ):
+        # Only the native FP8 D512 loaders and the BF16 output stores add the
+        # panel column, and grid Z = 2 assumes N256 PV tiles; the quantized
+        # epilogue, split partials and persistent work tiles address whole rows.
+        raise ValueError(
+            "Dv panels require a nonpersistent native FP8 D512 sparse plan with "
+            "N256 PV tiles and without a fused output quant"
+        )
+    if quantized_output_from_registers and not (fuse_output_quant and native_fp8_split):
+        raise ValueError(
+            "quantized_output_from_registers requires a fused output quant on the "
+            "native FP8 split K/V pipeline"
+        )
+    # The staged quantized-output tile takes the SMEM of the extra K/V
+    # stages; a quantized output stored from registers leaves it to them.
+    # MlaDecodeTs.make_config drops the staged tile for the same flag.
+    split_fp8_kv_stages = native_fp8_split and (
+        not fuse_output_quant or quantized_output_from_registers
+    )
+    if sparse_kv_stages and native_fp8_split and not split_fp8_kv_stages:
+        raise ValueError(
+            "FP8 split K/V stages with a fused output quant require "
+            "quantized_output_from_registers"
+        )
+    if sparse_schedule.k_stages != 2 and not (
+        sparse_kv_stages and split_fp8_kv_stages and not rope_dim
+    ):
+        raise ValueError("k_stages requires the native FP8 D512 split K/V pipeline")
     if sparse_kv_stages and split_fp8_kv_stages:
-        # Native FP8 counts both split streams: two K stages, the rest V. A
-        # third V stage spends the remaining 32 KiB per CTA on gather depth
-        # (D512; D576 on SM107, where the policy requests it).
+        # Native FP8 counts both split streams: two K stages by default, the
+        # rest V. A third V stage spends the remaining 32 KiB per CTA on gather
+        # depth (D512; D576 on SM107, where the policy requests it); a third K
+        # stage instead hides HBM-resident K gathers of long decode lists.
         if sparse_kv_stages not in (4, 5):
             raise ValueError("FP8 split K/V pipeline supports four or five stages")
-        cfg.load_k_stage, cfg.load_v_stage = 2, sparse_kv_stages - 2
+        k_stages = sparse_schedule.k_stages
+        if k_stages not in (2, 3) or sparse_kv_stages - k_stages < 2:
+            raise ValueError(
+                f"FP8 split K/V pipeline needs two or three K stages and at least "
+                f"two V stages, got {k_stages} of {sparse_kv_stages}"
+            )
+        cfg.load_k_stage, cfg.load_v_stage = k_stages, sparse_kv_stages - k_stages
     elif sparse_kv_stages:
         if qkv_dtype != "bf16" or page_size != 1 or sparse_gather_warps not in (4, 8):
             raise ValueError("pipeline tuning requires multi-warp BF16 sparse 2CTA")
@@ -546,7 +634,7 @@ def make_mla_decode_config(
             raise ValueError("combined KV pipeline requires at least four stages")
         cfg.load_kv_stage = sparse_kv_stages
 
-    if cache_uniform_sparse_pages:
+    if sparse_schedule.uniform_pages:
         if qkv_dtype != "bf16" or page_size != 1 or sparse_gather_warps not in (4, 8):
             raise ValueError("uniform K cache requires multi-warp BF16 sparse loading")
         cfg.cache_uniform_sparse_pages = True
@@ -554,7 +642,7 @@ def make_mla_decode_config(
         cfg.correction_reg_num = 160 if sparse_gather_warps == 8 else 192
         cfg.other_reg_num = 64 if sparse_gather_warps == 8 else 96
 
-    if balance_sparse_registers:
+    if sparse_schedule.balanced_registers:
         if page_size != 1 or qkv_dtype != "e4m3":
             raise ValueError("balanced registers require sparse FP8")
         # D512's register DSMEM stores benefit from a larger loader budget;
@@ -626,7 +714,8 @@ def make_mla_decode_config(
     cfg.iterations_qk_rope = 1 if cfg.rope_dim > 0 else 0
     cfg.iterations_qk = cfg.iterations_qk_latent + cfg.iterations_qk_rope
     cfg.iterations_pv_k = cfg.mma_qk_tiler[1] // cfg.mma_pv_tiler[2]
-    cfg.iterations_pv_n = cfg.latent_dim // cfg.mma_pv_tiler[1]
+    cfg.split_dv = split_dv
+    cfg.iterations_pv_n = 1 if split_dv else cfg.latent_dim // cfg.mma_pv_tiler[1]
     cfg.kv_subtiles_per_stage = 1 if qkv_dtype == "e4m3" else 2
     require_divisible(
         "iterations_qk_latent",

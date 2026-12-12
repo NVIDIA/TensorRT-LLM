@@ -208,6 +208,8 @@ def prepare_block_sparse_run_unchecked(
         effective_kv_valid_bits = state.dummy_kv_valid_bits
     if state.use_block_sparse:
         assert effective_kv_valid_bits is not None
+    if (getattr(state, "sage", None) is not None) != (sage is not None):
+        raise ValueError("sage params presence must match the plan")
     if out is None:
         out = torch.empty(
             (state.batch_size, state.seq_len_q, state.num_qo_heads, state.head_dim),

@@ -35,6 +35,8 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
+import torch
+
 from ._worktile_scope import with_scalar_work_tile_info
 
 
@@ -53,7 +55,6 @@ def attention_kernel_identity(
     key = compile_cache_key(spec, options, extra)
     if key is None:
         return None
-    import torch
 
     # A family target such as sm100f can cover physical GPUs with different
     # host-selected tuning defaults. The module metadata keys the target;
@@ -138,6 +139,45 @@ def is_attention_kernel_cached(
     ).is_compiled
 
 
+def attention_kernel_payload(
+    family: str,
+    kind: str,
+    spec: object,
+    options: str,
+    builder: str,
+    builder_args: tuple,
+    *,
+    extra: tuple = (),
+) -> dict | None:
+    """A GPU-less compile-worker payload for a kernel missing from the disk cache.
+
+    ``builder`` names ``"module:function"``; the worker calls it with
+    ``builder_args`` (picklable) to get the compile_fn that
+    ``build_and_load_attention_kernel`` would run. Returns None when the
+    kernel is cached or cannot be persisted (the caller compiles it in process).
+    Call under the CUDA device the kernel is planned for.
+    """
+    from tensorrt_llm._torch.attention.backends._cute_dsl_compat import JitSpecCuteDsl
+
+    identity = attention_kernel_identity(kind, spec, options, extra)
+    if identity is None:
+        return None
+    name, source_hash = identity
+    module_name = f"prims_ts_{family}"
+    disk_spec = JitSpecCuteDsl(module_name, name, None, source_hash)
+    if disk_spec.is_compiled:
+        return None
+    return dict(
+        builder=builder,
+        builder_args=builder_args,
+        enable_tvm_ffi=True,
+        module_name=module_name,
+        kernel_name=disk_spec.kernel_name,
+        module_dir=str(disk_spec.module_dir),
+        source_sha256=source_hash,
+    )
+
+
 @functools.cache
 def kernel_source_files() -> tuple[str, ...]:
     # Family adapters share masks, reductions, sparse/Sage preparation and
@@ -160,6 +200,8 @@ def stable_value(value: object) -> object:
         return (type(value).__module__, type(value).__qualname__, value.name)
     if value is None or type(value) in (bool, int, float, str):
         return value
+    if isinstance(value, torch.dtype):
+        return ("torch.dtype", str(value))
     if isinstance(value, type):
         return (value.__module__, value.__qualname__)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):

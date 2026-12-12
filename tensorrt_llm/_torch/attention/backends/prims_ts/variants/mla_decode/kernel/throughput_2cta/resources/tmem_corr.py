@@ -53,6 +53,9 @@ class TmemCorrResource(HighThroughputMlaResource):
     epilogue_row_max: cutlass.Constexpr[TaskLocalVariable] = (
         TaskLocalVariable.uninitialized()
     )
+    epilogue_rope_position: cutlass.Constexpr[TaskLocalVariable] = (
+        TaskLocalVariable.uninitialized()
+    )
     epilogue_row_sum: cutlass.Constexpr[TaskLocalVariable] = (
         TaskLocalVariable.uninitialized()
     )
@@ -67,6 +70,12 @@ class TmemCorrResource(HighThroughputMlaResource):
         ("epilogue_row_sum", Float32, Float32(0), "Final exchanged row sum."),
         ("epilogue_row_max", Float32, Float32(0), "Final row max for LSE."),
         (
+            "epilogue_rope_position",
+            Int32,
+            Int32(0),
+            "RoPE position of this thread's output row.",
+        ),
+        (
             "correction_factor",
             Float32,
             Float32(0),
@@ -78,6 +87,7 @@ class TmemCorrResource(HighThroughputMlaResource):
     # Per-task state
     cta_rank: Any = field(init=False, default=None)
     final_row_stats: Any = field(init=False, default=None)
+    gmem_o_ref: Any = None  # Fused-output epilogue that rotates the final O
     page_offsets: Any = None
     score_resource: Any = None
     smem_exchange: Any = None
@@ -166,6 +176,16 @@ class TmemCorrResource(HighThroughputMlaResource):
             cfg.epilogue_sync_bar_id, thread_count=cfg.epilogue_sync_threads
         )
         return row_sum, row_max
+
+    @consumer_work(work_attrs=WorkAttr.AUXILIARY, returns=epilogue_rope_position)
+    @cute.jit
+    def load_epilogue_rope_position(self, stage_info: StageInfo):
+        """Issue the output row's RoPE position load before the epilogue.
+
+        Its first use is in the rotary O slice, so its latency hides behind
+        the earlier slices instead of preceding the coefficient loads there.
+        """
+        return self.gmem_o_ref.output_rope_position(stage_info)
 
     @producer_work
     @cute.jit

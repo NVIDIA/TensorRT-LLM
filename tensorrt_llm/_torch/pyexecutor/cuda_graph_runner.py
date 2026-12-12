@@ -2363,8 +2363,8 @@ class CUDAGraphRunner:
         devices = {
             workspace.device
             for metadata in self.graph_metadata.values()
-            for _, workspace in metadata.get("qsa_prims_ts_resources",
-                                             {}).values()
+            for workspace in metadata.get("qsa_prims_ts_resources",
+                                          {}).values()
         }
         for device in devices:
             torch.cuda.synchronize(device)

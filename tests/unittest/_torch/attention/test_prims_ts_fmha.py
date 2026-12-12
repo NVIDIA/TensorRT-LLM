@@ -1869,7 +1869,7 @@ def test_generation_wrapper_plans_once_and_reads_live_fixed_metadata(
     )
     monkeypatch.setattr(
         prims_ts_package,
-        "get_prims_ts_batch_decode_workspace_size",
+        "get_prims_ts_batch_decode_max_workspace_size",
         Mock(return_value=64),
     )
     monkeypatch.setattr(
@@ -2339,7 +2339,7 @@ def test_mla_eager_wrapper_plans_once_and_reads_live_fixed_metadata(
     )
     monkeypatch.setattr(
         prims_ts_package,
-        "get_prims_ts_batch_mla_decode_workspace_size",
+        "get_prims_ts_batch_mla_decode_max_workspace_size",
         Mock(return_value=64),
     )
     monkeypatch.setattr(
@@ -2741,7 +2741,7 @@ def test_mla_wrapper_receives_v2_bound_and_shared_workspace(
     )
     monkeypatch.setattr(
         prims_ts_package,
-        "get_prims_ts_batch_mla_decode_workspace_size",
+        "get_prims_ts_batch_mla_decode_max_workspace_size",
         Mock(return_value=96),
     )
     monkeypatch.setattr(
@@ -2856,7 +2856,7 @@ def test_mla_prepare_workspace_sizes_caller_owned_workspace(
     workspace_size = Mock(return_value=48)
     monkeypatch.setattr(
         prims_ts_package,
-        "get_prims_ts_batch_mla_decode_workspace_size",
+        "get_prims_ts_batch_mla_decode_max_workspace_size",
         workspace_size,
     )
     attn = _Attention(head_dim=576, is_mla=True, num_heads=4)
@@ -2905,7 +2905,6 @@ def test_mla_prepare_workspace_sizes_caller_owned_workspace(
     assert "store_softmax_stats" not in workspace_size.call_args.kwargs
     assert workspace_size.call_args.kwargs["cp_world"] == (2 if helix else 1)
     assert workspace_size.call_args.kwargs["cp_interleave_size"] == (32 if helix else 1)
-    assert workspace_size.call_args.kwargs["validate"] is False
     assert workspace.numel() == 48
 
 
@@ -2918,7 +2917,7 @@ def test_mla_prepare_workspace_preserves_cached_wrappers_with_stable_allocation(
     workspace_size = Mock(return_value=48)
     monkeypatch.setattr(
         prims_ts_package,
-        "get_prims_ts_batch_mla_decode_workspace_size",
+        "get_prims_ts_batch_mla_decode_max_workspace_size",
         workspace_size,
     )
     attn = _Attention(head_dim=576, is_mla=True, num_heads=4)
@@ -2962,7 +2961,7 @@ def test_mla_caller_workspace_grows_across_plan_profiles(
     required_bytes = iter((32, 64))
     monkeypatch.setattr(
         prims_ts_package,
-        "get_prims_ts_batch_mla_decode_workspace_size",
+        "get_prims_ts_batch_mla_decode_max_workspace_size",
         lambda *args, **kwargs: next(required_bytes),
     )
     attn = _Attention(head_dim=576, is_mla=True, num_heads=4)
@@ -3003,12 +3002,12 @@ def test_mla_workspace_size_cache_tracks_request_geometry(
 ) -> None:
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     workspace_size = Mock(
-        side_effect=lambda batch, heads, latent, rope, page, capacity, **kwargs: (
-            32 * batch * kwargs["max_q_len"] + capacity
+        side_effect=lambda max_batch, heads, latent, rope, page, capacity, **kwargs: (
+            32 * max_batch * kwargs["max_q_len"] + capacity
         )
     )
     monkeypatch.setattr(
-        prims_ts_package, "get_prims_ts_batch_mla_decode_workspace_size", workspace_size
+        prims_ts_package, "get_prims_ts_batch_mla_decode_max_workspace_size", workspace_size
     )
     attn = _Attention(head_dim=576, is_mla=True, num_heads=4)
     attn.quant_mode = QuantMode.FP8_KV_CACHE if fp8 else QuantMode(0)
@@ -3027,10 +3026,8 @@ def test_mla_workspace_size_cache_tracks_request_geometry(
     )
     workspace = torch.empty(0, dtype=torch.uint8)
     q = forward_args = None
-    for index, (batch, query_width) in enumerate(((2, 1), (2, 6), (4, 8), (2, 1))):
+    for index, (batch, query_width) in enumerate(((2, 1), (4, 1), (2, 6), (4, 8), (2, 1))):
         metadata.num_generations = batch
-        metadata.max_num_requests = 4 * (index + 1)
-        metadata.max_num_tokens = 32 * (index + 1)
         metadata.is_cuda_graph = bool(index % 2)
         q = torch.empty((batch * query_width, attn.num_heads * 576), dtype=torch.bfloat16)
         forward_args = AttentionForwardArgs(
@@ -3041,10 +3038,9 @@ def test_mla_workspace_size_cache_tracks_request_geometry(
             else None,
         )
         fmha.prepare_workspace(q, None, None, metadata, forward_args, workspace)
-        assert workspace.numel() >= 32 * batch * query_width + 96
+        assert workspace.numel() >= 32 * 4 * query_width + 96
 
     assert workspace_size.call_count == 3
-    assert all(call.kwargs["validate"] is False for call in workspace_size.call_args_list)
     assert all(call.kwargs["cp_world"] == 1 for call in workspace_size.call_args_list)
     assert all(call.kwargs["cp_interleave_size"] == 1 for call in workspace_size.call_args_list)
     assert q is not None and forward_args is not None
@@ -3075,7 +3071,7 @@ def test_mla_workspace_size_cache_tracks_request_geometry(
     fmha.prepare_workspace(q, None, None, metadata, forward_args, workspace)
     assert workspace_size.call_count == 5
     assert workspace_size.call_args.args[5] == 2048
-    assert workspace.numel() == 32 * 2 + 2048
+    assert workspace.numel() == 32 * 4 + 2048
 
 
 @pytest.mark.cpu_only
@@ -3085,7 +3081,7 @@ def test_mla_workspace_size_cache_preserves_allocation_checks(
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     workspace_size = Mock(return_value=48)
     monkeypatch.setattr(
-        prims_ts_package, "get_prims_ts_batch_mla_decode_workspace_size", workspace_size
+        prims_ts_package, "get_prims_ts_batch_mla_decode_max_workspace_size", workspace_size
     )
     attn = _Attention(head_dim=576, is_mla=True, num_heads=4)
     fmha = PrimsTSFmha(attn)
@@ -3137,7 +3133,7 @@ def test_mla_context_workspace_tracks_each_chunk_without_decode_size_cache(
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     workspace_size = Mock(side_effect=AssertionError("context must not use decode sizing"))
     monkeypatch.setattr(
-        prims_ts_package, "get_prims_ts_batch_mla_decode_workspace_size", workspace_size
+        prims_ts_package, "get_prims_ts_batch_mla_decode_max_workspace_size", workspace_size
     )
     attn = _Attention(head_dim=192, is_mla=True, num_heads=4)
     attn.quant_mode = QuantMode.FP8_KV_CACHE if fp8 else QuantMode(0)
@@ -3180,7 +3176,7 @@ def test_decode_prepare_workspace_reserves_tail_after_compact_preprocessing(
     workspace_size = Mock(return_value=48)
     monkeypatch.setattr(
         prims_ts_package,
-        "get_prims_ts_batch_decode_workspace_size",
+        "get_prims_ts_batch_decode_max_workspace_size",
         workspace_size,
     )
     attn = _Attention()
@@ -3222,7 +3218,6 @@ def test_decode_prepare_workspace_reserves_tail_after_compact_preprocessing(
     assert workspace_size.call_args.kwargs["q_dtype"] == expected_dtype
     assert workspace_size.call_args.kwargs["kv_dtype"] == expected_dtype
     assert workspace_size.call_args.kwargs["out_dtype"] == torch.bfloat16
-    assert workspace_size.call_args.kwargs["validate"] is False
 
     for layer in (fmha, PrimsTSFmha(attn)):
         layer._multi_processor_count = 1
@@ -3259,7 +3254,7 @@ def test_decode_workspace_tail_is_stable_across_mixed_context_layouts(
     )
     monkeypatch.setattr(
         prims_ts_package,
-        "get_prims_ts_batch_decode_workspace_size",
+        "get_prims_ts_batch_decode_max_workspace_size",
         lambda *args, **kwargs: 48,
     )
     attn = _Attention()
@@ -3308,7 +3303,7 @@ def test_workspace_cannot_grow_during_capture(monkeypatch: pytest.MonkeyPatch) -
     )
     monkeypatch.setattr(
         prims_ts_package,
-        "get_prims_ts_batch_decode_workspace_size",
+        "get_prims_ts_batch_decode_max_workspace_size",
         lambda *args, **kwargs: 32,
     )
     metadata = SimpleNamespace(
@@ -3513,6 +3508,73 @@ def test_cache_free_context_plans_contiguous_wrapper_once(monkeypatch: pytest.Mo
     assert run_kwargs["out"].data_ptr() == output.data_ptr()
     assert run_kwargs["softmax_scale"] == fmha._get_bmm1_scale(attn)
     assert run_kwargs["output_scale"] == 1.0
+    assert "workspace_buffer" not in plan_kwargs
+
+    # VC-Attention shares one caller-owned workspace across layers on the metadata.
+    vc_ws_size = Mock(return_value=128)
+    monkeypatch.setattr(
+        prims_context_module, "get_prims_ts_batch_prefill_workspace_size", vc_ws_size
+    )
+    allocated = []
+    real_empty = torch.empty
+
+    def fake_cuda_empty(*size, dtype=None, device=None, **kwargs):
+        if device is not None and torch.device(device).type == "cuda":
+            buf = real_empty(*size, dtype=dtype, device="cpu")
+            allocated.append(buf)
+            return buf
+        return real_empty(*size, dtype=dtype, device=device, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", fake_cuda_empty)
+    vc_wrapper = Mock()
+    monkeypatch.setattr(
+        prims_context_module, "BatchPrefillTSWrapper", Mock(return_value=vc_wrapper)
+    )
+    vc_metadata = SimpleNamespace(
+        kv_cache_manager=None,
+        num_contexts=batch_size,
+        num_generations=0,
+        max_seq_len=seq_len,
+        prompt_lens_cpu_runtime=torch.full((batch_size,), seq_len, dtype=torch.int32),
+        fmha_plan_caches={},
+    )
+    cuda_device = torch.device("cuda", 0)
+    vc_q = Mock(
+        dtype=torch.bfloat16,
+        device=cuda_device,
+        shape=(batch_size * seq_len, attn.num_heads * attn.head_dim),
+    )
+    vc_q.view.return_value = SimpleNamespace(dtype=torch.bfloat16, device=cuda_device)
+    vc_kv = Mock()
+    vc_kv.view.return_value = SimpleNamespace(dtype=torch.bfloat16)
+    vc_kv.view_as.return_value = SimpleNamespace(dtype=torch.bfloat16)
+    vc_out = Mock()
+    vc_out.view.return_value = SimpleNamespace(dtype=torch.bfloat16)
+    vc_operands = SimpleNamespace(
+        q=None,
+        k=SimpleNamespace(dtype=torch.bfloat16),
+        v=SimpleNamespace(dtype=torch.float8_e4m3fn),
+        params=object(),
+        demean=True,
+        repair_tiles=0,
+    )
+    vc_args = AttentionForwardArgs(
+        output=vc_out,
+        attention_input_type=AttentionInputType.context_only,
+        attention_mask=PredefinedAttentionMask.FULL,
+        vc_attention=True,
+        vc_operands=vc_operands,
+    )
+    layer_a, layer_b = PrimsTSFmha(attn), PrimsTSFmha(attn)
+    layer_a.forward(vc_q, vc_kv, vc_kv, vc_metadata, vc_args)
+    layer_b.forward(vc_q, vc_kv, vc_kv, vc_metadata, vc_args)
+    assert len(allocated) == 1
+    assert vc_wrapper.plan.call_count == 2
+    assert (
+        vc_wrapper.plan.call_args_list[0].kwargs["workspace_buffer"]
+        is vc_wrapper.plan.call_args_list[1].kwargs["workspace_buffer"]
+        is allocated[0]
+    )
 
 
 @pytest.mark.cpu_only

@@ -94,6 +94,55 @@ SoftmaxChunk: TypeAlias = cutlass.Vector
 SoftmaxChunks: TypeAlias = list[SoftmaxChunk]
 SoftmaxRowSumContribution: TypeAlias = SoftmaxChunks | SoftmaxScalar
 
+
+def _edge_mask_ptx(width: int, left: bool) -> str:
+    # A uniform branch skips every compare and select on interior tiles.
+    # Keep the score registers live across the branch for the partially masked tile.
+    lines = ["{", f".reg .f32 score<{width}>;", ".reg .pred p;"]
+    lines.extend(f"mov.f32 score{i}, {{$r{i + 2}}};" for i in range(width))
+    skip = "le.s32 p, {$r0}, 0" if left else f"ge.s32 p, {{$r0}}, {width}"
+    lines.extend((f"setp.{skip};", "@p bra.uni DONE;"))
+    compare = "gt" if left else "le"
+    for i in range(width):
+        lines.extend(
+            (
+                f"setp.{compare}.s32 p, {{$r1}}, {i};",
+                f"@p mov.b32 score{i}, 0xff7fffff;",
+            )
+        )
+    lines.append("DONE:")
+    lines.extend(f"mov.f32 {{$w{i}}}, score{i};" for i in range(width))
+    lines.append("}")
+    return "\n".join(lines)
+
+
+_EDGE_MASK_PTX = {
+    (width, left): _edge_mask_ptx(width, left)
+    for width in (16, 32, 64, 128)
+    for left in (False, True)
+}
+
+
+@cute.jit
+def mask_score_chunk(
+    scores: SoftmaxChunk,
+    warp_bound: Int32,
+    lane_bound: Int32,
+    width: cutlass.Constexpr[int],
+    left: cutlass.Constexpr[bool],
+) -> SoftmaxChunk:
+    """Apply one edge, skipping the chunk when every lane can see all its keys."""
+    operands = [warp_bound, lane_bound]
+    for i in cutlass.range_constexpr(width):
+        operands.append(scores[i])
+    values = cute.arch.inline_ptx(
+        _EDGE_MASK_PTX[width, left],
+        write_only_types=[Float32] * width,
+        read_only_args=operands,
+    )
+    return cutlass.Vector.from_elements(values, Float32)
+
+
 # Trace-time storage for TmemSP s_data vectors (S/P chunks).
 # Stored at module level (not on self) to avoid adding a non-dynamic-expression
 # field to the dataclass, which breaks the framework's scf.if handling.
@@ -447,9 +496,13 @@ class TmemSPResource(MemoryResource):
         )
 
     @property
-    def uses_head_paired_causal_tail_mask(self) -> bool:
-        """Return whether TAIL should use head-paired causal masking."""
-        return self.cfg.is_causal and self.cfg.head_paired
+    def uses_same_q_tile_causal_tail_mask(self) -> bool:
+        """Head-paired peers and windowed clusters share a Q tile origin."""
+        return self.cfg.is_causal and (
+            self.cfg.head_paired
+            or self.cfg.clusters_query_heads
+            and self.cfg.window_size_left > 0
+        )
 
     @property
     def uses_left_window_loop_mask(self) -> bool:
@@ -567,6 +620,19 @@ class TmemSPResource(MemoryResource):
             + self.q_half * self.cfg.q_tile_m
         )
         k_max = kv_base + self.cfg.qk_mma_tiler[1] - Int32(1)
+        if cutlass.const_expr(self.cfg.splits_v_by_tokens):
+            warp_valid = q_min - kv_base + warp_id_in_sg * cute.arch.WARP_SIZE + 1
+            if warp_valid < self.cfg.qk_mma_tiler[1]:
+                for chunk_idx in cutlass.range_constexpr(num_chunks):
+                    first = warp_valid - chunk_idx * tmem_x
+                    s_data[chunk_idx] = mask_score_chunk(
+                        s_data[chunk_idx],
+                        first,
+                        first + cute.arch.lane_idx(),
+                        tmem_x,
+                        False,
+                    )
+            return s_data
         need_mask = q_min <= k_max
         if need_mask:
             q_idx = q_min + warp_id_in_sg * cute.arch.WARP_SIZE + cute.arch.lane_idx()
@@ -988,7 +1054,7 @@ class TmemSPResource(MemoryResource):
         if cutlass.const_expr(chunk_hi is None):
             chunk_hi = num_chunks
         partial = chunk_lo > 0 or chunk_hi < num_chunks
-        p_packing_ratio = self.cfg.qk_acc_dtype.width // self.cfg.v_dtype.width
+        p_packing_ratio = self.cfg.qk_acc_dtype.width // self.cfg.v_mma_dtype.width
         scale = scale_softmax_log2
         if cutlass.const_expr(self.cfg.vc_attention):
             # The row-max pass kept row_max in log2 units of the scaled scores.
@@ -1020,7 +1086,7 @@ class TmemSPResource(MemoryResource):
         p_data_packed = cutlass.Array(
             p_data_f32.data_ptr(),
             shape=(tmem_x * p_packing_ratio,),
-            dtype=self.cfg.v_dtype,
+            dtype=self.cfg.v_mma_dtype,
         )
         p_scale_log2 = Float32(self.cfg.pv_p_scale_log2)
         if cutlass.const_expr(self.cfg.vc_attention):
@@ -1131,7 +1197,7 @@ class TmemSPResource(MemoryResource):
             )
         use_fused_d128_fp8x4_pack = (
             not self.cfg.single_qkv_instance
-            and self.cfg.v_dtype == cutlass.Float8E4M3FN
+            and self.cfg.v_mma_dtype == cutlass.Float8E4M3FN
         )
         # One word holds four fp8 P values, so a pair of chunks is tmem_x words
         # and a chunk range inside a pair is a word sub-range of its store.
@@ -1167,8 +1233,8 @@ class TmemSPResource(MemoryResource):
             else:
                 for slice_idx in cutlass.range_constexpr(p_packing_ratio):
                     chunk_idx = pair_idx * p_packing_ratio + slice_idx
-                    p_chunk_dtype = s_data[chunk_idx].to(self.cfg.v_dtype)
-                    if cutlass.const_expr(self.cfg.v_dtype.width == 8):
+                    p_chunk_dtype = s_data[chunk_idx].to(self.cfg.v_mma_dtype)
+                    if cutlass.const_expr(self.cfg.v_mma_dtype.width == 8):
                         p_chunk_i8 = p_chunk_dtype.bitcast(cutlass.Int8)
                         p_data_packed[slice_idx * tmem_x : tmem_x] = p_chunk_i8
                     else:
@@ -1578,7 +1644,7 @@ class TmemSPResource(MemoryResource):
         """exp2 softmax P in f16x2 words with one MUFU op per score pair. The row
         sum adds the packed halves and the fp8 P is packed from the words. Returns
         the tile sum."""
-        assert self.cfg.v_dtype.width == 8
+        assert self.cfg.v_mma_dtype.width == 8
         tmem_x = self.cfg.tmem_x_load_s
         num_chunks = self.cfg.qk_mma_tiler[1] // tmem_x
         partial = chunk_lo > 0 or chunk_hi < num_chunks
@@ -1607,7 +1673,7 @@ class TmemSPResource(MemoryResource):
                     sums[pair_idx % 4] = add_f16x2_to_f32x2(sums[pair_idx % 4], word)
                 words += (word,)
             p_words[chunk_idx] = words
-        p_packing_ratio = self.cfg.qk_acc_dtype.width // self.cfg.v_dtype.width
+        p_packing_ratio = self.cfg.qk_acc_dtype.width // self.cfg.v_mma_dtype.width
         for pair_idx in cutlass.range_constexpr(
             chunk_lo // p_packing_ratio,
             (chunk_hi + p_packing_ratio - 1) // p_packing_ratio,
@@ -2309,12 +2375,41 @@ class TmemSPResource(MemoryResource):
         """Mask scores of keys ``base_k + [0, N)`` outside ``[window_start, window_end)``.
 
         ``None`` leaves that side unbounded. With both bounds, each 32-column
-        chunk builds one valid-bit word, so a score costs a bit test and a
-        predicated mask value. A single bound keeps one create_mask and a select,
+        chunk normally builds one valid-bit word. Wide BF16/FP8 windows can
+        specialize the tile to a single edge. A single bound keeps one create_mask and a select,
         which is as cheap and measured faster on fixed-length BF16 plans.
         """
         tmem_x = self.cfg.tmem_x_load_s
         num_chunks = self.cfg.qk_mma_tiler[1] // tmem_x
+        if cutlass.const_expr(
+            self.cfg.clusters_query_heads
+            and self.cfg.is_bf16_q_fp8_kv
+            and self.cfg.window_size_left >= self.cfg.kv_tile_n + cute.arch.WARP_SIZE
+            and window_start is not None
+            and window_end is not None
+        ):
+            # Across this warp's rows a K tile can cross only one window edge.
+            lane = cute.arch.lane_idx()
+            right_edge = window_end - base_k - lane < self.cfg.kv_tile_n
+            for chunk_idx in cutlass.range_constexpr(num_chunks):
+                chunk_base = base_k + chunk_idx * tmem_x
+                masked = s_data[chunk_idx]
+                if right_edge:
+                    bound = window_end - chunk_base
+                    masked = mask_score_chunk(
+                        masked, bound - lane, bound, tmem_x, False
+                    )
+                else:
+                    bound = window_start - chunk_base
+                    masked = mask_score_chunk(
+                        masked,
+                        bound - lane + cute.arch.WARP_SIZE - 1,
+                        bound,
+                        tmem_x,
+                        True,
+                    )
+                s_data[chunk_idx] = masked
+            return s_data
         if cutlass.const_expr(window_start is None or window_end is None):
             masked_values = cutlass.vector.full(
                 [tmem_x],
