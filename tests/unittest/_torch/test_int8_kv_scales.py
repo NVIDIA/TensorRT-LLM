@@ -8,6 +8,7 @@ from tensorrt_llm._torch.attention.attention import Attention
 from tensorrt_llm._torch.attention.backends.utils import create_attention
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modules.linear import Linear, WeightMode, WeightsLoadingConfig
+from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -86,6 +87,26 @@ def test_int8_kv_scale_reload_advances_versions_in_inference_mode() -> None:
     assert pointers == tuple(scale.data_ptr() for scale in scales)
     assert scales[0].item() == 0.25
     assert scales[1].item() == 4
+
+
+def test_int8_kv_shared_scale_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Report an entire calibrated range below half a step without changing the scale."""
+    qkv = _qkv()
+    warnings = []
+
+    def record(message, *, key):
+        if key == "int8_kv_cache_shared_scale_range":
+            warnings.append(message)
+
+    monkeypatch.setattr(logger, "warning_once", record)
+    cases = [(253, 1, False), (254, 1, False), (255, 1, True), (1, 255, True)]
+    for k, v, should_warn in cases:
+        warnings.clear()
+        qkv.load_weights(_weights(k, v))
+        assert bool(warnings) == should_warn
+        if should_warn:
+            assert "absmax/127" in warnings[0]
+        assert qkv.kv_cache_scaling_factor.item() == max(k, v)
 
 
 @pytest.mark.parametrize(

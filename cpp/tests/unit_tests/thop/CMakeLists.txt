@@ -13,6 +13,19 @@
 # License for the specific language governing permissions and limitations under
 # the License.
 
+add_tllm_gtest(
+  ncclProfilerUtilsTest
+  SOURCES
+  ncclProfilerUtilsTest.cpp
+  LINK_LIBRARIES
+  tllm::common_headers
+  CUDA::cudart
+  CUDA::cuda_driver
+  OWNER
+  common
+  LABELS
+  "unit;common;thop;gpu")
+
 if(${BUILD_PYT})
   add_tllm_gtest(
     fmhaParamsTest
@@ -34,6 +47,18 @@ if(${BUILD_PYT})
   target_include_directories(fmhaParamsTest
                              PRIVATE ${fmha_params_generated_include_dir})
 
+  add_tllm_gtest(
+    allreduceTacticCacheTest
+    OWNER
+    common
+    SOURCES
+    allreduceTacticCacheTest.cpp
+    LINK_LIBRARIES
+    tllm::common_logging
+    ${TORCH_LIBRARIES}
+    CUDA::cudart
+    LABELS
+    "unit;common;host")
   add_tllm_gtest(
     thUtilsTest
     OWNER

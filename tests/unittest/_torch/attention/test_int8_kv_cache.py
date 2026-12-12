@@ -34,7 +34,10 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 _PROMPT_LENS = [63, 31]
 _DECODE_STEPS = 3
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] >= 10,
+    reason="INT8 KV cache requires a pre-Blackwell GPU",
+)
 
 
 def _quantize(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -471,6 +474,20 @@ def validated_int8_inputs() -> Iterator[
         manager.shutdown()
 
 
+def test_int8_kv_validates_layer_scales_when_call_omits_both(validated_int8_inputs) -> None:
+    """Direct backend calls must validate the scale pair used by the kernel."""
+    attention, qkv, metadata, args = validated_int8_inputs
+    attention.kv_scale_orig_quant = args.kv_scale_orig_quant
+    attention.kv_scale_quant_orig = args.kv_scale_quant_orig
+    implicit = AttentionForwardArgs()
+    attention.forward(qkv, None, None, metadata, forward_args=implicit)
+    assert implicit.kv_scale_orig_quant is attention.kv_scale_orig_quant
+    assert implicit.kv_scale_quant_orig is attention.kv_scale_quant_orig
+    attention.kv_scale_quant_orig.fill_(0.0)
+    with pytest.raises(ValueError, match="finite, positive, reciprocal KV scales"):
+        attention.forward(qkv, None, None, metadata, forward_args=AttentionForwardArgs())
+
+
 def test_int8_kv_warm_validation_avoids_tensor_operations(validated_int8_inputs) -> None:
     """Repeated invariant validation launches no tensor work or device-to-host copies."""
     attention, qkv, metadata, args = validated_int8_inputs
@@ -499,7 +516,9 @@ def test_int8_kv_revalidates_mutated_scales(
 
 
 @pytest.mark.parametrize("change", ["dtype", "cache", "cross", "helix", "paged", "prefix"])
-def test_int8_kv_warm_validation_rejects_changed_inputs(validated_int8_inputs, change: str) -> None:
+def test_int8_kv_warm_validation_rejects_changed_inputs(
+    validated_int8_inputs, change: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A cache hit cannot hide changed input properties or batch-specific restrictions."""
     attention, qkv, metadata, args = validated_int8_inputs
     if change == "dtype":
@@ -511,6 +530,9 @@ def test_int8_kv_warm_validation_rejects_changed_inputs(validated_int8_inputs, c
     elif change == "helix":
         metadata.enable_helix = True
     elif change == "paged":
+        # A successful context plan returns early from forward.
+        attention.cache_context_plan = True
+        monkeypatch.setattr(attention, "_run_context_plan", lambda *args: True)
         metadata.use_paged_context_fmha = True
     else:
         metadata.kv_cache_params.num_cached_tokens_per_seq[0] = 1
@@ -547,8 +569,11 @@ def test_int8_kv_scale_values_cuda_graph(scale_value: float) -> None:
         _validate_int8_kv_scale_values(inverse, scale)
 
 
-@pytest.mark.parametrize("scale_field", [0, 1], ids=["orig_quant", "quant_orig"])
-@pytest.mark.parametrize("invalid_value", ["0", "-1", "nan", "inf", "-inf", "2"])
+# A failed device assertion poisons the process. Exercise both pointers with
+# representative failures here and keep the full invalid-value matrix in eager tests.
+@pytest.mark.parametrize(
+    ("scale_field", "invalid_value"), [(0, "2"), (1, "nan")], ids=["orig_quant", "quant_orig"]
+)
 def test_int8_kv_scale_graph_rejects_invalid_replay(scale_field: int, invalid_value: str) -> None:
     """Graph replay checks mutated scales; isolate fatal CUDA assertions in a child."""
     script = """

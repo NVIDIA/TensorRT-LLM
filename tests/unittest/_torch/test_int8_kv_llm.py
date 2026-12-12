@@ -13,7 +13,10 @@ from tensorrt_llm.llmapi import KvCacheConfig
 from tensorrt_llm.llmapi.llm_args import DecodeCudaGraphConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] >= 10,
+    reason="INT8 KV cache requires a pre-Blackwell GPU",
+)
 
 
 @pytest.mark.parametrize("use_v2", [False, True], ids=["v1", "v2"])

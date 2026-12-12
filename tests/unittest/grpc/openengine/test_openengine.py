@@ -31,6 +31,9 @@ pytest.importorskip("grpc_health", reason="gRPC health runtime not installed")
 from grpc_health.v1 import health_pb2, health_pb2_grpc  # noqa: E402
 
 from tensorrt_llm.grpc.openengine.bindings import (  # noqa: E402
+    SCHEMA_RELEASE,
+    encoder_transfer_pb2,
+    encoder_transfer_pb2_grpc,
     kv_pb2,
     openengine_pb2_grpc,
     server_pb2,
@@ -53,6 +56,27 @@ def test_format_bind_address_brackets_ipv6() -> None:
     assert _format_bind_address("127.0.0.1", 8000) == "127.0.0.1:8000"
     assert _format_bind_address("::1", 8000) == "[::1]:8000"
     assert _format_bind_address("[::1]", 8000) == "[::1]:8000"
+
+
+@pytest.mark.parametrize("option", ["enable_kv_cache_events", "openengine-enable-load-metrics"])
+def test_remote_openengine_rejects_local_kv_hooks_before_binding(monkeypatch, option):
+    from tensorrt_llm.llmapi import KVEventsConfig
+    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+
+    llm = SimpleNamespace(
+        args=SimpleNamespace(
+            kv_cache_config=SimpleNamespace(
+                kv_events_config=KVEventsConfig(
+                    enable_kv_cache_events=option == "enable_kv_cache_events"
+                )
+            ),
+            _enable_routing_load=option == "openengine-enable-load-metrics",
+        ),
+        _executor=SimpleNamespace(capabilities=CapabilityCache()),
+    )
+    monkeypatch.setattr(grpc.aio, "server", lambda *a, **kw: pytest.fail("gRPC server created"))
+    with pytest.raises(ValueError, match=option):
+        OpenEngineServer("127.0.0.1", 0, llm, "test-model")
 
 
 @pytest.mark.parametrize("fail_stop", [False, True])
@@ -79,6 +103,14 @@ def test_stop_drains_both_media_pools_even_if_shutdown_fails(
         )
         server._health = SimpleNamespace(enter_graceful_shutdown=AsyncMock())
         server._health_task = None
+        drain_started = asyncio.Event()
+        allow_drain = asyncio.Event()
+
+        async def drain_encoder_cleanup():
+            drain_started.set()
+            await allow_drain.wait()
+
+        server._inference = SimpleNamespace(drain_encoder_cleanup=drain_encoder_cleanup)
         server._metrics = SimpleNamespace(
             stop=AsyncMock(side_effect=RuntimeError("metrics failed") if fail_metrics else None)
         )
@@ -100,6 +132,9 @@ def test_stop_drains_both_media_pools_even_if_shutdown_fails(
             for event in started:
                 assert await asyncio.to_thread(event.wait, 5)
             stop_task = asyncio.create_task(server.stop(grace=0))
+            await asyncio.wait_for(drain_started.wait(), 5)
+            assert not any(pool.shutdown_started.is_set() for pool in pools)
+            allow_drain.set()
             await asyncio.wait_for(
                 asyncio.gather(*(pool.shutdown_started.wait() for pool in pools)), 5
             )
@@ -121,6 +156,7 @@ def test_stop_drains_both_media_pools_even_if_shutdown_fails(
             for future in futures:
                 future.result()
         finally:
+            allow_drain.set()
             for event in release:
                 event.set()
             if stop_task is not None:
@@ -187,7 +223,26 @@ def test_openengine_server_serves_the_control_contract() -> None:
             assert error.value.code() == grpc.StatusCode.UNIMPLEMENTED
             assert info.schema_revision == 1
             assert info.minimum_client_revision == 1
-            assert info.schema_release == "768a93c7b44e40f28c692ad0b471a8f2"
+            assert info.schema_release == SCHEMA_RELEASE == "b7001e32713d4b8abc70d49dd1be6113"
+            transfers = []
+            inference = server._control._inference
+            inference.encoder_role = "encode"
+            inference._encoder_cleanup_tasks = set()
+            inference._encoder_cache = SimpleNamespace(
+                transfer=lambda cache, destination: transfers.append((cache, destination)),
+                close=lambda: None,
+            )
+            from tensorrt_llm._torch.disaggregation.encoder_output import EncodedMediaRef
+
+            reference = EncodedMediaRef(b"\x00\xffreference")
+            peer = encoder_transfer_pb2_grpc.EncoderTransferStub(channel)
+            await peer.Transfer(
+                encoder_transfer_pb2.TransferEncoderCacheRequest(
+                    reference=reference.opaque_state, destination=b"destination"
+                ),
+                timeout=5,
+            )
+            assert transfers == [(reference, b"destination")]
         finally:
             await channel.close()
             await server.stop(grace=0)
@@ -643,6 +698,9 @@ def test_metrics_listener_preserves_engine_collection_config(
         def __init__(self, **kwargs) -> None:
             pass
 
+        def _needs_encoder_ipc_collection(self) -> bool:
+            return False
+
         async def start(self) -> None:
             raise _StopLaunch
 
@@ -707,6 +765,56 @@ def test_metrics_cli_rejects_incompatible_server_options(
 
 
 @pytest.mark.parametrize(
+    ("endpoint", "override", "accepted"),
+    [
+        ("127.0.0.1:50051", None, True),
+        ("127.0.0.1:50051", "127.0.0.1:50051", True),
+        ("127.0.0.1:50051", "127.0.0.1:50052", False),
+        (None, "127.0.0.1:50051", False),
+    ],
+    ids=["endpoint-only", "matching-override", "conflicting-override", "override-only"],
+)
+def test_cli_dispatches_remote_engine_to_openengine(
+    monkeypatch, tmp_path, endpoint, override, accepted
+):
+    import os
+
+    from click.testing import CliRunner
+
+    import tensorrt_llm.commands.serve as serve_mod
+    import tensorrt_llm.grpc.openengine.server as oe_server
+
+    captured = {}
+
+    def launch_server(**kwargs):
+        captured.update(kwargs)
+        captured["endpoint"] = os.environ["TLLM_ENGINE_ENDPOINT"]
+
+    monkeypatch.setattr(serve_mod, "get_is_diffusion_only_model", lambda _model: False)
+    monkeypatch.setattr(oe_server, "launch_server", launch_server)
+    args = [str(tmp_path), "--grpc", "--grpc-protocol", "openengine"]
+    if override is not None:
+        config = tmp_path / "openengine.yaml"
+        config.write_text(
+            f"env_overrides:\n  TLLM_ENGINE_ENDPOINT: '{override}'\n", encoding="utf-8"
+        )
+        args.extend(["--config", str(config)])
+    result = CliRunner().invoke(
+        serve_mod.serve,
+        args,
+        env={"TLLM_ENGINE_ENDPOINT": endpoint},
+    )
+    if not accepted:
+        assert result.exit_code == 2, result.exception or result.output
+        assert "does not allow env_overrides to change it" in result.output
+        assert not captured
+        return
+    assert result.exit_code == 0, result.exception or result.output
+    assert captured["endpoint"] == endpoint
+    assert captured["llm_args"]["num_serve_frontends"] == 1
+
+
+@pytest.mark.parametrize(
     ("value", "gc_enabled"),
     [("1", False), ("0", True), (None, True)],
 )
@@ -734,6 +842,9 @@ def test_launch_server_disables_gc_only_when_requested(
         def __init__(self, **kwargs) -> None:
             seen["instance_id"] = kwargs["instance_id"]
 
+        def _needs_encoder_ipc_collection(self) -> bool:
+            return False
+
         async def start(self) -> None:
             seen["gc_enabled"] = gc.isenabled()
             raise _StopLaunch
@@ -756,3 +867,205 @@ def test_launch_server_disables_gc_only_when_requested(
 
     assert seen["gc_enabled"] is gc_enabled
     assert seen["instance_id"] == seen["engine_id"]
+
+
+@pytest.mark.parametrize(
+    ("role", "nixl", "device", "failed", "expected"),
+    [
+        ("consume", True, "cuda:0", False, True),
+        ("encode", True, "cuda:0", False, False),
+        ("", True, "cuda:0", False, False),
+        ("consume", False, "cuda:0", False, False),
+        ("consume", True, "cpu", False, False),
+        ("consume", True, "cuda:0", True, False),
+    ],
+)
+def test_encoder_ipc_collection_is_scoped_to_healthy_cuda_nixl_consumers(
+    role: str, nixl: bool, device: str, failed: bool, expected: bool
+) -> None:
+    import torch
+
+    from tensorrt_llm.grpc.openengine.encoder_nixl import NixlEncoderCache
+
+    if nixl:
+        cache = object.__new__(NixlEncoderCache)
+        cache.device = torch.device(device)
+        cache.failed = failed
+    else:
+        cache = SimpleNamespace()
+    server = object.__new__(OpenEngineServer)
+    server._inference = SimpleNamespace(encoder_role=role, _encoder_cache=cache)
+
+    assert server._needs_encoder_ipc_collection() is expected
+
+
+def _launch_encoder_cleanup_case(
+    monkeypatch: pytest.MonkeyPatch,
+    events: list[str],
+    *,
+    eligible: bool = True,
+    initialized: bool = True,
+    shutdown_error: RuntimeError | None = None,
+    collect_error: RuntimeError | None = None,
+    stop_error: RuntimeError | None = None,
+    terminal_failure: bool = False,
+    failed_during_stop: bool = False,
+) -> None:
+    import tensorrt_llm.grpc.openengine.server as oe_server
+
+    handlers = {}
+    main_thread = threading.get_ident()
+
+    def signal(sig: int, handler) -> int:
+        if callable(handler):
+            handlers[sig] = handler
+        else:
+            events.append("signal_restore")
+        return 0
+
+    class Model:
+        def __init__(self, **kwargs) -> None:
+            self.llm_id = "test-instance"
+            self._executor = SimpleNamespace(_fatal_error=None, _engine_dead=False)
+
+        def _check_health(self) -> bool:
+            return True
+
+        def shutdown(self) -> None:
+            events.append("native_shutdown")
+            if shutdown_error is not None:
+                raise shutdown_error
+            self._executor = None
+
+    class Server:
+        def __init__(self, llm, **kwargs) -> None:
+            self.llm = llm
+            self.stopped = False
+
+        def _needs_encoder_ipc_collection(self) -> bool:
+            events.append("eligibility_after_shutdown" if self.stopped else "eligibility")
+            return eligible and not (self.stopped and failed_during_stop)
+
+        async def start(self) -> None:
+            events.append("server_start")
+            if terminal_failure:
+                self.llm._executor._fatal_error = RuntimeError("engine failed")
+                await asyncio.sleep(0)
+            else:
+                handlers[oe_server.signal.SIGTERM](oe_server.signal.SIGTERM, None)
+
+        async def stop(self) -> None:
+            self.stopped = True
+            events.append("server_stop")
+            if stop_error is not None:
+                raise stop_error
+
+    class Metrics:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def check_health(self) -> None:
+            pass
+
+        async def wait_for_collection(self) -> None:
+            events.append("metrics_wait")
+
+    class MetricsDirectory:
+        def __init__(self, *args) -> None:
+            pass
+
+        def close(self) -> None:
+            events.append("temp_close")
+
+    def is_initialized() -> bool:
+        events.append("initialized")
+        return initialized
+
+    def collect() -> None:
+        assert threading.get_ident() != main_thread
+        events.append("collect")
+        if collect_error is not None:
+            raise collect_error
+
+    def is_available() -> bool:
+        raise AssertionError("shutdown must not initialize or probe CUDA")
+
+    monkeypatch.delenv("TRTLLM_SERVER_DISABLE_GC", raising=False)
+    monkeypatch.setattr(oe_server, "PyTorchLLM", Model)
+    monkeypatch.setattr(oe_server, "OpenEngineServer", Server)
+    monkeypatch.setattr(oe_server, "OpenEngineMetrics", Metrics)
+    monkeypatch.setattr(oe_server, "MetricsDirectory", MetricsDirectory)
+    monkeypatch.setattr(oe_server.signal, "signal", signal)
+    monkeypatch.setattr(oe_server.torch.cuda, "is_initialized", is_initialized)
+    monkeypatch.setattr(oe_server.torch.cuda, "is_available", is_available)
+    monkeypatch.setattr(oe_server.torch.cuda, "ipc_collect", collect)
+    monkeypatch.setattr(oe_server.torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
+    monkeypatch.setattr(oe_server.gc, "collect", lambda: events.append("forced_gc"))
+    oe_server.launch_server(
+        "127.0.0.1",
+        0,
+        {"backend": "pytorch", "model": "test-model", "return_perf_metrics": True},
+    )
+
+
+@pytest.mark.parametrize(
+    ("eligible", "initialized", "collects"),
+    [(True, True, True), (True, False, False), (False, True, False)],
+)
+def test_encoder_ipc_collection_follows_native_shutdown_before_final_cleanup(
+    monkeypatch: pytest.MonkeyPatch, eligible: bool, initialized: bool, collects: bool
+) -> None:
+    events = []
+    _launch_encoder_cleanup_case(monkeypatch, events, eligible=eligible, initialized=initialized)
+
+    assert events[:4] == ["server_start", "eligibility", "server_stop", "native_shutdown"]
+    assert events[-4:] == ["metrics_wait", "temp_close", "signal_restore", "signal_restore"]
+    assert events.count("collect") == int(collects)
+    if collects:
+        assert (
+            events.index("native_shutdown") < events.index("collect") < events.index("metrics_wait")
+        )
+    assert "forced_gc" not in events and "empty_cache" not in events
+
+
+@pytest.mark.parametrize("failure", ["native", "collect", "stop"])
+def test_encoder_ipc_cleanup_errors_preserve_native_and_final_cleanup(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    events = []
+    message = {"native": "native failed", "collect": "collect failed", "stop": "stop failed"}[
+        failure
+    ]
+    with pytest.raises(RuntimeError, match=message):
+        _launch_encoder_cleanup_case(
+            monkeypatch,
+            events,
+            shutdown_error=RuntimeError("native failed") if failure == "native" else None,
+            collect_error=RuntimeError("collect failed"),
+            stop_error=RuntimeError("stop failed") if failure == "stop" else None,
+        )
+    assert events[-4:] == ["metrics_wait", "temp_close", "signal_restore", "signal_restore"]
+    assert events.count("collect") == int(failure != "native")
+
+
+def test_encoder_ipc_cleanup_does_not_replace_recorded_terminal_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = []
+    with pytest.raises(RuntimeError, match="OpenEngine terminal engine failure"):
+        _launch_encoder_cleanup_case(
+            monkeypatch, events, terminal_failure=True, collect_error=RuntimeError("collect failed")
+        )
+    assert events.count("collect") == 1
+    assert events[-4:] == ["metrics_wait", "temp_close", "signal_restore", "signal_restore"]
+
+
+def test_encoder_ipc_collection_skips_transport_poisoned_during_drain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = []
+    _launch_encoder_cleanup_case(monkeypatch, events, failed_during_stop=True)
+    assert events.index("eligibility") < events.index("server_stop")
+    assert events.index("native_shutdown") < events.index("eligibility_after_shutdown")
+    assert "initialized" not in events and "collect" not in events
+    assert events[-4:] == ["metrics_wait", "temp_close", "signal_restore", "signal_restore"]

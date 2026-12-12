@@ -46,6 +46,15 @@ _NEW_REQUEST = 42
 _SENTINEL = b"new-data"
 
 
+_KV_RESULT_REPORT_TOKEN = b"report-token-123"
+
+
+def _publish_report_tokens(session, ranks=range(16)):
+    """Publish the per-writer report tokens that Receiver.dispatch_task mints."""
+    for task in getattr(session, "_kv_tasks", []):
+        task._kv_result_report_tokens = {int(r): _KV_RESULT_REPORT_TOKEN for r in ranks}
+
+
 class _PrematureReuse(AssertionError):
     """The pending destination was exposed to a subsequent allocation."""
 
@@ -119,6 +128,7 @@ class _ReceiveCase:
             py_request_id=_OLD_REQUEST,
             is_child=False,
             is_context_only_request=False,
+            is_generation_only_request=True,
             is_disagg_generation_transmission_in_progress=True,
             py_kv_transfer_start_time=self.now,
             py_kv_transfer_timed_out=False,
@@ -158,6 +168,7 @@ class _ReceiveCase:
         self.handle = TaskHandle(self.session, self.session._kv_tasks[0], token_end=1)
         assert self.handle.poll() is None
         self.transceiver = object.__new__(KvCacheTransceiverV2)
+        self.transceiver._init_receive_cancellation_state()
         self.transceiver._fp4_mla_bridge_enabled = ownership
         self.transceiver.kv_transfer_timeout_ms = 1000
         self.transceiver._ever_had_recv_session = True
@@ -182,7 +193,6 @@ class _ReceiveCase:
                 canceled_request_ids=lambda: self.cancelled_ids,
             ),
             enable_attention_dp=True,
-            force_terminate_ctx_for_partial_reuse=False,
         )
 
     def _publish(self, task: KVRecvTask) -> None:
@@ -257,7 +267,10 @@ class _ReceiveCase:
     def complete(self, resource: Literal["kv", "aux"]) -> None:
         if resource == "kv":
             self.kv.data[:] = b"old-data"
-            self.session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS)
+            _publish_report_tokens(self.session)
+            self.session.process_kv_agent_result(
+                0, 0, True, AgentResult.SUCCESS, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+            )
         else:
             self.aux.slot.data[:] = b"old-data"
             self.session.process_aux_agent_result(0, AgentResult.SUCCESS)
@@ -286,7 +299,10 @@ def test_cancelled_receive_retains_destinations_until_all_accessors_settle(
     assert case.kv.allocate(_NEW_REQUEST)
     assert case.aux.slot.allocate(_NEW_REQUEST)
     # Duplicate control-plane completion reports carry no new memory access.
-    case.session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS)
+    _publish_report_tokens(case.session)
+    case.session.process_kv_agent_result(
+        0, 0, True, AgentResult.SUCCESS, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+    )
     case.session.process_aux_agent_result(0, AgentResult.SUCCESS)
     for _ in range(2):
         case.poll_and_cleanup()
@@ -297,11 +313,6 @@ def test_cancelled_receive_retains_destinations_until_all_accessors_settle(
 
 
 @pytest.mark.parametrize("cause", ["user", "timeout"])
-@pytest.mark.xfail(
-    strict=True,
-    raises=_PrematureReuse,
-    reason="default Python receive retirement does not enforce physical ownership",
-)
 def test_default_receive_cancellation_retains_pending_destinations(
     monkeypatch: pytest.MonkeyPatch, cause: Literal["user", "timeout"]
 ) -> None:

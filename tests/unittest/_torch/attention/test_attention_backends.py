@@ -22,6 +22,13 @@ cannot serve a case (dtype/layout/feature) are skipped via the capability matrix
 (``unsupported_reason``), which also gates sm-dependent dtypes.
 """
 
+import json
+import os
+import threading
+import warnings
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
 import backend_case
 import pytest
 import torch
@@ -40,7 +47,10 @@ from backend_case import (
 from model_attn_config import MODEL_CONFIGS, ModelAttnConfig
 from utils.util import getSMVersion
 
+from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
 from tensorrt_llm._utils import get_sm_version, is_sm_120f
+
+pytest_plugins = ["pytester"]
 
 # Precision variants as (dtype, kv_dtype): bf16/fp16 are compute-only; fp8 is an
 # fp8 KV cache with bf16 compute.
@@ -165,7 +175,7 @@ def _expand(cfg: ModelAttnConfig, precisions, kv_layouts, page_sizes):
     and the feature slice (non-default dims on representative configs); callers
     dedup by id. Dimensions that don't apply to a case type are filtered:
     no-cache encoders take only the compute-dtype precisions; MLA uses bf16
-    latent cache; cross skips fp8. Single-KV-head configs use only HND because
+    latent cache. Single-KV-head configs use only HND because
     NHD is physically equivalent and would skip TRTLLM coverage.
     """
     common = _common(cfg)
@@ -215,8 +225,6 @@ def _expand(cfg: ModelAttnConfig, precisions, kv_layouts, page_sizes):
     # Filter dims to those meaningful for this case type.
     if cfg.is_mla:
         precisions = [(d, k) for d, k in precisions if k is None]  # bf16 latent
-    elif cfg.is_cross:
-        precisions = [(d, k) for d, k in precisions if k is None]  # no fp8 cross
     if cfg.num_kv_heads == 1:
         kv_layouts = ["HND"]
 
@@ -280,6 +288,238 @@ def _model_cases():
 
 
 MODEL_CASES = _model_cases()
+
+
+def _flashinfer_jit_specs() -> list:
+    """The FlashInfer JIT modules that the tests in this file load on SM100 and SM103.
+
+    The FlashInfer backend plans paged prefill with FA2. Its decode wrapper runs
+    the same prefill module on tensor cores for an FP8 KV cache or for at least
+    four query heads per KV head; any other decode loads a split-K decode
+    module. MLA generation loads the MLA decode module, KV-cache appends load
+    the page module, the sparse cases' indexer loads the RoPE module, and the
+    TRTLLM backend loads the trtllm-gen FMHA module.
+
+    Missing FMHA manifest/header assertions become RuntimeError so optional
+    prewarm can warn and yield. Other assertions and consumer first-use errors
+    are not translated here.
+    """
+    from flashinfer import jit
+    from flashinfer.aot import gen_fa2
+    from flashinfer.artifacts import ArtifactPath
+    from flashinfer.jit.page import gen_page_module
+    from flashinfer.jit.rope import gen_rope_module
+
+    bf16, fp16, fp8 = torch.bfloat16, torch.float16, torch.float8_e4m3fn
+    # Paged prefill as (Q dtype, KV dtype, head dim, sliding window).
+    prefill = [
+        (bf16, kv_dtype, head_dim, sliding)
+        for kv_dtype in (bf16, fp8)
+        for head_dim in (64, 128, 256)
+        for sliding in (False, True)
+    ]
+    prefill += [(fp16, fp16, 128, False), (fp16, fp16, 256, False)]
+    # Split-K decode as (dtype, head dim, sliding window).
+    decode = [
+        (bf16, 64, False),
+        (bf16, 128, False),
+        (bf16, 256, False),
+        (bf16, 128, True),
+        (bf16, 256, True),
+        (fp16, 128, False),
+    ]
+
+    specs = []
+    for dtype, kv_dtype, head_dim, sliding in prefill:
+        # FlashInfer's AOT generator yields the FA2 prefill module that plan() loads.
+        specs += gen_fa2(
+            dtype,
+            kv_dtype,
+            head_dim,
+            head_dim,
+            use_sliding_window=sliding,
+            use_logits_soft_cap=False,
+            prefill_only=True,
+        )
+    for dtype, head_dim, sliding in decode:
+        specs.append(
+            jit.gen_batch_decode_module(
+                dtype_q=dtype,
+                dtype_kv=dtype,
+                dtype_o=dtype,
+                dtype_idx=torch.int32,
+                head_dim_qk=head_dim,
+                head_dim_vo=head_dim,
+                pos_encoding_mode=0,
+                use_sliding_window=sliding,
+                use_logits_soft_cap=False,
+            )
+        )
+    specs += [
+        jit.gen_batch_mla_module(
+            "fa2",
+            bf16,
+            bf16,
+            bf16,
+            torch.int32,
+            head_dim_ckv=512,
+            head_dim_kpe=64,
+            use_profiler=False,
+        ),
+        gen_page_module(),
+        gen_rope_module(),
+    ]
+    try:
+        specs.append(jit.gen_trtllm_gen_fmha_module())
+    except AssertionError as error:
+        if str(error) not in (
+            f"Failed to get checksums.txt from {ArtifactPath.TRTLLM_GEN_FMHA}/checksums.txt",
+            "flashInferMetaInfo.h not found",
+        ):
+            raise
+        raise RuntimeError(str(error)) from error
+    return specs
+
+
+def _flashinfer_prewarm_job_budget() -> int:
+    """The number of compile jobs that the prewarm runs at once, across all modules.
+
+    FlashInfer passes MAX_JOBS to the ninja of each module it builds; the
+    prewarm applies it to all of its ninjas together. Without MAX_JOBS, the
+    budget is the number of CPUs that this process may run on, further
+    limited by the cgroup CPU quota, which is how a container CPU limit
+    applies and which the affinity mask does not show.
+    """
+    max_jobs = os.environ.get("MAX_JOBS", "")
+    if max_jobs.isdigit() and int(max_jobs) > 0:
+        return int(max_jobs)
+    cpus = len(os.sched_getaffinity(0))
+    try:
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+    except (OSError, ValueError):
+        return cpus
+    if quota == "max":
+        return cpus
+    return max(1, min(cpus, int(quota) // int(period)))
+
+
+def _build_flashinfer_modules(specs: list, budget: int) -> None:
+    """Build ``specs`` concurrently, with at most ``budget`` compile jobs at once.
+
+    Each module builds as FlashInfer's JitSpecNvcc.build does: under the
+    module's file lock, with its own ninja in its own build directory, so that
+    the module's ninja log records the build and the tests' loads find the
+    module up to date. A module holds one job slot per source, up to
+    ``budget``, while its ninja runs, and its ninja runs at most that many
+    jobs. Modules start one after another in decreasing order of their slot
+    count, each once enough slots are free. Each build is a ninja subprocess,
+    so threads are enough.
+    """
+    from filelock import FileLock
+    from flashinfer.jit.cpp_ext import run_ninja
+
+    slots = threading.Semaphore(budget)
+
+    def build(spec, jobs: int) -> None:
+        try:
+            with FileLock(spec.lock_path, thread_local=False):
+                spec.write_ninja()
+                run_ninja(spec.build_dir, spec.ninja_path, verbose=False, max_jobs=jobs)
+        finally:
+            slots.release(jobs)
+
+    with ThreadPoolExecutor(max_workers=len(specs)) as pool:
+        futures = []
+        for spec in sorted(specs, key=lambda spec: len(spec.sources), reverse=True):
+            jobs = min(len(spec.sources), budget)
+            # Only this thread acquires slots, so taking them one at a time
+            # cannot leave two modules each holding part of what it needs.
+            for _ in range(jobs):
+                slots.acquire()
+            futures.append(pool.submit(build, spec, jobs))
+        for future in futures:
+            future.result()
+
+
+def _selects_model_sweep(session: pytest.Session) -> bool:
+    """Whether ``session`` runs every case of test_attention_backend."""
+    selected = sum(
+        getattr(item, "function", None) is test_attention_backend for item in session.items
+    )
+    return selected == len(MODEL_CASES)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def flashinfer_modules_prewarmed(request: pytest.FixtureRequest):
+    """Compile the model sweep's FlashInfer JIT modules before its tests run.
+
+    FlashInfer compiles a missing module when a test first loads it, one
+    module at a time, and a cold module spends 20-50 s in nvcc. When the
+    session runs every test_attention_backend case, this fixture builds all
+    of the modules in _flashinfer_jit_specs concurrently instead, within the
+    compile-job budget of _flashinfer_prewarm_job_budget. A narrower
+    selection loads only some of them, so it compiles each on first use.
+    Modules that the JIT cache or flashinfer-jit-cache already holds are not
+    rebuilt.
+
+    pytest-xdist workers share the JIT cache, so one process at a time runs
+    the prewarm: the first downloads the artifacts and builds the modules, and
+    the others wait for it and then find everything up to date.
+
+    On teardown, warns about any JIT module the tests loaded that this fixture
+    did not build, so that _flashinfer_jit_specs keeps up with the tests.
+    """
+    if (
+        not IS_FLASHINFER_AVAILABLE
+        or get_sm_version() not in (100, 103)
+        or os.environ.get("FLASHINFER_DISABLE_JIT")
+        or not _selects_model_sweep(request.session)
+    ):
+        yield
+        return
+    from filelock import FileLock
+    from flashinfer import jit
+    from flashinfer.jit.core import get_tmpdir
+
+    registered_before = set(jit.jit_spec_registry.get_all_specs())
+    try:
+        prewarm_lock = get_tmpdir() / "test_attention_backends_prewarm.lock"
+        # Creating the specs downloads FlashInfer artifacts, and FlashInfer
+        # waits only 30 s for another process's download of the same file, so
+        # the specs are created under the prewarm lock too.
+        with FileLock(prewarm_lock, thread_local=False):
+            specs = _flashinfer_jit_specs()
+            jit_specs = [spec for spec in specs if not spec.is_aot]
+            if jit_specs:
+                _build_flashinfer_modules(jit_specs, _flashinfer_prewarm_job_budget())
+    except RuntimeError as error:
+        # Build failures and disabled artifact downloads already raise RuntimeError.
+        # _flashinfer_jit_specs adapts missing FMHA artifact assertions to it.
+        # Consumers that still lack an artifact see FlashInfer's original error.
+        summary = str(error).partition("\n")[0]
+        warnings.warn(
+            "FlashInfer prewarm failed; the tests compile the modules it did not "
+            f"build on first use: {summary}",
+            stacklevel=1,
+        )
+        yield
+        return
+    yield
+    known = registered_before | {spec.name for spec in specs}
+    missed = sorted(
+        name
+        for name, spec in jit.jit_spec_registry.get_all_specs().items()
+        if name not in known
+        and isinstance(spec, jit.JitSpecNvcc)
+        and not spec.is_aot
+        and spec.is_compiled
+    )
+    if missed:
+        warnings.warn(
+            f"FlashInfer JIT modules {missed} were not prewarmed; add them to "
+            "_flashinfer_jit_specs so that a cold run compiles them concurrently.",
+            stacklevel=1,
+        )
 
 
 @pytest.mark.parametrize("name", list(MODEL_CASES), ids=lambda n: n)
@@ -491,3 +731,97 @@ def test_split_consistency(backend):
         atol=1e-2,
         rtol=1e-3,
     )
+
+
+@pytest.mark.parametrize(
+    "failure", ["checksums.txt", "flashInferMetaInfo.h", "unrelated_assertion"]
+)
+def test_flashinfer_prewarm_artifact_failure(pytester: pytest.Pytester, failure: str) -> None:
+    if not IS_FLASHINFER_AVAILABLE or get_sm_version() not in (100, 103):
+        pytest.skip("FlashInfer prewarm requires SM100 or SM103")
+    if os.environ.get("FLASHINFER_DISABLE_JIT"):
+        pytest.skip("FlashInfer JIT is disabled")
+
+    from flashinfer.artifacts import ArtifactPath
+
+    expected_message = {
+        "checksums.txt": (
+            f"Failed to get checksums.txt from {ArtifactPath.TRTLLM_GEN_FMHA}/checksums.txt"
+        ),
+        "flashInferMetaInfo.h": "flashInferMetaInfo.h not found",
+        "unrelated_assertion": "unrelated FMHA assertion",
+    }[failure]
+    consumer_name = "test_split_consistency[TRTLLM]"
+    witness_name = (
+        "test_split_consistency[VANILLA]" if failure == "unrelated_assertion" else consumer_name
+    )
+    witness_phase = "setup" if failure == "unrelated_assertion" else "call"
+    pytester.makepyfile(
+        prewarm_artifact_plugin=f"""
+        import json
+        import os
+        from collections.abc import Iterator
+        from pathlib import Path
+
+        import pytest
+        from flashinfer.artifacts import ArtifactPath
+        from flashinfer.jit.attention import modules
+
+        FAILURE = {failure!r}
+        REPORT_PATH = Path(__file__).resolve().with_name("probe-exception.json")
+        original_get_artifact = modules.get_artifact
+
+        def get_artifact(path: str, *args, **kwargs) -> bytes:
+            if not path.startswith(ArtifactPath.TRTLLM_GEN_FMHA):
+                return original_get_artifact(path, *args, **kwargs)
+            if FAILURE == "unrelated_assertion":
+                raise AssertionError({expected_message!r})
+            if path.endswith("checksums.txt") and FAILURE == "flashInferMetaInfo.h":
+                return b"0" * 64 + b" include/flashInferMetaInfo.h\\n"
+            return b""
+
+        def pytest_configure(config: pytest.Config) -> None:
+            os.environ["TLLM_FMHA_LIBS"] = "flashinfer_trtllm_gen"
+            modules.get_artifact = get_artifact
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_runtestloop(session: pytest.Session) -> bool:
+            vanilla, consumer = (
+                next(item for item in session.items if item.name == name)
+                for name in ("test_split_consistency[VANILLA]", {consumer_name!r})
+            )
+            assert vanilla.module._selects_model_sweep(session)
+            session.config.hook.pytest_runtest_protocol(item=vanilla, nextitem=consumer)
+            session.config.hook.pytest_runtest_protocol(item=consumer, nextitem=None)
+            return True
+
+        @pytest.hookimpl(hookwrapper=True)
+        def pytest_runtest_makereport(
+            item: pytest.Item, call: pytest.CallInfo
+        ) -> Iterator[None]:
+            yield
+            if item.name == {witness_name!r} and call.when == {witness_phase!r}:
+                error = call.excinfo
+                REPORT_PATH.write_text(json.dumps(dict(
+                    exception_type=error.type.__name__ if error is not None else None,
+                    message=str(error.value) if error is not None else None,
+                )))
+        """
+    )
+    result = pytester.runpytest_subprocess(
+        "-p",
+        "prewarm_artifact_plugin",
+        str(Path(__file__).resolve()),
+        "-v",
+        "--tb=short",
+        timeout=300,
+    )
+    if failure == "unrelated_assertion":
+        result.assert_outcomes(errors=2)
+    else:
+        result.assert_outcomes(passed=1, failed=1)
+    assert result.ret == pytest.ExitCode.TESTS_FAILED
+    assert json.loads((pytester.path / "probe-exception.json").read_text()) == {
+        "exception_type": "AssertionError",
+        "message": expected_message,
+    }

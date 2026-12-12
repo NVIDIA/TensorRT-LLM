@@ -141,6 +141,7 @@ def _make_request_stub(req_id: int, prompt_len: int = 4) -> SimpleNamespace:
         py_multimodal_data=None,
         py_mm_encoder_event=None,
         py_mrope_position_delta=None,
+        py_prompt_embeds=None,
         py_return_context_logits=False,
         py_batch_idx=None,
         lora_task_id=None,
@@ -297,6 +298,7 @@ def _model_engine_with_runner(
 ) -> tuple[ModelEngine, Mock]:
     engine = object.__new__(ModelEngine)
     engine._cleanup_done = True
+    engine.llm_args = SimpleNamespace(enable_autotuner=False)
     engine._model_caller = Mock()
     engine.model = SimpleNamespace(extra_attrs={})
     if runner is None:

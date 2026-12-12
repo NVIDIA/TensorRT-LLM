@@ -223,7 +223,7 @@ moe_config:
   backend: TRTLLM
 speculative_config:
   decoding_type: MTP
-  num_nextn_predict_layers: 1
+  max_draft_len: 1
 EOF
 
 trtllm-bench --model <MODEL_ID> \
@@ -243,10 +243,11 @@ trtllm-bench --model <MODEL_ID> \
 The example enables attention DP because it is typically beneficial for high-throughput, large-batch
 workloads. It also uses FP8 KV cache (`kv_cache_config.dtype: fp8`), which is the recommended
 starting point for benchmarking DeepSeek-V4 throughput. For checkpoints with MTP layers, enable MTP
-for benchmarking as well: use `num_nextn_predict_layers: 1` for throughput-oriented runs, and use
-`num_nextn_predict_layers: 3` for low-latency runs. When `enable_attention_dp` is enabled,
+for benchmarking as well: use `max_draft_len: 1` for throughput-oriented runs, and use
+`max_draft_len: 3` for low-latency runs. These values select the maximum number of draft
+tokens; MTP-Eagle reuses the checkpoint's single MTP layer. When `enable_attention_dp` is enabled,
 `--max_batch_size` is the maximum batch size per local rank; use `--concurrency` high enough to
-saturate all ranks. Tune `--max_batch_size`, `--max_num_tokens`, `--concurrency`, MTP depth, and the
+saturate all ranks. Tune `--max_batch_size`, `--max_num_tokens`, `--concurrency`, maximum draft tokens, and the
 KV cache memory fraction for the target ISL/OSL distribution.
 
 
@@ -524,6 +525,9 @@ again adds or replaces the profiled `K` and `G` rows in the same file, so `--k 4
 `--graph-batch-sizes 512` extends an existing table. `--graph-batch-sizes`, `--tier-fractions` and
 `--dataset` override the defaults; see `--help`.
 
+To reproduce the published DeepSeek-V4-Pro results, or to reuse the 8x B300 cost table and
+calibration, see [CONFIDENCE_REPRODUCTION.md](CONFIDENCE_REPRODUCTION.md).
+
 At startup the runtime checks the table against the engine and fails with the command above when:
 
 - the file is missing, or has no entry for `max_draft_len`;
@@ -560,10 +564,13 @@ attention DP it raised throughput in 14 of 16 settings at batch sizes 8 to 64, b
 
 ### Limitations
 
-Confidence scheduling requires the embedded DeepSeek-V4 DSpark drafter, padded CUDA graphs,
-PP=1 and CP=1. Guided decoding, LoRA, per-request logits post-processors, per-layer dynamic EPLB,
-heuristic sparse top-k, the acceptance-rate gate (`acceptance_rate_window_size` /
-`acceptance_rate_threshold`) and non-greedy rejection draft sampling are rejected.
+Confidence scheduling requires a target validated for it: DeepSeek-V4 with its embedded DSpark
+drafter, or Kimi K3 with a standalone drafter (see the
+[Kimi K3 example](../../../kimi_k3/README.md#dspark-confidence-scheduling-prototype)). It also
+requires padded CUDA graphs, PP=1 and CP=1. Locality domains, guided decoding, LoRA, per-request
+logits post-processors, per-layer dynamic EPLB, heuristic sparse top-k, the acceptance-rate gate
+(`acceptance_rate_window_size` / `acceptance_rate_threshold`) and non-greedy rejection draft
+sampling are rejected.
 
 ## Notes and Troubleshooting
 

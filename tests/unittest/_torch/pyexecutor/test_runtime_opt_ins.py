@@ -3,7 +3,7 @@
 """The process-wide features a model opts into through RuntimeHooks and the executor arms
 (``_arm_runtime_opt_ins``): the SM107 MXFP8 GEMM tactic table and the late-compile detector. A model
 that declares neither leaves both off, even at a table shape on SM107; the MiniMax-M3 sm_107 targets
-declare both."""
+declare both. The speculative one-hot index_fill opt-in stays on the model's own spec metadata."""
 
 import importlib
 
@@ -18,7 +18,9 @@ from tensorrt_llm._torch.pyexecutor.runtime_hooks import runtime_hooks_of
 pytestmark = pytest.mark.cpu_only
 
 M3_SHAPE = (64, 6144, 6144)  # (m, n, k): a table entry
-M3_TARGETS = "tensorrt_llm._torch._experimental.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__{}.modeling"
+M3_TARGETS = (
+    "tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__{}.modeling"
+)
 
 
 class _PlainModel(torch.nn.Module):
@@ -56,3 +58,29 @@ def test_the_kill_switch_still_wins_once_armed(monkeypatch):
     monkeypatch.setattr(pin, "ENABLED", False)
 
     assert pin.tactic_for(*M3_SHAPE) is None
+
+
+def _setup_speculative(monkeypatch, hooks):
+    """DecoderMetadata.setup_speculative of one model with ``hooks``: its spec metadata."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import metadata as decoder_metadata
+
+    monkeypatch.setattr(decoder_metadata, "create_spec_metadata", lambda *args: SimpleNamespace())
+    runner_metadata = object.__new__(decoder_metadata.DecoderMetadata)
+    runner_metadata._config = None
+    runner_metadata.mapping = None
+    runner_metadata.model = SimpleNamespace(config=None, spec_worker=None)
+    runner_metadata.runtime_hooks = hooks
+    runner_metadata.spec_metadata = None
+    return runner_metadata.setup_speculative(None)
+
+
+def test_the_speculative_opt_ins_stay_on_their_model(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+
+    spec_metadata = _setup_speculative(monkeypatch, RuntimeHooks(context_onehot_index_fill=True))
+    assert spec_metadata.context_onehot_index_fill is True
+    # A second model in the same process that opts into nothing keeps the defaults.
+    plain_metadata = _setup_speculative(monkeypatch, RuntimeHooks())
+    assert plain_metadata.context_onehot_index_fill is False

@@ -56,7 +56,7 @@ the work-dir addr file (filesystem permissions = the job's trust domain), so
 a network-only attacker can neither read it nor forge/tamper messages.
 ContextPhaseParams crosses the wire as its primitive fields (opaque_state
 base64-encoded), mirroring DisaggregatedParams <-> ContextPhaseParams in
-tensorrt_llm/disaggregated_params.py and executor/result.py.
+tensorrt_llm/disaggregated_params.py and llmapi/engine_client/result.py.
 """
 
 import argparse
@@ -178,7 +178,7 @@ def unpack_msg(raw, key):
 
 
 def params_to_wire(p):
-    """ContextPhaseParams -> JSON-safe dict (fields per executor/result.py)."""
+    """ContextPhaseParams -> JSON-safe dict (fields per llmapi/engine_client/result.py)."""
     return {
         "first_gen_tokens": list(p.first_gen_tokens or []),
         "req_id": p.req_id,

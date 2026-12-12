@@ -6,7 +6,8 @@ import pytest
 import torch
 from backend_case import BackendCase, generate_inputs, run_backend
 
-from tensorrt_llm._torch.attention.backends.fmha.fallback import FallbackFmha
+from tensorrt_llm._torch.attention.backends.fmha.native import NativeFmha
+from tensorrt_llm._torch.attention.backends.fmha.phased import FmhaParams
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
@@ -19,20 +20,24 @@ def test_packed_qkv_fmha_context_lengths(
     dtype: str, num_kv_heads: int, prompt_lens: list[int], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Unequal prompt lengths reach native packed FMHA with full-precision KV."""
-    monkeypatch.setenv("TLLM_FMHA_LIBS", "fallback")
-    original_forward = FallbackFmha.forward
+    # Exercise the affected FMHA v2 runner where available. SM100-family
+    # devices use TRTLLM-Gen for head dimension 128.
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "fmha_v2,trtllm_gen")
+    context_params = NativeFmha.context_params
     launches = []
 
-    def checked_forward(self, q, k, v, metadata, forward_args):
+    def checked_context(fmha: NativeFmha, *args, **kwargs) -> FmhaParams:
         """Ensure this regression cannot silently select a different FMHA path."""
-        assert k is None and v is None
-        assert metadata.num_contexts == 2
-        assert not metadata.use_paged_context_fmha
-        assert not self.attn.quant_config.layer_quant_mode.has_kv_cache_quant()
-        launches.append(metadata.num_contexts)
-        return original_forward(self, q, k, v, metadata, forward_args)
+        params = context_params(fmha, *args, **kwargs)
+        assert params.qkv_input is not None
+        assert params.key_input is None and params.value_input is None
+        assert params.meta.num_contexts == 2
+        assert not params.meta.use_paged_context_fmha
+        assert not params.attn.quant_config.layer_quant_mode.has_kv_cache_quant()
+        launches.append(params.meta.num_contexts)
+        return params
 
-    monkeypatch.setattr(FallbackFmha, "forward", checked_forward)
+    monkeypatch.setattr(NativeFmha, "context_params", checked_context)
     case = BackendCase(
         num_heads=4,
         num_kv_heads=num_kv_heads,

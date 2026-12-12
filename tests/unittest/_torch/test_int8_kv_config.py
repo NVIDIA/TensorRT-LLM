@@ -9,7 +9,10 @@ from transformers import LlamaConfig
 
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.pyexecutor._util import CacheCost, _create_kv_cache_manager
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    KVCacheManagerV2,
+    _get_static_cache_size_layer_components,
+)
 from tensorrt_llm._torch.pyexecutor.model_loader import initialize_dummy_weights
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm.bindings import DataType
@@ -36,8 +39,10 @@ def _model_config(kv_quant: QuantAlgo | None = QuantAlgo.INT8) -> ModelConfig:
     )
 
 
-@pytest.mark.parametrize("sm", [100, 103, 107])
-def test_int8_kv_rejects_trtllm_gen_devices(sm: int, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("sm", [100, 103, 107, 120, 121])
+def test_int8_kv_rejects_blackwell_and_newer_devices(
+    sm: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Reject an unsupported decode path before native attention is initialized."""
     from tensorrt_llm._torch.attention.backends import trtllm as backend
 
@@ -45,7 +50,7 @@ def test_int8_kv_rejects_trtllm_gen_devices(sm: int, monkeypatch: pytest.MonkeyP
     attention = backend.TrtllmAttention.__new__(backend.TrtllmAttention)
     attention.is_mla_enable = False
     attention.sparse_params = None
-    with pytest.raises(ValueError, match=f"INT8 KV cache.*TRTLLM-Gen.*SM{sm}"):
+    with pytest.raises(ValueError, match=f"INT8 KV cache.*pre-Blackwell.*SM{sm}"):
         attention.update_quant_config(QuantConfig(kv_cache_quant_algo=QuantAlgo.INT8))
 
 
@@ -64,8 +69,26 @@ def test_int8_kv_estimation_uses_half_the_bf16_bytes(
     bf16_bytes = CacheCost.from_raw(
         manager_type.get_cache_size_per_token(_model_config(None), mapping, **options)
     ).slope
+    fp8_bytes = CacheCost.from_raw(
+        manager_type.get_cache_size_per_token(_model_config(QuantAlgo.FP8), mapping, **options)
+    ).slope
     assert int8_bytes == expected_bytes
+    assert fp8_bytes == expected_bytes
     assert bf16_bytes == 2 * int8_bytes
+
+
+@pytest.mark.parametrize(("draft_pool_fixes", "layer_bytes"), [(False, 128), (True, 256)])
+def test_external_draft_estimate_preserves_head_rounding_opt_in(
+    draft_pool_fixes: bool, layer_bytes: int
+) -> None:
+    """V2 external BF16 draft pools keep their existing sizing policy at TP > KV heads."""
+    sizes, _ = _get_static_cache_size_layer_components(
+        _model_config(None),
+        Mapping(world_size=4, tp_size=4),
+        is_external_draft=True,
+        draft_pool_fixes=draft_pool_fixes,
+    )
+    assert sizes == [layer_bytes, layer_bytes]
 
 
 @pytest.mark.parametrize("manager_type", [KVCacheManager, KVCacheManagerV2])

@@ -31,10 +31,12 @@ NHD buffers are described to the graph as ``[B, H, S, D]`` with BSHD strides and
 never transposed into a real HND copy.
 """
 
+import contextlib
 import math
+import os
 import threading
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Dict, Optional, Tuple
+from typing import Any, ClassVar, Dict, Iterator, Optional, Tuple
 
 import cudnn
 import torch
@@ -46,6 +48,36 @@ from tensorrt_llm.visual_gen.args import QuantAttentionConfig
 from ....attention.backends.interface import PredefinedAttentionMask
 from ...cache import BlockCausalKVCacheManager, ForwardPlan
 from .interface import AttentionBackend, AttentionTensorLayout, as_fused_qkv, is_fused_qkv
+
+# cuDNN Frontend offers its opt-in FROST engines only when this variable is truthy
+# (``cudnn/engines/manifest.py: opt_in_engines_enabled``). The SM120 FP8 SDPA engine is one.
+_FROST_ENV = "CUDNN_FRONTEND_ENABLE_FROST_ENGINES"
+_FROST_TRUTHY = ("1", "true", "yes", "on")
+
+
+def _uses_frost_fp8(quant_dtype: str | None) -> bool:
+    """True for the SM120 per-tensor FP8 path, which runs on the FROST FP8 SDPA engine."""
+    return quant_dtype == "fp8" and get_sm_version() == 120
+
+
+@contextlib.contextmanager
+def _frost_engines_offered() -> Iterator[None]:
+    """Offer cuDNN Frontend's opt-in FROST engines to the graph planned inside.
+
+    The variable is read live when Frontend ranks engines, and with it set FROST engines
+    are ranked ahead of cuDNN's own for every SDPA graph, so it is scoped to the FP8 graph
+    build instead of being left set for the whole process. Frontend plans and compiles
+    inside ``graph.build()`` and keeps the result on the graph, so ``execute()`` does not
+    read it again. A value the user already set is left alone.
+    """
+    if _FROST_ENV in os.environ:
+        yield
+        return
+    os.environ[_FROST_ENV] = "1"
+    try:
+        yield
+    finally:
+        os.environ.pop(_FROST_ENV, None)
 
 
 def _ceil_div(a: int, b: int) -> int:
@@ -314,8 +346,27 @@ class CuDNNAttention(AttentionBackend):
     def check_hardware_compatibility(
         cls, device: torch.device, quant_dtype: str | None = None
     ) -> None:
-        if get_sm_version() not in (100, 103) and quant_dtype is not None:
-            raise RuntimeError("cuDNN quantized attention requires NVIDIA Blackwell-class GPU.")
+        if quant_dtype is None:
+            return
+        sm = get_sm_version()
+        if sm == 120:
+            # Only per-tensor FP8 is supported on SM120, through the FROST FP8 SDPA engine.
+            # MXFP8 is not validated there.
+            if quant_dtype != "fp8":
+                raise RuntimeError(
+                    f"cuDNN quantized attention on SM120 only supports fp8, got {quant_dtype}."
+                )
+            value = os.environ.get(_FROST_ENV)
+            if value is not None and value.strip().lower() not in _FROST_TRUTHY:
+                raise RuntimeError(
+                    f"{_FROST_ENV}={value!r} disables cuDNN Frontend's FROST engines, the only "
+                    "SM120 FP8 SDPA engine. Unset it or set it to 1."
+                )
+        elif sm not in (100, 103, 107):
+            raise RuntimeError(
+                f"cuDNN quantized attention ({quant_dtype}) runs on SM100, SM103 and SM107 "
+                f"(fp8, mxfp8) and on SM120 (fp8); this GPU is SM{sm}."
+            )
 
     @classmethod
     def check_library_feature(cls, quant_dtype: str | None = None) -> None:
@@ -457,8 +508,12 @@ class CuDNNAttention(AttentionBackend):
             ).set_data_type(f32)
             outputs["stats"] = stats_t
         # The quantized nodes emit amax(S) / amax(O) for calibration; inference binds
-        # scratch buffers for them.
+        # scratch buffers for them. The SM120 FROST FP8 engine does not produce
+        # amax(S) and the frontend rejects graphs that request it, so leave it
+        # undeclared there.
         for name, tensor in (("amax_s", amax_s_t), ("amax_o", amax_o_t)):
+            if name == "amax_s" and _uses_frost_fp8(quant_dtype):
+                continue
             if tensor is not None:
                 tensor.set_output(True).set_dim([1, 1, 1, 1]).set_stride(
                     [1, 1, 1, 1]
@@ -492,7 +547,12 @@ class CuDNNAttention(AttentionBackend):
                     f"[CuDNNAttention] building graph on cuda:{device_index}: "
                     f"quant_dtype={quant_dtype or ''} {shape} causal={is_causal}"
                 )
-                with torch.cuda.device(device_index):
+                frost = (
+                    _frost_engines_offered()
+                    if _uses_frost_fp8(quant_dtype)
+                    else contextlib.nullcontext()
+                )
+                with torch.cuda.device(device_index), frost:
                     if shape.num_pages > 0:
                         bundle = cls._build_paged_graph(shape, sm_scale, out_dtype)
                     else:
@@ -877,8 +937,9 @@ class CuDNNAttention(AttentionBackend):
 
         self._execute_graph(bundle, tensor_map, device)
 
-        # Stats is packed [B, H, S, 1]; other backends expose LSE as [B, S, H].
-        lse = None if stats is None else stats.squeeze(-1).transpose(1, 2).contiguous()
+        # Stats is packed [B, H, S, 1]; LSE is [B, H, S] like the other backends, which is the
+        # layout Attention2D and Ring merge.
+        lse = None if stats is None else stats.squeeze(-1)
         return output, lse
 
     def forward(
@@ -931,7 +992,7 @@ class CuDNNAttention(AttentionBackend):
 
         Returns:
             output: ``[B, S_q, H, D_v]``
-            lse: ``[B, S_q, H]`` float32
+            lse: ``[B, H, S_q]`` float32
         """
         if kwargs.get("kv") is not None:
             raise NotImplementedError("forward_with_lse does not support a K/V cache.")

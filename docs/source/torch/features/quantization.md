@@ -23,13 +23,13 @@ Dense decoder-only models with FP16 or BF16 weights can store their KV cache in
 INT8 using the `TRTLLM` attention backend. The KV tensors use one byte per element,
 half the storage of an FP16/BF16 cache with the same number of elements. Allocator
 granularity can prevent small pools from reserving exactly half the GPU memory.
-Model weights and other runtime allocations are unchanged. FP8 KV cache also
-uses one byte per element; INT8 does not provide an additional storage reduction
-over FP8.
+Model weights and other runtime allocations are unchanged. An FP8 KV cache
+uses the same one byte per element as INT8.
 
-INT8 requires the legacy TRTLLM decode path. Devices routed to TRTLLM-Gen decode
-kernels, including SM100 and SM103, reject INT8 during attention configuration.
-Use FP8 KV cache with FP8-calibrated scales on those devices.
+INT8 is intended for checkpoints calibrated for INT8 on the legacy TRTLLM
+decode path. Blackwell and newer GPUs (SM100 and above) reject this mode
+during attention configuration. Use an FP8 KV cache with FP8-calibrated
+scales where supported.
 
 The checkpoint must contain calibrated, positive scalar dequantization scales
 `model.layers.<layer>.self_attn.k_proj.k_scale` and
@@ -38,24 +38,35 @@ model's corresponding projection paths). The native kernels share one FP32 scale
 between K and V, so the loader uses the larger of the two values. Values are stored
 as `clamp(round(x / scale), -128, 127)` and read back as `value * scale`. Full
 checkpoint loading fails if either scale is missing or invalid. Weight-only
-partial reloads preserve the existing scales; scale updates must supply both K
+partial reloads preserve the existing scales. Scale updates must supply both K
 and V scales together. Large differences between the K and V ranges can cause
-substantial accuracy loss with a shared scale. Calibrate for INT8's range,
-including the effect of rotary
-position embeddings on K; FP8 or FP4 scales cannot be reused unchanged.
-`TRTLLM_LOAD_KV_SCALES` must remain enabled (`1`, the default) for INT8;
-disabling calibrated scale loading raises an error.
+substantial accuracy loss with a shared scale. Set `TLLM_LOG_LEVEL=warning`
+before loading to see the warning emitted once per process when one scale is
+more than 254 times the other. The default error log level hides this warning.
+With `absmax / 127` calibration, every value in the smaller calibrated range
+then lies below half a quantization step in magnitude and rounds to zero.
+Validate model quality even when the warning does not fire.
+
+Calibrate for INT8's range, including the effect of rotary position embeddings
+on K. Reusing FP8 or FP4 scales unchanged can produce incorrect results.
+Keep `TRTLLM_LOAD_KV_SCALES`
+enabled (`1`, the default). Disabling calibrated scale loading raises an error.
 
 Both runtime scales must be finite, positive FP32 scalars on the attention
 input device, and their product must equal one within a tolerance of `1e-5`.
+Direct callers of `TrtllmAttention.forward` must supply the calibrated scale
+and its reciprocal together on `AttentionForwardArgs` or on the attention
+layer. The backend uses the layer pair if both call arguments are absent.
+The layer's initial values of one do not establish calibration.
+
 Eager execution caches validation for non-inference scale tensors. It rereads
 the values when the tensors, storage pointers, mutation versions, attention
 dtype/device, or cache/attention mode changes. Inference tensors have no mutation
-version and are checked on every call. Invalid values raise `ValueError`; reading
+version and are checked on every call. Invalid values raise `ValueError`. Reading
 the values synchronizes with the device. CUDA Graph capture always records a
 device assertion, including after an eager cache hit, to check the live scale
 buffers on each replay.
-An invalid scale during replay invalidates the CUDA context; restart the worker
+An invalid scale during replay invalidates the CUDA context. Restart the worker
 before continuing inference.
 
 ```python

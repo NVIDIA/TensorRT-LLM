@@ -15,6 +15,7 @@
 
 import os
 import time
+from collections.abc import Callable
 
 from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.logger import logger
@@ -28,8 +29,15 @@ from tensorrt_llm.tensorrt_llm_transfer_agent_binding import (  # noqa: E402
 from tensorrt_llm.tensorrt_llm_transfer_agent_binding import (
     NixlTransferAgent as CppNixlTransferAgent,
 )
+from tensorrt_llm.tensorrt_llm_transfer_agent_binding import TransferStatus as CppTransferStatus
 
 from ..base.agent import BaseTransferAgent, RegMemoryDescs, TransferRequest, TransferStatus
+from .bounce_knobs import effective_agent_bounce_params
+
+# NIXL's UCX progress thread (nixlUcxSharedThread) casts pthrDelay to int before poll(), so
+# values above INT_MAX would turn negative and block indefinitely.
+_MAX_PROGRESS_THREAD_DELAY_US = (1 << 31) - 1
+_MAX_UINT32 = (1 << 32) - 1
 
 
 class BindingsNixlTransferStatus(TransferStatus):
@@ -38,24 +46,48 @@ class BindingsNixlTransferStatus(TransferStatus):
     def __init__(self, cpp_status, agent_name: str = "?"):
         self._cpp_status = cpp_status
         self._agent_name = agent_name
+        self.in_progress = True
 
     def is_completed(self) -> bool:
         """Check if transfer is completed (releases GIL)."""
         return self._cpp_status.is_completed()
 
     @nvtx_range("BindingsNixlTransferStatus.wait")
-    def wait(self, timeout_ms=None) -> bool:
-        """Wait for transfer to complete (releases GIL)."""
+    def wait(self, timeout_ms=None, *, stop_requested: Callable[[], bool] | None = None) -> bool:
+        """Poll a transfer, optionally stopping when its agent is fenced.
+
+        A False result can still be IN_PROGRESS. Callers must retain the handle
+        and its memory until a later wait observes a terminal native result.
+        """
         start_time = time.time()
         if timeout_ms is None:
             timeout_ms = -1
-        result = self._cpp_status.wait(timeout_ms)
+        if stop_requested is None:
+            result = self._cpp_status.wait(timeout_ms)
+        else:
+            deadline = None if timeout_ms < 0 else time.monotonic() + timeout_ms / 1000
+            result = TransferState.IN_PROGRESS
+            while not stop_requested():
+                poll_ms = 100
+                if deadline is not None:
+                    poll_ms = max(0, min(poll_ms, int((deadline - time.monotonic()) * 1000)))
+                result = self._cpp_status.wait(poll_ms)
+                if result != TransferState.IN_PROGRESS or (
+                    deadline is not None and time.monotonic() >= deadline
+                ):
+                    break
+        self.in_progress = result == TransferState.IN_PROGRESS
         if result != TransferState.SUCCESS:
-            logger.error(
+            log = logger.debug if self.in_progress else logger.error
+            log(
                 f"NIXL (cpp binding) wait returned non-SUCCESS state={result} "
                 f"after {time.time() - start_time:.3f}s (agent={self._agent_name})."
             )
         return result == TransferState.SUCCESS
+
+    def wait_for_bounce_scatter_drain(self, timeout_ms: int) -> bool:
+        wait = getattr(self._cpp_status, "wait_for_bounce_scatter_drain", None)
+        return wait is not None and wait(timeout_ms)
 
     def last_status_str(self) -> str:
         get = getattr(self._cpp_status, "get_last_status_str", None)
@@ -64,6 +96,26 @@ class BindingsNixlTransferStatus(TransferStatus):
     def last_status(self) -> int:
         get = getattr(self._cpp_status, "get_last_status", None)
         return int(get()) if get is not None else -1
+
+    def release(self) -> bool:
+        """Release the backend request handle (releases GIL).
+
+        Returns:
+            True if the backend accepted the release. For NIXL, calls after a
+            successful release return True without reaching the backend.
+        """
+        return self._cpp_status.release()
+
+    def __del__(self):
+        """Release the handle without the GIL before the C++ status is destroyed.
+
+        Releasing waits for the NIXL agent's lock, which load_remote_agent holds
+        for the whole metadata load. The C++ destructor that runs next finds
+        nothing left to release, so it cannot stop every Python thread while
+        it waits.
+        """
+        if getattr(self, "_cpp_status", None) is not None:
+            self.release()
 
 
 class BindingsNixlTransferAgent(BaseTransferAgent):
@@ -76,6 +128,16 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
     so trtllm can function normally even without NIXL.
     """
 
+    supports_handle_retirement = hasattr(CppTransferStatus, "release")
+
+    @staticmethod
+    def normalize_backend(backend: str) -> str:
+        normalize = getattr(CppNixlTransferAgent, "normalize_backend", None)
+        if normalize is None:
+            # Older bindings support these same two native backends.
+            return "LIBFABRIC" if backend == "LIBFABRIC" else "UCX"
+        return normalize(backend)
+
     def __init__(
         self,
         name: str,
@@ -86,31 +148,88 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
         world_size: int | None = None,
         agent_buffer_size_mb: int = 0,
         agent_bounce_params: dict[str, str] | None = None,
+        progress_thread_delay_us: int = 0,
+        num_workers: int | str | None = None,
+        enable_numa_affinity: bool = False,
+        numa_node: int | None = None,
         **kwargs,
     ):
+        """Initialize a C++ NIXL transfer agent via nanobind bindings.
+
+        Args:
+            progress_thread_delay_us: Event-wait timeout in microseconds for the NIXL progress
+                thread (0..INT_MAX). Default 0 keeps zero-timeout polling.
+            num_workers: Total UCX worker count passed directly to ``BaseAgentConfig.num_workers``
+                (matching legacy direct callers and ``TRTLLM_NIXL_NUM_WORKERS``). Accepts a
+                positive int or decimal string; ``None`` defers to ``TRTLLM_NIXL_NUM_WORKERS`` or
+                the backend default. Note: ``CacheTransceiverConfig.nixl_num_workers`` specifies
+                shared UCX workers and is converted to total workers in ``_create_nixl_agent``.
+            enable_numa_affinity: Temporarily pin NIXL agent/backend initialization to the GPU's
+                local host NUMA node (intersected with the calling thread's CPU mask). Defaults
+                to ``False``.
+            numa_node: Optional explicit host NUMA node override used when
+                ``enable_numa_affinity`` is ``True``; ``None`` auto-detects from the active GPU.
+        """
+        if (
+            isinstance(progress_thread_delay_us, bool)
+            or not isinstance(progress_thread_delay_us, int)
+            or progress_thread_delay_us < 0
+            or progress_thread_delay_us > _MAX_PROGRESS_THREAD_DELAY_US
+        ):
+            raise ValueError(
+                f"progress_thread_delay_us must be an int in [0, {_MAX_PROGRESS_THREAD_DELAY_US}], "
+                f"got {progress_thread_delay_us!r}"
+            )
+
+        parsed_num_workers: int | None = None
+        if num_workers is not None:
+            if isinstance(num_workers, bool):
+                raise ValueError(f"num_workers must be a positive integer, got {num_workers!r}")
+            if isinstance(num_workers, str):
+                stripped = num_workers.strip()
+                if not stripped or not stripped.isascii() or not stripped.isdigit():
+                    raise ValueError(f"num_workers must be a positive integer, got {num_workers!r}")
+                parsed_num_workers = int(stripped)
+            elif isinstance(num_workers, int):
+                parsed_num_workers = num_workers
+            else:
+                raise ValueError(f"num_workers must be a positive integer, got {num_workers!r}")
+            if parsed_num_workers <= 0 or parsed_num_workers > _MAX_UINT32:
+                raise ValueError(
+                    f"num_workers must be a positive 32-bit integer, got {num_workers!r}"
+                )
+
         backend_params = kwargs
         for key, value in backend_params.items():
             backend_params[key] = str(value)
         backend_params["num_threads"] = str(num_threads)
-        # C++ reads "num_workers" (not "num_threads") for progress threads. It is set only from
-        # TRTLLM_NIXL_NUM_WORKERS; otherwise the backend default (1) applies.
-        # Validate at the boundary: only a positive int reaches the backend.
-        nixl_num_workers = os.environ.get("TRTLLM_NIXL_NUM_WORKERS")
-        if nixl_num_workers is not None:
-            try:
-                workers = int(nixl_num_workers)
-            except ValueError:
-                workers = 0
-            if workers > 0:
-                backend_params["num_workers"] = str(workers)
-            else:
-                logger.warning(
-                    f"Ignoring invalid TRTLLM_NIXL_NUM_WORKERS={nixl_num_workers!r} "
-                    "(expected a positive integer)"
-                )
 
         # Bounce config stays OUT of backend_params: backend_params is forwarded verbatim to the
         # NIXL backend plugin, while the bounce knobs ride their own BaseAgentConfig fields.
+        agent_bounce_params = effective_agent_bounce_params(agent_bounce_params)
+        # Resolve total UCX workers for BaseAgentConfig::numWorkers: explicit num_workers
+        # (raw plugin total, preserving legacy direct-caller units) > TRTLLM_NIXL_NUM_WORKERS
+        # env var (raw plugin total) > backend default (0 -> unset).
+        resolved_num_workers = 0
+        if parsed_num_workers is not None:
+            resolved_num_workers = parsed_num_workers
+        else:
+            nixl_num_workers = os.environ.get("TRTLLM_NIXL_NUM_WORKERS")
+            if nixl_num_workers is not None:
+                try:
+                    workers = int(nixl_num_workers)
+                except ValueError:
+                    workers = 0
+                if 0 < workers <= _MAX_UINT32:
+                    resolved_num_workers = workers
+                else:
+                    logger.warning(
+                        f"Ignoring invalid TRTLLM_NIXL_NUM_WORKERS={nixl_num_workers!r} "
+                        f"(expected an integer in [1, {_MAX_UINT32}])"
+                    )
+
+        # Agent-level tuning knobs ride their own BaseAgentConfig fields rather than
+        # backend_params (which is forwarded verbatim to the NIXL backend plugin).
         config = BaseAgentConfig(
             name,
             use_prog_thread,
@@ -122,6 +241,10 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
             world_size=world_size,
             agent_buffer_size_mb=agent_buffer_size_mb,
             bounce_params=agent_bounce_params or {},
+            progress_thread_delay_us=progress_thread_delay_us,
+            num_workers=resolved_num_workers,
+            enable_numa_affinity=enable_numa_affinity,
+            numa_node=numa_node,
         )
         self._cpp_agent = CppNixlTransferAgent(config)
         self.name = name
@@ -131,6 +254,10 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
             f"enable_telemetry={enable_telemetry} backend_params={backend_params} "
             f"agent_buffer_size_mb={agent_buffer_size_mb} "
             f"agent_bounce_params={agent_bounce_params or {}} "
+            f"progress_thread_delay_us={progress_thread_delay_us} "
+            f"num_workers={resolved_num_workers or 'default'} "
+            f"enable_numa_affinity={enable_numa_affinity} "
+            f"numa_node={self.numa_node} "
             f"UCX_TLS={os.environ.get('UCX_TLS', '<unset>')} "
             f"UCX_LOG_LEVEL={os.environ.get('UCX_LOG_LEVEL', '<unset>')}"
         )
@@ -168,10 +295,22 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
         """Load a remote agent by connection info."""
         self._cpp_agent.load_remote_agent_by_connection(name, connection_info)
 
+    def peer_supports_bounce(self, name: str) -> bool:
+        supports = getattr(self._cpp_agent, "peer_supports_bounce", None)
+        return self.bounce_enabled if supports is None else supports(name)
+
     @property
     def bounce_enabled(self) -> bool:
         """Whether the NIXL bounce v2 fast path is active on this agent."""
         return self._cpp_agent.bounce_enabled
+
+    def set_scatter_order_stream(self, stream_handle: int) -> bool:
+        """Order bounce receive scatters on the CUDA stream ``stream_handle`` (0 = private streams).
+
+        Returns whether the stream is in effect (False when bounce is inactive, the
+        ``scatter_on_order_stream`` knob is off, or the stream is on another device).
+        """
+        return bool(self._cpp_agent.set_scatter_order_stream(int(stream_handle)))
 
     @property
     def bounce_submit_count(self) -> int:
@@ -187,6 +326,21 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
     def bounce_reject_counts(self) -> dict[str, int]:
         """Per-reason rejection counts, keyed by the C++ BounceRejectReason snake_case name."""
         return self._cpp_agent.bounce_reject_counts
+
+    @property
+    def progress_thread_delay_us(self) -> int:
+        """Configured NIXL progress thread event-wait delay in microseconds."""
+        return self._cpp_agent.progress_thread_delay_us
+
+    @property
+    def num_workers(self) -> int:
+        """Effective number of shared UCX workers configured on this agent (0 if unsupported)."""
+        return self._cpp_agent.num_workers
+
+    @property
+    def numa_node(self) -> int | None:
+        """Effective host NUMA node applied during agent initialization, if any."""
+        return self._cpp_agent.numa_node
 
     def get_local_agent_desc(self) -> bytes:
         """Get the local agent descriptor as bytes."""
@@ -225,6 +379,8 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
         request should be a C++ TransferRequest (from tensorrt_llm_transfer_agent_binding).
         """
         cpp_status = self._cpp_agent.submit_transfer_requests(request)
+        if cpp_status is None:
+            raise RuntimeError("NIXL could not create a transfer request")
         return BindingsNixlTransferStatus(cpp_status, agent_name=self.name)
 
     def _convert_reg_memory_descs(self, descs: RegMemoryDescs) -> "MemoryDescs":

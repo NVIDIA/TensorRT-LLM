@@ -15,6 +15,7 @@ from itertools import product
 from pathlib import Path
 from threading import Condition, Event, RLock, Thread
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -115,7 +116,7 @@ class CpuContractTests(unittest.TestCase):
             empty_like=lambda x: Tensor(x.shape, x.dtype),
             _C=SimpleNamespace(_cuda_getCurrentRawStream=lambda device_index: 17),
         )
-        self.ns = dict(
+        self.ns: dict[str, Any] = dict(
             torch=torch,
             AutoTuner=SimpleNamespace(get=lambda: self.tuner),
             DynamicTensorSpec=SimpleNamespace,
@@ -470,7 +471,7 @@ class CpuContractTests(unittest.TestCase):
                 if isinstance(n, ast.FunctionDef) and n.name == "_prime_cached_tactics"
             )
         )
-        namespace = dict(
+        namespace: dict[str, Any] = dict(
             os=os,
             inspect=inspect,
             nvtx_range=lambda name: nullcontext(),
@@ -501,6 +502,26 @@ class CpuContractTests(unittest.TestCase):
             profile.get_opt_shapes()[0][0]
         )
         self.tuner._primed_cached_tactics = set()
+        # No name-keyed bundle is loaded, so the lookup is the plain cache search.
+        self.tuner._search_cache_resolving_bundles = (
+            lambda op,
+            runners,
+            shapes,
+            config,
+            *,
+            apply_map_to_tuning_buckets,
+            inputs,
+            profile,
+            **kwargs: (
+                self.tuner.profiling_cache.search_cache(
+                    op,
+                    runners,
+                    shapes,
+                    config,
+                    apply_map_to_tuning_buckets=apply_map_to_tuning_buckets,
+                )
+            )
+        )
         self.tuner.is_tuning_mode = True
         r.tuning_config.inputs_pre_hook = None
         with patch.dict(os.environ, {"TLLM_AUTOTUNER_PRIME_CACHED_TACTICS": "1"}):
