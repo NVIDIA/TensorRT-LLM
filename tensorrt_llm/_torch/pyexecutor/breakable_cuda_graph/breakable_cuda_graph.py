@@ -16,6 +16,7 @@ from cuda.bindings import runtime as rt
 
 from tensorrt_llm._utils import CUASSERT
 
+from ...memory_buffer_utils import with_capture_pool
 from ...nccl_window_graph import defer_capture_gc, nccl_window_graph_owner
 from ...utils import make_weak_ref
 
@@ -210,7 +211,8 @@ class _GraphedBreak:
             with defer_capture_gc():
                 graph.capture_begin(pool=capture_pool)
                 try:
-                    self._graph_fn()
+                    with with_capture_pool(capture_pool):
+                        self._graph_fn()
                 finally:
                     graph.capture_end()
             self.graphs[key] = graph
@@ -371,7 +373,7 @@ class BreakableCUDAGraphCapture:
         if not isinstance(cuda_graph, BreakableCUDAGraph):
             raise TypeError("cuda_graph must be a BreakableCUDAGraph")
         self.cuda_graph = cuda_graph
-        self._pool = (0, 0) if pool is None else pool
+        self._pool = torch.cuda.graph_pool_handle() if pool is None else pool
         self._stream = stream
         self._capture_error_mode = capture_error_mode
         self._exit_stack: Optional[ExitStack] = None

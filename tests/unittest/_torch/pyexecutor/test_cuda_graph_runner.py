@@ -882,29 +882,233 @@ def test_replay_defers_copies_only_to_its_captured_pack(monkeypatch, same_pack, 
 def test_forward_scratch_is_released_with_runner(monkeypatch: pytest.MonkeyPatch) -> None:
     import weakref
 
+    from tensorrt_llm._torch import memory_buffer_utils as mbu
+    from tensorrt_llm._torch import nccl_window_graph
+
     runner = _empty_runner()
-    runner.memory_pool = None
+    runner.memory_pool = (77, 1)
     runner.graphs = {}
     runner.graph_outputs = {}
     runner._step_input_prologue_keys = {}
     runner._prologue_copiers = {}
     runner._hostfunc_graph_keys = set()
     runner.forward_scratch_buffers = Buffers()
+    runner.cuda_graph_meta_buffers = Buffers()
     scratch = torch.empty(16)
-    reference = weakref.ref(scratch)
+    private_meta = torch.empty(16)
+    pool_owned = torch.empty(16)
+    other_pool_owned = torch.empty(16)
+    untagged = torch.empty(16)
+    scratch_ref = weakref.ref(scratch)
+    private_meta_ref = weakref.ref(private_meta)
+    pool_owned_ref = weakref.ref(pool_owned)
+    other_pool_ref = weakref.ref(other_pool_owned)
+    untagged_ref = weakref.ref(untagged)
+
     runner.forward_scratch_buffers.buffers["scratch"] = [
         BufferBlock(buffer=scratch, is_reserved=True)
+    ]
+    runner.cuda_graph_meta_buffers.buffers["meta"] = [
+        BufferBlock(buffer=private_meta, is_reserved=True)
+    ]
+    global_buffers = get_memory_buffers()
+    global_buffers.buffers["__test_graph_pool_lifecycle__"] = [
+        BufferBlock(buffer=pool_owned, is_reserved=True, pool_id=(77, 1)),
+        BufferBlock(buffer=other_pool_owned, is_reserved=True, pool_id=(77, 2)),
+        BufferBlock(buffer=untagged, is_reserved=True, pool_id=None),
     ]
     runner.graph_metadata = {
         0: {"attn_metadata": SimpleNamespace(forward_scratch={"scratch": scratch})}
     }
     runner.reset_padding_dummies = lambda: None
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
-    del scratch
+    monkeypatch.setattr(
+        nccl_window_graph.torch.ops.trtllm, "release_nccl_window_graph_owner", lambda _: None
+    )
+    del scratch, private_meta, pool_owned, other_pool_owned, untagged
 
-    runner.clear()
-    assert reference() is None
-    assert not runner.forward_scratch_buffers.buffers
+    try:
+        # 1. Finalizer path (release_nccl_window_owners=False) clears only private Buffers
+        #    and queues the dead pool via lock-free retire_pool() without mutating global
+        #    Buffers in place; the next outermost Buffers operation flushes it.
+        runner.clear(release_nccl_window_owners=False)
+        assert scratch_ref() is None
+        assert private_meta_ref() is None
+        assert pool_owned_ref() is not None
+        assert other_pool_ref() is not None
+        assert untagged_ref() is not None
+        assert not runner.forward_scratch_buffers.buffers
+        assert not runner.cuda_graph_meta_buffers.buffers
+        global_buffers.clear_for_pool((77, 99))
+        assert pool_owned_ref() is None
+        assert other_pool_ref() is not None
+        assert untagged_ref() is not None
+
+        # 2. Coordinated clear() with shared cuda_graph_meta_buffers releases only blocks
+        #    owned by runner.memory_pool and keeps untagged and other-pool blocks intact.
+        pool_owned_coord = torch.empty(16)
+        pool_owned_coord_ref = weakref.ref(pool_owned_coord)
+        global_buffers.buffers["__test_graph_pool_lifecycle__"].append(
+            BufferBlock(buffer=pool_owned_coord, is_reserved=True, pool_id=(77, 1))
+        )
+        del pool_owned_coord
+        runner.memory_pool = (77, 1)
+        runner.cuda_graph_meta_buffers = global_buffers
+        runner.clear()
+        assert pool_owned_coord_ref() is None
+        assert other_pool_ref() is not None
+        assert untagged_ref() is not None
+        assert len(global_buffers.buffers["__test_graph_pool_lifecycle__"]) == 2
+
+        # 3. Capture-pool isolation in get_buffer: skips other-pool blocks and tags new
+        #    allocations with the active capture pool.
+        orig_empty = torch.empty
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        monkeypatch.setattr(
+            torch,
+            "empty",
+            lambda shape, *, device=None, dtype=torch.uint8: orig_empty(shape, dtype=dtype),
+        )
+        local_bufs = Buffers()
+        pool_a_unreserved = orig_empty((8,), dtype=torch.uint8)
+        local_bufs.buffers["iso"] = [
+            BufferBlock(buffer=pool_a_unreserved, is_reserved=False, pool_id=(1, 1)),
+            BufferBlock(
+                buffer=orig_empty((64,), dtype=torch.uint8), is_reserved=True, pool_id=(1, 2)
+            ),
+        ]
+        with mbu.with_capture_pool((1, 2)):
+            reused = local_bufs.get_buffer([4], torch.uint8, "iso", True)
+            assert reused.untyped_storage().data_ptr() == (
+                local_bufs.buffers["iso"][1].buffer.untyped_storage().data_ptr()
+            )
+            fresh = local_bufs.get_buffer([128], torch.uint8, "iso", True)
+            assert fresh.numel() == 128
+            assert local_bufs.buffers["iso"][-1].pool_id == (1, 2)
+        # Pool (1, 2)'s miss must not evict pool (1, 1)'s unreserved block.
+        with mbu.with_capture_pool((1, 1)):
+            reused_a = local_bufs.get_buffer([4], torch.uint8, "iso", False)
+            assert reused_a.untyped_storage().data_ptr() == (
+                pool_a_unreserved.untyped_storage().data_ptr()
+            )
+
+        # 4. Default-pool allocation failure propagates without retrying torch.empty.
+        fail_attempts = {"count": 0}
+
+        def _failing_empty(*args: object, **kwargs: object) -> torch.Tensor:
+            fail_attempts["count"] += 1
+            raise RuntimeError("simulated default alloc failure")
+
+        monkeypatch.setattr(torch, "empty", _failing_empty)
+        with mbu.with_shared_pool(None):
+            with pytest.raises(RuntimeError, match="simulated default alloc failure"):
+                local_bufs.get_buffer([4], torch.uint8, "fail_once", False)
+        assert fail_attempts["count"] == 1
+        monkeypatch.setattr(
+            torch,
+            "empty",
+            lambda shape, *, device=None, dtype=torch.uint8: orig_empty(shape, dtype=dtype),
+        )
+
+        # 5. Re-entrant clear_for_pool (e.g. from a GC finalizer during get_buffer)
+        #    defers release until get_buffer exits instead of mutating live blocks.
+        reentrant_backing = orig_empty((16,), dtype=torch.uint8)
+        reentrant_triggered = {"done": False}
+
+        class _TriggerBuf:
+            def numel(self) -> int:
+                if not reentrant_triggered["done"]:
+                    reentrant_triggered["done"] = True
+                    local_bufs.clear_for_pool((2, 1))
+                return reentrant_backing.numel()
+
+            def __getitem__(self, item: slice) -> torch.Tensor:
+                return reentrant_backing[item]
+
+        local_bufs.buffers["reentrant"] = [
+            BufferBlock(buffer=_TriggerBuf(), is_reserved=True, pool_id=(2, 1))
+        ]
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+        reentrant_view = local_bufs.get_buffer([4], torch.uint8, "reentrant", False)
+        assert reentrant_view.shape == (4,)
+        assert "reentrant" not in local_bufs.buffers
+
+        # 6. Re-entrant clear_for_pool triggered during another clear (via __del__ on a
+        #    released buffer) must defer and flush cleanly without restoring buffer=None blocks.
+        class _ClearOnDel:
+            def __del__(self) -> None:
+                local_bufs.clear_for_pool((3, 2))
+
+        local_bufs.buffers["clear_outer"] = [
+            BufferBlock(buffer=_ClearOnDel(), is_reserved=True, pool_id=(3, 1))
+        ]
+        local_bufs.buffers["clear_inner"] = [
+            BufferBlock(
+                buffer=orig_empty((8,), dtype=torch.uint8), is_reserved=True, pool_id=(3, 2)
+            )
+        ]
+        local_bufs.clear_for_pool((3, 1))
+        assert "clear_outer" not in local_bufs.buffers
+        assert "clear_inner" not in local_bufs.buffers
+    finally:
+        global_buffers.buffers.pop("__test_graph_pool_lifecycle__", None)
+
+
+@pytest.mark.cpu_only
+def test_encoder_runner_clear_releases_private_and_pool_owned_buffers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import weakref
+
+    from tensorrt_llm._torch import nccl_window_graph
+
+    runner = EncoderCUDAGraphRunner.__new__(EncoderCUDAGraphRunner)
+    runner.memory_pool = (88, 1)
+    runner.graphs = {}
+    runner.graph_outputs = {}
+    runner.graph_metadata = {}
+    runner.cuda_graph_meta_buffers = Buffers()
+    private_meta = torch.empty(16)
+    pool_owned = torch.empty(16)
+    private_meta_ref = weakref.ref(private_meta)
+    pool_owned_ref = weakref.ref(pool_owned)
+
+    runner.cuda_graph_meta_buffers.buffers["meta"] = [
+        BufferBlock(buffer=private_meta, is_reserved=True)
+    ]
+    global_buffers = get_memory_buffers()
+    global_buffers.buffers["__test_encoder_graph_pool_lifecycle__"] = [
+        BufferBlock(buffer=pool_owned, is_reserved=True, pool_id=(88, 1))
+    ]
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        nccl_window_graph.torch.ops.trtllm, "release_nccl_window_graph_owner", lambda _: None
+    )
+    del private_meta, pool_owned
+
+    try:
+        # Finalizer path retires the pool without mutating global Buffers in place.
+        runner.clear(release_nccl_window_owners=False)
+        assert private_meta_ref() is None
+        assert pool_owned_ref() is not None
+        assert not runner.cuda_graph_meta_buffers.buffers
+        global_buffers.clear_for_pool((88, 99))
+        assert pool_owned_ref() is None
+        assert "__test_encoder_graph_pool_lifecycle__" not in global_buffers.buffers
+
+        # Coordinated clear() frees pool-owned blocks immediately.
+        pool_owned_coord = torch.empty(16)
+        pool_owned_coord_ref = weakref.ref(pool_owned_coord)
+        global_buffers.buffers["__test_encoder_graph_pool_lifecycle__"] = [
+            BufferBlock(buffer=pool_owned_coord, is_reserved=True, pool_id=(88, 1))
+        ]
+        del pool_owned_coord
+        runner.memory_pool = (88, 1)
+        runner.clear()
+        assert pool_owned_coord_ref() is None
+        assert "__test_encoder_graph_pool_lifecycle__" not in global_buffers.buffers
+    finally:
+        global_buffers.buffers.pop("__test_encoder_graph_pool_lifecycle__", None)
 
 
 class KvRegimeGraphKeyTestCase(unittest.TestCase):

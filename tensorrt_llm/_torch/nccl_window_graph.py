@@ -15,12 +15,13 @@ disabled, it falls back to an unregistered buffer to prevent unsafe reuse.
 """
 
 import contextlib
-import gc
 import operator
 import threading
 from typing import Any, Iterator
 
 import torch
+
+from .memory_buffer_utils import clear_memory_buffers_for_pool, defer_cyclic_gc, with_capture_pool
 
 _EAGER_OWNER = -1
 _OWNER_BASE = 1 << 62
@@ -28,33 +29,17 @@ _next_pool_owner = _OWNER_BASE
 _pool_owners: dict[tuple[int, int], int] = {}
 _pool_owners_lock = threading.Lock()
 _capture_owner = threading.local()
-_capture_gc_lock = threading.Lock()
-_capture_gc_depth = 0
-_capture_gc_was_enabled = False
 
 
-@contextlib.contextmanager
-def defer_capture_gc() -> Iterator[None]:
+def defer_capture_gc() -> contextlib.AbstractContextManager[None]:
     """Disable automatic cyclic GC process-wide until every overlapping capture exits.
 
     Enter before ``capture_begin`` and exit only after ``capture_end`` (or
     ``torch.cuda.graph``'s exit) returns or raises; the last exit restores the
-    GC state seen at the first entry.
+    GC state seen at the first entry. Shares the process-wide deferral depth
+    with ``Buffers`` so concurrent buffer operations cannot re-enable GC mid-capture.
     """
-    global _capture_gc_depth, _capture_gc_was_enabled
-
-    with _capture_gc_lock:
-        if _capture_gc_depth == 0:
-            _capture_gc_was_enabled = gc.isenabled()
-            gc.disable()
-        _capture_gc_depth += 1
-    try:
-        yield
-    finally:
-        with _capture_gc_lock:
-            _capture_gc_depth -= 1
-            if _capture_gc_depth == 0 and _capture_gc_was_enabled:
-                gc.enable()
+    return defer_cyclic_gc()
 
 
 def _pool_key(pool: Any) -> tuple[int, int]:
@@ -87,14 +72,15 @@ def _shared_pool_owner(pool: Any) -> int:
 
 @contextlib.contextmanager
 def nccl_window_graph_owner(pool: Any) -> Iterator[None]:
-    """Bind NCCL-window requests in this scope to a CUDA graph memory pool."""
+    """Bind NCCL-window requests and ``Buffers`` capture pool tracking to a CUDA graph pool."""
     owner, created = _get_or_create_pool_owner(pool)
     previous_owner = getattr(_capture_owner, "value", _EAGER_OWNER)
     torch.ops.trtllm.set_nccl_window_graph_owner(owner)
     _capture_owner.value = owner
     completed = False
     try:
-        yield
+        with with_capture_pool(pool):
+            yield
         completed = True
     finally:
         torch.ops.trtllm.set_nccl_window_graph_owner(previous_owner)
@@ -114,7 +100,10 @@ def nccl_window_graph_capture(
         release_epoch = torch.ops.trtllm.get_nccl_window_buffer_release_epoch()
         # CUDA tensor finalizers can invalidate capture. Restore automatic GC only
         # after torch.cuda.graph has completed its exit or exception cleanup.
-        with defer_capture_gc(), torch.cuda.graph(graph, pool=pool, **capture_kwargs):
+        with (
+            defer_capture_gc(),
+            torch.cuda.graph(graph, pool=pool, **capture_kwargs),
+        ):
             # capture_begin has synchronized PyTorch warmup work. Promote explicitly
             # released windows before the captured body can request them.
             torch.ops.trtllm.promote_nccl_window_buffer_releases(device, release_epoch)
@@ -135,19 +124,28 @@ def promote_synchronized_nccl_window_releases() -> None:
 
 
 def abandon_nccl_window_graph_owner(pool: Any) -> None:
-    """Forget a locally failed pool without making its C++ buffers reusable.
+    """Forget a locally failed pool without making its C++ NCCL windows reusable.
 
     Failure and destructor timing need not match across ranks. Keeping any C++
     buffers bound to their now-unreachable owner prevents that timing from
     changing later best-fit selection; communicator teardown reclaims them.
+    Global ``Buffers`` blocks tagged with ``pool`` are released immediately so
+    they do not pin the abandoned graph pool's segments.
     """
     key = _pool_key(pool)
+    clear_memory_buffers_for_pool(key)
     with _pool_owners_lock:
         _pool_owners.pop(key, None)
 
 
 def release_nccl_window_graph_owner(pool: Any) -> None:
+    """Release NCCL-window ownership and global ``Buffers`` blocks for ``pool``.
+
+    Called at coordinated teardown after all graphs captured in ``pool`` have
+    been reset.
+    """
     key = _pool_key(pool)
+    clear_memory_buffers_for_pool(key)
     with _pool_owners_lock:
         owner = _pool_owners.get(key)
         if owner is not None:

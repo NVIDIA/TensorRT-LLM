@@ -101,6 +101,56 @@ def test_capture_gc_defers_cyclic_finalizers_until_last_capture() -> None:
             gc.disable()
 
 
+def test_defer_cyclic_gc_preserves_enabled_state_across_overlapping_epoch_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch import memory_buffer_utils as mbu
+
+    original_gc_enabled = gc.isenabled()
+    after_isenabled: list[object] = []
+    after_disable: list[object] = []
+
+    class _GcProxy:
+        def isenabled(self) -> bool:
+            res = gc.isenabled()
+            if after_isenabled:
+                step = after_isenabled.pop(0)
+                assert callable(step)
+                step()
+            return res
+
+        def disable(self) -> None:
+            gc.disable()
+            if after_disable:
+                step = after_disable.pop(0)
+                assert callable(step)
+                step()
+
+        def enable(self) -> None:
+            gc.enable()
+
+    scope_a = mbu.defer_cyclic_gc()
+    scope_b = mbu.defer_cyclic_gc()
+    scope_c = mbu.defer_cyclic_gc()
+    try:
+        gc.enable()
+        monkeypatch.setattr(mbu, "gc", _GcProxy())
+        scope_a.__enter__()
+        after_isenabled.append(lambda: scope_a.__exit__(None, None, None))
+        after_disable.append(lambda: scope_c.__enter__())
+        scope_b.__enter__()
+        scope_c.__exit__(None, None, None)
+        scope_b.__exit__(None, None, None)
+        assert gc.isenabled()
+        assert mbu._gc_defer_depth == 0
+        assert not mbu._gc_waiters
+    finally:
+        if original_gc_enabled:
+            gc.enable()
+        else:
+            gc.disable()
+
+
 @pytest.fixture(autouse=True)
 def reset_nccl_window_state(monkeypatch):
     with nccl_window_graph._pool_owners_lock:
@@ -229,6 +279,71 @@ def test_graph_capture_sets_and_restores_owner(monkeypatch):
     ]
 
 
+def test_graph_capture_tracks_capture_pool_and_clears_on_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.memory_buffer_utils import (
+        BufferBlock,
+        get_capture_pool,
+        get_memory_buffers,
+    )
+
+    pool = (54321, 9876)
+    seen_pools: list[tuple[int, int] | None] = []
+
+    @contextlib.contextmanager
+    def capture(captured_graph: object, *, pool: tuple[int, int], **kwargs: object):
+        yield
+
+    monkeypatch.setattr(
+        nccl_window_graph.torch.ops.trtllm, "set_nccl_window_graph_owner", lambda _: None
+    )
+    monkeypatch.setattr(
+        nccl_window_graph.torch.ops.trtllm, "get_nccl_window_buffer_release_epoch", lambda: 0
+    )
+    monkeypatch.setattr(
+        nccl_window_graph.torch.ops.trtllm,
+        "promote_nccl_window_buffer_releases",
+        lambda _dev, _ep: None,
+    )
+    monkeypatch.setattr(
+        nccl_window_graph.torch.ops.trtllm, "release_nccl_window_graph_owner", lambda _: None
+    )
+    monkeypatch.setattr(nccl_window_graph.torch.cuda, "graph", capture)
+
+    assert get_capture_pool() is None
+    with nccl_window_graph.nccl_window_graph_capture(object(), pool):
+        seen_pools.append(get_capture_pool())
+    assert seen_pools == [pool]
+    assert get_capture_pool() is None
+
+    bufs = get_memory_buffers()
+    bufs.buffers["__test_nccl_graph_pool__"] = [
+        BufferBlock(buffer=torch.empty(8), is_reserved=True, pool_id=pool)
+    ]
+    try:
+        nccl_window_graph.release_nccl_window_graph_owner(pool)
+        assert "__test_nccl_graph_pool__" not in bufs.buffers
+    finally:
+        bufs.buffers.pop("__test_nccl_graph_pool__", None)
+
+
+def test_breakable_cuda_graph_capture_allocates_distinct_default_pools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph.breakable_cuda_graph import (
+        BreakableCUDAGraph,
+        BreakableCUDAGraphCapture,
+    )
+
+    handles = iter([(101, 1), (101, 2)])
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: next(handles))
+    c1 = BreakableCUDAGraphCapture(BreakableCUDAGraph())
+    c2 = BreakableCUDAGraphCapture(BreakableCUDAGraph())
+    assert c1._pool == (101, 1)
+    assert c2._pool == (101, 2)
+
+
 def test_graph_owner_sets_and_restores_owner(monkeypatch):
     pool = (51234, 6789)
     owner = nccl_window_graph._shared_pool_owner(pool)
@@ -290,7 +405,10 @@ def test_graph_capture_abandons_new_owner_when_capture_entry_fails(monkeypatch):
 def test_graph_capture_abandons_new_owner_when_capture_does_not_complete(
     monkeypatch, failure_stage
 ):
+    from tensorrt_llm._torch.memory_buffer_utils import BufferBlock, get_memory_buffers
+
     pool = (57901, 2345)
+    other_pool = (57901, 2346)
     owners = []
     released = []
 
@@ -313,15 +431,24 @@ def test_graph_capture_abandons_new_owner_when_capture_does_not_complete(
     )
     monkeypatch.setattr(nccl_window_graph.torch.cuda, "graph", capture)
 
-    with pytest.raises(RuntimeError, match=f"{failure_stage} failed"):
-        with nccl_window_graph.nccl_window_graph_capture(object(), pool):
-            if failure_stage == "body":
-                raise RuntimeError("body failed")
+    bufs = get_memory_buffers()
+    bufs.buffers["__test_abandon_pool__"] = [
+        BufferBlock(buffer=torch.empty(8), is_reserved=True, pool_id=pool),
+        BufferBlock(buffer=torch.empty(8), is_reserved=True, pool_id=other_pool),
+    ]
+    try:
+        with pytest.raises(RuntimeError, match=f"{failure_stage} failed"):
+            with nccl_window_graph.nccl_window_graph_capture(object(), pool):
+                if failure_stage == "body":
+                    raise RuntimeError("body failed")
 
-    owner = owners[0]
-    assert owners == [owner, nccl_window_graph._EAGER_OWNER]
-    assert released == []
-    assert nccl_window_graph._pool_key(pool) not in nccl_window_graph._pool_owners
+        owner = owners[0]
+        assert owners == [owner, nccl_window_graph._EAGER_OWNER]
+        assert released == []
+        assert nccl_window_graph._pool_key(pool) not in nccl_window_graph._pool_owners
+        assert [b.pool_id for b in bufs.buffers["__test_abandon_pool__"]] == [other_pool]
+    finally:
+        bufs.buffers.pop("__test_abandon_pool__", None)
 
 
 def test_graph_capture_failure_preserves_existing_owner(monkeypatch):

@@ -24,7 +24,8 @@ from ..attention.backends.interface import GraphVariant
 from ..attention.backends.trtllm import TrtllmAttentionMetadata
 from ..distributed import Distributed
 from ..hostfunc import HOSTFUNC_USER_DATA_HANDLES, record_hostfunc_graph_replay
-from ..memory_buffer_utils import Buffers, get_memory_buffers
+from ..memory_buffer_utils import (Buffers, get_memory_buffers,
+                                   retire_memory_buffers_for_pool)
 from ..modules.multi_stream_utils import with_multi_stream
 from ..moe.expert_statistic import ExpertStatistic
 from ..nccl_window_graph import (nccl_window_graph_capture,
@@ -2373,7 +2374,11 @@ class CUDAGraphRunner:
         self.graphs.clear()
         self.graph_outputs.clear()
         self.graph_metadata.clear()
-        self.forward_scratch_buffers.buffers.clear()
+        self.forward_scratch_buffers.clear_all()
+        meta_buffers = getattr(self, "cuda_graph_meta_buffers", None)
+        if meta_buffers is not None and meta_buffers is not get_memory_buffers(
+        ):
+            meta_buffers.clear_all()
         self._hostfunc_graph_keys.clear()
         self._pre_replay_position_ids = None
         self._step_input_prologue_keys.clear()
@@ -2381,8 +2386,11 @@ class CUDAGraphRunner:
         self.reset_padding_dummies()
         del self.memory_pool
         self.memory_pool = None
-        if release_nccl_window_owners and graph_pool is not None:
-            release_nccl_window_graph_owner(graph_pool)
+        if graph_pool is not None:
+            if release_nccl_window_owners:
+                release_nccl_window_graph_owner(graph_pool)
+            else:
+                retire_memory_buffers_for_pool(graph_pool)
         torch.cuda.empty_cache()
 
 
@@ -3923,8 +3931,15 @@ class EncoderCUDAGraphRunner:
         self.graphs.clear()
         self.graph_outputs.clear()
         self.graph_metadata.clear()
+        meta_buffers = getattr(self, "cuda_graph_meta_buffers", None)
+        if meta_buffers is not None and meta_buffers is not get_memory_buffers(
+        ):
+            meta_buffers.clear_all()
         del self.memory_pool
         self.memory_pool = None
-        if release_nccl_window_owners and graph_pool is not None:
-            release_nccl_window_graph_owner(graph_pool)
+        if graph_pool is not None:
+            if release_nccl_window_owners:
+                release_nccl_window_graph_owner(graph_pool)
+            else:
+                retire_memory_buffers_for_pool(graph_pool)
         torch.cuda.empty_cache()
