@@ -22,13 +22,11 @@ reproduce exactly takes Hugging Face's path.
 from __future__ import annotations
 
 import functools
-import math
 import re
-from typing import Any, ClassVar, Dict, List, NamedTuple, Optional, Tuple, Union
+from typing import Any, ClassVar, Dict, List, NamedTuple, Optional, Tuple
 
 import numpy as np
 import torch
-from PIL import Image
 from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig, PreTrainedTokenizerBase
 
 from tensorrt_llm._torch.models.kimi_k3_processor_utils import KimiK3TokenIdExpansionMixin
@@ -273,47 +271,6 @@ class K31InputProcessor(
         embedding, so the executor locates the image positions with ``torch.isin(input_ids, mm_token_ids)``.
         """
         return torch.tensor([self._media_placeholder_token_id], dtype=torch.int32)
-
-    def get_num_tokens_per_image(self, *, image: Union[Image.Image, torch.Tensor], **kwargs) -> int:
-        """Calculate the number of tokens for a single image.
-
-        Delegates to the HF image processor's ``media_tokens_calculator``, which accounts for
-        Moon-Patch dynamic tiling, the spatial merge kernel and the patch size.
-
-        Args:
-            image: PIL image or Torch tensor to compute the token count for.
-
-        Returns:
-            Number of visual tokens this image produces after
-            MoonViT3d + PatchMergerMLP.
-        """
-        image = _as_pil_image(image)
-        image_processor = getattr(self._processor, "image_processor", None)
-        if image_processor is not None and hasattr(image_processor, "media_tokens_calculator"):
-            media_input = {"type": "image", "image": image}
-            return image_processor.media_tokens_calculator(media_input)
-
-        # Fallback: compute from the processor geometry using the same
-        # formula as navit_resize_image in the HF reference code.
-        geometry = self._moonvit_geometry()
-        patch_size = geometry.patch_size
-        merge_k = geometry.resize_merge_size
-
-        w, h = image.size
-        factor = merge_k * patch_size
-        in_patch_limit = geometry.in_patch_limit
-        patch_limit_on_one_side = geometry.patch_limit_on_one_side
-        s1 = math.sqrt(in_patch_limit / (max(1.0, w // patch_size) * max(1.0, h // patch_size)))
-        s2 = patch_limit_on_one_side * patch_size / w
-        s3 = patch_limit_on_one_side * patch_size / h
-        scale = min(1.0, s1, s2, s3)
-        new_w = min(max(1, int(w * scale)), patch_limit_on_one_side * patch_size)
-        new_h = min(max(1, int(h * scale)), patch_limit_on_one_side * patch_size)
-        pad_w = (factor - new_w % factor) % factor
-        pad_h = (factor - new_h % factor) % factor
-        token_w = (new_w + pad_w) // factor
-        token_h = (new_h + pad_h) // factor
-        return token_h * token_w
 
     def _merge_kernel_size(self) -> Tuple[int, int]:
         """Return the encoder patch-merger kernel ``(kh, kw)`` from the vision config."""

@@ -31,7 +31,11 @@ import transformers
 from packaging.version import Version
 from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig, PreTrainedModel
 
-from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+    MultimodalItemMetadata,
+    MultimodalParams,
+)
 from tensorrt_llm.mapping import Mapping
 
 from ..._utils import nvtx_range
@@ -710,7 +714,7 @@ class MiniCPMV4_6InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
         self,
         model_path: str,
         config: PretrainedConfig,
-        tokenizer: AutoTokenizer,
+        tokenizer: transformers.PreTrainedTokenizerBase | None,
         trust_remote_code: bool = True,
         **kwargs,
     ):
@@ -745,7 +749,7 @@ class MiniCPMV4_6InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
         return self._config
 
     @property
-    def tokenizer(self) -> AutoTokenizer:
+    def tokenizer(self) -> transformers.PreTrainedTokenizerBase:
         return self._tokenizer
 
     @property
@@ -798,29 +802,6 @@ class MiniCPMV4_6InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
             call_kwargs["do_sample_frames"] = False
         return self.processor(**call_kwargs)
 
-    def get_num_tokens_per_image(self, *, image, **kwargs) -> int:
-        do_rescale = not isinstance(image, torch.Tensor)
-        processed = self.processor(
-            text=[self.image_token_str], images=[image], do_rescale=do_rescale, return_tensors="pt"
-        )
-        input_ids = processed["input_ids"][0]
-        return int((input_ids == self.config.image_token_id).sum().item())
-
-    def get_num_tokens_per_video(self, *, video, video_metadata=None, **kwargs) -> int:
-        # `video` is the list of pre-sampled frames (see find_mm_token_lengths).
-        frames = video
-        do_rescale = not (len(frames) and isinstance(frames[0], torch.Tensor))
-        processed = self.processor(
-            text=[self.video_token_str],
-            videos=[frames],
-            video_metadata=[video_metadata] if video_metadata is not None else None,
-            do_sample_frames=False,
-            do_rescale=do_rescale,
-            return_tensors="pt",
-        )
-        input_ids = processed["input_ids"][0]
-        return int((input_ids == self.config.video_token_id).sum().item())
-
     @nvtx_range("MiniCPMV4_6InputProcessor call_with_text_prompt")
     @torch.inference_mode()
     def call_with_text_prompt(
@@ -860,6 +841,26 @@ class MiniCPMV4_6InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
             # load_video, mirroring the Qwen-VL input processor.
             videos = [vd.frames for vd in video_datas]
             video_metadata = [getattr(vd, "metadata", None) for vd in video_datas]
+        items = images or video_datas or []
+        processor = self.processor
+        # transformers 5.23 and later take the offsets switch as a processor
+        # kwarg and define no _defaults; 5.15 to 5.22 default it in text_kwargs.
+        switch = "return_text_replacement_offsets"
+        kwargs_cls = getattr(processor, "valid_processor_kwargs", None)
+        top_level = switch in getattr(kwargs_cls, "__annotations__", {})
+        defaults = getattr(kwargs_cls, "_defaults", {})
+        if len(items) > 1 and (top_level or switch in defaults.get("text_kwargs", {})):
+            # transformers rejects two different values of the switch.
+            text_kwargs = dict(mm_processor_kwargs.get("text_kwargs", {}))
+            text_kwargs.pop(switch, None)
+            mm_processor_kwargs = {
+                name: value
+                for name, value in mm_processor_kwargs.items()
+                if name not in (switch, "text_kwargs")
+            }
+            (mm_processor_kwargs if top_level else text_kwargs)[switch] = True
+            if text_kwargs:
+                mm_processor_kwargs["text_kwargs"] = text_kwargs
         processed_inputs = self._preprocess(
             text_prompt, images, videos, video_metadata, mm_processor_kwargs
         )
@@ -884,7 +885,39 @@ class MiniCPMV4_6InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
                 "target_sizes": processed_inputs.get("target_sizes_videos"),
             }
 
-        fused_input_ids = self._postprocess(processed_inputs["input_ids"][0])
+        input_ids = processed_inputs["input_ids"][0]
+        if len(items) > 1:
+            modality = "image" if images else "video"
+            replacements = processed_inputs.get("text_replacement_offsets")
+            if replacements:
+                lengths = [part["replacement"].count(part["text"]) for part in replacements[0]]
+            else:
+                # Older processors open each image and each video frame with one start marker.
+                marker = getattr(processor, "image_start_token", None)
+                placeholder = getattr(processor, f"{modality}_token", None)
+                frames = [1] * len(items) if images else [len(video.frames) for video in items]
+                lengths = []
+                # They expand what the text holds, so it must name each item once.
+                if (
+                    isinstance(marker, str)
+                    and isinstance(placeholder, str)
+                    and text_prompt.count(placeholder) == len(items)
+                ):
+                    marker_id = self.tokenizer.convert_tokens_to_ids(marker)
+                    token_id = self.config.image_token_id if images else self.config.video_token_id
+                    # A marker typed into the text is not followed by a media token.
+                    opens = (input_ids[:-1] == marker_id) & (input_ids[1:] == token_id)
+                    starts = torch.where(opens)[0]
+                    if all(frames) and len(starts) == sum(frames):
+                        counts = (input_ids == token_id).cumsum(0)
+                        starts = starts[torch.tensor([0, *frames[:-1]]).cumsum(0)]
+                        lengths = torch.diff(counts[starts], append=counts[-1:]).tolist()
+            if len(lengths) == len(items):
+                multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+                    [(modality, i) for i in range(len(items))], output_embedding_lengths=lengths
+                )
+
+        fused_input_ids = self._postprocess(input_ids)
         return fused_input_ids.to(torch.int32).tolist(), {
             "multimodal_data": multimodal_data,
         }

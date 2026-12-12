@@ -226,7 +226,6 @@ def make_keyed_multimodal_param(
     *,
     item_hashes: list[list[int]] | None = None,
     embedding_lengths: list[int] | None = None,
-    kwargs_hash: str | None = "kwargs-a",
     local_embedding: torch.Tensor | None = None,
 ) -> MultimodalParams:
     if item_hashes is None:
@@ -249,7 +248,6 @@ def make_keyed_multimodal_param(
             [("image", i) for i in range(len(embedding_lengths))],
             output_embedding_lengths=embedding_lengths,
         ),
-        "mm_processor_kwargs_hash": kwargs_hash,
     }
     if local_embedding is not None:
         mm_data["multimodal_embedding"] = local_embedding
@@ -1654,22 +1652,6 @@ def test_encoder_cache_logs_rejected_oversized_write():
     assert any("mm_encoder_cache: wrote 0 item entries, rejected=1" in msg for msg in messages)
 
 
-def test_encoder_cache_mm_processor_kwargs_do_not_collide():
-    model = CountingEncoderMultimodalModel(
-        make_embedding(hidden_size=4),
-        torch.tensor([7]),
-        encoder_cache_max_bytes=4096,
-    )
-    first = make_keyed_multimodal_param(kwargs_hash="kwargs-a")
-    second = make_keyed_multimodal_param(kwargs_hash="kwargs-b")
-
-    first_embeddings = model._get_or_encode_multimodal_embeddings([first])
-    second_embeddings = model._get_or_encode_multimodal_embeddings([second])
-
-    assert model.encode_calls == 2
-    assert not torch.equal(first_embeddings, second_embeddings)
-
-
 def test_disabled_encoder_cache_preserves_current_behavior():
     model = CountingEncoderMultimodalModel(
         make_embedding(hidden_size=4),
@@ -1684,24 +1666,16 @@ def test_disabled_encoder_cache_preserves_current_behavior():
     assert model._multimodal_encoder_cache is None
 
 
-@pytest.mark.parametrize(
-    "param",
-    [
-        MultimodalParams(
-            multimodal_data={
-                "image": {"pixel_values": torch.empty(1)},
-                MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
-                    [("image", 0)], output_embedding_lengths=[2]
-                ),
-                "mm_processor_kwargs_hash": "kwargs-a",
-            },
-            multimodal_runtime=make_runtime(2),
-        ),
-        make_keyed_multimodal_param(kwargs_hash=None),
-    ],
-    ids=["missing_hashes", "unserializable_kwargs"],
-)
-def test_unkeyable_requests_skip_persistent_encoder_cache(param):
+def test_unkeyable_requests_skip_persistent_encoder_cache():
+    param = MultimodalParams(
+        multimodal_data={
+            "image": {"pixel_values": torch.empty(1)},
+            MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
+                [("image", 0)], output_embedding_lengths=[2]
+            ),
+        },
+        multimodal_runtime=make_runtime(2),
+    )
     model = CountingEncoderMultimodalModel(
         make_embedding(hidden_size=4),
         torch.tensor([7]),
@@ -1814,7 +1788,6 @@ def test_build_multimodal_encoder_input_slices_packed_grid_thw():
             MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
                 [("image", 0), ("image", 1), ("image", 2)], output_embedding_lengths=[2, 3, 1]
             ),
-            "mm_processor_kwargs_hash": "kw",
         },
     )
     model = DummyMultimodalModel(make_embedding(hidden_size=1), torch.tensor([0]))
@@ -1853,7 +1826,6 @@ def test_build_multimodal_encoder_input_stacked_crops_padding_to_miss_max_size()
             MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
                 [("image", 0), ("image", 1)], output_embedding_lengths=[1, 1]
             ),
-            "mm_processor_kwargs_hash": "kw",
         },
     )
     model = DummyMultimodalModel(make_embedding(hidden_size=1), torch.tensor([0]))
@@ -1888,7 +1860,6 @@ def test_build_multimodal_encoder_input_slices_audio_input_features():
             MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
                 [("audio", 0), ("audio", 1)], output_embedding_lengths=[1, 1]
             ),
-            "mm_processor_kwargs_hash": "kw",
         },
     )
     model = DummyMultimodalModel(make_embedding(hidden_size=1), torch.tensor([0]))

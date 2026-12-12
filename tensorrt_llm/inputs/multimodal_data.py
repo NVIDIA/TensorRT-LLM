@@ -1,11 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from __future__ import annotations
+
 import hashlib
+import os
 import struct
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from functools import lru_cache
-from typing import Any, Callable, Literal, Protocol, get_args
+from functools import lru_cache, partial
+from itertools import chain
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, get_args
 
 import numpy as np
 import torch
@@ -13,6 +18,10 @@ from blake3 import blake3
 from PIL import Image
 
 from tensorrt_llm._utils import prefer_pinned
+
+if TYPE_CHECKING:
+    from .multimodal import MultimodalItemMetadata
+    from .registry import BaseMultimodalInputProcessor
 
 # Canonical media names for input metadata and I/O validation.
 MediaModality = Literal["image", "video", "audio"]
@@ -22,10 +31,23 @@ MEDIA_MODALITIES: tuple[MediaModality, ...] = get_args(MediaModality)
 # how frames were sampled and therefore change the model-visible content.
 _VIDEO_HASH_METADATA_FIELDS = (
     "frames_indices",
+    "frame_indices",
     "fps",
     "duration",
     "total_num_frames",
 )
+
+# Attached embeddings are MiB-sized, so each one is hashed on its own pool of a
+# few threads. A fixed thread count builds the pool per hasher; BLAKE3's AUTO
+# mode would share one global pool, which hangs a child forked after it started.
+# The digest does not depend on the thread count.
+_ATTACHED_EMBEDDING_HASH_THREADS = 4
+attached_embedding_hasher = partial(blake3, max_threads=_ATTACHED_EMBEDDING_HASH_THREADS)
+
+
+def _mm_data_to_counts(mm_data: dict[str, Any]) -> dict[str, int]:
+    """Return each modality's item count, treating a bare payload as one item."""
+    return {m: len(items) if isinstance(items, list) else 1 for m, items in mm_data.items()}
 
 
 class ContentHasher(Protocol):
@@ -35,208 +57,495 @@ class ContentHasher(Protocol):
         """Update the hash with raw bytes."""
 
 
-# Hashers known to accept any bytes-like buffer in `update`. Payload views are
-# passed to these without a copy; other hashers receive `bytes`.
-_BUFFER_HASHER_TYPES = (
-    blake3,
-    type(hashlib.sha256()),
-    hashlib.blake2b,
-    hashlib.blake2s,
-)
-
 _Chunk = bytes | memoryview
 
 
-def _u8(value: int) -> bytes:
-    """Encode an unsigned 8-bit integer."""
-    return value.to_bytes(1, "big", signed=False)
+class MMHashResult(NamedTuple):
+    """Parallel per-modality dicts of content hashes and their UUIDs.
 
-
-def _u32(value: int) -> bytes:
-    """Encode an unsigned 32-bit big-endian integer."""
-    return value.to_bytes(4, "big", signed=False)
-
-
-def _u64(value: int) -> bytes:
-    """Encode an unsigned 64-bit big-endian integer."""
-    return value.to_bytes(8, "big", signed=False)
-
-
-def _len_prefixed(payload: bytes) -> bytes:
-    """Encode a byte payload prefixed with its u64 length."""
-    return _u64(len(payload)) + payload
-
-
-def serialize_item(obj: object) -> bytes:
-    """Serialize a supported multimodal hash leaf to bytes.
-
-    The encoding is canonical and self-describing: every value is
-    `[1-byte type tag][typed metadata][length-prefixed payload]` with all
-    multi-byte integers big-endian. This prevents cache-key hash collisions
-    between distinct values that happen to share a raw byte payload (for
-    example transposed image dimensions or reshaped arrays).
+    Both dicts are indexed first by modality name (`"image"`, `"video"`,
+    ...) then by within-modality item position, so `hashes[m][i]` and
+    `uuids[m][i]` describe the same item.
     """
-    parts: list[_Chunk] = []
-    _update_serialized_item(parts.append, obj)
-    return b"".join(parts)
+
+    hashes: dict[str, list[str]]
+    """Modality -> list of BLAKE3 hex digests (64 chars each)."""
+
+    uuids: dict[str, list[str | None]] | None
+    """Modality -> list of original UUID strings. `None` entries mark
+    items hashed without a UUID. The whole dict is
+    `None` when the caller supplied no UUIDs at all."""
 
 
-@lru_cache(maxsize=None)
-def _numpy_has_dtype(dtype: torch.dtype) -> bool:
-    """Whether ``Tensor.numpy()`` supports ``dtype`` (bfloat16 and float8 do not)."""
-    try:
-        torch.empty(0, dtype=dtype, device="cpu").numpy()
-    except TypeError:
-        return False
-    return True
+class MultimodalHasher:
+    """Build content hashes for multimodal requests and attached embeddings."""
+
+    _HASH_SCHEME_TAG = b"trtllm.mm.hash.v1"
+    # Hashers known to accept any bytes-like buffer in `update`. Payload views are
+    # passed to these without a copy; other hashers receive `bytes`.
+    _BUFFER_HASHER_TYPES = (
+        blake3,
+        type(hashlib.sha256()),
+        hashlib.blake2b,
+        hashlib.blake2s,
+    )
+
+    @staticmethod
+    def _pixel_mode(image: Image.Image) -> str:
+        if image.mode in ("RGBA", "L", "LA", "1", "P", "PA") or (
+            image.mode == "RGB" and "transparency" in image.info
+        ):
+            return "RGBA"
+        return image.mode
+
+    @classmethod
+    def _hash_chunks(cls, chunks: Iterable[_Chunk | BaseModalityData], hash_lib=blake3) -> Any:
+        hasher = hash_lib()
+        cls._update_chunks(hasher, chunks)
+        return hasher
+
+    @classmethod
+    def _update_chunks(
+        cls, hasher: ContentHasher, chunks: Iterable[_Chunk | BaseModalityData]
+    ) -> None:
+        accepts_buffer = isinstance(hasher, cls._BUFFER_HASHER_TYPES)
+        for chunk in chunks:
+            if isinstance(chunk, BaseModalityData):
+                chunk.update_hash(hasher)
+            else:
+                hasher.update(
+                    chunk if accepts_buffer or type(chunk) is bytes else memoryview(chunk).tobytes()
+                )
+
+    @staticmethod
+    def source_digest(source: bytes) -> bytes:
+        """Return the BLAKE3 digest of the encoded source bytes sent to the decoder."""
+        return blake3(source).digest()
+
+    @classmethod
+    def _settings_digest(
+        cls,
+        processor: BaseMultimodalInputProcessor,
+        processor_kwargs: dict[str, Any],
+        prefix: bytes = b"",
+    ) -> bytes:
+        try:
+            chunks = list(cls._iter_serialized_item(processor_kwargs, settings=True))
+        except (TypeError, ValueError, OverflowError, RuntimeError):
+            # Settings without a canonical encoding (RecursionError is a RuntimeError)
+            # cannot key shared entries. A random scope keeps these items out of shared
+            # KV blocks and encoder outputs.
+            chunks = [b"<unserializable settings>", os.urandom(32)]
+        return cls._hash_chunks(chain((prefix, processor.get_cache_fingerprint()), chunks)).digest()
+
+    @classmethod
+    def _audio_chunks(cls, audio: "AudioData") -> Iterator[_Chunk]:
+        yield b"<audio>"
+        yield from cls._iter_serialized_item((audio.samples, audio.sample_rate))
+
+    @classmethod
+    def _video_chunks(cls, video: "VideoData") -> Iterator[_Chunk]:
+        yield b"<video>"
+        yield from cls._iter_serialized_item(
+            {k: video.metadata[k] for k in _VIDEO_HASH_METADATA_FIELDS if k in video.metadata}
+        )
+        # The source digest and the sampling metadata identify the decoded frames.
+        if video.raw_bytes_hash is None:
+            for frame in video.frames:
+                yield b"<frame>"
+                yield from cls._iter_serialized_item(frame)
+        else:
+            yield b"<raw_bytes>"
+            yield video.raw_bytes_hash.encode("utf-8")
+
+    @classmethod
+    def _item_chunks(
+        cls, item, modality: str, scope: bytes | None, uuid: str | None
+    ) -> Iterator[_Chunk | BaseModalityData]:
+        if scope is not None:
+            yield b"<settings>"
+            yield from cls._iter_serialized_item(scope)
+            yield from cls._iter_serialized_item(modality)
+        if uuid is not None:
+            yield b"<uuid-v2>"
+            yield from cls._iter_serialized_item(uuid)
+        yield cls._HASH_SCHEME_TAG
+        if isinstance(item, BaseModalityData):
+            # `_update_chunks` hands the hasher to the payload's own update_hash.
+            yield item
+        else:
+            yield from cls._iter_serialized_item(item)
+
+    @staticmethod
+    def _u8(value: int) -> bytes:
+        """Encode an unsigned 8-bit integer."""
+        return value.to_bytes(1, "big", signed=False)
+
+    @staticmethod
+    def _u32(value: int) -> bytes:
+        """Encode an unsigned 32-bit big-endian integer."""
+        return value.to_bytes(4, "big", signed=False)
+
+    @staticmethod
+    def _u64(value: int) -> bytes:
+        """Encode an unsigned 64-bit big-endian integer."""
+        return value.to_bytes(8, "big", signed=False)
+
+    @classmethod
+    def _len_prefixed(cls, payload: bytes) -> bytes:
+        """Encode a byte payload prefixed with its u64 length."""
+        return cls._u64(len(payload)) + payload
+
+    @classmethod
+    def serialize_item(cls, obj: object) -> bytes:
+        """Serialize a supported multimodal hash leaf to bytes.
+
+        The encoding is canonical and self-describing: every value is
+        `[1-byte type tag][typed metadata][length-prefixed payload]` with all
+        multi-byte integers big-endian. This prevents cache-key hash collisions
+        between distinct values that happen to share a raw byte payload (for
+        example transposed image dimensions or reshaped arrays).
+        """
+        return b"".join(cls._iter_serialized_item(obj))
+
+    @staticmethod
+    @lru_cache(maxsize=None)
+    def _numpy_has_dtype(dtype: torch.dtype) -> bool:
+        """Whether ``Tensor.numpy()`` supports ``dtype`` (bfloat16 and float8 do not)."""
+        try:
+            torch.empty(0, dtype=dtype, device="cpu").numpy()
+        except TypeError:
+            return False
+        return True
+
+    @staticmethod
+    def _to_host(tensor: torch.Tensor) -> torch.Tensor:
+        """Return a contiguous host copy of ``tensor`` for hashing.
+
+        A CUDA tensor goes through pinned memory: a pageable destination of 32 MiB
+        or more is freshly mapped on every copy, so the copy page-faults.
+        """
+        tensor = tensor.detach()
+        if not tensor.is_cuda:
+            return tensor.contiguous()
+        host = torch.empty(
+            tensor.shape, dtype=tensor.dtype, device="cpu", pin_memory=prefer_pinned()
+        )
+        host.copy_(tensor)
+        return host
+
+    @classmethod
+    def _array_header(cls, tag: bytes, dtype: str, shape: tuple[int, ...], nbytes: int) -> bytes:
+        return (
+            tag
+            + cls._len_prefixed(dtype.encode())
+            + struct.pack(f">B{len(shape) + 1}Q", len(shape), *shape, nbytes)
+        )
+
+    @staticmethod
+    def _array_payload(array: np.ndarray) -> _Chunk:
+        """Return the raw bytes of a C-contiguous array, as ``array.tobytes()``.
+
+        The flat ``uint8`` view also handles zero-size and datetime arrays, which
+        a direct ``memoryview(array).cast("B")`` rejects.
+        """
+        return memoryview(array.reshape(-1).view(np.uint8))
+
+    @classmethod
+    def _iter_serialized_item(cls, obj: object, *, settings: bool = False) -> Iterator[_Chunk]:
+        """Yield a typed, length-delimited encoding with views of contiguous payloads."""
+        if obj is None:
+            yield cls._u8(0x00)
+            return
+
+        if settings and isinstance(obj, (torch.device, torch.dtype)):
+            obj = str(obj)
+        if isinstance(obj, str):
+            payload = obj.encode("utf-8")
+            yield b"\x01" + cls._u64(len(payload))
+            yield payload
+            return
+
+        if isinstance(obj, bytes):
+            yield b"\x02" + cls._u64(len(obj))
+            yield obj
+            return
+
+        # bool must be checked before int: bool is a subclass of int.
+        if isinstance(obj, bool):
+            yield cls._u8(0x05)
+            yield cls._u8(1 if obj else 0)
+            return
+
+        if isinstance(obj, int):
+            nbytes = (obj.bit_length() + 8) // 8  # +1 sign bit, then ceil-divide.
+            yield cls._u8(0x03)
+            yield cls._u8(nbytes)
+            yield obj.to_bytes(nbytes, "big", signed=True)
+            return
+
+        if isinstance(obj, float):
+            yield cls._u8(0x04)
+            yield struct.pack(">d", obj)
+            return
+
+        if isinstance(obj, Image.Image):
+            width, height = obj.size
+            # RGBA preserves display colors for palette images. Other color spaces
+            # and high-precision images can lose information in that conversion.
+            mode = cls._pixel_mode(obj)
+            pixels = np.ascontiguousarray(
+                np.asarray(obj.convert(mode) if mode != obj.mode else obj)
+            )
+            yield cls._u8(0x10 if mode == "RGBA" else 0x13)
+            yield cls._len_prefixed(obj.mode.encode("utf-8"))
+            yield cls._u32(width)
+            yield cls._u32(height)
+            yield cls._u64(pixels.nbytes)
+            yield cls._array_payload(pixels)
+            return
+
+        if isinstance(obj, torch.Tensor) and not cls._numpy_has_dtype(obj.dtype):
+            # NumPy has no such dtype (bfloat16, float8): key the torch dtype name,
+            # the shape and the raw bytes instead.
+            tensor = cls._to_host(obj) if obj.is_cuda or obj.requires_grad else obj.contiguous()
+            raw = tensor.reshape(-1).view(torch.uint8).numpy()
+            yield cls._array_header(b"\x12", str(tensor.dtype), tensor.shape, raw.nbytes)
+            yield memoryview(raw)
+            return
+
+        if isinstance(obj, (torch.Tensor, np.ndarray)):
+            # The container (torch.Tensor vs np.ndarray) is not part of the content
+            # identity -- only dtype, shape, and raw bytes are. Normalize both to a
+            # contiguous NumPy array so identical content hashes identically.
+            if isinstance(obj, torch.Tensor):
+                obj = cls._to_host(obj).numpy()
+            array = np.asarray(obj, order="C")
+            yield cls._array_header(b"\x11", array.dtype.str, array.shape, array.nbytes)
+            if array.dtype.hasobject:
+                # The raw bytes of an object array are addresses; key its elements in C order.
+                for item in array.flat:
+                    yield from cls._iter_serialized_item(item, settings=settings)
+                return
+            yield cls._array_payload(array)
+            return
+
+        if isinstance(obj, (tuple, list)):
+            # Ordered sequence; the container (tuple vs list) is not part of the
+            # content identity.
+            yield cls._u8(0x20)
+            yield cls._u64(len(obj))
+            for item in obj:
+                yield from cls._iter_serialized_item(item, settings=settings)
+            return
+
+        if isinstance(obj, dict):
+            yield cls._u8(0x22)
+            yield cls._u64(len(obj))
+            for key in sorted(obj):
+                yield from cls._iter_serialized_item(key)
+                yield from cls._iter_serialized_item(obj[key], settings=settings)
+            return
+
+        if isinstance(obj, np.generic):
+            # numpy scalar (e.g. np.int64 / np.float32 / np.bool_): normalize to the
+            # equivalent Python scalar and recurse, so numpy-typed values hash
+            # identically to their Python counterparts. In numpy 2.x these are not
+            # subclasses of Python int/float/bool, so they bypass the checks above.
+            yield from cls._iter_serialized_item(obj.item())
+            return
+
+        raise ValueError(f"Unsupported object type: {type(obj)}")
+
+    @classmethod
+    def item_scopes(
+        cls,
+        input_processor: BaseMultimodalInputProcessor,
+        inputs: dict[str, Any],
+        refs: Sequence[tuple[str, int]],
+    ) -> dict[tuple[str, int], bytes]:
+        """Return the processing-settings digest for each (modality, index) in refs.
+
+        input_processor supplies the fixed settings through its fingerprint and
+        the per-item values through `get_mm_item_hash_inputs`. inputs is the
+        request with its media decoded. Every value comes from the request's
+        inputs, none from the processed media, so the digests are known before
+        the processor runs.
+        """
+        kwargs = inputs.get("mm_processor_kwargs") or {}
+        settings_digest = cls._settings_digest(input_processor, kwargs)
+        item_scopes = dict.fromkeys(refs, settings_digest)
+        media = inputs["multi_modal_data"]
+        for modality in ("image", "video"):
+            items = media.get(modality)
+            if items is None:
+                continue
+            items = items if isinstance(items, list) else [items]
+            if not items:
+                continue
+            hash_inputs = input_processor.get_mm_item_hash_inputs(modality, items, inputs)
+            conventions = {}
+            for i, item in enumerate(items):
+                if isinstance(item, VideoData):
+                    item = item.frames
+                frames = item if modality == "video" and isinstance(item, (list, tuple)) else [item]
+                formats = [_media_format(frame) for frame in frames]
+                if len(items) > 1:
+                    for frame, fmt in zip(frames, formats):
+                        # HF reads a dimension of 1 or 3 as the channel axis, and a
+                        # processor can change the layout of a frame before that.
+                        if isinstance(frame, Image.Image):
+                            shape = (frame.height, frame.width)
+                        elif isinstance(frame, (np.ndarray, torch.Tensor)):
+                            shape = tuple(frame.shape[-3:])
+                        else:
+                            shape = ()
+                        conventions[fmt[0], tuple(dim in (1, 3) for dim in shape)] = None
+                options = [formats[0] if len(set(formats)) == 1 else formats, hash_inputs[i]]
+                try:
+                    serialized = cls.serialize_item(options)
+                except (TypeError, ValueError, OverflowError, RuntimeError):
+                    # As for request settings: a value without a canonical
+                    # encoding cannot key a shared entry.
+                    serialized = b"<unserializable settings>" + os.urandom(32)
+                item_scopes[modality, i] = cls._hash_chunks((settings_digest, serialized)).digest()
+            if len(conventions) > 1:
+                # Processors can select the channel axis from the first frame and
+                # convert float tensors differently in a mixed-container batch.
+                context = cls.serialize_item((next(iter(conventions)), sorted(conventions)))
+                for i in range(len(items)):
+                    ref = (modality, i)
+                    item_scopes[ref] = cls._hash_chunks((item_scopes[ref], context)).digest()
+        return item_scopes
+
+    @classmethod
+    def hash_attached_embeddings(
+        cls,
+        processor: BaseMultimodalInputProcessor,
+        item_metadata: MultimodalItemMetadata,
+        embeddings: torch.Tensor | Sequence[torch.Tensor],
+        attached_items: dict[str, Any],
+        multimodal_uuids: dict[str, list[str | None]] | None,
+        processor_kwargs: dict[str, Any],
+    ) -> MMHashResult:
+        """Key attached embeddings by their values, metadata and processing settings.
+
+        item_metadata maps embeddings in prompt order to modality-local entries in
+        attached_items and multimodal_uuids. processor and processor_kwargs identify
+        the processing configuration.
+        """
+        from .multimodal import split_multimodal_embedding_items
+
+        if isinstance(embeddings, torch.Tensor):
+            embeddings = torch.split(
+                cls._to_host(embeddings), item_metadata.output_embedding_lengths
+            )
+        item_extras = {
+            modality: split_multimodal_embedding_items(items)[1]
+            for modality, items in attached_items.items()
+        }
+        items_by_modality: dict[str, list[Any]] = {}
+        for (modality, index), embedding in sorted(
+            zip(item_metadata.item_refs, embeddings, strict=True), key=lambda item: item[0]
+        ):
+            extras = item_extras.get(modality, [])
+            extra = extras[index] if index < len(extras) else {}
+            items_by_modality.setdefault(modality, []).append(
+                (embedding, extra) if extra else embedding
+            )
+        scope = cls._settings_digest(processor, processor_kwargs, b"<attached embeddings>")
+        return cls.apply_mm_hashes(
+            items_by_modality,
+            multimodal_uuids,
+            hash_lib=attached_embedding_hasher,
+            settings_digest=scope,
+        )
+
+    @staticmethod
+    def validate_mm_uuids(item_counts: dict[str, int], mm_uuids: dict) -> None:
+        """Check caller-supplied UUID counts before attempting cache identity."""
+        for modality, uuids in mm_uuids.items():
+            if modality not in item_counts:
+                continue
+            count = item_counts[modality]
+            supplied = len(uuids) if isinstance(uuids, list) else 1
+            if supplied != count:
+                raise ValueError(
+                    f"UUID list length ({supplied}) doesn't match "
+                    f"data items length ({count}) for modality '{modality}'"
+                )
+
+    @classmethod
+    def apply_mm_hashes(
+        cls,
+        mm_data: dict[str, Any],
+        mm_uuids: dict[str, list[str | None]] | None = None,
+        hash_lib=blake3,
+        *,
+        settings_digest: bytes | dict[tuple[str, int], bytes] | None = None,
+    ) -> MMHashResult:
+        """Hash each item in its processing context and retain original event UUIDs.
+
+        Each digest includes the encoded source or typed content and any caller
+        UUID. Strings are literal text. A processing scope may be common to all
+        items or indexed by (modality, local index) for item-specific processor
+        settings.
+        """
+        mm_hashes: dict[str, list[str]] = {}
+        mm_uuids_by_key: dict[str, list[str | None]] = {}
+        if mm_uuids:
+            cls.validate_mm_uuids(_mm_data_to_counts(mm_data), mm_uuids)
+
+        for modality, items in mm_data.items():
+            items = items if isinstance(items, list) else [items]
+            modality_uuids = None
+            if mm_uuids is not None and modality in mm_uuids:
+                modality_uuids = mm_uuids[modality]
+                if not isinstance(modality_uuids, list):
+                    modality_uuids = [modality_uuids]
+            hashes: list[str] = []
+            uuids: list[str | None] = []
+            for i, item in enumerate(items):
+                uuid = modality_uuids[i] if modality_uuids else None
+                scope = (
+                    settings_digest[modality, i]
+                    if isinstance(settings_digest, dict)
+                    else settings_digest
+                )
+                chunks = cls._item_chunks(item, modality, scope, uuid)
+                hashes.append(cls._hash_chunks(chunks, hash_lib).hexdigest())
+                uuids.append(uuid)  # `None` when the caller didn't supply one
+
+            mm_hashes[modality] = hashes
+            mm_uuids_by_key[modality] = uuids
+
+        return MMHashResult(
+            hashes=mm_hashes,
+            uuids=mm_uuids_by_key if mm_uuids is not None else None,
+        )
+
+    @staticmethod
+    def hexdigest_to_int32(hex_digest: str) -> list[int]:
+        """Convert a 256-bit hexadecimal digest to eight signed big-endian words."""
+        if len(hex_digest) != 64:
+            raise ValueError(f"Expected 64 character hexadecimal string, got {len(hex_digest)}")
+        values = [int(hex_digest[i : i + 8], 16) for i in range(0, 64, 8)]
+        return [word - (1 << 32) if word > 0x7FFFFFFF else word for word in values]
 
 
-def _to_host(tensor: torch.Tensor) -> torch.Tensor:
-    """Return a contiguous host copy of ``tensor`` for hashing.
-
-    A CUDA tensor goes through pinned memory: a pageable destination of 32 MiB
-    or more is freshly mapped on every copy, so the copy page-faults.
-    """
-    tensor = tensor.detach()
-    if not tensor.is_cuda:
-        return tensor.contiguous()
-    host = torch.empty(tensor.shape, dtype=tensor.dtype, device="cpu", pin_memory=prefer_pinned())
-    host.copy_(tensor)
-    return host
+serialize_item = MultimodalHasher.serialize_item
 
 
-def _array_payload(array: np.ndarray) -> _Chunk:
-    """Return the raw bytes of a C-contiguous array, as ``array.tobytes()``.
-
-    The flat ``uint8`` view also handles zero-size and datetime arrays, which
-    a direct ``memoryview(array).cast("B")`` rejects.
-    """
-    if array.dtype.hasobject:
-        return array.tobytes()
-    return memoryview(array.reshape(-1).view(np.uint8))
-
-
-def _update_serialized_item(update: Callable[[_Chunk], None], obj: object) -> None:
-    """Stream the bytes of ``serialize_item(obj)`` into ``update`` in order.
-
-    Image and array payloads are passed as buffer views instead of copies.
-    The concatenated chunks are identical to :func:`serialize_item`, so this
-    changes only hashing cost and temporary memory, not cache identity.
-    """
-    if isinstance(obj, str):
-        payload = obj.encode("utf-8")
-        update(_u8(0x01))
-        update(_u64(len(payload)))
-        update(payload)
-        return
-
-    if isinstance(obj, bytes):
-        update(_u8(0x02))
-        update(_u64(len(obj)))
-        update(obj)
-        return
-
-    # bool must be checked before int: bool is a subclass of int.
-    if isinstance(obj, bool):
-        update(_u8(0x05))
-        update(_u8(1 if obj else 0))
-        return
-
-    if isinstance(obj, int):
-        nbytes = (obj.bit_length() + 8) // 8  # +1 sign bit, then ceil-divide.
-        update(_u8(0x03))
-        update(_u8(nbytes))
-        update(obj.to_bytes(nbytes, "big", signed=True))
-        return
-
-    if isinstance(obj, float):
-        update(_u8(0x04))
-        update(struct.pack(">d", obj))
-        return
-
-    if isinstance(obj, Image.Image):
-        width, height = obj.size
-        rgba = np.ascontiguousarray(np.asarray(obj.convert("RGBA")))
-        update(_u8(0x10))
-        update(_len_prefixed(obj.mode.encode("utf-8")))
-        update(_u32(width))
-        update(_u32(height))
-        update(_u64(rgba.nbytes))
-        update(_array_payload(rgba))
-        return
-
-    if isinstance(obj, torch.Tensor) and not _numpy_has_dtype(obj.dtype):
-        # NumPy has no such dtype (bfloat16, float8): key the torch dtype name,
-        # the shape and the raw bytes instead.
-        tensor = _to_host(obj)
-        raw = tensor.reshape(-1).view(torch.uint8).numpy()
-        update(_u8(0x12))
-        update(_len_prefixed(str(tensor.dtype).encode("utf-8")))
-        update(_u8(tensor.dim()))
-        for dim in tensor.shape:
-            update(_u64(dim))
-        update(_u64(raw.nbytes))
-        update(_array_payload(raw))
-        return
-
-    if isinstance(obj, (torch.Tensor, np.ndarray)):
-        # The container (torch.Tensor vs np.ndarray) is not part of the content
-        # identity -- only dtype, shape, and raw bytes are. Normalize both to a
-        # contiguous NumPy array so identical content hashes identically.
-        if isinstance(obj, torch.Tensor):
-            obj = _to_host(obj).numpy()
-        array = np.ascontiguousarray(obj)
-        update(_u8(0x11))
-        update(_len_prefixed(array.dtype.str.encode("utf-8")))
-        update(_u8(array.ndim))
-        for dim in array.shape:
-            update(_u64(dim))
-        update(_u64(array.nbytes))
-        update(_array_payload(array))
-        return
-
-    if isinstance(obj, (tuple, list)):
-        # Ordered sequence; the container (tuple vs list) is not part of the
-        # content identity.
-        update(_u8(0x20))
-        update(_u64(len(obj)))
-        for item in obj:
-            _update_serialized_item(update, item)
-        return
-
-    if isinstance(obj, dict):
-        update(_u8(0x22))
-        update(_u64(len(obj)))
-        for key in sorted(obj):
-            _update_serialized_item(update, key)
-            _update_serialized_item(update, obj[key])
-        return
-
-    if isinstance(obj, np.generic):
-        # numpy scalar (e.g. np.int64 / np.float32 / np.bool_): normalize to the
-        # equivalent Python scalar and recurse, so numpy-typed values hash
-        # identically to their Python counterparts. In numpy 2.x these are not
-        # subclasses of Python int/float/bool, so they bypass the checks above.
-        _update_serialized_item(update, obj.item())
-        return
-
-    raise ValueError(f"Unsupported object type: {type(obj)}")
-
-
-def _hash_serialized_item(hasher: ContentHasher, obj: object) -> None:
-    """Hash ``serialize_item(obj)`` into ``hasher`` without building it.
-
-    Hashers known to accept buffers get payload views directly. Any other
-    hasher gets ``bytes``, as the ``ContentHasher`` protocol promises.
-    """
-    if isinstance(hasher, _BUFFER_HASHER_TYPES):
-        update = hasher.update
-    else:
-
-        def update(chunk: _Chunk) -> None:
-            hasher.update(chunk if type(chunk) is bytes else memoryview(chunk).tobytes())
-
-    _update_serialized_item(update, obj)
+def _media_format(value: Any) -> tuple[str, ...]:
+    if isinstance(value, Image.Image):
+        return ("pil", value.mode)
+    if isinstance(value, torch.Tensor):
+        return ("pt", str(value.dtype), value.device.type)
+    if isinstance(value, np.ndarray):
+        return ("np", value.dtype.str)
+    if isinstance(value, bytes):
+        return ("bytes",)
+    return ("audio",)
 
 
 class BaseModalityData:
@@ -261,8 +570,24 @@ class AudioData(BaseModalityData):
             self.sample_rate = int(self.sample_rate)
 
     def update_hash(self, hasher: ContentHasher) -> None:
-        hasher.update(b"<audio>")
-        _hash_serialized_item(hasher, (self.samples, self.sample_rate))
+        MultimodalHasher._update_chunks(hasher, MultimodalHasher._audio_chunks(self))
+
+
+@dataclass
+class ImageData(BaseModalityData):
+    """A decoded image and the digest of the encoded bytes it was decoded from.
+
+    Internal. An image loader that TRT-LLM runs returns it, and the hashing
+    wrapper identifies the image by `raw_bytes_hash`, as it does a video, and
+    hands the plain image to the processor.
+    """
+
+    image: Any
+    raw_bytes_hash: str
+
+    def update_hash(self, hasher: ContentHasher) -> None:
+        chunks = (b"<image>", b"<raw_bytes>", self.raw_bytes_hash.encode("utf-8"))
+        MultimodalHasher._update_chunks(hasher, chunks)
 
 
 @dataclass
@@ -299,23 +624,6 @@ class VideoData(BaseModalityData):
             raise TypeError("metadata must be a dictionary")
 
     def update_hash(self, hasher: ContentHasher) -> None:
-        hasher.update(b"<video>")
-        # Sampling metadata is part of the model-visible cache identity.
-        # `frames_indices` is a deterministic function of source bytes plus
-        # media IO `num_frames`/`fps` kwargs, so per-request kwarg
-        # overrides land here implicitly.
-        meta = {k: self.metadata[k] for k in _VIDEO_HASH_METADATA_FIELDS if k in self.metadata}
-        _hash_serialized_item(hasher, meta)
-        if self.raw_bytes_hash is not None:
-            # Source anchor: metadata + source digest is equivalent to
-            # hashing decoded frames, since cv2 decoding is deterministic
-            # given source bytes and sampling is captured in `meta`.
-            hasher.update(b"<raw_bytes>")
-            hasher.update(self.raw_bytes_hash.encode("utf-8"))
-        else:
-            # No source anchor available (frame list constructed directly).
-            for frame in self.frames:
-                hasher.update(b"<frame>")
-                _hash_serialized_item(hasher, frame)
+        MultimodalHasher._update_chunks(hasher, MultimodalHasher._video_chunks(self))
         if self.audio is not None:
             self.audio.update_hash(hasher)

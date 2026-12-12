@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -26,6 +27,13 @@ from tensorrt_llm.bindings import executor as tllme
 if TYPE_CHECKING:
     from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
     from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
+
+
+def unshared_multimodal_hashes(num_items: int) -> List[List[int]]:
+    """One random digest for the items of a request, so they share no cache entries."""
+    # From the OS: a seeded or forked NumPy state would repeat the digest.
+    vals = np.frombuffer(os.urandom(32), dtype=np.int32).tolist()
+    return [vals] * num_items
 
 
 class DisaggScheduleStyle(IntEnum):
@@ -176,10 +184,9 @@ class DisaggregatedParams:
                 assert len(self.multimodal_embedding_handles) > 0, (
                     "multimodal_embedding_handles must be provided"
                 )
-                vals = np.random.randint(
-                    np.iinfo(np.int32).min, np.iinfo(np.int32).max, size=8, dtype=np.int32
-                ).tolist()
-                self.multimodal_hashes = [vals] * len(self.multimodal_embedding_handles)
+                self.multimodal_hashes = unshared_multimodal_hashes(
+                    len(self.multimodal_embedding_handles)
+                )
 
 
 # Snowflake global disagg request id, 64-bit / positive int64 (MSB reserved 0):

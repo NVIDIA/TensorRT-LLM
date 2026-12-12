@@ -16,9 +16,11 @@ from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.bindings import executor as tllm_executor
 from tensorrt_llm.executor.logprobs import SimpleTokenLogprobs, TokenLogprobs
-from tensorrt_llm.inputs.multimodal import (MultimodalEncoderRequestState,
-                                            MultimodalParams,
-                                            get_multimodal_item_metadata)
+from tensorrt_llm.inputs.multimodal import (
+    _MM_SPAN_FIELDS, _MM_TOKEN_LAYOUT_FIELDS, MultimodalEncoderRequestState,
+    MultimodalParams, _conflicting_mm_field, _mm_token_layout,
+    _validate_multimodal_positions_and_lengths, _validate_multimodal_run_order,
+    _validate_multimodal_runs, get_multimodal_item_metadata)
 from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
 from tensorrt_llm.kv_hints.protocol import KvHintsSnapshot
 from tensorrt_llm.logger import logger
@@ -2027,6 +2029,55 @@ def _normalize_embedding_bias(embedding_bias: torch.Tensor | None,
                   if val != 0])
 
 
+def _check_mm_identity(req: LlmRequest, prompt_len: int) -> None:
+    """Validate the supplied media identity and its placement in the decoder prompt."""
+    hashes = req.multimodal_hashes
+    params = req.py_disaggregated_params
+    layout = params.multimodal_input_layout if params is not None else None
+    # The KV key reads the spans the request binds. A request without spans is
+    # checked against the handoff layout.
+    source = req if req.multimodal_positions is not None or layout is None else layout
+    bound = _mm_token_layout(source)
+    positions, lengths, offsets, starts, sizes = (getattr(
+        bound, name) for name in _MM_TOKEN_LAYOUT_FIELDS)
+    if params is not None:
+        conflict = _conflicting_mm_field(req, params, _MM_SPAN_FIELDS)
+        if params.multimodal_hashes is not None and hashes is not None and params.multimodal_hashes != hashes:
+            conflict = "multimodal_hashes"
+        elif layout is not None and conflict is None:
+            conflict = (_conflicting_mm_field(bound, layout) or
+                        _conflicting_mm_field(params, layout, _MM_SPAN_FIELDS))
+        if conflict:
+            raise ValueError(
+                f"Multimodal handoff differs from the bound identity: {conflict}"
+            )
+
+    if positions is not None and lengths is not None:
+        _validate_multimodal_positions_and_lengths(
+            positions, lengths,
+            len(hashes) if hashes else len(positions), "multimodal items")
+        # Run fields come all together or not at all, as the KV key needs.
+        _validate_multimodal_runs(len(positions), lengths, offsets, starts,
+                                  sizes, "multimodal items")
+    _validate_multimodal_run_order(positions, offsets, starts, sizes,
+                                   prompt_len)
+    if starts is None or sizes is None:
+        return
+
+    data = req.py_multimodal_data or {}
+    cumsum = data.get("multimodal_embed_mask_cumsum")
+    if cumsum is not None:
+        slots = np.zeros(prompt_len, dtype=bool)
+        for start, size in zip(starts, sizes):
+            slots[start:start + size] = True
+        specials = data.get("special_token_offsets")
+        if specials is not None and len(specials):
+            slots[np.flatnonzero(slots)[specials]] = False
+        if not np.array_equal(cumsum, slots.cumsum()):
+            raise ValueError(
+                "Multimodal token runs do not cover the prompt embedding slots")
+
+
 def executor_request_to_llm_request(
     req_id: int,
     executor_request: ExecutorRequest | tllm_executor.Request,
@@ -2096,6 +2147,11 @@ def executor_request_to_llm_request(
     # Preserve input-processor values and fill only missing entries when a
     # directly constructed executor request carries the public MropeConfig.
     py_multimodal_data = inputs.multimodal_data
+    # A decode keyed by item digests needs no media payload. Without digests,
+    # the empty dict stays as the media marker that KV sharing checks.
+    if (llm_request_type == LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
+            and not py_multimodal_data and multimodal_hashes is not None):
+        py_multimodal_data = None
     if executor_request.mrope_config is not None:
         if py_multimodal_data is None:
             py_multimodal_data = {}

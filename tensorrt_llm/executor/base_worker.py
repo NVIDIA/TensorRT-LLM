@@ -44,7 +44,7 @@ from .._utils import (global_mpi_rank, global_mpi_size, mpi_rank,
                       nvtx_range_debug)
 from ..bindings import executor as tllm
 from ..bindings.BuildInfo import check_cuda_architecture_supported
-from ..disaggregated_params import DisaggScheduleStyle
+from ..disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 from ..inputs.prompt_embeds import (plain_cache_salt, prompt_embeds_cache_salt,
                                     value_range)
 from ..llmapi.engine_client.executor import GenerationExecutor
@@ -70,7 +70,6 @@ from .utils import (ErrorResponse, PackedResponses, PostprocWorkerConfig,
 if TYPE_CHECKING:
     from .._torch.disaggregation.kv_cache_transceiver import KvCacheTransceiver
     from .._torch.pyexecutor.checkpoint import NativeCheckpoint
-    from ..disaggregated_params import DisaggregatedParams
 
 __all__ = [
     "BaseWorker",
@@ -611,8 +610,6 @@ class BaseWorker(GenerationExecutor):
             if request.multimodal_params.multimodal_input is not None:
                 multimodal_input = request.multimodal_params.multimodal_input.to_binding(
                     tllm)
-            # NOTE: Setting to None here to avoid sending multimodal_input again through the Python input payload
-            request.multimodal_params.multimodal_input = None
 
         assert request.id is not None
 
@@ -2286,6 +2283,13 @@ def _send_rsp_to_postproc(
     else:
         sampling_params, postproc_params, disaggregated_params = (
             _get_params_for_first_rsp(worker, response.client_id))
+        if (sampling_params is not None and disaggregated_params is None
+                and not isinstance(response, ErrorResponse)
+                and is_llm_response(response)
+                and not response.has_error() and getattr(
+                    response.result, "mm_embedding_handles", None) is not None):
+            disaggregated_params = DisaggregatedParams(
+                multimodal_hashes=result._multimodal_hashes)
         inp = PostprocWorker.Input(
             response,
             # sampling_params is necessary for creating fake GenerationResult

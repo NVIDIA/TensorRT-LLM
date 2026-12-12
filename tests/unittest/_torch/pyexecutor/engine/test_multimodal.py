@@ -1337,22 +1337,45 @@ def test_child_sequences_share_the_attached_embedding() -> None:
 
 
 class MultimodalSetupTestCase(unittest.TestCase):
-    def test_build_request_multimodal_input_skips_when_cache_disabled(self) -> None:
-        request = LlmRequest(
-            request_id=1,
-            max_new_tokens=1,
-            input_tokens=[0, 1, 2],
-            sampling_config=tensorrt_llm.bindings.SamplingConfig(1),
-            is_streaming=False,
-            multimodal_hashes=[[1, 2, 3, 4, 5, 6, 7, 8]],
-            multimodal_positions=[1],
-            multimodal_lengths=[1],
-            multimodal_uuids=["image-0"],
+    def test_encoder_cache_isolates_identical_uuids_by_salt(self) -> None:
+        model = MultimodalModelMixin()
+        model.model_config = SimpleNamespace(
+            multimodal_config=MultimodalConfig(encoder_cache_max_bytes=1 << 20)
         )
-
-        # With the encoder cache disabled, nothing consumes `multimodal_input`,
-        # so it should not be built at all.
-        self.assertIsNone(_build_request_multimodal_input(request, cache_enabled=False))
+        scheduler = bare_mm_item_scheduler(model)
+        keys = []
+        for salt in ("tenant-a", "tenant-a", "tenant-b"):
+            request = LlmRequest(
+                request_id=len(keys),
+                max_new_tokens=1,
+                input_tokens=[0, 1, 2],
+                sampling_config=tensorrt_llm.bindings.SamplingConfig(1),
+                is_streaming=False,
+                multimodal_hashes=[[1, 2, 3, 4, 5, 6, 7, 8]],
+                multimodal_positions=[1],
+                multimodal_lengths=[1],
+                multimodal_item_run_cu_offsets=[0, 1],
+                multimodal_run_positions=[1],
+                multimodal_run_lengths=[1],
+                multimodal_uuids=["image-0"],
+                cache_salt=salt,
+                py_multimodal_data={
+                    MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
+                        [("image", 0)], output_embedding_lengths=[1]
+                    )
+                },
+            )
+            self.assertIsNone(_build_request_multimodal_input(request, cache_enabled=False))
+            _build_request_multimodal_input(request, cache_enabled=True)
+            full_keys = model._encoder_cache_keys(request.py_multimodal_params)
+            assert full_keys is not None
+            self.assertEqual(scheduler.item_cache_keys(request), full_keys)
+            keys.append(full_keys[0])
+        self.assertEqual(keys[0], keys[1])
+        self.assertNotEqual(keys[0], keys[2])
+        # A zero budget keeps every request on its own keys, also while live.
+        model.model_config.multimodal_config.encoder_cache_max_bytes = 0
+        self.assertIsNone(scheduler.item_cache_keys(request))
 
     def test_multimodal_encoder_max_seq_len(self) -> None:
         class CapturingEncoder(torch.nn.Module, MultimodalEncoderMixin):
