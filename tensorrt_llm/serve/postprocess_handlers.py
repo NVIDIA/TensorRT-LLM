@@ -890,7 +890,9 @@ class CompletionPostprocArgs(PostprocArgs):
     num_choices: int = 1
     prompt_idx: int = 0
     detokenize: bool = True
-    prompt: Optional[str] = None
+    # The prompt as the client sent it: text, or token ids.
+    prompt: Optional[Union[str, List[int]]] = None
+    skip_special_tokens: bool = True
     return_logprobs: bool = False
     # The prompt's token ids, set when an echoed prompt reports logprobs: the
     # echoed logprobs start with one entry per prompt token.
@@ -914,6 +916,7 @@ class CompletionPostprocArgs(PostprocArgs):
     def from_request(cls, request: CompletionRequest):
         return cls(
             echo=request.echo,
+            skip_special_tokens=request.skip_special_tokens,
             model=request.model,
             num_choices=request.n if request.n else 1,
             stream_options=request.stream_options,
@@ -955,6 +958,17 @@ def create_completion_logprobs(token_ids: List[int],
                               token_logprobs=token_logprobs,
                               tokens=tokens,
                               top_logprobs=top_logprobs_list)
+
+
+def _echo_text(args: CompletionPostprocArgs) -> str:
+    """The prompt text that `echo` puts in front of a completion.
+
+    A prompt sent as token ids has no text of its own, so it is decoded.
+    """
+    if isinstance(args.prompt, str):
+        return args.prompt
+    return args.tokenizer.decode(args.prompt,
+                                 skip_special_tokens=args.skip_special_tokens)
 
 
 def create_echo_prompt_logprobs(
@@ -1019,7 +1033,7 @@ def _echoed_text_length(args: CompletionPostprocArgs) -> int:
     The response text still starts with the prompt text (on the TensorRT
     backend, for example), so generated offsets start after it.
     """
-    return len(args.prompt) if args.echo and isinstance(args.prompt, str) else 0
+    return len(_echo_text(args)) if args.echo and args.prompt is not None else 0
 
 
 def _join_completion_logprobs(first: CompletionLogProbs,
@@ -1061,7 +1075,7 @@ def completion_stream_post_processor(rsp: DetokenizedGenerationResultBase,
         token_ids = output.token_ids_diff if ranks_stable else output.token_ids
         logprobs = output.logprobs_diff if ranks_stable else output.logprobs
         if args.echo and args.first_iteration:
-            delta_text = args.prompt + delta_text
+            delta_text = _echo_text(args) + delta_text
         choice = CompletionResponseStreamChoice(
             index=args.prompt_idx * args.num_choices + i,
             text=delta_text if args.detokenize else "",
@@ -1148,7 +1162,7 @@ def completion_response_post_processor(
     for output in rsp.outputs:
         text = output.text
         if args.echo:
-            text = args.prompt + text
+            text = _echo_text(args) + text
         disaggregated_params = to_disaggregated_params(
             output.disaggregated_params)
         choice = CompletionResponseChoice(
