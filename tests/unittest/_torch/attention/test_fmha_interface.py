@@ -20,11 +20,11 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
-from fmha_test_utils import FakeAttention, native_batch, native_forward_args
+from fmha_test_utils import FakeAttention, FakePhasedFmha, native_batch, native_forward_args
 
 from tensorrt_llm._torch.attention.backends.fmha.fallback import NATIVE_FMHA_LIBS, FallbackFmha
 from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha, FmhaPhase
-from tensorrt_llm._torch.attention.backends.fmha.phased import PhasedFmha
+from tensorrt_llm._torch.attention.backends.fmha.phased import FmhaParams, PhasedFmha
 from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
@@ -391,3 +391,91 @@ def test_native_libraries_filter_static_sm_availability(monkeypatch: pytest.Monk
     assert not trtllm_gen.TrtllmGenFmha.is_available(cast(TrtllmAttention, attn))
     assert fmha_v2.FmhaV2Fmha.is_available(cast(TrtllmAttention, attn))
     assert xqa.XqaFmha.is_available(cast(TrtllmAttention, attn))
+
+
+@pytest.mark.cpu_only
+def test_forward_args_and_sparse_runtime_shallow_copy() -> None:
+    import dataclasses
+
+    from tensorrt_llm._torch.attention.backends.sparse.params import SparseRuntimeParams
+
+    sparse_orig = SparseRuntimeParams()
+    sparse_sentinels = {}
+    for index, fld in enumerate(dataclasses.fields(SparseRuntimeParams)):
+        val = f"sparse_val_{index}"
+        setattr(sparse_orig, fld.name, val)
+        sparse_sentinels[fld.name] = val
+
+    sparse_copy = sparse_orig.shallow_copy()
+    assert sparse_copy is not sparse_orig
+    for name, expected in sparse_sentinels.items():
+        assert getattr(sparse_copy, name) == expected
+    sparse_copy.aux_kv_cache_pool_ptr = 12345
+    assert sparse_orig.aux_kv_cache_pool_ptr == sparse_sentinels["aux_kv_cache_pool_ptr"]
+
+    fwd_orig = AttentionForwardArgs()
+    fwd_sentinels = {}
+    for index, fld in enumerate(dataclasses.fields(AttentionForwardArgs)):
+        val = sparse_orig if fld.name == "sparse_runtime_params" else f"fwd_val_{index}"
+        setattr(fwd_orig, fld.name, val)
+        fwd_sentinels[fld.name] = val
+
+    fwd_copy = fwd_orig.shallow_copy()
+    assert fwd_copy is not fwd_orig
+    for name, expected in fwd_sentinels.items():
+        assert getattr(fwd_copy, name) is expected
+    fwd_copy.attention_sinks = None
+    assert fwd_orig.attention_sinks == fwd_sentinels["attention_sinks"]
+
+
+@_NEEDS_GPU
+def test_phased_fmha_host_max_tracks_step_updates() -> None:
+    recorded: list[tuple[str, int, int | None]] = []
+
+    class _RecordingPhasedFmha(FakePhasedFmha):
+        def run_context(self, params: FmhaParams) -> None:
+            recorded.append(("context", params.input_seq_length, params.max_past_kv_length))
+
+        def run_generation(self, params: FmhaParams) -> None:
+            recorded.append(("generation", params.max_past_kv_length, None))
+
+    with native_batch(torch.bfloat16, num_contexts=1, num_generations=1) as (attn, metadata, qkv):
+        fmha = _RecordingPhasedFmha(attn, {FmhaPhase.CONTEXT, FmhaPhase.GENERATION}, "rec", [])
+        forward_args = native_forward_args(attn, metadata, qkv)
+        with torch.inference_mode():
+            fmha.forward(qkv, None, None, metadata, forward_args)
+            fmha.forward(qkv, None, None, metadata, forward_args)
+            assert recorded == [
+                ("context", 8, 8),
+                ("generation", 9, None),
+                ("context", 8, 8),
+                ("generation", 9, None),
+            ]
+
+            metadata.prompt_lens = [12, 12]
+            metadata.kv_cache_params.num_cached_tokens_per_seq = [0, 14]
+            metadata.seq_lens = torch.tensor([12, 1], dtype=torch.int)
+            metadata.prepare()
+            qkv_next = torch.randn(13, qkv.shape[1], dtype=qkv.dtype, device=qkv.device)
+            forward_args_next = native_forward_args(attn, metadata, qkv_next)
+            recorded.clear()
+            fmha.forward(qkv_next, None, None, metadata, forward_args_next)
+            assert recorded == [
+                ("context", 12, 12),
+                ("generation", 15, None),
+            ]
+
+    with native_batch(torch.bfloat16, num_contexts=0, num_generations=1) as (attn, metadata, qkv):
+        fmha = _RecordingPhasedFmha(attn, {FmhaPhase.GENERATION}, "rec", [])
+        forward_args = native_forward_args(attn, metadata, qkv)
+        with torch.inference_mode():
+            recorded.clear()
+            kv_lens_before = metadata.kv_lens_runtime
+            fmha.forward(qkv, None, None, metadata, forward_args)
+            assert recorded == [("generation", 9, None)]
+
+            metadata.prepare_steady_gen_step(num_real=1, refresh_block_offsets=False)
+            assert metadata.kv_lens_runtime is kv_lens_before
+            recorded.clear()
+            fmha.forward(qkv, None, None, metadata, forward_args)
+            assert recorded == [("generation", 10, None)]

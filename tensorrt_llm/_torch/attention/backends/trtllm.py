@@ -63,6 +63,7 @@ from .fmha.fallback import FallbackFmha
 from .fmha.fmha_v2 import FmhaV2Fmha
 from .fmha.fp4_mla import Fp4MlaFmha
 from .fmha.manager import FmhaManager
+from .fmha.phased import HOST_MAX_CACHE_KEY
 from .fmha.registry import is_fmha_lib_enabled, step_planning_fmha_lib_classes
 from .fmha.trtllm_gen import TrtllmGenFmha
 from .fmha.xqa import XqaFmha
@@ -283,8 +284,11 @@ class TrtllmAttentionMetadata(AttentionMetadata):
     beam_shared_prefix_enabled: bool = field(default=False,
                                              init=False,
                                              repr=False)
-    # Per-step device tensors that FMHA libraries derive once and share across
-    # the layers of a forward (e.g. page tables); emptied by every prepare().
+    # Per-step caches that FMHA libraries derive once and share across the
+    # layers of a forward (e.g. page tables and host length maxima keyed by
+    # tensor identity); emptied by every prepare(). Code that updates or rebinds
+    # runtime length views outside prepare() drops host maxima via
+    # _drop_host_length_maxima().
     fmha_step_caches: Dict[str, dict] = field(default_factory=dict,
                                               init=False,
                                               repr=False)
@@ -1355,6 +1359,10 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             packed_block_offsets.append(block_offsets)
         return packed_block_offsets
 
+    def _drop_host_length_maxima(self) -> None:
+        """Drop cached host length maxima after in-place updates or view rebinds."""
+        self.fmha_step_caches.pop(HOST_MAX_CACHE_KEY, None)
+
     def _bind_runtime_views(
         self,
         *,
@@ -1370,6 +1378,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         graph binding so the set of runtime views stays in sync across paths.
         """
         self.context_plan = None
+        self._drop_host_length_maxima()
         self.kv_lens_cuda_runtime = kv_lens_cuda
         self.kv_lens_runtime: torch.Tensor = kv_lens
         self.prompt_lens_cuda_runtime: torch.Tensor = prompt_lens_cuda
@@ -2723,6 +2732,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         # of its own without the extra kv tokens, not to self.kv_lens: move it
         # with the others or eager attention launches keep the stale bound.
         self.kv_lens_runtime[:num_real].add_(1)
+        self._drop_host_length_maxima()
         self.host_total_kv_lens[1] += num_real
 
         if refresh_block_offsets:

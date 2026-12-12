@@ -27,6 +27,7 @@ from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
     MXFP8QuantizeRunner, fp8_block_scale_gemm_autotuned,
     fp8_block_scale_swiglu_prefers_bf16, mxfp8_quantize_gemm_autotuned,
     small_m_applies_on_tuning_group)
+from tensorrt_llm._torch.modules.low_m_gemm import LOWM_FP8_MMA_MAX_M
 from tensorrt_llm._torch.peft.lora.layer import LoraLayer
 from tensorrt_llm._utils import is_device_integrated, mpi_disabled
 from tensorrt_llm.bindings import ipc_nvls_supported
@@ -236,11 +237,15 @@ def _fp8_block_scale_small_m_tuned(input: torch.Tensor, weight: torch.Tensor,
                                    block_scale: Optional[torch.Tensor]) -> bool:
     """Whether ``fp8_block_scale_gemm_autotuned`` runs these rows: while tuning, to race its
     small-M kernel against the quantized GEMM, and afterwards wherever that race ran."""
+    tuner = AutoTuner.get()
+    if not tuner.is_tuning_mode and (
+            block_scale is None
+            or not (0 < input.shape[0] <= LOWM_FP8_MMA_MAX_M)):
+        return False
     runner = FP8BlockScaleGemmRunner(torch.bfloat16)
     inputs = [input, weight, weight_scale, block_scale]
     if not small_m_applies_on_tuning_group(runner, inputs):
         return False
-    tuner = AutoTuner.get()
     if tuner.is_tuning_mode:
         return True
     hit, _, _, _ = tuner.profiling_cache.search_cache(

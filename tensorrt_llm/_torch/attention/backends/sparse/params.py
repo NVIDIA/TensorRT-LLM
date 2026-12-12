@@ -181,6 +181,22 @@ class SparseRuntimeParams:
     threshold_scale_factor_decode: float = 0.0
     block_sparse_inputs: Optional[BlockSparseForwardInputs] = None
 
+    def shallow_copy(self) -> "SparseRuntimeParams":
+        """Return a shallow copy of this dataclass; every field is shared by reference."""
+        copied = SparseRuntimeParams.__new__(SparseRuntimeParams)
+        copied.sparse_kv_indices = self.sparse_kv_indices
+        copied.sparse_kv_offsets = self.sparse_kv_offsets
+        copied.sparse_attn_indices = self.sparse_attn_indices
+        copied.sparse_attn_offsets = self.sparse_attn_offsets
+        copied.sparse_attn_indices_block_size = self.sparse_attn_indices_block_size
+        copied.sparse_attn_kv_lens = self.sparse_attn_kv_lens
+        copied.aux_kv_cache_pool_ptr = self.aux_kv_cache_pool_ptr
+        copied.max_num_ctas_per_seq_kv = self.max_num_ctas_per_seq_kv
+        copied.threshold_scale_factor_prefill = self.threshold_scale_factor_prefill
+        copied.threshold_scale_factor_decode = self.threshold_scale_factor_decode
+        copied.block_sparse_inputs = self.block_sparse_inputs
+        return copied
+
 
 __all__ = [
     "BlockSparseForwardInputs",

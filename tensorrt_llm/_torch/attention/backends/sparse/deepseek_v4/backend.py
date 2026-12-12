@@ -216,7 +216,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
             start_idx = 0
             end_idx = metadata.num_tokens
 
-        sparse_args = replace(forward_args.sparse_runtime_params)
+        sparse_args = forward_args.sparse_runtime_params.shallow_copy()
         sparse_args.sparse_attn_kv_lens = metadata.sparse_mla_topk_lens[self.compress_ratio][
             start_idx:end_idx
         ]
@@ -234,7 +234,9 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
             self.sparse_attention_config.window_size
             + metadata.max_compressed_indices[self.compress_ratio]
         )
-        return replace(forward_args, sparse_runtime_params=sparse_args)
+        copied_args = forward_args.shallow_copy()
+        copied_args.sparse_runtime_params = sparse_args
+        return copied_args
 
     def forward(
         self,
@@ -249,7 +251,8 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
         attn_sink = getattr(self, "attn_sink", None)
         if attn_sink is not None:
             if forward_args.attention_sinks is None:
-                forward_args = replace(forward_args, attention_sinks=attn_sink.data)
+                forward_args = forward_args.shallow_copy()
+                forward_args.attention_sinks = attn_sink.data
 
         forward_args = self._prepare_sparse_forward_args(metadata, forward_args)
         return super().forward(q, k, v, metadata, forward_args=forward_args)

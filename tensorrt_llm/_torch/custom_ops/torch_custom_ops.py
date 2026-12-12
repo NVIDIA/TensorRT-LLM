@@ -43,6 +43,7 @@ from ..cublaslt_utils import IS_CUBLASLT_AVAILABLE
 from ..cute_dsl_utils import (IS_CUTLASS_DSL_AVAILABLE,
                               IS_CUTLASS_DSL_RUBIN_AVAILABLE)
 from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE, get_env_enable_pdl
+from ..modules.low_m_gemm import LOWM_FP8_MMA_MAX_M
 from . import mxfp8_cute_pinned_tactics as _mxfp8_cute_pinned
 from .fast_custom_op import fast_custom_op
 from .mxfp8_gemm import MXFP8_DEFAULT_BACKENDS, MXFP8GemmUnifiedRunner
@@ -2682,13 +2683,20 @@ def small_m_applies_on_tuning_group(
 def router_gemm_autotuned(input: torch.Tensor,
                           weight: torch.Tensor) -> torch.Tensor:
     """FP32 ``input @ weight.T`` for an MoE router on this bucket's faster kernel."""
+    tuner = AutoTuner.get()
+    if (is_torch_compiling()
+            or (not tuner.is_tuning_mode
+                and not (0 < input.shape[0] <= LOWM_FP8_MMA_MAX_M))):
+        return torch.ops.trtllm.dsv3_router_gemm_op(input,
+                                                    weight.t(),
+                                                    bias=None,
+                                                    out_dtype=torch.float32)
     runner = RouterGemmRunner()
     inputs = [input, weight]
-    if is_torch_compiling() or not small_m_applies_on_tuning_group(
-            runner, inputs):
+    if not small_m_applies_on_tuning_group(runner, inputs):
         return runner(inputs)
-    _, tactic = AutoTuner.get().choose_one(_ROUTER_GEMM_AUTOTUNED_OP, [runner],
-                                           runner.tuning_config, inputs)
+    _, tactic = tuner.choose_one(_ROUTER_GEMM_AUTOTUNED_OP, [runner],
+                                 runner.tuning_config, inputs)
     return runner(inputs, tactic=tactic if tactic in (-1, 0) else -1)
 
 
@@ -2772,12 +2780,16 @@ def fp8_block_scale_swiglu_prefers_bf16(
     While tuning, races both paths for the batch and returns True, so the BF16 GEMM race of
     the down projection is tuned as well.
     """
+    tuner = AutoTuner.get()
+    if not tuner.is_tuning_mode and (
+            block_scale is None
+            or not (0 < gate_up.shape[0] <= LOWM_FP8_MMA_MAX_M)):
+        return False
     runner = FP8BlockScaleSwigluGemmRunner(
         swiglu_limit, use_cute_dsl_rubin=use_cute_dsl_rubin)
     inputs = [gate_up, weight, weight_scale, block_scale]
     if not small_m_applies_on_tuning_group(runner, inputs):
         return False
-    tuner = AutoTuner.get()
     if tuner.is_tuning_mode:
         # Tunes and compiles the quantized candidate before the race.
         runner.run_quantized(gate_up, weight, weight_scale)

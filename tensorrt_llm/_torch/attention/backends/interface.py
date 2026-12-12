@@ -1289,6 +1289,69 @@ class AttentionForwardArgs:
             return None
         return torch.int8 if self.sage_attn_qk_int8 else torch.float8_e4m3fn
 
+    def shallow_copy(self) -> "AttentionForwardArgs":
+        """Return a shallow copy of this dataclass; every field is shared by reference."""
+        copied = AttentionForwardArgs.__new__(AttentionForwardArgs)
+        copied.output = self.output
+        copied.output_sf = self.output_sf
+        copied.variable_window_token_starts = self.variable_window_token_starts
+        copied.variable_window_token_ends = self.variable_window_token_ends
+        copied.kv_scale_orig_quant = self.kv_scale_orig_quant
+        copied.kv_scale_quant_orig = self.kv_scale_quant_orig
+        copied.out_scale = self.out_scale
+        copied.out_scale_sf = self.out_scale_sf
+        copied.latent_cache = self.latent_cache
+        copied.q_pe = self.q_pe
+        copied.mrope_rotary_cos_sin = self.mrope_rotary_cos_sin
+        copied.mrope_position_deltas = self.mrope_position_deltas
+        copied.softmax_stats_tensor = self.softmax_stats_tensor
+        copied.softmax_stats_is_lse = self.softmax_stats_is_lse
+        copied.attention_sinks = self.attention_sinks
+        copied.cu_q_seqlens = self.cu_q_seqlens
+        copied.cu_kv_seqlens = self.cu_kv_seqlens
+        copied.fmha_scheduler_counter = self.fmha_scheduler_counter
+        copied.locality_domain_id = self.locality_domain_id
+        copied.mla_bmm1_scale = self.mla_bmm1_scale
+        copied.mla_bmm2_scale = self.mla_bmm2_scale
+        copied.quant_q_buffer = self.quant_q_buffer
+        copied.cross_kv = self.cross_kv
+        copied.relative_attention_bias = self.relative_attention_bias
+        copied.quant_scale_qkv = self.quant_scale_qkv
+        copied.dsv4_inv_rope_cos_sin_cache = self.dsv4_inv_rope_cos_sin_cache
+        copied.enable_dsv4_epilogue_fusion = self.enable_dsv4_epilogue_fusion
+        copied.kv_norm_weight = self.kv_norm_weight
+        copied.kv_norm_eps = self.kv_norm_eps
+        copied.attention_mask = self.attention_mask
+        copied.attention_input_type = self.attention_input_type
+        copied.attention_window_size = self.attention_window_size
+        copied.attention_mask_data = self.attention_mask_data
+        copied.relative_attention_max_distance = self.relative_attention_max_distance
+        copied.chunked_prefill_buffer_batch_size = self.chunked_prefill_buffer_batch_size
+        copied.skip_mla_rope_generation = self.skip_mla_rope_generation
+        copied.sage_attn_num_elts_per_blk_q = self.sage_attn_num_elts_per_blk_q
+        copied.sage_attn_num_elts_per_blk_k = self.sage_attn_num_elts_per_blk_k
+        copied.sage_attn_num_elts_per_blk_v = self.sage_attn_num_elts_per_blk_v
+        copied.sage_attn_qk_int8 = self.sage_attn_qk_int8
+        copied.sage_attn_smooth_k = self.sage_attn_smooth_k
+        copied.sage_attn_smooth_v = self.sage_attn_smooth_v
+        copied.sage_quantized = self.sage_quantized
+        copied.qk_fp8_per_tensor = self.qk_fp8_per_tensor
+        copied.v_fp8_per_tensor = self.v_fp8_per_tensor
+        copied.vc_attention = self.vc_attention
+        copied.vc_operands = self.vc_operands
+        copied.is_fused_qkv = self.is_fused_qkv
+        copied.update_kv_cache = self.update_kv_cache
+        copied.output_gate = self.output_gate
+        copied.output_gate_applied = self.output_gate_applied
+        copied.gated_out_scale = self.gated_out_scale
+        copied.output_fp8 = self.output_fp8
+        copied.kv_append = self.kv_append
+        copied.timestep = self.timestep
+        copied.sparse_attn_phase = self.sparse_attn_phase
+        copied.sparse_backend_args = self.sparse_backend_args
+        copied.sparse_runtime_params = self.sparse_runtime_params
+        return copied
+
 
 _ATTENTION_FORWARD_ARGS_FIELDS = frozenset(
     AttentionForwardArgs.__dataclass_fields__)
@@ -1298,16 +1361,18 @@ def merge_attention_forward_args(
         forward_args: Optional[AttentionForwardArgs],
         kwargs: Dict[str, Any]) -> AttentionForwardArgs:
     """Merge legacy attention kwargs into explicit forward arguments."""
+    if not kwargs:
+        if forward_args is not None:
+            return forward_args
+        return AttentionForwardArgs()
     unknown_kwargs = sorted(set(kwargs) - _ATTENTION_FORWARD_ARGS_FIELDS)
     if unknown_kwargs:
         raise ValueError(
             f"Unknown attention forward arguments: {unknown_kwargs}")
     if forward_args is not None:
-        if kwargs:
-            raise ValueError(
-                "Pass attention forward options either through forward_args "
-                f"or as legacy kwargs, not both: {sorted(kwargs)}")
-        return forward_args
+        raise ValueError(
+            "Pass attention forward options either through forward_args "
+            f"or as legacy kwargs, not both: {sorted(kwargs)}")
     return AttentionForwardArgs(**kwargs)
 
 

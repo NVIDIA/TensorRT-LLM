@@ -13,7 +13,7 @@ module.
 import sys
 import weakref
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, create_autospec
+from unittest.mock import Mock, create_autospec, patch
 
 import pytest
 import torch
@@ -1737,6 +1737,7 @@ def test_the_pair_takes_one_phase_each_and_a_mixed_step_together(
     to CombinedFmha, which is the only way its generation rows reach the
     decode kernels.
     """
+    from tensorrt_llm._torch.attention.backends.fmha import manager as fmha_manager
     from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
     from tensorrt_llm._torch.attention.backends.interface import (
         AttentionForwardArgs,
@@ -1749,7 +1750,8 @@ def test_the_pair_takes_one_phase_each_and_a_mixed_step_together(
     attention.kv_lora_rank = None
     attention.v_head_dim = None
     attention.head_dim = 128
-    manager = FmhaManager.__new__(FmhaManager)
+    with patch.object(fmha_manager, "get_enabled_fmha_lib_classes", return_value=[]):
+        manager = FmhaManager(attention)
     manager.fmha_libs = libraries
 
     q = torch.empty((num_contexts + num_generations, 4))

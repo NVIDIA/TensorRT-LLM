@@ -1037,9 +1037,19 @@ def default_k_warps(k: int) -> int:
     return next((kw for kw in valid if chunks // kw <= 8), valid[-1])
 
 
+# Maximum M served by the low-M FP8/BF16 warp-MMA kernels and their tuning buckets.
+LOWM_FP8_MMA_MAX_M = 64
+
+
 def lowm_fp8_mma_fits(m: int, n: int, k: int) -> bool:
     """Whether the MMA kernel serves an ``[m, k] x [n, k]`` problem on this device."""
-    return lowm_fp8_supported() and 0 < m <= 64 and n % 8 == 0 and k > 0 and k % 64 == 0
+    return (
+        lowm_fp8_supported()
+        and 0 < m <= LOWM_FP8_MMA_MAX_M
+        and n % 8 == 0
+        and k > 0
+        and k % 64 == 0
+    )
 
 
 @functools.lru_cache(maxsize=None)
@@ -1498,7 +1508,7 @@ def swiglu_out_supported(m: int, k: int, weight: torch.Tensor, limit: Optional[f
         and weight.dtype == torch.float8_e4m3fn
         and weight.dim() == 2
         and weight.shape[1] == k
-        and 0 < m <= 64
+        and 0 < m <= LOWM_FP8_MMA_MAX_M
         and weight.shape[0] % 8 == 0
         and k > 0
         and k % 64 == 0

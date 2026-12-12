@@ -14,6 +14,7 @@
 # limitations under the License.
 import io
 import json
+from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +26,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from tensorrt_llm.bench import benchmark as benchmark_module
 from tensorrt_llm.bench.benchmark import get_general_cli_options
 from tensorrt_llm.bench.benchmark.utils.general import get_settings
 from tensorrt_llm.bench.dataclasses.configuration import RuntimeConfig
@@ -923,3 +925,36 @@ def test_report_reads_config_json_in_the_hugging_face_format(tmp_path):
     engine = _engine_report(checkpoint, None)
     assert engine["dtype"] == "bfloat16"
     assert engine["quantization"] is None
+
+
+_RELEASE_ENV = "TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE"
+
+
+@pytest.fixture
+def llm_kwargs(monkeypatch: pytest.MonkeyPatch) -> Callable[..., dict]:
+    """``get_llm``, returning the LLM's keyword arguments instead of an LLM."""
+    monkeypatch.delenv(_RELEASE_ENV, raising=False)
+    monkeypatch.setattr(benchmark_module, "PyTorchLLM", lambda **kwargs: kwargs)
+    runtime_config = SimpleNamespace(iteration_log=None, backend="pytorch")
+
+    def get_llm_kwargs(**kwargs: object) -> dict:
+        return benchmark_module.get_llm(runtime_config, {"model": "org/model", **kwargs})
+
+    return get_llm_kwargs
+
+
+def test_get_llm_releases_the_checkpoint_page_cache(llm_kwargs: Callable[..., dict]) -> None:
+    assert llm_kwargs()["env_overrides"] == {_RELEASE_ENV: "1"}
+    assert llm_kwargs(env_overrides={"OTHER": "x"})["env_overrides"] == {
+        "OTHER": "x",
+        _RELEASE_ENV: "1",
+    }
+
+
+def test_get_llm_keeps_an_explicit_page_cache_setting(
+    monkeypatch: pytest.MonkeyPatch, llm_kwargs: Callable[..., dict]
+) -> None:
+    assert llm_kwargs(env_overrides={_RELEASE_ENV: "0"})["env_overrides"] == {_RELEASE_ENV: "0"}
+
+    monkeypatch.setenv(_RELEASE_ENV, "0")
+    assert "env_overrides" not in llm_kwargs()

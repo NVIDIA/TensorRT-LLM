@@ -775,7 +775,11 @@ class hooks of `Fmha` instead of adding calls to the backend or the executor:
   capture and replay. Device tables it refreshes keep fixed addresses. Plan state
   that lives across steps belongs in `metadata.fmha_plan_caches`; per-step device
   tensors that several layers of one forward share (page tables) belong in
-  `metadata.fmha_step_caches`, which `prepare()` empties. An enabled planning
+  `metadata.fmha_step_caches`, which `prepare()` empties. Host values derived
+  from the runtime length views are keyed by tensor identity there; code that
+  updates `kv_lens_runtime` / `prompt_lens_cpu_runtime` in place or rebinds them
+  outside `prepare()` drops them via `metadata._drop_host_length_maxima()`
+  (`_bind_runtime_views` and `prepare_steady_gen_step` do). An enabled planning
   library disables `prepare_steady_decode_step` and `prepare_steady_gen_step`.
 - `selection_cache_key(metadata)` returns the plan state `is_supported` reads;
   the manager adds it to the selection cache key of the layers that have the

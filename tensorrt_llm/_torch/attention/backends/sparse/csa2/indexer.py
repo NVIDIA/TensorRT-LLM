@@ -11,6 +11,9 @@ import torch
 import torch.nn.functional as F
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+
+if IS_CUTLASS_DSL_AVAILABLE:
+    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import run_cute_dsl_fp4_paged_mqa_logits
 from tensorrt_llm._torch.distributed.ops import allgather
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.memory_buffer_utils import get_memory_buffers
@@ -1037,7 +1040,11 @@ class CSA2Indexer(Indexer):
             weights = F.pad(weights, (0, padded_heads - self.n_heads))
             q_scale = F.pad(q_scale, (0, padded_heads - self.n_heads))
         if use_dsl:
-            return torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
+            return (
+                torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits
+                if torch.compiler.is_compiling()
+                else run_cute_dsl_fp4_paged_mqa_logits
+            )(
                 q_data.view(torch.uint8),
                 q_scale,
                 metadata.csa2_indexer_k_cache,
@@ -1054,7 +1061,11 @@ class CSA2Indexer(Indexer):
         if getattr(metadata, "csa2_indexer_split_heads", 0) == self.n_heads:
             # Two 32-head queries per 64-head row: one pass over each request's pages.
             rows = next_n * self.n_heads // 64
-            return torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
+            return (
+                torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits
+                if torch.compiler.is_compiling()
+                else run_cute_dsl_fp4_paged_mqa_logits
+            )(
                 q_data.view(torch.uint8).view(requests, rows, 64, -1),
                 q_scale.view(requests, rows, 64),
                 metadata.csa2_indexer_k_cache,

@@ -829,11 +829,13 @@ class AutoTunerProfilingCache:
                     DistributedTuningStrategy.PARALLEL)
         found = None
         for idx, r in enumerate(runners):
-            if (cache_key := self.get_cache_key(
-                    custom_op, r, input_shapes, tuning_config,
-                    apply_map_to_tuning_buckets)) in self.cache:
+            cache_key = self.get_cache_key(custom_op, r, input_shapes,
+                                           tuning_config,
+                                           apply_map_to_tuning_buckets)
+            entry = self.cache.get(cache_key)
+            if entry is not None:
                 # Return the current index in runners list, not the cached runner_id
-                cached_runner_id, tactic, min_time = self.cache[cache_key]
+                cached_runner_id, tactic, min_time = entry
                 if not parallel:
                     return True, idx, tactic, min_time
                 if found is None or min_time < found[3]:
@@ -855,7 +857,7 @@ class AutoTunerProfilingCache:
             custom_op,
             runner.__class__.__name__,
             str(runner.unique_id()),
-            AutoTuner.get()._find_nearest_profile(
+            AutoTuner._find_nearest_profile(
                 input_shapes,
                 tuning_config.dynamic_tensor_specs,
                 tuning_config.constraint_specs,
