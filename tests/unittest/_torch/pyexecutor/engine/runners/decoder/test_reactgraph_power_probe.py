@@ -2115,18 +2115,13 @@ class TestReactGraphPowerProbe(unittest.TestCase):
             return t[0]
 
         # Incomplete ceiling residency ([1.0, None, None]) must not produce a relative cutoff.
-        fake_windows = iter(
-            [
-                {"pct": 0.70, "capped": 0.0, "util": 1.0, "group": {}},
-                {"pct": 0.70, "capped": 0.0, "util": None, "group": {}},
-                {"pct": 0.70, "capped": 0.0, "util": None, "group": {}},
-            ]
-        )
-        fake_nvml = _FakeNvml(graphs, lambda size: 350.0, lambda: t[0], util_fn=lambda size: 1.0)
+        fake_windows = [
+            {"pct": 0.70, "capped": 0.0, "util": util, "group": {}}
+            for util in (1.0, None, None)
+        ]
+        fake_nvml = _FakeNvml(graphs, lambda size: 350.0, lambda: t[0])
         with (
-            patch.object(
-                power_probe, "_measure_window", side_effect=lambda *a, **kw: next(fake_windows)
-            ),
+            patch.object(power_probe, "_measure_window", side_effect=fake_windows),
             patch("torch.cuda.synchronize"),
             patch.object(power_probe.time, "monotonic", side_effect=_fake_monotonic),
         ):
@@ -2172,45 +2167,68 @@ class TestReactGraphPowerProbe(unittest.TestCase):
         self.assertEqual(state, "cold")
 
     def test_probe_batch_release_failure_aborts_before_retry_allocation(self) -> None:
-        cfg = _make_config(sizes=[1, 2, 4])
-        graphs = _FakeGraphs(cfg.cuda_graph_batch_sizes)
-        alloc_calls = [0]
+        self._check_release_vote(after_measurement=False)
 
-        class _FailReleaseDummies(_FakeDummyRequests):
-            def create_uniform_decode_warmup_request(self, rm, size, draft_len, ctx):
-                alloc_calls[0] += 1
-                return NS(size=size, ctx=ctx)
+    def test_probe_batch_release_failure_after_measurement_stops_both_ranks(self) -> None:
+        self._check_release_vote(after_measurement=True)
 
-            @contextlib.contextmanager
-            def release_batch_context(self, batch, rm):
-                try:
-                    yield batch
-                finally:
-                    raise RuntimeError("release boom")
+    def _check_release_vote(self, *, after_measurement: bool) -> None:
+        for rank in (0, 1):
+            with self.subTest(rank=rank):
+                cfg = _make_config(sizes=[1, 2, 4])
+                graphs = _FakeGraphs(cfg.cuda_graph_batch_sizes)
+                allocations = []
+                local_batch = after_measurement or rank == 0
+                votes = [(64.0, 64.0), (1.0, 1.0)]
+                votes.append((float(local_batch), float(after_measurement)))
+                if after_measurement:
+                    votes.append((64.0, 64.0))
+                votes.append((float(rank != 0), 0.0))
 
-        # Simulate a 2-rank vote where alloc succeeds on rank 0 but fails on rank 1
-        # (so _all_ranks_ok for local_req is False), then release raises on rank 0.
-        votes = iter([1.0, 0.0, 0.0])
+                class _Dummies(_FakeDummyRequests):
+                    def create_uniform_decode_warmup_request(self, rm, size, draft_len, ctx):
+                        allocations.append(size)
+                        if local_batch:
+                            return super().create_uniform_decode_warmup_request(
+                                rm, size, draft_len, ctx
+                            )
+                        return None
 
-        class _VoteDist:
-            world_size = 2
+                    @contextlib.contextmanager
+                    def release_batch_context(self, batch, rm):
+                        with super().release_batch_context(batch, rm) as released:
+                            yield released
+                        if rank == 0:
+                            raise RuntimeError("release boom")
 
-            def allreduce(self, val, op=None):
-                return next(votes, float(val))
+                class _VoteDist:
+                    world_size = 2
 
-        with self.assertRaisesRegex(RuntimeError, "release boom"):
-            with power_probe._probe_batch(
-                4,
-                config=cfg,
-                graphs=graphs,
-                dummy_requests=_FailReleaseDummies(),
-                resource_manager=_make_rm(_FakeKV(is_estimating=False)),
-                dist=_VoteDist(),
-                mapping=_mapping(),
-                target_ctx=512,
-            ):
-                pass
-        self.assertEqual(alloc_calls[0], 1)
+                    def allreduce(self, val, op=None):
+                        expected, result = votes.pop(0)
+                        self_test.assertEqual(val, expected)
+                        return result
+
+                self_test = self
+                reason = "release boom" if rank == 0 else "batch release failed on another rank"
+                dummies = _Dummies()
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    with power_probe._probe_batch(
+                        4,
+                        config=cfg,
+                        graphs=graphs,
+                        dummy_requests=dummies,
+                        resource_manager=_make_rm(_FakeKV(is_estimating=False)),
+                        dist=_VoteDist(),
+                        mapping=_mapping(rank=rank),
+                        target_ctx=64,
+                    ) as probe:
+                        self.assertTrue(after_measurement)
+                        probe[0]()
+                self.assertEqual(votes, [])
+                self.assertEqual(allocations, [4])
+                self.assertEqual(dummies.active, [])
+                self.assertEqual(graphs.forward_sizes, [4] if after_measurement else [])
 
 
 if __name__ == "__main__":
