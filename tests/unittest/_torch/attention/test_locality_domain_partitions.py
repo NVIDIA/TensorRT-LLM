@@ -219,6 +219,119 @@ def test_scoped_metadata_restores_after_exception():
         assert getattr(metadata, name) is value or getattr(metadata, name) == value
 
 
+def test_forward_closes_locality_partition_generator_before_except_handler():
+    """On dispatch failure, metadata restoration and runtime.join() complete before except runs."""
+    events: list[str] = []
+
+    class _FakeRuntime:
+        def fork(self) -> None:
+            events.append("fork")
+
+        def join(self) -> None:
+            events.append("join")
+
+        @contextlib.contextmanager
+        def partition_context(self, _domain_id: int):
+            events.append("enter_ctx")
+            try:
+                yield
+            finally:
+                events.append("exit_ctx")
+
+    runtime = _FakeRuntime()
+    metadata = trtllm_backend.TrtllmAttentionMetadata.__new__(
+        trtllm_backend.TrtllmAttentionMetadata
+    )
+    metadata._num_contexts = 1
+    metadata._num_generations = 1
+    metadata._num_ctx_tokens = 2
+    metadata._num_tokens = 3
+    metadata.locality_domain_enabled = True
+    metadata.max_context_q_len_override = None
+    metadata.is_cuda_graph = False
+    metadata.enable_ragged_verification = False
+    metadata.ragged_verify_lens = None
+    metadata.kv_lens_cuda_runtime = torch.tensor([2, 4], dtype=torch.int32)
+    metadata.kv_lens_runtime = torch.tensor([2, 4], dtype=torch.int32)
+    metadata.prompt_lens_cuda_runtime = torch.tensor([2, 1], dtype=torch.int32)
+    metadata.prompt_lens_cpu_runtime = torch.tensor([2, 1], dtype=torch.int32)
+    metadata.host_request_types_runtime = torch.tensor([0, 1], dtype=torch.int32)
+    metadata.host_total_kv_lens = torch.tensor([2, 4], dtype=torch.int64)
+    metadata.kv_cache_block_offsets = torch.zeros((1, 2, 2, 4), dtype=torch.int32)
+    metadata.workspace = torch.empty(0, dtype=torch.int8)
+    metadata.cuda_graph_workspace = None
+    metadata.workspace_reclaimable = True
+    metadata.enable_flash_mla = False
+    metadata.enable_helix = False
+    metadata.cross = None
+    metadata.beam_width = 1
+    metadata.use_spec_decoding = False
+    metadata.kv_cache_manager = None
+    metadata._max_seq_len_storage = 16
+
+    attn = trtllm_backend.TrtllmAttention.__new__(trtllm_backend.TrtllmAttention)
+    attn.layer_idx = 0
+    attn.local_layer_idx = 0
+    attn.num_heads = 2
+    attn.num_kv_heads = 1
+    attn.head_dim = 2
+    attn.v_head_dim = 2
+    attn.pos_embd_params = None
+    attn.sinks = None
+    attn.predicted_tokens_per_seq = 1
+    attn.is_mla_enable = False
+    attn.sparse_params = None
+    attn.has_fp8_kv_cache = False
+    attn.has_fp4_kv_cache = False
+    attn.has_fp8_qdq = False
+    attn.has_nvfp4 = False
+    attn.q_scaling = 1.0
+    attn.kv_scale_orig_quant = None
+    attn.kv_scale_quant_orig = None
+    attn.print_skip_softmax_stat = False
+    attn._quantize_sage_inputs = lambda *a, **k: None
+    attn._ensure_rope_table_size = lambda *a, **k: None
+
+    def _fake_partitions(q, k, v, md, fwd):
+        runtime.fork()
+        try:
+            saved_ctx = md._num_contexts
+            md._num_contexts = 0
+            try:
+                with runtime.partition_context(0):
+                    yield (q, k, v, fwd)
+            finally:
+                md._num_contexts = saved_ctx
+        finally:
+            runtime.join()
+
+    attn._attention_partitions = _fake_partitions
+
+    class _BoomFmha:
+        supports_workspace_reclamation = True
+
+        def forward(self, *args, **kwargs):
+            raise RuntimeError("workspace OOM")
+
+    attn._fmha_manager = SimpleNamespace(select=lambda *a, **k: _BoomFmha())
+    q = torch.empty((3, 8))
+    fwd = AttentionForwardArgs(
+        output=torch.empty((3, 4)),
+        attention_input_type=AttentionInputType.mixed,
+    )
+
+    caught = False
+    try:
+        attn.forward(q, None, None, metadata, forward_args=fwd)
+    except RuntimeError as exc:
+        caught = True
+        assert "workspace OOM" in str(exc)
+        # While exc (and its traceback) is still live, the partition generator must already be closed.
+        assert metadata._num_contexts == 1
+        assert events == ["fork", "enter_ctx", "exit_ctx", "join"]
+    assert caught
+
+
 def test_scoped_metadata_slices_generation_indexed_spec_inputs():
     num_ctx, num_gen = 1, 6
     metadata = _Metadata(

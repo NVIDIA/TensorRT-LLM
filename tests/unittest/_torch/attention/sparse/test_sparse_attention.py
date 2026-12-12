@@ -169,10 +169,12 @@ def test_prepare_sparse_runtime_params_without_predictions(sparse_params) -> Non
     attention = TrtllmAttention.__new__(TrtllmAttention)
     attention.sparse_params = sparse_params
 
+    forward_args = AttentionForwardArgs()
     runtime_params = prepare_sparse_runtime_params(
-        attention, torch.empty(0), None, None, None, AttentionForwardArgs()
+        attention, torch.empty(0), None, None, None, forward_args
     )
 
+    assert runtime_params is forward_args.sparse_runtime_params
     assert runtime_params == SparseRuntimeParams()
 
     caller_kv_lens = torch.tensor([3], dtype=torch.int32)
@@ -189,6 +191,7 @@ def test_prepare_sparse_runtime_params_without_predictions(sparse_params) -> Non
         None,
         AttentionForwardArgs(sparse_runtime_params=populated),
     )
+    assert cleared is not populated
     assert cleared.sparse_kv_indices is None
     assert cleared.sparse_attn_indices_block_size == 0
     assert cleared.sparse_attn_kv_lens is caller_kv_lens

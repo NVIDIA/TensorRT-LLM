@@ -169,9 +169,24 @@ class _CachedGenMaxKvLen:
     result: int
 
 
+@dataclass(frozen=True, slots=True)
+class _CachedTokenMajorGenView:
+    """Cached TokenMajorGenView paired with its backing-buffer validation key."""
+
+    num_rows: int
+    kv_cuda: Any
+    kv_host: Any
+    prompt_cpu: Any
+    prompt_cuda: Any
+    req_types: Any
+    block_offsets: Any
+    result: "TokenMajorGenView"
+
+
 def _invalidate_host_len_caches(metadata: Any) -> None:
     metadata._cached_ctx_max_lens = None
     metadata._cached_gen_max_kv_len = None
+    metadata._cached_token_major_gen_view = None
 
 
 @functools.cache
@@ -311,6 +326,8 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                                                                  default=None,
                                                                  repr=False,
                                                                  compare=False)
+    _cached_token_major_gen_view: Optional[_CachedTokenMajorGenView] = field(
+        init=False, default=None, repr=False, compare=False)
 
     @property
     def effective_beam_width(self) -> int:
@@ -1763,6 +1780,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         num_gen_rows = self._ragged_num_rows
         if not verify_lens or num_gen_rows <= 0:
             self._attn_num_rows = 0
+            self._cached_token_major_gen_view = None
             return
 
         num_contexts = self.num_contexts
@@ -1804,6 +1822,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         self.attn_row_prompt_lens_cuda[:num_rows].copy_(
             self.attn_row_prompt_lens_cpu[:num_rows], non_blocking=True)
         self._attn_num_rows = num_rows
+        self._cached_token_major_gen_view = None
         self.refresh_token_major_block_table()
 
     def refresh_token_major_gen_rows(self) -> None:
@@ -1883,16 +1902,34 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         num_rows = self._attn_num_rows
         if not self.is_ragged_verify or num_rows <= 0:
             return None
-        return TokenMajorGenView(
+        kv_cuda = self.attn_row_kv_lens_cuda
+        kv_host = self.attn_row_kv_lens_host
+        prompt_cpu = self.attn_row_prompt_lens_cpu
+        prompt_cuda = self.attn_row_prompt_lens_cuda
+        req_types = self.attn_row_request_types_host
+        block_offsets = self.attn_row_block_offsets
+        cached = getattr(self, "_cached_token_major_gen_view", None)
+        if (cached is not None and cached.num_rows == num_rows
+                and cached.kv_cuda is kv_cuda and cached.kv_host is kv_host
+                and cached.prompt_cpu is prompt_cpu
+                and cached.prompt_cuda is prompt_cuda
+                and cached.req_types is req_types
+                and cached.block_offsets is block_offsets):
+            return cached.result
+        view = TokenMajorGenView(
             num_rows=num_rows,
-            sequence_length=self.attn_row_kv_lens_cuda[:num_rows],
-            host_past_key_value_lengths=self.attn_row_kv_lens_host[:num_rows],
-            host_context_lengths=self.attn_row_prompt_lens_cpu[:num_rows],
-            prompt_lens_cuda=self.attn_row_prompt_lens_cuda[:num_rows],
-            host_request_types=self.attn_row_request_types_host[:num_rows],
-            kv_cache_block_offsets=self.attn_row_block_offsets[:, :num_rows],
-            max_num_rows=self.attn_row_kv_lens_cuda.shape[0],
+            sequence_length=kv_cuda[:num_rows],
+            host_past_key_value_lengths=kv_host[:num_rows],
+            host_context_lengths=prompt_cpu[:num_rows],
+            prompt_lens_cuda=prompt_cuda[:num_rows],
+            host_request_types=req_types[:num_rows],
+            kv_cache_block_offsets=block_offsets[:, :num_rows],
+            max_num_rows=kv_cuda.shape[0],
         )
+        self._cached_token_major_gen_view = _CachedTokenMajorGenView(
+            num_rows, kv_cuda, kv_host, prompt_cpu, prompt_cuda, req_types,
+            block_offsets, view)
+        return view
 
     def ragged_row_kv_lens(self, num_tokens: int) -> Optional[torch.Tensor]:
         if not self.is_ragged_verify:
@@ -2862,6 +2899,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                                           padded_num_tokens: int) -> None:
         """Update per-replay encoder CUDA graph metadata in-place."""
         self._seq_lens.copy_(torch.tensor(seq_lens, dtype=torch.int))
+        _invalidate_host_len_caches(self)
         self._num_tokens = padded_num_tokens
         self._num_ctx_tokens = padded_num_tokens
         self.host_total_kv_lens[0] = padded_num_tokens
@@ -5065,76 +5103,86 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         # library selection and dispatch: support checks read the
         # same runtime metadata as the selected FMHA implementation.
         with metadata.presented_token_major(token_major_view):
-            partitions = (self._attention_partitions(q, k, v, metadata,
-                                                     forward_args)
-                          if metadata.locality_domain_enabled else
-                          ((q, k, v, forward_args), ))
-            for q_part, k_part, v_part, part_args in partitions:
-                fmha = self._fmha_manager.select(self, q_part, k_part, v_part,
-                                                 metadata, part_args)
+            if metadata.locality_domain_enabled:
+                partition_gen = self._attention_partitions(
+                    q, k, v, metadata, forward_args)
+                partitions = partition_gen
+            else:
+                partition_gen = None
+                partitions = ((q, k, v, forward_args), )
+            try:
+                for q_part, k_part, v_part, part_args in partitions:
+                    fmha = self._fmha_manager.select(self, q_part, k_part,
+                                                     v_part, metadata,
+                                                     part_args)
 
-                if fmha is None:
-                    if (getattr(part_args, "qk_fp8_per_tensor", False)
-                            or getattr(part_args, "v_fp8_per_tensor", False)):
+                    if fmha is None:
+                        if (getattr(part_args, "qk_fp8_per_tensor", False) or
+                                getattr(part_args, "v_fp8_per_tensor", False)):
+                            raise RuntimeError(
+                                "The per-tensor FP8 attention recipe needs the PrimTS "
+                                "FMHA library (TLLM_FMHA_LIBS=+prims_ts), which is not "
+                                "enabled or does not support this request.")
+                        if part_args.sage_attn_smooth_v:
+                            raise RuntimeError(
+                                "SageAttention V smoothing needs the PrimTS FMHA library "
+                                "(TLLM_FMHA_LIBS=+prims_ts_block_sparse), which is not "
+                                "enabled or does not support this request.")
+                        if (metadata.num_contexts > 0
+                                and metadata.use_paged_context_fmha
+                                and metadata.uses_trtllm_gen_only_page_size):
+                            raise RuntimeError(
+                                "No TRT-LLM attention FMHA library serves paged prefill "
+                                f"with {metadata.tokens_per_block}-token KV pages. Enable "
+                                "flashinfer_trtllm_gen in TLLM_FMHA_LIBS, use a supported "
+                                "TRTLLM-Gen configuration or disable chunked prefill, KV "
+                                "reuse and speculative decoding.")
+                        if (metadata.num_contexts > 0
+                                and metadata.use_paged_context_fmha
+                                and metadata.kv_cache_manager is not None and
+                                part_args.variable_window_token_starts is None
+                                and part_args.attention_mask
+                                in (PredefinedAttentionMask.CAUSAL,
+                                    PredefinedAttentionMask.FULL)):
+                            features = [
+                                name for name in (
+                                    "chunked_prefill",
+                                    "cache_reuse",
+                                    "has_speculative_draft_tokens",
+                                ) if getattr(metadata.runtime_features, name,
+                                             False)
+                            ]
+                            feature_desc = ("/".join(features) if features else
+                                            "use_paged_context_fmha")
+                            raise RuntimeError(
+                                f"{feature_desc} requires a fused paged-context FMHA "
+                                f"kernel, but no enabled library serves head_dim="
+                                f"{self.head_dim} on SM{get_sm_version()} (kv_cache_dtype="
+                                f"{getattr(metadata.kv_cache_manager, 'dtype', 'unknown')}, "
+                                f"tokens_per_block={metadata.tokens_per_block}). The "
+                                "unfused path cannot attend to cached KV without "
+                                "corrupting the prefix. Check that --cuda_architectures "
+                                f"includes SM{get_sm_version()}, use the FLASHINFER "
+                                "attention backend, or disable chunked prefill, KV block "
+                                "reuse and speculative decoding.")
                         raise RuntimeError(
-                            "The per-tensor FP8 attention recipe needs the PrimTS "
-                            "FMHA library (TLLM_FMHA_LIBS=+prims_ts), which is not "
-                            "enabled or does not support this request.")
-                    if part_args.sage_attn_smooth_v:
-                        raise RuntimeError(
-                            "SageAttention V smoothing needs the PrimTS FMHA library "
-                            "(TLLM_FMHA_LIBS=+prims_ts_block_sparse), which is not "
-                            "enabled or does not support this request.")
-                    if (metadata.num_contexts > 0
-                            and metadata.use_paged_context_fmha
-                            and metadata.uses_trtllm_gen_only_page_size):
-                        raise RuntimeError(
-                            "No TRT-LLM attention FMHA library serves paged prefill "
-                            f"with {metadata.tokens_per_block}-token KV pages. Enable "
-                            "flashinfer_trtllm_gen in TLLM_FMHA_LIBS, use a supported "
-                            "TRTLLM-Gen configuration or disable chunked prefill, KV "
-                            "reuse and speculative decoding.")
-                    if (metadata.num_contexts > 0
-                            and metadata.use_paged_context_fmha
-                            and metadata.kv_cache_manager is not None
-                            and part_args.variable_window_token_starts is None
-                            and part_args.attention_mask
-                            in (PredefinedAttentionMask.CAUSAL,
-                                PredefinedAttentionMask.FULL)):
-                        features = [
-                            name for name in (
-                                "chunked_prefill",
-                                "cache_reuse",
-                                "has_speculative_draft_tokens",
-                            ) if getattr(metadata.runtime_features, name, False)
-                        ]
-                        feature_desc = ("/".join(features) if features else
-                                        "use_paged_context_fmha")
-                        raise RuntimeError(
-                            f"{feature_desc} requires a fused paged-context FMHA "
-                            f"kernel, but no enabled library serves head_dim="
-                            f"{self.head_dim} on SM{get_sm_version()} (kv_cache_dtype="
-                            f"{getattr(metadata.kv_cache_manager, 'dtype', 'unknown')}, "
-                            f"tokens_per_block={metadata.tokens_per_block}). The "
-                            "unfused path cannot attend to cached KV without "
-                            "corrupting the prefix. Check that --cuda_architectures "
-                            f"includes SM{get_sm_version()}, use the FLASHINFER "
-                            "attention backend, or disable chunked prefill, KV block "
-                            "reuse and speculative decoding.")
-                    raise RuntimeError(
-                        "No TRT-LLM attention FMHA library supports this request."
-                    )
-                if metadata.is_cuda_graph or not fmha.supports_workspace_reclamation:
-                    # Conservatively disable reclamation for metadata used by graphs
-                    # or backends that can retain staged workspace state.
-                    metadata.workspace_reclaimable = False
-                try:
-                    fmha.forward(q_part, k_part, v_part, metadata, part_args)
-                except RuntimeError as exc:
-                    log_attention_failure_context(
-                        type(self).__name__, self.layer_idx, metadata,
-                        part_args.attention_window_size, exc)
-                    raise
+                            "No TRT-LLM attention FMHA library supports this request."
+                        )
+                    if metadata.is_cuda_graph or not fmha.supports_workspace_reclamation:
+                        # Conservatively disable reclamation for metadata used by graphs
+                        # or backends that can retain staged workspace state.
+                        metadata.workspace_reclaimable = False
+                    try:
+                        fmha.forward(q_part, k_part, v_part, metadata,
+                                     part_args)
+                    except RuntimeError as exc:
+                        log_attention_failure_context(
+                            type(self).__name__, self.layer_idx, metadata,
+                            part_args.attention_window_size, exc)
+                        raise
+            finally:
+                if partition_gen is not None:
+                    partition_gen.close()
 
         if self.print_skip_softmax_stat:
             total_blocks, skipped_blocks = self.skip_softmax_stat

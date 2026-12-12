@@ -503,8 +503,7 @@ class QuantMode(IntFlag):
 
 
 _INT8_ACT_AND_WEIGHT_MASK = int(QuantMode.INT8_WEIGHTS | QuantMode.ACTIVATIONS)
-_ACT_OR_WEIGHT_QUANT_MASK = int(QuantMode.INT4_WEIGHTS | QuantMode.INT8_WEIGHTS
-                                | QuantMode.ACTIVATIONS)
+_ACT_OR_WEIGHT_QUANT_MASK = int(QuantMode.WEIGHTS_AND_ACTIVATIONS)
 _KV_CACHE_QUANT_MASK = int(QuantMode.INT8_KV_CACHE | QuantMode.FP8_KV_CACHE
                            | QuantMode.NVFP4_KV_CACHE)
 _MXFP4_MASK = int(QuantMode.W4A8_MXFP4_FP8 | QuantMode.W4A8_MXFP4_MXFP8

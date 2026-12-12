@@ -36,11 +36,7 @@ from tensorrt_llm._torch.attention.backends.sparse.params import (
     BlockSparseForwardInputs,
     SparseRuntimeParams,
 )
-from tensorrt_llm._torch.attention.backends.trtllm import (
-    TokenMajorGenView,
-    TrtllmAttention,
-    TrtllmAttentionMetadata,
-)
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
 
 
 class _MinimalFmha(Fmha):
@@ -443,28 +439,145 @@ def test_metadata_host_len_caches_reuse_and_invalidate(monkeypatch: pytest.Monke
     assert metadata.generation_max_kv_len() == 15
     assert host_max.call_count == 6
 
-    # Temporary token-major view swaps must not reuse the outer lengths.
-    tm_kv = torch.tensor([3, 8, 20], dtype=torch.int32)
-    tm_prompt = torch.tensor([3, 5, 1], dtype=torch.int32)
-    view = TokenMajorGenView(
-        sequence_length=tm_kv,
-        host_past_key_value_lengths=tm_kv,
-        host_context_lengths=tm_prompt,
-        kv_cache_block_offsets=None,
-        prompt_lens_cuda=tm_prompt,
-        host_request_types=torch.tensor([0, 0, 1], dtype=torch.int32),
-        num_rows=3,
-        max_num_rows=4,
-    )
-    with metadata.presented_token_major(view):
-        assert metadata.generation_max_kv_len() == 20
+    # Equal-size tensor swap at fixed counts must miss the tensor-identity cache.
+    prompt2 = torch.tensor([4, 7, 1, 1], dtype=torch.int32)
+    kv2 = torch.tensor([4, 10, 11, 17], dtype=torch.int32)
+    metadata.prompt_lens_cpu_runtime = prompt2
+    metadata.kv_lens_runtime = kv2
+    assert metadata.context_max_lens() == (7, 10)
+    assert metadata.generation_max_kv_len() == 17
+
+    # Changing num_contexts with the exact same tensors must recompute both slices.
+    metadata._num_contexts = 1
+    metadata._num_generations = 3
+    assert metadata.context_max_lens() == (4, 4)
+    assert metadata.generation_max_kv_len() == 17
+    metadata._num_contexts = 2
+    metadata._num_generations = 2
+    metadata.prompt_lens_cpu_runtime = prompt
+    metadata.kv_lens_runtime = kv
+    assert metadata.context_max_lens() == (5, 8)
     assert metadata.generation_max_kv_len() == 15
+
+    # Every lifecycle invalidation method must clear stale maxima after in-place writes.
+    metadata.draft_replay_swapped_attrs = {}
+    metadata.kv_cache_manager = None
+    metadata.is_cuda_graph = False
+    metadata.use_spec_decoding = False
+    metadata.is_spec_decoding_enabled = False
+    metadata.is_spec_dec_tree = False
+    metadata.is_spec_dec_dynamic_tree = False
+    metadata.spec_decoding_position_offsets = None
+    metadata.spec_decoding_packed_mask = None
+    metadata.spec_decoding_generation_lengths = None
+    metadata.spec_decoding_use = None
+    metadata._saved_tensors = {}
+    metadata.enable_context_mla_with_cached_kv = False
+    monkeypatch.setattr(trtllm_backend, "get_sm_version", lambda: 90)
+    lifecycle_steps = [
+        lambda: metadata._bind_runtime_views(
+            kv_lens_cuda=kv,
+            kv_lens=kv,
+            prompt_lens_cuda=prompt,
+            prompt_lens_cpu=prompt,
+            host_request_types=torch.tensor([0, 0, 1, 1], dtype=torch.int32),
+        ),
+        lambda: metadata.update_for_spec_dec(),
+        lambda: metadata.restore_from_spec_dec(),
+        lambda: metadata.swap_for_draft("mixed_precision_staging", None),
+        lambda: metadata.restore_draft_swaps(),
+        lambda: metadata.update_spec_dec_param(
+            batch_size=4,
+            is_spec_decoding_enabled=False,
+            is_spec_dec_tree=False,
+            is_spec_dec_dynamic_tree=False,
+            max_draft_len=0,
+            max_total_draft_tokens=0,
+        ),
+    ]
+    for step_idx, invalidate in enumerate(lifecycle_steps, start=1):
+        new_ctx_max = 10 + step_idx
+        new_gen_max = 20 + step_idx
+        kv[1] = new_ctx_max
+        kv[3] = new_gen_max
+        invalidate()
+        assert metadata.context_max_lens() == (5, new_ctx_max)
+        assert metadata.generation_max_kv_len() == new_gen_max
+
+    # Cached TokenMajorGenView is reused across layers so presented_token_major hits the cache.
+    metadata.enable_ragged_verification = True
+    metadata.ragged_verify_lens = torch.tensor([1, 1], dtype=torch.int32)
+    metadata._attn_num_rows = 4
+    metadata.attn_row_kv_lens_cuda = torch.tensor([3, 8, 19, 20], dtype=torch.int32)
+    metadata.attn_row_kv_lens_host = torch.tensor([3, 8, 19, 20], dtype=torch.int32)
+    metadata.attn_row_prompt_lens_cpu = torch.tensor([3, 5, 1, 1], dtype=torch.int32)
+    metadata.attn_row_prompt_lens_cuda = torch.tensor([3, 5, 1, 1], dtype=torch.int32)
+    metadata.attn_row_request_types_host = torch.tensor([0, 0, 1, 1], dtype=torch.int32)
+    metadata.attn_row_block_offsets = torch.zeros((1, 4, 2, 4), dtype=torch.int32)
+    metadata._seq_lens = torch.tensor([3, 5, 1, 1], dtype=torch.int32)
+    metadata.kv_lens_cuda = kv.clone()
+    metadata.attn_row_req_idx_cuda = torch.tensor([0, 1, 2, 3], dtype=torch.int64)
+    metadata.attn_row_kv_correction_cuda = torch.zeros(4, dtype=torch.int32)
+    view_a = metadata.token_major_gen_view()
+    view_b = metadata.token_major_gen_view()
+    assert view_a is not None and view_a is view_b
+    calls_before_tm = host_max.call_count
+    with metadata.presented_token_major(view_a):
+        assert metadata.generation_max_kv_len() == 20
+    with metadata.presented_token_major(view_b):
+        assert metadata.generation_max_kv_len() == 20
+    assert host_max.call_count == calls_before_tm + 1
+    metadata.on_update_kv_lens()
+    view_c = metadata.token_major_gen_view()
+    assert view_c is not None and view_c is not view_a
+    metadata.enable_ragged_verification = False
+    metadata.ragged_verify_lens = None
+    metadata._attn_num_rows = 0
+
+    # Multi-layer PhasedFmha.forward() reuses cached reductions across layers.
+    class _CountingPhasedFmha(PhasedFmha):
+        REQUIRES_PAGED_KV = False
+        NEEDS_BLOCK_EXTENT = False
+
+        def run_context(self, params) -> None:
+            pass
+
+        def run_generation(self, params) -> None:
+            pass
+
+    attn_l0 = FakeAttention()
+    attn_l1 = FakeAttention()
+    fmha_l0 = _CountingPhasedFmha(cast(TrtllmAttention, attn_l0))
+    fmha_l1 = _CountingPhasedFmha(cast(TrtllmAttention, attn_l1))
+    metadata._num_contexts = 2
+    metadata._num_generations = 2
+    metadata._num_ctx_tokens = 8
+    metadata.cache_indirection = None
+    metadata.beam_width = 1
+    metadata.cross = None
+    metadata.workspace = torch.empty(0, dtype=torch.int8)
+    metadata.cuda_graph_workspace = None
+    metadata.kv_lens_runtime = kv
+    metadata.prompt_lens_cpu_runtime = prompt
+    metadata.on_update_kv_lens()
+    q_mixed = torch.empty((10, (attn_l0.num_heads + 2 * attn_l0.num_kv_heads) * attn_l0.head_dim))
+    fwd_mixed = AttentionForwardArgs(
+        output=torch.empty((10, attn_l0.num_heads * attn_l0.head_dim)),
+        is_fused_qkv=True,
+        attention_window_size=64,
+        attention_input_type=AttentionInputType.mixed,
+    )
+    calls_before_fmha = host_max.call_count
+    fmha_l0.forward(q_mixed, None, None, metadata, fwd_mixed)
+    fmha_l1.forward(q_mixed, None, None, metadata, fwd_mixed)
+    # 2 reductions for context (prompt + kv) + 1 for generation across both layers combined.
+    assert host_max.call_count == calls_before_fmha + 3
 
     # Steady decode advances kv_lens_runtime in place without calling prepare().
     metadata._num_contexts = 0
     metadata._num_generations = 2
     metadata.mamba_metadata = None
-    metadata.seq_lens = torch.tensor([1, 1], dtype=torch.int32)
+    metadata._seq_lens = torch.tensor([1, 1], dtype=torch.int32)
     steady_kv = torch.tensor([9, 12], dtype=torch.int32)
     metadata.kv_lens = steady_kv.clone()
     metadata.kv_lens_cuda = steady_kv.clone()
@@ -483,6 +596,22 @@ def test_metadata_host_len_caches_reuse_and_invalidate(monkeypatch: pytest.Monke
     metadata.prepare_steady_gen_step(2, refresh_block_offsets=False)
     assert metadata.generation_max_kv_len() == 13
     assert host_max.call_count == calls_before + 2
+
+    # Encoder CUDA graph replay updates _seq_lens in place and invalidates cached maxima.
+    metadata._num_contexts = 2
+    metadata._num_generations = 0
+    enc_lens = torch.tensor([4, 6], dtype=torch.int32)
+    metadata._seq_lens = enc_lens
+    metadata._bind_runtime_views(
+        kv_lens_cuda=enc_lens,
+        kv_lens=enc_lens,
+        prompt_lens_cuda=enc_lens,
+        prompt_lens_cpu=enc_lens,
+        host_request_types=torch.tensor([0, 0], dtype=torch.int32),
+    )
+    assert metadata.context_max_lens() == (6, 6)
+    metadata.prepare_encoder_cuda_graph_replay([5, 9], padded_num_tokens=14)
+    assert metadata.context_max_lens() == (9, 9)
 
 
 @pytest.mark.cpu_only

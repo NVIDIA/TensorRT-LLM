@@ -968,6 +968,10 @@ class Attention(nn.Module):
         return q, k, v
 
     def _use_quantize_output(self):
+        if (not self.has_quant_scale or self.attn_output_gate
+                or self.is_marlin_enabled):
+            return False
+
         # If o_proj can't consume, then no need to quantize the output to nvfp4
         if hasattr(self.attn, 'has_nvfp4'
                    ) and self.attn.has_nvfp4 and not self.o_proj.has_nvfp4:
@@ -993,7 +997,7 @@ class Attention(nn.Module):
             self.o_proj,
             'pre_quant_scale') and self.o_proj.pre_quant_scale is not None
 
-        return self.has_quant_scale and not self.attn_output_gate and not has_awq_pre_quant_scale and not self.is_marlin_enabled
+        return not has_awq_pre_quant_scale
 
     def _get_output_quant_flags(self) -> Tuple[bool, bool]:
         """(_use_quantize_output(), FP4 KV cache)."""
