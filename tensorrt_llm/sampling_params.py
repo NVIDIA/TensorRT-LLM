@@ -192,6 +192,10 @@ class BatchedLogitsProcessor(ABC):
     ) -> None:
         """Batched logits processing callback. The callback is expected to inplace modify the logits.
 
+        On the PyTorch backend it runs before each request's own logits processors, including the
+        ones the LLM adds (for ``thinking_token_budget``, and Whisper's suppressed tokens), so those
+        see its edits and may overwrite them.
+
         On the PyTorch backend the callback runs on every rank of the last pipeline stage that holds
         the requests (each tensor-parallel and context-parallel rank), and each rank samples from its
         own edits; nothing is shared between ranks. So:
@@ -270,8 +274,9 @@ class SamplingParams:
             If a list, each processor is applied in order during generation (supported in PyTorch backend only).
         apply_batched_logits_processor (bool): Whether to apply batched logits postprocessor callback. Defaults to False.
             The BatchedLogitsProcessor class is recommended for callback creation. The callback must be provided when initializing LLM.
-            The callback is called once per decoding step with every scheduled request that sets this, after each
-            request's own logits_processor(s). On the PyTorch backend it runs on every rank of the last pipeline
+            The callback is called once per decoding step with every scheduled request that sets this, before each
+            such request's own logits_processor(s), including the ones the LLM adds (for thinking_token_budget, and
+            Whisper's suppressed tokens), so those may overwrite its edits. On the PyTorch backend it runs on every rank of the last pipeline
             stage that holds the request, each sampling from its own edits, so it must make the same edits on every
             rank; see BatchedLogitsProcessor.__call__. It is not supported together with speculative decoding there.
 

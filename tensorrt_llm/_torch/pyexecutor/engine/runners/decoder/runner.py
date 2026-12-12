@@ -238,7 +238,7 @@ class DecoderRunner(ScheduledModelRunner):
     keep_greedy_only_outputs = True
     # LLM(batched_logits_processor=...), from DecoderRunnerConfig. Called once
     # per step with the logits of every scheduled request that set
-    # SamplingParams.apply_batched_logits_processor, after the request's own
+    # SamplingParams.apply_batched_logits_processor, before those requests' own
     # processors (see _execute_logit_post_processors).
     batched_logits_processor: Callable | None = None
 
@@ -1383,22 +1383,33 @@ class DecoderRunner(ScheduledModelRunner):
         return outputs
 
     def _apply_batched_logits_processor(
-        self,
-        req_ids: list[int],
-        logits: list[torch.Tensor],
-        token_ids: list[list[list[int]]],
-        client_ids: list[int | None],
+        self, requests: list[tuple[LlmRequest, torch.Tensor, list[list[int]]]]
     ) -> None:
-        """One call for every request the walk collected, in scheduling order.
+        """Call the batched processor once, then each collected request's own processors.
 
-        Each logits entry is the request's rows viewed as [beam_width, 1,
-        vocab], the shape its own processors see, and a view into the step's
-        logits tensor, so the callback's in-place edits land there. The stream
-        is the one the logits live on, for processors that synchronize on it as
-        the interface documents.
+        requests holds (request, rows, token_ids) for every request the walk
+        collected, in scheduling order. Each rows entry is the request's rows
+        viewed as [beam_width, 1, vocab], the shape its own processors see, and a
+        view into the step's logits tensor, so the callback's in-place edits land
+        there. The stream is the one the logits live on, for processors that
+        synchronize on it as the interface documents.
+
+        A request's own processors run after the batched one, so the ones the LLM
+        adds to the end of that list (the thinking budget, Whisper's suppressed
+        tokens) keep the last word on its rows.
         """
-        stream_ptr = torch.cuda.current_stream(logits[0].device).cuda_stream
-        self.batched_logits_processor(req_ids, logits, token_ids, stream_ptr, client_ids)
+        stream_ptr = torch.cuda.current_stream(requests[0][1].device).cuda_stream
+        self.batched_logits_processor(
+            [request.py_request_id for request, _, _ in requests],
+            [rows for _, rows, _ in requests],
+            [token_ids for _, _, token_ids in requests],
+            stream_ptr,
+            [request.py_client_id for request, _, _ in requests],
+        )
+        for request, rows, token_ids in requests:
+            logits_processors = getattr(request, "py_logits_post_processors", None)
+            if logits_processors:
+                self._apply_logits_processors(request, logits_processors, rows, token_ids)
 
     def _start_beam_histories(
         self, scheduled_requests: ScheduledRequests
@@ -1437,10 +1448,11 @@ class DecoderRunner(ScheduledModelRunner):
     ) -> None:
         """Apply logit post processors (in-place modify outputs Tensors) if any.
 
-        A request's own processors run as the walk reaches it. The requests
-        that asked for the LLM's batched processor are collected on the way
-        and handed to it in one call once the walk is done, so it sees the
-        per-request edits and every request of the step at once.
+        A request's own processors run as the walk reaches it, except for the
+        requests that asked for the LLM's batched processor: those are collected
+        on the way and handed to it in one call once the walk is done, so it
+        sees every such request of the step at once, and their own processors
+        run after it (see _apply_batched_logits_processor).
 
         pending_beam_histories is what _start_beam_histories returned for this
         step.
@@ -1504,10 +1516,8 @@ class DecoderRunner(ScheduledModelRunner):
 
         context_logits_handled = outputs.get("context_logits_handled", False)
         logits_row_offset = 0
-        batched_req_ids: list[int] = []
-        batched_logits: list[torch.Tensor] = []
-        batched_token_ids: list[list[list[int]]] = []
-        batched_client_ids: list[int | None] = []
+        # (request, rows, token_ids) of each request that uses the batched processor.
+        batched_requests: list[tuple[LlmRequest, torch.Tensor, list[list[int]]]] = []
         request_groups = (
             (scheduled_requests.context_requests, True),
             (scheduled_requests.generation_requests, False),
@@ -1569,21 +1579,16 @@ class DecoderRunner(ScheduledModelRunner):
                     logits_rows = logits_tensor[sampled_row : sampled_row + beam_width].view(
                         beam_width, 1, -1
                     )
-                    if logits_processors:
+                    if apply_batched:
+                        batched_requests.append((request, logits_rows, token_ids))
+                    elif logits_processors:
                         self._apply_logits_processors(
                             request, logits_processors, logits_rows, token_ids
                         )
-                    if apply_batched:
-                        batched_req_ids.append(request.py_request_id)
-                        batched_logits.append(logits_rows)
-                        batched_token_ids.append(token_ids)
-                        batched_client_ids.append(request.py_client_id)
                 logits_row_offset += row_stride
 
-        if batched_req_ids:
-            self._apply_batched_logits_processor(
-                batched_req_ids, batched_logits, batched_token_ids, batched_client_ids
-            )
+        if batched_requests:
+            self._apply_batched_logits_processor(batched_requests)
 
         if vocab_shard:
             # Graph replay reuses the output buffers. Preserve the shard and its
