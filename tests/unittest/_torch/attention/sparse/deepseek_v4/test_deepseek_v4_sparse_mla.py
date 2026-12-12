@@ -1034,7 +1034,7 @@ def test_deepseek_v4_sparse_mla_single_token_tp4_local_heads_repro():
     )
     layer.update_quant_config(None)
     attn_sink = torch.randn(local_num_heads, dtype=torch.float32, device=device).mul_(0.5)
-    layer.attn_sink = torch.nn.Parameter(attn_sink, requires_grad=False)
+    setattr(layer, "attn_sink", torch.nn.Parameter(attn_sink, requires_grad=False))
 
     attn_metadata = DeepseekV4TrtllmAttentionMetadata(
         seq_lens=torch.tensor(context_lengths, dtype=torch.int),
@@ -1315,7 +1315,7 @@ def _run_deepseek_v4_sparse_mla(
             sink = torch.empty(num_heads, dtype=torch.float32, device=device).uniform_(3.0, 9.0)
         else:
             sink = torch.randn(num_heads, dtype=torch.float32, device=device).mul_(0.5)
-        layers[layer_idx].attn_sink = torch.nn.Parameter(sink, requires_grad=False)
+        setattr(layers[layer_idx], "attn_sink", torch.nn.Parameter(sink, requires_grad=False))
         attn_sinks[layer_idx] = sink
 
     # 5. Create random inputs per layer
@@ -1463,6 +1463,7 @@ def _run_deepseek_v4_sparse_mla(
 
         inp = inputs_per_layer[layer_idx]
         fused_q = inp["ctx_fused_q"]
+        assert isinstance(fused_q, torch.Tensor)
         compressed_kv = inp["ctx_compressed_kv"]
         k_pe = inp["ctx_k_pe"]
         q_pe = inp["ctx_q_pe"]
@@ -1894,7 +1895,7 @@ def test_deepseek_v4_sparse_mla_mixed_batch(context_lengths: List[int]):
     attn_sinks: Dict[int, torch.Tensor] = {}
     for li in TEST_LAYERS:
         sink = torch.randn(num_heads, dtype=torch.float32, device=device).mul_(0.5)
-        layers[li].attn_sink = torch.nn.Parameter(sink, requires_grad=False)
+        setattr(layers[li], "attn_sink", torch.nn.Parameter(sink, requires_grad=False))
         attn_sinks[li] = sink
 
     # 2. Pre-fill KV cache for gen requests (1..N) — all layers, all ratios.

@@ -896,6 +896,7 @@ def test_pipeline_output_default_construction():
 def test_media_output_unimportable():
     """``MediaOutput`` is not importable from any path."""
     with pytest.raises(ImportError):
+        # pyrefly: ignore [missing-module-attribute]
         from tensorrt_llm._torch.visual_gen.output import MediaOutput  # noqa: F401
 
 

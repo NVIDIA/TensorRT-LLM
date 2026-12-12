@@ -81,8 +81,8 @@ def test_multimodal_payload_broadcast_and_children_keep_the_same_contract():
         max_tokens=2,
         sampling_config=trtllm.SamplingConfig(num_return_sequences=2),
     )
-    source.py_multimodal_data = payload
-    source.py_conversation_params = None
+    source.py_multimodal_data = payload  # pyrefly: ignore [missing-attribute]
+    source.py_conversation_params = None  # pyrefly: ignore [missing-attribute]
     restored = pickle.loads(pickle.dumps(RequestQueueItem(42, source))).request
     request = executor_request_to_llm_request(
         42, restored, child_req_ids=[43], exclude_last_generation_logits=False
@@ -94,6 +94,7 @@ def test_multimodal_payload_broadcast_and_children_keep_the_same_contract():
     assert child.item_metadata is not params.item_metadata
     assert params.encoder_state is child.encoder_state is None
     assert params.multimodal_runtime is child.multimodal_runtime is None
+    assert isinstance(params.item_metadata, MultimodalItemMetadata)
     assert params.item_metadata.item_refs == (("audio", 0), ("image", 0))
     torch.testing.assert_close(
         child.multimodal_data["audio"]["features"], payload["audio"]["features"]
@@ -140,7 +141,7 @@ def test_request_envelope_preserves_conversation_params(
     conversation_params: ConversationParams | None,
 ) -> None:
     request = trtllm.Request(input_token_ids=[1, 2, 3], max_tokens=10)
-    request.py_conversation_params = conversation_params
+    request.py_conversation_params = conversation_params  # pyrefly: ignore [missing-attribute]
     restored = _broadcast_round_trip(request)
     assert restored.inputs.conversation_params == conversation_params
 
@@ -153,7 +154,7 @@ def _broadcast_round_trip(request: trtllm.Request | ExecutorRequest) -> Executor
 @pytest.mark.parametrize("watermarking", [None, False])
 def test_request_envelope_preserves_watermark_opt_out(watermarking) -> None:
     request = trtllm.Request(input_token_ids=[1, 2, 3], max_tokens=10)
-    request.py_watermarking = watermarking
+    request.py_watermarking = watermarking  # pyrefly: ignore [missing-attribute]
     restored = _broadcast_round_trip(request)
     # A non-root rank must see the opt-out, or it samples a different token than the leader.
     assert restored.inputs.watermarking is watermarking
@@ -169,14 +170,15 @@ def test_request_broadcast_preserves_python_inputs(enabled, original_end_id) -> 
         end_id=-1,
         output_config=trtllm.OutputConfig(return_perf_metrics=True),
     )
+    # pyrefly: ignore [missing-attribute]
     request.py_logprobs_mode = LogprobMode.PROCESSED if enabled else LogprobMode.RAW
-    request.py_logprobs_simple_format = enabled
-    request.py_return_routed_experts = enabled
-    request.py_original_end_id = original_end_id
-    request.py_context_logits_explicit = enabled
-    request.py_prompt_logprobs = 3 if enabled else 0
-    request.py_prompt_logprobs_simple_format = enabled
-    request.py_arrival_time = 123.0
+    request.py_logprobs_simple_format = enabled  # pyrefly: ignore [missing-attribute]
+    request.py_return_routed_experts = enabled  # pyrefly: ignore [missing-attribute]
+    request.py_original_end_id = original_end_id  # pyrefly: ignore [missing-attribute]
+    request.py_context_logits_explicit = enabled  # pyrefly: ignore [missing-attribute]
+    request.py_prompt_logprobs = 3 if enabled else 0  # pyrefly: ignore [missing-attribute]
+    request.py_prompt_logprobs_simple_format = enabled  # pyrefly: ignore [missing-attribute]
+    request.py_arrival_time = 123.0  # pyrefly: ignore [missing-attribute]
 
     restored = _broadcast_round_trip(request)
     for attribute in (
@@ -195,8 +197,10 @@ def test_request_broadcast_preserves_python_inputs(enabled, original_end_id) -> 
 
     translated = executor_request_to_llm_request(42, restored, [], False)
     assert translated.py_context_logits_explicit is enabled
+    # pyrefly: ignore [missing-attribute]
     assert translated.py_prompt_logprobs == request.py_prompt_logprobs
     assert translated.py_prompt_logprobs_simple_format is enabled
+    # pyrefly: ignore [missing-attribute]
     assert translated.py_logprobs_mode == request.py_logprobs_mode
     assert translated.py_logprobs_simple_format is enabled
     assert translated.py_return_routed_experts is enabled
@@ -280,7 +284,7 @@ def test_request_translation_resolves_encoder_input_routes(
         encoder_input_features=features if direct_features else None,
         encoder_output_length=direct_output_length,
     )
-    request.py_multimodal_data = {
+    request.py_multimodal_data = {  # pyrefly: ignore [missing-attribute]
         "audio": {"encoder_input_features": features, "encoder_output_len": 6}
     }
     restored = _broadcast_round_trip(request)
@@ -299,6 +303,7 @@ def test_request_translation_resolves_encoder_input_routes(
 
 def test_request_translation_requires_multimodal_encoder_output_length() -> None:
     request = trtllm.Request(input_token_ids=[1, 2, 3], max_tokens=10)
+    # pyrefly: ignore [missing-attribute]
     request.py_multimodal_data = {"audio": {"encoder_input_features": torch.ones(12, 8)}}
     with pytest.raises(ValueError, match="without encoder_output_len"):
         executor_request_to_llm_request(42, _broadcast_round_trip(request), [], False)
@@ -340,14 +345,14 @@ def test_child_factory_owns_inputs_and_resets_execution_state(seed) -> None:
     parent.py_perf_timing = object()
     parent.py_kv_transfer_timed_out = True
     parent.py_connector_allocation_reported = True
-    parent.py_unclassified_state = object()
+    vars(parent)["py_unclassified_state"] = object()
     parent.py_result.diff.context_logits_list.append(torch.ones(3, 8))
 
     for child_id in (43, 44):
         parent.create_child_request(child_id)
     child, sibling = parent.child_requests
-    assert parent._native_child_requests[0] is child
-    assert parent._native_child_requests[1] is sibling
+    assert parent._native_child_requests[0] is child  # pyrefly: ignore [missing-attribute]
+    assert parent._native_child_requests[1] is sibling  # pyrefly: ignore [missing-attribute]
     assert parent.sampling_config.seed == (seed or 0)
     assert child.sampling_config.seed == (seed or 0) + 1
     assert sibling.sampling_config.seed == (seed or 0) + 2
@@ -396,7 +401,7 @@ def test_child_factory_owns_inputs_and_resets_execution_state(seed) -> None:
     assert parent.py_stop_words_list == [[4, 5]]
     assert parent.py_bad_words == [[6, 7]]
     child.seq_slot = 9
-    assert parent._native_child_requests[0].seq_slot == 9
+    assert parent._native_child_requests[0].seq_slot == 9  # pyrefly: ignore [missing-attribute]
 
 
 @pytest.mark.parametrize("processor_count", [None, 0, 2])
@@ -465,7 +470,7 @@ def test_child_factory_rejects_multimodal_encoder_ownership(runtime_field) -> No
     with pytest.raises(RuntimeError, match="before MM encoder admission"):
         parent.create_child_request(43)
     assert parent.child_requests == []
-    assert parent._native_child_requests == []
+    assert parent._native_child_requests == []  # pyrefly: ignore [missing-attribute]
     assert parent.sampling_config.seed is None
     assert getattr(parent, runtime_field) is runtime_value
 
@@ -559,7 +564,7 @@ def test_child_factory_failure_does_not_register_a_partial_child(input_field) ->
     with pytest.raises(ValueError, match="input copy failed"):
         parent.create_child_request(43)
     assert parent.child_requests == []
-    assert parent._native_child_requests == []
+    assert parent._native_child_requests == []  # pyrefly: ignore [missing-attribute]
     assert parent.sampling_config.seed is None
     setattr(parent, input_field, None)
     parent.create_child_request(43)
@@ -743,7 +748,7 @@ def test_executor_request_to_llm_request_owns_encoder_features_in_python() -> No
         max_tokens=10,
         sampling_config=trtllm.SamplingConfig(num_return_sequences=3),
     )
-    executor_request.py_multimodal_data = {
+    executor_request.py_multimodal_data = {  # pyrefly: ignore [missing-attribute]
         "audio": {"encoder_input_features": features, "encoder_output_len": 6}
     }
     llm_request = executor_request_to_llm_request(
@@ -920,7 +925,7 @@ def test_executor_request_to_llm_request_copies_uncached_prefill_estimate(estima
         sampling_config=trtllm.SamplingConfig(num_return_sequences=3),
     )
     if estimate is not None:
-        request.py_uncached_prefill_tokens = estimate
+        request.py_uncached_prefill_tokens = estimate  # pyrefly: ignore [missing-attribute]
     parent = executor_request_to_llm_request(
         42, request, child_req_ids=[43, 44], exclude_last_generation_logits=False
     )
@@ -988,6 +993,7 @@ def test_executor_request_to_llm_request_owns_mrope_data_in_python() -> None:
         sampling_config=trtllm.SamplingConfig(num_return_sequences=2),
         mrope_config=trtllm.MropeConfig(rotary_cos_sin, position_deltas),
     )
+    # pyrefly: ignore [missing-attribute]
     executor_request.py_multimodal_data = {"mrope_config": {"mrope_position_ids": position_ids}}
 
     llm_request = executor_request_to_llm_request(
@@ -1885,7 +1891,7 @@ def test_executor_request_to_llm_request_adopts_return_routed_experts() -> None:
         executor_request = trtllm.Request(input_token_ids=[1, 2, 3], max_tokens=4)
         if flag is not None:
             # Set by BaseWorker._enqueue_request from SamplingParams (py_* side channel).
-            executor_request.py_return_routed_experts = flag
+            executor_request.py_return_routed_experts = flag  # pyrefly: ignore [missing-attribute]
         return executor_request_to_llm_request(
             7, executor_request, child_req_ids=[], exclude_last_generation_logits=False
         )
@@ -2038,6 +2044,7 @@ def test_typed_request_inputs_transport_and_child_policy(route: str) -> None:
             uncached_prefill_tokens=2,
         ),
     )
+    # pyrefly: ignore [missing-attribute]
     envelope.request.py_conversation_params = ConversationParams(conversation_id="stale")
     if route == "pickle":
         envelope = pickle.loads(pickle.dumps(envelope))
@@ -2122,8 +2129,8 @@ def test_broadcaster_transports_complete_envelopes(
             return pickle.loads(wire[tag])
 
     request = trtllm.Request(input_token_ids=[1, 2], max_tokens=2)
-    request.py_logprobs_mode = LogprobMode.PROCESSED
-    request.py_original_end_id = None
+    request.py_logprobs_mode = LogprobMode.PROCESSED  # pyrefly: ignore [missing-attribute]
+    request.py_original_end_id = None  # pyrefly: ignore [missing-attribute]
     items = [RequestQueueItem(42, request)]
     root = RequestBroadcaster(PickleDist(0), MagicMock())
     peer = RequestBroadcaster(PickleDist(1), MagicMock())
@@ -2166,9 +2173,9 @@ def _owner_prompt_fetch_rank(prompts_to_owners: bool) -> list:
                     [7], request_id, None, None, None, None
                 ),
             )
-            request.py_conversation_params = None
+            request.py_conversation_params = None  # pyrefly: ignore [missing-attribute]
             # The last request may only run on rank 1, which is full in the first pass.
-            request.py_scheduling_params = (
+            request.py_scheduling_params = (  # pyrefly: ignore [missing-attribute]
                 SchedulingParams(attention_dp_rank=1, attention_dp_relax=False)
                 if request_id == max(_owner_prompts())
                 else None
@@ -2356,9 +2363,9 @@ def test_prepared_response_keeps_outputs_and_metadata_stable(
     request.py_total_draft_tokens = 2
     request.py_total_accepted_draft_tokens = 1
     request.py_disaggregated_params = SimpleNamespace(ctx_usage={"prompt_tokens": 3})
-    request.py_ctx_computed_tokens = 3
-    request.py_ctx_first_begin = 0
-    request.py_ctx_num_chunks = 2
+    setattr(request, "py_ctx_computed_tokens", 3)
+    setattr(request, "py_ctx_first_begin", 0)
+    setattr(request, "py_ctx_num_chunks", 2)
     request.add_new_tokens([4] * beam_width)
     first_probs = [[{4: Logprob(-0.5)}] for _ in range(beam_width)]
     request.py_result.set_log_probs(first_probs, [-0.5] * beam_width)

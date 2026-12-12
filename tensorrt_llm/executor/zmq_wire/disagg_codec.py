@@ -32,8 +32,6 @@ import math
 from collections.abc import Callable
 from typing import Mapping, Optional, Sequence
 
-from google.protobuf.message import Message as ProtoMessage
-
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
 
@@ -366,7 +364,7 @@ def schedule_style_from_proto(value: int) -> Optional[int]:
 # ============================================================================
 
 
-def encode_prefill_usage(usage: object) -> Optional[ProtoMessage]:
+def encode_prefill_usage(usage: object) -> pb.common_pb2.PrefillUsage | None:
     """Encode a ctx_usage dict / UsageInfo / PrefillUsage into common_pb2.PrefillUsage."""
     if usage is None:
         return None
@@ -389,7 +387,7 @@ def encode_prefill_usage(usage: object) -> Optional[ProtoMessage]:
     )
 
 
-def decode_prefill_usage(msg: ProtoMessage) -> dict[str, object]:
+def decode_prefill_usage(msg: pb.common_pb2.PrefillUsage) -> dict[str, object]:
     """Decode common_pb2.PrefillUsage into the ctx_usage dict the engine and frontend read."""
     prompt_tokens = int(msg.prompt_tokens)
     return {
@@ -438,9 +436,9 @@ def _pick_first_token_id_from_mapping(entry: Mapping[int | str, object]) -> int:
 
 def encode_first_token_logprobs(
     entries: Sequence[object], first_gen_tokens: Sequence[int]
-) -> list[ProtoMessage]:
+) -> list[pb.disagg_pb2.FirstTokenLogprob]:
     """Encode one first-token logprob entry per output: a dict[token_id, Logprob] or a float."""
-    out: list[ProtoMessage] = []
+    out: list[pb.disagg_pb2.FirstTokenLogprob] = []
     for idx, entry in enumerate(entries):
         has_target = idx < len(first_gen_tokens)
         sampled_id: int | None = int(first_gen_tokens[idx]) if has_target else None
@@ -492,7 +490,7 @@ def encode_first_token_logprobs(
 
 
 def decode_first_token_logprobs(
-    entries: Sequence[ProtoMessage],
+    entries: Sequence[pb.disagg_pb2.FirstTokenLogprob],
 ) -> list[float | dict[int, ZmqLogprob]]:
     """Inverse of ``encode_first_token_logprobs``; reconstructs 1..k ranks plus out-of-top-k target."""
     out: list[float | dict[int, ZmqLogprob]] = []
@@ -522,12 +520,12 @@ def decode_first_token_logprobs(
     return out
 
 
-def _sign_unsigned(handoff: ProtoMessage) -> ProtoMessage:
+def _sign_unsigned(handoff: pb.disagg_pb2.KvHandoff) -> pb.disagg_pb2.SignedHandoff:
     """Wrap a KvHandoff in a SignedHandoff of integrity scheme NONE."""
     return wc.sign_handoff(handoff)
 
 
-def _unpack_unsigned(signed: ProtoMessage) -> ProtoMessage:
+def _unpack_unsigned(signed: pb.disagg_pb2.SignedHandoff) -> pb.disagg_pb2.KvHandoff:
     """Parse the KvHandoff of a SignedHandoff of integrity scheme NONE; a signed one is rejected."""
     if signed.mac or signed.key_id:
         raise DisaggNotSupportedError(
@@ -537,7 +535,7 @@ def _unpack_unsigned(signed: ProtoMessage) -> ProtoMessage:
 
 
 def _set_multimodal(
-    handoff: ProtoMessage,
+    handoff: pb.disagg_pb2.KvHandoff,
     positions: Sequence[int] | None,
     lengths: Sequence[int] | None,
     ids: object,
@@ -560,7 +558,7 @@ def _set_multimodal(
 
 def encode_request_disagg(
     dp: object, *, prompt_tail_omitted_tokens: int = 0
-) -> tuple[int, Optional[ProtoMessage]]:
+) -> tuple[int, pb.request_pb2.DisaggParams | None]:
     """Encode DisaggregatedParams into (Request.phase, request_pb2.DisaggParams or None)."""
     if dp is None and not prompt_tail_omitted_tokens:
         return pb.common_pb2.PHASE_AGGREGATED, None
@@ -602,8 +600,8 @@ def encode_request_disagg(
 
 
 def _handoff_from_params(
-    dp: object, msg: ProtoMessage, effective_pairing_id: Optional[int] = None
-) -> ProtoMessage:
+    dp: object, msg: pb.request_pb2.DisaggParams, effective_pairing_id: Optional[int] = None
+) -> pb.disagg_pb2.KvHandoff:
     if effective_pairing_id is None:
         disagg_request_id = getattr(dp, "disagg_request_id", None)
         effective_pairing_id = (
@@ -658,7 +656,9 @@ def queue_age_us_from_params(dp: object) -> Optional[int]:
     return max(0, int(round(float(orig_elapsed_s) * 1_000_000)))
 
 
-def decode_handoff(signed: ProtoMessage, *, prefer_torch: bool = True) -> dict[str, object]:
+def decode_handoff(
+    signed: pb.disagg_pb2.SignedHandoff, *, prefer_torch: bool = True
+) -> dict[str, object]:
     """Decode an unsigned SignedHandoff into a dict of its KvHandoff fields."""
     handoff = _unpack_unsigned(signed)
     multimodal = None
@@ -705,7 +705,7 @@ def decode_handoff(signed: ProtoMessage, *, prefer_torch: bool = True) -> dict[s
 
 
 def decode_request_disagg(
-    req: ProtoMessage, *, prefer_torch: bool = True
+    req: pb.request_pb2.Request, *, prefer_torch: bool = True
 ) -> Optional[dict[str, object]]:
     """Decode Request.phase / Request.disagg into the fields of DisaggregatedParams.
 
@@ -794,7 +794,7 @@ def result_has_handoff(res: object) -> bool:
 
 def encode_result_handoff(
     res: object, handle: int, row_logprobs: Sequence[object] | None = None
-) -> ProtoMessage:
+) -> pb.disagg_pb2.SignedHandoff:
     """Encode the context phase's handoff state of an engine result as an unsigned SignedHandoff.
 
     ``row_logprobs`` is the row's per-token logprobs; its first entry becomes the first-token
@@ -845,7 +845,9 @@ def encode_result_handoff(
     return _sign_unsigned(handoff)
 
 
-def apply_result_handoff(res: object, signed: ProtoMessage, *, prefer_torch: bool = True) -> None:
+def apply_result_handoff(
+    res: object, signed: pb.disagg_pb2.SignedHandoff, *, prefer_torch: bool = True
+) -> None:
     """Set the context-phase fields of a decoded ZmqStepResult from RowExtra.handoff.
 
     A CONTEXT_DONE row has no tokens; its first generated tokens become the output tokens, as on

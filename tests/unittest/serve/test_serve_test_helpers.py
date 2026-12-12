@@ -207,6 +207,7 @@ def test_isolated_serve_env_restores_global_state(tmp_path):
 
 def test_isolated_serve_env_rejects_use_without_with(tmp_path):
     with pytest.raises(AttributeError):
+        # pyrefly: ignore [missing-attribute]
         isolated_serve_env(tmp_path).build_openai_server(AggConfig())
 
 
@@ -246,6 +247,7 @@ def test_checkpoint_factory_has_read_only_native_boundary(tmp_path: Path) -> Non
             "POST /checkpoint/activate _MsgspecRoute",
             "POST /checkpoint/abort_operation _MsgspecRoute",
         ]
+        assert isinstance(server.generator, FakeLLM)
         with pytest.raises(NotImplementedError, match="only supports.*checkpoint profile"):
             server.generator._collective_rpc("checkpoint_step", non_block=True)
 

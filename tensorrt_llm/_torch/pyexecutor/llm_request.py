@@ -884,6 +884,9 @@ def release_undelivered_response(response: Any) -> None:
 
 class LlmResult:
     """LlmResult wraps `bindings.executor.Result` but detour some features to Python implementation"""
+    if TYPE_CHECKING:
+        generation_logits: torch.Tensor | None
+
     py_result_properties = frozenset(
         ('context_logits', 'context_prompt_logprob_rows',
          'context_prompt_last_logprobs', 'generation_logits', 'log_probs',
@@ -998,9 +1001,27 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
     """LlmRequest wraps `bindings.internal.batch_manager.LlmRequest`
     but detour some features to Python implementation"""
 
-    # Read-only property exposed by the native base class.
     if TYPE_CHECKING:
+        py_first_gen_tokens: list[int]
+        py_helix_prompt_tail: list[int]
+        py_kv_reuse_poisoned: bool
+        py_mrope_delta_cache_slot: int | None
+        py_mrope_position_delta: torch.Tensor | None
+        py_verify_len: int | None
 
+        # Exposed by the native base class.
+        def _register_child_request(
+            self, child: tensorrt_llm.bindings.internal.batch_manager.LlmRequest
+        ) -> None:
+            ...
+
+        @property
+        def _native_child_requests(
+            self
+        ) -> list[tensorrt_llm.bindings.internal.batch_manager.LlmRequest]:
+            ...
+
+        # Read-only property exposed by the native base class.
         @property
         def kv_cache_retention_config(
                 self) -> "tllm_executor.KvCacheRetentionConfig | None":

@@ -791,7 +791,6 @@ def _overlap_spec_batch(max_draft_len: int, *num_tokens: int) -> tuple:
     batch = _generation_batch(*num_tokens)
     for request in batch.generation_requests:
         request.py_batch_idx = 0
-        request.py_is_first_draft = False
     tensors = object.__new__(SampleStateTensorsSpec)
     tensors.new_tokens = torch.zeros(1, len(num_tokens), 1, dtype=torch.int32)
     tensors.next_draft_tokens = torch.zeros(len(num_tokens), max_draft_len, dtype=torch.int32)

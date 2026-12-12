@@ -245,6 +245,7 @@ Choose the narrowest relevant setting in `pyproject.toml`:
 | `[tool.pyrefly].project-excludes` | Exclude an intentionally unsupported source subtree from ordinary checking. This is broader than ignoring a single diagnostic. |
 | `[tool.pyrefly].ignore-missing-imports` | Tolerate a missing external module while keeping its types when it is available. This does not suppress arbitrary undefined names. |
 | `[tool.pyrefly-exclusions].symbols` | Apply the wrapper's additional symbol filters for supported diagnostic forms. This is custom wrapper configuration, not a native Pyrefly setting. |
+| `[tool.pyrefly-exclusions].modules` | Filter diagnostics by a module's full import path. Listing `grpc` also covers submodules such as `grpc.aio`. |
 | `[tool.pyrefly-tests].search-path` | Expose existing local helper modules to the test pass without changing product import resolution. |
 
 Product checking uses the project root with fallback search disabled. Tests run
@@ -260,9 +261,13 @@ Existing directories are added to the test search path; ancestor directories use
 per-file fallback instead. Do not add broad test roots to the product search path:
 they can shadow installed dependencies such as `grpc` or `evaluate`.
 
-File-list checks also filter missing imports of declared but uninstalled test
-dependencies. Full-project scans retain those diagnostics. To investigate the
-configured path/module and symbol exclusions, run:
+By default, both file-list and full-project checks suppress `missing-import` for
+modules listed in `[tool.pyrefly].ignore-missing-imports`, such as `numpy`.
+Only the test file-list check also suppresses missing imports for uninstalled
+dependencies declared in `requirements.txt` or `requirements-dev.txt`.
+
+To see diagnostics with the configured path, module, and symbol filters disabled,
+run the following command.
 
 ```bash
 bash scripts/run_pyrefly.sh --no-path-module-filter --no-diff-filter tests/unittest/others/test_mapping.py

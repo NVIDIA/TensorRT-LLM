@@ -265,9 +265,9 @@ def test_build_kv_write_meta_pairs_holes_by_ordinal():
 def test_final_swa_slice_keeps_the_receivers_complete_active_window():
     """The final SWA transfer is not projected down to the final context chunk."""
     sender = _make_projection_sender()
-    sender._registrar.self_extractor.page_table.layer_groups[0].sliding_window_size = (
-        6 * _PROJECTION_TPB
-    )
+    group = sender._registrar.self_extractor.page_table.layer_groups[0]
+    assert isinstance(group, SimpleNamespace)
+    group.sliding_window_size = 6 * _PROJECTION_TPB
     task = KVSendTask(
         Chunk(
             block_ids_per_layer_groups=[

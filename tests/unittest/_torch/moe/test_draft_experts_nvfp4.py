@@ -131,7 +131,9 @@ def test_nvfp4_trtllm_gen_moe_vs_bf16(tokens, via_backend, monkeypatch):
         moe.forward(x, logits)
     torch.cuda.synchronize()
     with torch.inference_mode():
-        out = moe.forward(x, logits).float()
+        result = moe.forward(x, logits)
+        assert isinstance(result, torch.Tensor)
+        out = result.float()
     torch.cuda.synchronize()
     ref = _bf16_moe_reference(x, logits, w1, w3, w2, K)
     rel = (out - ref).norm() / ref.norm()

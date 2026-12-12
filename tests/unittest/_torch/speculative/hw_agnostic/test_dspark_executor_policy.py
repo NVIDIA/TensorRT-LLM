@@ -25,6 +25,8 @@ pytestmark = pytest.mark.cpu_only
 
 
 class _Batch:
+    can_run_cuda_graph: bool
+
     def __init__(self, generation_requests):
         self.generation_requests = generation_requests
         self.context_requests = []

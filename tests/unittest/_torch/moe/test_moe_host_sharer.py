@@ -111,9 +111,6 @@ class TestHostMoeTensorSharer(unittest.TestCase):
         end_expert_id = start_expert_id + experts_per_rank
         my_expert_ids = list(range(start_expert_id, end_expert_id))
 
-        # Initialize empty list to store host tensor shapes
-        sharer.host_tensor_shapes = []
-
         # Dictionary to store all retrieved tensors
         all_tensors = {}
 

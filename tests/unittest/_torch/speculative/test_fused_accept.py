@@ -276,14 +276,13 @@ def test_kept_rows_match_the_step0_gather(num_contexts, num_gens, k):
 
 def test_accept_kernels_compile_once_across_batch_splits():
     """One compiled accept / step-0 kernel per position layout serves every batch split."""
-    import triton
 
     from tensorrt_llm._torch.speculative import fused_accept
 
     kernels = (fused_accept._strict_accept_kernel, fused_accept._step0_epilogue_kernel)
     if getattr(kernels[0], "device_caches", None) is None:
         pytest.skip("this Triton has no JITFunction.device_caches")
-    device = triton.runtime.driver.active.get_current_device()
+    device = torch.cuda.current_device()
     k = 3
 
     def i32(*shape):

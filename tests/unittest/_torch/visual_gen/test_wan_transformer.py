@@ -28,7 +28,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
-from diffusers import WanTransformer3DModel as HFWanTransformer3DModel
+from diffusers.models.transformers.transformer_wan import (
+    WanTransformer3DModel as HFWanTransformer3DModel,
+)
 from utils.llm_data import get_checkpoint
 
 from tensorrt_llm._torch.modules.linear import Linear

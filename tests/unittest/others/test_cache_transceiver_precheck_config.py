@@ -980,7 +980,11 @@ class TestMultiPeerOrchestration:
 
         args = types.SimpleNamespace(server_idx=server_idx, work_dir=work_dir)
         side = pcfg.side_plan(plan, role)
-        runner = rp.PrecheckRunner(args, plan, side, self._FakeComm())
+
+        class RecordingRunner(rp.PrecheckRunner):
+            _calls: dict[str, int]
+
+        runner = RecordingRunner(args, plan, side, self._FakeComm())
 
         calls = {"waves": 0}
 

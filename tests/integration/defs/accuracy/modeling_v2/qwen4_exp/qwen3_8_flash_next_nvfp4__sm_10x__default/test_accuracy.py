@@ -42,6 +42,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__
 )
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import BreakableCUDAGraphRunner
 from tensorrt_llm._utils import get_sm_version, is_flashinfer_gdn_decode_supported_arch
+from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.executor.utils import RequestError, get_spawn_proxy_process_env
 from tensorrt_llm.inputs import VideoData
 from tensorrt_llm.inputs.utils import (
@@ -126,7 +127,10 @@ def _target_core(llm: LLM):
     Reachable only with the executor in this process (``TLLM_WORKER_USE_SINGLE_PROCESS=1``),
     where the iteration stats that ``compute_acceptance_length`` reads are not collected.
     """
-    return llm._executor.engine.model_engine.model.model
+    worker = llm._executor
+    assert isinstance(worker, BaseWorker)
+    assert worker.engine is not None
+    return worker.engine.model_engine.model.model
 
 
 def _count_prefill_graph_replays(monkeypatch: pytest.MonkeyPatch) -> dict[int, int]:
@@ -675,6 +679,7 @@ class TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
 
         monkeypatch.setattr(target_modeling, "qsa_mtp_reuse_topk", counting_reuse)
         replays = _count_prefill_graph_replays(monkeypatch)
+        kv_cache_config: KvCacheConfig = engine["kv_cache_config"]
         engine = dict(
             engine,
             sparse_attention_config=QSASparseAttentionConfig(
@@ -693,7 +698,7 @@ class TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
         ):
             core = _target_core(llm)
             assert core.mtp_index_share == index_share
-            if engine["kv_cache_config"].dtype == "nvfp4":
+            if kv_cache_config.dtype == "nvfp4":
                 assert core.quant_mode == target_modeling.QM_NVFP4_KV_CACHE, (
                     "the engine did not keep the NVFP4 KV pool the case asks for"
                 )

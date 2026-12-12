@@ -39,6 +39,7 @@ def sample_video_path(tmp_path_factory: pytest.TempPathFactory) -> str:
     """Encode a tiny mp4 with distinguishable per-frame pixel values."""
     width, height, num_frames = 64, 64, 20
     path = tmp_path_factory.mktemp("video_decode") / "sample video.mp4"
+    # pyrefly: ignore [missing-attribute]
     writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 30, (width, height))
     for i in range(num_frames):
         writer.write(np.full((height, width, 3), (i * 10) % 256, dtype=np.uint8))
@@ -211,6 +212,7 @@ def test_truncated_numpy_video_owns_only_the_counted_frames(sample_video_path: s
         )
 
     assert 0 < len(video.frames) < 10
+    assert isinstance(video.frames, np.ndarray)
     assert video.frames.base is None
     assert committed == [video.frames.nbytes]
 

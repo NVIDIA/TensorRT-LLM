@@ -478,11 +478,14 @@ def test_common_manager_consumes_model_state_contract(state, monkeypatch):
     assert payload.conv is manager.all_conv_states[0]
     assert payload.temporal is manager.all_ssm_states[0]
     if isinstance(state, KDAReplayState):
+        assert isinstance(payload, KDAReplayLayerCache)
         assert payload.kda_k_cache is not None
         assert payload.kda_g_cache is not None
     elif isinstance(state, (ReplayHistory, GDNReplayState)):
+        assert isinstance(payload, (GDNLayerCache, Mamba2LayerCache))
         assert payload.old_x is not None
     else:
+        assert isinstance(payload, GDNLayerCache)
         assert payload.intermediate_ssm is not None
     assert not hasattr(manager, "get_replay_state_update_metadata")
     _shutdown_manager(manager, monkeypatch)
@@ -1364,6 +1367,7 @@ def test_gdn_bind_accepts_affine_and_indirect_views(affine):
     state.bind(_layout(layers=(0, 1, 2)), manager.all_ssm_states, manager.all_conv_states)
     assert (state._state_strides is not None) == affine
     assert (state._state_descriptors is not None) != affine
+    assert isinstance(state.old_x, torch.Tensor)
     assert state.old_x.shape == (3, 5, 2, 16, 2, 4)
     owners = []
     for cls in (Qwen35HybridCacheManager, Qwen4ExpHybridCacheManager):
@@ -1600,7 +1604,7 @@ def test_external_cache_reservation_handles_native_minimum_and_rounding(
     from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as module
 
     manager = object.__new__(KVCacheManagerV2)
-    manager._get_external_cache_bytes = lambda cache: cache.quota
+    manager._get_external_cache_bytes = lambda cache: cache.get_quota(module.GPU_LEVEL)
 
     class Pool:
         quota = gpu_quota
@@ -1763,6 +1767,7 @@ def test_layer_payload_preserves_storage_and_strides(kind, layer):
         assert expected_type.__module__ == type(state).__module__
     pairs = [(payload.conv, conv[layer]), (payload.temporal, ssm[layer])]
     if kind == "kda":
+        assert isinstance(payload, KDAReplayLayerCache)
         assert payload.has_kda_replay_caches
         assert not hasattr(payload, "intermediate_ssm")
         assert not hasattr(payload, "intermediate_conv_window")
@@ -1777,11 +1782,15 @@ def test_layer_payload_preserves_storage_and_strides(kind, layer):
             "kda_beta_cache",
         ):
             pairs.append((getattr(payload, name), getattr(state, name)[layer]))
+        assert isinstance(state, KDAReplayState)
         assert payload.prev_num_accepted_tokens is state.prev_num_accepted_tokens
     else:
+        assert isinstance(payload, (GDNLayerCache, Mamba2LayerCache, KDAIntermediateLayerCache))
         pairs.append((payload.intermediate_conv_window, state.intermediate_conv[layer]))
         if kind in ("replay", "gdn"):
+            assert isinstance(payload, (GDNLayerCache, Mamba2LayerCache))
             assert payload.intermediate_ssm is None
+            assert isinstance(state, (ReplayHistory, GDNReplayState))
             assert payload.cache_buf_idx is state.cache_buf_idx
             assert payload.prev_num_accepted_tokens is state.prev_num_accepted_tokens
             history = ("old_x", "old_B", "old_dt")
@@ -1794,12 +1803,15 @@ def test_layer_payload_preserves_storage_and_strides(kind, layer):
                 pairs.append((getattr(payload, name), getattr(state, name)[layer]))
         else:
             pairs.append((payload.intermediate_ssm, state.intermediate_ssm[layer]))
-        if kind == "intermediate":
-            assert payload.mamba_ssm_rand_seed is None
-        elif kind == "kda_intermediate":
+        if kind == "kda_intermediate":
             assert not hasattr(payload, "mamba_ssm_rand_seed")
         else:
-            assert payload.mamba_ssm_rand_seed is state.rand_seed
+            assert isinstance(payload, (GDNLayerCache, Mamba2LayerCache))
+            if kind == "intermediate":
+                assert payload.mamba_ssm_rand_seed is None
+            else:
+                assert isinstance(state, (Mamba2State, ReplayHistory, GDNReplayState))
+                assert payload.mamba_ssm_rand_seed is state.rand_seed
     for view, source in pairs:
         assert view.data_ptr() == source.data_ptr()
         assert view.shape == source.shape
@@ -1887,6 +1899,7 @@ def test_mamba_seed_reset_matches_between_intermediate_and_replay(replay_cls):
         assert torch.all(buffer[:, [0, 2, 4]] == 4)
     for state in (intermediate, replay):
         cache = state.make_layer_cache(0, views.all_conv_states[0], views.all_ssm_states[0])
+        assert isinstance(cache, (Mamba2LayerCache, GDNLayerCache))
         assert cache.mamba_ssm_rand_seed is state.rand_seed
         state.shutdown()
         assert state.rand_seed is None

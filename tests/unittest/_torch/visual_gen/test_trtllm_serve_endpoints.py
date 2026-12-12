@@ -452,6 +452,8 @@ class _ThreadSettlingTestClient(TestClient):
     deadline is a guard, not an expected wait.
     """
 
+    mock_gen: MockVisualGen
+
     def request(self, *args, **kwargs):
         response = super().request(*args, **kwargs)
         deadline = time.monotonic() + 10.0
@@ -464,7 +466,7 @@ class _ThreadSettlingTestClient(TestClient):
 def _create_server(
     generator: MockVisualGen,
     model_name: str = "test-model",
-) -> TestClient:
+) -> _ThreadSettlingTestClient:
     """Instantiate an OpenAIServer for VISUAL_GEN with a mocked generator.
 
     The server detects VisualGen generators via ``_is_visual_gen_instance``

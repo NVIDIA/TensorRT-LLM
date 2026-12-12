@@ -20,6 +20,7 @@ from typing import Iterator, List
 
 import pytest
 import torch
+from torch.backends.mkldnn import MkldnnModule
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from transformers import AutoTokenizer
 from utils.llm_data import llm_models_root
@@ -34,7 +35,9 @@ def _hf_reference_precision() -> Iterator[None]:
     """Use FP32 attention intermediates and IEEE FP32 matrix multiplication."""
     matmul_precision = torch.get_float32_matmul_precision()
     cuda_precision = torch.backends.cuda.matmul.fp32_precision
-    mkldnn_precision = torch.backends.mkldnn.matmul.fp32_precision
+    mkldnn = torch.backends.mkldnn
+    assert isinstance(mkldnn, MkldnnModule)
+    mkldnn_precision = mkldnn.matmul.fp32_precision
     math_reduction = torch.backends.cuda.fp16_bf16_reduction_math_sdp_allowed()
     try:
         torch.set_float32_matmul_precision("highest")
@@ -45,7 +48,7 @@ def _hf_reference_precision() -> Iterator[None]:
         torch.backends.cuda.allow_fp16_bf16_reduction_math_sdp(math_reduction)
         torch.set_float32_matmul_precision(matmul_precision)
         torch.backends.cuda.matmul.fp32_precision = cuda_precision
-        torch.backends.mkldnn.matmul.fp32_precision = mkldnn_precision
+        mkldnn.matmul.fp32_precision = mkldnn_precision
 
 
 async def generate_batch_async(

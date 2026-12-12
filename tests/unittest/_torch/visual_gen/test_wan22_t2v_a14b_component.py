@@ -20,7 +20,9 @@ import gc
 import diffusers
 import pytest
 import torch
-from diffusers import WanTransformer3DModel as HFWanTransformer3DModel
+from diffusers.models.transformers.transformer_wan import (
+    WanTransformer3DModel as HFWanTransformer3DModel,
+)
 from diffusers.utils.torch_utils import randn_tensor
 from safetensors import safe_open
 from torch import nn
@@ -229,6 +231,7 @@ def _hf_block_fp32(checkpoint: str, expert: str, weights: dict):
     """The HF diffusers block with the same weights, computed in FP32."""
     config = HFWanTransformer3DModel.load_config(checkpoint, subfolder=expert)
     model = HFWanTransformer3DModel.from_config({**config, "num_layers": 1})
+    assert isinstance(model, HFWanTransformer3DModel)
     model.load_state_dict(weights, strict=True)
     return model.float().to(DEVICE).eval()
 

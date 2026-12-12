@@ -274,6 +274,8 @@ def check_request(md: TrtllmAttentionMetadata, num_tokens: int, kv_len: int):
     The caller compares them with the CUDA table. Reads host-side manager state only.
     """
     mgr = md.kv_cache_manager
+    if not isinstance(mgr, KVCacheManagerV2):
+        raise ValueError(f"the KV cache must be a KVCacheManagerV2, got {type(mgr).__name__}")
     request_ids = list(md.request_ids or ())
     if len(request_ids) != 1:
         raise ValueError(f"one request per call is supported; metadata names {request_ids}")

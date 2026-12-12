@@ -31,6 +31,7 @@ from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
+from openai.types.responses import ResponseReasoningItem
 from openai.types.responses.tool import FunctionTool
 from starlette.requests import ClientDisconnect
 
@@ -284,7 +285,10 @@ def test_snapshot_lists_reasoning_then_message_then_calls(text, kinds):
     )
     assert [item.type for item in items] == kinds
     if "reasoning" in kinds:
-        assert items[0].content[0].text == _THINK
+        reasoning = items[0]
+        assert isinstance(reasoning, ResponseReasoningItem)
+        assert reasoning.content is not None
+        assert reasoning.content[0].text == _THINK
 
 
 # ---------------------------------------------------------------------------

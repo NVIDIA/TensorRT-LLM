@@ -60,6 +60,7 @@ async def test_async_release_defaults_to_all_usable_tags():
         )
     ]
     assert result is None
+    assert isinstance(llm._executor, SimpleNamespace)
     llm._executor.sleep_async.assert_awaited_once_with(expected)
     llm.collective_rpc.assert_not_awaited()
 
@@ -68,6 +69,7 @@ async def test_async_release_defaults_to_all_usable_tags():
 async def test_async_release_uses_explicit_sleep_with_normalized_tags():
     llm = _make_async_llm()
     await llm.release(["model", ExecutorMemoryType.KV_CACHE, "model"])
+    assert isinstance(llm._executor, SimpleNamespace)
     llm._executor.sleep_async.assert_awaited_once_with(["model", "kv_cache"])
     llm.collective_rpc.assert_not_awaited()
 
@@ -215,6 +217,7 @@ def test_ray_release_uses_explicit_sleep_with_normalized_tags():
     llm = _make_llm()
     llm._orchestrator_type = "ray"
     assert llm.release(["model", ExecutorMemoryType.KV_CACHE, "model"]) is None
+    assert isinstance(llm._executor, SimpleNamespace)
     llm._executor.sleep.assert_called_once_with(["model", "kv_cache"])
     llm._collective_rpc.assert_not_called()
 
@@ -225,6 +228,7 @@ def test_ray_release_rejects_encode_only():
     llm._encode_only = True
     with pytest.raises(RuntimeError, match="encode_only=True"):
         llm.release(["kv_cache"])
+    assert isinstance(llm._executor, SimpleNamespace)
     llm._executor.sleep.assert_not_called()
     llm._collective_rpc.assert_not_called()
 

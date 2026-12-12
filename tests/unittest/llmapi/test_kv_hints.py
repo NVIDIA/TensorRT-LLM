@@ -79,7 +79,12 @@ def test_optional_metadata_survives_admission_without_a_version_change() -> None
     hints = KvHintsEnvelope.model_validate(wire)
     request = _request(hints)
     assert request.kv_hints.envelope().model_dump() == wire
-    hints.__pydantic_extra__["producer_metadata"]["trace"].append("mutated")
+    assert hints.__pydantic_extra__ is not None
+    metadata = hints.__pydantic_extra__["producer_metadata"]
+    assert isinstance(metadata, dict)
+    trace = metadata["trace"]
+    assert isinstance(trace, list)
+    trace.append("mutated")
     assert request.kv_hints.envelope().model_dump() == wire
 
 
@@ -494,12 +499,12 @@ def test_child_requests_inherit_hint_snapshot() -> None:
         max_tokens=4,
         sampling_config=bindings.SamplingConfig(num_return_sequences=2),
     )
-    request.py_kv_hints = snapshot_kv_hints(_hints())
+    request.py_kv_hints = snapshot_kv_hints(_hints())  # pyrefly: ignore [missing-attribute]
     llm_request = executor_request_to_llm_request(
         42, request, child_req_ids=[43], exclude_last_generation_logits=False
     )
     assert llm_request.child_requests[0].py_kv_hints is llm_request.py_kv_hints
-    assert llm_request.py_kv_hints == request.py_kv_hints
+    assert llm_request.py_kv_hints == request.py_kv_hints  # pyrefly: ignore [missing-attribute]
 
 
 @pytest.mark.parametrize("broadcast_kind", ["single_round", "tensor_parallel", "pipeline_parallel"])
@@ -511,8 +516,8 @@ def test_request_broadcast_transports_hints(broadcast_kind: str) -> None:
 
     hints = snapshot_kv_hints(_hints())
     request = bindings.Request(input_token_ids=[1, 2, 3], max_tokens=4)
-    request.py_kv_hints = hints
-    request.py_lora_ckpt_source = "hf"
+    request.py_kv_hints = hints  # pyrefly: ignore [missing-attribute]
+    request.py_lora_ckpt_source = "hf"  # pyrefly: ignore [missing-attribute]
     items = [
         RequestQueueItem(1, request),
         RequestQueueItem(2, bindings.Request(input_token_ids=[4, 5], max_tokens=4)),

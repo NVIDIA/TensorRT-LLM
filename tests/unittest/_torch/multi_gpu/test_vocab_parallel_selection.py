@@ -311,6 +311,7 @@ def _markov_sampled_check(rank, tp, mnnvl):
 
     # The worker gathers the TP-sharded draft logits before the chain.
     gathered = allgather(_shard(full, rank).view(-1, SHARD), mapping, dim=-1)
+    assert isinstance(gathered, torch.Tensor)
     tokens, probs = chain(gathered.view(num_reqs, block, vocab))
     ref_tokens, ref_probs = chain(full)
     assert torch.equal(tokens, ref_tokens)
@@ -853,8 +854,8 @@ def _after_large_allreduce_check(rank: int, tp: int, order: str) -> None:
 @pytest.mark.parametrize("order", ["bf16_then_fp32", "fp32_then_bf16"])
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
 def test_vocab_parallel_exchange_after_large_allreduce(
-    order: str, mpi_pool_executor: MPIPoolExecutor
+    order: str, mpi_pool_executor: MPIPoolExecutor, mpi_pool_size: int
 ) -> None:
-    tp = mpi_pool_executor.num_workers
+    tp = mpi_pool_size
     results = mpi_pool_executor.map(_run, *zip(*[(_after_large_allreduce_check, tp, order)] * tp))
     assert all(results)

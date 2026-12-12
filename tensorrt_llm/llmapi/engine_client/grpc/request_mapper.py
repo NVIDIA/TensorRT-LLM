@@ -40,7 +40,7 @@ _LOGPROBS_MODE_TO_PROTO: dict[str, int] = {
 class MappedRequest:
     """Mapped trtllm.engine.v1.Request together with frontend-side stop metadata."""
 
-    request: ProtoMessage  # request_pb2.Request
+    request: pb.request_pb2.Request
     # Index-aligned metadata for Frame.stop_index -> stop_reason resolution:
     # each entry is (stop_reason_value: int | str, token_ids: tuple[int, ...])
     stop_sequence_entries: list[tuple[int | str, tuple[int, ...]]] = dataclasses.field(

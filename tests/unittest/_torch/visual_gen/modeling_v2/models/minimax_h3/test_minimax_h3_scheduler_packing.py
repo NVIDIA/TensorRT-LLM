@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from diffusers import MiniMaxH3Scheduler
+from diffusers.schedulers.scheduling_minimax_h3 import MiniMaxH3Scheduler, MiniMaxH3SchedulerOutput
 
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pipeline import (
     MiniMaxH3Pipeline,
@@ -73,7 +73,9 @@ def test_scheduler_uses_data_ward_plus_sign_and_fp32_euler() -> None:
     sample = torch.tensor([2.0], dtype=torch.bfloat16)
     velocity = torch.tensor([0.5], dtype=torch.bfloat16)
 
-    first = scheduler.step(velocity, scheduler.timesteps[0], sample).prev_sample
+    first_result = scheduler.step(velocity, scheduler.timesteps[0], sample)
+    assert isinstance(first_result, MiniMaxH3SchedulerOutput)
+    first = first_result.prev_sample
     second = scheduler.step(velocity, scheduler.timesteps[1], first, return_dict=False)[0]
 
     assert first.dtype == torch.bfloat16
@@ -85,8 +87,9 @@ def test_scheduler_uses_data_ward_plus_sign_and_fp32_euler() -> None:
         torch.tensor([0.2], dtype=torch.float16),
         scheduler.timesteps[0],
         torch.tensor([0.1], dtype=torch.float16),
-    ).prev_sample
-    assert fp16_result.item() == 0.197998046875
+    )
+    assert isinstance(fp16_result, MiniMaxH3SchedulerOutput)
+    assert fp16_result.prev_sample.item() == 0.197998046875
 
 
 def test_scheduler_scale_noise_uses_clean_at_t_one() -> None:
@@ -114,6 +117,7 @@ def test_scheduler_loads_local_diffusers_config(tmp_path: Path) -> None:
         subfolder="audio_scheduler",
     )
 
+    assert isinstance(scheduler, MiniMaxH3Scheduler)
     assert scheduler.shift == 3.0
 
 

@@ -18,7 +18,7 @@
 from types import SimpleNamespace
 
 import torch
-from diffusers import MiniMaxH3Scheduler
+from diffusers.schedulers.scheduling_minimax_h3 import MiniMaxH3Scheduler
 from PIL import Image
 
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.fasth3.pipeline import (

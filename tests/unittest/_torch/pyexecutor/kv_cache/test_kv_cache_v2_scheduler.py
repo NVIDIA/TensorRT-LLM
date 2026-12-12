@@ -59,7 +59,6 @@ def _manager_for_release(request_id: int, is_draft: bool = False) -> tuple[KVCac
     manager.impl = Mock()
     manager.index_mapper = Mock()
     manager.num_pools = 1
-    manager.sparse_metadata_batch = None
     manager.is_draft = is_draft
     manager.kv_connector_manager = None
     manager.is_estimating_kv_cache = False
@@ -130,6 +129,7 @@ def test_deferred_close_that_raises_still_forgets_its_request() -> None:
     manager.enable_deferred_close(True)
     manager.free_resources(_finished_request(7))
     later = Mock()
+    assert isinstance(manager._deferred_closes, deque)
     manager._deferred_closes.append((8, later))
     cache.close.side_effect = RuntimeError("close failed")
 

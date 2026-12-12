@@ -719,7 +719,7 @@ class TestStep3p7VLRegistration(unittest.TestCase):
 
         # ``register_input_processor`` stamps the model_type onto the processor
         # class; the placeholder is the OOV-rewritten ``<im_patch>`` token.
-        self.assertEqual(Step3p7VLInputProcessor._registered_model_type, "step3p7")
+        self.assertEqual(vars(Step3p7VLInputProcessor)["_registered_model_type"], "step3p7")
 
 
 class TestStep3p7VLCheckpoint(unittest.TestCase):

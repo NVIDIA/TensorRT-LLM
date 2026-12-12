@@ -69,8 +69,10 @@ from tensorrt_llm.serve.router import (
     KV_CACHE_HASH_ALGO_V1,
     KV_CACHE_HASH_ALGO_V2,
     ROUTING_CONTENT_REQUIRED,
+    ConversationRouter,
     CoordinatorDelegatingRouter,
     KvCacheAwareRouter,
+    KvCacheAwareServerState,
     LoadBalancingRouter,
 )
 from tensorrt_llm.serve.router_utils import BlockHashMixin as SharedBlockHashMixin
@@ -239,8 +241,10 @@ def test_coordinator_rejects_non_loopback_http_cluster_storage():
 def test_kv_router_rejects_mixed_prepared_hash_algorithms():
     router = KvCacheAwareRouter(server_role=ServerRole.CONTEXT, servers=["server-a", "server-b"])
     router._prepared_ready_servers.update(router.servers)
-    router._server_state["server-a"].set_hash_algo(KV_CACHE_HASH_ALGO_V1)
-    router._server_state["server-b"].set_hash_algo(KV_CACHE_HASH_ALGO_V2)
+    for server, algo in (("server-a", KV_CACHE_HASH_ALGO_V1), ("server-b", KV_CACHE_HASH_ALGO_V2)):
+        state = router._server_state[server]
+        assert isinstance(state, KvCacheAwareServerState)
+        state.set_hash_algo(algo)
 
     with pytest.raises(RuntimeError, match="one hash algorithm per role"):
         router.routing_key_config()
@@ -258,8 +262,12 @@ async def test_coordinator_exposes_role_hash_algorithm():
     assert isinstance(gen_router, KvCacheAwareRouter)
     ctx_router._prepared_ready_servers.add(ctx_server)
     gen_router._prepared_ready_servers.add(gen_server)
-    ctx_router._server_state[ctx_server].set_hash_algo(KV_CACHE_HASH_ALGO_V2)
-    gen_router._server_state[gen_server].set_hash_algo(KV_CACHE_HASH_ALGO_V1)
+    ctx_state = ctx_router._server_state[ctx_server]
+    gen_state = gen_router._server_state[gen_server]
+    assert isinstance(ctx_state, KvCacheAwareServerState)
+    assert isinstance(gen_state, KvCacheAwareServerState)
+    ctx_state.set_hash_algo(KV_CACHE_HASH_ALGO_V2)
+    gen_state.set_hash_algo(KV_CACHE_HASH_ALGO_V1)
 
     info = await coordinator.cluster_info()
 
@@ -299,7 +307,9 @@ async def test_coordinator_publishes_worker_render_fingerprints_to_the_frontend(
     assert info["render_fingerprints"]["generation"] == {}
 
     client = CoordinatorClient("http://coordinator", config)
+    assert isinstance(client.ctx_router, CoordinatorDelegatingRouter)
     local = client.ctx_router._local
+    assert isinstance(local, KvCacheAwareRouter)
     client._sync_render_fingerprints(info)
     assert local._published_render_fingerprints == info["render_fingerprints"]["context"]
     await client.stop()
@@ -321,6 +331,7 @@ async def test_coordinator_expires_stale_reservation():
     )
 
     await coordinator.select("generation", "conversation", 123, None)
+    assert isinstance(coordinator.gen_router, ConversationRouter)
     assert coordinator.gen_router._server_content_load["gen:8000"] == 1
 
     await asyncio.sleep(0.02)
@@ -955,6 +966,7 @@ async def test_coordinator_select_without_placement_reserves_nothing():
     )
     coordinator = DisaggCoordinatorService(config, _client_factory)
     router = coordinator.ctx_router
+    assert isinstance(router, ConversationRouter)
 
     server, info, req_id = await coordinator.select("context", "t::sa:a", 7, None)
     assert server is None and req_id == 7
@@ -993,6 +1005,7 @@ def test_conversation_coordinator_places_new_conversation_by_content():
                 router = remote.ctx_router
                 assert isinstance(router, CoordinatorDelegatingRouter)
                 hashed = []
+                assert isinstance(router._local, ConversationRouter)
                 original = router._local.content_routing_key
 
                 def counting(request):

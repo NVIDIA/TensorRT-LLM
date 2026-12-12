@@ -26,7 +26,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from diffusers import MiniMaxH3Scheduler
+from diffusers.schedulers.scheduling_minimax_h3 import MiniMaxH3Scheduler
 from PIL import Image
 
 from tensorrt_llm._torch.device_mesh import DeviceMeshTopologyImpl
@@ -1641,6 +1641,8 @@ def test_ref2va_cross_modality_order(
 def test_ref2va_image_bytes() -> None:
     from io import BytesIO
 
+    from diffusers.modular_pipelines.minimax_h3.references import MiniMaxH3ImageReference
+
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.ref2va import (
         load_references,
     )
@@ -1652,8 +1654,12 @@ def test_ref2va_image_bytes() -> None:
         extra_params={},
     )
     refs = load_references(params)
-    assert refs[0].image.size == (32, 64)
-    assert refs[0].image.getpixel((0, 0)) == (255, 0, 0)
+    ref = refs[0]
+    assert isinstance(ref, MiniMaxH3ImageReference)
+    image = ref.image
+    assert isinstance(image, Image.Image)
+    assert image.size == (32, 64)
+    assert image.getpixel((0, 0)) == (255, 0, 0)
 
 
 def test_ref2va_groups_vae_stages_preserving_reference_order(

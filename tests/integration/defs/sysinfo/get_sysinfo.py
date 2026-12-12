@@ -223,6 +223,7 @@ def construct_gpu_properties(mako_opts, device_index=0):
         try:
             gpu_memory = pynvml.nvmlDeviceGetMemoryInfo(handle).total / (1024**
                                                                          2)
+        # pyrefly: ignore [missing-attribute]
         except pynvml.NVMLError_NotSupported as e:
             logger.warning("Unable to get GPU memory info: {}".format(e))
             # Fallback to 8 GiB, expressed in MiB to match the nvml path above.

@@ -96,6 +96,7 @@ class TestEtcdDictionary(unittest.TestCase):
         value, _ = self.etcd_dict.get(test_key)
 
         # Assert
+        assert value is not None
         self.assertEqual(value.decode('utf-8'), test_value)
 
         self._cleanup_test_keys()
@@ -163,6 +164,7 @@ class TestEtcdDictionary(unittest.TestCase):
         value, _ = self.etcd_dict.get(test_key)
 
         # Assert
+        assert value is not None
         self.assertEqual(value.decode('utf-8'), updated_value)
 
         self._cleanup_test_keys()

@@ -393,6 +393,7 @@ def test_deco_default_recipe_reaches_the_kernels(require_deco_kernels, kernel_in
         {"backend": "CUTEDSL", "quant_attention_config": {"algorithm": "deco_attention"}}
     )
     recipe = config.quant_attention_config
+    assert isinstance(recipe, DeCoQuantAttentionConfig)
     attn = create_attention(
         backend="CUTEDSL", layer_idx=0, num_heads=2, head_dim=HEAD_DIM, attention_config=config
     )

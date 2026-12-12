@@ -10,7 +10,7 @@ from unittest.mock import create_autospec, patch
 
 import pytest
 from test_common.serve.app_factory import AggConfig, isolated_serve_env
-from test_common.serve.fakes import ScriptedOutput, ScriptedStep
+from test_common.serve.fakes import FakeLLM, ScriptedOutput, ScriptedStep
 
 from tensorrt_llm.executor.checkpoint import CheckpointBackend, CheckpointProfile
 from tensorrt_llm.serve.checkpoint import CheckpointIngress
@@ -38,7 +38,9 @@ def test_stream_retirement_precedes_checkpoint_drain(tmp_path, disconnect):
         patch("tensorrt_llm.serve.checkpoint.ExecutorCheckpointBackend", return_value=boundary),
     ):
         server = env.build_openai_server(AggConfig(checkpoint=True))
-        server.generator.script(
+        generator = server.generator
+        assert isinstance(generator, FakeLLM)
+        generator.script(
             ScriptedOutput(
                 steps=(ScriptedStep(text="hello", token_ids=(6,)),), hold_after_steps=True
             )
@@ -86,7 +88,7 @@ def test_stream_retirement_precedes_checkpoint_drain(tmp_path, disconnect):
             task = asyncio.create_task(server.app(scope, receive, send))
             try:
                 await asyncio.wait_for(started.wait(), 3)
-                assert server.generator.generate_calls
+                assert generator.generate_calls
                 assert ingress.active == 1
                 server.checkpoint_lifecycle._cancelled.set()
                 with pytest.raises(TimeoutError, match="not drained"):
@@ -94,7 +96,7 @@ def test_stream_retirement_precedes_checkpoint_drain(tmp_path, disconnect):
                 if disconnect:
                     disconnected.set()
                 else:
-                    server.generator.generate_calls[0].result.release()
+                    generator.generate_calls[0].result.release()
                 await asyncio.wait_for(task, 3)
                 assert ingress.active == 0
                 ingress.wait_drained(0)

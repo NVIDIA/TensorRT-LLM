@@ -30,6 +30,8 @@ logger = logging.getLogger(__name__)
 
 
 class FakeTraceService(TraceServiceServicer):
+    address: str
+
     def __init__(self):
         self.request = None
         self.evt = threading.Event()

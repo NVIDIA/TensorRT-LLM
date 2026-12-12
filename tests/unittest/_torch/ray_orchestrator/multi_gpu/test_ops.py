@@ -28,7 +28,7 @@ except ModuleNotFoundError:
 
 from tensorrt_llm._torch.distributed.communicator import TorchDist
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
-from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.mapping import DeviceMeshTopology, Mapping
 
 _PG_OP_SHAPES: tuple[tuple[int, int], ...] = ((16, 128), (64, 1024))
 _CP_TENSOR_SHAPES: tuple[tuple[int, int], ...] = ((16, 128), (32, 512))
@@ -206,7 +206,7 @@ class PgOpTest(_DistributedRayWorkerBase):
         from tensorrt_llm._torch.distributed import (AllReduce, allgather,
                                                      reducescatter)
 
-        assert self.mapping is not None
+        assert isinstance(self.mapping, DeviceMeshTopology)
         assert self.mapping.tp_group_name
         mapping = self.mapping
         if op_name == "allreduce":
@@ -294,7 +294,7 @@ class CpBroadcastTest(_DistributedRayWorkerBase):
     def run_compiled_cp_allgather(self) -> bool:
         from tensorrt_llm._torch.distributed import cp_allgather
 
-        assert self.mapping is not None
+        assert isinstance(self.mapping, DeviceMeshTopology)
         assert self.mapping.cp_group_name
         mapping = self.mapping
 

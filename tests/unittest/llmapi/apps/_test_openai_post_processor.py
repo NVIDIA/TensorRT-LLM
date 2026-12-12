@@ -126,10 +126,10 @@ def test_completions_detokenize_false_does_not_bypass_hook(
         assert choice.finish_reason == "stop"
         # The withheld content must not leak through the token-id channel that
         # detokenize=false returns.
-        assert not choice.token_ids
+        assert not choice.model_dump()["token_ids"]
     elif hook == "suppress":
         # detokenize=false returns token_ids; suppress must withhold them too.
-        assert not choice.token_ids
+        assert not choice.model_dump()["token_ids"]
 
 
 @pytest.mark.asyncio(loop_scope="module")

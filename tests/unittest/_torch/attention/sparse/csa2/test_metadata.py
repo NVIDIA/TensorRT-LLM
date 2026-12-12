@@ -1251,6 +1251,9 @@ WINDOW = 128
 
 
 class _LifecycleMetadata(_FakeMetadata):
+    num_chunked_ctx_requests: int
+    request_ids: list[int]
+    csa2_replay_query_rows: torch.Tensor | None
     _get_csa2_buffer = CSA2TrtllmMetadata._get_csa2_buffer
     _copy_host = CSA2TrtllmMetadata._copy_host
     _copy_csa2_tensor = CSA2TrtllmMetadata._copy_csa2_tensor

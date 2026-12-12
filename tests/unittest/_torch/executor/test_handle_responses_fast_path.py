@@ -44,7 +44,6 @@ def _executor(requests, *, stream_interval=1, pending_preemption=False):
     executor.enable_attention_dp = False
     executor._enqueue_responses = MagicMock()
     executor._terminate_request = MagicMock()
-    executor._maybe_attach_ctx_usage = MagicMock()
     executor.force_terminate_ctx_for_partial_reuse = False
     executor._is_kv_manager_v2 = True
     executor.kv_cache_manager = MagicMock()

@@ -890,7 +890,7 @@ def test_lora_graph_warmup_failure_does_not_repeat_a_completed_handoff(
     lora_graph_warmup: tuple[DecoderCudaGraphs, ResourceManager, list[str]],
 ) -> None:
     graphs, resources, events = lora_graph_warmup
-    graphs._forward_warmup.side_effect = [None, RuntimeError("warmup failed")]
+    graphs._forward_warmup = Mock(side_effect=[None, RuntimeError("warmup failed")])
 
     with pytest.raises(RuntimeError, match="warmup failed"):
         graphs.run_cuda_graph_warmup(resources)

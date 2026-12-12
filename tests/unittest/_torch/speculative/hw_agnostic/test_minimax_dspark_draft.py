@@ -172,6 +172,7 @@ def _window_config(fields: dict[str, dict]) -> dict:
         "text_config.dflash_config": config["text_config"]["dflash_config"],
     }
     for name, source in sources.items():
+        assert isinstance(source, dict)
         for key in _WINDOW_KEYS:
             source.pop(key, None)
         source.update(deepcopy(fields.get(name, {})))

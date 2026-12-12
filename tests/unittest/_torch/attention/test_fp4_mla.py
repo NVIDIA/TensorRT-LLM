@@ -4378,7 +4378,6 @@ def test_fp4_mla_block_reuse_claims_whole_blocks(monkeypatch) -> None:
             sampling_config=SamplingParams()._get_sampling_config(),
             is_streaming=False,
         )
-        request.paged_kv_block_ids = []
         return request
 
     def run_context(request: LlmRequest) -> int:

@@ -25,6 +25,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionRuntimeFeatures,
 )
+from tensorrt_llm._torch.attention.backends.sparse.params import SparseParams
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
@@ -34,6 +35,9 @@ from tensorrt_llm.mapping import Mapping
 
 
 class FakeAttention:
+    quant_mode: int
+    sparse_params: SparseParams | None
+    position_embedding_type: int
     # Tests attach the legacy prepend hook only when needed.
     prepended_fmha_lib_classes: tuple[type[Fmha], ...]
 

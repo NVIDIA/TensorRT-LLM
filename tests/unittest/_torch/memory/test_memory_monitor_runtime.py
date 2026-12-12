@@ -266,10 +266,9 @@ def test_real_out_of_memory_is_reported_once_it_escapes(monkeypatch, tmp_path):
     model = torch.nn.Module()
     model.register_buffer("weights", torch.empty(64 * MB, device="cuda", dtype=torch.uint8))
     claim_module_memory(model, WEIGHTS)
-    try:
+    with pytest.raises(torch.OutOfMemoryError) as exc_info:
         torch.empty(1 << 50, dtype=torch.uint8, device="cuda")
-    except torch.OutOfMemoryError as exc:
-        error = f"{type(exc).__name__}: {exc}"
+    error = f"{exc_info.type.__name__}: {exc_info.value}"
     # Caught by its caller: nothing is reported.
     assert not list(tmp_path.iterdir()), "a caught OOM"
     del model

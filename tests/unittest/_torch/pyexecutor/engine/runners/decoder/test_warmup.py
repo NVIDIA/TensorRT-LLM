@@ -431,6 +431,7 @@ def test_compiled_mxfp8_warmup_backend_selection(
     flashinfer_tune = Mock(return_value=contextlib.nullcontext())
     monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(autotune=flashinfer_tune))
     method = MXFP8LinearMethod()
+    forward_warmup = Mock()
     engine = decoder_warmup(
         decoder_config(
             torch_compile_enabled=compile_enabled,
@@ -439,6 +440,7 @@ def test_compiled_mxfp8_warmup_backend_selection(
             max_batch_size=16,
             max_seq_len=2,
         ),
+        forward_warmup=forward_warmup,
         model=SimpleNamespace(
             modules=lambda: [
                 SimpleNamespace(_use_flashinfer_mxfp8_decode_graph_default=True),
@@ -492,7 +494,7 @@ def test_compiled_mxfp8_warmup_backend_selection(
         )
         return model_caller(attn_metadata=batch)
 
-    engine._forward_warmup.side_effect = forward
+    forward_warmup.side_effect = forward
     with torch_compiling(compile_enabled):
         engine._run_autotuner_warmup(resources)
         assert is_torch_compiling() is compile_enabled
@@ -505,8 +507,8 @@ def test_compiled_mxfp8_warmup_backend_selection(
     assert method._native_autotuned
     assert method._flashinfer_autotuned == flashinfer_expected
     assert flashinfer_tune.call_count == int(flashinfer_expected)
-    assert engine._forward_warmup.call_count == (4 if flashinfer_expected else 2)
-    assert engine._forward_warmup.call_args.kwargs == {
+    assert forward_warmup.call_count == (4 if flashinfer_expected else 2)
+    assert forward_warmup.call_args.kwargs == {
         "enable_spec_decode": False,
         "runtime_draft_len": 0,
     }
@@ -516,7 +518,7 @@ def test_compiled_mxfp8_warmup_backend_selection(
         else 0
     )
     assert flashinfer_gemm.call_count == expected_flashinfer_calls
-    assert native_gemm.call_count == (engine._forward_warmup.call_count - expected_flashinfer_calls)
+    assert native_gemm.call_count == (forward_warmup.call_count - expected_flashinfer_calls)
     assert os.environ.get("TRTLLM_MXFP8_GEMM_BACKEND") == backend
 
 
@@ -539,8 +541,10 @@ def test_autotuner_warmup_skips_only_completed_token_shape(
     expect_skip: bool,
 ) -> None:
     """A repeated warmup with an already tuned token shape must not re-run tuning."""
+    forward_warmup = Mock()
     engine = decoder_warmup(
         decoder_config(max_num_tokens=16, max_batch_size=16, max_seq_len=2),
+        forward_warmup=forward_warmup,
         model=SimpleNamespace(modules=lambda: []),
         agreement=SimpleNamespace(
             dist=object(),
@@ -590,9 +594,9 @@ def test_autotuner_warmup_skips_only_completed_token_shape(
     if expect_skip:
         get_tuner.assert_not_called()
         engine._dummy_requests.create_warmup_request.assert_not_called()
-        engine._forward_warmup.assert_not_called()
+        forward_warmup.assert_not_called()
     else:
-        assert engine._forward_warmup.call_count == 2
+        assert forward_warmup.call_count == 2
     # Buffers cached by earlier warmup phases are released on both paths.
     clear_buffers.assert_called_once_with()
     assert engine._completed_autotuner_warmup_num_tokens == 16
@@ -762,8 +766,10 @@ def test_autotuner_warmup_leaves_out_generation_shape_on_context_only_cache(
 ) -> None:
     """The autotuner tunes only the context batch on a context-only cache, also under DWDP."""
     requests = _context_only_warmup_requests(context_only)
+    forward_warmup = Mock()
     engine = decoder_warmup(
         decoder_config(max_num_tokens=16, max_batch_size=16, max_seq_len=2),
+        forward_warmup=forward_warmup,
         model=SimpleNamespace(modules=lambda: []),
         agreement=_agreement(world_size=4, dwdp_size=4),
         dummy_requests=requests,
@@ -786,7 +792,7 @@ def test_autotuner_warmup_leaves_out_generation_shape_on_context_only_cache(
 
     shapes = [args[1:] for args, _ in requests.create_warmup_request.call_args_list]
     assert shapes == ([(16, 0)] if context_only else [(16, 0), (1, 1)])
-    assert engine._forward_warmup.call_count == len(shapes)
+    assert forward_warmup.call_count == len(shapes)
 
 
 def _dynamic_eplb_moe_block() -> torch.nn.Module:
@@ -1281,6 +1287,7 @@ def test_prims_ts_prewarm_prepares_metadata_and_barriers(cp_size: int, tp_size: 
         metadata.cu_seq_lens = torch.zeros(1, dtype=torch.int32)
         return metadata
 
+    dist = Mock()
     owner = SimpleNamespace(
         _config=SimpleNamespace(
             attention_backend=SimpleNamespace(Metadata=DeepseekV4TrtllmAttentionMetadata),
@@ -1289,9 +1296,9 @@ def test_prims_ts_prewarm_prepares_metadata_and_barriers(cp_size: int, tp_size: 
         _metadata=SimpleNamespace(setup_attention=Mock(side_effect=build_metadata)),
         model=object(),
         mapping=SimpleNamespace(cp_size=cp_size, tp_size=tp_size),
-        dist=Mock(),
+        dist=dist,
     )
-    gather = owner.dist.tp_cp_allgather if cp_size > 1 else owner.dist.tp_allgather
+    gather = dist.tp_cp_allgather if cp_size > 1 else dist.tp_allgather
     gather.side_effect = lambda status: events.append("gather") or [status, None]
     manager, draft_manager = Mock(spec=KVCacheManagerV2), Mock(spec=KVCacheManagerV2)
     resources = ResourceManager({ResourceManagerType.DRAFT_KV_CACHE_MANAGER: draft_manager})
@@ -1324,10 +1331,10 @@ def test_prims_ts_prewarm_prepares_metadata_and_barriers(cp_size: int, tp_size: 
                 DecoderWarmup._prewarm_prims_ts_sparse_mla(owner, resources, manager)
 
         events.clear()
-        owner.dist.reset_mock()
+        dist.reset_mock()
         owner._config.attention_backend.Metadata = TrtllmAttentionMetadata
         DecoderWarmup._prewarm_prims_ts_sparse_mla(owner, resources, manager)
-        assert events == [] and not owner.dist.mock_calls
+        assert events == [] and not dist.mock_calls
 
 
 @pytest.mark.cpu_only
@@ -1534,7 +1541,7 @@ class TestWarmupCleanup(unittest.TestCase):
         self.assertEqual(calls.count("mamba_hybrid"), 1, calls)
 
     def _run_stubbed_autotuner_warmup(
-        self, **kwargs: AutotunerWarmupMode
+        self, forward_warmup: Mock, **kwargs: AutotunerWarmupMode
     ) -> tuple[DecoderWarmup, SimpleNamespace, Mock]:
         """Run the autotuner warmup with stubbed dependencies (max_num_tokens=100,
         max_batch_size=32, 3 draft tokens, 64 free KV tokens).
@@ -1560,6 +1567,7 @@ class TestWarmupCleanup(unittest.TestCase):
                 is_spec_decode=True,
                 max_draft_len=3,
             ),
+            forward_warmup=forward_warmup,
             model=SimpleNamespace(modules=lambda: []),
             agreement=SimpleNamespace(
                 dist=object(),
@@ -1596,15 +1604,16 @@ class TestWarmupCleanup(unittest.TestCase):
     def test_generation_only_autotuner_warmup_tunes_one_full_generation_batch(self) -> None:
         """Disaggregated Helix CP tunes on max_batch_size generation requests
         (bounded by max_num_tokens), without the context batch."""
+        forward_warmup = Mock()
         engine, resource_manager, get_num_available_tokens = self._run_stubbed_autotuner_warmup(
-            mode=AutotunerWarmupMode.GENERATION_ONLY
+            forward_warmup, mode=AutotunerWarmupMode.GENERATION_ONLY
         )
 
         # 100 tokens fit 25 requests of 1 + 3 tokens, below max_batch_size.
         engine._dummy_requests.create_warmup_request.assert_called_once_with(
             resource_manager, 100, 25
         )
-        engine._forward_warmup.assert_called_once()
+        forward_warmup.assert_called_once()
         get_num_available_tokens.assert_not_called()
         self.assertEqual(engine._completed_autotuner_warmup_num_tokens, 100)
 
@@ -1614,15 +1623,16 @@ class TestWarmupCleanup(unittest.TestCase):
     ) -> None:
         """Aggregated Helix CP tunes the KV-sized context batch, then the same
         max_batch_size generation batch as disaggregated Helix CP."""
+        forward_warmup = Mock()
         engine, resource_manager, get_num_available_tokens = self._run_stubbed_autotuner_warmup(
-            mode=AutotunerWarmupMode.CONTEXT_AND_FULL_GENERATION
+            forward_warmup, mode=AutotunerWarmupMode.CONTEXT_AND_FULL_GENERATION
         )
 
         self.assertEqual(
             [c.args for c in engine._dummy_requests.create_warmup_request.call_args_list],
             [(resource_manager, 64, 0), (resource_manager, 100, 25)],
         )
-        self.assertEqual(engine._forward_warmup.call_count, 2)
+        self.assertEqual(forward_warmup.call_count, 2)
         get_num_available_tokens.assert_called_once()
         # The duplicate-warmup skip stays keyed on the context batch.
         self.assertEqual(engine._completed_autotuner_warmup_num_tokens, 64)
@@ -1853,8 +1863,10 @@ class TestWarmupCleanup(unittest.TestCase):
             os.environ.pop("TRTLLM_MXFP8_GEMM_BACKEND", None)
             os.environ.pop("TLLM_AUTOTUNER_CACHE_PATH", None)
             method = MXFP8LinearMethod()
+            forward_warmup = Mock()
             engine = decoder_warmup(
                 decoder_config(max_num_tokens=16, max_batch_size=16, max_seq_len=2),
+                forward_warmup=forward_warmup,
                 model=SimpleNamespace(
                     modules=lambda: [
                         SimpleNamespace(_use_flashinfer_mxfp8_decode_graph_default=True),
@@ -1927,7 +1939,7 @@ class TestWarmupCleanup(unittest.TestCase):
         self.assertEqual(method.backend, "trtllm")
         self.assertFalse(method._flashinfer_autotuned)
         sync_tactics.assert_not_called()
-        engine._forward_warmup.assert_not_called()
+        forward_warmup.assert_not_called()
 
     @pytest.mark.cpu_only
     def test_flashinfer_mxfp8_rank_mismatch_falls_back_before_warmup(self) -> None:
@@ -1960,9 +1972,11 @@ class TestWarmupCleanup(unittest.TestCase):
         ):
             os.environ.pop("TRTLLM_MXFP8_GEMM_BACKEND", None)
             method = MXFP8LinearMethod()
+            forward_warmup = Mock()
             engine = decoder_warmup(
                 decoder_config(max_num_tokens=16, max_batch_size=16, max_seq_len=2),
                 mapping=Mapping(world_size=4, tp_size=2, pp_size=2),
+                forward_warmup=forward_warmup,
                 model=SimpleNamespace(
                     modules=lambda: [
                         SimpleNamespace(_use_flashinfer_mxfp8_decode_graph_default=True),
@@ -2023,7 +2037,7 @@ class TestWarmupCleanup(unittest.TestCase):
         self.assertFalse(method._flashinfer_autotuned)
         sync_tactics.assert_called_once_with(tuner)
         flashinfer_module.autotune.assert_not_called()
-        self.assertEqual(engine._forward_warmup.call_count, 1)
+        self.assertEqual(forward_warmup.call_count, 1)
 
     @pytest.mark.cpu_only
     def test_native_mxfp8_respects_disabled_global_autotuner(self) -> None:

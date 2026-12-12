@@ -373,6 +373,7 @@ def test_fp8_block_scale_prequant_rule(monkeypatch):
         token_sharded_tp, "_all_gather_rows", lambda x, group_name: torch.cat([x, x])
     )
     dense = ts.gather_input(fp8, torch.zeros(8, 256, dtype=torch.bfloat16), prequantize=False)
+    assert isinstance(dense, torch.Tensor)
     assert dense.dtype == torch.bfloat16 and dense.shape == (16, 256)
     act = Fp8BlockScaledActivation(
         torch.zeros(8, 256, dtype=torch.float8_e4m3fn), torch.zeros(8, 1, dtype=torch.int32)

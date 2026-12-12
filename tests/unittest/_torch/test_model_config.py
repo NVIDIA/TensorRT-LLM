@@ -1535,6 +1535,7 @@ def test_mistral_large4_native_checkpoint(tmp_path, kv_cache_dtype):
     )
     assert model_config.pretrained_config.max_seq_len == 1048576
     assert model_config.max_seq_len == 32768
+    assert isinstance(model_config.sparse_attention_config, DeepSeekSparseAttentionConfig)
     assert model_config.sparse_attention_config.index_n_heads == 32
     assert model_config.sparse_attention_config.index_topk == 2048
     assert model_config.sparse_attention_config.indexer_rope_interleave is True

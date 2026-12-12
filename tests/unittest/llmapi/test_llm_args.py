@@ -392,6 +392,8 @@ class TestMoeConfigPerLayerDynamicEplb:
         values = self._per_layer_dynamic()
         values["auxiliary_sms"] = auxiliary_sms
         config = MoeConfig(load_balancer=values)
+        assert isinstance(config.load_balancer,
+                          MoePerLayerDynamicLoadBalancerConfig)
         assert config.load_balancer.auxiliary_sms == auxiliary_sms
 
     def test_per_layer_dynamic_rejects_more_than_fused_copy_sm_limit(
@@ -407,6 +409,8 @@ class TestMoeConfigPerLayerDynamicEplb:
         values = self._per_layer_dynamic()
         values["helper_slot_mode"] = mode
         config = MoeConfig(load_balancer=values)
+        assert isinstance(config.load_balancer,
+                          MoePerLayerDynamicLoadBalancerConfig)
         assert config.load_balancer.helper_slot_mode == mode
 
     def test_per_layer_dynamic_rejects_unknown_helper_slot_mode(self) -> None:
@@ -426,6 +430,8 @@ class TestMoeConfigPerLayerDynamicEplb:
 
     def test_planner_defaults_to_halo_q(self) -> None:
         config = MoeConfig(load_balancer=self._per_layer_dynamic())
+        assert isinstance(config.load_balancer,
+                          MoePerLayerDynamicLoadBalancerConfig)
         assert config.load_balancer.planner == "halo_q"
 
     def test_accepts_halo_r_planner(self) -> None:
@@ -433,6 +439,8 @@ class TestMoeConfigPerLayerDynamicEplb:
         values["planner"] = "halo_r"
         values["helper_slot_mode"] = "shared_banks"
         config = MoeConfig(load_balancer=values)
+        assert isinstance(config.load_balancer,
+                          MoePerLayerDynamicLoadBalancerConfig)
         assert config.load_balancer.planner == "halo_r"
         assert config.backend == "MEGAMOE_CUTEDSL"
 
@@ -529,6 +537,8 @@ class TestMoeConfigPerLayerDynamicEplb:
         direct = MoePerLayerDynamicLoadBalancerConfig(**values)
         config = MoeConfig(load_balancer=values)
         assert direct.auxiliary_sms == default
+        assert isinstance(config.load_balancer,
+                          MoePerLayerDynamicLoadBalancerConfig)
         assert config.load_balancer.auxiliary_sms == default
         # Either planner's default leaves the field unset.
         assert "auxiliary_sms" not in direct.model_fields_set
@@ -552,6 +562,8 @@ class TestMoeConfigPerLayerDynamicEplb:
 
         config = MoeConfig(load_balancer=str(config_path))
 
+        assert isinstance(config.load_balancer,
+                          MoePerLayerDynamicLoadBalancerConfig)
         assert config.load_balancer.planner == "halo_r"
         assert config.load_balancer.auxiliary_sms == 16
 
@@ -766,6 +778,8 @@ class TestMoeConfigPerLayerDynamicEplb:
             "KEEP": "value",
             "CUDA_SCALE_LAUNCH_QUEUES": "4x",
         }
+        assert isinstance(config.load_balancer,
+                          MoePerLayerDynamicLoadBalancerConfig)
         assert config.load_balancer.mode == "per_layer_dynamic"
         monkeypatch.setattr(torch.cuda, "is_initialized", (lambda: True))
         assert configure_moe_launch_queues(config, overrides) == overrides
@@ -1604,6 +1618,7 @@ def test_dspark_block_size_resolved_from_checkpoint(tmp_path):
         speculative_config=spec_cfg,
     )
 
+    assert isinstance(args.speculative_config, DSparkDecodingConfig)
     assert args.speculative_config.block_size == 5
 
 
@@ -1689,6 +1704,7 @@ def test_dspark_target_layer_ids_resolved_from_checkpoint(tmp_path):
     )
 
     # Order is preserved (projection columns are order-dependent).
+    assert isinstance(args.speculative_config, DSparkDecodingConfig)
     assert args.speculative_config.target_layer_ids == [3, 1, 2]
 
 
@@ -1719,6 +1735,7 @@ def test_dspark_nested_language_config(tmp_path: Path, spelling: str) -> None:
                                                 speculative_model=tmp_path),
     )
     spec = args.speculative_config
+    assert isinstance(spec, DSparkDecodingConfig)
     assert spec.target_layer_ids == [0, 20, 39]
     assert spec.mask_token_id == 0
     assert spec.block_size == 5
@@ -1743,6 +1760,7 @@ def test_dspark_language_scope_precedes_legacy_fallback(tmp_path: Path) -> None:
         speculative_config=DSparkDecodingConfig(max_draft_len=5,
                                                 speculative_model=tmp_path),
     )
+    assert isinstance(args.speculative_config, DSparkDecodingConfig)
     assert args.speculative_config.target_layer_ids == [0, 20, 39]
     assert args.speculative_config.mask_token_id == 0
     assert args.speculative_config.markov_rank == 256
@@ -1763,6 +1781,7 @@ def test_dspark_target_layer_ids_matching_override_accepted(tmp_path):
         speculative_config=spec_cfg,
     )
 
+    assert isinstance(args.speculative_config, DSparkDecodingConfig)
     assert args.speculative_config.target_layer_ids == [1, 2, 3]
 
 
@@ -3122,6 +3141,7 @@ def test_KvCacheConfig_remote_cache_validation(tmp_path):
     assert config.remote_cache_config.donor is None
     # The default transport is NIXL with its defaults.
     nixl = remote(directory=str(tmp_path), donor={"size": 1 << 30}).transport
+    assert isinstance(nixl, llm_args_mod.RemoteNixlTransportConfig)
     assert (nixl.kind, nixl.transfer_timeout_s,
             nixl.ucx_devices) == ("nixl", 30.0, None)
     assert KvCacheConfig().remote_cache_config is None
@@ -3243,22 +3263,26 @@ def test_KvCacheConfig_remote_cache_validation(tmp_path):
                    }),
     ):
         assert remote(**good.model_dump()) == good
-    assert remote(directory=str(tmp_path),
-                  donor={
-                      "size": 1 << 30
-                  },
-                  transport={
-                      "kind": "fabric",
-                      "donor_reserve_size": 8 << 30
-                  }).transport.donor_reserve_size == 8 << 30
-    assert remote(directory=str(tmp_path),
+    fabric = remote(directory=str(tmp_path),
+                    donor={
+                        "size": 1 << 30
+                    },
+                    transport={
+                        "kind": "fabric",
+                        "donor_reserve_size": 8 << 30
+                    }).transport
+    assert isinstance(fabric, llm_args_mod.RemoteFabricTransportConfig)
+    assert fabric.donor_reserve_size == 8 << 30
+    nixl = remote(directory=str(tmp_path),
                   donor={
                       "size": 1 << 30
                   },
                   transport={
                       "kind": "nixl",
                       "ucx_devices": "rdma_vf_rail{GPU}:1, mlx5_1"
-                  }).transport.ucx_devices
+                  }).transport
+    assert isinstance(nixl, llm_args_mod.RemoteNixlTransportConfig)
+    assert nixl.ucx_devices
     with pytest.raises(ValidationError):
         KvCacheConfig(remote_cache_config={
             "directory": str(tmp_path),
@@ -5144,6 +5168,7 @@ class TestTorchLlmArgs:
 
         with pytest.raises(ValueError):
             args = TorchLlmArgs(model=llama_model_path)
+            # pyrefly: ignore [missing-attribute]
             args.invalid_arg = 1
 
     @pytest.mark.cpu_only
@@ -6367,6 +6392,8 @@ def test_kv_cache_compression_config_dispatches_by_algorithm():
             "scale_checkpoint_path": "/tmp/nvfp4-kv-scales",
         },
     ).kv_cache_compression_config
+    assert isinstance(cold_config_with_scales,
+                      ColdPageQuantizationCompressionConfig)
     assert cold_config_with_scales.scale_checkpoint_path == "/tmp/nvfp4-kv-scales"
 
     for options, expected in [
@@ -6384,6 +6411,7 @@ def test_kv_cache_compression_config_dispatches_by_algorithm():
                 **options
             },
         ).kv_cache_compression_config
+        assert isinstance(config, ColdPageQuantizationCompressionConfig)
         assert (config.skip_rope_quantization,
                 config.nvfp4_residual_dim) == expected
         assert ColdPageQuantizationCompressionConfig.model_validate_json(

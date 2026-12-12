@@ -137,12 +137,15 @@ class TestMultimodalParamsDeviceTransfer(unittest.TestCase):
         params.to_device("multimodal_data", device="cuda:0", pin_memory=True)
 
         result = params.multimodal_data["multimodal_embedding"]
+        assert isinstance(result, torch.Tensor)
         self.assertEqual(result.device, torch.device("cuda:0"))
 
         result = params.multimodal_data["mrope_config"]["mrope_rotary_cos_sin"]
+        assert isinstance(result, torch.Tensor)
         self.assertEqual(result.device, torch.device("cuda:0"))
 
         result = params.multimodal_data["mrope_config"]["mrope_position_deltas"]
+        assert isinstance(result, torch.Tensor)
         self.assertEqual(result.device, torch.device("cuda:0"))
 
         result = params.multimodal_data["image"]["pixel_values"]
@@ -162,9 +165,11 @@ class TestMultimodalParamsDeviceTransfer(unittest.TestCase):
         self.assertEqual(result.device, torch.device("cuda:0"))
 
         result = params.multimodal_data["mrope_config"]["mrope_rotary_cos_sin"]
+        assert isinstance(result, torch.Tensor)
         self.assertEqual(result.device, torch.device("cpu"))
 
         result = params.multimodal_data["mrope_config"]["mrope_position_deltas"]
+        assert isinstance(result, torch.Tensor)
         self.assertEqual(result.device, torch.device("cpu"))
 
     def test_to_device_keeps_cumsum_on_cpu(self):

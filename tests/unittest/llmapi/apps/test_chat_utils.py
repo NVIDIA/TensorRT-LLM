@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from tensorrt_llm.inputs import MultimodalDataTracker
-from tensorrt_llm.inputs.media_io import AudioMediaIO
+from tensorrt_llm.inputs.media_io import AudioMediaIO, VideoMediaIO
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
 from tensorrt_llm.inputs.utils import retrieve_multimodal_placeholder
@@ -748,6 +748,7 @@ class TestMakeMediaIo:
     def test_server_only_used_when_request_absent(self):
         server = MultimodalServerConfig(media_io_kwargs={"video": {"num_frames": 8, "fps": 1}})
         io = _make_media_io("video", server, None)
+        assert isinstance(io, VideoMediaIO)
         assert io._num_frames == 8
         assert io._fps == 1
 
@@ -774,6 +775,7 @@ class TestMakeMediaIo:
     def test_other_modalities_fall_back_to_server(self):
         server = MultimodalServerConfig(media_io_kwargs={"video": {"fps": 4}})
         io = _make_media_io("video", server, {"audio": {}})
+        assert isinstance(io, VideoMediaIO)
         assert io._fps == 4
 
     def test_video_num_frames_override_drops_server_fps(self):
@@ -781,6 +783,7 @@ class TestMakeMediaIo:
         server = MultimodalServerConfig(media_io_kwargs={"video": {"num_frames": 8, "fps": 1}})
         request = {"video": {"num_frames": 32}}
         io = _make_media_io("video", server, request)
+        assert isinstance(io, VideoMediaIO)
         assert io._num_frames == 32
         assert io._fps == 30  # default, not the server's overridden value
 
@@ -819,6 +822,7 @@ class TestMediaIoKwargsLoaderForwarding:
             parse_chat_message_content_part(part, tracker)["data"].close()
 
         assert len(captured) == 1
+        assert isinstance(captured[0], VideoMediaIO)
         assert captured[0]._num_frames == 4
         assert captured[0]._extract_audio is True
 

@@ -39,7 +39,8 @@ async def _produce(
     address: str, count: int, request_seen: bool = True, *, wait_for_delivery: bool = False
 ) -> None:
     manager = asynchronous.LlmManager.__new__(asynchronous.LlmManager)
-    manager.llm = _Stats(count)
+    stats = _Stats(count)
+    manager.llm = stats
     manager._stop = asyncio.Event()
     manager._worker_wakeup = asyncio.Event()
     manager.request_seen = asyncio.Event()
@@ -48,7 +49,7 @@ async def _produce(
     manager._backend_task = asyncio.create_task(asyncio.sleep(0))
     manager._iteration_log_task = asyncio.create_task(manager.iteration_worker(address))
     if wait_for_delivery:
-        await asyncio.wait_for(manager.llm.sent.wait(), timeout=5)
+        await asyncio.wait_for(stats.sent.wait(), timeout=5)
     else:
         # Give the producer time to reach a blocked send if the consumer is absent.
         await asyncio.sleep(0.2)
@@ -303,7 +304,9 @@ def test_latency_command_forwards_iteration_log(enabled: bool, tmp_path: Path) -
         patch.object(low_latency, "ReportUtility"),
         patch.object(low_latency, "generate_json_report"),
     ):
-        low_latency.latency_command.callback.__wrapped__(bench_env, sampler_options=None)
+        callback = low_latency.latency_command.callback
+        assert callback is not None and hasattr(callback, "__wrapped__")
+        callback.__wrapped__(bench_env, sampler_options=None)
 
     assert runtime_config_cls.call_args.kwargs["iteration_log"] == iteration_log
     llm_kwargs = llm_cls.call_args.kwargs

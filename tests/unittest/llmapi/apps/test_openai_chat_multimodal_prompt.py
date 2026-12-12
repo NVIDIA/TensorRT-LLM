@@ -226,6 +226,7 @@ def _engine_inputs(
     server.tool_parser = tool_parser
     if tool_parser is not None:
         # A named tool_choice is decoded under a JSON schema.
+        assert isinstance(server.generator.args, SimpleNamespace)
         server.generator.args.guided_decoding_backend = "xgrammar"
     server.await_disconnected = AsyncMock()
     server._create_chat_response = AsyncMock(

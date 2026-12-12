@@ -4,6 +4,7 @@
 
 import gc
 import math
+from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
@@ -121,7 +122,13 @@ def test_pool_view_cache_follows_the_owning_manager() -> None:
     )
 
     class _Owner:  # weak-referenceable stand-ins for TrtllmAttention / the manager
-        pass
+        pool: torch.Tensor
+        swa_pool_ptr: int
+        compress_pool_ptrs: dict[int, int]
+        pp_layers: list[int]
+        _compress_ratios: dict[int, int]
+        dtype: torch.dtype
+        get_buffers: Callable[[int, DeepseekV4AttentionType], torch.Tensor]
 
     def make_manager(rows: int) -> _Owner:
         manager = _Owner()
@@ -239,7 +246,8 @@ def test_offloaded_compressed_rows_need_their_arena(
     their compress pool whether or not offload is on."""
 
     class _Attn:
-        pass
+        compress_ratio: int
+        layer_idx: int
 
     attn = _Attn()
     attn.compress_ratio = compress_ratio

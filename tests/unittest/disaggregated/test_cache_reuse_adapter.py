@@ -681,6 +681,9 @@ class _StubAdapter(CacheReuseAdapter):
 
 
 class _FakeReq:
+    py_request_id: int
+    py_beam_width: int
+
     def __init__(self, prompt_len: int):
         self.prompt_len = prompt_len
 

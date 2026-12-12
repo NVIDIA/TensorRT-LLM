@@ -24,7 +24,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import (Any, Dict, List, Literal, Optional, Sequence, Tuple, Union,
-                    cast)
+                    cast, overload)
 
 import torch
 import transformers
@@ -35,7 +35,8 @@ from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
-from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
+from tensorrt_llm.inputs.registry import (BaseMultimodalInputProcessor,
+                                          InputProcessor)
 from tensorrt_llm.kv_hints import KvHintsInput
 from tensorrt_llm.llmapi import tracing
 from tensorrt_llm.metrics.enums import MetricNames
@@ -96,6 +97,8 @@ class RequestOutput(DetokenizedGenerationResultBase, GenerationResult):
         finished (bool): Whether the whole request is finished.
         error (str, optional): The error message if this result completed with an error.
     """
+
+    _prompt: Optional[str]
 
     def __init__(self) -> None:
         raise RuntimeError(
@@ -423,6 +426,7 @@ class BaseLLM:
     _is_attached_frontend: bool = False
     _is_remote_engine_frontend: bool = False
     _tokenizer_dir: Optional[Path] = None
+    input_processor: InputProcessor | BaseMultimodalInputProcessor
 
     def __init__(self,
                  model: Union[str, Path],
@@ -879,6 +883,58 @@ class BaseLLM:
                 "Pass the result of LLM.preprocess().")
         metadata.validate()
 
+    @overload
+    def generate(
+        self,
+        inputs: GenerationInputs,
+        sampling_params: Optional[Union[SamplingParams,
+                                        List[SamplingParams]]] = None,
+        use_tqdm: bool = True,
+        lora_request: Optional[Union[LoRARequest,
+                                     Sequence[LoRARequest]]] = None,
+        prompt_adapter_request: Optional[Union[
+            PromptAdapterRequest, Sequence[PromptAdapterRequest]]] = None,
+        kv_cache_retention_config: Optional[Union[
+            KvCacheRetentionConfig, Sequence[KvCacheRetentionConfig]]] = None,
+        disaggregated_params: Optional[Union[
+            DisaggregatedParams, Sequence[DisaggregatedParams]]] = None,
+        scheduling_params: Optional[Union[SchedulingParams,
+                                          List[SchedulingParams]]] = None,
+        conversation_params: Optional[Union[ConversationParams,
+                                            List[ConversationParams]]] = None,
+        cache_salt: Optional[Union[str, Sequence[str]]] = None,
+        priority: Union[float, List[float]] = DEFAULT_REQUEST_PRIORITY,
+        kv_hints: Optional[Union[KvHintsInput,
+                                 List[Optional[KvHintsInput]]]] = None,
+    ) -> RequestOutput:
+        ...
+
+    @overload
+    def generate(
+        self,
+        inputs: Union[GenerationInputs, Sequence[GenerationInputs]],
+        sampling_params: Optional[Union[SamplingParams,
+                                        List[SamplingParams]]] = None,
+        use_tqdm: bool = True,
+        lora_request: Optional[Union[LoRARequest,
+                                     Sequence[LoRARequest]]] = None,
+        prompt_adapter_request: Optional[Union[
+            PromptAdapterRequest, Sequence[PromptAdapterRequest]]] = None,
+        kv_cache_retention_config: Optional[Union[
+            KvCacheRetentionConfig, Sequence[KvCacheRetentionConfig]]] = None,
+        disaggregated_params: Optional[Union[
+            DisaggregatedParams, Sequence[DisaggregatedParams]]] = None,
+        scheduling_params: Optional[Union[SchedulingParams,
+                                          List[SchedulingParams]]] = None,
+        conversation_params: Optional[Union[ConversationParams,
+                                            List[ConversationParams]]] = None,
+        cache_salt: Optional[Union[str, Sequence[str]]] = None,
+        priority: Union[float, List[float]] = DEFAULT_REQUEST_PRIORITY,
+        kv_hints: Optional[Union[KvHintsInput,
+                                 List[Optional[KvHintsInput]]]] = None,
+    ) -> Union[RequestOutput, List[RequestOutput]]:
+        ...
+
     def generate(
         self,
         inputs: Union[GenerationInputs, Sequence[GenerationInputs]],
@@ -1301,7 +1357,11 @@ class BaseLLM:
         # This branch is applicable for Encode --> Prefill handoff scenario,
         # in E/P/D/ and E/PD settings. Prefill worker executes this code path.
         if is_mm_disagg:
-            if not getattr(self.input_processor, "support_mm_disagg", False):
+            build_prefill_inputs = getattr(
+                self.input_processor, "build_disagg_prefill_multimodal_inputs",
+                None)
+            if not getattr(self.input_processor, "support_mm_disagg",
+                           False) or not callable(build_prefill_inputs):
                 raise ValueError(
                     "Multimodal disaggregated inference is not supported for this model"
                 )
@@ -1310,12 +1370,11 @@ class BaseLLM:
             if disaggregated_params.multimodal_input_layout is not None:
                 layout_kwargs[
                     "encoder_inputs"] = disaggregated_params.multimodal_input_layout
-            prompt_token_ids, multimodal_params = (
-                self.input_processor.build_disagg_prefill_multimodal_inputs(
-                    inputs,
-                    mm_handles,
-                    mm_hashes=disaggregated_params.multimodal_hashes,
-                    **layout_kwargs))
+            prompt_token_ids, multimodal_params = (build_prefill_inputs(
+                inputs,
+                mm_handles,
+                mm_hashes=disaggregated_params.multimodal_hashes,
+                **layout_kwargs))
             if not isinstance(multimodal_params, MultimodalParams):
                 raise TypeError(
                     "build_disagg_prefill_multimodal_inputs must return "

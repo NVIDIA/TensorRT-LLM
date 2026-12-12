@@ -270,9 +270,8 @@ def test_upstream_error_keeps_its_status(tmp_path):
 def test_context_length_error_returns_the_worker_envelope(tmp_path):
     with isolated_serve_env(tmp_path) as env:
         server, counters = _server_with_counters(env)
-        worker_body = OpenAIServer.create_error_response(
-            context_length_exceeded_message(2048, 4096)
-        ).body.decode()
+        response = OpenAIServer.create_error_response(context_length_exceeded_message(2048, 4096))
+        worker_body = bytes(response.body).decode()
         # The error the way openai_client raises one: post_json/_send_request
         # use message=f"{reason}: {body[:2048]}" with the worker's response text.
         entry_point = AsyncMock(

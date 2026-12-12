@@ -4,6 +4,7 @@
 
 from copy import copy
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import torch
 
@@ -325,6 +326,9 @@ WINDOW = 128
 
 
 class _FakeManager:
+    enable_swa_scratch_reuse: bool
+    has_private_swa_suffix: Mock
+
     def __init__(self, enable_block_reuse: bool):
         self.enable_block_reuse = enable_block_reuse
         self.layout = SimpleNamespace(window_size=WINDOW)

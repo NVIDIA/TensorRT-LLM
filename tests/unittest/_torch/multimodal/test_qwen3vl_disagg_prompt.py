@@ -24,7 +24,7 @@ from tensorrt_llm.inputs.registry import (
     BaseMultimodalInputProcessor,
     create_input_processor_with_hash,
 )
-from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs
+from tensorrt_llm.llmapi.llm import LLM, BaseLLM, PreprocessedInputs
 from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
@@ -164,7 +164,8 @@ def test_disagg_image_processors_return_common_params(model):
         image_token_index=_IMAGE_TOKEN_ID,
         text_config=SimpleNamespace(hidden_size=16),
     )
-    processor._media_placeholder_token_id = _IMAGE_TOKEN_ID
+    if isinstance(processor, KimiK25InputProcessor):
+        processor._media_placeholder_token_id = _IMAGE_TOKEN_ID
     processor._tokenizer = _FakeTokenizer([11, _IMAGE_TOKEN_ID, 12, _IMAGE_TOKEN_ID, 13])
     handles = [{"tensor_size": (2, 16)}, {"tensor_size": (3, 16)}]
     hashes = [[1] * 8, [2] * 8]
@@ -197,7 +198,7 @@ def test_disagg_preprocess_keeps_processor_params_and_mrope(monkeypatch, deepsta
     processor._tokenizer = _FakeTokenizer(
         [11, _VISION_START_TOKEN_ID, _VIDEO_TOKEN_ID, _VISION_END_TOKEN_ID, 12]
     )
-    llm = object.__new__(BaseLLM)
+    llm = object.__new__(LLM)
     llm.input_processor = processor
     llm._hf_model_config = SimpleNamespace(is_encoder_decoder=False)
     handles = [{"tensor_size": (3, 16 * (1 + deepstack_levels))}]
@@ -433,7 +434,7 @@ def test_encoder_layout_survives_handoff_serialization(video_handoff, round_trip
 def test_prefill_consumes_encoder_layout_and_rejects_stale_positions(video_handoff):
     """Use exact encoder tokens and reject mRoPE positions for a different prompt."""
     processor, token_ids, params = video_handoff
-    llm = object.__new__(BaseLLM)
+    llm = object.__new__(LLM)
     llm.input_processor = processor
     llm._is_encoder_decoder_model = Mock(return_value=False)
     handoff = DisaggregatedParams(
@@ -619,7 +620,7 @@ def test_legacy_image_handoff_still_works(video_handoff):
     processor._tokenizer = _FakeTokenizer(
         [11, _VISION_START_TOKEN_ID, _IMAGE_TOKEN_ID, _VISION_END_TOKEN_ID, 12]
     )
-    llm = object.__new__(BaseLLM)
+    llm = object.__new__(LLM)
     llm.input_processor = processor
     llm._is_encoder_decoder_model = Mock(return_value=False)
     handoff = DisaggregatedParams(
@@ -657,7 +658,7 @@ def test_invalid_layout_is_rejected_at_deserialization(invalid_layout):
 def test_encoder_submits_layout_without_mutating_caller_params(video_handoff, existing_params):
     """Attach the layout to submitted parameters without modifying the caller's copy."""
     processor, token_ids, params = video_handoff
-    encoder = object.__new__(BaseLLM)
+    encoder = object.__new__(LLM)
     encoder.shutdown = Mock()
     encoder._encode_only = False
     encoder.args = SimpleNamespace(mm_encoder_only=True, return_perf_metrics=False)
@@ -689,7 +690,7 @@ def test_encoder_submits_layout_without_mutating_caller_params(video_handoff, ex
 def test_prefill_drops_consumed_layout_before_executor(video_handoff, preprocessed, request_type):
     """Submit only engine-needed metadata while preserving the caller's handoff."""
     processor, token_ids, params = video_handoff
-    llm = object.__new__(BaseLLM)
+    llm = object.__new__(LLM)
     llm.shutdown = Mock()
     llm._encode_only = False
     llm.args = SimpleNamespace(mm_encoder_only=False, return_perf_metrics=False)

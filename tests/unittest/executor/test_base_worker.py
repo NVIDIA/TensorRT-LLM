@@ -82,6 +82,7 @@ def test_response_metrics_are_deserialized_only_when_requested(
         assert wrapped is response
         deserialize.assert_not_called()
     else:
+        assert isinstance(wrapped, base_worker.ResponseWrapper)
         assert wrapped.request_perf_metrics is metrics
         deserialize.assert_called_once_with()
 
@@ -269,7 +270,7 @@ def test_cancelled_stream_keeps_cached_prompt_logprobs() -> None:
     generation_result = GenerationResult(
         generation_request, logprob_params=LogprobParams(prompt_logprobs=0))
     cached = [{11: "cached prompt logprob"}]
-    generation_result._cached_prompt_logprobs = cached
+    setattr(generation_result, "_cached_prompt_logprobs", cached)
     worker = SimpleNamespace(_results={7: generation_result})
     request = LlmRequest(request_id=1,
                          client_id=7,

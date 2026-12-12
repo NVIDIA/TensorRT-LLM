@@ -8,11 +8,12 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from conftest import build_compaction as _build_compaction
-from conftest import encode_block_offsets as _encode_block_offsets
-from conftest import make_ramp_pools as _make_ramp_pools
-from conftest import run_compaction as _run_compaction
-from conftest import set_protected_tails as _set_protected_tails
+
+from .conftest import build_compaction as _build_compaction
+from .conftest import encode_block_offsets as _encode_block_offsets
+from .conftest import make_ramp_pools as _make_ramp_pools
+from .conftest import run_compaction as _run_compaction
+from .conftest import set_protected_tails as _set_protected_tails
 
 requires_sm100 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0),

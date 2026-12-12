@@ -953,8 +953,7 @@ def _run_prims_ts_kimi_k3_full_attention(
                 sampling_config=SamplingConfig(SamplingParams()._get_sampling_config()),
                 is_streaming=False,
             )
-            request.paged_kv_block_ids = []
-            if use_mtp:
+            if isinstance(manager, KVCacheManagerV2):
                 cache = manager._create_kv_cache(request_id, None, [1] * length)
                 assert cache is not None
                 assert cache.resume(torch.cuda.current_stream().cuda_stream)
@@ -969,7 +968,7 @@ def _run_prims_ts_kimi_k3_full_attention(
                 for step, q_lengths in enumerate(lengths):
                     if step:
                         for request_id, length in enumerate(q_lengths):
-                            if use_mtp:
+                            if isinstance(manager, KVCacheManagerV2):
                                 cache = manager.kv_cache_map[request_id]
                                 assert cache.resize(
                                     cached[request_id] + length + manager.num_extra_kv_tokens

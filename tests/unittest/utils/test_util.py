@@ -112,17 +112,18 @@ def test_device_sleep_does_not_deadlock_while_holding_gil():
 @force_ampere
 def test_native_launch_sleep_hostfunc_rejects_cuda_graph_capture():
     """The C++ binding itself must reject a capturing stream and allow an ordinary stream."""
+    # pyrefly: ignore [missing-attribute]
+    launch_sleep_hostfunc = hostfunc_mod.bindings.launch_sleep_hostfunc
     capture_stream = torch.cuda.Stream()
     graph = torch.cuda.CUDAGraph()
     with pytest.raises(RuntimeError, match="CUDA graph capture"):
         with torch.cuda.graph(graph, stream=capture_stream):
-            hostfunc_mod.bindings.launch_sleep_hostfunc(
-                capture_stream.cuda_stream, DeviceSleepCtl(), 0.1, 0.01)
+            launch_sleep_hostfunc(capture_stream.cuda_stream, DeviceSleepCtl(),
+                                  0.1, 0.01)
 
     ordinary_stream = torch.cuda.Stream()
     ctl = DeviceSleepCtl()
-    hostfunc_mod.bindings.launch_sleep_hostfunc(ordinary_stream.cuda_stream,
-                                                ctl, 0.05, 0.01)
+    launch_sleep_hostfunc(ordinary_stream.cuda_stream, ctl, 0.05, 0.01)
     ctl.cancel()
     ordinary_stream.synchronize()
 

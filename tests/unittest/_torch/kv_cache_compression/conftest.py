@@ -127,13 +127,16 @@ def build_compaction(**overrides):
     args.update(overrides)
     args.pop("eviction_mode")
     kept = args.pop("kept_token_ordinals")
+    assert isinstance(kept, torch.Tensor)
     request_count = args["request_count"]
     keep_count = args["decode_keep_count"]
     tail = int(args.get("protected_tail_capacity", 0))
     draft_tail = int(args.get("draft_protected_tail_capacity") or 0)
     has_draft = bool(args.get("draft_layers"))
     has_swa = bool(args["swa_layers"])
-    device = args["layer_pools"][args["dense_layers"][0]].device
+    pool = args["layer_pools"][args["dense_layers"][0]]
+    assert isinstance(pool, torch.Tensor)
+    device = pool.device
     swa_window = int(args["swa_window"] or 0) if has_swa else 0
     swa_destination_bases = torch.empty_like(args["prompt_offsets"]) if has_swa else None
 

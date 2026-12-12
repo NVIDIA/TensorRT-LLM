@@ -768,6 +768,7 @@ def test_ragged_verify_matches_uniform(path):
 
     def run(ragged):
         conv_pool, ssm_pool = _make_pools(batch, seed=2)
+        state = None
         if path == "replay":
             state, cache = _make_replay_state(batch, conv_pool, ssm_pool)
         else:
@@ -797,6 +798,7 @@ def test_ragged_verify_matches_uniform(path):
             _promote_sequential(cache, conv_pool, ssm_pool, accept)
         else:
             # The replay commits the accepted rows' Conv window and history after sampling.
+            assert state is not None
             state.update(
                 MambaAcceptanceBatch(
                     attention_metadata=None,

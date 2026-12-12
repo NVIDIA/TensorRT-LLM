@@ -97,6 +97,7 @@ def test_construction_binds_nothing_until_start() -> None:
     )
     try:
         publisher = manager._publisher
+        assert isinstance(publisher, ZmqEventPublisher)
         assert publisher._pub is None
         assert publisher._thread is None
 

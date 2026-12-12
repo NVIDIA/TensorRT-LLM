@@ -480,7 +480,15 @@ class TestKdaReplaySeedOnDisaggTransfer(unittest.TestCase):
         committed = W - 1
 
         class _FakeSpecState:
-            pass
+            conv: torch.Tensor
+            kda_conv_q: torch.Tensor
+            kda_conv_k: torch.Tensor
+            kda_conv_v: torch.Tensor
+            kda_k_cache: torch.Tensor
+            kda_g_cache: torch.Tensor
+            kda_v_cache: torch.Tensor
+            kda_beta_cache: torch.Tensor
+            prev_num_accepted_tokens: torch.Tensor
 
         cache = _FakeSpecState()
         torch.manual_seed(0)
