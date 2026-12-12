@@ -71,7 +71,8 @@ from tensorrt_llm.llmapi.thinking_budget import \
 from tensorrt_llm.logger import logger
 from tensorrt_llm.media.encoding import image_to_bytes
 from tensorrt_llm.media.tensor_payload import is_tensor_format
-from tensorrt_llm.metrics.collector import MetricsCollector
+from tensorrt_llm.metrics.collector import (MetricsCollector,
+                                            speculative_config_info)
 from tensorrt_llm.metrics.perf import PerfMetricsCollector
 from tensorrt_llm.metrics.perf_utils import (_record_input_processing,
                                              _start_input_processing,
@@ -1118,7 +1119,8 @@ class OpenAIServer(_VideoRoutesMixin):
         self.app.state.ops_serving_system = SystemServing(
             model=self.model,
             health_probe=self._health_probe,
-            readiness_probe=self._frontend_is_ready)
+            readiness_probe=self._frontend_is_ready,
+            model_metadata=self._get_model_metadata)
         attach_routers(self.app, ServerCapabilities.for_role(self.server_role))
 
         if self.server_role is ServerRole.VISUAL_GEN:
@@ -2298,6 +2300,12 @@ class OpenAIServer(_VideoRoutesMixin):
             logger.error(f"Health generate check encountered exception: {e}")
             return Response(status_code=500,
                             content=f"Generation health check failed: {str(e)}")
+
+    def _get_model_metadata(self) -> Optional[Dict[str, Any]]:
+        args = getattr(self.generator, "args", None)
+        if args is None:
+            return None
+        return {"speculative_config": speculative_config_info(args)}
 
     async def get_iteration_stats(self) -> JSONResponse:
         # Visual-gen deployments use a separate iteration-stats producer

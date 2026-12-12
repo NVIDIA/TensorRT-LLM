@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from tensorrt_llm.serve.openai_protocol import ModelCard, ModelList
 from tensorrt_llm.version import __version__ as VERSION
@@ -35,10 +35,12 @@ class SystemServing:
         model: str,
         health_probe: Callable[[], bool],
         readiness_probe: Optional[Callable[[], bool]] = None,
+        model_metadata: Optional[Callable[[], Optional[dict[str, Any]]]] = None,
     ) -> None:
         self._model = model
         self._health_probe = health_probe
         self._readiness_probe = readiness_probe
+        self._model_metadata = model_metadata
 
     def is_healthy(self) -> bool:
         return self._health_probe()
@@ -51,4 +53,5 @@ class SystemServing:
 
     def models(self) -> ModelList:
         # Built per request: ModelCard.created is the request time, as today.
-        return ModelList(data=[ModelCard(id=self._model)])
+        metadata = self._model_metadata() if self._model_metadata is not None else None
+        return ModelList(data=[ModelCard(id=self._model, metadata=metadata)])
