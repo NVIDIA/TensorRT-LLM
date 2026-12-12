@@ -59,7 +59,8 @@ UPLOAD_PATH = env.uploadPath ? env.uploadPath : "sw-tensorrt-generic/llm-artifac
 
 // Credential with which the read helper reads from artifactory.nvidia.com: the publishing
 // credential, the one the pipelines publish build artifacts and test results with and that
-// trtllm_utils.writeArtifactoryNetrc puts in the helper's netrc.
+// trtllm_utils.writeArtifactoryNetrc puts in the helper's netrc. The Release Check binds the
+// same credential for confidentiality-scan.
 LLM_ARTIFACTS_CREDENTIALS_ID = trtllm_utils.llmArtifactsLocation("aws").credential
 
 // The exit status of jenkins/scripts/read_test_results.sh when a listing failed or a name could
@@ -916,15 +917,25 @@ def launchReleaseCheck(pipeline, globalVars)
                     "*/tensorrt_llm_internal_cutlass_kernels_static.tar.xz",
                     "*/triton_kernels/*.py"
                 ]
-                sh """#!/bin/bash
-                    set -eo pipefail
-                    cd ${LLM_ROOT}
-                    # Batch files below ARG_MAX; pipefail propagates scan failures to prevent false greens.
-                    find . -type f \\
-                        ${ignoreList.collect { "-not -path \"${it}\"" }.join(' ')} \\
-                        -not -path "./scan.log" \\
-                        -exec confidentiality-scan {} + 2>&1 | tee scan.log
-                """.stripIndent()
+                // confidentiality-scan reads AWS_ARTIFACTORY_USER and AWS_ARTIFACTORY_PASS to
+                // authenticate when it downloads its scanning tools from artifactory.nvidia.com.
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: LLM_ARTIFACTS_CREDENTIALS_ID,
+                        usernameVariable: 'AWS_ARTIFACTORY_USER',
+                        passwordVariable: 'AWS_ARTIFACTORY_PASS'
+                    )
+                ]) {
+                    sh """#!/bin/bash
+                        set -eo pipefail
+                        cd ${LLM_ROOT}
+                        # Batch files below ARG_MAX; pipefail propagates scan failures to prevent false greens.
+                        find . -type f \\
+                            ${ignoreList.collect { "-not -path \"${it}\"" }.join(' ')} \\
+                            -not -path "./scan.log" \\
+                            -exec confidentiality-scan {} + 2>&1 | tee scan.log
+                    """.stripIndent()
+                }
             } catch (InterruptedException e) {
                 throw e
             } catch (Exception e) {
