@@ -129,19 +129,26 @@ def _check(
         f"{what}: sharded rel_l2={rel_shard:.3e} vs single {rel_single:.3e}"
     )
     axis = 3 if split_dim == "height" else 4
-    err = (got.float() - single.float()).abs()
-    dims = tuple(d for d in range(err.dim()) if d != axis)
-    line = err.mean(dim=dims)
+    dims = tuple(d for d in range(got.dim()) if d != axis)
+    # Judge each rank-boundary line against the single-GPU error vs fp32 on that same line:
+    # independent per-shard cuDNN plan choices can shift a shard's bf16 rounding offset
+    # relative to ``single`` while matching ``ref32`` equally well.
+    line = (got.float() - ref32.float()).abs().mean(dim=dims)
+    line_single = (single.float() - ref32.float()).abs().mean(dim=dims)
     n = line.shape[0]
     world = dist.get_world_size()
     # Rank boundaries in output lines: the input-side shard extents (``in_size`` along the
     # split axis, in units of ``align``) scaled to the output resolution.
     units = shard_extents(in_size, world, align)
     bounds = [sum(units[:r]) * n // in_size for r in range(1, world)]
-    seam = max(line[b - 1 : b + 1].max().item() for b in bounds)
-    assert seam <= 2.5 * line.median().item() + 1e-4, (
-        f"{what}: error at the rank boundary {seam:.3e} vs median line {line.median().item():.3e}"
-    )
+    for boundary in bounds:
+        for line_idx in (boundary - 1, boundary):
+            seam_shard = line[line_idx].item()
+            seam_single = line_single[line_idx].item()
+            assert seam_shard <= 1.25 * seam_single + 1e-4, (
+                f"{what}: error vs fp32 at rank boundary line {line_idx} is {seam_shard:.3e} "
+                f"vs single {seam_single:.3e}"
+            )
 
 
 def _logic_decode(
