@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU tests for the Kimi K3.1 KDA metadata (``ops/ssm/kda_metadata.KdaMetadata``).
 
-An equivalence check against the engine's Kimi K3 Mamba metadata on random mixed batches: the fields the K3.1
-targets read hold the same values, layouts and 16-byte aligned generation state indices.
+On random mixed batches, the fields the K3.1 targets read hold the values worked out from the batch, and the
+generation state indices are 16-byte aligned.
 """
 
 import random
+from itertools import accumulate
 from types import SimpleNamespace
 
 import pytest
@@ -16,18 +17,6 @@ from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_metadata import KdaMetadata
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-
-# The fields the family's targets read from the metadata; a field a target starts reading is added here.
-_READ_FIELDS = (
-    "state_indices",
-    "has_initial_states",
-    "query_start_loc",
-    "query_start_loc_long",
-    "kda_seq_order",
-    "kda_cu_chunks",
-    "kda_max_seqlen",
-    "generation_state_indices",
-)
 
 
 class _ReplayCacheManager:
@@ -71,36 +60,61 @@ def _make_mixed_batch(
     )
 
 
-def _assert_same_tensor(got: torch.Tensor, value: torch.Tensor, name: str) -> None:
-    assert isinstance(got, torch.Tensor), name
-    assert (got.shape, got.dtype, got.device, got.stride()) == (
-        value.shape,
-        value.dtype,
-        value.device,
-        value.stride(),
-    ), name
-    # The aligned generation slots: the same 16-byte alignment as the engine's copy.
-    assert got.data_ptr() % 16 == value.data_ptr() % 16, name
-    torch.testing.assert_close(got, value, rtol=0, atol=0, msg=name)
+def _expected_fields(
+    lengths: list[int], cached_tokens: list[int], num_generation: int, slots: list[int] | None
+) -> dict[str, torch.Tensor | int | None]:
+    """The fields the family's targets read after ``prepare``, worked out from the batch.
+
+    A field a target starts reading gets its rule here. ``slots`` is ``None`` without a cache manager, which leaves
+    the state indices unset.
+    """
+    n = len(lengths)
+    starts = list(accumulate(lengths + [1] * num_generation, initial=0))
+    order = sorted(range(n), key=lambda i: (-lengths[i], i))
+    chunks = list(accumulate((-(-length // 16) for length in lengths), initial=0))
+    expected: dict[str, torch.Tensor | int | None] = {
+        "has_initial_states": torch.tensor(
+            [cached > 0 for cached in cached_tokens], dtype=torch.bool
+        ),
+        "query_start_loc": torch.tensor(starts, dtype=torch.int32) if n else None,
+        "query_start_loc_long": torch.tensor(starts, dtype=torch.long),
+        "kda_seq_order": torch.tensor(order, dtype=torch.int32),
+        "kda_cu_chunks": torch.tensor(chunks, dtype=torch.int32),
+        "kda_max_seqlen": max(lengths, default=0),
+        "generation_state_indices": None,
+    }
+    if slots is not None:
+        expected["state_indices"] = torch.tensor(slots, dtype=torch.int32)
+        # The generation slots start n int32 entries into the slot buffer: off a 16-byte boundary they are an aligned
+        # copy, on one the targets take them from ``state_indices``.
+        if num_generation and n % 4:
+            expected["generation_state_indices"] = torch.tensor(slots[n:], dtype=torch.int32)
+    return expected
 
 
-def _assert_same_state(family: KdaMetadata, engine, where: str) -> None:
-    assert type(family).prefill_chunk_alignment == type(engine).prefill_chunk_alignment == 16
-    for name in _READ_FIELDS:
-        value = getattr(engine, name)
-        got = getattr(family, name)
+def _assert_fields(
+    metadata: KdaMetadata, expected: dict[str, torch.Tensor | int | None], where: str
+) -> None:
+    for name, value in expected.items():
+        got = getattr(metadata, name)
         label = f"{name} ({where})"
-        if isinstance(value, torch.Tensor):
-            _assert_same_tensor(got, value, label)
-        else:
+        if not isinstance(value, torch.Tensor):
             assert not isinstance(got, torch.Tensor) and got == value, label
+            continue
+        assert isinstance(got, torch.Tensor) and got.is_cuda, label
+        if name == "has_initial_states":
+            # One flag per context at the head of a buffer sized for the largest batch.
+            got = got[: value.shape[0]]
+        assert (got.dtype, got.shape) == (value.dtype, value.shape), label
+        assert got.tolist() == value.tolist(), label
+    if expected["generation_state_indices"] is not None:
+        assert metadata.generation_state_indices.data_ptr() % 16 == 0, where
 
 
 @pytest.mark.parametrize("seed", range(1))
-def test_matches_the_engine_kimi_k3_mamba_metadata(seed: int) -> None:
-    """The family class prepares the fields its targets read as the engine class does, alignment included."""
-    from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
-
+def test_prepare_fills_the_fields_the_targets_read(seed: int) -> None:
+    """``prepare`` gives the fields the targets read their expected values, aligned generation indices included."""
+    assert KdaMetadata.prefill_chunk_alignment == 16
     rng = random.Random(seed)
     max_batch_size = rng.choice([3, 4, 8, 16])
 
@@ -122,18 +136,19 @@ def test_matches_the_engine_kimi_k3_mamba_metadata(seed: int) -> None:
     batches = [draw_batch(0, max_batch_size), draw_batch(1, max_batch_size - 1)] + random_batches
     # One manager (or none) for all of a pass's batches, as an engine keeps one: the slot pointer stays stable.
     for manager in (None, _ReplayCacheManager(max_batch_size)):
-        family = KdaMetadata(max_batch_size=max_batch_size, chunk_size=128, max_num_tokens=4096)
-        engine = KimiK3MambaMetadata(
-            max_batch_size=max_batch_size, chunk_size=128, max_num_tokens=4096
-        )
+        if manager is not None:
+            assert manager.get_state_indices([], []).data_ptr() % 16 == 0
+        metadata = KdaMetadata(max_batch_size=max_batch_size, chunk_size=128, max_num_tokens=4096)
         for b, (lengths, num_generation, slots) in enumerate(batches):
             # Contexts alternate between 0 and 128 cached tokens: a batch with two or more contexts has both,
             # and a position's flag flips between batches.
             cached_tokens = [128 if (i + b) % 2 else 0 for i in range(len(lengths))]
             if manager is not None:
                 manager.set_slots(slots)
-            for metadata in (family, engine):
-                metadata.prepare(_make_mixed_batch(lengths, cached_tokens, num_generation, manager))
+            metadata.prepare(_make_mixed_batch(lengths, cached_tokens, num_generation, manager))
             torch.cuda.synchronize()
             where = f"manager={manager is not None} batch={b} contexts={len(lengths)} generation={num_generation}"
-            _assert_same_state(family, engine, where)
+            expected = _expected_fields(
+                lengths, cached_tokens, num_generation, slots if manager is not None else None
+            )
+            _assert_fields(metadata, expected, where)
