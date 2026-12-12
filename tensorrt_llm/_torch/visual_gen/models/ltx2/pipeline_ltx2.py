@@ -26,6 +26,7 @@ from tensorrt_llm._torch.visual_gen.checkpoints.prefetch import prefetch_files_t
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
     CUDAGraphRunner,
     CUDAGraphRunnerConfig,
+    ce_graph_runner_scope,
     resolved_extra_keys_scope,
 )
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
@@ -505,7 +506,10 @@ class _LTX2CUDAGraphRunner(CUDAGraphRunner):
         # host-resolved extra keys (skip-softmax / Sol-Attn dense-prefix phase)
         # from this scope instead of syncing the CUDA timestep, which capture
         # would reject.
-        with resolved_extra_keys_scope(getattr(self, "_last_resolved_extra_keys", {})):
+        with (
+            resolved_extra_keys_scope(getattr(self, "_last_resolved_extra_keys", {})),
+            ce_graph_runner_scope(self._ce_replay_hook is not None),
+        ):
             for _ in range(self.WARMUP_STEPS):
                 with discard_nccl_window_tensor_outputs((static_args, static_kwargs)):
                     fn(*static_args, **static_kwargs)

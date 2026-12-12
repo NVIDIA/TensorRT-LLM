@@ -41,11 +41,24 @@ from ..utils import make_weak_ref
 _RESOLVED_EXTRA_KEYS: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
     "cuda_graph_resolved_extra_keys", default=None
 )
+_CE_REPLAY_SCOPE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "cuda_graph_ce_replay_scope", default=False
+)
 
 
 def in_cuda_graph_runner_scope() -> bool:
-    """Whether the VisualGen runner owns this warmup or capture."""
-    return _RESOLVED_EXTRA_KEYS.get() is not None
+    """Whether a VisualGen runner with a CE replay hook owns this capture."""
+    return _CE_REPLAY_SCOPE.get()
+
+
+@contextlib.contextmanager
+def ce_graph_runner_scope(has_replay_hook: bool):
+    """Allow CE capture only when this runner orders its future replays."""
+    token = _CE_REPLAY_SCOPE.set(has_replay_hook)
+    try:
+        yield
+    finally:
+        _CE_REPLAY_SCOPE.reset(token)
 
 
 def resolved_extra_key(name: str) -> Any:
@@ -157,10 +170,17 @@ class CUDAGraphRunner:
         # Pipelines with external scratch can order replay after the last eager or
         # graph use before static inputs are copied and the graph is launched.
         self.before_replay: Optional[Callable[[], None]] = None
+        self._ce_replay_hook: Optional[Callable[[], None]] = None
+
+    def set_ce_replay_hook(self, hook: Callable[[], None]) -> None:
+        """Register the pipeline's CE scratch handoff before graph capture."""
+        self._ce_replay_hook = hook
 
     def _prepare_replay(self) -> None:
         if self.before_replay is not None:
             self.before_replay()
+        if self._ce_replay_hook is not None:
+            self._ce_replay_hook()
 
     def register_extra_key_fn(
         self, name: str, fn: ExtraKeyFn, *, max_graphs: Optional[int] = None
@@ -262,7 +282,10 @@ class CUDAGraphRunner:
         # Warmup and capture both see the host-resolved extra keys, so a
         # forward that needs the dense-prefix phase reads it from here instead
         # of syncing a CUDA tensor -- which capture would reject.
-        with resolved_extra_keys_scope(getattr(self, "_last_resolved_extra_keys", {})):
+        with (
+            resolved_extra_keys_scope(getattr(self, "_last_resolved_extra_keys", {})),
+            ce_graph_runner_scope(self._ce_replay_hook is not None),
+        ):
             for _ in range(warmup_steps):
                 with discard_nccl_window_tensor_outputs((static_args, static_kwargs)):
                     fn(*static_args, **static_kwargs)
@@ -503,7 +526,10 @@ class BlockCUDAGraphRunner(CUDAGraphRunner):
         # writes, and state a block builds on its first call for a shape (VC-Attention's
         # token grouping) comes from the same data as in eager mode.
         probe = [_probe_copy(arg) for arg in args]
-        with resolved_extra_keys_scope(getattr(self, "_last_resolved_extra_keys", {})):
+        with (
+            resolved_extra_keys_scope(getattr(self, "_last_resolved_extra_keys", {})),
+            ce_graph_runner_scope(self._ce_replay_hook is not None),
+        ):
             with discard_nccl_window_tensor_outputs((probe, {})):
                 fn(*probe)
         torch.cuda.synchronize()

@@ -391,7 +391,10 @@ def _logic_ulysses_vs_standard_multi_gpu(rank, world_size):
 
 @torch.inference_mode()
 def _logic_head_chunked_exchange(rank: int, world_size: int) -> None:
-    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import resolved_extra_keys_scope
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+        CUDAGraphRunner,
+        CUDAGraphRunnerConfig,
+    )
     from tensorrt_llm._torch.visual_gen.parallel import _wait_many
 
     # At B=2 and 256 global tokens, two blocks per head fit this many heads in one wave.
@@ -424,7 +427,9 @@ def _logic_head_chunked_exchange(rank: int, world_size: int) -> None:
     mask[:, -17:] = False
     kwargs = dict(key_padding_mask=mask, valid_seq_len=239, discard_padded_queries=True)
     expected = [attention._forward_unfused(*qkv, **kwargs) for qkv in inputs]
-    graph = torch.cuda.CUDAGraph()
+    runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+    runner.set_ce_replay_hook(context.before_graph_replay)
+    graph_call = runner.wrap(attention)
     unmanaged = None
     try:
         with patch.object(
@@ -435,22 +440,19 @@ def _logic_head_chunked_exchange(rank: int, world_size: int) -> None:
             with patch.object(
                 _wait_many, "wait_signal_words", wraps=_wait_many.wait_signal_words
             ) as batches:
-                with resolved_extra_keys_scope({}), torch.cuda.graph(graph):
-                    captured_output = attention(*inputs[0], **kwargs)
-        assert [call.args[0].shape[1] for call in sdpa.call_args_list] == list(groups) * 3
+                captured_output = graph_call(*inputs[0], **kwargs)
+        assert [call.args[0].shape[1] for call in sdpa.call_args_list] == list(groups) * (
+            runner.WARMUP_STEPS + 3
+        )
         # A single source still uses the native wait. All output groups share one final wait.
         peers = world_size - 1
         input_waits = [peers] * len(groups) if peers > 1 else []
         assert [int((call.args[1] >= 0).sum()) for call in batches.call_args_list] == [
             *input_waits,
             peers * len(groups),
-        ]
-        graph.replay()
+        ] * (runner.WARMUP_STEPS + 1)
         actual.append(captured_output.clone())
-        for static, replacement in zip(*inputs, strict=True):
-            static.copy_(replacement)
-        graph.replay()
-        actual.append(captured_output)
+        actual.append(graph_call(*inputs[1], **kwargs))
         for output, reference in zip(actual, expected * 2, strict=True):
             torch.testing.assert_close(output, reference)
 
@@ -479,7 +481,7 @@ def _logic_head_chunked_exchange(rank: int, world_size: int) -> None:
         torch.testing.assert_close(independent_output, expected[1])
         unmanaged = None
         # The next plan uses a new pipeline-owned pool; release captured graphs first.
-        graph = None
+        runner.clear()
         context.close()
 
         cudnn = CuDNNAttention(num_heads=local_heads, head_dim=head_dim, dtype=torch.bfloat16)
@@ -499,14 +501,17 @@ def _logic_head_chunked_exchange(rank: int, world_size: int) -> None:
         assert [call.kwargs["q"].shape[2] for call in fmha.call_args_list] == [2, local_heads - 2]
         torch.testing.assert_close(output, reference)
     finally:
-        graph = None
+        runner.clear()
         unmanaged = None
         context.close()
 
 
 @torch.inference_mode()
 def _logic_stream_handoff_and_retry(rank: int, world_size: int) -> None:
-    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import resolved_extra_keys_scope
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+        CUDAGraphRunner,
+        CUDAGraphRunnerConfig,
+    )
 
     inner = VanillaAttention(num_heads=2, head_dim=64)
     context = _PreparedCEContext()
@@ -518,11 +523,14 @@ def _logic_stream_handoff_and_retry(rank: int, world_size: int) -> None:
     )
     torch.manual_seed(105 + rank)
     inputs = [
-        torch.randn(1, 128, 3, 2 * world_size, 64, device="cuda", dtype=torch.bfloat16).unbind(2)
+        torch.randn(1, 128, 3, 2 * world_size, 64, device="cuda", dtype=torch.bfloat16)
+        .unbind(2)
         for _ in range(2)
     ]
     refs = [attention._forward_unfused(*qkv) for qkv in inputs]
-    graph = None
+    runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+    runner.set_ce_replay_hook(context.before_graph_replay)
+    graph_call = runner.wrap(attention)
     try:
         # Allocate and warm the pool before testing a stream switch without a host barrier.
         attention(*inputs[0])
@@ -537,21 +545,17 @@ def _logic_stream_handoff_and_retry(rank: int, world_size: int) -> None:
             producer.wait_stream(stream)
         for actual, ref in zip(outputs, refs, strict=True):
             torch.testing.assert_close(actual, ref)
-        graph = torch.cuda.CUDAGraph()
-        with resolved_extra_keys_scope({}), torch.cuda.graph(graph):
-            captured = attention(*inputs[0])
+        captured = graph_call(*inputs[0])
         # The next request can replay immediately after an all-rank failure, bypassing Python.
         with patch.object(inner, "forward_head_group", side_effect=RuntimeError("injected")):
             with pytest.raises(RuntimeError, match="injected"):
                 attention(*inputs[0])
-        for fixed, replacement in zip(*inputs, strict=True):
-            fixed.copy_(replacement)
-        graph.replay()
-        torch.testing.assert_close(captured, refs[1])
-        graph = None
+        torch.testing.assert_close(captured, refs[0])
+        torch.testing.assert_close(graph_call(*inputs[1]), refs[1])
+        runner.clear()
         torch.testing.assert_close(attention(*inputs[1]), refs[1])
     finally:
-        graph = None
+        runner.clear()
         context.close()
 
     torch.manual_seed(106 + rank)
@@ -585,10 +589,7 @@ def _logic_graph_replay_stream_handoff(rank: int, world_size: int) -> None:
         CUDAGraphRunner,
         CUDAGraphRunnerConfig,
     )
-    from tensorrt_llm._torch.visual_gen.pipeline import (
-        BasePipeline,
-        _PipelineUlyssesCEContext,
-    )
+    from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, _PipelineUlyssesCEContext
 
     context = _PipelineUlyssesCEContext(torch.device("cuda"))
     attention = UlyssesAttention(
@@ -601,8 +602,7 @@ def _logic_graph_replay_stream_handoff(rank: int, world_size: int) -> None:
     exchange = context.get_exchange(dist.group.WORLD, "per_head")
     torch.manual_seed(207 + rank)
     inputs = [
-        torch.randn(1, 128, 3, 2 * world_size, 64, device="cuda", dtype=torch.bfloat16)
-        .unbind(2)
+        torch.randn(1, 128, 3, 2 * world_size, 64, device="cuda", dtype=torch.bfloat16).unbind(2)
         for _ in range(2)
     ]
     references = [attention._forward_unfused(*qkv) for qkv in inputs]
@@ -691,7 +691,11 @@ def _logic_compiled_head_groups(rank: int, world_size: int) -> None:
     """Compiled blocks must still enter CE, including VisualGen-managed graph replay."""
     from torch._dynamo.testing import CompileCounterWithBackend
 
-    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import resolved_extra_keys_scope
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+        CUDAGraphRunner,
+        CUDAGraphRunnerConfig,
+        resolved_extra_keys_scope,
+    )
 
     context = _PreparedCEContext()
     inner = VanillaAttention(num_heads=2, head_dim=64)
@@ -720,7 +724,8 @@ def _logic_compiled_head_groups(rank: int, world_size: int) -> None:
         return attention(q * 1, k, v) + 0
 
     compiled = torch.compile(block, backend=counter, fullgraph=False)
-    graph = None
+    runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+    runner.set_ce_replay_hook(context.before_graph_replay)
     try:
         actual = compiled(q, k, v)
         assert counter.frame_count >= 1
@@ -728,13 +733,17 @@ def _logic_compiled_head_groups(rank: int, world_size: int) -> None:
         assert not other._ce_warmed_shapes
         torch.testing.assert_close(actual, reference)
 
-        graph = torch.cuda.CUDAGraph()
-        with resolved_extra_keys_scope({}), torch.cuda.graph(graph):
-            captured = compiled(q, k, v)
-        graph.replay()
-        torch.testing.assert_close(captured, reference)
+        with (
+            resolved_extra_keys_scope({}),
+            patch("torch.cuda.is_current_stream_capturing", return_value=True),
+            pytest.raises(RuntimeError, match="requires a warmed VisualGen runner"),
+        ):
+            attention._try_head_groups(q, k, v, {})
+        graph_call = runner.wrap(compiled)
+        torch.testing.assert_close(graph_call(q, k, v), reference)
+        torch.testing.assert_close(graph_call(q, k, v), reference)
     finally:
-        del graph
+        runner.clear()
         context.close()
 
 

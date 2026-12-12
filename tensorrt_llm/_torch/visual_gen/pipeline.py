@@ -729,7 +729,7 @@ class BasePipeline(nn.Module):
         context = self._ulysses_ce_context
         if context is not None:
             for runner in runners:
-                runner.before_replay = context.before_graph_replay
+                runner.set_ce_replay_hook(context.before_graph_replay)
 
     @contextlib.contextmanager
     def transformer_quant_stage(self, *, ignore_steps_offset: int) -> Iterator[None]:
