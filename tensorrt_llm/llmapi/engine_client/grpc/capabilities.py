@@ -17,7 +17,7 @@ from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 
-from .errors import EngineStartupError
+from .errors import EngineStartupError, EngineValidationError
 
 __all__ = [
     "CapabilityCache",
@@ -223,14 +223,26 @@ def check_param_domain(
     *,
     is_float: bool = False,
 ) -> None:
-    """Validate `value` against a *ParamDomain proto message; raise ValueError on mismatch."""
+    """Validate `value` against a *ParamDomain proto message; raise EngineValidationError on mismatch."""
     if isinstance(value, bool) or (is_float and not math.isfinite(float(value))):
-        raise ValueError(f"{field_name} must be a finite number, got {value!r}")
+        raise EngineValidationError(
+            f"{field_name} must be a finite number, got {value!r}",
+            code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+            field=field_name,
+        )
     if domain is None:
-        raise ValueError(f"{field_name}={value!r} is not supported by this engine")
+        raise EngineValidationError(
+            f"{field_name}={value!r} is not supported by this engine",
+            code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+            field=field_name,
+        )
     kind = int(domain.kind)
     if kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_UNSUPPORTED:
-        raise ValueError(f"{field_name}={value!r} is not supported by this engine")
+        raise EngineValidationError(
+            f"{field_name}={value!r} is not supported by this engine",
+            code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+            field=field_name,
+        )
     if kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_ANY:
         return
     if kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_RANGE:
@@ -238,25 +250,33 @@ def check_param_domain(
             lo = domain.min_value
             if getattr(domain, "min_exclusive", False):
                 if not (value > lo):
-                    raise ValueError(
-                        f"{field_name}={value!r} is outside engine domain {describe_param_domain(domain)}"
+                    raise EngineValidationError(
+                        f"{field_name}={value!r} is outside engine domain {describe_param_domain(domain)}",
+                        code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                        field=field_name,
                     )
             else:
                 if not (value >= lo):
-                    raise ValueError(
-                        f"{field_name}={value!r} is outside engine domain {describe_param_domain(domain)}"
+                    raise EngineValidationError(
+                        f"{field_name}={value!r} is outside engine domain {describe_param_domain(domain)}",
+                        code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                        field=field_name,
                     )
         if domain.HasField("max_value"):
             hi = domain.max_value
             if getattr(domain, "max_exclusive", False):
                 if not (value < hi):
-                    raise ValueError(
-                        f"{field_name}={value!r} is outside engine domain {describe_param_domain(domain)}"
+                    raise EngineValidationError(
+                        f"{field_name}={value!r} is outside engine domain {describe_param_domain(domain)}",
+                        code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                        field=field_name,
                     )
             else:
                 if not (value <= hi):
-                    raise ValueError(
-                        f"{field_name}={value!r} is outside engine domain {describe_param_domain(domain)}"
+                    raise EngineValidationError(
+                        f"{field_name}={value!r} is outside engine domain {describe_param_domain(domain)}",
+                        code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                        field=field_name,
                     )
         return
     if kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_VALUES:
@@ -267,8 +287,10 @@ def check_param_domain(
             else any(int(value) == int(v) for v in allowed)
         )
         if not ok:
-            raise ValueError(
-                f"{field_name}={value!r} is not accepted by this engine (allowed: {allowed})"
+            raise EngineValidationError(
+                f"{field_name}={value!r} is not accepted by this engine (allowed: {allowed})",
+                code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                field=field_name,
             )
         return
     if kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_NO_EFFECT_ONLY:
@@ -281,12 +303,18 @@ def check_param_domain(
             else any(int(value) == int(v) for v in allowed)
         )
         if not ok:
-            raise ValueError(
+            raise EngineValidationError(
                 f"{field_name}={value!r} is not supported by this engine "
-                f"(only no-effect value {allowed} is accepted)"
+                f"(only no-effect value {allowed} is accepted)",
+                code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                field=field_name,
             )
         return
-    raise ValueError(f"{field_name} has unknown engine ParamDomainKind={kind}")
+    raise EngineValidationError(
+        f"{field_name} has unknown engine ParamDomainKind={kind}",
+        code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        field=field_name,
+    )
 
 
 def param_domain_accepts(
@@ -428,33 +456,53 @@ class CapabilityCache:
         return mismatches
 
     def validate_request(self, req: ProtoMessage, *, max_request_bytes: int = 0) -> None:
-        """Synchronous pre-submit capability and domain validation (raises ValueError -> HTTP 400)."""
+        """Synchronous pre-submit capability and domain validation.
+
+        Raises:
+            EngineValidationError: Subclass of both ``EngineRequestError`` (``RequestError``)
+                and ``ValueError``, mapped to HTTP 400 across OpenAIServer and Dynamo.
+        """
         caps = self._caps
 
         if not req.HasField("handle"):
-            raise ValueError("request.handle is required")
+            raise EngineValidationError("request.handle is required", field="handle")
         if not req.prompt_tokens:
-            raise ValueError("prompt_tokens must be non-empty")
+            raise EngineValidationError("prompt_tokens must be non-empty", field="prompt_tokens")
         if max_request_bytes > 0:
             req_size = req.ByteSize()
             if req_size > max_request_bytes:
-                raise ValueError(
+                raise EngineValidationError(
                     f"Request serialized size {req_size} exceeds session limit "
                     f"max_request_bytes={max_request_bytes}"
                 )
 
-        if int(req.phase) != pb.common_pb2.PHASE_AGGREGATED:
-            raise ValueError(
-                f"phase={req.phase} is not supported (only aggregated requests are enabled)"
+        req_phase = int(getattr(req, "phase"))
+        if req_phase != pb.common_pb2.PHASE_AGGREGATED:
+            raise EngineValidationError(
+                f"phase={req_phase} is not supported (only aggregated requests are enabled)",
+                code=pb.common_pb2.ERROR_CODE_PHASE_NOT_SUPPORTED,
+                field="phase",
             )
         if req.HasField("disagg"):
-            raise ValueError("disaggregated requests are not supported on this engine client")
+            raise EngineValidationError(
+                "disaggregated requests are not supported on this engine client",
+                code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                field="disagg",
+            )
         if req.HasField("lora"):
-            raise ValueError("lora is not supported by this engine")
+            raise EngineValidationError(
+                "lora is not supported by this engine",
+                code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                field="lora",
+            )
         if req.HasField("mm"):
             mm = req.mm
             if mm.mode != pb.request_pb2.MULTIMODAL_MODE_NONE:
-                raise ValueError("multimodal input is not supported by this engine")
+                raise EngineValidationError(
+                    "multimodal input is not supported by this engine",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="mm",
+                )
             if (
                 mm.media
                 or mm.items
@@ -464,20 +512,27 @@ class CapabilityCache:
                 or mm.HasField("processor_options")
                 or mm.HasField("item_metadata")
             ):
-                raise ValueError(
-                    "multimodal payload fields must not be set when mm.mode=MULTIMODAL_MODE_NONE"
+                raise EngineValidationError(
+                    "multimodal payload fields must not be set when mm.mode=MULTIMODAL_MODE_NONE",
+                    field="mm",
                 )
         if req.encoder_input_tokens:
             if not (caps.HasField("model") and caps.model.is_encoder_decoder):
-                raise ValueError("encoder_input_tokens is only supported on encoder-decoder models")
+                raise EngineValidationError(
+                    "encoder_input_tokens is only supported on encoder-decoder models",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="encoder_input_tokens",
+                )
 
         if caps.HasField("model"):
-            vocab_limit = int(caps.model.vocab_size) if caps.model.vocab_size > 0 else 0
+            model_caps = getattr(caps, "model")
+            vocab_limit = int(model_caps.vocab_size) if model_caps.vocab_size > 0 else 0
             if vocab_limit > 0:
                 for tok in req.prompt_tokens:
                     if tok < 0 or tok >= vocab_limit:
-                        raise ValueError(
-                            f"prompt token id {tok} is out of vocab range [0, {vocab_limit})"
+                        raise EngineValidationError(
+                            f"prompt token id {tok} is out of vocab range [0, {vocab_limit})",
+                            field="prompt_tokens",
                         )
             cp_size = (
                 max(1, int(caps.parallel.cp))
@@ -485,63 +540,94 @@ class CapabilityCache:
                 else 1
             )
             prompt_len = len(req.prompt_tokens)
-            if caps.model.max_seq_len > 0 and prompt_len >= caps.model.max_seq_len:
-                raise ValueError(
-                    f"This model's maximum context length is {caps.model.max_seq_len} tokens. "
-                    f"However, your messages resulted in {prompt_len} tokens."
+            max_seq_len = int(model_caps.max_seq_len)
+            if max_seq_len > 0 and prompt_len >= max_seq_len:
+                raise EngineValidationError(
+                    f"This model's maximum context length is {max_seq_len} tokens. "
+                    f"However, your messages resulted in {prompt_len} tokens.",
+                    code=pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG,
+                    field="prompt_tokens",
                 )
             eff_prompt = (prompt_len + cp_size - 1) // cp_size
+            max_num_tokens = int(model_caps.max_num_tokens)
             if (
-                not caps.model.chunked_prefill
-                and caps.model.max_num_tokens > 0
-                and eff_prompt > caps.model.max_num_tokens
+                not model_caps.chunked_prefill
+                and max_num_tokens > 0
+                and eff_prompt > max_num_tokens
             ):
-                raise ValueError(
+                raise EngineValidationError(
                     f"prompt length {prompt_len} exceeds max_num_tokens "
-                    f"{caps.model.max_num_tokens} without chunked_prefill"
+                    f"{max_num_tokens} without chunked_prefill",
+                    code=pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG,
+                    field="prompt_tokens",
                 )
 
         if not req.HasField("stop") or not req.stop.HasField("end_id"):
-            raise ValueError("stop.end_id is required")
+            raise EngineValidationError("stop.end_id is required", field="stop.end_id")
         stop = req.stop
         if stop.HasField("max_tokens") and stop.max_tokens < 1:
-            raise ValueError(f"stop.max_tokens must be >= 1, got {stop.max_tokens}")
+            raise EngineValidationError(
+                f"stop.max_tokens must be >= 1, got {stop.max_tokens}",
+                field="stop.max_tokens",
+            )
         sc = caps.stop if caps.HasField("stop") else None
         if stop.HasField("min_tokens"):
             if sc is None or not sc.HasField("min_tokens"):
-                raise ValueError("stop.min_tokens is not supported by this engine")
+                raise EngineValidationError(
+                    "stop.min_tokens is not supported by this engine",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="stop.min_tokens",
+                )
             check_param_domain("stop.min_tokens", stop.min_tokens, sc.min_tokens)
         if stop.sequences:
             max_seqs = int(sc.max_sequences) if sc is not None else 0
             if max_seqs == 0:
-                raise ValueError("stop.sequences is not supported by this engine")
+                raise EngineValidationError(
+                    "stop.sequences is not supported by this engine",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="stop.sequences",
+                )
             if len(stop.sequences) > max_seqs:
-                raise ValueError(
-                    f"stop.sequences has {len(stop.sequences)} entries, max is {max_seqs}"
+                raise EngineValidationError(
+                    f"stop.sequences has {len(stop.sequences)} entries, max is {max_seqs}",
+                    field="stop.sequences",
                 )
             max_seq_len_stop = int(sc.max_sequence_len) if sc is not None else 0
             for i, seq in enumerate(stop.sequences):
                 if not seq.tokens:
-                    raise ValueError(f"stop.sequences[{i}] must be non-empty")
+                    raise EngineValidationError(
+                        f"stop.sequences[{i}] must be non-empty",
+                        field="stop.sequences",
+                    )
                 if max_seq_len_stop > 0 and len(seq.tokens) > max_seq_len_stop:
-                    raise ValueError(
-                        f"stop.sequences[{i}] length {len(seq.tokens)} > max {max_seq_len_stop}"
+                    raise EngineValidationError(
+                        f"stop.sequences[{i}] length {len(seq.tokens)} > max {max_seq_len_stop}",
+                        field="stop.sequences",
                     )
         if stop.bad_sequences:
             if sc is None or not sc.bad_sequences:
-                raise ValueError("stop.bad_sequences is not supported by this engine")
+                raise EngineValidationError(
+                    "stop.bad_sequences is not supported by this engine",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="stop.bad_sequences",
+                )
             max_bad = int(sc.max_bad_sequences or sc.max_sequences)
             if max_bad > 0 and len(stop.bad_sequences) > max_bad:
-                raise ValueError(
-                    f"stop.bad_sequences has {len(stop.bad_sequences)} entries, max is {max_bad}"
+                raise EngineValidationError(
+                    f"stop.bad_sequences has {len(stop.bad_sequences)} entries, max is {max_bad}",
+                    field="stop.bad_sequences",
                 )
             max_bad_len = int(sc.max_bad_sequence_len or sc.max_sequence_len)
             for i, seq in enumerate(stop.bad_sequences):
                 if not seq.tokens:
-                    raise ValueError(f"stop.bad_sequences[{i}] must be non-empty")
+                    raise EngineValidationError(
+                        f"stop.bad_sequences[{i}] must be non-empty",
+                        field="stop.bad_sequences",
+                    )
                 if max_bad_len > 0 and len(seq.tokens) > max_bad_len:
-                    raise ValueError(
-                        f"stop.bad_sequences[{i}] length {len(seq.tokens)} > max {max_bad_len}"
+                    raise EngineValidationError(
+                        f"stop.bad_sequences[{i}] length {len(seq.tokens)} > max {max_bad_len}",
+                        field="stop.bad_sequences",
                     )
 
         self._validate_sampling(req)
@@ -551,8 +637,10 @@ class CapabilityCache:
             registered = set(caps.proc.registered_names) if caps.HasField("proc") else set()
             for name in req.logits_processors:
                 if name not in registered:
-                    raise ValueError(
-                        f"logits_processors entry {name!r} is not registered by engine {self.engine_name!r}"
+                    raise EngineValidationError(
+                        f"logits_processors entry {name!r} is not registered by this engine",
+                        code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                        field="logits_processors",
                     )
 
         if req.HasField("guided"):
@@ -561,11 +649,16 @@ class CapabilityCache:
                 cap_kind = _GUIDED_ONEOF_TO_CAP_KIND.get(gkind, 0)
                 allowed_kinds = set(caps.guided.kinds) if caps.HasField("guided") else set()
                 if cap_kind not in allowed_kinds:
-                    raise ValueError(
-                        f"guided_decoding guided.{gkind} is not supported by this engine"
+                    raise EngineValidationError(
+                        f"guided_decoding guided.{gkind} is not supported by this engine",
+                        code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                        field=f"guided.{gkind}",
                     )
                 if gkind == "json_object" and not req.guided.json_object:
-                    raise ValueError("guided.json_object must be true when set")
+                    raise EngineValidationError(
+                        "guided.json_object must be true when set",
+                        field="guided.json_object",
+                    )
 
         self._validate_scheduling(req)
         self._validate_kv(req)
@@ -581,19 +674,36 @@ class CapabilityCache:
         beam_w = int(sp.beam_width) if sp.beam_width else 1
         use_beam_search = bool(sp.use_beam_search) if sp.HasField("use_beam_search") else False
         if use_beam_search or beam_w > 1 or bool(sp.beam_width_array):
-            raise ValueError("beam search is not supported by this engine client")
+            if use_beam_search:
+                beam_reject_field = "sampling.use_beam_search"
+            elif beam_w > 1:
+                beam_reject_field = "sampling.beam_width"
+            else:
+                beam_reject_field = "sampling.beam_width_array"
+            raise EngineValidationError(
+                "beam search is not supported by this engine client",
+                code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                field=beam_reject_field,
+            )
         if sp.HasField("num_return_beams"):
-            raise ValueError("sampling.num_return_beams is not supported without beam search")
+            raise EngineValidationError(
+                "sampling.num_return_beams is not supported without beam search",
+                code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                field="sampling.num_return_beams",
+            )
         for beam_field in ("length_penalty", "early_stopping", "beam_search_diversity_rate"):
             if sp.HasField(beam_field):
-                raise ValueError(
-                    f"sampling.{beam_field} is a beam-search parameter and is not supported by this engine client"
+                raise EngineValidationError(
+                    f"sampling.{beam_field} is a beam-search parameter and is not supported by this engine client",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field=f"sampling.{beam_field}",
                 )
 
         max_num_seq = max(1, int(sc.max_num_sequences)) if sc is not None else 1
         if num_seq > max_num_seq:
-            raise ValueError(
-                f"sampling.num_sequences={num_seq} exceeds engine max_num_sequences={max_num_seq}"
+            raise EngineValidationError(
+                f"sampling.num_sequences={num_seq} exceeds engine max_num_sequences={max_num_seq}",
+                field="sampling.num_sequences",
             )
 
         for req_f in (
@@ -623,11 +733,16 @@ class CapabilityCache:
 
         if sp.logit_bias:
             if sc is None or not (sc.HasField("logit_bias") and sc.logit_bias.supported):
-                raise ValueError("sampling.logit_bias is not supported by this engine")
+                raise EngineValidationError(
+                    "sampling.logit_bias is not supported by this engine",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="sampling.logit_bias",
+                )
             if sc.logit_bias.max_entries > 0 and len(sp.logit_bias) > sc.logit_bias.max_entries:
-                raise ValueError(
+                raise EngineValidationError(
                     f"sampling.logit_bias has {len(sp.logit_bias)} entries, max is "
-                    f"{sc.logit_bias.max_entries}"
+                    f"{sc.logit_bias.max_entries}",
+                    field="sampling.logit_bias",
                 )
             vocab_limit = (
                 int(caps.model.vocab_size)
@@ -638,22 +753,29 @@ class CapabilityCache:
             for entry in sp.logit_bias:
                 tid = int(entry.token_id)
                 if tid in seen_ids:
-                    raise ValueError(f"Duplicate token_id {tid} in sampling.logit_bias")
+                    raise EngineValidationError(
+                        f"Duplicate token_id {tid} in sampling.logit_bias",
+                        field="sampling.logit_bias",
+                    )
                 seen_ids.add(tid)
                 if tid < 0 or (vocab_limit > 0 and tid >= vocab_limit):
-                    raise ValueError(
-                        f"sampling.logit_bias token_id {tid} is outside [0, {vocab_limit})"
+                    raise EngineValidationError(
+                        f"sampling.logit_bias token_id {tid} is outside [0, {vocab_limit})",
+                        field="sampling.logit_bias",
                     )
                 if not math.isfinite(entry.bias) or not (-100.0 <= entry.bias <= 100.0):
-                    raise ValueError(
-                        f"sampling.logit_bias bias {entry.bias} must be finite in [-100, 100]"
+                    raise EngineValidationError(
+                        f"sampling.logit_bias bias {entry.bias} must be finite in [-100, 100]",
+                        field="sampling.logit_bias",
                     )
 
         if sp.logprobs_mode != pb.request_pb2.LOGPROBS_MODE_UNSPECIFIED:
             valid_modes = list(caps.logprobs.modes) if caps.HasField("logprobs") else []
             if int(sp.logprobs_mode) not in valid_modes:
-                raise ValueError(
-                    f"sampling.logprobs_mode={sp.logprobs_mode} is not supported by this engine"
+                raise EngineValidationError(
+                    f"sampling.logprobs_mode={sp.logprobs_mode} is not supported by this engine",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="sampling.logprobs_mode",
                 )
 
     def _validate_output_options(self, req: ProtoMessage) -> None:
@@ -664,76 +786,146 @@ class CapabilityCache:
         caps_lp = caps.logprobs if caps.HasField("logprobs") else None
         if out.HasField("logprobs"):
             if caps_lp is None or not caps_lp.HasField("max_top_k"):
-                raise ValueError("output.logprobs is not supported by this engine")
+                raise EngineValidationError(
+                    "output.logprobs is not supported by this engine",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="output.logprobs",
+                )
             if out.logprobs > caps_lp.max_top_k:
-                raise ValueError(
-                    f"output.logprobs={out.logprobs} exceeds engine max_top_k={caps_lp.max_top_k}"
+                raise EngineValidationError(
+                    f"output.logprobs={out.logprobs} exceeds engine max_top_k={caps_lp.max_top_k}",
+                    field="output.logprobs",
                 )
         if out.HasField("logprob_rank") and out.logprob_rank:
             if caps_lp is None or not caps_lp.rank:
-                raise ValueError("output.logprob_rank is not supported by this engine")
+                raise EngineValidationError(
+                    "output.logprob_rank is not supported by this engine",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="output.logprob_rank",
+                )
         if out.HasField("prompt_logprobs"):
             if caps_lp is None or not (caps_lp.HasField("prompt") and caps_lp.prompt.supported):
-                raise ValueError("output.prompt_logprobs is not supported by this engine")
+                raise EngineValidationError(
+                    "output.prompt_logprobs is not supported by this engine",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="output.prompt_logprobs",
+                )
             if out.prompt_logprobs > caps_lp.prompt.max_top_k:
-                raise ValueError(
+                raise EngineValidationError(
                     f"output.prompt_logprobs={out.prompt_logprobs} exceeds engine max_top_k="
-                    f"{caps_lp.prompt.max_top_k}"
+                    f"{caps_lp.prompt.max_top_k}",
+                    field="output.prompt_logprobs",
                 )
         if out.HasField("prompt_logprob_rank") and out.prompt_logprob_rank:
             if caps_lp is None or not caps_lp.rank:
-                raise ValueError("output.prompt_logprob_rank is not supported by this engine")
+                raise EngineValidationError(
+                    "output.prompt_logprob_rank is not supported by this engine",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="output.prompt_logprob_rank",
+                )
         if out.HasField("tensors"):
-            raise ValueError("output tensor delivery is not supported on this engine client")
+            raise EngineValidationError(
+                "output tensor delivery is not supported on this engine client",
+                code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                field="output.tensors",
+            )
         if out.HasField("metrics"):
             m = out.metrics
             mc = caps.metrics if caps.HasField("metrics") else None
             if m.perf and not (mc and mc.perf):
-                raise ValueError("output.metrics.perf is not supported by this engine")
+                raise EngineValidationError(
+                    "output.metrics.perf is not supported by this engine",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="output.metrics.perf",
+                )
             if m.time_breakdown and not (mc and mc.time_breakdown):
-                raise ValueError("output.metrics.time_breakdown is not supported by this engine")
+                raise EngineValidationError(
+                    "output.metrics.time_breakdown is not supported by this engine",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="output.metrics.time_breakdown",
+                )
             if m.decoding_stats and not (mc and mc.decoding_stats):
-                raise ValueError("output.metrics.decoding_stats is not supported by this engine")
+                raise EngineValidationError(
+                    "output.metrics.decoding_stats is not supported by this engine",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="output.metrics.decoding_stats",
+                )
         if out.return_expanded_prompt:
             mm_modes = list(caps.mm.modes) if caps.HasField("mm") else []
             if pb.request_pb2.MULTIMODAL_MODE_MEDIA not in mm_modes:
-                raise ValueError("output.return_expanded_prompt is not supported by this engine")
+                raise EngineValidationError(
+                    "output.return_expanded_prompt is not supported by this engine",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="output.return_expanded_prompt",
+                )
 
     def _validate_scheduling(self, req: ProtoMessage) -> None:
         caps = self._caps
         sc = caps.sched if caps.HasField("sched") else None
         if req.HasField("queue_age_us"):
             if sc is None or not sc.queue_age:
-                raise ValueError("queue_age_us is not supported by this engine")
+                raise EngineValidationError(
+                    "queue_age_us is not supported by this engine",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="queue_age_us",
+                )
         if not req.HasField("sched"):
             return
         sched = req.sched
         if sched.HasField("priority"):
             if sc is None or not (sc.HasField("priority") and sc.priority.supported):
-                raise ValueError("sched.priority is not supported by this engine")
+                raise EngineValidationError(
+                    "sched.priority is not supported by this engine",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="sched.priority",
+                )
             if not math.isfinite(sched.priority) or not (0.0 <= sched.priority <= 1.0):
-                raise ValueError(f"sched.priority must be in [0, 1], got {sched.priority}")
+                raise EngineValidationError(
+                    f"sched.priority must be in [0, 1], got {sched.priority}",
+                    field="sched.priority",
+                )
         if sched.HasField("attention_dp_rank"):
             if sc is None or not sc.dp_targeting:
-                raise ValueError("sched.attention_dp_rank is not supported by this engine")
+                raise EngineValidationError(
+                    "sched.attention_dp_rank is not supported by this engine",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="sched.attention_dp_rank",
+                )
             dp_size = EngineParallelism.from_capabilities(caps).attention_dp_size
             if dp_size is not None and sched.attention_dp_rank >= dp_size:
-                raise ValueError(
+                raise EngineValidationError(
                     f"sched.attention_dp_rank must be in [0, {dp_size}), "
-                    f"got {sched.attention_dp_rank}"
+                    f"got {sched.attention_dp_rank}",
+                    field="sched.attention_dp_rank",
                 )
         if sched.HasField("attention_dp_relax"):
             if sc is None or not sc.dp_targeting:
-                raise ValueError("sched.attention_dp_relax is not supported by this engine")
+                raise EngineValidationError(
+                    "sched.attention_dp_relax is not supported by this engine",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="sched.attention_dp_relax",
+                )
         if sched.agent_hierarchy:
             if sc is None or not sc.agent_hierarchy:
-                raise ValueError("sched.agent_hierarchy is not supported by this engine")
+                raise EngineValidationError(
+                    "sched.agent_hierarchy is not supported by this engine",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="sched.agent_hierarchy",
+                )
         if sched.HasField("subagent_affinity_id"):
             if sc is None or not sc.subagent_affinity:
-                raise ValueError("sched.subagent_affinity_id is not supported by this engine")
+                raise EngineValidationError(
+                    "sched.subagent_affinity_id is not supported by this engine",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="sched.subagent_affinity_id",
+                )
         if sched.HasField("conversation_id"):
             if sc is None or not sc.conversation_id:
-                raise ValueError("sched.conversation_id is not supported by this engine")
+                raise EngineValidationError(
+                    "sched.conversation_id is not supported by this engine",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="sched.conversation_id",
+                )
 
     def _validate_kv(self, req: ProtoMessage) -> None:
         if not req.HasField("kv"):
@@ -743,21 +935,40 @@ class CapabilityCache:
         kv = req.kv
         if kv.HasField("cache_salt"):
             if kc is None or not kc.cache_salt:
-                raise ValueError("kv.cache_salt is not supported by this engine")
+                raise EngineValidationError(
+                    "kv.cache_salt is not supported by this engine",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="kv.cache_salt",
+                )
             if len(kv.cache_salt.encode("utf-8")) > 256:
-                raise ValueError("kv.cache_salt must be <= 256 bytes")
+                raise EngineValidationError(
+                    "kv.cache_salt must be <= 256 bytes",
+                    field="kv.cache_salt",
+                )
         if kv.HasField("retention"):
             if kc is None or not kc.retention:
-                raise ValueError("kv.retention is not supported by this engine")
+                raise EngineValidationError(
+                    "kv.retention is not supported by this engine",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="kv.retention",
+                )
         if kv.HasField("hints"):
             if kc is None or not (kc.HasField("hints") and bool(kc.hints.versions)):
-                raise ValueError("kv.hints is not supported by this engine")
+                raise EngineValidationError(
+                    "kv.hints is not supported by this engine",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="kv.hints",
+                )
             allowed_versions = list(kc.hints.versions)
             if kv.hints.protocol_version not in allowed_versions:
-                raise ValueError(
-                    f"kv.hints.protocol_version {kv.hints.protocol_version!r} is not in "
-                    f"supported versions {allowed_versions}"
+                raise EngineValidationError(
+                    f"kv.hints.protocol_version {kv.hints.protocol_version!r} is not supported "
+                    "by this engine",
+                    field="kv.hints.protocol_version",
                 )
             max_hb = int(kc.hints.max_bytes)
             if max_hb > 0 and kv.hints.ByteSize() > max_hb:
-                raise ValueError(f"kv.hints size {kv.hints.ByteSize()} exceeds max_bytes={max_hb}")
+                raise EngineValidationError(
+                    f"kv.hints size {kv.hints.ByteSize()} exceeds max_bytes={max_hb}",
+                    field="kv.hints",
+                )

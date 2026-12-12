@@ -357,6 +357,10 @@ class MuseSparkOpenVisionAttention(Attention):
             reduce_output=(
                 not model_config.mapping.enable_attention_dp and model_config.mapping.tp_size > 1
             ),
+            # The tower runs with its own metadata. A registered layer would
+            # take the custom-op path under torch.compile or a breakable CUDA
+            # graph, which runs it with the decoder's metadata.
+            register_to_config=False,
         )
 
     def forward(  # type: ignore[override]

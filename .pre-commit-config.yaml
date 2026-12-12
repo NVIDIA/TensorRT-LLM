@@ -567,19 +567,11 @@ common-files: &common_files |
         tests/unittest/_torch/misc/test_autotuner.py |
         tests/unittest/_torch/misc/test_share_tensor.py |
         tests/unittest/_torch/misc/test_virtual_memory.py |
-        tests/unittest/_torch/modeling/test_modeling_bert.py |
-        tests/unittest/_torch/modeling/test_modeling_clip.py |
-        tests/unittest/_torch/modeling/test_modeling_gemma3.py |
-        tests/unittest/_torch/modeling/test_modeling_gpt_oss.py |
         tests/unittest/_torch/modeling/test_modeling_llama.py |
-        tests/unittest/_torch/modeling/test_modeling_llama_min_latency.py |
-        tests/unittest/_torch/modeling/test_modeling_mixtral.py |
-        tests/unittest/_torch/modeling/test_modeling_mllama.py |
         tests/unittest/_torch/modeling/test_modeling_nemotron.py |
         tests/unittest/_torch/modeling/test_modeling_nemotron_h.py |
         tests/unittest/_torch/modeling/test_modeling_nemotron_nas.py |
         tests/unittest/_torch/modeling/test_modeling_out_of_tree.py |
-        tests/unittest/_torch/modeling/test_modeling_phi3.py |
         tests/unittest/_torch/modeling/test_modeling_qwen.py |
         tests/unittest/_torch/modeling/test_modeling_qwen2_5vl.py |
         tests/unittest/_torch/modeling/test_modeling_qwen_moe.py |
@@ -1293,19 +1285,11 @@ legacy-files: &legacy_files |
         tests/unittest/_torch/misc/test_autotuner.py |
         tests/unittest/_torch/misc/test_share_tensor.py |
         tests/unittest/_torch/misc/test_virtual_memory.py |
-        tests/unittest/_torch/modeling/test_modeling_bert.py |
-        tests/unittest/_torch/modeling/test_modeling_clip.py |
-        tests/unittest/_torch/modeling/test_modeling_gemma3.py |
-        tests/unittest/_torch/modeling/test_modeling_gpt_oss.py |
         tests/unittest/_torch/modeling/test_modeling_llama.py |
-        tests/unittest/_torch/modeling/test_modeling_llama_min_latency.py |
-        tests/unittest/_torch/modeling/test_modeling_mixtral.py |
-        tests/unittest/_torch/modeling/test_modeling_mllama.py |
         tests/unittest/_torch/modeling/test_modeling_nemotron.py |
         tests/unittest/_torch/modeling/test_modeling_nemotron_h.py |
         tests/unittest/_torch/modeling/test_modeling_nemotron_nas.py |
         tests/unittest/_torch/modeling/test_modeling_out_of_tree.py |
-        tests/unittest/_torch/modeling/test_modeling_phi3.py |
         tests/unittest/_torch/modeling/test_modeling_qwen.py |
         tests/unittest/_torch/modeling/test_modeling_qwen2_5vl.py |
         tests/unittest/_torch/modeling/test_modeling_qwen_moe.py |
