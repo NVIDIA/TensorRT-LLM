@@ -2706,8 +2706,21 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         num_steps: int | None = None,
         start_step: int = 0,
         activities: list[str] | None = None,
+        with_stack: bool = False,
+        record_shapes: bool = False,
+        profile_memory: bool = False,
+        profile_prefix: str | None = None,
     ) -> None:
-        del output_dir, num_steps, start_step, activities
+        del (
+            output_dir,
+            num_steps,
+            start_step,
+            activities,
+            with_stack,
+            record_shapes,
+            profile_memory,
+            profile_prefix,
+        )
         raise EngineUnsupportedError(
             "/start_profile is not supported on external trtllm.engine.v1 frontends"
         )

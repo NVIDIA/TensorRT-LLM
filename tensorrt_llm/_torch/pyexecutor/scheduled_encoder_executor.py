@@ -281,6 +281,8 @@ class ScheduledEncoderExecutor:
             broadcast_start=self._request_queue.enqueue_profile_start_request,
             broadcast_stop=self._request_queue.enqueue_profile_stop_request,
             pause_hang_detector=self._hang_detector.pause,
+            extend_hang_detector=self._hang_detector.extend,
+            sync_ranks_stop=self.dist.allgather if self.dist.world_size > 1 else None,
         )
 
         if llm_args.enable_iter_perf_stats:
@@ -463,6 +465,11 @@ class ScheduledEncoderExecutor:
         num_steps: int | None = None,
         start_step: int = 0,
         activities: list[str] | None = None,
+        *,
+        with_stack: bool = False,
+        record_shapes: bool = True,
+        profile_memory: bool = False,
+        profile_prefix: str | None = None,
     ) -> None:
         """Profile a window of loop iterations on every rank; see ``ProfileController.start_profile``."""
         self._profiler.start_profile(
@@ -470,6 +477,10 @@ class ScheduledEncoderExecutor:
             num_steps=num_steps,
             start_step=start_step,
             activities=activities,
+            with_stack=with_stack,
+            record_shapes=record_shapes,
+            profile_memory=profile_memory,
+            profile_prefix=profile_prefix,
         )
 
     def stop_profile(self) -> None:

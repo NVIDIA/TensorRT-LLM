@@ -680,6 +680,7 @@ Start a profile window. All fields in the JSON body are optional.
    * - ``output_dir``
      - string
      - Directory where chrome traces are written. Defaults to ``$TLLM_TORCH_PROFILER_DIR`` if set, otherwise a temporary directory. One trace file per rank is written as ``trtllm-trace-<profile_id>-rank-<N>.json``; ``<profile_id>`` is a timestamp + short uuid so successive cycles don't collide.
+       Without runtime-control request signing, an explicit path requires a nonempty ``TLLM_TORCH_PROFILER_DIR``, must be written under ``TLLM_TORCH_PROFILER_DIR`` or its real path, and must resolve within it (relative paths resolve from ``TLLM_TORCH_PROFILER_DIR``; the server forwards the configured-root spelling so each rank resolves ``TLLM_TORCH_PROFILER_DIR`` through its own mounts). Signed requests may specify any server-side path (signed relative paths resolve from the worker's current working directory).
    * - ``num_steps``
      - int
      - Number of engine iterations to capture. When set, the engine stops the window automatically and you do not need to call ``/stop_profile``. When omitted, profiling runs until ``/stop_profile`` is called.
@@ -690,7 +691,7 @@ Start a profile window. All fields in the JSON body are optional.
      - list of string
      - Subset of ``["CPU", "GPU", "CUDA_PROFILER"]`` (default ``["CPU", "GPU"]``). When ``["CUDA_PROFILER"]`` is specified, ``torch.profiler`` is not started and only ``cudaProfilerStart`` / ``cudaProfilerStop`` are called — this composes cleanly with ``nsys profile -c cudaProfilerApi``.
 
-Response: ``200`` with ``{"message": "Profiling started"}`` on success. ``409`` with ``{"success": false, "message": ...}`` if a profile window is already active or pending (the backend does not silently queue a second window).
+Response: ``200`` with ``{"message": "Profiling started"}`` on success. An unsigned request with an explicit ``output_dir`` outside the configured root or without a configured root returns ``400``. ``409`` with ``{"success": false, "message": ...}`` if a profile window is already active or pending (the backend does not silently queue a second window).
 
 POST /stop_profile
 ~~~~~~~~~~~~~~~~~~
@@ -702,10 +703,10 @@ Example
 
 .. code-block:: bash
 
-   # Start a 30-iteration profile window into /tmp/traces.
+   # Start a 30-iteration window on a server launched with TLLM_TORCH_PROFILER_DIR=/tmp/traces.
    curl -s -X POST http://127.0.0.1:8000/start_profile \
        -H "Content-Type: application/json" \
-       -d '{"output_dir": "/tmp/traces", "num_steps": 30}'
+       -d '{"num_steps": 30}'
 
    # ... drive load via /v1/completions or /v1/chat/completions ...
 

@@ -599,6 +599,7 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
         cp_size=1,
         mapping=object(),
         barrier=Mock(),
+        allgather=Mock(return_value=[None] * 4),
     )
     dummy = object()
     runner = SimpleNamespace(enabled=False, padding_enabled=True, padding_dummy_requests={})

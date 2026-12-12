@@ -1679,15 +1679,21 @@ class BaseWorker(GenerationExecutor):
             "quantization": None if quant_algo is None else str(quant_algo),
         }
 
-    def start_profile(self,
-                      output_dir: Optional[str] = None,
-                      num_steps: Optional[int] = None,
-                      start_step: int = 0,
-                      activities: Optional[List[str]] = None) -> None:
-        """Forward profiling request to the underlying PyExecutor engine.
+    def start_engine_profile(self,
+                             output_dir: Optional[str] = None,
+                             num_steps: Optional[int] = None,
+                             start_step: int = 0,
+                             activities: Optional[List[str]] = None,
+                             *,
+                             with_stack: bool = False,
+                             record_shapes: bool = True,
+                             profile_memory: bool = False,
+                             profile_prefix: Optional[str] = None) -> None:
+        """Forward profiling request directly to the underlying PyExecutor engine.
 
-        Logs a warning if the engine is uninitialized or does not expose
-        the profiling API.
+        Unlike ``start_profile``, this method is never overridden by Ray
+        ``WorkerExtension`` classes so ``LLM.start_profile`` and HTTP
+        ``/start_profile`` keep a single consistent engine contract.
         """
         if self.engine is None:
             logger.warning(
@@ -1701,10 +1707,14 @@ class BaseWorker(GenerationExecutor):
         start_fn(output_dir=output_dir,
                  num_steps=num_steps,
                  start_step=start_step,
-                 activities=activities)
+                 activities=activities,
+                 with_stack=with_stack,
+                 record_shapes=record_shapes,
+                 profile_memory=profile_memory,
+                 profile_prefix=profile_prefix)
 
-    def stop_profile(self) -> None:
-        """Forward stop_profile request to the underlying PyExecutor engine."""
+    def stop_engine_profile(self) -> None:
+        """Forward stop_profile directly to the underlying PyExecutor engine."""
         if self.engine is None:
             logger.warning("stop_profile called but engine is not initialized.")
             return
@@ -1714,6 +1724,30 @@ class BaseWorker(GenerationExecutor):
                            "this API requires the PyTorch PyExecutor backend.")
             return
         stop_fn()
+
+    def start_profile(self,
+                      output_dir: Optional[str] = None,
+                      num_steps: Optional[int] = None,
+                      start_step: int = 0,
+                      activities: Optional[List[str]] = None,
+                      *,
+                      with_stack: bool = False,
+                      record_shapes: bool = True,
+                      profile_memory: bool = False,
+                      profile_prefix: Optional[str] = None) -> None:
+        """Forward profiling request to the underlying PyExecutor engine."""
+        self.start_engine_profile(output_dir=output_dir,
+                                  num_steps=num_steps,
+                                  start_step=start_step,
+                                  activities=activities,
+                                  with_stack=with_stack,
+                                  record_shapes=record_shapes,
+                                  profile_memory=profile_memory,
+                                  profile_prefix=profile_prefix)
+
+    def stop_profile(self) -> None:
+        """Forward stop_profile request to the underlying PyExecutor engine."""
+        self.stop_engine_profile()
 
     @staticmethod
     def _stats_serializer(stats) -> str:

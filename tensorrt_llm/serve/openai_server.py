@@ -11,6 +11,7 @@ import os
 import re
 import signal
 import socket
+import stat as stat_module
 import sys
 import tempfile
 import threading
@@ -44,7 +45,9 @@ from tensorrt_llm._utils import EnergyMonitor
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 # yapf: disable
 from tensorrt_llm.executor import CppExecutorError
-from tensorrt_llm.executor.request import PostprocArgs, PostprocParams
+from tensorrt_llm.executor.request import (PROFILE_ALREADY_IN_PROGRESS,
+                                           PROFILE_STOP_TIMEOUT, PostprocArgs,
+                                           PostprocParams)
 from tensorrt_llm.executor.rpc import RPCError
 from tensorrt_llm.executor.utils import (CONTEXT_LENGTH_EXCEEDED_CODE,
                                          is_context_length_exceeded_message)
@@ -591,6 +594,133 @@ def _build_forced_tool_call_decoding(tools, tool_parser_name, forced_tool_name):
         guided = GuidedDecodingParams(json_object=True)
 
     return begin_prefix, guided
+
+
+_MAX_PROFILE_OUTPUT_DIR_LEN = 4096
+_MAX_PROFILE_PATH_COMPONENT_BYTES = 255
+_MAX_PROFILE_SYMLINK_HOPS = 40
+_MAX_PROFILE_PATH_STEPS = 4096
+_PROFILE_OUTSIDE_ROOT_ERROR = (
+    "output_dir must stay within TLLM_TORCH_PROFILER_DIR "
+    "when request signing is disabled")
+
+
+def _resolve_dir_path(path: str,
+                      *,
+                      base: Optional[str] = None,
+                      confinement_root: Optional[str] = None) -> str:
+    """Resolve ``path`` in a single O(N) forward pass, rejecting loops, dangling links, and non-dirs."""
+    if "\x00" in path:
+        raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+    if os.path.isabs(path):
+        cur = os.sep
+    elif base is not None:
+        cur = base
+    else:
+        try:
+            cur = os.path.realpath(os.getcwd(), strict=True)
+        except OSError as exc:
+            raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR) from exc
+
+    queue: deque[str] = deque(path.split(os.sep))
+    seen_links = 0
+    steps = 0
+    missing = False
+
+    while queue:
+        steps += 1
+        if steps > _MAX_PROFILE_PATH_STEPS:
+            raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+        part = queue.popleft()
+        if not part or part == ".":
+            continue
+        if len(os.fsencode(part)) > _MAX_PROFILE_PATH_COMPONENT_BYTES:
+            raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+        if part == "..":
+            if missing:
+                raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+            if confinement_root is not None and cur == confinement_root:
+                raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+            cur = os.path.dirname(cur)
+            continue
+
+        nxt = os.path.join(cur, part)
+        if missing:
+            cur = nxt
+            continue
+
+        try:
+            st = os.lstat(nxt)
+        except FileNotFoundError:
+            missing = True
+            cur = nxt
+            continue
+        except OSError as exc:
+            raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR) from exc
+
+        if stat_module.S_ISLNK(st.st_mode):
+            seen_links += 1
+            if seen_links > _MAX_PROFILE_SYMLINK_HOPS:
+                raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+            try:
+                target_st = os.stat(nxt)
+                if not stat_module.S_ISDIR(target_st.st_mode):
+                    raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+                link_target = os.readlink(nxt)
+            except OSError as exc:
+                raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR) from exc
+            if os.path.isabs(link_target):
+                cur = os.sep
+            for link_part in reversed(link_target.split(os.sep)):
+                if link_part:
+                    queue.appendleft(link_part)
+        elif not stat_module.S_ISDIR(st.st_mode):
+            raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+        else:
+            cur = nxt
+
+    return cur
+
+
+def _resolve_unsigned_profile_output_dir(output_dir: str) -> str:
+    root_env = os.environ.get("TLLM_TORCH_PROFILER_DIR")
+    if not root_env:
+        raise ValueError("output_dir needs runtime-control request signing "
+                         "or TLLM_TORCH_PROFILER_DIR")
+    if len(output_dir) > _MAX_PROFILE_OUTPUT_DIR_LEN:
+        raise ValueError(
+            f"output_dir must be at most {_MAX_PROFILE_OUTPUT_DIR_LEN} characters"
+        )
+
+    resolved_root = _resolve_dir_path(root_env)
+    if os.path.isabs(output_dir):
+        out_parts = [p for p in output_dir.split(os.sep) if p and p != "."]
+        rel_parts: Optional[List[str]] = None
+        raw_abs = (root_env if os.path.isabs(root_env) else os.path.join(
+            os.getcwd(), root_env))
+        for prefix in (raw_abs, resolved_root):
+            pre_parts = [p for p in prefix.split(os.sep) if p and p != "."]
+            if out_parts[:len(pre_parts)] == pre_parts:
+                rel_parts = out_parts[len(pre_parts):]
+                break
+        if rel_parts is None:
+            raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+        resolved = _resolve_dir_path(os.sep.join(rel_parts),
+                                     base=resolved_root,
+                                     confinement_root=resolved_root)
+    else:
+        resolved = _resolve_dir_path(output_dir,
+                                     base=resolved_root,
+                                     confinement_root=resolved_root)
+
+    if os.path.commonpath([resolved_root, resolved]) != resolved_root:
+        raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+    rel = os.path.relpath(resolved, resolved_root)
+    forwarded = root_env if rel == "." else os.path.join(root_env, rel)
+    if (len(os.fsencode(resolved)) >= _MAX_PROFILE_OUTPUT_DIR_LEN
+            or len(os.fsencode(forwarded)) >= _MAX_PROFILE_OUTPUT_DIR_LEN):
+        raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+    return forwarded
 
 
 def _new_media_dir(root: Path) -> Path:
@@ -1674,12 +1804,7 @@ class OpenAIServer(_VideoRoutesMixin):
                                methods=["POST"])
 
         # Profiling endpoints (PyTorch backend only)
-        self.app.add_api_route("/start_profile",
-                               self.start_profile,
-                               methods=["POST"])
-        self.app.add_api_route("/stop_profile",
-                               self.stop_profile,
-                               methods=["POST"])
+        self._register_profile_routes()
 
         self._register_runtime_control_routes()
         self._register_memory_report_route()
@@ -1756,6 +1881,30 @@ class OpenAIServer(_VideoRoutesMixin):
                 status_code=HTTPStatus.UNAUTHORIZED,
                 detail=str(error),
             ) from error
+
+    def _register_profile_routes(self) -> None:
+        """Register ``POST /start_profile`` and ``POST /stop_profile``.
+
+        When a runtime-control API key is configured (via the server's
+        ``runtime_control_api_key`` or ``TRTLLM_RUNTIME_CONTROL_API_KEY``),
+        require runtime-control request signing on both endpoints.
+        """
+        api_key = (getattr(self, "_runtime_control_api_key", None)
+                   or os.getenv("TRTLLM_RUNTIME_CONTROL_API_KEY"))
+        dependencies = None
+        if api_key:
+            self._runtime_control_api_key = api_key
+            if not hasattr(self, "_runtime_control_replay_cache"):
+                self._runtime_control_replay_cache = RuntimeControlReplayCache()
+            dependencies = [Depends(self._require_runtime_control_auth)]
+        self.app.add_api_route("/start_profile",
+                               self.start_profile,
+                               methods=["POST"],
+                               dependencies=dependencies)
+        self.app.add_api_route("/stop_profile",
+                               self.stop_profile,
+                               methods=["POST"],
+                               dependencies=dependencies)
 
     def _register_memory_report_route(self) -> None:
         """Serve ``GET /memory_report`` in the GPU memory monitor's full mode.
@@ -4543,9 +4692,7 @@ class OpenAIServer(_VideoRoutesMixin):
             request: Optional[StartProfileRequest] = None) -> JSONResponse:
         """Start runtime profiling in the backend engine.
 
-        Request body (all optional): ``output_dir``, ``num_steps``,
-        ``start_step``, ``activities``. See ``StartProfileRequest`` for
-        descriptions.
+        See ``StartProfileRequest`` for the optional profiling settings.
 
         The backend ``PyExecutor.start_profile`` schedules the profile
         window and the broadcasted ``PROFILE_START_REQUEST_ID`` queue
@@ -4561,48 +4708,53 @@ class OpenAIServer(_VideoRoutesMixin):
         """
         if request is None:
             request = StartProfileRequest()
-        try:
-            await asyncio.to_thread(
-                self.generator.start_profile,
-                output_dir=request.output_dir,
-                num_steps=request.num_steps,
-                start_step=request.start_step,
-                activities=request.activities,
+
+        def _start_profile(profile_request: StartProfileRequest) -> None:
+            start_profile = getattr(self.generator, "start_profile", None)
+            if start_profile is None:
+                raise RuntimeError(
+                    "start_profile is not supported on this generator.")
+            output_dir = profile_request.output_dir
+            if output_dir is not None and not getattr(
+                    self, "_runtime_control_api_key", None):
+                output_dir = _resolve_unsigned_profile_output_dir(output_dir)
+            start_profile(
+                output_dir=output_dir,
+                num_steps=profile_request.num_steps,
+                start_step=profile_request.start_step,
+                activities=profile_request.activities,
+                with_stack=profile_request.with_stack,
+                record_shapes=profile_request.record_shapes,
+                profile_memory=profile_request.profile_memory,
+                profile_prefix=profile_request.profile_prefix,
             )
+
+        try:
+            await asyncio.to_thread(_start_profile, request)
         except NotImplementedError as e:
             return self._create_not_supported_error(str(e))
-        except RuntimeError as e:
-            # ``PyExecutor.start_profile`` raises RuntimeError when a
-            # profile window is already active or pending. Surface this
-            # to the caller as 409 so they can distinguish it from a
-            # generic backend failure (which keeps 500).
-            msg = str(e)
-            if "already in progress" in msg or "pending" in msg:
-                logger.info(f"/start_profile rejected: {msg}")
-                return JSONResponse(content={
-                    "success": False,
-                    "message": msg
-                },
-                                    status_code=409)
-            logger.error(f"/start_profile failed: {e}")
+        except (RuntimeError, OSError, ValueError, RPCError) as e:
+            error = e.cause if isinstance(
+                e, RPCError) and e.cause is not None else e
+            msg = str(error)
+            if isinstance(error, ValueError):
+                status = HTTPStatus.BAD_REQUEST
+            elif isinstance(error, RuntimeError) and (
+                    msg == PROFILE_ALREADY_IN_PROGRESS
+                    or msg.startswith(f"{PROFILE_ALREADY_IN_PROGRESS} (")):
+                status = HTTPStatus.CONFLICT
+            else:
+                status = HTTPStatus.INTERNAL_SERVER_ERROR
+
+            if status == HTTPStatus.INTERNAL_SERVER_ERROR:
+                logger.error(f"/start_profile failed: {e}")
+            else:
+                logger.info(f"/start_profile rejected: {e}")
             return JSONResponse(content={
                 "success": False,
                 "message": msg
             },
-                                status_code=500)
-        except (OSError, ValueError, TimeoutError) as e:
-            # OSError: filesystem/IPC failures while preparing the
-            # profile window. ValueError: schema-level rejections that
-            # slipped past Pydantic. TimeoutError: ack-queue wait gave
-            # up. Anything truly unexpected is allowed to propagate to
-            # FastAPI's middleware so we get a real stack trace in the
-            # server log instead of swallowing it as a generic 500.
-            logger.error(f"/start_profile failed: {e}")
-            return JSONResponse(content={
-                "success": False,
-                "message": str(e)
-            },
-                                status_code=500)
+                                status_code=status)
 
         return JSONResponse(content={"message": "Profiling started"})
 
@@ -4626,14 +4778,20 @@ class OpenAIServer(_VideoRoutesMixin):
             await asyncio.to_thread(self.generator.stop_profile)
         except NotImplementedError as e:
             return self._create_not_supported_error(str(e))
-        except (RuntimeError, OSError, TimeoutError) as e:
-            # RuntimeError: backend rejected the stop or broadcast
-            # enqueue failed. OSError: filesystem error flushing the
-            # trace. TimeoutError: ack-queue wait gave up. Truly
-            # unexpected exceptions propagate to FastAPI so they show
-            # up as a real stack trace rather than a swallowed 500.
+        except (RuntimeError, OSError, ValueError, RPCError, TimeoutError) as e:
             logger.error(f"/stop_profile failed: {e}")
-            return JSONResponse(content={"error": str(e)}, status_code=500)
+            error = e.cause if isinstance(
+                e, RPCError) and e.cause is not None else e
+            msg = str(error)
+            if isinstance(error, ValueError):
+                status = HTTPStatus.BAD_REQUEST
+            elif isinstance(
+                    error,
+                    RuntimeError) and msg.startswith(PROFILE_STOP_TIMEOUT):
+                status = HTTPStatus.GATEWAY_TIMEOUT
+            else:
+                status = HTTPStatus.INTERNAL_SERVER_ERROR
+            return JSONResponse(content={"error": msg}, status_code=status)
 
         return JSONResponse(content={"message": "Profiling stopped"})
 

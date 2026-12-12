@@ -88,9 +88,6 @@ BASELINE = {
     "tests/unittest/executor/test_spec_decode_stats_payload.py": [
         "TestServerOptIn._server OpenAIServer",
     ],
-    "tests/unittest/llmapi/apps/_test_trtllm_serve_profile.py": [
-        "server_with_mock_generator OpenAIServer",
-    ],
     "tests/unittest/llmapi/apps/test_anthropic_routes.py": [
         "_batch_client OpenAIServer",
         "_count_tokens_client OpenAIServer",

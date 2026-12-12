@@ -23,11 +23,18 @@ import concurrent.futures
 import queue
 import threading
 import time
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, Mock, call
 
 import pytest
 
-from tensorrt_llm.executor.request import StartProfileRequest, StopProfileRequest
+from tensorrt_llm._torch.pyexecutor.profiling import ProfileController
+from tensorrt_llm.executor import worker as worker_module
+from tensorrt_llm.executor.request import (
+    PROFILE_EXPORT_FAILED,
+    PROFILE_STOP_TIMEOUT,
+    StartProfileRequest,
+    StopProfileRequest,
+)
 from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 
 # These tests deliberately keep a real single-thread
@@ -96,16 +103,6 @@ def test_stop_profile_blocks_until_worker_acks(bare_proxy):
 
     worker_flush_duration = 0.5  # seconds the "worker" pretends to flush
 
-    def fake_worker_ack():
-        # Simulate the worker subprocess: dequeue the StopProfileRequest,
-        # spend ``worker_flush_duration`` flushing the chrome trace, then
-        # ack via ``profile_ack_queue``.
-        time.sleep(worker_flush_duration)
-        # The fix has the worker push an ack object to this queue after
-        # ``worker.stop_profile()`` returns. Pre-fix this code path is
-        # never read by the proxy, so the ack is dropped on the floor.
-        proxy.profile_ack_queue.get.return_value = ("stop", None)
-
     # Wire the mock so .get() blocks until the worker thread fires the ack.
     ack_event = threading.Event()
 
@@ -113,7 +110,8 @@ def test_stop_profile_blocks_until_worker_acks(bare_proxy):
         # Wait for the worker thread to finish, then return the ack.
         if not ack_event.wait(timeout=timeout):
             raise TimeoutError("ack not received within timeout")
-        return ("stop", None)
+        req = proxy.request_queue.put.call_args.args[0]
+        return ("stop", None, req.request_id)
 
     proxy.profile_ack_queue.get.side_effect = blocking_get
 
@@ -155,7 +153,8 @@ def test_start_profile_blocks_until_worker_acks(bare_proxy, tmp_path):
     def blocking_get(timeout=None):
         if not ack_event.wait(timeout=timeout):
             raise TimeoutError("ack not received within timeout")
-        return ("start", None)  # ("status", optional_error_message)
+        req = proxy.request_queue.put.call_args.args[0]
+        return ("start", None, req.request_id)
 
     proxy.profile_ack_queue.get.side_effect = blocking_get
 
@@ -166,11 +165,22 @@ def test_start_profile_blocks_until_worker_acks(bare_proxy, tmp_path):
     threading.Thread(target=worker, daemon=True).start()
 
     t0 = time.monotonic()
-    proxy.start_profile(output_dir=str(tmp_path), num_steps=5)
+    proxy.start_profile(
+        output_dir=str(tmp_path),
+        num_steps=5,
+        with_stack=True,
+        record_shapes=False,
+        profile_memory=True,
+        profile_prefix="capture",
+    )
     elapsed = time.monotonic() - t0
 
     assert proxy.request_queue.put.call_count == 1
-    assert isinstance(proxy.request_queue.put.call_args.args[0], StartProfileRequest)
+    request = proxy.request_queue.put.call_args.args[0]
+    assert isinstance(request, StartProfileRequest)
+    assert request.with_stack and request.profile_memory
+    assert not request.record_shapes
+    assert request.profile_prefix == "capture"
 
     assert elapsed >= worker_setup_duration * 0.9, (
         f"start_profile returned in {elapsed:.3f}s before worker acked "
@@ -191,7 +201,8 @@ def test_start_profile_propagates_worker_rejection_as_runtime_error(bare_proxy):
 
     def fake_get(timeout=None):
         # Worker reports the start was rejected by PyExecutor.
-        return ("start", "Profiling is already in progress (...)")
+        req = proxy.request_queue.put.call_args.args[0]
+        return ("start", "Profiling is already in progress (...)", req.request_id)
 
     proxy.profile_ack_queue.get.side_effect = fake_get
 
@@ -245,17 +256,8 @@ def test_profile_control_during_pre_shutdown_raises_runtime_error(bare_proxy, ki
     proxy.profile_ack_queue.get.assert_not_called()
 
 
-def test_stop_profile_timeout_warns_does_not_hang(bare_proxy):
-    """Timeout produces a warning rather than wedging the event loop.
-
-    If the worker is stuck (no ack within the timeout), the proxy
-    must not hang the HTTP event loop forever. It logs a warning and
-    returns so the handler can produce a 5xx response.
-
-    ``queue.Queue.get(timeout=...)`` raises ``queue.Empty`` on timeout
-    (not ``TimeoutError``), so the mock must mirror that to exercise the
-    real ``except Empty`` branch in ``_wait_profile_ack``.
-    """
+def test_stop_profile_timeout_raises_without_hanging(bare_proxy):
+    """Stop timeout raises PROFILE_STOP_TIMEOUT promptly rather than returning false success."""
     proxy = bare_proxy
 
     def never_ack(timeout=None):
@@ -263,12 +265,86 @@ def test_stop_profile_timeout_warns_does_not_hang(bare_proxy):
 
     proxy.profile_ack_queue.get.side_effect = never_ack
 
-    # Should not raise; should not hang.
     t0 = time.monotonic()
-    proxy.stop_profile()
+    with pytest.raises(RuntimeError, match=PROFILE_STOP_TIMEOUT):
+        proxy.stop_profile()
     elapsed = time.monotonic() - t0
-    # The TimeoutError path returns promptly.
     assert elapsed < 1.0
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "export-failure",
+        "worker-timeout",
+        "two-timeouts",
+        "rejected-start",
+        "successful-start",
+        "late-successful-start",
+        "matching-stop-error",
+        "missing-id",
+    ],
+)
+def test_stop_profile_discards_delayed_ack_from_previous_stop(bare_proxy, scenario):
+    get_ack = bare_proxy.profile_ack_queue.get
+    put_request = bare_proxy.request_queue.put
+    export_error = f"{PROFILE_EXPORT_FAILED}: disk full"
+
+    def time_out_stop():
+        get_ack.side_effect = queue.Empty
+        with pytest.raises(RuntimeError, match=PROFILE_STOP_TIMEOUT):
+            bare_proxy.stop_profile()
+        return put_request.call_args.args[0].request_id
+
+    stop_id = time_out_stop()
+    delayed_acks = [("stop", export_error, stop_id)]
+    if scenario == "worker-timeout":
+        delayed_acks = [("stop", PROFILE_STOP_TIMEOUT, stop_id)]
+    elif scenario == "missing-id":
+        delayed_acks = [("stop", export_error)]
+    elif scenario == "two-timeouts":
+        delayed_acks.append(("stop", PROFILE_STOP_TIMEOUT, time_out_stop()))
+
+    def acks(kind, error=None):
+        yield from delayed_acks
+        current = put_request.call_args.args[0]
+        assert current.request_id != stop_id
+        yield (kind, error, current.request_id)
+
+    if scenario == "rejected-start":
+        get_ack.side_effect = acks("start", "start rejected")
+        with pytest.raises(RuntimeError, match="start rejected"):
+            bare_proxy.start_profile()
+        delayed_acks.clear()
+    elif scenario == "successful-start":
+        second_stop_id = time_out_stop()
+        get_ack.side_effect = acks("start")
+        bare_proxy.start_profile()
+        delayed_acks = [("stop", export_error, second_stop_id)]
+    elif scenario == "late-successful-start":
+        get_ack.side_effect = queue.Empty
+        bare_proxy.start_profile()
+        start_id = put_request.call_args.args[0].request_id
+        delayed_acks.append(("start", None, start_id))
+    elif scenario == "matching-stop-error":
+        get_ack.side_effect = acks("stop", "current stop failed")
+        with pytest.raises(RuntimeError, match="current stop failed"):
+            bare_proxy.stop_profile()
+        delayed_acks.clear()
+
+    if scenario == "late-successful-start":
+        get_ack.side_effect = acks("stop", "current stop ack")
+        with pytest.raises(RuntimeError, match="current stop ack"):
+            bare_proxy.stop_profile()
+        return
+
+    get_ack.side_effect = acks("stop")
+    if scenario in {"export-failure", "two-timeouts", "rejected-start", "matching-stop-error"}:
+        with pytest.raises(RuntimeError, match=export_error):
+            bare_proxy.stop_profile()
+        delayed_acks.clear()
+        get_ack.side_effect = acks("stop")
+    bare_proxy.stop_profile()
 
 
 def test_profile_control_pinned_to_single_owner_thread(bare_proxy, tmp_path):
@@ -298,15 +374,9 @@ def test_profile_control_pinned_to_single_owner_thread(bare_proxy, tmp_path):
 
     def record_get(timeout=None):
         seen_threads.append(("get", threading.current_thread()))
-        # Return a matching ack so the call can complete promptly.
-        # Match whatever kind the most recent put requested.
-        last_req = seen_threads[-2][1] if len(seen_threads) >= 2 else None  # noqa: F841
-        # We return ("start", None) and ("stop", None) alternately; the
-        # caller pattern below issues start then stop, so this side_effect
-        # list approach is simpler than parsing the mock call history.
-        return record_get._next_ack.pop(0)
-
-    record_get._next_ack = [("start", None), ("stop", None)]
+        req = proxy.request_queue.put.call_args.args[0]
+        kind = "start" if isinstance(req, StartProfileRequest) else "stop"
+        return (kind, None, req.request_id)
 
     proxy.request_queue.put.side_effect = record_put
     proxy.profile_ack_queue.get.side_effect = record_get
@@ -403,25 +473,21 @@ def test_profile_ops_serialized_under_concurrent_callers(bare_proxy, tmp_path):
     recorder = _ThreadSafetyRecorder()
 
     n_callers = 16
-    # Track the kind of each put so the corresponding get returns a
-    # matching ack — _wait_profile_ack uses the kind to detect stale acks
-    # and may discard mismatched ones, which would otherwise exhaust a
-    # pre-baked ack list.
-    put_kinds = []
+    # Pair each get with the ACK for the corresponding put.
+    pending_acks = []
     state_lock = threading.Lock()
 
     def record_put(req):
         recorder.record("put")
         with state_lock:
-            put_kinds.append("start" if isinstance(req, StartProfileRequest) else "stop")
+            kind = "start" if isinstance(req, StartProfileRequest) else "stop"
+            pending_acks.append((kind, None, req.request_id))
 
     def record_get(timeout=None):
         recorder.record("get")
         with state_lock:
-            # Pop the oldest pending put kind — guaranteed to be present
-            # since the executor serializes put→get pairs.
-            kind = put_kinds.pop(0)
-        return (kind, None)
+            # The executor serializes put→get pairs.
+            return pending_acks.pop(0)
 
     proxy.request_queue.put.side_effect = record_put
     proxy.profile_ack_queue.get.side_effect = record_get
@@ -473,18 +539,18 @@ def test_profile_control_thread_name_is_stable_across_calls(bare_proxy, tmp_path
     proxy = bare_proxy
     seen_owners = []
     seen_lock = threading.Lock()
-    put_kinds = []
+    pending_acks = []
 
     def record_put(req):
         with seen_lock:
             seen_owners.append(threading.current_thread())
-            put_kinds.append("start" if isinstance(req, StartProfileRequest) else "stop")
+            kind = "start" if isinstance(req, StartProfileRequest) else "stop"
+            pending_acks.append((kind, None, req.request_id))
 
     def record_get(timeout=None):
         with seen_lock:
             seen_owners.append(threading.current_thread())
-            kind = put_kinds.pop(0)
-        return (kind, None)
+            return pending_acks.pop(0)
 
     proxy.request_queue.put.side_effect = record_put
     proxy.profile_ack_queue.get.side_effect = record_get
@@ -519,18 +585,18 @@ def test_caller_thread_never_touches_zmq_queue(bare_proxy, tmp_path):
 
     queue_op_threads = []
     queue_lock = threading.Lock()
-    put_kinds = []
+    pending_acks = []
 
     def record_put(req):
         with queue_lock:
             queue_op_threads.append(threading.current_thread())
-            put_kinds.append("start" if isinstance(req, StartProfileRequest) else "stop")
+            kind = "start" if isinstance(req, StartProfileRequest) else "stop"
+            pending_acks.append((kind, None, req.request_id))
 
     def record_get(timeout=None):
         with queue_lock:
             queue_op_threads.append(threading.current_thread())
-            kind = put_kinds.pop(0)
-        return (kind, None)
+            return pending_acks.pop(0)
 
     proxy.request_queue.put.side_effect = record_put
     proxy.profile_ack_queue.get.side_effect = record_get
@@ -567,3 +633,157 @@ def test_caller_thread_never_touches_zmq_queue(bare_proxy, tmp_path):
         assert th.name.startswith("proxy_profile_control"), (
             f"Unexpected owner thread {th.name!r}; expected 'proxy_profile_control*'."
         )
+
+
+@pytest.mark.parametrize(
+    ("error_type", "bad_options"),
+    [
+        (ValueError, {"activities": []}),
+        (TypeError, None),
+        (RuntimeError, None),
+        (OSError, None),
+    ],
+)
+def test_worker_acks_profile_errors_and_keeps_processing(
+    monkeypatch, tmp_path, bare_proxy, error_type, bad_options
+):
+    ack_addr = ("profile-ack", b"key")
+    start = StartProfileRequest(
+        output_dir=str(tmp_path),
+        activities=["MEM"],
+        with_stack=True,
+        record_shapes=False,
+        profile_memory=True,
+        profile_prefix="capture",
+        ack_addr=ack_addr,
+    )
+    stop = StopProfileRequest(ack_addr=ack_addr)
+    next_stop = StopProfileRequest(ack_addr=ack_addr)
+    request_queue = Mock()
+    bad_start = StartProfileRequest(
+        **(bad_options or {}), output_dir=str(tmp_path), ack_addr=ack_addr
+    )
+    request_queue.get.side_effect = [bad_start, stop, start, next_stop, None]
+    ack_queue = Mock()
+    ipc_queues = {
+        "worker_request_queue": request_queue,
+        "worker_init_status_queue": Mock(),
+        "worker_profile_ack_queue": ack_queue,
+    }
+    monkeypatch.setattr(worker_module, "IpcQueue", lambda *args, name, **kw: ipc_queues[name])
+    monkeypatch.setattr(worker_module, "FusedIpcQueue", Mock())
+    comm = Mock()
+    comm.allgather.side_effect = lambda identity: [identity]
+    monkeypatch.setattr(worker_module, "mpi_comm", lambda: comm)
+    monkeypatch.setattr(worker_module, "mpi_rank", lambda: 0)
+    monkeypatch.setattr(worker_module, "set_mpi_session_cpp", Mock())
+    monkeypatch.setattr(worker_module, "capture_worker_process_identity", Mock())
+    monkeypatch.delenv("TRTLLM_WORKER_PRINT_STACKS_PERIOD", raising=False)
+    monkeypatch.delenv("TRTLLM_WORKER_DISABLE_GC", raising=False)
+
+    worker = MagicMock()
+    if bad_options:
+        controller = ProfileController(
+            rank=0,
+            current_iteration=lambda: 0,
+            is_warmup=lambda: False,
+            broadcast_start=Mock(),
+            broadcast_stop=Mock(),
+        )
+        worker.start_profile.side_effect = controller.start_profile
+    else:
+        worker.start_profile.side_effect = [error_type("start failed"), None]
+    worker.stop_profile.side_effect = [error_type("stop failed"), None]
+    worker_module.worker_main(
+        worker_queues=Mock(
+            frontend_result_queue_addrs=None,
+            resource_governor_queue_addr=None,
+            request_queue_addr=("request", b"key"),
+            worker_init_status_queue_addr=("status", b"key"),
+            result_queue_addr=("result", b"key"),
+        ),
+        log_level=worker_module.logger.level,
+        worker_cls=Mock(return_value=worker),
+    )
+
+    acks = [args.args[0] for args in ack_queue.put.call_args_list]
+    assert [kind for kind, _, _ in acks] == ["start", "stop", "start", "stop"]
+    assert [request_id for _, _, request_id in acks] == [
+        req.request_id for req in (bad_start, stop, start, next_stop)
+    ]
+    assert acks[2:] == [("start", None, start.request_id), ("stop", None, next_stop.request_id)]
+    assert str(acks[1][1]) == "stop failed"
+    expected_type = ValueError if bad_options else RuntimeError
+    expected_message = next(iter(bad_options)) if bad_options else "start failed"
+    bare_proxy.profile_ack_queue.get.side_effect = [acks[0], acks[2]]
+    with pytest.raises(expected_type, match=expected_message):
+        bare_proxy._submit_profile_control("start", bad_start, timeout=5)
+    bare_proxy._submit_profile_control("start", start, timeout=5)
+    worker.start_profile.assert_called_with(
+        output_dir=str(tmp_path),
+        num_steps=None,
+        start_step=0,
+        activities=["MEM"],
+        with_stack=True,
+        record_shapes=False,
+        profile_memory=True,
+        profile_prefix="capture",
+    )
+
+
+def test_ray_executor_forwards_profile_calls_via_engine_profile():
+    pytest.importorskip("ray")
+    from tensorrt_llm.executor.base_worker import BaseWorker
+    from tensorrt_llm.executor.ray.executor import RayExecutor
+    from tensorrt_llm.executor.ray.gpu_worker import RayWorkerWrapper
+
+    executor = RayExecutor.__new__(RayExecutor)
+    executor.rpc_client = Mock()
+    options = dict(
+        output_dir="traces",
+        num_steps=4,
+        start_step=2,
+        activities=["MEM"],
+        with_stack=True,
+        record_shapes=False,
+        profile_memory=True,
+        profile_prefix="capture",
+    )
+
+    executor.start_profile(**options)
+    executor.start_profile()
+    executor.stop_profile()
+
+    assert executor.rpc_client.start_engine_profile.call_args_list == [
+        call(**options),
+        call(
+            output_dir=None,
+            num_steps=None,
+            start_step=0,
+            activities=None,
+            with_stack=False,
+            record_shapes=True,
+            profile_memory=False,
+            profile_prefix=None,
+        ),
+    ]
+    assert executor.rpc_client.start_engine_profile.return_value.remote.call_args_list == [
+        call(need_response=True),
+        call(need_response=True),
+    ]
+    executor.rpc_client.stop_engine_profile.assert_called_once_with()
+    executor.rpc_client.stop_engine_profile.return_value.remote.assert_called_once_with(
+        need_response=True
+    )
+
+    # Injecting RLHF WorkerExtension overrides start_profile/stop_profile for collective_rpc
+    # without intercepting start_engine_profile/stop_engine_profile.
+    ext_worker_cls = RayWorkerWrapper._inject_worker_extension(
+        BaseWorker, "tensorrt_llm.llmapi.rlhf_utils.WorkerExtension"
+    )
+    worker = ext_worker_cls.__new__(ext_worker_cls)
+    worker.engine = Mock()
+    worker.start_engine_profile(**options)
+    worker.stop_engine_profile()
+    worker.engine.start_profile.assert_called_once_with(**options)
+    worker.engine.stop_profile.assert_called_once_with()

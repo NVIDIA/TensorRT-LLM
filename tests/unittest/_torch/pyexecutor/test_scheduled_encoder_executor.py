@@ -632,7 +632,13 @@ def test_only_rank_0_of_a_multimodal_encoder_exports(monkeypatch, rank, exports)
         model_path="",
         checkpoint_loader=Mock(),
         mapping=Mapping(world_size=2, rank=rank, tp_size=2),
-        dist=SimpleNamespace(rank=rank, world_size=2, has_pp=False, barrier=lambda: None),
+        dist=SimpleNamespace(
+            rank=rank,
+            world_size=2,
+            has_pp=False,
+            barrier=lambda: None,
+            allgather=Mock(),
+        ),
     )
     request = SimpleNamespace(py_result=PyResult(prompt_len=1, max_new_tokens=1))
 

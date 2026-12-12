@@ -47,8 +47,10 @@ from ...executor.ipc import FusedIpcQueue, IpcQueue, RawServeEngineFrame
 from ...executor.mpi_session import (MpiCommSession, MpiPoolSession, MpiSession,
                                      RemoteMpiCommSessionClient,
                                      validate_session_world_size)
-from ...executor.request import (CancellingRequest, GenerationRequest,
-                                 StartProfileRequest, StopProfileRequest)
+from ...executor.request import (PROFILE_EXPORT_FAILED, PROFILE_STOP_TIMEOUT,
+                                 PROFILE_STOP_TIMEOUT_S, CancellingRequest,
+                                 GenerationRequest, StartProfileRequest,
+                                 StopProfileRequest)
 from ...executor.rpc import RPCClient
 from ...executor.rpc.rpc_common import RPCError, get_unique_ipc_addr
 # yapf: disable
@@ -1059,52 +1061,41 @@ class GenerationExecutorProxy(GenerationExecutor):
             self._send_request(CancellingRequest(request_id))
 
     # Per-call timeouts for the synchronous worker round-trip. The stop
-    # path can take up to 30s because PyExecutor.stop_profile itself
-    # polls ``_profile_enabled`` for that long while the executor loop
-    # flushes the chrome trace; we add a small safety margin.
+    # path can take up to PROFILE_STOP_TIMEOUT_S while PyExecutor.stop_profile
+    # waits for the trace to flush. The IPC timeout includes a 5s safety margin.
     _START_PROFILE_ACK_TIMEOUT_S = 60.0
-    _STOP_PROFILE_ACK_TIMEOUT_S = 35.0
+    _STOP_PROFILE_ACK_TIMEOUT_S = PROFILE_STOP_TIMEOUT_S + 5.0
 
-    def _wait_profile_ack(self, expected_kind: str, timeout: float) -> None:
+    def _wait_profile_ack(self, expected_kind: str, request_id: str,
+                          timeout: float) -> None:
         """Block on the worker's ack queue for a profile control request.
 
         Waits for the worker to push an ack on ``profile_ack_queue``
-        matching ``expected_kind`` ("start" or "stop"), or until the
+        matching ``expected_kind`` ("start" or "stop") and ``request_id``, or until the
         cumulative ``timeout`` elapses across any number of stale-ack
         consumptions.
 
-        If a stale or out-of-order ack is read (e.g. the previous call
-        timed out and its ack arrived after we returned), we discard it
-        and keep waiting for the expected kind. Returning on a mismatch
-        would break the synchronous contract: the next call could return
-        before its own request has been processed, making the documented
-        guarantee ("trace is on disk by the time /stop_profile returns
-        200") unsound under back-to-back invocations.
+        Stale acks cannot complete the current request. An export failure
+        from a timed-out stop is reported on the next successful stop,
+        unless a successful start supersedes it. A matching successful
+        start also clears the IDs of stops that previously timed out.
 
-        If the worker reports a rejection (non-empty error message), we
-        re-raise as ``RuntimeError`` so the HTTP layer can map "already
-        in progress" / "pending" to 409. On true timeout we log a warning
-        and return — the chrome trace may still be flushing on the
-        backend, but blocking the FastAPI event loop indefinitely is
-        worse than a possibly-stale 200.
+        Validation errors retain their type across IPC. Other rejections
+        raise ``RuntimeError``. On ``stop`` timeout we raise ``RuntimeError``
+        carrying ``PROFILE_STOP_TIMEOUT`` so callers (and HTTP ``/stop_profile``
+        via 504) never mistake a slow flush for a completed trace on disk.
         """
+        timed_out_stop_ids: set[str] = getattr(self, "_timed_out_stop_ids",
+                                               set())
+        self._timed_out_stop_ids = timed_out_stop_ids
+        self._late_stop_error: str | None = getattr(self, "_late_stop_error",
+                                                    None)
         deadline = time.monotonic() + timeout
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                logger.warning(
-                    f"{expected_kind}_profile: timed out waiting for "
-                    f"worker ack after {timeout:.1f}s. The chrome trace "
-                    "may not be on disk yet.")
-                return
+        while (remaining := deadline - time.monotonic()) > 0:
             try:
                 ack = self.profile_ack_queue.get(timeout=remaining)
             except Empty:
-                logger.warning(
-                    f"{expected_kind}_profile: timed out waiting for "
-                    f"worker ack after {timeout:.1f}s. The chrome trace "
-                    "may not be on disk yet.")
-                return
+                break
             if isinstance(ack, RawServeEngineFrame):
                 from ...executor.zmq_wire.worker_bridge import \
                     decode_profile_ack_raw_frame
@@ -1112,18 +1103,41 @@ class GenerationExecutorProxy(GenerationExecutor):
                     ack.data,
                     self.profile_ack_queue.hmac_key,
                     verify_hmac=False)
-            kind, error_msg = ack
-            if kind != expected_kind:
-                # Out-of-order ack from a previous call; discard and keep
-                # waiting for the ack that belongs to this request.
+            kind, error, *rest = ack
+            ack_id = rest[0] if len(rest) == 1 else None
+            if kind != expected_kind or ack_id != request_id:
+                if ack_id is not None:
+                    if kind == "stop" and ack_id in timed_out_stop_ids:
+                        timed_out_stop_ids.remove(ack_id)
+                        if error is not None and str(error).startswith(
+                                PROFILE_EXPORT_FAILED):
+                            self._late_stop_error = str(error)
+                    elif kind == "start" and error is None:
+                        self._late_stop_error = None
                 logger.warning(
-                    f"profile ack kind mismatch (expected "
-                    f"{expected_kind!r}, got {kind!r}); discarding stale "
-                    "ack and continuing to wait.")
+                    f"Discarding stale profile ack for {kind!r} "
+                    f"(request ID {ack_id!r}); "
+                    f"waiting for {expected_kind!r} (request ID {request_id!r})."
+                )
                 continue
-            if error_msg:
-                raise RuntimeError(error_msg)
+            if isinstance(error, ValueError):
+                raise error
+            if error is not None:
+                raise RuntimeError(error)
+            if expected_kind == "start":
+                timed_out_stop_ids.clear()
+                self._late_stop_error = None
+            elif expected_kind == "stop" and self._late_stop_error is not None:
+                late_error = self._late_stop_error
+                self._late_stop_error = None
+                raise RuntimeError(late_error)
             return
+        logger.warning(
+            f"{expected_kind}_profile: timed out waiting for worker ack "
+            f"after {timeout:.1f}s.")
+        if expected_kind == "stop":
+            timed_out_stop_ids.add(request_id)
+            raise RuntimeError(PROFILE_STOP_TIMEOUT)
 
     def _ensure_profile_ack_queue(self):
         """Bind the ack channel, once, on first profile control request.
@@ -1149,7 +1163,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         """
         request.ack_addr = self._ensure_profile_ack_queue()
         self._send_request(request)
-        self._wait_profile_ack(kind, timeout)
+        self._wait_profile_ack(kind, request.request_id, timeout)
 
     def _submit_profile_control(self, kind: str, request,
                                 timeout: float) -> None:
@@ -1182,7 +1196,12 @@ class GenerationExecutorProxy(GenerationExecutor):
                       output_dir=None,
                       num_steps=None,
                       start_step: int = 0,
-                      activities=None) -> None:
+                      activities=None,
+                      *,
+                      with_stack: bool = False,
+                      record_shapes: bool = True,
+                      profile_memory: bool = False,
+                      profile_prefix: Optional[str] = None) -> None:
         """Forward runtime profiling start to the IPC worker process.
 
         Blocks until the worker has processed the request, then
@@ -1199,22 +1218,85 @@ class GenerationExecutorProxy(GenerationExecutor):
         still sees worker rejections.
         """
         if self._proto_admin_client is not None:
-            from ...contracts.engine.v1.bindings import control_pb2
-            from ...executor.zmq_wire.control import ControlMethod
+            from ...contracts.engine.v1.bindings import common_pb2, control_pb2
+            from ...executor.zmq_wire.control import (ControlMethod,
+                                                      ZmqControlError)
 
-            command = control_pb2.StartProfileCommand(output_dir=output_dir,
-                                                      num_steps=num_steps,
-                                                      start_step=start_step,
-                                                      activities=activities)
-            self._proto_admin_client.call(
-                ControlMethod.ADMIN,
-                control_pb2.AdminRequest(start_profile=command),
-                timeout=self._START_PROFILE_ACK_TIMEOUT_S)
+            if (isinstance(start_step, bool) or not isinstance(start_step, int)
+                    or start_step < 0 or start_step > 0xFFFFFFFF):
+                raise ValueError(
+                    "start_profile: start_step must be a non-negative uint32 integer."
+                )
+            if num_steps is not None and (isinstance(num_steps, bool)
+                                          or not isinstance(num_steps, int)
+                                          or num_steps < 1
+                                          or num_steps > 0xFFFFFFFF):
+                raise ValueError(
+                    "start_profile: num_steps must be >= 1 and a uint32 integer if provided."
+                )
+            resolved_dir = None
+            if output_dir is not None:
+                try:
+                    resolved_dir = os.fspath(output_dir)
+                except TypeError as exc:
+                    raise ValueError(
+                        "start_profile: output_dir must be a non-empty string or path."
+                    ) from exc
+                if not isinstance(resolved_dir, str) or not resolved_dir:
+                    raise ValueError(
+                        "start_profile: output_dir must be a non-empty string or path."
+                    )
+            resolved_activities = None
+            if activities is not None:
+                if (not isinstance(activities, (list, tuple))
+                        or not activities):
+                    raise ValueError(
+                        "start_profile: activities must be a non-empty list or tuple."
+                    )
+                if not all(isinstance(a, str) for a in activities):
+                    raise ValueError(
+                        "start_profile: activities entries must be strings.")
+                resolved_activities = list(activities)
+            if not isinstance(with_stack, bool):
+                raise ValueError("start_profile: with_stack must be a bool.")
+            if not isinstance(record_shapes, bool):
+                raise ValueError("start_profile: record_shapes must be a bool.")
+            if not isinstance(profile_memory, bool):
+                raise ValueError(
+                    "start_profile: profile_memory must be a bool.")
+            if profile_prefix is not None and not isinstance(
+                    profile_prefix, str):
+                raise ValueError(
+                    "start_profile: profile_prefix must be a string or None.")
+
+            command = control_pb2.StartProfileCommand(
+                output_dir=resolved_dir,
+                num_steps=num_steps,
+                start_step=start_step,
+                activities=resolved_activities,
+                with_stack=with_stack,
+                record_shapes=record_shapes,
+                profile_memory=profile_memory,
+                profile_prefix=profile_prefix,
+            )
+            try:
+                self._proto_admin_client.call(
+                    ControlMethod.ADMIN,
+                    control_pb2.AdminRequest(start_profile=command),
+                    timeout=self._START_PROFILE_ACK_TIMEOUT_S)
+            except ZmqControlError as exc:
+                if exc.error.code == common_pb2.ERROR_CODE_INVALID_ARGUMENT:
+                    raise ValueError(exc.error.message) from exc
+                raise
             return
         request = StartProfileRequest(output_dir=output_dir,
                                       num_steps=num_steps,
                                       start_step=start_step,
-                                      activities=activities)
+                                      activities=activities,
+                                      with_stack=with_stack,
+                                      record_shapes=record_shapes,
+                                      profile_memory=profile_memory,
+                                      profile_prefix=profile_prefix)
         self._submit_profile_control("start", request,
                                      self._START_PROFILE_ACK_TIMEOUT_S)
 

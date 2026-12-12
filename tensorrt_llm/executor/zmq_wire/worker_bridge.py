@@ -1038,18 +1038,69 @@ def encode_profile_control_payload(request: object) -> tuple[int, bytes]:
         ack_endpoint = ack_addr
 
     if isinstance(request, StartProfileRequest):
-        cmd = pb.control_pb2.StartProfileCommand(start_step=int(request.start_step or 0))
-        if request.output_dir is not None:
-            cmd.output_dir = str(request.output_dir)
-        if request.num_steps is not None:
-            cmd.num_steps = int(request.num_steps)
-        if request.activities:
-            cmd.activities.extend(str(a) for a in request.activities)
+        valid_start = (
+            isinstance(request.start_step, int)
+            and not isinstance(request.start_step, bool)
+            and 0 <= request.start_step <= 0xFFFFFFFF
+        )
+        cmd = pb.control_pb2.StartProfileCommand(
+            start_step=request.start_step if valid_start else 0
+        )
+        resolved_output_dir: str | None = None
+        valid_output_dir = request.output_dir is None
+        if request.output_dir is not None and isinstance(request.output_dir, (str, os.PathLike)):
+            try:
+                candidate_dir = os.fspath(request.output_dir)
+                if isinstance(candidate_dir, str) and candidate_dir:
+                    resolved_output_dir = candidate_dir
+                    valid_output_dir = True
+            except TypeError:
+                pass
+        if resolved_output_dir is not None:
+            cmd.output_dir = resolved_output_dir
+        valid_num = (
+            isinstance(request.num_steps, int)
+            and not isinstance(request.num_steps, bool)
+            and 0 <= request.num_steps <= 0xFFFFFFFF
+        )
+        if valid_num:
+            cmd.num_steps = request.num_steps
+        valid_activities = (
+            isinstance(request.activities, (list, tuple))
+            and len(request.activities) > 0
+            and all(isinstance(a, str) for a in request.activities)
+        )
+        if valid_activities:
+            cmd.activities.extend(request.activities)
         admin_req = pb.control_pb2.AdminRequest(start_profile=cmd)
         sub_tag = _PROFILE_SUB_TAG_START
+        extra_fields = {
+            "with_stack": request.with_stack,
+            "record_shapes": request.record_shapes,
+            "profile_memory": request.profile_memory,
+            "profile_prefix": request.profile_prefix,
+            "request_id": getattr(request, "request_id", None),
+        }
+
+        def _json_safe_invalid(value: object, sentinel: object) -> object:
+            try:
+                json.dumps(value)
+                return value
+            except (TypeError, ValueError):
+                return sentinel
+
+        if not valid_output_dir:
+            extra_fields["raw_output_dir"] = _json_safe_invalid(request.output_dir, 0)
+        if not valid_start:
+            extra_fields["raw_start_step"] = _json_safe_invalid(request.start_step, -1)
+        if request.num_steps is not None and not valid_num:
+            extra_fields["raw_num_steps"] = _json_safe_invalid(request.num_steps, 0)
+        if request.activities is not None and not valid_activities:
+            extra_fields["raw_activities"] = _json_safe_invalid(request.activities, [])
     elif isinstance(request, StopProfileRequest):
         admin_req = pb.control_pb2.AdminRequest(stop_profile=pb.control_pb2.StopProfileCommand())
         sub_tag = _PROFILE_SUB_TAG_STOP
+        extra_fields = {"request_id": getattr(request, "request_id", None)}
     else:
         raise TypeError(f"Unsupported profile control request: {type(request).__name__}")
 
@@ -1058,6 +1109,7 @@ def encode_profile_control_payload(request: object) -> tuple[int, bytes]:
         "ack_endpoint": ack_endpoint,
         "ack_hmac_hex": ack_hmac_hex,
         "ack_is_tuple": ack_is_tuple,
+        **extra_fields,
     }
     return sub_tag, json.dumps(env, separators=(",", ":")).encode("utf-8")
 
@@ -1080,35 +1132,73 @@ def decode_profile_control_payload(sub_tag: int, payload: bytes) -> object:
     cmd_kind = admin_req.WhichOneof("command")
     if cmd_kind == "start_profile" and sub_tag == _PROFILE_SUB_TAG_START:
         sp = admin_req.start_profile
-        return StartProfileRequest(
-            output_dir=sp.output_dir if sp.HasField("output_dir") else None,
-            num_steps=int(sp.num_steps) if sp.HasField("num_steps") else None,
-            start_step=int(sp.start_step),
-            activities=list(sp.activities) if sp.activities else None,
+        start_step = env["raw_start_step"] if "raw_start_step" in env else int(sp.start_step)
+        num_steps = (
+            env["raw_num_steps"]
+            if "raw_num_steps" in env
+            else (int(sp.num_steps) if sp.HasField("num_steps") else None)
+        )
+        activities = (
+            env["raw_activities"]
+            if "raw_activities" in env
+            else (list(sp.activities) if sp.activities else None)
+        )
+        output_dir = (
+            env["raw_output_dir"]
+            if "raw_output_dir" in env
+            else (sp.output_dir if sp.HasField("output_dir") else None)
+        )
+        req = StartProfileRequest(
+            output_dir=output_dir,
+            num_steps=num_steps,
+            start_step=start_step,
+            activities=activities,
+            with_stack=env.get("with_stack", False),
+            record_shapes=env.get("record_shapes", True),
+            profile_memory=env.get("profile_memory", False),
+            profile_prefix=env.get("profile_prefix"),
             ack_addr=ack_addr,
         )
+        if env.get("request_id") is not None:
+            req.request_id = str(env["request_id"])
+        return req
     if cmd_kind == "stop_profile" and sub_tag == _PROFILE_SUB_TAG_STOP:
-        return StopProfileRequest(ack_addr=ack_addr)
+        req = StopProfileRequest(ack_addr=ack_addr)
+        if env.get("request_id") is not None:
+            req.request_id = str(env["request_id"])
+        return req
     raise StrictProtoWireError(
         f"Unsupported or mismatched CONTROL_REQUEST admin command {cmd_kind!r} "
         f"with sub_tag={sub_tag}"
     )
 
 
-def encode_profile_ack_payload(kind: str, error_msg: str | None) -> tuple[int, bytes]:
-    """Encode a (kind, error_msg) profile ack into (sub_tag, JSON payload bytes)."""
+def encode_profile_ack_payload(
+    kind: str,
+    error_msg: str | ValueError | None,
+    *,
+    request_id: str | None = None,
+) -> tuple[int, bytes]:
+    """Encode a (kind, error_msg[, request_id]) profile ack into (sub_tag, JSON payload bytes)."""
     sub_tag = _PROFILE_SUB_TAG_START if kind == "start" else _PROFILE_SUB_TAG_STOP
-    admin_rsp = pb.control_pb2.AdminResponse(message=str(error_msg) if error_msg else "ok")
-    env = {
+    is_value_error = isinstance(error_msg, ValueError)
+    err_text = str(error_msg) if error_msg is not None else None
+    admin_rsp = pb.control_pb2.AdminResponse(message=err_text if err_text else "ok")
+    env: dict[str, object] = {
         "kind": str(kind),
-        "error_msg": str(error_msg) if error_msg is not None else None,
+        "error_msg": err_text,
+        "error_is_value_error": is_value_error,
         "admin_rsp_hex": admin_rsp.SerializeToString().hex(),
     }
+    if request_id is not None:
+        env["request_id"] = str(request_id)
     return sub_tag, json.dumps(env, separators=(",", ":")).encode("utf-8")
 
 
-def decode_profile_ack_payload(sub_tag: int, payload: bytes) -> tuple[str, str | None]:
-    """Decode a ChannelTag.CONTROL_RESPONSE profile ack payload into (kind, error_msg)."""
+def decode_profile_ack_payload(
+    sub_tag: int, payload: bytes
+) -> tuple[str, str | ValueError | None] | tuple[str, str | ValueError | None, str]:
+    """Decode a ChannelTag.CONTROL_RESPONSE profile ack payload."""
     env = json.loads(payload.decode("utf-8"))
     admin_rsp = pb.control_pb2.AdminResponse()
     admin_rsp.ParseFromString(bytes.fromhex(env["admin_rsp_hex"]))
@@ -1116,14 +1206,25 @@ def decode_profile_ack_payload(sub_tag: int, payload: bytes) -> tuple[str, str |
     if not kind:
         kind = "start" if sub_tag == _PROFILE_SUB_TAG_START else "stop"
     error_msg = env.get("error_msg")
-    return str(kind), (str(error_msg) if error_msg is not None else None)
+    error: str | ValueError | None
+    if error_msg is None:
+        error = None
+    elif env.get("error_is_value_error"):
+        error = ValueError(str(error_msg))
+    else:
+        error = str(error_msg)
+    request_id = env.get("request_id")
+    if request_id is not None:
+        return str(kind), error, str(request_id)
+    return str(kind), error
 
 
 def send_profile_ack_frame(
     queue_obj: object,
     kind: str,
-    error_msg: str | None,
+    error_msg: str | ValueError | None,
     *,
+    request_id: str | None = None,
     strict: bool = False,
 ) -> bool:
     """Send a profile ack as a signed CONTROL_RESPONSE frame.
@@ -1131,7 +1232,7 @@ def send_profile_ack_frame(
     Returns True when sent as a raw frame, or False when ``strict`` is False and
     the queue has no HMAC key so the caller may fall back to pickle.
     """
-    sub_tag, payload = encode_profile_ack_payload(kind, error_msg)
+    sub_tag, payload = encode_profile_ack_payload(kind, error_msg, request_id=request_id)
     sent = send_raw_proto(
         queue_obj,
         ChannelTag.CONTROL_RESPONSE,
@@ -1147,7 +1248,7 @@ def decode_profile_ack_raw_frame(
     hmac_key: bytes,
     *,
     verify_hmac: bool = True,
-) -> tuple[str, str | None]:
+) -> tuple[str, str | ValueError | None] | tuple[str, str | ValueError | None, str]:
     """Decode a raw CONTROL_RESPONSE profile ack frame (verifying HMAC unless already verified)."""
     tag, sub_tag, payload = unpack_raw_frame(raw_bytes, hmac_key, verify_hmac=verify_hmac)
     if tag != ChannelTag.CONTROL_RESPONSE:

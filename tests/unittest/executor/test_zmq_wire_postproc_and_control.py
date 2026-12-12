@@ -133,6 +133,8 @@ class _Worker:
         return b"\x00opaque\xff"
 
     def start_profile(self, **profile: object) -> None:
+        if profile.get("activities") == ["XPU"]:
+            raise ValueError("start_profile: XPU profiling is unsupported on CUDA-only worker.")
         if self.profile is not None:
             raise RequestError("A profile is already in progress")
         self.profile = profile
@@ -1276,15 +1278,47 @@ def test_proxy_control_and_admin(
         assert load["freeKvBlocks"] == 11
         assert load["ranks"][0]["runningRequests"] == 1
         assert proxy.get_data_transceiver_state() == b"\x00opaque\xff"
-        proxy.start_profile(output_dir="/profiles", num_steps=3, start_step=2, activities=["cpu"])
+        proxy.start_profile(
+            output_dir=Path("/profiles"),
+            num_steps=3,
+            start_step=2,
+            activities=["cpu"],
+            with_stack=True,
+            record_shapes=False,
+            profile_memory=True,
+            profile_prefix="capture",
+        )
         assert worker.profile == {
             "output_dir": "/profiles",
             "num_steps": 3,
             "start_step": 2,
             "activities": ["cpu"],
+            "with_stack": True,
+            "record_shapes": False,
+            "profile_memory": True,
+            "profile_prefix": "capture",
         }
         with pytest.raises(RequestError, match="already in progress"):
             proxy.start_profile()
+        proxy.stop_profile()
+        assert worker.profile is None
+        with pytest.raises(ValueError, match="non-empty"):
+            proxy.start_profile(activities=[])
+        assert worker.profile is None
+        with pytest.raises(ValueError, match="XPU"):
+            proxy.start_profile(activities=["XPU"])
+        assert worker.profile is None
+        proxy.start_profile()
+        assert worker.profile == {
+            "output_dir": None,
+            "num_steps": None,
+            "start_step": 0,
+            "activities": None,
+            "with_stack": False,
+            "record_shapes": True,
+            "profile_memory": False,
+            "profile_prefix": None,
+        }
         proxy.stop_profile()
         assert worker.profile is None
         assert proxy.collective_rpc("sleep", args=(["kv_cache"],)) == [None]
