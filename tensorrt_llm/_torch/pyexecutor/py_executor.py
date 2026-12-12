@@ -5097,7 +5097,12 @@ class PyExecutor:
                 if remaining_tokens:
                     num_queued_context_requests += 1
                     num_queued_ctx_tokens += remaining_tokens
-            elif req.is_disagg_generation_init_state:
+            elif (req.is_disagg_generation_init_state
+                  or (req.state
+                      in (LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
+                          LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE)
+                      and req.is_generation_only_request)):
+                # KV transfer does not schedule the request for generation.
                 try:
                     gen_kv_tokens = req.get_num_tokens(0)
                 except RuntimeError:
