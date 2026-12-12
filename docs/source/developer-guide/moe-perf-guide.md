@@ -107,7 +107,7 @@ Default selection (`AUTO`)
 ├─ TRTLLM_FORCE_COMM_METHOD set              → that method
 │     (forced: no fallback if it fails to initialize)
 │
-└─ else, try in order — keep the first that initializes on this platform
+└─ else, try in order — keep the first supported strategy
        │
        ├─ NVLINK_ONE_SIDED     needs MNNVL, and moe_ep_size == world_size
        │
@@ -115,12 +115,14 @@ Default selection (`AUTO`)
        │     (candidates below are skipped when not divisible)
        │
        ├─ NVLINK_TWO_SIDED     needs MNNVL
-       ├─ NCCL_EP              needs NCCL-EP 0.2+, BF16 activations
+       ├─ NCCL_EP              needs NCCL-EP 0.2+, BF16 activations, NCCL Device API and GIN between LSA teams
        ├─ DEEPEP               needs BF16 activations
        ├─ DEEPEPLOWLATENCY     needs BF16 activations, top_k <= 16
        │
        └─ ALLGATHER            final fallback
 ```
+
+NCCL EP requires NCCL Device API support and, across multiple load/store-accessible (LSA) teams (NVLink load/store domains), GPU-Initiated Networking (GIN). Unsupported capabilities skip NCCL EP and log the reason at INFO as `NCCL EP disabled: ...`. A communicator initialization or capability-query error aborts AUTO selection; set `TRTLLM_FORCE_COMM_METHOD` to another method to skip NCCL EP. Capability selection assumes uniform NCCL configuration and platform capabilities across EP ranks.
 
 To override the default, set `TRTLLM_FORCE_COMM_METHOD` on every rank:
 
@@ -132,6 +134,27 @@ TRTLLM_FORCE_COMM_METHOD=DEEPEPLOWLATENCY \
 
 The value must be one of the strategy names in the table above.
 
+##### `NVLINK_ONE_SIDED`: how arrival is detected
+
+`NVLINK_ONE_SIDED` has two ways for a rank to learn that a step's rows have arrived, selected per step:
+
+| Protocol | Mechanism | Used for |
+|---|---|---|
+| `fence` | Completion flags behind a system-scope fence | Every step it is selected for; always available |
+| `sentinel` | Landing rows are pre-filled with a sentinel word; receivers poll the data itself, so neither dispatch nor combine waits on a flag or fence | Small steps on SM100, SM103 and SM107 |
+
+`TRTLLM_NVLINK_ONE_SIDED_A2A_SYNC_PROTOCOL` chooses the policy on every rank:
+
+- `auto` (default): sentinel for each step it can carry, fence for the others.
+- `fence`: fence only.
+- `sentinel`: same as `auto`, but logs a warning naming the reason when sentinel cannot be used.
+
+A step is carried by sentinel when its busiest rank sends at most `sentinel_max_tokens` tokens, it gathers no EPLB statistics, and its payload matches the layer's format (BF16, MXFP8 or NVFP4 rows). Sentinel is off for FP8 low-precision combine (`use_low_precision_moe_combine`), for communicators with the AlltoAll watchdog or EP-group health, for more than 64 EP ranks, and for the FP8 per-tensor, `W4A8_MXFP4_FP8` and `W4A8_NVFP4_FP8` activation formats.
+
+The default `sentinel_max_tokens` is between 159 and 512 tokens per rank (capped at `max_num_tokens_per_rank`); `TRTLLM_NVLINK_ONE_SIDED_A2A_SENTINEL_MAX_TOKENS` overrides it. The sentinel landing rows are added to the workspace, `ep_size × sentinel_max_tokens` of them per rank: for hidden 7168, top-8 BF16 rows this is about 52 / 105 / 210 / 419 MiB per rank at EP 8 / 16 / 32 / 64. If a `TRTLLM_NVLINK_ONE_SIDED_A2A_WORKSPACE_MB` override cannot hold them, sentinel is turned off with a warning.
+
+The settings must be the same on every rank; an invalid or mismatched value raises an error at model construction on every rank. `TRTLLM_NVLINK_ONE_SIDED_A2A_FORCE_CFT`, `..._CFT_MAX_BATCH_FOR_DISPATCH` and `..._CFT_MAX_BATCH_FOR_COMBINE` are no longer read and log a warning; `FORCE_CFT=0` still selects `fence` for one release.
+
 Implementation Notes: [`MOE_DEVELOPER_GUIDE.md`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/moe/fused_moe/MOE_DEVELOPER_GUIDE.md).
 
 #### Backend
@@ -141,13 +164,13 @@ TensorRT-LLM provides many MoE implementations, differing in supported quantizat
 | Backend | GPU arch | Quantization |
 |---|---|---|
 | `CUTLASS` | SM80+ | unquantized, FP8 QDQ, FP8 block-scale, NVFP4, W4A16_NVFP4, W4A8_AWQ, W8A16, MXFP4, MXFP8 |
-| `TRTLLM` | SM100 / SM103 | NVFP4, FP8 block-scale, W4A8_NVFP4_FP8, W4A16_MXFP4, W4A8_MXFP4_FP8, W4A8_MXFP4_MXFP8, BF16 (a separate FlashInfer path) |
-| `CUTEDSL` | SM100 / SM103 / SM107, SM120 / SM121 (CUTLASS prefill / FlashInfer decode) | NVFP4, BF16 (SM107), W4A16_NVFP4 (SM120 / SM121) |
+| `TRTLLM` | SM100 / SM103 / SM107 | NVFP4, FP8 block-scale, W4A8_NVFP4_FP8 (SM100 / SM103), W4A16_MXFP4, W4A8_MXFP4_FP8, W4A8_MXFP4_MXFP8, BF16 |
+| `CUTEDSL` | SM100 / SM103 / SM107, SM120 / SM121 (CUTLASS prefill / FlashInfer decode) | NVFP4, BF16 (SM107), MXFP8 (SM100 / SM103 / SM107; fused FC1 + FC2, `hidden_size % 512 == 0`, no EPLB), W4A16_NVFP4 (SM120 / SM121) |
 | `CUTEDSL_FC12` | SM107 | NVFP4 |
 | `DEEPGEMM` | SM100 / SM103 / SM107 | FP8 block-scale |
 | `DENSEGEMM` | SM100 / SM103 | NVFP4 |
 | `MEGAMOE_CUTEDSL` | SM100 / SM103 / SM107 | NVFP4 |
-| `MEGAMOE_DEEPGEMM` | SM100 / SM103 | W4A8_MXFP4_MXFP8 |
+| `MEGAMOE_DEEPGEMM` | SM100 / SM103 / SM107 | W4A8_MXFP4_MXFP8 |
 | `MARLIN` | SM89 – SM99 | NVFP4, W4A16_NVFP4 (BF16 activations) |
 | `TRITON` (Deprecated) | SM90 (GPT-OSS) | BF16, FP8 QDQ, W4A16_MXFP4, W4A8_MXFP4_FP8 |
 
@@ -163,10 +186,99 @@ moe_config:
 
 The *Backend Capability Matrix* and *Quantization Support* tables: [`MOE_DEVELOPER_GUIDE.md`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/moe/fused_moe/MOE_DEVELOPER_GUIDE.md).
 
+For DeepSeek-V4 and DeepSeek-V4.1 on `MEGAMOE_CUTEDSL`, `moe_config.megamoe_fuse_shared_expert: true` (prototype) runs the model's single FP8 block-scale shared expert inside the MegaMoE kernel instead of as a separate MLP. It applies on SM100 / SM103 under attention DP with `moe_tensor_parallel_size` 1, to the target, one-model MTP and draft MoE layers together: either all of them fuse or none does. Otherwise the shared expert stays separate, and on `MEGAMOE_CUTEDSL` a warning names the reason.
+
+##### How to pin an implementation with `tactic`? (prototype)
+
+A backend names a family of implementations, picks one of them per layer, and falls back to CUTLASS when none of them can serve the layer. `moe_config.tactic` names the implementations themselves, by their id `provider.technique.kernel_name.quant`, and never falls back: a layer it applies to runs one of them or fails to build. (A MoE tactic selects implementations; it is unrelated to the autotuner's kernel tactics, which are still tuned inside the chosen implementation.)
+
+A tactic is the recommended way to pin an implementation, and choosing a `backend` other than `AUTO` is planned for deprecation where a tactic can replace it. Which tactic replaces a backend depends on the checkpoint's format, so read it from the *Family* column of the catalog below: the `CUTLASS` family also covers the `hopper_grouped_gemm` and `triton` FP8 block-scale implementations, so on an FP8 block-scale checkpoint `tactic: cutlass` names none of them; the deprecated `TRITON` backend maps to `cutlass`; `VANILLA` has no tactic; and `DEEPGEMM` on SM90 relies on falling back to the `hopper_grouped_gemm` implementation, which a tactic does not do.
+
+```yaml
+moe_config:
+  tactic: cutedsl.grouped_gemm   # leave backend at AUTO, the default
+```
+
+How a value is matched:
+
+- Write the full id, or any of its four segments joined by `.`, in any order and in any case. Every segment value belongs to one field only, so `mega_moe` alone is a valid tactic. `*` leaves a field open; quote a value that starts with it (`tactic: '*.nvfp4'`), since YAML reads a leading `*` as an alias.
+- Every implementation the segments match is a candidate. The candidates are narrowed to the format of the checkpoint's MoE experts, and the first of them in catalog order (*Priority* 1 is tried first) that can serve the layer runs. Its own requirements still apply: SM, activation, EPLB, LoRA, and optional packages such as FlashInfer for `flashinfer.cutedsl.b12x.nvfp4`.
+- After that narrowing the candidates must belong to one `backend` family, because the rest of the model is built for one family. `grouped_gemm.nvfp4` matches a CUTLASS and a CuteDSL implementation and is refused when the model is loaded; `cutlass.grouped_gemm.nvfp4` is not. A tactic with no implementation of the experts' format fails every MoE layer of that format: if its matches belong to one family, such as `trtllm.mega_moe`, the model is built for that family; if they span several, such as `mega_moe` on a BF16 model, it is built for the family `AUTO` resolves to, with a warning.
+- A layer no candidate can serve fails to build, and the error lists each candidate's reason.
+- A tactic applies to every MoE layer of the target model, including layers whose experts the checkpoint excludes from quantization, which run as BF16. For such a checkpoint, name a tactic whose family covers both formats, such as `trtllm_gen` or `trtllm.cutlass.grouped_gemm` for NVFP4 and BF16 on SM100, or `cutlass` for W4A16_NVFP4 and BF16 on SM90; if none exists on the GPU, select by `backend`. The error names the tactics that would. Qwen3-Next and MuseSpark Open are exceptions: their model code builds those target layers on CUTLASS, and on the model's backend or on TRTLLM under a MegaMoE family, and logs a warning that names the tactic. An MTP layer is a draft layer: `speculative_config.moe_tactic` pins it, excluded or not.
+- `tactic` cannot be combined with a `backend` other than `AUTO`. It governs the target model only; `speculative_config.moe_tactic` pins draft models and MTP layers, replacement-head MTP checkpoints included. With both draft fields unset, a draft inherits the target's backend, or resolves `AUTO` for its own weights when `tactic` pins the target. Replacing `backend: X` by a tactic therefore also changes the draft's default; to keep the draft on the same family, also set `speculative_config.moe_backend: X` or a `speculative_config.moe_tactic`. Nemotron-H embedded MTP layers must run `VANILLA` exactly when the target does.
+
+| `tactic` | Runs |
+|---|---|
+| `trtllm.cutlass.grouped_gemm.nvfp4` | exactly that implementation |
+| `cutedsl.grouped_gemm` | the CuteDSL grouped GEMM of the checkpoint's expert format |
+| `trtllm_gen` | the TRTLLM-Gen fused MoE of the checkpoint's expert format |
+| `mega_moe` | `trtllm.cutedsl.mega_moe.nvfp4` on an NVFP4 checkpoint, `deepgemm.cuda.mega_moe.w4a8_mxfp4_mxfp8` on an MXFP4 one |
+
+How a partial tactic resolves, step by step, for `tactic: trtllm_gen` on an NVFP4 checkpoint and an SM100 GPU:
+
+1. When the configuration is validated, each segment finds its field by value: `trtllm_gen` is a `technique`, and it matches every `trtllm_gen` implementation in the catalog below, one per format. A mistyped segment, or a tactic that matches nothing, fails here, before the model loads.
+2. When the model loads, the matches are narrowed to the format the checkpoint declares for its MoE experts. NVFP4 leaves `trtllm.trtllm_gen.fused_moe.nvfp4`, of the `TRTLLM` family, so the model is built for `TRTLLM`.
+3. When each MoE layer is built, the candidates left are tried in catalog order and the first that can serve the layer runs; here that is `trtllm.trtllm_gen.fused_moe.nvfp4`, the only one.
+4. If no candidate can serve the layer, for example on an SM90 GPU, the layer fails to build and the error lists each candidate's reason. Nothing falls back to CUTLASS.
+
+`tactic: cutedsl` on the same checkpoint stops at step 2 instead: narrowed to NVFP4 it still matches implementations of four families (`CUTEDSL`, `CUTEDSL_FC12`, `DENSEGEMM` and `MEGAMOE_CUTEDSL`), and the error lists them by family. Adding a segment that leaves one family, such as `cutedsl.grouped_gemm`, resolves it.
+
+To find the id of what a run uses today, run it once without a tactic: the log reports each MoE implementation it builds, once, as `MoE layers run <class>, MoE implementation id <id> (moe_backend <family>)`.
+
+Every implementation a tactic can pin, generated from the implementation registry by `scripts/generate_moe_impl_catalog.py`. *Shortest tactic* is the fewest segments that match that implementation and no other, ties going to the earlier fields of the id, so it pins the implementation whatever the checkpoint. On a given checkpoint fewer segments can do, since the matches are narrowed to its expert format first: `mega_moe` runs `trtllm.cutedsl.mega_moe.nvfp4` on an NVFP4 checkpoint. An implementation added in a later release can match a shortest tactic too, so a configuration that must keep its kernel across releases gives the full id.
+
+<!-- BEGIN GENERATED MOE IMPL CATALOG: scripts/generate_moe_impl_catalog.py -->
+
+| Implementation id | Shortest tactic | `backend` family | Priority | Description |
+|---|---|---|---|---|
+| `trtllm.triton.fp8_act_grouped_gemm.fp8_block_scales` | `fp8_act_grouped_gemm` | `CUTLASS` | 21 | Triton FP8-activation grouped GEMM for decode-sized batches, the DeepGEMM grouped GEMM otherwise, SM90. |
+| `deepgemm.cuda.hopper_grouped_gemm.fp8_block_scales` | `hopper_grouped_gemm` | `CUTLASS` | 22 | DeepGEMM grouped GEMM over FP8 block scales, driven by CutlassMoeFCRunner, SM90. |
+| `trtllm.triton.grouped_gemm.fp8_block_scales` | `triton.grouped_gemm` | `CUTLASS` | 23 | Internal Triton FP8 block-scale grouped GEMM, SM120/121. |
+| `trtllm.cutlass.grouped_gemm.nvfp4` | `cutlass.nvfp4` | `CUTLASS` | 24 | CUTLASS grouped GEMM over NVFP4 weights and activations, Blackwell. |
+| `trtllm.cutlass.grouped_gemm.w4a16_nvfp4` | `trtllm.w4a16_nvfp4` | `CUTLASS` | 25 | NVFP4 weights dequantized to the activation dtype every forward, SM80+. |
+| `trtllm.cutlass.grouped_gemm.mxfp8` | `cutlass.mxfp8` | `CUTLASS` | 26 | CUTLASS grouped GEMM over MXFP8 weights and dynamic MXFP8 activations. |
+| `trtllm.cutlass.grouped_gemm.w4a8_mxfp4_fp8` | `cutlass.w4a8_mxfp4_fp8` | `CUTLASS` | 27 | CUTLASS grouped GEMM over MXFP4 weights with static FP8 activations. |
+| `trtllm.cutlass.grouped_gemm.w4a8_mxfp4_mxfp8` | `cutlass.w4a8_mxfp4_mxfp8` | `CUTLASS` | 28 | CUTLASS grouped GEMM over MXFP4 weights with dynamic MXFP8 activations. |
+| `trtllm.cutlass.grouped_gemm.w4a16_mxfp4` | `cutlass.w4a16_mxfp4` | `CUTLASS` | 29 | CUTLASS grouped GEMM over MXFP4 weights with high-precision activations, SM90. |
+| `trtllm.cutlass.grouped_gemm.w4a8_awq` | `w4a8_awq` | `CUTLASS` | 30 | CUTLASS grouped GEMM over INT4 group-scaled weights with FP8 activations. |
+| `trtllm.cutlass.grouped_gemm.w8a16` | `w8a16` | `CUTLASS` | 31 | CUTLASS grouped GEMM over INT8 per-channel weight-only, SM80+. |
+| `trtllm.cutlass.grouped_gemm.fp8` | `fp8` | `CUTLASS` | 32 | CUTLASS grouped GEMM over per-tensor FP8 (qdq) weights, SM89+. |
+| `trtllm.cutlass.grouped_gemm.none` | `cutlass.none` | `CUTLASS` | 33 | CUTLASS grouped GEMM over unquantized fp16/bf16 weights, SM80+. |
+| `marlin.cuda.fused_moe.nvfp4` | `marlin.nvfp4` | `MARLIN` | 19 | Marlin fused W4A16 MoE GEMM over NVFP4 weights, SM89-SM99 (Ada/Hopper). |
+| `marlin.cuda.fused_moe.w4a16_nvfp4` | `marlin.w4a16_nvfp4` | `MARLIN` | 20 | Marlin fused W4A16 MoE GEMM over W4A16-NVFP4 weights, SM89-SM99 (Ada/Hopper). |
+| `flashinfer.cutedsl.b12x.nvfp4` | `flashinfer.nvfp4` | `CUTEDSL` | 1 | FlashInfer CuTe DSL SM12x fused MoE for decode, CUTLASS NVFP4 grouped GEMM for prefill; SM120/SM121. |
+| `flashinfer.cutedsl.b12x.w4a16_nvfp4` | `flashinfer.w4a16_nvfp4` | `CUTEDSL` | 2 | FlashInfer CuTe DSL SM12x fused MoE, BF16 activations and NVFP4 weights; SM120/SM121. |
+| `trtllm.cutedsl.grouped_gemm.nvfp4` | `cutedsl.grouped_gemm.nvfp4` | `CUTEDSL` | 5 | CuTe DSL NVFP4 grouped GEMM: gather + FC1 + fused activation, then FC2 + finalize; SM100/SM103/SM107. |
+| `trtllm.cutedsl.grouped_gemm.nvfp4_plus` | `nvfp4_plus` | `CUTEDSL` | 6 | CuTe DSL NVFP4_PLUS (E2M1 with UE5M3 scales per 32 values) grouped GEMM: gather + FC1 + fused SwiGLU, then FC2 + finalize; SM107. |
+| `trtllm.cutedsl.grouped_gemm.none` | `cutedsl.none` | `CUTEDSL` | 7 | CuTe DSL BF16 grouped GEMM on Rubin (SM107): gather + FC1 + fused SwiGLU, then FC2 + fused finalize. |
+| `trtllm.cutedsl.fused_fc12.mxfp8` | `cutedsl.mxfp8` | `CUTEDSL` | 9 | Rubin (SM107) / Blackwell (SM100/SM103) MXFP8 fused FC1 + SwiGLU + FC2 + finalize persistent CuTe DSL grouped GEMM. |
+| `trtllm.cutedsl.fused_fc12.nvfp4` | `fused_fc12.nvfp4` | `CUTEDSL_FC12` | 8 | Rubin (SM107) NVFP4 fused FC1 + SwiGLU/SiTU + FC2 + finalize persistent CuTe DSL grouped GEMM. |
+| `deepgemm.cuda.grouped_gemm.fp8_block_scales` | `deepgemm.grouped_gemm` | `DEEPGEMM` | 17 | DeepGEMM masked grouped GEMM over FP8 block scales, SM100/SM103/SM107. |
+| `trtllm.cutedsl.dense_gemm.nvfp4` | `dense_gemm` | `DENSEGEMM` | 18 | CuTe DSL dense GEMM with fused SwiGLU over NVFP4, SM100/SM103 min-latency. |
+| `trtllm.trtllm_gen.fused_moe.none` | `trtllm_gen.none` | `TRTLLM` | 10 | TRTLLM-Gen batched-GEMM cubins, BF16 activations and weights, SM100 family. |
+| `trtllm.trtllm_gen.fused_moe.nvfp4` | `trtllm_gen.nvfp4` | `TRTLLM` | 11 | TRTLLM-Gen batched-GEMM cubins over NVFP4, SM100 family. |
+| `trtllm.trtllm_gen.fused_moe.fp8_block_scales` | `trtllm_gen.fp8_block_scales` | `TRTLLM` | 12 | TRTLLM-Gen batched-GEMM cubins over FP8 1x128 block scales, SM100 family. |
+| `trtllm.trtllm_gen.fused_moe.w4a16_mxfp4` | `trtllm_gen.w4a16_mxfp4` | `TRTLLM` | 13 | TRTLLM-Gen batched-GEMM cubins over MXFP4 weights with bf16 activations. |
+| `trtllm.trtllm_gen.fused_moe.w4a8_mxfp4_mxfp8` | `trtllm_gen.w4a8_mxfp4_mxfp8` | `TRTLLM` | 14 | TRTLLM-Gen batched-GEMM cubins over MXFP4 weights with MXFP8 activations. |
+| `trtllm.trtllm_gen.fused_moe.w4a8_nvfp4_fp8` | `w4a8_nvfp4_fp8` | `TRTLLM` | 15 | TRTLLM-Gen fp8_fp4 block-scale runner: NVFP4 weights, FP8 activations. |
+| `trtllm.trtllm_gen.fused_moe.w4a8_mxfp4_fp8` | `trtllm_gen.w4a8_mxfp4_fp8` | `TRTLLM` | 16 | TRTLLM-Gen e4m3_mxe2m1 block-scale runner: MXFP4 weights, FP8 activations. |
+| `deepgemm.cuda.mega_moe.w4a8_mxfp4_mxfp8` | `deepgemm.mega_moe` | `MEGAMOE_DEEPGEMM` | 3 | DeepGEMM fused fp8_fp4_mega_moe: MXFP4 weights, MXFP8 activations, SM100/SM103/SM107. |
+| `trtllm.cutedsl.mega_moe.nvfp4` | `trtllm.mega_moe` | `MEGAMOE_CUTEDSL` | 4 | MegaMoE CuteDSL fused NVFP4 kernels: NVFP4 weights and activations, SM100/103/107. |
+
+Segment values a tactic can use, by field:
+
+- `provider`: `deepgemm`, `flashinfer`, `marlin`, `trtllm`
+- `technique`: `cuda`, `cutedsl`, `cutlass`, `triton`, `trtllm_gen`
+- `kernel_name`: `b12x`, `dense_gemm`, `fp8_act_grouped_gemm`, `fused_fc12`, `fused_moe`, `grouped_gemm`, `hopper_grouped_gemm`, `mega_moe`
+- `quant`: `fp8`, `fp8_block_scales`, `mxfp8`, `none`, `nvfp4`, `nvfp4_plus`, `w4a16_mxfp4`, `w4a16_nvfp4`, `w4a8_awq`, `w4a8_mxfp4_fp8`, `w4a8_mxfp4_mxfp8`, `w4a8_nvfp4_fp8`, `w8a16`
+
+<!-- END GENERATED MOE IMPL CATALOG -->
+
 ### Terminology
 
 - **`world_size`**: number of ranks (GPUs) the model is served on.
-- **NVLink domain**: the set of GPUs reachable over NVLink. GB300 (NVL72) forms one domain of up to 72 GPUs, so EP crosses the domain only when `world_size > 72`. B300 forms one domain per 8-GPU node, so EP crosses the domain when `world_size > 8` and falls back to the slower network.
+- **NVLink domain**: the set of GPUs reachable over NVLink. GB300 (NVL72) and Vera Rubin NVL72 support up to 72 GPUs per domain; EP stays within NVLink only when all its ranks are placed in the same physical domain. B300 forms one domain per 8-GPU node, so EP crosses the domain when `world_size > 8` and falls back to the slower network.
 - **prefill / decode**: prefill processes the whole prompt at once (large GEMM `M`, compute bound), decode produces one token per request per step (small `M`, communication and memory bound). The two phases usually need different configurations.
 
 ## Recommended Configuration
@@ -203,34 +315,78 @@ Backend
 │      ├─ NVFP4, tokens per rank < 64, ep_size==1, no attention DP  → CUTEDSL
 │      └─ else                                                      → CUTLASS
 │
-└─ SM100 / SM103  (B300 / GB300)
+├─ SM100 / SM103  (B300 / GB300)
+│      │
+│      ├─ attention TP
+│      │      │
+│      │      ├─ NVFP4
+│      │      │      ├─ decode (CUDA graph on)
+│      │      │      │      ├─ intermediate_size <= 2304            → CUTEDSL
+│      │      │      │      ├─ else if activated_tokens_per_rank <= 8192
+│      │      │      │      │                                       → TRTLLM
+│      │      │      │      └─ else                                 → CUTEDSL
+│      │      │      └─ prefill (CUDA graph off)
+│      │      │             ├─ top_k <= 4                           → TRTLLM
+│      │      │             └─ else                                 → CUTEDSL
+│      │      │
+│      │      └─ W4A8_MXFP4_MXFP8
+│      │             ├─ decode, top_k == 6,
+│      │             │  activated_tokens_per_rank >= 768 and num_tokens <= 8192
+│      │             │                                              → CUTLASS
+│      │             └─ else                                        → TRTLLM
+│      │
+│      └─ attention DP
+│             │
+│             ├─ NVFP4
+│             │      ├─ decode (CUDA graph on)
+│             │      │      ├─ activated_tokens_per_rank <= 512
+│             │      │      │                                       → TRTLLM
+│             │      │      └─ else                                 → MEGAMOE_CUTEDSL
+│             │      └─ prefill (CUDA graph off)
+│             │             ├─ activated_tokens_per_rank > 32768,
+│             │             │  world_size <= 4 and top_k > 6        → CUTEDSL
+│             │             └─ else                                 → MEGAMOE_CUTEDSL
+│             │
+│             └─ W4A8_MXFP4_MXFP8
+│                    ├─ top_k <= 4                                  → TRTLLM
+│                    └─ else                                        → MEGAMOE_DEEPGEMM
+│
+└─ SM107 (Vera Rubin NVL72, within one NVLink domain)
        │
-       ├─ attention TP                                          → TRTLLM
+       ├─ attention TP
+       │      │
+       │      ├─ NVFP4
+       │      │      ├─ decode (CUDA graph on)
+       │      │      │      ├─ top_k <= 4 or activated_tokens_per_rank <= 32
+       │      │      │      │                                       → TRTLLM
+       │      │      │      └─ else                                 → CUTEDSL
+       │      │      └─ prefill (CUDA graph off)
+       │      │             ├─ top_k <= 4 and intermediate_size <= 3072
+       │      │             │                                       → TRTLLM
+       │      │             └─ else                                 → CUTEDSL
+       │      │
+       │      └─ W4A8_MXFP4_MXFP8
+       │             ├─ decode, top_k == 6,
+       │             │  activated_tokens_per_rank >= 768 and num_tokens <= 8192
+       │             │                                              → CUTLASS
+       │             └─ else                                        → TRTLLM
        │
        └─ attention DP
               │
-              ├─ GB300 with world_size <= 72, or B300 with world_size <= 8
-              │  (EP within one NVLink domain)
-              │      │
-              │      ├─ NVFP4
-              │      │      ├─ decode (CUDA graph on)
-              │      │      │      ├─ activated_tokens_per_rank <= 512
-              │      │      │      │      ├─ world_size <= 8      → TRTLLM
-              │      │      │      │      └─ else                 → CUTEDSL
-              │      │      │      └─ else                        → MEGAMOE_CUTEDSL
-              │      │      │
-              │      │      └─ prefill (CUDA graph off)
-              │      │             ├─ activated_tokens_per_rank <= 16384
-              │      │             │                              → TRTLLM
-              │      │             └─ else                        → MEGAMOE_CUTEDSL
-              │      │
-              │      └─ W4A8_MXFP4_MXFP8                          → MEGAMOE_DEEPGEMM
+              ├─ NVFP4
+              │      ├─ decode (CUDA graph on)
+              │      │      ├─ activated_tokens_per_rank <= 16,
+              │      │      │  or top_k > 4 and activated_tokens_per_rank <= 128
+              │      │      │                                       → TRTLLM
+              │      │      └─ else                                 → MEGAMOE_CUTEDSL
+              │      └─ prefill (CUDA graph off)
+              │             ├─ activated_tokens_per_rank > 32768,
+              │             │  world_size <= 8 and top_k > 6        → CUTEDSL
+              │             └─ else                                 → MEGAMOE_CUTEDSL
               │
-              └─ B300 with world_size > 8
-                 (EP crosses the NVLink domain)
-                        ├─ NVFP4             → CUTEDSL
-                        └─ W4A8_MXFP4_MXFP8  → TRTLLM
-
+              └─ W4A8_MXFP4_MXFP8
+                     ├─ top_k <= 4                                  → TRTLLM
+                     └─ else                                        → MEGAMOE_DEEPGEMM
 
 ═════════════════ STEP3: Communication ═════════════════
 
@@ -255,9 +411,11 @@ Communication
 > `{2048, 2560, 3584, 4096, 5120, 6144, 7168}` and `top_k <= 16`.
 
 > **Notes**
-> - The tree is an empirical summary from `bench_moe` sweeps on TensorRT-LLM `v1.3.0rc26` (`21dc97fbc8`, 2026-09-13).
-> - Coverage: GB300 / B300, typical workloads of key models (DeepSeek-V4-Pro, GLM-5, Kimi-K2, Kimi-K3, Qwen3.8) on the MoE Perf Dashboard, module-level `bench_moe` with perfect routing and `--use_low_precision_moe_combine`. GB300 is covered only through `world_size <= 72`; larger GB300 deployments (EP crossing the NVLink domain) were not benchmarked.
-> - Perfect routing assigns tokens evenly across experts. Relative rankings of backends and communication strategies hold under this configuration, but a real router can be skewed, so absolute latency can differ from what the deployment sees.
+> - The backend recommendations summarize `bench_moe` sweeps of the five models below on TensorRT-LLM `v1.4.0rc3` (`9e334fbaae`).
+> - Coverage: B300 at `world_size` 4/8; GB300 and Vera Rubin NVL72 at 4/8/16/32, within one NVLink domain. All five models cover NVFP4 and W4A8_MXFP4_MXFP8.
+> - `MEGAMOE_*` requires `num_slots % moe_ep_size == 0` (`num_slots == num_experts` without EPLB).
+> - For MiniMax M3.1 Flash W4A8 attention-DP prefill at 16/32 GPUs, NVLINK_TWO_SIDED was faster than NVLINK_ONE_SIDED on GB300 and Rubin.
+> - The sweeps use balanced routing and request `--use_low_precision_moe_combine`. Real routing imbalance can change latency and backend rankings.
 > - The decision tree is a fit to those sweeps, and may not be optimal for a specific workload. Meanwhile, results can become outdated as kernels and autotuning change. To push performance further, test the options yourself with `bench_moe`, as described in *Tuning a Specific Workload*.
 
 ### Hints for Making the Choice
@@ -288,21 +446,19 @@ All three options switch for the same reason. Every configuration pays two kinds
 
 #### Rationale Behind Each Threshold
 
-**The MoE layout is always expert parallelism.** Under attention DP, expert parallelism is always the optimum at every workload point in the sweep. Under attention TP, a hybrid TP x EP layout can be slightly better at small token counts, but the gain is small (0.3% at the median and 4% at the 90th percentile). A deployment that is squeezing the last few percent out of a low-latency configuration should still measure `TP<k>EP<m>`.
+**The default MoE layout is expert parallelism.** Under attention DP, expert parallelism is a strong starting point. Under attention TP, a hybrid TP x EP layout can be better at small token counts. A deployment that is squeezing the last few percent out of a low-latency configuration should still measure `TP<k>EP<m>`.
 
-**The fused path is not always the best choice.** The fused scheme carries a fixed setup cost: three cross-rank NVLink barriers inside the kernel, plus metadata preparation whose cost follows the token bucket size rather than the number of tokens actually present. With few tokens in flight that cost exceeds the overlapped dispatch and combine cost, and fusion only takes off once the workload is large enough for the cost to be amortised and for the overlap to repay it. The threshold `activated_tokens_per_rank = 512` with CUDA graph on is derived from the `bench_moe` sweep over typical workloads.
+**The fused path is not always the best choice.** The fused scheme carries a fixed setup cost: three cross-rank NVLink barriers inside the kernel, plus metadata preparation whose cost follows the token bucket size rather than the number of tokens actually present. With few tokens in flight that cost exceeds the overlapped dispatch and combine cost, and fusion only takes off once the workload is large enough for the cost to be amortised and for the overlap to repay it. The threshold `activated_tokens_per_rank = 512` applies to SM100 / SM103 NVFP4 attention-DP decode; SM107 uses the conditions in the tree.
 
-**We prefer `TRTLLM` over `CUTEDSL` when `world_size <= 8`.** A small world size leaves many experts on each rank (`num_experts / world_size` can be 32 to 224), so the grouped GEMM has many groups with a small `M` dimension. In these cases, TRTLLM-Gen's tuned kernels fit that shape better than the generic CuteDSL grouped GEMM.
+**A small `world_size` does not always favor `TRTLLM` over `CUTEDSL`.** A small world size leaves many experts on each rank (`num_experts / world_size` can be 32 to 224), so the grouped GEMM has many groups with a small `M` dimension. Which backend fits that shape better depends on the model and workload.
 
-**The crossover moves out much further with CUDA graph off.** A CUDA graph replays a recorded launch sequence and reduces the kernel launch overhead during forward. Without CUDA graph, `TRTLLM` drives its whole MoE from one host-side call that issues its kernels internally, while the fused path is a chain of separate host-side steps, including quantize, staging copies, the fused kernel, and a separate top-k reduce, each carrying its own dispatch and tactic lookup. With CUDA graph off, the host overhead dominates the execution of the MoE module. The fused path's expert-GEMM advantage therefore stays out of the comparison until `TRTLLM`'s GPU work has grown past that dispatch cost, which moves the crossover point much further out. In a disaggregated deployment, CUDA graph off maps to the prefill phase.
+**The crossover moves out much further with CUDA graph off.** A CUDA graph replays a recorded launch sequence and reduces the kernel launch overhead during forward. Without CUDA graph, `TRTLLM` drives its whole MoE from one host-side call that issues its kernels internally, while the fused path is a chain of separate host-side steps, including quantize, staging copies, the fused kernel, and a separate top-k reduce, each carrying its own dispatch and autotuner lookup. With CUDA graph off, the host overhead dominates the execution of the MoE module. The fused path's expert-GEMM advantage therefore stays out of the comparison until `TRTLLM`'s GPU work has grown past that dispatch cost, which moves the crossover point much further out. In a disaggregated deployment, CUDA graph off maps to the prefill phase.
 
-**Attention TP always uses `TRTLLM`.** Attention TP is a low-latency choice, and the MoE forward never gets a large batch: across the disaggregated-serving workloads behind this guide, attention TP appears only in the decode phase and `activated_tokens_per_rank` never exceeds 64. `CUTEDSL` does overtake `TRTLLM` once the expert GEMM becomes compute bound, but that only happens above roughly 24576 activated tokens per rank, which attention TP does not reach in a disaggregated deployment.
+**Attention TP does not always use `TRTLLM`.** The choice depends on precision, shape and phase; follow the attention-TP branch above.
 
 #### Impacts of Crossing the NVLink Domain
 
-An NVL72 system keeps up to 72 GPUs in one domain, while B300 keeps 8 per node. Once expert parallelism extends beyond that, the tokens go over the network, where per-GPU bandwidth drops. The same bytes then cost close to twenty times more, which moves every crossover earlier and is why the cross-domain branch switches on absolute dispatch bytes (`dispatch_KB`) rather than on a token count (`activated_tokens_per_rank`).
-
-> The thresholds above were obtained from sweeps over typical workloads on key models, all measured with `--use_low_precision_moe_combine` enabled. This flag speeds up `NVLINK_ONE_SIDED` by about 4% while leaving the fused `NONE` path untouched.
+An NVL72 system keeps up to 72 GPUs in one domain, while B300 keeps 8 per node. Once expert parallelism extends beyond that, tokens travel over the network and communication costs change. The current recommendations cover EP within one NVLink domain; cross-domain deployments require their own measurements.
 
 ### Typical Deployment Scenarios
 
@@ -314,7 +470,7 @@ Optimize for the smallest possible per-step latency at low concurrency, acceptin
 |---|---|
 | Attention | TP |
 | MoE parallelism | EP |
-| Backend | `TRTLLM` on SM100 / SM103 |
+| Backend | Follow the attention-TP branch above |
 | Communication | `NONE` (attention TP needs no dispatch) |
 | CUDA graph | On |
 
@@ -328,8 +484,8 @@ Optimize for aggregate throughput at high concurrency, accepting higher per-requ
 |---|---|
 | Attention | DP |
 | MoE parallelism | EP, typically wide |
-| Backend | `MEGAMOE_CUTEDSL` (NVFP4) / `MEGAMOE_DEEPGEMM` (W4A8_MXFP4_MXFP8) |
-| Communication | `NONE` |
+| Backend | Follow the attention-DP branch above |
+| Communication | Follow the communication branch above; fused backends use `NONE` |
 | CUDA graph | On for decode, off for prefill |
 
 Attention DP accumulates tokens per rank as concurrency grows. Fusion is for that case: the MoE module has enough work to benefit from overlapping dispatch and combine with the GEMM operations. It is also important to keep expert parallelism inside one NVLink domain if you can.
@@ -338,8 +494,8 @@ Attention DP accumulates tokens per rank as concurrency grows. Fusion is for tha
 
 In a disaggregated deployment the two phases are separate services and should be configured separately rather than compromised into one profile:
 
-- **Prefill / context servers**: large `M`, compute bound, CUDA graph off. Follow the CUDA-graph-off branch of the tree (crossover at `activated_tokens_per_rank = 16384`). This is also the only phase where DWDP applies.
-- **Decode / generation servers**: small `M` per step, communication and memory bound, CUDA graph on. Follow the CUDA-graph-on branch (crossover at 512). This is the phase where EPLB pays off, since expert imbalance shows up as a straggler on every step.
+- **Prefill / context servers**: large `M`, compute bound, CUDA graph off. Follow the CUDA-graph-off branch of the tree for the target platform and shape. This is also the only phase where DWDP applies.
+- **Decode / generation servers**: small `M` per step, communication and memory bound, CUDA graph on. Follow the CUDA-graph-on branch for the target platform and shape. This is the phase where EPLB pays off, since expert imbalance shows up as a straggler on every step.
 
 ## Tuning a Specific Workload
 
@@ -352,15 +508,15 @@ PYTHONPATH=tests/microbenchmarks:${PYTHONPATH:-} \
 mpirun --allow-run-as-root --oversubscribe --bind-to none --map-by slot -np 8 \
   python3 -m bench_moe \
   --world_size 8 \
-  --model deepseek_v4_pro \
+  --model deepseek_v4_1_flash \
   --quant NVFP4 \
   --search full \
   --balanced_total_num_tokens 256 8192 \
   --use_low_precision_moe_combine \
-  --output_file out/deepseek_v4_pro_ws8.json
+  --output_file out/deepseek_v4_1_flash_ws8.json
 ```
 
-This writes `out/deepseek_v4_pro_ws8.json` and `out/deepseek_v4_pro_ws8.analysis.xlsx`. If attention parallelism is already decided, pin `--parallel_mode DEP` or `TEP` and `--search backend comm` instead.
+This writes `out/deepseek_v4_1_flash_ws8.json` and `out/deepseek_v4_1_flash_ws8.analysis.xlsx`. If attention parallelism is already decided, pin `--parallel_mode DEP` or `TEP` and `--search backend comm` instead.
 
 The JSON has `results` (one object per candidate) and `rankings` grouped by `(num_tokens, parallel_mode)`. Start at `rankings`: `best` is the `status=success` candidate with the lowest `score_ms` in that group.
 
@@ -382,7 +538,7 @@ The JSON has `results` (one object per candidate) and `rankings` grouped by `(nu
 
 Search axes and further recipes: [`BENCH_MOE_USER_GUIDE.md`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tests/microbenchmarks/bench_moe/BENCH_MOE_USER_GUIDE.md).
 
-One thing to know before trusting a `bench_moe` ranking: it has been cross-validated against end-to-end disaggregated serving, detailed in *Appendix*.
+Historical cross-validation against end-to-end disaggregated serving is detailed in *Appendix*. The five-model sweep above measures the MoE module only.
 
 ## Advanced Techniques
 
@@ -412,7 +568,7 @@ Each worker of a DWDP group stores a contiguous range of the routed experts and 
 
 Any other combination raises on every rank when the model is built, since the expert count comes from the model.
 
-DWDP needs `moe_config.backend: CUTEDSL` (or `CUTEDSL_FC12`), and the launch is refused with any other backend: it manages the MoE layers that run it with NVFP4 weights and no locality domains. Any other MoE layer, such as a BF16 MTP layer, keeps every expert on every rank, in memory the KV cache would otherwise get; the first such layer of each backend and reason logs a warning, and DWDP setup logs how many layers each reason covers.
+DWDP needs `moe_config.backend: CUTEDSL` (or `CUTEDSL_FC12`), or a tactic that names a CuteDSL NVFP4 implementation such as `cutedsl.grouped_gemm.nvfp4` or `fused_fc12`, and the launch is refused otherwise: it manages the MoE layers that run it with NVFP4 weights and no locality domains. Any other MoE layer, such as a BF16 MTP layer, keeps every expert on every rank, in memory the KV cache would otherwise get; the first such layer of each backend and reason logs a warning, and DWDP setup logs how many layers each reason covers.
 
 Usage: [`examples/dwdp/README.md`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/dwdp/README.md) and [blog19](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/blogs/tech_blog/blog19_DWDP_Distributed_Weight_Data_Parallelism_for_High_Performance_LLM_Inference_on_NVL72.md).
 
@@ -464,21 +620,23 @@ Every server of a DWDP group must set the same `enable_dense`: setup compares it
 
 ### MoE Perf Dashboard
 
-The **MoE Perf Dashboard** publishes MoE performance of typical workloads on key models. The recommended configuration in this guide is summarized from these sweeps. Browse it at [MoE Perf Dashboard](./moe-perf-dashboard.md).
+The **MoE Perf Dashboard** publishes the latest sweep results for typical workloads on key models. The backend recommendations in this guide are based on the `1.4.0rc3` sweeps. Browse it at [MoE Perf Dashboard](./moe-perf-dashboard.md).
 
-Covered Models with MoE Configuration:
+MoE configurations used for the `1.4.0rc3` backend recommendations
 
 | Model | `num_experts` | `top_k` | `hidden_size` | `intermediate_size` |
 |---|---|---|---|---|
-| DeepSeek-V4-Pro | 384 | 6 | 7168 | 3072 |
-| GLM-5 | 256 | 8 | 6144 | 2048 |
-| Kimi-K2 | 384 | 8 | 7168 | 2048 |
-| Kimi-K3 | 896 | 16 | 3584 | 3072 |
-| Qwen3.8 | 512 | 10 | 8192 | 2048 |
+| DeepSeek v4.1 Flash | 384 | 6 | 5120 | 2304 |
+| Kimi K3.1 Pro | 896 | 16 | 3584† | 3072 |
+| GLM 5.3 Flash | 288 | 8 | 4096 | 2048 |
+| MiniMax M3.1 Flash | 128 | 4 | 6144 | 3072 |
+| Inkling 2 Small | 384 | 8 | 4608 | 2304 |
+
+† For latent/pooled MoE models, `hidden_size` is the routed-expert input width rather than the checkpoint's top-level model hidden size.
 
 ### Cross Validation of Microbenchmark with End-to-end Performance
 
-The microbenchmark ranks MoE configurations by module latency, without serving the full model. This ranking is validated against disaggregated serving.
+The microbenchmark ranks MoE configurations by module latency, without serving the full model. The end-to-end validation below uses the previous set of key models.
 
 #### Baseline: the Pareto serving configuration
 

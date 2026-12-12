@@ -199,6 +199,7 @@ def _run_v1_v2_compare(
         return llm.generate(prompts, sampling_params=sampling_params), warmup_outputs
 
     outputs_v1 = None
+    warmup_v1 = None
     if assert_outputs_match:
         kv_v1 = KvCacheConfig(use_kv_cache_manager_v2=False, **kv_extra)
         with LLM(model_path, kv_cache_config=kv_v1, **llm_kwargs) as llm:
@@ -603,6 +604,10 @@ class TestKVCacheV2LoRA:
         )
 
     # LoRA + eviction — V2 matches V1
+    # NOTE: does not exercise eviction despite its name. The KV pool is large
+    # enough that nothing is evicted, so the only assertion is V1/V2 output
+    # equality, same as the other LoRA tests. Not in any test list until it is
+    # rewritten to size the pool so blocks are evicted, and to assert that.
     def test_lora_eviction(self):
         self._run_v1_v2_lora(
             SHORT_PROMPTS,

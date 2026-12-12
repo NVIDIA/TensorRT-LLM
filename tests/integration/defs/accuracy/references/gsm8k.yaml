@@ -154,6 +154,31 @@ deepseek-ai/DeepSeek-V4.1-Flash:
     accuracy: 93.3283
     threshold: 91.0
     num_samples: 1319
+  # DeepSeek-V4.1-Flash-1017-NVFP4: NVFP4 routed experts and MXFP4 Engram tables, same floor.
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: FP8
+    spec_dec_algo: DSpark
+    extra_acc_spec: engram_quant=mxfp4
+    accuracy: 95.6785
+    threshold: 91.0
+    num_samples: 1319
+  # DeepSeek-V4.1-Flash-NVFP4 (nvidia, hf_quant_config MIXED_PRECISION: NVFP4 routed experts, FP8 attention
+  # and shared experts, bf16 head) served by the modeling_v2 deepseek_v41 targets. Measured on 3 GB300
+  # trays as a disaggregated pair (ctx dep2 + gen tep8_moe_tp4_ep2, NIXL), full 5-shot split, flexible-extract:
+  # 0.9196 (DSpark on); the built-in implementation scored 0.9158 +/- 0.0076 on the same pair. The floor is
+  # that anchor minus 2 SE (SE = 0.0076), shared by both rows because DSpark is lossless. The three
+  # deepseek_v41 targets (dep2, tep8_moe_tp4_ep2, dep) read these rows: same checkpoint, same evaluator.
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: FP8
+    accuracy: 91.96
+    threshold: 90.05
+    num_samples: 1319
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: FP8
+    spec_dec_algo: DSpark
+    accuracy: 91.96
+    threshold: 90.05
+    num_samples: 1319
 deepseek-ai/DeepSeek-V4-Flash-Base:
   # Base (pretrained, non-instruct) checkpoint, so GSM8K lands well below the
   # instruct DeepSeek-V4-Flash above. GSM8K measurements from
@@ -191,6 +216,13 @@ deepseek-ai/DeepSeek-V4-Pro:
   # not a per-run floor; the harness's hypothesis test gates the score.
   - quant_algo: MIXED_PRECISION
     spec_dec_algo: DSpark
+    accuracy: 95.9
+  # nvidia/DeepSeek-V4-Pro-NVFP4 (a different export from the DSpark one above:
+  # no drafter, MXFP4 MTP block) with MTP, DEP4 on MegaMoE CuTe DSL, the MTP
+  # layer on TRTLLM-Gen. The reference is the DSpark row's value; one GB300
+  # run of TestDeepSeekV4Pro::test_gsm8k_dep4_megamoe_cutedsl_mtp scored 95.94.
+  - quant_algo: MIXED_PRECISION
+    spec_dec_algo: MTP
     accuracy: 95.9
 Qwen3/Qwen3-4B:
   - spec_dec_algo: Eagle
@@ -295,8 +327,13 @@ Qwen/Qwen3.5-397B-A17B:
     spec_dec_algo: MTP
     accuracy: 95.0
 Qwen/Qwen3.8-27B:
+  # DFlash is lossless, so the run without it shares the reference.
+  - accuracy: 89.8408
   - spec_dec_algo: DFlash
     accuracy: 89.8408
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: FP8
+    accuracy: 90.068
 Qwen/Qwen3.8-2.4T-A95B:
   - quant_algo: FP8_BLOCK_SCALES
     accuracy: 93.80
@@ -310,9 +347,26 @@ Qwen/Qwen3.8-2.4T-A95B:
     accuracy: 93.80
 Qwen/Qwen3.8-Flash-Next:
   - accuracy: 95.72
+  # Block FP8 without speculative decoding, under the protocol of the FP8 MTP row (chat
+  # template, thinking with a short-reasoning system prompt, 512 output tokens), measured on
+  # the built-in implementation: TEP4 on GB300, TRTLLM MoE, bf16 Mamba SSM cache.
+  - quant_algo: FP8_BLOCK_SCALES
+    accuracy: 95.34
   - quant_algo: FP8_BLOCK_SCALES
     spec_dec_algo: MTP
     accuracy: 95.11
+  # FP8 KV cache over the checkpoint's bf16 KV, measured on the modeling_v2 FP8 target: TEP4 on
+  # GB300, MTP draft length 3, the breakable prefill graph, bf16 Mamba SSM cache.
+  - quant_algo: FP8_BLOCK_SCALES
+    kv_cache_quant_algo: FP8
+    spec_dec_algo: MTP
+    accuracy: 95.15
+  # NVFP4 KV cache, measured on the modeling_v2 FP8 target: DEP2 on GB300, MTP draft length 3,
+  # bf16 Mamba SSM cache.
+  - quant_algo: FP8_BLOCK_SCALES
+    kv_cache_quant_algo: NVFP4
+    spec_dec_algo: MTP
+    accuracy: 94.20
   - quant_algo: MIXED_PRECISION
     accuracy: 96.36
   - quant_algo: MIXED_PRECISION
@@ -354,6 +408,9 @@ moonshotai/Kimi-K2.5:
 # layer does not surface — the reference matcher sees quant_algo=None.
 moonshotai/Kimi-K3:
   - accuracy: 96.5
+  # Apply the existing full-model accuracy gate to FP8 KV-cache qualification.
+  - kv_cache_quant_algo: FP8
+    accuracy: 96.5
   # SA spec dec is lossless; scores match the baseline within noise.
   - spec_dec_algo: SA
     accuracy: 96.5
@@ -365,6 +422,13 @@ moonshotai/Kimi-K3:
   # MoE kernel measures ~95.2 where CUTLASS measures 96.209 on these weights,
   # and that gap belongs in a kernel fix, not in this threshold.
   - quant_algo: MIXED_PRECISION
+    spec_dec_algo: DSpark
+    accuracy: 96.5
+  # Also gates the Inferact DSpark drafter on aggregated Helix with FP8 KV
+  # (TestKimiK3DSpark::test_gsm8k_nvfp4_helix_fp8kv*), which measured 96.664
+  # at TP4 x CP2 and 96.171 at TP1 x CP8 on GB300.
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: FP8
     spec_dec_algo: DSpark
     accuracy: 96.5
   # Same requant, non-speculative, on the aggregate DEP8 recipe with
@@ -379,24 +443,68 @@ moonshotai/Kimi-K3:
   - quant_algo: MIXED_PRECISION
     kv_cache_quant_algo: NVFP4
     accuracy: 95.4
-nvidia/Nemotron-MOE:
-  - accuracy: 88.249
-  - quant_algo: FP8
+  # The same NVFP4 KV with DSpark, which verifies against the target: the
+  # disaggregated SM107 modeling_v2 targets
+  # (accuracy/modeling_v2/kimi_k3_vl/kimi_k3_nvfp4__sm_107__*/test_accuracy.py).
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: NVFP4
+    spec_dec_algo: DSpark
+    accuracy: 95.4
+  # Same requant with FP8 KV cache on aggregated Helix TP4 x CP2
+  # (TestKimiK3::test_gsm8k_nvfp4_tp4_helix2[fp8]). Measured 96.59 on all
+  # 1,319 samples on GB300; 95.2 keeps margin for run-to-run variation.
+  - quant_algo: MIXED_PRECISION
     kv_cache_quant_algo: FP8
-    accuracy: 86.884
+    accuracy: 95.2
+moonshotai/Kimi-K3.1-Pro:
+  # The FP8-KV deployments of every K3.1 modeling_v2 gate of the MXFP4 checkpoint (test_gsm8k[tep8] / [dep16],
+  # FP8 index keys) share this key. Reference: 97.94 on GB300, the mean of DEP16 97.84 and TEP8 98.03 (greedy, with
+  # lossless speculation).
+  - kv_cache_quant_algo: FP8
+    accuracy: 97.94
+  # test_gsm8k_dflash2 of the sm_103 perf targets: DFlash2 with block verification, which keeps greedy
+  # decoding's output distribution, so held to the same accuracy.
+  - kv_cache_quant_algo: FP8
+    spec_dec_algo: DFlash
+    accuracy: 97.94
+  # Measured on all 1,319 questions on GB300 TEP8 with BF16 latent KV (auto) and no speculation.
+  - accuracy: 97.801
+nvidia/Kimi-K3.1-Pro-NVFP4:
+  # Mean of 19 CI-form greedy GSM8K runs of this checkpoint with DFlash2 on GB300 and Rubin (TEP8, DEP16): 97.566.
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: FP8
+    spec_dec_algo: DFlash
+    accuracy: 97.57
+# TestMuseSparkOpen on the documented serving recipe (TP4/EP4, TRTLLM attention, FP8 KV cache),
+# all 1,319 samples on 4x GB300: 94.84 in each of three runs.
+meta-models/Muse-Spark-Open-816B-A42B-NVFP4:
   - quant_algo: NVFP4
     kv_cache_quant_algo: FP8
-    accuracy: 63.268
+    accuracy: 94.84
+  # SA speculation reproduces the target model's tokens: 94.81 in each of two runs at draft length 2.
+  - quant_algo: NVFP4
+    kv_cache_quant_algo: FP8
+    spec_dec_algo: SA
+    accuracy: 94.81
+# Nemotron Shortcut, four GB300 GPUs, dense TP4 and MoE TP2 x EP2.
+# References average both exact-match filters on all 1319 questions
+# with raw five-shot prompts and greedy decoding.
+nemotron_shortcut/bf16:
+  - accuracy: 93.44
+nemotron_shortcut/nvfp4:
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: NVFP4
+    # Use the full GB300 qualification at e84e1f0a as the reference.
+    accuracy: 91.17
+nemotron_shortcut/mxfp8:
+  - quant_algo: MXFP8
+    accuracy: 93.33
 google/gemma-4-26B-A4B-it:
   - accuracy: 90.83
 google/gemma-3n-E2B-it:
   - accuracy: 72.176
 google/gemma-4-E2B-it:
   - accuracy: 85.709
-swiss-ai/Apertus-8B-Instruct-2509:
-  - accuracy: 57.56
-swiss-ai/Apertus-v1.5-8B:
-  - accuracy: 77.56
 mistralai/Ministral-8B-Instruct-2410:
   - accuracy: 79.25
   - quant_algo: FP8
@@ -471,8 +579,6 @@ GPT-OSS/20B-NVFP4:
   - quant_algo: NVFP4
     kv_cache_quant_algo: FP8
     accuracy: 85.0
-ByteDance-Seed/Seed-OSS-36B-Instruct:
-  - accuracy: 90.8
 stepfun-ai/Step-3.7-Flash:
   # B200 TP4/EP4 MTP baseline over the full 1319-sample split.
   - quant_algo: FP8_BLOCK_SCALES
@@ -505,32 +611,6 @@ mistral/Mistral-Large-3-675B:
     accuracy: 86.1
   - spec_dec_algo: Eagle3
     accuracy: 86.1
-nvidia/Nemotron-Super-V3:
-  - accuracy: 92.70
-  - quant_algo: MIXED_PRECISION
-    kv_cache_quant_algo: FP8
-    accuracy: 91.90
-  - quant_algo: FP8
-    kv_cache_quant_algo: FP8
-    accuracy: 92.10
-  - quant_algo: NVFP4
-    kv_cache_quant_algo: FP8
-    accuracy: 80.85
-  - quant_algo: NVFP4
-    kv_cache_quant_algo: FP8
-    mtp_enabled: true
-    max_draft_len: 3
-    accuracy: 80.85
-  - spec_dec_algo: MTP
-    accuracy: 92.70
-  - quant_algo: FP8
-    kv_cache_quant_algo: FP8
-    spec_dec_algo: MTP
-    accuracy: 92.61
-  - quant_algo: MIXED_PRECISION
-    kv_cache_quant_algo: FP8
-    spec_dec_algo: MTP
-    accuracy: 91.88
 nvidia/Nemotron-Ultra-V3:
   - quant_algo: NVFP4
     kv_cache_quant_algo: FP8
@@ -542,14 +622,6 @@ nvidia/Nemotron-Ultra-V3:
     kv_cache_quant_algo: FP8
     spec_dec_algo: MTP
     accuracy: 94.655
-nvidia/Nemotron-3-Nano:
-  - accuracy: 69.37
-  - quant_algo: FP8
-    kv_cache_quant_algo: FP8
-    accuracy: 68.73
-  - quant_algo: NVFP4
-    kv_cache_quant_algo: FP8
-    accuracy: 65.428
 nvidia/Nemotron-3.5-Lightning:
   - quant_algo: MIXED_PRECISION
     kv_cache_quant_algo: FP8
@@ -584,14 +656,6 @@ nvidia/MiniMax-M3-NVFP4:
     spec_dec_algo: Eagle3
     accuracy: 90.485
 
-nvidia/NVIDIA-Nemotron-Nano-9B-v2:
-  - accuracy: 85.027
-  - quant_algo: FP8
-    kv_cache_quant_algo: FP8
-    accuracy: 84.155
-  - quant_algo: NVFP4
-    kv_cache_quant_algo: FP8
-    accuracy: 82.525
 zai-org/GLM-4.7:
   # B200 TP8/EP8 MTP baseline over the full 1319-sample split.
   - spec_dec_algo: MTP
@@ -601,6 +665,12 @@ zai-org/GLM-5-FP8:
   - quant_algo: FP8_BLOCK_SCALES
     spec_dec_algo: MTP
     accuracy: 78.0
+zai-org/GLM-5.3:
+  # B200 attention DP + EP8 with MTP, FP8 block-scale checkpoint: mean of two
+  # runs (93.14, 93.06).
+  - quant_algo: FP8_BLOCK_SCALES
+    spec_dec_algo: MTP
+    accuracy: 93.10
 zai-org/GLM-5.2:
   # The non-speculative forward shares the MTP row's anchor: MTP holds the
   # emitted distribution, so it must not move the score.
@@ -638,3 +708,36 @@ zai-org/GLM-5.3-Flash:
     kv_cache_quant_algo: FP8
     spec_dec_algo: MTP
     accuracy: 92.87
+mistralai/Mistral-Large-4-1T-A52B:
+  # The ModelOpt MIXED_PRECISION export (NVFP4 routed experts, FP8 128x128 block linears), FP8
+  # latent KV cache, set on an earlier NVFP4 checkpoint than the released one. Measured on an
+  # independent reference implementation, TP4 on 4 GB300s, harness protocol (5-shot, no chat
+  # template, greedy, 256 new tokens): 91.888 strict-match, 91.964 flexible-extract over the
+  # 1319-sample split.
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: FP8
+    accuracy: 91.926
+    threshold: 90.43
+  # DSpark target verification keeps the same target accuracy requirement.
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: FP8
+    spec_dec_algo: DSpark
+    accuracy: 91.926
+    threshold: 90.43
+mistralai/Mistral-Large-4-1T-A52B-gsm8k-24shot:
+  # The NVFP4 (MIXED_PRECISION) checkpoint on a long-context GSM8K protocol: 24 exemplars, so
+  # every prompt is 3152-5115 tokens and the DSA indexer's top-2048 selection prunes context on
+  # every sample. `trtllm-eval gsm8k --num_fewshot 24 --max_input_length 8192`, otherwise the
+  # 5-shot protocol above. Scored on 2026-10-21, on an earlier NVFP4 checkpoint than the released
+  # one, by an independent reference implementation (TP4 on 4 GB300s) through
+  # tensorrt_llm.evaluate.GSM8K's task code, all 1319 samples, mean of strict-match and
+  # flexible-extract, on its fp8_ds_mla latent cache: 91.96 (strict 91.89, flexible 92.04); bf16
+  # latent cache 92.23.
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: FP8
+    accuracy: 91.96
+Qwen/Qwen4-35B-A3B:
+  # Shared FP8/MTP reference for the release checkpoint.
+  - quant_algo: FP8_BLOCK_SCALES
+    spec_dec_algo: MTP
+    accuracy: 85.82

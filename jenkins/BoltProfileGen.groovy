@@ -49,59 +49,21 @@ withCredentials([string(credentialsId: 'default-llm-repo', variable: 'DEFAULT_LL
 LLM_ROOT = "llm"
 
 // Input tarball location (passed from the parent via artifactPath, same as
-// Build/L0_Test). The promoted bundle goes to a stable BRANCH-keyed path on
-// URM_ARTIFACTORY_BASE (PROFILE_PROMOTE_DIR below).
+// Build/L0_Test).
 ARTIFACT_PATH = env.artifactPath ? env.artifactPath : "sw-tensorrt-generic/llm-artifacts/${JOB_NAME}/${BUILD_NUMBER}"
-URM_ARTIFACTORY_BASE = "https://urm.nvidia.com/artifactory"
 
-// Build artifacts (build_info.txt, packaged builds, waive_list/) are published to the
-// primary location and read from it first; LLM_ARTIFACTS_PRIMARY ("aws", the default, or "urm")
-// selects it. Reads fall back to the other location only when a file is absent.
-// credential is the identity that publishes to the location; reads from aws use it too.
-LLM_ARTIFACTS_LOCATIONS = [
-    aws: [root: "https://artifactory.nvidia.com/artifactory", repo: "sw-tensorrt-llm-generic-local",
-          credential: "aws-artifactory-credentials"],
-    urm: [root: "https://urm.nvidia.com/artifactory", repo: "sw-tensorrt-generic",
-          credential: "urm-artifactory-creds"],
-]
+// This job publishes to and reads from artifactory.nvidia.com alone, the location that the
+// shared library names "aws". It publishes the profile bundle to the BOLT profile store and the
+// BOLTed build to the input artifactPath, and it reads the input tarball with
+// jenkins/scripts/fetch_build_artifact.sh.
+// The shared library holds the locations' settings: credential is the identity that publishes
+// to the location; reads use it too.
+LLM_ARTIFACTS_LOCATIONS = trtllm_utils.llmArtifactsLocations()
 
 // Exit code of jenkins/scripts/fetch_build_artifact.sh that this pipeline acts on, by the name
 // the helper gives it. tests/unittest/scripts/test_fetch_build_artifact.py checks that it
 // matches.
 FETCH_ABSENT = 2
-
-// The primary location a parent pipeline passed in globalVars, which this job uses instead of its
-// own controller's LLM_ARTIFACTS_PRIMARY. Empty when the job was started on its own.
-LLM_ARTIFACTS_PRIMARY_KEY = "llm_artifacts_primary"
-LLM_ARTIFACTS_PRIMARY_FROM_PARENT = ""
-
-def llmArtifactsPrimary()
-{
-    def primary = LLM_ARTIFACTS_PRIMARY_FROM_PARENT ?: env.LLM_ARTIFACTS_PRIMARY ?: "aws"
-    if (!(primary in ["aws", "urm"])) {
-        error("LLM_ARTIFACTS_PRIMARY must be 'aws' or 'urm', not '${primary}'")
-    }
-    return primary
-}
-
-def llmArtifactsLayoutPath(String legacyPath)
-{
-    def layoutPath = legacyPath.replaceFirst(/^sw-tensorrt-generic(-local)?\//, "")
-    if (!layoutPath.startsWith("llm-artifacts/")) {
-        error("Not an llm-artifacts path: ${legacyPath}")
-    }
-    return layoutPath
-}
-
-def llmArtifactsRepoPath(String location, String legacyPath)
-{
-    return "${LLM_ARTIFACTS_LOCATIONS[location].repo}/${llmArtifactsLayoutPath(legacyPath)}"
-}
-
-def llmArtifactsUrl(String location, String legacyPath)
-{
-    return "${LLM_ARTIFACTS_LOCATIONS[location].root}/${llmArtifactsRepoPath(location, legacyPath)}"
-}
 
 X86_64_TRIPLE = "x86_64-linux-gnu"
 AARCH64_TRIPLE = "aarch64-linux-gnu"
@@ -129,10 +91,10 @@ BRANCH        = params.branch       ?: (env.gitlabTargetBranch ?: "main")
 SLURM_PLATFORM= params.slurmPlatform?: (TARGET_ARCH == AARCH64_TRIPLE ? "gb300-flex-oci-jhb" : "")
 BOLT_TARNAME  = params.boltTarName  ?: (TARGET_ARCH == AARCH64_TRIPLE ? "TensorRT-LLM-GH200.tar.gz" : "TensorRT-LLM.tar.gz")
 NUM_NODES     = params.numNodes     ?: "2"   // legacy single-workload wiring (unused by fan-out)
-// promote: publish the packaged bundle to the branch-keyed Artifactory path
-// (PROFILE_PROMOTE_DIR) as both a versioned copy and latest.tar.gz. Default OFF
-// (opt-in): the postmerge trigger sets promote=true; the premerge "generate +
-// consume without promoting" override leaves it false. See promoteBundle().
+// promote: publish the packaged bundle to the branch-keyed Artifactory path as
+// both a versioned copy and latest.tar.gz. Default OFF (opt-in): the postmerge
+// trigger sets promote=true; the premerge "generate + consume without
+// promoting" override leaves it false. See promoteBundle().
 PROMOTE       = (params.promote ?: "false").toString()
 // applyProfiles: after merge, re-BOLT the input tarball with the just-generated
 // bundle -> bolted tarball on the cluster ("consume immediately after generating").
@@ -156,15 +118,6 @@ PUBLISH_BOLTED_CANONICAL = (params.boltPublishCanonical ?: env.boltPublishCanoni
 BOLT_ITER_MULT = (params.boltIterMult ?: env.boltIterMult ?: "64").toString()
 
 TRIPLE = TARGET_ARCH
-
-// Branch-keyed Artifactory dir the packaged bundle is promoted to, and that
-// premerge consumption (apply_latest.sh -> artifactory.sh pull-latest) reads
-// back. MUST stay identical to promote_dir() in scripts/bolt/internal/
-// artifactory.sh -- "<REPO>/<PREFIX>/<branch>/<triple>" with the same defaults
-// (BOLT_ARTIFACTORY_REPO, BOLT_PROFILE_PREFIX) -- or promote writes somewhere
-// pull-latest never looks. Combined with URM_ARTIFACTORY_BASE above, this
-// reproduces the URL cmd_pull_latest builds.
-PROFILE_PROMOTE_DIR = "sw-tensorrt-generic/llm-artifacts/bolt-profiles/${BRANCH}/${TRIPLE}"
 
 // SLURM states in which the job is still alive, i.e. no terminal verdict yet.
 // COMPLETING (CG) is the one that bites: the tasks have exited but slurmctld is
@@ -220,7 +173,7 @@ def createKubernetesPodConfig(image, arch = "amd64")
     // amd64 is hardcoded: the jnlp + alpine images are arch-specific, so the pod
     // must land on an amd64 node (the aarch64/SBSA work runs on the SLURM cluster,
     // not on this pod). The `arch` arg is intentionally ignored.
-    def jnlpImage = "artifactory.pdx.nvidia.com/sw-ipp-blossom-sre-docker-local/lambda/custom_jnlp_images_amd_linux:jdk17"
+    def jnlpImage = "artifactory.pdx.nvidia.com/sw-ipp-blossom-sre-docker-local/lambda/custom_jnlp_images_amd_linux:jdk17-java4shell-fix"
     def selectors = """
                   nvidia.com/node_type: builder
                   kubernetes.io/arch: amd64
@@ -288,7 +241,7 @@ def createKubernetesPodConfig(image, arch = "amd64")
                     claimName: sw-tensorrt-pvc
         """.stripIndent(),
     ]
-    return podConfig
+    return ciNodePolicy.apply(podConfig, [pipeline: "BoltProfileGen"])
 }
 
 
@@ -338,10 +291,8 @@ def bashRemoteScriptFile(pipeline, remote, String script, String localPath, Stri
 // commit; the tarball download below runs it on the cluster frontend.
 def submitProfileGen(pipeline, String readHelper)
 {
-    // The tarball to profile. The primary location is resolved once here and used
-    // both to read it and to publish the BOLTed build back.
-    def primary = llmArtifactsPrimary()
-    pipeline.echo("Input tarball: ${llmArtifactsLayoutPath(ARTIFACT_PATH)}/${BOLT_TARNAME} (read from ${primary} first)")
+    // The tarball to profile.
+    pipeline.echo("Input tarball: ${trtllm_utils.llmArtifactsLayoutPath(ARTIFACT_PATH)}/${BOLT_TARNAME}")
 
     SlurmPartition partition = SlurmConfig.resolvePlatform(SLURM_PLATFORM)
     SlurmCluster cluster = SlurmConfig.clusterConfig[partition.clusterName]
@@ -394,15 +345,16 @@ def submitProfileGen(pipeline, String readHelper)
         // status (a 403 from the URL's own host too), or a failed request without
         // the redirect. A failed attempt is followed by another from the URL, up to
         // 10 more, 15 s apart. The header goes out only right after a CDN 403, at
-        // most once per attempt (11 times in all). The other Artifactory location
-        // is never tried. Logs name hosts only: a redirect target can be a signed
-        // CDN URL, whose query string is a short-lived credential. Defined once
-        // here, reused for BOTH downloads. NO resume on retry (append is a
-        // corruption vector); the per-file verify (gzip -t + SHA-1 / tar -tJf)
-        // catches truncation/corruption.
-        // Credentials come only from FETCH_NETRC, which the tarball stage sets for
-        // a URL on the aws location, so the llvm-bolt download stays anonymous. curl
-        // applies a netrc entry only to the host it names, so the CDN never gets them.
+        // most once per attempt (11 times in all). Logs name hosts only: a redirect
+        // target can be a signed CDN URL, whose query string is a short-lived
+        // credential. Defined once here, reused for BOTH downloads. NO resume on
+        // retry (append is a corruption vector); the per-file verify (gzip -t +
+        // SHA-1 / tar -tJf) catches truncation/corruption.
+        // Credentials come only from FETCH_NETRC, which the tarball stage alone
+        // sets, so the llvm-bolt download stays anonymous. curl applies a netrc
+        // entry only to the host it names, so the CDN never gets them.
+        // Each curl call starts with -q, which keeps curl from reading a curlrc: one
+        // could turn on output that shows the Authorization header or a signed URL.
         def boltFetchLib = '''
             _verify_txz() { tar -tJf "$1" >/dev/null 2>&1; }
             # _bolt_range_download URL DEST PARTS -> 0 if the whole file was fetched
@@ -413,7 +365,7 @@ def submitProfileGen(pipeline, String readHelper)
                 # HEAD (not a ranged GET) so a server that ignores Range can't make
                 # us stream the whole file just to probe; -L follows the redirect to
                 # the storage/CDN backend; || true so a probe miss doesn't trip set -e.
-                hdr=$(curl -fsSL -I --retry 5 --retry-all-errors ${FETCH_NETRC:+--netrc-file "$FETCH_NETRC"} \\
+                hdr=$(curl -q -fsSL -I --retry 5 --retry-all-errors ${FETCH_NETRC:+--netrc-file "$FETCH_NETRC"} \\
                           "$url" 2>/dev/null | tr -d '\\r' || true)
                 total=$(printf '%s\\n' "$hdr" | awk 'tolower($1)=="content-length:"{v=$2} END{print v}')
                 accept=$(printf '%s\\n' "$hdr" | awk 'tolower($1)=="accept-ranges:"{v=tolower($2)} END{print v}')
@@ -434,7 +386,7 @@ def submitProfileGen(pipeline, String readHelper)
                 # (xargs -n 3); URL/DEST/NETRC come from the inline-exported environment.
                 if ! BOLT_FETCH_URL="$url" BOLT_FETCH_DEST="$dest" BOLT_FETCH_NETRC="${FETCH_NETRC:-}" \\
                      xargs -P "$parts" -n 3 bash -c '
-                         curl -fsSL --retry 10 --retry-all-errors --retry-delay 5 \\
+                         curl -q -fsSL --retry 10 --retry-all-errors --retry-delay 5 \\
                               ${BOLT_FETCH_NETRC:+--netrc-file "$BOLT_FETCH_NETRC"} \\
                               -r "$1-$2" -o "$BOLT_FETCH_DEST.part.$0" "$BOLT_FETCH_URL"
                      ' < "$ranges"; then
@@ -472,7 +424,7 @@ def submitProfileGen(pipeline, String readHelper)
                 local url="$1" dest="$2" out rc=0
                 shift 2
                 rm -f "$dest"
-                out=$(curl -sSL --connect-timeout 60 --speed-time 120 --speed-limit 10000 \\
+                out=$(curl -q -sSL --connect-timeout 60 --speed-time 120 --speed-limit 10000 \\
                            ${FETCH_NETRC:+--netrc-file "$FETCH_NETRC"} "$@" \\
                            -w '%{http_code} %{url_effective}' -o "$dest" "$url") || rc=$?
                 BOLT_STATUS=${out%% *}
@@ -550,15 +502,14 @@ def submitProfileGen(pipeline, String readHelper)
             }
         '''.stripIndent()
         // The read helper (copied into the workspace by the download stage) locates
-        // the tarball: `--exists` looks on the primary location first and on the
-        // other one only when the file is absent there, and prints the URL and SHA-1
-        // of the copy it found, which fetch_verified then downloads and checks.
-        // Jenkins environment variables do not reach the cluster, so the script
-        // exports what the helper reads. If a prior run against THIS artifactPath
-        // already published the BOLTed build as canonical, publishBoltedCanonical
-        // preserved the original as unbolted-<tarball>. Prefer it so we profile/BOLT
-        // the un-BOLTed input rather than double-BOLTing. Inert for a fresh
-        // artifactPath (no unbolted- object), where canonical IS the un-BOLTed build.
+        // the tarball: `--exists` prints the file's URL and SHA-1, which
+        // fetch_verified then downloads and checks. Jenkins environment variables do
+        // not reach the cluster, so the script exports what the helper reads. If a
+        // prior run against THIS artifactPath already published the BOLTed build as
+        // canonical, publishBoltedCanonical preserved the original as
+        // unbolted-<tarball>. Prefer it so we profile/BOLT the un-BOLTed input rather
+        // than double-BOLTing. Inert for a fresh artifactPath (no unbolted- object),
+        // where canonical IS the un-BOLTed build.
         // Reads use the publishing credential, the one the pipelines publish build artifacts with.
         def awsCredentialId = LLM_ARTIFACTS_LOCATIONS.aws.credential
         def readNetrc = "${ws}/builds/${BOLT_TARNAME}.netrc"
@@ -567,10 +518,8 @@ def submitProfileGen(pipeline, String readHelper)
             TARNAME='${BOLT_TARNAME}'
             FETCH_HELPER='${ws}/fetch_build_artifact.sh'
             FETCH_ABSENT=${FETCH_ABSENT}
-            AWS_ROOT='${LLM_ARTIFACTS_LOCATIONS.aws.root}/'
             DEST='${ws}/builds/${BOLT_TARNAME}'
             PARTS=16
-            export LLM_ARTIFACTS_PRIMARY='${primary}'
             export ARTIFACTORY_NETRC='${readNetrc}'
             export ARTIFACTORY_CREDENTIAL_ID='${awsCredentialId}'
         """.stripIndent() + boltFetchLib + '''
@@ -579,9 +528,10 @@ def submitProfileGen(pipeline, String readHelper)
             trap 'rm -f "$ARTIFACTORY_NETRC"' EXIT
             (umask 077 && cat > "$ARTIFACTORY_NETRC")
             chmod 600 "$ARTIFACTORY_NETRC"
-            # FETCH_ABSENT from the helper means the file is on neither location. Other
-            # failures (a rejected credential, or a transfer that failed after its own
-            # retries) end the stage with the helper's exit code; the helper has logged why.
+            # FETCH_ABSENT from the helper means that Artifactory does not have the
+            # file. Other failures (a rejected credential, or a transfer that failed
+            # after its own retries) end the stage with the helper's exit code; the
+            # helper has logged why.
             rc=0
             RESOLVED=$(bash "$FETCH_HELPER" --exists "$INPUT_DIR/unbolted-$TARNAME") || rc=$?
             if [ "$rc" -eq 0 ]; then
@@ -591,16 +541,15 @@ def submitProfileGen(pipeline, String readHelper)
                 rc=0
                 RESOLVED=$(bash "$FETCH_HELPER" --exists "$INPUT_DIR/$TARNAME") || rc=$?
                 if [ "$rc" -eq "$FETCH_ABSENT" ]; then
-                    echo "[ERROR] input tarball missing: neither unbolted-$TARNAME nor $TARNAME exists on either location" >&2
+                    echo "[ERROR] input tarball missing: neither unbolted-$TARNAME nor $TARNAME exists" >&2
                 fi
             fi
             [ "$rc" -eq 0 ] || exit "$rc"
             URL=${RESOLVED%% *}
             SHA1=${RESOLVED##* }
-            # Credentials go to the aws location only; urm is read anonymously.
-            FETCH_NETRC=
-            case "$URL" in "$AWS_ROOT"*) FETCH_NETRC=$ARTIFACTORY_NETRC ;; esac
-            # The archive check, then the SHA-1 that the serving location reported.
+            # The download uses the helper's netrc.
+            FETCH_NETRC=$ARTIFACTORY_NETRC
+            # The archive check, then the SHA-1 that the helper reported.
             _verify_input() {
                 gzip -t "$1" || return 1
                 [ "$(sha1sum "$1" | cut -d' ' -f1)" = "$SHA1" ] && return 0
@@ -750,7 +699,7 @@ def submitProfileGen(pipeline, String readHelper)
         // retention delete below: promote first, then reclaim scratch.
         if (PROMOTE == "true") {
             stage("Promote") {
-                promoteBundle(pipeline, remote, bundle)
+                promoteBundle(pipeline, remote, bundle, localScriptDir)
             }
         } else {
             pipeline.echo("PROMOTE=false: skipping Artifactory promote of ${bundle}")
@@ -770,7 +719,7 @@ def submitProfileGen(pipeline, String readHelper)
                 publishBoltedCanonical(pipeline, remote,
                     "${outDir}/bolt-${BOLT_TARNAME}",       // bolted build from the merge job
                     "${ws}/builds/${BOLT_TARNAME}",         // un-BOLTed input on the cluster
-                    primary, BOLT_TARNAME, localScriptDir)
+                    BOLT_TARNAME, localScriptDir)
             }
         } else if (!PUBLISH_BOLTED_CANONICAL) {
             pipeline.echo("PUBLISH_BOLTED_CANONICAL=false: not repushing a BOLTed canonical tarball.")
@@ -942,67 +891,125 @@ def logSlurmJobTiming(pipeline, remote, String jobId, String label)
 }
 
 // ---------------------------------------------------------------------------
-// Promote the produced bundle to the branch-keyed Artifactory path so premerge
-// can pull `latest` (apply_latest.sh). Runs CLUSTER-SIDE: the frontend already
-// reaches Artifactory (it pulled the input tarball), and there is no BSL
-// remote->agent download primitive, so uploading in place avoids copying the
-// bundle back to the agent just to re-upload it.
+// Promote the produced bundle to the BOLT profile store, the branch-keyed path
+// that premerge pulls `latest` from (apply_latest.sh): the versioned bundle,
+// then latest.tar.gz. Runs CLUSTER-SIDE: the frontend already reaches
+// Artifactory (it pulled the input tarball), and there is no BSL remote->agent
+// download primitive, so uploading in place avoids copying the bundle back to
+// the agent just to re-upload it.
 //
-// Auth: the urm-artifactory-creds Jenkins credential (username/password). The
-// credential MUST NOT be Groovy-interpolated into the script: Utils.exec passes
-// the script to pipeline.sh (which echoes it) and, on any retryable failure,
-// hands the same string to _postExecNVDFEvent, which uploads it to NVDF. Jenkins
-// masks the literal secret in console output, but this script is base64'd for
-// the remote shell, and a base64 blob is not the literal -- so masking would not
-// apply and the value would be recoverable from the build log and the telemetry
-// record.
+// The store is on the aws location. A failed request fails the promotion, and
+// a 401 or 403 names the credential.
 //
-// So the credential stays a SHELL variable: printf runs on the agent, where
-// withCredentials has bound $ART_USER/$ART_PASS, and only the rendered netrc
-// travels -- over ssh stdin, which the remote script reads with `cat`. The
-// script string therefore contains the literal text "$ART_PASS", never its
-// value. printf is a shell builtin and the values are %s arguments rather than
+// Auth: the aws location's publishing credential (username/password). It MUST
+// NOT be Groovy-interpolated into the script: Utils.exec passes the script to
+// pipeline.sh (which echoes it) and, on any retryable failure, hands the same
+// string to _postExecNVDFEvent, which uploads it to NVDF, and the remote script
+// stays on the cluster as a file.
+//
+// So the login and the password stay SHELL variables: printf runs on the agent,
+// where withCredentials has bound them, and only the rendered netrc travels --
+// over ssh stdin, which the remote script reads with `cat`. The netrc holds one
+// entry, for the location's host, and curl applies an entry only to the host it
+// names. printf is a shell builtin and the values are %s arguments rather than
 // part of the format string, so there is no `ps` exposure and no risk of a `%`
 // in the password being read as a format specifier. noNVDFEvent is belt and
 // braces for the telemetry path.
 //
 // Note this relies on sshUserCmd forwarding stdin (it does not pass ssh -n);
 // the same "pipe into sshUserCmd" idiom is used inside the shared lib itself.
+// The script goes to the cluster as a file (bashRemoteScriptFile), written
+// first under localScriptDir on the agent.
 // ---------------------------------------------------------------------------
-def promoteBundle(pipeline, remote, String bundle)
+def promoteBundle(pipeline, remote, String bundle, String localScriptDir)
 {
     def bundleName = bundle.tokenize('/').last()
-    def base = "${URM_ARTIFACTORY_BASE}/${PROFILE_PROMOTE_DIR}"
-    def host = URM_ARTIFACTORY_BASE.replaceFirst(/^https?:\/\//, "").tokenize('/').first()
+    // The store's directory as a legacy path: the repository name
+    // sw-tensorrt-generic and the path below it. No request carries it as written:
+    // llmArtifactsUrl maps it to the aws location by putting that location's
+    // repository in the name's place.
+    // pull-latest and resolve-latest in scripts/bolt/internal/artifactory.sh give
+    // the read helper the same path, so the two MUST stay identical, or promote
+    // writes somewhere the readers never look.
+    def promoteDir = "sw-tensorrt-generic/llm-artifacts/bolt-profiles/${BRANCH}/${TRIPLE}"
+    def layoutDir = trtllm_utils.llmArtifactsLayoutPath(promoteDir)
+    def base = trtllm_utils.llmArtifactsUrl("aws", promoteDir)
+    def host = base.replaceFirst(/^https?:\/\//, "").tokenize('/').first()
+    def repo = LLM_ARTIFACTS_LOCATIONS.aws.repo
+    def credentialId = LLM_ARTIFACTS_LOCATIONS.aws.credential
     def netrc = "${bundle}.netrc"
-    pipeline.echo("Promoting ${bundleName} -> ${PROFILE_PROMOTE_DIR}/ (versioned + latest)")
-    // Remote side: no credential anywhere in here, just "read it from stdin".
-    // Clean up via trap, not a trailing rm: under `set -e` a failed curl exits
-    // before the rm and would leave the plaintext netrc on shared scratch until
-    // the 7-day retention purge. umask covers the window before the chmod.
+    def response = "${bundle}.response"
+    pipeline.echo("Promoting ${bundleName} -> ${layoutDir}/ (versioned + latest) on ${host}")
+
+    // Remote side: no credential anywhere in here, just "read the netrc from
+    // stdin". Clean up via trap, not a trailing rm: under `set -e` a failed
+    // command exits before the rm and would leave the plaintext netrc on shared
+    // scratch until the 7-day retention purge. umask covers the window before
+    // the chmod.
     def promote = """
         set -e
         umask 077
-        trap 'rm -f "${netrc}"' EXIT
+        trap 'rm -f "${netrc}" "${response}"' EXIT
+        test -f "${bundle}" || { echo "[ERROR] bundle missing: ${bundle}" >&2; exit 1; }
         cat > "${netrc}"
         chmod 600 "${netrc}"
-        curl -fsS --netrc-file "${netrc}" --retry 5 --retry-all-errors -T "${bundle}" "${base}/${bundleName}"
-        # Matrix parameters label latest.tar.gz with the ref it now points at, so a
-        # consumer can resolve "which bundle is current" with a small metadata GET
-        # instead of downloading the bundle to read its manifest. Set in the SAME
-        # request as the upload, so the label and the bytes can never disagree --
-        # a separate pointer object would leave a window where they do.
-        curl -fsS --netrc-file "${netrc}" --retry 5 --retry-all-errors -T "${bundle}" \\
-             "${base}/latest.tar.gz;bolt.ref=${BOLT_REF};bolt.branch=${BRANCH};bolt.triple=${TRIPLE}"
+        # http_status CURL_ARGS...: print the final HTTP status of one request (000
+        # if no response arrived). -q comes first: it keeps curl from reading a
+        # curlrc, which could turn on output that shows the Authorization header.
+        # Without -f, curl retries connection errors and transient statuses (408,
+        # 429, 5xx) but returns a 401/403 at once. The body goes to a regular
+        # file: curl cannot retry a transfer whose output it cannot truncate,
+        # such as /dev/null.
+        http_status() {
+            curl -q -sS --netrc-file "${netrc}" --retry 5 --retry-all-errors --connect-timeout 30 \\
+                 -o "${response}" -w '%{http_code}' "\$@" || true
+        }
+        # upload TARGET PERMISSION: put the bundle at TARGET under PROMOTE_BASE.
+        # Returns 1 when the request fails, with the reason in PROMOTE_FAILURE; a
+        # 401 or 403 names the credential and PERMISSION, which the request needs.
+        upload() {
+            local name="\${1%%;*}" status
+            status=\$(http_status --speed-time 300 --speed-limit 1024 -T "${bundle}" "\$PROMOTE_BASE/\$1")
+            case "\$status" in
+                2??) return 0 ;;
+                401|403) PROMOTE_FAILURE="\$PROMOTE_HOST rejected the credentials for ${layoutDir}/\$name (HTTP \$status): the Artifactory access token in credential '\$PROMOTE_CREDENTIAL' needs renewal or lacks \$2 permission on \$PROMOTE_REPO." ;;
+                *) PROMOTE_FAILURE="The request for ${layoutDir}/\$name on \$PROMOTE_HOST failed (HTTP \$status)." ;;
+            esac
+            return 1
+        }
+        # promote_to HOST REPO CREDENTIAL BASE: upload the versioned bundle to the
+        # location, then latest.tar.gz, and stop at the first request that fails.
+        # Matrix parameters label latest.tar.gz with the ref it now points at, so
+        # a consumer can resolve "which bundle is current" with a small metadata
+        # GET instead of downloading the bundle to read its manifest. Set in the
+        # SAME request as the upload, so the label and the bytes can never
+        # disagree -- a separate pointer object would leave a window where they
+        # do. Either upload can replace a file, which takes delete permission.
+        promote_to() {
+            PROMOTE_HOST="\$1" PROMOTE_REPO="\$2" PROMOTE_CREDENTIAL="\$3" PROMOTE_BASE="\$4"
+            upload "${bundleName}" "deploy or delete" \\
+                && upload "latest.tar.gz;bolt.ref=${BOLT_REF};bolt.branch=${BRANCH};bolt.triple=${TRIPLE}" \\
+                          "deploy, annotate, or delete"
+        }
+        if promote_to '${host}' '${repo}' '${credentialId}' '${base}'; then
+            echo "[INFO] promoted ${bundleName} and latest.tar.gz on ${host}"
+        else
+            echo "[ERROR] \$PROMOTE_FAILURE" >&2
+            exit 1
+        fi
     """.stripIndent()
-    pipeline.withCredentials([pipeline.usernamePassword(credentialsId: 'urm-artifactory-creds',
+    def runPromote = bashRemoteScriptFile(pipeline, remote, promote,
+        "${localScriptDir}/promote_bundle.sh", "${bundle}.promote.sh")
+    pipeline.withCredentials([pipeline.usernamePassword(credentialsId: credentialId,
             usernameVariable: 'ART_USER', passwordVariable: 'ART_PASS')]) {
-        // \$ART_USER / \$ART_PASS are left for the agent's shell to expand.
-        def feed = "printf 'machine ${host} login %s password %s\\n' \"\$ART_USER\" \"\$ART_PASS\" | "
+        // set +x keeps the printf arguments out of the step's trace. The two
+        // variables are left for the agent's shell to expand.
+        def feed = "set +x\nprintf 'machine ${host} login %s password %s\\n' \"\$ART_USER\" \"\$ART_PASS\" | "
         Utils.exec(pipeline, timeout: false, numRetries: 2, noNVDFEvent: true,
-            script: feed + Utils.sshUserCmd(remote, b64BashRemoteCmdStdin(promote, "${bundle}.promote.sh")))
+            script: feed + Utils.sshUserCmd(remote, runPromote))
     }
-    pipeline.echo("Promoted. latest = ${base}/latest.tar.gz (bolt.ref=${BOLT_REF})")
+    def latestLink = trtllm_utils.llmArtifactsBrowseUrl("aws", "${promoteDir}/latest.tar.gz")
+    pipeline.echo("Promoted. latest = ${latestLink} (bolt.ref=${BOLT_REF})")
 }
 
 // ---------------------------------------------------------------------------
@@ -1017,21 +1024,21 @@ def promoteBundle(pipeline, remote, String bundle)
 // reused artifactPath: the unbolted- snapshot is skipped if it already exists, so a
 // re-run never overwrites the real unbolted with an already-BOLTed canonical.
 //
-// `location` is the primary location ("aws" or "urm"), which decides the target
-// URL and the publisher credential. Credentials use the same stdin-fed netrc
-// pattern as promoteBundle(): the secret travels over ssh stdin (read by
-// `cat > netrc`), never embedded in the script, so it can't leak via the script
-// file, the remote command or `ps`. The script goes to the cluster as a file
-// (bashRemoteScriptFile), written first under localScriptDir on the agent.
+// The target is the aws location, with its publishing credential. The credential
+// uses the same stdin-fed netrc pattern as promoteBundle(): the secret travels
+// over ssh stdin (read by `cat > netrc`), never embedded in the script, so it
+// can't leak via the script file, the remote command or `ps`. The script goes to
+// the cluster as a file (bashRemoteScriptFile), written first under
+// localScriptDir on the agent.
 // ---------------------------------------------------------------------------
-def publishBoltedCanonical(pipeline, remote, String boltedLocal, String unboltedLocal, String location, String tarName,
+def publishBoltedCanonical(pipeline, remote, String boltedLocal, String unboltedLocal, String tarName,
     String localScriptDir)
 {
-    def artifactBase = llmArtifactsUrl(location, ARTIFACT_PATH)
+    def artifactBase = trtllm_utils.llmArtifactsUrl("aws", ARTIFACT_PATH)
     def host = artifactBase.replaceFirst(/^https?:\/\//, "").tokenize('/').first()
-    def credentialId = LLM_ARTIFACTS_LOCATIONS[location].credential
-    def repo = LLM_ARTIFACTS_LOCATIONS[location].repo
-    def layoutDir = llmArtifactsLayoutPath(ARTIFACT_PATH)
+    def credentialId = LLM_ARTIFACTS_LOCATIONS.aws.credential
+    def repo = LLM_ARTIFACTS_LOCATIONS.aws.repo
+    def layoutDir = trtllm_utils.llmArtifactsLayoutPath(ARTIFACT_PATH)
     def netrc = "${boltedLocal}.netrc"
     def response = "${boltedLocal}.response"
     def canonicalUrl = "${artifactBase}/${tarName}"
@@ -1049,12 +1056,14 @@ def publishBoltedCanonical(pipeline, remote, String boltedLocal, String unbolted
         cat > "${netrc}"
         chmod 600 "${netrc}"
         # http_status CURL_ARGS...: print the final HTTP status of one request (000
-        # if no response arrived). Without -f, curl retries connection errors and
-        # transient statuses (408, 429, 5xx) but returns a 401/403 at once. The
-        # body goes to a regular file: curl cannot retry a transfer whose output
-        # it cannot truncate, such as /dev/null.
+        # if no response arrived). -q comes first: it keeps curl from reading a
+        # curlrc, which could turn on output that shows the Authorization header.
+        # Without -f, curl retries connection errors and transient statuses (408,
+        # 429, 5xx) but returns a 401/403 at once. The body goes to a regular
+        # file: curl cannot retry a transfer whose output it cannot truncate,
+        # such as /dev/null.
         http_status() {
-            curl -sS --netrc-file "${netrc}" --retry 5 --retry-all-errors --connect-timeout 30 \\
+            curl -q -sS --netrc-file "${netrc}" --retry 5 --retry-all-errors --connect-timeout 30 \\
                  -o "${response}" -w '%{http_code}' "\$@" || true
         }
         # fail_status NAME STATUS: report the failed request for NAME and exit.
@@ -1066,11 +1075,11 @@ def publishBoltedCanonical(pipeline, remote, String boltedLocal, String unbolted
             exit 1
         }
         # 1) Preserve the un-BOLTed build as unbolted-${tarName}, unless already there.
-        #    A PUT-upload, NOT /api/copy: on urm the target repo is virtual, so a
-        #    server-side copy returns 409. Idempotent via the existence check: on a
-        #    re-run the canonical is ALREADY the BOLTed build, and re-publishing would
-        #    otherwise overwrite the real unbolted with a bolted copy. Only a 404
-        #    counts as absent: a rejected credential or a failed check stops here.
+        #    A PUT-upload of the copy on the cluster, NOT a server-side /api/copy.
+        #    Idempotent via the existence check: on a re-run the canonical is ALREADY
+        #    the BOLTed build, and re-publishing would otherwise overwrite the real
+        #    unbolted with a bolted copy. Only a 404 counts as absent: a rejected
+        #    credential or a failed check stops here.
         status=\$(http_status -I "${unboltedUrl}")
         case "\$status" in
             2??|3??) echo "[INFO] unbolted-${tarName} already exists; skipping upload" ;;
@@ -1203,11 +1212,6 @@ pipeline {
             defaultValue: "",
             description: "SLURM CPU partition for the merge job. The merge is 100% CPU. An empty string maps to the value 'cpu'. Set this if a cluster names its CPU partition differently."
         )
-        string(
-            name: "globalVars",
-            defaultValue: "",
-            description: "JSON settings passed by the parent pipeline. This job reads llm_artifacts_primary from it: the location to read the input tarball from first and to publish the BOLTed build to. Empty for a standalone run, which uses this controller's LLM_ARTIFACTS_PRIMARY."
-        )
     }
     options {
         skipDefaultCheckout()
@@ -1218,12 +1222,6 @@ pipeline {
         stage("BOLT Profile Generation") {
             steps {
                 script {
-                    def parentVars = trtllm_utils.updateMapWithJson(this,
-                        [(LLM_ARTIFACTS_PRIMARY_KEY): ""], env.globalVars, "globalVars")
-                    if (parentVars[LLM_ARTIFACTS_PRIMARY_KEY]) {
-                        LLM_ARTIFACTS_PRIMARY_FROM_PARENT = parentVars[LLM_ARTIFACTS_PRIMARY_KEY].toString()
-                        echo "Build artifacts: primary location ${llmArtifactsPrimary()}, passed by the parent pipeline"
-                    }
                     // The cluster runs jenkins/scripts/fetch_build_artifact.sh from the
                     // run's commit (the branch for a standalone run without one).
                     // checkoutFile needs git, which the pod's default (jnlp) container

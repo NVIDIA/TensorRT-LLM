@@ -1,12 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import gc
 import itertools
+import weakref
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.attention.backends.sparse.qsa import kernels, prims_ts_core
 from tensorrt_llm._torch.attention.backends.sparse.qsa.module import qsa_sparse_gqa_reference
 from tensorrt_llm._torch.attention.backends.sparse.qsa.params import QSASparseParams
 from tensorrt_llm._torch.attention.backends.sparse.qsa.prims_ts_core import (
@@ -14,6 +18,13 @@ from tensorrt_llm._torch.attention.backends.sparse.qsa.prims_ts_core import (
     prims_ts_sparse_gqa,
     slice_request_boundaries,
 )
+from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
+    CUDAGraphRunner,
+    CUDAGraphRunnerConfig,
+    KeyType,
+)
+from tensorrt_llm.llmapi.llm_args import QSASparseAttentionConfig
+from tensorrt_llm.mapping import Mapping
 
 NUM_QO_HEADS = 12
 NUM_KV_HEADS = 1
@@ -110,6 +121,22 @@ def _make_case(query_lens: list[int], seed: int, kv_dtype: torch.dtype = torch.b
     )
 
 
+def _kv_lens(positions: torch.Tensor, num_requests: int) -> torch.Tensor:
+    return (positions + 1).view(num_requests, -1)[:, -1].contiguous()
+
+
+def _sparse_gqa(q, k_cache, v_cache, block_table, block_ids, request_indices, positions, **kwargs):
+    """Decode rows take per-request KV lengths; prefill rows take per-row metadata."""
+    if kwargs["is_decode"]:
+        seq_lens = _kv_lens(positions, block_table.shape[0])
+        return prims_ts_sparse_gqa(
+            q, k_cache, v_cache, block_table, block_ids, seq_lens=seq_lens, **kwargs
+        )
+    return prims_ts_sparse_gqa(
+        q, k_cache, v_cache, block_table, block_ids, request_indices, positions, **kwargs
+    )
+
+
 @pytest.mark.parametrize(
     ("query_lens", "is_decode"),
     [
@@ -133,7 +160,7 @@ def test_prims_ts_sparse_gqa_matches_reference(query_lens, is_decode) -> None:
     ) = _make_case(query_lens, seed=1234 + len(query_lens))
     softmax_scale = HEAD_DIM**-0.5
 
-    actual = prims_ts_sparse_gqa(
+    actual = _sparse_gqa(
         q,
         k_cache,
         v_cache,
@@ -233,7 +260,9 @@ def test_prefill_rows_share_plans_within_bucket() -> None:
     torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
 
 
-def test_route_offsets_follow_layout_changes_without_replanning() -> None:
+def test_route_offsets_follow_layout_changes_without_replanning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _requires_prims_ts()
     import tensorrt_llm._torch.attention.backends.prims_ts.q_token_kv_block_sparse_metadata as fi_metadata
 
@@ -244,6 +273,14 @@ def test_route_offsets_follow_layout_changes_without_replanning() -> None:
     layouts = ([36, 92], [64, 64], [36, 92])
     cases = [_make_case(lens, seed=40 + i) for i, lens in enumerate(layouts)]
     k_cache, v_cache, block_table = cases[0][1], cases[0][2], cases[0][3]
+    core = prims_ts_core._PrimsTSSparseCore()
+    monkeypatch.setattr(prims_ts_core, "_CORE", core)
+    monkeypatch.setattr(prims_ts_core, "_PREFILL_ROUTE_CACHE_SIZE", 2)
+    wrapper_cls, workspace_size, make_qo_indptr = prims_ts_core._prims_ts_api()
+    route_builder = mock.Mock(wraps=make_qo_indptr)
+    monkeypatch.setattr(
+        prims_ts_core, "_prims_ts_api", lambda: (wrapper_cls, workspace_size, route_builder)
+    )
 
     def run(case, lens):
         q, _, _, _, block_ids, request_indices, positions, _, _ = case
@@ -266,27 +303,155 @@ def test_route_offsets_follow_layout_changes_without_replanning() -> None:
         ).clone()
         for case in cases
     ]
+    assert route_builder.call_count == 2
     prepares = 0
-    original = fi_metadata._prepare_q_token_kv_block_sparse_attention
+    original = fi_metadata.prepare_q_token_kv_block_sparse_attention
 
     def counted(*args, **kw):
         nonlocal prepares
         prepares += 1
         return original(*args, **kw)
 
-    fi_metadata._prepare_q_token_kv_block_sparse_attention = counted
+    fi_metadata.prepare_q_token_kv_block_sparse_attention = counted
     try:
         outputs = [run(case, lens).clone() for case, lens in zip(cases, layouts)]
+        assert route_builder.call_count == 2
+        # A hit leaves the insertion order intact, so a third layout evicts the first.
+        new_layout = [48, 80]
+        run(_make_case(new_layout, seed=43), new_layout)
+        assert len(core._host_route_offsets) == 2
+        assert route_builder.call_count == 3
+        rebuilt = run(cases[0], layouts[0]).clone()
+        assert route_builder.call_count == 4
+
         # Negative control: a different route count is a new plan and must
         # re-prepare, which shows the counter is live.
         control = _make_case([38, 92], seed=50)
         run(control, [38, 92])
     finally:
-        fi_metadata._prepare_q_token_kv_block_sparse_attention = original
+        fi_metadata.prepare_q_token_kv_block_sparse_attention = original
     torch.cuda.synchronize()
     assert prepares == 1
+    assert route_builder.call_count == 5
     for out, ref in zip(outputs, expected):
         assert torch.equal(out, ref)
+    assert torch.equal(rebuilt, expected[0])
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_qsa_clamp_cast_fp8_matches_torch_for_packed_queries(dtype: torch.dtype) -> None:
+    if torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("FP8 requires SM89 or newer")
+
+    qkv = torch.empty((9, 8, 256), dtype=dtype, device="cuda")
+    q = qkv[:, :6]
+    generator = torch.Generator(device=q.device).manual_seed(0)
+    q.normal_(std=300, generator=generator)
+    q[0, 0, :12] = torch.tensor(
+        [
+            float("nan"),
+            float("inf"),
+            -float("inf"),
+            -512,
+            -448,
+            -0.0,
+            0,
+            2**-10,
+            2**-9,
+            1.0625,
+            448,
+            512,
+        ],
+        dtype=dtype,
+        device=q.device,
+    )
+    kernel = mock.MagicMock()
+    kernel.__getitem__.side_effect = kernels._qsa_clamp_cast_fp8_kernel.__getitem__
+    for query, launches in ((q, 1), (q.transpose(1, 2), 0)):
+        expected = query.clamp(-448, 448).to(torch.float8_e4m3fn).contiguous()
+        kernel.reset_mock()
+        with mock.patch.object(kernels, "_qsa_clamp_cast_fp8_kernel", kernel):
+            actual = kernels.triton_qsa_clamp_cast_fp8(query)
+        assert kernel.__getitem__.call_count == launches
+        assert actual.is_contiguous()
+        torch.testing.assert_close(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+def test_repeat_runs_skip_wrapper_validation() -> None:
+    _requires_prims_ts()
+    import tensorrt_llm._torch.attention.backends.prims_ts.q_token_kv_block_sparse_metadata as fi_metadata
+
+    kwargs = dict(
+        page_size=PAGE_SIZE, max_seq_len_kv=CONTEXT, softmax_scale=HEAD_DIM**-0.5, is_decode=False
+    )
+    cases = [_make_case([36, 92], seed=60 + i) for i in range(2)]
+    # 192 rows need a larger workspace, which drops every plan.
+    larger = _make_case([40, 100], seed=70)
+    # One K/V cache for every call, so the cases share a plan key.
+    k_cache, v_cache, block_table = cases[0][1], cases[0][2], cases[0][3]
+    pages = k_cache.shape[0]
+
+    def run(
+        case: tuple,
+        positions_dtype: torch.dtype = torch.int32,
+        k: torch.Tensor = k_cache,
+        v: torch.Tensor = v_cache,
+    ) -> torch.Tensor:
+        q, _, _, _, block_ids, request_indices, positions, _, _ = case
+        return prims_ts_sparse_gqa(
+            q,
+            k,
+            v,
+            block_table,
+            block_ids,
+            request_indices,
+            positions.to(positions_dtype),
+            **kwargs,
+        )
+
+    validated = []
+    fail_next = []
+    wrapper_cls = fi_metadata.QTokenKvBlockSparsePagedTSWrapper
+    original = wrapper_cls.run
+
+    def recorded(self, *args, validate: bool = True, **kw) -> torch.Tensor:
+        validated.append(validate)
+        result = original(self, *args, validate=validate, **kw)
+        if fail_next:
+            fail_next.pop()
+            raise RuntimeError("injected launch failure")
+        return result
+
+    wrapper_cls.run = recorded
+    try:
+        core = prims_ts_core._PrimsTSSparseCore()
+        with mock.patch.object(prims_ts_core, "_CORE", core):
+            run(cases[0])
+            run(cases[1])
+            run(larger)
+            run(cases[0])
+            run(cases[0], torch.int64)
+            run(cases[0], torch.int64)
+            # Same storage with a new page geometry changes the ABI and is rejected.
+            with pytest.raises((ValueError, RuntimeError)):
+                run(
+                    cases[0],
+                    k=k_cache.view(2 * pages, 1, PAGE_SIZE // 2, HEAD_DIM),
+                    v=v_cache.view(2 * pages, 1, PAGE_SIZE // 2, HEAD_DIM),
+                )
+            fail_next.append(True)
+            with pytest.raises(RuntimeError, match="injected"):
+                run(cases[0])
+            run(cases[0])
+            run(cases[0])
+    finally:
+        wrapper_cls.run = original
+    torch.cuda.synchronize()
+    # Validate once per plan and ABI: a repeat skips, a new plan key, a plan
+    # rebuilt after workspace growth, a changed ABI, a rejected binding and a
+    # failed launch each validate again.
+    assert validated == [True, False, True, True, True, False, True, True, True, False]
 
 
 def test_auto_gates_small_decode_batches() -> None:
@@ -318,8 +483,10 @@ def test_auto_gates_small_decode_batches() -> None:
     assert core("auto", 2, True) == "prims_ts"
     assert core("auto", 1, False) == "prims_ts"
     assert core("prims_ts", 1, True) == "prims_ts"
+    # Rubin keeps decode on Triton; other parts take PrimTS from 32 rows.
+    decode_wins = torch.cuda.get_device_capability(device) != (10, 7)
     assert not indexer("auto", 31, True)
-    assert indexer("auto", 32, True)
+    assert indexer("auto", 32, True) == decode_wins
     assert indexer("auto", 1, False)
     assert indexer("prims_ts", 1, True)
     assert not indexer("triton", 4096, False)
@@ -375,7 +542,7 @@ def test_prims_ts_sparse_gqa_fp8_kv_matches_reference(is_decode) -> None:
         _make_case(query_lens, seed=4321, kv_dtype=torch.float8_e4m3fn)
     )
     softmax_scale = HEAD_DIM**-0.5
-    actual = prims_ts_sparse_gqa(
+    actual = _sparse_gqa(
         q,
         k_cache,
         v_cache,
@@ -413,13 +580,13 @@ def test_decode_graph_capture_replay(kv_dtype) -> None:
     )
     out = torch.empty_like(q)
     # Eager run prepares the plan; capture must not need the host afterwards.
-    prims_ts_sparse_gqa(
+    _sparse_gqa(
         q, k_cache, v_cache, block_table, block_ids, request_indices, positions, out=out, **kwargs
     )
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        prims_ts_sparse_gqa(
+        _sparse_gqa(
             q,
             k_cache,
             v_cache,
@@ -434,16 +601,158 @@ def test_decode_graph_capture_replay(kv_dtype) -> None:
     out.fill_(float("nan"))
     graph.replay()
     torch.cuda.synchronize()
-    eager = prims_ts_sparse_gqa(
+    eager = _sparse_gqa(
         q, k_cache, v_cache, block_table, block_ids, request_indices, positions, **kwargs
     )
     torch.cuda.synchronize()
     assert torch.equal(out, eager)
 
 
-def test_decode_rows_get_exact_plans() -> None:
+def test_eager_workspace_growth_records_the_launch_stream(monkeypatch: pytest.MonkeyPatch) -> None:
     _requires_prims_ts()
-    from tensorrt_llm._torch.attention.backends.sparse.qsa.prims_ts_core import _CORE
+    core = prims_ts_core._PrimsTSSparseCore()
+    monkeypatch.setattr(prims_ts_core, "_CORE", core)
+    case = _make_case([4] * 8, seed=5)
+    kwargs = dict(
+        page_size=PAGE_SIZE, max_seq_len_kv=CONTEXT, softmax_scale=HEAD_DIM**-0.5, is_decode=True
+    )
+    expected = _sparse_gqa(*case[:7], **kwargs)
+    workspace = core._workspace
+    prepared = next(iter(core._plans.values())).wrapper.prepared_plan
+    offsets = prepared.attention_plan.qo_indptr
+    assert workspace is not None and offsets is not None
+    workspace_ptr, offsets_ptr = workspace.data_ptr(), offsets.data_ptr()
+    workspace_size, device = workspace.numel(), workspace.device
+    del workspace, prepared, offsets
+
+    # Check allocator registration directly. Reuse of a particular freed block
+    # depends on allocator state and cannot serve as a reliable assertion.
+    recorded = {}
+    original_record_stream = torch.Tensor.record_stream
+
+    def record_stream(tensor: torch.Tensor, stream: torch.cuda.Stream) -> None:
+        recorded[tensor.data_ptr()] = stream
+        original_record_stream(tensor, stream)
+
+    monkeypatch.setattr(torch.Tensor, "record_stream", record_stream)
+    consumer = torch.cuda.Stream()
+    consumer.wait_stream(torch.cuda.current_stream())
+    done = torch.cuda.Event()
+    with torch.cuda.stream(consumer):
+        actual = _sparse_gqa(*case[:7], **kwargs)
+        core._workspace_for(workspace_size + 1, device)
+        done.record()
+    done.synchronize()
+
+    assert recorded[workspace_ptr] == consumer
+    assert recorded[offsets_ptr] == consumer
+    assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("managed", [True, False], ids=["runner", "raw-graph"])
+def test_decode_graph_replay_survives_prefill_workspace_growth(
+    monkeypatch: pytest.MonkeyPatch, managed: bool
+) -> None:
+    """A prefill that grows the shared workspace keeps captured decode plans alive.
+
+    Replay reads device tensors the decode plan owns besides its workspace,
+    such as its query offsets; were the plan dropped, later allocations would
+    reuse that storage under the graph.
+    """
+    _requires_prims_ts()
+    kwargs = dict(page_size=PAGE_SIZE, max_seq_len_kv=CONTEXT, softmax_scale=HEAD_DIM**-0.5)
+    small_prefill = _make_case([64, 64], seed=3)
+    large_prefill = _make_case([1024, 1021], seed=4)
+    q, k_cache, v_cache, block_table, block_ids, request_indices, positions, _, _ = _make_case(
+        [4] * 8, seed=5
+    )
+    core = prims_ts_core._PrimsTSSparseCore()
+    monkeypatch.setattr(prims_ts_core, "_CORE", core)
+    _sparse_gqa(*small_prefill[:7], is_decode=False, **kwargs)
+    eager_plan = weakref.ref(next(iter(core._plans.values())).wrapper.prepared_plan)
+    out = torch.empty_like(q)
+
+    def forward(_inputs: dict[str, object]) -> torch.Tensor:
+        return _sparse_gqa(
+            q, k_cache, v_cache, block_table, block_ids, request_indices, positions,
+            out=out, is_decode=True, **kwargs,
+        )  # fmt: skip
+
+    forward({})
+    torch.cuda.synchronize()
+    expected = out.clone()
+
+    runner = None
+    if managed:
+        runner = CUDAGraphRunner(
+            CUDAGraphRunnerConfig(
+                use_cuda_graph=True,
+                cuda_graph_padding_enabled=False,
+                cuda_graph_batch_sizes=[8],
+                max_cuda_graph_batch_size=8,
+                max_beam_width=1,
+                max_num_tokens=q.shape[0],
+                spec_config=None,
+                use_mrope=False,
+                original_max_total_draft_tokens=0,
+                enable_attention_dp=False,
+                is_encoder_decoder=False,
+                batch_size=8,
+                mapping=Mapping(),
+                dist=None,
+                sparse_attention_config=QSASparseAttentionConfig(),
+            )
+        )
+        key = KeyType(batch_size=8, draft_len=3)
+        runner.capture(key, forward, {"attn_metadata": object()})
+        graph = runner.graphs[key]
+    else:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            forward({})
+
+    assert core._workspace is not None
+    workspace = weakref.ref(core._workspace)
+    wrapper = next(reversed(core._plans.values())).wrapper
+    prepared = weakref.ref(wrapper.prepared_plan)
+    # A later eager ABI can replace the wrapper's prepared state before growth.
+    _sparse_gqa(
+        q, k_cache, v_cache, block_table, block_ids, request_indices, positions.to(torch.int64),
+        out=out, is_decode=True, **kwargs,
+    )  # fmt: skip
+    assert wrapper.prepared_plan is not prepared()
+    del wrapper
+    drops = prims_ts_core.plan_drops()
+    _sparse_gqa(*large_prefill[:7], is_decode=False, **kwargs)
+    assert core._workspace is not workspace(), "the large prefill must grow the workspace"
+    # A capture pass reads this to keep its eager forwards, which prepare dropped shapes again.
+    assert prims_ts_core.plan_drops() == drops + 1
+    gc.collect()
+    assert eager_plan() is None
+    assert prepared() is not None
+    assert workspace() is not None
+    # Small allocations that would take over any storage the decode plan released.
+    filler = [torch.full((64,), -(2**30), dtype=torch.int32, device=q.device) for _ in range(4096)]
+    out.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    del filler
+    assert torch.equal(out, expected)
+    if runner is not None:
+        replay_done = torch.cuda.Event()
+        with torch.cuda.stream(torch.cuda.Stream()):
+            graph.replay()
+            replay_done.record()
+        runner.clear()
+        assert replay_done.query()
+        assert prepared() is None
+        assert workspace() is None
+
+
+def test_decode_rows_get_exact_plans(monkeypatch: pytest.MonkeyPatch) -> None:
+    _requires_prims_ts()
+    core = prims_ts_core._PrimsTSSparseCore()
+    monkeypatch.setattr(prims_ts_core, "_CORE", core)
 
     kwargs = dict(
         page_size=PAGE_SIZE, max_seq_len_kv=CONTEXT, softmax_scale=HEAD_DIM**-0.5, is_decode=True
@@ -451,21 +760,22 @@ def test_decode_rows_get_exact_plans() -> None:
     q, k_cache, v_cache, block_table, block_ids, request_indices, positions, selected, metadata = (
         _make_case([1] * 5, seed=7)
     )
-    prims_ts_sparse_gqa(
+    # Run the larger decode first: workspace growth clears the active plan cache.
+    out = _sparse_gqa(
+        q, k_cache, v_cache, block_table, block_ids, request_indices, positions, **kwargs
+    )
+    assert len(core._plans) == 1
+    out_three_rows = _sparse_gqa(
         q[:3],
         k_cache,
         v_cache,
-        block_table,
+        block_table[:3],
         block_ids[:3],
         request_indices[:3],
         positions[:3],
         **kwargs,
     )
-    plans = len(_CORE._plans)
-    out = prims_ts_sparse_gqa(
-        q, k_cache, v_cache, block_table, block_ids, request_indices, positions, **kwargs
-    )
-    assert len(_CORE._plans) == plans + 1
+    assert len(core._plans) == 2
     assert out.shape[0] == 5
     expected = qsa_sparse_gqa_reference(
         q=q,
@@ -478,3 +788,151 @@ def test_decode_rows_get_exact_plans() -> None:
     )
     torch.cuda.synchronize()
     torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(out_three_rows, expected[:3], atol=2e-2, rtol=2e-2)
+
+
+def test_decode_rows_derive_requests_from_seq_lens() -> None:
+    _requires_prims_ts()
+    kwargs = dict(
+        page_size=PAGE_SIZE, max_seq_len_kv=CONTEXT, softmax_scale=HEAD_DIM**-0.5, is_decode=True
+    )
+    # Speculative verification: two consecutive rows per request.
+    q, k_cache, v_cache, block_table, block_ids, request_indices, positions, selected, metadata = (
+        _make_case([2] * 4, seed=11)
+    )
+    seq_lens = _kv_lens(positions, 4)
+    out = prims_ts_sparse_gqa(
+        q, k_cache, v_cache, block_table, block_ids, seq_lens=seq_lens, **kwargs
+    )
+    expected = qsa_sparse_gqa_reference(
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        selected_tokens=selected,
+        request_indices=request_indices,
+        metadata=metadata,
+        softmax_scale=HEAD_DIM**-0.5,
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+    with pytest.raises(ValueError, match="request-aligned"):
+        prims_ts_sparse_gqa(
+            q[:7], k_cache, v_cache, block_table, block_ids[:7], seq_lens=seq_lens, **kwargs
+        )
+    with pytest.raises(ValueError, match="seq_lens"):
+        prims_ts_sparse_gqa(
+            q, k_cache, v_cache, block_table, block_ids, request_indices, positions, **kwargs
+        )
+    with pytest.raises(ValueError, match="seq_lens"):
+        prims_ts_sparse_gqa(
+            q,
+            k_cache,
+            v_cache,
+            block_table,
+            block_ids,
+            request_indices,
+            positions,
+            seq_lens=seq_lens,
+            **{**kwargs, "is_decode": False},
+        )
+
+
+_ARITY_ERROR = (
+    "Mismatched number of arguments when calling: `run_fixed(...)`. Expected {} but got 0 arguments"
+)
+
+
+def _metadata_module_raising(message: str, error_type: type[Exception]):
+    def run_fixed(*args):
+        raise error_type(message)
+
+    return lambda: SimpleNamespace(run_fixed=run_fixed)
+
+
+def test_metadata_module_probe_reports_mismatch(monkeypatch) -> None:
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.q_token_kv_block_sparse_metadata import (
+        metadata as fi_metadata,
+    )
+    from tensorrt_llm._torch.attention.backends.sparse.qsa import prims_ts_core
+
+    cases = (
+        (_ARITY_ERROR.format(prims_ts_core._METADATA_RUN_FIXED_ARGS), TypeError, None),
+        (_ARITY_ERROR.format(13), TypeError, "does not match the vendored tree"),
+        ("JIT compilation is disabled via FLASHINFER_DISABLE_JIT", RuntimeError, "unavailable"),
+    )
+    try:
+        for message, error_type, expected in cases:
+            monkeypatch.setattr(
+                fi_metadata,
+                "get_metadata_module",
+                _metadata_module_raising(message, error_type),
+            )
+            prims_ts_core._metadata_module_reason.cache_clear()
+            reason = prims_ts_core._metadata_module_reason()
+            if expected is None:
+                assert reason is None
+            else:
+                assert expected in reason and message in reason
+    finally:
+        prims_ts_core._metadata_module_reason.cache_clear()
+
+
+def test_metadata_module_build_failure_reports_unavailable(monkeypatch) -> None:
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.q_token_kv_block_sparse_metadata import (
+        metadata as fi_metadata,
+    )
+    from tensorrt_llm._torch.attention.backends.sparse.qsa import prims_ts_core
+
+    def build_and_load():
+        raise OSError("nvcc not found")
+
+    monkeypatch.setattr(fi_metadata, "get_metadata_module", build_and_load)
+    prims_ts_core._metadata_module_reason.cache_clear()
+    try:
+        reason = prims_ts_core._metadata_module_reason()
+        assert "unavailable" in reason and "nvcc not found" in reason
+    finally:
+        prims_ts_core._metadata_module_reason.cache_clear()
+
+
+def test_metadata_module_mismatch_falls_back_to_triton(monkeypatch) -> None:
+    _requires_prims_ts()
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.q_token_kv_block_sparse_metadata import (
+        metadata as fi_metadata,
+    )
+    from tensorrt_llm._torch.attention.backends.sparse.qsa import prims_ts_core
+
+    warnings = []
+    monkeypatch.setattr(
+        prims_ts_core,
+        "logger",
+        SimpleNamespace(warning_once=lambda *msg, key: warnings.append(key)),
+    )
+    monkeypatch.setattr(
+        fi_metadata,
+        "get_metadata_module",
+        _metadata_module_raising(_ARITY_ERROR.format(13), TypeError),
+    )
+    device = torch.device("cuda")
+    q = torch.empty(4, NUM_QO_HEADS, HEAD_DIM, dtype=torch.bfloat16, device=device)
+    k_cache = torch.empty(1, NUM_KV_HEADS, PAGE_SIZE, HEAD_DIM, dtype=torch.bfloat16, device=device)
+
+    def resolve(backend):
+        return prims_ts_core.resolve_sparse_core_backend(
+            _params(sparse_core_backend=backend),
+            q=q,
+            k_cache=k_cache,
+            page_size=PAGE_SIZE,
+            is_decode=True,
+            num_rows=4,
+        )
+
+    prims_ts_core._metadata_module_reason.cache_clear()
+    try:
+        assert resolve("auto") == "triton"
+        assert resolve("auto") == "triton"
+        assert warnings == ["qsa_prims_ts_unavailable", "qsa_prims_ts_unavailable"]
+        with pytest.raises(RuntimeError, match="does not match the vendored tree"):
+            resolve("prims_ts")
+    finally:
+        prims_ts_core._metadata_module_reason.cache_clear()

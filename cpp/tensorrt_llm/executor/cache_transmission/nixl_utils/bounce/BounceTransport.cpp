@@ -147,7 +147,8 @@ std::pair<std::string, std::uint64_t> splitKey(std::string const& key)
 // zeroCopy (default on) skips the H2D of the plan arrays — the kernel reads them straight from
 // pinned host via ctx->hostPinnedDev, removing the H2D-then-kernel serialization. Off stages them
 // in device scratch first (faster on machines where mapped-host reads are slow).
-cudaError_t launchPrepared(ExecCtx* ctx, std::size_t n, bool zeroCopy)
+// Every operation goes to `stream` (ctx->stream, or the receiver's order stream for scatters).
+cudaError_t launchPrepared(ExecCtx* ctx, std::size_t n, bool zeroCopy, cudaStream_t stream)
 {
     if (n == 0)
     {
@@ -179,7 +180,7 @@ cudaError_t launchPrepared(ExecCtx* ctx, std::size_t n, bool zeroCopy)
             return cudaErrorInvalidValue;
         }
         base = static_cast<std::uint8_t*>(ctx->scratch);
-        cudaError_t const st = cudaMemcpyAsync(base, host, 2 * b64 + b32, cudaMemcpyHostToDevice, ctx->stream);
+        cudaError_t const st = cudaMemcpyAsync(base, host, 2 * b64 + b32, cudaMemcpyHostToDevice, stream);
         if (st != cudaSuccess)
         {
             return st;
@@ -189,7 +190,66 @@ cudaError_t launchPrepared(ExecCtx* ctx, std::size_t n, bool zeroCopy)
     auto* ddsts = reinterpret_cast<std::uint64_t*>(base + b64);
     auto* dsizes = reinterpret_cast<std::uint32_t*>(base + 2 * b64);
     auto const n32 = static_cast<std::uint32_t>(n); // n <= scratchBytes/20, far below u32 max
-    return launchBatchedCopy(dsrcs, ddsts, dsizes, n32, ctx->stream);
+    return launchBatchedCopy(dsrcs, ddsts, dsizes, n32, stream);
+}
+
+// Copy-engine scatter (scatter_copy_engine): one cudaMemcpy3DBatchAsync per chunk with one 2D copy per coalesced
+// run (width = pieceSize, height = count, row lengths = the run's strides; pointer operands count bytes). The copy
+// engines use no SMs, so the scatter cannot take an SM that a running forward's persistent grid is waiting for.
+// Runs whose strides are shorter than the piece (never produced by the sender's coalescer) go piece by piece.
+// Returns the batch-copy error on failure; the caller then re-issues the chunk on the kernel path.
+cudaError_t launchCopyEngineScatter(
+    std::vector<BounceScatterRun> const& runs, std::uint64_t regionBase, cudaStream_t stream)
+{
+    thread_local std::vector<cudaMemcpy3DBatchOp> ops;
+    ops.clear();
+    ops.reserve(runs.size());
+    auto push = [&](std::uint64_t src, std::uint64_t dst, std::size_t width, std::size_t height, std::size_t srcPitch,
+                    std::size_t dstPitch)
+    {
+        cudaMemcpy3DBatchOp op{};
+        op.src.type = cudaMemcpyOperandTypePointer;
+        op.src.op.ptr.ptr = reinterpret_cast<void*>(src);
+        op.src.op.ptr.rowLength = srcPitch;
+        op.src.op.ptr.layerHeight = 0;
+        op.dst.type = cudaMemcpyOperandTypePointer;
+        op.dst.op.ptr.ptr = reinterpret_cast<void*>(dst);
+        op.dst.op.ptr.rowLength = dstPitch;
+        op.dst.op.ptr.layerHeight = 0;
+        op.extent = make_cudaExtent(width, height, 1);
+        op.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+        op.flags = cudaMemcpyFlagPreferOverlapWithCompute;
+        ops.push_back(op);
+    };
+    for (auto const& e : runs)
+    {
+        if (e.count == 0 || e.pieceSize == 0)
+        {
+            continue;
+        }
+        std::uint64_t const src = regionBase + e.bounceOffset;
+        if (e.count == 1)
+        {
+            push(src, e.dstAddr, e.pieceSize, 1, 0, 0);
+        }
+        else if (e.bounceStride >= e.pieceSize && e.dstStride >= e.pieceSize)
+        {
+            push(src, e.dstAddr, e.pieceSize, e.count, e.bounceStride, e.dstStride);
+        }
+        else
+        {
+            for (std::uint32_t p = 0; p < e.count; ++p)
+            {
+                push(src + static_cast<std::uint64_t>(p) * e.bounceStride,
+                    e.dstAddr + static_cast<std::uint64_t>(p) * e.dstStride, e.pieceSize, 1, 0, 0);
+            }
+        }
+    }
+    if (ops.empty())
+    {
+        return cudaSuccess;
+    }
+    return cudaMemcpy3DBatchAsync(ops.size(), ops.data(), 0, stream);
 }
 } // namespace
 
@@ -305,6 +365,11 @@ void BounceReceiver::onWant(std::string const& peer, BounceMsgHeader const& h, s
         // (mPendingCancel / drainOrphanLocal), so nothing can still be writing these regions.
         reclaimAndFlagDeferred(
             [&](auto const& busy, auto& deferred) { return mCtx.scheduler.reclaimFlow(key, busy, deferred); });
+        if (reversePathReady)
+        {
+            mDrainAcks.insert_or_assign(key, std::pair{peer, h.requestId});
+            acknowledgeDrained(key);
+        }
         return;
     }
     if (!reversePathReady)
@@ -381,7 +446,7 @@ void BounceReceiver::onData(std::string const& peer, BounceMsgHeader const& h, s
         kNvtxScatterQueue, "scatterQueue rid=%llu chunk=%u", static_cast<unsigned long long>(h.requestId), h.chunkIdx);
     // DATA is not retransmitted by this protocol. An occupied region therefore indicates stale or
     // malformed input; drop it instead of adding replay state or risking two readers of one grant.
-    if (!mScattering.emplace(job.offset, false).second)
+    if (!mScattering.emplace(job.offset, ActiveScatter{key}).second)
     {
         TLLM_LOG_WARNING("BounceTransport(%s): dropping duplicate DATA peer=%s rid=%llu chunk=%u region=%llu",
             mCtx.selfName.c_str(), peer.c_str(), static_cast<unsigned long long>(h.requestId), h.chunkIdx,
@@ -400,7 +465,7 @@ std::unordered_set<std::uint64_t> BounceReceiver::scatteringRegions() const
 {
     std::unordered_set<std::uint64_t> busy;
     busy.reserve(mScattering.size());
-    for (auto const& [off, orphaned] : mScattering)
+    for (auto const& [off, scatter] : mScattering)
     {
         busy.insert(off);
     }
@@ -415,7 +480,7 @@ void BounceReceiver::reclaimAndFlagDeferred(
     mCtx.sendGrants(reclaim(scatteringRegions(), deferred));
     for (auto off : deferred)
     {
-        mScattering[off] = true;
+        mScattering.at(off).orphaned = true;
     }
 }
 
@@ -438,7 +503,7 @@ bool BounceReceiver::drainScatterDone()
         // ackWait critical path); only the region bookkeeping happens here, on the IO thread.
         // Worker finished reading this region. Was its flow reclaimed (peer gone / cancel) mid-scatter?
         auto it = mScattering.find(d.offset);
-        bool const orphaned = (it != mScattering.end()) && it->second;
+        bool const orphaned = (it != mScattering.end()) && it->second.orphaned;
         if (it != mScattering.end())
         {
             mScattering.erase(it);
@@ -453,8 +518,26 @@ bool BounceReceiver::drainScatterDone()
         {
             mCtx.sendGrants(mCtx.scheduler.onScatterDone(d.key, d.offset));
         }
+        mScatterDrainUnproven |= !d.destinationDrained;
+        acknowledgeDrained(d.key);
     }
     return true;
+}
+
+void BounceReceiver::acknowledgeDrained(std::string const& key)
+{
+    auto const pending = mDrainAcks.find(key);
+    if (pending != mDrainAcks.end()
+        && std::none_of(
+            mScattering.begin(), mScattering.end(), [&](auto const& entry) { return entry.second.key == key; }))
+    {
+        if (!mScatterDrainUnproven)
+        {
+            auto const& [peer, rid] = pending->second;
+            mCtx.channel->sendTo(peer, encodeDrainAck(rid));
+        }
+        mDrainAcks.erase(pending);
+    }
 }
 
 void BounceReceiver::forget(std::string const& peer)
@@ -478,7 +561,7 @@ void BounceReceiver::forget(std::string const& peer)
                 auto it = mScattering.find(j.offset);
                 if (it != mScattering.end())
                 {
-                    if (it->second)
+                    if (it->second.orphaned)
                     {
                         orphanedOffsets.push_back(j.offset);
                     }
@@ -511,6 +594,7 @@ void BounceReceiver::forget(std::string const& peer)
     {
         mCtx.sendGrants(mCtx.scheduler.freeOrphanRegion(off)); // mirrors drainScatterDone
     }
+    std::erase_if(mDrainAcks, [&](auto const& entry) { return entry.second.first == peer; });
 }
 
 void BounceReceiver::checkTimeouts()
@@ -573,8 +657,116 @@ void BounceReceiver::checkTimeouts()
     }
 }
 
-void BounceReceiver::recoverScatterJob(
-    ScatterJob const& job, ExecCtx* ctx, bool acked, bool nackSent, bool donePushed, char const* what)
+bool BounceReceiver::setOrderStream(cudaStream_t stream)
+{
+    if (!mCtx.cfg.scatterOnOrderStream)
+    {
+        TLLM_LOG_INFO("BounceTransport(%s): scatter_on_order_stream is off -> scatters stay on private copy streams",
+            mCtx.selfName.c_str());
+        return false;
+    }
+    if (stream != nullptr)
+    {
+        int dev = -1;
+        cudaError_t const err = cudaStreamGetDevice(stream, &dev);
+        if (err != cudaSuccess)
+        {
+            (void) cudaGetLastError();
+            TLLM_LOG_WARNING("BounceTransport(%s): cannot query the order stream's device (%s) -> not set",
+                mCtx.selfName.c_str(), cudaGetErrorString(err));
+            return false;
+        }
+        if (dev != mCtx.deviceId)
+        {
+            TLLM_LOG_WARNING("BounceTransport(%s): order stream is on device %d, transport on device %d -> not set",
+                mCtx.selfName.c_str(), dev, mCtx.deviceId);
+            return false;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(mOrderMu);
+        mOrderStream = stream;
+    }
+    TLLM_LOG_INFO("BounceTransport(%s): receive scatters %s", mCtx.selfName.c_str(),
+        stream != nullptr ? "ordered on the registered stream" : "on private copy streams");
+    return true;
+}
+
+cudaError_t BounceReceiver::launchScatter(
+    ExecCtx* ctx, std::size_t n, cudaStream_t& launchStream, bool& eventRecorded, bool* orderUnavailable)
+{
+    eventRecorded = false;
+    launchStream = ctx->stream;
+    std::unique_lock<std::mutex> lk(mOrderMu, std::defer_lock);
+    cudaStream_t order = nullptr;
+    if (mCtx.cfg.scatterOnOrderStream)
+    {
+        lk.lock();
+        order = mOrderStream;
+        if (order != nullptr)
+        {
+            // A copy enqueued on a capturing stream would become part of the captured graph (and be
+            // replayed later with stale plan arrays): keep it on the private stream instead.
+            cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+            cudaError_t const capErr = cudaStreamIsCapturing(order, &capture);
+            if (capErr != cudaSuccess || capture != cudaStreamCaptureStatusNone)
+            {
+                (void) cudaGetLastError();
+                if (!mWarnedCaptureFallback.exchange(true))
+                {
+                    TLLM_LOG_WARNING(
+                        "BounceTransport(%s): order stream is capturing (or not queryable: %s) -> this scatter "
+                        "runs on a private copy stream (warned once)",
+                        mCtx.selfName.c_str(), cudaGetErrorString(capErr));
+                }
+                order = nullptr;
+            }
+        }
+        if (order == nullptr)
+        {
+            lk.unlock();
+        }
+    }
+    if (order == nullptr)
+    {
+        if (orderUnavailable != nullptr)
+        {
+            // The caller covers this scatter with the copy engines instead of a kernel on ctx->stream.
+            *orderUnavailable = true;
+            return cudaErrorNotReady;
+        }
+        return launchPrepared(ctx, n, mCtx.cfg.useZeroCopyArguments, ctx->stream);
+    }
+    launchStream = order;
+    cudaError_t err = launchPrepared(ctx, n, mCtx.cfg.useZeroCopyArguments, order);
+    if (err == cudaSuccess)
+    {
+        // Completion is tracked with this context's own event, never by synchronizing the order
+        // stream: that would also wait for work enqueued there after the scatter.
+        err = cudaEventRecord(ctx->event, order);
+        eventRecorded = err == cudaSuccess;
+    }
+    lk.unlock();
+    if (err != cudaSuccess)
+    {
+        // Part of the plan (the H2D of the plan arrays, or the kernel) may already be queued and still
+        // reads the region / pinned plan buffers: drain before the caller releases them.
+        (void) cudaGetLastError();
+        (void) cudaStreamSynchronize(order);
+        (void) cudaGetLastError();
+        return err;
+    }
+    mOrderedScatters.fetch_add(1, std::memory_order_relaxed);
+    return cudaSuccess;
+}
+
+cudaError_t BounceReceiver::waitScatter(ExecCtx* ctx, cudaStream_t launchStream, bool eventRecorded)
+{
+    return eventRecorded ? cudaEventSynchronize(ctx->event) : cudaStreamSynchronize(launchStream);
+}
+
+void BounceReceiver::recoverScatterJob(ScatterJob const& job, ExecCtx* ctx, cudaStream_t launchStream,
+    bool eventRecorded, bool acked, bool nackSent, bool donePushed, bool destinationDrained, char const* what)
 {
     TLLM_LOG_WARNING(
         "BounceTransport(%s): scatter worker exception rid=%llu chunk=%u: %s (acked=%d nackSent=%d "
@@ -585,7 +777,7 @@ void BounceReceiver::recoverScatterJob(
     {
         // A scatter kernel may still be reading the region: drain the stream before the ScatterDone
         // below lets the scheduler re-grant it. Best effort — the error (if any) is already logged.
-        (void) cudaStreamSynchronize(ctx->stream);
+        destinationDrained = waitScatter(ctx, launchStream, eventRecorded) == cudaSuccess;
         (void) cudaGetLastError();
         mCtx.exec->release(ctx);
     }
@@ -607,7 +799,7 @@ void BounceReceiver::recoverScatterJob(
     if (!donePushed) // donePushed is set only after a successful push, so this never duplicates it
     {
         std::lock_guard<std::mutex> lk(mDoneMu);
-        mDone.push_back(ScatterDone{job.key, job.offset});
+        mDone.push_back(ScatterDone{job.key, job.offset, destinationDrained});
     }
 }
 
@@ -637,9 +829,12 @@ void BounceReceiver::scatterWorkerLoop()
         // Declared outside the try so the handler can return a still-held context and knows which
         // completion steps already happened (no duplicate NACK after an ACK, no duplicate ScatterDone).
         ExecCtx* ctx = nullptr;
+        cudaStream_t launchStream = nullptr; // stream the scatter was enqueued on; ctx->stream once acquired
+        bool eventRecorded = false;          // ctx->event marks the scatter's completion on the order stream
         bool acked = false;      // set BEFORE the ACK send: an attempted ACK must never be followed by a NACK
         bool nackSent = false;   // set BEFORE the NACK send: never NACK twice
         bool donePushed = false; // set AFTER the push: the handler pushes iff the push did not happen
+        bool destinationDrained = true;
         // A throw out of a worker thread would std::terminate the process; on any exception the
         // handler below releases the context, NACKs the chunk and still queues the ScatterDone so
         // the region is never leaked.
@@ -665,6 +860,8 @@ void BounceReceiver::scatterWorkerLoop()
             {
                 break; // shutting down
             }
+            // Private stream until a launch moves the scatter to the order stream.
+            launchStream = ctx->stream;
             auto const n = static_cast<std::uint32_t>(job.entries.size());
             // Validate every scatter SOURCE stays inside THIS flow's granted region before launching.
             // bounceOffset/size come from the peer's DATA message; a buggy/hostile peer (or a reordered
@@ -724,9 +921,48 @@ void BounceReceiver::scatterWorkerLoop()
                         static_cast<unsigned long long>(job.rid), job.chunkIdx);
                     srcInBounds = false;
                 }
+                bool copyEngineDone = false;
+                // A registered order stream keeps the kernel scatter between forwards (no SM sharing, and it
+                // is faster than the copy engines on small pieces); the copy engines cover every receiver
+                // without one, so no scatter ever needs an SM a persistent forward grid is holding.
+                bool orderRegistered = false;
+                if (mCtx.cfg.scatterOnOrderStream)
+                {
+                    std::lock_guard<std::mutex> olk(mOrderMu);
+                    orderRegistered = mOrderStream != nullptr;
+                }
+                // Scatter the job with the copy engines on ctx->stream; false (nothing left reading the
+                // region) when they fail, and the kernel path re-issues the chunk.
+                auto const tryCopyEngine = [&]() -> bool
+                {
+                    cudaError_t const ceErr = launchCopyEngineScatter(job.entries, regionBase, ctx->stream);
+                    if (ceErr == cudaSuccess)
+                    {
+                        launchErr = cudaSuccess;
+                        launchStream = ctx->stream;
+                        eventRecorded = false;
+                        return true;
+                    }
+                    // Nothing may still read the region when the kernel path re-issues the chunk.
+                    (void) cudaGetLastError();
+                    (void) cudaStreamSynchronize(ctx->stream);
+                    (void) cudaGetLastError();
+                    if (!mWarnedCopyEngineFallback.exchange(true))
+                    {
+                        TLLM_LOG_WARNING(
+                            "BounceTransport(%s): copy-engine scatter failed (%s) -> kernel scatter (warned once)",
+                            mCtx.selfName.c_str(), cudaGetErrorString(ceErr));
+                    }
+                    return false;
+                };
+                if (srcInBounds && mCtx.cfg.scatterCopyEngine && !orderRegistered)
+                {
+                    copyEngineDone = tryCopyEngine();
+                }
+                // After a copy-engine scatter (tryCopyEngine() set launchErr/launchStream) the kernel plan is skipped.
                 std::size_t nTotal = 0;
                 std::uint64_t seen = 0;
-                for (std::uint32_t i = 0; i < n && srcInBounds; ++i)
+                for (std::uint32_t i = 0; i < n && srcInBounds && !copyEngineDone; ++i)
                 {
                     auto const& e = job.entries[i];
                     for (std::uint32_t p = 0; p < e.count; ++p)
@@ -753,7 +989,17 @@ void BounceReceiver::scatterWorkerLoop()
                                 splitBudget(idx, static_cast<std::size_t>(rawPieces - seen), maxEntries));
                         }
                     }
-                    launchErr = launchPrepared(ctx, nTotal, mCtx.cfg.useZeroCopyArguments);
+                    // With the copy engines on, a scatter routed to the order stream that finds it cleared or
+                    // capturing at launch takes the copy engines, not a kernel on ctx->stream that could wait
+                    // for SMs a persistent forward grid holds; the private kernel remains their fallback.
+                    bool orderUnavailable = false;
+                    bool const copyEngineFallback = mCtx.cfg.scatterCopyEngine && orderRegistered;
+                    launchErr = launchScatter(
+                        ctx, nTotal, launchStream, eventRecorded, copyEngineFallback ? &orderUnavailable : nullptr);
+                    if (orderUnavailable && !tryCopyEngine())
+                    {
+                        launchErr = launchScatter(ctx, nTotal, launchStream, eventRecorded);
+                    }
                 }
                 else if (srcInBounds && nTotal == 0)
                 {
@@ -766,8 +1012,10 @@ void BounceReceiver::scatterWorkerLoop()
                 // Sync leg: the actual GPU wait (kernel queueing + run time on the exec stream).
                 BounceNvtxScope syncScope(kNvtxScatterSync, "scatterSync rid=%llu chunk=%u",
                     static_cast<unsigned long long>(job.rid), job.chunkIdx);
-                syncErr = cudaStreamSynchronize(ctx->stream);
+                syncErr = waitScatter(ctx, launchStream, eventRecorded);
             }
+            destinationDrained
+                = syncErr == cudaSuccess && (launchErr == cudaSuccess || cudaStreamQuery(launchStream) == cudaSuccess);
             bool const ok = srcInBounds && launchErr == cudaSuccess && syncErr == cudaSuccess;
             if (!ok)
             {
@@ -805,17 +1053,19 @@ void BounceReceiver::scatterWorkerLoop()
             }
             {
                 std::lock_guard<std::mutex> lk(mDoneMu);
-                mDone.push_back(ScatterDone{job.key, job.offset});
+                mDone.push_back(ScatterDone{job.key, job.offset, destinationDrained});
                 donePushed = true;
             }
         }
         catch (std::exception const& e)
         {
-            recoverScatterJob(job, ctx, acked, nackSent, donePushed, e.what());
+            recoverScatterJob(
+                job, ctx, launchStream, eventRecorded, acked, nackSent, donePushed, destinationDrained, e.what());
         }
         catch (...)
         {
-            recoverScatterJob(job, ctx, acked, nackSent, donePushed, "non-std exception");
+            recoverScatterJob(job, ctx, launchStream, eventRecorded, acked, nackSent, donePushed, destinationDrained,
+                "non-std exception");
         }
     }
 }
@@ -851,7 +1101,7 @@ std::shared_future<BounceResult> BounceSender::submit(
         // silently absorbed as a slow success. Whether to retry is the caller's decision.
         TLLM_LOG_WARNING(
             "BounceTransport(%s): plan build for peer %s rejected: %s", mCtx.selfName.c_str(), peer.c_str(), e.what());
-        promise->set_value({TransferState::kFAILURE, BounceFailReason::kPlanRejected});
+        promise->set_value({TransferState::kFAILURE, BounceFailReason::kPlanRejected, true});
         return fut;
     }
     auto const numChunks = static_cast<std::uint32_t>(plan.numChunks());
@@ -1125,7 +1375,7 @@ void BounceSender::pumpRequest(std::uint64_t rid, Request& req)
                 splitBudget(idx, nDesc - 1 - i, maxEntries));
         }
         // gather into the region (cfg.useZeroCopyArguments selects the H2D-vs-zero-copy plan-argument path)
-        cudaError_t const gatherErr = launchPrepared(ctx, nTotal, mCtx.cfg.useZeroCopyArguments);
+        cudaError_t const gatherErr = launchPrepared(ctx, nTotal, mCtx.cfg.useZeroCopyArguments, ctx->stream);
         // Record an event for gather completion and DEFER the write. The gather must finish before
         // NIXL reads the region, but on a shared GPU the gather can be delayed behind model kernels
         // — blocking the IO thread on cudaStreamSynchronize here would stall the whole reactor
@@ -1380,6 +1630,21 @@ void BounceSender::onNack(std::string const& peer, BounceMsgHeader const& h)
     failRequest(h.requestId, req, BounceFailReason::kPeerNack);
 }
 
+void BounceSender::onDrainAck(std::string const& peer, BounceMsgHeader const& h)
+{
+    std::lock_guard<std::mutex> lk(mReqMu);
+    auto const pending = mAwaitingDrain.find(h.requestId);
+    if (pending != mAwaitingDrain.end() && pending->second.peer == peer && h.payloadBytes == 0
+        && !mPendingCancel.contains(h.requestId))
+    {
+        if (auto drain = pending->second.drain.lock())
+        {
+            drain->completion.set_value(true);
+        }
+        mAwaitingDrain.erase(pending);
+    }
+}
+
 void BounceSender::onAck(std::string const& peer, BounceMsgHeader const& h)
 {
     // Starts BEFORE taking mReqMu: the span exposes ACK-processing latency INCLUDING lock wait —
@@ -1460,6 +1725,7 @@ void BounceSender::checkTimeouts()
     std::vector<std::uint64_t> stuck;
     {
         std::lock_guard<std::mutex> lk(mReqMu);
+        std::erase_if(mAwaitingDrain, [](auto const& entry) { return entry.second.drain.expired(); });
         for (auto& [rid, req] : mRequests)
         {
             if (now - req.lastProgress > limit)
@@ -1623,6 +1889,14 @@ void BounceSender::failRequest(std::uint64_t rid, Request& req, BounceFailReason
     //   - Gathered: gather done (event observed), ctx already returned -> recycle now.
     //   - Sent: write landed (poll==kDone), xfer already released in pollSenderHandles, NIC done
     //     reading -> recycle now.
+    auto const mayScatter = std::any_of(
+        req.posted.begin(), req.posted.end(), [](auto const& chunk) { return chunk.state == PostState::Sent; });
+    BounceResult result{TransferState::kFAILURE, reason, !mayScatter};
+    if (mayScatter)
+    {
+        result.remoteDrain = std::make_shared<BounceDrain>();
+        mAwaitingDrain.try_emplace(rid, PendingDrain{req.peer, result.remoteDrain});
+    }
     bool deferredWrite = false;
     for (auto& p : req.posted)
     {
@@ -1664,7 +1938,7 @@ void BounceSender::failRequest(std::uint64_t rid, Request& req, BounceFailReason
     bounceRangeEnd(req.nvtxReq);
     try
     {
-        req.promise->set_value({TransferState::kFAILURE, reason});
+        req.promise->set_value(std::move(result));
     }
     catch (...)
     {
@@ -1824,6 +2098,14 @@ void BounceSender::failAll()
     // sync (they're NIXL, not CUDA-stream), so a cancel could still race a write. The receiver
     // reclaims those regions via its own teardown / peer-loss path.
     mPendingCancel.clear();
+    for (auto& [rid, pending] : mAwaitingDrain)
+    {
+        if (auto drain = pending.drain.lock())
+        {
+            drain->completion.set_value(false);
+        }
+    }
+    mAwaitingDrain.clear();
 }
 
 // ============================================================================
@@ -2151,11 +2433,12 @@ void BounceTransport::dispatch(std::string const& peer, std::string const& blob)
     }
     switch (static_cast<BounceMsgType>(h.msgType))
     {
-    case BounceMsgType::kWANT: mReceiver.onWant(peer, h, blob); break; // [R]
-    case BounceMsgType::kGRANT: mSender.onGrant(peer, h, blob); break; // [S]
-    case BounceMsgType::kDATA: mReceiver.onData(peer, h, blob); break; // [R]
-    case BounceMsgType::kACK: mSender.onAck(peer, h); break;           // [S]
-    case BounceMsgType::kNACK: mSender.onNack(peer, h); break;         // [S]
+    case BounceMsgType::kWANT: mReceiver.onWant(peer, h, blob); break;  // [R]
+    case BounceMsgType::kGRANT: mSender.onGrant(peer, h, blob); break;  // [S]
+    case BounceMsgType::kDATA: mReceiver.onData(peer, h, blob); break;  // [R]
+    case BounceMsgType::kACK: mSender.onAck(peer, h); break;            // [S]
+    case BounceMsgType::kNACK: mSender.onNack(peer, h); break;          // [S]
+    case BounceMsgType::kDRAIN_ACK: mSender.onDrainAck(peer, h); break; // [S]
     default: break;
     }
 }

@@ -28,6 +28,50 @@ pytestmark = pytest.mark.cpu_only
 _KV_RESULT_REPORT_TOKEN = b"report-token-123"
 
 
+@pytest.mark.parametrize("preexisting", [False, True], ids=["handoff-first", "deadline-first"])
+@pytest.mark.parametrize("callback_raises", [False, True])
+def test_ownership_handoff_failure_preserves_first_fatal_once(
+    preexisting: bool, callback_raises: bool
+) -> None:
+    """Immediate containment uses the same sticky outcome and once-only callback."""
+    clock = Mock(return_value=0.0)
+    callback = Mock(side_effect=RuntimeError("containment returned") if callback_raises else None)
+    watchdog = RetirementWatchdog(callback, clock=clock)
+
+    def clean_up_test_thread() -> None:
+        """Release only the controlled test's intentionally parked fatal thread."""
+        watchdog._stopped.set()
+        watchdog.wake.set()
+        if watchdog._thread is not None:
+            watchdog._thread.join(timeout=1)
+            assert not watchdog._thread.is_alive()
+
+    try:
+        if preexisting:
+            owner = watchdog.create_owner(4, "receive", 1.0)
+            owner.retain_unproven(object(), "original cancellation")
+            clock.return_value = 1.0
+            watchdog.progress()
+        previous = watchdog.fatal
+        watchdog.fail_closed(7, "receive", "unpublished CUDA ownership handoff refused")
+        first = watchdog.fatal
+        assert first is not None
+        if previous is not None:
+            assert first is previous
+            assert first.failure_kind == "deadline"
+        else:
+            assert first.failure_kind == "ownership_handoff"
+        clock.return_value = 100.0
+        watchdog.fail_closed(8, "send", "duplicate failure")
+        watchdog.progress()
+        assert watchdog.fatal is first
+        callback.assert_called_once_with(first)
+        with pytest.raises(RuntimeError, match="admission is closed"):
+            watchdog.create_owner(9, "receive", 1.0)
+    finally:
+        clean_up_test_thread()
+
+
 def _publish_report_tokens(session, ranks=range(16)):
     """Publish the per-writer report tokens that Receiver.dispatch_task mints."""
     for task in getattr(session, "_kv_tasks", []):
@@ -1567,7 +1611,7 @@ def test_unpublished_constructor_failure_removes_watchdog_owner(
     params = DisaggregatedParams(disagg_request_id=4)
     existing = object()
     if direction == "send":
-        sender = SimpleNamespace(
+        owner = SimpleNamespace(
             _retirement_watchdog=watchdog,
             _enforce_physical_ownership=True,
             _sessions_lock=threading.Lock(),
@@ -1579,27 +1623,27 @@ def test_unpublished_constructor_failure_removes_watchdog_owner(
             transfer_mod.TxSession,
             4,
             params,
-            sender,
+            owner,
             aux_buffer=aux,
             overall_timeout_s=5.0,
             retirement_watchdog=watchdog,
         )
     else:
-        receiver = _receiver(watchdog)
-        receiver._shutdown = True
-        receiver._sessions[4] = existing
+        owner = _receiver(watchdog)
+        owner._shutdown = True
+        owner._sessions[4] = existing
         construct = partial(
             transfer_mod.RxSession,
             4,
             params,
-            receiver,
+            owner,
             aux_buffer=aux,
             timeout_s=5.0,
             retirement_watchdog=watchdog,
         )
     with pytest.raises(RuntimeError):
         construct()
-    assert (sender if direction == "send" else receiver)._sessions[4] is existing
+    assert owner._sessions[4] is existing
     assert not watchdog._owners
     if failure == "session registration":
         aux.free_slot.assert_called_once_with(1)

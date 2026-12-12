@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
+from test_common.serve.app_factory import AggConfig, isolated_serve_env
 
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.serve.conversation_id import SUBAGENT_AFFINITY_HEADER
@@ -212,14 +215,21 @@ def test_worker_rejects_protected_fields_without_cache_transceiver_config():
     )()
     server._internal_disagg_auth_key = "secret"
 
-    with pytest.raises(ValueError, match="cache_transceiver_config"):
+    with pytest.raises(ValueError, match="Protected disaggregated request fields"):
         server._validate_internal_disagg_request(request, raw_request=None)
 
 
-def _make_affinity_request(role: ServerRole) -> ChatCompletionRequest:
-    return ChatCompletionRequest(
+def _make_affinity_request(
+    role: ServerRole, completion: bool = False
+) -> ChatCompletionRequest | CompletionRequest:
+    body = (
+        {"prompt": [1, 2, 3]}
+        if completion
+        else {"messages": [{"role": "user", "content": "hello"}]}
+    )
+    return (CompletionRequest if completion else ChatCompletionRequest)(
         model="test-model",
-        messages=[{"role": "user", "content": "hello"}],
+        **body,
         conversation_params=ConversationParams(
             conversation_id="child", subagent_affinity_id="parent"
         ),
@@ -230,14 +240,15 @@ def _make_affinity_request(role: ServerRole) -> ChatCompletionRequest:
     )
 
 
+@pytest.mark.parametrize("completion", [False, True], ids=["chat", "completion"])
 @pytest.mark.parametrize("role", [ServerRole.CONTEXT, ServerRole.GENERATION])
 @pytest.mark.parametrize("configured_role", [False, True])
-def test_worker_affinity_survives_wire_roundtrip(role: ServerRole, configured_role: bool) -> None:
-    request = _make_affinity_request(role)
+def test_worker_affinity_survives_wire_roundtrip(
+    role: ServerRole, configured_role: bool, completion: bool
+) -> None:
+    request = _make_affinity_request(role, completion)
     headers = build_subagent_affinity_headers("secret", request, role)
-    wire_request = ChatCompletionRequest.model_validate_json(
-        request.model_dump_json(exclude_unset=True)
-    )
+    wire_request = type(request).model_validate_json(request.model_dump_json(exclude_unset=True))
     assert wire_request.conversation_params.subagent_affinity_id is None
     server = object.__new__(OpenAIServer)
     server.server_role = role if configured_role else None
@@ -247,6 +258,24 @@ def test_worker_affinity_survives_wire_roundtrip(role: ServerRole, configured_ro
 
     assert scheduling.subagent_affinity_id == "parent"
     assert wire_request.conversation_params.conversation_id == "child"
+
+
+def test_completion_handler_passes_affinity_to_generate(tmp_path) -> None:
+    request = _make_affinity_request(ServerRole.CONTEXT, completion=True)
+    headers = build_subagent_affinity_headers("secret", request, ServerRole.CONTEXT)
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_openai_server(
+            AggConfig(role=ServerRole.CONTEXT, model_name="test-model")
+        )
+        server._internal_disagg_auth_key = "secret"
+        response = env.client(server.app).post(
+            "/v1/completions",
+            content=request.model_dump_json(exclude_unset=True),
+            headers={"content-type": "application/json", **headers},
+        )
+        assert response.status_code == 200, response.text
+        (call,) = server.generator.generate_calls
+        assert call.kwargs["scheduling_params"].subagent_affinity_id == "parent"
 
 
 @pytest.mark.parametrize("key", [None, "secret"])
@@ -296,7 +325,13 @@ def test_configured_worker_role_takes_precedence(role: ServerRole) -> None:
 
 
 @pytest.mark.parametrize(
-    "role", [ServerRole.MM_ENCODER, ServerRole.VISUAL_GEN, ServerRole.EMBEDDING]
+    "role",
+    [
+        ServerRole.MM_ENCODER,
+        ServerRole.VISUAL_GEN,
+        ServerRole.EMBEDDING,
+        ServerRole.RERANK,
+    ],
 )
 def test_explicit_non_worker_role_does_not_infer_affinity(role: ServerRole) -> None:
     request = _make_affinity_request(ServerRole.CONTEXT)
@@ -394,3 +429,146 @@ def test_affinity_signature_does_not_change_legacy_transfer_signature() -> None:
         validate_subagent_affinity("secret", wire_request, ServerRole.GENERATION, headers)
         == "parent"
     )
+
+
+def _route_payload(route: str, *, stream: bool, disaggregated_params: dict | None) -> dict:
+    if route == "/v1/chat/completions":
+        body: dict = {
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": stream,
+        }
+    elif route == "/v1/completions":
+        body = {
+            "model": "test-model",
+            "prompt": "hello",
+            "stream": stream,
+        }
+    elif route == "/v1/responses":
+        body = {
+            "model": "test-model",
+            "input": "hello",
+            "store": False,
+            "stream": stream,
+        }
+    else:
+        raise AssertionError(f"unexpected route: {route}")
+    if disaggregated_params is not None:
+        body["disaggregated_params"] = disaggregated_params
+    return body
+
+
+def _echo_disagg_params(server: OpenAIServer) -> None:
+    orig_generate_async = server.generator.generate_async
+
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        promise = orig_generate_async(*args, **kwargs)
+        disaggregated_params = kwargs.get("disaggregated_params")
+        if disaggregated_params is not None:
+            for output in promise._outputs:
+                output.disaggregated_params = disaggregated_params
+        return promise
+
+    server.generator.generate_async = wrapped
+
+
+@pytest.mark.parametrize(
+    ("route", "stream", "request_type"),
+    [
+        ("/v1/chat/completions", False, "generation_only"),
+        ("/v1/chat/completions", False, "context_only"),
+        ("/v1/chat/completions", True, "generation_only"),
+        ("/v1/chat/completions", False, "GENERATION_ONLY"),
+        ("/v1/completions", False, "generation_only"),
+        ("/v1/completions", False, "context_only"),
+        ("/v1/responses", False, "generation_only"),
+        ("/v1/responses", False, "context_only"),
+    ],
+)
+def test_routes_reject_disaggregated_request_types_without_cache_transceiver_config(
+    tmp_path: Path,
+    route: str,
+    stream: bool,
+    request_type: str,
+) -> None:
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_openai_server(AggConfig(model_name="test-model"))
+        _echo_disagg_params(server)
+        client = env.client(server.app)
+
+        response = client.post(
+            route,
+            json=_route_payload(
+                route,
+                stream=stream,
+                disaggregated_params={"request_type": request_type},
+            ),
+        )
+        assert response.status_code == 400, response.text
+        assert "cache_transceiver_config" in response.text
+        assert server.generator.generate_calls == []
+
+
+@pytest.mark.parametrize(
+    ("route", "disaggregated_params"),
+    [
+        ("/v1/chat/completions", None),
+        ("/v1/chat/completions", {"request_type": "context_and_generation"}),
+        ("/v1/chat/completions", {"request_type": "CONTEXT_AND_GENERATION"}),
+        ("/v1/completions", {"request_type": "context_and_generation"}),
+        ("/v1/responses", {"request_type": "context_and_generation"}),
+    ],
+    ids=[
+        "chat-none",
+        "chat-context_and_generation",
+        "chat-CONTEXT_AND_GENERATION",
+        "completions-context_and_generation",
+        "responses-context_and_generation",
+    ],
+)
+def test_routes_allow_aggregated_requests_without_cache_transceiver_config(
+    tmp_path: Path, route: str, disaggregated_params: dict | None
+) -> None:
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_openai_server(AggConfig(model_name="test-model"))
+        _echo_disagg_params(server)
+        client = env.client(server.app)
+
+        response = client.post(
+            route,
+            json=_route_payload(
+                route,
+                stream=False,
+                disaggregated_params=disaggregated_params,
+            ),
+        )
+        assert response.status_code == 200, response.text
+        assert len(server.generator.generate_calls) == 1
+
+
+@pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/completions", "/v1/responses"])
+@pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
+def test_routes_accept_disaggregated_request_types_with_cache_transceiver_config(
+    tmp_path: Path, route: str, request_type: str
+) -> None:
+    role = ServerRole.CONTEXT if request_type == "context_only" else ServerRole.GENERATION
+    params: dict = {"request_type": request_type, "disagg_request_id": 2}
+    if request_type == "generation_only":
+        params["ctx_request_id"] = 1
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_openai_server(AggConfig(role=role, model_name="test-model"))
+        _echo_disagg_params(server)
+        client = env.client(server.app)
+
+        assert server._has_cache_transceiver_config()
+        response = client.post(
+            route,
+            json=_route_payload(route, stream=False, disaggregated_params=params),
+        )
+        assert response.status_code == 200, response.text
+        (call,) = server.generator.generate_calls
+        disagg = call.kwargs["disaggregated_params"]
+        assert disagg.request_type == request_type
+        if request_type == "generation_only":
+            ctx_params = disagg.get_context_phase_params()
+            assert ctx_params.req_id == 2

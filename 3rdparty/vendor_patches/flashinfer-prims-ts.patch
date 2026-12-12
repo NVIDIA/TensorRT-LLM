@@ -1,208 +1,280 @@
-diff --git a/_compile_cache.py b/_compile_cache.py
-index b374a65311402982d818d80e9145ab40ed9727a1..cdfa76294f2d854117db62ad36724254006f8cb8 100644
---- a/_compile_cache.py
-+++ b/_compile_cache.py
-@@ -1,3 +1,4 @@
+diff --git a/__init__.py b/__init__.py
+index 61ec368df8e9c2942a0717a3f05266192a182dfc..caa89570a6c7f69ec3045db7f4cc41f5bba5bb70 100644
+--- a/__init__.py
++++ b/__init__.py
+@@ -1,3 +1,5 @@
 +# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
  # Copyright (c) 2026 by FlashInfer team.
  #
  # Licensed under the Apache License, Version 2.0 (the "License");
-@@ -15,10 +16,13 @@
- """Persistent compilation shared by the PrimTS attention adapters."""
+@@ -14,6 +16,8 @@
  
- from collections.abc import Callable
+ """Experimental task-scheduled attention entry points."""
+ 
++from . import _worktile_scope  # noqa: F401  (first: scopes task scheduling's WorkTileInfo rebind)
++
+ from .variants.block_sparse import (
+     BlockSparsePagedTSWrapper,
+     BlockSparseTSWrapper,
+diff --git a/_worktile_scope.py b/_worktile_scope.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..05bfc98dc25fc40549609cb5aae3f76edbd3e3c7
+--- /dev/null
++++ b/_worktile_scope.py
+@@ -0,0 +1,117 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++"""Keep CuTe DSL task scheduling's WorkTileInfo rebind inside PrimTS.
++
++Importing ``cutlass.experimental.task_scheduling`` rebinds six attributes of CUTLASS'
++``WorkTileInfo`` (``__init__``, the two MLIR value hooks, ``tile_idx``, ``is_valid_tile`` and
++``update_from``) to a scalar three-axis form, for every kernel in the process. Kernels that
++subclass ``WorkTileInfo`` with a different tile shape (FA4's four-axis tile) then fail to trace.
++
++This module is imported first by the package. It snapshots the original attributes, imports
++the task scheduling resources (which apply the rebind) and snapshots the scalar set. Until a model
++calls ``arm()`` the rebind is global. Once armed, the originals are put back and
++``scalar_work_tile_info`` installs the scalar set only while a PrimTS kernel traces and compiles;
++compiled kernels do not call these Python methods. Nothing about the generated code changes.
++Kill switch: TRTLLM_PRIMS_TS_SCOPED_WORKTILE=0 (or false / off / no) makes ``arm()`` keep the global
++rebind.
++"""
++
 +import contextlib
-+import contextvars
- import dataclasses
- import enum
++import functools
++import sys
++import threading
++
++from cutlass.utils.static_persistent_tile_scheduler import WorkTileInfo as _WorkTileInfo
++
++SCOPED_WORKTILE_ENV = "TRTLLM_PRIMS_TS_SCOPED_WORKTILE"
++
++_ATTRS = (
++    "__init__",
++    "__extract_mlir_values__",
++    "__new_from_mlir_values__",
++    "tile_idx",
++    "is_valid_tile",
++    "update_from",
++)
++_MISSING = object()
++_RESOURCES = "cutlass.experimental.task_scheduling.resources"
++
++
++def _snapshot() -> dict:
++    return {name: _WorkTileInfo.__dict__.get(name, _MISSING) for name in _ATTRS}
++
++
++def _install(attrs: dict) -> None:
++    for name, value in attrs.items():
++        if value is _MISSING:
++            if name in _WorkTileInfo.__dict__:
++                delattr(_WorkTileInfo, name)
++        else:
++            setattr(_WorkTileInfo, name, value)
++
++
++# Only scope the rebind when this module saw the originals, i.e. task scheduling was not imported
++# before PrimTS. Otherwise keep the global rebind.
++_ORIGINAL = None if _RESOURCES in sys.modules else _snapshot()
++import cutlass.experimental.task_scheduling.resources  # noqa: E402,F401  (applies the scalar rebind)
++
++_SCALAR = _snapshot()
++_SCOPED = False
++_LOCK = threading.RLock()
++_DEPTH = 0
++
++
++def scoping_requested() -> bool:
++    """Whether TRTLLM_PRIMS_TS_SCOPED_WORKTILE (read with ``env_switch``) leaves the scope on: on
++    unless it is set off; any value other than an on or off spelling raises."""
++    # Imported here: the standalone PrimTS precompile workers import this package without the
++    # TensorRT-LLM runtime, and only a model's arm() reads the switch.
++    from tensorrt_llm._utils import env_switch
++
++    return env_switch(SCOPED_WORKTILE_ENV) is not False
++
++
++def arm() -> bool:
++    """Scope the rebind to PrimTS traces from now on (a model opt-in); returns whether it is scoped. Keeps the
++    global rebind when task scheduling was imported before PrimTS or TRTLLM_PRIMS_TS_SCOPED_WORKTILE=0."""
++    global _SCOPED
++    with _LOCK:
++        if (
++            not _SCOPED
++            and _ORIGINAL is not None
++            and _DEPTH == 0
++            and scoping_requested()
++        ):
++            _SCOPED = True
++            _install(_ORIGINAL)
++    return _SCOPED
++
++
++@contextlib.contextmanager
++def scalar_work_tile_info():
++    """Install the task scheduling WorkTileInfo form while a PrimTS kernel traces (re-entrant)."""
++    global _DEPTH
++    if not _SCOPED:
++        yield
++        return
++    with _LOCK:
++        if _DEPTH == 0:
++            _install(_SCALAR)
++        _DEPTH += 1
++        try:
++            yield
++        finally:
++            _DEPTH -= 1
++            if _DEPTH == 0:
++                _install(_ORIGINAL)
++
++
++def with_scalar_work_tile_info(fn):
++    """Decorator form of ``scalar_work_tile_info`` for the PrimTS compile functions."""
++
++    @functools.wraps(fn)
++    def wrapper(*args, **kwargs):
++        with scalar_work_tile_info():
++            return fn(*args, **kwargs)
++
++    return wrapper
+diff --git a/common/hardware.py b/common/hardware.py
+index c8568640502fdd0512e0db2d696fac65fc5c825f..4a7f9233dd8c95e2f9a2ffb94aee98256ed8948e 100644
+--- a/common/hardware.py
++++ b/common/hardware.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -15,6 +17,21 @@
+ """Device-local occupancy probes shared by PrimTS attention planners."""
+ 
  import functools
- import hashlib
-+import os
++from typing import Any
++
++
++def resolve_enable_pdl(enable_pdl: bool | None, device: Any) -> bool:
++    """Resolve ``enable_pdl`` using FlashInfer's helper or the 0.7.3 fallback."""
++    import flashinfer.utils as flashinfer_utils
++
++    upstream = getattr(flashinfer_utils, "resolve_enable_pdl", None)
++    if upstream is not None:
++        return upstream(enable_pdl, device)
++    if enable_pdl is None:
++        return flashinfer_utils.device_support_pdl(device)
++    if not isinstance(enable_pdl, bool):
++        raise TypeError("enable_pdl must be a bool or None")
++    return enable_pdl
+ 
+ 
+ @functools.cache
+diff --git a/common/tensors.py b/common/tensors.py
+index bd878c4aed023a3cec1b94c65bc89b0bcc3fa41a..5682a9487b8938fd8d923d13d7ed2c07b699565e 100644
+--- a/common/tensors.py
++++ b/common/tensors.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -131,6 +133,6 @@ def validate_runtime_device(device: torch.device) -> None:
+     # Rubin runs through the sm_100f family target; a CuTe DSL older than 4.8
+     # cannot emit for it unless CUTE_DSL_ARCH=sm_100f is set before import.
+     if capability == (10, 7):
+-        from ....cute_dsl.utils import require_cute_dsl_arch
++        from flashinfer.cute_dsl.utils import require_cute_dsl_arch
+ 
+         require_cute_dsl_arch(device_index)
+diff --git a/compile_cache.py b/compile_cache.py
+index 5d5695406a6e07b9d07b84c99c15f4dd63ac7067..a31bdafc2cd11a416fcfc6522d199149edd05ab9 100644
+--- a/compile_cache.py
++++ b/compile_cache.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -33,13 +35,16 @@ import hashlib
  from pathlib import Path
  from typing import Any
  
-@@ -64,6 +68,128 @@ def _compile_cache_key(spec: object, options: str, extra: tuple = ()) -> str | N
-     return hashlib.sha256(encoded.encode()).hexdigest()
++from ._worktile_scope import with_scalar_work_tile_info
++
+ 
+ def attention_kernel_identity(
+     kind: str, spec: object, options: str, extra: tuple
+ ) -> tuple[str, str] | None:
+     from flashinfer.jit.core import logger
+-    from flashinfer.jit.cute_dsl_core import (
+-        cute_dsl_cache_disabled,
++    from flashinfer.jit.cute_dsl_core import cute_dsl_cache_disabled
++
++    from tensorrt_llm._torch.attention.backends._cute_dsl_compat import (
+         cute_dsl_strict_cache_key,
+     )
+ 
+@@ -66,6 +71,7 @@ def attention_kernel_identity(
+     return f"{kind}_sm{major}{minor}_{key}", source_hash
  
  
-+# Warm-up precompile modes. Under ``precompile_only()`` the attention kernels
-+# are compiled through ``JitSpecCuteDsl.compile_and_persist()`` (the
-+# ``cute.compile`` runs outside the module-level file lock that
-+# ``build_and_load()`` holds for a whole build, so sibling processes compile
-+# different kernels concurrently), committed to disk, and not loaded: the
-+# serving process loads them afterwards. Under ``probe_cached()`` nothing is
-+# compiled; a kernel missing from the cache raises ``KernelNotCached``. Both
-+# modes return a placeholder in place of the kernel.
-+_PRECOMPILE_MODE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
-+    "prims_ts_precompile_mode", default=None
-+)
-+_SKIP_BUSY: contextvars.ContextVar[bool] = contextvars.ContextVar(
-+    "prims_ts_precompile_skip_busy", default=False
-+)
-+
-+
-+class KernelNotCached(Exception):
-+    """Raised under ``probe_cached()`` for a kernel that is not on disk."""
-+
-+
-+class KernelBusy(Exception):
-+    """Raised under ``precompile_only(skip_busy=True)`` while another process compiles the kernel."""
-+
-+
-+@contextlib.contextmanager
-+def precompile_only(*, skip_busy: bool = False):
-+    """Compile and persist kernels without loading them (see module note).
-+
-+    With ``skip_busy`` a kernel whose per-kernel lock another process holds
-+    raises ``KernelBusy`` instead of waiting, so a worker can defer it and
-+    compile something else first.
-+    """
-+    token = _PRECOMPILE_MODE.set("persist")
-+    busy_token = _SKIP_BUSY.set(skip_busy)
-+    try:
-+        yield
-+    finally:
-+        _SKIP_BUSY.reset(busy_token)
-+        _PRECOMPILE_MODE.reset(token)
-+
-+
-+@contextlib.contextmanager
-+def probe_cached():
-+    """Report, without compiling, whether every kernel a plan needs is on disk."""
-+    token = _PRECOMPILE_MODE.set("probe")
-+    try:
-+        yield
-+    finally:
-+        _PRECOMPILE_MODE.reset(token)
-+
-+
-+def expected_cache_meta() -> dict:
-+    """The on-disk module metadata this process would write (arch, DSL version, source hash)."""
-+    from flashinfer.jit.cute_dsl_core import (
-+        _get_compile_arch,
-+        _get_cute_dsl_version,
-+        _hash_source_files,
-+    )
-+
-+    return {
-+        "arch": _get_compile_arch(),
-+        "cute_dsl_version": _get_cute_dsl_version(),
-+        "source_sha256": _hash_source_files(tuple(_kernel_source_files())),
-+    }
-+
-+
-+def _unloaded_kernel(*args, **kwargs):
-+    raise RuntimeError(
-+        "PrimTS kernel was compiled in precompile-only mode and never loaded; "
-+        "load it through a normal plan() outside precompile_only()."
-+    )
-+
-+
-+def is_placeholder(compiled) -> bool:
-+    """True for the stand-in returned under the precompile modes."""
-+    return compiled is _unloaded_kernel
-+
-+
-+def _make_spec(module_name: str, kernel_name: str, compile_fn, key_files):
-+    from flashinfer.jit.cute_dsl_core import JitSpecCuteDsl, _hash_source_files
-+
-+    return JitSpecCuteDsl(module_name, kernel_name, compile_fn, _hash_source_files(tuple(key_files)))
-+
-+
-+def _precompile_kernel(module_name: str, kernel_name: str, compile_fn, key_files) -> None:
-+    """Compile one kernel into the on-disk cache unless it is already there.
-+
-+    One compile per kernel per workspace: a sibling that wants the same kernel
-+    waits on the per-kernel lock (or raises ``KernelBusy`` under ``skip_busy``)
-+    and then finds it on disk. The lock lives in FlashInfer's tmp directory,
-+    not in the module directory: creating that directory before the first
-+    export would let ``compile_and_persist()`` of a sibling read a missing
-+    meta.json as a stale module and wipe the exports already there.
-+    """
-+    from filelock import FileLock, Timeout
-+    from flashinfer.jit.core import get_tmpdir
-+
-+    spec = _make_spec(module_name, kernel_name, compile_fn, key_files)
-+    if spec.is_compiled:
-+        return
-+    lock = FileLock(get_tmpdir() / f"{spec.module_dir_name}.{spec.kernel_name}.lock", thread_local=False)
-+    if _SKIP_BUSY.get():
-+        try:
-+            lock.acquire(timeout=0)
-+        except Timeout:
-+            raise KernelBusy(spec.name) from None
-+    else:
-+        lock.acquire()
-+    try:
-+        if spec.is_compiled:
-+            return
-+        spec.compile_and_persist()
-+    finally:
-+        lock.release()
-+
-+
-+def _probe_kernel(module_name: str, kernel_name: str, compile_fn, key_files) -> None:
-+    spec = _make_spec(module_name, kernel_name, compile_fn, key_files)
-+    if not spec.is_compiled:
-+        raise KernelNotCached(spec.name)
-+
-+
- @functools.cache
- def _kernel_source_files() -> tuple[str, ...]:
-     # Family adapters share masks, reductions, sparse/Sage preparation and
-@@ -82,16 +208,26 @@ def build_and_load_attention_kernel(
++@with_scalar_work_tile_info
+ def build_and_load_attention_kernel(
+     family: str,
+     kind: str,
+@@ -76,7 +82,7 @@ def build_and_load_attention_kernel(
      extra: tuple = (),
  ) -> Any:
      """Build or load under the caller's selected CUDA device context."""
 -    from ...jit.cute_dsl_core import (
-+    from flashinfer.jit.cute_dsl_core import (
++    from tensorrt_llm._torch.attention.backends._cute_dsl_compat import (
+         _compile_in_process,
          build_and_load_cute_dsl_kernel,
-         cute_dsl_cache_disabled,
      )
+@@ -121,7 +127,7 @@ def is_attention_kernel_cached(
+     *,
+     extra: tuple = (),
+ ) -> bool:
+-    from flashinfer.jit.cute_dsl_core import JitSpecCuteDsl
++    from tensorrt_llm._torch.attention.backends._cute_dsl_compat import JitSpecCuteDsl
  
-+    mode = _PRECOMPILE_MODE.get()
-+    if mode is not None and os.environ.get("FLASHINFER_DISABLE_JIT"):
-+        raise RuntimeError("PrimTS warm-up precompile cannot compile with FLASHINFER_DISABLE_JIT set.")
-     if cute_dsl_cache_disabled():
-+        if mode is not None:
-+            raise RuntimeError(
-+                "PrimTS warm-up precompile needs the on-disk CuTe DSL cache "
-+                "(FLASHINFER_CUTE_DSL_DISABLE_CACHE=1 is set)."
-+            )
-         return compile_fn()
- 
-     key = _compile_cache_key(spec, options, extra)
-     if key is None:
-+        if mode is not None:
-+            raise RuntimeError("PrimTS warm-up precompile cannot key this kernel for the on-disk cache.")
-         return compile_fn()
-     import torch
- 
-@@ -99,6 +235,14 @@ def build_and_load_attention_kernel(
-     # host-selected tuning defaults. The module metadata keys the target;
-     # the specialization must also distinguish the physical capability.
-     major, minor = torch.cuda.get_device_capability()
-+    if mode == "persist":
-+        _precompile_kernel(
-+            f"prims_ts_{family}", f"{kind}_sm{major}{minor}_{key}", compile_fn, _kernel_source_files()
-+        )
-+        return _unloaded_kernel
-+    if mode == "probe":
-+        _probe_kernel(f"prims_ts_{family}", f"{kind}_sm{major}{minor}_{key}", compile_fn, _kernel_source_files())
-+        return _unloaded_kernel
-     return build_and_load_cute_dsl_kernel(
-         f"prims_ts_{family}",
-         f"{kind}_sm{major}{minor}_{key}",
-diff --git a/block_sparse.py b/block_sparse.py
-index 4769d6b6a8c6009b22abf1850fb7f2df68216f8e..5ac63fcca05d8668e4367d0843c4c6d53e46175d 100644
---- a/block_sparse.py
-+++ b/block_sparse.py
-@@ -1,3 +1,4 @@
+     identity = attention_kernel_identity(kind, spec, options, extra)
+     if identity is None:
+diff --git a/device/packing.py b/device/packing.py
+index d849b8f7613e4da9be9f9f55a20c9e336575ff97..03e4f6bc1d6adab6734fd0ac9769d989da7b746f 100644
+--- a/device/packing.py
++++ b/device/packing.py
+@@ -1,3 +1,5 @@
 +# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
  # Copyright (c) 2026 by FlashInfer team.
  #
  # Licensed under the Apache License, Version 2.0 (the "License");
-@@ -37,13 +38,7 @@ from typing import Literal
+@@ -19,7 +21,7 @@ import cutlass.cute as cute
+ from cutlass import BFloat16, Float16, Float32, Int32, Int64
+ from cutlass.base_dsl.arch import Arch
+ from cutlass.cutlass_dsl import BaseDSL
+-from ....cute_dsl.availability import is_rubin_cute_dsl_available
++from flashinfer.cute_dsl.availability import is_rubin_cute_dsl_available
+ 
+ # Probed once at import: the NVFP4 converter selection is traced inside task
+ # bodies, where CuTe DSL 4.9 rejects calls to memoized functions.
+diff --git a/variants/block_sparse/__init__.py b/variants/block_sparse/__init__.py
+index 01024487be41dfecfa4980a80e97459bea2fd6bf..ffaf5b66e1b7151e3e4b3ef161ee9c3917613305 100644
+--- a/variants/block_sparse/__init__.py
++++ b/variants/block_sparse/__init__.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -37,15 +39,9 @@ from typing import Literal
  
  import torch
  
@@ -213,31 +285,16 @@ index 4769d6b6a8c6009b22abf1850fb7f2df68216f8e..5ac63fcca05d8668e4367d0843c4c6d5
 -    prims_ts_paged_block_sparse_trace_dispatch,
 -    prims_ts_paged_block_sparse_wrapper_trace_dispatch,
 -)
+-from flashinfer.utils import resolve_enable_pdl
 +from flashinfer.api_logging import flashinfer_api as flashinfer_experimental_api
  
- from ._scales import GlobalScale
- from ._block_sparse.common import (
-@@ -334,7 +329,7 @@ class BlockSparseTSWrapper(_BlockSparseWrapperBase):
-         # previously published revision intact and runnable.
-         self._plan_state = candidate
- 
--    @flashinfer_experimental_api(trace=prims_ts_block_sparse_wrapper_trace_dispatch)
-+    @flashinfer_experimental_api
-     def run(
-         self,
-         q: torch.Tensor,
-@@ -473,7 +468,7 @@ class BlockSparseTSWrapper(_BlockSparseWrapperBase):
-         return self._launch_validated_run(state, run_args, run_stream)
- 
- 
--@flashinfer_experimental_api(trace=prims_ts_block_sparse_trace_dispatch)
-+@flashinfer_experimental_api
- def block_sparse_attention(
-     q: torch.Tensor,
-     k: torch.Tensor,
-@@ -797,9 +792,7 @@ class BlockSparsePagedTSWrapper(_BlockSparseWrapperBase):
++from ...common.hardware import resolve_enable_pdl
+ from ...common.scales import GlobalScale
+ from .common import (
+     num_sparse_pattern_heads,
+@@ -224,9 +220,7 @@ class BlockSparsePagedTSWrapper(BlockSparseWrapperBase):
              )
-         self._plan_state = candidate
+         self.plan_state = candidate
  
 -    @flashinfer_experimental_api(
 -        trace=prims_ts_paged_block_sparse_wrapper_trace_dispatch
@@ -246,8 +303,26 @@ index 4769d6b6a8c6009b22abf1850fb7f2df68216f8e..5ac63fcca05d8668e4367d0843c4c6d5
      def run(
          self,
          q: torch.Tensor,
-@@ -928,7 +921,7 @@ class BlockSparsePagedTSWrapper(_BlockSparseWrapperBase):
-         return self._launch_validated_run(state, run_args, run_stream)
+@@ -573,7 +567,7 @@ class BlockSparseTSWrapper(BlockSparseWrapperBase):
+         # previously published revision intact and runnable.
+         self.plan_state = candidate
+ 
+-    @flashinfer_experimental_api(trace=prims_ts_block_sparse_wrapper_trace_dispatch)
++    @flashinfer_experimental_api
+     def run(
+         self,
+         q: torch.Tensor,
+@@ -712,7 +706,7 @@ class BlockSparseTSWrapper(BlockSparseWrapperBase):
+         return self.launch_validated_run(state, run_args, run_stream)
+ 
+ 
+-@flashinfer_experimental_api(trace=prims_ts_block_sparse_trace_dispatch)
++@flashinfer_experimental_api
+ def block_sparse_attention(
+     q: torch.Tensor,
+     k: torch.Tensor,
+@@ -946,7 +940,7 @@ def block_sparse_attention(
+     )
  
  
 -@flashinfer_experimental_api(trace=prims_ts_paged_block_sparse_trace_dispatch)
@@ -255,76 +330,178 @@ index 4769d6b6a8c6009b22abf1850fb7f2df68216f8e..5ac63fcca05d8668e4367d0843c4c6d5
  def block_sparse_attention_with_paged_kv_cache(
      q: torch.Tensor,
      paged_kv_cache: PagedKVCache,
-diff --git a/context.py b/context.py
-index 1c84d982574d7edf31e62eb4e8ebf8575b0b674d..9feef94adb43ba3e9f608952ddbd40ad570f906f 100644
---- a/context.py
-+++ b/context.py
-@@ -61,7 +61,7 @@ from .vc_attention import (
+diff --git a/variants/block_sparse/compile.py b/variants/block_sparse/compile.py
+index 04722f8fe6932c0b4ebbafef7b90465f659601d3..9582a50bbcd3018a5446a5ae4ed84b2f4d188df2 100644
+--- a/variants/block_sparse/compile.py
++++ b/variants/block_sparse/compile.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -23,6 +25,7 @@ import functools
+ 
+ from ...compile_cache import build_and_load_attention_kernel
+ from ...common.scales import fake_scale
++from ..._worktile_scope import with_scalar_work_tile_info
+ 
+ import torch
+ 
+@@ -36,6 +39,7 @@ from .config import BlockSparseCompileKey, make_block_sparse_config
+ COMPILE_OPTIONS = "--enable-tvm-ffi --opt-level 3"
+ 
+ 
++@with_scalar_work_tile_info
+ def compile_block_sparse(key: BlockSparseCompileKey) -> Callable[..., object]:
+     """Compile one contiguous or paged attention adapter for ``key``.
+ 
+diff --git a/variants/block_sparse/kernel/inspect.py b/variants/block_sparse/kernel/inspect.py
+index 209a286f8754bb6d11b0a694e1c33e8e5c9917ed..7d6cad34627fcecc1045352070b03883fbd3df31 100644
+--- a/variants/block_sparse/kernel/inspect.py
++++ b/variants/block_sparse/kernel/inspect.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -33,6 +35,7 @@ from dataclasses import dataclass
+ import cutlass
+ import cutlass.cute as cute
+ from ....compile_cache import build_and_load_attention_kernel
++from ...._worktile_scope import with_scalar_work_tile_info
+ 
+ import torch
+ from cuda.bindings import driver as cuda_drv
+@@ -347,6 +350,7 @@ class PagedBlockSparseInspectCompileSpec:
+ 
+ 
+ @functools.cache
++@with_scalar_work_tile_info
+ def compile_block_sparse_inspection(
+     *,
+     device_index: int,
+@@ -410,6 +414,7 @@ def compile_block_sparse_inspection(
+ 
+ 
+ @functools.cache
++@with_scalar_work_tile_info
+ def compile_paged_block_sparse_metadata_inspection(
+     *,
+     device_index: int,
+diff --git a/variants/context/__init__.py b/variants/context/__init__.py
+index 47bb97484490fe2b2784f7cc22065f6e81b82b07..8e9cb3cd1d2779e9eb317d9deee335eee3287323 100644
+--- a/variants/context/__init__.py
++++ b/variants/context/__init__.py
+@@ -1,4 +1,5 @@
+ # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -53,9 +54,9 @@ from ..vc_attention import (
+     validate_vc_params,
      vc_scale_shapes,
  )
+-from flashinfer.utils import resolve_enable_pdl
++from ...common.hardware import resolve_enable_pdl
  
 -from flashinfer.api_logging import flashinfer_experimental_api
 +from flashinfer.api_logging import flashinfer_api as flashinfer_experimental_api
- from .decode import (
-     _validate_native_hnd_tma_strides,
+ from ...common.attention_args import (
      prepare_lse,
-@@ -577,7 +577,7 @@ def _validate_device(device: torch.device) -> int:
+     validate_lse_mode,
+diff --git a/variants/context/compile.py b/variants/context/compile.py
+index 8954199926af180273e6071b674011818551aeb2..8688f71faf5ab6e12c0102438daedd290b9a4ef4 100644
+--- a/variants/context/compile.py
++++ b/variants/context/compile.py
+@@ -1,4 +1,5 @@
+ # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -25,6 +26,7 @@ from dataclasses import dataclass, field
+ from ...common.hardware import get_max_active_clusters
+ from ...common.scales import fake_scale
+ from ...compile_cache import build_and_load_attention_kernel
++from ..._worktile_scope import with_scalar_work_tile_info
+ from .geometry import (
+     ContextPlanGeometry,
+     ContextScheduler,
+@@ -239,6 +241,7 @@ def context_sage_layout(geometry: ContextPlanGeometry) -> SageScaleLayout:
+ 
+ 
+ @functools.cache
++@with_scalar_work_tile_info
+ def get_compiled_context(
+     compile_spec: ContextCompileSpec,
+ ):
+@@ -675,6 +678,7 @@ def get_compiled_context(
+ 
+ 
+ @functools.cache
++@with_scalar_work_tile_info
+ def get_compiled_paged_context(
+     compile_spec: PagedContextCompileSpec,
+ ):
+diff --git a/variants/context/validation.py b/variants/context/validation.py
+index d496415a02d8ca07d233df6a5982233ab86fc92b..7d3fda0617ef24e22725fd5e8ae961f106743d8f 100644
+--- a/variants/context/validation.py
++++ b/variants/context/validation.py
+@@ -1,4 +1,5 @@
+ # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -431,7 +432,7 @@ def validate_device(device: torch.device) -> int:
      # Rubin runs through the sm_100f family target; a CuTe DSL older than 4.8
      # cannot emit for it unless CUTE_DSL_ARCH=sm_100f is set before import.
      if capability == (10, 7):
--        from ...cute_dsl.utils import require_cute_dsl_arch
+-        from .....cute_dsl.utils import require_cute_dsl_arch
 +        from flashinfer.cute_dsl.utils import require_cute_dsl_arch
  
          require_cute_dsl_arch(device_index)
      return device_index
-diff --git a/decode.py b/decode.py
-index d8b009efc5a9224b4c81e3b7fd51bdb27ae1cc7c..1cdad28f48e3d54758735b3dc905335aa4b29886 100644
---- a/decode.py
-+++ b/decode.py
-@@ -1,3 +1,4 @@
+diff --git a/variants/decode/__init__.py b/variants/decode/__init__.py
+index ead7a6c258597d21f67d9aa56c66816dcc0d4944..69dd3d95337396aacc1bd06157e510ae83315ded 100644
+--- a/variants/decode/__init__.py
++++ b/variants/decode/__init__.py
+@@ -1,3 +1,5 @@
 +# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
  # Copyright (c) 2026 by FlashInfer team.
  #
  # Licensed under the Apache License, Version 2.0 (the "License");
-@@ -33,17 +34,13 @@ from ._scales import (
+@@ -27,13 +29,8 @@ from ...common.scales import (
      scale_types,
  )
  
 -from flashinfer.api_logging import flashinfer_experimental_api
-+from flashinfer.api_logging import flashinfer_api as flashinfer_experimental_api
- from flashinfer.utils import (
-     get_device_sm_count,
-     _check_workspace_buffer_alignment,
-     check_shape_dtype_device,
- )
- 
+-from flashinfer.utils import resolve_enable_pdl
+-
 -from flashinfer.trace.templates.attention import (
 -    attention_ts_decode_trace_dispatch,
 -    prims_ts_decode_wrapper_trace_dispatch,
 -)
++from flashinfer.api_logging import flashinfer_api as flashinfer_experimental_api
++from ...common.hardware import resolve_enable_pdl
  
- from . import _q_token_kv_block_sparse_policy as _sparse_policy
- from ._block_sparse.common import _num_sparse_pattern_heads
-@@ -805,7 +802,7 @@ def _validate_runtime_device(device: torch.device) -> None:
-     # Rubin runs through the sm_100f family target; a CuTe DSL older than 4.8
-     # cannot emit for it unless CUTE_DSL_ARCH=sm_100f is set before import.
-     if capability == (10, 7):
--        from ...cute_dsl.utils import require_cute_dsl_arch
-+        from flashinfer.cute_dsl.utils import require_cute_dsl_arch
- 
-         require_cute_dsl_arch(device_index)
- 
-@@ -4457,7 +4454,7 @@ class BatchDecodePagedTSWrapper:
-         # previous complete plan revision usable.
-         self._plan_state = candidate
+ from ..q_token_kv_block_sparse_metadata import selection as sparse_selection
+ from ...common.quant_output import implied_quant_out_dtype, prepare_out_scale
+@@ -1218,7 +1215,7 @@ class BatchDecodePagedTSWrapper:
+             raise RuntimeError("plan() must be called before run()")
+         return state
  
 -    @flashinfer_experimental_api(trace=prims_ts_decode_wrapper_trace_dispatch)
 +    @flashinfer_experimental_api
      def run(
          self,
          q: torch.Tensor,
-@@ -4668,7 +4665,7 @@ class BatchDecodePagedTSWrapper:
-         return (result, lse) if return_lse else result
+@@ -1454,7 +1451,7 @@ class BatchDecodePagedTSWrapper:
+         return (result, out_scale, lse) if return_lse else (result, out_scale)
  
  
 -@flashinfer_experimental_api(trace=attention_ts_decode_trace_dispatch)
@@ -332,179 +509,88 @@ index d8b009efc5a9224b4c81e3b7fd51bdb27ae1cc7c..1cdad28f48e3d54758735b3dc905335a
  def batch_decode_with_paged_kv_cache(
      q: torch.Tensor,
      paged_kv_cache: PagedKVCache,
-diff --git a/kernels/fmha_context/fmha_resources.py b/kernels/fmha_context/fmha_resources.py
-index 17df005fcdb7bdd757e2dcd957b294d83b7cc41b..1b25383975ce5d5038748e57517819fd8317c22b 100644
---- a/kernels/fmha_context/fmha_resources.py
-+++ b/kernels/fmha_context/fmha_resources.py
-@@ -1,3 +1,4 @@
+diff --git a/variants/decode/launch.py b/variants/decode/launch.py
+index cf5293b29612e0ab45f48c3f666d49178b4a7035..d15393e58f17254ee7fd081f31b9b5f7a87dd2cf 100644
+--- a/variants/decode/launch.py
++++ b/variants/decode/launch.py
+@@ -1,3 +1,5 @@
 +# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
  # Copyright (c) 2026 by FlashInfer team.
  #
  # Licensed under the Apache License, Version 2.0 (the "License");
-@@ -1454,8 +1455,6 @@ class GmemQKVResource(MemoryResource):
-                 if cutlass.const_expr(self.cfg.has_uniform_varlen):
-                     seqlen_k = Int32(self.cfg.uniform_seq_len_k)
-                 else:
--                    from .helpers_paged import _load_runtime_seq_len_kv
--
-                     seqlen_k = _load_runtime_seq_len_kv(
-                         self.seqlens_kv, self.max_seq_len_kv, batch_coord
-                     )
-@@ -1478,8 +1477,6 @@ class GmemQKVResource(MemoryResource):
-                     kv_request_begin = batch_coord * Int32(self.block_table_row_stride)
-                     kv_page_idx_ub = Int32(self.cfg.max_num_pages_per_seq_kv - 1)
-                 else:
--                    from .helpers_paged import _load_block_table_row_bounds
--
-                     kv_request_begin, kv_page_idx_ub = _load_block_table_row_bounds(
-                         Int32(self.block_table_row_stride),
-                         self.cfg,
-@@ -1566,13 +1563,9 @@ class GmemQKVResource(MemoryResource):
-             kv_request_begin = batch_coord * Int32(self.block_table_row_stride)
-             kv_page_idx_ub = Int32(self.cfg.max_num_pages_per_seq_kv - 1)
-         else:
--            from .helpers_paged import _load_runtime_seq_len_kv
--
-             cached_seqlen_kv = _load_runtime_seq_len_kv(
-                 self.seqlens_kv, self.max_seq_len_kv, batch_coord
-             )
--            from .helpers_paged import _load_block_table_row_bounds
--
-             kv_request_begin, kv_page_idx_ub = _load_block_table_row_bounds(
-                 Int32(self.block_table_row_stride),
-                 self.cfg,
-@@ -7822,3 +7815,13 @@ class GmemOResource(MemoryResource):
-                 prims.cp_async_bulk_commit_group()
-                 if cutlass.const_expr(self.cfg.gmem_o_store_wait_after_write):
-                     prims.cp_async_bulk_wait_group(0, read=True)
-+
-+
-+# helpers_paged imports FmhaConfig from this module, so it is imported here,
-+# after FmhaConfig is defined. The methods above call these helpers while being
-+# traced inside the kernel's runtime loops, where the CuTe DSL rejects a first
-+# import of a module; importing at module scope keeps those calls import-free.
-+from .helpers_paged import (
-+    _load_block_table_row_bounds,
-+    _load_runtime_seq_len_kv,
-+)
-diff --git a/kernels/fmha_decode/fmha_decode_resources/tmem_transformed_kv.py b/kernels/fmha_decode/fmha_decode_resources/tmem_transformed_kv.py
-index 6787e8ab5b566849ccc5ba228da220ed55898ea7..c11e9d211020c646a5a71cd309074d6bb70da119 100644
---- a/kernels/fmha_decode/fmha_decode_resources/tmem_transformed_kv.py
-+++ b/kernels/fmha_decode/fmha_decode_resources/tmem_transformed_kv.py
-@@ -1,3 +1,4 @@
-+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
- # Copyright (c) 2026 by FlashInfer team.
- #
- # Licensed under the Apache License, Version 2.0 (the "License");
-@@ -36,7 +37,7 @@ from cutlass.experimental.task_scheduling.resources import (
-     producer_work,
+@@ -33,6 +35,7 @@ from ...common.paged_kv import (
+     normalize_paged_kv_scale_factors,
  )
+ from ...common.scales import GlobalScale, fake_scale, normalize_scale
++from ..._worktile_scope import with_scalar_work_tile_info
+ from ...common.tensors import (
+     attention_dtype_key,
+     cutlass_dtype,
+@@ -406,6 +409,7 @@ def decode_scratch_shapes(
  
--from ......cute_dsl.availability import is_rubin_cute_dsl_available
-+from flashinfer.cute_dsl.availability import is_rubin_cute_dsl_available
- from ..fmha_decode_config import FmhaDecodeConfig
- from .helpers_common import (
-     _TASK_CACHE_TMEM_BASE_OFFSET,
-diff --git a/kernels/mla_decode/helpers/nvfp4_kv.py b/kernels/mla_decode/helpers/nvfp4_kv.py
-index 8b2e8a43e5553ed33b67603273e0cc1fbd3585ae..fd3f735ede1f723f66d76f45a6490921ca77d3c3 100644
---- a/kernels/mla_decode/helpers/nvfp4_kv.py
-+++ b/kernels/mla_decode/helpers/nvfp4_kv.py
-@@ -28,7 +28,7 @@ from cutlass.base_dsl.arch import Arch
- from cutlass.cutlass_dsl import BaseDSL
- from cutlass.experimental import cuda, primitives as prims
  
--from ......cute_dsl.availability import is_rubin_cute_dsl_available
-+from flashinfer.cute_dsl.availability import is_rubin_cute_dsl_available
- from ...tensor_map import create_tensor_map_tiled_from_view
- from .gather import _address, gather4, select_gather_map
- from ...fmha_decode.fmha_decode_resources.tmem_transformed_kv import (
-diff --git a/kernels/mla_decode/throughput_latency_1cta/parallel_reduction.py b/kernels/mla_decode/throughput_latency_1cta/parallel_reduction.py
-index 0f953c00ed9a42f2eba63de8923bd3a21951245e..fd825a70072c597511d37230198964e2788a2af7 100644
---- a/kernels/mla_decode/throughput_latency_1cta/parallel_reduction.py
-+++ b/kernels/mla_decode/throughput_latency_1cta/parallel_reduction.py
-@@ -353,17 +353,17 @@ def _run_parallel_gmem_reduction_g1_shared_stats(
-                     cutlass.const_expr(lane_slot_i == 0)
-                     or Int32(lane_slot_i * GMEM_REDUCTION_WARP_LANES) < split_limit
-                 ):
--                    stats_split_idx = lane_idx + Int32(
-+                    weight_split_idx = lane_idx + Int32(
-                         lane_slot_i * GMEM_REDUCTION_WARP_LANES
-                     )
--                    if stats_split_idx < split_limit:
-+                    if weight_split_idx < split_limit:
-                         stats_weight = normalized_lse_weight(
-                             lane_lse[lane_slot_i], global_lse
-                         )
-                         if cutlass.const_expr(finalize_attention):
-                             stats_weight *= stats_sink_scale
-                         smem_scale[
--                            stats_row * Int32(cfg.num_ctas_per_seq_kv) + stats_split_idx
-+                            stats_row * Int32(cfg.num_ctas_per_seq_kv) + weight_split_idx
-                         ] = stats_weight
- 
-     prims.barrier_cta_sync(
-diff --git a/mla_decode.py b/mla_decode.py
-index 94547ed86f7365df3638215daa0762ff1344741f..d0916ceffe0839ff9dd5c26fcf380a7bf4e50862 100644
---- a/mla_decode.py
-+++ b/mla_decode.py
-@@ -1,3 +1,4 @@
+ @functools.cache
++@with_scalar_work_tile_info
+ def get_compiled_decode(
+     compile_spec: DecodeCompileSpec,
+ ):
+diff --git a/variants/decode/plan.py b/variants/decode/plan.py
+index 00dae5fbd697f1cbd0e921e26fe99c84282d144d..d8eef5978e975947cfe174e874100af63805e0a8 100644
+--- a/variants/decode/plan.py
++++ b/variants/decode/plan.py
+@@ -1,3 +1,5 @@
 +# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
  # Copyright (c) 2026 by FlashInfer team.
  #
  # Licensed under the Apache License, Version 2.0 (the "License");
-@@ -40,12 +41,8 @@ from .kernels.mla_decode.helpers.nvfp4_kv import (
-     validate_nvfp4_kv_formats,
+@@ -348,6 +350,14 @@ def prepare_batch_decode_plan(
+         *policy_args,
+         use_attention_sinks=use_attention_sinks,
+     )
++    if balanced_scheduler is True:
++        raise ValueError(
++            "balanced_scheduler requires a newer flashinfer metadata extension "
++            "with route_order support"
++        )
++    # Pinned flashinfer-python 0.7.3 ships the 16-argument run_packed metadata
++    # ABI without route_order outputs, so longest-first route ordering stays off.
++    balanced_scheduler = False
+     if balanced_scheduler is not False and (
+         use_q_token_kv_block_sparse_route
+         and packed_query
+diff --git a/variants/mla_decode/__init__.py b/variants/mla_decode/__init__.py
+index 239fcaa8892d976fed3fee50c2f28e25dd6a9bc6..6c303730dbf439f4ffa7e584e04b600c8cfd7f32 100644
+--- a/variants/mla_decode/__init__.py
++++ b/variants/mla_decode/__init__.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -33,16 +35,12 @@ from ...common.scales import (
+     resolve_scale,
+     scale_types,
  )
+-from flashinfer.utils import resolve_enable_pdl as _resolve_enable_pdl
++from ...common.hardware import resolve_enable_pdl as _resolve_enable_pdl
+ 
+ 
+ from .kernel.device.kv_formats import cache_record_size
  
 -from flashinfer.api_logging import flashinfer_experimental_api
-+from flashinfer.api_logging import flashinfer_api as flashinfer_experimental_api
- from flashinfer.utils import get_device_sm_count
 -from flashinfer.trace.templates.attention import (
 -    prims_ts_decode_mla_one_shot_trace_dispatch,
 -    prims_ts_decode_mla_wrapper_trace_dispatch,
 -)
++from flashinfer.api_logging import flashinfer_api as flashinfer_experimental_api
  
  
- from .decode import (
-@@ -1196,8 +1193,34 @@ def _make_mla_decode_compile_spec(
- _cached_mla_decode_compile_spec = functools.cache(_make_mla_decode_compile_spec)
- 
- 
--@functools.cache
--def _get_compiled_mla_decode(
-+_COMPILED_MLA_DECODE: dict = {}
-+
-+
-+def _get_compiled_mla_decode(compile_spec: _MLADecodeCompileSpec):
-+    """Compile and cache one batch-dynamic TS MLA topology.
-+
-+    A manual memo rather than ``functools.cache``: under the warm-up precompile
-+    modes of ``_compile_cache`` the build returns a placeholder (probe / persist
-+    only), which must not be remembered for the serving launches that follow.
-+    """
-+    compiled = _COMPILED_MLA_DECODE.get(compile_spec)
-+    if compiled is None:
-+        compiled = _compile_mla_decode(compile_spec)
-+        if not _compile_cache_is_placeholder(compiled):
-+            _COMPILED_MLA_DECODE[compile_spec] = compiled
-+    return compiled
-+
-+
-+_get_compiled_mla_decode.cache_clear = _COMPILED_MLA_DECODE.clear  # type: ignore[attr-defined]
-+
-+
-+def _compile_cache_is_placeholder(compiled) -> bool:
-+    from ._compile_cache import is_placeholder
-+
-+    return is_placeholder(compiled)
-+
-+
-+def _compile_mla_decode(
-     compile_spec: _MLADecodeCompileSpec,
- ):
-     """Compile and cache one batch-dynamic TS MLA topology."""
-@@ -1897,7 +1920,7 @@ class BatchMLADecodePagedTSWrapper:
-             softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
+ from ...common.attention_args import (
+@@ -1364,7 +1362,7 @@ class BatchMLADecodePagedTSWrapper:
+             zero_empty_rows=zero_empty_rows,
          )
  
 -    @flashinfer_experimental_api(trace=prims_ts_decode_mla_wrapper_trace_dispatch)
@@ -512,8 +598,8 @@ index 94547ed86f7365df3638215daa0762ff1344741f..d0916ceffe0839ff9dd5c26fcf380a7b
      def run(
          self,
          query: torch.Tensor,
-@@ -2013,7 +2036,7 @@ class BatchMLADecodePagedTSWrapper:
-         return (result, lse) if return_lse else result
+@@ -1533,7 +1531,7 @@ class MLADecodePlanState:
+     zero_empty_rows: bool = True
  
  
 -@flashinfer_experimental_api(trace=prims_ts_decode_mla_one_shot_trace_dispatch)
@@ -521,363 +607,269 @@ index 94547ed86f7365df3638215daa0762ff1344741f..d0916ceffe0839ff9dd5c26fcf380a7b
  def batch_mla_decode_with_paged_kv_cache(
      query: torch.Tensor,
      kv_cache: torch.Tensor,
-@@ -2379,6 +2402,7 @@ def _prepare_sparse_output_quant(
-     )
- 
- 
-+@functools.lru_cache(maxsize=1024)
- def _resolve_sparse_mla_plan(
-     device,
-     batch_size,
-@@ -2411,17 +2435,17 @@ def _resolve_sparse_mla_plan(
-     affect geometry or workspace sizing.
-     """
-     import cutlass
--    from flashinfer.attention.prims_ts.kernels.mla_decode.throughput_latency_1cta.config import (
-+    from .kernels.mla_decode.throughput_latency_1cta.config import (
-         MlaProfile,
-         compute_workspace_size,
-     )
--    from flashinfer.attention.prims_ts.kernels.mla_decode.throughput_latency_1cta.kernel import (
-+    from .kernels.mla_decode.throughput_latency_1cta.kernel import (
-         ThroughputLatencyMlaDecodeTs,
-     )
--    from flashinfer.attention.prims_ts.kernels.mla_decode.throughput_2cta.config import (
-+    from .kernels.mla_decode.throughput_2cta.config import (
-         compute_workspace_size as workspace_2cta,
-     )
--    from flashinfer.attention.prims_ts.kernels.mla_decode.throughput_2cta.kernel import (
-+    from .kernels.mla_decode.throughput_2cta.kernel import (
-         MlaDecodeTs,
-     )
- 
-@@ -2809,6 +2833,9 @@ def resolve_sparse_d576_reload_plan(
-     return device, profile, spec, sections, byte_end, capacity, None
- 
- 
-+_PREPARED_LAUNCH_LIMIT = 256
-+
-+
- class BatchSparseMLADecodePagedTSWrapper:
-     """Plan native BF16/E4M3 attention, then bind one or two source index lists.
- 
-@@ -2859,6 +2886,7 @@ class BatchSparseMLADecodePagedTSWrapper:
-     def __init__(self, workspace_buffer=None):
-         self._workspace_buffer = workspace_buffer
-         self._state = None
-+        self._prepared: dict[tuple, dict] = {}
-         self.workspace_size_bytes = 0
- 
-     def plan(
-@@ -3041,6 +3069,7 @@ class BatchSparseMLADecodePagedTSWrapper:
-                 kernel_signature=_mla_kernel_compile_signature(kernel),
-             )
-         compiled = _get_compiled_mla_decode(spec)
-+        self._prepared.clear()
-         self._state = dict(
-             reload_d576=reload_d576,
-             device=device,
-@@ -3276,6 +3305,49 @@ class BatchSparseMLADecodePagedTSWrapper:
-         state = self._state
-         if state is None:
-             raise RuntimeError("plan() must be called before run()")
-+        softmax_scale = resolve_scale(
-+            softmax_scale, state["softmax_scale"], "softmax_scale", state["device"]
-+        )
-+        output_scale = resolve_scale(
-+            output_scale, state["output_scale"], "output_scale", state["device"]
-+        )
-+        kv_cache_scale = resolve_scale(
-+            kv_cache_scale, state["kv_cache_scale"], "kv_cache_scale", state["device"]
-+        )
-+        lse_arg = lse
-+        prepared_key = (
-+            kv_cache.data_ptr(),
-+            kv_cache.shape,
-+            kv_cache.stride(),
-+            kv_cache.dtype,
-+            None
-+            if extra_kv_cache is None
-+            else (
-+                extra_kv_cache.data_ptr(),
-+                extra_kv_cache.shape,
-+                extra_kv_cache.stride(),
-+                extra_kv_cache.dtype,
-+            ),
-+            None if attention_sinks is None else attention_sinks.data_ptr(),
-+            softmax_scale,
-+            output_scale,
-+        )
-+        if (
-+            not validate
-+            and out is not None
-+            and lse is None
-+            and qo_indptr is None
-+            and token_positions is None
-+            and cos_sin_cache is None
-+            and out_scale is None
-+            and type(kv_cache_scale) in (int, float)
-+            and kv_cache_scale == 1.0
-+        ):
-+            prepared = self._prepared.get(prepared_key)
-+            if prepared is not None:
-+                return self._run_prepared(
-+                    prepared, query, indices, lengths, extra_indices, extra_lengths, out
-+                )
-         _validate_query(
-             query,
-             packed_query=state["packed_query"],
-@@ -3344,15 +3416,6 @@ class BatchSparseMLADecodePagedTSWrapper:
-             raise ValueError("attention_sinks must be contiguous CUDA FP32[H]")
-         if validate and torch.isnan(attention_sinks).any().item():
-             raise ValueError("attention_sinks must not contain NaN")
--        softmax_scale = resolve_scale(
--            softmax_scale, state["softmax_scale"], "softmax_scale", state["device"]
--        )
--        output_scale = resolve_scale(
--            output_scale, state["output_scale"], "output_scale", state["device"]
--        )
--        kv_cache_scale = resolve_scale(
--            kv_cache_scale, state["kv_cache_scale"], "kv_cache_scale", state["device"]
--        )
-         if state["kv_cache_format"] != "fp8" and (
-             isinstance(kv_cache_scale, torch.Tensor) or kv_cache_scale != 1.0
-         ):
-@@ -3479,10 +3542,127 @@ class BatchSparseMLADecodePagedTSWrapper:
-                 compiled=state["compiled"],
-                 max_q_len=1,
-             )
-+        if (
-+            rows
-+            and quant is None
-+            and not state["packed_query"]
-+            and not state["return_lse"]
-+            and state["max_q_len"] == 1
-+            and state["query_dim"] == 512
-+            and state["kv_cache_format"] == "native"
-+            and state["extra_kv_cache_format"] == "native"
-+            and lse_arg is None
-+        ):
-+            # Static for this (plan, pools, scales): pool views, scalars, sinks, split,
-+            # workspace. The next validate=False launch with the same pools re-forms
-+            # only the query / index / output views (see _run_prepared).
-+            if len(self._prepared) >= _PREPARED_LAUNCH_LIMIT:
-+                self._prepared.clear()
-+            self._prepared[prepared_key] = dict(
-+                primary=primary,
-+                extra=extra,
-+                primary_rows=primary.shape[0],
-+                c_latent=primary.permute(1, 2, 0),
-+                c_rope=extra.permute(1, 2, 0),
-+                sinks=attention_sinks,
-+                bmm=(softmax_scale, output_scale),
-+                ks=state["max_topk"],
-+                kc=state["max_extra_topk"],
-+                dummy_indices=state["dummy_indices"],
-+                default_cl=state["default_cl"],
-+            )
-         if quant is not None:
-             return (out, out_scale, lse) if state["return_lse"] else (out, out_scale)
-         return (out, lse) if state["return_lse"] else out
- 
-+    def _run_prepared(self, prepared, query, indices, lengths, extra_indices, extra_lengths, out):
-+        """Launch with the static arguments recorded by the last full run().
-+
-+        Only the per-call tensors are checked and viewed: query and output
-+        geometry, index/length shapes, dtypes and strides. Pool geometry,
-+        scales and sinks were validated by the full path that prepared this
-+        launch, and the caller passed validate=False. Byte-identical to the
-+        full path for the same arguments.
-+        """
-+        state = self._state
-+        rows, heads, device = state["batch_size"], state["num_qo_heads"], state["device"]
-+        if (
-+            query.shape != (rows, 1, heads, 512)
-+            or query.dtype != state["q_dtype"]
-+            or query.device != device
-+            or not query.is_contiguous()
-+            or query.data_ptr() % 16
-+        ):
-+            raise ValueError(
-+                "prepared launch: query must be a contiguous, 16-byte aligned "
-+                "[batch, 1, heads, 512] tensor of the planned dtype on the planned device"
-+            )
-+        if (
-+            out.numel() != rows * heads * 512
-+            or out.dtype != torch.bfloat16
-+            or out.device != device
-+            or not out.is_contiguous()
-+            or out.data_ptr() % 16
-+        ):
-+            raise ValueError(
-+                "prepared launch: out must be a contiguous, 16-byte aligned BF16 tensor "
-+                "holding one 512-wide row per query head"
-+            )
-+        if (
-+            indices.shape != (rows, prepared["ks"])
-+            or indices.dtype != torch.int32
-+            or indices.device != device
-+            or indices.stride(-1) != 1
-+            or lengths.shape != (rows,)
-+            or lengths.dtype != torch.int32
-+            or lengths.device != device
-+            or not lengths.is_contiguous()
-+        ):
-+            raise ValueError("prepared launch: invalid primary indices/lengths")
-+        if prepared["kc"]:
-+            if (
-+                not isinstance(extra_indices, torch.Tensor)
-+                or not isinstance(extra_lengths, torch.Tensor)
-+                or extra_indices.shape != (rows, prepared["kc"])
-+                or extra_indices.dtype != torch.int32
-+                or extra_indices.device != device
-+                or extra_indices.stride(-1) != 1
-+                or extra_lengths.shape != (rows,)
-+                or extra_lengths.dtype != torch.int32
-+                or extra_lengths.device != device
-+                or not extra_lengths.is_contiguous()
-+            ):
-+                raise ValueError("prepared launch: invalid extra indices/lengths")
-+            ci, cl = extra_indices, extra_lengths
-+        else:
-+            if extra_indices is not None or extra_lengths is not None:
-+                raise ValueError("prepared launch: extra indices without a planned extra pool")
-+            ci, cl = prepared["dummy_indices"][:rows], prepared["default_cl"][:rows]
-+        buffers = state["buffers"]
-+        sinks = prepared["sinks"]
-+        q_kernel = query.permute(2, 3, 1, 0)
-+        lse_kernel = buffers["public_lse"][:rows].view(rows, 1, heads).permute(2, 1, 0)
-+        bmm1, bmm2 = prepared["bmm"]
-+        state["compiled"](
-+            q_kernel,
-+            q_kernel,
-+            prepared["c_latent"],
-+            prepared["c_rope"],
-+            indices.transpose(0, 1),
-+            out.view(rows, 1, heads, 512).permute(2, 3, 1, 0),
-+            lse_kernel,
-+            buffers["core"] if buffers["core"].numel() else None,
-+            state["requested_splits"],
-+            lengths,
-+            None,
-+            (indices, ci, lengths, cl, sinks, 1.0),
-+            bmm1,
-+            bmm2,
-+            None,
-+            1,
-+        )
-+        return out
-+
- 
- def get_prims_ts_sparse_mla_decode_workspace_size(*plan_args, **plan_kwargs):
-     """Return workspace bytes using the same arguments as wrapper.plan().
-diff --git a/q_token_kv_block_sparse_metadata.py b/q_token_kv_block_sparse_metadata.py
-index 8ca2ea99c7ccd323a1823df104b12a39de9bb25f..c8748c231c2f47c763d6235f76fbd0f7fd5a150d 100644
---- a/q_token_kv_block_sparse_metadata.py
-+++ b/q_token_kv_block_sparse_metadata.py
-@@ -1,3 +1,4 @@
+diff --git a/variants/mla_decode/launch.py b/variants/mla_decode/launch.py
+index 0b6fce01fbc764e6ca82407637aaf4e672b419b9..573e7e03a6f4076946d97155306aa28a42f2b0ee 100644
+--- a/variants/mla_decode/launch.py
++++ b/variants/mla_decode/launch.py
+@@ -1,3 +1,5 @@
 +# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
  # Copyright (c) 2026 by FlashInfer team.
  #
  # Licensed under the Apache License, Version 2.0 (the "License");
-@@ -41,9 +42,9 @@ from dataclasses import dataclass, replace
- from typing import Any, Literal, Optional
+@@ -34,6 +36,7 @@ from ...common.workspace import (
+     workspace_section_view,
+ )
+ from ...compile_cache import build_and_load_attention_kernel
++from ..._worktile_scope import with_scalar_work_tile_info
+ from .kernel.device.kv_formats import cache_record_size
+ from flashinfer.utils import get_device_sm_count
+ from typing import Any, Optional, cast
+@@ -137,6 +140,7 @@ def ceil_div(value: int, divisor: int) -> int:
+     return (value + divisor - 1) // divisor
+ 
+ 
++@with_scalar_work_tile_info
+ def compile_mla_decode(compile_spec: MLADecodeCompileSpec):
+     import cutlass
+     import cutlass.cute as cute
+diff --git a/variants/mla_decode/sparse_plan.py b/variants/mla_decode/sparse_plan.py
+index e64c251759abe19e21e5fc9de7111bb5eb0bc721..4e831eb6ce2a10962739415bcc914a5f59356abe 100644
+--- a/variants/mla_decode/sparse_plan.py
++++ b/variants/mla_decode/sparse_plan.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -352,17 +354,17 @@ def resolve_sparse_mla_plan(
+     # Imported here: the public MLAAttentionTuning type is defined in __init__.
+     from . import tuning_rescale_threshold
+     import cutlass
+-    from flashinfer.attention.prims_ts.variants.mla_decode.kernel.latency_1cta.config import (
++    from .kernel.latency_1cta.config import (
+         MlaProfile,
+         compute_workspace_size,
+     )
+-    from flashinfer.attention.prims_ts.variants.mla_decode.kernel.latency_1cta.kernel import (
++    from .kernel.latency_1cta.kernel import (
+         ThroughputLatencyMlaDecodeTs,
+     )
+-    from flashinfer.attention.prims_ts.variants.mla_decode.kernel.throughput_2cta.config import (
++    from .kernel.throughput_2cta.config import (
+         compute_workspace_size as workspace_2cta,
+     )
+-    from flashinfer.attention.prims_ts.variants.mla_decode.kernel.throughput_2cta.kernel import (
++    from .kernel.throughput_2cta.kernel import (
+         MlaDecodeTs,
+     )
+ 
+diff --git a/variants/q_token_kv_block_sparse_metadata/__init__.py b/variants/q_token_kv_block_sparse_metadata/__init__.py
+index 028fdb5f7c718204b708de03ad597848bf8b7c50..b3d6c86352f966cd449a9f3f214fecd365a66406 100644
+--- a/variants/q_token_kv_block_sparse_metadata/__init__.py
++++ b/variants/q_token_kv_block_sparse_metadata/__init__.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -42,9 +44,9 @@ from dataclasses import replace
+ from typing import TYPE_CHECKING, Literal, Optional
  
  import torch
 -from flashinfer.api_logging import flashinfer_experimental_api
+-from flashinfer.utils import resolve_enable_pdl
 +from flashinfer.api_logging import flashinfer_api as flashinfer_experimental_api
  
--from ...utils import device_support_pdl
-+from flashinfer.utils import device_support_pdl
- from ._block_sparse.common import _num_sparse_pattern_heads
- from ._scales import GlobalScale, normalize_scale, resolve_scale, scale_types
++from ...common.hardware import resolve_enable_pdl
+ from ...common.scales import GlobalScale, normalize_scale, resolve_scale, scale_types
+ from .metadata import (
+     PlanConfig,
+diff --git a/variants/q_token_kv_block_sparse_metadata/metadata.py b/variants/q_token_kv_block_sparse_metadata/metadata.py
+index 58a34e2ef31565cfff79e7bd890de7690efe2c5c..37199fe71ecd6e288a4126f0c6feba471febadfe 100644
+--- a/variants/q_token_kv_block_sparse_metadata/metadata.py
++++ b/variants/q_token_kv_block_sparse_metadata/metadata.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -19,9 +21,9 @@ import math
+ import torch
+ from dataclasses import dataclass, replace
+ from ..block_sparse.common import num_sparse_pattern_heads
++from ...common.hardware import resolve_enable_pdl
+ from ...common.scales import GlobalScale, resolve_scale
+ from .selection import membership_planes
+-from flashinfer.utils import resolve_enable_pdl
+ from typing import Any, Optional
  
-@@ -64,7 +65,7 @@ _Q_TOKEN_KV_BLOCK_SPARSE_WORKSPACE_ALIGNMENT = 256
- def _get_prims_ts_q_token_kv_block_sparse_metadata_module() -> Any:
-     """Build and cache the CUDA C++ QToken-KvBlock-Sparse-Attention metadata implementation."""
  
--    from ...jit import gen_prims_ts_q_token_kv_block_sparse_metadata_module
-+    from flashinfer.jit import gen_prims_ts_q_token_kv_block_sparse_metadata_module
+@@ -74,6 +76,10 @@ class MetadataPlan:
+         """Launch the prepared CUDA metadata kernel without shape resolution."""
  
-     return gen_prims_ts_q_token_kv_block_sparse_metadata_module().build_and_load()
- 
-@@ -276,9 +277,6 @@ class _PrimsTSQTokenKvBlockSparseMetadataPlan:
-                 self.sparse_block_size,
-                 self.max_seq_len_kv,
-                 self.release_attention_pdl,
--                self.locator_head_multiplier,
--                self.count_current_block_in_topk,
--                self.fixed_query_len,
+         if self.packed_query:
++            if self.route_order is not None:
++                raise ValueError(
++                    "route_order requires a newer flashinfer metadata extension"
++                )
+             self.metadata_run(
+                 block_indices,
+                 block_table,
+@@ -91,9 +97,6 @@ class MetadataPlan:
+                 self.locator_head_multiplier,
+                 self.count_current_block_in_topk,
+                 self.fixed_query_len,
+-                self.route_order,
+-                self.route_order_counter,
+-                self.route_order_tail,
              )
          else:
              self.metadata_run(
-@@ -294,9 +292,6 @@ class _PrimsTSQTokenKvBlockSparseMetadataPlan:
-                 self.sparse_block_size,
-                 self.max_seq_len_kv,
-                 self.release_attention_pdl,
--                self.locator_head_multiplier,
--                self.count_current_block_in_topk,
--                self.fixed_query_len,
-             )
- 
- 
-@@ -1133,13 +1128,9 @@ def _get_prims_ts_q_token_kv_block_sparse_workspace_layout(
-         split_kv,
-         share_pattern_across_kv_heads,
-     )
--    # Eligible FP8 G2..G8/page-4 profiles consume one bit-plane per query.
--    # Other profiles and the standalone metadata API retain page-byte masks.
--    query_major_memberships = (
--        sparse_block_size == 4
--        and spec.config.use_fp8_qkv
--        and replace(spec.config, fixed_seqlen=True).supports_query_major_memberships
--    )
-+    # flashinfer-python 0.7.2 ships the pre-#5351 metadata module without the
-+    # run_*_query_major entry points, so every profile keeps page-byte masks.
-+    query_major_memberships = False
-     if query_major_memberships:
-         page_capacity = (page_capacity + 31) // 32 * 32
-     membership_words = (
-@@ -1510,9 +1501,6 @@ def _build_prims_ts_q_token_kv_block_sparse_metadata(
-             sparse_block_size,
-             max_seq_len_kv,
-             release_attention_pdl,
--            1,
--            count_current_block_in_topk,
+@@ -612,9 +615,6 @@ def build_plan_metadata(
+             1,
+             count_current_block_in_topk,
+             0,
+-            None,
+-            None,
 -            0,
          )
      else:
          metadata_module.run_fixed(
-@@ -1528,9 +1516,6 @@ def _build_prims_ts_q_token_kv_block_sparse_metadata(
-             sparse_block_size,
-             max_seq_len_kv,
-             release_attention_pdl,
--            1,
--            count_current_block_in_topk,
--            0,
-         )
-     return outputs
+@@ -664,7 +664,7 @@ def flatten_fixed_groups(
+ def get_metadata_module() -> Any:
+     """Build and cache the CUDA C++ QToken-KvBlock-Sparse-Attention metadata implementation."""
  
-@@ -1929,7 +1914,9 @@ def _prepare_q_token_kv_block_sparse_attention(
-         ),
-         direct_q1_max_model_len=max_seq_len_kv if group_size == 1 else None,
-         direct_q1_fixed_query_len=fixed_query_len,
--        allow_head_aware_locators=group_size > 1,
-+        # flashinfer-python 0.7.2 ships the pre-#5351 metadata module: no
-+        # locator_head_multiplier argument and head-stride-1 locators only.
-+        allow_head_aware_locators=False,
-         softmax_scale=scale_qk,
-         output_scale=scale_v,
+-    from .....jit import gen_prims_ts_q_token_kv_block_sparse_metadata_module
++    from flashinfer.jit import gen_prims_ts_q_token_kv_block_sparse_metadata_module
+ 
+     return gen_prims_ts_q_token_kv_block_sparse_metadata_module().build_and_load()
+ 
+@@ -907,14 +907,9 @@ def get_workspace_layout(
+     # seq_lens, where the attention work queue reads it (seq_lens + routes).
+     # Split-KV and static grids, and per-head patterns (even with one KV
+     # head), read none; the same config properties gate the planner.
+-    route_order_bytes = (
+-        metadata_rows * 4
+-        if packed_query
+-        and group_size > 1
+-        and spec.config.shares_sparse_pattern
+-        and (spec.config.use_persistent_scheduler or spec.config.use_split_kv)
+-        else 0
+-    )
++    # Pinned flashinfer-python 0.7.3 ships the 16-argument run_packed metadata
++    # ABI without route_order outputs.
++    route_order_bytes = 0
+     attention_workspace_byte_offset = align_up_workspace(
+         seq_lens_byte_offset + seq_lens_bytes + route_order_bytes
      )
-@@ -2300,6 +2287,11 @@ def _validate_inputs(
-     fixed_query_len: int = 0,
- ) -> None:
-     """Validate tensor structure without copying live metadata values to the host."""
-+    if count_current_block_in_topk is not True or fixed_query_len != 0:
-+        raise ValueError(
-+            "The installed metadata extension requires count_current_block_in_topk=True "
-+            "and explicit token_to_request/query_positions tensors"
-+        )
-     sparse_block_size = _validate_sparse_block_size(sparse_block_size)
-     for name, tensor in (
-         ("block_indices", block_indices),
+@@ -1449,23 +1444,10 @@ def validate_wide_metadata_fits(
+     """
+     if group_size <= 8:
+         return
+-    needed = wide_metadata_smem_bytes(group_size, max_seq_len_kv, sparse_block_size)
+-    available = torch.cuda.get_device_properties(
+-        device_index
+-    ).shared_memory_per_block_optin
+-    if needed < 0 or needed > available:
+-        raise ValueError(
+-            f"QToken-KvBlock-Sparse-Attention group_size={group_size} keeps a "
+-            f"metadata map of max_seq_len_kv={max_seq_len_kv} / "
+-            f"kv_block_size={sparse_block_size} blocks in shared memory, which "
+-            + (
+-                "exceeds the map's size limit"
+-                if needed < 0
+-                else f"needs {needed} bytes"
+-            )
+-            + f" (device limit {available}); use group_size <= 8, a larger "
+-            "kv_block_size or a smaller max_seq_len_kv"
+-        )
++    raise ValueError(
++        f"The installed flashinfer 0.7.3 metadata extension supports group_size <= 8, "
++        f"got {group_size}"
++    )
+ 
+ 
+ @functools.cache
+diff --git a/variants/q_token_kv_block_sparse_metadata/selection.py b/variants/q_token_kv_block_sparse_metadata/selection.py
+index b3162e178658e366e7003302d1d132b9a2e254a0..4239433ec858affb7daeecd9680282f5c4bbf3f9 100644
+--- a/variants/q_token_kv_block_sparse_metadata/selection.py
++++ b/variants/q_token_kv_block_sparse_metadata/selection.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ # Licensed under the Apache License, Version 2.0 (the "License");
+ # you may not use this file except in compliance with the License.
+@@ -20,10 +22,9 @@ caller-owned; only the recommendation evaluates alternative groups.
+ from dataclasses import dataclass, replace
+ from typing import Dict, NamedTuple
+ 
+-# Groups beyond G8 use two (G16) or four (G32) page-major membership planes and
+-# the Keeps recipes; the recommendation considers powers of two up to G32.
+-MAX_GROUP_SIZE = 32
+-SUPPORTED_GROUP_SIZES = (*range(1, 9), 16, 32)
++# Pinned flashinfer-python 0.7.3 metadata extension supports Q1-Q8 only.
++MAX_GROUP_SIZE = 8
++SUPPORTED_GROUP_SIZES = tuple(range(1, 9))
+ # Widest sparse block for G16/G32: their Keeps softmax reads each lane's
+ # memberships four blocks per word, so a lane must own at least four blocks.
+ MAX_WIDE_GROUP_BLOCK_SIZE = 16
+diff --git a/variants/vc_attention/kernel/prepare.py b/variants/vc_attention/kernel/prepare.py
+index 4e01f1fe2485da14668ed4d5bbf428ee32c6d272..c4df0d1c98728362e9cf195b22be330a9c4b9cfe 100644
+--- a/variants/vc_attention/kernel/prepare.py
++++ b/variants/vc_attention/kernel/prepare.py
+@@ -1,3 +1,7 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM from FlashInfer (Apache-2.0; see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
++# SPDX-License-Identifier: Apache-2.0
++
+ """VC-Attention operand preparation kernels (CuTe DSL).
+ 
+ ``prepare`` turns bf16 or fp16 ``[B, S, H, D]`` K and V, and Q under
+@@ -43,7 +47,7 @@ import torch
+ from cutlass import Float32, Int32, Int64
+ from cutlass.experimental import primitives as prims
+ 
+-from flashinfer.utils import resolve_enable_pdl
++from ....common.hardware import resolve_enable_pdl
+ 
+ from .. import (
+     E4M3_MAX,
+diff --git a/variants/vc_attention/quantization.py b/variants/vc_attention/quantization.py
+index c48752aec922719577966cf759244b72c5823974..2a07b630219157e4854c2c82baee504df4e11abc 100644
+--- a/variants/vc_attention/quantization.py
++++ b/variants/vc_attention/quantization.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -177,6 +179,7 @@ class VCAttentionPreprocessor:
+         grouped_tokens: tuple[int, int] | None = None,
+         mode: str | None = None,
+         enable_pdl: Optional[bool] = None,
++        qk_dtype: torch.dtype | None = None,
+     ) -> VCAttentionOperands:
+         """Return the operands of one run for ``[B, S, H, D]`` bf16 K/V, and Q
+         under VC-Attention-QK8.
+@@ -275,9 +278,14 @@ class VCAttentionPreprocessor:
+             perm = perm.view(1, 1, -1).expand(k.shape[0], k.shape[2], -1).contiguous()
+         if q is not None:
+             # The paper's Q/K code type of the device: INT8 on B200, E4M3 elsewhere.
++            code_dtype = vc_qk8_dtype(k.device) if qk_dtype is None else qk_dtype
++            if code_dtype not in (torch.float8_e4m3fn, torch.int8):
++                raise ValueError(
++                    f"VC-Attention-QK8 supports float8_e4m3fn or int8 Q/K, got {code_dtype}"
++                )
+             quantize = (
+                 vc_quantize_int8
+-                if vc_qk8_dtype(k.device) is torch.int8
++                if code_dtype is torch.int8
+                 else vc_quantize_fp8
+             )
+             return quantize(q, k, v, perm=perm, demean=smooth, enable_pdl=enable_pdl)

@@ -1,7 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Dict, Optional, Tuple
+import math
+from types import SimpleNamespace
+from typing import Callable, Dict, List, Optional, Tuple, TypeVar
 
 import pytest
 import torch
@@ -9,9 +11,54 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     CUDAGraphRunner, CUDAGraphRunnerConfig)
 from tensorrt_llm.mapping import Mapping
+
+_T = TypeVar("_T")
+
+
+def isolate_autotuner_cache(monkeypatch: pytest.MonkeyPatch) -> AutoTuner:
+    """Install a fresh AutoTuner singleton for the duration of a test.
+
+    Replacing ``AutoTuner._instance`` isolates all mutable state (profiling
+    cache, stats, ``nvmmh_config``, ``_last_capture``, etc.) without enumerating
+    private fields and restores the prior singleton automatically on teardown.
+    """
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    return tuner
+
+
+def assert_autotuned(tuner: AutoTuner) -> None:
+    """Assert that profiling populated the cache with zero failed tactics."""
+    assert len(tuner.profiling_cache) > 0
+    assert not any(tuner.stats.failed_profiling_count.values())
+
+
+def assert_autotuner_cache_hit(tuner: AutoTuner, fn: Callable[[], _T]) -> _T:
+    """Run ``fn`` and assert every AutoTuner cache lookup hits."""
+    cache = tuner.profiling_cache
+    orig_search = cache.search_cache
+    lookups: List[Tuple[str, bool]] = []
+
+    def tracked_search(*args, **kwargs):
+        custom_op = str(
+            args[0] if args else kwargs.get("custom_op", "<unknown>"))
+        result = orig_search(*args, **kwargs)
+        lookups.append((custom_op, bool(result[0])))
+        return result
+
+    cache.search_cache = tracked_search
+    try:
+        out = fn()
+    finally:
+        cache.search_cache = orig_search
+    misses = [op for op, hit in lookups if not hit]
+    assert lookups and not misses, (
+        f"Expected AutoTuner cache hits, lookups={lookups}, misses={misses}")
+    return out
 
 
 def ceil_div(x: int, y: int) -> int:
@@ -101,6 +148,8 @@ def calc_woq_tolerence(x: torch.Tensor, weight_dtype: torch.dtype):
         bits_in_type = 8
     elif weight_dtype == torch.quint4x2:
         bits_in_type = 4
+    else:
+        raise ValueError(f"Unsupported weight dtype: {weight_dtype}")
     quant_range_scale = 1.0 / float(1 << (bits_in_type - 1))
     max_val = torch.max(abs(x)).item()
     atol = (max_val * quant_range_scale) * 1.5  # allow for rounding
@@ -266,23 +315,138 @@ def create_mock_cuda_graph_runner(
     return CUDAGraphRunner(config)
 
 
-def make_hf_hybrid_cache_for_tests(
-    config,
-    *,
-    max_cache_len: int,
-    max_batch_size: Optional[int] = None,
-    device=None,
-    dtype=None,
-):
-    """Build Hugging Face ``past_key_values`` for hybrid / sliding-window models in tests.
+def make_stand_in_multimodal_model(owner_cls: type, decoder_cls: type,
+                                   body: torch.nn.Module) -> torch.nn.Module:
+    """A multimodal wrapper and language model of real classes around a stand-in body."""
+    decoder = object.__new__(decoder_cls)
+    torch.nn.Module.__init__(decoder)
+    decoder.model = body
+    model = object.__new__(owner_cls)
+    torch.nn.Module.__init__(model)
+    model.llm = decoder
+    model.model_config = SimpleNamespace(disable_mm_encoder=False,
+                                         extra_attrs={})
+    return model
 
-    Transformers v5 removed ``HybridCache`` in favor of ``StaticCache`` for fixed-length
-    pre-allocated KV.
+
+def check_breakable_prefill_startup(model: torch.nn.Module) -> None:
+    """Check whether the engine accepts this model for breakable prefill."""
+    from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
+    from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
+
+    engine = object.__new__(ModelEngine)
+    engine.model = model
+    engine.mapping = SimpleNamespace(pp_size=1)
+    engine.llm_args = SimpleNamespace(
+        prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+        disable_mm_encoder=False)
+    engine._validate_breakable_cuda_graph_compatibility()
+
+
+def make_breakable_prefill_runner(model: torch.nn.Module,
+                                  num_tokens: int,
+                                  *,
+                                  enable_attention_dp: bool = False,
+                                  tp_size: int = 1,
+                                  dist=None):
+    """The decoder runner's breakable prefill graph runner for ``model``."""
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import \
+        DecoderRunner
+    from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
+
+    decoder_runner = object.__new__(DecoderRunner)
+    decoder_runner._model = model
+    decoder_runner._dist = dist
+    decoder_runner._moe_load_balancer = None
+    decoder_runner._mapping = SimpleNamespace(tp_size=tp_size)
+    decoder_runner._config = SimpleNamespace(
+        prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+        prefill_cuda_graph_num_tokens=[num_tokens],
+        enable_attention_dp=enable_attention_dp)
+    return decoder_runner._initialize_breakable_cuda_graph_runner()
+
+
+def check_stand_in_body_replay(runner, body: torch.nn.Module, inputs: dict,
+                               steps: List[Callable[[dict], torch.Tensor]],
+                               num_tokens: int) -> None:
+    """Capture ``body(**inputs)`` for one bucket. Each step then changes ``inputs``
+    in place and returns the expected output; the replay must match it exactly
+    without running the body eagerly."""
+
+    def outer():
+        return body(**inputs)
+
+    def engine_forward():
+        if runner.is_capturing:
+            return runner.capture_model_body(outer)
+        return outer()
+
+    try:
+        assert runner.capture(num_tokens, engine_forward)
+        calls_after_capture = body.forward_calls
+        for step in steps:
+            expected = step(inputs)
+            actual = runner.execute(num_tokens, engine_forward)
+            torch.cuda.synchronize()
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert body.forward_calls == calls_after_capture
+    finally:
+        runner.clear()
+
+
+def check_breakable_prefill_replay(model: torch.nn.Module, extra_attrs: dict,
+                                   forward: Callable[[dict], torch.Tensor],
+                                   steps: List[dict], num_tokens: int) -> None:
+    """Capture the language-model body of a multimodal model for one breakable
+    prefill bucket on ``steps[0]``, then replay it on each later step.
+
+    ``forward(inputs)`` runs the outer forward on one step's inputs. Each step
+    must change the eager output, and each replay must run the captured graph
+    and match the eager output exactly.
     """
-    del max_batch_size, device, dtype  # StaticCache doesn't accept these kwargs.
-    from transformers.cache_utils import StaticCache
+    from tensorrt_llm._torch.utils import model_extra_attrs
 
-    return StaticCache(config=config, max_cache_len=max_cache_len)
+    check_breakable_prefill_startup(model)
+    runner = make_breakable_prefill_runner(model, num_tokens)
+    assert runner.stages_inputs
+    replay_calls = []
+    replay = runner.replay
+
+    def counted_replay(replay_num_tokens):
+        replay_calls.append(replay_num_tokens)
+        return replay(replay_num_tokens)
+
+    runner.replay = counted_replay
+
+    def fresh(inputs):
+        # Bodies add residuals into inputs_embeds in place; give each call its own tensors.
+        return {
+            key: value.clone() if isinstance(value, torch.Tensor) else value
+            for key, value in inputs.items()
+        }
+
+    current = fresh(steps[0])
+
+    def engine_forward():
+        if runner.is_capturing:
+            return runner.capture_model_body(lambda: forward(current))
+        return forward(current)
+
+    with model_extra_attrs(extra_attrs):
+        try:
+            assert runner.capture(num_tokens, engine_forward)
+            previous = forward(fresh(steps[0]))
+            for index, inputs in enumerate(steps[1:], start=1):
+                expected = forward(fresh(inputs))
+                assert not torch.equal(expected, previous)
+                previous = expected
+                current = fresh(inputs)
+                actual = runner.execute(num_tokens, engine_forward)
+                torch.cuda.synchronize()
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                assert replay_calls == [num_tokens] * index
+        finally:
+            runner.clear()
 
 
 def dspark_markov_chain_logits_reference(base_logits: torch.Tensor,
@@ -349,6 +513,56 @@ def gumbel_max_reference(logits: torch.Tensor, temperatures: torch.Tensor,
                        logits.float().argmax(-1)).to(torch.int32)
 
 
+@triton.jit
+def _fast_gumbel_score(logits_ptr, out_ptr, row, vocab, cols, u, inv_t):
+    ok = cols < vocab
+    x = tl.load(logits_ptr + row * vocab + cols, mask=ok,
+                other=0.0).to(tl.float32)
+    u = tl.minimum(tl.maximum(u, 1e-12), 0.99999994)
+    tl.store(out_ptr + row * vocab + cols,
+             x * inv_t - tl.log(-tl.log(u)),
+             mask=ok)
+
+
+@triton.jit
+def _fast_gumbel_scores_kernel(logits_ptr, temp_ptr, seed_ptr, out_ptr, vocab,
+                               BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    n = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    u0, u1, u2, u3 = tl.rand4x(tl.load(seed_ptr), row * (vocab // 4) + n)
+    inv_t = 1.0 / tl.load(temp_ptr + row).to(tl.float32)
+    # Entry 4 * n + j takes Philox word (0, 2, 1, 3)[j].
+    _fast_gumbel_score(logits_ptr, out_ptr, row, vocab, 4 * n, u0, inv_t)
+    _fast_gumbel_score(logits_ptr, out_ptr, row, vocab, 4 * n + 1, u2, inv_t)
+    _fast_gumbel_score(logits_ptr, out_ptr, row, vocab, 4 * n + 2, u1, inv_t)
+    _fast_gumbel_score(logits_ptr, out_ptr, row, vocab, 4 * n + 3, u3, inv_t)
+
+
+def fast_gumbel_max_reference(logits: torch.Tensor, temperatures: torch.Tensor,
+                              seed: torch.Tensor,
+                              greedy_threshold: float) -> torch.Tensor:
+    """As ``gumbel_max_reference`` with the noise of ``TPKeyExchange``'s
+    ``fast_gumbel`` kernel: entry ``4 * n + j`` of ``row`` takes word
+    ``(0, 2, 1, 3)[j]`` of ``philox(seed, row * vocab / 4 + n)``, scaled logits
+    ``x * (1 / T)``."""
+    rows, vocab = logits.shape
+    assert vocab % 4 == 0
+    scores = torch.empty((rows, vocab),
+                         dtype=torch.float32,
+                         device=logits.device)
+    block = 256
+    grid = (rows, triton.cdiv(vocab // 4, block))
+    _fast_gumbel_scores_kernel[grid](logits.contiguous(),
+                                     temperatures,
+                                     seed,
+                                     scores,
+                                     vocab,
+                                     BLOCK=block)
+    sampled = temperatures >= greedy_threshold
+    return torch.where(sampled, scores.argmax(-1),
+                       logits.float().argmax(-1)).to(torch.int32)
+
+
 def triton_num_compiled(kernel) -> int:
     """Specializations of a ``triton.jit`` kernel compiled in this process.
 
@@ -359,3 +573,80 @@ def triton_num_compiled(kernel) -> int:
     if caches is None:
         pytest.skip("this Triton has no JITFunction.device_caches")
     return sum(len(cache[0]) for cache in caches.values())
+
+
+@triton.jit
+def _late_copy_kernel(src_ptr, dst_ptr, n, delay_ns, BLOCK: tl.constexpr):
+    # Releases its PDL dependents at entry, then copies after ~delay_ns.
+    tl.extra.cuda.gdc_launch_dependents()
+    t0 = tl.inline_asm_elementwise("mov.u64 $0, %globaltimer;",
+                                   "=l", [],
+                                   dtype=tl.int64,
+                                   is_pure=False,
+                                   pack=1)
+    t = t0
+    while t - t0 < delay_ns:
+        t = tl.inline_asm_elementwise("mov.u64 $0, %globaltimer;",
+                                      "=l", [],
+                                      dtype=tl.int64,
+                                      is_pure=False,
+                                      pack=1)
+    offs = tl.arange(0, BLOCK)
+    mask = offs < n
+    tl.store(dst_ptr + offs, tl.load(src_ptr + offs, mask=mask), mask=mask)
+
+
+def late_copy(src: torch.Tensor, dst: torch.Tensor, delay_ns: int) -> None:
+    """``dst.copy_(src)`` by a one-program kernel that releases a PDL-launched
+    successor at entry and stores ``dst`` only ~``delay_ns`` later: a
+    successor that reads ``dst`` before its griddepcontrol.wait sees the old
+    values."""
+    assert src.is_contiguous() and dst.is_contiguous()
+    assert src.dtype == dst.dtype and src.numel() == dst.numel()
+    _late_copy_kernel[(1, )](src,
+                             dst,
+                             src.numel(),
+                             delay_ns,
+                             BLOCK=triton.next_power_of_2(src.numel()))
+
+
+def chi_square(counts: torch.Tensor,
+               probs: torch.Tensor,
+               z: float = 5.0) -> Tuple[float, float]:
+    """Pearson statistic of ``counts`` against ``probs`` and its critical value
+    at ``z`` standard deviations (Wilson-Hilferty; z = 5 rejects a correct
+    sampler with probability 3e-7).
+
+    Tokens of at least 5 expected draws keep their own bin. The others are
+    grouped in index order into consecutive bins of at least 5 expected draws
+    each (a short tail joins the last group), so a nearly uniform
+    distribution over many tokens is still tested on many bins.
+    """
+    expected = probs.double() * counts.sum()
+    big = expected >= 5
+    obs, exp = list(counts[big].double().tolist()), list(expected[big].tolist())
+    group_obs = group_exp = 0.0
+    small_obs, small_exp = [], []
+    for o, e in zip(counts[~big].double().tolist(), expected[~big].tolist()):
+        group_obs += o
+        group_exp += e
+        if group_exp >= 5:
+            small_obs.append(group_obs)
+            small_exp.append(group_exp)
+            group_obs = group_exp = 0.0
+    if small_exp:
+        small_obs[-1] += group_obs
+        small_exp[-1] += group_exp
+    elif exp:
+        obs[-1] += group_obs
+        exp[-1] += group_exp
+    else:
+        small_obs, small_exp = [group_obs], [group_exp]
+    obs = torch.tensor(obs + small_obs, dtype=torch.float64)
+    exp = torch.tensor(exp + small_exp, dtype=torch.float64)
+    stat = float(((obs - exp)**2 / exp).sum())
+    dof = obs.numel() - 1
+    if dof == 0:  # a single bin holds every draw: nothing to test
+        return stat, 1.0
+    crit = dof * (1 - 2 / (9 * dof) + z * math.sqrt(2 / (9 * dof)))**3
+    return stat, crit
