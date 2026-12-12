@@ -122,17 +122,14 @@ def test_gate_up_input_scale_mismatch_is_refused() -> None:
 
 
 @pytest.mark.cpu_only
-def test_cutedsl_fc1_pairs_up_and_gate_rows_in_64_row_groups() -> None:
-    """Destination rows `[128k, 128k + 64)` hold up rows `[64k, 64k + 64)` and the next 64
-    hold the matching gate rows, which sit `I` rows later in the `[up ; gate]` stack."""
+@pytest.mark.parametrize(("rubin", "group"), [(False, 64), (True, 16)])
+def test_cutedsl_fc1_interleaves_the_runner_layout(rubin: bool, group: int) -> None:
     inter = 640
-    perm = W._fc1_perm(2 * inter, "cpu", SimpleNamespace(trunk_moe_backend="CUTEDSL"))
-    assert sorted(perm.tolist()) == list(range(2 * inter))
-    for k in range(inter // 64):
-        assert perm[128 * k : 128 * k + 64].tolist() == list(range(64 * k, 64 * k + 64))
-        assert perm[128 * k + 64 : 128 * k + 128].tolist() == list(
-            range(inter + 64 * k, inter + 64 * k + 64)
-        )
+    layout = SimpleNamespace(trunk_moe_backend="CUTEDSL", cutedsl_rubin_layout=rubin)
+    perm = W._fc1_perm(2 * inter, "cpu", layout)
+    up, gate = torch.arange(inter).view(-1, group), torch.arange(inter, 2 * inter).view(-1, group)
+    expected = torch.stack((gate, up) if rubin else (up, gate), dim=1).flatten()
+    assert torch.equal(perm, expected)
 
 
 @pytest.mark.cpu_only
@@ -204,6 +201,10 @@ REFERENCE_TOLERANCE = 5e-3
 #: place moves an element at an e2m1 rounding boundary by a whole code: the token holding
 #: it differs by ~5e-3 while the mean stays near 5e-6. A wrong layout is still ~1.
 BACKEND_TOLERANCE = 2 * REFERENCE_TOLERANCE
+#: On SM107, Rubin FC2 reduces experts in bf16 (~4.9e-3 mean floor), so a rare 1-ULP E4M3
+#: block-scale tie flip in FC1 requantization can push an isolated token to ~1.5e-2 while
+#: 99.5%+ of tokens stay inside `BACKEND_TOLERANCE`.
+RUBIN_BACKEND_MAX_TOLERANCE = 2.5e-2
 
 
 # ---- CuteDSL: the checkpoint -------------------------------------------------
@@ -279,7 +280,10 @@ def _layer(backend: str, spread: bool) -> SimpleNamespace:
     one transform call per expert and tensor, stacked, then viewed as `_layer_views`
     views them."""
     ck = _checkpoint(spread)
-    core = SimpleNamespace(trunk_moe_backend=backend)
+    core = SimpleNamespace(
+        trunk_moe_backend=backend,
+        cutedsl_rubin_layout=torch.cuda.get_device_capability() == archs.SM_107,
+    )
 
     def stack(fn, *tensors):
         return torch.stack([fn(tuple(t[e] for t in tensors), core) for e in range(E)])
@@ -319,6 +323,26 @@ def _cutedsl_routed(layer, x, ids, weights) -> torch.Tensor:
     sc = layer.scalars
     tokens = x.shape[0]
     xq, xsf = fp4_quantize(x, sc["global_scale"], M._SF_VEC, False, SF_LINEAR)
+    if torch.cuda.get_device_capability() == archs.SM_107:
+        logits = weights.new_full((tokens, E), -torch.inf).scatter_(1, ids.long(), weights.log())
+        core = SimpleNamespace(
+            cutedsl_rubin_layout=True,
+            num_experts=E,
+            topk=K,
+            _moe_memset_stream=None,
+            _cute_dsl_moe_runners=M.prepare_cute_dsl_moe_runners(E, K, rubin=True),
+        )
+        layer = SimpleNamespace(
+            fc1_w=layer.fc1_w,
+            fc1_s=layer.fc1_s,
+            alpha1=sc["alpha1"],
+            fc2_w=layer.fc2_w,
+            fc2_s=layer.fc2_s,
+            alpha2=sc["alpha2"],
+            global_sf=sc["global_sf"],
+        )
+        out = torch.empty_like(x)
+        return M._cute_dsl_routed(core, layer, logits, xq, xsf, out)
     tile_expert, tile_limit, expanded_to_permuted, permuted_to_expanded, _, live_tiles = M.moe_sort(
         token_selected_experts=ids,
         token_final_scales=weights,
@@ -514,7 +538,12 @@ def test_cutedsl_matches_trtllm_gen_under_a_uniform_input_scale() -> None:
     assert torch.unique(ids[weights != 0]).numel() == E, "the routing misses an expert"
     err = _token_error(_routed("CUTEDSL", case, False), _routed("TRTLLM", case, False))
     print(f"[err] CUTEDSL vs TRTLLM {case}: mean {err.mean():.4e} max {err.max():.4e}")
-    assert err.max() <= BACKEND_TOLERANCE, (err.mean().item(), err.max().item())
+    if torch.cuda.get_device_capability() == archs.SM_107:
+        p995 = err.quantile(0.995)
+        assert p995 <= BACKEND_TOLERANCE, (err.mean().item(), p995.item(), err.max().item())
+        assert err.max() <= RUBIN_BACKEND_MAX_TOLERANCE, (err.mean().item(), err.max().item())
+    else:
+        assert err.max() <= BACKEND_TOLERANCE, (err.mean().item(), err.max().item())
 
 
 # ---- the NVFP4 draft experts --------------------------------------------------------------

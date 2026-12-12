@@ -86,7 +86,7 @@ _TWO_SLOT_MAX_BUSY_SHARE = 0.765
 def ld_red_max_supported(device: torch.device) -> bool:
     """Whether the partial kernel's softmax_v2 runs on device: it takes row maxima with tcgen05.ld.red.max (LDTM.STAT),
     behind the shared tcgen05 gate."""
-    from ..prims_ts.kernels.tcgen05_compat import ldtm_stat_supported
+    from ..prims_ts.device.tcgen05 import ldtm_stat_supported
 
     return ldtm_stat_supported(torch.cuda.get_device_capability(device))
 

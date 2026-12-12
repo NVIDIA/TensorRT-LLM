@@ -520,11 +520,15 @@ def test_the_completion_route_gives_postprocessing_the_prompt_ids(serve_env):
 def test_the_completion_route_asks_an_external_engine_for_no_prompt_logprobs(
     serve_env, monkeypatch
 ):
-    # The generator that takes request data is the external-engine facade, whose client rejects
-    # a request for prompt logprobs the engine's capabilities do not declare. The echoed prompt
-    # then reports no logprobs, and the generated tokens' offsets start after its text.
+    # External trtllm.engine.v1 engines (backed by GenerationExecutorGrpcProxy) reject a request
+    # for prompt logprobs the engine's capabilities do not declare. The echoed prompt then reports
+    # no logprobs, and the generated tokens' offsets start after its text.
+    from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
+
     server = serve_env.build_openai_server(AggConfig())
-    monkeypatch.setattr(type(server.generator), "takes_request_data", True, raising=False)
+    fake_proxy = object.__new__(GenerationExecutorGrpcProxy)
+    monkeypatch.setattr(fake_proxy, "shutdown", lambda: None, raising=False)
+    monkeypatch.setattr(server.generator, "_executor", fake_proxy, raising=False)
     server.generator.script(
         ScriptedOutput(
             steps=(

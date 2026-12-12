@@ -449,6 +449,7 @@ def _stub_model(configs, member: str, rank: int, mtp: bool):
         ),
         vision_config=vision,
         trunk_moe_backend="TRTLLM",
+        cutedsl_rubin_layout=False,
         moe_prefill_copy=False,
         ple_host_offload=False,
     )

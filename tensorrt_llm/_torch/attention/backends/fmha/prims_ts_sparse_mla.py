@@ -141,7 +141,7 @@ def _plan_kernel_variants(
     seen = set()
     for rows in sorted(sizes, key=lambda r: (sizes[r], r), reverse=True):
         wrapper.plan(device, rows, heads, compile=False, **plan_kwargs)
-        spec = wrapper._state["compile_spec"]
+        spec = wrapper.state["compile_spec"]
         if spec in seen:
             continue
         seen.add(spec)

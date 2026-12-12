@@ -68,7 +68,7 @@ def test_cluster_limit_is_cached_per_device(monkeypatch: pytest.MonkeyPatch) -> 
 @skip_pre_blackwell
 def test_cluster_limit_query_without_prior_cuda_context() -> None:
     """Cluster-limit discovery via ``HardwareInfo._get_device_function`` and PrimTS
-    ``_cluster_limits`` must succeed without a prior thread-local CUDA context and restore
+    ``cluster_limits`` must succeed without a prior thread-local CUDA context and restore
     the caller's null context."""
     pytest.importorskip("cutlass")
     script = """
@@ -76,7 +76,7 @@ import threading
 import traceback
 import torch
 from cuda.bindings import driver
-from tensorrt_llm._torch.attention.backends.prims_ts import _hardware
+from tensorrt_llm._torch.attention.backends.prims_ts.common import hardware as prims_ts_hardware
 from tensorrt_llm._torch.kernels.blackwell.top_k import single_pass_multi_cta_radix_topk_cluster
 
 limit = single_pass_multi_cta_radix_topk_cluster._query_max_cluster_size()
@@ -93,9 +93,9 @@ def worker():
     try:
         err, ctx_before = driver.cuCtxGetCurrent()
         assert err == driver.CUresult.CUDA_SUCCESS and (ctx_before is None or int(ctx_before) == 0)
-        single_cta, max_cluster = _hardware._cluster_limits(0)
+        single_cta, max_cluster = prims_ts_hardware.cluster_limits(0)
         assert single_cta > 0 and max_cluster > 0, (single_cta, max_cluster)
-        clusters_2 = _hardware._query_max_active_clusters(0, 2)
+        clusters_2 = prims_ts_hardware.query_max_active_clusters(0, 2)
         assert clusters_2 > 0, clusters_2
         err_after, ctx_after = driver.cuCtxGetCurrent()
         assert err_after == driver.CUresult.CUDA_SUCCESS and (ctx_after is None or int(ctx_after) == 0)

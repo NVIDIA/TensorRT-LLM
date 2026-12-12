@@ -492,9 +492,9 @@ def isolated_prims_ts_disk_cache(monkeypatch, tmp_path):
     monkeypatch.setattr(
         jit_env, "FLASHINFER_JIT_DIR", tmp_path / ".cache" / "flashinfer" / relative
     )
-    mla_decode._get_compiled_mla_decode.cache_clear()
+    mla_decode.get_compiled_mla_decode.cache_clear()
     yield
-    mla_decode._get_compiled_mla_decode.cache_clear()
+    mla_decode.get_compiled_mla_decode.cache_clear()
 
 
 @pytest.mark.usefixtures("isolated_prims_ts_disk_cache")
@@ -536,21 +536,21 @@ def test_reloaded_kernel_accepts_the_same_launch(monkeypatch):
     def run_fresh_plan(primary):
         wrapper = mla_decode.BatchSparseMLADecodePagedTSWrapper()
         kwargs = dict(max_topk=topk, max_extra_topk=extra_topk)
-        cache_info = mla_decode._get_compiled_mla_decode.cache_info()
+        cache_info = mla_decode.get_compiled_mla_decode.cache_info()
         wrapper.plan(device, rows, heads, compile=False, **kwargs)
-        spec = wrapper._state["compile_spec"]
-        assert wrapper._state["compiled"] is None
-        assert mla_decode._get_compiled_mla_decode.cache_info() == cache_info
+        spec = wrapper.state["compile_spec"]
+        assert wrapper.state["compiled"] is None
+        assert mla_decode.get_compiled_mla_decode.cache_info() == cache_info
         with pytest.raises(RuntimeError, match="plan\\(compile=True\\)"):
             wrapper.run(None, None, None, None)
         wrapper.plan(device, rows, heads, **kwargs)
-        compiled = wrapper._state["compiled"]
-        assert compiled is not None and wrapper._state["compile_spec"] == spec
+        compiled = wrapper.state["compiled"]
+        assert compiled is not None and wrapper.state["compile_spec"] == spec
         # A planning-only replan must not retain an old executable kernel.
         wrapper.plan(device, rows, heads, compile=False, **kwargs)
-        assert wrapper._state["compiled"] is None
+        assert wrapper.state["compiled"] is None
         wrapper.plan(device, rows, heads, **kwargs)
-        assert wrapper._state["compiled"] is compiled
+        assert wrapper.state["compiled"] is compiled
         out = torch.empty(rows, 1, heads, LATENT, dtype=torch.bfloat16, device=device)
         launch(wrapper, primary, out, validate=True)
         torch.cuda.synchronize()
@@ -569,7 +569,7 @@ def test_reloaded_kernel_accepts_the_same_launch(monkeypatch):
     launch(wrapper, replacement_pool, rebound, validate=False)
 
     monkeypatch.setenv("FLASHINFER_DISABLE_JIT", "1")
-    mla_decode._get_compiled_mla_decode.cache_clear()
+    mla_decode.get_compiled_mla_decode.cache_clear()
     _, second = run_fresh_plan(pool)
     torch.testing.assert_close(second, previous, rtol=0, atol=0)
     _, reference = run_fresh_plan(replacement_pool)
@@ -900,7 +900,7 @@ def test_forward_sparse_mla_unified_prims_ts(monkeypatch, batch_name, kv_cache_d
         gen = unified.forward_generation_deepseek_v4_mla
 
         def forward_after_warmup(mla, *, attn_metadata, **kwargs):
-            compiled = mla_decode._get_compiled_mla_decode
+            compiled = mla_decode.get_compiled_mla_decode
             compiled.cache_clear()
             warmup_prims_ts_sparse_mla(mla, attn_metadata)
             warmed = compiled.cache_info()
@@ -1175,7 +1175,7 @@ def test_warmup_combines_profiles_and_loads_largest_workspace_first(monkeypatch)
         no_jit.setenv("FLASHINFER_DISABLE_JIT", "1")
         next_plan = lib._get_plan(metadata=eager, rows=14, extra=512, **profile)
     assert next_plan is not representative and planned[6:] == [(14, 512)]
-    assert next_plan.wrapper._state["compiled"] is representative.wrapper._state["compiled"]
+    assert next_plan.wrapper.state["compiled"] is representative.wrapper.state["compiled"]
     assert compiler.cache_info().misses == misses
     assert len(fanned) == 1
     assert len(workspace_calls) == 40  # One public size query per distinct shape.
@@ -1286,14 +1286,14 @@ def _fake_sparse_plan(monkeypatch, planned, *, signature_div=8):
             return object()
 
         def is_kernel_cached(self):
-            return self._state["compile_spec"] in self.cached_specs
+            return self.state["compile_spec"] in self.cached_specs
 
         def __init__(self, workspace_buffer=None):
-            self._state = None
+            self.state = None
 
         def plan(self, device, rows, heads, *, compile=True, **kwargs):
             spec = (rows // signature_div, kwargs["max_extra_topk"])
-            self._state = {
+            self.state = {
                 "compile_spec": spec,
                 "compiled": self.compile_kernel(spec) if compile else None,
             }
@@ -1516,7 +1516,7 @@ def test_workers_publish_cold_variants_for_jit_disabled_parent(monkeypatch) -> N
     pp.precompile_payloads(payloads)
     assert not stale.object_path.exists()
     monkeypatch.setenv("FLASHINFER_DISABLE_JIT", "1")
-    mla_decode._get_compiled_mla_decode.cache_clear()
+    mla_decode.get_compiled_mla_decode.cache_clear()
     monkeypatch.setattr(
         "tensorrt_llm._torch.attention.backends._cute_dsl_compat.get_tmpdir",
         lambda: pytest.fail("JIT-disabled cache lookups must not request a lock"),
@@ -1527,7 +1527,7 @@ def test_workers_publish_cold_variants_for_jit_disabled_parent(monkeypatch) -> N
     for payload in payloads:
         wrapper = mla_decode.BatchSparseMLADecodePagedTSWrapper()
         wrapper.plan(device, payload["rows"], 64, **kwargs)
-        assert wrapper.is_kernel_cached() and callable(wrapper._state["compiled"])
+        assert wrapper.is_kernel_cached() and callable(wrapper.state["compiled"])
 
 
 def test_precompile_worker_imports_vendor_without_runtime() -> None:
@@ -1560,7 +1560,7 @@ print(mla_decode.__file__)
     )
     assert (
         Path(result.stdout.splitlines()[-1]).resolve()
-        == worker.parents[1] / "prims_ts" / "mla_decode.py"
+        == worker.parents[1] / "prims_ts" / "variants" / "mla_decode" / "__init__.py"
     )
 
 
