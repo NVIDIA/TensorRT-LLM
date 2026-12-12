@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the attention projections: `csa2_mxfp8_linear` (over the checkpoint's MXFP8 weights), the q_norm that
-feeds them (`csa2_rms_norm_mxfp8`, and the family's `csa2_q_norm`: one engine function, `rms_norm_mxfp8`, with and
-without its quantization), and `csa2_bf16_lowm_proj` (bf16 projections of the indexer's head weights and the
+feeds them quantized (`csa2_rms_norm_mxfp8`; the bf16-out `csa2_q_norm` is tested in `test_modeling_v2_csa2_q_norm.py`),
+and `csa2_bf16_lowm_proj` (bf16 projections of the indexer's head weights and the
 compressor).
 
 Small decode-graph steps (<= 16 rows under `flashinfer_mxfp8_decode_graph_capture`, cells with `graph`) are exact
@@ -35,9 +35,6 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp
     csa2_mxfp8_linear,
     mxfp8_row_scales,
     mxfp8_swizzled_scales,
-)
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_q_norm import (  # noqa: E501
-    csa2_q_norm,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rms_norm_mxfp8 import (  # noqa: E501
     csa2_rms_norm_mxfp8,
@@ -165,7 +162,7 @@ def test_rows_of_different_scale(form, m):
         assert max(per_row) < 1e-2, (form, m, [f"{e:.2e}" for e in per_row])
 
 
-# ---- csa2_rms_norm_mxfp8 / csa2_q_norm ----
+# ---- csa2_rms_norm_mxfp8 ----
 
 
 def _latent(m, k, gen):
@@ -177,9 +174,8 @@ def _latent(m, k, gen):
     return fused.bfloat16()[:, :k]
 
 
-_NORM_CELLS = [(csa2_rms_norm_mxfp8, c) for c in csa2_rms_norm_mxfp8.CELLS] + [
-    (csa2_q_norm, c) for c in csa2_q_norm.CELLS
-]
+# `csa2_q_norm` (bf16 out) has its own reference test, `test_modeling_v2_csa2_q_norm.py`.
+_NORM_CELLS = [(csa2_rms_norm_mxfp8, c) for c in csa2_rms_norm_mxfp8.CELLS]
 
 
 @SM103
@@ -187,20 +183,9 @@ _NORM_CELLS = [(csa2_rms_norm_mxfp8, c) for c in csa2_rms_norm_mxfp8.CELLS] + [
     "entry, cell", _NORM_CELLS, ids=[f"{type(e).__name__}-{c.why[:40]}" for e, c in _NORM_CELLS]
 )
 def test_q_norm_cells(entry, cell, certifying):  # noqa: F811
-    """The q_a latent's RMSNorm, quantized to MXFP8 (`csa2_rms_norm_mxfp8`) or bf16 out (`csa2_q_norm`)."""
+    """The q_a latent's RMSNorm, quantized to MXFP8 (`csa2_rms_norm_mxfp8`)."""
     certifying(entry)
     s, gen = cell.spec, gen_for(cell)
-    if entry is csa2_q_norm:
-        x = (torch.randn(s["n"], s["k"], generator=gen, device=DEV) * 3).bfloat16()
-        w = (1 + 0.1 * torch.randn(s["k"], generator=gen, device=DEV)).bfloat16()
-        with validating(csa2_q_norm):
-            got = csa2_q_norm(x, w, 1e-6)
-        ref = csa2_q_norm.reference(x, w, 1e-6)
-        assert_within_ulp(got.float(), ref.float(), element_ulp=2.0, rms_ulp=0.5, ulp=2**-8)
-        from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import rms_norm_mxfp8
-
-        assert torch.equal(got, rms_norm_mxfp8(x, w, 1e-6, quantize=False)[0])
-        return
     x = _latent(s["m"], s["k"], gen)
     g = (1 + 0.1 * torch.randn(s["k"], generator=gen, device=DEV)).bfloat16()
     data, scales = csa2_rms_norm_mxfp8(x, g, 1e-6)

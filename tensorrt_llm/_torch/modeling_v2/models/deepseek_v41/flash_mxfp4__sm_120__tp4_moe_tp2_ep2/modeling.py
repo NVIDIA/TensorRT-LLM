@@ -56,6 +56,7 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.host_staging import copy_host_to_device
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import mxfp8_quantize
@@ -223,7 +224,7 @@ class _Engram(nn.Module):
         w, s = weights[prefix + "wkv.weight"].to(device), weights[prefix + "wkv.scale"].to(device)
         if w.dtype != torch.float8_e4m3fn:
             # MV2-EXCEPTION(routing): the engram wkv's storage dtype is known only after the weights are read, so it is
-            # declined at load; auto still falls back to V1
+            # checked at load (the load fails with this reason; no fallback to V1 at this point)
             raise NoTarget(
                 f"the deepseek_v41 sm120 target does not implement: {prefix}wkv.weight in {w.dtype} (the engram wkv "
                 "is E4M3 in the checkpoint)"
@@ -717,11 +718,13 @@ class ModelingV2Core(DecoderModel):
         self.ll_gather = ll_allgather_workspace(self.mapping)
         if self.ll_gather is None:
             # MV2-EXCEPTION(routing): whether the TP group has peer memory (CUDA IPC between the GPUs of the node) is
-            # known only when the group sets its buffers up collectively, here at load (routing runs without the GPUs
-            # and does not probe them), so it is declined at load; auto still falls back to V1
-            raise NoTarget(
-                "the deepseek_v41 sm120 target does not implement: a tensor-parallel group without peer memory (the "
-                "Engram gathers run on CUDA IPC peer memory)"
+            # known only when the group sets its buffers up collectively, here at load; routing runs without the GPUs
+            # and cannot decline it. Without the workspace every step takes the Engram path of wide steps (lookup and
+            # projection at the layer, the engine all-reduce), which is correct but slower at decode sizes; Modeling V1
+            # does not run DeepSeek-V4.1 on sm120, so there is no faster fallback to decline to.
+            logger.warning(
+                "modeling_v2 deepseek_v41 sm120: no peer memory in the tensor-parallel group (CUDA IPC unavailable); "
+                "the Engram layers run without the peer-memory all-gather, slower at decode sizes"
             )
         for layer in self.layers:
             layer.post_load()
@@ -1317,6 +1320,7 @@ def _context_spans(step: "_Step", attn_metadata) -> list:
     return (torch.stack([step.positions[b - 1] for _, b in step.bounds]).long() + 1).tolist()
 
 
+@PrefillCudaGraph.supported(when=lambda _: False, warning_if_not_support=True)
 class PrefillTarget:
     """The general case: context rows (chunks), a mixed batch, or any step too wide for the paged indexer."""
 
@@ -1330,6 +1334,7 @@ class PrefillTarget:
         return core._run_layers(step, ctx, attn_metadata, input_ids, **kwargs)
 
 
+@PrefillCudaGraph.supported(when=lambda _: False, warning_if_not_support=True)
 class DecodeTarget:
     """Generation-only steps: lengths stay on the device (CUDA-graph safe), paged indexer kernel."""
 
@@ -1343,6 +1348,11 @@ class DecodeTarget:
 class ModelingV2DeepseekV41FlashMxfp4Sm120Tp4MoeTp2Ep2(
     DecoderModelForCausalLM[ModelingV2Core, PretrainedConfig]
 ):
+    step_targets = (PrefillTarget, DecodeTarget)
+    # The routed experts run the CUTLASS W4A8 MXFP4 x MXFP8 grouped GEMM (`ops/moe/cutlass_w4a8_mxfp4_moe`), the
+    # implementation `moe_config.tactic` names with this id.
+    moe_impls_honored = frozenset({"trtllm.cutlass.grouped_gemm.w4a8_mxfp4_mxfp8"})
+
     @property
     def runtime_hooks(self) -> RuntimeHooks:
         """The built-in model's step-loop hooks (`step_hooks`), without speculative decoding."""
