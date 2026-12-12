@@ -140,9 +140,13 @@ l0_gb300:
   tests:
   # Synthetic weights cover Engram head/row shards.
   - unittest/_torch/multi_gpu/test_engram_sharding.py::test_engram_shard_roundtrip -k "world:4"
-  # Two-rank cases include uneven/empty attention-DP batches and bounded CSA2 replay.
+  # Two-rank cases include uneven/empty attention-DP batches and bounded CSA2 replay;
+  # SM103 EP=2 NVLink-5 P2P and 4-rank ADP v256 (MXFP8/MXFP4, rpt=2, idle ranks, graph replay).
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_engram[world2-row-sharded]
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_decoder_bounded_replay[world2]
+  - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_ep2_engram_p2p_and_adp_v256
+  - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_engram[world4-head-sharded]
+  - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_engram[world4-head-sharded-mxfp4]
   # SM103 mHC / quantizer multi-GPU CUDAGuard regression (device-1 tensors while device 0 is active).
   - unittest/_torch/modules/test_mhc.py::test_sm103_ops_non_current_cuda_device
   # DSpark Markov chain and forked draft prep over IPC and MNNVL.

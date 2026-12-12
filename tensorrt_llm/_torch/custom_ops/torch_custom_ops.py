@@ -54,7 +54,7 @@ if IS_FLASHINFER_AVAILABLE:
     from flashinfer import mxfp8_quantize as _flashinfer_mxfp8_quantize
     from flashinfer.fp4_quantization import nvfp4_quantize as _flashinfer_nvfp4_quantize
 
-from ..modules.multi_stream_utils import do_multi_stream
+from ..modules.multi_stream_utils import _record_stream, do_multi_stream
 from ..modules.swiglu import silu_and_mul_2in_kernel, silu_and_mul_kernel
 from ..utils import (ActivationType, deep_gemm_jit_warmup_buckets,
                      fp4_scale_infer_shape,
@@ -3548,7 +3548,7 @@ def record_stream(tensor: torch.Tensor, stream_id: int) -> None:
         return
     stream = get_stream(stream_id)
     assert stream is not None
-    tensor.record_stream(stream)
+    _record_stream(tensor, stream)
 
 
 class Fp4GemmAllreduceRunner(TunableRunner):

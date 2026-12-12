@@ -190,7 +190,8 @@ add_th_common_family(
   inplaceSliceCopyOp.cpp
   globaltimerStampOp.cpp
   mhcOp.cpp
-  compressorOp.cpp)
+  compressorOp.cpp
+  engramOp.cpp)
 
 add_library(
   th_common SHARED
