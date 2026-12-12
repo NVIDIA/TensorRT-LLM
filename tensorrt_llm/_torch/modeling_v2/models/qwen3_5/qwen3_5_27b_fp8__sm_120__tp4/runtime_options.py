@@ -16,7 +16,7 @@ from typing import Callable, Optional
 import torch
 
 from .head.reduced_draft_head import ReducedVocabDraftHead, load_draft_vocab
-from .ops.comm.host_mailbox_allreduce import HostMailboxAllReduce
+from .ops.comm.host_mailbox_allreduce import HostMailbox
 from .ops.gemm.sm120_inproj_ba import BaWorkspace
 from .options import Sm120Tp4Options
 
@@ -29,7 +29,7 @@ class Sm120Tp4Runtime:
     """The built option objects; a field is None when its option is off."""
 
     ba_workspace: Optional[BaWorkspace] = None
-    host_allreduce: Optional[HostMailboxAllReduce] = None
+    host_allreduce: Optional[HostMailbox] = None
     draft_head: Optional[ReducedVocabDraftHead] = None
 
     def close(self) -> None:
@@ -50,25 +50,28 @@ def build_runtime(
     broadcast: Callable[[object], object],
     barrier: Callable[[], None],
     all_gather: Optional[Callable[[torch.Tensor], torch.Tensor]],
+    allreduce_fallback: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
     enable_attention_dp: bool = False,
 ) -> Sm120Tp4Runtime:
     """Build what `options` asks for.
 
     ``lm_head_weight`` is this rank's vocab shard ``[vocab/tp, hidden]``; ``broadcast`` and
     ``barrier`` are TP-group collectives over python objects, ``all_gather`` the TP tensor
-    all-gather (concatenation on dim 0) the reduced draft head uses at load and in forward.
+    all-gather (concatenation on dim 0) the reduced draft head uses at load and in forward;
+    ``allreduce_fallback`` is the TP sum the host all-reduce runs above its row limit.
     """
     runtime = Sm120Tp4Runtime()
     if options.ba_kernel:
         runtime.ba_workspace = BaWorkspace(BA_OUT_FEATURES, device)
     if options.host_allreduce:
-        runtime.host_allreduce = HostMailboxAllReduce.create(
+        runtime.host_allreduce = HostMailbox.create(
             mapping,
             hidden_size,
             options.host_allreduce_max_tokens,
             options.host_allreduce_num_blocks,
             broadcast,
             barrier,
+            allreduce_fallback,
             enable_attention_dp=enable_attention_dp,
         )
     if options.draft_vocab_file is not None:

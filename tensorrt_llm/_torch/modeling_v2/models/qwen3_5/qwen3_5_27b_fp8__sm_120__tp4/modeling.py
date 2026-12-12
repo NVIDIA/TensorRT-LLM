@@ -19,6 +19,7 @@ The weights are loaded per rank by `weights.py`; options (`options.py`) are all 
 from __future__ import annotations
 
 import copy
+import functools
 
 import torch
 import torch.nn.functional as F
@@ -45,6 +46,7 @@ from .ops.attention.attention_bf16 import (
     make_spec_decode_params,
 )
 from .ops.attention.qkv_gemma_rmsnorm_rope_gate import qkv_gemma_rmsnorm_rope_gate
+from .ops.comm.host_mailbox_allreduce import host_mailbox_allreduce
 from .ops.comm.tp_allreduce import NONE as _AR_NONE
 from .ops.comm.tp_allreduce import allreduce_group_args, tp_allreduce
 from .ops.embedding.masked_embedding_gather import masked_embedding_gather
@@ -222,6 +224,7 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         self.runtime: Sm120Tp4Runtime | None = None
         self._cos_sin: torch.Tensor | None = None
         self._ar_args: dict | None = None
+        self._allreduce_sum = self._nccl_sum
         self._bound = None
         self._binds = 0
         self._step: _Step | None = None
@@ -330,7 +333,14 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
             broadcast=broadcast,
             barrier=barrier,
             all_gather=all_gather,
+            allreduce_fallback=self._nccl_sum,
             enable_attention_dp=bool(getattr(self.model_config, "enable_attention_dp", False)),
+        )
+        mailbox = self.runtime.host_allreduce
+        self._allreduce_sum = (
+            self._nccl_sum
+            if mailbox is None
+            else functools.partial(host_mailbox_allreduce, mailbox=mailbox)
         )
 
     # ------------------------------------------------------------- binding ---
@@ -443,9 +453,11 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         return fp8_block_scale_mm(x, self.w[f"{name}.weight"], self.w[f"{name}.weight_scale"])
 
     def _allreduce(self, x: torch.Tensor) -> torch.Tensor:
-        rt = self.runtime
-        if rt is not None and rt.host_allreduce is not None and rt.host_allreduce.supports(x):
-            return rt.host_allreduce(x)
+        # The sum is fixed at load: the NCCL op, or the host mailbox op (which runs the NCCL sum itself
+        # above its row limit).
+        return self._allreduce_sum(x)
+
+    def _nccl_sum(self, x: torch.Tensor) -> torch.Tensor:
         return tp_allreduce(
             x,
             None,

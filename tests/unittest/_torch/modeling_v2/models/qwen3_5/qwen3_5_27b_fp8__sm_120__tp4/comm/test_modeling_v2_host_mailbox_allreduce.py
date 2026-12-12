@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""4-rank host-mailbox all-reduce vs NCCL (bf16, <=16 tokens)."""
+"""4-rank host-mailbox all-reduce op: its CELLS against NCCL and its own reference, the fallback above max_tokens, the guard."""
 import importlib
 import os
 import socket
@@ -30,27 +30,39 @@ def _worker(rank, port, q):
             dist.broadcast_object_list(lst, src=0, device=torch.device("cuda", rank))
             return lst[0]
 
-        ar = mod.HostMailboxAllReduce.create(mapping, HIDDEN, 16, 8, bcast, dist.barrier)
+        def nccl_sum(x):
+            y = x.clone()
+            dist.all_reduce(y)
+            return y
+
+        op = mod.host_mailbox_allreduce
+        box = mod.HostMailbox.create(mapping, HIDDEN, 16, 8, bcast, dist.barrier, nccl_sum)
         g = torch.Generator(device="cuda").manual_seed(1234 + rank)
         max_err, results = 0.0, []
+        sizes = [c.spec["rows"] for c in op.CELLS] + [2, 4, 8]
         for it in range(200):
-            n = [1, 2, 4, 5, 8, 16][it % 6]
+            n = sizes[it % len(sizes)]
             x = torch.randn(n, HIDDEN, device="cuda", dtype=torch.bfloat16, generator=g)
-            assert ar.supports(x)
-            y = ar(x)
-            ref = x.clone()
-            dist.all_reduce(ref)
+            op.is_valid(x, box)
+            y = op(x, box)
+            ref = nccl_sum(x)
             max_err = max(max_err, (y.float() - ref.float()).abs().max().item())
+            # the op's own reference: the rank-order fp32 sum of the group's inputs, exact for n <= max_tokens
+            xs = [torch.empty_like(x) for _ in range(4)]
+            dist.all_gather(xs, x)
+            own = op.reference(xs, box)
+            if n <= 16:
+                assert torch.equal(y, own), (n, (y.float() - own.float()).abs().max().item())
             results.append(y.float().sum().item())
-        assert not ar.has_error()
+        assert not box.has_error()
         # bit-identical across ranks
         gathered = [None] * 4
         dist.all_gather_object(gathered, results)
         assert all(r == gathered[0] for r in gathered)
-        # unsupported shapes are refused
-        assert not ar.supports(torch.zeros(17, HIDDEN, device="cuda", dtype=torch.bfloat16))
-        assert not ar.supports(torch.zeros(2, HIDDEN, device="cuda", dtype=torch.float16))
-        ar.close()
+        # the guard refuses a dtype the kernel would misread
+        with pytest.raises(AssertionError, match="BF16"):
+            op.is_valid(torch.zeros(2, HIDDEN, device="cuda", dtype=torch.float16), box)
+        box.close()
         # gating
         bad = SimpleNamespace(**{**mapping.__dict__, "tp_size": 2})
         assert mod.is_supported(bad) is not None
