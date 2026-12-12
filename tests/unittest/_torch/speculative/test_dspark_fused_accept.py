@@ -30,6 +30,7 @@ class _StubWorker(SpecWorkerBase):
     """Acceptance on given target tokens (the sampler is stubbed out)."""
 
     _fused_accept = DSv4DSparkWorker._fused_accept
+    _fused_accept_impl = DSv4DSparkWorker._fused_accept_impl
 
     def __init__(self, target_tokens, force):
         super().__init__()

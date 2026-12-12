@@ -39,6 +39,7 @@ from ..distributed import AllReduceStrategy
 from ..modules.linear import Linear, TensorParallelMode
 from ..modules.multi_stream_utils import do_multi_stream, private_stream
 from ..pyexecutor.llm_request import ATTENTION_DP_DUMMY_REQUEST_ID
+from . import graph_conditional
 from .dflash import DFlashWorker, VocabParallelDraftTokens, dflash_draft_slot_ids
 from .dspark_schedule import NEUTRAL_CONFIDENCE_LOGIT
 from .interface import (
@@ -1004,6 +1005,10 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             getattr(spec_metadata, "is_cuda_graph", False)
             or torch.cuda.is_current_stream_capturing()
         )
+        # Both branches of a merged graph consume the same logits. A fused head
+        # materializes tokens for just the sampling variant selected by the host.
+        if in_graph and graph_conditional.merged_sampling_active(spec_metadata):
+            return False
         # In CUDA-graph mode, only select Gumbel-Max when the graph key separates temperature-only
         # from advanced sampling so seeded/filtered batches can never replay a Gumbel-only graph.
         # In eager mode, any qualifying unseeded temperature-only batch may take the fused head.
@@ -1534,6 +1539,44 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         )
 
     def _fused_accept(
+        self,
+        logits: torch.Tensor,
+        attn_metadata,
+        spec_metadata: "DSparkSpecMetadata",
+        vocab_sharded: bool = False,
+        prepare: Optional[tuple] = None,
+    ):
+        """Use conditional acceptance in a merged greedy/sampling CUDA graph.
+
+        Guided decoding uses generic acceptance on the already-masked logits. The
+        device predicate selects the greedy or sampling branch at replay.
+        """
+        if vocab_sharded or not graph_conditional.merged_sampling_active(spec_metadata):
+            return self._fused_accept_impl(
+                logits, attn_metadata, spec_metadata, vocab_sharded, prepare
+            )
+
+        def variant(all_greedy: bool):
+            def run():
+                with graph_conditional.sampling_variant_override(spec_metadata, all_greedy):
+                    if self.guided_decoder is not None:
+                        return self.sample_and_accept_draft_tokens(
+                            logits, attn_metadata, spec_metadata
+                        )
+                    return self._fused_accept_impl(
+                        logits, attn_metadata, spec_metadata, vocab_sharded, prepare
+                    )
+
+            return run
+
+        return graph_conditional.graph_if_else(
+            spec_metadata.greedy_pred_dev,
+            variant(True),
+            variant(False),
+            host_pred=bool(spec_metadata.is_all_greedy_sample),
+        )
+
+    def _fused_accept_impl(
         self,
         logits: torch.Tensor,
         attn_metadata,
@@ -2182,6 +2225,14 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             if logits.dim() == 2 and logits.shape[1] == 0:
                 raise RuntimeError(
                     "Fused target head emitted zero-width logits without fused acceptance"
+                )
+            if (
+                graph_conditional.merged_sampling_active(spec_metadata)
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                raise RuntimeError(
+                    "merged greedy/sampling CUDA graphs need DSpark's fused acceptance "
+                    f"for this configuration: unset {graph_conditional.MERGE_SAMPLING_GRAPHS_ENV}"
                 )
             accepted = self.sample_and_accept_draft_tokens(logits, attn_metadata, spec_metadata)
         accepted_tokens, num_accepted_tokens = accepted[:2]
