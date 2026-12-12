@@ -758,6 +758,8 @@ def kda_core_inplace(hidden_states: torch.Tensor, layer_idx: str, output: torch.
     """Run the metadata-dependent KDA core and write it into ``output``."""
     metadata, kda_layer = _extract_kda_extra_attrs(layer_idx)
     kda_layer._forward_impl(hidden_states, metadata, output=output)
+    if metadata.num_tokens < output.shape[0]:
+        output[metadata.num_tokens :].zero_()
 
 
 maybe_bcg_kda_core_inplace = eager_on_graph(kda_core_inplace)

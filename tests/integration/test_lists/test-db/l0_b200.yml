@@ -169,6 +169,7 @@ l0_b200:
   # The family entry also covers its NVFP4 QSA operations.
   - unittest/_torch/modeling_v2/models/nemotron_shortcut
   - unittest/_torch/modeling_v2/graph/test_modeling_v2_eager_on_graph.py
+  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_nvfp4__sm_107__tp1/test_kda_graph_replay.py TIMEOUT (5)
   # Kimi K3 MLA tests that run on sm_100 only (the MLA kernels the generic path picks there).
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/attention/test_modeling_v2_k3_cute_dsl_mla_decode.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/attention/test_modeling_v2_k3_flashinfer_mla_decode.py
