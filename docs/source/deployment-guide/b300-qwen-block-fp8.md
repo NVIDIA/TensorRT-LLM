@@ -88,6 +88,35 @@ Small-M, LoRA, unsupported backends/layouts and capture/compile paths retain
 existing computation. These fusions preserve the original activation
 quantization contract; they are not MXFP8 or an FP8-attention switch.
 
+To normalize decoded video pixels on the GPU, pass
+`MultimodalConfig(vision_gpu_normalize=True)` to the LLM constructor as
+`multimodal_config`. Eligible video inputs keep uint8 pixel storage through
+preprocessing. Frame-selection options such as `do_sample_frames=False` and
+`fps=4.0` can use this path. The processor uses CPU normalization when a
+request supplies pixel rescaling or normalization overrides.
+
+The encoder can schedule ready media items independently within a batch. This
+example enables the EAGER encoder policy and gives the vision encoder its own
+token budget. `encoder_max_num_tokens` counts vision attention tokens before
+spatial merge. Set the language model's `max_num_tokens` separately.
+
+```python
+from tensorrt_llm.llmapi import MultimodalConfig
+
+video_kwargs = {
+    "multimodal_config": MultimodalConfig(
+        vision_gpu_normalize=True,
+        encoder_scheduling_policy="EAGER",
+        encoder_cache_max_bytes=0,
+    ),
+    "encoder_max_num_tokens": 98304,
+}
+```
+
+Pass `video_kwargs` to `LLM` along with the model and cache settings. Benchmark
+the encoder budget on your input distribution and record generated token counts
+alongside video throughput.
+
 ## Verify and measure
 
 First-use logs identify BF16 FA4 context, each block-quant fusion and actual
