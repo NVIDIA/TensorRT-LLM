@@ -54,6 +54,8 @@ l0_rtx_pro_6000:
   - unittest/_torch/modules/mamba/test_gdn_mixed_decode.py
   - unittest/_torch/modules/test_gemma4_fused_qkv_prep.py
   - unittest/_torch/kernels/parallel_hw_agnostic/test_cublas_mm.py::test_cublas_mm_lm_head
+  # trtllm::fp8_quantize_1x128 fake vs real scale layout: flat buffer on SM120, matrix on the SM100 family.
+  - unittest/_torch/kernels/parallel/test_fp8_quantize.py::test_fp8_quantize_1x128_fake_matches_real
   # The Qwen3.8-27B modeling_v2 target's ops, certified on sm_120, and the catalog
   # entries it calls.
   - unittest/_torch/modeling_v2/models/qwen3_5
