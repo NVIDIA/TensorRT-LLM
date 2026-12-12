@@ -79,8 +79,14 @@ ARCH=$(uname -m)
 if python3 -c 'import sys; sys.exit(sys.version_info < (3, 13))'; then
     # The Cython that mpi4py selects for its own build generates C code that
     # Python 3.13 and newer reject, so build against a preinstalled Cython 3.1+.
+    # The build needs setuptools<69. A setuptools that is already installed is
+    # reinstalled at its version once mpi4py is built.
+    SETUPTOOLS_VERSION=$(python3 -c 'import importlib.metadata as m; print(m.version("setuptools"))' 2>/dev/null || true)
     pip3 install --no-cache-dir "cython>=3.1" "setuptools<69" wheel
     pip3 install --no-cache-dir --no-build-isolation "$TMP_DIR/mpi4py-${MPI4PY_VERSION}"
+    if [ -n "${SETUPTOOLS_VERSION}" ]; then
+        pip3 install --no-cache-dir "setuptools==${SETUPTOOLS_VERSION}"
+    fi
 else
     if [ "$ARCH" = "aarch64" ]; then
         pip3 install --no-cache-dir Cython==0.29.37

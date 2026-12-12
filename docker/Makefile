@@ -242,6 +242,12 @@ ubuntu24_%: BASE_IMAGE = nvcr.io/nvidia/cuda
 ubuntu24_%: BASE_TAG = $(CUDA_TOOLKIT_VERSION)-devel-ubuntu24.04
 ubuntu24_%: CUDA_COMPAT_TAG = $(BASE_TAG)
 
+# For aarch64
+ubuntu26_%: STAGE = tritondevel
+ubuntu26_%: BASE_IMAGE = nvcr.io/nvidia/cuda
+ubuntu26_%: BASE_TAG = $(CUDA_TOOLKIT_VERSION)-devel-ubuntu26.04
+ubuntu26_%: CUDA_COMPAT_TAG = $(BASE_TAG)
+
 trtllm_%: STAGE = tritonrelease
 trtllm_%: PUSH_TO_STAGING := 0
 trtllm_%: DEVEL_IMAGE = tritondevel
