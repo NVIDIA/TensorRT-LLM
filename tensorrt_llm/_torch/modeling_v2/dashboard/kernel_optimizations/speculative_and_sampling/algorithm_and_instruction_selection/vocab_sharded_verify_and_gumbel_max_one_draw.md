@@ -1,0 +1,22 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# Vocab-Sharded Two-Phase Verify & One-Draw Gumbel-Max Sampling
+
+Avoids gathering `[M, vocab]` across TP ranks by picking local `(value, index)` winners first, or computes Markov-block / MTP draws in one Gumbel-max kernel without materializing probabilities.
+
+## Eligibility & Adoption Statistics
+
+- **Eligibility Condition**: Decode targets with vocab-sharded `lm_head` or speculative verification (`has_decode`).
+- **Eligible (Architecture / Config Conditions)**: **12/13** Models (**44/49** Targets)
+  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (2), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (9), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **4/13** Models (**18/49** Targets) — **33.3%** of eligible models / **40.9%** of eligible targets
+
+## Target Adoption & Active Shape Ranges
+
+| Family | Target | Active Shape / Row Range | Implementation & Notes |
+|---|---|---|---|
+| `kimi_k31` | `sm_103__dep`, `tep`, `sm_107` (`dep16`, `tep8`, `helix8`), `default` | Greedy/temperature-only verify rows on TP-sharded `lm_head` (`M = 1..224`) | `vocab_parallel_argmax.py`, `vocab_parallel_sample.py` |
+| `minimax_m3` | `m3_*` (5 TP) & `m3_1_flash_*` (`tp2`, `tp4`, `tp8`, `dep`) | Verify rows `M <= 48` (`SHARD_ACCEPT` / `SAMPLED_ACCEPT`), Markov-block draw (`markov_sampling.py` / `markovSamplingSm107.cu`) | `m3_shard_accept.py`, `m3_sampled_accept.py`, `markov_sampling.py` |
+| `glm5_next` | `glm_5_3_flash_nvfp4__sm_10x__tp4` | All decode/verify steps (`head <= 1`, `lm_head.n % 4 == 0`) inside C++ `StepProgram` | `csrc/kernels/sampling.cu` (Gumbel-max sampling returning empty `logits`) |
+| `glm_moe_dsa` | `glm_5_2_nvfp4__sm_103__tep4` | Row-wise greedy argmax over full FP32 `154880` vocab | `sampler_argmax_v154880_fp32.py`, `cute_dsl_argmax.py` |
