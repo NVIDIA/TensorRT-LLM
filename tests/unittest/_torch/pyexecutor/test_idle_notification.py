@@ -2588,19 +2588,28 @@ def test_worker_context_exception_uses_actual_loop_completion(monkeypatch, compl
 
 
 def test_queue_cleanup_error_does_not_skip_peers_normal_collective(monkeypatch) -> None:
+    """A completed loop's ranks meet before any queue closes, and a queue whose close fails does
+    not stop the next one's: one trace holds the meeting and both closes, in that order."""
     import zmq
 
-    first = SimpleNamespace(
-        socket=Mock(), put=Mock(), close=Mock(side_effect=zmq.ZMQError(zmq.EINVAL))
+    trace = []
+
+    def failing_close() -> None:
+        trace.append("first")
+        raise zmq.ZMQError(zmq.EINVAL)
+
+    first = SimpleNamespace(socket=Mock(), put=Mock(), close=Mock(side_effect=failing_close))
+    second = SimpleNamespace(
+        socket=Mock(), put=Mock(), close=Mock(side_effect=lambda: trace.append("second"))
     )
-    second = SimpleNamespace(socket=Mock(), put=Mock(), close=Mock())
     _fake_zmq_queue(monkeypatch, Mock(side_effect=[first, second]))
     # Each follower's endpoint as its bound queue reports it (the leader screens its port).
     endpoints = [None, ("tcp://192.0.2.2:41001", b"key"), ("tcp://192.0.2.3:41002", b"key")]
+    met = SimpleNamespace(Test=Mock(side_effect=lambda: trace.append("met") or True))
     comm = SimpleNamespace(
         allgather=Mock(return_value=[None, None, None]),
         gather=Mock(return_value=endpoints),
-        Ibarrier=Mock(return_value=SimpleNamespace(Test=Mock(return_value=True))),
+        Ibarrier=Mock(return_value=met),
         Free=Mock(),
     )
     executor = SimpleNamespace(
@@ -2612,8 +2621,8 @@ def test_queue_cleanup_error_does_not_skip_peers_normal_collective(monkeypatch) 
     with pytest.raises(zmq.ZMQError), IdleNotificationRuntime(comm, "192.0.2.1").worker(executor):
         pass
 
-    first.close.assert_called_once()
-    second.close.assert_called_once()
+    assert trace == ["met", "first", "second"]
+    assert comm.Ibarrier.call_count == 1
     comm.Free.assert_not_called()
     assert executor.request_broadcaster.idle_notification is None
 
@@ -4758,8 +4767,10 @@ class _FakeNiql:
     channel whose pin outcome is -1 took the plain path (``plain_dials``),
     unless it is strict: its connect then fails, as NIQL's does. A channel's
     blob read raises ``blob_fails[(rank, device)]``, by the rank that opened
-    it and its RDMA device, or ``"tcp"``. The first channel close of a rank in
-    ``close_fails`` closes it, then raises that rank's error.
+    it and its RDMA device, or ``"tcp"``; ``(rank, "tcp", n)`` fails that
+    rank's n-th TCP channel alone (the leader opens one per follower, in rank
+    order). The first channel close of a rank in ``close_fails`` closes it,
+    then raises that rank's error.
     """
 
     def __init__(
@@ -4893,11 +4904,18 @@ class _FakeChannel:
         self.flushes = 0
         with fabric.lock:
             self.index = len(fabric.channels)
+            # This rank's TCP channels so far, this one included.
+            self.tcp_count = self.tcp + sum(
+                channel.tcp and channel.rank == self.rank for channel in fabric.channels
+            )
             fabric.channels.append(self)
             domain.channels += 1
 
     def blob(self) -> bytes:
-        failure = self.fabric.blob_fails.get((self.rank, "tcp" if self.tcp else self.domain.device))
+        key = (self.rank, "tcp" if self.tcp else self.domain.device)
+        failure = self.fabric.blob_fails.get(key)
+        if failure is None and self.tcp:
+            failure = self.fabric.blob_fails.get((*key, self.tcp_count))
         if failure is not None:
             raise failure
         return f"{'tc' if self.tcp else 'qp'}{self.index}".encode()
@@ -5847,27 +5865,31 @@ def test_a_failed_rdma_blob_read_moves_only_its_follower_to_tcp(monkeypatch, end
 
 def test_a_failed_tcp_blob_read_on_the_leader_fails_only_that_pair(monkeypatch) -> None:
     """The TCP leader's blob read can fail after its channel opened. As the follower's own read
-    does, it goes into the setup's vote, for that follower only: both ranks make the same
-    collectives, agree that the pair failed, and close what they opened. Fail-before: the
-    leader's OSError left its setup while the follower waited in the scatter."""
+    does, it goes into the setup's vote, for that follower only: every rank makes the same
+    collectives and agrees that follower 2's pair failed, whose channels close at both ends, while
+    follower 1's pair connects and stays open. Fail-before: the leader's OSError left its setup
+    while the followers waited in the scatter."""
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
 
-    fabric = _FakeNiql(blob_fails={(0, "tcp"): OSError(errno.EIO, "the local info failed")})
+    # The leader's second TCP channel: follower 2's, since it dials in rank order.
+    fabric = _FakeNiql(blob_fails={(0, "tcp", 2): OSError(errno.EIO, "the local info failed")})
     _use_fake_niql(monkeypatch, fabric)
-    world = _ThreadWorld(2)
-    tiers = [runtime.WakeTier.REMOTE] * 2
+    world = _ThreadWorld(3)
+    tiers = [runtime.WakeTier.REMOTE] * 3
 
     def run(rank):
         _RANK.value = rank
         worker = IdleNotificationRuntime(
             world.comm(rank), "127.0.0.1" if rank else None, tiers, None, remote=("tcp",)
         )
-        _, failed, connected, _ = worker._setup_tcp(rank, [1])
+        _, failed, connected, _ = worker._setup_tcp(rank, [1, 2])
         return failed, connected
 
-    assert _run_ranks(2, run) == [({1: "the leader's blob: EIO"}, set())] * 2
-    assert world.kinds[0] == world.kinds[1]
-    assert len(fabric.channels) == 2 and all(channel.closed for channel in fabric.channels)
+    assert _run_ranks(3, run) == [({2: "the leader's blob: EIO"}, {1})] * 3
+    assert world.kinds[0] == world.kinds[1] == world.kinds[2]
+    # Each end's channel, the leader's in the order it dials: follower 1's pair is open.
+    ends = {(channel.rank, channel.tcp_count): channel.closed for channel in fabric.channels}
+    assert ends == {(0, 1): False, (0, 2): True, (1, 1): False, (2, 1): True}
 
 
 def test_rdma_followers_receive_on_their_fabric_card_and_the_summary_counts_tiers(
@@ -8544,7 +8566,9 @@ def _niql_tcp_pairs(
                 except OSError as error:
                     admitted.append(error)
 
-            admit = threading.Thread(target=admit_one)
+            # A daemon: a connect stuck past its join fails the test but cannot hold the
+            # process's exit.
+            admit = threading.Thread(target=admit_one, daemon=True)
             admit.start()
             try:
                 leader.connect(follower.blob(), deadline)
@@ -9811,8 +9835,13 @@ def test_native_measure_times_two_endpoints_and_leaves_both_clean() -> None:
     try:
         deadline = time.monotonic() + 10
         answers = []
+        # A daemon, as the pairs' admit threads are: an answer stuck past its join cannot hold the
+        # process's exit.
         answer = threading.Thread(
-            target=lambda: answers.append(remote_wake.measure_answer(first[1], second[1], deadline))
+            target=lambda: answers.append(
+                remote_wake.measure_answer(first[1], second[1], deadline)
+            ),
+            daemon=True,
         )
         answer.start()
         # 5 ms probe gaps: the call pauses after every step but its last, so it takes at least
