@@ -3193,9 +3193,15 @@ class OpenAIServer(_VideoRoutesMixin):
             # LLM.preprocess does not take prompt_embeds; generate_async
             # places their rows itself.
             if preprocess_fn is not None and not prompt_embeds_parts:
-                preprocess = functools.partial(preprocess_fn, prompt,
-                                               sampling_params,
-                                               disaggregated_params)
+                preprocess = functools.partial(
+                    preprocess_fn,
+                    prompt,
+                    sampling_params,
+                    disaggregated_params,
+                    # Keep best-effort HTTP output-format and strict-tool requests
+                    # accepted without a backend so existing clients are not broken.
+                    _allow_unenforced_guided_decoding=True,
+                )
                 if self._tokenization_owners is not None:
                     # A disaggregated context worker gets the sub-agent's
                     # parent id only from the signed header.
@@ -3210,6 +3216,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 sampling_params=sampling_params,
                 _postproc_params=postproc_params
                 if self.postproc_worker_enabled else None,
+                _allow_unenforced_guided_decoding=True,
                 streaming=request.stream,
                 lora_request=request.lora_request,
                 disaggregated_params=disaggregated_params,
@@ -3926,6 +3933,7 @@ class OpenAIServer(_VideoRoutesMixin):
                     inputs=tokens_prompt,
                     sampling_params=sampling_params,
                     _postproc_params=postproc_params,
+                    _allow_unenforced_guided_decoding=True,
                     streaming=request.stream,
                     lora_request=request.lora_request,
                     disaggregated_params=disaggregated_params,
@@ -4110,6 +4118,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 sampling_params=sampling_params,
                 _postproc_params=postproc_params
                 if self.postproc_worker_enabled else None,
+                _allow_unenforced_guided_decoding=True,
                 streaming=bool(request.stream),
                 lora_request=request.lora_request,
                 scheduling_params=scheduling_params,
@@ -4437,6 +4446,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 kv_hints=request.kv_hints,
                 _postproc_params=postproc_params
                 if self.postproc_worker_enabled else None,
+                _allow_unenforced_guided_decoding=True,
             )
             _record_input_processing("total", input_started)
             input_started = None

@@ -26,9 +26,10 @@ from tensorrt_llm.inputs.media_io import BaseMediaIO
 from tensorrt_llm.llmapi import LLM
 from tensorrt_llm.llmapi.engine_client.grpc import errors as errors_mod
 from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
+from tensorrt_llm.llmapi.llm import RequestOutput
 from tensorrt_llm.llmapi.llm_args import MemoryMonitorConfig
 from tensorrt_llm.llmapi.tokenizer import TokenizerBase
-from tensorrt_llm.sampling_params import SamplingParams
+from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 from tensorrt_llm.serve import openai_server as openai_server_mod
 from tensorrt_llm.serve.runtime_control_auth import build_runtime_control_auth_headers
 
@@ -342,6 +343,7 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
     port_file = Path(sys.argv[2])
     state_file = Path(sys.argv[3])
     installed_pkg_root = sys.argv[4] if len(sys.argv) > 4 else ""
+    support_json_schema = sys.argv[5] == "1"
 
     # Expose only the contract package without importing heavy tensorrt_llm runtime.
     gen_in_checkout = os.path.join(
@@ -367,6 +369,7 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
         "cancelled_handles": [],
         "cancelled_reasons": [],
         "logit_bias_counts": [],
+        "guided_schemas": [],
         "prompt_logprobs_requested": [],
     }
 
@@ -420,7 +423,11 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
                 rank=False,
                 modes=[pb.request_pb2.LOGPROBS_MODE_RAW],
             ),
-            guided=pb.capabilities_pb2.GuidedDecodingCapabilities(kinds=[]),
+            guided=pb.capabilities_pb2.GuidedDecodingCapabilities(
+                kinds=[pb.capabilities_pb2.GUIDED_DECODING_KIND_JSON_SCHEMA]
+                if support_json_schema
+                else [],
+            ),
             metrics=pb.capabilities_pb2.MetricsCapabilities(perf=True, iteration_stats=True),
         )
 
@@ -583,6 +590,9 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
                             STATE["submitted_handles"].append(h)
                             STATE["logit_bias_counts"].append(
                                 len(req.sampling.logit_bias) if req.HasField("sampling") else 0
+                            )
+                            STATE["guided_schemas"].append(
+                                req.guided.json_schema if req.HasField("guided") else None
                             )
                             STATE["prompt_logprobs_requested"].append(
                                 bool(
@@ -790,7 +800,7 @@ def _make_minimal_model_dir(model_dir: Path) -> Path:
 
 @contextmanager
 def _spawn_external_custom_engine_proc(
-    tmp_path: Path, *, name_prefix: str = "engine"
+    tmp_path: Path, *, name_prefix: str = "engine", support_json_schema: bool = False
 ) -> Iterator[tuple[str, Path, subprocess.Popen[str]]]:
     script_path = tmp_path / f"external_custom_{name_prefix}.py"
     port_file = tmp_path / f"{name_prefix}.port"
@@ -806,6 +816,7 @@ def _spawn_external_custom_engine_proc(
             str(port_file),
             str(state_file),
             installed_pkg_root,
+            "1" if support_json_schema else "0",
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1476,8 +1487,9 @@ def test_grpc_proxy_engine_exit_unblocks_pending_request(tmp_path: Path) -> None
                 proxy.shutdown()
 
 
+@pytest.mark.parametrize("request_mode", ["batch", "async", "preprocessed"])
 def test_llm_construction_via_env_endpoint_on_cpu(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, request_mode: str
 ) -> None:
     """LLM() with TLLM_ENGINE_ENDPOINT connects via GenerationExecutorGrpcProxy on CPU."""
     # Verify _WrappedChatTokenizer + _make_minimal_model_dir are reused across tests
@@ -1495,7 +1507,11 @@ def test_llm_construction_via_env_endpoint_on_cpu(
         encoding="utf-8",
     )
 
-    with _spawn_external_custom_engine(tmp_path) as (endpoint, _state_file):
+    with _spawn_external_custom_engine_proc(tmp_path, support_json_schema=True) as (
+        endpoint,
+        state_file,
+        _engine_process,
+    ):
         monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", endpoint)
         monkeypatch.setenv("TLLM_ENGINE_READY_TIMEOUT", "15")
         monkeypatch.setenv("TLLM_ENGINE_CONTROL_TIMEOUT", "5")
@@ -1528,6 +1544,53 @@ def test_llm_construction_via_env_endpoint_on_cpu(
             )
             assert output.outputs[0].text == "Hello world"
             assert output.outputs[0].finish_reason == "stop"
+            assert llm.args.guided_decoding_backend is None
+
+            def generate_guided(params: SamplingParams) -> list[RequestOutput]:
+                if request_mode == "batch":
+                    return llm.generate(
+                        ["hi", "hi"], sampling_params=[params, params], use_tqdm=False
+                    )
+                inputs = (
+                    llm.preprocess("hi", sampling_params=params)
+                    if request_mode == "preprocessed"
+                    else "hi"
+                )
+                return [llm.generate_async(inputs, sampling_params=params).result(timeout=10.0)]
+
+            schema = {"type": "object", "properties": {"value": {"type": "string"}}}
+            guided_params = SamplingParams(
+                max_tokens=4,
+                temperature=0.0,
+                end_id=2,
+                pad_id=0,
+                guided_decoding=GuidedDecodingParams(json=schema),
+            )
+            for guided_output in generate_guided(guided_params):
+                assert guided_output.outputs[0].text == "Hello world"
+                assert guided_output.outputs[0].finish_reason == "stop"
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+            expected_count = 2 if request_mode == "batch" else 1
+            assert state["guided_schemas"][0] is None
+            assert [json.loads(value) for value in state["guided_schemas"][1:]] == [
+                schema
+            ] * expected_count
+
+            unsupported_params = SamplingParams(
+                max_tokens=4,
+                temperature=0.0,
+                end_id=2,
+                pad_id=0,
+                guided_decoding=GuidedDecodingParams(json_object=True),
+            )
+            with pytest.raises(
+                ValueError, match=r"guided_decoding guided\.json_object is not supported"
+            ):
+                generate_guided(unsupported_params)
+            assert (
+                json.loads(state_file.read_text(encoding="utf-8"))["submitted_handles"]
+                == state["submitted_handles"]
+            )
         finally:
             llm.shutdown()
 

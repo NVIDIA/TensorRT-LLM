@@ -451,7 +451,10 @@ class _FakeGeneratorMixin:
         inputs: Any,
         sampling_params: Any = None,
         disaggregated_params: Any = None,
+        *,
+        _allow_unenforced_guided_decoding: bool = False,
     ) -> PreprocessedInputs:
+        del _allow_unenforced_guided_decoding
         # Replaces the inherited BaseLLM.preprocess, which needs
         # args.generation_config and a model.
         self.preprocess_calls.append(PreprocessCall(inputs, sampling_params, disaggregated_params))

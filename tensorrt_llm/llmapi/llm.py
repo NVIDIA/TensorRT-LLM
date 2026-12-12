@@ -66,7 +66,8 @@ from ..inputs.prompt_embeds import (PrebuiltPromptEmbeds, PromptEmbeds,
                                     build_prompt_embeds, multimodal_item_spans,
                                     multimodal_run_spans, remap_prompt_embeds)
 from ..logger import logger
-from ..sampling_params import LogitsProcessor, SamplingParams
+from ..sampling_params import (GuidedDecodingParams, LogitsProcessor,
+                               SamplingParams)
 from ..scheduling_params import SchedulingParams
 from .engine_client.postprocessor_hook import (PostProcessorHook,
                                                load_post_processor_hook)
@@ -151,6 +152,16 @@ class EncoderOutput:
     logits: torch.Tensor
     prompt_token_ids: List[int]
     prompt: Optional[str] = None
+
+
+def _has_active_guided_decoding(guided_decoding: GuidedDecodingParams) -> bool:
+    return bool(guided_decoding.json_object) or any(
+        field is not None for field in (
+            guided_decoding.json,
+            guided_decoding.regex,
+            guided_decoding.grammar,
+            guided_decoding.structural_tag,
+        ))
 
 
 class _WhisperSuppressTokensLogitsProcessor(LogitsProcessor):
@@ -929,6 +940,9 @@ class BaseLLM:
 
         Returns:
             Union[tensorrt_llm.llmapi.llm.RequestOutput, List[tensorrt_llm.llmapi.llm.RequestOutput]]: The output data of the completion request to the LLM.
+
+        Raises:
+            ValueError: If a local LLM receives an active ``guided_decoding`` constraint while ``guided_decoding_backend`` is ``None``. Remote engines validate guides against their advertised capabilities at submission.
         """
         unbatched = self._is_unbatched_optional_inputs(inputs)
         if inputs is not None and not unbatched:
@@ -961,6 +975,17 @@ class BaseLLM:
             if not (0.0 <= priority <= 1.0):
                 raise ValueError(
                     f"priority must be a float in [0.0, 1.0], got {priority}")
+
+        if (isinstance(sampling_params, list) and len(request_inputs_list) > 1
+                and not self._encode_only and self._executor is not None
+                and not self._executor.is_shutdown()):
+            for request_sampling_params in sampling_params[:len(
+                    request_inputs_list)]:
+                if request_sampling_params is None:
+                    continue
+                if not isinstance(request_sampling_params, SamplingParams):
+                    break
+                self._validate_guided_decoding_backend(request_sampling_params)
 
         futures = []
         for i, request_input in enumerate(request_inputs_list):
@@ -1009,6 +1034,8 @@ class BaseLLM:
         cache_salt: Optional[str] = None,
         priority: float = DEFAULT_REQUEST_PRIORITY,
         kv_hints: Optional[KvHintsInput] = None,
+        *,
+        _allow_unenforced_guided_decoding: bool = False,
     ) -> RequestOutput:
         """Generate output for the given prompt in the asynchronous mode.
         Asynchronous generation accepts single prompt only.
@@ -1031,6 +1058,9 @@ class BaseLLM:
 
         Returns:
             tensorrt_llm.llmapi.llm.RequestOutput: The output data of the completion request to the LLM.
+
+        Raises:
+            ValueError: If a local LLM receives an active ``guided_decoding`` constraint while ``guided_decoding_backend`` is ``None``. Remote engines validate guides against their advertised capabilities at submission. When ``inputs`` is a caller-owned :class:`PreprocessedInputs`, its multimodal handles are not released on rejection so the caller can retry or call ``multimodal_params.release_handles()``.
         """
         if self._encode_only:
             raise RuntimeError(
@@ -1042,6 +1072,10 @@ class BaseLLM:
             raise RuntimeError("LLM is shutting down")
 
         sampling_params = self._prepare_sampling_params(sampling_params)
+        self._validate_guided_decoding_backend(
+            sampling_params,
+            allow_unenforced_guided_decoding=_allow_unenforced_guided_decoding,
+        )
 
         # With pytorch backend, py_executor has logic to handle max_tokens of 1,
         # so set to 1 to avoid allocating unnecessary KV cache blocks for single request
@@ -1127,9 +1161,11 @@ class BaseLLM:
         arrival_time = steady_clock_now(
         ) if self.args.return_perf_metrics else None
 
-        self._check_arguments(len(prompt_token_ids),
-                              sampling_params,
-                              is_gen_only=is_gen_only)
+        self._check_arguments(
+            len(prompt_token_ids),
+            sampling_params,
+            is_gen_only=is_gen_only,
+        )
         if _postproc_params:
             _postproc_params.postproc_args.num_prompt_tokens = len(
                 prompt_token_ids)
@@ -1478,6 +1514,8 @@ class BaseLLM:
         inputs: PromptInputs,
         sampling_params: Optional[SamplingParams] = None,
         disaggregated_params: Optional[DisaggregatedParams] = None,
+        *,
+        _allow_unenforced_guided_decoding: bool = False,
     ) -> PreprocessedInputs:
         """Preprocess raw prompts into token IDs and multimodal params.
 
@@ -1490,8 +1528,15 @@ class BaseLLM:
         Returns:
             tensorrt_llm.llmapi.llm.PreprocessedInputs: A preprocessed-inputs object that can be
                 passed directly to :meth:`generate_async` as `inputs`.
+
+        Raises:
+            ValueError: If a local LLM receives an active ``guided_decoding`` constraint while ``guided_decoding_backend`` is ``None``. Remote engines validate guides against their advertised capabilities at submission.
         """
         sampling_params = self._prepare_sampling_params(sampling_params)
+        self._validate_guided_decoding_backend(
+            sampling_params,
+            allow_unenforced_guided_decoding=_allow_unenforced_guided_decoding,
+        )
         (prompt_token_ids, _prompt, multimodal_params,
          encoder_input_token_ids) = self._preprocess(
              inputs,
@@ -1958,6 +2003,40 @@ class BaseLLM:
             target_logprobs_unsupported_reason(self.args.speculative_config))
         if reason is not None:
             raise RequestError(reason)
+
+    def _validate_guided_decoding_backend(
+        self,
+        sampling_params: SamplingParams,
+        *,
+        allow_unenforced_guided_decoding: bool = False,
+    ) -> None:
+        guided_decoding = sampling_params.guided_decoding
+        if (self._is_remote_engine_frontend or guided_decoding is None
+                or self.args.guided_decoding_backend is not None):
+            return
+        if allow_unenforced_guided_decoding:
+            if _has_active_guided_decoding(guided_decoding):
+                logger.warning_once(
+                    "Guided decoding was requested without "
+                    "`guided_decoding_backend` configured; the constraint will not "
+                    "be enforced and the output will be unconstrained. Set "
+                    "`guided_decoding_backend` to 'xgrammar' (or 'llguidance' for "
+                    "non-structural-tag guides) to enforce guided decoding.",
+                    key="unenforced_guided_decoding_without_backend",
+                )
+            return
+        guided_params = sampling_params._get_guided_decoding_params()
+        if guided_params is None:
+            return
+        if guided_params.guide_type == type(
+                guided_params).GuideType.STRUCTURAL_TAG:
+            raise ValueError("Guided decoding with structural tags requires "
+                             "`guided_decoding_backend` to be configured (set "
+                             "`guided_decoding_backend` to 'xgrammar').")
+        raise ValueError(
+            "Guided decoding requires `guided_decoding_backend` to be "
+            "configured (set `guided_decoding_backend` to 'xgrammar' or "
+            "'llguidance').")
 
     def _check_arguments(self, prompt_len: int, sampling_params: SamplingParams,
                          is_gen_only: bool) -> None:

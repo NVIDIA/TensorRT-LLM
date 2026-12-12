@@ -102,6 +102,65 @@ def test_streaming_empty_token_history(token_ids: list[int] | None) -> None:
 
 
 @pytest.mark.cpu_only
+def test_generate_with_guided_decoding_without_backend_matches_http(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import Mock
+
+    from test_common.llm_stubs import ExecutorStubLLM
+
+    from tensorrt_llm.logger import logger
+
+    monkeypatch.setattr(logger, "_appeared_keys", set())
+    log_mock = Mock()
+    monkeypatch.setattr(logger, "log", log_mock)
+    schema = '{"type": "object"}'
+
+    with ExecutorStubLLM(
+        guided_decoding_backend=None,
+        tokenizer=SimpleNamespace(
+            vocab_size=1024,
+            name_or_path=None,
+            eos_token_id=2,
+            pad_token_id=0,
+            encode=lambda *a, **k: [1, 2, 3],
+        ),
+    ) as llm:
+        servicer = TrtllmServiceServicer(GrpcRequestManager(llm), model_path="dummy")
+        request = pb2.GenerateRequest(
+            request_id="smg-guided-no-backend",
+            tokenized=pb2.TokenizedInput(input_token_ids=[1, 2, 3]),
+            sampling_config=pb2.SamplingConfig(temperature=0.0),
+            guided_decoding=pb2.GuidedDecodingParams(
+                guide_type=pb2.GuidedDecodingParams.GUIDE_TYPE_JSON_SCHEMA,
+                guide=schema,
+            ),
+            max_tokens=8,
+            streaming=False,
+        )
+
+        async def _run() -> _MockContext:
+            ctx = _MockContext()
+            async for _ in servicer.Generate(request, ctx):
+                pass
+            return ctx
+
+        ctx = _run_async(_run())
+
+        assert ctx.code is None, f"Unexpected abort: {ctx.code}: {ctx.details}"
+        assert len(llm._stub_executor.submitted_sampling_params) == 1
+        guided = llm._stub_executor.submitted_sampling_params[0].guided_decoding
+        assert guided is not None
+        assert guided.json == schema
+    warnings = [
+        " ".join(str(part) for part in call.args[1:])
+        for call in log_mock.call_args_list
+        if call.args[0] == logger.WARNING
+    ]
+    assert sum("will not be enforced" in msg for msg in warnings) == 1
+
+
+@pytest.mark.cpu_only
 class TestSamplingParamsConversion:
     """Tests for proto to SamplingParams conversion."""
 

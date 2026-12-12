@@ -63,11 +63,10 @@ def remote_engine_capabilities(llm: Any) -> CapabilityCache | None:
 def supported_guides(backend: str | None) -> frozenset[str]:
     """Guides `backend` can build; empty when none can be.
 
-    With no backend configured the engine never builds a grammar and drops the
-    per-request guided params silently, so accepting the request would return
-    unconstrained text as a success. Failing closed here also keeps Generate
-    aligned with GetModelInfo, which reports guided decoding unsupported for
-    that engine.
+    With no backend configured the engine never builds a grammar, so failing
+    closed here rejects unsupported guides up front and keeps Generate aligned
+    with GetModelInfo, which reports guided decoding unsupported for that
+    engine.
     """
     if not backend:
         return frozenset()
