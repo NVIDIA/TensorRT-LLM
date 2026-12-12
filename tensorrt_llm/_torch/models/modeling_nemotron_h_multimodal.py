@@ -2367,15 +2367,28 @@ class NemotronHMultimodalInputProcessor(
         )
         return [(modality, i) for _, modality, i in items]
 
+    def _reject_mixed_evs(self, mm_data: Dict[str, Any]) -> None:
+        """Reject a mixed-modality request under EVS before it is encoded."""
+        if (
+            self.video_pruning_rate > 0
+            and sum(mm_data.get(m) is not None for m in ("image", "video", "audio")) > 1
+        ):
+            # Forward would fail the whole batch.
+            raise ValueError(
+                "EVS video pruning is not supported for mixed-modality "
+                "requests (image/video/audio in the same prompt); set "
+                "video_pruning_rate to 0 to serve them."
+            )
+
     def call_with_token_ids(
         self, inputs: TextPrompt, sampling_params: SamplingParams
     ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
         media = inputs["multi_modal_data"]
-        if (
-            media.get("image") is not None
-            and media.get("video") is not None
-            and media.get("audio") is None
-        ):
+        # A modality without items is not in the request, as in
+        # `expand_prompt_token_ids_for_mm`.
+        if media.get("image") and media.get("video") and media.get("audio") is None:
+            # EVS rejects a mixed request in either form, so that error is first.
+            self._reject_mixed_evs(media)
             # Images and video frames share a feature token, so the two markers
             # in the caller's IDs give the item order. They are expanded in
             # place, and every other ID stays as supplied.
@@ -2424,16 +2437,7 @@ class NemotronHMultimodalInputProcessor(
         # at the end. Single-modality requests take the same path (one
         # expansion → tokenize), so single-modality behavior is unchanged.
         text_prompt, mm_data = inputs.get("prompt"), inputs.get("multi_modal_data", {})
-        if (
-            self.video_pruning_rate > 0
-            and sum(mm_data.get(m) is not None for m in ("image", "video", "audio")) > 1
-        ):
-            # Reject before encoding; forward would fail the whole batch.
-            raise ValueError(
-                "EVS video pruning is not supported for mixed-modality "
-                "requests (image/video/audio in the same prompt); set "
-                "video_pruning_rate to 0 to serve them."
-            )
+        self._reject_mixed_evs(mm_data)
         images = mm_data.get("image", None)
         videos = mm_data.get("video", None)
         audios = mm_data.get("audio", None)
