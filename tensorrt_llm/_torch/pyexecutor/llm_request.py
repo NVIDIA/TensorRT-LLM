@@ -1103,6 +1103,9 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.is_cuda_graph_dummy = False
         self.py_kv_transfer_start_time = None
         self.py_kv_transfer_timed_out = False
+        # Set when the request's logits held NaN or +inf; it is failing and
+        # must not hand off or save its KV.
+        self.py_nonfinite_logits = False
         # Transfer evidence for accounting, never permission to release KV.
         # A peer cancellation counts as an error only without a matching client abort.
         self.py_kv_transfer_committed_cause: Optional[Literal[
