@@ -98,6 +98,12 @@ BOLT_CONSUME_TRIPLES = ""
 // launchStages the same way BOLT_CONSUME_ENABLED is. Only the parent pipeline
 // turns it on, for builds whose wheel reaches the tests only inside the tarball.
 STORED_WHEEL_ENABLED = false
+// Whether to tell the parent pipeline when the build its tests consume is uploaded,
+// hoisted from globalVars in launchStages the same way. The parent then starts its
+// tests while the compile-only variants are still building. ANNOUNCE_TEST_BUILD_PARENT
+// is the parent build, as [name, build_number], or null.
+ANNOUNCE_TEST_BUILD_ENABLED = false
+ANNOUNCE_TEST_BUILD_PARENT = null
 
 // In the CUDA base image, /bin/sh is the image's sh-wrap: it execs dash when
 // _CUDA_COMPAT_STATUS is set, and otherwise bash with the start-up scripts in BASH_ENV
@@ -196,6 +202,11 @@ def BOLT_PROFILE_BRANCH = "bolt_profile_branch"
 def BOLT_CONSUME_TRIPLES_KEY = "bolt_consume_triples"
 @Field
 def STORED_WHEEL_BUILD = "stored_wheel_build"
+@Field
+def ANNOUNCE_TEST_BUILD = "announce_test_build"
+// The build whose tarballs the test stages consume. The other builds are compile checks.
+@Field
+def TEST_BUILD_KEY = "Build TRT-LLM"
 def globalVars = [
     (GITHUB_PR_API_URL): null,
     (CACHED_CHANGED_FILE_LIST): null,
@@ -215,6 +226,8 @@ def globalVars = [
     (BOLT_CONSUME_TRIPLES_KEY): "",
     // Pre-declared so updateMapWithJson() populates it from the parent.
     (STORED_WHEEL_BUILD): false,
+    // Pre-declared so updateMapWithJson() populates it from the parent.
+    (ANNOUNCE_TEST_BUILD): false,
 ]
 
 // TODO: Move common variables to an unified location
@@ -519,6 +532,32 @@ def uploadPackagedBuilds(artifacts)
     }
 }
 
+// Adds "====<arch> Test Build Ready====" to the parent pipeline's description once the tarballs
+// the tests consume are uploaded; L0_MergeRequest.groovy waits for this text. Best effort:
+// without the marker, the parent starts its tests when this job ends, as it does when it did
+// not ask for the marker.
+def announceTestBuild(pipeline)
+{
+    if (!ANNOUNCE_TEST_BUILD_ENABLED) {
+        return
+    }
+    if (!ANNOUNCE_TEST_BUILD_PARENT) {
+        echo "WARNING: No parent pipeline to announce the test build to."
+        return
+    }
+    def arch = (params.targetArch == AARCH64_TRIPLE) ? "SBSA" : "x86_64"
+    def marker = "====${arch} Test Build Ready===="
+    try {
+        trtllm_utils.appendBuildDescription(
+            pipeline, ANNOUNCE_TEST_BUILD_PARENT['name'], ANNOUNCE_TEST_BUILD_PARENT['build_number'], "${marker}<br/>")
+        echo "Announced the test build to ${ANNOUNCE_TEST_BUILD_PARENT['name']} #${ANNOUNCE_TEST_BUILD_PARENT['build_number']}: ${marker}"
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        echo "WARNING: Failed to announce the test build: ${e.toString()}"
+    }
+}
+
 def buildOrCache(pipeline, key, reuseArtifactPath, artifacts, image, k8s_cpu, runner)
 {
     if (reuseArtifactPath) {
@@ -550,6 +589,9 @@ def buildOrCache(pipeline, key, reuseArtifactPath, artifacts, image, k8s_cpu, ru
                     timeout: 300
                 )
                 uploadPackagedBuilds(artifacts)
+                if (key == TEST_BUILD_KEY) {
+                    announceTestBuild(pipeline)
+                }
             }
         }
     })
@@ -963,6 +1005,13 @@ def launchStages(pipeline, cpu_arch, enableFailFast, globalVars)
             STORED_WHEEL_ENABLED = true
             echo "Packing the wheel without compression (globalVars.stored_wheel_build)"
         }
+        if (globalVars[ANNOUNCE_TEST_BUILD]?.toString() == "true") {
+            ANNOUNCE_TEST_BUILD_ENABLED = true
+            // The same parent lookup the test jobs use for their markers.
+            def parents = globalVars[ACTION_INFO]?.get('parents') ?: []
+            ANNOUNCE_TEST_BUILD_PARENT = parents.size() >= 2 ? parents[-2] : null
+            echo "Announcing the test build to the parent pipeline (globalVars.announce_test_build)"
+        }
         // Same reason as boltConsume directly above: boltPublishVariant is not
         // registered on the remote build jobs, so the Parameterized Remote
         // Trigger drops it and the param resolution at the top of this file
@@ -979,7 +1028,7 @@ def launchStages(pipeline, cpu_arch, enableFailFast, globalVars)
 
     def versionOverride = globalVars[TRTLLM_VERSION_OVERRIDE] ?: ""
     buildConfigs = [
-        "Build TRT-LLM": [LLM_DOCKER_IMAGE] + prepareLLMBuild(
+        (TEST_BUILD_KEY): [LLM_DOCKER_IMAGE] + prepareLLMBuild(
             pipeline,
             cpu_arch == AARCH64_TRIPLE ?
                 CONFIG_LINUX_AARCH64 : CONFIG_LINUX_X86_64_VANILLA,
