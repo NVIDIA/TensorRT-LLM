@@ -771,7 +771,8 @@ class MistralHFInputProcessor(MistralPixtralEncoderContract,
     def get_mm_framing_token_ids(self):
         # An image has no opening token: it starts at its first `[IMG]` and
         # closes with `[IMG_END]`.
-        return {"image": ([[]], [[self.processor.image_end_token_id]])}
+        processor: Any = self.processor  # The class comes from the checkpoint.
+        return {"image": ([[]], [[processor.image_end_token_id]])}
 
 
 class MistralNativeInputProcessor(MistralPixtralEncoderContract,
