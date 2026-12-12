@@ -3032,12 +3032,16 @@ def test_tokenized_image_and_video_preserve_prompt_order():
     assert kept[: len(apart)] == apart
     assert kept[video + video_size : image] == apart
     assert kept[image + image_size :] == apart
-    # EVS cannot prune a mixed request, so it is rejected before encoding.
-    processor.video_pruning_rate = 0.5
-    for request in ({"prompt": prompt, "mm_item_order": order}, {"prompt_token_ids": tokens}):
-        with pytest.raises(ValueError, match="EVS video pruning"):
-            process({**request, **inputs}, None)
     # A tokenizer that splits the video marker cannot keep the IDs next to it.
     processor._video_placeholder_token_ids = [1060, 24073, 1062]
     with pytest.raises(ValueError, match="not one token"):
         process({"prompt_token_ids": tokens, **inputs}, None)
+    # A modality without items is not in the request: this one has an image.
+    image_only = {"multi_modal_data": {"image": [frame], "video": []}}
+    kept, _ = process({"prompt_token_ids": [*apart, image_id, *apart], **image_only}, None)
+    assert kept[: len(apart)] == kept[-len(apart) :] == apart
+    # EVS cannot prune a mixed request, so it is rejected first, before encoding.
+    processor.video_pruning_rate = 0.5
+    for request in ({"prompt": prompt, "mm_item_order": order}, {"prompt_token_ids": tokens}):
+        with pytest.raises(ValueError, match="EVS video pruning"):
+            process({**request, **inputs}, None)
