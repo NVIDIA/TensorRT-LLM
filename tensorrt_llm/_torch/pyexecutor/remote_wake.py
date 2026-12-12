@@ -150,6 +150,19 @@ _PATH_SIGNATURES = {
         [ctypes.c_char_p, ctypes.c_uint16, ctypes.c_char_p, ctypes.POINTER(_Egress)],
         True,
     ),
+    # NIQL ABI 2.7: the same route, asked with the source address a socket binds, so a policy rule
+    # that selects by source applies too.
+    "niql_remote_egress_route_from": (
+        ctypes.c_int32,
+        [
+            ctypes.c_char_p,
+            ctypes.c_uint16,
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.POINTER(_Egress),
+        ],
+        True,
+    ),
 }
 
 
@@ -230,18 +243,22 @@ def netdev_rules(netdev: str, sys_root: str | None = None) -> tuple[str, ...]:
     return tuple(name for bit, name in _NEVER_FLAGS if flags.value & bit)
 
 
-def egress_address(peer: str, port: int = 0, oif: str | None = None) -> tuple[str, str]:
+def egress_address(
+    peer: str, port: int = 0, oif: str | None = None, src: str | None = None
+) -> tuple[str, str]:
     """The IPv4 source address the kernel picks for a TCP connection to ``peer``, and its device.
 
     NIQL's ``niql_remote_egress_route``: the kernel's route lookup for TCP to
     ``peer`` (and ``port``, 0 for none; through the network device ``oif`` when
     given), policy routing included, so a rule that selects by protocol or port
-    applies too. The device is the one the route leaves through, which need not
-    hold the source address: a rule or a route's preferred source can name
-    another device's address. A kernel before Linux 4.17 cannot look up a route
-    by protocol and port: NIQL then answers with the route for the destination
-    alone, which a connected UDP socket's local address follows, and the first
-    such answer is logged.
+    applies too. With ``src``, the address a socket binds, the lookup carries
+    that source (NIQL's ``niql_remote_egress_route_from``), so a rule that
+    selects by source applies as it does to the bound socket. The device is the
+    one the route leaves through, which need not hold the source address: a
+    rule or a route's preferred source can name another device's address. A
+    kernel before Linux 4.17 cannot look up a route by protocol and port: NIQL
+    then answers with the route for the destination alone, which a connected
+    UDP socket's local address follows, and the first such answer is logged.
 
     Returns:
         ``(source, device)``.
@@ -252,10 +269,13 @@ def egress_address(peer: str, port: int = 0, oif: str | None = None) -> tuple[st
     """
     lib = remote_library()
     out = _Egress(size=ctypes.sizeof(_Egress))
-    found = lib.egress_route(
-        peer.encode(), port, None if oif is None else oif.encode(), ctypes.byref(out)
-    )
-    _check(found, "niql_remote_egress_route")
+    device = None if oif is None else oif.encode()
+    if src is None:
+        found = lib.egress_route(peer.encode(), port, device, ctypes.byref(out))
+        _check(found, "niql_remote_egress_route")
+    else:
+        found = lib.egress_route_from(peer.encode(), port, device, src.encode(), ctypes.byref(out))
+        _check(found, "niql_remote_egress_route_from")
     if found == 1:
         _udp_route_query_noted()
     return out.src.decode(), out.dev.decode()
@@ -329,8 +349,9 @@ def refused_egress(
     to ``peer`` (:func:`egress_address`, by ``port`` and through ``oif`` when
     given, policy routing included), through the device that route names. A
     socket bound to ``local`` inside the VRF device ``oif`` routes by that
-    VRF's table, which can leave through any device of the VRF: its route is
-    the kernel's TCP route through ``oif``. The device that holds the source
+    VRF's table, which can leave through any device of the VRF, and by any rule
+    that selects by its source: its route is the kernel's TCP route through
+    ``oif`` from ``local``. The device that holds the source
     address is judged as in :func:`refused_path`, and so is the device the
     route leaves through where it is another one (:func:`netdev_rules`): a
     refusal of either refuses, naming its device. A peer this host has no path
@@ -347,7 +368,7 @@ def refused_egress(
         if local is not None:
             source = local
             if oif:
-                _, device = (egress or egress_address)(peer, port=port, oif=oif)
+                _, device = (egress or egress_address)(peer, port=port, oif=oif, src=local)
         else:
             source, device = (egress or egress_address)(peer, port=port, oif=oif)
     except OSError as error:
