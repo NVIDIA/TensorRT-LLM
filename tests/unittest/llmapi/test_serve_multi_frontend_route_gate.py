@@ -37,6 +37,7 @@ from tensorrt_llm.serve.api.anthropic.serving import (
     AnthropicCountTokensServing,
     AnthropicMessagesServing,
 )
+from tensorrt_llm.serve.api.ops.context_cancellation.serving import ContextCancellationServing
 from tensorrt_llm.serve.api.ops.system.serving import SystemServing
 from tensorrt_llm.serve.multi_frontend import FORWARDED_ROUTES
 from tensorrt_llm.serve.openai_server import OpenAIServer
@@ -105,6 +106,11 @@ def _llm_server_routes() -> list[tuple[str, str]]:
         render_resources=lambda: None
     )
     server.app.state.anthropic_serving_batches = AnthropicBatchesServing(runner=None)
+    server.app.state.ops_serving_context_cancellation = ContextCancellationServing(
+        get_auth_key=lambda: None,
+        get_executor=lambda: server.generator._executor,
+        accepts_context_controls=lambda: False,
+    )
     attach_routers(server.app, ServerCapabilities.for_role(None))
     # The configuration decides, whatever TLLM_MEM_MONITOR the caller has.
     with mock.patch.dict(os.environ):

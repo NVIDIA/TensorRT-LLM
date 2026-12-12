@@ -175,11 +175,11 @@ def context_cancellation_enabled(config: DisaggServerConfig) -> bool:
     """
     enabled = (
         config.schedule_style != "generation_first"
-        and os.getenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY") != "1"
-        and os.getenv("TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT", "0") == "1"
+        and not gen_only_benchmark_enabled()
+        and envs.TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT
     )
     if enabled:
-        if os.getenv("TRTLLM_DISAGG_NO_RETRY", "0") != "1":
+        if not envs.TRTLLM_DISAGG_NO_RETRY:
             raise ValueError("Context cancellation requires TRTLLM_DISAGG_NO_RETRY=1")
         if not config.internal_request_auth_key:
             raise ValueError("Context cancellation requires internal_request_auth_key")

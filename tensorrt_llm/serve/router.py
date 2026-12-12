@@ -31,7 +31,6 @@ from typing import (TYPE_CHECKING, Any, Awaitable, Callable, Dict, Iterable,
                     List, Optional)
 
 import aiohttp
-import grpc
 import msgpack
 from blake3 import blake3
 
@@ -39,7 +38,7 @@ from tensorrt_llm.llmapi.disagg_utils import (BUILTIN_ROUTER_TYPES,
                                               MetadataServerConfig,
                                               RouterConfig, ServerRole)
 from tensorrt_llm.logger import logger
-from tensorrt_llm.serve.cluster_storage import etcd3
+from tensorrt_llm.serve.cluster_storage import REGISTRY_IO_ERRORS
 from tensorrt_llm.serve.conversation_id import (get_request_conversation_id,
                                                 get_request_routing_id)
 from tensorrt_llm.serve.coordinator_auth import CoordinatorSession
@@ -76,7 +75,6 @@ COORDINATOR_FINISH_QUEUE_SIZE = 4096
 COORDINATOR_FINISH_DRAIN_TIMEOUT_S = 5.0
 _MAX_METADATA_HEALTH_PROBES = 16
 _CONTEXT_CAPABILITY_PROBE_TIMEOUT_S = 5.0
-_REGISTRY_IO_ERRORS = (OSError, grpc.RpcError, etcd3.Etcd3Exception)
 # Coalesce completed capability probes without waiting for a cold peer.
 _METADATA_ADMISSION_BATCH_WINDOW_S = 0.05
 # Backoff cap of a pooled /finish, which is retried until delivered (see _finish_async).
@@ -374,9 +372,9 @@ class LoadBalancingMixin:
         self._request_load_state[id(request)] = state
 
     async def _unregister_request(self, request: OpenAIRequest) -> str:
-        server = self._req_routing_table.pop(id(request), None)
-        if server is None:
-            return ""
+        # Removal may already have evicted the route. Settle the original
+        # load owner even if a new worker has since claimed the address.
+        server = self._req_routing_table.pop(id(request), "")
         state = self._request_load_state.pop(id(request), None)
         if state is not None:
             await state.decrement_load(request)
@@ -651,22 +649,21 @@ class Router(ABC):
             await self._server_preparation_func(server)
         return await self._fetch_server_info(server, self._health_check_timeout)
 
-    def _accept_server_info(self, server: str, info: dict) -> None:
+    def _accept_server_info(self, server: str, server_info: dict) -> None:
+        """Validate ``/server_info`` before marking ``server`` prepared and ready."""
+        del server, server_info
+
+    def _commit_server_info(self, server: str, info: dict) -> None:
         if self._require_context_cancellation:
             _check_context_capability(server, info)
             info = {**info, "_ctx_admission": secrets.token_hex(16)}
+        self._accept_server_info(server, info)
         self._server_info[server] = info
         self._prepared_ready_servers.add(server)
-        logger.info(f"server is ready with info: {info}")
-        self._validate_server_layout(server, info)
-
-    def _validate_server_layout(self, server: str, info: dict) -> None:
-        pass
+        logger.info(f"Server {server} is ready")
 
     async def _prepare_server(self, server: str):
         if server in self._prepared_ready_servers:
-            self._validate_server_layout(server,
-                                         self._server_info.get(server, {}))
             return
         membership = (self._servers if self._require_context_cancellation
                       and server in self._servers else None)
@@ -697,7 +694,7 @@ class Router(ABC):
                 # A health check may have started preparation for a retired
                 # address. Its result cannot update a new incarnation.
                 return
-            self._accept_server_info(server, server_info)
+            self._commit_server_info(server, server_info)
         except ServerPreparationPending as e:
             logger.warning(f"Error preparing server {server}: {e}")
         finally:
@@ -736,6 +733,13 @@ class Router(ABC):
         ) -> tuple[str, Optional[int], Optional[dict]]:
             try:
                 refreshed = await self._fetch_server_info(server, timeout)
+                if self._require_context_cancellation:
+                    _check_context_capability(server, refreshed)
+            except ContextCancellationCapabilityError:
+                async with self._lock:
+                    if self._server_reg_tokens.get(server) == token:
+                        self._retire_servers({server})
+                return server, token, None
             except RuntimeError as e:
                 logger.debug(
                     f"Skipping /server_info refresh for server {server}: {e}")
@@ -849,19 +853,14 @@ class Router(ABC):
             async with self._lock:
                 self._unstage_if_idle(server)
             raise
-        if server not in self._prepared_ready_servers:
-            async with self._lock:
-                self._unstage_if_idle(server)
-            logger.warning(
-                f"Server {server} was not added because preparation failed")
-            return False
         async with self._lock:
+            if server not in self._prepared_ready_servers:
+                self._unstage_if_idle(server)
+                logger.warning(
+                    f"Server {server} was not added because preparation failed")
+                return False
             if server not in self._servers:
-                old_servers = self._servers.copy()
-                self._servers = [*old_servers, server]
-                self._on_servers_updated(old_servers, self._servers)
-                if self._require_context_cancellation and registration_id is not None:
-                    self._server_registration_ids[server] = registration_id
+                self._publish_server(server, registration_id)
         logger.debug(
             f"Added server {server}, {self._server_role.name} current server list: {self._servers}"
         )
@@ -923,13 +922,17 @@ class Router(ABC):
                                       info: dict) -> None:
         self._stage_server(server)
         try:
-            self._accept_server_info(server, info)
+            self._commit_server_info(server, info)
+            # Watch admissions bypass _prepare_server. A refresh from an
+            # earlier registration must not update this worker at the same URL.
+            self._next_server_reg_token += 1
+            self._server_reg_tokens[server] = self._next_server_reg_token
             self._publish_server(server, registration)
         finally:
             if server not in self._servers:
                 self._prepared_ready_servers.discard(server)
                 self._server_info.pop(server, None)
-                self._unstage_server(server)
+                self._unstage_if_idle(server)
 
     async def mirror_servers(self, servers: List[str]) -> None:
         """Replace the server list with ``servers`` without preparing them.
@@ -956,7 +959,9 @@ class Router(ABC):
             for server, info in self._server_info.items() if server in servers
         }
         self._server_reg_tokens = {
-            server: tok for server, tok in self._server_reg_tokens.items() if server in servers
+            server: tok
+            for server, tok in self._server_reg_tokens.items()
+            if server in servers
         }
 
     async def sync_context_grants(self,
@@ -1102,6 +1107,7 @@ class Router(ABC):
                             f"CTX placement paused until registry recovery: {error}"
                         )
                     else:
+                        await self.refresh_server_infos()
                         self._last_successful_poll = time.monotonic()
                     await asyncio.sleep(poll_interval)
                     continue
@@ -1215,7 +1221,7 @@ class Router(ABC):
         """An unreadable registry invalidates all grants, unlike a failed worker probe."""
         try:
             return await self.fetch_live_servers(matching_role_only=True)
-        except (*_REGISTRY_IO_ERRORS, UnicodeDecodeError) as error:
+        except (*REGISTRY_IO_ERRORS, UnicodeDecodeError) as error:
             # Revoke placement grants together; request records retain their
             # original owners for finish and worker-side cancellation.
             async with self._lock:
@@ -1465,7 +1471,7 @@ class Router(ABC):
                     f"Error removing dead server from metadata service: {e}")
                 # Protected placement still requires a fresh authoritative read.
                 if not (self._require_context_cancellation
-                        and isinstance(e, _REGISTRY_IO_ERRORS)):
+                        and isinstance(e, REGISTRY_IO_ERRORS)):
                     raise
 
         return live_servers
@@ -2147,7 +2153,7 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
         worker_tpb = self._server_info.get(server, {}).get("tokens_per_block")
         return worker_tpb is None or worker_tpb == self._tokens_per_block
 
-    def _validate_server_layout(self, server: str, server_info: dict) -> None:
+    def _accept_server_info(self, server: str, server_info: dict) -> None:
         worker_tpb = server_info.get("tokens_per_block")
         if worker_tpb is not None and getattr(self, "_tpb_auto", False):
             if worker_tpb != self._tokens_per_block:
@@ -2640,13 +2646,18 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                  max_num_tokens: Optional[int] = None,
                  server_preparation_func: Optional[Callable[
                      [str], Awaitable[None]]] = None,
-                 disagg_node_id: int = 0) -> None:
+                 disagg_node_id: int = 0,
+                 require_context_cancellation: bool = False,
+                 context_auth_key: Optional[str] = None) -> None:
         del max_batch_size, max_num_tokens, use_tokens
-        super().__init__(server_role,
-                         servers,
-                         metadata_server_cfg,
-                         metadata_server,
-                         server_preparation_func=server_preparation_func)
+        super().__init__(
+            server_role,
+            servers,
+            metadata_server_cfg,
+            metadata_server,
+            server_preparation_func=server_preparation_func,
+            require_context_cancellation=require_context_cancellation,
+            context_auth_key=context_auth_key)
         self._init_load_balancing(servers)
         self._init_block_hashing(
             tokens_per_block,
@@ -3571,6 +3582,9 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         weight = self._estimate_content_weight(request, block_hashes)
 
         async with self._lock:
+            if self._require_context_cancellation and not self.has_prepared_server:
+                raise ServerPreparationPending(
+                    "No admitted CTX worker is available")
             matched_id = self._find_matching_session(block_hashes,
                                                      exclude_server)
             if matched_id is not None:
@@ -4536,6 +4550,9 @@ def create_router(
             f"Unsupported router type: {router_type}. "
             f"Supported types are: {supported} (or 'module.path:ClassName')")
     extra_args = dict(router_config.args) if router_config else {}
+    if "require_context_cancellation" in extra_args or "context_auth_key" in extra_args:
+        raise ValueError(
+            "Context cancellation is configured by the coordinator")
     if "args" in extra_args:
         raise ValueError("Place router options directly under router, "
                          "without a nested args mapping")
@@ -4555,21 +4572,25 @@ def create_router(
         logger.warning(
             "Custom ConversationRouter %s does not accept disagg_node_id; "
             "ignoring disagg_node_id=%d", router_class.__name__, disagg_node_id)
-    if _accepts_kwarg(router_class, "require_context_cancellation"):
-        extra_args["require_context_cancellation"] = require_context_cancellation
-    elif require_context_cancellation:
-        raise ValueError("The CTX router does not support logical context cancellation")
-    if _accepts_kwarg(router_class, "context_auth_key"):
+    if require_context_cancellation:
+        if not (_accepts_kwarg(router_class, "require_context_cancellation")
+                and _accepts_kwarg(router_class, "context_auth_key")):
+            raise ValueError(
+                "The CTX router does not support logical context cancellation")
+        extra_args["require_context_cancellation"] = True
         extra_args["context_auth_key"] = context_auth_key
-    elif require_context_cancellation:
-        raise ValueError("The CTX router does not support context authentication")
 
-    return router_class(router_config.server_role if router_config else None,
-                        servers,
-                        metadata_server_cfg,
-                        metadata_server,
-                        server_preparation_func=server_preparation_func,
-                        **extra_args)
+    router = router_class(router_config.server_role if router_config else None,
+                          servers,
+                          metadata_server_cfg,
+                          metadata_server,
+                          server_preparation_func=server_preparation_func,
+                          **extra_args)
+    # Plugins can accept **kwargs without forwarding them to Router.
+    if require_context_cancellation and not router.requires_context_cancellation:
+        raise ValueError(
+            "The CTX router does not support logical context cancellation")
+    return router
 
 
 def build_disagg_routers(

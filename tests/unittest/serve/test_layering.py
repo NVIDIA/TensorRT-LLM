@@ -198,6 +198,16 @@ CONTRACTS = (
         ),
     ),
     Contract(
+        name="worker cancellation routes do not depend on frontend placement or coordination",
+        importers=("tensorrt_llm.serve.api.ops.context_cancellation",),
+        forbidden=(
+            "tensorrt_llm.serve.disagg_coordinator",
+            "tensorrt_llm.serve.openai_disagg_service",
+            "tensorrt_llm.serve.router",
+        ),
+        fix="Dispatch cancellation to the worker executor injected by the composition root.",
+    ),
+    Contract(
         name="serve/_base depends on no server or endpoint module",
         importers=("tensorrt_llm.serve._base",),
         forbidden=(

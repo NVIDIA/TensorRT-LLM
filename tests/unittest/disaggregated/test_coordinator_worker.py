@@ -42,6 +42,7 @@ from itertools import chain, repeat
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import grpc
 import pytest
 import uvicorn
 from aiohttp import web
@@ -64,6 +65,7 @@ from tensorrt_llm.serve.cluster_storage import (
     WatchEvent,
     WatchEventQueue,
     WatchEventType,
+    etcd3,
 )
 from tensorrt_llm.serve.coordinator_auth import CoordinatorAuthError, CoordinatorRequestSigner
 from tensorrt_llm.serve.coordinator_server import CoordinatorServer
@@ -1544,9 +1546,11 @@ async def test_protected_metadata_rechecks_repaired_registration() -> None:
     "snapshot_error",
     [
         ConnectionError("registry unavailable"),
+        grpc.RpcError(),
+        etcd3.Etcd3Exception(),
         UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid"),
     ],
-    ids=["disconnected", "unreadable-enumeration"],
+    ids=["disconnected", "grpc", "etcd", "unreadable-enumeration"],
 )
 async def test_protected_monitor_revalidates_after_registry_outage(
     snapshot_error: Exception,
@@ -2721,6 +2725,8 @@ async def test_standalone_conversation_finish_after_removal(replace: bool) -> No
     try:
         assert await router.add_server(server, registration_id="old")
         await router.get_next_server(old)
+        original = router._server_state[server]
+        assert original._num_active_requests == 1
         assert router._server_content_load == {server: 10}
         if replace:
             assert await router.add_server(server, registration_id="new")
@@ -2730,8 +2736,12 @@ async def test_standalone_conversation_finish_after_removal(replace: bool) -> No
         expected = {server: 4} if replace else {}
         assert router._server_content_load == expected
         await router.finish_request(old, success=False)
+        await router.finish_request(old, success=False)
+        assert id(old) not in router._request_load_state
+        assert original._num_active_requests == 0
         assert router._server_content_load == expected
         if replace:
+            assert router._server_state[server]._num_active_requests == 1
             await router.finish_request(new)
             assert router._server_content_load == {server: 0}
         assert not router._req_content_entry
@@ -2923,6 +2933,62 @@ async def test_protected_metadata_admission_rechecks_probed_registration(change:
         assert not router.servers and not router.prepared_servers
     finally:
         release.set()
+        await asyncio.gather(refresh, return_exceptions=True)
+        await router.close()
+
+
+def test_context_router_must_forward_protection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A plugin accepting arbitrary options must not silently discard protection."""
+
+    class LegacyRouter(RoundRobinRouter):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args)
+
+    monkeypatch.setitem(router_module._CUSTOM_ROUTERS, "legacy_ctx", LegacyRouter)
+    config = RouterConfig(type="legacy_ctx", server_role=ServerRole.CONTEXT)
+    assert not router_module.create_router(config, []).requires_context_cancellation
+    with pytest.raises(ValueError, match="does not support logical context cancellation"):
+        router_module.create_router(
+            config, [], require_context_cancellation=True, context_auth_key="test"
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_capable", [True, False], ids=["stale-info", "stale-rejection"])
+async def test_context_refresh_tracks_the_admitted_registration(old_capable: bool) -> None:
+    """A late refresh must neither update nor revoke a replacement at the same address."""
+    router = RoundRobinRouter(ServerRole.CONTEXT, require_context_cancellation=True)
+    started, resume = asyncio.Event(), asyncio.Event()
+    capable = {"supports_logical_context_cancellation": True}
+
+    async def delayed(*args: object) -> dict:
+        started.set()
+        await resume.wait()
+        return {"supports_logical_context_cancellation": old_capable, "kv_transfer_timeout_ms": 1}
+
+    router._probe_server_info = AsyncMock(return_value=capable)
+    router._fetch_server_info = AsyncMock(side_effect=delayed)
+    assert await router.admit_context_registration("ctx", "v1", lambda: True)
+    refresh = asyncio.create_task(router.refresh_server_infos())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        router.retire_context_registrations({"ctx": "v2"})
+        assert await router.admit_context_registration("ctx", "v2", lambda: True)
+        grant = router.context_admissions()["ctx"]
+        resume.set()
+        await asyncio.wait_for(refresh, timeout=5)
+        assert "kv_transfer_timeout_ms" not in router.server_infos()["ctx"]
+        router._fetch_server_info = AsyncMock(return_value={**capable, "kv_transfer_timeout_ms": 2})
+        await router.refresh_server_infos()
+        assert router.server_infos()["ctx"]["kv_transfer_timeout_ms"] == 2
+        assert router.context_admissions() == {"ctx": grant}
+        router._fetch_server_info = AsyncMock(
+            return_value={"supports_logical_context_cancellation": False}
+        )
+        await router.refresh_server_infos()
+        assert not router.servers and not router.context_admissions()
+    finally:
+        resume.set()
         await asyncio.gather(refresh, return_exceptions=True)
         await router.close()
 

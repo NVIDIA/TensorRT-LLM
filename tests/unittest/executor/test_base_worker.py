@@ -1144,6 +1144,8 @@ def test_context_token_worker_admission_and_late_cancel(case: str) -> None:
     worker._get_logprob_params.return_value = None
     worker._effective_cache_salt = MethodType(BaseWorker._effective_cache_salt,
                                               worker)
+    worker._request_logits_processors = MethodType(
+        BaseWorker._request_logits_processors, worker)
     worker._enqueue_request = Mock(
         wraps=MethodType(BaseWorker._enqueue_request, worker))
     worker.mapping = SimpleNamespace(cp_size=1)
@@ -1227,7 +1229,7 @@ def test_context_token_worker_admission_and_late_cancel(case: str) -> None:
 
         # Use the batched classic IPC path so the proxy must serialize the
         # request and rank zero must decode it before checking admission.
-        sender = Mock(_closed=False)
+        sender = Mock(_closed=False, _submissions_closed=False)
         queue = Mock(spec=["get", "hmac_key"], hmac_key=b"test-wire-key")
         proxy = Mock(spec=GenerationExecutorProxy,
                      _frontend_postproc_pool=None,
