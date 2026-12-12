@@ -15,6 +15,8 @@ Weight layout contract:
     to ``GatedMLP.gate_up_proj.weight`` in ``components/mlp.py``.
 """
 
+from collections.abc import Callable
+
 import torch
 import torch.nn.functional as F
 
@@ -1193,6 +1195,11 @@ _NARROW_SLOT_ROWS = 256
 _SLOT_N_TILES = I_DIM // 128 // 2  # 56
 _MAX_ROWS_PER_NARROW_LAUNCH = (65535 // _SLOT_N_TILES) * _NARROW_SLOT_ROWS  # 299,520
 _num_sms = {}
+if _CUTE_DSL_AVAILABLE:
+    # The slot constants and launch limits above restate CONFIG: retune them with it.
+    assert CONFIG["preferred_cluster_mn"] == (_WIDE_SLOT_ROWS // _CTA_ROWS, 1)
+    assert CONFIG["cluster_shape_mn"] == (_NARROW_SLOT_ROWS // _CTA_ROWS, 1)
+    assert _SLOT_N_TILES * 128 * CONFIG["nsub"] == I_DIM
 
 
 def _waves(rows: int, slot_rows: int, num_sms: int) -> int:
@@ -1258,15 +1265,18 @@ def _ensure_aligned_contiguous(tensor: torch.Tensor) -> torch.Tensor:
     return tensor
 
 
-def _get_compiled(device: torch.device, slot_rows: int = _WIDE_SLOT_ROWS):
+def _get_compiled(device: torch.device, slot_rows: int = _WIDE_SLOT_ROWS) -> Callable[..., None]:
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     key = (dev_idx, slot_rows)
     fn = _compiled.get(key)
     if fn is None:
         # 256-row slots: no preferred cluster, so a slot is one plain (2, 1) cluster.
-        config = CONFIG if slot_rows == _WIDE_SLOT_ROWS else dict(CONFIG, preferred_cluster_mn=None)
+        configs = {
+            _WIDE_SLOT_ROWS: CONFIG,
+            _NARROW_SLOT_ROWS: dict(CONFIG, preferred_cluster_mn=None),
+        }
         with torch.cuda.device(device):
-            gemm = GateUpSwiGLU(**config)
+            gemm = GateUpSwiGLU(**configs[slot_rows])
             s_sym = cute.sym_int()
             x_fake = cute.runtime.make_fake_tensor(
                 cutlass.BFloat16, (s_sym, K_DIM), stride=(K_DIM, 1), assumed_align=16
@@ -1286,6 +1296,9 @@ def _get_compiled(device: torch.device, slot_rows: int = _WIDE_SLOT_ROWS):
                 options="--enable-tvm-ffi",
             )
             _compiled[key] = fn
+        # A miss compiles both slot sizes, so that no later launch on the device compiles.
+        for other in configs:
+            _get_compiled(device, other)
     return fn
 
 

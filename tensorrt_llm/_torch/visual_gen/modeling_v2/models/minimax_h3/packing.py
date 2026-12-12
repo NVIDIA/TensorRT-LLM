@@ -446,10 +446,7 @@ def build_row_timestep_plan(
     audio_timesteps[i], condition_video_timesteps[i], condition_audio_timestep)``.
 
     Which argument sets a row's time does not depend on the step, so rows are classified
-    once and a step only sorts its at most four values. Calling ``build_row_timesteps``
-    per step instead runs ``torch.full`` and ``torch.unique`` over the whole sequence for
-    every step; each of those enters an intra-op parallel region, which takes tens of
-    milliseconds when several worker processes share the same CPUs.
+    once and a step only sorts its at most four values.
 
     Steps whose values sort the same way share one index tensor: treat the returned
     tensors as read-only.

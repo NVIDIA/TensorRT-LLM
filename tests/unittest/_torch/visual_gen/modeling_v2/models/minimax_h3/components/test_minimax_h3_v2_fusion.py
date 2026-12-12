@@ -155,7 +155,9 @@ def test_attach_layout_info_rejects_out_of_range_token_tags(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_attach_layout_info_validates_steps_that_share_an_index_tensor(monkeypatch):
+def test_attach_layout_info_validates_steps_that_share_an_index_tensor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _patch_cpu_ops(monkeypatch)
     cfg = _make_model_config(num_layers=1, num_refiner_layers=0)
     model = MiniMaxH3Transformer3DModel(cfg).eval()
@@ -172,7 +174,9 @@ def test_attach_layout_info_validates_steps_that_share_an_index_tensor(monkeypat
     plan = build_row_timestep_plan(layout, [0.0, 0.25, 0.75], [0.0, 0.35, 0.85], [0.999] * 3, 1.0)
     assert plan[1][1] is plan[2][1]
 
-    def attach(timestep_plan):
+    def attach(
+        timestep_plan: list[tuple[torch.Tensor, torch.Tensor]],
+    ) -> transformer_module.MiniMaxH3LayoutInfo:
         return model.attach_layout_info(
             ctx,
             token_tags=layout.token_tags,
