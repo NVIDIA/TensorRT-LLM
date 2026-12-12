@@ -1514,6 +1514,27 @@ def test_pp_request_broadcaster_hook_does_not_corrupt_non_adp_executors(monkeypa
     assert kimi_non_adp_rb._k31_pp_prompts_to_owners is False
     assert kimi_non_adp_rb.prompts_to_owners is False
 
+    # 3. Generic KVCacheAwareADPRouter (which sorts unscheduled requests locally by prompt
+    #    tokens) must NOT enable owner-only placeholders, even though its prefix-sync is patched.
+    from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import KVCacheAwareADPRouter
+
+    generic_kv_router = KVCacheAwareADPRouter.__new__(KVCacheAwareADPRouter)
+    generic_kv_router.reads_prompt_tokens = True
+    generic_kv_exec = SimpleNamespace(
+        enable_attention_dp=True,
+        _disable_mpi=False,
+        adp_router=generic_kv_router,
+    )
+    tok = pp_runtime._CURRENT_PY_EXECUTOR.set(generic_kv_exec)
+    try:
+        generic_kv_rb = K31DeltaRequestBroadcaster(
+            cached_adp_dist, None, sync_clock=False, prompts_to_owners=False
+        )
+    finally:
+        pp_runtime._CURRENT_PY_EXECUTOR.reset(tok)
+    assert generic_kv_rb._k31_pp_prompts_to_owners is False
+    assert generic_kv_rb.prompts_to_owners is False
+
 
 @pytest.mark.cpu_only
 def test_dspark_workers_accept_logits_refined_kwarg():
@@ -1676,6 +1697,44 @@ def test_pp_first_chunk_downstream_follower_refusal_nominates_and_recovers(monke
         )
     assert ran_forward is True
 
+    # 3. Delayed vote (Test() returns False once before settling as refused): the pending-only
+    #    pass must preserve `_stalled_schedules` instead of clearing it, so persistent delayed
+    #    refusal still nominates within a bounded number of passes.
+    class _DelayedVote:
+        def __init__(self, pending_polls=1):
+            self.remaining = pending_polls
+
+        def Test(self):
+            if self.remaining > 0:
+                self.remaining -= 1
+                return False
+            return True
+
+        def Wait(self):
+            self.remaining = 0
+
+    sched3 = _FakeScheduler()
+    req3 = _FakeReq(99)
+    delayed_nominated = None
+    for step in range(1, 30):
+        pp_runtime._finish_pp_admissions(sched3)
+        visible = [r for r in [req3] if not getattr(r, "_k31_pp_pending", False)]
+        proposals = []
+        out = pp_runtime._schedule_pp_context(sched3, visible, set(), _inner_schedule, proposals)
+        if out.failed_requests:
+            delayed_nominated = step
+            assert out.failed_requests == [req3]
+            assert proposals == []
+            break
+        if proposals:
+            assert proposals == [req3]
+            req3._k31_pp_pending = True
+            sched3._k31_pp_votes.append(
+                (_DelayedVote(1), np.array([0, 0], dtype=np.int64), [(req3, (0, 64))])
+            )
+    assert delayed_nominated is not None
+    assert delayed_nominated <= 2 * sched3._DEADLOCK_STALL_ITERS + 2
+
 
 @pytest.mark.cpu_only
 def test_pp_pre_allocation_remote_tier_error_syncs_before_pp_pool_alloc(monkeypatch):
@@ -1828,12 +1887,19 @@ def test_sm103_nvfp4_dflash2_draft_config_preserves_trust_remote_code(
     """Both SM103 NVFP4 DEP and TEP `dflash2_draft_config` helpers must forward the operator's
     `trust_remote_code` setting (explicit False and True) to `ModelConfig.from_pretrained`."""
     from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__dep.modeling import (
+        dflash2_draft_config as mxfp4_dep_draft_config,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__tep.modeling import (
+        dflash2_draft_config as mxfp4_tep_draft_config,
+    )
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.modeling import (
         dflash2_draft_config as dep_draft_config,
     )
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__tep.modeling import (
         dflash2_draft_config as tep_draft_config,
     )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec import dflash2_draft_pages
     from tensorrt_llm.mapping import Mapping
 
     recorded = []
@@ -1841,6 +1907,12 @@ def test_sm103_nvfp4_dflash2_draft_config_preserves_trust_remote_code(
     def _fake_from_pretrained(checkpoint_dir, *, trust_remote_code=False, **kwargs):
         recorded.append((checkpoint_dir, trust_remote_code))
         return SimpleNamespace(
+            pretrained_config=SimpleNamespace(
+                dflash_config={"attention_mode": "mla"},
+                layer_types=["sliding_attention"] * 5,
+                sliding_window=2048,
+                is_causal=True,
+            ),
             quant_config=SimpleNamespace(kv_cache_quant_algo=None),
             extra_attrs={},
         )
@@ -1850,6 +1922,7 @@ def test_sm103_nvfp4_dflash2_draft_config_preserves_trust_remote_code(
         "from_pretrained",
         classmethod(lambda cls, *a, **kw: _fake_from_pretrained(*a, **kw)),
     )
+    dflash2_draft_pages.dflash2_drafter_config.cache_clear()
     parent_cfg = SimpleNamespace(
         attn_backend="TRTLLM",
         moe_backend="MEGAMOE_CUTEDSL",
@@ -1860,11 +1933,16 @@ def test_sm103_nvfp4_dflash2_draft_config_preserves_trust_remote_code(
         quant_config=SimpleNamespace(kv_cache_quant_algo="FP8"),
         extra_attrs={"trust_remote_code": trust_remote_code},
     )
-    spec_cfg = SimpleNamespace(speculative_model="/fake/drafter", moe_backend=None)
+    spec_cfg = SimpleNamespace(
+        speculative_model="/fake/drafter",
+        moe_backend=None,
+        spec_dec_mode=SimpleNamespace(is_dflash=lambda: True),
+        _k31_trust_remote_code=trust_remote_code,
+    )
 
     dep_draft_config(parent_cfg, spec_cfg)
     tep_draft_config(parent_cfg, spec_cfg)
-    assert recorded == [
-        ("/fake/drafter", trust_remote_code),
-        ("/fake/drafter", trust_remote_code),
-    ]
+    mxfp4_dep_draft_config(parent_cfg, spec_cfg)
+    mxfp4_tep_draft_config(parent_cfg, spec_cfg)
+    assert dflash2_draft_pages.dflash2_draft_window(spec_cfg) == 2048
+    assert recorded == [("/fake/drafter", trust_remote_code)] * 5

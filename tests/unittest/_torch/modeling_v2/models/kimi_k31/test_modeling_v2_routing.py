@@ -1089,11 +1089,11 @@ def test_k31_dspark_refusals_name_the_setting(monkeypatch, case):
     changes, missed = case
     # Test the general-target DSpark refusals on sm_107 (unless a Helix/non-perf case already
     # targets the general target); SM 10.3 perf layouts route to the SM 10.3 GQA DSpark targets.
-    if "capability" not in changes and not (
-        "config_kwargs" in changes
-        and isinstance(changes["config_kwargs"].get("mapping"), Mapping)
-        and changes["config_kwargs"]["mapping"].has_cp_helix()
-    ):
+    raw_mapping = changes.get("config_kwargs", {}).get("mapping")
+    is_helix = (isinstance(raw_mapping, Mapping) and raw_mapping.has_cp_helix()) or (
+        isinstance(raw_mapping, dict) and raw_mapping.get("cp_config", {}).get("cp_type") == "HELIX"
+    )
+    if "capability" not in changes and not is_helix:
         changes = dict(changes, capability=(10, 7))
     config, args = _deployment(monkeypatch, changes)
     with pytest.raises(ValueError, match=re.escape(missed)):
@@ -1940,10 +1940,10 @@ _SM103_MODELOPT_CASES = {
         "fp8",
         _SM103_NVFP4_DEP[1],
     ),
-    "dep8-trtllm-dspark-fp4idx": (
+    "dep8-default-dspark-fp4idx": (
         dict(world_size=8, tp_size=8, enable_attention_dp=True),
         "dspark",
-        "TRTLLM",
+        None,
         "fp4",
         "fp8",
         _SM103_NVFP4_DEP[1],
@@ -2069,6 +2069,25 @@ def test_modelopt_nvfp4_dep_slot_partition(rubin, monkeypatch, tmp_path, ep, slo
         return modeling_v2_resolve(cfg, args).__name__
 
     assert resolve(None) == _SM103_NVFP4_DEP[1]
+    # Explicit TRTLLM backend is refused on SM103 NVFP4 DEP (always constructs MegaMoE).
+    with pytest.raises(ValueError, match="does not implement explicit moe_config.backend='TRTLLM'"):
+        modeling_v2_resolve(
+            cfg,
+            _export_args(backend="TRTLLM", indexer_k_dtype="fp8"),
+        )
+    # Omitted/default backend and explicit MEGAMOE_CUTEDSL both select SM103 NVFP4 DEP.
+    assert (
+        modeling_v2_resolve(
+            cfg,
+            TorchLlmArgs(
+                model=_DUMMY_MODEL,
+                modeling_v2="require",
+                kv_cache_config=KvCacheConfig(dtype="fp8", mamba_ssm_cache_dtype="float32"),
+                sparse_attention_config=DeepSeekSparseAttentionConfig(indexer_k_dtype="fp8"),
+            ),
+        ).__name__
+        == _SM103_NVFP4_DEP[1]
+    )
     for invalid in (
         lb,
         MoePerLayerDynamicLoadBalancerConfig(num_slots=slots + ep),

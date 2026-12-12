@@ -205,6 +205,7 @@ def test_fetch_new_requests_avoids_input_token_ids_list_materialization():
         stub._cancel_queued_requests = lambda _wq: None
         stub._fetch_and_enqueue_requests = lambda _wq, _live, **kw: None
         stub._pop_from_waiting_queue = lambda _wq, _active, _states: ([item], {})
+        stub._stage_postlaunch_items = lambda items: items
         with patch("tensorrt_llm._torch.pyexecutor.py_executor.merge_requests", return_value=[]):
             PyExecutor._fetch_new_requests(stub, SimpleNamespace(), [])
         return req, item, picked

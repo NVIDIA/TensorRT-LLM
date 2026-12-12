@@ -1980,12 +1980,15 @@ class PyExecutor:
         self.request_accumulated: List[RequestQueueItem] = []
         self.new_active_requests_queue_latency_ms = 0.0
         self._disable_mpi = mpi_disabled()
-        broadcaster_cls = model_hooks.request_broadcaster_cls or RequestBroadcaster
-        if not (isinstance(broadcaster_cls, type)
-                and issubclass(broadcaster_cls, RequestBroadcaster)):
-            raise TypeError(
-                f"RuntimeHooks.request_broadcaster_cls must be a RequestBroadcaster subclass, "
-                f"got {broadcaster_cls!r}")
+        if model_hooks.request_broadcaster_cls is not None:
+            broadcaster_cls = model_hooks.request_broadcaster_cls
+            if not (isinstance(broadcaster_cls, type)
+                    and issubclass(broadcaster_cls, RequestBroadcaster)):
+                raise TypeError(
+                    "RuntimeHooks.request_broadcaster_cls must be a "
+                    f"RequestBroadcaster subclass, got {broadcaster_cls!r}")
+        else:
+            broadcaster_cls = RequestBroadcaster
         if model_hooks.prompts_to_owners:
             # Under attention DP a rank needs only the prompts of the requests
             # it owns, unless routing reads every prompt's tokens.

@@ -2076,6 +2076,9 @@ class ModelLoader:
             'kv_cache_dtype'] = self.llm_args.kv_cache_config.dtype
         config.extra_attrs["trust_remote_code"] = bool(
             self.llm_args.trust_remote_code)
+        if self.spec_config is not None:
+            object.__setattr__(self.spec_config, "_k31_trust_remote_code",
+                               bool(self.llm_args.trust_remote_code))
         config.extra_attrs["bounded_replay_on_generation"] = (
             self.llm_args.bounded_replay_on_generation)
         config.extra_attrs["breakable_prefill_cuda_graph"] = (

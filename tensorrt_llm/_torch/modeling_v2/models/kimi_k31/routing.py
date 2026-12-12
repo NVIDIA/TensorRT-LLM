@@ -1006,19 +1006,32 @@ def _bf16_projection_mismatch(llm_args: TorchLlmArgs) -> Optional[str]:
     return None
 
 
-def _engine_mismatch(llm_args: TorchLlmArgs, dep_perf_layout: bool) -> Optional[str]:
+def _engine_mismatch(
+    llm_args: TorchLlmArgs, dep_perf_layout: bool, *, nvfp4_dep_perf: bool = False
+) -> Optional[str]:
     """Why the engine settings rule the target out, or None. ``dep_perf_layout``: the deployment has the
     layout, GPU and FP8 latent KV cache of the attention-DP perf target."""
     moe = llm_args.moe_config
     backend = str(moe.backend).upper()
     # An unset backend is AUTO until the target's model defaults name TRTLLM; an AUTO the arguments
     # set stays AUTO, which the engine resolves to another backend for Kimi K3.1.
+    # SM103 NVFP4 DEP always constructs NVFP4 MegaMoE experts, so reject an explicit TRTLLM backend.
     megamoe_allowed = dep_perf_layout and backend == "MEGAMOE_CUTEDSL" and moe.load_balancer is None
+    if nvfp4_dep_perf and backend == "TRTLLM" and "backend" in moe.model_fields_set:
+        return (
+            "SM103 NVFP4 DEP runs NVFP4 MegaMoE experts and does not implement explicit "
+            "moe_config.backend='TRTLLM'; leave moe_config.backend unset or set MEGAMOE_CUTEDSL"
+        )
     if (
         not megamoe_allowed
         and backend != "TRTLLM"
         and not (backend == "AUTO" and "backend" not in moe.model_fields_set)
     ):
+        if nvfp4_dep_perf:
+            return (
+                f"SM103 NVFP4 DEP runs NVFP4 MegaMoE experts, got {moe.backend}; "
+                "leave moe_config.backend unset or set MEGAMOE_CUTEDSL"
+            )
         return (
             f"the target's routed experts run on the TRTLLM MoE backend, got {moe.backend}; leave "
             "moe_config.backend unset (the target's default), set it to TRTLLM, or use MEGAMOE_CUTEDSL on SM103 DEP"
@@ -1914,7 +1927,9 @@ def route(
             raise NoTarget(mismatch)
         if (mismatch := _draft_cache_mismatch(llm_args, model_config.mapping)) is not None:
             raise NoTarget(mismatch)
-    if (mismatch := _engine_mismatch(llm_args, dep_perf_layout)) is not None:
+    if (
+        mismatch := _engine_mismatch(llm_args, dep_perf_layout, nvfp4_dep_perf=nvfp4_dep_perf)
+    ) is not None:
         raise NoTarget(mismatch)
     if (
         dep_perf_layout
@@ -1928,6 +1943,8 @@ def route(
     # isort: off
     if sm103_nvfp4:
         model_config.extra_attrs["trust_remote_code"] = bool(llm_args.trust_remote_code)
+        if spec_config is not None:
+            object.__setattr__(spec_config, "_k31_trust_remote_code", bool(llm_args.trust_remote_code))
         if sm103_nvfp4_kv_ok and layout in _SM103_TEP_LAYOUTS:
             from .kimi_k31_pro_nvfp4__sm_103__tep.modeling import ModelingV2KimiK31ProNvfp4Sm103Tep
             return ModelingV2KimiK31ProNvfp4Sm103Tep
@@ -1939,6 +1956,9 @@ def route(
             f"or TEP8/TEP16/TEP32 layouts (got layout={layout}, bf16_latents={bf16_latents})"
         )
     if compute_capability == _PERF_COMPUTE_CAPABILITY and not bf16_latents:
+        model_config.extra_attrs["trust_remote_code"] = bool(llm_args.trust_remote_code)
+        if spec_config is not None:
+            object.__setattr__(spec_config, "_k31_trust_remote_code", bool(llm_args.trust_remote_code))
         if layout in _SM103_TEP_LAYOUTS:
             from .kimi_k31_pro_mxfp4__sm_103__tep.modeling import ModelingV2KimiK31ProMxfp4Sm103Tep
             return ModelingV2KimiK31ProMxfp4Sm103Tep

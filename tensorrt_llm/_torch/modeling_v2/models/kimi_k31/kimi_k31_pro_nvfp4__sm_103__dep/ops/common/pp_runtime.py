@@ -393,7 +393,17 @@ def _schedule_pp_context(scheduler, requests, inflight, schedule, proposals):
                 return schedule(scheduler, requests, inflight)
             current.append(req)
     if not fresh:
-        return schedule(scheduler, current, inflight)
+        prev_stalled = getattr(scheduler, "_stalled_schedules", 0)
+        has_pending_votes = bool(getattr(scheduler, "_k31_pp_votes", ()))
+        out = schedule(scheduler, current, inflight)
+        if (
+            has_pending_votes
+            and not out.failed_requests
+            and not (out.encoder_requests or out.context_requests or out.generation_requests)
+            and getattr(scheduler, "_stalled_schedules", None) == 0
+        ):
+            scheduler._stalled_schedules = prev_stalled
+        return out
 
     # plan() replaces its waiter set. Only unadmitted requests need a new
     # prefix-wait decision. A certified chunk already owns its pages.
@@ -845,6 +855,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
 
         if not getattr(PyExecutor, "_k31_current_exec_init_patched", False):
             orig_exec_init = PyExecutor.__init__
+            orig_exec_init_exec = getattr(PyExecutor, "_initialize_execution", None)
 
             def _k31_exec_init(self, *args, **kwargs):
                 tok = _CURRENT_PY_EXECUTOR.set(self)
@@ -854,6 +865,16 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                     _CURRENT_PY_EXECUTOR.reset(tok)
 
             PyExecutor.__init__ = _k31_exec_init
+            if orig_exec_init_exec is not None:
+
+                def _k31_exec_init_execution(self, *args, **kwargs):
+                    tok = _CURRENT_PY_EXECUTOR.set(self)
+                    try:
+                        return orig_exec_init_exec(self, *args, **kwargs)
+                    finally:
+                        _CURRENT_PY_EXECUTOR.reset(tok)
+
+                PyExecutor._initialize_execution = _k31_exec_init_execution
             PyExecutor._k31_current_exec_init_patched = True
 
         orig_rb_init = RequestBroadcaster.__init__
@@ -870,9 +891,18 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             # whose `Distributed.get` may cache an earlier caller's mapping).
             exe = _CURRENT_PY_EXECUTOR.get()
             if exe is not None:
+                from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import (
+                    K31ConversationPrefixADPRouter,
+                )
+
                 router = getattr(exe, "adp_router", None)
-                router_ok = not getattr(router, "reads_prompt_tokens", False) or bool(
-                    getattr(type(router), "_k31_pp_prefix_sync_patched", False)
+                # Generic KVCacheAwareADPRouter sorts unscheduled requests locally by the
+                # first 64 prompt tokens, so peers with 1-token placeholders would disagree
+                # on owner assignment. K31ConversationPrefixADPRouter routes strictly from
+                # allgathered rank states + synchronized prefix match lengths.
+                router_ok = not getattr(router, "reads_prompt_tokens", False) or (
+                    isinstance(router, K31ConversationPrefixADPRouter)
+                    and bool(getattr(type(router), "_k31_pp_prefix_sync_patched", False))
                 )
                 adp_ok = (
                     bool(getattr(exe, "enable_attention_dp", False))
@@ -1029,7 +1059,11 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                         dist.send(payload, dist.next_pp_rank, pp_tag)
 
         def _k31_broadcast_header(self, header, prefer_cpu=False):
-            if self.dist.world_size == 1 or not self.dist.has_pp:
+            if (
+                not _PP_RUNTIME_CFG["pipeline_overlap"]
+                or self.dist.world_size == 1
+                or not self.dist.has_pp
+            ):
                 return orig_broadcast_header(self, header, prefer_cpu=prefer_cpu)
             if self.dist.is_first_pp_rank:
                 header = [int(v) for v in self.dist.tp_cp_broadcast_int64(header, root=0)]
@@ -1098,7 +1132,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                 iter_stats_enabled=iter_stats_enabled,
             )
             dist = self.dist
-            if not _has_real_pp(dist) or not states:
+            if not _PP_RUNTIME_CFG["pipeline_overlap"] or not _has_real_pp(dist) or not states:
                 return states
             # Pipeline Stage 0's per-DP-rank load vector downstream so every PP
             # stage sees the exact same `num_active_requests`, `num_active_tokens`,
@@ -1161,7 +1195,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
 
         def _k31_gather_prefix_matches(self, new_requests):
             dist = getattr(self, "dist", None)
-            if not _has_real_pp(dist):
+            if not _PP_RUNTIME_CFG["pipeline_overlap"] or not _has_real_pp(dist):
                 return orig_gather_prefix(self, new_requests)
             tag = 27931
             if dist.is_first_pp_rank:
@@ -1192,6 +1226,30 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                 ]
                 if not to_probe:
                     self._all_ranks_prefix_matches = []
+                elif not filter_unknown_conv:
+                    # Generic KVCacheAwareADPRouter receives full prompts on every rank
+                    # (owner-only placeholders are disabled for it), so probe locally without
+                    # re-broadcasting the prompt token arrays within Stage 0.
+                    local_matches = []
+                    for item in to_probe:
+                        arr = _get_input_token_ids_fast(item.request)
+                        if arr is None or len(arr) <= 1:
+                            local_matches.extend([item.id, 0])
+                            continue
+                        req = item.request
+                        lora_cfg = getattr(req, "lora_config", None)
+                        lora_task_id = lora_cfg.task_id if lora_cfg is not None else None
+                        cache_salt = getattr(req, "cache_salt", None)
+                        match_len = self.kv_cache_manager.probe_prefix_match_length(
+                            arr[:-1],
+                            lora_task_id,
+                            cache_salt=cache_salt,
+                        )
+                        local_matches.extend([item.id, match_len])
+                    all_data = dist.tp_allgather(local_matches)
+                    self._all_ranks_prefix_matches = [
+                        {rd[i]: rd[i + 1] for i in range(0, len(rd), 2)} for rd in all_data
+                    ]
                 else:
                     if dist.rank == 0:
                         probe_payload = [
@@ -1296,7 +1354,8 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             self._k31_has_remote_cfg = False
             mapping = getattr(self, "mapping", None)
             if (
-                has_remote
+                _PP_RUNTIME_CFG["pipeline_overlap"]
+                and has_remote
                 and _has_real_pp(mapping)
                 and not getattr(self, "is_estimating_kv_cache", False)
                 and not getattr(self, "is_draft", False)
@@ -1325,7 +1384,8 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                 )
             mapping = getattr(self, "mapping", None)
             need_pp_align = (
-                _has_real_pp(mapping)
+                _PP_RUNTIME_CFG["pipeline_overlap"]
+                and _has_real_pp(mapping)
                 and not getattr(self, "is_estimating_kv_cache", False)
                 and not getattr(self, "is_draft", False)
             )
@@ -1594,7 +1654,8 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             # host buffer (~0.1 ms DMA wait, zero forward-overlap loss).
             dist = getattr(self, "dist", None)
             if (
-                dist is not None
+                _PP_RUNTIME_CFG["pipeline_overlap"]
+                and dist is not None
                 and getattr(dist, "has_pp", False)
                 and not torch.cuda.is_current_stream_capturing()
             ):
