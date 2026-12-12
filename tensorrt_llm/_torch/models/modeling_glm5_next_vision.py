@@ -35,7 +35,6 @@ import torch.nn as nn
 from PIL import Image
 from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig, PreTrainedModel
 
-from tensorrt_llm._torch.models.modeling_multimodal_utils import _is_mm_disagg
 from tensorrt_llm._utils import prefer_pinned
 
 from ...inputs import (
@@ -1081,7 +1080,7 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
         self.llm = AutoModelForCausalLM.from_config(llm_model_config)
 
         self.mm_encoder = None
-        if not (_is_mm_disagg() or model_config.disable_mm_encoder):
+        if not model_config.disable_mm_encoder:
             self.mm_encoder = Glm5NextVisionModelBase(copy.deepcopy(model_config)).eval()
             self.mm_encoder_groups = self.mm_encoder.mm_encoder_groups
         else:

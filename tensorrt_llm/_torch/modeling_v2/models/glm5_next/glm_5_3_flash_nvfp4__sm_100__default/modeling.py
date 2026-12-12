@@ -2085,6 +2085,8 @@ class ModelingV2Glm53FlashNvfp4Sm100Default(Glm5NextForCausalLM):
     def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
         _check_construction(model_config)
         super().__init__(model_config)
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     def load_weights(self, weights: Any, weight_mapper: BaseWeightMapper | None = None) -> None:
         _weights.load(self, weights, weight_mapper)

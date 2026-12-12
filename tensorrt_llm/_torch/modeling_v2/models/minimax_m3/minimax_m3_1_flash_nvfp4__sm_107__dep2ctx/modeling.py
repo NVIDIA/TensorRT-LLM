@@ -5512,6 +5512,8 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx(MiniMaxM3ForCausalLM):
         self._bcg_reserved_logged: set = set()
         self._wire_pointer_guard()
         self._dspark_prefill: Dict[str, bool] = {}
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     def _wire_pointer_guard(self) -> None:
         """DEP2CTX_A1_FUSED_IN_BCG (S4): this model's own pointer guard, shared by its attention layers (their captures

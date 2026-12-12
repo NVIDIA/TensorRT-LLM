@@ -35,7 +35,8 @@ from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
-from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
+from tensorrt_llm.inputs.registry import (BaseMultimodalInputProcessor,
+                                          _mm_data_to_counts)
 from tensorrt_llm.kv_hints import KvHintsInput
 from tensorrt_llm.llmapi import tracing
 from tensorrt_llm.metrics.enums import MetricNames
@@ -1379,6 +1380,15 @@ class BaseLLM:
                                     (("multi_modal_data" in inputs
                                       or "multi_modal_embeddings" in inputs))):
             if 'multi_modal_data' in inputs:
+                # Before the input processor: some (VILA) encode media themselves.
+                if self.args.disable_mm_encoder and not is_gen_only:
+                    counts = _mm_data_to_counts(inputs['multi_modal_data']
+                                                or {})
+                    if any(counts.get(key) for key in MEDIA_MODALITIES):
+                        raise ValueError(
+                            "This worker runs no multimodal encoder "
+                            "(disable_mm_encoder=True). Send raw media to a "
+                            "worker that encodes it.")
                 # TODO: The current design uses a wrapper for existing input processor (input_processor_with_hash)
                 # to handle/add multimodal hashes, positions, and lengths. Now we only support image modality.
                 # In the future, we should refactor this to:

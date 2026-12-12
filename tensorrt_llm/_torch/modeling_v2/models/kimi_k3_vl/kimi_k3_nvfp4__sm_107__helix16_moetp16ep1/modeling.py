@@ -10314,6 +10314,8 @@ class ModelingV2KimiK3Nvfp4Sm107Helix16Moetp16ep1(KimiK3Helix16UllWeights, PreTr
         model_config._frozen = False
         model_config.pretrained_config = self.llm.config
         model_config._frozen = True
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     # Forward spec-dec / weight-loading attrs to self.llm: this wrapper is not
     # itself a spec-dec model but is the outer model that those paths see.

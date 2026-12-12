@@ -24,7 +24,6 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import (
 
 from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     VisionNormalization,
-    _is_mm_disagg,
     filter_mm_token_from_input_ids,
     normalize_vision_pixels,
     vision_normalization_from_processor,
@@ -1797,7 +1796,7 @@ class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
         # Normal workers own the encoder. MM E/P handoff uses attached
         # embeddings; disable_mm_encoder serves the checkpoint text-only and
         # saves the encoder's GPU memory for the KV cache pool.
-        if not (_is_mm_disagg() or model_config.disable_mm_encoder):
+        if not model_config.disable_mm_encoder:
             vision_encoder_class = kwargs.get("vision_encoder_class")
             encoder_model_config = make_multimodal_encoder_model_config(model_config)
             if vision_encoder_class is None:
@@ -1809,7 +1808,7 @@ class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
             # Reuse the encoder's own group definition so the aggregated and
             # mm-encoder-only paths share a single source of truth.
             self.mm_encoder_groups = self.mm_encoder.mm_encoder_groups
-        elif model_config.disable_mm_encoder:
+        else:
             logger.info(
                 f"{type(self).__name__}: multimodal encoder disabled "
                 "(disable_mm_encoder=True); serving text-only requests."
