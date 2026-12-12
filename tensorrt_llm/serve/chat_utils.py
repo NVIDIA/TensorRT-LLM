@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
-import os
 import secrets
 import string
 import uuid
@@ -33,6 +32,7 @@ from tensorrt_llm.inputs.utils import (NATIVE_MISTRAL_MODEL_TYPES,
                                        apply_mm_placeholders,
                                        close_pending_loads)
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.prompt_embeds import (PROMPT_EMBEDS_PART_TYPE,
                                               ChatPromptEmbedsPart,
                                               new_chat_part)
@@ -150,7 +150,7 @@ MM_PARSER_MAP: dict[str, Callable[[ChatCompletionContentPartParam], Union[
 
 def mm_embeds_max_bytes() -> int:
     """Return the per-request limit on decoded image/video embedding bytes."""
-    value = os.environ.get(MM_EMBEDS_MAX_BYTES_ENV)
+    value = envs.TRTLLM_MM_EMBEDS_MAX_BYTES
     if value is None:
         return DEFAULT_MM_EMBEDS_MAX_BYTES
     limit = int(value)

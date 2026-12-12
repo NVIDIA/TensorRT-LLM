@@ -38,7 +38,6 @@ Two implementations for the coordinator/worker deployment:
 import asyncio
 import heapq
 import math
-import os
 import time
 from abc import ABC, abstractmethod
 from collections import OrderedDict
@@ -56,6 +55,7 @@ from tensorrt_llm.llmapi.disagg_utils import (
     worker_local_process_id,  # noqa: F401
 )
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.cluster_storage import (
     ClusterStorage,
     WatchEventType,
@@ -93,7 +93,6 @@ __all__ = [
 ]
 
 COORDINATOR_RESERVATION_TIMEOUT_ENV = "TRTLLM_DISAGG_COORDINATOR_RESERVATION_TIMEOUT"
-COORDINATOR_RESERVATION_TIMEOUT_DEFAULT_S = 180.0
 # A pooled generation seat is released by its /finish, which the fleet worker retries until
 # delivered; this expiry only reclaims the seat of a request whose frontend died without one,
 # so it must outlast the longest generation. The env timeout above, which expires non-pooled
@@ -113,16 +112,11 @@ _MONITOR_STALENESS_POLL_MULTIPLIER = 3
 
 def gen_only_benchmark_enabled() -> bool:
     """Generation-only benchmark mode, which configures no context servers."""
-    return os.getenv(GEN_ONLY_BENCHMARK_ENV) == "1"
+    return envs.TRTLLM_DISAGG_BENCHMARK_GEN_ONLY
 
 
 def coordinator_reservation_timeout() -> float:
-    timeout = float(
-        os.environ.get(
-            COORDINATOR_RESERVATION_TIMEOUT_ENV,
-            COORDINATOR_RESERVATION_TIMEOUT_DEFAULT_S,
-        )
-    )
+    timeout = envs.TRTLLM_DISAGG_COORDINATOR_RESERVATION_TIMEOUT
     if not math.isfinite(timeout):
         raise ValueError(f"{COORDINATOR_RESERVATION_TIMEOUT_ENV} must be finite")
     return timeout
