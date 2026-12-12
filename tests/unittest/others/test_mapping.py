@@ -350,3 +350,31 @@ class TestMapping(unittest.TestCase):
         self.assertEqual(m.next_pp_rank(), 1)
         self.assertEqual(m.prev_cp_rank(), 8)
         self.assertEqual(m.next_cp_rank(), 10)
+
+
+def test_to_dict_round_trips_pp_partition():
+    mapping = Mapping(world_size=2,
+                      rank=0,
+                      tp_size=1,
+                      pp_size=2,
+                      pp_partition=[10, 22])
+
+    as_dict = mapping.to_dict()
+
+    assert as_dict["pp_partition"] == [10, 22]
+    rebuilt = Mapping.from_dict(as_dict)
+    assert rebuilt == mapping
+    assert rebuilt.pp_layers(32) == mapping.pp_layers(32) == list(range(10))
+
+
+def test_to_dict_exports_a_copy_of_pp_partition():
+    mapping = Mapping(world_size=2,
+                      rank=0,
+                      tp_size=1,
+                      pp_size=2,
+                      pp_partition=[10, 22])
+
+    as_dict = mapping.to_dict()
+    as_dict["pp_partition"].append(99)
+
+    assert mapping.pp_partition == [10, 22]

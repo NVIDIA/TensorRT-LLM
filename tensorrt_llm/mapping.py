@@ -477,6 +477,7 @@ class MappingBase:
             'cp_size': self.cp_size,
             'tp_size': self.tp_size,
             'pp_size': self.pp_size,
+            'pp_partition': copy.copy(self.pp_partition),
             'moe_tp_size': self.moe_tp_size,
             'moe_cluster_size': self.moe_cluster_size,
             'moe_ep_size': self.moe_ep_size,
