@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from typing import Any
 
 from ..._router_index import moe_eplb_mode
@@ -16,6 +16,7 @@ def placement_slots(
     kinds: Sequence[str],
     moe_kinds: Collection[str],
     num_experts: int,
+    layer_ids: Iterable[int] | None = None,
 ) -> dict[str, EplbSlots]:
     """Validate static slots without registering runtime layers or allocating tensors."""
     if moe_eplb_mode(model_config) is None:
@@ -33,12 +34,13 @@ def placement_slots(
     if config.num_slots is None:
         config = config.model_copy(update={"num_slots": slots})
     mapping = model_config.mapping
+    indices = range(len(kinds)) if layer_ids is None else layer_ids
     return {
         f"l{i}_": EplbSlots.from_config(
             config, i, num_experts, mapping.moe_ep_size, mapping.moe_ep_rank
         )
-        for i, kind in enumerate(kinds)
-        if kind in moe_kinds
+        for i in indices
+        if kinds[i] in moe_kinds
     }
 
 
@@ -48,9 +50,12 @@ def create_placements(
     moe_kinds: Collection[str],
     num_experts: int,
     topk: int,
+    layer_ids: Iterable[int] | None = None,
 ) -> dict[str, EplbLayer]:
-    """Register trunk MoE layers through the shared catalog interface."""
+    """Register local trunk MoE layers through the shared catalog interface."""
     return {
         prefix: EplbLayer.register(slots, topk)
-        for prefix, slots in placement_slots(model_config, kinds, moe_kinds, num_experts).items()
+        for prefix, slots in placement_slots(
+            model_config, kinds, moe_kinds, num_experts, layer_ids=layer_ids
+        ).items()
     }

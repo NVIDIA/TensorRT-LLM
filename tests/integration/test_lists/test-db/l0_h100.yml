@@ -61,6 +61,11 @@ l0_h100:
   - unittest/_torch/modules/kimi_kda/test_kda_mixed_batch_core_layout.py
   - unittest/_torch/modules/kimi_kda/test_kimi_k3_mamba_metadata.py
   - unittest/_torch/modeling/test_glm5_next_contracts.py
+  # Nemotron Shortcut Modeling V2 unit tests on Hopper (SM90): skip the SM10x-only MXFP8
+  # swizzle loader check (covered on Blackwell) and keep the two large-address (>2^31-byte)
+  # _TP4 NVFP4 KV-store cells (tep4 decode + tp4 prefill) in pre-merge while moving the three
+  # dep4 high-memory cells to post-merge.
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut --ignore=unittest/_torch/modeling_v2/models/nemotron_shortcut/test_mxfp8_weights.py -k "not (dep4 and kv_nvfp4)"
   # ------------- MoE components tests ---------------
   # Pre-merge runs the SM-agnostic load balancer and fused DeepGEMM helper tests on B200
   # (l0_b200), and post-merge here.
@@ -393,6 +398,8 @@ l0_h100:
   # kernels/parallel pre_merge entry. test_indexer_topk.py needs no entry: its other cases
   # skip on SM90.
   - unittest/_torch/kernels/parallel/test_gvr_selfsampling_topk.py -m post_merge TIMEOUT (90)
+  # Remaining high-memory (>2^31-byte pool) NVFP4 KV-store cells for Nemotron Shortcut on SM90.
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut/ops/attention/test_modeling_v2_qsa_paged_kv_store_nvfp4.py -k "dep4 and kv_nvfp4"
   # Documentation link validation (CPU-only, no GPU needed)
   - test_doc.py::test_http_url_validity
   - test_doc.py::test_relative_path_validity

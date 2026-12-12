@@ -51,7 +51,10 @@ def block_columns(window: tuple[Any, ...], elements_per_block: int) -> tuple[Any
 
 def output_head_entry(core: Any, head: torch.Tensor) -> list[tuple[Any, ...]]:
     local_vocab = head.shape[0]
-    if local_vocab * core.tp_size != core.w["embed"].shape[0]:
+    vocab_size = getattr(core, "vocab_size", None)
+    if vocab_size is None:
+        vocab_size = core.w["embed"].shape[0]
+    if local_vocab * core.tp_size != vocab_size:
         raise ValueError("The vocabulary must divide evenly across the output projection ranks.")
     return [
         (
@@ -64,12 +67,21 @@ def output_head_entry(core: Any, head: torch.Tensor) -> list[tuple[Any, ...]]:
 
 
 def check_checkpoint_keys(
-    weights: Mapping[str, Any], expected: set[str], *, mtp_enabled: bool
+    weights: Mapping[str, Any],
+    expected: set[str],
+    *,
+    mtp_enabled: bool,
+    partial: bool = False,
 ) -> None:
     # MV2-EXCEPTION(routing): the loader first exposes the checkpoint's tensor-name set;
     # compare it with the deployment plan here before reading tensor contents.
     ignored = excluded_prefixes(mtp_enabled)
     provided = {key for key in weights if not key.startswith(ignored)}
+    if partial:
+        missing = sorted(expected - provided)
+        if missing:
+            raise ValueError(f"Checkpoint manifest mismatch: missing {missing[:8]}")
+        return
     if expected != provided:
         missing, extra = sorted(expected - provided), sorted(provided - expected)
         raise ValueError(f"Checkpoint manifest mismatch: missing {missing[:8]}, extra {extra[:8]}")
@@ -213,7 +225,14 @@ def build_manifest(core: Any) -> dict[str, list[tuple[Any, ...]]]:
         }
 
     out: dict = {}
-    for i, kind in enumerate(core.kinds):
+    local_layers = getattr(core, "local_layer_ids", None)
+    if local_layers is None:
+        local_layers = range(len(core.kinds))
+    is_first_pp = getattr(core, "is_first_pp", True)
+    is_last_pp = getattr(core, "is_last_pp", True)
+
+    for i in local_layers:
+        kind = core.kinds[i]
         p = f"{_PREFIX}layers.{i}."
         out[f"l{i}_norm_in"] = [(p + "input_layernorm.weight", None, None, None)]
         if kind in ("linear_attention", "mlp"):
@@ -249,7 +268,7 @@ def build_manifest(core: Any) -> dict[str, list[tuple[Any, ...]]]:
             out[f"l{i}_shortcut_norm"] = [(p + "shortcut_input_layernorm.weight", None, None, None)]
             out.update(moe(f"l{i}_", p))
 
-    if core.mtp_enabled:
+    if core.mtp_enabled and is_last_pp:
         for name, key in (
             ("enorm", "enorm"),
             ("hnorm", "hnorm"),
@@ -260,9 +279,11 @@ def build_manifest(core: Any) -> dict[str, list[tuple[Any, ...]]]:
             out[f"mtp_{name}"] = [(_MTP_PREFIX + key + ".weight", None, None, None)]
         out.update(attention("mtp_", _MTP_PREFIX + "block.self_attn."))
         out.update(moe("mtp_", _MTP_PREFIX + "block."))
-    out["readout"] = [(_PREFIX + "residual_readout.logit", None, None, None)]
-    out["final_norm"] = [(_PREFIX + "norm.weight", None, None, None)]
-    out["embed"] = [(_PREFIX + "embed_tokens.weight", None, None, None)]
+    if is_last_pp:
+        out["readout"] = [(_PREFIX + "residual_readout.logit", None, None, None)]
+        out["final_norm"] = [(_PREFIX + "norm.weight", None, None, None)]
+    if is_first_pp or (core.mtp_enabled and is_last_pp):
+        out["embed"] = [(_PREFIX + "embed_tokens.weight", None, None, None)]
 
     return out
 
@@ -293,6 +314,9 @@ class WeightLayout:
     latent: int
     mtp_enabled: bool
     expert_slot_ids: Mapping[str, tuple[int, ...]]
+    local_layer_ids: tuple[int, ...] | None = None
+    is_first_pp: bool = True
+    is_last_pp: bool = True
 
     @classmethod
     def from_config(cls, model_config: Any) -> WeightLayout:
@@ -301,11 +325,13 @@ class WeightLayout:
         cfg, mapping = model_config.pretrained_config, model_config.mapping
         tp = 1 if mapping.enable_attention_dp else mapping.tp_size
         spec = model_config.spec_config
+        local_layer_ids = tuple(mapping.pp_layers(len(cfg.block_types)))
         slots = placement_slots(
             model_config,
             cfg.block_types,
             ("shortcut_moe_attn", "shortcut_moe_gdp"),
             cfg.n_routed_experts,
+            layer_ids=local_layer_ids,
         )
         return cls(
             slices=dict(
@@ -334,6 +360,9 @@ class WeightLayout:
             latent=cfg.moe_latent_size,
             mtp_enabled=spec is not None and spec.spec_dec_mode.is_mtp_eagle_one_model(),
             expert_slot_ids={prefix: value.slot_experts for prefix, value in slots.items()},
+            local_layer_ids=local_layer_ids,
+            is_first_pp=mapping.is_first_pp_rank(),
+            is_last_pp=mapping.is_last_pp_rank(),
         )
 
     def matrix_shapes(self) -> dict[str, tuple[int, ...]]:
@@ -363,7 +392,11 @@ class WeightLayout:
                 }
             )
 
-        for i, kind in enumerate(self.kinds):
+        local_layers = (
+            self.local_layer_ids if self.local_layer_ids is not None else range(len(self.kinds))
+        )
+        for i in local_layers:
+            kind = self.kinds[i]
             prefix = f"l{i}_"
             if kind in ("linear_attention", "shortcut_moe_gdp"):
                 projected = self.gdp_v + sum(self.gdp_conv_sections) + (self.m + 1) * self.gdp_heads
@@ -376,7 +409,7 @@ class WeightLayout:
                 out[prefix + "down"] = (self.hidden, self.inter)
             if kind in ("shortcut_moe_attn", "shortcut_moe_gdp"):
                 moe(prefix)
-        if self.mtp_enabled:
+        if self.mtp_enabled and self.is_last_pp:
             out["mtp_eh"] = (self.hidden, 2 * self.hidden)
             attention("mtp_")
             moe("mtp_")

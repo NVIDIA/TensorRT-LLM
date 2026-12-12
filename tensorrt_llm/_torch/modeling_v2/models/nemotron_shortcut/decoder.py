@@ -14,6 +14,7 @@ import torch
 from torch import nn
 
 from tensorrt_llm._torch.distributed.allreduce_helper import force_all_reduce_deterministic
+from tensorrt_llm._torch.distributed.communicator import pp_recv_tensors, pp_send_tensors
 from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer, PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
@@ -31,6 +32,14 @@ from .gdp import GdpStep, gdp_mixer, prepare_gdp_step
 from .indexer import IndexPlan, IndexState
 from .lora import ShortcutLoraOwner
 from .moe import clamped_relu2, grouped_experts, routing_weights
+from .ops.attention.qsa_paged_kv_store_nvfp4 import (
+    qsa_paged_kv_store_nvfp4,
+    qsa_paged_kv_store_nvfp4_sm90,
+)
+from .ops.attention.qsa_paged_sparse_gqa_nvfp4 import (
+    qsa_paged_sparse_gqa_nvfp4,
+    qsa_paged_sparse_gqa_nvfp4_sm90,
+)
 
 _CALL_CONSTANTS = dict(
     output_sf=None,
@@ -148,6 +157,9 @@ class ShortcutDecoder(DecoderModel):
     # Sparse prefill constructs per-request plans from host context lengths.
     supports_prefill_cuda_graph = False
     nvfp4_kv = False
+    bf16_triton_kv = False
+    nvfp4_kv_store = qsa_paged_kv_store_nvfp4
+    nvfp4_sparse_gqa = qsa_paged_sparse_gqa_nvfp4
 
     def __init__(self, model_config: Any) -> None:
         super().__init__(model_config)
@@ -173,7 +185,13 @@ class ShortcutDecoder(DecoderModel):
             if self.deterministic_allreduce
             else self._allreduce
         )
-        self._attend = self._attention_nvfp4 if self.nvfp4_kv else self._attention_bf16
+        self._attend = (
+            self._attention_nvfp4
+            if self.nvfp4_kv
+            else self._attention_bf16_triton
+            if (self.bf16_triton_kv and cfg.index_topk is not None)
+            else self._attention_bf16
+        )
         if mapping.tp_size > 1:
             if self.tp_size > 1 and not self.deterministic_allreduce:
                 raw_strategy = getattr(model_config, "allreduce_strategy", AllReduceStrategy.AUTO)
@@ -201,9 +219,16 @@ class ShortcutDecoder(DecoderModel):
             self.allreduce_args = {}
         self.process_group = self.allreduce_args.get("process_group")
         self.dp_rank = mapping.tp_rank
+        self.pp_size = mapping.pp_size
+        self.pp_rank = mapping.pp_rank
+        self.is_first_pp = mapping.is_first_pp_rank()
+        self.is_last_pp = mapping.is_last_pp_rank()
+        self.dtype = dt
+        self.vocab_size = cfg.vocab_size
         self.kinds = list(cfg.block_types)
         self.num_layers = len(self.kinds)
-        self.has_gdp = any(kind in (_GDP, _GDP_MOE) for kind in self.kinds)
+        self.local_layer_ids = list(mapping.pp_layers(self.num_layers))
+        self.has_gdp = any(self.kinds[i] in (_GDP, _GDP_MOE) for i in self.local_layer_ids)
         spec = getattr(model_config, "spec_config", None)
         self.mtp_enabled = spec is not None and spec.spec_dec_mode.is_mtp_eagle_one_model()
         self.hidden = cfg.hidden_size
@@ -257,11 +282,16 @@ class ShortcutDecoder(DecoderModel):
             from .expert_placement import create_placements
 
             self.expert_placements = create_placements(
-                model_config, self.kinds, (_ATTN_MOE, _GDP_MOE), self.num_experts, self.topk
+                model_config,
+                self.kinds,
+                (_ATTN_MOE, _GDP_MOE),
+                self.num_experts,
+                self.topk,
+                layer_ids=self.local_layer_ids,
             )
 
-        attention_layers = [i for i, kind in enumerate(self.kinds) if kind == _ATTN_MOE]
-        if self.mtp_enabled:
+        attention_layers = [i for i in self.local_layer_ids if self.kinds[i] == _ATTN_MOE]
+        if self.mtp_enabled and self.is_last_pp:
             attention_layers.append(self.num_layers)
         self.index = (
             IndexState(
@@ -271,8 +301,11 @@ class ShortcutDecoder(DecoderModel):
                 index_dim=self.index_dim,
                 batch_invariant=self.batch_invariant,
                 nvfp4_kv=self.nvfp4_kv,
+                bf16_triton_kv=self.bf16_triton_kv,
+                nvfp4_kv_store=self.nvfp4_kv_store,
+                nvfp4_sparse_gqa=self.nvfp4_sparse_gqa,
             )
-            if self.index_topk is not None
+            if (self.index_topk is not None and attention_layers)
             else None
         )
         self.slices = dict(
@@ -284,7 +317,8 @@ class ShortcutDecoder(DecoderModel):
 
         H, f32 = self.hidden, torch.float32
         w = nn.ParameterDict()
-        for i, kind in enumerate(self.kinds):
+        for i in self.local_layer_ids:
+            kind = self.kinds[i]
             for conn in _CONNECTIONS[kind]:
                 w[f"l{i}_{conn}_read"] = P(self.streams, dtype=f32)
                 w[f"l{i}_{conn}_write"] = P(self.streams, dtype=f32)
@@ -306,19 +340,22 @@ class ShortcutDecoder(DecoderModel):
                 w[f"l{i}_shortcut_read"] = P(self.streams, dtype=f32)
                 w[f"l{i}_shortcut_norm"] = P(H)
                 self._declare_moe(w, f"l{i}_", P)
-        if self.mtp_enabled:
+        if self.mtp_enabled and self.is_last_pp:
             for name in ("enorm", "hnorm", "norm_in", "final_norm"):
                 w["mtp_" + name] = P(H)
             self._declare_matrix(w, "mtp_eh", (H, 2 * H), P)
             self._declare_attention(w, "mtp_", P)
             self._declare_moe(w, "mtp_", P)
-        w["readout"] = P(self.streams, dtype=f32)
-        w["final_norm"] = P(H)
-        w["embed"] = P(cfg.vocab_size, H)
+        if self.is_last_pp:
+            w["readout"] = P(self.streams, dtype=f32)
+            w["final_norm"] = P(H)
+        if self.is_first_pp or (self.mtp_enabled and self.is_last_pp):
+            w["embed"] = P(cfg.vocab_size, H)
 
         self.adapters = nn.ModuleDict()
         if model_config.lora_config is not None:
-            for i, kind in enumerate(self.kinds):
+            for i in self.local_layer_ids:
+                kind = self.kinds[i]
                 if kind == _ATTN_MOE:
                     slots = {
                         "q": (LoraModuleType.ATTENTION_Q, self.heads_q * self.head_dim),
@@ -342,8 +379,13 @@ class ShortcutDecoder(DecoderModel):
         self.w = w
         self._layers = None
         self._kv_layer = {}
+        self._cache_bound = False
         self.prefill_target = PrefillTarget(self)
         self.decode_target = DecodeTarget(self)
+
+    def __pp_init__(self) -> None:
+        # Pipeline stages are already sliced at construction via local_layer_ids.
+        pass
 
     def _declare_matrix(
         self,
@@ -389,8 +431,9 @@ class ShortcutDecoder(DecoderModel):
         """Build matrix views and FP32 stream factors after loading the parameters."""
         w = self.w
         layers = []
-        for i, kind in enumerate(self.kinds):
-            p = {"kind": kind, "norm_in": w[f"l{i}_norm_in"]}
+        for i in self.local_layer_ids:
+            kind = self.kinds[i]
+            p = {"layer_idx": i, "kind": kind, "norm_in": w[f"l{i}_norm_in"]}
             for conn in _CONNECTIONS[kind]:
                 p[f"{conn}_read"] = torch.sigmoid(w[f"l{i}_{conn}_read"])
                 p[f"{conn}_write"] = 2.0 * torch.sigmoid(w[f"l{i}_{conn}_write"])
@@ -415,8 +458,8 @@ class ShortcutDecoder(DecoderModel):
                 p.update(self._moe_views(f"l{i}_"))
             layers.append(p)
         self._layers = layers
-        self._readout = torch.sigmoid(w["readout"])
-        if self.mtp_enabled:
+        self._readout = torch.sigmoid(w["readout"]) if self.is_last_pp else None
+        if self.mtp_enabled and self.is_last_pp:
             self.mtp = {
                 name: w["mtp_" + name] for name in ("enorm", "hnorm", "norm_in", "final_norm")
             }
@@ -469,16 +512,17 @@ class ShortcutDecoder(DecoderModel):
             "not treat this checkpoint as a hybrid linear-attention model"
         )
         kv_layer = {
-            i: manager.layer_offsets[i] for i, kind in enumerate(self.kinds) if kind == _ATTN_MOE
+            i: manager.layer_offsets[i] for i in self.local_layer_ids if self.kinds[i] == _ATTN_MOE
         }
         # Every attention block is full (no window), so all of them address one
         # pool; the rows of GDP and MLP blocks are the manager's business.
         mapping = md.host_kv_cache_pool_mapping.tolist()
         pools = {mapping[local][0] for local in kv_layer.values()}
-        assert len(pools) == 1, f"one attention window class expected; pool ids {sorted(pools)}"
+        assert len(pools) <= 1, f"one attention window class expected; pool ids {sorted(pools)}"
         self._kv_layer = kv_layer
         if self.index is not None:
-            self.index.bind(md, self.w["final_norm"].device)
+            self.index.bind(md, next(iter(self.w.values())).device)
+        self._cache_bound = True
 
     @staticmethod
     def _project(
@@ -605,6 +649,20 @@ class ShortcutDecoder(DecoderModel):
     ) -> torch.Tensor:
         return plan.attend_nvfp4(layer, qkv, iq, p["kv_scales"], p["inv_kv_scales"])
 
+    @staticmethod
+    def _attention_bf16_triton(
+        local_layer: int,
+        p: dict[str, Any],
+        qkv: torch.Tensor,
+        iq: torch.Tensor | None,
+        step: dict[str, Any],
+        md: Any,
+        plan: IndexPlan | None,
+        layer: int,
+    ) -> torch.Tensor:
+        assert plan is not None, "SM90 BF16 sparse attention requires an IndexPlan"
+        return plan.attend_bf16(layer, qkv, iq)
+
     def _attention_bf16(
         self,
         local_layer: int,
@@ -722,13 +780,33 @@ class ShortcutDecoder(DecoderModel):
         if spec_metadata is not None:
             raise ValueError("ShortcutForCausalLM handles speculative decoding metadata.")
         rows = inputs_embeds.shape[0] if inputs_embeds is not None else input_ids.numel()
-        if rows and not self._kv_layer:
+        if rows and not self._cache_bound:
             # MV2-EXCEPTION(modelcore): the runtime creates cache managers after loading;
             # their fixed layer offsets become available only at the first nonempty step.
             self._bind_cache_layout(attn_metadata)
         target = self.prefill_target if attn_metadata.num_contexts else self.decode_target
         prepared = target.prepare(attn_metadata, rows)
         return target.forward(input_ids, inputs_embeds, prepared, lora_params)
+
+
+class Sm90ShortcutDecoder(ShortcutDecoder):
+    """Shared Hopper (SM90) decoder base for BF16, MXFP8, and NVFP4 targets."""
+
+    # Hopper lacks SM100 trtllm-gen token-sparse FMHA and native FP4 PTX conversion;
+    # route BF16 sparse attention through Triton QSA and bind software NVFP4 ops at load.
+    bf16_triton_kv = True
+    nvfp4_kv_store = qsa_paged_kv_store_nvfp4_sm90
+    nvfp4_sparse_gqa = qsa_paged_sparse_gqa_nvfp4_sm90
+
+    def _read_streams(
+        self, streams: torch.Tensor, factors: torch.Tensor, weight: torch.Tensor
+    ) -> torch.Tensor:
+        # Fixed-order FP32 accumulation avoids Hopper cuBLAS batched-GEMV algorithm
+        # switches across batch sizes (e.g. M=1 decode vs M>1000 mixed batches).
+        mixed = streams[:, 0] * factors[0]
+        for stream in range(1, streams.shape[1]):
+            mixed = mixed + streams[:, stream] * factors[stream]
+        return self._norm(mixed.to(weight.dtype), weight)
 
 
 @dataclass(frozen=True)
@@ -787,24 +865,41 @@ class _DecoderTarget:
     ) -> torch.Tensor:
         core = self.core
         md = prepared.metadata
-        embedding = (
-            nn.functional.embedding(input_ids.long(), core.w["embed"])
-            if inputs_embeds is None
-            else inputs_embeds
-        )
-        if embedding.shape[0] == 0:
-            # An idle attention-DP rank still owns experts needed by its peers.
-            if core.attn_dp and prepared.peer_active:
-                for p in core._layers:
-                    if p["kind"] in (_ATTN_MOE, _GDP_MOE):
-                        core.moe(p, embedding, embedding, prepared.dp_sizes, core.tp_reduce)
-            return embedding
+        if core.is_first_pp:
+            embedding = (
+                nn.functional.embedding(input_ids.long(), core.w["embed"])
+                if inputs_embeds is None
+                else inputs_embeds
+            )
+            if embedding.shape[0] == 0:
+                # An idle attention-DP rank still owns experts needed by its peers.
+                if core.attn_dp and prepared.peer_active:
+                    for p in core._layers:
+                        if p["kind"] in (_ATTN_MOE, _GDP_MOE):
+                            core.moe(p, embedding, embedding, prepared.dp_sizes, core.tp_reduce)
+                return embedding
+            streams = embedding.float()[:, None, :].expand(-1, core.streams, -1)
+        else:
+            rows = inputs_embeds.shape[0] if inputs_embeds is not None else input_ids.numel()
+            device = next(iter(core.w.values())).device
+            if rows == 0:
+                empty = torch.empty((0, core.hidden), dtype=core.dtype, device=device)
+                if core.attn_dp and prepared.peer_active:
+                    for p in core._layers:
+                        if p["kind"] in (_ATTN_MOE, _GDP_MOE):
+                            core.moe(p, empty, empty, prepared.dp_sizes, core.tp_reduce)
+                return empty
+            streams = torch.empty(
+                (rows, core.streams, core.hidden), dtype=torch.float32, device=device
+            )
+            pp_recv_tensors([streams])
+
         step, plan = prepared.step, prepared.plan
         read_streams, tp_reduce = prepared.read_streams, prepared.tp_reduce
-        streams = embedding.float()[:, None, :].expand(-1, core.streams, -1)
         pending = None
 
-        for i, p in enumerate(core._layers):
+        for p in core._layers:
+            i = p["layer_idx"]
             kind = p["kind"]
             if kind in (_GDP, _MLP):
                 streams, (x,) = core._norm_reads(
@@ -841,6 +936,15 @@ class _DecoderTarget:
                 )
                 u = core.moe(p, routed_in, shared_in, prepared.dp_sizes, tp_reduce)
                 pending = (u, p["moe_write"], p["moe_retain"])
+
+        if not core.is_last_pp:
+            if pending is not None:
+                update, write, retain = pending
+                streams = torch.addcmul(
+                    streams * retain[:, None], update.float()[:, None], write[:, None]
+                )
+            pp_send_tensors([streams.contiguous()])
+            return streams[:, 0].to(core.dtype)
 
         _, (out,) = core._norm_reads(
             streams, pending, ((core._readout, core.w["final_norm"]),), read_streams
@@ -891,7 +995,7 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
         )
         self.draft_model = None
         self.spec_worker = None
-        if self.model.mtp_enabled:
+        if self.model.mtp_enabled and self.model.is_last_pp:
             from tensorrt_llm._torch.speculative import (
                 get_spec_worker,
                 should_use_separate_draft_kv_cache,
@@ -929,7 +1033,7 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
                 position_ids,
                 inputs_embeds,
                 return_context_logits,
-                spec_metadata,
+                None if not self.model.is_last_pp else spec_metadata,
                 lora_params,
                 **kwargs,
             )

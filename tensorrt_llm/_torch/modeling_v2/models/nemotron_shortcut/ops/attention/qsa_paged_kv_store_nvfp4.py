@@ -98,17 +98,37 @@ def _rcp_approx(x):
 
 
 @triton.jit
-def _e2m1x2(lo, hi):
-    """One byte of two e2m1 codes, `lo` in the low nibble (`cvt.rn.satfinite`)."""
-    return tl.inline_asm_elementwise(
-        "{ .reg .b8 t; .reg .b16 s; cvt.rn.satfinite.e2m1x2.f32 t, $2, $1; "
-        "mov.b16 s, {t, t}; cvt.u32.u16 $0, s; }",
-        "=r,f,f",
-        [lo, hi],
-        dtype=tl.int32,
-        is_pure=True,
-        pack=1,
+def _e2m1_code_sw(x):
+    """Software fp32 -> e2m1 code (0..15), bitwise equal to `cvt.rn.satfinite.e2m1x2.f32`."""
+    mag = tl.abs(x)
+    code = (
+        (mag > 0.25).to(tl.int32)
+        + (mag >= 0.75).to(tl.int32)
+        + (mag > 1.25).to(tl.int32)
+        + (mag >= 1.75).to(tl.int32)
+        + (mag > 2.5).to(tl.int32)
+        + (mag >= 3.5).to(tl.int32)
+        + (mag > 5.0).to(tl.int32)
     )
+    sign = ((x.to(tl.uint32, bitcast=True) >> 28) & 0x8).to(tl.int32)
+    code = code | sign
+    return tl.where(x != x, 7, code)
+
+
+@triton.jit
+def _e2m1x2(lo, hi, HAS_FP4_CVT: tl.constexpr):
+    """One byte of two e2m1 codes, `lo` in the low nibble (`cvt.rn.satfinite`)."""
+    if HAS_FP4_CVT:
+        return tl.inline_asm_elementwise(
+            "{ .reg .b8 t; .reg .b16 s; cvt.rn.satfinite.e2m1x2.f32 t, $2, $1; "
+            "mov.b16 s, {t, t}; cvt.u32.u16 $0, s; }",
+            "=r,f,f",
+            [lo, hi],
+            dtype=tl.int32,
+            is_pure=True,
+            pack=1,
+        )
+    return _e2m1_code_sw(lo) | (_e2m1_code_sw(hi) << 4)
 
 
 @triton.jit
@@ -117,6 +137,7 @@ def _quantize_row(
     stride_dim,
     global_scale,
     HEAD_DIM: tl.constexpr,
+    HAS_FP4_CVT: tl.constexpr,
 ):
     """One head row: (packed e2m1 bytes [D/2], e4m3 scale bytes [D/16])."""
     pairs = tl.arange(0, HEAD_DIM // 2)
@@ -138,7 +159,7 @@ def _quantize_row(
     hi_scaled = tl.reshape(
         tl.reshape(hi, [HEAD_DIM // 16, 8]) * out_scale[:, None], [HEAD_DIM // 2]
     )
-    packed = (_e2m1x2(lo_scaled, hi_scaled) & 0xFF).to(tl.uint8)
+    packed = (_e2m1x2(lo_scaled, hi_scaled, HAS_FP4_CVT) & 0xFF).to(tl.uint8)
     return packed, sf_code.to(tl.uint8, bitcast=True)
 
 
@@ -177,6 +198,7 @@ def _qsa_paged_kv_store_nvfp4_kernel(
     bt_stride_page,
     HEAD_DIM: tl.constexpr,
     TOKENS_PER_BLOCK: tl.constexpr,
+    HAS_FP4_CVT: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1).to(tl.int64)
@@ -196,12 +218,14 @@ def _qsa_paged_kv_store_nvfp4_kernel(
         k_stride_dim,
         tl.load(kv_scale_orig_quant + 1),
         HEAD_DIM,
+        HAS_FP4_CVT,
     )
     v_data, v_sf = _quantize_row(
         v + row * v_stride_row + head * v_stride_head,
         v_stride_dim,
         tl.load(kv_scale_orig_quant + 2),
         HEAD_DIM,
+        HAS_FP4_CVT,
     )
     pairs = tl.arange(0, HEAD_DIM // 2)
     blocks = tl.arange(0, HEAD_DIM // 16)
@@ -250,6 +274,7 @@ def _store_nvfp4(
     block_table: torch.Tensor,
     tokens_per_block: int,
     kv_scale_orig_quant: torch.Tensor,
+    has_fp4_cvt: bool = True,
 ) -> None:
     """Quantize rows of K and V to NVFP4 and store them into their pages (see the entry)."""
     if k.ndim != 3 or v.shape != k.shape:
@@ -335,6 +360,7 @@ def _store_nvfp4(
         block_table.stride(1),
         HEAD_DIM=head_dim,
         TOKENS_PER_BLOCK=tokens_per_block,
+        HAS_FP4_CVT=has_fp4_cvt,
         num_warps=4,
     )
 
@@ -528,6 +554,7 @@ class QsaPagedKvStoreNvfp4(OpWrapper):
             block_table=block_table,
             tokens_per_block=tokens_per_block,
             kv_scale_orig_quant=kv_scale_orig_quant,
+            has_fp4_cvt=True,
         )
         return k_cache, v_cache, k_scale_cache, v_scale_cache
 
@@ -590,3 +617,71 @@ class QsaPagedKvStoreNvfp4(OpWrapper):
 
 
 qsa_paged_kv_store_nvfp4 = QsaPagedKvStoreNvfp4()
+
+
+class QsaPagedKvStoreNvfp4Sm90(OpWrapper):
+    """Software-conversion NVFP4 K/V store for Hopper (SM90), bitwise equal to native SM100+."""
+
+    ARCHS = frozenset({Arch.SM_90})
+    CELLS = tuple(c for c in QsaPagedKvStoreNvfp4.CELLS if not c.spec["thop_append"])
+
+    def __call__(
+        self,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        k_scale_cache: torch.Tensor,
+        v_scale_cache: torch.Tensor,
+        request_indices: torch.Tensor,
+        logical_positions: torch.Tensor,
+        block_table: torch.Tensor,
+        tokens_per_block: int,
+        kv_scale_orig_quant: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        _store_nvfp4(
+            k=k,
+            v=v,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            k_scale_cache=k_scale_cache,
+            v_scale_cache=v_scale_cache,
+            request_indices=request_indices,
+            logical_positions=logical_positions,
+            block_table=block_table,
+            tokens_per_block=tokens_per_block,
+            kv_scale_orig_quant=kv_scale_orig_quant,
+            has_fp4_cvt=False,
+        )
+        return k_cache, v_cache, k_scale_cache, v_scale_cache
+
+    def reference(
+        self,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        k_scale_cache: torch.Tensor,
+        v_scale_cache: torch.Tensor,
+        request_indices: torch.Tensor,
+        logical_positions: torch.Tensor,
+        block_table: torch.Tensor,
+        tokens_per_block: int,
+        kv_scale_orig_quant: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return qsa_paged_kv_store_nvfp4.reference(
+            k,
+            v,
+            k_cache,
+            v_cache,
+            k_scale_cache,
+            v_scale_cache,
+            request_indices,
+            logical_positions,
+            block_table,
+            tokens_per_block,
+            kv_scale_orig_quant,
+        )
+
+
+qsa_paged_kv_store_nvfp4_sm90 = QsaPagedKvStoreNvfp4Sm90()

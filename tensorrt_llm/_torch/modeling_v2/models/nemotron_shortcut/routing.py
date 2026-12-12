@@ -34,6 +34,19 @@ _FOUR_RANK_LAYOUTS = {
     (4, True, 2, 2),
     (4, True, 4, 1),
 }
+_EIGHT_RANK_TP_LAYOUTS = {
+    (8, False, 1, 8),
+    (8, False, 2, 4),
+    (8, False, 4, 2),
+    (8, False, 8, 1),
+}
+_EIGHT_RANK_LAYOUTS = _EIGHT_RANK_TP_LAYOUTS | {
+    (8, True, 1, 8),
+    (8, True, 2, 4),
+    (8, True, 4, 2),
+    (8, True, 8, 1),
+}
+_SM90_QUANTIZED_LAYOUTS = _FOUR_RANK_LAYOUTS | _EIGHT_RANK_LAYOUTS
 _QUANTIZED_LAYOUTS = _FOUR_RANK_LAYOUTS | {
     (1, False, 1, 1),
     (2, False, 1, 2),
@@ -49,8 +62,8 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
 
     cfg = model_config.pretrained_config
     mapping = model_config.mapping
-    if compute_capability not in ((10, 0), (10, 3)):
-        raise NoTarget("The text decoder requires SM100 or SM103.")
+    if compute_capability not in ((9, 0), (10, 0), (10, 3)):
+        raise NoTarget("The text decoder requires SM90, SM100 or SM103.")
     if llm_args.attn_backend != "TRTLLM":
         raise NoTarget("Nemotron Shortcut requires attn_backend='TRTLLM'.")
     if llm_args.torch_compile_config is not None:
@@ -87,6 +100,20 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
     if model_config.torch_dtype != torch.bfloat16:
         raise NoTarget("The text decoder requires BF16 activations.")
     quant = model_config.quant_config.quant_algo
+    if compute_capability == (9, 0):
+        # With H200 HBM the checkpoint weights need at least eight ranks for BF16 and four for MXFP8/NVFP4.
+        if quant is None and mapping.world_size < 8:
+            raise NoTarget(
+                "The BF16 Nemotron Shortcut checkpoint requires at least eight GPUs on SM90."
+            )
+        if quant == QuantAlgo.MXFP8 and mapping.world_size < 4:
+            raise NoTarget(
+                "The MXFP8 Nemotron Shortcut checkpoint requires at least four GPUs on SM90."
+            )
+        if quant == QuantAlgo.MIXED_PRECISION and mapping.world_size < 4:
+            raise NoTarget(
+                "The NVFP4 Nemotron Shortcut checkpoint requires at least four GPUs on SM90."
+            )
     if compute_capability == (10, 0):
         # With GB200 HBM the checkpoint weights need two ranks for NVFP4 and four for MXFP8.
         if quant is None:
@@ -131,7 +158,24 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         raise NoTarget(
             "The text decoder requires FP32 recurrent state without stochastic rounding."
         )
-    if (
+    sm90_bf16_pp2 = (
+        compute_capability == (9, 0)
+        and quant is None
+        and mapping.pp_size == 2
+        and mapping.tp_size == 8
+        and mapping.world_size == 16
+        and mapping.tp_size <= mapping.gpus_per_node
+        and not mapping.enable_attention_dp
+    )
+    if sm90_bf16_pp2:
+        if (
+            mapping.attn_cp_size != 1
+            or mapping.moe_tp_size * mapping.moe_ep_size != mapping.tp_size
+            or mapping.enable_lm_head_tp_in_adp
+            or mapping.dwdp_enabled
+        ):
+            raise NoTarget("The 16-GPU SM90 BF16 decoder requires PP2 x TP8 with MoE TP/EP=8.")
+    elif (
         mapping.world_size != mapping.tp_size
         or mapping.attn_cp_size != 1
         or mapping.moe_tp_size * mapping.moe_ep_size != mapping.world_size
@@ -220,7 +264,7 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
     ):
         raise NoTarget("The checkpoint has unsupported mixer, residual or expert settings.")
     layout = (
-        mapping.world_size,
+        mapping.tp_size if sm90_bf16_pp2 else mapping.world_size,
         mapping.enable_attention_dp,
         mapping.moe_tp_size,
         mapping.moe_ep_size,
@@ -232,6 +276,18 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         except ValueError as error:
             raise NoTarget(str(error)) from error
     if quant is None:
+        if compute_capability == (9, 0):
+            if layout not in _EIGHT_RANK_TP_LAYOUTS:
+                raise NoTarget(f"Unsupported BF16 text decoder mapping: {layout}.")
+            if media:
+                from .bf16__sm_90__default.multimodal import (
+                    ShortcutBf16Sm90ForConditionalGeneration,
+                )
+
+                return ShortcutBf16Sm90ForConditionalGeneration
+            from .bf16__sm_90__default.modeling import ShortcutBf16Sm90ForCausalLM
+
+            return ShortcutBf16Sm90ForCausalLM
         if layout not in _FOUR_RANK_LAYOUTS:
             raise NoTarget(f"Unsupported BF16 text decoder mapping: {layout}.")
         if media:
@@ -245,6 +301,24 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         recipe = model_config.quant_config
         if "group_size" in recipe.model_fields_set and recipe.group_size not in (None, 32):
             raise NoTarget("The MXFP8 text decoder requires 32-element scale blocks.")
+        if compute_capability == (9, 0):
+            if layout not in _SM90_QUANTIZED_LAYOUTS:
+                raise NoTarget(f"Unsupported MXFP8 text decoder mapping: {layout}.")
+            from .mxfp8__sm_90__default.weights import plan_weights
+
+            try:
+                plan_weights(model_config)
+            except ValueError as error:
+                raise NoTarget(str(error)) from error
+            if media:
+                from .mxfp8__sm_90__default.multimodal import (
+                    ShortcutMxfp8Sm90ForConditionalGeneration,
+                )
+
+                return ShortcutMxfp8Sm90ForConditionalGeneration
+            from .mxfp8__sm_90__default.modeling import ShortcutMxfp8Sm90ForCausalLM
+
+            return ShortcutMxfp8Sm90ForCausalLM
         if layout not in _QUANTIZED_LAYOUTS or mapping.world_size == 1:
             raise NoTarget(f"Unsupported MXFP8 text decoder mapping: {layout}.")
         from .mxfp8__sm_10x__default.weights import plan_weights
@@ -261,6 +335,24 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
 
         return ShortcutMxfp8ForCausalLM
     if quant == QuantAlgo.MIXED_PRECISION:
+        if compute_capability == (9, 0):
+            if layout not in _SM90_QUANTIZED_LAYOUTS:
+                raise NoTarget(f"Unsupported mixed-precision text decoder mapping: {layout}.")
+            from .nvfp4__sm_90__default.weights import plan_weights
+
+            try:
+                plan_weights(model_config)
+            except ValueError as error:
+                raise NoTarget(str(error)) from error
+            if media:
+                from .nvfp4__sm_90__default.multimodal import (
+                    ShortcutNvfp4Sm90ForConditionalGeneration,
+                )
+
+                return ShortcutNvfp4Sm90ForConditionalGeneration
+            from .nvfp4__sm_90__default.modeling import ShortcutNvfp4Sm90ForCausalLM
+
+            return ShortcutNvfp4Sm90ForCausalLM
         if layout not in _QUANTIZED_LAYOUTS:
             raise NoTarget(f"Unsupported mixed-precision text decoder mapping: {layout}.")
         from .nvfp4__sm_10x__default.weights import plan_weights

@@ -27,7 +27,8 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention impo
     qsa_paged_sparse_gqa_nvfp4 as _entry,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_paged_sparse_gqa_nvfp4 import (
-    qsa_paged_sparse_gqa_nvfp4 as op,
+    qsa_paged_sparse_gqa_nvfp4,
+    qsa_paged_sparse_gqa_nvfp4_sm90,
 )
 
 __extra_import_path__ = ["../../../.."]
@@ -36,6 +37,11 @@ from _validating import assert_within_ulp, certifying, validating  # noqa: E402,
 assert torch.cuda.is_available(), "qsa_paged_sparse_gqa_nvfp4 requires a CUDA device"
 
 DEV = "cuda"
+op = (
+    qsa_paged_sparse_gqa_nvfp4
+    if torch.cuda.get_device_capability()[0] >= 10
+    else qsa_paged_sparse_gqa_nvfp4_sm90
+)
 ENGINE_MAX_SEQ_LEN = 8192
 #: The e4m3fn NaN bit pattern.
 E4M3_NAN = 0x7F
@@ -363,3 +369,58 @@ def test_rejects_positions_without_a_compress_ratio() -> None:
     with pytest.raises(ValueError, match=re.escape(message)):
         with validating(op):
             op(**args)
+
+
+# MV2-EXCEPTION(unit-test): regression test; leading all-padded (-1) tiles produced NaN in #23484
+@pytest.mark.parametrize("batch_invariant", [True, False], ids=["batch_invariant", "splitk"])
+def test_leading_padded_tile_matches_reference(batch_invariant: bool, launches) -> None:
+    """A full leading -1 tile before valid keys in the same split must not NaN-poison softmax."""
+    args = _build(CKPT, seed=9200)
+    args["batch_invariant"] = batch_invariant
+    selected = args["selected_tokens"].clone()
+    rows, width = selected.shape
+    kv_heads = args["k_cache"].shape[1]
+    if batch_invariant:
+        block_n, num_splits = 32, 1
+    else:
+        block_n, num_splits, _ = _entry._splitk_launch_config(rows, kv_heads, width)
+        assert num_splits > 1, "split-K regression requires multiple splits"
+    num_tiles = math.ceil(width / block_n)
+    split1_tile = num_tiles // num_splits
+    split2_tile = (2 * num_tiles) // num_splits if num_splits > 1 else num_tiles
+    split1_start = split1_tile * block_n
+    selected[:4].fill_(-1)
+    # Row 0: split 0 tile 0 all padded, followed by valid keys in split 0 tile 1.
+    selected[0, block_n : block_n + 16] = torch.arange(16, dtype=torch.int32, device=DEV)
+    # Row 1: valid keys in tile 0 followed by a full all-padded tile and a second valid group.
+    # In split-K mode this sits at the start of split 1; in single-split mode it leaves a full
+    # -1 tile mid-sequence so early exit on an empty tile cannot pass silently.
+    selected[1, 0:16] = torch.arange(16, dtype=torch.int32, device=DEV)
+    if num_splits > 1:
+        assert split2_tile - split1_tile >= 2, "split 1 needs >=2 tiles for padded-tile regression"
+        second_valid_start = split1_start + block_n
+    else:
+        assert num_tiles >= 3, "single-split regression needs >=3 tiles for a mid-sequence -1 tile"
+        second_valid_start = 2 * block_n
+    assert second_valid_start + 16 <= width
+    selected[1, second_valid_start : second_valid_start + 16] = torch.arange(
+        100, 116, dtype=torch.int32, device=DEV
+    )
+    # Row 2 remains all-padded (-1) and must return exact zeros.
+    # Row 3 is the control with valid keys starting in tile 0.
+    selected[3, 0:16] = torch.arange(16, dtype=torch.int32, device=DEV)
+    args["selected_tokens"] = selected
+
+    launches.clear()
+    out = op(**args)
+    assert [name for name, _ in launches] == (
+        ["splitk"] if batch_invariant else ["splitk", "merge"]
+    )
+    assert launches[0][1][2] == num_splits
+    assert not bool(out.isnan().any())
+    ref = op.reference(**args)
+    assert float(ref[0].abs().max()) > 0.0 and float(out[0].abs().max()) > 0.0
+    assert float(ref[1].abs().max()) > 0.0 and float(out[1].abs().max()) > 0.0
+    assert torch.equal(out[2], torch.zeros_like(out[2]))
+    _compare(out, ref)
+    _compare(out, _bf16_twin(args))

@@ -11,7 +11,7 @@ import torch
 from tensorrt_llm import SamplingParams
 from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig
 
-from ._engine import shortcut_text_engine
+from ._engine import shared_precision_params, shortcut_text_engine
 
 # Reuse the probability-ratio bound from the Nano prefill-graph test and
 # ray_orchestrator/multi_gpu/test_accuracy_with_allreduce_strategy.py.
@@ -46,13 +46,13 @@ def _compare_decode_outputs(
     return {"max_logprob_difference": max_logprob_diff, "max_logit_difference": max_logit_diff}
 
 
-@pytest.mark.skip_less_device(4)
-@pytest.mark.parametrize("precision", ["bf16", "mxfp8", "nvfp4"])
+@pytest.mark.parametrize("precision_tp", shared_precision_params("bf16", "mxfp8", "nvfp4"))
 def test_decode_graph_replay_matches_eager(
     model_root: Path,
-    precision: str,
+    precision_tp: tuple[str, int],
     record_property: Callable[[str, object], None],
 ) -> None:
+    precision, tp = precision_tp
     window = 2176
     sampling = SamplingParams(
         temperature=0,
@@ -66,6 +66,7 @@ def test_decode_graph_replay_matches_eager(
     def generate(graph: bool) -> list[tuple[list[int], torch.Tensor]]:
         with shortcut_text_engine(
             model_root / precision,
+            tp=tp,
             max_batch_size=1,
             max_seq_len=window,
             max_num_tokens=window,

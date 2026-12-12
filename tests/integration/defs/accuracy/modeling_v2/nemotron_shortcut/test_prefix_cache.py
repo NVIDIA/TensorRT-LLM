@@ -7,16 +7,24 @@ import pytest
 from tensorrt_llm import SamplingParams
 from tensorrt_llm.llmapi import KvCacheConfig, MTPDecodingConfig
 
-from ._engine import shortcut_text_engine
+from ._engine import shared_precision_params, shortcut_text_engine
+
+_PREFIX_RESUME_PARAMS = [
+    pytest.param(False, p.values[0], id=f"plain-{p.id}", marks=p.marks)
+    for p in shared_precision_params("bf16", "nvfp4", include_sm90_tp8=False)
+] + [
+    pytest.param(True, p.values[0], id=f"mtp2-{p.id}", marks=p.marks)
+    for p in shared_precision_params("bf16", "nvfp4")
+]
 
 
-@pytest.mark.skip_less_device(4)
-@pytest.mark.parametrize("precision", ["bf16", "nvfp4"])
-@pytest.mark.parametrize("mtp", [False, True], ids=["plain", "mtp2"])
-def test_chunked_prefix_resume(model_root, precision, mtp, record_property):
+@pytest.mark.parametrize("mtp,precision_tp", _PREFIX_RESUME_PARAMS)
+def test_chunked_prefix_resume(model_root, precision_tp, mtp, record_property):
+    precision, tp = precision_tp
     chunk_tokens = 256
     with shortcut_text_engine(
         model_root / precision,
+        tp=tp,
         max_batch_size=1,
         max_num_tokens=chunk_tokens,
         max_seq_len=2048,
@@ -60,11 +68,12 @@ def test_chunked_prefix_resume(model_root, precision, mtp, record_property):
             assert accepted > 0, "Neither warm request accepted any draft tokens"
 
 
-@pytest.mark.skip_less_device(4)
-@pytest.mark.parametrize("precision", ["bf16", "nvfp4"])
-def test_host_cache_round_trip(model_root, precision, record_property):
+@pytest.mark.parametrize("precision_tp", shared_precision_params("bf16", "nvfp4"))
+def test_host_cache_round_trip(model_root, precision_tp, record_property):
+    precision, tp = precision_tp
     with shortcut_text_engine(
         model_root / precision,
+        tp=tp,
         max_batch_size=1,
         max_seq_len=2048,
         max_num_tokens=256,

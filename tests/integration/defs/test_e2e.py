@@ -25,8 +25,9 @@ import pytest
 import yaml
 from defs.trt_test_alternative import check_call, check_output
 
-from .conftest import (get_sm_version, llm_models_root, skip_post_blackwell,
-                       skip_pre_blackwell, skip_pre_hopper, unittest_path)
+from .conftest import (get_sm_version, llm_models_root, skip_no_hopper,
+                       skip_post_blackwell, skip_pre_blackwell, skip_pre_hopper,
+                       unittest_path)
 
 _MEM_FRACTION_50 = 0.5
 _MEM_FRACTION_80 = 0.8
@@ -518,8 +519,29 @@ def test_openai_chat_example(llm_root, llm_venv, backend: str):
     ])
 
 
-@pytest.mark.skip_less_device(4)
-@pytest.mark.parametrize("precision", ["nvfp4"])
+@pytest.mark.parametrize(
+    "precision",
+    [
+        pytest.param(
+            "nvfp4",
+            id="nvfp4",
+            marks=[
+                skip_pre_hopper,
+                pytest.mark.skip_less_device(4),
+                pytest.mark.skip_less_device_memory(100_000),
+            ],
+        ),
+        pytest.param(
+            "nvfp4",
+            id="nvfp4-sm90-tp8",
+            marks=[
+                skip_no_hopper,
+                pytest.mark.skip_less_device(8),
+                pytest.mark.skip_less_device_memory(80_000),
+            ],
+        ),
+    ],
+)
 def test_nemotron_shortcut_serving(llm_venv, precision, tmp_path):
     from .test_unittests import _junit_all_tests_skipped
 

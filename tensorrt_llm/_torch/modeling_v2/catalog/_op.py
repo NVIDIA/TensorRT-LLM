@@ -90,6 +90,7 @@ class Arch(str, enum.Enum):
     architecture is one edit that every entry's declaration is checked against.
     """
 
+    SM_90 = "sm_90"
     SM_100 = "sm_100"
     SM_103 = "sm_103"
     SM_107 = "sm_107"

@@ -149,6 +149,33 @@ def _route(
             "nvfp4__sm_10x__default",
         ),
         (QuantAlgo.MXFP8, None, "auto", 4, (10, 0), "mxfp8__sm_10x__default"),
+        (None, None, "auto", 8, (9, 0), "bf16__sm_90__default"),
+        (QuantAlgo.MXFP8, None, "auto", 4, (9, 0), "mxfp8__sm_90__default"),
+        (QuantAlgo.MXFP8, None, "auto", 8, (9, 0), "mxfp8__sm_90__default"),
+        (
+            QuantAlgo.MIXED_PRECISION,
+            QuantAlgo.NVFP4,
+            "float32",
+            4,
+            (9, 0),
+            "nvfp4__sm_90__default",
+        ),
+        (
+            QuantAlgo.MIXED_PRECISION,
+            QuantAlgo.NVFP4,
+            "float32",
+            8,
+            (9, 0),
+            "nvfp4__sm_90__default",
+        ),
+        (
+            QuantAlgo.MIXED_PRECISION,
+            None,
+            "float32",
+            4,
+            (9, 0),
+            "nvfp4__sm_90__default",
+        ),
     ],
 )
 def test_qualified_mapping_uses_default(quant, kv, state, world, capability, target):
@@ -243,8 +270,115 @@ def test_requires_fp32_recurrent_state(state, stochastic):
 
 
 def test_requires_qualified_gpu():
-    with pytest.raises(NoTarget, match="SM100 or SM103"):
-        _route(QuantAlgo.MIXED_PRECISION, 4, 2, capability=(9, 0))
+    with pytest.raises(NoTarget, match="SM90, SM100 or SM103"):
+        _route(QuantAlgo.MIXED_PRECISION, 4, 2, capability=(8, 9))
+
+
+@pytest.mark.parametrize(
+    "quant,world", [(None, 4), (QuantAlgo.MXFP8, 2), (QuantAlgo.MIXED_PRECISION, 2)]
+)
+def test_sm90_rejects_weights_that_exceed_hbm(quant, world):
+    with pytest.raises(NoTarget, match="checkpoint requires"):
+        _route(quant, world, 1, capability=(9, 0))
+
+
+@pytest.mark.parametrize("moe_tp", [1, 2, 4, 8])
+def test_sm90_bf16_rejects_attention_dp8(moe_tp):
+    with pytest.raises(NoTarget, match="Unsupported BF16 text decoder mapping"):
+        _route(None, 8, moe_tp, attn_dp=True, capability=(9, 0))
+
+
+def test_sm90_nvfp4_rejects_unaligned_fp8_projection() -> None:
+    """SM90 FP8 projections must be rejected in routing/planning before allocating parameters."""
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_90__default.weights import (
+        Projection,
+    )
+
+    def _set_shared_fp8(model: ModelConfig) -> None:
+        for key in list(model.quant_config_dict):
+            if "shared_experts" in key:
+                model.quant_config_dict[key] = QuantConfig(quant_algo="FP8")
+
+    # TP8 with moe_shared_expert_intermediate_size=520 yields local width 65 (not % 16).
+    with pytest.raises(NoTarget, match="divisible by 16"):
+        _route(
+            QuantAlgo.MIXED_PRECISION,
+            8,
+            2,
+            capability=(9, 0),
+            settings={"moe_shared_expert_intermediate_size": 520},
+            mutate=_set_shared_fp8,
+        )
+
+    # Aligned local width 64 (512 / 8) is accepted on SM90.
+    cls = _route(
+        QuantAlgo.MIXED_PRECISION,
+        8,
+        2,
+        capability=(9, 0),
+        settings={"moe_shared_expert_intermediate_size": 512},
+        mutate=_set_shared_fp8,
+    )
+    assert cls.__module__.split(".")[-2] == "nvfp4__sm_90__default"
+
+    # declare() must fail before allocating any parameter for unaligned rows or cols.
+    for bad_shape in ((65, 128), (128, 65)):
+        weights: dict[str, torch.nn.Parameter] = {}
+        proj = Projection("shared_up", "shared_experts.up_proj.weight", "FP8", bad_shape, [])
+        with pytest.raises(ValueError, match="divisible by 16"):
+            proj.declare(
+                weights,
+                lambda *s, dtype=torch.bfloat16: torch.nn.Parameter(torch.empty(s, dtype=dtype)),
+            )
+        assert weights == {}
+
+
+def test_sm90_bf16_accepts_16gpu_pp2_tp8():
+    text = NemotronShortcutTextConfig(
+        architectures=[NemotronShortcutTextConfig.causal_lm_architecture],
+        dtype=torch.bfloat16,
+        num_attention_heads=8,
+        index_topk=2048,
+        residual_in_fp32=True,
+        moe_router_bias_space="logit",
+        gdp_g_clamp_value=20.0,
+    )
+    model = ModelConfig(
+        pretrained_config=text,
+        mapping=Mapping(
+            world_size=16,
+            tp_size=8,
+            pp_size=2,
+            gpus_per_node=8,
+            moe_tp_size=2,
+            moe_ep_size=4,
+            enable_attention_dp=False,
+        ),
+        quant_config=QuantConfig(quant_algo=None),
+    )
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        modeling_v2="require",
+        kv_cache_config=KvCacheConfig(mamba_ssm_cache_dtype="auto"),
+    )
+    cls = route(model, args, (9, 0))
+    assert cls.__module__.split(".")[-2] == "bf16__sm_90__default"
+
+    cross_node_tp = ModelConfig(
+        pretrained_config=text,
+        mapping=Mapping(
+            world_size=16,
+            tp_size=8,
+            pp_size=2,
+            gpus_per_node=4,
+            moe_tp_size=2,
+            moe_ep_size=4,
+            enable_attention_dp=False,
+        ),
+        quant_config=QuantConfig(quant_algo=None),
+    )
+    with pytest.raises(NoTarget, match="single-node"):
+        route(cross_node_tp, args, (9, 0))
 
 
 @pytest.mark.parametrize(

@@ -11,21 +11,42 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import mxfp8_quantize
-from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.fp8 import fp8_projection
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.fp8 import (
+    fp8_projection,
+    fp8_projection_sm90,
+)
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.mxfp8 import (
     mxfp8_gemm,
     mxfp8_masked_gemm,
 )
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.mxfp8_w8a16 import (
+    mxfp8_w8a16_experts,
+    mxfp8_w8a16_mm,
+)
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.nvfp4 import (
     nvfp4_masked_gemm,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.nvfp4_w4a16 import (
+    nvfp4_w4a16_experts,
+    nvfp4_w4a16_mm,
 )
 
 __extra_import_path__ = ["../../../.."]
 from _validating import certifying  # noqa: E402,F401
 
 pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((9, 0), (10, 0), (10, 3)),
+    reason="requires Hopper or Blackwell GPU",
+)
+
+_BLACKWELL_ONLY = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
     reason="block-scaled grouped GEMMs require Blackwell SM100/SM103",
+)
+_HOPPER_ONLY = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+    reason="Hopper FP8 accumulation path targets SM90",
 )
 
 
@@ -66,6 +87,7 @@ def _assert_active(actual: torch.Tensor, expected: torch.Tensor, counts: torch.T
         )
 
 
+@_BLACKWELL_ONLY
 @pytest.mark.parametrize("cell", fp8_projection.CELLS, ids=lambda cell: cell.why)
 def test_fp8_projection_cells(cell: Cell, certifying: Callable[..., None]) -> None:  # noqa: F811
     rows = cell.spec["rows"]
@@ -78,6 +100,44 @@ def test_fp8_projection_cells(cell: Cell, certifying: Callable[..., None]) -> No
     torch.testing.assert_close(actual, expected, rtol=0.015625, atol=0.015625)
 
 
+@_HOPPER_ONLY
+@pytest.mark.parametrize("cell", fp8_projection_sm90.CELLS, ids=lambda cell: cell.why)
+def test_fp8_projection_sm90_cells(cell: Cell, certifying: Callable[..., None]) -> None:  # noqa: F811
+    rows = cell.spec["rows"]
+    certifying(fp8_projection_sm90)
+    if cell.spec.get("random"):
+        n, k = cell.spec["n"], cell.spec["k"]
+        batch_check_rows = cell.spec["batch_check_rows"]
+        gen = torch.Generator(device="cuda").manual_seed(17)
+        x_full = (
+            torch.randn((batch_check_rows, k), generator=gen, device="cuda", dtype=torch.bfloat16)
+            * 0.5
+        )
+        weight = (torch.randn((n, k), generator=gen, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+        input_scale = torch.tensor([0.125], device="cuda", dtype=torch.float32)
+        weight_scale = torch.tensor([0.125], device="cuda", dtype=torch.float32)
+        with true_fp32_matmul():
+            actual = fp8_projection_sm90(x_full[:rows], weight, input_scale, weight_scale)
+            actual_full = fp8_projection_sm90(x_full, weight, input_scale, weight_scale)
+            expected = fp8_projection_sm90.reference(
+                x_full[:rows], weight, input_scale, weight_scale
+            )
+        assert torch.equal(actual, actual_full[:rows])
+        rel_rms = float(
+            (actual.float() - expected.float()).pow(2).mean().sqrt()
+            / expected.float().pow(2).mean().sqrt().clamp_min(1e-9)
+        )
+        assert rel_rms <= 1e-3, f"unexpected FP8 accumulation error: rel_rms={rel_rms:.6f}"
+        return
+    x = _input(rows, 128)
+    weight = torch.eye(128, device="cuda").to(torch.float8_e4m3fn)
+    args = x, weight, torch.tensor(0.125, device="cuda"), torch.tensor(0.75, device="cuda")
+    with true_fp32_matmul():
+        actual, expected = fp8_projection_sm90(*args), fp8_projection_sm90.reference(*args)
+    torch.testing.assert_close(actual, expected, rtol=0.015625, atol=0.015625)
+
+
+@_BLACKWELL_ONLY
 @pytest.mark.parametrize("cell", mxfp8_gemm.CELLS, ids=lambda cell: cell.why)
 def test_mxfp8_gemm_cells(cell: Cell, certifying: Callable[..., None]) -> None:  # noqa: F811
     weight, scales = _weights(False)
@@ -89,6 +149,7 @@ def test_mxfp8_gemm_cells(cell: Cell, certifying: Callable[..., None]) -> None: 
     torch.testing.assert_close(actual, expected, rtol=0.015625, atol=0.015625)
 
 
+@_BLACKWELL_ONLY
 @pytest.mark.parametrize("cell", mxfp8_masked_gemm.CELLS, ids=lambda cell: cell.why)
 def test_mxfp8_masked_gemm_cells(cell: Cell, certifying: Callable[..., None]) -> None:  # noqa: F811
     rows = cell.spec["rows"]
@@ -101,6 +162,7 @@ def test_mxfp8_masked_gemm_cells(cell: Cell, certifying: Callable[..., None]) ->
     _assert_active(actual, expected, counts)
 
 
+@_BLACKWELL_ONLY
 @pytest.mark.parametrize("cell", nvfp4_masked_gemm.CELLS, ids=lambda cell: cell.why)
 def test_nvfp4_masked_gemm_cells(cell: Cell, certifying: Callable[..., None]) -> None:  # noqa: F811
     rows = cell.spec["rows"]
@@ -114,3 +176,122 @@ def test_nvfp4_masked_gemm_cells(cell: Cell, certifying: Callable[..., None]) ->
     with true_fp32_matmul():
         actual, expected = nvfp4_masked_gemm(*args), nvfp4_masked_gemm.reference(*args)
     _assert_active(actual, expected, counts)
+
+
+def _nvfp4_linear(
+    shape: tuple[int, ...], seed: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    *bank, n, k = shape
+    packed = torch.randint(
+        0, 256, (*bank, n, k // 2), generator=gen, dtype=torch.uint8, device="cuda"
+    )
+    sf = (0.5 + torch.randint(0, 4, (*bank, n, k // 16), generator=gen, device="cuda") / 4).to(
+        torch.float8_e4m3fn
+    )
+    s2 = (
+        torch.linspace(0.125, 0.5, bank[0], dtype=torch.float32, device="cuda")
+        if bank
+        else torch.full([1], 0.25, dtype=torch.float32, device="cuda")
+    )
+    return packed, sf.view(torch.uint8), s2
+
+
+def _mxfp8_linear(shape: tuple[int, ...], seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    *bank, n, k = shape
+    w = (torch.randn((*bank, n, k), generator=gen, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    sf = torch.randint(
+        124, 130, (*bank, n, k // 32), generator=gen, dtype=torch.uint8, device="cuda"
+    )
+    return w, sf
+
+
+def _expert_routing(
+    tokens: int, num_local: int, ep_rank: int, topk: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    total_experts = num_local * (ep_rank + 1)
+    expert_ids = torch.stack(
+        [
+            torch.tensor([(t * 3 + k) % total_experts for k in range(topk)], dtype=torch.int32)
+            for t in range(tokens)
+        ]
+    ).cuda()
+    scores = torch.linspace(0.15, 0.85, tokens * topk, dtype=torch.float32, device="cuda").reshape(
+        tokens, topk
+    )
+    return expert_ids, scores
+
+
+@pytest.mark.parametrize("cell", nvfp4_w4a16_mm.CELLS, ids=lambda c: c.why)
+def test_nvfp4_w4a16_mm_cells(cell: Cell, certifying: Callable[..., None]) -> None:  # noqa: F811
+    rows, n, k = cell.spec["rows"], cell.spec["n"], cell.spec["k"]
+    x = _input(rows, k)
+    w, sf, s2 = _nvfp4_linear((n, k), seed=101 + rows)
+    certifying(nvfp4_w4a16_mm)
+    with true_fp32_matmul():
+        actual, expected = nvfp4_w4a16_mm(x, w, sf, s2), nvfp4_w4a16_mm.reference(x, w, sf, s2)
+    torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.02)
+
+
+@pytest.mark.parametrize("cell", nvfp4_w4a16_experts.CELLS, ids=lambda c: c.why)
+def test_nvfp4_w4a16_experts_cells(cell: Cell, certifying: Callable[..., None]) -> None:  # noqa: F811
+    s = cell.spec
+    tokens, num_local, ep_rank, topk = s["tokens"], s["num_local"], s["ep_rank"], s["topk"]
+    inter, latent = s["inter"], s["latent"]
+    x = _input(tokens, latent)
+    if "expert_ids" in s:
+        expert_ids = torch.tensor(s["expert_ids"], dtype=torch.int32, device="cuda")
+        scores = torch.tensor(s["scores"], dtype=torch.float32, device="cuda")
+    else:
+        expert_ids, scores = _expert_routing(tokens, num_local, ep_rank, topk)
+    up_w, up_sf, up_s2 = _nvfp4_linear((num_local, inter, latent), seed=201 + tokens)
+    dn_w, dn_sf, dn_s2 = _nvfp4_linear((num_local, latent, inter), seed=301 + tokens)
+    certifying(nvfp4_w4a16_experts)
+    args = (x, expert_ids, scores, up_w, up_sf, up_s2, dn_w, dn_sf, dn_s2, ep_rank, 10.0)
+    with true_fp32_matmul():
+        actual, expected = nvfp4_w4a16_experts(*args), nvfp4_w4a16_experts.reference(*args)
+        if num_local > 64:
+            chunk1_only_ids = torch.where(expert_ids >= 64, expert_ids, num_local)
+            chunk1_only = nvfp4_w4a16_experts.reference(
+                x, chunk1_only_ids, scores, up_w, up_sf, up_s2, dn_w, dn_sf, dn_s2, ep_rank, 10.0
+            )
+            assert float((actual - chunk1_only).abs().max()) > 1e-2
+    torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.02)
+
+
+@pytest.mark.parametrize("cell", mxfp8_w8a16_mm.CELLS, ids=lambda c: c.why)
+def test_mxfp8_w8a16_mm_cells(cell: Cell, certifying: Callable[..., None]) -> None:  # noqa: F811
+    rows, n, k = cell.spec["rows"], cell.spec["n"], cell.spec["k"]
+    x = _input(rows, k)
+    w, sf = _mxfp8_linear((n, k), seed=401 + rows)
+    certifying(mxfp8_w8a16_mm)
+    with true_fp32_matmul():
+        actual, expected = mxfp8_w8a16_mm(x, w, sf), mxfp8_w8a16_mm.reference(x, w, sf)
+    torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.02)
+
+
+@pytest.mark.parametrize("cell", mxfp8_w8a16_experts.CELLS, ids=lambda c: c.why)
+def test_mxfp8_w8a16_experts_cells(cell: Cell, certifying: Callable[..., None]) -> None:  # noqa: F811
+    s = cell.spec
+    tokens, num_local, ep_rank, topk = s["tokens"], s["num_local"], s["ep_rank"], s["topk"]
+    inter, latent = s["inter"], s["latent"]
+    x = _input(tokens, latent)
+    if "expert_ids" in s:
+        expert_ids = torch.tensor(s["expert_ids"], dtype=torch.int32, device="cuda")
+        scores = torch.tensor(s["scores"], dtype=torch.float32, device="cuda")
+    else:
+        expert_ids, scores = _expert_routing(tokens, num_local, ep_rank, topk)
+    up_w, up_sf = _mxfp8_linear((num_local, inter, latent), seed=501 + tokens)
+    dn_w, dn_sf = _mxfp8_linear((num_local, latent, inter), seed=601 + tokens)
+    certifying(mxfp8_w8a16_experts)
+    args = (x, expert_ids, scores, up_w, up_sf, dn_w, dn_sf, ep_rank, 10.0)
+    with true_fp32_matmul():
+        actual, expected = mxfp8_w8a16_experts(*args), mxfp8_w8a16_experts.reference(*args)
+        if num_local > 64:
+            chunk1_only_ids = torch.where(expert_ids >= 64, expert_ids, num_local)
+            chunk1_only = mxfp8_w8a16_experts.reference(
+                x, chunk1_only_ids, scores, up_w, up_sf, dn_w, dn_sf, ep_rank, 10.0
+            )
+            assert float((actual - chunk1_only).abs().max()) > 1e-2
+    torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.02)
