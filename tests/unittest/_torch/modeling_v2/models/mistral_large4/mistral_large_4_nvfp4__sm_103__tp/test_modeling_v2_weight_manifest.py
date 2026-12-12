@@ -1078,6 +1078,105 @@ def test_tiny_load_streams_from_the_shard_files(world, rank, tmp_path, monkeypat
     assert sorted(p.name for p in dropped) == sorted(p.name for p in tmp_path.glob("*.safetensors"))
 
 
+@pytest.mark.parametrize(
+    ("size", "local_size"),
+    [
+        (0, 4),
+        (17, 4),
+        (1 << 20, 4),
+        ((3 << 20) + 12345, 4),
+        ((7 << 20) + 7, 1),
+    ],
+)
+def test_warm_shard_stripes_cover_file_without_overlap(size, local_size, tmp_path):
+    """Per-rank warm stripes partition `[0, size)` contiguously with no gaps or overlap."""
+    ranges = [WT._warm_shard_stripe(size, r, local_size) for r in range(local_size)]
+    cursor = 0
+    for start, end in ranges:
+        assert start == cursor
+        assert start <= end <= size
+        cursor = end
+    assert cursor == size
+
+    path = tmp_path / "shard.bin"
+    path.write_bytes(b"x" * min(size, 4096))
+    for r in range(local_size):
+        WT._warm_shard(path, r, local_size)
+    WT._warm_shard(tmp_path / "missing.safetensors", 0, local_size)
+
+
+def test_streamed_load_coordinates_local_ranks_on_shard_union(tmp_path, monkeypatch):
+    """With a node-local communicator, every rank iterates the union of local shards, warms
+    its stripe before the first barrier, reads between barriers, and only local rank 0 drops
+    page cache after the second barrier."""
+    ck = _tiny_checkpoint(4)
+    _write_shards(ck, tmp_path)
+    shard_names = sorted(p.name for p in tmp_path.glob("*.safetensors"))
+    assert len(shard_names) >= 2
+
+    events: list[tuple[int, str, str]] = []
+
+    class _FakeLocalComm:
+        def __init__(self, rank: int, size: int, extra_names: list[str]):
+            self._rank = rank
+            self._size = size
+            self._extra_names = extra_names
+
+        def Get_rank(self) -> int:
+            return self._rank
+
+        def Get_size(self) -> int:
+            return self._size
+
+        def allgather(self, names: list[str]) -> list[list[str]]:
+            return [list(names), list(self._extra_names)]
+
+        def Barrier(self) -> None:
+            events.append((self._rank, "barrier", ""))
+
+    extra_shard = "consolidated-99999-of-99999.safetensors"
+    real_open = WT.safe_open
+    for local_rank in (0, 1):
+        events.clear()
+        comm = _FakeLocalComm(local_rank, 2, shard_names + [extra_shard])
+        monkeypatch.setattr(WT, "_local_shard_comm", lambda _core, c=comm: c)
+        monkeypatch.setattr(
+            WT,
+            "_warm_shard",
+            lambda path, r, s, lr=local_rank: events.append((lr, f"warm:{r}/{s}", path.name)),
+        )
+        monkeypatch.setattr(
+            WT,
+            "safe_open",
+            lambda path, *a, lr=local_rank, ro=real_open, **kw: (
+                events.append((lr, "open", Path(path).name)),
+                ro(path, *a, **kw),
+            )[1],
+        )
+        monkeypatch.setattr(
+            WT,
+            "_drop_page_cache",
+            lambda path, lr=local_rank: events.append((lr, "drop", path.name)),
+        )
+
+        loaded = _Shell(_TINY[4], 4, local_rank, "cpu")
+        W.MODEL_WEIGHTS.load_checkpoint(loaded, tmp_path)
+
+        # Ignore safe_open calls during _read_scalars (which run before the first warm).
+        first_warm = next(i for i, e in enumerate(events) if e[1].startswith("warm:"))
+        loop_events = events[first_warm:]
+        expected: list[tuple[int, str, str]] = []
+        for name in sorted(shard_names + [extra_shard]):
+            expected.append((local_rank, f"warm:{local_rank}/2", name))
+            expected.append((local_rank, "barrier", ""))
+            if name != extra_shard:
+                expected.append((local_rank, "open", name))
+            expected.append((local_rank, "barrier", ""))
+            if local_rank == 0:
+                expected.append((local_rank, "drop", name))
+        assert loop_events == expected
+
+
 @_WORLDS
 @pytest.mark.parametrize("with_index", [True, False])
 def test_tiny_load_checkpoint_reads_the_directory(world, with_index, tmp_path):

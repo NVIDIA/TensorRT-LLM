@@ -353,12 +353,80 @@ def _shard_files(core, weights) -> tuple[Path, dict[str, str]] | None:
     return Path(root), weight_map
 
 
+_WARM_CHUNK_BYTES = 64 << 20
+_WARM_STRIPE_ALIGN = 1 << 20
+
+
+def _local_shard_comm(core):
+    """Node-local MPI communicator shared by ranks loading together, or None when uncoordinated."""
+    mapping = getattr(getattr(core, "model_config", None), "mapping", None)
+    if mapping is None or mapping.world_size <= 1:
+        return None
+    from tensorrt_llm._utils import local_mpi_comm, mpi_disabled, mpi_world_size
+
+    if mpi_disabled() or mpi_world_size() != mapping.world_size:
+        return None
+    try:
+        comm = local_mpi_comm()
+    except RuntimeError:
+        return None
+    return comm if comm.Get_size() > 1 else None
+
+
+def _warm_shard_stripe(size: int, local_rank: int, local_size: int) -> tuple[int, int]:
+    """Contiguous, 1 MiB-aligned byte range `[start, end)` warmed by `local_rank`."""
+    if size <= 0 or local_size <= 1:
+        return 0, max(0, size)
+    per_rank = (
+        ((size + local_size - 1) // local_size + _WARM_STRIPE_ALIGN - 1)
+        // _WARM_STRIPE_ALIGN
+        * _WARM_STRIPE_ALIGN
+    )
+    start = min(size, local_rank * per_rank)
+    end = min(size, (local_rank + 1) * per_rank)
+    return start, end
+
+
+def _warm_shard(path: Path, local_rank: int = 0, local_size: int = 1) -> None:
+    """Sequentially read this rank's stripe of a shard file into the node's page cache.
+
+    Populating the shard with large sequential reads avoids fine-grained mmap page faults
+    when `safe_open` slices tensors from network or erasure-coded parallel filesystems.
+    Best-effort: `OSError` falls back to normal demand-paged reads.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        size = os.fstat(fd).st_size
+        start, end = _warm_shard_stripe(size, local_rank, local_size)
+        if start >= end:
+            return
+        try:
+            os.posix_fadvise(fd, start, end - start, os.POSIX_FADV_SEQUENTIAL)
+        except OSError:
+            pass
+        os.lseek(fd, start, os.SEEK_SET)
+        buf = bytearray(min(_WARM_CHUNK_BYTES, end - start))
+        view = memoryview(buf)
+        remaining = end - start
+        while remaining > 0:
+            n = os.readv(fd, [view[: min(len(buf), remaining)]])
+            if n <= 0:
+                break
+            remaining -= n
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def _drop_page_cache(path: Path) -> None:
     """Advise the kernel to drop a consumed shard file's cached pages. Advice only: a
-    filesystem that ignores it costs memory pressure, not correctness. Every rank reads every
-    shard file, a node's ranks through that node's page cache, so the advice can also drop pages
-    a sibling rank has yet to read, which that rank then reads again from disk; the kernel keeps
-    the pages a process has mapped."""
+    filesystem that ignores it costs memory pressure, not correctness. When ranks share a
+    node-local communicator, only local rank 0 calls this after all local ranks finish the
+    shard so siblings read from the warmed page cache without re-fetching from storage."""
     try:
         fd = os.open(path, os.O_RDONLY)
     except OSError:
@@ -873,13 +941,30 @@ class MistralLarge4Weights(ABC):
             for row in streamed:
                 by_file[weight_map[row[1]]].append(row)
             on_device = model.lm_head.weight.device.type == "cuda"
-            for name in sorted(by_file):
-                with safe_open(str(directory / name), framework="pt", device="cpu") as handle:
-                    for param, ckpt, index, transform, shard in by_file[name]:
-                        fill(param, ckpt, handle.get_slice(ckpt), index, transform, shard)
-                if on_device:
-                    torch.cuda.synchronize()
-                _drop_page_cache(directory / name)
+            local_comm = _local_shard_comm(core)
+            local_rank = local_comm.Get_rank() if local_comm is not None else 0
+            local_size = local_comm.Get_size() if local_comm is not None else 1
+            shard_names = (
+                sorted({n for names in local_comm.allgather(list(by_file)) for n in names})
+                if local_comm is not None
+                else sorted(by_file)
+            )
+            for name in shard_names:
+                fpath = directory / name
+                _warm_shard(fpath, local_rank, local_size)
+                if local_comm is not None:
+                    local_comm.Barrier()
+                rows = by_file.get(name)
+                if rows:
+                    with safe_open(str(fpath), framework="pt", device="cpu") as handle:
+                        for param, ckpt, index, transform, shard in rows:
+                            fill(param, ckpt, handle.get_slice(ckpt), index, transform, shard)
+                    if on_device:
+                        torch.cuda.synchronize()
+                if local_comm is not None:
+                    local_comm.Barrier()
+                if local_rank == 0:
+                    _drop_page_cache(fpath)
         # Every source has landed: rearrange each expert in place, one at a time.
         for entry in self._entries(d):
             if entry.layout is None:
