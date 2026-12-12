@@ -499,8 +499,9 @@ def _logic_head_chunked_exchange(rank: int, world_size: int) -> None:
             ulysses_head_plan="2,rest",
             ulysses_ce_context=context,
         )
+        q, k, v = inputs[1]
         assert (
-            attention._head_group_ineligibility_reason(*inputs[1], {"attention_mask": None})
+            attention._head_group_ineligibility_reason(q, k, v, {"attention_mask": None})
             == "attention mask None is not FULL"
         )
         reference = attention._forward_unfused(*inputs[1])

@@ -90,7 +90,9 @@ class HeadChunkedUlysses:
         transport = self.transport
         if transport is None:
             if self._captured:
-                raise RuntimeError("Captured Ulysses CE graph lost its transport; restart the process group.")
+                raise RuntimeError(
+                    "Captured Ulysses CE graph lost its transport; restart the process group."
+                )
             return  # An auto fallback may have captured only native Ulysses.
         if self._closed or not transport.can_start_boundary:
             raise RuntimeError(

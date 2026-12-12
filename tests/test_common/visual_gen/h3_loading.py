@@ -10,9 +10,7 @@ from unittest.mock import patch
 import pytest
 
 
-def _record_worker_pipeline(
-    directory: Path, ce_marker_dir: Path | None = None, **worker_args
-):
+def _record_worker_pipeline(directory: Path, ce_marker_dir: Path | None = None, **worker_args):
     import torch.distributed as dist
 
     from tensorrt_llm._torch.visual_gen import executor
@@ -65,9 +63,7 @@ def load_default_h3_visual_gen(args, *, ce_marker_dir: Path | None = None):
         ce_marker_dir.mkdir()
     with TemporaryDirectory() as tmp:
         directory = Path(tmp)
-        worker = partial(
-            _record_worker_pipeline, directory, ce_marker_dir=ce_marker_dir
-        )
+        worker = partial(_record_worker_pipeline, directory, ce_marker_dir=ce_marker_dir)
         with patch.object(executor, "run_diffusion_worker", worker):
             engine = VisualGen(model=args.model, args=args)
         targets = {int(path.name): path.read_text() for path in directory.iterdir()}

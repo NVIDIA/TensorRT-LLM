@@ -30,9 +30,7 @@ from tensorrt_llm._torch.visual_gen.parallel.ce_transport import _peer_atomics_e
 from tensorrt_llm._torch.visual_gen.ulysses_ce_context import HeadChunkedUlysses
 
 
-def _attention(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: Any
-) -> torch.Tensor:
+def _attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: Any) -> torch.Tensor:
     # Depend on all three operands while keeping the reference bitwise comparable.
     return q + k + v
 
@@ -89,9 +87,7 @@ def _run_cell(rank: int, world_size: int, rendezvous: str, spec: dict[str, Any])
 
 
 @pytest.mark.parametrize("cell", ulysses_ce_exchange.CELLS, ids=lambda cell: cell.why)
-def test_ulysses_ce_exchange(
-    cell: Cell, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_ulysses_ce_exchange(cell: Cell, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     if torch.cuda.device_count() < 2:
         pytest.skip("requires two CUDA GPUs")
     caps = [torch.cuda.get_device_capability(rank) for rank in range(2)]
