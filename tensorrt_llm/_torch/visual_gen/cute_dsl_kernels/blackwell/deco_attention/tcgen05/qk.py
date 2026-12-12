@@ -12,20 +12,24 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The QK of the attention kernel: S = Q' K'^T over the QK channels of NVFP4, both operands staged in shared memory.
+"""The QK of the attention kernel: S = Q' K'^T over the QK channels of NVFP4 or MXFP8, both operands staged in shared
+memory.
 
 Operands:
-    * Q' and K': rows of 256 E2M1 codes (128 bytes), the 128 rotated head channels and then the 2 x rank compensation
-      channels; 192 codes are used at rank 32 and all 256 at rank 64. One UE4M3 scale factor per 16 channels.
+    * NVFP4 Q' and K': rows of 256 E2M1 codes (128 bytes), the 128 rotated head channels and then the compensation
+      channels; a QK build uses the first 192 codes or all 256 (constants.qk_channels). One UE4M3 scale factor per
+      16 channels.
+    * MXFP8 Q' and K': rows of E4M3 codes, one byte per channel of the QK build, in rows of constants.qk_row_bytes
+      bytes. One UE8M0 scale factor per 32 channels.
     * The scale factors are read as the preparation wrote them: its power-of-two score scale in log2 units is the
       softmax multiplier itself, so no per-call pass touches them.
 Classes, one per MMA width of the compile target (the operand layouts, the TMA atoms of Q', K' and their scale
 factors, the load warp's copies and the MMA warp's scale-factor staging SMEM -> TMEM and QK issue):
-    sm_103a  QkK96    two K = 96 MMAs
-    sm_100a  QkK64    three K = 64 MMAs
-    sm_107a  QkK128   one K = 128 MMA (head channels) and one K = 64 MMA (compensation channels), Q' in TMEM; at rank
-                      64 two K = 128 MMAs (head channels, compensation channels)
-Rank 64 is offered where the target has the K = 128 instruction and the TMEM columns for the wider Q' (ranks).
+    sm_103a  QkK96    two K = 96 MMAs (192-channel NVFP4; 256-channel NVFP4 uses QkK64)
+    sm_100a  QkK64    three K = 64 MMAs (192-channel NVFP4) or four K = 64 MMAs (256-channel NVFP4)
+    sm_107a  QkK128   one K = 128 MMA (head channels) and one K = 64 MMA (compensation channels), Q' in TMEM; with
+                      256 channels two K = 128 MMAs (head channels, compensation channels)
+    all      QkMxf8   MXFP8 QK (E4M3 + UE8M0, sf_vec_size = 32): K = 32 MMAs on sm_100a/sm_103a, K = 64 on sm_107a
 """
 
 import cutlass
@@ -38,17 +42,12 @@ from cutlass.cute.nvgpu.common import OperandMajorMode
 
 from .. import target
 from ..common.dsl import CTAGroup, Tcgen05CpShape, make_tmem_ptr, tcgen05_cp
-from ..constants import DEFAULT_RANK, QK_ROW_BYTES, RANKS, qk_channels, qk_scale_atoms
+from ..constants import QK_ROW_BYTES, qk_row_bytes, qk_scale_atoms
 from .ptx import smem_desc_sw128
 
 ROW_ELEMS = (
     2 * QK_ROW_BYTES
-)  # E2M1 codes of a Q' / K' row, the first qk_channels(rank) of them used
-
-
-def ranks():
-    """Return the ranks of the compile target's QK: all with the K = 128 instruction, else the default rank alone."""
-    return RANKS if target.has_k128_fp4_mma() else (DEFAULT_RANK,)
+)  # E2M1 codes of a Q' / K' row, the first channels of the QK build of them used
 
 
 # ------------------------------------------- Layouts of the block-scaled operands and their scale factors
@@ -106,7 +105,7 @@ class QkK96:
     """The QK of sm_103a: two K = 96 MMAs.
 
     * Q' and K': byte rows in 128B-swizzled SMEM, one K = 96 instruction start every three 16-byte blocks.
-    * Scale factors: UE4M3 tiles staged into TMEM per QK, four columns per 64 channels each (12 at rank 32): one Q
+    * Scale factors: UE4M3 tiles staged into TMEM per QK, four columns per 64 channels each (12 for 192): one Q
       tile (Q0's or Q1's, re-copied before each QK) and one K tile shared by both QKs of a KV step.
     """
 
@@ -116,12 +115,12 @@ class QkK96:
     sf_vec_size = 16
     tmem_qsf_offset = 192
 
-    def __init__(self, mma_tiler, rank):
-        # the channels of Q' and K' at this compensation rank
-        self.channels = qk_channels(rank)
+    def __init__(self, mma_tiler, channels):
+        # the channels of Q' and K' of the QK build
+        self.channels = channels
         self.mma_tiler_mnk = (*mma_tiler, self.channels)
         # the K' scale-factor slot follows the Q' one
-        self.tmem_ksf_offset = self.tmem_qsf_offset + 4 * qk_scale_atoms(rank)
+        self.tmem_ksf_offset = self.tmem_qsf_offset + 4 * qk_scale_atoms(channels)
         # the scale-factor helpers describe the K = 96 instruction of sm_103a by its canonical K = 768 tile (eight
         # instructions), one stage of which covers the 192 channels
         self.layout_tiler = (*mma_tiler, 768)
@@ -499,7 +498,7 @@ class QkK96:
         return qk_mma[2][None, None, None, k_stage]
 
     def stage_scales(self, qk_mma, q_stage, k_stage=None):
-        """Copy the K-SF of ring slot k_stage (when given), then the Q-SF of Q stage q_stage, into TMEM."""
+        """Copy the K-SF of ring slot k_stage, then the Q-SF of Q stage q_stage, into TMEM (each when given)."""
         q_sf, k_sf = qk_mma[3], qk_mma[4]
         if cutlass.const_expr(k_stage is not None):
             cute.copy(
@@ -507,7 +506,8 @@ class QkK96:
                 k_sf[1][(None, None, None, None, k_stage)],
                 k_sf[2],
             )
-        cute.copy(q_sf[0], q_sf[1][(None, None, None, None, q_stage)], q_sf[2])
+        if cutlass.const_expr(q_stage is not None):
+            cute.copy(q_sf[0], q_sf[1][(None, None, None, None, q_stage)], q_sf[2])
 
     def descs(self, sA, sB):
         """Return the SMEM descriptors of one QK (two K = 96 instructions), built before the S-empty wait."""
@@ -551,7 +551,7 @@ class QkK96:
 
 
 class QkK64(QkK96):
-    """The QK of sm_100a: the same operands, one K = 64 block-scaled MMA per 64 channels of the QK (three at rank 32).
+    """The QK of sm_100a: the same operands, one K = 64 block-scaled MMA per 64 channels of the QK (three for 192).
 
     * Q' and K': E2M1 tiles in the standard 128B-swizzled K-major layout over the padded 256-channel rows (the
       channels past the QK's are not written and not read).
@@ -560,8 +560,8 @@ class QkK64(QkK96):
 
     k_smem_dtype = cutlass.Float4E2M1FN
 
-    def __init__(self, mma_tiler, rank):
-        super().__init__(mma_tiler, rank)
+    def __init__(self, mma_tiler, channels):
+        super().__init__(mma_tiler, channels)
         self.pad_tiler = (*mma_tiler, ROW_ELEMS)
         self.k_blocks = self.channels // 64
 
@@ -587,12 +587,12 @@ class QkK64(QkK96):
         )
 
     def smem_layouts(self, tiled_mma, q_stage, kv_stage):
-        f4 = cutlass.Float4E2M1FN
+        elem = self.k_smem_dtype
         q_smem_layout_staged = sm100_utils.make_smem_layout_a(
-            tiled_mma, self.pad_tiler, f4, q_stage
+            tiled_mma, self.pad_tiler, elem, q_stage
         )
         k_smem_layout_staged = sm100_utils.make_smem_layout_b(
-            tiled_mma, self.pad_tiler, f4, kv_stage
+            tiled_mma, self.pad_tiler, elem, kv_stage
         )
         q_sf = blockscaled_utils.make_smem_layout_sfa(
             tiled_mma, self.mma_tiler_mnk, self.sf_vec_size, q_stage
@@ -650,7 +650,7 @@ class QkK64(QkK96):
             local,
             internal_type=cutlass.Int16,
         )
-        f4 = cutlass.Float4E2M1FN
+        elem = self.k_smem_dtype
         atoms = (
             tma_atom_q,
             tma_tensor_q,
@@ -659,10 +659,10 @@ class QkK64(QkK96):
             tma_tensor_k,
             (tma_atom_k_sf, tma_tensor_k_sf),
         )
-        q_bytes = cute.size_in_bytes(f4, q_smem_layout) + cute.size_in_bytes(
+        q_bytes = cute.size_in_bytes(elem, q_smem_layout) + cute.size_in_bytes(
             self.sf_dtype, q_sf_smem_layout
         )
-        k_bytes = cute.size_in_bytes(f4, k_smem_layout) + cute.size_in_bytes(
+        k_bytes = cute.size_in_bytes(elem, k_smem_layout) + cute.size_in_bytes(
             self.sf_dtype, k_sf_smem_layout
         )
         return atoms, q_bytes, k_bytes
@@ -676,16 +676,16 @@ class QkK64(QkK96):
         return fields
 
     def smem_tensors(self, storage, q_smem_layout_staged, k_smem_layout_staged, sf_layouts):
-        f4 = cutlass.Float4E2M1FN
+        elem = self.k_smem_dtype
         sQ = cute.make_tensor(
             cute.recast_ptr(
-                cute.recast_ptr(storage.sQ.data_ptr(), dtype=f4), q_smem_layout_staged.inner
+                cute.recast_ptr(storage.sQ.data_ptr(), dtype=elem), q_smem_layout_staged.inner
             ),
             q_smem_layout_staged.outer,
         )
         sK = cute.make_tensor(
             cute.recast_ptr(
-                cute.recast_ptr(storage.sK.data_ptr(), dtype=f4), k_smem_layout_staged.inner
+                cute.recast_ptr(storage.sK.data_ptr(), dtype=elem), k_smem_layout_staged.inner
             ),
             k_smem_layout_staged.outer,
         )
@@ -836,19 +836,19 @@ class QkK128(QkK64):
     """The QK of targets with the K = 128 instruction (sm_107a): the K = 64 operands, Q' read from TMEM.
 
     * Head channels (128): one K = 128 block-scaled MMA (SM107MmaMXF4NVF4Op). Compensation channels: one K = 64 MMA
-      at rank 32 (64 channels), a second K = 128 MMA at rank 64 (128 channels).
+      for 64 of them, a second K = 128 MMA for 128.
     * All read the same K' stages and scale-factor slots: a pair of K blocks of the K = 64 layouts lies as a K = 128
       operand does.
     * Q' in TMEM: the MMA warp copies each Q stage into its slot once per work tile. A slot has eight channels per
-      column (two slots of 24 columns at rank 32, of 32 at rank 64) and lies past the kernel's 512 columns.
+      column (two slots of 24 columns for 192 channels, of 32 for 256) and lies past the kernel's 512 columns.
     """
 
     q_tmem = True
     tmem_q_offset = 512  # Q' slots 0 and 1 (eight E2M1 codes per column)
     q_stage_bytes = 128 * ROW_ELEMS // 2
 
-    def __init__(self, mma_tiler, rank):
-        super().__init__(mma_tiler, rank)
+    def __init__(self, mma_tiler, channels):
+        super().__init__(mma_tiler, channels)
         # K = 128 MMAs of a QK: over every whole pair of K blocks (the K = 64 MMA takes a last single block)
         self.k128_mmas = self.k_blocks // 2
         if self.q_slot(2) > cute.arch.get_max_tmem_alloc_cols(target.arch_name()):
@@ -918,8 +918,8 @@ class QkK128(QkK64):
     def issue_qk(self, qk_mma, j, d, descs, si_handle):
         """Issue QK_j from Q' slot j and commit its S credit.
 
-        K = 128 MMAs over the K-block pairs (0, 1) and, at rank 64, (2, 3); then the K = 64 issue from the block
-        after them, block 2 at rank 32 and none at rank 64.
+        K = 128 MMAs over the K-block pairs (0, 1) and, with 256 channels, (2, 3); then the K = 64 issue from the
+        block after them, block 2 with 192 channels and none with 256.
         """
         mma128 = qk_mma[5][0]
         sfA, sfB = qk_mma[3][3], qk_mma[4][3]
@@ -933,10 +933,90 @@ class QkK128(QkK64):
         super().issue_qk(qk_mma, j, d, (sA, sB), si_handle, k0=2 * self.k128_mmas)
 
 
-def for_target(mma_tiler, rank):
-    """Return the QK of the compile target at a compensation rank it takes (one of ranks()): QkK96, QkK128 or QkK64."""
-    if target.has_k96_fp4_mma():
-        return QkK96(mma_tiler, rank)
+class QkMxf8(QkK64):
+    """Block-scaled MXFP8 QK (E4M3 x E4M3 with UE8M0 scales per 32 channels).
+
+    * sm_100a / sm_103a: MmaMXF8F6F4Op with K = 32 (4, 5 or 6 MMAs for 128, 160 or 192 channels).
+    * sm_107a: SM107BlockScaledMmaMXF8F6F4Op with K = 64 (2 or 3 MMAs for 128 or 192 channels).
+    * Scale factors: one 512-byte UE8M0 atom per 128 channels (1 atom = 4 TMEM cols for 128 ch; 2 atoms = 8 TMEM
+      cols for 160 or 192 ch). Q' and K' together take at most 16 of the 32 reserved columns 192..223.
+    """
+
+    sf_dtype = cutlass.Float8E8M0FNU
+    k_smem_dtype = cutlass.Float8E4M3FN
+    q_tmem = False
+    sf_vec_size = 32
+    tmem_qsf_offset = 192
+
+    def __init__(self, mma_tiler, channels):
+        self.channels = channels
+        self.mma_k = target.mxfp8_mma_k()
+        self.sf_atoms = qk_scale_atoms(channels, "mxfp8")
+        self.sf_channels = self.sf_atoms * 128
+        self.pad_channels = qk_row_bytes(channels, "mxfp8")
+        self.mma_tiler_mnk = (*mma_tiler, self.sf_channels)
+        self.pad_tiler = (*mma_tiler, self.pad_channels)
+        self.tmem_ksf_offset = self.tmem_qsf_offset + 4 * self.sf_atoms
+        self.k_blocks = channels // self.mma_k
+
+    def global_tensors(self, qk_ptrs, s, h, b):
+        q_ptr, k_ptr, q_sf_ptr, k_sf_ptr = qk_ptrs
+        h_r = 1
+        d = self.pad_channels
+        layout = cute.make_layout(
+            (s, d, ((h_r, h), b)),
+            stride=(h * d, 1, ((d, d), Int64(s) * h * d)),
+        )
+        atom = blockscaled_utils.BlockScaledBasicChunk(self.sf_vec_size, OperandMajorMode.K).layout
+        q_sf = cute.make_tensor(
+            q_sf_ptr, cute.tile_to_shape(atom, (s, self.sf_channels, ((h_r, h), b)), (2, 1, 3))
+        )
+        k_sf = cute.make_tensor(
+            k_sf_ptr, cute.tile_to_shape(atom, (s, self.sf_channels, (h, b)), (2, 1, 3))
+        )
+        return cute.make_tensor(q_ptr, layout), cute.make_tensor(k_ptr, layout), q_sf, k_sf
+
+    def make_tiled_mma(self, cta_group, a_source=tcgen05.OperandSource.SMEM):
+        f8 = cutlass.Float8E4M3FN
+        if target.has_k64_mxf8_mma():
+            op = tcgen05.SM107BlockScaledMmaMXF8F6F4Op(
+                f8,
+                f8,
+                self.sf_dtype,
+                self.sf_vec_size,
+                (*self.mma_tiler_mnk[:2], 64),
+                cta_group,
+                a_source,
+                OperandMajorMode.K,
+                OperandMajorMode.K,
+            )
+        else:
+            op = tcgen05.MmaMXF8F6F4Op(
+                f8,
+                f8,
+                (*self.mma_tiler_mnk[:2], 32),
+                cta_group,
+                a_source,
+                OperandMajorMode.K,
+                OperandMajorMode.K,
+            )
+        return cute.make_tiled_mma(op)
+
+    def storage_fields(self, q_smem_layout_staged, sK_cosize, sf_layouts, align):
+        fields = QkK96.storage_fields(self, q_smem_layout_staged, sK_cosize, sf_layouts, align)
+        # E4M3 elements, one byte each
+        fields["sQ"] = cute.struct.Align[
+            cute.struct.MemRange[cutlass.Uint8, cute.cosize(q_smem_layout_staged.outer)], align
+        ]
+        return fields
+
+
+def for_target(mma_tiler, channels, qk_dtype: str = "nvfp4"):
+    """Return the QK of the compile target for `channels` channels and format `qk_dtype` ("nvfp4" or "mxfp8")."""
+    if qk_dtype == "mxfp8":
+        return QkMxf8(mma_tiler, channels)
+    if target.has_k96_fp4_mma() and channels == 192:
+        return QkK96(mma_tiler, channels)
     if target.has_k128_fp4_mma():
-        return QkK128(mma_tiler, rank)
-    return QkK64(mma_tiler, rank)
+        return QkK128(mma_tiler, channels)
+    return QkK64(mma_tiler, channels)

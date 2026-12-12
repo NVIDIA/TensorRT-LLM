@@ -28,6 +28,7 @@
 
 #include <cuda.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -248,6 +249,135 @@ TEST(BounceTransport, SenderArenaBackpressureParksCredits)
     // 32 x 4KiB = 128KiB in ~8 chunks of 16KiB: double the sender's usable arena, so at least half
     // the granted credits must park and retry.
     runTransfer("btPark", /*nDescs=*/32, /*descBytes=*/4096, small, big, /*seed=*/11);
+}
+
+namespace
+{
+// Two nodes (A sends, B receives) sized like the many-small-descriptor KV pattern, plus a
+// non-blocking stream standing in for the receiver's forward stream.
+struct OrderFixture
+{
+    std::unique_ptr<bounce_test::Node> A;
+    std::unique_ptr<bounce_test::Node> B;
+    cudaStream_t stream{nullptr};
+
+    ~OrderFixture()
+    {
+        if (A)
+        {
+            A->tx->shutdown();
+        }
+        if (B)
+        {
+            B->tx->shutdown();
+        }
+        if (stream != nullptr)
+        {
+            cudaStreamDestroy(stream);
+        }
+    }
+};
+
+constexpr std::uint32_t kOrderDescs = 1200; // above the default min_descriptor_count admission gate
+constexpr std::uint32_t kOrderDescBytes = 256;
+
+b::BounceConfig orderTestConfig()
+{
+    b::BounceConfig cfg;
+    cfg.maxChunkSizeBytes = 64 << 10;
+    cfg.maxInflightChunksPerRequest = 4;
+    cfg.scatterWorkerCount = 2;
+    cfg.arenaAllocationGranularityBytes = 256;
+    cfg.arenaSizeBytes = 4ULL << 20;
+    cfg.scatterOnOrderStream = true;
+    return cfg;
+}
+
+// Returns false when CUDA or NIXL is unavailable.
+bool makeOrderFixture(OrderFixture& f, std::string const& tag)
+{
+    if (!bounce_test::hasCuda())
+    {
+        return false;
+    }
+    auto const cfg = orderTestConfig();
+    std::size_t const maxDescs = std::max<std::size_t>(1024ULL, cfg.maxChunkSizeBytes / 256ULL);
+    f.A = bounce_test::makeNode(tag + "A", cfg, maxDescs);
+    f.B = bounce_test::makeNode(tag + "B", cfg, maxDescs);
+    if (!f.A || !f.B)
+    {
+        return false;
+    }
+    bounce_test::wirePair(*f.A, *f.B);
+    // One transfer first, so lazy transport setup (connections, registration caches) is done.
+    auto warm = bounce_test::makeXferBufs(64, kOrderDescBytes, /*seed=*/3);
+    auto warmFut = f.A->tx->submit(warm.srcDescs, warm.dstDescs, f.B->name);
+    bool const warmOk = warmFut.wait_for(std::chrono::seconds(30)) == std::future_status::ready
+        && warmFut.get().state == kvc::TransferState::kSUCCESS;
+    if (!warmOk)
+    {
+        // Drain the warm-up transfer still in flight before its buffers are freed.
+        f.A->tx->shutdown();
+        f.B->tx->shutdown();
+    }
+    bounce_test::freeXferBufs(warm);
+    EXPECT_TRUE(warmOk) << "warm-up transfer failed";
+    return warmOk && cudaStreamCreateWithFlags(&f.stream, cudaStreamNonBlocking) == cudaSuccess;
+}
+
+// Submits one transfer of kOrderDescs descriptors and checks it completes byte-exact.
+void transferExact(OrderFixture& f, std::uint32_t seed)
+{
+    auto bufs = bounce_test::makeXferBufs(kOrderDescs, kOrderDescBytes, seed);
+    auto fut = f.A->tx->submit(bufs.srcDescs, bufs.dstDescs, f.B->name);
+    ASSERT_EQ(fut.wait_for(std::chrono::seconds(30)), std::future_status::ready) << "transfer hung";
+    EXPECT_EQ(fut.get().state, kvc::TransferState::kSUCCESS);
+    EXPECT_TRUE(bounce_test::verifyXferBufs(bufs)) << "byte mismatch";
+    bounce_test::freeXferBufs(bufs);
+}
+
+// Submits one transfer while the order stream is being captured and checks that the captured graph
+// holds only the test's own node and the data is exact.
+void transferExactWhileCapturing(OrderFixture& f, std::uint32_t seed)
+{
+    auto bufs = bounce_test::makeXferBufs(kOrderDescs, kOrderDescBytes, seed);
+    void* scratch = nullptr;
+    ASSERT_EQ(cudaMalloc(&scratch, 256), cudaSuccess);
+    ASSERT_EQ(cudaStreamBeginCapture(f.stream, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+    ASSERT_EQ(cudaMemsetAsync(scratch, 0, 256, f.stream), cudaSuccess); // the test's one captured node
+    auto fut = f.A->tx->submit(bufs.srcDescs, bufs.dstDescs, f.B->name);
+    auto const status = fut.wait_for(std::chrono::seconds(30));
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamEndCapture(f.stream, &graph), cudaSuccess);
+    ASSERT_EQ(status, std::future_status::ready) << "transfer hung";
+    std::size_t numNodes = 0;
+    ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &numNodes), cudaSuccess);
+    EXPECT_EQ(numNodes, 1u) << "a scatter was captured into the graph";
+    cudaGraphDestroy(graph);
+    EXPECT_EQ(fut.get().state, kvc::TransferState::kSUCCESS);
+    EXPECT_TRUE(bounce_test::verifyXferBufs(bufs)) << "byte mismatch";
+    cudaFree(scratch);
+    bounce_test::freeXferBufs(bufs);
+}
+
+} // namespace
+
+// With an order stream registered, the receive scatter is enqueued on it (behind the receiver's forward) and the
+// transfer completes byte-exact. While that stream is being captured, scatters fall back to the private copy streams:
+// nothing is captured into the graph, and the transfer neither hangs nor corrupts the destination.
+TEST(BounceTransport, ScatterOnRegisteredOrderStream)
+{
+    OrderFixture f;
+    if (!makeOrderFixture(f, "btOrd"))
+    {
+        GTEST_SKIP() << "CUDA or NIXL agent/backend unavailable";
+    }
+    ASSERT_TRUE(f.B->tx->setScatterOrderStream(f.stream));
+    transferExact(f, /*seed=*/11);
+    auto const ordered = f.B->tx->orderedScatterCount();
+    EXPECT_GT(ordered, 0u);
+    transferExactWhileCapturing(f, /*seed=*/14);
+    EXPECT_EQ(f.B->tx->orderedScatterCount(), ordered);
 }
 
 namespace

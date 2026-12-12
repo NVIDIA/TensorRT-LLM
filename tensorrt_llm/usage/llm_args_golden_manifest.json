@@ -165,6 +165,11 @@
     {
       "capture_policy": "bool",
       "kind": "value",
+      "path": "cache_transceiver_config.enable_nixl_numa_affinity"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
       "path": "cache_transceiver_config.enable_pipelined_transfer"
     },
     {
@@ -191,6 +196,16 @@
       "capture_policy": "int|none",
       "kind": "value",
       "path": "cache_transceiver_config.max_tokens_in_buffer"
+    },
+    {
+      "capture_policy": "int|none",
+      "kind": "value",
+      "path": "cache_transceiver_config.nixl_num_workers"
+    },
+    {
+      "capture_policy": "int|none",
+      "kind": "value",
+      "path": "cache_transceiver_config.nixl_progress_thread_delay_us"
     },
     {
       "allowed_values": [
@@ -609,6 +624,11 @@
       "capture_policy": "literal|none",
       "kind": "categorical",
       "path": "guided_decoding_backend"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "guided_decoding_rank_split"
     },
     {
       "capture_policy": "int",
@@ -1080,6 +1100,11 @@
       "path": "kv_connector_config.connector"
     },
     {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "kv_connector_config.context_only"
+    },
+    {
       "capture_policy": "float",
       "kind": "value",
       "path": "kv_connector_config.control_grace_sec"
@@ -1304,6 +1329,15 @@
     },
     {
       "allowed_values": [
+        "on",
+        "off"
+      ],
+      "capture_policy": "literal",
+      "kind": "categorical",
+      "path": "moe_config.load_balancer.balance"
+    },
+    {
+      "allowed_values": [
         "per_layer_resident",
         "shared_banks"
       ],
@@ -1318,6 +1352,7 @@
     },
     {
       "allowed_values": [
+        "adaptive",
         "standard",
         "per_layer_dynamic"
       ],
@@ -1338,6 +1373,20 @@
       "capture_policy": "literal",
       "kind": "categorical",
       "path": "moe_config.load_balancer.planner"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "moe_config.load_balancer.rows_per_expert"
+    },
+    {
+      "allowed_values": [
+        "auto",
+        "off"
+      ],
+      "capture_policy": "literal",
+      "kind": "categorical",
+      "path": "moe_config.load_balancer.time_model"
     },
     {
       "capture_policy": "int",
@@ -1736,6 +1785,16 @@
       "path": "scheduler_config.capacity_scheduler_policy"
     },
     {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "scheduler_config.context_chunk_cap.max_tokens_per_request"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "scheduler_config.context_chunk_cap.min_waiting_requests"
+    },
+    {
       "allowed_values": [
         "FIRST_COME_FIRST_SERVED",
         "EQUAL_PROGRESS",
@@ -1860,6 +1919,11 @@
     {
       "capture_policy": "bool",
       "kind": "value",
+      "path": "sparse_attention_config.enable_mxfp8_splitk"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
       "path": "sparse_attention_config.fuse_qkv_index_projection"
     },
     {
@@ -1908,7 +1972,8 @@
     {
       "allowed_values": [
         "bf16",
-        "fp8"
+        "fp8",
+        "nvfp4"
       ],
       "capture_policy": "literal",
       "kind": "categorical",

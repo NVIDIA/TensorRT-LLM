@@ -87,51 +87,6 @@ class TestExaone4_5_33B(LlmapiAccuracyTestHarness):
             task.evaluate(llm, sampling_params=self.sampling_params)
 
 
-@skip_pre_hopper
-class TestNemotron_Nano_12B_V2_VL(LlmapiAccuracyTestHarness):
-    MODEL_NAME = "nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16"
-    MODEL_PATH = f"{llm_models_root()}/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16"
-    MAX_NUM_TOKENS = 25600
-    EXTRA_EVALUATOR_KWARGS = dict(
-        apply_chat_template=True,
-        system_prompt="/no_think",
-    )
-
-    # NOTE: MMMU adds <|endoftext|> to the stop token.
-    sampling_params = SamplingParams(
-        max_tokens=MAX_NUM_TOKENS,
-        truncate_prompt_tokens=MMMU.MAX_INPUT_LEN,
-        temperature=0.0,
-        top_k=1,
-        stop="<|endoftext|>",
-    )
-
-    kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.8, enable_block_reuse=False)
-
-    @pytest.mark.parametrize(
-        "enable_chunked_prefill,max_num_tokens",
-        [
-            (True, 1024),
-        ],
-        ids=["forced_chunked_prefill"],
-    )
-    def test_auto_dtype(self, enable_chunked_prefill, max_num_tokens):
-        with LLM(
-            self.MODEL_PATH,
-            max_batch_size=128,
-            enable_chunked_prefill=enable_chunked_prefill,
-            max_num_tokens=max_num_tokens,
-            kv_cache_config=self.kv_cache_config,
-            trust_remote_code=True,
-        ) as llm:
-            task = MMMU(self.MODEL_NAME)
-            task.evaluate(
-                llm,
-                sampling_params=self.sampling_params,
-                extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS,
-            )
-
-
 @pytest.mark.skip_device_not_contain(["B200", "GB10"])
 class TestGemma4_26B_A4B(LlmapiAccuracyTestHarness):
     MODEL_NAME = "google/gemma-4-26B-A4B-it"

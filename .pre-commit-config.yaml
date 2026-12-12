@@ -346,20 +346,16 @@ common-files: &common_files |
         tensorrt_llm/evaluate/mmlu.py |
         tensorrt_llm/executor/__init__.py |
         tensorrt_llm/executor/base_worker.py |
-        tensorrt_llm/executor/executor.py |
         tensorrt_llm/executor/ipc.py |
-        tensorrt_llm/executor/postproc_worker.py |
-        tensorrt_llm/executor/ray/executor.py |
+        tensorrt_llm/executor/mpi_session.py |
         tensorrt_llm/executor/ray/gpu_worker.py |
         tensorrt_llm/executor/ray/stub.py |
         tensorrt_llm/executor/ray/utils.py |
         tensorrt_llm/executor/request.py |
-        tensorrt_llm/executor/result.py |
         tensorrt_llm/executor/rpc/__init__.py |
         tensorrt_llm/executor/rpc/rpc_client.py |
         tensorrt_llm/executor/rpc/rpc_common.py |
         tensorrt_llm/executor/rpc/rpc_server.py |
-        tensorrt_llm/executor/rpc_proxy.py |
         tensorrt_llm/executor/rpc_worker.py |
         tensorrt_llm/executor/utils.py |
         tensorrt_llm/executor/worker.py |
@@ -372,7 +368,12 @@ common-files: &common_files |
         tensorrt_llm/inputs/utils.py |
         tensorrt_llm/llmapi/__init__.py |
         tensorrt_llm/llmapi/disagg_utils.py |
+        tensorrt_llm/llmapi/engine_client/executor.py |
+        tensorrt_llm/llmapi/engine_client/postproc_worker.py |
         tensorrt_llm/llmapi/engine_client/proxy.py |
+        tensorrt_llm/llmapi/engine_client/ray_executor.py |
+        tensorrt_llm/llmapi/engine_client/result.py |
+        tensorrt_llm/llmapi/engine_client/rpc_proxy.py |
         tensorrt_llm/llmapi/kv_cache_type.py |
         tensorrt_llm/llmapi/llm.py |
         tensorrt_llm/llmapi/llm_args.py |
@@ -380,7 +381,6 @@ common-files: &common_files |
         tensorrt_llm/llmapi/mgmn_leader_node.py |
         tensorrt_llm/llmapi/mgmn_worker_node.py |
         tensorrt_llm/llmapi/mm_encoder.py |
-        tensorrt_llm/llmapi/mpi_session.py |
         tensorrt_llm/llmapi/reasoning_parser.py |
         tensorrt_llm/llmapi/serialization.py |
         tensorrt_llm/llmapi/tokenizer.py |
@@ -432,6 +432,7 @@ common-files: &common_files |
         tensorrt_llm/scaffolding/worker.py |
         tensorrt_llm/scheduling_params.py |
         tensorrt_llm/serve/__init__.py |
+        tensorrt_llm/serve/_base/msgspec_route.py |
         tensorrt_llm/serve/chat_utils.py |
         tensorrt_llm/serve/cluster_storage.py |
         tensorrt_llm/serve/disagg_auto_scaling.py |
@@ -566,19 +567,11 @@ common-files: &common_files |
         tests/unittest/_torch/misc/test_autotuner.py |
         tests/unittest/_torch/misc/test_share_tensor.py |
         tests/unittest/_torch/misc/test_virtual_memory.py |
-        tests/unittest/_torch/modeling/test_modeling_bert.py |
-        tests/unittest/_torch/modeling/test_modeling_clip.py |
-        tests/unittest/_torch/modeling/test_modeling_gemma3.py |
-        tests/unittest/_torch/modeling/test_modeling_gpt_oss.py |
         tests/unittest/_torch/modeling/test_modeling_llama.py |
-        tests/unittest/_torch/modeling/test_modeling_llama_min_latency.py |
-        tests/unittest/_torch/modeling/test_modeling_mixtral.py |
-        tests/unittest/_torch/modeling/test_modeling_mllama.py |
         tests/unittest/_torch/modeling/test_modeling_nemotron.py |
         tests/unittest/_torch/modeling/test_modeling_nemotron_h.py |
         tests/unittest/_torch/modeling/test_modeling_nemotron_nas.py |
         tests/unittest/_torch/modeling/test_modeling_out_of_tree.py |
-        tests/unittest/_torch/modeling/test_modeling_phi3.py |
         tests/unittest/_torch/modeling/test_modeling_qwen.py |
         tests/unittest/_torch/modeling/test_modeling_qwen2_5vl.py |
         tests/unittest/_torch/modeling/test_modeling_qwen_moe.py |
@@ -1071,20 +1064,16 @@ legacy-files: &legacy_files |
         tensorrt_llm/evaluate/mmlu.py |
         tensorrt_llm/executor/__init__.py |
         tensorrt_llm/executor/base_worker.py |
-        tensorrt_llm/executor/executor.py |
         tensorrt_llm/executor/ipc.py |
-        tensorrt_llm/executor/postproc_worker.py |
-        tensorrt_llm/executor/ray/executor.py |
+        tensorrt_llm/executor/mpi_session.py |
         tensorrt_llm/executor/ray/gpu_worker.py |
         tensorrt_llm/executor/ray/stub.py |
         tensorrt_llm/executor/ray/utils.py |
         tensorrt_llm/executor/request.py |
-        tensorrt_llm/executor/result.py |
         tensorrt_llm/executor/rpc/__init__.py |
         tensorrt_llm/executor/rpc/rpc_client.py |
         tensorrt_llm/executor/rpc/rpc_common.py |
         tensorrt_llm/executor/rpc/rpc_server.py |
-        tensorrt_llm/executor/rpc_proxy.py |
         tensorrt_llm/executor/rpc_worker.py |
         tensorrt_llm/executor/utils.py |
         tensorrt_llm/executor/worker.py |
@@ -1097,7 +1086,12 @@ legacy-files: &legacy_files |
         tensorrt_llm/inputs/utils.py |
         tensorrt_llm/llmapi/__init__.py |
         tensorrt_llm/llmapi/disagg_utils.py |
+        tensorrt_llm/llmapi/engine_client/executor.py |
+        tensorrt_llm/llmapi/engine_client/postproc_worker.py |
         tensorrt_llm/llmapi/engine_client/proxy.py |
+        tensorrt_llm/llmapi/engine_client/ray_executor.py |
+        tensorrt_llm/llmapi/engine_client/result.py |
+        tensorrt_llm/llmapi/engine_client/rpc_proxy.py |
         tensorrt_llm/llmapi/kv_cache_type.py |
         tensorrt_llm/llmapi/llm.py |
         tensorrt_llm/llmapi/llm_args.py |
@@ -1105,7 +1099,6 @@ legacy-files: &legacy_files |
         tensorrt_llm/llmapi/mgmn_leader_node.py |
         tensorrt_llm/llmapi/mgmn_worker_node.py |
         tensorrt_llm/llmapi/mm_encoder.py |
-        tensorrt_llm/llmapi/mpi_session.py |
         tensorrt_llm/llmapi/reasoning_parser.py |
         tensorrt_llm/llmapi/serialization.py |
         tensorrt_llm/llmapi/tokenizer.py |
@@ -1157,6 +1150,7 @@ legacy-files: &legacy_files |
         tensorrt_llm/scaffolding/worker.py |
         tensorrt_llm/scheduling_params.py |
         tensorrt_llm/serve/__init__.py |
+        tensorrt_llm/serve/_base/msgspec_route.py |
         tensorrt_llm/serve/chat_utils.py |
         tensorrt_llm/serve/cluster_storage.py |
         tensorrt_llm/serve/disagg_auto_scaling.py |
@@ -1291,19 +1285,11 @@ legacy-files: &legacy_files |
         tests/unittest/_torch/misc/test_autotuner.py |
         tests/unittest/_torch/misc/test_share_tensor.py |
         tests/unittest/_torch/misc/test_virtual_memory.py |
-        tests/unittest/_torch/modeling/test_modeling_bert.py |
-        tests/unittest/_torch/modeling/test_modeling_clip.py |
-        tests/unittest/_torch/modeling/test_modeling_gemma3.py |
-        tests/unittest/_torch/modeling/test_modeling_gpt_oss.py |
         tests/unittest/_torch/modeling/test_modeling_llama.py |
-        tests/unittest/_torch/modeling/test_modeling_llama_min_latency.py |
-        tests/unittest/_torch/modeling/test_modeling_mixtral.py |
-        tests/unittest/_torch/modeling/test_modeling_mllama.py |
         tests/unittest/_torch/modeling/test_modeling_nemotron.py |
         tests/unittest/_torch/modeling/test_modeling_nemotron_h.py |
         tests/unittest/_torch/modeling/test_modeling_nemotron_nas.py |
         tests/unittest/_torch/modeling/test_modeling_out_of_tree.py |
-        tests/unittest/_torch/modeling/test_modeling_phi3.py |
         tests/unittest/_torch/modeling/test_modeling_qwen.py |
         tests/unittest/_torch/modeling/test_modeling_qwen2_5vl.py |
         tests/unittest/_torch/modeling/test_modeling_qwen_moe.py |
@@ -1471,7 +1457,7 @@ legacy-files: &legacy_files |
 # hook passes changed paths to the script's default changed-file mode.
 
 # Global exclude: vendored code + trtllm-gen FMHA artifacts (cubin pointers, export headers, cuda_ptx)
-exclude: '(^tensorrt_llm/_torch/attention/kernels/blackwell/kimi_k3_kda/kda_chunked_bt16(_small_bh)?\.py$|^cpp/tensorrt_llm/common/sha256/|^triton_kernels/|^tensorrt_llm/_torch/attention/backends/prims_ts/|^tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/blackwell/sol_attn/|^tensorrt_llm/_torch/moe/kernels/cutedsl_megamoe/|^tensorrt_llm/_torch/moe/kernels/megamoe_scheduler/|^tensorrt_llm/_torch/attention/kernels/blackwell/throwaway_topk/|trtllmGenKernels/fmha/cubin/kernelMetaInfo(Sm[0-9]+[a-z]?)?\.h$|cubin\.cpp$|cubin\.h$|trtllmGenKernels/fmha/trtllmGen_fmha_export/|trtllmGenKernels/fmha/cuda_ptx/|trtllmGenKernels/batchedGemm/trtllmGen_bmm_export/KernelMetaInfo\.h$|trtllmGenKernels/gemm/trtllmGen_gemm_export/KernelMetaInfo\.h$|\.cubin\.tar\.zst$)'
+exclude: '(^tensorrt_llm/_torch/attention/kernels/blackwell/kimi_k3_kda/kda_chunked_bt16(_small_bh)?\.py$|^cpp/tensorrt_llm/common/sha256/|^triton_kernels/|^tensorrt_llm/_torch/attention/backends/prims_ts/|^tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/blackwell/sol_attn/|^tensorrt_llm/_torch/moe/kernels/cutedsl_megamoe/|^tensorrt_llm/_torch/moe/kernels/megamoe_scheduler/|^tensorrt_llm/_torch/attention/kernels/blackwell/throwaway_topk/|^tensorrt_llm/_torch/modeling_v2/models/kimi_k3_vl/(kernels/k3r_attn_res/ull/|kernels/k3r_common/ull/|kernels/k3r_gemm/ull/|kernels/k3r_kda/ull/|kernels/k3r_moe/ull/(?!nv_experts\.py$)|kernels/k3r_oproj/ull/|kernels/k3r_comm/ull_twoshot\.py$|ops/chain/k3_ull_prefetch\.py$|ops/chain/k3_ull_providers\.py$|ops/common/k3_ull_cute_host\.py$|ops/common/k3_ull_decode_shapes\.py$)|^tensorrt_llm/_torch/modeling_v2/models/kimi_k3_vl/kernels/(k3r_attn_res/k3_attn_res_ull|k3r_common/k3_launch_attrs|k3r_fp4_mla/fp4_mla_kernels|k3r_gemm/k3_dense0|k3r_gemm/k3_fp8w_lowm_mxfp8_ull|k3r_helix/k3_helix_tail_ull|k3r_mla_decode/cute_dsl_mla|k3r_mla_decode/mla_decode_fp8|k3r_mla_decode/mla_helpers|k3r_mla_q/k3_mla_q_fused_ull|k3r_moe/k3_moe_tail1|k3r_moe/k3_shared_persist|k3r_spec/dspark_draft3|k3r_spec/dspark_ull2|k3r_spec/spec_tail_kernels_ull|k3r_spec/vocab_parallel|k3r_step/input_commit|k3r_step/step_upload_kernels)\.py$|trtllmGenKernels/fmha/cubin/kernelMetaInfo(Sm[0-9]+[a-z]?)?\.h$|cubin\.cpp$|cubin\.h$|trtllmGenKernels/fmha/trtllmGen_fmha_export/|trtllmGenKernels/fmha/cuda_ptx/|trtllmGenKernels/batchedGemm/trtllmGen_bmm_export/KernelMetaInfo\.h$|trtllmGenKernels/gemm/trtllmGen_gemm_export/KernelMetaInfo\.h$|\.cubin\.tar\.zst$)'
 
 default_install_hook_types: [pre-commit, commit-msg]
 repos:
