@@ -82,7 +82,6 @@ def _create_attention(
     aux_stream: Optional[torch.cuda.Stream] = None,
     kv_cache_dtype: str = "auto",
     skip_correction_threshold: float = 0.0,
-    cache_context_plan: bool = False,
 ) -> AttentionBackend:
     if attention_chunk_size is not None and backend_name.upper() != "TRTLLM":
         raise ValueError(f"Backend {backend_name} does not support chunked attention.")
@@ -124,7 +123,6 @@ def _create_attention(
         sparse_params=sparse_params,
         kv_cache_dtype=kv_cache_dtype,
         skip_correction_threshold=skip_correction_threshold,
-        cache_context_plan=cache_context_plan,
     )
 
     return attn_cls(

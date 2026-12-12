@@ -10,7 +10,7 @@ subclass directly.
 from abc import ABC, abstractmethod
 from dataclasses import replace
 from importlib import import_module
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Protocol, runtime_checkable
 
 from .skip_softmax import SkipSoftmaxParams
 
@@ -228,6 +228,12 @@ def get_sparse_attention_hooks(attention: "Attention") -> Optional[AttentionSpar
     return None if hooks is None else hooks()
 
 
+@runtime_checkable
+class _IndexedSparseParams(Protocol):
+    @property
+    def indices_block_size(self) -> int: ...
+
+
 def prepare_sparse_runtime_params(
     backend: "TrtllmAttention",
     q: "torch.Tensor",
@@ -250,13 +256,35 @@ def prepare_sparse_runtime_params(
     block_sparse_inputs = backend.block_sparse_attn_predict(q, k, v, metadata, forward_args)
     has_attn_indices = attn_indices is not None or attn_offsets is not None
     sparse_params = backend.sparse_params
+    current = forward_args.sparse_runtime_params
+    if (
+        kv_indices is None
+        and kv_offsets is None
+        and not has_attn_indices
+        and block_sparse_inputs is None
+        and not isinstance(sparse_params, SkipSoftmaxParams)
+        and current.sparse_kv_indices is None
+        and current.sparse_kv_offsets is None
+        and current.sparse_attn_indices is None
+        and current.sparse_attn_offsets is None
+        and current.sparse_attn_indices_block_size == 0
+        and current.block_sparse_inputs is None
+    ):
+        return current
+    indices_block_size = 0
+    if has_attn_indices:
+        if not isinstance(sparse_params, _IndexedSparseParams):
+            raise AttributeError(
+                f"{type(sparse_params).__name__} object has no attribute 'indices_block_size'"
+            )
+        indices_block_size = sparse_params.indices_block_size
     runtime_params = replace(
-        forward_args.sparse_runtime_params,
+        current,
         sparse_kv_indices=kv_indices,
         sparse_kv_offsets=kv_offsets,
         sparse_attn_indices=attn_indices,
         sparse_attn_offsets=attn_offsets,
-        sparse_attn_indices_block_size=sparse_params.indices_block_size if has_attn_indices else 0,
+        sparse_attn_indices_block_size=indices_block_size,
         block_sparse_inputs=block_sparse_inputs,
     )
     if isinstance(sparse_params, SkipSoftmaxParams):

@@ -107,10 +107,6 @@ class EagerWorkspaceReclaimer:
                 )
                 if target is not None:
                     device = metadata.workspace.device
-                    # Drop the per-forward context plan before releasing the
-                    # workspace, since _ContextPlan.workspace holds a strong
-                    # reference to it until the next prepare().
-                    metadata.context_plan = None
                     # resize_(smaller) retains storage. Release first, then
                     # allocate; pure scratch has no payload to preserve.
                     metadata.workspace = None
