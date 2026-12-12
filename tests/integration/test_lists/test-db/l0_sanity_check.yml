@@ -85,3 +85,16 @@ l0_sanity_check:
   tests:
     # C++ cache transceiver sender wake-up race, kept pre-merge on aarch64 (l0_b200 covers x86).
     - unittest/others/test_kv_cache_transceiver.py -k "test_cpp_nixl_sync_transfer_stress"
+- condition:
+    ranges:
+      system_gpu_count:
+        gte: 4
+        lte: 4
+    wildcards:
+      gpu:
+        - '*gb200*'
+      linux_distribution_name: ubuntu*
+      cpu: aarch64
+  tests:
+    - unittest/_torch/moe/multi_gpu/test_moe_a2a_workspace.py TIMEOUT (10)
+    - unittest/_torch/modules/test_mhc.py

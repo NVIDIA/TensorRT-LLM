@@ -161,6 +161,8 @@ MODEL_EXPRESS_REDIS_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/redis:7-al
 //Ubuntu base image
 UBUNTU_24_04_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/ubuntu:24.04"
 UBUNTU_26_04_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/ubuntu:26.04"
+SANITY_CUDA_TOOLKIT_PKG = "cuda-toolkit-13-5"
+SANITY_EXTRA_TORCH_ARGS = "torch==2.15.0+cu132 torchvision==0.29.2+cu132 --extra-index-url https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pytorch-cuda-thirteen-two-remote/simple"
 
 POD_TIMEOUT_SECONDS_TEST = env.podTimeoutSeconds ? env.podTimeoutSeconds : "21600"
 POD_TIMEOUT_SECONDS_BUILD = env.podTimeoutSeconds ? env.podTimeoutSeconds : "43200"
@@ -2329,10 +2331,79 @@ def boltedTarArtifactPath(pipeline, String config, String tarName)
     return "${ARTIFACT_PATH}/bolted-${tarName}"
 }
 
-def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, gpuCount=1, nodeCount=1, skipInstallWheel=false, String postTag="", boolean useClusterDurations=false, Map placementContext=null, Map retryContext=null)
+def toEnrootImageUri(String image) {
+    int slashIdx = image.indexOf('/')
+    if (slashIdx > 0 && !image.substring(0, slashIdx).contains('#')) {
+        return image.substring(0, slashIdx) + '#' + image.substring(slashIdx + 1)
+    }
+    return image
+}
+
+def shouldCopySanityNetrc(pipeline, Map remote, String jobWorkspace) {
+    // On frontend failover for a sanity stage, only deliver the Artifactory netrc
+    // when no job was submitted yet or Slurm confirms the previous job reached a
+    // terminal non-COMPLETED state (so wheel code is no longer running and
+    // scriptSubmit will wipe and resubmit). Active, COMPLETED (reused), and
+    // unqueryable states fail closed.
+    def netrcCheckScript = """if [ ! -f '${jobWorkspace}/slurm_job_id.txt' ]; then
+        echo copy
+    else
+        jid=\$(cat '${jobWorkspace}/slurm_job_id.txt')
+        st=\$(sacct -j "\${jid}" --format=State -Pn --allocations 2>/dev/null | head -1 | cut -d'|' -f1 | awk '{print \$1}' | tr -d '+' || true)
+        if [ -z "\${st}" ]; then
+            st=\$(scontrol show job "\${jid}" 2>/dev/null | tr ' ' '\\n' | sed -n 's/^JobState=//p' | head -1 | tr -d '+' || true)
+        fi
+        case "\${st}" in
+            FAILED|TIMEOUT|CANCELLED|NODE_FAIL|PREEMPTED|OUT_OF_MEMORY|BOOT_FAIL|DEADLINE) echo copy ;;
+            *) echo skip ;;
+        esac
+    fi""".stripIndent()
+    // tcsh rejects literal newlines inside the remote command's quoted argument.
+    def netrcCheckCommand = "echo ${netrcCheckScript.bytes.encodeBase64().toString()} | base64 -d | bash"
+    def netrcAction = Utils.exec(
+        pipeline,
+        script: Utils.sshUserCmd(remote, Utils.bashWrappedRemoteCmd(netrcCheckCommand)),
+        returnStdout: true,
+        numRetries: 3
+    ).trim()
+    return netrcAction == "copy"
+}
+
+def runSanityTestOnSlurm(pipeline, Map opts) {
+    def stageName = opts.stageName
+    def slurmGpuCount = opts.slurmGpuCount ?: 1
+    def makoCpu = opts.k8sArch == "arm64" ? "aarch64" : "x86_64"
+    def extraEnv = [
+        HF_DATASETS_OFFLINE: env.HF_DATASETS_OFFLINE ?: "1",
+        SANITY_MODE: opts.sanityMode,
+    ] + (opts.extraEnv ?: [:])
+    def sbatchOverrides = [
+        containerImage: opts.containerImage,
+        extraEnv: extraEnv.findAll { _, v -> v != null && v.toString() != "" },
+        makoOverrides: [
+            "gpu=${opts.makoGpu}",
+            "system_gpu_count=${slurmGpuCount}",
+            "cpu=${makoCpu}",
+            "linux_distribution_name=ubuntu",
+        ],
+    ]
+    def dispatcherSpec = createKubernetesPodConfig(X86_64_DOCKER_IMAGE, "slurm", "amd64")
+    runKubernetesPodWithInfraRetry([singleAttempt: true, slurmDispatcher: true], pipeline, dispatcherSpec, "trt-llm", stageName, { attemptTag, isFinalAttempt, retryContext = null ->
+        runLLMTestlistOnSlurm(
+            pipeline, opts.slurmPlatform, "l0_sanity_check", opts.config, stageName,
+            1, 1, slurmGpuCount, 1, true, true, opts.postTag + attemptTag, false, null, sbatchOverrides
+        )
+    })
+}
+
+def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, gpuCount=1, nodeCount=1, skipInstallWheel=false, String postTag="", boolean useClusterDurations=false, Map placementContext=null, Map retryContext=null, Map sbatchOverrides=[:])
 {
     SlurmPartition partition = SlurmConfig.resolvePlatform(platform)
     SlurmCluster cluster = SlurmConfig.clusterConfig[partition.clusterName]
+    def targetDockerImage = sbatchOverrides?.containerImage ?: LLM_DOCKER_IMAGE
+    boolean isSanityJob = sbatchOverrides?.extraEnv?.containsKey('SANITY_MODE') ?: false
+    boolean useCustomImage = (sbatchOverrides?.containerImage != null && sbatchOverrides.containerImage != LLM_DOCKER_IMAGE)
+    boolean enableFatSqsh = !useCustomImage && !isSanityJob && cluster.fatBuilderArgs != null
 
     // Record which cluster this attempt ran on so a failed node is remembered
     // against its own cluster (auto: platforms pick a cluster at random per attempt).
@@ -2459,16 +2530,15 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 sh "cd ${llmPath} && tar -zxf ${BUILD_CONFIGS[config][TARNAME]}"
                 def llmTarfile = llmTarfileLocation.tokenize(" ")[0]
                 // One name for the builder, Prepare Container and the srun prologue.
-                def fatSqshPath = null
-                if (cluster.fatBuilderArgs != null || cluster.containerRuntime.toString() == "ENROOT") {
+                def fatSqshPath = ""
+                if (!useCustomImage && !isSanityJob && (cluster.fatBuilderArgs != null || cluster.containerRuntime.toString() == "ENROOT")) {
                     fatSqshPath = computeFatSqshPath("${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh", llmTarArtifactPath, scriptFatBuildLocalPath).path
                 }
 
                 // Image for both the fat sqsh builder and the job launch script below.
-                def container = LLM_DOCKER_IMAGE
+                def container = targetDockerImage
                 if (cluster.containerRuntime.toString() == "ENROOT") {
-                    container = LLM_DOCKER_IMAGE
-                        .replace("${ARTIFACTORY_DOCKER_HOST}/", "${ARTIFACTORY_DOCKER_HOST}#")
+                    container = toEnrootImageUri(targetDockerImage)
                 }
                 // The read helper from the run's commit, which slurm_install.sh and the fat sqsh
                 // builder run to download the packaged build.
@@ -2481,7 +2551,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     [local: scriptInstallLocalPath, remote: scriptInstallPathNode, mode: "755", label: "Script to install TensorRT LLM dependencies"],
                     [local: scriptBashUtilsLocalPath, remote: scriptBashUtilsPathNode, mode: "755", label: "Script for Bash utilities"],
                 ]
-                if (cluster.fatBuilderArgs != null) {
+                if (enableFatSqsh) {
                     def containerDir = "${cluster.scratchPath}/users/svc_tensorrt/containers"
                     def fatBuildLogPath = SlurmConfig.getOutputFilePath("${cluster.homeDir}/slurm-logs", "${jobUID}-fat_build")
                     def scriptFatBuildSbatchContent = generateFatBuildSbatchScript(
@@ -2541,6 +2611,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
 
                 // Generate Test List and Upload to Frontend Node
                 def makoArgs = getMakoArgsFromStageName(stageName, true)
+                if (sbatchOverrides?.makoOverrides) {
+                    makoArgs += sbatchOverrides.makoOverrides
+                }
                 // TODO: currently the options will only be processed if the first
                 // line is "Mako options:", maybe we can make it more generic, which
                 // if the line cannot be split by "=", just ignore that line.
@@ -2643,6 +2716,12 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
 
                 // Generate Job Launch Script
                 def mounts = getMountListForSlurmTest(cluster, true).join(",")
+                if (isSanityJob && sbatchOverrides.extraEnv.SANITY_MODE == "package" &&
+                    sbatchOverrides.extraEnv.SANITY_IS_DLFW != "true" &&
+                    cluster.containerRuntime.toString() == "ENROOT") {
+                    // Bare Ubuntu needs tzdata to replace localtime; DLFW already has Python.
+                    mounts += ",umount:/etc/localtime"
+                }
                 // Request one Slurm segment for multi-node disaggregated/aggregated perf-sanity
                 // and SingleNvlinkDomain stages; the cluster defines its topology constraints.
                 String[] taskArgs = getNodeArgs(nodeCount, gpuCount, disaggMultiNodeMode || aggMultiNodeMode || singleNvlinkDomainMode)
@@ -2780,6 +2859,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     'TRTLLM_PERF_SANITY_CHECKPOINT_IO_POLICY',
                     'TRTLLM_CI_RUNTIME_IMAGE'
                 ]
+                def extraExportMap = sbatchOverrides?.extraEnv ?: [:]
                 def srunArgs = [
                     "--container-name=multi_node_test-\${SLURM_JOB_ID}",
                     "--container-image=$containerImageArg",
@@ -2803,11 +2883,13 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     echo "[INFRA-RETRY] ${stageName}: requesting SLURM retry placement exclusion: ${slurmExcludeArg}"
                 }
 
-                def envExportStatements = envVarNames.collect { varName ->
-                    // Original OCI/base reference; derived .sqsh identity is not captured.
-                    def value = varName == 'TRTLLM_CI_RUNTIME_IMAGE' ? LLM_DOCKER_IMAGE : env."${varName}"
-                    "export ${varName}=\"${escapeShellDoubleQuoted(value)}\""
-                }.join('\n')
+                def envExportStatements = (
+                    envVarNames.collect { varName ->
+                        // Original OCI/base reference; derived .sqsh identity is not captured.
+                        def value = varName == 'TRTLLM_CI_RUNTIME_IMAGE' ? targetDockerImage : env."${varName}"
+                        "export ${varName}=\"${escapeShellDoubleQuoted(value)}\""
+                    } + extraExportMap.collect { k, v -> "export ${k}=\"${escapeShellDoubleQuoted(v)}\"" }
+                ).join('\n')
 
                 def scriptLaunchPrefix = """#!/bin/bash
                     #SBATCH ${exemptionComment}
@@ -2951,7 +3033,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
 
                 // A cluster with a fat sqsh builder got its Prepare Container script with the
                 // builder's files above.
-                if (cluster.fatBuilderArgs == null) {
+                if (!enableFatSqsh) {
                     pipeline.writeFile(
                         file: scriptPreparePathLocal,
                         text: "#!/bin/bash\nset -euo pipefail\necho 'No fat sqsh builder configured; skipping Prepare Container.'\n"
@@ -2959,24 +3041,38 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     jobFiles += [[local: scriptPreparePathLocal, remote: scriptPreparePathNode, mode: "755", label: "Prepare Container script"]]
                 }
 
+                def reusePreviousStates = isSanityJob
+                    ? "RUNNING|PENDING|CONFIGURING|COMPLETING|REQUEUED|RESIZING|SUSPENDED|SIGNALING|STOPPED|COMPLETED"
+                    : "RUNNING|PENDING|CONFIGURING|COMPLETING|REQUEUED|RESIZING|SUSPENDED|SIGNALING|STOPPED"
+                def unknownStateGuard = isSanityJob ? """
+                            "")
+                                echo "Error: Unable to determine state of previous sanity Slurm job \${previous_job_id}; refusing to resubmit without credentials."
+                                exit 1
+                                ;;""" : ""
+                def missingNetrcGuard = isSanityJob ? """
+                                if [ ! -f "${artifactoryNetrcPathNode}" ]; then
+                                    echo "Error: Refusing to resubmit sanity Slurm job \${previous_job_id} (state='\${previous_state:-UNKNOWN}') without Artifactory netrc."
+                                    exit 1
+                                fi""" : ""
                 def scriptSubmit = """#!/bin/bash
                     set -xEeuo pipefail
                     trap 'rc=\$?; echo "Error in file \${BASH_SOURCE[0]} on line \$LINENO: \$BASH_COMMAND (exit \$rc)"; exit \$rc' ERR
 
-                    # Reuse an already-active job after an ambiguous frontend disconnect.
+                    # Reuse an already-active job (or completed sanity job) after an ambiguous frontend disconnect.
                     if [ -f "${jobWorkspace}/slurm_job_id.txt" ]; then
                         previous_job_id=\$(cat "${jobWorkspace}/slurm_job_id.txt")
                         echo "Found previous Slurm job ID: \${previous_job_id}"
-                        previous_state=\$(sacct -j "\${previous_job_id}" --format=State -Pn --allocations 2>/dev/null | head -1 | cut -d'|' -f1 | awk '{print \$1}' || true)
+                        previous_state=\$(sacct -j "\${previous_job_id}" --format=State -Pn --allocations 2>/dev/null | head -1 | cut -d'|' -f1 | awk '{print \$1}' | tr -d '+' || true)
                         if [ -z "\${previous_state}" ]; then
-                            previous_state=\$(scontrol show job "\${previous_job_id}" 2>/dev/null | tr ' ' '\\n' | sed -n 's/^JobState=//p' | head -1 || true)
+                            previous_state=\$(scontrol show job "\${previous_job_id}" 2>/dev/null | tr ' ' '\\n' | sed -n 's/^JobState=//p' | head -1 | tr -d '+' || true)
                         fi
                         case "\${previous_state}" in
-                            RUNNING|PENDING|CONFIGURING|COMPLETING|REQUEUED|RESIZING|SUSPENDED|SIGNALING|STOPPED)
-                                echo "Reusing active Slurm job \${previous_job_id} in state \${previous_state}"
+                            ${reusePreviousStates})
+                                echo "Reusing Slurm job \${previous_job_id} in state \${previous_state}"
                                 exit 0
-                                ;;
+                                ;;${unknownStateGuard}
                             *)
+                                ${missingNetrcGuard}
                                 echo "Previous Slurm job \${previous_job_id} is not active (state='\${previous_state:-UNKNOWN}'). Cleaning it up before resubmission."
                                 scancel "\${previous_job_id}" || true
                                 # Wait for 120 seconds to ensure the previous job is canceled
@@ -3073,12 +3169,14 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     // until cleanUpSlurmResources. A job that the submit script resubmits, or that
                     // Slurm requeues, after the first run deleted it has no netrc, and its
                     // download fails.
-                    trtllm_utils.writeArtifactoryNetrc(artifactoryNetrcPathLocal)
-                    jobFiles += [[local: artifactoryNetrcPathLocal, remote: artifactoryNetrcPathNode, mode: "600"]]
+                    if (!isSanityJob || shouldCopySanityNetrc(pipeline, remote, jobWorkspace)) {
+                        trtllm_utils.writeArtifactoryNetrc(artifactoryNetrcPathLocal)
+                        jobFiles += [[local: artifactoryNetrcPathLocal, remote: artifactoryNetrcPathNode, mode: "600"]]
+                    }
                     // The early submit deleted the builder's netrc when it found another stage's
                     // builder or could not submit one. Prepare Container may still have to submit
                     // this stage's builder, which needs the netrc.
-                    if (cluster.fatBuilderArgs != null && fatEarlySubmit.result in ["waiting", "failed"]) {
+                    if (enableFatSqsh && fatEarlySubmit.result in ["waiting", "failed"]) {
                         trtllm_utils.writeArtifactoryNetrc(fatNetrcResendPathLocal)
                         jobFiles += [[local: fatNetrcResendPathLocal, remote: fatArtifactoryNetrcPathNode, mode: "600"]]
                     }
@@ -3712,7 +3810,7 @@ boolean isDispatcherPodFailure(Throwable e) {
     return ContextDeath.isContextDeath(e)
 }
 
-def runLLMTestlistOnSlurm(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, gpuCount=1, nodeCount=1, runWithSbatch=false, skipInstallWheel=false, String outerAttemptTag="", boolean useClusterDurations=false, Integer infraRetryMax=null)
+def runLLMTestlistOnSlurm(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, gpuCount=1, nodeCount=1, runWithSbatch=false, skipInstallWheel=false, String outerAttemptTag="", boolean useClusterDurations=false, Integer infraRetryMax=null, Map sbatchOverrides=[:])
 {
   echo "Run Slurm job with native sbatch: $runWithSbatch"
 
@@ -3774,7 +3872,7 @@ def runLLMTestlistOnSlurm(pipeline, platform, testList, config=VANILLA_CONFIG, s
       def postTag = "${outerAttemptTag}${innerSuffix}"
 
       if (nodeCount > 1 || runWithSbatch) {
-        runLLMTestlistWithSbatch(pipeline, platform, testList, config, stageName, splitId, splits, gpuCount, nodeCount, skipInstallWheel, postTag, useClusterDurations, attemptPlacementContext, slurmRetryContext)
+        runLLMTestlistWithSbatch(pipeline, platform, testList, config, stageName, splitId, splits, gpuCount, nodeCount, skipInstallWheel, postTag, useClusterDurations, attemptPlacementContext, slurmRetryContext, sbatchOverrides)
       } else {
         runLLMTestlistWithAgent(pipeline, platform, testList, config, stageName, splitId, splits, gpuCount, skipInstallWheel, postTag, useClusterDurations, attemptPlacementContext, slurmRetryContext)
       }
@@ -4082,6 +4180,7 @@ def globalVars = [
     "TRTLLM_RELEASE_REPO": null,
     // Pre-declared so updateMapWithJson() populates it from the parent.
     "LLM_ROCKYLINUX8_PY314_DOCKER_IMAGE": null,
+    "LLM_SBSA_WHEEL_DOCKER_IMAGE": null,
 ]
 
 class GlobalState {
@@ -7466,6 +7565,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     BOLT_TEST_BOLTED_TARBALL = globalVars[BOLT_PUBLISH_VARIANT] ?: false
     TRTLLM_RELEASE_REPO = globalVars["TRTLLM_RELEASE_REPO"]
     LLM_ROCKYLINUX8_PY314_DOCKER_IMAGE = globalVars["LLM_ROCKYLINUX8_PY314_DOCKER_IMAGE"]
+    LLM_WHEEL_DOCKER_IMAGE = env.wheelDockerImage ?: globalVars["LLM_SBSA_WHEEL_DOCKER_IMAGE"]
     // IMPORTANT: Stage Configuration Syntax Requirement
     //
     // The test_to_stage_mapping.py script expects stage definitions in the following format:
@@ -7655,7 +7755,6 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "CPU-Generic-arm-2": ["cpu", "l0_cpu", 2, 4],
         "CPU-Generic-arm-3": ["cpu", "l0_cpu", 3, 4],
         "CPU-Generic-arm-4": ["cpu", "l0_cpu", 4, 4],
-        "GH200-PyTorch-Post-Merge-1": ["gh200", "l0_gh200", 1, 1],
         // DGX Spark is also named as GB10 Grace Blackwell Superchip.
         "GB10-PyTorch-1": ["gb10x", "l0_gb10", 1, 1],
     ]
@@ -7834,7 +7933,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     }]]}
 
     // Python version and OS for sanity check
-    // Slots: [buildImage, gpuType, cpuArch, reinstallDependencies, isDlfw, pipInstallImage, extraPytorchInstall, platName]
+    // Slots: [buildImage, gpuType, cpuArch, reinstallDependencies, isDlfw, pipInstallImage, extraPytorchInstall, platName, slurmPlatform?, slurmGpuCount?]
     x86SanityCheckConfigs = [
         "PY312-DLFW": [
             LLM_DOCKER_IMAGE,
@@ -7871,23 +7970,27 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     aarch64SanityCheckConfigs = [
         "PY312-UB2404": [
             LLM_WHEEL_DOCKER_IMAGE,
-            "GH200",
+            "GB200-4_GPUs",
             AARCH64_TRIPLE,
             false,
             false,
             UBUNTU_24_04_IMAGE,
             true, // Extra PyTorch CUDA 13 install
             'manylinux_2_39_aarch64',
+            "auto:gb200-x4",
+            4,
         ],
         "PY312-DLFW": [
             LLM_DOCKER_IMAGE,
-            "GH200",
+            "GB200-4_GPUs",
             AARCH64_TRIPLE,
             false,
             true,
             DLFW_IMAGE,
             false,
             'manylinux_2_39_aarch64',
+            "auto:gb200-x4",
+            4,
         ],
     ]
 
@@ -7910,6 +8013,8 @@ def launchTestJobs(pipeline, testFilter, globalVars)
             if (values[1] == "RTX5090") {
                 gpu_type = "rtx-5090"
             }
+            def slurmPlatform = values.size() > 8 ? values[8] : null
+            def slurmGpuCount = values.size() > 9 ? values[9] : 1
 
             def k8s_arch = "amd64"
             if (cpu_arch == AARCH64_TRIPLE) {
@@ -7921,11 +8026,6 @@ def launchTestJobs(pipeline, testFilter, globalVars)
             }
             def buildSpec = createKubernetesPodConfig(values[0], "build", k8s_arch)
             def buildRunner = runInKubernetes(pipeline, buildSpec, "trt-llm")
-            def sanityRunner = null
-
-
-            def sanitySpec = createKubernetesPodConfig(values[0], gpu_type, k8s_arch)
-            sanityRunner = runInKubernetes(pipeline, sanitySpec, "trt-llm")
 
             def isDlfw = values[4]
             def wheelPath = ""
@@ -7963,6 +8063,30 @@ def launchTestJobs(pipeline, testFilter, globalVars)
 
             if (checkPipStage) {
                 stage("[${toStageName(values[1], key)}] Run LLMAPI Test") {
+                    if (slurmPlatform) {
+                        def config = (cpu_arch == AARCH64_TRIPLE) ? LINUX_AARCH64_CONFIG : VANILLA_CONFIG
+                        def isDlfwImage = (values[5] == DLFW_IMAGE)
+                        runSanityTestOnSlurm(pipeline, [
+                            stageName: toStageName(values[1], key),
+                            slurmPlatform: slurmPlatform,
+                            slurmGpuCount: slurmGpuCount,
+                            config: config,
+                            k8sArch: k8s_arch,
+                            containerImage: values[5],
+                            makoGpu: values[1].tokenize('-')[0],
+                            postTag: "-SubJob-RunTest",
+                            sanityMode: "package",
+                            extraEnv: [
+                                SANITY_WHEEL_ARTIFACT_PATH: "${UPLOAD_PATH}/${wheelPath}",
+                                SANITY_IS_DLFW: isDlfwImage ? "true" : "",
+                                SANITY_CUDA_REPO: !isDlfwImage ? cudaRepoFromSanityCheckKey(key) : "",
+                                SANITY_CUDA_PLATFORM: (cpu_arch == X86_64_TRIPLE) ? "x86_64" : "sbsa",
+                                SANITY_CUDA_TOOLKIT_PKG: SANITY_CUDA_TOOLKIT_PKG,
+                                SANITY_EXTRA_TORCH_ARGS: values[6] ? SANITY_EXTRA_TORCH_ARGS : "",
+                            ],
+                        ])
+                        return
+                    }
                     def pipInstallSanitySpec = createKubernetesPodConfig(values[5], gpu_type, k8s_arch)
                     runKubernetesPodWithInfraRetry(pipeline, pipInstallSanitySpec, "trt-llm", toStageName(values[1], key), { attemptTag, isFinalAttempt, retryContext = null ->
                         echo "###### Prerequisites Start ######"
@@ -7992,7 +8116,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
                             trtllm_utils.llmExecStepWithRetry(pipeline, script: "wget https://developer.download.nvidia.com/compute/cuda/repos/${ubuntu_version}/${platform}/cuda-keyring_1.1-1_all.deb -O cuda-keyring_1.1-1_all.deb")
                             trtllm_utils.llmExecStepWithRetry(pipeline, script: "dpkg -i cuda-keyring_1.1-1_all.deb")
                             // Match the CUDA the DLFW base image builds the wheel with.
-                            trtllm_utils.llmExecStepWithRetry(pipeline, script: "apt-get update && apt-get install -y cuda-toolkit-13-5")
+                            trtllm_utils.llmExecStepWithRetry(pipeline, script: "apt-get update && apt-get install -y ${SANITY_CUDA_TOOLKIT_PKG}")
                         }
                         // Install the public CUDA 13 PyTorch build in bare-metal environments
                         if (values[6]) {
@@ -8001,7 +8125,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
                             // wheel under test is linked against that libtorch, and a mismatch fails
                             // the import with an undefined c10 symbol instead of a version error.
                             // The internal mirror proxies https://download.pytorch.org/whl/cu132.
-                            trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install torch==2.15.0+cu132 torchvision==0.29.2+cu132 --extra-index-url https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pytorch-cuda-thirteen-two-remote/simple")
+                            trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install ${SANITY_EXTRA_TORCH_ARGS}")
                         }
 
                         // Read the wheel, the packaged build, and whatever else the sanity tests
@@ -8086,14 +8210,14 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         }, {}, true)
     }]}
 
+    parallelJobs += docBuildJobs
+    parallelJobs += sanityCheckJobs
+    parallelJobs += agentFlowTestJobs
+
     // OnDemand stages are available through --stage-list/--extra-stage only.
     multiGpuJobs = parallelJobs.findAll{(it.key =~ /\d+_GPUs/) && !it.key.contains("Post-Merge") && !it.key.contains("-OnDemand-")}
     println multiGpuJobs.keySet()
     multiGpuJobsPostMerge = parallelJobs.findAll{(it.key =~ /\d+_GPUs/) && it.key.contains("Post-Merge")}
-
-    parallelJobs += docBuildJobs
-    parallelJobs += sanityCheckJobs
-    parallelJobs += agentFlowTestJobs
 
     onDemandJobs = parallelJobs.findAll {it.key.contains("-OnDemand-")}
     postMergeJobs = parallelJobs.findAll {it.key.contains("Post-Merge")}
@@ -8333,11 +8457,13 @@ def launchTestJobsForImagesSanityCheck(pipeline, globalVars) {
             config: VANILLA_CONFIG,
         ],
         "NGC Release Image arm64": [
-            name: "NGC-Release-Image-arm64-Sanity-Test-GH200",
-            gpuType: "gh200",
+            name: "NGC-Release-Image-arm64-Sanity-Test-GB200-4_GPUs",
+            gpuType: "gb200",
             k8sArch: "arm64",
             wheelInstalled: true,
             config: LINUX_AARCH64_CONFIG,
+            slurmPlatform: "auto:gb200-x4",
+            slurmGpuCount: 4,
         ],
     ]
     if (!ENABLE_NGC_DEVEL_IMAGE_TEST) {
@@ -8380,6 +8506,20 @@ def launchTestJobsForImagesSanityCheck(pipeline, globalVars) {
         } else if (values.wheelInstalled) {
             stage(values.name) {
                 echo "Run ${values.name} sanity test."
+                if (values.slurmPlatform) {
+                    runSanityTestOnSlurm(pipeline, [
+                        stageName: values.name,
+                        slurmPlatform: values.slurmPlatform,
+                        slurmGpuCount: values.slurmGpuCount ?: 1,
+                        config: values.config,
+                        k8sArch: values.k8sArch,
+                        containerImage: values.image,
+                        makoGpu: values.gpuType.toUpperCase(),
+                        postTag: "-SubJob-TestImage",
+                        sanityMode: "image",
+                    ])
+                    return
+                }
                 def imageSanitySpec = createKubernetesPodConfig(values.image, values.gpuType, values.k8sArch)
                 runKubernetesPodWithInfraRetry(pipeline, imageSanitySpec, "trt-llm", values.name, { attemptTag, isFinalAttempt, retryContext = null ->
                     sh "env | sort"
