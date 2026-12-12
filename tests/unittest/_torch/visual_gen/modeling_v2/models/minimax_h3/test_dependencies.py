@@ -17,6 +17,7 @@ _V2 = f"{_VG}.modeling_v2"
 _H3 = f"{_V2}.models.minimax_h3"
 _CATALOGS = (f"{_TORCH}.modeling_v2.catalog", f"{_V2}.catalog")
 _VISUAL_GEN_SERVICES = {
+    "cache.seacache.SeaCacheController",
     "checkpoints.WeightLoader",
     "config.DiffusionModelConfig",
     "config.DiffusionPipelineConfig",
@@ -61,6 +62,7 @@ _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     "tensorrt_llm.visual_gen.args.DeCoQuantAttentionConfig",
     "tensorrt_llm.visual_gen.args.QuantAttentionConfig",
     "tensorrt_llm.visual_gen.args.SageQuantAttentionConfig",
+    "tensorrt_llm.visual_gen.args.SeaCacheConfig",
     "tensorrt_llm.visual_gen.args.VCQuantAttentionConfig",
     "tensorrt_llm.visual_gen.params.VisualGenParams",
     "tensorrt_llm.visual_gen.sparse_attention.SkipSoftmaxAttentionConfig",

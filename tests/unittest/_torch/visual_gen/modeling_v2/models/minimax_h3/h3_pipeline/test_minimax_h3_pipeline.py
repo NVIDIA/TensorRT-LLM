@@ -17,10 +17,13 @@
 
 import itertools
 import json
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -30,6 +33,7 @@ from diffusers import MiniMaxH3Scheduler
 from PIL import Image
 
 from tensorrt_llm._torch.device_mesh import DeviceMeshTopologyImpl
+from tensorrt_llm._torch.visual_gen.cache import seacache
 from tensorrt_llm._torch.visual_gen.config import (
     DiffusionPipelineConfig,
     discover_pipeline_components,
@@ -40,6 +44,9 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components imp
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.linear import (
     TensorParallelSubgroup,
     TensorParallelSum,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.fasth3.pipeline import (
+    FastH3Pipeline,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline import (
     pipeline as h3_pipeline,
@@ -62,7 +69,9 @@ from tensorrt_llm.visual_gen.args import (
     DeCoQuantAttentionConfig,
     ParallelConfig,
     QuantAttentionConfig,
+    SeaCacheConfig,
     TorchCompileConfig,
+    VCQuantAttentionConfig,
     VisualGenArgs,
 )
 from tensorrt_llm.visual_gen.sparse_attention import SolAttentionConfig
@@ -344,6 +353,123 @@ def test_pipeline_runs_generation_in_inference_mode() -> None:
     assert pipeline.transformer.inference_modes == [True]
 
 
+@pytest.mark.parametrize("request_mode", ["text", "keyframe", "sparse", "disabled", "error"])
+def test_h3_seacache_request_scope(monkeypatch: pytest.MonkeyPatch, request_mode: str) -> None:
+    pipeline = _SyntheticMiniMaxH3Pipeline()
+    pipeline._seacache_config = SeaCacheConfig(
+        max_warmup_steps=1,
+        max_continuous_cached_steps=0 if request_mode == "disabled" else 1,
+    )
+    active = request_mode in ("text", "error")
+    if request_mode == "sparse":
+        pipeline.pipeline_config.primary_model_config.attention.sparse_attention_config = (
+            SolAttentionConfig()
+        )
+    keyframes = [Image.new("RGB", (32, 32))] if request_mode == "keyframe" else []
+    observed_sigmas = []
+    released = []
+
+    class ObservedController(family_pipeline.SeaCacheController):
+        def step(
+            self,
+            step: int,
+            sigma: float,
+            latents: torch.Tensor,
+            stack_input: torch.Tensor,
+            run_stack: Callable[[torch.Tensor], torch.Tensor],
+        ) -> torch.Tensor:
+            assert latents.ndim == 5 and latents.shape[:2] == (1, 2)
+            observed_sigmas.append(sigma)
+            return super().step(step, sigma, latents, stack_input, run_stack)
+
+        def release(self) -> None:
+            assert self.get_stats()["total"] == len(observed_sigmas)
+            super().release()
+            assert not self._state.history
+            released.append(True)
+
+    forward = pipeline.transformer.forward
+
+    def observe_forward(**kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        stack_cache = kwargs.pop("stack_cache", None)
+        assert (stack_cache is not None) == active
+        if stack_cache is not None:
+            stack_cache(kwargs["hidden_states"], torch.clone)
+        if request_mode == "error":
+            raise RuntimeError("synthetic denoising error")
+        return forward(**kwargs)
+
+    monkeypatch.setattr(family_pipeline, "SeaCacheController", ObservedController)
+    monkeypatch.setattr(pipeline.transformer, "forward", observe_forward)
+    request = dict(
+        prompt="a synthetic prompt",
+        seed=42,
+        height=32,
+        width=32,
+        num_frames=124,
+        frame_rate=24.0,
+        num_inference_steps=5,
+        keyframes=keyframes,
+    )
+    if request_mode == "error":
+        with pytest.raises(RuntimeError, match="synthetic denoising error"):
+            pipeline.forward(**request)
+    else:
+        pipeline.forward(**request)
+
+    expected = (1.0 - pipeline.scheduler.timesteps).tolist() if active else []
+    assert observed_sigmas == (expected[:1] if request_mode == "error" else expected)
+    assert released == ([True] if active else [])
+
+
+def test_h3_seacache_skips_stack_and_advances_both_schedulers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pipeline = _SyntheticMiniMaxH3Pipeline()
+    pipeline._seacache_config = SeaCacheConfig(
+        threshold=0.15, max_warmup_steps=2, max_continuous_cached_steps=1
+    )
+    monkeypatch.setattr(
+        seacache, "build_indicator", lambda latents, sigma: torch.ones_like(latents)
+    )
+
+    video_step = Mock(wraps=pipeline.scheduler.step)
+    audio_step = Mock(wraps=pipeline.audio_scheduler.step)
+    monkeypatch.setattr(pipeline.scheduler, "step", video_step)
+    monkeypatch.setattr(pipeline.audio_scheduler, "step", audio_step)
+
+    full_stack_steps = []
+    forward = pipeline.transformer.forward
+
+    def run_stack(hidden_states: torch.Tensor) -> torch.Tensor:
+        full_stack_steps.append(pipeline.transformer.forward_calls)
+        return hidden_states.clone()
+
+    def forward_with_stack_cache(**kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        stack_cache = kwargs.pop("stack_cache")
+        stack_cache(kwargs["hidden_states"], run_stack)
+        return forward(**kwargs)
+
+    monkeypatch.setattr(pipeline.transformer, "forward", forward_with_stack_cache)
+    pipeline.forward(
+        prompt="a synthetic prompt",
+        height=32,
+        width=32,
+        num_frames=124,
+        frame_rate=24.0,
+        num_inference_steps=6,
+        seed=42,
+    )
+
+    assert full_stack_steps == [0, 1, 3, 4]
+    assert [
+        float(call.args[1]) for call in video_step.call_args_list
+    ] == pipeline.scheduler.timesteps.tolist()
+    assert [
+        float(call.args[1]) for call in audio_step.call_args_list
+    ] == pipeline.audio_scheduler.timesteps.tolist()
+
+
 @pytest.mark.parametrize("override", [False, True])
 def test_shared_denoise_stream_schedules(override: bool) -> None:
     """L2/T1: paired scheduler latents vs a manual loop, with per-stream time overrides."""
@@ -503,9 +629,8 @@ def test_pipeline_keeps_torch_compile_enabled(
             torch_compile=torch_compile,
         )
 
-    # The contract is the asymmetry: MiniMax-H3 rejects CUDA graphs and caching
-    # but accepts torch.compile, and never quietly turns it off. Asserting the
-    # config default alone would only exercise TorchCompileConfig.
+    # Exercise the pipeline constructor so the test covers how H3 uses the requested
+    # torch.compile setting as well as its CUDA graph validation.
     for torch_compile in (TorchCompileConfig(), TorchCompileConfig(enable=True)):
         config = _config(torch_compile)
         MiniMaxH3Pipeline(config)
@@ -519,6 +644,88 @@ def test_pipeline_keeps_torch_compile_enabled(
     rejected.cuda_graph = SimpleNamespace(enable=True)
     with pytest.raises(NotImplementedError, match="CUDA graphs"):
         MiniMaxH3Pipeline(rejected)
+
+
+@pytest.mark.parametrize(
+    ("pipeline_cls", "backend", "world_size", "offload", "ignore_steps", "vc_recipe", "error"),
+    [
+        (MiniMaxH3Pipeline, None, 4, True, [0], None, None),
+        (MiniMaxH3Pipeline, "seacache", 1, False, [], None, None),
+        (MiniMaxH3Pipeline, "seacache", 4, False, [], None, "requires one GPU"),
+        (MiniMaxH3Pipeline, "seacache", 1, True, [], None, "requires resident model weights"),
+        (MiniMaxH3Pipeline, "seacache", 1, False, [0], None, "per-step Linear precision"),
+        (MiniMaxH3Pipeline, "teacache", 1, False, [], None, "cache_backend='teacache'"),
+        (MiniMaxH3Pipeline, "cache_dit", 1, False, [], None, "cache_backend='cache_dit'"),
+        (FastH3Pipeline, "seacache", 1, False, [], None, "cache_backend='seacache'"),
+        (MiniMaxH3Pipeline, None, 1, False, [], VCQuantAttentionConfig(), None),
+        (MiniMaxH3Pipeline, "seacache", 1, False, [], VCQuantAttentionConfig(), "V grouping"),
+        (
+            MiniMaxH3Pipeline,
+            "seacache",
+            1,
+            False,
+            [],
+            VCQuantAttentionConfig(repair_budget=0.1),
+            None,
+        ),
+    ],
+)
+def test_h3_seacache_startup_is_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline_cls: type[family_pipeline.H3PipelineBase],
+    backend: str | None,
+    world_size: int,
+    offload: bool,
+    ignore_steps: list[int],
+    vc_recipe: VCQuantAttentionConfig | None,
+    error: str | None,
+) -> None:
+    monkeypatch.setattr(
+        family_pipeline.BasePipeline,
+        "__init__",
+        lambda self, config: torch.nn.Module.__init__(self),
+    )
+    base_cache_setup = Mock()
+    monkeypatch.setattr(family_pipeline.BasePipeline, "_setup_cache_acceleration", base_cache_setup)
+    monkeypatch.setattr(family_pipeline, "resolve_h3_attention_cls", lambda _attention: None)
+    monkeypatch.setattr("tensorrt_llm.visual_gen.args.get_sm_version", lambda: 100)
+    args = {"cache_config": {"cache_backend": backend}} if backend is not None else {}
+    visual_gen_args = VisualGenArgs(model="MiniMax-H3", **args)
+    cache = visual_gen_args.cache_config
+    config = SimpleNamespace(
+        device="cuda",
+        extra_attrs={},
+        mapping=SimpleNamespace(world_size=world_size, tp_size=world_size),
+        visual_gen_mapping=SimpleNamespace(
+            world_size=world_size,
+            cfg_size=1,
+            cp_size=1,
+            ring_size=1,
+            attn2d_row_size=1,
+            attn2d_col_size=1,
+            ulysses_size=1,
+        ),
+        parallel=ParallelConfig(),
+        attention=AttentionConfig(
+            backend="VANILLA" if vc_recipe is None else "TRTLLM",
+            quant_attention_config=vc_recipe,
+        ),
+        primary_model_config=SimpleNamespace(
+            quant_config=SimpleNamespace(ignore_steps=ignore_steps)
+        ),
+        cache=cache,
+        seacache=visual_gen_args.seacache,
+        cpu_offload_config=SimpleNamespace(enable=offload),
+        cuda_graph=SimpleNamespace(enable=False),
+    )
+    if error is not None:
+        with pytest.raises(NotImplementedError, match=error):
+            pipeline_cls(config)
+    else:
+        pipeline = pipeline_cls(config)
+        assert pipeline._seacache_config is cache
+        pipeline._setup_cache_acceleration()
+        assert base_cache_setup.call_count == int(cache is None)
 
 
 def test_modular_manifest_discovers_h3_pipeline_and_transformer_config(tmp_path: Path) -> None:
@@ -1743,6 +1950,7 @@ def test_ref2va_freezes_audio_and_video_conditions(monkeypatch: pytest.MonkeyPat
 
     pipeline = _SyntheticMiniMaxH3Pipeline()
     pipeline.workflow = "ref2va"
+    pipeline._seacache_config = SeaCacheConfig()
     captured = []
 
     def prepare(
@@ -1774,6 +1982,7 @@ def test_ref2va_freezes_audio_and_video_conditions(monkeypatch: pytest.MonkeyPat
     def observe(
         self: _FakeMiniMaxH3Transformer, **kwargs: object
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert "stack_cache" not in kwargs
         captured.append(
             (kwargs["hidden_states"][:, :1].clone(), kwargs["audio_hidden_states"][:, :1].clone())
         )

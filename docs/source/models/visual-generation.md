@@ -75,7 +75,7 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 | **FastWan 2.2** | Yes | Yes | No | No | No | No | No | No | No | Yes | Yes | Yes | No | No | No | No | No |
 | **LTX-2** | Yes | Yes | Yes | Yes | No | No | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No | No | Yes |
 | **LTX-2.3** | Yes | Yes | No | No | No | No | No | Yes | Yes | Yes | Yes | Yes | No | No | No | No | No |
-| **MiniMax-H3**† | Yes | Yes | No | No | No | Yes | No | Yes | Yes | No | Yes | Yes | No | No | Yes | Yes | No |
+| **MiniMax-H3**† | Yes | Yes | No | No | Yes | Yes | No | Yes | Yes | No | Yes | Yes | No | No | Yes | Yes | No |
 | **FastH3**‡ | Yes | Yes | No | No | No | No | No | No | No | No | Yes | Yes | No | No | No | No | No |
 | **Qwen-Image** | Yes | Yes | Yes | Yes | No | No | Yes | Yes | No | Yes | Yes | Yes | Yes | Yes | No | No | No |
 | **Qwen-Image-Layered** | Yes | No | No | Yes | No | No | No | No | No | Yes | Yes | Yes | No | No | No | No | No |
@@ -462,6 +462,8 @@ args = VisualGenArgs(
 
 [SeaCache](https://arxiv.org/abs/2602.18993) decides per denoising step whether the generator transformer stack must run. It compares spectrally filtered input latents between steps: the filter keeps the content expected to survive denoising at the current noise level. While the accumulated relative change stays below `threshold`, the stack is skipped and its output residual is predicted by linear extrapolation from the last two computed steps (or reused from the only computed step so far). The first `max_warmup_steps` steps (at least one) and the last step are always computed.
 
+SeaCache is disabled when `cache_config` is omitted. The following block shows the shared parameter defaults. MiniMax-H3 has a separate example below.
+
 ```yaml
 cache_config:
   cache_backend: seacache
@@ -476,7 +478,21 @@ cache_config:
 | `max_warmup_steps` | int | `12` | Leading denoising steps that always run the full stack; the first step always does. Skipping early, high-noise steps can change the scene's composition. |
 | `max_continuous_cached_steps` | int | `2` | Maximum number of consecutive cached steps before a full step is forced; `-1` removes the limit and `0` disables caching. |
 
-SeaCache is currently available for Cosmos3 base checkpoints on a single GPU. Loading fails with an error when it is combined with multi-GPU parallelism, CUDA graphs, CPU offloading, a checkpoint's per-step precision policy, or a distilled few-step checkpoint. Text-to-image (single-frame) requests and requests with audio, action or transfer controls run uncached. The cached steps are logged after each denoising loop.
+For Cosmos3, SeaCache supports base checkpoints on a single GPU. Loading fails with an error when it is combined with multi-GPU parallelism, CUDA graphs, CPU offloading, a checkpoint's per-step precision policy, or a distilled few-step checkpoint. Text-to-image (single-frame) requests and requests with audio, action or transfer controls run uncached.
+
+For MiniMax-H3, SeaCache supports multi-frame text-to-video with audio on a single GPU. It requires CPU offloading to be disabled and Linear precision to stay fixed across steps. Active SeaCache cannot be combined with VC-Attention V grouping (`repair_budget: 0`). Video latents drive caching of the joint transformer stack, and both schedulers update at each step.
+
+First/last-frame-to-video requests, reference-to-video deployments, and deployments configured with sparse attention run uncached. For requests that use SeaCache, the pipeline logs the indices of skipped steps after denoising.
+
+In 50-step MiniMax-H3 tests, the shared defaults skipped about half the denoising iterations and substantially changed the video. A lower threshold, longer warmup, and one consecutive skipped step give a more conservative trade-off. The following settings skipped six denoising steps in FP8 and NVFP4 tests. Video and audio quality depend on the checkpoint, request, and cache settings, so both outputs matter when evaluating a configuration.
+
+```yaml
+cache_config:
+  cache_backend: seacache
+  threshold: 0.12
+  max_warmup_steps: 34
+  max_continuous_cached_steps: 1
+```
 
 ### Sparse Attention
 
@@ -556,11 +572,10 @@ request queues and must not access model tensors directly during transitions.
 Warmup and inference allocations are outside the captured pool; live outputs and
 the CUDA context remain on the GPU, so sleep does not reduce GPU usage to zero.
 
-Sleep/wake requires `world_size=1`. H3 already rejects CUDA graphs, CPU stage
-offload, and cache acceleration; sleep additionally rejects runtime LoRA because
-that combination has not been validated. Other pipelines retain their ordinary
-loading behavior and reject explicit sleep requests unless they implement the
-internal loading hook and generation coordination.
+Sleep/wake requires `world_size=1`. H3 sleep cannot be combined with CUDA graphs,
+CPU stage offloading, cache acceleration, or runtime LoRA. Other pipelines retain
+their ordinary loading behavior and reject explicit sleep requests unless they
+implement the internal loading hook and generation coordination.
 
 Validation covers lifecycle and allocator regressions, unchanged default loading
 for tiny Wan/FLUX checkpoints, and checkpoint-backed H3 restoration of video,
@@ -588,7 +603,7 @@ Key components:
 | `BasePipeline` | `visual_gen/pipeline.py` | Base class: denoising loop, CFG handling, step caching (TeaCache / Cache-DiT / SeaCache), CUDA graph |
 | `AutoPipeline` | `visual_gen/pipeline_registry.py` | Factory: auto-detects model type, selects pipeline class |
 | `PipelineLoader` | `visual_gen/pipeline_loader.py` | Resolves checkpoint, loads config/weights, creates pipeline |
-| `TeaCacheAccelerator` / `CacheDiTAccelerator` / `SeaCacheAccelerator` | `visual_gen/cache/` | Runtime caching backends (TeaCache, Cache-DiT, SeaCache) wrapping the transformer forward or its block stack |
+| Step cache controllers and accelerators | `visual_gen/cache/` | Runtime caching for TeaCache, Cache-DiT, and SeaCache. MiniMax-H3 uses the SeaCache controller directly in its denoising pipeline. |
 | `WeightLoader` | `visual_gen/checkpoints/` | Loads transformer weights from safetensors/bin |
 
 VisualGen is a parallel inference subsystem within TensorRT-LLM. It shares low-level primitives (`Mapping`, `QuantConfig`, `Linear`, `RMSNorm`, `ZeroMqQueue`, `TrtllmAttention`) but has its own executor, scheduler (diffusers-based), request types, and pipeline architecture separate from the LLM autoregressive decode path.
