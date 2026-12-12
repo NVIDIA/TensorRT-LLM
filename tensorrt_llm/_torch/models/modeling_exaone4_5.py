@@ -146,14 +146,13 @@ class Exaone4_5InputProcessor(Qwen2VLInputProcessorBase):
     def _detokenize_to_text_prompt(
         self, inputs: TextPrompt, sampling_params: SamplingParams
     ) -> TextPrompt:
-        media = inputs.get("multi_modal_data") or {}
-        if media.get("image") or media.get("video"):
-            # Media is expanded in the prompt text, and encoding the decoded
-            # text again can merge tokens the caller sent apart.
+        if inputs.get("multi_modal_data") is not None:
+            # The processor encodes the decoded text again, which can merge
+            # tokens the caller sent apart, with media and without.
             raise ValueError(
-                "Cannot keep the prompt token IDs of a request with images or "
-                "videos: EXAONE 4.5 expands media in the prompt text. Send the "
-                "prompt as text."
+                "Cannot keep the prompt token IDs of a request with "
+                "multi_modal_data: the EXAONE 4.5 processor encodes the prompt "
+                "text itself. Send the prompt as text."
             )
         return super()._detokenize_to_text_prompt(inputs, sampling_params)
 
