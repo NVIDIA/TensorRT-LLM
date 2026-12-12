@@ -26,6 +26,7 @@ from tensorrt_llm._utils import (
 )
 from tensorrt_llm.math_utils import ceil_div
 
+from . import host_prep
 from .block_select import PUBLISH_BLOCK, block_select_supported
 from .page_table_bounds import PageTableBounds
 from .params import (
@@ -2257,8 +2258,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         block = manager.tokens_per_block
         page_count = (manager.max_seq_len + block - 1) // block
         if replay is None and not external_source:
-            rows = self._steady_generation_step(snapshot)
-            if rows is not None:
+            steady = self._steady_generation_step(snapshot)
+            if steady is not None:
                 # Same generation requests, each advanced by one committed
                 # step: every geometry tensor of the previous prepare is still
                 # valid, so only the host positions, the routing state and the
@@ -2266,7 +2267,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 # when a request crossed a page. When requests left or joined
                 # the batch, the rows changed: their start bases are uploaded
                 # again and every table is re-read.
-                moved = self._steady_pages_moved(snapshot, rows)
+                rows, moved = steady
                 remapped = not isinstance(rows, slice)
                 refresh = remapped or moved.any()
                 if refresh:
@@ -2647,8 +2648,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         self._resolve_owner_tables(prepared_ends, False)
 
     def _steady_generation_step(self, snapshot):
-        """Each request's row in the previous prepare when ``snapshot`` continues it by one
-        committed step, or None.
+        """Previous rows and their page-change mask for a steady step, or None.
 
         The same generation requests and cache lifetimes with the same query
         lengths, each start at most one query length after its previous start:
@@ -2669,7 +2669,6 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         if bank.get(_BANK_WRITER) != getattr(self, "_csa2_forward_serial", None):
             return None
         rows = slice(None)
-        kept = slice(None)
         if snapshot[:2] != previous[:2]:
             # The query lengths are uniform, so a moved request keeps its length.
             # Padding rows repeat one request: any of its previous rows serves.
@@ -2681,9 +2680,25 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 dtype=np.int64,
                 count=len(snapshot[0]),
             )
-            kept = rows >= 0
+        if snapshot[0]:
+            manager = cast("CSA2CacheManager", self.kv_cache_manager)
+            native = host_prep.decode_page_changes(
+                snapshot[3:],
+                previous[3:],
+                rows,
+                manager.tokens_per_block,
+                manager.layout.window_size,
+                manager.max_seq_len,
+            )
+            if native is False:
+                return None
+            if native is not None:
+                return rows, native
+        kept = slice(None) if isinstance(rows, slice) else rows >= 0
         advance = snapshot[3][kept] - previous[3][rows][kept]
-        return rows if np.all((advance >= 0) & (advance <= snapshot[5][kept])) else None
+        if not np.all((advance >= 0) & (advance <= snapshot[5][kept])):
+            return None
+        return rows, self._steady_pages_moved(snapshot, rows)
 
     def _steady_pages_moved(self, snapshot, rows) -> np.ndarray:
         """Per request, whether a steady step's last position, SWA window start or

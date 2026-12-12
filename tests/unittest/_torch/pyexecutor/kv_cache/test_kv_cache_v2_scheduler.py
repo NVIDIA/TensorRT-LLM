@@ -32,7 +32,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     BlockReusePolicy,
     KVCacheManagerV2,
 )
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState, SamplingConfig
 from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
 from tensorrt_llm._torch.pyexecutor.scheduler.prefix_wait_planner import (
     MAX_WAIT_PASSES,
@@ -92,6 +92,8 @@ def _finished_request(request_id: int, generation_only: bool = True) -> Mock:
 @pytest.mark.parametrize("generation_only", [False, True])
 def test_release_closes_immediately_by_default(generation_only: bool) -> None:
     manager, cache = _manager_for_release(7)
+    manager._allocated_draft_lens[7] = 2
+    manager._inflight_draft_lens[7] = [2, 2]
 
     manager.free_resources(_finished_request(7, generation_only))
 
@@ -99,6 +101,8 @@ def test_release_closes_immediately_by_default(generation_only: bool) -> None:
     manager.impl.clear_stats_excluded.assert_called_once_with(7)
     manager.index_mapper.remove_sequence.assert_called_once_with(7)
     assert 7 not in manager.kv_cache_map
+    assert not manager._allocated_draft_lens
+    assert not manager._inflight_draft_lens
     assert not manager._deferred_closes
 
 
@@ -685,6 +689,89 @@ def make_scheduler(
             recover_lost_kv_per_rank=recover_lost_kv_per_rank,
             **kwargs,
         )
+
+
+@pytest.mark.parametrize(
+    ("count", "request_limit", "token_limit", "draft_refusal", "expected", "native_result"),
+    [
+        (0, 3, None, None, [], None),
+        (4, 2, None, None, [0, 1], None),
+        (4, 4, 1, None, [0], None),
+        (4, 4, 5, None, [0, 1], (1, 2, None)),
+        (4, 4, None, 0, [], None),
+        (4, 4, None, 1, [0], (0, 0, 2)),
+        (4, 4, None, 3, [0, 1, 2], (2, 5, 4)),
+    ],
+)
+def test_native_generation_prefix_scheduler_parity(
+    monkeypatch,
+    count: int,
+    request_limit: int,
+    token_limit: int | None,
+    draft_refusal: int | None,
+    expected: list[int],
+    native_result: tuple[int, int, int | None] | None,
+) -> None:
+    def run(enabled: bool):
+        monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", str(int(enabled)))
+        target = make_kv_cache_manager(enable_joint_kv_cache_reuse=True)
+        target.max_beam_width = 1
+        draft = make_kv_cache_manager(
+            try_allocate_generation_fn=lambda req: req.py_request_id != draft_refusal
+        )
+        scheduler = make_scheduler(
+            target,
+            max_batch_size=request_limit,
+            max_num_tokens=token_limit,
+            draft_kv_cache_manager=draft,
+        )
+        assert (scheduler._schedule_generation_prefix is not None) == enabled
+        results = []
+        if enabled:
+            native = scheduler._schedule_generation_prefix
+
+            def observe(*args):
+                result = native(*args)
+                results.append(result)
+                return result
+
+            scheduler._schedule_generation_prefix = observe
+        requests = []
+        for rid in range(count):
+            request = LlmRequest(
+                request_id=rid,
+                max_new_tokens=10,
+                input_tokens=[1, 2],
+                sampling_config=SamplingConfig(1),
+                is_streaming=False,
+                draft_tokens=[2] * rid,
+            )
+            request.state = LlmRequestState.GENERATION_IN_PROGRESS
+            requests.append(request)
+        output = scheduler.schedule_request(requests, set())
+        assert results == ([native_result] if enabled and native_result is not None else [])
+        calls = (
+            target.try_allocate_generation.call_args_list,
+            draft.try_allocate_generation.call_args_list,
+            target.revert_allocate_generation.call_args_list,
+        )
+        return (
+            ids(output.generation_requests),
+            ids(output.paused_requests),
+            [
+                [entry.args[0].py_request_id for entry in calls_to_method]
+                for calls_to_method in calls
+            ],
+        )
+
+    baseline = run(False)
+    assert run(True) == baseline
+    assert baseline[0] == expected
+    if draft_refusal is None:
+        assert baseline[2][-1] == []
+    else:
+        # The first refusal and each retry after evicting a tail request roll back.
+        assert baseline[2][-1] == [draft_refusal] * (count - draft_refusal)
 
 
 def make_encoder_scheduler(kv_cache_manager, cross_kv_cache_manager=None, **kwargs):

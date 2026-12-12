@@ -637,7 +637,8 @@ def test_steady_spec_steps_match_full_prepare(monkeypatch, scratch, seed, block)
     def counted(self, snapshot):
         hit = predicate(self, snapshot)
         hits.append(hit is not None)
-        joins.append(isinstance(hit, np.ndarray) and bool((hit < 0).any()))
+        rows = None if hit is None else hit[0]
+        joins.append(isinstance(rows, np.ndarray) and bool((rows < 0).any()))
         return hit
 
     monkeypatch.setattr(CSA2TrtllmMetadata, "_steady_generation_step", counted)

@@ -34,6 +34,7 @@ set(SRCS
     executor/bindings.cpp
     executor/executorConfig.cpp
     executor/request.cpp
+    genHost/genHost.cpp
     kvCacheCompression/bindings.cpp
     process_group/bindings.cpp
     runtime/bindings.cpp
