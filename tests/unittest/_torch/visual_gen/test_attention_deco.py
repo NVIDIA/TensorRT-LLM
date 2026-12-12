@@ -2144,7 +2144,7 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
     # 4. Main-launch + cluster_m=2 multicast for MXFP8 (16, 16) and NVFP4 (64, 64).
     sm_count = torch.cuda.get_device_properties(device).multi_processor_count
     mc_b, mc_s, mc_h = 1, 512, max(2, ((sm_count + 3) // 4) * 2)
-    _, n_full, _ = fp8pv_launch.split_plan(mc_s, mc_h, mc_b, sm_count)
+    _, n_full, _ = fp8pv_launch.split_plan(mc_s, mc_s, mc_h, mc_b, sm_count)
     assert n_full > 0 and n_full % 2 == 0 and min(sm_count, n_full) % 2 == 0
     assert ((mc_s + 255) // 256) % 2 == 0
     q_mc, k_mc, v_mc = _random_qkv(mc_b, mc_s, mc_h, device, q_scale=4.0, seed=3)
