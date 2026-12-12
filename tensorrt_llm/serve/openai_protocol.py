@@ -48,7 +48,8 @@ from openai.types.responses.tool import Tool
 from openai.types.shared import Metadata, Reasoning
 from openai_harmony import ReasoningEffort
 from pydantic import (AliasChoices, BaseModel, ConfigDict, Field,
-                      NonNegativeInt, PositiveInt, PrivateAttr, field_validator,
+                      NonNegativeInt, PositiveInt, PrivateAttr, ValidationError,
+                      ValidatorFunctionWrapHandler, field_validator,
                       model_serializer, model_validator)
 from typing_extensions import Annotated, Required, TypeAlias, TypedDict
 
@@ -1390,13 +1391,23 @@ class ChatCompletionRequest(OpenAIBaseModel):
     reasoning_effort: Optional[ReasoningEffort | Literal[
         "minimal", "low", "medium", "high", "xhigh", "max", "none"]] = Field(
             default=ReasoningEffort.LOW,
-            description=(
-                "The level of reasoning effort to use. Controls how much "
-                "reasoning is shown in the model's response. Options: "
-                "'low', 'medium', 'high' (harmony/gpt-oss), 'max' and "
-                "'none' for models with Kimi-style thinking control, plus "
-                "'minimal' and 'xhigh' for models whose chat template "
-                "supports the extended effort scale."),
+            description=
+            ("The level of reasoning effort to use. Controls how much "
+             "reasoning is shown in the model's response. Options: "
+             "'none', 'minimal', 'low', 'medium', 'high', 'xhigh' and "
+             "'max', as in OpenAI's API. Models whose serving integration "
+             "forwards this field to a chat template supporting the extended "
+             "scale consume 'minimal' and 'xhigh' natively. "
+             "Models with explicit serving-side effort mapping fall back to "
+             "their lowest or highest level: 'low' or 'high' on "
+             "harmony/gpt-oss (low/medium/high, which also uses 'high' for "
+             "'max'), 'low' or 'max' with Kimi-style thinking control "
+             "(low/high/max, where 'none' turns thinking off). Models that "
+             "validate against checkpoint-declared levels (such as "
+             "Mistral-native checkpoints) reject unsupported values. gpt-oss "
+             "cannot turn reasoning off, so on harmony/gpt-oss 'none' gives "
+             "the server's default level, 'high', not this field's default, "
+             "'low'."),
         )
     # Kimi/Moonshot extension: structured control of reasoning output. The
     # serving layer maps it into the chat-template kwargs for models whose
@@ -1697,6 +1708,62 @@ class ChatCompletionRequest(OpenAIBaseModel):
                     "Message-level `tools` are only allowed on system "
                     "messages.")
         return data
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_streaming_only_tool_call_index(cls, data: Any) -> Any:
+        """Drop ``index`` from the tool calls of the request's messages.
+
+        ``index`` belongs to streamed tool-call deltas
+        (``ChoiceDeltaToolCall``), not to the tool calls of an assistant
+        message. A client that rebuilds a turn from the stream and sends it
+        back keeps it, and the OpenAI message types reject it as an extra
+        key. ``tool_calls`` is validated lazily, so that rejection does not
+        fail validation: rendering the messages raises later, and
+        serializing the request to forward it leaves the call out. The key
+        carries no meaning in a request, so it is dropped, not declared.
+        """
+        if not isinstance(data, dict):
+            return data
+        messages = data.get("messages")
+        if not isinstance(messages, list):
+            return data
+        for message in messages:
+            if not isinstance(message, dict):
+                continue
+            tool_calls = message.get("tool_calls")
+            if not isinstance(tool_calls, list):
+                continue
+            for call in tool_calls:
+                if isinstance(call, dict):
+                    call.pop("index", None)
+        return data
+
+    @field_validator("messages", mode="wrap")
+    @classmethod
+    def _materialize_lazy_message_fields(
+            cls, value: Any, handler: ValidatorFunctionWrapHandler) -> Any:
+        """Turn the lazily validated ``tool_calls`` of messages into lists.
+
+        OpenAI declares an assistant message's ``tool_calls`` as an
+        ``Iterable``, which pydantic validates into a single-use
+        ``ValidatorIterator``. Its first reader consumes it: rendering the
+        prompt, or serializing the request to forward it to a disaggregated
+        worker. Any later serialization, such as the resend after a failed
+        attempt, would then carry no tool calls.
+
+        Tool calls that fail the OpenAI types (object-valued
+        ``function.arguments``, for one) stay lazy: the chat route reads
+        those from the raw request body when iterating them fails
+        (``chat_utils._parse_fallback_tool_calls``), and materializing them
+        here would reject the request instead. They are validated afresh for
+        that, since the failed attempt consumed the first iterators.
+        """
+        validated = handler(value)
+        try:
+            return _materialize_validator_iterators(validated)
+        except ValidationError:
+            return handler(value)
 
     @model_validator(mode="before")
     @classmethod

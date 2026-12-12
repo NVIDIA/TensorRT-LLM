@@ -64,13 +64,13 @@ class OutputMode(enum.Enum):
 class ServingExtension:
     """Per-model serving behavior consulted by the OpenAI-compatible server.
 
-    Subclasses override the hooks they need; the defaults are no-ops that
-    match the generic serving path.
+    Subclasses override the hooks they need; the defaults match the generic
+    serving path.
     """
 
     # Part of the rendering fingerprint: bump it when a revision of the extension changes
     # the prompt it renders, so prepared requests from the older revision are refused.
-    render_version: int = 1
+    render_version: int = 2
 
     # The tokenizer EOS is protocol framing when the chat renderer keeps special tokens.
     omit_chat_eos: bool = False
@@ -112,8 +112,18 @@ class ServingExtension:
         return False
 
     def serialize_tool(self, tool) -> Dict[str, Any]:
-        """Dump one request tool into the dict handed to the chat template."""
-        return tool.model_dump()
+        """Dump one request tool into the dict handed to the chat template.
+
+        An optional field the client left unset or ``null`` (``strict``,
+        ``description``) is omitted rather than dumped as ``null``, which a
+        template that prints tools as JSON would show the model. ``parameters``
+        is always there, ``null`` for a tool declared without any: templates
+        read it by name (``tool.function.parameters | tojson``) and fail when
+        it is missing. Every field the client set, such as ``strict``, is kept,
+        and ``parameters`` is passed through as sent.
+        """
+        unset = {name for name, value in tool.function if value is None and name != "parameters"}
+        return tool.model_dump(exclude={"function": unset})
 
     def validate_tools(self, tools: Optional[List[Any]]) -> None:
         """Raise ValueError if the active parser cannot support request tools."""
@@ -146,10 +156,38 @@ class ServingExtension:
     def apply_chat_extensions(self, request) -> None:
         """Preprocess a ``ChatCompletionRequest`` before template rendering.
 
-        Mutates ``request`` in place (typically deriving chat-template kwargs
-        from request-level fields). Called only for requests whose resolved
-        ``model_type`` this extension is registered for.
+        Mutates ``request`` in place, deriving chat-template kwargs from
+        request-level fields. The default passes a ``reasoning_effort`` the
+        client set through :meth:`normalize_reasoning_effort` and stores the
+        result as ``chat_template_kwargs["reasoning_effort"]``, the key chat
+        templates and custom tokenizers read an effort from (Responses and
+        Messages pass theirs the same way). One already in
+        ``chat_template_kwargs`` wins without normalization; a normalized
+        result of ``None``, empty, or ``"none"`` (which asks for no reasoning
+        rather than for a level) is not passed. An extension that maps the
+        field onto its model's own controls overrides this without calling it;
+        other overrides call it.
         """
+        # The field defaults to Harmony's LOW, so only an effort the client set counts.
+        if "reasoning_effort" not in request.model_fields_set:
+            return
+        effort = getattr(request.reasoning_effort, "value", request.reasoning_effort)
+        if not isinstance(effort, str):
+            return
+        # Harmony's ReasoningEffort values are capitalized; templates compare lower-case names.
+        effort = effort.lower()
+        kwargs = request.chat_template_kwargs or {}
+        if "reasoning_effort" in kwargs:
+            return
+        effort = self.normalize_reasoning_effort(effort)
+        if not isinstance(effort, str) or not effort or effort == "none":
+            return
+        request.chat_template_kwargs = {**kwargs, "reasoning_effort": effort}
+        # Derived from an API field, so the unused-kwargs guard must not reject it
+        # for a template that does not read it.
+        request.injected_chat_template_kwargs = sorted(
+            {*(request.injected_chat_template_kwargs or ()), "reasoning_effort"}
+        )
 
     def apply_chat_extensions_with_resources(self, request, res: Any) -> None:
         """Like :meth:`apply_chat_extensions`, with render resources ``res`` when needed."""

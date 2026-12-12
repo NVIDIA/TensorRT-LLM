@@ -16,6 +16,8 @@
 import abc
 import functools
 import json
+import logging
+import re
 import time
 from contextlib import AbstractContextManager
 from typing import Callable, Iterator, NamedTuple
@@ -23,6 +25,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.serve.openai_protocol import (ChatCompletionToolsParam,
                                                 FunctionDefinition)
@@ -104,6 +107,36 @@ def sample_tools():
                 },
             ),
         ),
+    ]
+
+
+@pytest.fixture
+def trtllm_log(monkeypatch):
+    """The records the TRT-LLM logger emits during a test, debug level included."""
+    records = []
+
+    class Capture(logging.Handler):
+
+        def emit(self, record):
+            records.append(record)
+
+    handler = Capture(level=logging.DEBUG)
+    monkeypatch.setattr(logger, "_min_severity", "debug")
+    monkeypatch.setattr(logger, "_module_levels", {})
+    previous_level = logger._logger.level
+    logger._logger.setLevel(logging.DEBUG)
+    logger._logger.addHandler(handler)
+    try:
+        yield records
+    finally:
+        logger._logger.removeHandler(handler)
+        logger._logger.setLevel(previous_level)
+
+
+def _logged(records, level):
+    """The messages of ``records`` at exactly ``level``."""
+    return [
+        record.getMessage() for record in records if record.levelno == level
     ]
 
 
@@ -3943,14 +3976,20 @@ def test_dsml_open_block_without_a_complete_invoke_has_no_call(
     _assert_both_views(parser_cls, text, sample_tools, ("Checking.", []))
 
 
-def test_only_the_dsml_parsers_declare_single_call_stops():
-    """Other formats have no stop, so their requests keep every call."""
+def test_the_parsers_that_declare_single_call_stops():
+    """Formats whose markup ends each call with its own text.
+
+    Other formats have no stop, so their requests keep every call.
+    """
     declaring = {
         name
         for name, parser_cls in ToolParserFactory.parsers.items()
         if parser_cls().single_call_stops
     }
-    assert declaring == {"deepseek_v32", "deepseek_v4", "deepseek_v41"}
+    assert declaring == {
+        "deepseek_v32", "deepseek_v4", "deepseek_v41", "glm4", "glm47",
+        "kimi_k3"
+    }
 
 
 # ============================================================================
@@ -7031,13 +7070,15 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
         assert [call.name for call in result.calls] == ["a<b", "get_weather"]
         assert json.loads(result.calls[1].parameters) == {"k<ey": "v"}
 
-    # Pieces of a generation with a call whose close tags the model left out.
+    # Pieces of a generation with a call whose close tags the model left out,
+    # and a generation stopped after its first call (parallel_tool_calls=false).
     # The generation prompt ends inside `<|open|>think<|sep|>`.
     PREFIX = ("Need the weather.<|close|>think<|sep|>"
               "<|open|>response<|sep|>Checking.<|close|>response<|sep|>")
     WEATHER = '<|open|>call tool="get_weather" index="1"<|sep|>'
     LOCATION = '<|open|>argument key="location" type="string"<|sep|>'
     LOCATION_LA = LOCATION + "LA<|close|>argument<|sep|>"
+    STOPPED_CALL = WEATHER + LOCATION_LA + "<|close|>call<|sep|>"
     SEARCH = ('<|open|>call tool="search_web" index="2"<|sep|>'
               '<|open|>argument key="query" type="string"<|sep|>AI'
               "<|close|>argument<|sep|><|close|>call<|sep|>")
@@ -7047,6 +7088,7 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
     }), (1, "search_web", {
         "query": "AI"
     })]
+    _SPECIAL_TOKEN = re.compile(r"(<\|open\|>|<\|close\|>|<\|sep\|>)")
 
     @staticmethod
     def _chunkings(text):
@@ -7057,6 +7099,27 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
             yield [text[i:i + size] for i in range(0, len(text), size)]
         for cut in range(1, len(text)):
             yield [text[:cut], text[cut:]]
+
+    def _token_chunkings(self, text):
+        """Splits of ``text`` at its special tokens, which the model writes whole.
+
+        Every piece on its own, then every two-way cut at a piece boundary.
+        """
+        pieces = [piece for piece in self._SPECIAL_TOKEN.split(text) if piece]
+        yield pieces
+        for cut in range(1, len(pieces)):
+            yield ["".join(pieces[:cut]), "".join(pieces[cut:])]
+
+    def _stream(self, chunks, tools):
+        """Read ``chunks`` as a stream, finish included: (text, [(name, arguments)])."""
+        parser = self.make_parser()
+        results = [
+            parser.parse_streaming_increment(chunk, tools) for chunk in chunks
+        ]
+        results.append(parser.finish(tools))
+        return ("".join(result.normal_text for result in results),
+                [(call.name, json.loads(call.parameters)) for result in results
+                 for call in result.calls])
 
     def _read_chained(self, generation, tools):
         """Read a generation as serving does: the K3 reasoning parser feeds this one.
@@ -7090,6 +7153,71 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
                 [call for result in results for call in result.calls])
             assert streamed == expected, chunks
         return expected
+
+    def test_the_single_call_stop_is_the_call_close_tag(self):
+        """parallel_tool_calls=false stops generation on this text, kept in the output."""
+        assert KimiK3ToolParser().single_call_stops == (
+            "<|close|>call<|sep|>", )
+
+    @pytest.mark.parametrize("trailing", ["", "\n"],
+                             ids=["at_the_stop", "newline_after_the_call"])
+    def test_a_generation_stopped_after_its_first_call_delivers_that_call_quietly(
+            self, sample_tools, trtllm_log, trailing):
+        """The kept stop completes the call; the section it leaves open is no error.
+
+        Whole and streamed alike deliver that call and nothing else. Every
+        parallel_tool_calls=false turn with a call ends this way, so the open
+        section is noted at debug, not warned about; so is a generation cut
+        right after the newline following the call.
+        """
+        content = "Checking." + self.BOT + self.STOPPED_CALL + trailing
+        (stop, ) = KimiK3ToolParser().single_call_stops
+        assert content.rstrip().endswith(stop)
+        expected = ("Checking.", [("get_weather", {"location": "LA"})])
+
+        whole = self.make_parser().detect_and_parse(content, sample_tools)
+        assert (whole.normal_text, [(call.name, json.loads(call.parameters))
+                                    for call in whole.calls]) == expected
+        for chunks in self._token_chunkings(content):
+            assert self._stream(chunks, sample_tools) == expected, chunks
+
+        assert _logged(trtllm_log, logging.WARNING) == []
+        assert any("stream ended before" in message
+                   for message in _logged(trtllm_log, logging.DEBUG))
+
+    def test_a_generation_stopped_after_its_first_call_reads_the_same_through_the_pipeline(
+            self, sample_tools):
+        """With the reasoning parser in front, as served: the reasoning, then the one call."""
+        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+
+        generation = self.PREFIX + self.BOT + self.STOPPED_CALL
+
+        reasoning = ReasoningParserFactory.create_reasoning_parser("kimi_k3")
+        assert reasoning.parse(
+            generation).reasoning_content == "Need the weather."
+        assert self._read_chained(generation, sample_tools) == ("Checking.", [
+            (0, "get_weather", {
+                "location": "LA"
+            })
+        ])
+
+    @pytest.mark.parametrize("ending", [
+        pytest.param(" and then I", id="prose_after_the_call"),
+        pytest.param('<|open|>call tool="search_web"', id="next_call_cut_off"),
+        pytest.param('<|open|>call tool="search_web" index="2"<|sep|>' +
+                     LOCATION + "New",
+                     id="next_call_value_cut_off"),
+    ])
+    def test_a_section_left_open_any_other_way_still_warns(
+            self, sample_tools, trtllm_log, ending):
+        """Only a section whose last content is a complete call is quiet."""
+        text, calls = self._stream(
+            ["Checking.", self.BOT + self.STOPPED_CALL, ending], sample_tools)
+
+        assert text == "Checking."
+        assert calls[:1] == [("get_weather", {"location": "LA"})]
+        assert any("stream ended before" in message
+                   for message in _logged(trtllm_log, logging.WARNING))
 
     @pytest.mark.parametrize(
         "left_open, ending, calls",
@@ -9121,6 +9249,101 @@ class TestGlmStreamingMatchesWholeParse:
 
         assert calls == [("f", dict(code="ls"))]
         assert time.monotonic() - start < 10
+
+
+# ============================================================================
+# GLM parsers: generation stopped after one call (parallel_tool_calls=false)
+# ============================================================================
+
+
+@pytest.mark.parametrize("parser_cls", [Glm4ToolParser, Glm47ToolParser])
+class TestGlmGenerationStoppedAfterItsFirstCall:
+    """The stop is the call's closing tag; what it leaves is that one call."""
+
+    def test_the_single_call_stop_is_the_closing_tag(self, parser_cls):
+        """One token in the GLM tokenizers, so the bare tag is the only form."""
+        assert parser_cls().single_call_stops == ("</tool_call>", )
+
+    def test_a_generation_cut_after_its_first_call_delivers_that_call(
+            self, parser_cls, sample_tools):
+        """Whole and streamed alike, with the text before the call."""
+        call = functools.partial(_glm_call, parser_cls)
+        reply = ("Checking both." + call("get_weather", ("location", "NYC")) +
+                 "\n" + call("search_web", ("query", "AI news")))
+        (stop, ) = parser_cls().single_call_stops
+        stopped = reply[:reply.index(stop) + len(stop)]
+
+        assert _glm_parity(parser_cls, stopped,
+                           sample_tools) == ("Checking both.", [
+                               ("get_weather", dict(location="NYC"))
+                           ])
+
+    def test_the_whole_reply_still_delivers_every_call(self, parser_cls,
+                                                       sample_tools):
+        """The parser does not limit the calls; only the stop does."""
+        call = functools.partial(_glm_call, parser_cls)
+        reply = ("Checking both." + call("get_weather", ("location", "NYC")) +
+                 "\n" + call("search_web", ("query", "AI news")))
+
+        assert _glm_parity(parser_cls, reply,
+                           sample_tools) == ("Checking both.", [
+                               ("get_weather", dict(location="NYC")),
+                               ("search_web", dict(query="AI news"))
+                           ])
+
+
+# One call in the GLM-4.5 layout, name and tags each on their own line; the
+# GLM-4.7 parser reads that layout too.
+_GLM_STOPPED_CALL = ("<tool_call>f\n<arg_key>k</arg_key>\n"
+                     "<arg_value>v</arg_value>\n</tool_call>")
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
+@pytest.mark.parametrize("tool_parser", ["glm4", "glm47"])
+@pytest.mark.parametrize(
+    "reasoning_parser, text",
+    [
+        # GLM-4.5 and 4.6: the model opens the block itself.
+        ("glm45", "<think>plan</think>" + _GLM_STOPPED_CALL),
+        # GLM-4.7 and GLM-5: the template prefilled `<think>`.
+        ("glm47", "plan</think>" + _GLM_STOPPED_CALL),
+    ],
+    ids=["model_opens_the_block", "template_opened_the_block"])
+def test_glm_reasoning_then_a_generation_stopped_after_its_first_call(
+        reasoning_parser, text, tool_parser, streaming):
+    """The reasoning parser hands the call on whole; the tool parser reads it."""
+    from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest
+    from tensorrt_llm.serve.postprocess_handlers import (apply_reasoning_parser,
+                                                         apply_tool_parser)
+
+    request = ChatCompletionRequest(model="glm",
+                                    messages=[{
+                                        "role": "user",
+                                        "content": "Do it."
+                                    }],
+                                    tools=[_glm_typed_tool("f", k="string")])
+    args = ChatPostprocArgs.from_request(request)
+    args.reasoning_parser = reasoning_parser
+    args.tool_parser = tool_parser
+    deltas = [text[i:i + 3]
+              for i in range(0, len(text), 3)] if streaming else [text]
+
+    reasoning, normal, calls = "", "", []
+    for index, delta in enumerate(deltas):
+        finished = index == len(deltas) - 1
+        content, reasoning_delta = apply_reasoning_parser(
+            args, 0, delta, streaming, finished)
+        reasoning += reasoning_delta
+        normal_delta, delta_calls = apply_tool_parser(args, 0, content,
+                                                      streaming, finished)
+        normal += normal_delta
+        calls += delta_calls
+
+    assert reasoning == "plan"
+    assert normal.strip() == ""
+    assert [(c.name, json.loads(c.parameters))
+            for c in calls] == [("f", dict(k="v"))]
+    assert args.has_tool_call.get(0) is True
 
 
 # ============================================================================

@@ -26,6 +26,7 @@ from tensorrt_llm.serve.render import RenderResources, render_chat
 from tensorrt_llm.serve.router_utils import KV_CACHE_HASH_ALGO_DEFAULT
 
 from .render_helpers import (
+    EFFORT_TEMPLATE,
     KIMI_K3,
     SERVER_TEMPLATE,
     WEATHER_TOOL,
@@ -490,6 +491,55 @@ class TestRouterWriteBack:
         sent = request.model_dump(mode="json", exclude_unset=True)["messages"][1]
         assert [item["id"] for item in sent["tool_calls"]] == ["c1"]
 
+    def test_a_replayed_tool_call_index_is_dropped_and_its_calls_are_forwarded(
+        self, router, tokenizer
+    ) -> None:
+        # A client that rebuilt the assistant turn from a stream keeps the streaming-only `index`
+        # on each tool call. The router renders that turn as it renders the turn without `index`,
+        # and every serialization of the forwarded request carries the calls.
+        self._trust(router, tokenizer)
+        call = {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+
+        def turn(tool_call):
+            return [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+                {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+            ]
+
+        request = chat_request(messages=turn({**call, "index": 0}))
+
+        ids = router._tokenize(request)[0]
+
+        assert ids == self._expected_ids(tokenizer, chat_request(messages=turn(dict(call)))), (
+            "a replayed tool call carrying the streaming-only index must render like the same "
+            "call without it"
+        )
+        assert request.prompt_token_ids == ids
+        sent = [request.model_dump(mode="json", exclude_unset=True) for _ in range(2)]
+        assert sent[0] == sent[1]
+        assert sent[0]["messages"][1]["tool_calls"] == [call]
+
+    def test_a_worker_rendering_the_forwarded_request_renders_the_requested_effort(self) -> None:
+        # The router renders the request for routing and forwards it; a context worker that is
+        # not given the router's ids renders it again.
+        from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest
+
+        effort_tokenizer = make_tokenizer(chat_template=EFFORT_TEMPLATE)
+        built = _Router.build(effort_tokenizer, ["server1"])
+        try:
+            request = chat_request(reasoning_effort="high")
+
+            routed = built._tokenize(request)[0]
+
+            assert request.prompt_token_ids is None  # no worker reported a fingerprint
+            sent = ChatCompletionRequest(**request.model_dump(mode="json", exclude_unset=True))
+            on_worker = render_chat(sent, resources(effort_tokenizer))
+            assert on_worker.text.startswith("Reasoning Effort: High|")
+            assert on_worker.token_ids == routed
+        finally:
+            built._test_patcher.stop()
+
     def test_a_harmony_router_renders_without_loading_a_tokenizer(self) -> None:
         # Harmony renders ids itself. A client that sends the served name, with no tokenizer
         # directory configured, must not make the router try to load a tokenizer for it.
@@ -539,7 +589,7 @@ class TestRouterWriteBack:
         assert rendered.token_ids == tokenize_harmony_chat_request(chat_request())
 
     def test_a_harmony_conversion_error_is_routed_on_no_ids(self, harmony_vocab) -> None:
-        # A tool without a description cannot be converted to Harmony.
+        # Tool-call arguments sent as an object, not a JSON string, cannot be converted to Harmony.
         from tensorrt_llm.serve.router import KvCacheAwareRouter
 
         router = KvCacheAwareRouter(
@@ -550,13 +600,24 @@ class TestRouterWriteBack:
             tokens_per_block=32,
             use_harmony=True,
         )
-        no_description = {
-            "type": "function",
-            "function": {"name": "f", "parameters": {"type": "object", "properties": {}}},
+        call = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": {"city": "paris"}},
+                }
+            ],
         }
-        named = {"type": "function", "function": {"name": "f"}}
+        named = {"type": "function", "function": {"name": "get_weather"}}
         for tool_choice in (None, named):
-            request = chat_request(tools=[no_description], tool_choice=tool_choice)
+            request = chat_request(
+                messages=[{"role": "user", "content": "weather in paris?"}, call],
+                tools=[WEATHER_TOOL],
+                tool_choice=tool_choice,
+            )
 
             assert router._tokenize(request) == [[]]
             assert request.prompt_token_ids is None
@@ -748,17 +809,19 @@ class TestCountTokens:
         assert response.json() == {"input_tokens": len(expected)}
 
     def test_a_harmony_server_estimates_what_harmony_cannot_convert(
-        self, tokenizer, harmony_vocab
+        self, tokenizer, harmony_vocab, monkeypatch
     ) -> None:
-        # A tool without a description is rejected by Harmony; the count falls back to the
-        # template count.
-        body = {
-            **self.BODY,
-            "tools": [{"name": "f", "input_schema": {"type": "object", "properties": {}}}],
-        }
+        # When Harmony rejects the request, the count falls back to the template count.
+        from tensorrt_llm.serve.harmony_adapter import HarmonyAdapter
+        from tensorrt_llm.serve.render import HarmonyConversionError
+
+        def reject(*args, **kwargs):
+            raise HarmonyConversionError("cannot convert")
+
+        monkeypatch.setattr(HarmonyAdapter, "openai_to_harmony_tokens", reject)
 
         response = self._client(tokenizer, use_harmony=True).post(
-            "/v1/messages/count_tokens", json=body
+            "/v1/messages/count_tokens", json=self.BODY
         )
 
         assert response.status_code == 200, response.text
@@ -1024,3 +1087,47 @@ class TestResponsesInputTokens:
         )
         assert with_template == expected.token_ids
         assert with_template != without
+
+
+class TestChatRoute:
+    @pytest.mark.parametrize(
+        ("fields", "rendered"),
+        [({"reasoning_effort": "high"}, "High"), ({}, "Max")],
+        ids=["requested", "unset"],
+    )
+    def test_the_prompt_carries_the_requested_reasoning_effort(
+        self, tmp_path, fields, rendered
+    ) -> None:
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from tensorrt_llm.tokenizer import TransformersTokenizer
+
+        from .openai_server_stub import make_stub_openai_server
+
+        captured = {}
+
+        def generate_async(*, inputs, **kwargs):
+            captured["inputs"] = inputs
+            return SimpleNamespace(request_id=1, prompt_token_ids=[1], finished=True)
+
+        tokenizer = make_tokenizer(chat_template=EFFORT_TEMPLATE)
+        server = make_stub_openai_server(
+            tmp_path,
+            "m",
+            SimpleNamespace(model_type=MODEL_TYPE, vocab_size=len(tokenizer)),
+            generate_async,
+            tokenizer=TransformersTokenizer(tokenizer),
+        )
+        server.await_disconnected = mock.AsyncMock()
+        server._create_chat_response = mock.AsyncMock(
+            return_value=SimpleNamespace(model_dump=lambda: {})
+        )
+        app = FastAPI()
+        app.add_api_route("/v1/chat/completions", server.openai_chat, methods=["POST"])
+        body = {"model": "m", "messages": [{"role": "user", "content": "hello world"}], **fields}
+
+        response = TestClient(app).post("/v1/chat/completions", json=body)
+
+        assert response.status_code == 200, response.text
+        assert captured["inputs"]["prompt"] == f"Reasoning Effort: {rendered}|hello world|"
