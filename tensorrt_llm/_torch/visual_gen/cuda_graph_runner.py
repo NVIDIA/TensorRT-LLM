@@ -13,6 +13,7 @@ from typing import (
     Callable,
     Dict,
     Hashable,
+    Iterator,
     List,
     Optional,
     Protocol,
@@ -52,7 +53,7 @@ def in_cuda_graph_runner_scope() -> bool:
 
 
 @contextlib.contextmanager
-def ce_graph_runner_scope(has_replay_hook: bool):
+def ce_graph_runner_scope(has_replay_hook: bool) -> Iterator[None]:
     """Allow CE capture only when this runner orders its future replays."""
     token = _CE_REPLAY_SCOPE.set(has_replay_hook)
     try:
