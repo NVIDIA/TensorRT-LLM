@@ -77,6 +77,7 @@ def _admission_executor(
         "_pop_from_waiting_queue",
         "_cancel_queued_requests",
         "_stage_postlaunch_items",
+        "_has_pending_context_retirement",
     ):
         setattr(executor, name, MethodType(getattr(PyExecutor, name), executor))
     return executor
