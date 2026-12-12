@@ -5371,12 +5371,18 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
         # Profile with a cold L2 like the other CuTe DSL GEMMs: a decode-sized
         # weight fits in L2 and would otherwise rank tactics by L2 bandwidth.
+        # A tactic compiles one kernel for every shape (``kernel_cache`` keys
+        # on the tactic alone), so the ranks that share JIT builds split the
+        # compiles, and each rank of a tuning group times a share of the
+        # (tactic, shape) pairs.
         tuning_config = TuningConfig(
             dynamic_tensor_specs=(DynamicTensorSpec(
                 0, 0, get_last_power_of_2_num_tokens_buckets,
                 last_positive_power_of_2), ),
             constraint_specs=(ConstraintSpec(2, 1, fp8_scale_infer_shape), ),
             use_cold_l2_cache=True,
+            build_strategy=BuildStrategy.SHARED,
+            distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL,
         )
 
         def __init__(self,
@@ -10527,7 +10533,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
         # The output's M (inputs[2] dim 1) tracks input0's bucketed M, so the
         # profiling-cache key does not embed the raw tuning-time M (which every
-        # other runtime M would miss).
+        # other runtime M would miss). A tactic compiles one kernel for every
+        # shape (``kernel_cache`` keys on the tactic alone), so the ranks that
+        # share JIT builds split the compiles, and each rank of a tuning group
+        # times a share of the (tactic, shape) pairs.
         tuning_config = TuningConfig(
             dynamic_tensor_specs=(DynamicTensorSpec(
                 0, 1, get_last_power_of_2_num_tokens_buckets,
@@ -10535,6 +10544,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             constraint_specs=(ConstraintSpec(
                 2, 1, lambda input_shapes: input_shapes[0][1]), ),
             use_cold_l2_cache=True,
+            build_strategy=BuildStrategy.SHARED,
+            distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL,
         )
 
         def __init__(self, use_tvm_ffi: bool = True):

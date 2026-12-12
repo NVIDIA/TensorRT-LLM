@@ -1440,13 +1440,29 @@ def _(
 
 class NVFP4GemmUnifiedRunner(TunableRunner):
     runner_dict = dict()
+    # The CuTe DSL backend compiles one kernel per tactic for every shape
+    # (CuteDSLNVFP4BlackwellRunner's kernel_cache keys on the tactic alone).
+    # The ranks that share JIT builds load the kernels the others compiled
+    # while they timed their share of the pairs, and the winners are loaded
+    # while tuning rather than compiled on first use.
     tuning_config = TuningConfig(
         dynamic_tensor_specs=(DynamicTensorSpec(
             0, 0, get_last_power_of_2_num_tokens_buckets,
             last_positive_power_of_2), ),
         constraint_specs=(ConstraintSpec(2, 0, fp4_scale_infer_shape), ),
         distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL,
+        build_strategy=BuildStrategy.SHARED,
     )
+    primes_cached_tactics: ClassVar[bool] = True
+
+    @classmethod
+    def share_library_kernel_caches(cls) -> None:
+        """Share the CuTe DSL backend's kernel cache across the processes that share JIT
+        builds (``jit_share.share_kernel_caches``)."""
+        if IS_CUTLASS_DSL_AVAILABLE:
+            from tensorrt_llm import _jit_share as jit_share
+
+            jit_share.share_class_kernel_cache(CuteDSLNVFP4BlackwellRunner)
 
     def __init__(self,
                  output_buffer_kind: int,
