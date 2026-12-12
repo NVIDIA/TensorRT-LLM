@@ -1942,8 +1942,14 @@ def worker_publish_responses(
         if stream_state.prompt_len > 0:
             prompt_len_by_lane.setdefault(fid, {})[cid] = stream_state.prompt_len
         if stream_state.effective_max_tokens > 0 and not stream_state.max_tokens_emitted:
-            effective_max_tokens_by_lane.setdefault(fid, {})[cid] = (
-                stream_state.effective_max_tokens
+            # Admission can lower the recorded budget: the request's first response carries
+            # the limit it runs with.
+            admitted = getattr(inner_res, "admitted_max_tokens", None)
+            effective_max_tokens_by_lane.setdefault(fid, {}).setdefault(
+                cid,
+                admitted
+                if isinstance(admitted, int) and admitted > 0
+                else stream_state.effective_max_tokens,
             )
 
         if has_wrapper_prompt_lp or has_direct_prompt_lp:
