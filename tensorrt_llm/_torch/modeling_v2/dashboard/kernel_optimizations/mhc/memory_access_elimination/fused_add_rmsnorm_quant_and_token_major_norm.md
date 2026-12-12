@@ -7,10 +7,17 @@ Fuses residual add + RMSNorm/Gemma-RMSNorm with NVFP4/MXFP8 quantization, or eva
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: All targets combining residual+norm+quant or KDA/GDN token-major gated norm.
-- **Eligible (Architecture / Config Conditions)**: **13/13** Models (**49/49** Targets)
-  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
-- **Adopted (Actually Used)**: **5/13** Models (**15/49** Targets) — **38.5%** of eligible models / **30.6%** of eligible targets
+### Item 1: Fused Residual Add + RMSNorm + Quantization (`MXFP8` / `NVFP4`)
+
+- **Eligibility Condition**: Targets feeding quantized `MXFP8` (`1x32`) or `NVFP4` (`1x16`) activations from residual/norm boundaries.
+- **Eligible (Architecture / Config Conditions)**: **10/13** Models (**36/49** Targets)
+- **Adopted (Actually Used)**: **3/13** Models (**6/49** Targets) — **30.0%** of eligible models / **16.7%** of eligible targets (`minimax_m3` [`m3_1` `tp2`/`tp4`/`tp8`/`dep2ctx`], `qwen3_5`, `glm_moe_dsa/low_latency`; plus `deepseek_v41` / `qwen4_exp` via mHC boundary fusion)
+
+### Item 2: Token-Major Gated RMSNorm (`[tokens, heads, N]` without Transpose)
+
+- **Eligibility Condition**: Hybrid linear-attention models (`kda` or `gdn`) applying per-head gated RMSNorm (`kimi_k31`, `kimi_k3_vl`, `glm5_next`, `qwen3_5`, `qwen4_exp`).
+- **Eligible (Architecture / Config Conditions)**: **5/13** Models (**21/49** Targets) — `glm5_next` (4), `kimi_k31` (7), `kimi_k3_vl` (7), `qwen3_5` (1), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **4/13** Models (**11/49** Targets) — **80.0%** of eligible models / **52.4%** of eligible targets (`kimi_k31` 7, `glm5_next/fp8_tp4` 1, `qwen3_5` 1, `qwen4_exp` 2)
 
 ## Target Adoption & Active Shape Ranges
 

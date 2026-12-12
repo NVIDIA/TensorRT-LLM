@@ -7,10 +7,17 @@ Fuses MoE latent projection + routing + shared `gate_up` (`moe_front`) or FC1 to
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: All MoE models (`moe`; `moe_front` specifically requires `latent_moe`).
+### Item 1: Fused MoE Front (`moe_front`: `[router; latent_down]` + AG + Routing + Shared `gate_up + SiTU`)
+
+- **Eligibility Condition**: Latent MoE models with a shared expert (`latent_moe` & `shared_exp`: `kimi_k31`, `kimi_k3_vl`).
+- **Eligible (Architecture / Config Conditions)**: **2/13** Models (**14/49** Targets) — `kimi_k31` (7), `kimi_k3_vl` (7)
+- **Adopted (Actually Used)**: **2/13** Models (**8/49** Targets) — **100.0%** of eligible models / **57.1%** of eligible targets (`kimi_k31` `sm_103__tep`/`tep8` [2], `kimi_k3_vl` `sm_100` x2 + `helix8` x2 + `helix16` [5], plus `kimi_k31/helix8` route/shared ops)
+
+### Item 2: Fused MoE FC1 (`gather + grouped GEMM + SwiGLU/SiTU + requant`)
+
+- **Eligibility Condition**: All MoE models (`moe`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**48/49** Targets)
-  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
-- **Adopted (Actually Used)**: **4/13** Models (**10/49** Targets) — **33.3%** of eligible models / **20.8%** of eligible targets
+- **Adopted (Actually Used)**: **4/13** Models (**10/49** Targets) — **33.3%** of eligible models / **20.8%** of eligible targets via standalone FC1 fusion (`kimi_k31`, `kimi_k3_vl`, `glm_moe_dsa/sm_103__tep4`, `qwen4_exp/nvfp4`; plus **6** additional DEP targets via `MEGAMOE_CUTEDSL`)
 
 ## Target Adoption & Active Shape Ranges
 

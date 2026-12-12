@@ -7,10 +7,17 @@ Boosts L2 cache hit rate on paged KV / index-K reads and computes DeepGEMM/spars
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: Sparse-indexer or KDA models using explicit L2 weight/KV prefetch or shared DeepGEMM schedules.
+### Item 1: Index-K / Attention Weight L2 Prefetch
+
+- **Eligibility Condition**: Decode/prefill targets reading paged index-K or dense/KDA projection weights (`sparse_idx` or `kda`).
 - **Eligible (Architecture / Config Conditions)**: **8/13** Models (**44/49** Targets)
-  - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
-- **Adopted (Actually Used)**: **4/13** Models (**7/49** Targets) — **50.0%** of eligible models / **15.9%** of eligible targets
+- **Adopted (Actually Used)**: **3/13** Models (**4/49** Targets) — **37.5%** of eligible models / **9.1%** of eligible targets (`minimax_m3_1/dep` [1], `glm_moe_dsa/sm_103__tp8` [1], `kimi_k3_vl/helix8` [2])
+
+### Item 2: Shared Cross-Layer Indexer Schedule (`csa2_consumer_schedule`)
+
+- **Eligibility Condition**: Multi-layer sparse-indexer models (`sparse_idx`).
+- **Eligible (Architecture / Config Conditions)**: **7/13** Models (**37/49** Targets) — `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **1/13** Models (**3/49** Targets) — **14.3%** of eligible models / **8.1%** of eligible targets (`deepseek_v41` all 3 targets)
 
 ## Target Adoption & Active Shape Ranges
 

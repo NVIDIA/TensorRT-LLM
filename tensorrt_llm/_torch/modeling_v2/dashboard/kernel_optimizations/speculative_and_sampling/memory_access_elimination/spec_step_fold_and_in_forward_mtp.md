@@ -7,10 +7,17 @@ Eliminates inter-step host/kernel round-trips by folding sampler scatter + next-
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: Speculative decode targets supporting CUDA-graphed step tail folding or in-forward MTP (`spec_dec` & `has_decode`).
+### Item 1: `spec_step_fold` Tail Fusion (Inside `SpecWorker`)
+
+- **Eligibility Condition**: Speculative decode targets using an external `SpecWorker` with CUDA graph capture (`spec_dec` & `has_decode` & non-fused).
+- **Eligible (Architecture / Config Conditions)**: **9/13** Models (**38/49** Targets)
+- **Adopted (Actually Used)**: **2/13** Models (**10/49** Targets) — **22.2%** of eligible models / **26.3%** of eligible targets (`minimax_m3` 9 + `kimi_k3_vl/helix16` 1)
+
+### Item 2: Fused In-Forward Speculative Decoding (`spec_worker = None`)
+
+- **Eligibility Condition**: One-model speculative decode targets whose draft head/layers can execute inside `ModelCore.forward` (`spec_dec` & `has_decode`).
 - **Eligible (Architecture / Config Conditions)**: **9/13** Models (**40/49** Targets)
-  - *Eligible breakdown*: `deepseek_v3` (1), `deepseek_v41` (2), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `kimi_k3_vl` (5), `minimax_m3` (9), `mistral_large4` (6), `qwen4_exp` (2)
-- **Adopted (Actually Used)**: **3/13** Models (**12/49** Targets) — **33.3%** of eligible models / **30.0%** of eligible targets
+- **Adopted (Actually Used)**: **1/13** Models (**2/49** Targets) — **11.1%** of eligible models / **5.0%** of eligible targets (`glm5_next` `nvfp4_tp4` & `default_mtp_fused`)
 
 ## Target Adoption & Active Shape Ranges
 

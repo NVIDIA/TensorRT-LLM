@@ -7,10 +7,18 @@ Eliminates local intermediate HBM buffers by pushing `o_proj`/shared-down GEMM o
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: Multi-rank TP targets (`tp_gt1` for `AR_PUSH`) or all targets (`Embed+FirstNorm`).
+### Item 1: Fused GEMM + Direct Peer Workspace Push (`AR_PUSH`)
+
+- **Eligibility Condition**: Multi-rank attention-TP or Helix-CP targets performing all-reduce after row-parallel projections (`o_proj`, `shared_down`, `latent_up`, draft `o_proj`).
+- **Eligible (Architecture / Config Conditions)**: **12/13** Models (**38/49** Targets)
+  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (1 `tep8`), `glm5_next` (4), `glm_moe_dsa` (3: `tep4`, `tp8`, `ll`), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (5: `tep`, `mxfp4_default`, `helix8`, `tep8`, `nvfp4_default`), `kimi_k3_vl` (5: `sm_100` x2, `helix8` x2, `helix16`), `minimax_m3` (10: non-`dep` targets), `mistral_large4` (4: `tp`, `tep`), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **4/13** Models (**17/49** Targets) — **33.3%** of eligible models / **44.7%** of eligible targets (`kimi_k31` [3], `kimi_k3_vl` [5], `minimax_m3` [8], `glm_moe_dsa` [1]; plus `glm5_next/nvfp4_tp4` TMA `o_proj` push inside C++ `StepProgram`)
+
+### Item 2: Fused Layer-0 Embedding + First RMSNorm (`Embed + FirstNorm`)
+
+- **Eligibility Condition**: All model targets (every transformer starts with embedding lookup followed by layer-0 input RMSNorm).
 - **Eligible (Architecture / Config Conditions)**: **13/13** Models (**49/49** Targets)
-  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
-- **Adopted (Actually Used)**: **5/13** Models (**22/49** Targets) — **38.5%** of eligible models / **44.9%** of eligible targets
+- **Adopted (Actually Used)**: **2/13** Models (**9/49** Targets) — **15.4%** of eligible models / **18.4%** of eligible targets (`minimax_m3` 8 non-ctx TP targets + `glm_moe_dsa/sm_107__low_latency` 1 target)
 
 ## Target Adoption & Active Shape Ranges
 

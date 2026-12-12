@@ -7,10 +7,17 @@ Pre-packs `lm_head` into 12-bit fragments, builds per-kernel NVFP4/FP8 weight re
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: All models with BF16 `lm_head`, quantized block scales, or multi-projection weights.
+### Item 1: Lossless 12-Bit `lm_head` Coding
+
+- **Eligibility Condition**: Decode targets whose `lm_head` stays in BF16 (excludes pure context targets without decode sampling).
+- **Eligible (Architecture / Config Conditions)**: **13/13** Models (**44/49** Targets)
+- **Adopted (Actually Used)**: **1/13** Models (**6/49** Targets) — **7.7%** of eligible models / **13.6%** of eligible targets (`minimax_m3` `m3_*` `sm_103` x2, `sm_107` `tp4`/`tp8`, `m3_1` `tp2`/`tp4`)
+
+### Item 2: Multi-Layout NVFP4 Weight Recipes & Scale Swizzling / Projection Packing
+
+- **Eligibility Condition**: Targets using quantized NVFP4/MXFP4/FP8 linear weights or co-located attention/indexer projections.
 - **Eligible (Architecture / Config Conditions)**: **13/13** Models (**49/49** Targets)
-  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
-- **Adopted (Actually Used)**: **5/13** Models (**13/49** Targets) — **38.5%** of eligible models / **26.5%** of eligible targets
+- **Adopted (Actually Used)**: **5/13** Models (**9/49** Targets) — **18.4%** of eligible targets (`qwen3_5`, `gpt_oss`, `qwen4_exp` x2, `glm_moe_dsa` x3, plus `kimi_k3_vl` KDA packing)
 
 ## Target Adoption & Active Shape Ranges
 

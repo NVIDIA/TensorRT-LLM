@@ -7,10 +7,17 @@ Aligns sequence-parallel IPC slices to 128-row MXFP8 scale boundaries, rotates p
 
 ## Eligibility & Adoption Statistics
 
+### Item 1: 128-Row MXFP8 Scale Alignment Across Sequence-Parallel IPC Rings (`SP_SF_TILE_ROWS=128`)
+
+- **Eligibility Condition**: Multi-rank sequence-parallel prefill targets producing MXFP8 swizzled block scales (`multi_rank` & `mxfp8_lin` & `has_prefill`).
+- **Eligible (Architecture / Config Conditions)**: **7/13** Models (**25/49** Targets)
+- **Adopted (Actually Used)**: **1/13** Models (**3/49** Targets) — **14.3%** of eligible models / **12.0%** of eligible targets (`minimax_m3_1` `tp2ctx`, `dep2ctx`, `tp2`)
+
+### Item 2: Ping-Pong Lamport / Symmetric Bucket & Paired Peer-Memory Mailboxes
+
 - **Eligibility Condition**: Multi-rank collective targets (`multi_rank`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**47/49** Targets)
-  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
-- **Adopted (Actually Used)**: **4/13** Models (**11/49** Targets) — **33.3%** of eligible models / **23.4%** of eligible targets
+- **Adopted (Actually Used)**: **3/13** Models (**8/49** Targets) — `kimi_k31` (3), `deepseek_v41` (2), `glm_moe_dsa` (3)
 
 ## Target Adoption & Active Shape Ranges
 
