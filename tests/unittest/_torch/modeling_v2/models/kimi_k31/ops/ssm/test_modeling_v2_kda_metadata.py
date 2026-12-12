@@ -84,15 +84,16 @@ def _assert_same_tensor(got: torch.Tensor, value: torch.Tensor, name: str) -> No
     torch.testing.assert_close(got, value, rtol=0, atol=0, msg=name)
 
 
-def _assert_same_state(family: KdaMetadata, engine) -> None:
+def _assert_same_state(family: KdaMetadata, engine, where: str) -> None:
     assert type(family).prefill_chunk_alignment == type(engine).prefill_chunk_alignment == 16
     for name in _READ_FIELDS:
         value = getattr(engine, name)
         got = getattr(family, name)
+        label = f"{name} ({where})"
         if isinstance(value, torch.Tensor):
-            _assert_same_tensor(got, value, name)
+            _assert_same_tensor(got, value, label)
         else:
-            assert not isinstance(got, torch.Tensor) and got == value, name
+            assert not isinstance(got, torch.Tensor) and got == value, label
 
 
 @pytest.mark.parametrize("seed", range(1))
@@ -126,11 +127,13 @@ def test_matches_the_engine_kimi_k3_mamba_metadata(seed: int) -> None:
             max_batch_size=max_batch_size, chunk_size=128, max_num_tokens=4096
         )
         for b, (lengths, num_generation, slots) in enumerate(batches):
-            # Each batch mixes contexts with and without cached tokens, and a position's flag flips between batches.
+            # Contexts alternate between 0 and 128 cached tokens: a batch with two or more contexts has both,
+            # and a position's flag flips between batches.
             cached_tokens = [128 if (i + b) % 2 else 0 for i in range(len(lengths))]
             if manager is not None:
                 manager.set_slots(slots)
             for metadata in (family, engine):
                 metadata.prepare(_make_mixed_batch(lengths, cached_tokens, num_generation, manager))
             torch.cuda.synchronize()
-            _assert_same_state(family, engine)
+            where = f"manager={manager is not None} batch={b} contexts={len(lengths)} generation={num_generation}"
+            _assert_same_state(family, engine, where)
