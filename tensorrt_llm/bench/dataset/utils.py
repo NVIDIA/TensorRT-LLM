@@ -2,6 +2,9 @@ import json
 import math
 import os
 import random
+import shutil
+import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -88,7 +91,6 @@ def gen_random_tokens(ip_lens, tokenizer, random_seed):
 
         return sample
 
-    input_ids = []
     random.seed(random_seed)
     for ip_len in ip_lens:
         start_ids = get_sample_from_population(range(0, tokenizer.vocab_size), ip_len)
@@ -97,18 +99,34 @@ def gen_random_tokens(ip_lens, tokenizer, random_seed):
         while set(eos_id).issubset(start_ids):
             tmp_id = (eos_id[0] + 1) % tokenizer.vocab_size
             start_ids = [tmp_id if element == eos_id[0] else element for element in start_ids]
-        input_ids.append(start_ids)
-
-    return input_ids
+        yield start_ids
 
 
-def write_dataset_to_file(dataset_generator, output_file):
+def write_dataset_to_file(dataset_generator, output_file, *, stage_rows=False):
+    lines = (item + "\n" for item in dataset_generator)
     if output_file is None:
-        for item in dataset_generator:
-            print(item)
+        if stage_rows:
+            # A tokenizer failure must not send a valid-looking prefix down a pipeline.
+            with tempfile.TemporaryFile(
+                mode="w+", encoding="utf-8", errors="surrogatepass", newline=""
+            ) as staged:
+                staged.writelines(lines)
+                staged.seek(0)
+                shutil.copyfileobj(staged, sys.stdout)
+        else:
+            sys.stdout.writelines(lines)
         return
+
     output_file = Path(output_file)
-    os.makedirs(output_file.parent, exist_ok=True)
-    with open(output_file, "w") as f:
-        for item in dataset_generator:
-            f.write(item + "\n")
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    if not stage_rows:
+        with output_file.open("w") as output:
+            output.writelines(lines)
+        return
+
+    # Opening the destination after generation preserves normal creation and overwrite semantics.
+    with tempfile.TemporaryFile(mode="w+") as staged:
+        staged.writelines(lines)
+        staged.seek(0)
+        with output_file.open("w") as output:
+            shutil.copyfileobj(staged, output)

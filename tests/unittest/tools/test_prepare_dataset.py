@@ -248,3 +248,210 @@ class TestPrepareDatasetLora:
             self._validate_lora_request(item["lora_request"],
                                         temp_lora_dir,
                                         task_id_range=rand_task_id)
+
+
+@pytest.mark.parametrize("rand_task_id", [None, (1, 5)])
+def test_synthetic_dataset_token_generation_order(monkeypatch, rand_task_id):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from click.testing import CliRunner
+
+    import tensorrt_llm.bench.dataset.prepare_synthetic_data as synthetic
+
+    tokenizer = Mock(vocab_size=32)
+    tokenizer.encode.return_value = [0]
+    args = SimpleNamespace(tokenizer=tokenizer,
+                           random_seed=17,
+                           task_id=-1,
+                           rand_task_id=rand_task_id,
+                           lora_dir="/adapters",
+                           output=None)
+    rows = []
+
+    def consume(dataset, output, **kwargs):
+        for row in dataset:
+            rows.append(json.loads(row))
+            if rand_task_id is None and len(rows) == 1:
+                assert tokenizer.encode.call_count == 1
+
+    monkeypatch.setattr(synthetic, "write_dataset_to_file", consume)
+    result = CliRunner().invoke(synthetic.token_norm_dist, [
+        "--num-requests", "3", "--input-mean", "4", "--input-stdev", "0",
+        "--output-mean", "8", "--output-stdev", "0"
+    ],
+                                obj=args)
+    assert result.exit_code == 0, result.exception
+    assert len(rows) == 3
+    if rand_task_id is not None:
+        assert [row["lora_request"]["lora_int_id"]
+                for row in rows] == [5, 3, 4]
+
+
+@pytest.mark.parametrize("task_id", [-1, 3])
+@pytest.mark.parametrize("existing", [False, True])
+def test_synthetic_dataset_preserves_output_on_token_error(
+        tmp_path, task_id, existing):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from tensorrt_llm.bench.dataset import prepare_synthetic_data as synthetic
+
+    output = tmp_path / "data.jsonl"
+    if existing:
+        output.write_text("previous dataset\n")
+    tokenizer = Mock(vocab_size=32)
+    tokenizer.encode.side_effect = [[0], ValueError("invalid token")]
+    args = SimpleNamespace(tokenizer=tokenizer,
+                           random_seed=17,
+                           task_id=task_id,
+                           rand_task_id=None,
+                           lora_dir="/adapters",
+                           output=output)
+
+    with pytest.raises(ValueError, match="invalid token"):
+        synthetic.token_norm_dist.main([
+            "--num-requests", "2", "--input-mean", "4", "--input-stdev", "0",
+            "--output-mean", "8", "--output-stdev", "0"
+        ],
+                                       obj=args,
+                                       standalone_mode=False)
+    if existing:
+        assert output.read_text() == "previous dataset\n"
+    else:
+        assert not output.exists()
+
+
+@pytest.mark.parametrize("distribution", ["norm", "unif"])
+@pytest.mark.parametrize("task_id,rand_task_id", [(-1, None), (3, None),
+                                                  (-1, (1, 5))])
+@pytest.mark.parametrize("existing", [False, True])
+def test_synthetic_dataset_stages_file_and_matches_stdout(
+        tmp_path, distribution, task_id, rand_task_id, existing):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from click.testing import CliRunner
+
+    from tensorrt_llm.bench.dataset import prepare_synthetic_data as synthetic
+
+    output = tmp_path / "data.jsonl"
+    if existing:
+        output.write_bytes(b"previous dataset\n")
+
+    def encode(_, add_special_tokens):
+        assert not add_special_tokens
+        if existing:
+            assert output.read_bytes() == b"previous dataset\n"
+        else:
+            assert not output.exists()
+        return [0]
+
+    tokenizer = Mock(vocab_size=32)
+    tokenizer.encode.side_effect = encode
+    args = SimpleNamespace(tokenizer=tokenizer,
+                           random_seed=17,
+                           task_id=task_id,
+                           rand_task_id=rand_task_id,
+                           lora_dir="/adapters",
+                           output=None)
+    if distribution == "norm":
+        command = synthetic.token_norm_dist
+        options = [
+            "--input-mean", "4", "--input-stdev", "0", "--output-mean", "8",
+            "--output-stdev", "0"
+        ]
+    else:
+        command = synthetic.token_unif_dist
+        options = [
+            "--input-min", "4", "--input-max", "4", "--output-min", "8",
+            "--output-max", "8"
+        ]
+    options += ["--num-requests", "3"]
+    expected = CliRunner().invoke(command, options, obj=args)
+    assert expected.exit_code == 0, expected.exception
+    args.output = output
+    actual = CliRunner().invoke(command, options, obj=args)
+    assert actual.exit_code == 0, actual.exception
+    assert output.read_bytes() == expected.stdout.encode()
+    assert len(output.read_bytes().splitlines()) == 3
+
+
+def test_synthetic_dataset_stdout_empty_on_token_error(capsys):
+    from tensorrt_llm.bench.dataset.utils import write_dataset_to_file
+
+    def rows():
+        yield "first"
+        raise ValueError("invalid token")
+
+    with pytest.raises(ValueError, match="invalid token"):
+        write_dataset_to_file(rows(), None, stage_rows=True)
+    assert capsys.readouterr().out == ""
+
+
+def test_synthetic_dataset_preserves_link_target(tmp_path):
+    from tensorrt_llm.bench.dataset.utils import write_dataset_to_file
+
+    target = tmp_path / "target"
+    target.write_text("previous\n")
+    link = tmp_path / "output"
+    link.symlink_to(target)
+    inode = target.stat().st_ino
+    write_dataset_to_file(["updated"], link, stage_rows=True)
+    assert link.is_symlink()
+    assert target.stat().st_ino == inode
+    assert target.read_text() == "updated\n"
+
+
+def test_synthetic_dataset_staged_stdout_preserves_encoding(monkeypatch):
+    import io
+    import sys
+
+    from tensorrt_llm.bench.dataset.utils import write_dataset_to_file
+
+    data = io.BytesIO()
+    stdout = io.TextIOWrapper(data, encoding="ascii", errors="backslashreplace")
+    monkeypatch.setattr(sys, "stdout", stdout)
+    row = "adapter-\udcff\rpath"
+    write_dataset_to_file([row], None, stage_rows=True)
+    stdout.flush()
+    assert data.getvalue() == (row + "\n").encode("ascii", errors="backslashreplace")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX creation mask")
+def test_synthetic_dataset_respects_restrictive_umask(tmp_path):
+    from tensorrt_llm.bench.dataset.utils import write_dataset_to_file
+
+    output = tmp_path / "dataset"
+    previous_mask = os.umask(0o777)
+    try:
+        write_dataset_to_file(["complete"], output, stage_rows=True)
+    finally:
+        os.umask(previous_mask)
+
+    assert output.stat().st_mode & 0o777 == 0
+    output.chmod(0o600)
+    assert output.read_bytes() == b"complete\n"
+    assert list(tmp_path.iterdir()) == [output]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX setgid inheritance")
+def test_synthetic_dataset_inherits_destination_group(tmp_path):
+    from tensorrt_llm.bench.dataset.utils import write_dataset_to_file
+
+    project_gid = next((gid for gid in os.getgroups() if gid != os.getegid()), None)
+    if project_gid is None:
+        pytest.skip("requires a supplementary group different from the active group")
+
+    os.chown(tmp_path, -1, project_gid)
+    tmp_path.chmod(0o2770)
+    control = tmp_path / "control"
+    control.write_text("direct write")
+    if control.stat().st_gid != project_gid:
+        pytest.skip("destination filesystem does not inherit the directory group")
+
+    output = tmp_path / "dataset"
+    write_dataset_to_file(["complete"], output, stage_rows=True)
+    assert output.stat().st_gid == control.stat().st_gid
+    assert output.stat().st_mode == control.stat().st_mode
+    assert output.read_text() == "complete\n"
