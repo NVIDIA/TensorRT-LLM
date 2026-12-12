@@ -120,6 +120,9 @@ TRTLLM_NAMESPACE_BEGIN
 namespace kernels::ub
 {
 using namespace ::tensorrt_llm::runtime::ub;
+/// Computes block count capped by MAX_SMS and region-0 per-rank flag capacity (2 * MAX_NVLINK * MAX_SMS).
+int compute_launch_sms(int const ar_nvsize, int const requested_sms);
+
 void allreduce2_userbuff_inplace_impl(int const handler, size_t const offset, size_t const elements,
     tensorrt_llm::DataType dataType, communicator* comm, cudaStream_t stream = 0);
 // for TP-parallelism, only single node is implemented
