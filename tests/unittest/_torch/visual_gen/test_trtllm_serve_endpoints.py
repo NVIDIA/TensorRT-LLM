@@ -3958,6 +3958,47 @@ class TestTensorOnlyFormatResolution:
         )
 
 
+@pytest.mark.parametrize("output_type", [None, "pt", "latent"])
+def test_h3_output_type_routes_media_or_latents(tmp_path, monkeypatch, output_type):
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3 import MiniMaxH3Pipeline
+
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    pipeline.workflow = "fl2va"
+    video = torch.ones((1, 12, 8)) if output_type == "latent" else _make_dummy_video_tensor()
+    gen = MockVisualGen(video_output=video, extra_param_specs=pipeline.extra_param_specs)
+    monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+    client = _create_server(gen)
+    params = {} if output_type is None else {"output_type": output_type}
+    response = TestTensorOnlyFormatResolution._post(client, extra_params=params)
+    assert response.status_code == 200, response.text
+    if output_type == "latent":
+        from safetensors.torch import load
+
+        assert response.headers["content-disposition"].endswith('.safetensors"')
+        torch.testing.assert_close(load(response.content)["video"], video)
+    else:
+        assert response.headers["content-type"].startswith("video/")
+
+
+@pytest.mark.parametrize("fmt", ["mp4", "avi"])
+def test_h3_latent_output_rejects_encoder_before_generation(tmp_path, monkeypatch, fmt):
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3 import MiniMaxH3Pipeline
+
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    pipeline.workflow = "fl2va"
+    gen = MockVisualGen(
+        video_output=torch.ones((1, 12, 8)), extra_param_specs=pipeline.extra_param_specs
+    )
+    monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+    client = _create_server(gen)
+    response = TestTensorOnlyFormatResolution._post(
+        client, format=fmt, extra_params={"output_type": "latent"}
+    )
+    assert response.status_code == 400
+    assert "output_type" in response.json()["message"]
+    assert gen.last_params is None
+
+
 class TestTensorOnlyFormatRule:
     """Unit coverage of the resolution rule itself, without a server."""
 

@@ -103,16 +103,18 @@ class MiniMaxH3Pipeline(H3PipelineBase):
 
     @property
     def extra_param_specs(self) -> dict[str, ExtraParamSchema]:
+        specs = super().extra_param_specs
         if self.workflow != "ref2va":
-            return {}
+            return specs
         return {
+            **specs,
             "reference_order": ExtraParamSchema(
                 type="list",
                 default=None,
                 validator=validate_reference_order,
                 description="Ordered image:N/video:N/audio:N references (zero-based); "
                 "defaults to images, videos, then audio, preserving each slot's order.",
-            )
+            ),
         }
 
     def _init_transformer(self) -> None:

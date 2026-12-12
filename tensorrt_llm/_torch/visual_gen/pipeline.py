@@ -98,6 +98,12 @@ class ExtraParamSchema(StrictBaseModel):
         "per-model knowledge.",
     )
 
+    tensor_output_values: Optional[tuple[str, ...]] = Field(
+        default=None,
+        description="Specific string values of this parameter that require a tensor "
+        "payload instead of encoded media. Other values keep normal format routing.",
+    )
+
 
 class RoleSpec(StrictBaseModel):
     """One accepted role for a reference modality, with its count bounds."""

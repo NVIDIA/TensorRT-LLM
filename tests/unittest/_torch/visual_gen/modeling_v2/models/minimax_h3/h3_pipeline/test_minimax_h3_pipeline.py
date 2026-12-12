@@ -1301,7 +1301,8 @@ def test_infer_supports_a_last_frame_without_a_first_frame(
     assert captured["keyframe_anchors"] == ("last",)
 
 
-def test_infer_unwraps_the_executor_single_prompt_list() -> None:
+@pytest.mark.parametrize("output_type", [None, "latent"])
+def test_infer_unwraps_the_executor_single_prompt_list(output_type: str | None) -> None:
     pipeline = _SyntheticMiniMaxH3Pipeline()
     captured: dict[str, object] = {}
 
@@ -1317,7 +1318,7 @@ def test_infer_unwraps_the_executor_single_prompt_list() -> None:
             negative_prompt=None,
             num_images_per_prompt=1,
             image_reference=None,
-            extra_params=None,
+            extra_params={"output_type": output_type} if output_type else None,
             seed=0,
             height=128,
             width=128,
@@ -1329,6 +1330,7 @@ def test_infer_unwraps_the_executor_single_prompt_list() -> None:
 
     assert pipeline.infer(request) == "output"
     assert captured["prompt"] == "one public API prompt"
+    assert captured["output_type"] == (output_type or "pt")
 
 
 def test_prepare_request_derives_default_canvas_from_last_only_keyframe(
@@ -1596,7 +1598,7 @@ def test_h3_workflow_reference_slots(workflow: str) -> None:
         assert "reference_order" in pipeline.extra_param_specs
     else:
         assert set(slots) == {"image_reference"}
-        assert not pipeline.extra_param_specs
+        assert set(pipeline.extra_param_specs) == {"output_type"}
 
 
 @pytest.mark.parametrize(
@@ -2167,8 +2169,80 @@ def test_pipeline_accepts_masked_ulysses_backends(
         "__init__",
         lambda self, config: torch.nn.Module.__init__(self),
     )
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
     config = _ulysses_pipeline_config(2)
     config.attention.backend = backend
     config.attention.quant_attention_config = recipe
     MiniMaxH3Pipeline(config)
+
+
+@pytest.mark.parametrize("conditioned", [False, True])
+def test_h3_final_latent_output_skips_decoders(
+    monkeypatch: pytest.MonkeyPatch, conditioned: bool
+) -> None:
+    pipeline = _SyntheticMiniMaxH3Pipeline()
+    final: dict[str, torch.Tensor] = {}
+    denoise = pipeline.denoise
+
+    def capture(**kwargs: object) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        video, streams = denoise(**kwargs)
+        final["video"] = video.clone()
+        final["audio"] = streams["audio"].clone()
+        return video, streams
+
+    def fail_decode(*args: object, **kwargs: object) -> None:
+        raise AssertionError("Latent output must not decode either modality")
+
+    monkeypatch.setattr(pipeline, "denoise", capture)
+    monkeypatch.setattr(pipeline, "decode_latents", fail_decode)
+    kwargs = dict(
+        prompt="a synthetic prompt",
+        seed=42,
+        height=32,
+        width=32,
+        num_frames=124,
+        frame_rate=24.0,
+        num_inference_steps=2,
+        output_type="latent",
+    )
+    if conditioned:
+        condition_rows = 64
+        monkeypatch.setattr(
+            pipeline,
+            "_encode_keyframes",
+            lambda *args: torch.full((condition_rows, 8), 12345.0),
+        )
+        kwargs.update(
+            keyframes=[Image.new("RGB", (32, 32))],
+            keyframe_anchors=("first",),
+        )
+    output = pipeline.forward(**kwargs)
+    torch.testing.assert_close(output.video, final["video"], rtol=0, atol=0)
+    torch.testing.assert_close(output.audio, final["audio"], rtol=0, atol=0)
+    assert output.video.shape[0] == output.audio.shape[0] == 1
+    assert output.frame_rate is None
+    assert output.audio_sample_rate is None
+
+
+def test_h3_rejects_invalid_latent_output_type() -> None:
+    from tensorrt_llm.visual_gen import VisualGenParams
+    from tensorrt_llm.visual_gen.params import validate_visual_gen_params
+
+    pipeline = _SyntheticMiniMaxH3Pipeline()
+    with pytest.raises(ValueError, match="output_type"):
+        validate_visual_gen_params(
+            VisualGenParams(extra_params={"output_type": "latents"}),
+            declared_defaults=pipeline.default_generation_params,
+            extra_param_specs=pipeline.extra_param_specs,
+        )
+    with pytest.raises(ValueError, match="got 'latents'"):
+        pipeline.forward(
+            prompt="fox",
+            seed=42,
+            height=32,
+            width=32,
+            num_frames=124,
+            frame_rate=24.0,
+            num_inference_steps=2,
+            output_type="latents",
+        )
