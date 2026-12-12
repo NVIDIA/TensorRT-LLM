@@ -702,6 +702,19 @@ def _tokenizer_with_eos(eos_token_id: Optional[int]) -> _WordTokenizer:
 
 
 @pytest.mark.parametrize(
+    ("pad_id", "tokenizer_pad_id", "expected_pad_id"),
+    [(0, 7, 0), (42, None, 42), (None, 7, 7), (None, None, 2)],
+)
+def test_sampling_params_resolves_pad_id(pad_id, tokenizer_pad_id, expected_pad_id):
+    params = SamplingParams(pad_id=pad_id)
+    tokenizer = SimpleNamespace(eos_token_id=2, pad_token_id=tokenizer_pad_id)
+    params._setup(tokenizer, config_eos_token_id=None, generation_config=None)
+
+    assert params.end_id == 2
+    assert params.pad_id == expected_pad_id
+
+
+@pytest.mark.parametrize(
     "tokenizer_eos, config_eos, generation_eos, end_id, stop_token_ids",
     [
         (2, 200006, None, 2, None),
