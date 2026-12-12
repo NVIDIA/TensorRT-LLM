@@ -8219,6 +8219,39 @@ def test_group_binding_keeps_the_gil(monkeypatch) -> None:
     assert all(spec[2] is False for spec in group[1].values())
 
 
+def test_a_helper_that_lacks_a_bound_function_does_not_load(monkeypatch) -> None:
+    """The remote tier binds every NIQL function it calls when it loads the helper, the TCP route
+    query by source address (NIQL ABI 2.7, 1.0.0-rc8.32) among them: a helper that lacks one, as
+    an older one does, is refused whole, and the error names the function."""
+    from tensorrt_llm._torch.pyexecutor import cpu_wake, remote_wake
+
+    missing = "niql_remote_egress_route_from"
+    bound = {
+        **remote_wake._SIGNATURES,
+        **remote_wake._PATH_SIGNATURES,
+        **remote_wake._TOPOLOGY_SIGNATURES,
+    }
+    assert missing in bound
+
+    class Helper:
+        """A library that exports every function the remote tier binds but ``missing``."""
+
+        def __init__(self, path):
+            for name in bound:
+                if name != missing:
+                    setattr(self, name, SimpleNamespace())
+
+    # As bind_native reaches them: its own CDLL and PyDLL loads.
+    monkeypatch.setattr(cpu_wake.ctypes, "CDLL", Helper)
+    monkeypatch.setattr(cpu_wake.ctypes, "PyDLL", Helper)
+    remote_wake._load.cache_clear()
+    try:
+        with pytest.raises(OSError, match=f"/x/libniql.so does not export {missing}"):
+            remote_wake._load("/x/libniql.so")
+    finally:
+        remote_wake._load.cache_clear()
+
+
 def _group_send_world(monkeypatch, send, library):
     """A three-rank RDMA world on the fake fabric whose leader's send is ``send``.
 
