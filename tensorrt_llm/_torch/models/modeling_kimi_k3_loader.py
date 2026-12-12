@@ -43,7 +43,7 @@ from typing import TYPE_CHECKING, Callable, Dict, Iterator, List, NamedTuple, Op
 import torch
 from torch import nn
 
-from ..._utils import is_sm_100f
+from ..._utils import is_sm_100f, local_mpi_barrier, local_mpi_size
 from ...logger import logger
 from ...models.modeling_utils import QuantAlgo
 from ..modules import fp8_block_scale_weight_read_linear
@@ -85,6 +85,21 @@ _KIMI_K3_MLA_DERIVED_PARAM_SUFFIXES = (
 # shared expert across ranks. If a shared expert cannot run MXFP8, it keeps
 # its current module.
 _KIMI_K3_MXFP8_SHARED_EXPERT_ENV = "KIMI_K3_MXFP8_SHARED_EXPERT"
+
+
+def _load_shared_expert_shard_waves(
+    file_jobs: List[Tuple[str, list]],
+    load_file: Callable[[str, list], None],
+    drop_file_pages: Callable[[str], None],
+    barrier: Callable[[], None],
+) -> None:
+    """Keep each bounded shard wave cached until every local rank has read it."""
+    for offset in range(0, len(file_jobs), 4):
+        wave = file_jobs[offset : offset + 4]
+        run_concurrently(load_file, wave, num_workers=4)
+        barrier()
+        for file_name, _ in wave:
+            drop_file_pages(file_name)
 
 
 def _has_weights(module: nn.Module) -> bool:
@@ -1236,6 +1251,12 @@ class KimiK3WeightLoaderMixin:
                 except OSError:
                     pass
 
+            share_file_pages = (
+                self.model_config.mapping.moe_tp_size > 1
+                and self.model_config.mapping.moe_ep_size == 1
+                and local_mpi_size() > 1
+            )
+
             def load_expert_file(file_name: str, jobs: list):
                 if device.type == "cuda":
                     torch.cuda.set_device(device)
@@ -1258,8 +1279,8 @@ class KimiK3WeightLoaderMixin:
                                 else None
                             ),
                         )
-                # Drop this shard's page cache now that all of its reads are done.
-                drop_file_pages(file_name)
+                if not share_file_pages:
+                    drop_file_pages(file_name)
 
             def load_split_file_expert(
                 job: Tuple[KimiK3MoERuntime, str, int, int], files: Set[str]
@@ -1291,7 +1312,17 @@ class KimiK3WeightLoaderMixin:
                 for file_name in files:
                     drop_file_pages(file_name)
 
-            run_concurrently(load_expert_file, sorted(per_file.items()), num_workers=4)
+            if share_file_pages:
+                # Every local rank reads the same files under MoE TP without EP.
+                # Keep a bounded wave resident until its last local reader finishes.
+                _load_shared_expert_shard_waves(
+                    sorted(per_file.items()),
+                    load_expert_file,
+                    drop_file_pages,
+                    local_mpi_barrier,
+                )
+            else:
+                run_concurrently(load_expert_file, sorted(per_file.items()), num_workers=4)
             run_concurrently(load_split_file_expert, split_file_jobs, num_workers=4)
         else:
             # Falling back is a silent loss of the whole point of the block

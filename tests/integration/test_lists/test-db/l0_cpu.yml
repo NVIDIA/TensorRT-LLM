@@ -127,6 +127,7 @@ l0_cpu:
   - unittest/_torch/misc/test_tekken_guided_decoding.py
   - unittest/_torch/misc/test_fast_custom_op_grad_mode.py
   - unittest/_torch/models/checkpoints
+  - unittest/_torch/models/test_kimi_k3_loader_shard_waves.py
   - unittest/_torch/modules
   - unittest/_torch/moe
   - unittest/_torch/multimodal
