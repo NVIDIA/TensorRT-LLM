@@ -9,9 +9,11 @@ no other file but NIQL_VERSION itself.
 
 With --index, as the pre-commit hook runs it, the copy is what the commit holds: the files that
 the Git index being committed tracks under the directory, with their staged bytes
-(GIT_INDEX_FILE, which ``git commit -a`` sets, is honored). A file the index does not track, such
-as a local build's objects, is not part of the commit and is not checked. Without it, the check
-reads the directory as it stands, for a copy not yet staged.
+(GIT_INDEX_FILE, which ``git commit -a`` sets, is honored; an object that ``git replace``
+substitutes for a staged one is not). A file the index does not track, such as a local build's
+objects, is not part of the commit and is not checked. Without it, the check reads the directory
+as it stands, for a copy not yet staged. Both read a symbolic link as Git records it, whose bytes
+are the path it points to, whether that path exists or not.
 
 Exit codes:
   0  the copy matches its manifest
@@ -51,13 +53,19 @@ def read_manifest(text: str, where: Path) -> dict[str, str]:
 
 
 def directory_files(root: Path) -> dict[str, bytes]:
-    """The files under the vendored directory as it stands, by path relative to it."""
+    """The files under the vendored directory as it stands, by path relative to it.
+
+    A symbolic link is read as Git records it: its bytes are the path it points to.
+    """
     directory = root / NIQL_DIR
-    return {
-        path.relative_to(directory).as_posix(): path.read_bytes()
-        for path in directory.rglob("*")
-        if path.is_file()
-    }
+    files: dict[str, bytes] = {}
+    for path in directory.rglob("*"):
+        name = path.relative_to(directory).as_posix()
+        if path.is_symlink():
+            files[name] = os.fsencode(os.readlink(path))
+        elif path.is_file():
+            files[name] = path.read_bytes()
+    return files
 
 
 def _git(root: Path, args: list[str], data: bytes | None = None) -> bytes:
@@ -65,6 +73,8 @@ def _git(root: Path, args: list[str], data: bytes | None = None) -> bytes:
     if env.get("GIT_INDEX_FILE"):
         # git commit -a's temporary index, which git may name relative to the hook's directory.
         env["GIT_INDEX_FILE"] = os.path.abspath(env["GIT_INDEX_FILE"])
+    # The objects the index records, never one that a replacement ref (refs/replace) puts in place.
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     return subprocess.run(
         ["git", *args], cwd=root, input=data, env=env, capture_output=True, check=True
     ).stdout
