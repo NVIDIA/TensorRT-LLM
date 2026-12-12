@@ -34,7 +34,9 @@ def test_branch_norm_rounds_before_applying_weight():
 
 @pytest.mark.cpu_only
 def test_decoder_allreduce_strategy_selection(monkeypatch):
+    import tensorrt_llm._utils as utils
     from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
+    from tensorrt_llm._torch.distributed import ops as dist_ops
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
     from tensorrt_llm.functional import AllReduceStrategy
@@ -46,23 +48,35 @@ def test_decoder_allreduce_strategy_selection(monkeypatch):
         "warning_once",
         lambda *message, key: warnings.append((" ".join(message), key)),
     )
+    monkeypatch.setattr(utils, "mpi_disabled", lambda: False)
+    workspace_sentinel = torch.empty(0, dtype=torch.int64)
 
-    def run(strategy, *, attn_dp=False, det=False):
+    def build(
+        strategy,
+        *,
+        attn_dp=False,
+        det=False,
+        world_size=4,
+        tp_size=None,
+        pp_size=1,
+        gpus_per_node=8,
+    ):
+        tp_size = world_size if tp_size is None else tp_size
         cfg = NemotronShortcutTextConfig(
             dtype=torch.bfloat16,
             vocab_size=128,
             hidden_size=64,
             intermediate_size=128,
-            num_attention_heads=4,
+            num_attention_heads=tp_size,
             num_key_value_heads=1,
             head_dim=64,
             index_topk=16,
             index_head_dim=64,
-            gdp_num_heads=4,
-            gdp_num_groups=4,
+            gdp_num_heads=tp_size,
+            gdp_num_groups=tp_size,
             gdp_head_dim=32,
             gdp_key_head_dim=128,
-            n_routed_experts=4,
+            n_routed_experts=tp_size,
             num_experts_per_tok=2,
             moe_intermediate_size=64,
             moe_shared_expert_intermediate_size=64,
@@ -75,17 +89,23 @@ def test_decoder_allreduce_strategy_selection(monkeypatch):
         mc = ModelConfig(
             pretrained_config=cfg,
             mapping=Mapping(
-                world_size=4, tp_size=4, moe_tp_size=2, moe_ep_size=2, enable_attention_dp=attn_dp
+                world_size=world_size,
+                tp_size=tp_size,
+                pp_size=pp_size,
+                moe_tp_size=2,
+                moe_ep_size=tp_size // 2,
+                enable_attention_dp=attn_dp,
+                gpus_per_node=gpus_per_node,
             ),
             allreduce_strategy=strategy,
         )
-        seen = []
+        workspace_calls = []
 
-        def fake_args(mapping, strategy=0):
-            seen.append(strategy)
-            return {"strategy": strategy, "group": list(mapping.tp_group), "process_group": None}
+        def fake_workspace(mapping):
+            workspace_calls.append(mapping)
+            return workspace_sentinel
 
-        monkeypatch.setattr(dec_mod, "allreduce_group_args", fake_args)
+        monkeypatch.setattr(dist_ops, "get_allreduce_workspace", fake_workspace)
         monkeypatch.setattr(dec_mod, "force_all_reduce_deterministic", lambda: det)
         monkeypatch.setattr(
             torch.cuda,
@@ -93,8 +113,12 @@ def test_decoder_allreduce_strategy_selection(monkeypatch):
             lambda _: SimpleNamespace(multi_processor_count=1),
         )
         monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-        dec_mod.ShortcutDecoder(mc)
-        return seen
+        decoder = dec_mod.ShortcutDecoder(mc)
+        return decoder.allreduce_args, workspace_calls
+
+    def run(*args, **kwargs):
+        ar_args, _ = build(*args, **kwargs)
+        return [ar_args["strategy"]]
 
     assert run(AllReduceStrategy.AUTO) == [int(AllReduceStrategy.AUTO)]
     assert run(AllReduceStrategy.ONESHOT) == [int(AllReduceStrategy.ONESHOT)]
@@ -109,6 +133,63 @@ def test_decoder_allreduce_strategy_selection(monkeypatch):
     assert not warnings
     with pytest.raises(ValueError, match="allreduce_strategy=UB"):
         run(AllReduceStrategy.UB)
+
+    assert run(AllReduceStrategy.AUTO, world_size=8, gpus_per_node=4) == [
+        int(AllReduceStrategy.NCCL)
+    ]
+    assert run(AllReduceStrategy.NCCL, world_size=8, gpus_per_node=4) == [
+        int(AllReduceStrategy.NCCL)
+    ]
+    assert not warnings
+    for strategy in (AllReduceStrategy.ONESHOT, AllReduceStrategy.MNNVL):
+        assert run(strategy, world_size=8, gpus_per_node=4) == [int(AllReduceStrategy.NCCL)]
+        assert [key for _, key in warnings] == [f"shortcut_allreduce_multinode_{strategy.name}"]
+        assert f"allreduce_strategy={strategy.name} as NCCL across nodes" in warnings[0][0]
+        warnings.clear()
+    assert run(AllReduceStrategy.MNNVL, attn_dp=True, world_size=8, gpus_per_node=4) == [
+        int(AllReduceStrategy.NCCL)
+    ]
+    assert run(AllReduceStrategy.SYMM_MEM, det=True, world_size=8, gpus_per_node=4) == [
+        int(AllReduceStrategy.NCCL)
+    ]
+    assert not warnings
+    with pytest.raises(ValueError, match="allreduce_strategy=UB"):
+        run(AllReduceStrategy.UB, world_size=8, gpus_per_node=4)
+
+    # Multi-node PP2 x TP8 keeps each TP group inside one node, so AUTO/ONESHOT remain available.
+    assert run(AllReduceStrategy.AUTO, world_size=16, tp_size=8, pp_size=2, gpus_per_node=8) == [
+        int(AllReduceStrategy.AUTO)
+    ]
+    assert run(AllReduceStrategy.ONESHOT, world_size=16, tp_size=8, pp_size=2, gpus_per_node=8) == [
+        int(AllReduceStrategy.ONESHOT)
+    ]
+    assert not warnings
+
+    # Cross-node 2x4 TP8 selects NCCL and skips CUDA IPC workspace allocation; explicit
+    # NCCL_SYMMETRIC is passed through without warning or workspace allocation; single-node
+    # 8-GPU TP8 keeps AUTO and uses the workspace returned by get_allreduce_workspace.
+    cross_node_args, cross_node_ws_calls = build(
+        AllReduceStrategy.AUTO, world_size=8, gpus_per_node=4
+    )
+    assert cross_node_args["strategy"] == int(AllReduceStrategy.NCCL)
+    assert cross_node_args["workspace"] is None
+    assert cross_node_ws_calls == []
+
+    cross_node_sym_args, cross_node_sym_ws_calls = build(
+        AllReduceStrategy.NCCL_SYMMETRIC, world_size=8, gpus_per_node=4
+    )
+    assert cross_node_sym_args["strategy"] == int(AllReduceStrategy.NCCL_SYMMETRIC)
+    assert cross_node_sym_args["workspace"] is None
+    assert cross_node_sym_ws_calls == []
+    assert not warnings
+
+    single_node_args, single_node_ws_calls = build(
+        AllReduceStrategy.AUTO, world_size=8, gpus_per_node=8
+    )
+    assert single_node_args["strategy"] == int(AllReduceStrategy.AUTO)
+    assert single_node_args["workspace"] is workspace_sentinel
+    assert len(single_node_ws_calls) == 1
+    assert not warnings
 
 
 @pytest.mark.cpu_only

@@ -25,7 +25,7 @@ from ..._router_index import (
 from .deployment import check_vision_config
 from .expert_placement import placement_slots
 
-# (world size, attention DP, MoE TP, MoE EP), all on a single node.
+# (world size, attention DP, MoE TP, MoE EP).
 _FOUR_RANK_LAYOUTS = {
     (4, False, 1, 4),
     (4, False, 2, 2),
@@ -33,6 +33,16 @@ _FOUR_RANK_LAYOUTS = {
     (4, True, 1, 4),
     (4, True, 2, 2),
     (4, True, 4, 1),
+}
+_MULTI_NODE_BF16_LAYOUTS = {
+    (8, False, 1, 8),
+    (8, False, 2, 4),
+    (8, False, 4, 2),
+    (8, False, 8, 1),
+    (8, True, 1, 8),
+    (8, True, 2, 4),
+    (8, True, 4, 2),
+    (8, True, 8, 1),
 }
 _QUANTIZED_LAYOUTS = _FOUR_RANK_LAYOUTS | {
     (1, False, 1, 1),
@@ -88,9 +98,12 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         raise NoTarget("The text decoder requires BF16 activations.")
     quant = model_config.quant_config.quant_algo
     if compute_capability == (10, 0):
-        # With GB200 HBM the checkpoint weights need two ranks for NVFP4 and four for MXFP8.
-        if quant is None:
-            raise NoTarget("The BF16 Nemotron Shortcut checkpoint requires four SM103 GPUs.")
+        # With GB200 HBM the checkpoint weights need two ranks for NVFP4, four for MXFP8,
+        # and eight for BF16.
+        if quant is None and mapping.world_size < 8:
+            raise NoTarget(
+                "The BF16 Nemotron Shortcut checkpoint requires at least eight GPUs on SM100."
+            )
         if quant == QuantAlgo.MXFP8 and mapping.world_size < 4:
             raise NoTarget("The MXFP8 Nemotron Shortcut checkpoint requires four GPUs on SM100.")
         if quant == QuantAlgo.MIXED_PRECISION and mapping.world_size < 2:
@@ -131,15 +144,28 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         raise NoTarget(
             "The text decoder requires FP32 recurrent state without stochastic rounding."
         )
+    # MV2-EXCEPTION(routing): cross-node 8-rank BF16 TP8/DP8 uses NCCL/NCCL_SYMMETRIC in
+    # ShortcutDecoder; cross-tray MNNVL all-reduce is deferred to a perf follow-up.
+    multi_node_bf16_8gpu = (
+        mapping.is_multi_node()
+        and compute_capability in ((10, 0), (10, 3))
+        and quant is None
+        and mapping.pp_size == 1
+        and mapping.tp_size == 8
+        and mapping.world_size == 8
+    )
     if (
         mapping.world_size != mapping.tp_size
         or mapping.attn_cp_size != 1
         or mapping.moe_tp_size * mapping.moe_ep_size != mapping.world_size
         or mapping.enable_lm_head_tp_in_adp
         or mapping.dwdp_enabled
-        or mapping.is_multi_node()
+        or (mapping.is_multi_node() and not multi_node_bf16_8gpu)
     ):
-        raise NoTarget("The text decoder requires single-node attention TP or DP with MoE TP/EP.")
+        raise NoTarget(
+            "The text decoder requires single-node attention TP or DP with MoE TP/EP "
+            "(or multi-node eight-rank BF16 PP1)."
+        )
     if not mapping.enable_attention_dp and mapping.tp_size > 1:
         for raw in (
             getattr(llm_args, "allreduce_strategy", None),
@@ -232,7 +258,10 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         except ValueError as error:
             raise NoTarget(str(error)) from error
     if quant is None:
-        if layout not in _FOUR_RANK_LAYOUTS:
+        allowed_bf16_layouts = (
+            _MULTI_NODE_BF16_LAYOUTS if multi_node_bf16_8gpu else _FOUR_RANK_LAYOUTS
+        )
+        if layout not in allowed_bf16_layouts:
             raise NoTarget(f"Unsupported BF16 text decoder mapping: {layout}.")
         if media:
             from .bf16__sm_103__default.multimodal import ShortcutBf16ForConditionalGeneration
