@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tensorrt_llm import _bootstrap
+from tensorrt_llm import _bootstrap, kernel_cache
 from tensorrt_llm.executor import mpi_session
 
 pytestmark = pytest.mark.cpu_only
@@ -20,8 +20,11 @@ def _clear_cache_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("TRTLLM_DEEP_GEMM_CACHE_PER_PROCESS", raising=False)
     monkeypatch.delenv("TRTLLM_FLASHINFER_WORKSPACE_MANAGED", raising=False)
     monkeypatch.delenv("TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS", raising=False)
+    monkeypatch.delenv(kernel_cache.KERNEL_CACHE_DIR_ENV, raising=False)
     for name in _bootstrap._UNIFIED_CACHE_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+    for cache in kernel_cache.CACHES:
+        monkeypatch.delenv(cache.env, raising=False)
 
 
 def test_unified_cache_is_disabled_without_root() -> None:
@@ -118,6 +121,7 @@ def test_ray_deep_gemm_cache_configuration(
 
 def test_prepare_environment_configures_cache_first(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = []
+    monkeypatch.setattr(_bootstrap, "_setup_kernel_cache", lambda: calls.append("kernel"))
     monkeypatch.setattr(_bootstrap, "_setup_unified_cache", lambda: calls.append("cache"))
     monkeypatch.setattr(_bootstrap, "_add_trt_llm_dll_directory", lambda: calls.append("dll"))
     monkeypatch.setattr(_bootstrap, "_preload_python_lib", lambda: calls.append("python"))
@@ -127,7 +131,7 @@ def test_prepare_environment_configures_cache_first(monkeypatch: pytest.MonkeyPa
 
     _bootstrap._prepare_environment()
 
-    assert calls == ["cache", "dll", "python", "triton"]
+    assert calls == ["kernel", "cache", "dll", "python", "triton"]
 
 
 def test_prepare_environment_keeps_inductor_compile_pool_alive(
@@ -135,6 +139,7 @@ def test_prepare_environment_keeps_inductor_compile_pool_alive(
 ) -> None:
     monkeypatch.delenv(_bootstrap._INDUCTOR_QUIESCE_POOL_ENV, raising=False)
     for name in (
+        "_setup_kernel_cache",
         "_setup_unified_cache",
         "_add_trt_llm_dll_directory",
         "_preload_python_lib",
@@ -155,6 +160,32 @@ def test_explicit_inductor_compile_pool_quiesce_setting_takes_precedence(
     _bootstrap._keep_inductor_compile_pool_alive()
 
     assert os.environ[_bootstrap._INDUCTOR_QUIESCE_POOL_ENV] == "1"
+
+
+def test_kernel_cache_takes_precedence_over_the_unified_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    kernel_root = tmp_path / "kernel"
+    unified_root = tmp_path / "unified"
+    monkeypatch.setenv(kernel_cache.KERNEL_CACHE_DIR_ENV, str(kernel_root))
+    monkeypatch.setenv(_bootstrap._UNIFIED_CACHE_ROOT_ENV, str(unified_root))
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "explicit-triton"))
+    # A wheel's RECORD names its TRTLLM-Gen headers; these DeepGEMM headers have no digest.
+    digests = {"include/trtllm_gen_kernels": "0123456789abcdef"}
+    monkeypatch.setattr(kernel_cache, "source_digests", lambda package_dir=None: digests)
+
+    _bootstrap._setup_kernel_cache()
+    _bootstrap._setup_unified_cache()
+
+    assert os.environ["TRITON_CACHE_DIR"] == str(tmp_path / "explicit-triton")
+    assert os.environ["TRTLLM_CUTE_DSL_CACHE_DIR"] == str(kernel_root / "trtllm_cute_dsl")
+    assert os.environ["FLASHINFER_WORKSPACE_BASE"] == str(kernel_root / "flashinfer")
+    assert os.environ["TRTLLM_GEN_JIT_CACHE_DIR"] == str(
+        kernel_root / "trtllm_gen" / "0123456789abcdef"
+    )
+    # TRTLLM_CACHE_DIR keeps the caches that the kernel cache directory does not hold.
+    assert os.environ["DG_JIT_CACHE_DIR"] == str(unified_root / "deep_gemm")
+    assert os.environ["TLLM_AUTOTUNER_CACHE_PATH"] == str(unified_root / "autotuner" / "cache.json")
 
 
 def test_mpi_pool_environment_forwards_unified_cache_variables(
@@ -241,3 +272,45 @@ def test_mpi_pool_flashinfer_isolation_respects_unified_cache_configuration(
             mpi_session._WORKER_ENV_BOOTSTRAP + mpi_session._WORKER_SERVER_MAIN,
         ]
         assert worker_env["FLASHINFER_WORKSPACE_BASE"] == expected_workspace
+
+
+def test_mpi_pool_workers_keep_the_kernel_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    captured: dict[str, object] = {}
+    warnings: list[tuple] = []
+
+    class FakeMpiPoolExecutor:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+
+    kernel_root = tmp_path / "kernel"
+    monkeypatch.setenv(kernel_cache.KERNEL_CACHE_DIR_ENV, str(kernel_root))
+    monkeypatch.setenv(_bootstrap._UNIFIED_CACHE_ROOT_ENV, str(tmp_path / "unified"))
+    monkeypatch.setattr(kernel_cache, "source_digests", lambda package_dir=None: {})
+    monkeypatch.setattr(mpi_session, "MPIPoolExecutor", FakeMpiPoolExecutor, raising=False)
+    monkeypatch.setattr(
+        mpi_session.logger, "warning_once", lambda *args, **kwargs: warnings.append(args)
+    )
+    _bootstrap._setup_kernel_cache()
+    _bootstrap._setup_unified_cache()
+    session = SimpleNamespace(mpi_pool=None, n_workers=2, _env_overrides={}, _mpi_info=None)
+
+    mpi_session.MpiPoolSession._start_mpi_pool(session)
+
+    # Each worker locks a FlashInfer workspace of its own in the kernel cache directory.
+    assert captured["python_args"] == [
+        "-c",
+        mpi_session._WORKER_ENV_BOOTSTRAP + mpi_session._FLASHINFER_WORKER_BOOTSTRAP,
+        str(kernel_root / "flashinfer"),
+    ]
+    assert warnings == []
+    worker_env = captured["env"]
+    assert isinstance(worker_env, dict)
+    assert "FLASHINFER_WORKSPACE_BASE" not in worker_env
+    kept = [cache.env for cache in kernel_cache.CACHES if cache.env in os.environ]
+    assert "TRITON_CACHE_DIR" in kept
+    assert all(
+        worker_env[name] == os.environ[name] for name in kept if name != "FLASHINFER_WORKSPACE_BASE"
+    )
+    assert worker_env[kernel_cache.KERNEL_CACHE_DIR_ENV] == str(kernel_root)

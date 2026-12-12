@@ -741,6 +741,7 @@ _LAUNCHER_ENV_SCRUB = (
     "TRTLLM_FLASHINFER_WORKSPACE_MANAGED",
     "TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS",
     "TRTLLM_CACHE_DIR",
+    "TRTLLM_KERNEL_CACHE_DIR",
 )
 
 
@@ -902,6 +903,28 @@ def test_llmapi_launch_respects_unified_cache_root(tmp_path: Path) -> None:
     assert f"FLASHINFER_WORKSPACE_BASE={workspace}" in result.stdout
     assert "TRTLLM_FLASHINFER_WORKSPACE_MANAGED=1" in result.stdout
     assert "better cache reuse" in result.stderr
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("caller", ["shell", "unified_cache", "bootstrapped"])
+def test_llmapi_launch_keeps_workspaces_in_the_kernel_cache_dir(
+        tmp_path: Path, caller: str) -> None:
+    home = tmp_path / "home"
+    kernel_root = home / "kernels"
+    env = _launcher_env(tmp_path, str(home))
+    env["TRTLLM_KERNEL_CACHE_DIR"] = "~/kernels"
+    if caller == "unified_cache":
+        env["TRTLLM_CACHE_DIR"] = "~/unified"
+    elif caller == "bootstrapped":
+        # A process that imported tensorrt_llm launches the ranks.
+        env["FLASHINFER_WORKSPACE_BASE"] = str(kernel_root / "flashinfer")
+
+    result = _run_launcher_env(env)
+
+    workspace = kernel_root / "flashinfer" / "rank-0"
+    assert f"FLASHINFER_WORKSPACE_BASE={workspace}" in result.stdout
+    assert "TRTLLM_FLASHINFER_WORKSPACE_MANAGED=1" in result.stdout
+    assert "better cache reuse" not in result.stderr
 
 
 @pytest.mark.cpu_only

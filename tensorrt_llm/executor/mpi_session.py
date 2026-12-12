@@ -22,7 +22,7 @@ from tensorrt_llm._bootstrap import _UNIFIED_CACHE_ENV_VARS
 from tensorrt_llm.bindings.BuildInfo import ENABLE_MULTI_DEVICE
 from tensorrt_llm.logger import logger
 
-from .. import _utils
+from .. import _utils, kernel_cache
 from .._utils import global_mpi_rank, mpi_rank
 from ..llmapi.utils import logger_debug, print_colored
 
@@ -705,9 +705,11 @@ class MpiPoolSession(MpiSession):
         explicit_workspace_override = (_FLASHINFER_WORKSPACE_ENV
                                        in self._env_overrides)
         workspace_root = _FLASHINFER_WORKSPACE_ROOT
-        if cache_root := env.get("TRTLLM_CACHE_DIR"):
-            workspace_root = os.path.join(os.path.expanduser(cache_root),
-                                          "flashinfer")
+        cache_root = env.get("TRTLLM_CACHE_DIR")
+        kernel_cache_root = kernel_cache.flashinfer_workspace_root(env)
+        if kernel_cache_root or cache_root:
+            workspace_root = kernel_cache_root or os.path.join(
+                os.path.expanduser(cache_root), "flashinfer")
             workspace_managed |= env.get(
                 _FLASHINFER_WORKSPACE_ENV) == workspace_root
         # Every pool is isolated, a single-worker one included, so concurrent
@@ -719,7 +721,7 @@ class MpiPoolSession(MpiSession):
         python_args = ["-c", _WORKER_ENV_BOOTSTRAP + _WORKER_SERVER_MAIN]
         if isolate_workspace:
             env.pop(_FLASHINFER_WORKSPACE_ENV, None)
-            if cache_root:
+            if cache_root and not kernel_cache_root:
                 logger.warning_once(
                     "TRTLLM_CACHE_DIR keeps FlashInfer isolation enabled; "
                     "set TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0 for better "

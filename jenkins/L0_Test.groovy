@@ -357,6 +357,17 @@ COMMON_SSH_OPTIONS = Utils.DEFAULT_CUSTOM_SSH_OPTIONS
 // Per-stage CBTS coverage exclusions applied on top of the upstream eligibility decision.
 CBTS_EXCLUDE_STAGES = [] as Set
 
+// Stages whose JIT kernel caches carry over between runs (tensorrt_llm/kernel_cache.py), when the
+// Jenkins environment variable TRTLLM_CI_KERNEL_CACHE_HOST_DIR names the snapshot store: a
+// directory that exists on every node of the stages' pool and that only the CI user can write to.
+KERNEL_CACHE_STAGES = [
+    "GB300-8_GPUs-2_Nodes-PyTorch-PerfSanity-Node2-GPU8-Post-Merge-1_of_4",
+    "GB300-16_GPUs-4_Nodes-PyTorch-PerfSanity-Node4-GPU16-KimiK31-Post-Merge-1_of_4",
+    "GB300-16_GPUs-4_Nodes-PyTorch-PerfSanity-Node4-GPU16-KimiK31-Post-Merge-2_of_4",
+] as Set
+// Where the snapshot store is mounted in the test container.
+KERNEL_CACHE_STORE_MOUNT = "/trtllm_ci_kernel_cache_store"
+
 def isInfraDryRun() {
     return testFilter[(INFRA_DRY_RUN)] ?: false
 }
@@ -2076,6 +2087,37 @@ def getMountListForSlurmTest(SlurmCluster cluster, boolean useSbatch = false)
     return mounts
 }
 
+// Returns the container mount and the launch-script exports that keep the stage's JIT kernel
+// caches between runs (jenkins/scripts/slurm_kernel_cache.sh), or null when it keeps none. Only a
+// post-merge pipeline, which L0_MergeRequest.groovy marks with POST_MERGE_BUILD_NUMBER, mounts the
+// store writable and stores snapshots: a pull request can select post-merge stages, but its code
+// must not reach later runs.
+def getKernelCacheLaunch(String stageName)
+{
+    def hostDir = env.TRTLLM_CI_KERNEL_CACHE_HOST_DIR?.toString()?.trim()
+    if (!hostDir || isInfraDryRun() || !KERNEL_CACHE_STAGES.contains(stageName)) {
+        return null
+    }
+    if (!(hostDir ==~ /(\/[A-Za-z0-9_][A-Za-z0-9._-]*)+/)) {
+        echo "WARNING: Ignoring TRTLLM_CI_KERNEL_CACHE_HOST_DIR '${hostDir}': not an absolute path of [A-Za-z0-9._-] names."
+        return null
+    }
+    def postMergeBuildNumber = globalVars[POST_MERGE_BUILD_NUMBER]?.toString()
+    def store = postMergeBuildNumber ==~ /\d+/
+    def exports = [
+        "export TRTLLM_CI_KERNEL_CACHE_STORE=${KERNEL_CACHE_STORE_MOUNT}",
+        "export TRTLLM_CI_KERNEL_CACHE_SCOPE=${stageName}",
+    ]
+    if (store) {
+        def jobName = (env.JOB_NAME ?: "job").replaceAll(/[^A-Za-z0-9._-]/, "_")
+        exports += "export TRTLLM_CI_KERNEL_CACHE_NAME=${postMergeBuildNumber}-${jobName}"
+    }
+    return [
+        mount: "${hostDir}:${KERNEL_CACHE_STORE_MOUNT}${store ? '' : ':ro'}",
+        exports: exports.join("\n"),
+    ]
+}
+
 // Returns the path of the read helper, jenkins/scripts/fetch_build_artifact.sh from the run's
 // commit, in the node's temporary directory, which workspace resets and package extraction leave
 // alone. Unstashes it there the first time.
@@ -2643,6 +2685,10 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
 
                 // Generate Job Launch Script
                 def mounts = getMountListForSlurmTest(cluster, true).join(",")
+                def kernelCache = getKernelCacheLaunch(stageName)
+                if (kernelCache) {
+                    mounts += ",${kernelCache.mount}"
+                }
                 // Request one Slurm segment for multi-node disaggregated/aggregated perf-sanity
                 // and SingleNvlinkDomain stages; the cluster defines its topology constraints.
                 String[] taskArgs = getNodeArgs(nodeCount, gpuCount, disaggMultiNodeMode || aggMultiNodeMode || singleNvlinkDomainMode)
@@ -2808,6 +2854,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     def value = varName == 'TRTLLM_CI_RUNTIME_IMAGE' ? LLM_DOCKER_IMAGE : env."${varName}"
                     "export ${varName}=\"${escapeShellDoubleQuoted(value)}\""
                 }.join('\n')
+                if (kernelCache) {
+                    envExportStatements += "\n${kernelCache.exports}"
+                }
 
                 def scriptLaunchPrefix = """#!/bin/bash
                     #SBATCH ${exemptionComment}

@@ -92,6 +92,18 @@ def _unified_cache_defaults(cache_root: str) -> dict[str, str]:
     }
 
 
+def _setup_kernel_cache() -> None:
+    """Point the JIT kernel caches into ``TRTLLM_KERNEL_CACHE_DIR`` when it is set.
+
+    See :mod:`tensorrt_llm.kernel_cache`. Runs before :func:`_setup_jit_share` and
+    :func:`_setup_unified_cache`, so that its directories take precedence over theirs.
+    """
+    if os.environ.get("TRTLLM_KERNEL_CACHE_DIR"):
+        from . import kernel_cache
+
+        kernel_cache.configure(os.environ, Path(__file__).resolve().parent)
+
+
 def _setup_unified_cache() -> None:
     """Configure compiled-artifact cache defaults before framework imports."""
     cache_root = os.environ.get(_UNIFIED_CACHE_ROOT_ENV)
@@ -302,6 +314,7 @@ def _prepare_environment() -> None:
     os.environ.setdefault("TORCH_DIST_USE_NCCL2", "0")
     _set_numexpr_thread_default()
     _keep_inductor_compile_pool_alive()
+    _setup_kernel_cache()
     _setup_jit_share()
     _setup_unified_cache()
     _add_trt_llm_dll_directory()

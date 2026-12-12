@@ -1739,7 +1739,8 @@ def warmup_time_fields(
 
     The aggregated server's field is d_warmup_time, and a disagg worker's field
     carries the worker's name, e.g. d_gen_0_warmup_time. A server that saved no
-    warmup time gets no field.
+    warmup time gets no field. When one did, the fields of kernel_cache_fields
+    come with it.
     """
     fields = {}
     for server_name in server_names:
@@ -1754,7 +1755,47 @@ def warmup_time_fields(
             continue
         prefix = "" if server_name == AGGREGATE_SERVER_NAME else f"{server_name.lower()}_"
         fields[f"d_{prefix}warmup_time"] = warmup_time
+    if fields:
+        fields.update(kernel_cache_fields())
     return fields
+
+
+#: Directory where each node of a CI job records whether it loaded a snapshot of
+#: the stage's JIT kernel caches (jenkins/scripts/slurm_kernel_cache.sh), and the
+#: job's number of nodes. Unset when the stage keeps no kernel caches.
+KERNEL_CACHE_STATE_DIR_ENV = "TRTLLM_CI_KERNEL_CACHE_STATE_DIR"
+KERNEL_CACHE_NODES_ENV = "TRTLLM_CI_KERNEL_CACHE_NODES"
+
+
+def kernel_cache_fields() -> Dict[str, object]:
+    """Return the OpenSearch fields that tell which kernel caches the job started with.
+
+    s_kernel_cache is cold when no node loaded a snapshot of the stage's kernel
+    caches, warm when every node did and mixed otherwise. l_kernel_cache_build is
+    the post-merge build that stored the snapshot of the first node that loaded
+    one, or -1. A job whose stage keeps no kernel caches gets no fields.
+    """
+    state_dir = os.environ.get(KERNEL_CACHE_STATE_DIR_ENV)
+    if not state_dir:
+        return {}
+    try:
+        nodes = max(1, int(os.environ.get(KERNEL_CACHE_NODES_ENV, "1")))
+    except ValueError:
+        nodes = 1
+    loaded = []
+    for node in range(nodes):
+        path = os.path.join(state_dir, f"load_node{node}")
+        try:
+            with open(path, "r", encoding="utf-8") as input_file:
+                state = input_file.read().strip()
+        except OSError as error:
+            print_warning(f"Failed to read the kernel cache state from {path}: {error}")
+            continue
+        if state.startswith("warm:"):
+            loaded.append(state[len("warm:") :])
+    kind = "cold" if not loaded else "warm" if len(loaded) == nodes else "mixed"
+    match = re.match(r"(\d+)-", loaded[0]) if loaded else None
+    return {"s_kernel_cache": kind, "l_kernel_cache_build": int(match.group(1)) if match else -1}
 
 
 def spans_nodes(server_config: "ServerConfig") -> bool:
