@@ -2314,6 +2314,101 @@ def test_worker_publish_emits_effective_max_tokens_on_first_row_only() -> None:
         reset_worker_wire_state(worker)
 
 
+def test_worker_first_row_reports_the_admitted_max_tokens() -> None:
+    """Admission can lower the budget the worker recorded; the first row reports the lower one."""
+    import queue
+    from types import SimpleNamespace
+
+    import torch
+
+    from tensorrt_llm._torch.pyexecutor.engine.multimodal import validate_mrope_positions
+    from tensorrt_llm._torch.pyexecutor.llm_request import (
+        LlmRequestState,
+        executor_request_to_llm_request,
+    )
+    from tensorrt_llm._torch.pyexecutor.response_utils import prepare_response
+    from tensorrt_llm.executor.base_worker import BaseWorker
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.zmq_wire.worker_bridge import (
+        reset_worker_wire_state,
+        worker_decode_raw_frame,
+        worker_publish_responses,
+    )
+    from tensorrt_llm.inputs.multimodal import MultimodalParams
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import (
+        proxy_decode_raw_frame,
+        proxy_send_request,
+    )
+    from tensorrt_llm.mapping import Mapping
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    key = os.urandom(32)
+    req_q = _CapQueue(key)
+    res_q = _CapQueue(key)
+    enqueued = []
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.mapping = Mapping()
+    worker.max_seq_len = 128
+    worker.engine = SimpleNamespace(
+        is_generation_model=True, enqueue_request=lambda request: enqueued.append(request) or 1
+    )
+    worker._results = {79: None}
+    worker._error_queue = queue.Queue()
+    worker._refused_client_ids = set()
+    worker.result_queue = res_q
+    worker.frontend_result_queues = None
+    # A preprocessed input: a long video's source clock puts the last of five prompt positions
+    # at 100, so decoding starts at 5 + 96 in a rotary table of 128 positions.
+    positions = torch.tensor([0, 1, 1, 1, 100]).reshape(1, 1, 5).expand(3, 1, 5).contiguous()
+    mrope_config = {
+        "mrope_position_ids": positions,
+        "mrope_position_deltas": torch.tensor([[96]]),
+    }
+    wire_req = GenerationRequest(
+        [1, 2, 3, 4, 5],
+        sampling_params=SamplingParams(max_tokens=None, end_id=2),
+        streaming=True,
+        multimodal_params=MultimodalParams(multimodal_data={"mrope_config": mrope_config}),
+    ).set_id(79)
+    assert proxy_send_request(req_q, wire_req, mode="strict")
+    try:
+        (decoded_req,) = worker_decode_raw_frame(req_q.sent[0], key, worker=worker)
+        worker._enqueue_request(decoded_req)
+        # The worker records max_seq_len - prompt_len before the engine admits the request.
+        assert decoded_req._wire_effective_max_tokens == 123
+        request = executor_request_to_llm_request(
+            1, enqueued[0], child_req_ids=[], exclude_last_generation_logits=False
+        )
+        validate_mrope_positions(
+            request,
+            request.py_multimodal_data["mrope_config"],
+            128,
+            0,
+            can_finish_disagg_on_first_token=True,
+        )
+        request.state = LlmRequestState.GENERATION_IN_PROGRESS
+        request.add_new_tokens([10])
+        assert worker_publish_responses(worker, [prepare_response(request)], mode="strict")
+        (first_row,) = proxy_decode_raw_frame(res_q.sent[0], key)
+        # Decoding stops at the last table position, 127.
+        assert request.py_max_new_tokens == first_row.result.effective_max_tokens == 28
+        # A replay moves the generated token into the prompt and keeps the rest of the budget:
+        # the request's limit stays 28, and a later row with new context counters repeats none.
+        request.reset_for_recompute(128)
+        request.state = LlmRequestState.GENERATION_IN_PROGRESS
+        request.add_new_tokens([11])
+        request.py_ctx_num_chunks = 1
+        later = prepare_response(request)
+        assert (request.py_max_new_tokens, later.result.admitted_max_tokens) == (27, 28)
+        assert worker_publish_responses(worker, [later], mode="strict")
+        (later_row,) = proxy_decode_raw_frame(res_q.sent[1], key)
+        assert later_row.result.ctx_num_chunks == 1 and not later_row.result.effective_max_tokens
+    finally:
+        reset_worker_wire_state(worker)
+
+
 def test_dense_embedding_bias_size_rejects_0d_and_2d_with_value_error() -> None:
     from types import SimpleNamespace
 

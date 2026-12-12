@@ -757,7 +757,7 @@ def test_pipelined_transfer_allows_non_disaggregated_request() -> None:
     executor._validate_token_id_range = MagicMock()
     executor.sampler.validate_request = MagicMock()
 
-    request = MagicMock(kv_cache_retention_config=None)
+    request = MagicMock(kv_cache_retention_config=None, py_multimodal_data=None)
     request.sampling_config = None
     request.py_beam_width = 1
     request.llm_request_type = LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY
@@ -783,7 +783,7 @@ def test_pipelined_transfer_allows_generation_only_request() -> None:
     executor._validate_token_id_range = MagicMock()
     executor.sampler.validate_request = MagicMock()
 
-    request = MagicMock(kv_cache_retention_config=None)
+    request = MagicMock(kv_cache_retention_config=None, py_multimodal_data=None)
     request.sampling_config = None
     request.py_beam_width = 2
     request.llm_request_type = LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY

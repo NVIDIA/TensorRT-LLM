@@ -154,6 +154,67 @@ for reuse because its forward keeps cached embeddings. A request
 that reuses the blocks of an identical attached image fails in
 `fuse_input_embeds` with a token-count mismatch.
 
+## Video frame selection
+
+One frame plan decides which source frames a video delivers. The loader runs
+it before it decodes an encoded file, and `prepare_video_inputs` runs it on a
+complete clip that arrives decoded, so a video URL and the same video decoded
+in full give the same frames unless the media cap is lower. The HF processor
+then gets the delivered frames with `do_sample_frames=False` and one source
+record per clip: the source frame count, the source FPS and the source index of
+each delivered frame. Timestamps, M-RoPE positions and cache keys come from
+that record.
+
+A model opts in with one declaration on its input processor:
+
+```python
+from tensorrt_llm.inputs.video import VideoFrameSampler
+
+
+class MyInputProcessor(BaseMultimodalInputProcessor):
+    video_frame_sampler = VideoFrameSampler()
+```
+
+`VideoFrameSampler()` runs the checkpoint's HF `sample_frames` on a copy of
+the video processor. `VideoFrameSampler(default_enabled=False)` keeps the
+frames of a decoded clip unless the request asks for sampling (Cosmos3). A
+rule whose cost scales with the source frame count, which the container header
+sets, needs a subclass that overrides `select` (GLM5-Next). Without a
+declaration, the loader decodes uniform frames and the processor keeps them.
+
+| Option | Meaning | Precedence |
+|---|---|---|
+| `media_io_kwargs.video.num_frames` | The most frames decoded from one video. Zero or less sets no cap. | The request, the server's `--media_io_kwargs`, the model's `get_preferred_media_io_kwargs()`, then 10 (8 in `default_multimodal_input_loader`). |
+| `media_io_kwargs.video.fps` | The most frames decoded per source second. Zero or less sets no cap. | As above. The default is 30. |
+| `mm_processor_kwargs` `num_frames` or `fps` | The target of the model's rule, in HF meanings. Set at most one. | The request's target replaces the checkpoint's. |
+| `mm_processor_kwargs` `min_frames`, `max_frames` | The range of the rule's frame count. | The request, then the checkpoint. |
+| `mm_processor_kwargs` `do_sample_frames` | Whether the model's rule runs. Null means false. | The request, then on when the request sets a target, then the model's declaration, then the checkpoint. |
+| `mm_processor_kwargs` `video_metadata` | Source records of the request's videos, in order. | A record with only `fps`, `duration`, `width` or `height`, or with a `total_num_frames` equal to the clip's source frame count, updates the decoder's record, and a clock it gives applies before the frames of a file are selected. One with another `total_num_frames` or with `frames_indices` replaces it. |
+
+The media options are caps: the cap lowers the rule's own `num_frames` and
+`max_frames`, so the rule still places the frames, and a cap never adds
+frames. Some other serving engines treat fps as a target; here a target rate
+goes in `mm_processor_kwargs.fps`. Each `mm_processor_kwargs` option above can
+be given directly or in `videos_kwargs`, and both spellings give the same cache
+key. As in HF, a `videos_kwargs` mapping keeps other direct options, such as
+`do_resize`, from applying to videos, and the cache key keeps that difference.
+A clip that arrives already sampled keeps its frames: the options apply
+to encoded videos and to complete clips, which hold every source frame in
+order or carry neither a source frame count nor source indices. A decoded clip
+has no media cap.
+
+A rate needs the source clock. A decoded clip whose record has neither FPS nor
+duration keeps its frames under a rate target; the HF rule of the Qwen3-VL
+family assumes 24 FPS instead. GLM5-Next samples by rate: a `num_frames` target
+turns its rule on, and the checkpoint's rate still places the frames.
+
+The generic `load_video()` helper decodes uniform frames. A caller with model
+context, such as the Video-MME evaluator, passes
+`select_video_frames=INPUT_PROCESSOR_REGISTRY.video_frame_selector(llm.input_processor, mm_processor_kwargs, clip)`,
+where `clip` is the video's position among the request's videos.
+trtllm-serve's chat route, `default_multimodal_input_loader(mm_processor_kwargs=...)`
+and `async_build_multimodal_prompt(input_processor=...)` bind it themselves.
+
 ## Onboarding a Model
 
 Follow [Adding a New Model](../models/adding-new-model.md) for model definition,

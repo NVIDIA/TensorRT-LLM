@@ -47,6 +47,7 @@ from ...inputs import (
     support_multimodal_disaggregated,
 )
 from ...inputs.multimodal import MultimodalParams
+from ...inputs.video import VideoFrameSampler
 from ..attention.attention import Attention, maybe_allgather_for_helix_cp, maybe_slice_for_helix_cp
 from ..attention.backends import AttentionMetadata
 from ..attention.backends.interface import PositionalEmbeddingParams, RopeParams
@@ -964,6 +965,9 @@ PLACEHOLDER_METADATA = MultimodalPlaceholderMetadata(
 
 
 class Cosmos3EdgeInputProcessor(Qwen3VLInputProcessorBase):
+    # Keep the frames of an already sampled clip unless the request asks for sampling.
+    video_frame_sampler = VideoFrameSampler(default_enabled=False)
+
     def __init__(self, *args, **kwargs):
         register_cosmos3_edge_processor()
         super().__init__(*args, **kwargs)
