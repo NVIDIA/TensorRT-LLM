@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -23,9 +24,24 @@ def repo(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def _check(repo: Path, *options: str, env=None) -> subprocess.CompletedProcess:
+def _env(**overrides: str) -> dict[str, str]:
+    """The process's environment for the tests' git and check commands, with ``overrides``.
+
+    It drops every inherited GIT_* variable: a Git hook that runs pytest sets GIT_INDEX_FILE and
+    GIT_DIR, which would point the scratch repository's commands at the caller's repository.
+    """
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(overrides)
+    return env
+
+
+def _check(
+    repo: Path, *options: str, cwd: Path | None = None, **env: str
+) -> subprocess.CompletedProcess:
     command = [sys.executable, str(repo / "scripts/check_niql_vendor.py"), "--root", str(repo)]
-    return subprocess.run([*command, *options], capture_output=True, text=True, timeout=60, env=env)
+    return subprocess.run(
+        [*command, *options], capture_output=True, text=True, timeout=60, cwd=cwd, env=_env(**env)
+    )
 
 
 def _git(repo: Path, *args: str, **env: str) -> str:
@@ -35,7 +51,7 @@ def _git(repo: Path, *args: str, **env: str) -> str:
         check=True,
         timeout=60,
         text=True,
-        env={**os.environ, **env},
+        env=_env(**env),
     ).stdout.strip()
 
 
@@ -126,7 +142,9 @@ def test_the_index_check_judges_the_staged_bytes(staged: Path):
 def test_the_index_check_reads_the_index_that_git_commit_a_names(staged: Path):
     """The check reads the index that ``git commit -a`` names, not the default one.
 
-    ``git commit -a`` hands the hook a temporary index through GIT_INDEX_FILE.
+    ``git commit -a`` hands the hook a temporary index through GIT_INDEX_FILE, which it may name
+    relative to the hook's directory; the check runs git from the repository's root, so it
+    resolves that path first.
     """
     other = staged / ".git" / "commit-a-index"
     shutil.copy(staged / ".git" / "index", other)
@@ -134,9 +152,34 @@ def test_the_index_check_reads_the_index_that_git_commit_a_names(staged: Path):
     _git(staged, "add", str(NIQL / "src/extra.c"), GIT_INDEX_FILE=str(other))
     result = _check(staged, "--index")
     assert result.returncode == 0, result.stderr
-    result = _check(staged, "--index", env={**os.environ, "GIT_INDEX_FILE": str(other)})
-    assert result.returncode == 1
-    assert "niql/src/extra.c: not listed in NIQL_VERSION" in result.stderr
+    for index, cwd in ((str(other), None), ("../.git/commit-a-index", staged / "scripts")):
+        result = _check(staged, "--index", cwd=cwd, GIT_INDEX_FILE=index)
+        assert result.returncode == 1, index
+        assert "niql/src/extra.c: not listed in NIQL_VERSION" in result.stderr, result.stderr
+
+
+def test_the_tests_leave_the_callers_git_index_alone(repo: Path, monkeypatch):
+    """The tests' commands leave the index of the repository that runs them alone.
+
+    A Git hook that runs pytest hands it GIT_INDEX_FILE and GIT_DIR, which name the caller's
+    repository. The tests' git and check commands drop every inherited GIT_* variable, so the
+    scratch repository's ``git add -A`` stages into its own index, and the caller's index keeps
+    its bytes.
+    """
+    with tempfile.TemporaryDirectory() as directory:
+        outer = Path(directory)
+        (outer / "kept.txt").write_text("the caller's file\n")
+        _git(outer, "init", "-q")
+        _git(outer, "add", "kept.txt")
+        index = (outer / ".git" / "index").read_bytes()
+        monkeypatch.setenv("GIT_DIR", str(outer / ".git"))
+        monkeypatch.setenv("GIT_INDEX_FILE", str(outer / ".git" / "index"))
+        _git(repo, "init", "-q")
+        _git(repo, "add", "-A")
+        assert (outer / ".git" / "index").read_bytes() == index
+        assert (repo / ".git" / "index").is_file()
+        result = _check(repo, "--index")
+        assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize("dangling", [True, False], ids=["dangling", "live"])

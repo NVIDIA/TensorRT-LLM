@@ -477,9 +477,11 @@ def test_close_releases_the_mapping_when_the_closing_wake_fails(
 ) -> None:
     # The closing FUTEX_WAKE fails after the closed bit is stored. close() still releases the
     # mapping and raises: the wake's error, or the removal's when that failed too, with the
-    # failed wake noted on it. A second close() is harmless. Fail-before: the failed wake raised
-    # before the mapping was released, and replaced the removal's error.
+    # failed wake noted on it. The word keeps the closed bit, so an attached follower's next wait
+    # ends at once. A second close() is harmless. Fail-before: the failed wake raised before the
+    # mapping was released, and replaced the removal's error.
     group = make_group("python")
+    follower = NodeWakeGroup.attach(group.name, group.nonce, impl="python")
     futex = cpu_wake._futex
 
     def failing_wake(address, op, value, timeout):
@@ -503,8 +505,13 @@ def test_close_releases_the_mapping_when_the_closing_wake_fails(
         else:
             assert raised.value.errno == errno.EIO
         assert group._memory.closed
+        # A same-node follower relies on the closed bit: with nothing new published, its wait
+        # raises rather than parks until its bound.
+        with pytest.raises(ConnectionAbortedError):
+            follower.wait(0, timeout=1)
         group.close()
     finally:
+        follower.close()
         group.unlink()
 
 
