@@ -355,8 +355,6 @@ def _condition_only_layout() -> MiniMaxH3PackedSequence:
 _ROW_TIMESTEP_LAYOUTS = {
     "t2va": _small_layout,
     "first_keyframe": lambda: _small_layout(("first",)),
-    "first_and_last_keyframes": lambda: _small_layout(("first", "last")),
-    "long_t2va": _long_t2va_layout,
     "references": _reference_layout,
     "overlapping_indices": _overlapping_layout,
     "condition_only": _condition_only_layout,

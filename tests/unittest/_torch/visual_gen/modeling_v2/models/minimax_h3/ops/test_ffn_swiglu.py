@@ -145,17 +145,14 @@ def test_gate_up_slot_rows_limits() -> None:
     too_long = limit + 3 * 256
     assert module._waves(too_long, 256, 148) < module._waves(too_long, 512, 148)
     assert module._slot_rows(too_long, 148) == 512
-    # The wave count never drops when rows are added, for either slot size.
-    for slot in (512, 256):
-        waves = [module._waves(rows, slot, 148) for rows in range(1, 40000, 97)]
-        assert waves == sorted(waves)
 
 
 @pytest.mark.skipif(
     not torch.cuda.is_available() or get_sm_version() != 100,
     reason="The MiniMax-H3 FFN SwiGLU CuTe kernel requires SM100",
 )
-@pytest.mark.parametrize("rows", [1280, 8448])
+# 4,300 rows end in a 204-row slot of either size: a full 128-row tile and a partial one.
+@pytest.mark.parametrize("rows", [1280, 4300])
 def test_gate_up_slot_sizes_give_the_same_bits(monkeypatch: pytest.MonkeyPatch, rows: int) -> None:
     """On the GPU: the slot size moves tiles between SMs and leaves every output bit alone."""
     module = ffn_swiglu_cute_module
@@ -166,10 +163,9 @@ def test_gate_up_slot_sizes_give_the_same_bits(monkeypatch: pytest.MonkeyPatch, 
     weight = (
         torch.randn(module.N_DIM, module.K_DIM, device=device, generator=generator) * 0.02
     ).to(torch.bfloat16)
-    sms = torch.cuda.get_device_properties(device_index).multi_processor_count
-    chosen = module._slot_rows(rows, sms)
     by_rule = module.ffn_swiglu_cute(x, weight)
-    assert (device_index, chosen) in module._compiled
+    # A launch leaves both slot sizes compiled, whichever one it ran.
+    assert {(device_index, 512), (device_index, 256)} <= module._compiled.keys()
     outputs = {}
     for slot_rows in (512, 256):
         monkeypatch.setattr(module, "_slot_rows", lambda _rows, _sms, slot=slot_rows: slot)

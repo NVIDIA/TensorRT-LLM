@@ -59,15 +59,15 @@ class _FakeCudaTensor:
     is_cuda = True
     device = "cuda:0"
 
-    def __init__(self, batch, seq, heads, dim=128):
+    def __init__(self, batch: int, seq: int, heads: int, dim: int = 128) -> None:
         self._shape = (batch, seq, heads, dim)
 
-    def size(self, dim):
+    def size(self, dim: int) -> int:
         return self._shape[dim]
 
 
 @pytest.fixture
-def b200(monkeypatch):
+def b200(monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
@@ -91,33 +91,49 @@ def b200(monkeypatch):
         (200, 7, 0),  # shorter than one block
     ],
 )
-def test_tail_split_rows(b200, seq, heads, expected):
+def test_tail_split_rows(b200: None, seq: int, heads: int, expected: int) -> None:
     q = _FakeCudaTensor(1, seq, heads)
-    assert fa4._tail_split_rows(q, q, False) == expected
+    assert fa4._tail_split_rows(q, q, q, False) == expected
 
 
 @pytest.mark.cpu_only
-def test_tail_split_rows_declines(b200, monkeypatch):
+def test_tail_split_rows_declines(b200: None, monkeypatch: pytest.MonkeyPatch) -> None:
     q = _FakeCudaTensor(1, 1030, 37)
-    assert fa4._tail_split_rows(q, q, False) == 1024
-    assert fa4._tail_split_rows(q, q, True) == 0  # causal
-    assert fa4._tail_split_rows(_FakeCudaTensor(2, 1030, 37), q, False) == 0  # batch
-    assert fa4._tail_split_rows(q, _FakeCudaTensor(1, 1030, 1), False) == 0  # GQA
-    assert fa4._tail_split_rows(q, _FakeCudaTensor(1, 512, 37), False) == 0  # four key tiles
+    assert fa4._tail_split_rows(q, q, q, False) == 1024
+    assert fa4._tail_split_rows(q, q, q, True) == 0  # causal
+    assert fa4._tail_split_rows(_FakeCudaTensor(2, 1030, 37), q, q, False) == 0  # batch
+    assert fa4._tail_split_rows(q, _FakeCudaTensor(1, 1030, 1), q, False) == 0  # GQA
+    assert fa4._tail_split_rows(q, _FakeCudaTensor(1, 512, 37), q, False) == 0  # four key tiles
     wide = _FakeCudaTensor(1, 1030, 37, dim=256)
-    assert fa4._tail_split_rows(wide, wide, False) == 0  # head dimension above 128
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 0))
-    assert fa4._tail_split_rows(q, q, False) == 0
+    assert fa4._tail_split_rows(wide, wide, wide, False) == 0  # head dimension above 128
+    narrow = _FakeCudaTensor(1, 1030, 37, dim=64)
+    assert fa4._tail_split_rows(q, q, narrow, False) == 0  # another value head dimension
+    with monkeypatch.context() as patch:
+        patch.setattr(fa4, "_FA4_ONE_CTA", False)
+        assert fa4._tail_split_rows(q, q, q, False) == 0  # FA4's 2-CTA forward
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 3))
+    assert fa4._tail_split_rows(q, q, q, False) == 1024
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 1))
+    assert fa4._tail_split_rows(q, q, q, False) == 0
 
 
 @pytest.mark.cpu_only
-def test_tail_split_assembles_both_calls(monkeypatch):
+def test_tail_split_assembles_both_calls(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = []
 
-    def fake_fwd(q, k, v, *, out=None, **kwargs):
-        lengths = kwargs["seqused_k"]
-        calls.append((q.size(1), None if lengths is None else lengths.tolist()))
-        scores = torch.einsum("bqhd,bkhd->bhqk", q.float(), k.float()) * kwargs["softmax_scale"]
+    def fake_fwd(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        seqused_k: torch.Tensor | None,
+        softmax_scale: float,
+        num_splits: int,
+        out: torch.Tensor | None = None,
+        **_kwargs: object,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        calls.append((q.size(1), None if seqused_k is None else seqused_k.tolist(), num_splits))
+        scores = torch.einsum("bqhd,bkhd->bhqk", q.float(), k.float()) * softmax_scale
         result = torch.einsum("bhqk,bkhd->bqhd", scores.softmax(-1), v.float()).to(q.dtype)
         if out is None:
             out = result
@@ -127,31 +143,40 @@ def test_tail_split_assembles_both_calls(monkeypatch):
 
     monkeypatch.setattr(fa4, "_flash_attn_fwd", fake_fwd)
     generator = torch.Generator().manual_seed(11)
-    q, k, v = (torch.randn(1, 13, 2, 8, generator=generator).bfloat16() for _ in range(3))
-    monkeypatch.setattr(fa4, "_tail_split_rows", lambda q, k, causal: 0)
+    q, k, v = (torch.randn(1, rows, 2, 8, generator=generator).bfloat16() for rows in (13, 17, 17))
+    monkeypatch.setattr(fa4, "_tail_split_rows", lambda q, k, v, causal: 0)
     single, single_lse = fa4.flash_attention_4(q, k, v, softmax_scale=0.25)
-    monkeypatch.setattr(fa4, "_tail_split_rows", lambda q, k, causal: 8)
+    monkeypatch.setattr(fa4, "_tail_split_rows", lambda q, k, v, causal: 8)
     split, split_lse = fa4.flash_attention_4(q, k, v, softmax_scale=0.25)
-    # The tail call passes full key lengths so that it compiles once for padded and pad-free prompts.
-    assert calls == [(13, None), (8, None), (5, [13])]
+    # Query rows, key lengths, key-split count: only the tail passes lengths and requests ranges.
+    assert calls == [(13, None, 0), (8, None, 0), (5, [17], 16)]
     torch.testing.assert_close(split, single)
     torch.testing.assert_close(split_lse, single_lse)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="FA4 needs CUDA")
-def test_tail_split_matches_reference():
+@pytest.mark.parametrize(
+    "rows, valid_keys",
+    [
+        (1030, 1019),  # padded keys, a tail of up to 128 rows
+        (1200, None),  # no key lengths, a longer tail
+    ],
+)
+def test_tail_split_matches_reference(rows: int, valid_keys: int | None) -> None:
     device = torch.device("cuda", torch.cuda.current_device())
-    if torch.cuda.get_device_capability(device)[0] != 10:
-        pytest.skip("the tail split applies to SM100-class GPUs")
+    if torch.cuda.get_device_capability(device) not in ((10, 0), (10, 3)):
+        pytest.skip("the tail split applies to SM100 and SM103")
     # A quarter of the SMs as heads and four full blocks per head: the tail call splits its keys.
     heads = torch.cuda.get_device_properties(device).multi_processor_count // 4
     generator = torch.Generator(device=device).manual_seed(41)
     q, k, v = (
-        torch.randn(1, 1030, heads, 128, dtype=torch.bfloat16, device=device, generator=generator)
+        torch.randn(1, rows, heads, 128, dtype=torch.bfloat16, device=device, generator=generator)
         for _ in range(3)
     )
-    assert fa4._tail_split_rows(q, k, False) == 1024
-    lengths = torch.tensor([1019], dtype=torch.int32, device=device)
+    assert fa4._tail_split_rows(q, k, v, False) == 1024
+    lengths = (
+        None if valid_keys is None else torch.tensor([valid_keys], dtype=torch.int32, device=device)
+    )
     kwargs = dict(softmax_scale=0.09375, seqused_k=lengths)
     op = fa4.flash_attention_4
     out, lse = op(q, k, v, **kwargs)
