@@ -8,11 +8,14 @@ is needed per step.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
+import ipaddress
 import json
 import math
 import socket
 import threading
+import time
 from collections.abc import Callable, Sequence
 from datetime import timedelta
 from pathlib import Path
@@ -22,7 +25,6 @@ import numpy as np
 import pynvml
 import torch
 import torch.distributed as dist
-from torch.distributed.distributed_c10d import AllgatherOptions
 
 import tensorrt_llm
 from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
@@ -41,7 +43,7 @@ from .policy import (
     build_route_tables,
     statistics_buffers,
 )
-from .runtime import GATHER_SLICE_S, AdaptiveRuntime, DecisionConfig, DecisionProcess, LeftAllGather
+from .runtime import GATHER_SLICE_S, AdaptiveRuntime, DecisionConfig, DecisionProcess, GatherStopped
 from .transport import (
     PeerSlotTransport,
     _plan_layer,
@@ -270,58 +272,110 @@ def note_decode_launches(backend: object, on: bool) -> None:
 
 
 STATS_GROUP_TIMEOUT = timedelta(minutes=5)
-"""timedelta: How long the creation of the statistics group waits for every EP rank to join."""
-STATS_GATHER_TIMEOUT = timedelta(days=365)
-"""timedelta: The statistics group's all-gather timeout once it serves. A rank posts its worker's
-all-gathers at its own calls, so with no request (a night, a pause between runs) one can wait for a
-peer's post for as long as the server idles: gloo's default of 30 minutes would stop the runtime."""
+"""timedelta: Timeout for statistics store operations and gloo collectives once EP ranks join."""
+STATS_WARN_AFTER_S = 1800.0
+"""float: Seconds a statistics all-gather waits for peer EP ranks before logging a warning."""
 
 
 def statistics_group(ranks: list[int]) -> dist.ProcessGroup:
-    """The gloo group of ``ranks`` the runtime's statistics all-gathers run on: created within
-    :data:`STATS_GROUP_TIMEOUT`, then waiting up to :data:`STATS_GATHER_TIMEOUT` in an all-gather;
-    a close bounds its own (``runtime.PAD_WAIT_S``), in gloo as well (:func:`ep_gather`). A torch
-    whose group cannot take the longer timeout keeps gloo's, which is logged."""
-    group = dist.new_group(
+    """Create the gloo group of ``ranks`` that the runtime's statistics all-gathers run on."""
+    return dist.new_group(
         ranks, backend="gloo", use_local_synchronization=True, timeout=STATS_GROUP_TIMEOUT
     )
-    try:
-        dist.set_timeout(STATS_GATHER_TIMEOUT, group)
-        timeout = group._get_backend(torch.device("cpu")).options._timeout
-    except Exception as error:  # noqa: BLE001 - the same on every rank, which runs on alike
-        timeout = error
-    if timeout != STATS_GATHER_TIMEOUT:
-        logger.warning(
-            f"adaptive EPLB: its statistics group keeps an all-gather timeout of {timeout!r}; a "
-            "longer idle period during an install turns adaptive EPLB off"
-        )
-    return group
 
 
-def ep_gather(group: dist.ProcessGroup) -> Callable:
-    """``gather(send, rows, leave)`` on ``group``, waiting in slices until done or ``leave`` is set.
+def ep_gather(
+    group: dist.ProcessGroup,
+    store: dist.Store,
+    ep_size: int,
+    warn_after_s: float = STATS_WARN_AFTER_S,
+) -> Callable:
+    """``gather(send, rows, leave)`` on ``group`` coordinated through ``store`` before gloo."""
+    seq = 0
+    left_work: list = []
 
-    Leaving ends the caller's wait only: gloo keeps the all-gather under the group's timeout, and
-    tearing the group down waits for it, so a pending one leaves with :class:`~.runtime.LeftAllGather`,
-    which hands its work to the caller. A ``leave`` with ``seconds`` (a close's ``_Deadline``) gives
-    the all-gather that timeout too, so gloo ends one that a peer never joins by then."""
+    def _stopped(leave: threading.Event, s: int, cause: BaseException | None = None) -> None:
+        if not leave.is_set():
+            leave.wait(timeout=0.2)
+        if leave.is_set():
+            raise GatherStopped("statistics gather stopped") from cause
+        if cause is not None:
+            raise cause
+        raise RuntimeError(f"adaptive EPLB statistics all-gather {s} stopped by a peer")
+
+    def cancel() -> None:
+        s = seq
+        with contextlib.suppress(Exception):
+            store.set("closed", "1")
+            for k in (s - 1, s, s + 1):
+                if k >= 0:
+                    store.compare_set(f"d/{k}", "", "stop")
+
+    def pending_work() -> bool:
+        left_work[:] = [w for w in left_work if not w.is_completed()]
+        return bool(left_work)
 
     def gather(send: torch.Tensor, rows: list[torch.Tensor], leave: threading.Event) -> None:
-        seconds = getattr(leave, "seconds", None)
-        if seconds is None:
-            work = dist.all_gather(rows, send, group=group, async_op=True)
-        else:
-            options = AllgatherOptions()
-            options.timeout = timedelta(seconds=seconds)
-            work = group.allgather([rows], [send], options)
+        nonlocal seq
+        s, seq = seq, seq + 1
+        key, kind = f"d/{s}", f"{send.dtype}:{send.numel()}"
+        try:
+            if leave.is_set() or store.check(["closed"]):
+                store.compare_set(key, "", "stop")
+                _stopped(leave, s)
+            agreed = store.compare_set(f"k/{s}", "", kind).decode()
+            if agreed != kind:
+                store.compare_set(key, "", f"mismatch:{agreed}")
+            elif store.add(f"a/{s}", 1) == ep_size:
+                store.compare_set(key, "", f"go:{kind}")
+                delete = getattr(store, "delete_key", None)
+                if delete is not None and s >= 2:
+                    for p in ("k", "a", "d"):
+                        delete(f"{p}/{s - 2}")
+            t0, warned = time.monotonic(), False
+            while not store.check([key]):
+                if leave.is_set() or store.check(["closed"]):
+                    store.compare_set(key, "", "stop")
+                    break
+                waited = time.monotonic() - t0
+                if not warned and waited >= warn_after_s:
+                    warned = True
+                    logger.warning(
+                        f"adaptive EPLB: statistics all-gather {s} has waited {waited:.0f}s "
+                        "for peer EP ranks"
+                    )
+                poll_s = 0.01 if waited < 0.5 else GATHER_SLICE_S
+                wait_s = max(0.005, warn_after_s - waited) if not warned else poll_s
+                leave.wait(timeout=min(poll_s, wait_s))
+            verdict = store.get(key).decode()
+        except GatherStopped:
+            raise
+        except Exception as error:  # noqa: BLE001 - store errors during close stop cleanly
+            _stopped(leave, s, error)
+        if verdict == "stop":
+            _stopped(leave, s)
+        if verdict != f"go:{kind}":
+            raise RuntimeError(
+                f"adaptive EPLB statistics all-gather {s} shape mismatch ({verdict!r} vs {kind!r})"
+            )
+        work = dist.all_gather(rows, send, group=group, async_op=True)
+        t_gloo = time.monotonic()
         while not work.is_completed():
-            try:
-                work.wait(timeout=timedelta(seconds=GATHER_SLICE_S))
-            except RuntimeError as error:  # the slice timed out, or the all-gather failed
-                if leave.is_set() and not work.is_completed():
-                    raise LeftAllGather(work) from error
-        work.wait()  # raises the all-gather's error
+            gloo_waited = time.monotonic() - t_gloo
+            if leave.is_set() and gloo_waited >= 0.2:
+                if not work.is_completed():
+                    left_work.append(work)
+                raise GatherStopped("statistics gather stopped")
+            leave.wait(timeout=0.005 if gloo_waited < 0.2 else min(0.05, GATHER_SLICE_S))
+        try:
+            work.wait()
+        except RuntimeError as error:
+            if leave.is_set():
+                raise GatherStopped("statistics gather stopped") from error
+            raise
 
+    gather.store, gather.group = store, group
+    gather.cancel, gather.pending_work = cancel, pending_work
     return gather
 
 
@@ -1087,17 +1141,47 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
         # The runtime's worker thread gathers on a group of its own: a group the main thread also
         # uses would interleave their collectives differently on different ranks. Its window and
         # copy gathers alternate on every rank, so one group carries both.
-        votes = self.transport.allgather((dist.get_rank(), failure))
-        failed = [error for _, error in votes if error]
+        host, addr, port, loopback, store = socket.gethostname(), "", 0, False, None
+        if failure is None and self.ep_rank == 0:
+            try:
+                with contextlib.suppress(OSError):
+                    addr = socket.gethostbyname(host)
+                addr = addr or "127.0.0.1"
+                loopback = ipaddress.ip_address(addr).is_loopback
+                store = dist.TCPStore(
+                    addr,
+                    0,
+                    self.ep_size,
+                    is_master=True,
+                    timeout=STATS_GROUP_TIMEOUT,
+                    wait_for_workers=False,
+                )
+                port = store.port
+            except Exception as error:  # noqa: BLE001 - voted below with runtime start-up
+                failure = f"{type(error).__name__}: {error} (EP rank {self.ep_rank})"
+        votes = self.transport.allgather((dist.get_rank(), addr, port, loopback, host, failure))
+        failed = [error for *_, error in votes if error]
         if failed:  # what started here ends here, on every rank; start-up stops
             if runtime is not None:
                 runtime.close()
             elif decision is not None:
                 decision.close()
             raise RuntimeError(f"adaptive EPLB could not start its runtime: {'; '.join(failed)}")
-        ranks = sorted(rank for rank, _ in votes)
+        ranks = sorted(rank for rank, *_ in votes)
+        _, m_addr, m_port, m_loopback, _, _ = next((v for v in votes if v[2] > 0), votes[0])
+        hosts = {v[4] for v in votes}
+        if m_loopback and len(hosts) > 1:
+            runtime.close()
+            raise RuntimeError(
+                f"adaptive EPLB could not create its statistics group: loopback {m_addr!r} "
+                f"across hosts {sorted(hosts)}"
+            )
         group, failure = None, None
         try:
+            if store is None:
+                store = dist.TCPStore(
+                    m_addr, m_port, len(ranks), is_master=False, timeout=STATS_GROUP_TIMEOUT
+                )
             group = statistics_group(ranks)
         except Exception as error:  # noqa: BLE001 - voted below, as the construction is
             failure = f"{type(error).__name__}: {error} (EP rank {self.ep_rank})"
@@ -1109,7 +1193,7 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
             raise RuntimeError(
                 f"adaptive EPLB could not create its statistics group: {'; '.join(failed)}"
             )
-        runtime.gather = ep_gather(group)
+        runtime.gather = ep_gather(group, store, len(ranks))
         self.runtime = runtime
 
     def statistics(self, device: torch.device | str) -> dict[str, torch.Tensor]:
@@ -1270,16 +1354,11 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
         if leave is not None and leave.is_set():  # a runtime close left incomplete
             return self.runtime.close() and self._shut_down()  # retried without the peers' vote
         local_safe = bool(local_safe and not self.in_iter)
-        # And the all-gathers each runtime owes, with their kinds: a rank whose worker stopped
-        # completes those its peers wait in, at their sizes (AdaptiveRuntime.close).
-        owed = (0, ()) if self.runtime is None else self.runtime.owed_gathers()
         if self.transport is not None:
-            votes = self.transport.allgather((local_safe, owed))
-            local_safe = all(v[0] for v in votes)
-            owed = (max(v[1][0] for v in votes), [record for v in votes for record in v[1][1]])
+            local_safe = all(self.transport.allgather(local_safe))
         if not local_safe:
             return False
-        if self.runtime is not None and self.runtime.close(*owed) is False:
+        if self.runtime is not None and self.runtime.close() is False:
             return False  # keeps the runtime, the transport and the copy stream for a retry
         return self._shut_down()
 

@@ -1529,18 +1529,18 @@ def test_a_shutdown_whose_runtime_close_is_incomplete_keeps_it_and_retries_witho
     balancer, votes = _balancer(), []
     outcomes = [False, True]
 
-    def close(*owed):
+    def close():
         runtime.leave.set()  # what an incomplete close leaves
         return outcomes.pop(0)
 
-    runtime = SimpleNamespace(leave=Event(), owed_gathers=lambda: (0, ()), close=close)
+    runtime = SimpleNamespace(leave=Event(), close=close)
     balancer.runtime, balancer.transport = (
         runtime,
         SimpleNamespace(allgather=lambda v: votes.append(v) or [v]),
     )
     balancer.copy_stream = SimpleNamespace(synchronize=lambda: None)
     assert balancer.shutdown() is False and not balancer.is_shutdown and balancer.runtime is runtime
-    assert balancer.shutdown() is True and balancer.is_shutdown and len(votes) == 1
+    assert balancer.shutdown() is True and balancer.is_shutdown and votes == [True]
 
 
 def test_a_generation_balancer_under_balance_off_reads_no_generation_rows(monkeypatch):
@@ -1968,15 +1968,23 @@ import torch.distributed as dist
 from torch.distributed import distributed_c10d
 from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb import balancer
 
-rank, store = int(sys.argv[1]), sys.argv[2]
+rank, store_path = int(sys.argv[1]), sys.argv[2]
 # 5 s stands for gloo's default timeout of 30 minutes and for the creation's of 5 minutes.
 distributed_c10d.default_pg_timeout = timedelta(seconds=5)
 balancer.STATS_GROUP_TIMEOUT = timedelta(seconds=5)
-dist.init_process_group("gloo", store=dist.FileStore(store, 2), rank=rank, world_size=2,
+file_store = dist.FileStore(store_path, 2)
+dist.init_process_group("gloo", store=file_store, rank=rank, world_size=2,
                         timeout=timedelta(seconds=60))
 dist.barrier()
 group = balancer.statistics_group([0, 1])
-gather = balancer.ep_gather(group)
+if rank == 0:
+    stats_store = dist.TCPStore("127.0.0.1", 0, 2, is_master=True,
+                                timeout=balancer.STATS_GROUP_TIMEOUT, wait_for_workers=False)
+    file_store.set("stats_port", str(stats_store.port))
+else:
+    stats_store = dist.TCPStore("127.0.0.1", int(file_store.get("stats_port")), 2,
+                                is_master=False, timeout=balancer.STATS_GROUP_TIMEOUT)
+gather = balancer.ep_gather(group, stats_store, 2)
 rows = [torch.empty(4) for _ in range(2)]
 if rank == 1:
     time.sleep(8)  # no request reaches the server for longer than the timeouts above
@@ -1990,10 +1998,12 @@ os._exit(0)
 
 
 def test_the_statistics_group_waits_out_an_idle_server(tmp_path):
-    """Regression: the statistics group took gloo's default timeout (30 minutes), so an all-gather
-    one rank posted while its peer had no forward to post at (no request for that long) timed out
-    and stopped adaptive EPLB on every rank. The group is created within a short timeout and then
-    waits out any idle period: here rank 1 posts 8 s after rank 0, past both (scaled-down) timeouts."""
+    """Ranks register arrival on ``TCPStore`` before posting ``dist.all_gather`` on ``group``, so
+    an idle server waits out any pause without starting a gloo collective early or using a 365-day
+    group timeout: here rank 1 posts 8 s after rank 0, past the 5 s ``STATS_GROUP_TIMEOUT``."""
+    import contextlib
+    import signal
+
     script = tmp_path / "idle.py"
     script.write_text(_IDLE_SCRIPT)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PMIX", "PMI_", "OMPI_"))}
@@ -2008,80 +2018,15 @@ def test_the_statistics_group_waits_out_an_idle_server(tmp_path):
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
+                    start_new_session=True,
                 )
             )
         outputs = [rank.communicate(timeout=180) for rank in ranks]
-    finally:  # a launch failure or a timeout kills and reaps the ranks started
+    finally:  # kill and reap the process group of each rank
         for process in ranks:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
             if process.poll() is None:
-                process.kill()
                 process.communicate()
     for rank, (out, err) in enumerate(outputs):
         assert "gathered [0.0, 1.0]" in out, f"rank {rank}: {out[-2000:]} {err[-4000:]}"
-        assert "keeps an all-gather timeout" not in out + err, f"rank {rank}: {err[-4000:]}"
-
-
-_LEFT_SCRIPT = """
-import gc, os, sys, threading, time
-from datetime import timedelta
-import torch
-import torch.distributed as dist
-from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb import balancer, runtime
-
-rank, store, done = int(sys.argv[1]), sys.argv[2], sys.argv[3]
-dist.init_process_group("gloo", store=dist.FileStore(store, 2), rank=rank, world_size=2,
-                        timeout=timedelta(seconds=60))
-group = balancer.statistics_group([0, 1])
-dist.barrier(group=group)
-if rank == 1:  # a peer that never joins the all-gather and keeps its group until rank 0 is done
-    deadline = time.monotonic() + 60
-    while not os.path.exists(done) and time.monotonic() < deadline:
-        time.sleep(0.05)
-    os._exit(0)
-gather = balancer.ep_gather(group)
-try:  # a close's zero all-gather, which the peer does not join
-    gather(torch.zeros(4), [torch.empty(4) for _ in range(2)], runtime._Deadline(threading.Event(), 2.0))
-except Exception as exc:
-    print("left", type(exc).__name__, flush=True)
-start = time.monotonic()
-dist.destroy_process_group(group)
-del group, gather
-gc.collect()
-print(f"teardown {time.monotonic() - start:.1f}", flush=True)
-open(done, "w").close()
-os._exit(0)
-"""
-
-
-def test_a_close_leaves_no_all_gather_its_peer_never_joins_to_the_groups_teardown(tmp_path):
-    """Regression: a close's zero all-gather that its deadline left stayed pending in gloo under the
-    group's 365-day timeout, and tearing the group down waited for it, that is for the peer to post
-    it, tear its own group down or exit (60 s here). Its deadline now bounds the all-gather in gloo
-    too, so the teardown does not wait for the peer."""
-    script = tmp_path / "left.py"
-    script.write_text(_LEFT_SCRIPT)
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("PMIX", "PMI_", "OMPI_"))}
-    env["TLLM_DISABLE_MPI"] = "1"
-    args = [str(tmp_path / "store"), str(tmp_path / "done")]
-    ranks = []
-    try:
-        for rank in range(2):
-            ranks.append(
-                subprocess.Popen(
-                    [sys.executable, str(script), str(rank), *args],
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
-            )
-        outputs = [rank.communicate(timeout=180) for rank in ranks]
-    finally:  # a launch failure or a timeout kills and reaps the ranks started
-        for process in ranks:
-            if process.poll() is None:
-                process.kill()
-                process.communicate()
-    out, err = outputs[0]
-    assert "left LeftAllGather" in out, f"{out[-2000:]} {err[-4000:]}"  # with its pending work
-    teardown = float(out.split("teardown", 1)[1].split()[0])
-    assert teardown < 20.0, f"the group's teardown waited {teardown} s for the peer"

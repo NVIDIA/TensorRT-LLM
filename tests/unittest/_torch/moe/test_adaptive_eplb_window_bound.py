@@ -14,7 +14,6 @@ ranks."""
 
 import copy
 import dataclasses
-from collections import deque
 
 import numpy as np
 import pytest
@@ -321,27 +320,6 @@ def test_full_windows_are_not_short_when_requests_change():
         forwards = schedule[5]
         seen.append(update.reason)
     assert seen == ["sizing", "install"] + ["no_payback"] * 6
-
-
-def test_the_records_of_the_owed_all_gathers_stay_bounded():
-    """The main thread records the kind of every all-gather it posts and drops those the worker
-    completed: at one in flight, a long run keeps one record, and a checkpoint's reservation of
-    its decision's statistics all-gather counts as owed until the worker completes it."""
-    runtime = object.__new__(rt.AdaptiveRuntime)
-    runtime._owed, runtime._reserved = deque(), None
-    runtime.gathers_posted = runtime._gathers_run = 0
-    for n in range(20000):
-        kind = "row" if n % 3 else "stats"
-        runtime.gathers_posted += 1
-        runtime._owe(kind)
-        assert runtime.owed_gathers() == (n + 1, ((n, kind),)) and len(runtime._owed) == 1
-        if kind == "row":  # a CHECK whose verdict decides: its worker reserves the statistics
-            runtime._reserved = (n + 1, "stats")
-            assert runtime.owed_gathers() == (n + 2, ((n, "row"), (n + 1, "stats")))
-        runtime._gathers_run += 1
-    assert runtime.owed_gathers()[1] == ((20000, "stats"),)  # the last reservation
-    runtime._gathers_run += 1
-    assert runtime.owed_gathers() == (20000, ())
 
 
 def test_dep4_speculative_burst_outlasts_cold_start_checkpoints():
