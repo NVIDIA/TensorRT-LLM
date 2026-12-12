@@ -28,14 +28,15 @@ def _check(repo: Path, *options: str, env=None) -> subprocess.CompletedProcess:
     return subprocess.run([*command, *options], capture_output=True, text=True, timeout=60, env=env)
 
 
-def _git(repo: Path, *args: str, **env: str) -> None:
-    subprocess.run(
+def _git(repo: Path, *args: str, **env: str) -> str:
+    return subprocess.run(
         ["git", "-C", str(repo), *args],
         capture_output=True,
         check=True,
         timeout=60,
+        text=True,
         env={**os.environ, **env},
-    )
+    ).stdout.strip()
 
 
 @pytest.fixture
@@ -136,3 +137,45 @@ def test_the_index_check_reads_the_index_that_git_commit_a_names(staged: Path):
     result = _check(staged, "--index", env={**os.environ, "GIT_INDEX_FILE": str(other)})
     assert result.returncode == 1
     assert "niql/src/extra.c: not listed in NIQL_VERSION" in result.stderr
+
+
+@pytest.mark.parametrize("dangling", [True, False], ids=["dangling", "live"])
+def test_both_checks_read_a_symbolic_link_as_git_records_it(staged: Path, dangling: bool):
+    """Both checks read a symbolic link as Git records it: by the path it points to.
+
+    That holds whether or not the path exists, so the two checks agree: a dangling link is a file
+    the manifest does not list, and a link to a listed file's bytes is not that file.
+    Fail-before: the directory check skipped the dangling link and read through the live one, so
+    it passed both, which the index check refused.
+    """
+    if dangling:
+        name, problem = "src/gone.c", "not listed in NIQL_VERSION"
+        os.symlink("missing.c", staged / NIQL / name)
+    else:
+        name, problem = "src/niql_slice.c", "differs from its NIQL_VERSION sha256"
+        link, outside = staged / NIQL / name, staged / "niql_slice.c"
+        link.rename(outside)
+        os.symlink(os.path.relpath(outside, link.parent), link)
+    _git(staged, "add", str(NIQL / name))
+    for options in ((), ("--index",)):
+        result = _check(staged, *options)
+        assert result.returncode == 1, options
+        assert f"niql/{name}: {problem}" in result.stderr, (options, result.stderr)
+
+
+def test_the_index_check_reads_the_staged_object_not_its_replacement(staged: Path):
+    """The index check judges the staged bytes, not an object that ``git replace`` puts instead.
+
+    The commit holds the staged bytes. Fail-before: a staged edit that a replacement mapped to the
+    listed bytes passed.
+    """
+    path = NIQL / "src/niql_slice.c"
+    listed = (staged / path).read_bytes()
+    (staged / path).write_bytes(listed + b"/* edited */\n")
+    _git(staged, "add", str(path))
+    edited = _git(staged, "rev-parse", f":{path.as_posix()}")
+    (staged / path).write_bytes(listed)
+    _git(staged, "replace", edited, _git(staged, "hash-object", "-w", str(path)))
+    result = _check(staged, "--index")
+    assert result.returncode == 1
+    assert "niql/src/niql_slice.c: differs from its NIQL_VERSION sha256" in result.stderr
