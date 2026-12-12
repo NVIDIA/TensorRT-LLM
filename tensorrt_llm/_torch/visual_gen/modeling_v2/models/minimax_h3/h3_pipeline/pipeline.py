@@ -38,13 +38,13 @@ from ..components.transformer import (
     takes_key_padding_mask,
     trunk_attention_for,
 )
+from ..ops.text_attention import text_causal_attention_available
 from ..packing import resolve_canvas_size
 from ..pipeline import H3PipelineBase
-from .ops.text_attention import text_causal_attention_available
 from .ref2va import load_references, prepare_references, validate_reference_order
 
 if TYPE_CHECKING:
-    from .text_encoder_tp import MiniMaxH3TensorParallelTextEncoder
+    from ..components.text_encoder_tp import MiniMaxH3TensorParallelTextEncoder
 
 
 class MiniMaxH3Pipeline(H3PipelineBase):
@@ -159,7 +159,7 @@ class MiniMaxH3Pipeline(H3PipelineBase):
         device: torch.device,
     ) -> "MiniMaxH3TensorParallelTextEncoder":
         # Its Triton Gluon kernel is imported only when a TP text encoder is built.
-        from .text_encoder_tp import MiniMaxH3TensorParallelTextEncoder
+        from ..components.text_encoder_tp import MiniMaxH3TensorParallelTextEncoder
 
         if not self._loads_text_encoder_on_this_rank:
             raise RuntimeError(

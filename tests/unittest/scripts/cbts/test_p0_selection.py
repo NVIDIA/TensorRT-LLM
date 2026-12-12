@@ -745,3 +745,21 @@ def test_visualgen_single_file_edit_respects_ignore_and_keeps_one_cpu_split():
         "unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_cute_bf16_gemm.py"
         not in b200_kept
     )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "components/transformer.py",
+        "components/text_encoder_tp.py",
+        "ops/rope.py",
+        "h3_image/pipeline.py",
+    ],
+)
+def test_visualgen_h3_shared_and_image_changes_select_image_quality(path):
+    selected = _visualgen_selection(
+        f"tensorrt_llm/_torch/visual_gen/modeling_v2/models/minimax_h3/{path}"
+    )
+    assert any("h3_image/test_generation.py" in entry for entry in selected)
+    if path.startswith("h3_image/"):
+        assert not any("h3_pipeline/test_quality.py" in entry for entry in selected)
