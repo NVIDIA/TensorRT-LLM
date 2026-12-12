@@ -3900,6 +3900,17 @@ def _sparse_gqa_rowtile(
     )
 
 
+def _grouped_takes(kv, q, selected, rows_per_request: int) -> bool:
+    """Whether `_sparse_gqa` sends decode rows `q`, `rows_per_request` consecutive rows a
+    request, to `qsa_sparse_gqa_grouped_cute`."""
+    return (
+        kv.k_scale is None
+        and rows_per_request > 1
+        and q.shape[0] >= _GROUPED_DECODE_MIN_REQUESTS * rows_per_request
+        and qsa_sparse_gqa_grouped_cute.serves(q, kv.k, selected, rows_per_request)
+    )
+
+
 def _sparse_gqa(
     core,
     kv,
@@ -3919,11 +3930,7 @@ def _sparse_gqa(
     `output_gate` `[rows, Hq * D]` or `[rows, Hq, D]` makes the result `bf16(attn) *
     sigmoid(gate)`, and `rows_per_request` is the consecutive rows of each request."""
     if kv.k_scale is None and query_positions is None:
-        if (
-            rows_per_request > 1
-            and q.shape[0] >= _GROUPED_DECODE_MIN_REQUESTS * rows_per_request
-            and qsa_sparse_gqa_grouped_cute.serves(q, kv.k, selected, rows_per_request)
-        ):
+        if _grouped_takes(kv, q, selected, rows_per_request):
             return qsa_sparse_gqa_grouped_cute(
                 q,
                 kv.k,
@@ -4646,6 +4653,7 @@ class PrefillTarget:
                     tokens_per_block,
                     logical[lo:hi] if context_rows else None,
                     pages,
+                    rows_per_request=1 if context_rows else step.attn["predicted_tokens_per_seq"],
                 )
                 attn_out[lo:hi].copy_(torch.reshape(out, [hi - lo, core.q_width]))
         else:
@@ -5554,11 +5562,14 @@ class PrefillTarget:
         # Host-side readiness, recorded in program order.
         md.qsa_shared_topk_captured_slots.add(slot)
 
-    def _draft_extend_query_rows(self, md, draft, qkv, q_index, num_ctx: int, rows: int):
+    def _draft_extend_query_rows(
+        self, md, draft, qkv, q_index, num_ctx: int, rows: int, rows_per_request: int
+    ):
         """Draft-layer sparse attention on a draft-extend step with context rows, over only the
         rows the draft loop continues from (each context request's last row, every generation
         row); the worker discards the rest. Query rows score row by row, since a chunk's last row
-        sees every key the chunk stored. Returns `(out, query)`: `[n, q_width]`, int64 rows."""
+        sees every key the chunk stored; the generation rows come `rows_per_request` a request.
+        Returns `(out, query)`: `[n, q_width]`, int64 rows."""
         core = self.core
         num_contexts = md.num_contexts
         ends = torch.cumsum(md.seq_lens_cuda[:num_contexts].to(torch.int64), 0) - 1
@@ -5594,17 +5605,31 @@ class PrefillTarget:
             selected,
         )
         # q keeps the packed rows' strides (gathered whole), so the call shares the draft decode
-        # step's split-K geometry and the kernels its warmup compiled.
-        out = _sparse_gqa(
-            core,
-            draft.kv,
-            _packed_q(core, qkv.index_select(0, query)),
-            md.qsa_block_table,
-            selected,
-            req_idx,
-            md.tokens_per_block,
-            None,
-        )
+        # step's geometry and the kernels its warmup compiled.
+        q = _packed_q(core, qkv.index_select(0, query))
+        tpb, table = md.tokens_per_block, md.qsa_block_table
+        c = num_contexts
+        if _grouped_takes(draft.kv, q[c:], selected[c:], rows_per_request):
+            # One row a context request (split-K), then `rows_per_request` a generation
+            # request (request-grouped).
+            out = torch.cat(
+                [
+                    _sparse_gqa(core, draft.kv, q[:c], table, selected[:c], req_idx[:c], tpb, None),
+                    _sparse_gqa(
+                        core,
+                        draft.kv,
+                        q[c:],
+                        table,
+                        selected[c:],
+                        req_idx[c:],
+                        tpb,
+                        None,
+                        rows_per_request=rows_per_request,
+                    ),
+                ]
+            )
+        else:
+            out = _sparse_gqa(core, draft.kv, q, table, selected, req_idx, tpb, None)
         return torch.reshape(out, [n, core.q_width]), query
 
     def mtp_forward(
@@ -5673,7 +5698,7 @@ class PrefillTarget:
         if sparse and num_ctx and not share:
             kv = draft.kv
             _store_kv(core, kv, k_dst, v_dst, req_idx, logical, block_table, tokens_per_block)
-            out, query = self._draft_extend_query_rows(md, draft, qkv, q_index, num_ctx, rows)
+            out, query = self._draft_extend_query_rows(md, draft, qkv, q_index, num_ctx, rows, p)
             if core.dp_size == 1:
                 # Only the query rows are read: the tail runs on them, the rest stay zero.
                 attn, tail_rows = out, query
