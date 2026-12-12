@@ -371,6 +371,10 @@ class _PipelineUlyssesCEContext:
         for exchange in self._exchanges.values():
             exchange.prepare()
 
+    def before_graph_replay(self) -> None:
+        for exchange in self._exchanges.values():
+            exchange.before_graph_replay()
+
     def close(self) -> None:
         for exchange in self._exchanges.values():
             exchange.close()
@@ -704,6 +708,7 @@ class BasePipeline(nn.Module):
         dispatchers = self._transformer_quant_dispatchers
         runners = self._cuda_graph_runners
         if not dispatchers or not runners:
+            self._install_ulysses_ce_replay_hook(runners.values())
             return
 
         # Keep the existing runners for components whose Linear precision stays fixed.
@@ -718,6 +723,13 @@ class BasePipeline(nn.Module):
                 runners[f"{name}_bf16"] = self._cuda_graph_runners[name]
         finally:
             self._cuda_graph_runners = runners
+        self._install_ulysses_ce_replay_hook(runners.values())
+
+    def _install_ulysses_ce_replay_hook(self, runners: Iterable[CUDAGraphRunner]) -> None:
+        context = self._ulysses_ce_context
+        if context is not None:
+            for runner in runners:
+                runner.before_replay = context.before_graph_replay
 
     @contextlib.contextmanager
     def transformer_quant_stage(self, *, ignore_steps_offset: int) -> Iterator[None]:
@@ -873,6 +885,7 @@ class BasePipeline(nn.Module):
                 continue
             block_attrs = self._find_transformer_blocks(model)
             runners = wrap_blocks_with_cuda_graphs(model, block_attrs, shared_pool, name=name)
+            self._install_ulysses_ce_replay_hook(runners.values())
             logger.info(
                 f"CUDA graph runner: Cache-DiT is enabled, capturing each of the "
                 f"{len(runners)} blocks in {name}.{{{', '.join(block_attrs)}}} as its "

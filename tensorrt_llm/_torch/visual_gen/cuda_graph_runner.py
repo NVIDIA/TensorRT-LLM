@@ -154,6 +154,13 @@ class CUDAGraphRunner:
         self._graph_output_refs: Dict[KeyType, Any] = {}
         self.static_inputs: Dict[KeyType, Tuple[List[Any], Dict[str, Any]]] = {}
         self.memory_pool = config.cuda_graph_mem_pool
+        # Pipelines with external scratch can order replay after the last eager or
+        # graph use before static inputs are copied and the graph is launched.
+        self.before_replay: Optional[Callable[[], None]] = None
+
+    def _prepare_replay(self) -> None:
+        if self.before_replay is not None:
+            self.before_replay()
 
     def register_extra_key_fn(
         self, name: str, fn: ExtraKeyFn, *, max_graphs: Optional[int] = None
@@ -284,6 +291,7 @@ class CUDAGraphRunner:
         args: Tuple[Any, ...],
         kwargs: Dict[str, Any],
     ) -> Any:
+        self._prepare_replay()
         static_args, static_kwargs = self.static_inputs[key]
 
         for i, arg in enumerate(args):
@@ -544,6 +552,7 @@ class BlockCUDAGraphRunner(CUDAGraphRunner):
         return output
 
     def replay(self, key: KeyType, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
+        self._prepare_replay()
         static_args, _ = self.static_inputs[key]
         copies = [  # a chained input already is the graph's buffer
             (static, arg) for arg, static in zip(args, static_args) if not arg.is_set_to(static)

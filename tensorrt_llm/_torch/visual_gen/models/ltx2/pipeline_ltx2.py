@@ -526,6 +526,7 @@ class _LTX2CUDAGraphRunner(CUDAGraphRunner):
             self._shared_pool.handle = self.memory_pool
 
     def replay(self, key, args, kwargs):
+        self._prepare_replay()
         static_args, static_kwargs = self.static_inputs[key]
         for i, arg in enumerate(args):
             static_args[i] = self._copy_value(static_args[i], arg)

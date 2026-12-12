@@ -579,6 +579,68 @@ def _logic_stream_handoff_and_retry(rank: int, world_size: int) -> None:
 
 
 @torch.inference_mode()
+def _logic_graph_replay_stream_handoff(rank: int, world_size: int) -> None:
+    """Managed replay and eager CE can reuse one pool on alternating CUDA streams."""
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+        CUDAGraphRunner,
+        CUDAGraphRunnerConfig,
+    )
+    from tensorrt_llm._torch.visual_gen.pipeline import (
+        BasePipeline,
+        _PipelineUlyssesCEContext,
+    )
+
+    context = _PipelineUlyssesCEContext(torch.device("cuda"))
+    attention = UlyssesAttention(
+        VanillaAttention(num_heads=2, head_dim=64),
+        dist.group.WORLD,
+        ulysses_head_plan="per_head",
+        ulysses_ce_context=context,
+    )
+    context.prepare()
+    exchange = context.get_exchange(dist.group.WORLD, "per_head")
+    torch.manual_seed(207 + rank)
+    inputs = [
+        torch.randn(1, 128, 3, 2 * world_size, 64, device="cuda", dtype=torch.bfloat16)
+        .unbind(2)
+        for _ in range(2)
+    ]
+    references = [attention._forward_unfused(*qkv) for qkv in inputs]
+    runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+    BasePipeline._install_ulysses_ce_replay_hook(
+        SimpleNamespace(_ulysses_ce_context=context), (runner,)
+    )
+    wrapped = runner.wrap(attention.forward)
+    stream_a, stream_b = torch.cuda.Stream(), torch.cuda.Stream()
+    stream_a.wait_stream(torch.cuda.current_stream())
+    stream_b.wait_stream(torch.cuda.current_stream())
+    try:
+        # The first call warms and captures the VisualGen graph.
+        torch.testing.assert_close(wrapped(*inputs[0]), references[0])
+        assert runner.graphs
+        with torch.cuda.stream(stream_a):
+            replay_a = wrapped(*inputs[0]).clone()
+        assert exchange._last_stream == stream_a
+        with torch.cuda.stream(stream_b):
+            eager_b = attention(*inputs[1]).clone()
+        assert exchange._last_stream == stream_b
+        with torch.cuda.stream(stream_a):
+            replay_after_eager = wrapped(*inputs[0]).clone()
+        assert exchange._last_stream == stream_a
+        torch.cuda.synchronize()
+        for actual, reference in (
+            (replay_a, references[0]),
+            (eager_b, references[1]),
+            (replay_after_eager, references[0]),
+        ):
+            torch.testing.assert_close(actual, reference)
+    finally:
+        torch.cuda.synchronize()
+        runner.clear()
+        context.close()
+
+
+@torch.inference_mode()
 def _logic_whole_group_dynamic_fp8(rank: int, world_size: int) -> None:
     from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl import CuTeDSLAttention
 
@@ -1461,6 +1523,9 @@ class TestUlyssesAttention:
 
     def test_stream_handoff_and_retry(self) -> None:
         _run_ce_test(_logic_stream_handoff_and_retry)
+
+    def test_graph_replay_stream_handoff(self) -> None:
+        _run_ce_test(_logic_graph_replay_stream_handoff)
 
     def test_whole_group_dynamic_fp8(self) -> None:
         _run_ce_test(_logic_whole_group_dynamic_fp8, world_size=4)

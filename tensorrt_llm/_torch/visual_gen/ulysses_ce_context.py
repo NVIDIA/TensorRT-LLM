@@ -70,7 +70,19 @@ class HeadChunkedUlysses:
         self._prepared = False
         self._closed = False
         self._captured = False
-        self._eager_stream: torch.cuda.Stream | None = None
+        self._last_stream: torch.cuda.Stream | None = None
+
+    def _handoff_stream(self) -> None:
+        """Order this use of the shared CE scratch after its previous stream."""
+        compute = torch.cuda.current_stream(self.device)
+        if self._last_stream is not None and compute != self._last_stream:
+            compute.wait_stream(self._last_stream)
+        self._last_stream = compute
+
+    def before_graph_replay(self) -> None:
+        """Order a VisualGen graph replay before it can reuse this exchange's scratch."""
+        if self.transport is not None:
+            self._handoff_stream()
 
     def _decline(self, reason: str) -> None:
         self.unavailable_reason = self.unavailable_reason or reason
@@ -178,11 +190,8 @@ class HeadChunkedUlysses:
                 "Previous Ulysses exchange could not recover. Restart the process group."
             )
 
-        compute = torch.cuda.current_stream(self.device)
         if not capturing:
-            if self._eager_stream is not None and compute != self._eager_stream:
-                compute.wait_stream(self._eager_stream)
-            self._eager_stream = compute
+            self._handoff_stream()
 
         batch, rows, heads, dim = q.shape
         local_heads = heads // self.size
