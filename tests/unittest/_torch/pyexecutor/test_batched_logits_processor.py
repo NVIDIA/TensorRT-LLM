@@ -3,7 +3,7 @@
 """The engine's logits post-processor walk with ``LLM(batched_logits_processor=...)``.
 
 Requests that set ``SamplingParams.apply_batched_logits_processor`` are collected
-as the walk visits them and handed to the batched processor in one call, after
+as the walk visits them and handed to the batched processor in one call, before
 their own processors, with views into the step's logits tensor.
 """
 
@@ -125,24 +125,29 @@ def test_flagged_requests_share_one_call_in_scheduling_order():
     assert torch.equal(logits[:, 0], torch.tensor([0.0, 2.0, 2.0, 4.0]))
 
 
-def test_per_request_processors_run_before_the_batched_one():
-    order = []
+def test_own_processors_run_after_the_batched_one_and_keep_the_last_word():
+    # The LLM appends its own processors (thinking budget, Whisper's suppressed
+    # tokens) to a request's list; they must see and may overwrite the batched edits.
+    seen = []
 
     def own(req_id, rows, token_ids, stream_ptr, client_id):
-        order.append(("own", req_id, rows[0, 0, 0].item()))
+        seen.append((req_id, rows[0, 0, 0].item()))
         rows.fill_(5.0)
 
     batched = _Recorder()
-    request = _request(1, batched=True, processors=[own])
-    logits = _logits(1)
+    flagged = _request(1, batched=True, processors=[own])
+    plain = _request(2, processors=[own])
+    logits = _logits(2)
 
     _engine(batched)._execute_logit_post_processors(
-        _scheduled(generation=[request]), {"logits": logits}
+        _scheduled(generation=[flagged, plain]), {"logits": logits}
     )
 
-    assert order == [("own", 1, 0.0)]
     assert batched.calls[0][0] == [1]
-    assert torch.equal(logits[0], torch.full((VOCAB,), 6.0))  # 5 from `own`, then +1
+    # The plain request's processor runs during the walk, before the batched call;
+    # the flagged request's runs after it and sees its +1 (row 0 started at 0).
+    assert seen == [(2, 1.0), (1, 1.0)]
+    assert torch.equal(logits, torch.full((2, VOCAB), 5.0))
 
 
 def test_beam_rows_and_histories_reach_the_batched_processor():
