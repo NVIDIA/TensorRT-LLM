@@ -464,6 +464,14 @@ rename. Every cubin read from the shared directory is checked against its
 SHA-256. Headers and other compiler inputs are never shared. Set
 `TRTLLM_FLASHINFER_SHARED_CUBINS=0` to keep these cubins per-rank as well.
 
+Compiled FlashInfer NVCC JIT modules (`.so`) are shared the same way through a
+`jit_modules` directory next to the slots. Compilation always runs inside each
+rank's private slot, and a completed `.so` is published atomically alongside a
+manifest recording the compiler version, normalized `build.ninja` digest, and
+dependency metadata. Peer ranks verify all dependencies and the `.so` SHA-256
+before loading, falling back to a local build on any mismatch. Set
+`TRTLLM_FLASHINFER_SHARED_JIT_MODULES=0` to disable compiled module sharing.
+
 Persistent slots are not pruned automatically, so their count can grow with
 peak job concurrency. When no TensorRT-LLM processes are using the cache, the
 slots may be deleted safely; subsequent launches rebuild the removed JIT
