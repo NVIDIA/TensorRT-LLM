@@ -14,9 +14,9 @@
 # limitations under the License.
 """DeCo-Attention for sm_120a (RTX PRO 6000): the kernel family built on the warp-level MMAs (mma.sync).
 
-    workspace_size(b, s, h, device, pv, rank, bases, qk, qk_smoothing)  # bytes of the caller's workspace for one call
-    prepare(q, k, v, workspace, pv, valid_seq_lens, comp, qk)  # BF16 q, k, v [B, S, H, 128] -> the buffers of the call
-    attention(buffers, o, pv, rank, ...)                  # the buffers -> BF16 o [B, S, H, 128]
+    workspace_size(b, s, sk, h, device, pv, rank, bases, qk, qk_smoothing)  # bytes of the workspace of a call
+    prepare(q, k, v, workspace, pv, valid_seq_lens, comp, qk)  # q [B, SQ, H, 128], k, v [B, SK, Hkv, 128] -> buffers
+    attention(buffers, o, pv, rank, ...)                  # the buffers -> BF16 o [B, SQ, H, 128]
     basis(buffers, pv, bases)                             # the compensation basis of the call
 
 Kernels, one per PV format; a kernel package holds its attention, its V pass and the chain of its preparation:
@@ -94,6 +94,7 @@ def _layout(
     pv: str,
     b: int,
     s: int,
+    sk: int,
     h: int,
     nsm: int,
     rank: tuple[int, int],
@@ -102,13 +103,14 @@ def _layout(
 ) -> tuple[Layout, int]:
     """Return the buffers of one call in workspace order (the layout of the kernel package of PV format pv) and
     their bytes."""
-    layout = _KERNELS[pv].layout(b, s, h, nsm, rank, bases, qk_smoothing)
+    layout = _KERNELS[pv].layout(b, s, sk, h, nsm, rank, bases, qk_smoothing)
     return layout, workspace_bytes(layout)
 
 
 def workspace_size(
     b: int,
     s: int,
+    sk: int,
     h: int,
     device: torch.device | str,
     pv: str,
@@ -117,9 +119,9 @@ def workspace_size(
     qk: str = DEFAULT_QK,
     qk_smoothing: bool = False,
 ) -> int:
-    """Return the bytes of the workspace of one call of this shape, rank, bases kind and qk_smoothing with the kernel
-    of PV format pv on `device`."""
-    return _layout(pv, b, s, h, num_sms(device), rank, bases, qk_smoothing)[1]
+    """Return the bytes of the workspace of one call of this shape (s query and sk key tokens), rank, bases kind and
+    qk_smoothing with the kernel of PV format pv on `device`."""
+    return _layout(pv, b, s, sk, h, num_sms(device), rank, bases, qk_smoothing)[1]
 
 
 def prepare(
@@ -135,7 +137,9 @@ def prepare(
     """Return the buffers of the call (name -> tensor, views into the workspace), filled from raw BF16 q, k, v."""
     b, s, h, _ = q.shape
     kernel = _KERNELS[pv]
-    layout, _ = _layout(pv, b, s, h, num_sms(q.device), comp.rank, comp.bases, comp.qk_smoothing)
+    layout, _ = _layout(
+        pv, b, s, k.shape[1], h, num_sms(q.device), comp.rank, comp.bases, comp.qk_smoothing
+    )
     buffers = carve(workspace, layout)
     if comp.basis is not None:
         check_caller_basis(comp.basis, chain.basis(buffers, comp.bases), workspace, layout)
@@ -146,14 +150,16 @@ def prepare(
 def attention(
     buffers: dict[str, torch.Tensor],
     o: torch.Tensor,
+    sk: int,
     pv: str,
     rank: tuple[int, int],
     valid_seq_lens: torch.Tensor | None,
     rescale_threshold: float,
     qk: str = DEFAULT_QK,
 ) -> None:
-    """Write BF16 o [B, S, H, 128] from the buffers of prepare, with the lengths prepare took, on the current stream."""
-    _KERNELS[pv].attention(buffers, o, valid_seq_lens, rescale_threshold)
+    """Write BF16 o [B, SQ, H, 128] from the buffers of prepare, with the lengths prepare took, on the current stream.
+    sk: the sequence length of k and v."""
+    _KERNELS[pv].attention(buffers, o, sk, valid_seq_lens, rescale_threshold)
 
 
 def basis(buffers: dict[str, torch.Tensor], pv: str, bases: str) -> Basis:

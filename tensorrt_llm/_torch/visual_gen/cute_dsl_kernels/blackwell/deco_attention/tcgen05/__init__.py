@@ -14,9 +14,9 @@
 # limitations under the License.
 """DeCo-Attention on the tcgen05 targets (B200 sm_100a, GB300 sm_103a, Rubin sm_107a).
 
-    workspace_size(b, s, h, device, pv, rank, bases, qk, qk_smoothing)  # bytes of the caller's workspace for one call
-    prepare(q, k, v, workspace, pv, valid_seq_lens, comp, qk)  # BF16 q, k, v [B, S, H, 128] -> the buffers of the call
-    attention(buffers, o, pv, rank, ...)                  # the buffers -> BF16 o [B, S, H, 128]
+    workspace_size(b, s, sk, h, device, pv, rank, bases, qk, qk_smoothing)  # bytes of the workspace of a call
+    prepare(q, k, v, workspace, pv, valid_seq_lens, comp, qk)  # q [B, SQ, H, 128], k, v [B, SK, Hkv, 128] -> buffers
+    attention(buffers, o, pv, rank, ...)                  # the buffers -> BF16 o [B, SQ, H, 128]
     basis(buffers, pv, bases)                             # the compensation basis of the call
 
 Kernels:
@@ -91,6 +91,7 @@ def max_comp_channels(qk: str = DEFAULT_QK) -> int:
 def workspace_size(
     b: int,
     s: int,
+    sk: int,
     h: int,
     device: torch.device | str,
     pv: str,
@@ -99,10 +100,10 @@ def workspace_size(
     qk: str = DEFAULT_QK,
     qk_smoothing: bool = False,
 ) -> int:
-    """Return the bytes of the workspace of one call of this shape, PV/QK format, rank, bases and qk_smoothing on
-    `device`."""
+    """Return the bytes of the workspace of one call of this shape (s query and sk key tokens), PV/QK format, rank,
+    bases and qk_smoothing on `device`."""
     return workspace_bytes(
-        _KERNELS[pv].layout(b, s, h, rank, bases, num_sms(device), qk, qk_smoothing)
+        _KERNELS[pv].layout(b, s, sk, h, rank, bases, num_sms(device), qk, qk_smoothing)
     )
 
 
@@ -119,7 +120,9 @@ def prepare(
     """Carve the buffers of a call from the workspace and fill the operands from raw q, k, v, on the current stream."""
     b, s, h, _ = q.shape
     kernel = _KERNELS[pv]
-    layout = kernel.layout(b, s, h, comp.rank, comp.bases, num_sms(q.device), qk, comp.qk_smoothing)
+    layout = kernel.layout(
+        b, s, k.shape[1], h, comp.rank, comp.bases, num_sms(q.device), qk, comp.qk_smoothing
+    )
     buffers = carve(workspace, layout)
     if comp.basis is not None:
         check_caller_basis(comp.basis, kernel.basis(buffers, comp.bases), workspace, layout)
@@ -130,14 +133,16 @@ def prepare(
 def attention(
     buffers: dict[str, torch.Tensor],
     o: torch.Tensor,
+    sk: int,
     pv: str,
     rank: tuple[int, int],
     valid_seq_lens: torch.Tensor | None,
     rescale_threshold: float,
     qk: str = DEFAULT_QK,
 ) -> None:
-    """Run the attention on the buffers of prepare into BF16 o [B, S, H, 128], on the current stream."""
-    _KERNELS[pv].attention(buffers, o, rank, valid_seq_lens, rescale_threshold, qk)
+    """Run the attention on the buffers of prepare into BF16 o [B, SQ, H, 128], on the current stream. sk: the sequence
+    length of k and v."""
+    _KERNELS[pv].attention(buffers, o, sk, rank, valid_seq_lens, rescale_threshold, qk)
 
 
 def basis(buffers: dict[str, torch.Tensor], pv: str, bases: str) -> Basis:

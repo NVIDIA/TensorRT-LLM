@@ -287,6 +287,9 @@ def test_topology_follows_quantization(checkpoint_subdir, static_fp8):
         # activation quantization is conditional.
         und_attn = transformer.language_model.layers[0].self_attn
         assert und_attn._maybe_share_qkv_quantize is static_fp8
+
+        # The GEN attention projects K and V from the hidden states in both topologies.
+        assert transformer.gen_layers[0].cross_attention.separate_qkv_is_self_attention
     finally:
         del transformer
         gc.collect()
@@ -779,6 +782,85 @@ def _run_distilled_loop(model, device) -> torch.Tensor:
         latents = scheduler.step(velocity, t, latents, return_dict=False, **step_kwargs)[0]
 
     return latents
+
+
+def test_static_fp8_gen_attention_runs_on_deco(
+    require_deco_kernels, deco_recipe, monkeypatch: pytest.MonkeyPatch, _cleanup_gpu
+):
+    """The GEN attention of the static FP8 topology reaches the DeCo-Attention kernels with its
+    grouped K/V heads and the keys of the text before those of the generated tokens (no
+    checkpoint). The output of the backend follows the scores: its error against FP32 SDPA
+    stays below half the error of an attention that ignores Q and K."""
+    from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl import deco as deco_backend
+    from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
+        QWEN3_RECIPE,
+        Cosmos3CrossAttention,
+    )
+
+    _requires_fp8_gpu()
+    device = require_deco_kernels()
+    # The backend takes calls of at least 8192 rows. The test runs the kernels on a short one.
+    monkeypatch.setattr(deco_backend, "MIN_SEQ_LEN", 1)
+    num_heads, num_kv_heads, head_dim, gen_len, text_len = 4, 2, 128, 1024, 40
+    config = _make_synth_model_config(QuantAlgo.FP8)
+    config.attention = AttentionConfig(backend="CUTEDSL", quant_attention_config=deco_recipe())
+    config.pretrained_config.num_attention_heads = num_heads
+    config.pretrained_config.num_key_value_heads = num_kv_heads
+    config.pretrained_config.head_dim = head_dim
+    hidden_size = config.pretrained_config.hidden_size
+    assert hidden_size == num_heads * head_dim
+    torch.manual_seed(_SEED_FP8_WEIGHTS)
+    layer = Cosmos3CrossAttention(
+        hidden_size, num_heads, num_kv_heads, head_dim, config, QWEN3_RECIPE
+    )
+    layer = layer.to(device).eval()
+    _init_synth_static_fp8(layer)
+    assert layer.to_q.weight.dtype == torch.float8_e4m3fn and layer._maybe_share_qkv_quantize
+    # Scores of standard deviation 4: a few keys dominate every row.
+    layer.norm_q.weight.data.fill_(4.0)
+
+    kernel_calls, backend_calls = [], []
+    prepare, forward = deco_backend.deco_attention.prepare, layer.attn.forward
+
+    def counting(q, k, *args, **kwargs):
+        kernel_calls.append((tuple(q.shape), tuple(k.shape)))
+        return prepare(q, k, *args, **kwargs)
+
+    def recording(q, k, v, **kwargs):
+        backend_calls.append((q, k, v, forward(q, k, v, **kwargs)))
+        return backend_calls[-1][-1]
+
+    monkeypatch.setattr(deco_backend.deco_attention, "prepare", counting)
+    monkeypatch.setattr(layer.attn, "forward", recording)
+
+    gen = torch.Generator(device=device).manual_seed(_SEED_LATENTS)
+    hidden_states = torch.randn((1, gen_len, hidden_size), generator=gen, device=device)
+    und_shape = (1, text_len, num_kv_heads, head_dim)
+    k_und = torch.randn(und_shape, generator=gen, device=device).bfloat16()
+    v_und = torch.randn(und_shape, generator=gen, device=device).bfloat16()
+    freqs_cos = torch.ones((1, gen_len, 1, head_dim), device=device, dtype=torch.bfloat16)
+    with torch.inference_mode():
+        out = layer(hidden_states.bfloat16(), k_und, v_und, freqs_cos, torch.zeros_like(freqs_cos))
+    assert out.shape == hidden_states.shape and torch.isfinite(out).all()
+
+    # The kernels take the grouped K/V heads as they are and read the K/V head of each Q head
+    # in place.
+    q_shape = (1, gen_len, num_heads, head_dim)
+    assert kernel_calls == [(q_shape, (1, text_len + gen_len, num_kv_heads, head_dim))]
+    (q, k, v, attn_out) = backend_calls[0]
+    assert q.shape == q_shape and k.shape == v.shape == (1, text_len + gen_len, *und_shape[2:])
+    assert torch.equal(k[:, :text_len], k_und) and torch.equal(v[:, :text_len], v_und)
+    k, v = (x.float().repeat_interleave(num_heads // num_kv_heads, dim=2) for x in (k, v))
+    ref = torch.nn.functional.scaled_dot_product_attention(
+        q.float().transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    ).transpose(1, 2)
+
+    def relative_error(x: torch.Tensor) -> float:
+        return (torch.linalg.vector_norm(x.float() - ref) / torch.linalg.vector_norm(ref)).item()
+
+    error, uniform = relative_error(attn_out), relative_error(v.mean(dim=1, keepdim=True))
+    print(f"[static fp8 GEN attention on DeCo] error={error:.4e}, uniform weights={uniform:.4e}")
+    assert error < max(0.5 * uniform, 0.02)
 
 
 class TestDistilledSamplingWithStaticFp8:

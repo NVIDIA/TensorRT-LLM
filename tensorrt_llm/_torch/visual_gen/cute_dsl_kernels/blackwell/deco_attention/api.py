@@ -16,7 +16,17 @@
 
     workspace = torch.empty(workspace_size(batch, seq_len, heads), dtype=torch.uint8, device="cuda")
     out = torch.empty_like(q)
-    attention(prepare(q, k, v, workspace), out)     # BF16 [B, S, H, 128] in and out
+    attention(prepare(q, k, v, workspace), out)     # BF16 [B, SQ, H, 128] in and out
+
+Grouped K/V heads:
+    * k and v may hold fewer heads, BF16 [B, SK, Hkv, 128] with H a multiple of Hkv. Head h of q attends head
+      h // (H / Hkv) of k and v, which the preparation reads in place. The operands and the workspace are those of
+      H heads.
+
+Cross-attention:
+    * k and v may hold another sequence, BF16 [B, SK, Hkv, 128]. q and out keep [B, SQ, H, 128].
+    * workspace_size takes seq_len_kv. The default draw samples the rows of Q over SQ and the rows of K over SK.
+    * A cross-attention call takes no valid_seq_lens.
 
 Workspace:
     * One flat buffer owned by the caller; a call keeps the operands of the attention and its scratch in it.
@@ -67,12 +77,13 @@ from .runtime import Basis
 
 class Operands(NamedTuple):
     """What prepare returns and attention takes: the kernel (PV format, rank, QK format), the shape (batch, seq_len,
-    heads) and the buffers of the call, name -> view into the workspace (the operands and the scratch of the
-    attention)."""
+    heads) of q, the sequence length of k and v, and the buffers of the call, name -> view into the workspace (the
+    operands and the scratch of the attention)."""
 
     pv: str
     rank: tuple[int, int]
     shape: tuple[int, int, int]
+    seq_len_kv: int
     buffers: dict[str, torch.Tensor]
     valid_seq_lens: torch.Tensor | None = None
     basis: torch.Tensor | Basis | None = None
@@ -266,14 +277,23 @@ def workspace_size(
     bases: str = "shared",
     qk: str | None = None,
     qk_smoothing: bool = False,
+    seq_len_kv: int | None = None,
 ) -> int:
-    """Return the bytes of workspace that one call of this shape, PV/QK format, rank, bases and smoothing needs."""
+    """Return the bytes of workspace that one call of this shape, PV/QK format, rank, bases and smoothing needs.
+
+    * heads: the head count of q, also when k and v hold fewer heads.
+    * seq_len_kv: the sequence length of k and v in cross-attention. None takes seq_len.
+    """
     family, pv, qk = _family(pv, qk)
     if not isinstance(qk_smoothing, bool):
         raise ValueError(f"qk_smoothing must be a bool, got {qk_smoothing!r}")
     rank, bases, _ = _terms(rank, bases, qk)
-    _check_seq_len(family, pv, seq_len)
-    return family.workspace_size(batch, seq_len, heads, device, pv, rank, bases, qk, qk_smoothing)
+    if seq_len_kv is None:
+        seq_len_kv = seq_len
+    _check_seq_len(family, pv, min(seq_len, seq_len_kv))
+    return family.workspace_size(
+        batch, seq_len, seq_len_kv, heads, device, pv, rank, bases, qk, qk_smoothing
+    )
 
 
 def prepare(
@@ -296,18 +316,22 @@ def prepare(
     """Run the preparation: write the operands of the attention into the workspace and return them (views into it).
 
     Args:
-        q, k, v: BF16 [B, S, H, 128] on one device, at 256-byte aligned addresses (as every allocation and every view
-            at an offset of a multiple of 128 elements is): contiguous, or the slices of a fused projection
-            [B, S, Hq + 2 Hkv, 128], whose tokens the kernels read in place at the projection's pitch.
-        workspace: uint8 [>= workspace_size(B, S, H, device, pv, rank, bases=bases, qk=qk, qk_smoothing=qk_smoothing)]
-            on that device, 256-byte aligned, any content.
+        q, k, v: BF16 q [B, SQ, H, 128] and k, v [B, SK, Hkv, 128] on one device, at 256-byte aligned addresses (as
+            every allocation and every view at an offset of a multiple of 128 elements is): contiguous, or the slices
+            of a fused projection [B, SQ, Hq + 2 Hkv, 128], whose tokens the kernels read in place at the
+            projection's pitch. SK is SQ outside cross-attention. H is a multiple of Hkv, and head h of q attends
+            head h // (H / Hkv) of k and v.
+        workspace: uint8 [>= workspace_size(B, SQ, H, device, pv, rank, bases=bases, qk=qk, qk_smoothing=qk_smoothing,
+            seq_len_kv=SK)] on that device, 256-byte aligned, any content. Its size does not depend on Hkv.
         pv: PV format ("fp8" or "nvfp4", None selects the GPU default).
         rank, bases: the compensation channels and their bases (module docstring).
         rows: int32 [m] on that device at a 16-byte aligned address, not empty: the tokens the Gram matrices of Q and
             of K are estimated on; a pair (rows of Q, rows of K) gives each operand its own.
             * None selects the default draw, sample_rows(seq_len, device, rank=rank), when grams and basis are absent.
             * A caller's draw should hold at least twice the channels of the larger term where the sequence has that
-              many tokens, as the default draw does; the kernels clamp a row outside [0, S) to the sequence.
+              many tokens, as the default draw does; the kernels clamp a row outside [0, SQ) to the sequence.
+            * Cross-attention draws the rows of Q over SQ and the rows of K over SK by default. The kernels clamp a
+              row of K to [0, SK).
         grams: FP32 [2, B, H, 128, 128] on the input device. The matrices of Q and K, in that order, are read in
             place before trace normalization and must lie outside the workspace. When qk_smoothing is True, grams must
             be mean outer products matching the sample weights of k_mean (as modality_grams and modality_k_mean
@@ -327,11 +351,12 @@ def prepare(
         k_mean: required when both qk_smoothing and grams are given: contiguous FP32 [B, H, 128] weighted mean of K
             on the input device, outside the workspace, matching the sample weights of grams (e.g. modality_k_mean).
         valid_seq_lens: None (every batch element is full), or int32 [B] on that device at a 16-byte aligned address.
-            * Batch element b has valid tokens on its first n = clamp(valid_seq_lens[b], 0, S) positions: it attends
+            * A call with valid_seq_lens is self-attention. Its q, k and v have one sequence length.
+            * Batch element b has valid tokens on its first n = clamp(valid_seq_lens[b], 0, SQ) positions: it attends
               only its valid keys, its output rows from n on are zero, and q, k and v from n on have no influence.
             * The kernels read the tensor in place, also in the attention (it must hold until then); nothing reads it
               on the host.
-            * The default draw is mapped into each valid prefix (row r stands for token floor(r n / S)); rows of the
+            * The default draw is mapped into each valid prefix (row r stands for token floor(r n / SQ)); rows of the
               caller, [m] or [B, m] per batch element, are taken as given, and a row from n on stands for token n - 1.
               A caller's draw is therefore made within the valid tokens:
               sample_rows(seq_len, device, rank=rank, tokens=mask, rate=..., min_rows=...) with the bool mask
@@ -342,8 +367,14 @@ def prepare(
     if not isinstance(qk_smoothing, bool):
         raise ValueError(f"qk_smoothing must be a bool, got {qk_smoothing!r}")
     rank, bases, q_weight = _terms(rank, bases, qk)
-    shape, device = _check(None, None, token_views=True, q=q, k=k, v=v)
-    _check_seq_len(family, pv, shape[1])
+    shape, device = _check(None, None, token_views=True, q=q)
+    kv_shape, _ = _check(None, device, token_views=True, k=k, v=v)
+    if kv_shape[0] != shape[0] or shape[2] % kv_shape[2]:
+        raise ValueError(
+            f"k and v must have the batch of q, {shape[0]}, and a head count that divides that of q, "
+            f"{shape[2]}; got {[kv_shape[0], kv_shape[2]]}"
+        )
+    _check_seq_len(family, pv, min(shape[1], kv_shape[1]))
     if (
         not torch.is_tensor(workspace)
         or workspace.dtype != torch.uint8
@@ -360,6 +391,8 @@ def prepare(
             f"valid_seq_lens must be a contiguous int32 tensor [{shape[0]}] on {device} at a 16-byte aligned "
             "address"
         )
+    if lens is not None and kv_shape[1] != shape[1]:
+        raise ValueError("valid_seq_lens requires q, k and v of one sequence length")
     rows_q = rows_k = None
     compensated = rank != (0, 0)
     needs_stats = compensated or qk_smoothing
@@ -408,6 +441,8 @@ def prepare(
     elif needs_stats:
         if rows is None:
             rows_q = rows_k = sample_rows(shape[1], device, rank=rank)
+            if kv_shape[1] != shape[1]:
+                rows_k = sample_rows(kv_shape[1], device, rank=rank)
         elif isinstance(rows, (tuple, list)):
             if len(rows) != 2:
                 raise ValueError("rows must be one tensor or a pair (rows of Q, rows of K)")
@@ -432,13 +467,13 @@ def prepare(
         basis = family.basis(buffers, pv, bases)
     if basis is not None and len(basis) == 1:
         basis = basis[0]
-    return Operands(pv, rank, shape[:3], buffers, lens, basis, qk)
+    return Operands(pv, rank, shape[:3], kv_shape[1], buffers, lens, basis, qk)
 
 
 def attention(
     operands: Operands, out: torch.Tensor, *, rescale_threshold: float | None = None
 ) -> torch.Tensor:
-    """Run the attention on operands of prepare: fill and return out, contiguous BF16 [B, S, H, 128] on their device at
+    """Run the attention on operands of prepare: fill and return out, contiguous BF16 [B, SQ, H, 128] on their device at
     a 256-byte aligned address. rescale_threshold: T of the online softmax, one of rescale_thresholds(pv) (None: the
     first): the anchor of a row moves, and its output is rescaled, when a key tile exceeds it by more than T binades."""
     if not isinstance(operands, Operands):
@@ -456,6 +491,7 @@ def attention(
     target.family().attention(
         operands.buffers,
         out,
+        operands.seq_len_kv,
         operands.pv,
         operands.rank,
         operands.valid_seq_lens,
