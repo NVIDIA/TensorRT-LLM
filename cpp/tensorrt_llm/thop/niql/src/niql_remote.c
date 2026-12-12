@@ -829,6 +829,9 @@ niqlr_blob_decode(const void *buf, size_t len, niqlr_blob *b) {
     if (b->family != 0 && b->family != 4 && b->family != 6) {
         return -EPROTO;
     }
+    if (b->family && !b->tcp_port) { /* rc8.31 (#21362 5): a listener offered without its port */
+        return -EPROTO;
+    }
     return 0;
 }
 
@@ -2532,7 +2535,9 @@ tcp_poll(niql_remote *ep, void *buf, uint32_t cap, uint32_t *len) {
     if (n > cap) {
         r = -EMSGSIZE;
     } else {
-        memcpy(buf, ep->rbuf + ep->rhead + 4, n);
+        if (n) { /* rc8.31 (#23525 14): an empty frame copies nothing (buf may be NULL, cap 0) */
+            memcpy(buf, ep->rbuf + ep->rhead + 4, n);
+        }
         *len = n;
     }
     ep->rhead += 4 + n;
@@ -2971,7 +2976,7 @@ niql_remote_recv(niql_remote *ep, void *buf, uint32_t cap, uint32_t *len, uint64
         const uint64_t now = niql__monotonic_ns();
         ep->live_restart = now;
         ep->live_gap = ep->live_idle;
-        ep->live_next = now + ep->live_idle;
+        ep->live_next = niql__add_sat(now, ep->live_idle); /* rc8.31 (#23525 19): saturating */
     }
     return r;
 }
@@ -3030,7 +3035,7 @@ niql_remote_set_liveness(niql_remote *ep, uint64_t idle_ns) {
     const uint64_t now = niql__monotonic_ns();
     ep->live_idle = ep->live_gap = idle_ns;
     ep->live_restart = now;
-    ep->live_next = now + idle_ns;
+    ep->live_next = niql__add_sat(now, idle_ns); /* rc8.31 (#23525 19): a huge idle_ns, no wrap */
     return 0;
 }
 
@@ -3255,11 +3260,13 @@ niql_remote_send_batch(niql_remote *const *eps,
         }
     }
 #endif
-    /* A poll that found a failed completion fails the endpoint: every send to
-     * it in this call reports that (its post may not be delivered). */
+    /* A poll that found a failed completion fails the endpoint: every VERBS send
+     * to it in this call reports that (its post may not be delivered). A TCP
+     * send's result is final once the kernel holds its frame (rc8.31, #23525
+     * 15), as in the wake group. */
     int32_t failed = 0;
     for (uint32_t i = 0; i < n; ++i) {
-        if (results[i] == 0 && eps[i]->connected < 0) {
+        if (results[i] == 0 && eps[i]->transport == NIQL_REMOTE_VERBS && eps[i]->connected < 0) {
             results[i] = eps[i]->failure;
         }
         failed += results[i] < 0;

@@ -439,8 +439,10 @@ card_vectors(const char *root, const char *dev, uint64_t *bm) {
 
 /* The card's address for a socket, with its netdev and VRF: its GID's IPv4 (RoCE v2), else the
  * IPv4 address of its port's netdev (IPoIB: niqlr_sys_port_netdev's, that port's and no child or
- * representor, or the bond it is in). Two such netdevs holding addresses are ambiguous: none is
- * taken (logged). *err (NULL: not asked): 0, -ENOENT no address, -ENOTUNIQ ambiguous. */
+ * representor, or the bond it is in), from its function's whole netdev list as the rules read it.
+ * Two such netdevs holding addresses are ambiguous: none is taken (logged), and so is a list too
+ * long to hold (more than NIQLR_CARD_NETDEVS). *err (NULL: not asked): 0, -ENOENT no address,
+ * -ENOTUNIQ ambiguous. */
 static void
 card_address(const char *root, const niql_remote_card *c, niql_pair_card *out, int *err) {
     if (err) {
@@ -466,15 +468,24 @@ card_address(const char *root, const niql_remote_card *c, niql_pair_card *out, i
         }
         return;
     }
-    char list[sizeof c->netdevs];
-    copy_str(list, sizeof list, c->netdevs);
-    char *save = NULL;
-    for (char *nd = strtok_r(list, ",", &save); nd; nd = strtok_r(NULL, ",", &save)) {
-        while (*nd == ' ') {
-            ++nd;
+    /* rc8.31 (#23525 16): never c->netdevs, the names that fit its 64 bytes for printing, which can
+     * drop a second addressed netdev or the port's own one. */
+    char names[NIQLR_CARD_NETDEVS][32];
+    const int nn = niqlr_sys_card_netdevs(root, c->device, names, NIQLR_CARD_NETDEVS);
+    if (nn == -ENOSPC) {
+        niql__log(NIQL_LOG_INFO,
+                  "niql_pair: %s: its function has more than %d netdevs: no address taken",
+                  c->device,
+                  NIQLR_CARD_NETDEVS);
+        if (err) {
+            *err = -ENOTUNIQ;
         }
+        return;
+    }
+    for (int k = 0; k < nn; ++k) {
+        const char *nd = names[k];
         char ip[16], vrf[32], up[32];
-        if (!*nd || !niqlr_sys_port_netdev(root, nd, c->port, up, sizeof up)) {
+        if (!niqlr_sys_port_netdev(root, nd, c->port, up, sizeof up)) {
             continue;
         }
         const char *use = nd; /* its own address, else its bond's */

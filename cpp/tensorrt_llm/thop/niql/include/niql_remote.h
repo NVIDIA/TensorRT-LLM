@@ -515,16 +515,17 @@ niql_remote_reason_name(int32_t reason);
  * default route, reaches a mounted network file system's server (the main table's route to each
  * Lustre NID and each NFS or CIFS addr=), or is one LNet's networks name: those are front-end,
  * management and storage paths, whatever any list says. A scan that can't hold every server (more
- * than 256 of them, or a mount table past 8 MiB or unreadable), or that cannot read the whole main
- * route table (past 1 MiB, or unreadable), leaves each card it didn't mark unchecked
- * (NIQL_REMOTE_CF_UNCHECKED, NIQL_REMOTE_X_STORAGE_UNCHECKED), never clean. A card is a fabric card
- * when it also has fabric evidence: InfiniBand; a netdev enslaved to an L3 master (a VRF: a rail's
- * plane); the job's own list names it (NCCL_IB_HCA, NCCL's syntax with ^ and =; else
- * UCX_NET_DEVICES when it names an RDMA device); or it is some GPU's nearest card behind a shared
- * PCIe switch (PIX or PXB). A job list, when set, also narrows: a card it does not name is not
- * chosen. For the caller: tier 1 is its GPU's card behind a shared switch; tier 2 every other
- * fabric card on its NUMA node. The choice is the first of tier 1, else of tier 2, by name and
- * port. Nothing is chosen by host name or by a device or netdev name pattern. opts.devices, an
+ * than 256 of them, or a mount table past 8 MiB or unreadable), that cannot read the whole main
+ * route table (past 1 MiB, or unreadable), or whose list of netdevs dropped a name (more than 64
+ * netdevs reach the servers, carry default routes, or are named by LNet), leaves each card it
+ * didn't mark unchecked (NIQL_REMOTE_CF_UNCHECKED, NIQL_REMOTE_X_STORAGE_UNCHECKED), never clean. A
+ * card is a fabric card when it also has fabric evidence: InfiniBand; a netdev enslaved to an L3
+ * master (a VRF: a rail's plane); the job's own list names it (NCCL_IB_HCA, NCCL's syntax with ^
+ * and =; else UCX_NET_DEVICES when it names an RDMA device); or it is some GPU's nearest card
+ * behind a shared PCIe switch (PIX or PXB). A job list, when set, also narrows: a card it does not
+ * name is not chosen. For the caller: tier 1 is its GPU's card behind a shared switch; tier 2 every
+ * other fabric card on its NUMA node. The choice is the first of tier 1, else of tier 2, by name
+ * and port. Nothing is chosen by host name or by a device or netdev name pattern. opts.devices, an
  * operator's ordered list, replaces the evidence and the tiers, but not the never rules.
  *
  * A second rule, NIQL_REMOTE_RULE_STORAGE, chosen per call (opts.rule), replaces the
@@ -727,7 +728,7 @@ typedef struct niql_remote_topo {
     int32_t unclassified; /* ... cards with an unclassified RDMA owner */
     int32_t reserved;
     /* why every card keeps TCP, "" none: under the storage rule a check that could not run;
-     * under either rule, a storage scan that could not hold every file-system server */
+     * under either rule, a scan of the never rules that could not run whole (see the rule) */
     char inconclusive[160];
     char why_text[192]; /* ... choice -1: the reason in words, "" none */
 } niql_remote_topo;
@@ -763,10 +764,11 @@ niql_remote_why_name(int32_t why);
  * when that file exists, and otherwise from its interfaces. netdev (cap >= 16 bytes) gets the
  * device's name, *flags the rules it meets (0: none; NIQL_REMOTE_CF_UNCHECKED when a scan could
  * not run whole and the path isn't among those it found: the mounts name more file-system servers
- * than the scan holds, the mount table is unreadable or longer than 8 MiB, or the main table is
+ * than the scan holds, the mount table is unreadable or longer than 8 MiB, the main table is
  * unreadable or longer than 1 MiB, so a server's route or a default route may be in the part not
- * read). sys_root as niql_remote_topo_opts (NULL: ""). 0; -ENODEV when no device holds or routes
- * the address; -EAFNOSUPPORT (IPv6); -EINVAL; -ENOSPC when cap is too small; -ENOMEM; the address
+ * read, or more than 64 netdevs reach the servers, carry default routes, or are named by LNet).
+ * sys_root as niql_remote_topo_opts (NULL: ""). 0; -ENODEV when no device holds or routes the
+ * address; -EAFNOSUPPORT (IPv6); -EINVAL; -ENOSPC when cap is too small; -ENOMEM; the address
  * list's -errno (getifaddrs, when no <sys_root>/niql-ifaddrs is read); -ENOTSUP off Linux. It
  * applies the library's default
  * rule (NIQL_REMOTE_RULE_DEFAULT): with the storage rule, *flags also holds the storage checks of

@@ -300,6 +300,15 @@ pick_from(niql_remote_domain *d, struct niqlr_verbs_dom *v, char (*names)[64], i
     return NIQL_REMOTE_R_OK;
 }
 
+/* rc8.31 (#23525 18): a verbs call that returns its error (ibv_modify_qp, ibv_query_port) as
+ * -errno. Its return value is the error; errno need not hold it (a provider's own argument check
+ * returns EINVAL and leaves errno as it was). rdma-core's providers return a positive errno; one
+ * that returns it negated is taken as it is; errno is read only for an old provider's -1. */
+static int
+verbs_rc(int rc) {
+    return rc > 0 ? -rc : rc < -1 ? rc : errno > 0 ? -errno : -EIO;
+}
+
 void
 niqlr_verbs_domain_open(niql_remote_domain *d) {
     niql_remote_info *in = &d->info;
@@ -340,8 +349,9 @@ niqlr_verbs_domain_open(niql_remote_domain *d) {
     }
     struct ibv_port_attr pa;
     memset(&pa, 0, sizeof pa);
-    if (v->I.query_port(v->ctx, (uint8_t)v->port, &pa) != 0 || pa.state != IBV_PORT_ACTIVE) {
-        reason(d, NIQL_REMOTE_R_NO_PORT, errno);
+    const int qr = v->I.query_port(v->ctx, (uint8_t)v->port, &pa);
+    if (qr != 0 || pa.state != IBV_PORT_ACTIVE) { /* a port that is not ACTIVE has no error */
+        reason(d, NIQL_REMOTE_R_NO_PORT, qr ? -verbs_rc(qr) : 0);
         free_dom(v);
         return;
     }
@@ -486,6 +496,9 @@ post_recv(niql_remote *ep, uint32_t i) {
     return rc ? -rc : 0;
 }
 
+static int
+qp_init(niql_remote_domain *d, struct ibv_qp *qp);
+
 int
 niqlr_verbs_ep_open(niql_remote *ep) {
     niql_remote_domain *d = ep->d;
@@ -542,13 +555,8 @@ niqlr_verbs_ep_open(niql_remote *ep) {
         r = -EMSGSIZE;
         goto fail;
     }
-    struct ibv_qp_attr a = {.qp_state = IBV_QPS_INIT,
-                            .qp_access_flags = 0, /* SEND/RECV only: no remote memory access */
-                            .pkey_index = 0,
-                            .port_num = (uint8_t)v->port};
-    if (I->modify_qp(
-            e->qp, &a, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS)) {
-        goto sys_fail;
+    if ((r = qp_init(d, e->qp)) < 0) { /* rc8.31: modify_qp's own error, not errno's */
+        goto fail;
     }
     if (recv) {
         e->slot = (ep->max_msg + 63u) & ~63u;
@@ -596,11 +604,9 @@ qp_init(niql_remote_domain *d, struct ibv_qp *qp) {
                             .qp_access_flags = 0, /* SEND/RECV only: no remote memory access */
                             .pkey_index = 0,
                             .port_num = (uint8_t)v->port};
-    if (v->I.modify_qp(
-            qp, &a, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS)) {
-        return errno ? -errno : -EIO;
-    }
-    return 0;
+    const int rc = v->I.modify_qp(
+        qp, &a, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+    return rc ? verbs_rc(rc) : 0;
 }
 
 /* An RC queue pair from INIT to RTS toward peer: RTR, then RTS. The path MTU is the smaller of
@@ -632,11 +638,12 @@ qp_rts(niql_remote_domain *d, struct ibv_qp *qp, uint32_t my_psn, const niqlr_rl
         }
     }
     niqlr_ibv *I = &v->I;
-    if (I->modify_qp(qp,
-                     &a,
-                     IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
-                         IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER)) {
-        return errno ? -errno : -EIO;
+    int rc = I->modify_qp(qp,
+                          &a,
+                          IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
+                              IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER);
+    if (rc) {
+        return verbs_rc(rc);
     }
     a = (struct ibv_qp_attr){.qp_state = IBV_QPS_RTS,
                              .sq_psn = my_psn,
@@ -644,13 +651,11 @@ qp_rts(niql_remote_domain *d, struct ibv_qp *qp, uint32_t my_psn, const niqlr_rl
                              .timeout = (uint8_t)(d->o.ack_timeout < 0 ? 14 : d->o.ack_timeout),
                              .retry_cnt = (uint8_t)(d->o.retry_cnt < 0 ? 7 : d->o.retry_cnt),
                              .rnr_retry = (uint8_t)(d->o.rnr_retry < 0 ? 7 : d->o.rnr_retry)};
-    if (I->modify_qp(qp,
-                     &a,
-                     IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY |
-                         IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC)) {
-        return errno ? -errno : -EIO;
-    }
-    return 0;
+    rc = I->modify_qp(qp,
+                      &a,
+                      IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY |
+                          IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC);
+    return rc ? verbs_rc(rc) : 0;
 }
 
 /* This domain's port as a peer addresses queue pair qpn, which starts at psn. */
@@ -876,7 +881,7 @@ niqlr_verbs_live(niql_remote *ep, uint64_t now, uint64_t *wake) {
             if (ep->live_gap < ep->live_idle) {
                 ep->live_gap = ep->live_idle;
             }
-            ep->live_next = e->live_posted + gap;
+            ep->live_next = niql__add_sat(e->live_posted, gap); /* rc8.31: saturating */
         }
     }
     if (!e->live_marker && now >= ep->live_next) {
@@ -917,8 +922,8 @@ niqlr_verbs_live(niql_remote *ep, uint64_t now, uint64_t *wake) {
         }
     }
     if (e->live_marker) { /* a failure wakes the receive; otherwise check at the next due */
-        uint64_t due = e->live_posted + ep->live_gap;
-        *wake = due > now ? due : now + ep->live_gap;
+        uint64_t due = niql__add_sat(e->live_posted, ep->live_gap);
+        *wake = due > now ? due : niql__add_sat(now, ep->live_gap);
     } else {
         *wake = ep->live_next;
     }

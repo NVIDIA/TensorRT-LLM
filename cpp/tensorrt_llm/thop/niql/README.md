@@ -57,9 +57,15 @@ cc -O2 -std=c11 -fPIC -fvisibility=hidden -pthread -I include -c src/*.c
 ## ABI
 
 - Major version 2. `niql_abi()` returns `(major << 16) | minor`. Within a major the header is
-  append-only. Every option and result struct starts with `size` and only grows at its end; an input shorter than
-  its struct is `-EINVAL`.
-- Status codes are `int32_t`: `NIQL_WOKEN` (0) or `NIQL_CHANGED` (1) on success, a negative errno on failure.
+  append-only. Every option and result struct starts with `size` and only grows at its end. An option struct shorter
+  than its type is `-EINVAL`. A result struct's `size` says how much room the caller has: the getters (`*_info_get`,
+  `*_stats_get`, `niql_remote_domain_info`, `niql_timer_stats_get`) fill up to it and set it to the bytes filled;
+  the calls that describe or decide need the whole struct (`niql_endpoint_describe`, `niql_pair_select`,
+  `niql_slice_policy_from`, `niql_remote_egress_route`; `niql_remote_topology` and `niql_remote_path_check` exactly
+  their size), else `-EINVAL`. Each call's header comment says which.
+- Results are `int32_t` unless the header says `int64_t`. A wait returns `NIQL_WOKEN` (0) or `NIQL_CHANGED` (1);
+  other calls return 0 or the count their header names (a timer arm: the timers armed; a batch: the sends that
+  failed). A negative errno is a failure.
 - Deadlines are absolute `CLOCK_MONOTONIC` nanoseconds. `NIQL_NO_WAIT` checks once and never sleeps; `NIQL_FOREVER`
   has no deadline.
 - Nothing on a hot path allocates. Setup calls may allocate and make syscalls.
@@ -121,7 +127,8 @@ kernel on TCP), `niql_remote_arm` with `niql_remote_wait_fd` (for the caller's o
 
 `niql_remote_send_batch` sends one message to each of N endpoints in one call, for a leader that
 wakes many followers at once. It tries every endpoint and gives each its own result. On VERBS, the send-CQ poll of a
-signaled post moves after the last post, so the span from the first post to the last holds no completion polling.
+signaled post moves after the last post, so the span from the first post to the last holds no routine completion
+polling; a send queue at its posting limit still polls before its post, as `niql_remote_send` does.
 
 `niql_remote_topology` reads every GPU and RDMA port from sysfs and procfs, without root, and
 ranks the ports for a caller (a GPU and a NUMA node). A port is a fabric card on positive evidence: InfiniBand, a RoCE
@@ -301,7 +308,9 @@ That bind filters what the socket receives too, so both ends of a pair pin or ne
   listener in the VRF is its pinned one; as dialer, it tries the peer's pinned listener first.
 - **The safety net:** a receiving end keeps its plain listener beside the pinned one, and a dialer tries the pinned
   one first. A pin that fails at setup leaves the pair connected unpinned, with the reason in
-  `niql_remote_info.tcp_pin_why`.
+  `niql_remote_info.tcp_pin_why`. Where a screen refused the plain route, open the dialing end with
+  `NIQL_REMOTE_EP_PIN_STRICT` as well: its connect then fails instead (the pinned dial's error, or `-ECONNREFUSED`
+  when the peer offers no pinned listener), so nothing goes out by the refused route.
 - **Engines' own sockets:** they pin through `niql_remote_pin_socket`, before the socket binds, connects or listens.
   A pinned pair pins the stream socket of its measure too (`src_bind`, `dst_bind`), so the measure times the
   pinned path. A VRF card's bind is `""`: its VRF pins it, but only if the socket really bound in that VRF. An

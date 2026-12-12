@@ -68,7 +68,7 @@ extern "C" {
  * (niql_remote_netdev_rules) and the #21362 review's fixes; rc8.29: niql_load; rc8.28: the team's
  * TCP links; rc8.27: niql_remote_team */
 #define NIQL_ABI_MINOR 6
-#define NIQL_VERSION "1.0.0-rc8.30"
+#define NIQL_VERSION "1.0.0-rc8.31"
 
 #define NIQL_NO_WAIT ((uint64_t)0)
 #define NIQL_FOREVER UINT64_MAX
@@ -509,12 +509,18 @@ niql_waitset_stats(const niql_waitset *ws, niql_stats *out);
  * deadline is the caller's, with no clock read. slice_for_ns NIQL_FOREVER
  * slices the whole wait; slice_for_ns == slice_ns gives one slice.
  *   niql_slice s = {.size = sizeof s};
+ *   uint64_t until;
  *   niql_slice_begin(&s, deadline_ns, slice_ns, slice_for_ns);
- *   do rc = niql_doorbell_wait(d, seen, niql_slice_next(&s));
+ *   do rc = niql_doorbell_wait(d, seen, until = niql_slice_next(&s));
  *   while (rc == -ETIMEDOUT && niql_slice_repark(&s));
+ *   if (rc == -ETIMEDOUT && until != deadline_ns)
+ *       rc = niql_doorbell_wait(d, seen, NIQL_NO_WAIT);
  * (Re-arm before each park where the construct needs it, as the doorbell's
- * wait does itself.) The doorbell is the full library's: a vendored profile
- * without it slices its own wait the same way.
+ * wait does itself.) The last line looks once more after a slice's timeout:
+ * an event that came while the waiter was away past the caller's deadline is
+ * readiness, not a timeout. A park to the caller's own deadline needs no
+ * second look. The doorbell is the full library's: a vendored profile without
+ * it slices its own wait the same way.
  */
 typedef struct niql_slice {
     uint32_t size; /* in: sizeof(niql_slice) */
@@ -610,7 +616,10 @@ niql_timer_arm_every(uint64_t slice_ns, uint64_t slice_for_ns);
 NIQL_API int32_t
 niql_timer_arm_at(const uint64_t *expiry_ns, uint32_t n);
 /* Disarm this thread's timers: the number that had fired, 0 when none was
- * armed (no syscall), or -errno (every timer is disarmed even then). */
+ * armed (no syscall), or -errno: a timer whose disarm failed is dropped, not
+ * closed (its descriptor was no longer the timer NIQL opened: the process
+ * closed it, or the number names another file, and the timer went with its
+ * last descriptor); the others are disarmed. The next arm opens a new one. */
 NIQL_API int32_t
 niql_timer_disarm(void);
 /* Timers this thread has armed now. */
