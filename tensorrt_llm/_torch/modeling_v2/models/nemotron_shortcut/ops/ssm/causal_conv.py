@@ -13,7 +13,7 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 class CausalConvPrefill(OpWrapper):
     """Convolve packed BF16 ``[channels, tokens]`` into ``out`` and update history."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="fresh and resumed sequences share a strided state pool",
@@ -91,7 +91,7 @@ class CausalConvPrefill(OpWrapper):
 class CausalConvUpdate(OpWrapper):
     """Update one BF16 token per request, overwriting ``x`` and the indexed histories."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="noncontiguous GDP projection and coalesced history slots",

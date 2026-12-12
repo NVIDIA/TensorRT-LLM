@@ -23,8 +23,8 @@ LABEL_PROMPT = 'Return the label "violet" as a compact JSON object with the key 
 @pytest.fixture(scope="class")
 def server(request):
     precision, _, mode = request.param.partition("-")
-    # Only the quantized Super checkpoints fit on four GB200 GPUs.
-    supported_sms = (103,) if precision == "bf16" else (100, 103)
+    # Only the quantized checkpoints fit on four GB200 GPUs.
+    supported_sms = (103, 107) if precision == "bf16" else (100, 103, 107)
     if get_sm_version() not in supported_sms:
         pytest.skip(f"{precision} serving requires SM {supported_sms}")
     root = llm_models_root()

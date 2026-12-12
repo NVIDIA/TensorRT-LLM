@@ -51,7 +51,7 @@ class IndexKeyStore(OpWrapper):
     the page holding the position must be allocated.
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(

@@ -364,8 +364,8 @@ ModelingV2Glm53FlashNvfp4Sm10xTp4::mtp3:
 # Nemotron Shortcut NVFP4, four ranks, dense TP4 / MoE TP2 x EP2, MTP2 greedy smoke.
 # Minimum is 95% of the measured reference.
 ModelingV2NemotronShortcutNvfp4::mtp2_greedy:
-  ref_al: 2.75
-  min_al: 2.6125
+  ref_al: 3.0
+  min_al: 2.85
 
 # Read by the DSpark rows of the deepseek_v41 modeling_v2 gates (TestModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2
 # and TestModelingV2DeepseekV41FlashNvfp4Sm103Dep::test_gsm8k), in the same run as their GSM8K. Keyed by target and

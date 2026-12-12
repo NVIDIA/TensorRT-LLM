@@ -26,7 +26,7 @@ def test_mtp_greedy_matches_ordinary_decode(
     model_root: Path, record_property: Callable[[str, object], None]
 ) -> None:
     # With two draft tokens, each step verifies three rows.
-    prompt = "Answer with the name of the city. The capital of France is"
+    prompt = "Continue this sequence: one, two, three,"
     window = 2176
 
     def generate(speculative_config: MTPDecodingConfig | None = None) -> CompletionOutput:
@@ -42,7 +42,7 @@ def test_mtp_greedy_matches_ordinary_decode(
             ),
         ) as llm:
             tokens = llm.tokenizer.encode(prompt, add_special_tokens=False)
-            assert len(tokens) == 13
+            assert len(tokens) == 10
             sampling = SamplingParams(
                 temperature=0,
                 top_k=1,

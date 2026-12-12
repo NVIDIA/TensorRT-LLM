@@ -21,7 +21,7 @@ def _normalize(x: torch.Tensor) -> torch.Tensor:
 class GdpRecurrent(OpWrapper):
     """Packed ``[1, tokens, heads, width]`` recurrence with log gates and indexed state."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="variable sequence lengths and permuted resumed slots",
@@ -110,7 +110,7 @@ class GdpRecurrent(OpWrapper):
 class GdpDecode(OpWrapper):
     """Decode recurrence, committing one token or recording an uncommitted MTP prefix."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="ordinary decode updates a strided pool and skips an inactive slot",

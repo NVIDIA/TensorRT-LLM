@@ -10,7 +10,7 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 class Fp8Projection(OpWrapper):
     """Project BF16 rows using E4M3 weights and explicit scalar calibration."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(why="single-token calibrated output projection", spec=dict(rows=1)),
         Cell(why="non-tile-aligned prefill rows use the same calibration", spec=dict(rows=129)),
