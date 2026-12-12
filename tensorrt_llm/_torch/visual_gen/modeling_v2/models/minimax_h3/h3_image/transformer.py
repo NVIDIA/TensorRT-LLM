@@ -96,10 +96,6 @@ class MiniMaxH3ImageTransformer2DModel(MiniMaxH3Transformer3DModel):
         for module in self.modules():
             if isinstance(module, Linear):
                 module.post_load_weights()
-        # Meta-init may not preserve non-persistent buffers during materialization.
-        self.rope = MiniMaxH3RotaryPosEmbed(self.config.rope_freq_dim, self.config.rope_theta).to(
-            self.device
-        )
 
     def prepare_static_context(
         self, encoder_hidden_states: torch.Tensor, position_ids: torch.Tensor
