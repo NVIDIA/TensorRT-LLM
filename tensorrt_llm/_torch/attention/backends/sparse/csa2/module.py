@@ -1544,6 +1544,17 @@ class DeepseekV41Attention(nn.Module):
         )
         return self._reduce_o_b(projected)
 
+    def _o_b_quantizes_mxfp8(self) -> bool:
+        linear = self.o_b_proj
+        return (
+            isinstance(linear.quant_method, MXFP8LinearMethod)
+            and linear.quant_method.use_cutlass
+            and not linear.reduce_output
+            and linear.bias is None
+            and getattr(linear, "lora", None) is None
+            and not is_torch_compiling()
+        )
+
     def _project_output_mxfp8(self, output, positions, prequantized=None):
         """O-A as MXFP8 GEMMs with inverse RoPE fused into quantization, then O-B; else None.
 
@@ -1566,14 +1577,7 @@ class DeepseekV41Attention(nn.Module):
 
         # Without a TP reduction, O-B consumes the latent quantized in the O-A epilogue.
         linear = self.o_b_proj
-        quantize = (
-            isinstance(linear.quant_method, MXFP8LinearMethod)
-            and linear.quant_method.use_cutlass
-            and not linear.reduce_output
-            and linear.bias is None
-            and getattr(linear, "lora", None) is None
-            and not is_torch_compiling()
-        )
+        quantize = self._o_b_quantizes_mxfp8()
         o_lora = grouped_output_mxfp8(
             output.reshape(rows, -1),
             positions.contiguous(),
@@ -2189,6 +2193,40 @@ class DeepseekV41Attention(nn.Module):
         if prefetch_ctas and self._prefetch_events is None:
             self._prefetch_events = (torch.cuda.Event(), torch.cuda.Event())
         rotated_back = direct and self._o_a_takes_rotated_back(q, positions)
+        direct_h8_mxfp8 = None
+        if (
+            direct
+            and not rotated_back
+            and attn_metadata.num_ctx_tokens == 0
+            and q.dtype == torch.bfloat16
+            and extra_width in (0, 512)
+            and getattr(self, "_o_a_mxfp8_scale", None) is not None
+            and (
+                self.num_heads_tp,
+                self.n_local_groups,
+                self.qk_head_dim,
+                self.qk_nope_head_dim,
+                self.qk_rope_head_dim,
+                *self.o_a_proj.shape[::2],
+                self.layout.window_size,
+            )
+            == (8, 1, 512, 448, 64, 1, 4096, 128)
+            and not self.inverse_rotary_emb.is_neox
+            and self._rope_tables_match()
+            and positions.dtype == torch.int32
+            and positions.reshape(-1).is_contiguous()
+            and not self._small_m_o_a_fits(q, positions)
+        ):
+            from .direct_decode import h8_sm103_enabled
+            from .projection import grouped_output_mxfp8_ready
+
+            if h8_sm103_enabled(q.get_device()) and grouped_output_mxfp8_ready(
+                q.device, q.shape[0], self.o_a_proj, self._o_b_quantizes_mxfp8()
+            ):
+                direct_h8_mxfp8 = (
+                    q.new_empty((1, q.shape[0], 4096), dtype=torch.float8_e4m3fn),
+                    q.new_empty(pad_up(q.shape[0], 128) * 128, dtype=torch.uint8),
+                )
         state = CSA2ForwardState(
             metadata=attn_metadata,
             swa_kv=swa,
@@ -2207,13 +2245,14 @@ class DeepseekV41Attention(nn.Module):
             else None,
             output_fp8=output_fp8,
             output_mxfp8=output_mxfp8,
+            direct_h8_mxfp8=direct_h8_mxfp8,
             query_rope=(positions.reshape(-1), self.rotary_emb.rotary_cos_sin) if direct else None,
             output_rope=rotated_back,
             decode_start=self._prefetch_events[0] if prefetch_ctas else None,
             rows_published=publish_rows or swa_fused_done,
         )
-        if unit_q and output_fp8 is not None:
-            # The fused context kernel writes the O-A input instead of the BF16 output.
+        if (unit_q and output_fp8 is not None) or direct_h8_mxfp8 is not None:
+            # The fused context or H8 MXFP8 kernel writes the O-A input instead of the BF16 output.
             output = _unwritten_rows(q.device, q.shape[0], q[0].numel()).view(q.shape)
         else:
             output = torch.empty_like(q, memory_format=torch.contiguous_format)
@@ -2252,7 +2291,7 @@ class DeepseekV41Attention(nn.Module):
                     else AttentionInputType.generation_only
                 ),
                 attention_sinks=self.attn_sink,
-                output=output[start:end].flatten(1),
+                output=None if direct_h8_mxfp8 is not None else output[start:end].flatten(1),
                 sparse_backend_args=CSA2BackendForwardArgs(
                     state=state,
                     query_start=start,
@@ -2290,8 +2329,9 @@ class DeepseekV41Attention(nn.Module):
             projected = self._project_output(
                 output, positions, prequantized=output_fp8[:2], out=out
             )
-        elif output_mxfp8 is not None:
-            projected = self._project_output_mxfp8(output, positions, prequantized=output_mxfp8[:2])
+        elif output_mxfp8 is not None or direct_h8_mxfp8 is not None:
+            preq = direct_h8_mxfp8 if direct_h8_mxfp8 is not None else output_mxfp8[:2]
+            projected = self._project_output_mxfp8(output, positions, prequantized=preq)
             if projected is None:
                 raise RuntimeError(
                     "Warm up the CSA2 grouped o_a projection before CUDA Graph capture"

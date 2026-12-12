@@ -18,6 +18,7 @@ helper on other hardware; there is no CSA2 FMHA registration or controller.
 | Architecture | Module compute path | Computation |
 | --- | --- | --- |
 | SM100 family | `CSA2TrtllmAttention.forward` | Native trtllm-gen dynamic sparse MLA |
+| SM103, generation tiles with 8 query heads (128 SWA, 0 or 512 main, up to 64 rows) | `CSA2TrtllmAttention._forward_direct` | CuTe DSL (`<= 12` Full / `<= 16` SWA BF16) or SM103 CUDA H8 (`csa2Sm103Kernels`, optional MXFP8 O-A input epilogue) |
 | SM100 family, generation tiles with 64 query heads | `CSA2TrtllmAttention.forward_fused_decode` | Fused sparse decode kernel |
 | SM103, E4M3-staged generation tiles of ratio-2 layers with 64 query heads and at least 1024 rows per rank | `CSA2TrtllmAttention._forward_gen_fmha` | `gen_fmha` sparse MLA core |
 | SM120/121, checkpoints without candidate consumers | `CSA2FlashInfer` | FlashInfer BF16 FA2 |
@@ -52,7 +53,14 @@ resolved to, which its Reuse layers attend unmapped; on SM100/SM103 a keys-as-M
 source also exports its decoded main rows, which those Reuse layers copy in
 instead of decoding them again. On SM100/SM103, when the small-M O-A follows,
 the launch writes its output rotated back by the query's RoPE angle, so the O-A
-runs without inverse RoPE.
+runs without inverse RoPE. On SM103, TP8 8-head `(128, 0|512)` tiles extend
+direct decode up to 64 rows via `csa2Sm103Kernels`: BF16 calls stay on CuTe DSL
+for `<= 12` rows (Full) / `<= 16` rows (SWA) and use `csa2_h8_sparse_decode`
+above that crossover; when O-A takes grouped MXFP8 input (`groups == 1`), its
+epilogue writes the O-A projection's inverse-RoPE MXFP8 input directly for
+`1..64` rows. Low-M (`<= 64` rows) `rms_norm_mxfp8` (`N=1280`) and
+`inverse_rope_mxfp8` (`N=4096`) also dispatch to SM103 PDL CUDA kernels in
+`csa2Sm103Kernels`.
 
 Other generation tiles with 64 query heads per rank, except the `gen_fmha` tiles
 below, do not stage either: `forward_fused_decode` runs
@@ -248,9 +256,14 @@ stay on the CuTe DSL cluster kernel), fused Pre-MQA metadata + DeepGEMM schedule
 (`csa2_pre_mqa_metadata_sm103`), fused FP8 staging compaction/dedup and
 dynamic-scale dequantization (`csa2_stage_compact_dedup_sm103`,
 `csa2_stage_dequant_sm103`), and work-balanced multi-request paged MQA full
-logits (`full_logits.py`, up to 4 requests x 8 rows, width >= 512). Setting
-`TRTLLM_CSA2_DISABLE_SM103_INDEXER=1` disables all six SM103 fast paths at
-runtime and restores the upstream CuTe DSL / DeepGEMM implementations.
+logits (`full_logits.py`, up to 4 requests x 8 rows, width >= 512), as well as
+the SM103 TP8 8-head direct decode (`csa2_h8_sparse_decode`) and low-M MXFP8
+projection kernels (`csa2_rms_norm_mxfp8_1280`, `csa2_invrope_mxfp8_4096`).
+Setting `TRTLLM_CSA2_DISABLE_SM103_INDEXER=1` disables these SM103 CSA2 fast
+paths at runtime and restores the upstream fallbacks (CuTe DSL / DeepGEMM
+indexer, CuTe DSL direct decode `<= 16` rows and FP8 staging + native FMHA for
+`17..64` rows, and Triton RMSNorm/InvRoPE MXFP8; note that switching kernels
+changes summation order / up to 1 BF16 ULP).
 
 ## Cache lifecycle and speculation
 

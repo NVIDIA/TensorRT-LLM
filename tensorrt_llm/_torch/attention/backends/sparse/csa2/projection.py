@@ -370,6 +370,37 @@ def fused_qnorm_mxfp8_swa_scatter(
     return quantized, scales
 
 
+def _sm103_lowm_mxfp8_applies(
+    x: torch.Tensor,
+    width: int,
+    weight: torch.Tensor | None = None,
+    pos: torch.Tensor | None = None,
+    cs: torch.Tensor | None = None,
+) -> bool:
+    if x.ndim != 2 or not (0 < x.shape[0] <= 64 and x.is_cuda and x.dtype == torch.bfloat16):
+        return False
+    rows, dev = x.shape[0], x.device
+    if (
+        x.shape[1] != width
+        or x.stride(1) != 1
+        or x.data_ptr() % 16
+        or (rows > 1 and x.stride(0) % 8)
+    ):
+        return False
+    for t, dt, al, ok in (
+        (weight, torch.bfloat16, 16, weight is None or weight.numel() == width),
+        (pos, torch.int32, 1, pos is None or pos.numel() == rows),
+        (cs, torch.float32, 1, cs is None or (cs.numel() > 0 and cs.numel() % 64 == 0)),
+    ):
+        if t is not None and not (ok and t.device == dev and t.dtype == dt):
+            return False
+        if t is not None and (not t.is_contiguous() or t.data_ptr() % al):
+            return False
+    from .direct_decode import h8_sm103_enabled
+
+    return h8_sm103_enabled(x.get_device())
+
+
 def rms_norm_mxfp8(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -431,6 +462,11 @@ def rms_norm_mxfp8(
                 scales,
                 float(eps),
                 bool(pdl),
+            )
+            return output, quantized, scales
+        if quantize and not prefetch and _sm103_lowm_mxfp8_applies(x, 1280, weight=weight):
+            torch.ops.trtllm.csa2_rms_norm_mxfp8_1280(
+                x, weight, output, quantized, scales, float(eps), bool(pdl)
             )
             return output, quantized, scales
         _rms_norm_mxfp8_kernel[(programs,)](
@@ -1165,6 +1201,11 @@ def inverse_rope_mxfp8(
     sf_rows = triton.cdiv(rows, 128) * 128
     quantized = torch.empty((groups, rows, depth), device=output.device, dtype=torch.float8_e4m3fn)
     scales = torch.empty(groups * sf_rows * (depth // 32), device=output.device, dtype=torch.uint8)
+    if groups == 1 and _sm103_lowm_mxfp8_applies(output, 4096, pos=positions, cs=cos_sin):
+        torch.ops.trtllm.csa2_invrope_mxfp8_4096(
+            output, positions, cos_sin, quantized, scales, bool(_pdl())
+        )
+        return quantized, scales
     heads = next(count for count in (8, 4, 2, 1) if (depth // 512) % count == 0)
     _inverse_rope_mxfp8_kernel[(sf_rows, groups, depth // 512 // heads)](
         output,
@@ -1524,6 +1565,32 @@ class GroupedOutputMXFP8Runner(TunableRunner):
             tactic=cfg,
             cache=self.kernel_cache,
         )
+
+
+def grouped_output_mxfp8_ready(
+    device: torch.device, rows: int, weight: torch.Tensor, quantize_output: bool
+) -> bool:
+    """Whether ``grouped_output_mxfp8`` can run without compiling during CUDA graph capture."""
+    if not torch.cuda.is_current_stream_capturing():
+        return True
+    groups, rank, depth = weight.shape
+    runner = GroupedOutputMXFP8Runner(quantize_output)
+    store = (
+        runner.kernel_cache
+        if isinstance(runner.kernel_cache, jit_share.SharedKernelCache)
+        else _COMPILED
+    )
+    for cfg in (
+        _default_grouped_output_tactic(rows),
+        *(
+            _GROUPED_OUTPUT_TACTICS[i]
+            for i in _valid_grouped_output_tactics(rows, rank, quantize_output)
+        ),
+    ):
+        _, key = _grouped_output_lookup(device.index, cfg, rank, depth, groups, quantize_output)
+        if key is not None and key in store:
+            return True
+    return False
 
 
 def grouped_output_mxfp8(
