@@ -385,3 +385,14 @@ ModelingV2DeepseekV41FlashNvfp4Sm103Dep::dep8-dspark3:
 TestQwen4_35B_A3B::test_fp8_mtp3:
   ref_al: 2.711
   min_al: 2.575
+# Read by TestModelingV2Qwen3527BFp8Sm120Tp4::test_mtp3_gsm8k_and_acceptance: three drafts of the
+# checkpoint's single MTP module, so acceptance length lives in [1.0, 4.0]. Measured on this target
+# on 4x RTX PRO 4500 (TP4), full 1319-sample GSM8K under the harness protocol. min_al is 95% of ref_al.
+ModelingV2Qwen3527BFp8Sm120Tp4::mtp3:
+  ref_al: 3.633
+  min_al: 3.452
+# Read by the DFlash test of the same class (seven drafts), enabled with the drafter; populate with
+# TRTLLM_POPULATE_ACCEPTANCE_LENGTH=1 then.
+ModelingV2Qwen3527BFp8Sm120Tp4::dflash7:
+  ref_al: null
+  min_al: null
