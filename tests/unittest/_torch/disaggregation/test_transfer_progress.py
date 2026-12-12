@@ -312,19 +312,22 @@ def test_each_executors_waits_see_only_its_own_deadlines(doorbell):
 
 
 @pytest.mark.parametrize(
-    "deadline, polled_ms",
-    [(100.05, 0.0), (101.0, 900.0)],
-    ids=["passed_while_waiting_for_the_lock", "future"],
+    "deadline, timeout, polled_ms",
+    [(100.05, None, 0.0), (101.0, None, 900.0), (101.0, 0.12, 20.0)],
+    ids=["passed_while_waiting_for_the_lock", "future", "the_callers_timeout"],
 )
 def test_the_wait_reads_the_clock_once_it_holds_the_deadline_lock(
-    doorbell, monkeypatch, deadline, polled_ms
+    doorbell, monkeypatch, deadline, timeout, polled_ms
 ):
     """The wait bounds its poll by the executor's deadlines from a clock read once it holds the
     lock that guards them: time spent waiting for that lock (here 0.1 s, as while another
     executor's thread starts its fence helper under it) is not waited again. A deadline 50 ms out
     has passed once the lock is held, so the poll is 0 ms and the deadline is taken; one 1 s out
-    bounds the poll by the 0.9 s left. Fail-before: the clock was read before the lock, so the
-    passed deadline bounded the poll by 50 ms, and the later one by the whole second."""
+    bounds the poll by the 0.9 s left. Nor is it waited again under the caller's own timeout: one
+    of 0.12 s, under that 1 s deadline, bounds the poll by the 0.02 s left of it. Fail-before:
+    with the clock read before the lock, the passed deadline bounded the poll by 50 ms and the
+    later one by the whole second; with the lock wait not taken out of the caller's timeout, that
+    timeout bounded it by its whole 0.12 s."""
     clock = {"now": 100.0}
     monkeypatch.setattr(
         progress_module, "time", SimpleNamespace(monotonic=lambda: clock["now"], sleep=time.sleep)
@@ -354,7 +357,7 @@ def test_the_wait_reads_the_clock_once_it_holds_the_deadline_lock(
 
     monkeypatch.setattr(doorbell, "_poller", Recorded())
     monkeypatch.setattr(doorbell, "_lock", TakenLate(doorbell._lock))
-    assert doorbell.wait(doorbell.rings(), None, owner=owner) is False
+    assert doorbell.wait(doorbell.rings(), timeout, owner=owner) is False
     assert asked == [pytest.approx(polled_ms)], f"polled for {asked} ms"
     assert doorbell.next_deadline(owner) == (None if polled_ms == 0.0 else deadline)
 
