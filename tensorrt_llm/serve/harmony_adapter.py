@@ -125,14 +125,7 @@ class HarmonyStreamState:
             recipient_changed = prev_recipient != self.parser.current_recipient
 
             if channel_changed or recipient_changed:
-                # Mark any active tool calls as completed if we're leaving a tool call
-                if prev_channel == "commentary" and prev_recipient and "functions." in str(
-                        prev_recipient):
-                    func_name = str(prev_recipient).split("functions.")[-1]
-                    for tool_id, tool_info in self.tool_calls.items():
-                        if tool_info["name"] == func_name and tool_info.get(
-                                "active", True):
-                            tool_info["active"] = False
+                self._mark_tool_call_inactive(prev_channel, prev_recipient)
 
                 # Send closing token for previous channel
                 closing_delta = self._create_closing_token_delta()
@@ -225,20 +218,28 @@ class HarmonyStreamState:
             recipient_changed = prev_recipient != self.parser.current_recipient
 
             if channel_changed or recipient_changed:
-                # Mark any active tool calls as completed if we're leaving a tool call
-                if prev_channel == "commentary" and prev_recipient and "functions." in str(
-                        prev_recipient):
-                    func_name = str(prev_recipient).split("functions.")[-1]
-                    for tool_id, tool_info in self.tool_calls.items():
-                        if tool_info["name"] == func_name and tool_info.get(
-                                "active", True):
-                            tool_info["active"] = False
+                self._mark_tool_call_inactive(prev_channel, prev_recipient)
 
                 # Reset channel state for new channel
                 self.channel_started = False
                 self.current_channel_state = None
 
         return self.parser.messages
+
+    def _mark_tool_call_inactive(self, channel, recipient) -> None:
+        """Mark a tool call complete when the parser leaves its message."""
+        if not recipient or recipient == "assistant":
+            return
+        recipient = str(recipient)
+        if "functions." in recipient and channel in ("analysis", "commentary"):
+            name = recipient.split("functions.")[-1]
+        elif channel == "commentary":
+            name = recipient
+        else:
+            return
+        for tool_info in self.tool_calls.values():
+            if tool_info["name"] == name and tool_info.get("active", True):
+                tool_info["active"] = False
 
     def _create_closing_token_delta(self) -> dict[str, Any] | None:
         """Create closing token delta for channel transition."""
@@ -416,6 +417,16 @@ class HarmonyStreamState:
             "should_filter_tools":
             self.should_filter_tools
         }
+
+    def active_tool_call_names(self) -> list[str]:
+        """Names of tool calls still 'active' at end-of-request.
+
+        A call remains active if the parser has not left its tool message.
+        """
+        return [
+            info["name"] for info in self.tool_calls.values()
+            if info.get("active", True)
+        ]
 
     def finalize_request(self) -> dict[str, Any] | None:
         """
@@ -1634,12 +1645,26 @@ class HarmonyAdapter:
         self._stream_states[request_id] = stream_state
         return stream_state
 
-    def cleanup_stream_state(self, request_id: str) -> None:
+    def cleanup_stream_state(self,
+                             request_id: str,
+                             stop_reason: int | str | None = None) -> None:
         """
         Clean up stream state for a completed/aborted request.
         Call this when a request finishes to free memory.
+        Pass stop_reason only for a terminal stop reported by the executor.
         """
         if request_id in self._stream_states:
+            state = self._stream_states[request_id]
+            if stop_reason in (self._harmony_special_tokens["<|call|>"],
+                               "<|call|>"):
+                # The executor may omit the matched stop token from the output.
+                state._mark_tool_call_inactive(state.parser.current_channel,
+                                               state.parser.current_recipient)
+            incomplete = state.active_tool_call_names()
+            if incomplete:
+                logger.warning(
+                    f"Request {request_id} ended or was aborted with active "
+                    f"tool call(s): {incomplete}. The calls may be incomplete.")
             del self._stream_states[request_id]
             logger.debug(f"Cleaned up stream state for request {request_id}")
 
@@ -1741,9 +1766,10 @@ def handle_streaming_response(tools: List[ChatCompletionToolsParam],
     if stream_options is not None:
         include_usage = stream_options.include_usage
 
-    def end_streaming(res):
+    def end_streaming(res, stop_reason=None):
         # Clean up state
-        harmony_adapter.cleanup_stream_state(request_id)
+        harmony_adapter.cleanup_stream_state(request_id,
+                                             stop_reason=stop_reason)
 
         if not include_usage:
             return
@@ -1809,7 +1835,9 @@ def handle_streaming_response(tools: List[ChatCompletionToolsParam],
             final_response_json = final_response.model_dump_json(
                 exclude_none=True)
             res.append(f"data: {final_response_json}\n\n")
-            end_streaming(res)
+            end_streaming(
+                res,
+                output.stop_reason if output.finish_reason == "stop" else None)
         else:
             responses, should_stop = harmony_adapter.create_openai_streaming_response(
                 request_id=request_id,
