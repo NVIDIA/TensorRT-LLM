@@ -489,6 +489,20 @@ class BaseToolParser(ABC):
         """
         return None
 
+    def build_forced_structural_tag_format(
+            self, tools: List[Tool],
+            forced_tool_name: str) -> Optional[Dict[str, Any]]:
+        """Build a structural-tag format that forces one call to a named tool.
+
+        Used by parsers that set `extracts_forced_tool_calls`: the model
+        writes the call in its native markup and the serving layer extracts
+        it, so this grammar is what makes a named `tool_choice` mandatory.
+        Returns the xgrammar structural-tag format dict, or None to leave
+        the model unconstrained. Raises ValueError when the request cannot
+        be forced (for example, `forced_tool_name` is not in `tools`).
+        """
+        return None
+
     def build_required_structural_tag(
             self, tools: List[Tool], *,
             thinking: bool) -> Optional[StructuralTag]:

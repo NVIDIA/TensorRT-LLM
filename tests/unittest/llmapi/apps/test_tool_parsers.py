@@ -2035,6 +2035,373 @@ class TestQwen3CoderRequiredTools:
         assert streamed[-1]["choices"][0]["finish_reason"] == "length"
 
 
+class TestQwen3CoderStrictAndForcedTools:
+    """Strict tools and a named tool_choice for the Qwen3-Coder XML format."""
+
+    WEATHER_SCHEMA = {
+        "type": "object",
+        "properties": {
+            "location": {
+                "type": "string"
+            },
+            "days": {
+                "type": "integer"
+            }
+        },
+        "required": ["location", "days"],
+        "additionalProperties": False
+    }
+
+    @staticmethod
+    def _call(name, body):
+        return f"<tool_call>\n<function={name}>\n{body}</function>\n</tool_call>"
+
+    @classmethod
+    def _tools(cls, strict=True):
+        return [
+            ChatCompletionToolsParam(type="function",
+                                     function=FunctionDefinition(
+                                         name="get_weather",
+                                         parameters=cls.WEATHER_SCHEMA,
+                                         strict=strict)),
+            ChatCompletionToolsParam(type="function",
+                                     function=FunctionDefinition(
+                                         name="search",
+                                         parameters={
+                                             "type": "object",
+                                             "properties": {
+                                                 "query": {
+                                                     "type": "string"
+                                                 }
+                                             }
+                                         })),
+        ]
+
+    @pytest.fixture
+    def compiler(self):
+        import xgrammar
+
+        tokenizer = xgrammar.TokenizerInfo([bytes([i])
+                                            for i in range(256)] + [b"<EOS>"],
+                                           stop_token_ids=[256])
+        return xgrammar.GrammarCompiler(tokenizer)
+
+    @staticmethod
+    def _accepts(compiled, text):
+        import xgrammar
+
+        matcher = xgrammar.GrammarMatcher(compiled)
+        return matcher.accept_string(text) and matcher.accept_token(256)
+
+    @staticmethod
+    def _compile(compiler, fmt):
+        return compiler.compile_structural_tag(
+            json.dumps({
+                "type": "structural_tag",
+                "format": fmt
+            }))
+
+    def test_strict_format_shape(self):
+        fmt = Qwen3CoderToolParser().build_strict_structural_tag_format(
+            self._tools())
+        assert fmt["type"] == "triggered_tags"
+        assert fmt["triggers"] == ["<tool_call>"]
+        # False/False keeps text before, between and after calls allowed.
+        assert fmt["at_least_one"] is False
+        assert fmt["stop_after_first"] is False
+        strict_tag, loose_tag = fmt["tags"]
+        assert strict_tag["begin"] == "<tool_call>\n<function=get_weather>\n"
+        assert strict_tag["content"]["type"] == "grammar"
+        assert strict_tag["end"] == "</function>\n</tool_call>"
+        assert loose_tag["begin"] == "<tool_call>\n<function=search>\n"
+        assert loose_tag["content"]["type"] == "any_text"
+
+    def test_strict_grammar_constrains_strict_tool_only(self, compiler):
+        compiled = self._compile(
+            compiler,
+            Qwen3CoderToolParser().build_strict_structural_tag_format(
+                self._tools()))
+        valid = self._call(
+            "get_weather", "<parameter=location>\nDenver\n</parameter>\n"
+            "<parameter=days>\n3\n</parameter>\n")
+        assert self._accepts(compiled, valid)
+        assert self._accepts(compiled, "Plain text, no call.")
+        assert self._accepts(compiled,
+                             "Checking.</think>\n\n" + valid + "\nDone.")
+        # The non-strict tool keeps free-form parameters.
+        assert self._accepts(
+            compiled,
+            self._call("search", "<parameter=anything>\nx\n</parameter>\n"))
+        # Wrong type for an integer parameter.
+        assert not self._accepts(
+            compiled,
+            self._call(
+                "get_weather", "<parameter=location>\nDenver\n</parameter>\n"
+                "<parameter=days>\nthree\n</parameter>\n"))
+        # Missing required parameter.
+        assert not self._accepts(
+            compiled,
+            self._call("get_weather",
+                       "<parameter=location>\nDenver\n</parameter>\n"))
+        # Undeclared function.
+        assert not self._accepts(compiled, self._call("delete_all", ""))
+
+    def test_strict_unsupported_schema_falls_back_to_free_form(self):
+        tools = [
+            ChatCompletionToolsParam(type="function",
+                                     function=FunctionDefinition(
+                                         name="f",
+                                         parameters={
+                                             "type": "object",
+                                             "additionalProperties": True
+                                         },
+                                         strict=True))
+        ]
+        fmt = Qwen3CoderToolParser().build_strict_structural_tag_format(tools)
+        assert fmt["tags"][0]["content"]["type"] == "any_text"
+
+    def test_grammar_closes_parameters_only_for_schema_grammars(self):
+        # A free-form fallback may leave the last parameter open, so its calls
+        # must not be extracted as grammar-constrained.
+        free = ChatCompletionToolsParam(type="function",
+                                        function=FunctionDefinition(
+                                            name="f",
+                                            parameters={
+                                                "type": "object",
+                                                "additionalProperties": True
+                                            }))
+        parser = Qwen3CoderToolParser()
+        assert parser.grammar_closes_parameters(self._tools(strict=False))
+        assert not parser.grammar_closes_parameters([free])
+        assert not parser.grammar_closes_parameters(self._tools() + [free])
+
+    def test_strict_unsafe_tool_name_returns_none(self):
+        tools = [
+            ChatCompletionToolsParam(type="function",
+                                     function=FunctionDefinition(
+                                         name="bad>name",
+                                         parameters=self.WEATHER_SCHEMA,
+                                         strict=True))
+        ]
+        assert Qwen3CoderToolParser().build_strict_structural_tag_format(
+            tools) is None
+
+    @pytest.mark.parametrize("strict", [True, False])
+    def test_forced_grammar_forces_named_function(self, compiler, strict):
+        parser = Qwen3CoderToolParser()
+        assert parser.extracts_forced_tool_calls is True
+        compiled = self._compile(
+            compiler,
+            parser.build_forced_structural_tag_format(self._tools(strict),
+                                                      "get_weather"))
+        valid = self._call(
+            "get_weather", "<parameter=location>\nDenver\n</parameter>\n"
+            "<parameter=days>\n3\n</parameter>\n")
+        assert self._accepts(compiled, valid)
+        # A reasoning block the prompt opened may close before the call.
+        assert self._accepts(compiled, "Checking.</think>\n\n" + valid)
+        # The call is mandatory, single, and ends the output.
+        assert not self._accepts(compiled, "Plain text, no call.")
+        assert not self._accepts(compiled, valid + valid)
+        assert self._accepts(compiled, valid + "\n")
+        assert not self._accepts(compiled, valid + "\nDone.")
+        # Another declared function is not the forced one.
+        assert not self._accepts(
+            compiled,
+            self._call("search", "<parameter=query>\nx\n</parameter>\n"))
+        # Arguments follow the schema whether or not the tool is strict.
+        assert not self._accepts(
+            compiled,
+            self._call(
+                "get_weather", "<parameter=location>\nDenver\n</parameter>\n"
+                "<parameter=days>\nthree\n</parameter>\n"))
+        assert not self._accepts(
+            compiled,
+            self._call("get_weather",
+                       "<parameter=location>\nDenver\n</parameter>\n"))
+
+    # The tool-call block of the Qwen3-Coder chat template.
+    TOOL_CALL_TEMPLATE = (
+        "{%- for tool_call in tool_calls %}"
+        "{{- '<tool_call>\n<function=' ~ tool_call.name ~ '>\n' -}}"
+        "{%- for args_name, args_value in tool_call.arguments|items %}"
+        "{{- '<parameter=' ~ args_name ~ '>\n' -}}"
+        "{%- set args_value = args_value | tojson | safe"
+        " if args_value is mapping or (args_value is sequence"
+        " and args_value is not string) else args_value | string %}"
+        "{{- args_value ~ '\n</parameter>\n' -}}"
+        "{%- endfor %}"
+        "{{- '</function>\n</tool_call>\n' -}}"
+        "{%- endfor %}")
+
+    def test_forced_grammar_accepts_model_template(self, compiler):
+        from jinja2 import Environment
+
+        tools = self._tools()
+        output = "\nChecking.</think>\n" + Environment().from_string(
+            self.TOOL_CALL_TEMPLATE).render(tool_calls=[{
+                "name": "get_weather",
+                "arguments": {
+                    "location": "Denver",
+                    "days": 3
+                }
+            }])
+        parser = Qwen3CoderToolParser()
+        for fmt in (parser.build_forced_structural_tag_format(
+                tools, "get_weather"),
+                    parser.build_strict_structural_tag_format(tools)):
+            assert self._accepts(self._compile(compiler, fmt), output)
+        parser.grammar_constrained = True
+        calls = parser.detect_and_parse(output, tools).calls
+        assert [call.name for call in calls] == ["get_weather"]
+        assert json.loads(calls[0].parameters) == {
+            "location": "Denver",
+            "days": 3
+        }
+
+    @pytest.mark.parametrize("value, accepted", [
+        ("hello", True),
+        ("\nhello\n", True),
+        (" hello ", False),
+        ("\n hello \n", False),
+    ])
+    def test_strict_grammar_value_matches_extracted_value(
+            self, compiler, value, accepted):
+        tools = [
+            ChatCompletionToolsParam(type="function",
+                                     function=FunctionDefinition(
+                                         name="greet",
+                                         parameters={
+                                             "type": "object",
+                                             "properties": {
+                                                 "x": {
+                                                     "type": "string",
+                                                     "enum": ["hello"]
+                                                 }
+                                             },
+                                             "required": ["x"],
+                                             "additionalProperties": False
+                                         },
+                                         strict=True))
+        ]
+        parser = Qwen3CoderToolParser()
+        compiled = self._compile(
+            compiler, parser.build_strict_structural_tag_format(tools))
+        output = self._call("greet", f"<parameter=x>{value}</parameter>\n")
+        assert self._accepts(compiled, output) == accepted
+        if accepted:
+            parser.grammar_constrained = True
+            calls = parser.detect_and_parse(output, tools).calls
+            assert json.loads(calls[0].parameters) == {"x": "hello"}
+
+    def test_referenced_parameter_types_are_converted(self, compiler):
+        schema = {
+            "type": "object",
+            "$defs": {
+                "Days": {
+                    "type": "integer"
+                },
+                "Place": {
+                    "type": "object",
+                    "properties": {
+                        "city": {
+                            "type": "string"
+                        }
+                    },
+                    "required": ["city"],
+                    "additionalProperties": False
+                }
+            },
+            "properties": {
+                "days": {
+                    "$ref": "#/$defs/Days"
+                },
+                "place": {
+                    "$ref": "#/$defs/Place"
+                }
+            },
+            "required": ["days", "place"],
+            "additionalProperties": False
+        }
+        tools = [
+            ChatCompletionToolsParam(type="function",
+                                     function=FunctionDefinition(
+                                         name="forecast",
+                                         parameters=schema,
+                                         strict=True))
+        ]
+        parser = Qwen3CoderToolParser()
+        output = self._call(
+            "forecast", "<parameter=days>\n3\n</parameter>\n"
+            '<parameter=place>\n{"city": "Denver"}\n</parameter>\n')
+        assert self._accepts(
+            self._compile(compiler,
+                          parser.build_strict_structural_tag_format(tools)),
+            output)
+        parser.grammar_constrained = True
+        calls = parser.detect_and_parse(output, tools).calls
+        assert json.loads(calls[0].parameters) == {
+            "days": 3,
+            "place": {
+                "city": "Denver"
+            }
+        }
+
+    def test_forced_unknown_function_raises(self):
+        with pytest.raises(ValueError, match="not present in `tools`"):
+            Qwen3CoderToolParser().build_forced_structural_tag_format(
+                self._tools(), "missing_fn")
+
+    def test_server_strict_path_uses_parser_format(self):
+        from tensorrt_llm.serve.openai_server import \
+            _build_tool_strict_guided_decoding_params
+
+        result = _build_tool_strict_guided_decoding_params(
+            self._tools(), "qwen3_coder")
+        assert result is not None
+        fmt = json.loads(result.structural_tag)["format"]
+        assert fmt["type"] == "triggered_tags"
+        assert fmt["triggers"] == ["<tool_call>"]
+
+    def test_server_forced_path_uses_parser_format(self):
+        from tensorrt_llm.serve.openai_server import (
+            _build_forced_tool_call_markup_decoding,
+            _parser_extracts_forced_tool_calls)
+
+        assert _parser_extracts_forced_tool_calls("qwen3_coder") is True
+        guided = _build_forced_tool_call_markup_decoding(
+            self._tools(), "qwen3_coder", "get_weather")
+        fmt = json.loads(guided.structural_tag)["format"]
+        assert fmt["type"] == "sequence"
+        assert fmt["elements"][1]["at_least_one"] is True
+        assert fmt["elements"][1]["stop_after_first"] is True
+        # Parsers without a forced grammar keep unconstrained extraction.
+        assert _build_forced_tool_call_markup_decoding(self._tools(), "kimi_k3",
+                                                       "get_weather") is None
+
+    def test_forced_call_is_extracted(self):
+        from tensorrt_llm.serve.postprocess_handlers import \
+            chat_response_post_processor
+
+        tools = self._tools()
+        args = TestForcedToolChoicePostprocessing._make_args(
+            tools, tool_parser="qwen3_coder", forced_tool_name="get_weather")
+        args.tool_parser_grammar_constrained = True
+        text = "Checking.\n" + self._call(
+            "get_weather", "<parameter=location>\nDenver\n</parameter>\n"
+            "<parameter=days>\n3\n</parameter>\n")
+        choice = chat_response_post_processor(
+            TestForcedToolChoicePostprocessing._fake_response(text),
+            args).choices[0]
+        assert choice.finish_reason == "tool_calls"
+        function = choice.message.tool_calls[0].function
+        assert function.name == "get_weather"
+        assert json.loads(function.arguments) == {
+            "location": "Denver",
+            "days": 3
+        }
+
+
 class TestQwen3CoderParameterRecovery:
     FIRST = "<tool_call><function=f><parameter=x>abc</function></tool_call>"
     SECOND = "<tool_call><function=g><parameter=y>1</parameter></function></tool_call>"

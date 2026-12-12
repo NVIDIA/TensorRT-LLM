@@ -522,6 +522,39 @@ def _parser_extracts_forced_tool_calls(tool_parser_name) -> bool:
                 and getattr(parser_cls, "extracts_forced_tool_calls", False))
 
 
+def _build_forced_tool_call_markup_decoding(tools, tool_parser_name,
+                                            forced_tool_name):
+    """Build guided decoding that forces a named call in the parser's markup.
+
+    For parsers that set ``extracts_forced_tool_calls``: the model writes the
+    call in its native format and the post-processor extracts it, so no begin
+    prefix goes into the prompt. Returns None when the parser has no such
+    grammar (the call is then extracted unconstrained).
+
+    Raises:
+        ValueError: if the parser cannot force this call, for example
+            because ``forced_tool_name`` is not in ``tools``.
+    """
+    parser = ToolParserFactory.parsers[tool_parser_name.lower()]()
+    forced_format = parser.build_forced_structural_tag_format(
+        tools, forced_tool_name)
+    if forced_format is None:
+        return None
+    resp_format = ResponseFormat(type="structural_tag", format=forced_format)
+    return GuidedDecodingParams(structural_tag=resp_format.model_dump_json(
+        by_alias=True, exclude_none=True))
+
+
+def _markup_grammar_closes_parameters(tools, tool_parser_name) -> bool:
+    """Whether the parser's call grammar closes every parameter of ``tools``.
+
+    Only then may the post-processor read the calls as grammar-constrained.
+    """
+    parser = ToolParserFactory.parsers[tool_parser_name.lower()]()
+    closes = getattr(parser, "grammar_closes_parameters", None)
+    return closes is not None and closes(tools)
+
+
 def _build_forced_tool_call_decoding(tools, tool_parser_name, forced_tool_name):
     r"""Build the begin-prefix and guided-decoding params for a named tool_choice.
 
@@ -2738,6 +2771,8 @@ class OpenAIServer(_VideoRoutesMixin):
             # the tool call.
             forced_tool_name = None
             forced_tool_begin_prefix = None
+            forced_tool_grammar = False
+            strict_tool_grammar = False
             if forced_tool_decoding is None and isinstance(
                     request.tool_choice, ChatCompletionNamedToolChoiceParam):
                 if not request.tools:
@@ -2831,8 +2866,38 @@ class OpenAIServer(_VideoRoutesMixin):
                         # post-processor runs the parser and takes the call from
                         # there. Falling through to the grammar path below would
                         # reject these parsers outright, because none of them
-                        # supports structural tags.
-                        pass
+                        # supports structural tags. A parser that can force the
+                        # call in its own markup (qwen3_coder) returns a grammar
+                        # that makes the named choice mandatory.
+                        try:
+                            forced_guided = _build_forced_tool_call_markup_decoding(
+                                request.tools, self.tool_parser,
+                                forced_tool_name)
+                        except ValueError as e:
+                            return self.create_error_response(
+                                message=str(e),
+                                err_type="BadRequestError",
+                                status_code=HTTPStatus.BAD_REQUEST)
+                        if forced_guided is not None:
+                            if (self.generator.args.guided_decoding_backend
+                                    != "xgrammar"):
+                                # The grammar is a structural tag, which only
+                                # xgrammar compiles. Without it nothing forces
+                                # the call; see the check above.
+                                return self.create_error_response(
+                                    message=(
+                                        "tool_choice with a named function "
+                                        "requires the server to be started "
+                                        "with `guided_decoding_backend` set "
+                                        "to 'xgrammar'."),
+                                    err_type="BadRequestError",
+                                    status_code=HTTPStatus.BAD_REQUEST)
+                            sampling_params.guided_decoding = forced_guided
+                            forced_tool_grammar = (
+                                _markup_grammar_closes_parameters([
+                                    tool for tool in request.tools
+                                    if tool.function.name == forced_tool_name
+                                ], self.tool_parser))
                     elif forced_tool_name is not None:
                         # Forced-call path: build the begin-prefix + JSON-schema
                         # guided decoding. The prefix is injected into the
@@ -2854,8 +2919,27 @@ class OpenAIServer(_VideoRoutesMixin):
                         # least one tool has ``strict=True``.
                         strict_guided = _build_tool_strict_guided_decoding_params(
                             all_tools, self.tool_parser)
+                        if (strict_guided is not None
+                                and self.generator.args.guided_decoding_backend
+                                != "xgrammar"
+                                and _parser_extracts_forced_tool_calls(
+                                    self.tool_parser)):
+                            # These parsers' grammars are structural tags in
+                            # their own markup, which only xgrammar compiles.
+                            # Without it the tools stay unconstrained, as
+                            # strict tools are not mandatory, and the parser
+                            # keeps its recovery for unclosed parameters.
+                            strict_guided = None
                         if strict_guided is not None:
                             sampling_params.guided_decoding = strict_guided
+                            # Only strict tools with parameters get a schema
+                            # grammar; any other tool's call stays free-form.
+                            strict_tool_grammar = (
+                                all(tool.function.strict
+                                    and tool.function.parameters
+                                    for tool in all_tools)
+                                and _markup_grammar_closes_parameters(
+                                    all_tools, self.tool_parser))
             elif forced_tool_name is not None:
                 # tools were provided but the server has no tool_parser configured.
                 return self.create_error_response(
@@ -2890,6 +2974,11 @@ class OpenAIServer(_VideoRoutesMixin):
                         key="chat_parallel_tool_calls_unenforced")
             postproc_args = ChatPostprocArgs.from_request(request)
             postproc_args.single_call_stops = single_call_stops
+            if forced_tool_grammar or strict_tool_grammar:
+                # Every parameter of a grammar-constrained call is closed, so
+                # the parser reads parameter markup inside a value as literal
+                # text.
+                postproc_args.tool_parser_grammar_constrained = True
             self._apply_spec_decode_stats_opt_in(postproc_args)
             # Some models' prompt-token accounting excludes trailing rendered
             # tokens (kimi_k3: the generation channel opener); the model still

@@ -809,6 +809,128 @@ class TestOpenAIChatIntegration:
         assert postproc.chat_template_kwargs["enable_thinking"] is thinking
         assert postproc.tool_parser_grammar_constrained is True
 
+    @pytest.mark.parametrize(("second_tool_strict", "constrained"), [(True, True), (False, False)])
+    def test_strict_auto_marks_calls_constrained_only_when_all_tools_are(
+        self, required_chat_client, second_tool_strict, constrained
+    ):
+        client, server, rendered = required_chat_client
+        params = {"type": "object", "properties": {"q": {"type": "string"}}}
+        body = self.required_body()
+        body["tool_choice"] = "auto"
+        body["tools"] = [
+            {"type": "function", "function": {"name": "a", "parameters": params, "strict": True}},
+            {
+                "type": "function",
+                "function": {"name": "b", "parameters": params, "strict": second_tool_strict},
+            },
+        ]
+
+        response = client.post("/v1/chat/completions", json=body)
+
+        assert response.status_code == 200, response.text
+        assert rendered["generation"]["sampling_params"].guided_decoding is not None
+        postproc = server._create_chat_response.call_args.args[1].postproc_args
+        # A non-strict tool's parameters are free-form and may be left open.
+        assert postproc.tool_parser_grammar_constrained is constrained
+
+    @pytest.mark.parametrize("backend", [None, "llguidance", "xgrammar"])
+    def test_strict_auto_grammar_needs_xgrammar(self, required_chat_client, backend):
+        client, server, rendered = required_chat_client
+        server.generator.args.guided_decoding_backend = backend
+        params = {"type": "object", "properties": {"q": {"type": "string"}}}
+        body = self.required_body()
+        body["tool_choice"] = "auto"
+        body["tools"] = [
+            {"type": "function", "function": {"name": "a", "parameters": params, "strict": True}}
+        ]
+
+        response = client.post("/v1/chat/completions", json=body)
+
+        assert response.status_code == 200, response.text
+        enforced = backend == "xgrammar"
+        guided = rendered["generation"]["sampling_params"].guided_decoding
+        # Only xgrammar compiles the structural tag; elsewhere the call stays
+        # unconstrained and the parser must keep its unclosed-parameter recovery.
+        assert (guided is not None) is enforced
+        postproc = server._create_chat_response.call_args.args[1].postproc_args
+        assert postproc.tool_parser_grammar_constrained is enforced
+
+    @pytest.mark.parametrize("backend", [None, "llguidance"])
+    def test_kimi_k3_strict_auto_stays_unconstrained_without_xgrammar(
+        self, chat_client, monkeypatch, backend
+    ):
+        from tensorrt_llm.serve import chat_utils
+
+        # Keep text-only routing independent of multimodal model initialization.
+        monkeypatch.setattr(
+            chat_utils.MULTIMODAL_PLACEHOLDER_REGISTRY, "get_content_format", lambda _: None
+        )
+        client, _, rendered = chat_client
+        server = client.app.state.server
+        type(server.model_config).model_type = "kimi_k3"
+        server.tool_parser = "kimi_k3"
+        server.generator.args.reasoning_parser = "kimi_k3"
+        server.generator.args.guided_decoding_backend = backend
+        params = {"type": "object", "properties": {"q": {"type": "string"}}}
+        body = self.required_body()
+        body["tool_choice"] = "auto"
+        body["tools"] = [
+            {"type": "function", "function": {"name": "a", "parameters": params, "strict": True}}
+        ]
+
+        response = client.post("/v1/chat/completions", json=body)
+
+        assert response.status_code == 200, response.text
+        # The strict structural tag is only compiled by xgrammar, so the request
+        # runs unconstrained and the parser keeps its recovery path.
+        assert rendered["generation"]["sampling_params"].guided_decoding is None
+        postproc = server._create_chat_response.call_args.args[1].postproc_args
+        assert postproc.tool_parser_grammar_constrained is False
+
+    @pytest.mark.parametrize(
+        ("additional_properties", "constrained"), [(False, True), (True, False)]
+    )
+    def test_named_tool_choice_free_form_fallback_is_not_constrained(
+        self, required_chat_client, additional_properties, constrained
+    ):
+        client, server, rendered = required_chat_client
+        body = self.required_body()
+        body["tools"][0]["function"]["parameters"] = {
+            "type": "object",
+            "properties": {"q": {"type": "string"}},
+            "additionalProperties": additional_properties,
+        }
+        body["tool_choice"] = {"type": "function", "function": {"name": "ping"}}
+
+        response = client.post("/v1/chat/completions", json=body)
+
+        assert response.status_code == 200, response.text
+        assert rendered["generation"]["sampling_params"].guided_decoding is not None
+        postproc = server._create_chat_response.call_args.args[1].postproc_args
+        # The XML grammar cannot express additionalProperties, so the call's
+        # parameters are free-form and the last one may be left open.
+        assert postproc.tool_parser_grammar_constrained is constrained
+
+    @pytest.mark.parametrize("backend", [None, "llguidance", "xgrammar"])
+    def test_named_tool_choice_needs_xgrammar(self, required_chat_client, backend):
+        client, server, rendered = required_chat_client
+        server.generator.args.guided_decoding_backend = backend
+        body = self.required_body()
+        body["tool_choice"] = {"type": "function", "function": {"name": "ping"}}
+
+        response = client.post("/v1/chat/completions", json=body)
+
+        if backend != "xgrammar":
+            # Only xgrammar compiles the structural tag that forces the call.
+            assert response.status_code == 400, response.text
+            assert "xgrammar" in response.text
+            assert "generation" not in rendered
+            return
+        assert response.status_code == 200, response.text
+        assert rendered["generation"]["sampling_params"].guided_decoding is not None
+        postproc = server._create_chat_response.call_args.args[1].postproc_args
+        assert postproc.tool_parser_grammar_constrained is True
+
     @pytest.mark.parametrize(
         ("thinking", "token_ids"),
         [(False, {"prompt_token_ids": [1]}), (True, {"prompt_token_ids_b64": "AQAAAA=="})],
