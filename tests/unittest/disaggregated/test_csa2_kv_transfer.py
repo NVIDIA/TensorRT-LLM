@@ -449,18 +449,25 @@ def test_csa2_receiver_rejects_mismatched_swa_layout_before_registering(
             disagg_request_id=uuid.uuid4().int & 0x7FFFFFFFFFFFFFFF,
         )
 
-        def register(*args, **kwargs):
-            pytest.fail("the generation worker registered with an incompatible context peer")
+        registrations: list[list[bytes]] = []
+        orig_send = transfer_module.ZMQMessenger.send
 
-        monkeypatch.setattr(gen._transfer_worker._receiver, "_get_or_connect_dealer", register)
+        def spy_send(messenger, messages, *args, **kwargs):
+            if messages and messages[0] == transfer_module.MessageType.REGISTER_RANK_INFO:
+                registrations.append(list(messages))
+            return orig_send(messenger, messages, *args, **kwargs)
+
+        monkeypatch.setattr(transfer_module.ZMQMessenger, "send", spy_send)
         with pytest.raises(
             PeerIncompatibleError, match=r"replicated view .* kv_cache_config\.dtype"
         ) as first:
             gen._transfer_worker.prepare_rank_info(gen_req)
         assert str(CSA2CacheRole.SWA.role) in str(first.value)
+        assert len(registrations) == 0
         with pytest.raises(PeerIncompatibleError) as cached:
             gen._transfer_worker.prepare_rank_info(gen_req)
         assert str(cached.value) == str(first.value)
+        assert len(registrations) == 0
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
