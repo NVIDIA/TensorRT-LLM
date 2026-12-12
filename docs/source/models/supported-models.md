@@ -181,7 +181,7 @@ not used to mark a feature as supported here.
 | Model Architecture/Feature           | Overlap Scheduler | CUDA Graph | Chunked Prefill | Torch Sampler | KV Cache Reuse | Logits Post Processor | EPD Disaggregated Serving | Encoder TP [^30] | Encoder DP [^30] | Modality  |
 | ------------------------------------ | ----------------- | ---------- | --------------- | ------------- | -------------- | --------------------- | ------------------------- | ---------------- | ---------------- | --------- |
 | `Exaone4_5_ForConditionalGeneration` | Yes               | Yes        | Yes             | Yes           | Yes            | Yes                   | No                        | Untested | Untested | L + I + V |
-| `Gemma3ForConditionalGeneration`     | Yes               | Yes        | N/A             | Yes           | N/A            | Yes                   | No                        | No | No | L + I     |
+| `Gemma3ForConditionalGeneration` [^37] | Yes               | Yes        | No              | Yes           | No             | Yes                   | No                        | No | No | L + I     |
 | `Gemma4ForConditionalGeneration`     | Yes                | Yes        | Yes             | Yes           | No             | Yes                   | No                        | Yes (vision) [^31] | Yes (vision) | L + I + V + A [^9] |
 | `Gemma4UnifiedForConditionalGeneration` | Yes                | Yes        | Untested        | Yes           | No             | Yes                   | No                        | Replicated [^31] | Untested | L + I + A |
 | `HCXVisionForCausalLM`               | Yes               | Yes        | No              | Yes           | Yes            | Yes                   | No                        | No | No | L + I     |
@@ -209,6 +209,7 @@ not used to mark a feature as supported here.
 
 [^30]: The encoder TP and DP columns apply when `multimodal_config.encoder_data_parallel_size` is set. `No` means the model does not support the option. `Untested` marks integrated modes that still need a GPU check with multimodal requests. Qwen2.5-VL-7B, Qwen3-VL-8B, and Gemma4-E4B were checked with four images on TP4. Qwen2.5-VL checkpoint coverage used LLM attention DP off. Both two and four encoder replicas produced the same four greedy output tokens as the default. See [multimodal encoder parallelism](../features/parallel-strategy.md#multimodal-encoders) for configuration and restrictions.
 [^31]: Gemma4 vision shards weights within each replica. Gemma4 audio, Gemma4 Unified front ends, and the Hugging Face Qwen2-VL vision tower run replicated within a replica, including when the replica has multiple TP ranks.
+[^37]: `FLASHINFER` is the default attention backend and the only one this model accepts. Image requests need chunked prefill and KV cache block reuse off, so block reuse is off by default; a deployment that serves only text can turn it back on with `kv_cache_config.enable_block_reuse=True`.
 
 Note:
 - L: Language
