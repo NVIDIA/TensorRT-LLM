@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
@@ -14,6 +16,7 @@ from ....ops.moe._rubin_moe_common import NUM_EXPERTS, TOP_K, noaux_topk
 if IS_CUTLASS_DSL_AVAILABLE:
     from ....kernels.moe.rubin_route_tail import run_k3_route_tail as _cluster
     from ....kernels.moe.rubin_route_tail import run_k3_route_wide as _wide
+    from ...kernels.moe.rubin_route_slots import run_k3_route_wide_adaptive as _wide_slots
 
 #: Rows one cluster routes; the multi-CTA grid takes up to ``MAX_M``.
 CLUSTER_MAX_M = 256
@@ -63,8 +66,19 @@ class RubinRouteTopkOut(OpWrapper):
         routed_scaling_factor: float,
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
+        *,
+        slot_map: Optional[object] = None,
     ) -> None:
+        """``slot_map`` (``adaptive_eplb.RouteSlotMap``, only for more than ``CLUSTER_MAX_M`` rows): write slot ids
+        through that adaptive EPLB route and count the live rows' picks into its statistics (``rubin_route_slots``)."""
         args = (logits, e_score_correction_bias, routed_scaling_factor, topk_ids, topk_weights)
+        if slot_map is not None:
+            if logits.shape[0] <= CLUSTER_MAX_M:
+                raise ValueError(
+                    f"a slot map needs more than {CLUSTER_MAX_M} rows (the multi-CTA kernel)"
+                )
+            _wide_slots(*args, slot_map)
+            return
         if logits.shape[0] <= CLUSTER_MAX_M:
             _cluster(*args, None, 0, NUM_EXPERTS)
         else:
@@ -89,9 +103,12 @@ class RubinRouteTopkOut(OpWrapper):
         routed_scaling_factor: float,
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
+        *,
+        slot_map: Optional[object] = None,
     ) -> None:
         """The launchers take raw pointers: a mistyped, strided, misaligned or short operand, or a
-        row count they do not serve, is read or written silently wrong."""
+        row count they do not serve, is read or written silently wrong. A ``slot_map`` is checked by
+        the call itself (more than ``CLUSTER_MAX_M`` rows)."""
         m = logits.shape[0] if logits.dim() == 2 else -1
         assert 1 <= m <= MAX_M and logits.shape[1] == NUM_EXPERTS, (
             f"logits must be [1 <= M <= {MAX_M}, {NUM_EXPERTS}], got {tuple(logits.shape)}"

@@ -17,7 +17,6 @@ import torch
 from _torch.helpers import create_mock_cuda_graph_runner
 from PIL import Image
 from test_modeling_multimodal import MultimodalScenario, TestModelingMultimodal
-from test_modeling_qwen2vl import _make_vision_attention
 from transformers import PretrainedConfig, Qwen3VLConfig
 from transformers import Qwen3VLForConditionalGeneration as HFQwen3VLForConditionalLM
 from utils.llm_data import llm_models_root
@@ -1246,6 +1245,30 @@ def test_qwen3_vision_cuda_graph_replay_matches_eager(
     assert vision.attn_metadata.max_num_requests == 1
     assert captured.metadata.max_num_tokens == 257
     assert captured.metadata.max_num_requests == 2
+
+
+def _make_vision_attention(
+    fused_qkv: torch.Tensor, *, head_dim: int, support_fused_qkv: bool
+) -> tuple[modeling_qwen2vl.Qwen2_5_VLVisionAttention, dict[str, object]]:
+    attention = modeling_qwen2vl.Qwen2_5_VLVisionAttention.__new__(
+        modeling_qwen2vl.Qwen2_5_VLVisionAttention
+    )
+    torch.nn.Module.__init__(attention)
+    attention.head_dim = head_dim
+    attention.q_size = fused_qkv.shape[-1] // 3
+    attention.kv_size = attention.q_size
+    attention.support_fused_qkv = support_fused_qkv
+    attention.layer_idx = 0
+    attention.qkv_proj = lambda hidden_states: fused_qkv
+    forwarded = {}
+
+    def forward_impl(**kwargs) -> torch.Tensor:
+        forwarded.update(kwargs)
+        return kwargs["q"]
+
+    attention.forward_impl = forward_impl
+    attention.o_proj = lambda output, layer_idx: output
+    return attention, forwarded
 
 
 @pytest.mark.cpu_only

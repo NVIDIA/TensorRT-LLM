@@ -42,6 +42,7 @@ from transformers import PretrainedConfig
 from tensorrt_llm._torch.attention.backends.fmha.phased import get_spec_decoding_position_offsets
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer
 from tensorrt_llm._torch.modeling_v2.catalog.activation.flashinfer_silu_and_mul import (
     flashinfer_silu_and_mul,
 )
@@ -160,6 +161,13 @@ from ..ops.vision.moonvit_rope_2d import (
     moonvit_rope_table,
 )
 from . import weights as _weights
+from .adaptive_eplb import (
+    record_routed_rows,
+    register_layers,
+    route_fallback,
+    route_slot_map,
+    router_kwargs,
+)
 from .ops.activation.rubin_situ_and_mul_mxfp8 import rubin_situ_and_mul_mxfp8
 from .ops.attention.rubin_mla_ctx_q_fp8 import rubin_mla_ctx_q_fp8
 from .ops.moe.rubin_megamoe import (
@@ -787,10 +795,12 @@ class _MoeW(NamedTuple):
     fc2_alpha: torch.Tensor  # [E] FP32: FC2's
     fc1_norm_const: torch.Tensor  # [E] FP32: MegaMoE's FC2 input scale per expert
     expert_offset: int  # derived: the first expert of this rank's window
+    # derived: the layer's adaptive EPLB handle (``adaptive_eplb.register_layers``), None without a balancer
+    layer_lb: Any = None
 
 
 # The _MoeW fields that read a parameter (the rest are derived).
-_MOE_PARAMS = tuple(f for f in _MoeW._fields if f != "expert_offset")
+_MOE_PARAMS = tuple(f for f in _MoeW._fields if f not in ("expert_offset", "layer_lb"))
 
 
 class _DenseW(NamedTuple):
@@ -1052,6 +1062,7 @@ def _layer_views(core: Any) -> tuple[_LayerW, ...]:
             moe = _MoeW(
                 **{f: p(f"moe_{f}") for f in _MOE_PARAMS},
                 expert_offset=d.expert_offset,
+                layer_lb=getattr(core, "_eplb_handles", {}).get(i),
             )
         dense = (
             _DenseW(**{f: p(f"dense_{f}") for f in _DenseW._fields}) if i in dense_layers else None
@@ -1393,13 +1404,15 @@ def _build_runtime(core: Any) -> _Rt:
             megamoe_ep_group(cfg.mapping),
             d.moe_ep_rank,
             d.moe_ep,
-            d.local_experts,
+            # Weight slots per rank: the home experts, then an adaptive balancer's replica slots.
+            d.local_slots or d.local_experts,
             d.latent,
             d.moe_inter,
             int(cfg.max_num_tokens),
             max(int(cfg.moe_max_num_tokens or 0), int(cfg.max_num_tokens) * d.dp_size),
             core.w["embed"].device,
             pusher_ctas=c["megamoe_pusher_ctas"],
+            adaptive_route_experts=d.num_experts if getattr(core, "_eplb_handles", None) else 0,
         )
         shared_gate_up_reserve = _shared_gate_up_reserve(core.role, megamoe_exchange_ctas(megamoe))
     if c["moe_backend"] == "cutedsl":
@@ -2813,14 +2826,16 @@ def _moe_bucket_rows(rows: int) -> bool:
     return 0 < rows <= _MOE_ROUTE_MAX_M and rows not in _MOE_ROUTE_SKIP_M
 
 
-def _moe_bucket_route(L: _MoeW, logits: torch.Tensor, b, rows: int) -> None:
-    """The top-16 of the chunk's ``rows`` rows of logits into rows ``[0, rows)`` of bucket ``b``."""
+def _moe_bucket_route(L: _MoeW, logits: torch.Tensor, b, rows: int, slot_map=None) -> None:
+    """The top-16 of the chunk's ``rows`` rows of logits into rows ``[0, rows)`` of bucket ``b``: expert ids, or
+    with ``slot_map`` (``adaptive_eplb.route_slot_map``) the slots of the layer's adaptive EPLB route, counted."""
     rubin_route_topk_out(
         logits,
         L.router_bias,
         _MOE_SCALE,
         b.topk_idx[:rows],
         b.topk_weights[:rows, :_MOE_TOP_K],
+        slot_map=slot_map,
     )
 
 
@@ -2831,8 +2846,31 @@ def _moe_bucket_quantize(L: _MoeW, latent_in: torch.Tensor, b) -> None:
     )
 
 
-def _moe_bucket_launch(L: _MoeW, b, rows: int, rt: _Rt) -> torch.Tensor:
-    """MegaMoE on bucket ``b`` as its two producers left it: ``[rows, latent]`` BF16."""
+def _moe_bucket_launch(
+    L: _MoeW,
+    b: Any,
+    rows: int,
+    rt: _Rt,
+    *,
+    first: bool = True,
+    last: bool = True,
+    multi_chunk: bool = False,
+    slots_mapped: bool = False,
+) -> torch.Tensor:
+    """MegaMoE on bucket ``b`` as its two producers left it: ``[rows, latent]`` BF16.
+
+    Under adaptive EPLB the bucket holds expert ids: the launch's dispatch router maps and counts them
+    (``router_kwargs``); where it cannot, the route op maps them to slots in the bucket first. With
+    ``slots_mapped`` the routing launch already wrote and counted the slots (``route_slot_map``): the launch takes
+    them as it does without a balancer."""
+    ak = None
+    if not slots_mapped:
+        ak = router_kwargs(L.layer_lb, b, rows, first=first, multi_chunk=multi_chunk)
+        if ak is not None:
+            record_routed_rows(L.layer_lb, b.topk_idx[:rows])
+        elif L.layer_lb is not None:
+            ids = b.topk_idx[:rows].clone()
+            b.topk_idx[:rows].copy_(route_fallback(L.layer_lb, ids, first=first, last=last))
     return rubin_megamoe_in_bucket(
         b,
         L.fc1_w,
@@ -2844,10 +2882,21 @@ def _moe_bucket_launch(L: _MoeW, b, rows: int, rt: _Rt) -> torch.Tensor:
         L.fc1_norm_const,
         rt.megamoe,
         rows,
+        ak,
     )
 
 
-def _moe_megamoe_chunk(L: _MoeW, logits, latent_in, chunk_max: int, rt: _Rt) -> torch.Tensor:
+def _moe_megamoe_chunk(
+    L: _MoeW,
+    logits: torch.Tensor,
+    latent_in: torch.Tensor,
+    chunk_max: int,
+    rt: _Rt,
+    *,
+    first: bool = True,
+    last: bool = True,
+    multi_chunk: bool = False,
+) -> torch.Tensor:
     """One chunk of this rank's rows through MegaMoE; with no rows it still launches.
 
     With rows (at most the routing kernel's ``_MOE_ROUTE_MAX_M``, and not a count of
@@ -2858,14 +2907,45 @@ def _moe_megamoe_chunk(L: _MoeW, logits, latent_in, chunk_max: int, rt: _Rt) -> 
     rows = latent_in.shape[0]
     if _moe_bucket_rows(rows):
         b = megamoe_bucket(rt.megamoe, chunk_max, rows)
-        _moe_bucket_route(L, logits, b, rows)
+        slot_map = route_slot_map(L.layer_lb, b, rows, first=first, multi_chunk=multi_chunk)
+        _moe_bucket_route(L, logits, b, rows, slot_map)
         _moe_bucket_quantize(L, latent_in, b)
-        return _moe_bucket_launch(L, b, rows, rt)
+        return _moe_bucket_launch(
+            L,
+            b,
+            rows,
+            rt,
+            first=first,
+            last=last,
+            multi_chunk=multi_chunk,
+            slots_mapped=slot_map is not None,
+        )
+    # The staged path: the stage writes the expert ids into the bucket, whose router maps them (adaptive EPLB),
+    # else the route op maps them to slots here.
+    ak = (
+        None
+        if L.layer_lb is None
+        else router_kwargs(
+            L.layer_lb,
+            megamoe_bucket(rt.megamoe, chunk_max, rows),
+            rows,
+            first=first,
+            multi_chunk=multi_chunk,
+        )
+    )
     if rows:
         ids, weights = _moe_route(L, logits)
+        if ak is not None:
+            record_routed_rows(L.layer_lb, ids)
+        elif L.layer_lb is not None:
+            ids = route_fallback(L.layer_lb, ids, first=first, last=last)
         x4, sf = _moe_quantize(L, latent_in)
     else:
         ids = torch.empty(0, _MOE_TOP_K, dtype=torch.int32, device=latent_in.device)
+        if ak is not None:
+            record_routed_rows(L.layer_lb, ids)
+        elif L.layer_lb is not None:
+            route_fallback(L.layer_lb, ids, first=first, last=last)  # counts the forward
         weights = torch.empty(0, _MOE_TOP_K, dtype=torch.float32, device=latent_in.device)
         x4 = torch.empty(0, latent_in.shape[1] // 2, dtype=torch.uint8, device=latent_in.device)
         sf = torch.empty(0, latent_in.shape[1] // _MOE_SF_VEC, dtype=torch.uint8, device=x4.device)
@@ -2884,6 +2964,7 @@ def _moe_megamoe_chunk(L: _MoeW, logits, latent_in, chunk_max: int, rt: _Rt) -> 
         rt.megamoe,
         chunk_max,
         rows,
+        ak,
     )
 
 
@@ -2906,16 +2987,31 @@ def _moe_megamoe(L: _MoeW, logits, latent_in, st: _Step, rt: _Rt) -> torch.Tenso
     chunks = max(1, -(-max(counts) // ws.chunk_tokens))
     if chunks == 1:
         return _moe_megamoe_chunk(L, logits[:rows], latent_in[:rows], max(counts), rt)
+    from tensorrt_llm._torch.moe import live_rows
+
     splits = [_moe_split(n, chunks) for n in counts]
     routed = latent_in.new_empty(rows, latent_in.shape[1])
     start = 0
-    for c in range(chunks):
-        n = splits[ws.ep_rank][c]
-        chunk_max = max(s[c] for s in splits)
-        part = slice(start, start + n)
-        # Copied out: the next chunk's launch overwrites the bucket's output.
-        routed[part].copy_(_moe_megamoe_chunk(L, logits[part], latent_in[part], chunk_max, rt))
-        start += n
+    # The chunks are parts of one forward: an adaptive balancer counts the forward at the first.
+    with live_rows.part_of_the_forward():
+        for c in range(chunks):
+            n = splits[ws.ep_rank][c]
+            chunk_max = max(s[c] for s in splits)
+            part = slice(start, start + n)
+            # Copied out: the next chunk's launch overwrites the bucket's output.
+            routed[part].copy_(
+                _moe_megamoe_chunk(
+                    L,
+                    logits[part],
+                    latent_in[part],
+                    chunk_max,
+                    rt,
+                    first=c == 0,
+                    last=c == chunks - 1,
+                    multi_chunk=True,
+                )
+            )
+            start += n
     return routed
 
 
@@ -2966,9 +3062,10 @@ def _moe_dep_gen_streams(L: _MoeW, x: torch.Tensor, st: _Step, rt: _Rt, xf=None)
     logits = rubin_linear(xf, L.router, False)  # FP32, TF32 off (_moe_router_fp32)
     c.shared_fork.record()
     if b is not None:
-        _moe_bucket_route(L, logits[:rows], b, rows)
+        slot_map = route_slot_map(L.layer_lb, b, rows, first=True)
+        _moe_bucket_route(L, logits[:rows], b, rows, slot_map)
         c.latent_ready.wait()  # right before MegaMoE, the bucket's reader
-        routed = _moe_bucket_launch(L, b, rows, rt)
+        routed = _moe_bucket_launch(L, b, rows, rt, slots_mapped=slot_map is not None)
     else:
         c.latent_ready.wait()
         routed = _moe_megamoe(L, logits, latent_in, st, rt)
@@ -4787,6 +4884,9 @@ class KimiK31ProNvfp4Sm107Dep16Core(DecoderModel):
         # The checkpoint processor's image limits, which the shell's load_weights reads.
         self.media_proc_cfg: dict | None = None
         self.w = _weights.declare(self.dims)
+        # Adaptive EPLB (a generation server under a balancing adaptive balancer): every MoE layer registered,
+        # in the order the layers run; the backends name the weight table's slot planes, no copy.
+        self.moe_eplb_backends, self._eplb_handles = register_layers(self)
         # Made once, never during a capture.
         self.streams = _Streams(*(torch.cuda.Stream() for _ in _Streams._fields))
         max_seq_len = model_config.max_seq_len
@@ -4959,6 +5059,8 @@ class DecodeTarget:
         return _mix_out(rt, prefix, pending, bank, head, _tap(st.spec_md, len(self._layers) - 1))
 
 
+# Adaptive EPLB on the generation server's MegaMoE (routing admits it on dep16 generation servers only).
+@MoeLoadBalancer.supported(when=lambda feature: feature.mode == "adaptive")
 class ModelingV2KimiK31ProNvfp4Sm107Dep16(
     DecoderModelForCausalLM[KimiK31ProNvfp4Sm107Dep16Core, PretrainedConfig]
 ):

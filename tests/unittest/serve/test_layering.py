@@ -137,25 +137,6 @@ CONTRACTS = (
         ),
     ),
     Contract(
-        name="serve/grpc_frontend/ talks to the engine over trtllm.engine.v1, not local runtime internals",
-        importers=("tensorrt_llm.serve.grpc_frontend",),
-        forbidden=(
-            "tensorrt_llm._torch",
-            "tensorrt_llm.grpc",
-            "tensorrt_llm.executor.grpc",
-            "tensorrt_llm.executor.zmq_wire",
-            "tensorrt_llm.llmapi.engine_client.proxy",
-            "zmq",
-        ),
-        fix=(
-            "serve/grpc_frontend/ is a CPU-only OpenAI frontend adapter backed by "
-            "tensorrt_llm.llmapi.engine_client.grpc and tensorrt_llm.contracts.engine.v1. "
-            "Keep engine-side gRPC server code in tensorrt_llm.executor.grpc, local runtime code "
-            "in tensorrt_llm._torch, and ZMQ IPC code in tensorrt_llm.executor.zmq_wire / "
-            "tensorrt_llm.llmapi.engine_client.proxy."
-        ),
-    ),
-    Contract(
         name="llmapi/engine_client/grpc/ is a pure protocol client with no serve or commands imports",
         importers=("tensorrt_llm.llmapi.engine_client.grpc",),
         forbidden=(
@@ -167,7 +148,7 @@ CONTRACTS = (
         ),
         fix=(
             "Keep tensorrt_llm.llmapi.engine_client.grpc free of serving, CLI, runtime, and "
-            "engine-server imports; place OpenAIServer adapters in tensorrt_llm.serve.grpc_frontend."
+            "engine-server imports; expose duck-typed metadata on engine exceptions/proxy instead."
         ),
     ),
     Contract(
