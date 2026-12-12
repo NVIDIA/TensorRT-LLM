@@ -14,6 +14,11 @@ Scores are a sum of ReLUs times a positive scale, so non-negative: their fp32 bi
 patterns, read as int32, order like their values (a negative zero is taken as zero, a
 NaN ranks above everything).
 
+A call of at least `WARP_MIN_ROWS` rows over a table of at most `WARP_MAX_WIDTH` columns
+takes `_TopkExpandWarpKernel`, one warp a row: the row's keys stay in registers, the
+threshold is found by a bitwise search with warp sums, and no CTA-wide barrier is needed.
+The selection is the same, bit for bit.
+
 A table wider than one CTA's four keys a thread (`MAX_WIDTH`, e.g. the 65536 columns of a
 262144-token `max_seq_len`) takes `_TopkExpandWideKernel`, still one CTA a row and one
 launch: the row's window is staged in shared memory, a bound every top-k key clears is
@@ -77,6 +82,16 @@ _SMEM_RESERVED = 1024
 #: and the alignment padding of its allocations.
 _WIDE_FIXED_WORDS = _HIST + 2 * CAP + 3 * 32 + 64 + 16
 _WIDE_PAD = 10 * 128
+
+#: Rows at and above which a call over a table of at most `WARP_MAX_WIDTH` columns takes the
+#: warp kernel (`_TopkExpandWarpKernel`); below it the CTA-a-row kernel's shorter per-row
+#: latency wins.
+WARP_MIN_ROWS = 1536
+#: Rows (warps) a CTA of the warp kernel.
+WARP_ROWS_PER_CTA = 8
+#: The widest table the warp kernel takes (a lane holds four keys of each 128-column chunk
+#: in registers); on wider tables it can lose to the CTA-a-row kernel.
+WARP_MAX_WIDTH = 3168
 
 
 def _threads(width: int) -> int:
@@ -427,6 +442,230 @@ class _TopkExpandKernel:
                             if tail_start + off < seqlen:
                                 val = tail_start + off
                     mSel[row, col] = val
+
+
+class _TopkExpandWarpKernel:
+    """`_TopkExpandKernel`'s selection and expansion, one warp a row: the row's keys in
+    registers (four consecutive a lane per 128-column chunk), the threshold by a bitwise
+    binary search with warp sums (stopping once exactly k keys clear it), ties at the
+    threshold to the higher block by a second search over block indices, the selected
+    blocks compacted in block order into shared memory by per-chunk warp scans, and both
+    outputs written by consecutive lanes on consecutive columns."""
+
+    def __init__(self, *, width, key_stride, block_topk, compress, token_topk, pdl):
+        self.width, self.key_stride, self.k, self.cr, self.token_topk, self.pdl = (
+            width,
+            key_stride,
+            block_topk,
+            compress,
+            token_topk,
+            pdl,
+        )
+        self.final = token_topk + compress - 1
+        self.warps = WARP_ROWS_PER_CTA
+        self.chunks = -(-width // (KPT * 32))
+        self.kpl = self.chunks * KPT
+        self.idx_bits = max(1, (width - 1).bit_length())
+
+    @cute.jit
+    def __call__(
+        self,
+        keys_t: cute.Tensor,
+        end_ptr: cute.Pointer,
+        pos_ptr: cute.Pointer,
+        len_ptr: cute.Pointer,
+        topk_ptr: cute.Pointer,
+        sel_ptr: cute.Pointer,
+        order_ptr: cute.Pointer,
+        rows: cutlass.Int32,
+        stream,
+    ):
+        # As `_TopkExpandKernel.__call__`; `order_ptr` is the wide kernel's (unread).
+        mKeys = cute.make_tensor(
+            keys_t.iterator, cute.make_layout((rows, self.width), stride=(self.key_stride, 1))
+        )
+        per_row = cute.make_layout((rows,), stride=(1,))
+        mEnd = cute.make_tensor(end_ptr, per_row)
+        mPos = cute.make_tensor(pos_ptr, per_row)
+        mLen = cute.make_tensor(len_ptr, per_row)
+        mTopk = cute.make_tensor(topk_ptr, cute.make_layout((rows, self.k), stride=(self.k, 1)))
+        mSel = cute.make_tensor(
+            sel_ptr, cute.make_layout((rows, self.final), stride=(self.final, 1))
+        )
+        ld_keys = cute.make_copy_atom(
+            cute.nvgpu.CopyG2ROp(), cutlass.Int32, num_bits_per_copy=32 * KPT
+        )
+        self.kernel(mKeys, mEnd, mPos, mLen, mTopk, mSel, ld_keys, rows).launch(
+            grid=[(rows + self.warps - 1) // self.warps, 1, 1],
+            block=[self.warps * 32, 1, 1],
+            smem=self.warps * self.k * 4 + 128,
+            stream=stream,
+            use_pdl=self.pdl,
+        )
+
+    @cute.jit
+    def _wsum(self, x):
+        return cute.arch.warp_redux_sync(x, "add")
+
+    @cute.kernel
+    def kernel(
+        self, mKeys, mEnd, mPos, mLen, mTopk, mSel, ld_keys: cute.CopyAtom, rows: cutlass.Int32
+    ):
+        bidx, _, _ = cute.arch.block_idx()
+        warp = cute.arch.warp_idx()
+        lane = cute.arch.lane_idx()
+        k: cutlass.Constexpr = self.k
+        cr: cutlass.Constexpr = self.cr
+        nch: cutlass.Constexpr = self.chunks
+        kpl: cutlass.Constexpr = self.kpl
+        smem = cutlass.utils.SmemAllocator()
+        # Each warp's selected blocks, in block order.
+        order = smem.allocate_tensor(
+            cutlass.Int32, cute.make_layout((self.warps, k), stride=(k, 1)), byte_alignment=16
+        )
+
+        row = bidx * self.warps + warp
+        live = row < rows
+        r = cutlass.select_(live, row, 0)
+        # The row's metadata, host-filled: read before the wait.
+        n = mEnd[r]
+        seqlen = mLen[r]
+        visible = cutlass.Int32(mPos[r]) + 1
+        if const_expr(self.pdl):
+            cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
+
+        if live:
+            # 1. Four consecutive keys a lane per chunk; a column past the window is no
+            # candidate (-1), a negative key (-0.0) ranks as zero.
+            keys = cute.make_rmem_tensor(cute.make_layout((kpl,), stride=(1,)), cutlass.Int32)
+            keys.fill(-1)
+            tmp = cute.make_rmem_tensor(cute.make_layout((KPT,), stride=(1,)), cutlass.Int32)
+            kv = cute.logical_divide(mKeys, (None, KPT))
+            for i in cutlass.range_constexpr(nch):
+                if (i * 32 + lane) * KPT < self.width:
+                    cute.copy(ld_keys, kv[r, (None, i * 32 + lane)], tmp)
+                    for c in cutlass.range_constexpr(KPT):
+                        keys[i * KPT + c] = tmp[c]
+            for i in cutlass.range_constexpr(nch):
+                for c in cutlass.range_constexpr(KPT):
+                    b = keys[i * KPT + c]
+                    if b < 0:
+                        b = cutlass.Int32(0)
+                    if (i * 32 + lane) * KPT + c >= n:
+                        b = cutlass.Int32(-1)
+                    keys[i * KPT + c] = b
+
+            total = n
+            if n > k:
+                total = cutlass.Int32(k)
+            # 2. The threshold: the largest `thr` with at least k keys at or above it, bit by
+            # bit from the top. Exactly k keys at or above a candidate end the search with no
+            # ties to break (`exact`).
+            thr = cutlass.Int32(0)
+            exact = cutlass.Int32(0)
+            cut = cutlass.Int32(0)
+            if n > k:
+                for t in cutlass.range(31):
+                    if exact == 0:
+                        cand = thr | (cutlass.Int32(1) << (30 - t))
+                        cnt = cutlass.Int32(0)
+                        for j in cutlass.range_constexpr(kpl):
+                            cnt = cnt + cutlass.select_(keys[j] >= cand, 1, 0)
+                        cnt = self._wsum(cnt)
+                        if cnt >= k:
+                            thr = cand
+                            if cnt == k:
+                                exact = cutlass.Int32(1)
+                if exact == 0:
+                    # `thr` is the k-th largest key: the keys above it all go in, then `need`
+                    # of those equal to it, the highest blocks first (the largest `cut` with
+                    # at least `need` ties at or above it).
+                    gt = cutlass.Int32(0)
+                    for j in cutlass.range_constexpr(kpl):
+                        gt = gt + cutlass.select_(keys[j] > thr, 1, 0)
+                    need = k - self._wsum(gt)
+                    for t in cutlass.range(self.idx_bits):
+                        cand = cut | (cutlass.Int32(1) << (self.idx_bits - 1 - t))
+                        cnt = cutlass.Int32(0)
+                        for i in cutlass.range_constexpr(nch):
+                            for c in cutlass.range_constexpr(KPT):
+                                col = (i * 32 + lane) * KPT + c
+                                cnt = cnt + cutlass.select_(
+                                    (keys[i * KPT + c] == thr) & (col >= cand), 1, 0
+                                )
+                        cnt = self._wsum(cnt)
+                        if cnt >= need:
+                            cut = cand
+
+            # 3. Block order: per chunk, a warp scan of the lanes' selected counts places
+            # each selected block.
+            run = cutlass.Int32(0)
+            pick = cute.make_rmem_tensor(cute.make_layout((KPT,), stride=(1,)), cutlass.Int32)
+            for i in cutlass.range_constexpr(nch):
+                own = cutlass.Int32(0)
+                for c in cutlass.range_constexpr(KPT):
+                    key = keys[i * KPT + c]
+                    col = (i * 32 + lane) * KPT + c
+                    s = cutlass.Int32(0)
+                    if n <= k:
+                        s = cutlass.select_(key >= 0, 1, 0)
+                    else:
+                        if exact == 1:
+                            s = cutlass.select_(key >= thr, 1, 0)
+                        else:
+                            s = cutlass.select_((key > thr) | ((key == thr) & (col >= cut)), 1, 0)
+                    pick[c] = s
+                    own = own + s
+                incl = own
+                for off in (1, 2, 4, 8, 16):
+                    up = cute.arch.shuffle_sync_up(incl, offset=off)
+                    if lane >= off:
+                        incl = incl + up
+                p = run + incl - own
+                for c in cutlass.range_constexpr(KPT):
+                    if pick[c] == 1:
+                        order[warp, p] = (i * 32 + lane) * KPT + c
+                        p = p + 1
+                run = run + cute.arch.shuffle_sync(incl, 31)
+            cute.arch.sync_warp()
+
+            # 4. The block list, then -1; its expansion, the causal tail after the selected
+            # tokens, then -1.
+            for c in cutlass.range_constexpr(-(-k // 32)):
+                s = c * 32 + lane
+                if s < k:
+                    blk = cutlass.Int32(-1)
+                    if s < total:
+                        blk = order[warp, s]
+                    mTopk[row, s] = blk
+            tail_start = (visible // cr) * cr
+            tail_count = visible - tail_start
+            body = total * cr
+            if body > self.token_topk:
+                body = cutlass.Int32(self.token_topk)
+            for c in cutlass.range_constexpr(-(-self.final // 32)):
+                col = c * 32 + lane
+                if col < self.final:
+                    val = cutlass.Int32(-1)
+                    if col < body:
+                        tok = order[warp, col // cr] * cr + col % cr
+                        if tok < seqlen:
+                            val = tok
+                    else:
+                        off = col - body
+                        if off < cr - 1:
+                            if off < tail_count:
+                                if tail_start + off < seqlen:
+                                    val = tail_start + off
+                    mSel[row, col] = val
+
+
+_TopkExpandWarpKernel.kernel.set_name_prefix(
+    _TopkExpandWarpKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 def _cache_slabs(width: int, threads: int, ctas: int) -> int:
@@ -1143,7 +1382,8 @@ class _TopkExpandWideKernel:
 
 
 #: One compiled launch per score-table geometry, k, compress ratio, token budget, index
-#: dtypes, PDL and wide-kernel configuration; the row count is a runtime argument.
+#: dtypes, PDL, warp or CTA-a-row kernel and wide-kernel configuration; the row count is a
+#: runtime argument.
 _COMPILED: dict = {}
 
 
@@ -1205,6 +1445,7 @@ def launch(
         return sel
     pdl = bool(pdl and get_env_enable_pdl())
     keys = scores.view(torch.int32)
+    warp = rows >= WARP_MIN_ROWS and width <= WARP_MAX_WIDTH
     key = (
         width,
         scores.stride(0),
@@ -1214,6 +1455,7 @@ def launch(
         query_positions.dtype,
         sequence_lengths.dtype,
         pdl,
+        warp,
         None if width <= MAX_WIDTH else _wide_config(rows, scores.device, row_order is not None),
     )
     ptrs = (
@@ -1236,7 +1478,7 @@ def launch(
             pdl=pdl,
         )
         if width <= MAX_WIDTH:
-            kernel = _TopkExpandKernel(**geometry)
+            kernel = (_TopkExpandWarpKernel if warp else _TopkExpandKernel)(**geometry)
         else:
             threads, ctas, prefilter, order = key[-1]
             kernel = _TopkExpandWideKernel(
@@ -1282,12 +1524,21 @@ _CORE_WIDTH = 2304
 _MTP_WIDTH = 4096
 _TUNE_WIDTH = 65568
 _TUNE_WIDTH_NO_MTP = 65536
+#: `max_seq_len` 12288 with MTP's extra pages (388 pages): one warp a row from `WARP_MIN_ROWS`
+#: rows.
+_WIDTH_12K = 3104
 
 
 def _spread(edges: tuple, count: int, first: int, last: int) -> tuple:
     """`edges`, then `count - len(edges)` values spread evenly over `[first, last]`."""
     fill = count - len(edges)
     return tuple(edges) + tuple(first + (r * (last - first)) // (fill - 1) for r in range(fill))
+
+
+def _mtp3_verify_12k(requests: int) -> tuple:
+    """MTP3 verify at `_WIDTH_12K`: `requests` x 4 consecutive rows, windows from 0 blocks
+    through k - 1, k and k + 1 to the full 3104-block window."""
+    return tuple((start, 4) for start in _spread((1, 2045, 2049, 12412), requests, 5, 12411))
 
 
 #: 128 one-row decode requests at core's width. The edges are windows of 0 and 1 blocks,
@@ -1299,6 +1550,11 @@ _CORE_DECODE_128 = _spread(
 #: MTP7 verify at MTP's width: 128 requests x 8 consecutive rows, one starting where its
 #: rows cross k blocks and one ending at the full 4096-block window.
 _MTP7_VERIFY_1024 = tuple((start, 8) for start in _spread((1, 2041, 2044, 16376), 128, 9, 16375))
+#: 2048 decode rows at `_WIDTH_12K`: windows of 0, 1, k - 1, k, k + 1 and 3104 blocks among
+#: them.
+_DECODE_2048 = _spread(
+    (1, 2, 3, 6, 7, 2046, 2047, 2048, 2051, 2052, 12412, 12414, 12415), 2048, 8, 12415
+)
 #: Decode rows at the tune's 65536-wide table, by window: 0 and 1 blocks, k - 1, k and k + 1,
 #: one slab (4096 columns) - 1, itself and + 1, the 1024-thread CTA's window cache (11 slabs,
 #: 45056 blocks) - 1, itself and + 1, the whole table, and four between.
@@ -1399,6 +1655,30 @@ class QsaTopkExpandDecode(OpWrapper):
                 rows=8192, chunk=(8192, 8192), relu_sparse=True, out_margin=64, width=_MTP_WIDTH
             ),
         ),
+        # One warp a row: `WARP_MIN_ROWS` rows and more over at most `WARP_MAX_WIDTH` columns
+        # (the 2048-row chunks at 2560 and 2304 above take it too); one CTA a row below it.
+        Cell(
+            why="MTP3 verify at max_batch_size 512: 2048 rows (512 requests x 4) at the "
+            "3104-wide table, windows from 0 blocks to the full table, relu-sparse",
+            spec=dict(
+                rows=2048, requests=_mtp3_verify_12k(512), relu_sparse=True, width=_WIDTH_12K
+            ),
+        ),
+        Cell(
+            why="2048 decode rows at the 3104-wide table, windows of 0, 1, k-1, k, k+1 and 3104 "
+            "blocks, relu-sum scores: the threshold search ending on exactly k keys",
+            spec=dict(rows=2048, pos=_DECODE_2048, relu_sum=True, width=_WIDTH_12K),
+        ),
+        Cell(
+            why="MTP3 verify at 384 requests: 1536 rows at the 3104-wide table, log-normal "
+            "scores at bf16 resolution: ties at a nonzero threshold, one warp a row",
+            spec=dict(rows=1536, requests=_mtp3_verify_12k(384), lognormal=True, width=_WIDTH_12K),
+        ),
+        Cell(
+            why="MTP3 verify at 256 requests: 1024 rows at the 3104-wide table, log-normal "
+            "scores at bf16 resolution, one CTA a row (its last warp partial)",
+            spec=dict(rows=1024, requests=_mtp3_verify_12k(256), lognormal=True, width=_WIDTH_12K),
+        ),
         # The tune's tables (`max_seq_len` 262144): 65568 columns with MTP's extra pages,
         # 65536 without, past `MAX_WIDTH`, so the wide kernel's. Relu-sum scores are the
         # indexer's form (four heads' ReLUs summed): the prefilter keeps ~5% of a window.
@@ -1447,21 +1727,25 @@ class QsaTopkExpandDecode(OpWrapper):
     Metadata consumed: `qsa_visible_blocks` (`row_ends`), the rows' logical positions
     and sequence lengths. Preconditions: zero row starts; `scores` fp32 `[rows, W]`, unit
     column stride, 16-byte aligned rows, `W % 4 == 0` and `W <= 131072` (up to 4096 the
-    narrow kernel, four keys a thread and at most 1024 threads; wider tables the wide
-    kernel, `_TopkExpandWideKernel`); `topk_indices` int32 `[rows, K]` contiguous; `row_ends` int32,
-    the positions and lengths int32 or int64, each a contiguous `[rows]`. Ties: the higher
-    block at the threshold, as `qsa_canonical_selection` rewrites the CUDA top-k's pick.
+    narrow kernel, four keys a thread and at most 1024 threads, or from `WARP_MIN_ROWS`
+    rows up to `WARP_MAX_WIDTH` columns `_TopkExpandWarpKernel`, one warp a row; wider
+    tables the wide kernel, `_TopkExpandWideKernel`); `topk_indices` int32 `[rows, K]`
+    contiguous; `row_ends` int32, the positions and lengths int32 or int64, each a
+    contiguous `[rows]`. Ties: the higher block at the threshold, as
+    `qsa_canonical_selection` rewrites the CUDA top-k's pick.
     `row_order` (optional): int32 `[rows]`, a permutation of the rows, longest window first,
     read by the wide kernel past one wave of rows (`orders_rows`), after the wait; a caller
     sorts once a step for every layer.
 
     Compiled once per score-table width and row stride (the block table's, fixed for an
-    engine), k, compress ratio, token budget, index dtypes and PDL: the row count is a
-    runtime argument, so an eager step's context rows, any count, reuse the kernel (read
-    from the launch, not pinned by a test).
+    engine), k, compress ratio, token budget, index dtypes and PDL, and up to
+    `WARP_MAX_WIDTH` columns once on each side of `WARP_MIN_ROWS`: the row count is
+    otherwise a runtime argument, so an eager step's context rows, any count, reuse those
+    kernels (read from the launch, not pinned by a test).
 
     JIT-compiled: `cute.compile` (`--enable-tvm-ffi`) on a key's first call, for the device
-    that makes it. The cells ran that path on sm_103 and sm_107 at widths 2560, 2304 and 4096.
+    that makes it. The cells ran that path on sm_103 and sm_107 at widths 2560, 2304 and 4096
+    one CTA a row; the warp kernel's cells and the 3104-wide ones on sm_90.
 
     Certified, every cell bitwise against `reference` (block list and token selection):
     - tp1's cells at 2560 columns: decode 1 row of near-equal scores, 4 rows, 16 rows of
@@ -1473,6 +1757,14 @@ class QsaTopkExpandDecode(OpWrapper):
       - MTP7 verify, 1024 rows (128 requests x 8) at 4096;
       - a 2048-row context chunk at 2304, through `out`;
       - an 8192-row chunk (`max_num_tokens`) at 4096, through `out`.
+    - At `_WIDTH_12K` 3104 (its last 128-column chunk partial), with windows of 0, 1, 511,
+      512, 513 and 3104 blocks among each cell's rows: MTP3 verify steps of 512 requests
+      (2048 rows, relu-sparse), 384 (1536 rows) and 256 (1024 rows), the last two with
+      log-normal scores at bf16 resolution (ties at a nonzero threshold), and 2048 decode
+      rows of relu-sum scores (the search ending on exactly k keys).
+    - One warp a row (`WARP_MIN_ROWS` rows and more, up to `WARP_MAX_WIDTH` columns): the
+      3104-wide cells but the 1024-row step, and the 2048-row context chunks at 2560 and
+      2304 above.
     - The tune's tables (`max_seq_len` 262144: 65568 columns with MTP's pages, 65536
       without), the wide kernel: a 4-row MTP3 verify at ~84k tokens and 16 decode rows at
       the edges of k, a 4096-column slab, the 45056-block window cache and the whole table
@@ -1480,11 +1772,11 @@ class QsaTopkExpandDecode(OpWrapper):
       relu-sparse rows (more candidates than the list holds: the whole-window path, the
       zero class straddling the budget); 3 rows of equal scores; and ht_dep4's 8160-row
       context chunk through `out` (two CTAs an SM past one wave of rows).
-    - A CUDA-graph replay at 1x2560, 1x2304, 128x2304, 1024x4096, 4x65568, 16x65536 and
-      2x65536. The scores are refilled before each replay, and the selection, read after
-      the wait, must equal the reference.
-    The widths are derived from `max_seq_len` (288, 512 and 8192 (+4) pages of 32 tokens),
-    not read off an engine. 4096 is `MAX_WIDTH`: 1024 threads, the largest CTA; wider
+    - A CUDA-graph replay at 1x2560, 1x2304, 128x2304, 1024x4096, 2048x3104, 4x65568,
+      16x65536 and 2x65536. The scores are refilled before each replay, and the selection,
+      read after the wait, must equal the reference.
+    The widths are derived from `max_seq_len` (288, 384 (+4), 512 and 8192 (+4) pages of 32
+    tokens), not read off an engine. 4096 is `MAX_WIDTH`: 1024 threads, the largest CTA; wider
     tables take the wide kernel, compiled per row-count class (one CTA an SM up to the
     SM count, two past it; with a `row_order`, one up to twice the SM count, two past it).
 
@@ -1492,8 +1784,9 @@ class QsaTopkExpandDecode(OpWrapper):
     while `k * compress_ratio` places the tokens, so a smaller budget writes past each row.
 
     Not certified:
-    - threshold bins ranked pairwise at 2304 and 4096 columns (the log-normal cell is at 2560);
-    - decode batches other than 1, 4, 16 and 128 rows;
+    - threshold bins ranked pairwise at 2304 and 4096 columns (the CTA-a-row log-normal cells
+      are at 2560 and 3104);
+    - decode batches other than 1, 4, 16, 128 and 2048 rows;
     - a NaN inside a window (it ranks above every finite score: the caller keeps the window finite);
     - index dtypes other than int64 positions and int32 lengths.
 
