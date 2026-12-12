@@ -369,3 +369,79 @@ def test_h3_tensor_parallel(tp_size: int, ulysses_size: int, backend: str, run_h
         tp_size=tp_size,
         ulysses_size=ulysses_size,
     )
+
+
+def _logic_h3_rank_local_projections(rank: int, world_size: int) -> None:
+    device = torch.device("cuda", rank)
+    torch.manual_seed(42)
+    models = []
+    for sharded in (False, True):
+        # No blocks and no refiner layers: embed, final norm, unembed.
+        config = _make_model_config()
+        config.pretrained_config.num_layers = config.pretrained_config.num_refiner_layers = 0
+        if sharded:
+            vgm = VisualGenMapping(world_size=world_size, rank=rank, ulysses_size=world_size)
+            config.visual_gen_mapping = vgm
+            config.mapping = vgm.to_llm_mapping()
+        models.append(MiniMaxH3Transformer3DModel(config).to(device).eval())
+    reference, candidate = models
+    with torch.no_grad():
+        for name, parameter in reference.named_parameters():
+            if "norm" in name and name.endswith("weight"):
+                parameter.fill_(1)
+            else:
+                parameter.normal_(0, 0.02)
+    candidate.load_state_dict(reference.state_dict())
+    # Text, a conditioning video row, audio and two more video rows: the four runs of a
+    # contiguous first-frame layout, with one appended row on two ranks.
+    inputs = _inputs(device, 3)
+    inputs["token_tags"] = torch.tensor([1, 0, 2, 0, 0], device=device)
+    inputs["video_indices"] = torch.tensor([1, 3, 4], device=device)
+    inputs["audio_indices"] = torch.tensor([2], device=device)
+    sharder = candidate.sharder
+    projected_in = []
+    hooks = [
+        projection.register_forward_pre_hook(
+            lambda module, args: projected_in.append(args[0].shape[1])
+        )
+        for projection in (candidate.proj_in, candidate.audio_proj_in)
+    ]
+    with (
+        torch.inference_mode(),
+        patch.object(sharder, "shard", wraps=sharder.shard) as shard,
+        patch.object(sharder, "gather", wraps=sharder.gather) as gather,
+    ):
+        expected = reference(**inputs)
+        # The layout cached once per request, as the pipelines call the transformer.
+        static_context = candidate.prepare_static_context(
+            inputs["encoder_hidden_states"], inputs["position_ids"]
+        )
+        layout_info = candidate.attach_layout_info(
+            static_context,
+            token_tags=inputs["token_tags"],
+            video_indices=inputs["video_indices"],
+            audio_indices=inputs["audio_indices"],
+            text_indices=inputs["text_indices"],
+            num_condition_video_rows=1,
+        )
+        assert layout_info.pack_kind == "fl2va"
+        cached = {"encoder_hidden_states": None, "position_ids": None}
+        actual = candidate(**(inputs | cached), static_context=static_context)
+    for hook in hooks:
+        hook.remove()
+    # Both halves ran on the rows of this rank: no hidden state was sharded, the rank projected
+    # in no more media rows than it owns, and the ranks gathered what both heads projected.
+    (sent,) = (call.args[0] for call in gather.call_args_list)
+    assert not any(call.args[0].ndim == 3 for call in shard.call_args_list)
+    assert sent.dtype == torch.float32 and sent.shape == (1, 3, 5)
+    assert sum(projected_in) <= sent.shape[1]
+    torch.testing.assert_close(actual.sample, expected.sample, rtol=2e-3, atol=2e-3)
+    torch.testing.assert_close(actual.audio_sample, expected.audio_sample, rtol=2e-3, atol=2e-3)
+    dist.barrier()
+
+
+def test_h3_rank_local_projections(run_h3_ranks) -> None:
+    """Both projection halves of a sharded transformer over a real all-gather."""
+    if torch.cuda.device_count() < 2:
+        pytest.skip("Requires 2 CUDA GPUs")
+    run_h3_ranks(2, _logic_h3_rank_local_projections)

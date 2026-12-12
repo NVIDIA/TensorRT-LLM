@@ -55,6 +55,7 @@ from .attention_adapters import (
 from .linear import Linear
 from .mlp import GatedMLP
 from .norm import RMSNorm
+from .rank_local_projections import can_unembed_local_rows, embed_local_rows, unembed_local_rows
 from .sequence_sharder import H3SequenceSharder, shard_dit_inputs, shard_refiner_inputs
 
 MINIMAX_H3_MODALITY_NUM = 3
@@ -1283,65 +1284,77 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         if static_context.text_embeds.shape[1] != text_indices.numel():
             raise ValueError("text_indices must contain one entry for every cached text embedding.")
 
-        video_embeds = self._project(self.proj_in, hidden_states)
-        audio_embeds = self._project(self.audio_proj_in, audio_hidden_states)
         text_embeds = static_context.text_embeds
-        if (
-            layout_info is not None
-            and layout_info.pack_kind == "t2va"
-            and video_embeds.shape[1] == layout_info.n_video
-            and audio_embeds.shape[1] == layout_info.n_audio
-        ):
-            packed_hidden_states = torch.cat(
-                (
-                    text_embeds,
-                    audio_embeds.to(text_embeds.dtype),
-                    video_embeds.to(text_embeds.dtype),
-                ),
-                dim=1,
-            )
-        elif (
-            layout_info is not None
-            and layout_info.pack_kind == "fl2va"
-            and video_embeds.shape[1] == layout_info.n_video
-            and audio_embeds.shape[1] == layout_info.n_audio
-        ):
-            video_bf16 = video_embeds.to(text_embeds.dtype)
-            c = layout_info.n_cond_video
-            packed_hidden_states = torch.cat(
-                (
-                    text_embeds,
-                    video_bf16[:, :c],
-                    audio_embeds.to(text_embeds.dtype),
-                    video_bf16[:, c:],
-                ),
-                dim=1,
-            )
-        else:
-            packed_hidden_states = text_embeds.new_zeros(
-                (text_embeds.shape[0], sequence_length, text_embeds.shape[-1])
-            )
-            if not (
-                packed_hidden_states.requires_grad
-                or text_embeds.requires_grad
-                or video_embeds.requires_grad
-                or audio_embeds.requires_grad
+        # A sharded rank embeds and unembeds only the rows it owns (rank_local_projections.py).
+        # Each half runs the full-sequence statements when its conditions do not hold.
+        rank_local = self.sharder.size > 1
+        packed_hidden_states = (
+            embed_local_rows(self, hidden_states, audio_hidden_states, text_embeds, layout_info)
+            if rank_local
+            else None
+        )
+        hidden_states_are_local = packed_hidden_states is not None
+        if not hidden_states_are_local:
+            video_embeds = self._project(self.proj_in, hidden_states)
+            audio_embeds = self._project(self.audio_proj_in, audio_hidden_states)
+            if (
+                layout_info is not None
+                and layout_info.pack_kind == "t2va"
+                and video_embeds.shape[1] == layout_info.n_video
+                and audio_embeds.shape[1] == layout_info.n_audio
             ):
-                packed_hidden_states.index_copy_(1, text_indices, text_embeds)
-                packed_hidden_states.index_copy_(
-                    1, video_indices, video_embeds.to(text_embeds.dtype)
+                packed_hidden_states = torch.cat(
+                    (
+                        text_embeds,
+                        audio_embeds.to(text_embeds.dtype),
+                        video_embeds.to(text_embeds.dtype),
+                    ),
+                    dim=1,
                 )
-                packed_hidden_states.index_copy_(
-                    1, audio_indices, audio_embeds.to(text_embeds.dtype)
+            elif (
+                layout_info is not None
+                and layout_info.pack_kind == "fl2va"
+                and video_embeds.shape[1] == layout_info.n_video
+                and audio_embeds.shape[1] == layout_info.n_audio
+            ):
+                video_bf16 = video_embeds.to(text_embeds.dtype)
+                c = layout_info.n_cond_video
+                packed_hidden_states = torch.cat(
+                    (
+                        text_embeds,
+                        video_bf16[:, :c],
+                        audio_embeds.to(text_embeds.dtype),
+                        video_bf16[:, c:],
+                    ),
+                    dim=1,
                 )
             else:
-                packed_hidden_states = packed_hidden_states.index_copy(1, text_indices, text_embeds)
-                packed_hidden_states = packed_hidden_states.index_copy(
-                    1, video_indices, video_embeds.to(text_embeds.dtype)
+                packed_hidden_states = text_embeds.new_zeros(
+                    (text_embeds.shape[0], sequence_length, text_embeds.shape[-1])
                 )
-                packed_hidden_states = packed_hidden_states.index_copy(
-                    1, audio_indices, audio_embeds.to(text_embeds.dtype)
-                )
+                if not (
+                    packed_hidden_states.requires_grad
+                    or text_embeds.requires_grad
+                    or video_embeds.requires_grad
+                    or audio_embeds.requires_grad
+                ):
+                    packed_hidden_states.index_copy_(1, text_indices, text_embeds)
+                    packed_hidden_states.index_copy_(
+                        1, video_indices, video_embeds.to(text_embeds.dtype)
+                    )
+                    packed_hidden_states.index_copy_(
+                        1, audio_indices, audio_embeds.to(text_embeds.dtype)
+                    )
+                else:
+                    packed_hidden_states = packed_hidden_states.index_copy(
+                        1, text_indices, text_embeds
+                    )
+                    packed_hidden_states = packed_hidden_states.index_copy(
+                        1, video_indices, video_embeds.to(text_embeds.dtype)
+                    )
+                    packed_hidden_states = packed_hidden_states.index_copy(
+                        1, audio_indices, audio_embeds.to(text_embeds.dtype)
+                    )
 
         if precomputed_adaln is not None:
             temb = precomputed_adaln.temb
@@ -1391,6 +1404,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
             has_interior_padding=(
                 layout_info.has_interior_padding if layout_info is not None else None
             ),
+            hidden_states_are_local=hidden_states_are_local,
         )
 
         attention_inputs = {} if vsa_metadata is None else {"vsa_metadata": vsa_metadata}
@@ -1453,38 +1467,48 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
                 timestep_indices_for_norm,
                 precomputed_mod=norm_out_mod,
             )
-        packed_hidden_states = self.sharder.gather(
-            packed_hidden_states,
-            dim=1,
-            unpad_to=sequence_length,
-        )
-        if not self.proj_out.has_any_quant and not self.audio_proj_out.has_any_quant:
-            if layout_info is not None and layout_info.pack_kind == "t2va":
-                a_start = layout_info.n_text
-                v_start = a_start + layout_info.n_audio
-                video_hidden = packed_hidden_states[:, v_start:]
-                audio_hidden = packed_hidden_states[:, a_start:v_start]
-            elif layout_info is not None and layout_info.pack_kind == "fl2va":
-                t_end = layout_info.n_text
-                a_start = t_end + layout_info.n_cond_video
-                a_end = a_start + layout_info.n_audio
-                video_hidden = torch.cat(
-                    (packed_hidden_states[:, t_end:a_start], packed_hidden_states[:, a_end:]),
-                    dim=1,
-                )
-                audio_hidden = packed_hidden_states[:, a_start:a_end]
-            else:
-                video_hidden = packed_hidden_states.index_select(1, video_indices)
-                audio_hidden = packed_hidden_states.index_select(1, audio_indices)
-            video_output = self._project(self.proj_out, video_hidden)
-            audio_output = self._project(self.audio_proj_out, audio_hidden)
+        if rank_local and can_unembed_local_rows(self):
+            video_output, audio_output = unembed_local_rows(
+                self,
+                packed_hidden_states,
+                layout_info,
+                sequence_length,
+                video_indices,
+                audio_indices,
+            )
         else:
-            video_output = self._project(self.proj_out, packed_hidden_states).index_select(
-                1, video_indices
+            packed_hidden_states = self.sharder.gather(
+                packed_hidden_states,
+                dim=1,
+                unpad_to=sequence_length,
             )
-            audio_output = self._project(self.audio_proj_out, packed_hidden_states).index_select(
-                1, audio_indices
-            )
+            if not self.proj_out.has_any_quant and not self.audio_proj_out.has_any_quant:
+                if layout_info is not None and layout_info.pack_kind == "t2va":
+                    a_start = layout_info.n_text
+                    v_start = a_start + layout_info.n_audio
+                    video_hidden = packed_hidden_states[:, v_start:]
+                    audio_hidden = packed_hidden_states[:, a_start:v_start]
+                elif layout_info is not None and layout_info.pack_kind == "fl2va":
+                    t_end = layout_info.n_text
+                    a_start = t_end + layout_info.n_cond_video
+                    a_end = a_start + layout_info.n_audio
+                    video_hidden = torch.cat(
+                        (packed_hidden_states[:, t_end:a_start], packed_hidden_states[:, a_end:]),
+                        dim=1,
+                    )
+                    audio_hidden = packed_hidden_states[:, a_start:a_end]
+                else:
+                    video_hidden = packed_hidden_states.index_select(1, video_indices)
+                    audio_hidden = packed_hidden_states.index_select(1, audio_indices)
+                video_output = self._project(self.proj_out, video_hidden)
+                audio_output = self._project(self.audio_proj_out, audio_hidden)
+            else:
+                video_output = self._project(self.proj_out, packed_hidden_states).index_select(
+                    1, video_indices
+                )
+                audio_output = self._project(
+                    self.audio_proj_out, packed_hidden_states
+                ).index_select(1, audio_indices)
 
         if not return_dict:
             return video_output, audio_output

@@ -1782,6 +1782,11 @@ def test_ulysses_forward_aligns_metadata_and_unpads_outputs(
     )
     expected = model(**inputs)
     handle.remove()
+    # A sharded rank projects its normed rows with both output heads; the ranks gather that.
+    baseline_projected = torch.cat(
+        [head(baseline_packed[0].float()) for head in (model.proj_out, model.audio_proj_out)],
+        dim=-1,
+    )
     padded_length = ((sequence_length + world_size - 1) // world_size) * world_size
     pad = padded_length - sequence_length
     full_indices = F.pad(
@@ -1812,11 +1817,11 @@ def test_ulysses_forward_aligns_metadata_and_unpads_outputs(
                 valid = max(0, min(tensor.shape[1], sequence_length - offset))
                 torch.testing.assert_close(
                     tensor[:, :valid],
-                    baseline_packed[0][:, offset : offset + valid],
+                    baseline_projected[:, offset : offset + valid],
                     rtol=2e-2,
                     atol=2e-3,
                 )
-                return baseline_packed[0]
+                return baseline_projected
 
         class CaptureBlock(nn.Module):
             def forward(
@@ -1852,13 +1857,16 @@ def test_ulysses_forward_aligns_metadata_and_unpads_outputs(
             H3PaddingDelivery.HOST_PREFIX if backend == "TRTLLM" else H3PaddingDelivery.MASK
         )
         model.sharder = RankSharder()
+        model.sharder.rank = rank
         model.transformer_blocks = nn.ModuleList([CaptureBlock()])
         handle = model.norm_out.register_forward_pre_hook(check_norm_indices)
         with torch.inference_mode(inference_mode):
             actual = model(**inputs)
         handle.remove()
-        torch.testing.assert_close(actual.sample, expected.sample, rtol=0, atol=0)
-        torch.testing.assert_close(actual.audio_sample, expected.audio_sample, rtol=0, atol=0)
+        # The heads project all rows here and the video or audio rows alone on one rank, and a
+        # GEMM may round a row differently when its call holds other rows.
+        torch.testing.assert_close(actual.sample, expected.sample, rtol=0, atol=5e-4)
+        torch.testing.assert_close(actual.audio_sample, expected.audio_sample, rtol=0, atol=5e-4)
 
 
 def test_refiner_rejects_padding_without_mask_support() -> None:
