@@ -19,6 +19,7 @@ import itertools
 import json
 from contextlib import contextmanager
 from datetime import timedelta
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -27,7 +28,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from diffusers import MiniMaxH3Scheduler
-from PIL import Image
+from PIL import ExifTags, Image
 
 from tensorrt_llm._torch.device_mesh import DeviceMeshTopologyImpl
 from tensorrt_llm._torch.visual_gen.config import (
@@ -1359,6 +1360,59 @@ def test_prepare_request_derives_default_canvas_from_last_only_keyframe(
     assert (request.params.height, request.params.width) == resolve_canvas_size(512, 1024)
     assert request.prepared_inputs["keyframes"] == [last_frame]
     assert request.prepared_inputs["keyframe_anchors"] == ("last",)
+
+
+@pytest.mark.parametrize(
+    ("orientation", "displayed_size"),
+    [(6, (48, 64)), (1, (64, 48))],
+    ids=["rotated", "upright"],
+)
+def test_prepare_request_sizes_default_canvas_from_displayed_orientation(
+    orientation: int, displayed_size: tuple[int, int]
+) -> None:
+    """A JPEG stored as 64 x 48 with EXIF orientation 6 displays as 48 x 64."""
+    exif = Image.Exif()
+    exif[ExifTags.Base.Orientation] = orientation
+    buffer = BytesIO()
+    Image.new("RGB", (64, 48)).save(buffer, format="JPEG", exif=exif.tobytes())
+    request = SimpleNamespace(
+        params=SimpleNamespace(
+            image_reference=[
+                SimpleNamespace(content=buffer.getvalue(), format="bytes", role="first_frame")
+            ],
+            height=None,
+            width=None,
+            extra_params=None,
+        ),
+        prepared_inputs={},
+    )
+
+    _SyntheticMiniMaxH3Pipeline().prepare_request(request)
+
+    assert (request.params.height, request.params.width) == resolve_canvas_size(*displayed_size)
+
+
+def test_prepare_request_preserves_explicit_size_with_rotated_keyframe() -> None:
+    """An explicit canvas wins over the displayed shape of an EXIF-rotated keyframe."""
+    exif = Image.Exif()
+    exif[ExifTags.Base.Orientation] = 6
+    buffer = BytesIO()
+    Image.new("RGB", (64, 48)).save(buffer, format="JPEG", exif=exif.tobytes())
+    request = SimpleNamespace(
+        params=SimpleNamespace(
+            image_reference=[
+                SimpleNamespace(content=buffer.getvalue(), format="bytes", role="first_frame")
+            ],
+            height=512,
+            width=768,
+            extra_params=None,
+        ),
+        prepared_inputs={},
+    )
+
+    _SyntheticMiniMaxH3Pipeline().prepare_request(request)
+
+    assert (request.params.height, request.params.width) == (512, 768)
 
 
 def test_prepare_request_uses_default_t2va_canvas_and_preserves_explicit_size() -> None:

@@ -27,7 +27,7 @@ import numpy as np
 import torch
 from diffusers import AutoencoderKLMiniMaxH3Audio, MiniMaxH3Scheduler
 from diffusers.utils.torch_utils import randn_tensor
-from PIL import Image, ImageOps
+from PIL import ExifTags, Image, ImageOps
 from transformers import Qwen2TokenizerFast, Qwen3VLForConditionalGeneration, Qwen3VLProcessor
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
@@ -73,6 +73,19 @@ from .packing import (
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.visual_gen.sleep import PipelineSleepManager, SleepRestoreMode
+
+
+def _displayed_size(image: Image.Image) -> tuple[int, int]:
+    """``image``'s (width, height) once its EXIF orientation is applied.
+
+    Keyframe preparation applies the orientation, so the default canvas must be
+    chosen from the displayed shape, not the stored one.
+    """
+    width, height = image.size
+    # Orientations 5 to 8 turn the image by 90 degrees.
+    if image.getexif().get(ExifTags.Base.Orientation, 1) in (5, 6, 7, 8):
+        return height, width
+    return width, height
 
 
 def _component_skipped(
@@ -464,7 +477,7 @@ class H3PipelineBase(BasePipeline):
         if (height is None) != (width is None):
             raise ValueError("MiniMax-H3 height and width must be set together.")
         if height is None:
-            source_width, source_height = keyframes[0].size if keyframes else (16, 9)
+            source_width, source_height = _displayed_size(keyframes[0]) if keyframes else (16, 9)
             req.params.height, req.params.width = resolve_canvas_size(
                 source_width,
                 source_height,
