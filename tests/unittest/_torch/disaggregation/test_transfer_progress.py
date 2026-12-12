@@ -148,13 +148,14 @@ def test_a_ring_while_parked_writes_the_eventfd_and_ends_the_wait(doorbell, writ
 
 class _ArmedPoll:
     """Wraps a doorbell's poller. Each poll, which runs with the wait armed, sets ``armed`` and,
-    given ``release``, waits for it (bounded) before polling; ``returned`` gets what each poll
-    returned."""
+    given ``release``, waits for it (bounded) before polling; ``asked`` gets each poll's bound in
+    ms, and ``returned`` what each poll returned."""
 
     def __init__(self, poller, release=None):
         self._poller = poller
         self.armed = threading.Event()
         self.release = release
+        self.asked = []
         self.returned = []
 
     def register(self, fd, events):
@@ -165,6 +166,7 @@ class _ArmedPoll:
 
     def poll(self, timeout_ms):
         self.armed.set()
+        self.asked.append(timeout_ms)
         if self.release is not None:
             self.release.wait(5)
         events = self._poller.poll(timeout_ms)
@@ -1083,14 +1085,17 @@ def test_a_latched_retirement_deadline_rings(monkeypatch):
 def test_a_put_that_races_the_queue_check_ends_the_pace(doorbell, monkeypatch, rings):
     """pace_idle's queued-request check reads the request queue without its
     lock, so a put can land just after the check read it empty. The put rings
-    once its item is queued, so the pace that follows does not wait through it.
-    The control, the same put with no ring, leaves the pace parked to its bound:
-    the ring, not the check, is what ends it.
+    once its item is queued, so the pace that follows does not park: it makes
+    no poll. The control, the same put with no ring, parks: its one poll runs
+    to its 300 ms bound with nothing ready. The ring, not the check, is what
+    keeps the pace from parking. Fail-before (elapsed time): the ringing case,
+    which makes no poll, could fail only under a stall.
     """
     from tensorrt_llm._torch.disaggregation.orchestration import coordinator as coordinator_module
     from tensorrt_llm._torch.pyexecutor.executor_request_queue import _RingingQueue
 
     monkeypatch.setattr(coordinator_module, "TRANSFER_PROGRESS", doorbell)
+    poll = doorbell._poller = _ArmedPoll(doorbell._poller)
     requests = _RingingQueue(doorbell.ring if rings else lambda: None)
     waits = []
     real_wait = doorbell.wait
@@ -1125,16 +1130,14 @@ def test_a_put_that_races_the_queue_check_ends_the_pace(doorbell, monkeypatch, r
     c._progress_gap = 0.0
     c._progress_decays = 0
 
-    start = time.monotonic()
     c.pace_idle()
-    took = time.monotonic() - start
     assert requests.qsize() == 1
     if rings:
-        assert took < 0.15, "the put's ring did not end the pace"
+        assert poll.asked == [], "the pace parked after the put's ring"
         assert False not in waits, "a wait ran to its bound after the ring"
     else:
-        assert took >= 0.25, "the pace did not park without a ring"
-        assert waits and not any(waits)
+        assert poll.asked == [pytest.approx(300)], "the pace did not park without a ring"
+        assert poll.returned == [[]] and waits == [False]
 
 
 def test_a_watched_descriptor_ends_the_wait_as_a_ring(doorbell):

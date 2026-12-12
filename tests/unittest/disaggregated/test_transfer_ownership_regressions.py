@@ -1709,10 +1709,11 @@ def test_kv_payload_snapshot_is_shared_and_survives_same_peer_redispatch(
 
     The write reports the bytes of the descriptor it completed, and its payload sizes are taken
     once and shared with a later write of the same peer. The worker rings the executor's
-    doorbell once a write settles its session, which the send status poll then reads, and not
-    after a write that leaves another piece of the session pending, or that a later piece of
-    the session is still to follow. Fail-before (rings): no test saw the worker's ring; then a
-    piece decided before its session's last piece was registered rang too.
+    doorbell once a write settles its session and its status is published, which the send
+    status poll then reads, and not after a write that leaves another piece of the session
+    pending, or that a later piece of the session is still to follow. Fail-before (rings): no
+    test saw the worker's ring; then a piece decided before its session's last piece was
+    registered rang too, and a ring before the write's status was published passed.
     """
     rid = 108
     peer_rank = 2
@@ -1823,14 +1824,20 @@ def test_kv_payload_snapshot_is_shared_and_survives_same_peer_redispatch(
         task._logical_outcomes.add_task()  # another piece of the session, still pending
     if last_registered:
         task._logical_outcomes.mark_registered()  # no other piece of the session is to come
-    rings = []
-    monkeypatch.setattr(transfer_mod.TRANSFER_PROGRESS, "ring", lambda: rings.append(1))
+    statuses = []  # the write's status at each of the worker's rings
+    monkeypatch.setattr(
+        transfer_mod.TRANSFER_PROGRESS, "ring", lambda: statuses.append(task.status)
+    )
 
     sender._enqueue(write_meta)
     sender._send_task_queues[0].put(None)
     sender._process_task_queue(0)
 
-    assert rings == ([1] if last_registered and not pending_piece else [])
+    # The ring comes once the status is published: the executor it wakes reads TRANSFERRED,
+    # rather than read TRANSFERRING and park again with no later ring.
+    assert statuses == (
+        [transfer_mod.TaskStatus.TRANSFERRED] if last_registered and not pending_piece else []
+    )
     result = transfer_mod._KV_RESULT_FRAME.unpack(dealer.send.call_args.args[0][1])
     # Successful wire reports attest the completed descriptor's bytes even
     # when neither diagnostics nor performance logging is enabled.

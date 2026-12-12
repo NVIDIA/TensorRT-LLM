@@ -278,17 +278,22 @@ def test_a_ring_since_the_snapshot_is_relayed_at_once(ranks):
 
 
 def test_the_leaders_own_ring_ends_its_wait_and_the_followers(ranks):
-    """A request put on the leader's queue (a shutdown, too) rings it: go follows at once."""
+    """A request put on the leader's queue (a shutdown, too) rings it: go follows at once. The ring
+    comes once the leader polls, so it ends a wait that has parked. Fail-before (a timer): a ring
+    before the leader's wait ended its pace at the count's re-check, with no parked wait to end."""
     lead, follow, leader, follower = ranks
     thread, ended = _pacing(follower, follow, 1)
     since = lead.rings()  # before the ring can come
-    ringer = threading.Timer(0.05, lead.ring)
-    ringer.start()
-    start = time.monotonic()
-    leader.pace(1, since, None)
-    took = time.monotonic() - start
+    polling = _poll_signal(leader)
+    ringer = _once_polling(polling, lead.ring)
+    try:
+        start = time.monotonic()
+        leader.pace(1, since, None)
+        took = time.monotonic() - start
+    finally:
+        ringer.join(10)  # it rings within its 5 s wait for the poll, or not at all
     thread.join(5)
-    ringer.join()
+    assert polling.is_set(), "the leader never polled"
     assert took < 0.5 and ended
 
 
@@ -1257,15 +1262,18 @@ def test_every_rank_selects_the_paces_tiers_alike_across_hosts(monkeypatch, noti
 
 class _QueuedRelay:
     """A leader's relay end whose records the test queues: ``arm`` reports one waiting, and also
-    takes an event an earlier arm left on its descriptor, as NIQL's does."""
+    takes an event an earlier arm left on its descriptor, as NIQL's does. ``arms`` and ``reads``
+    count the leader's calls."""
 
     def __init__(self) -> None:
         self.records: list = []
+        self.arms = 0
         self.reads = 0
         self._read, self._write = os.pipe()
         os.set_blocking(self._read, False)
 
     def arm(self) -> bool:
+        self.arms += 1
         with contextlib.suppress(BlockingIOError):
             os.read(self._read, 64)
         return bool(self.records)
@@ -1374,8 +1382,10 @@ def _leader_with_relays(relays: list, key: bytes):
 
 def test_the_leader_reads_only_the_relay_ends_that_report_a_record():
     """Twelve relay ends, as at point01. A relay on one of them ends the leader's wait, and the leader
-    reads that end alone; a record waiting when the next pace arms is read the same way, without a
-    wait."""
+    reads that end alone, as its poll reported it, without arming every end again; a record waiting
+    when the next pace arms is read the same way, without a wait. Fail-before (a timer): a relay
+    that came before the leader armed was read through its arm, and a leader that dropped its
+    poll's ready list passed too, since its next arms found the record."""
     key = remote_wake.new_key()
     relays = [_QueuedRelay() for _ in range(12)]
     with _leader_with_relays(relays, key) as (progress, leader):
@@ -1384,13 +1394,21 @@ def test_the_leader_reads_only_the_relay_ends_that_report_a_record():
             relays[5].records.append(_relay_record(key, 1))
             relays[5].event()
 
-        timer = threading.Timer(0.05, relay_on_five)
-        timer.start()
-        start = time.monotonic()
-        leader.pace(1, progress.rings(), 5.0)
-        timer.join()
+        # The relay comes once the leader polls, so its arms found nothing and the poll reports it.
+        polling = _poll_signal(leader)
+        since = progress.rings()
+        relayer = _once_polling(polling, relay_on_five)
+        try:
+            start = time.monotonic()
+            leader.pace(1, since, 5.0)
+        finally:
+            # The relayer writes end 5: it ends, within its 5 s wait for the poll, before the
+            # leader's close closes that end.
+            relayer.join(10)
+        assert polling.is_set(), "the leader never polled"
         assert time.monotonic() - start < 0.5
         assert [relay.reads for relay in relays] == [0] * 5 + [2] + [0] * 6
+        assert [relay.arms for relay in relays] == [1] * 12, "the leader armed every end again"
         relays[8].records.append(_relay_record(key, 2))
         start = time.monotonic()
         leader.pace(2, progress.rings(), 5.0)

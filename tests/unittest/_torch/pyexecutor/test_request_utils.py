@@ -2020,7 +2020,8 @@ class TestBroadcasterClock:
     def test_sync_clock_records_this_ranks_time_of_rank0s_read(self, monkeypatch):
         """``rank0_local`` is this rank's time.monotonic() when it took ``rank0_now``: rank 0's own
         read, and the receipt elsewhere, on the count's header and on the single round alike, and
-        again on each later broadcast."""
+        again on each later broadcast. Requests that follow the count leave it at the count's
+        receipt."""
         from tensorrt_llm._torch.pyexecutor import request_utils
 
         # The local clock moves on during each collective, so only a read after the receipt
@@ -2070,6 +2071,17 @@ class TestBroadcasterClock:
         b = RequestBroadcaster(single, self._hang_detector(), sync_clock=True)
         assert b.broadcast([]) == []
         assert (b.rank0_now, b.rank0_local) == (pytest.approx(5.0), 77.0)
+
+        # A count of one: the request comes in a second collective, received at 90.0 here. A
+        # clock deadline from rank 0's read still counts from the count's receipt at 77.0.
+        clock["now"] = 70.0
+        counted = self._dist(rank=1)
+        counted.broadcast_int64 = Mock(side_effect=received([1, 6_000_000, -1]))
+        item = _make_broadcast_item(1)
+        counted.broadcast = Mock(side_effect=received([item], at=90.0))
+        b = RequestBroadcaster(counted, self._hang_detector(), sync_clock=True)
+        assert b.broadcast([]) == [item]
+        assert (b.rank0_now, b.rank0_local) == (pytest.approx(6.0), 77.0)
 
 
 @pytest.mark.parametrize("route", ["local", "pickle", "cloudpickle", "ipc"])

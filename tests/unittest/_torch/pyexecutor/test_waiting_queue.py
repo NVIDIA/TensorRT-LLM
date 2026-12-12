@@ -859,7 +859,8 @@ class TestAgingPriorityWaitingQueue:
 
     def test_wait_cap_ages_from_the_original_arrival(self):
         """In disaggregated serving the cap counts from the orchestrator's arrival, which the
-        context server's KV transfer timeout follows."""
+        context server's KV transfer timeout follows, and so does the next reordering by the
+        clock."""
         queue = AgingPriorityWaitingQueue(max_wait_s=60.0)
         queue.set_now(50.0)
         queue.add_requests(
@@ -870,6 +871,8 @@ class TestAgingPriorityWaitingQueue:
             ]
         )
         assert queue.peek_request().id == 3
+        # Request 2 ages first, at its original arrival's 55, not its arrival's 100.
+        assert queue.seconds_until_reorder() == pytest.approx(5.0)
         queue.set_now(60.0)
         # Both aged ones go first, oldest original arrival first.
         assert [item.id for item in queue] == [2, 1, 3]
