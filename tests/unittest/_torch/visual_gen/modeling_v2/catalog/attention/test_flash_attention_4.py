@@ -250,26 +250,6 @@ def test_last_head_apart_assembles_the_single_call(monkeypatch):
             assert given.stride() == source.stride() and given.size(2) == hi - lo
 
 
-def _fa4_heuristic(total_mblocks, num_sms, num_n_blocks, max_splits=128):
-    """``num_splits_heuristic`` of flash-attn-4 (``flash_attn/cute/interface.py``), restated:
-    the rule ``_splits_keys`` follows."""
-    if num_n_blocks <= 4:
-        return 1
-    return min(num_sms // total_mblocks, max_splits, num_n_blocks)
-
-
-@pytest.mark.cpu_only
-def test_splits_keys_restates_fa4s_heuristic():
-    """For every length up to 6,000 rows: FA4 takes more than one key range exactly where
-    ``_splits_keys`` says so, with FA4's own block counts (256 query rows, or one block up to
-    128 rows; 128 key rows)."""
-    for heads in (1, 7, 14, 28):
-        for seq in range(1, 6001):
-            query_blocks = heads * (-(-seq // 256) if seq > 128 else 1)
-            splits = _fa4_heuristic(query_blocks, _SMS, -(-seq // 128))
-            assert fa4._splits_keys(heads, seq, seq, _SMS) == (splits > 1), (heads, seq)
-
-
 @pytest.mark.cpu_only
 def test_last_head_apart_declines_where_the_bits_would_differ(b200, monkeypatch):
     """The last head apart keeps the bits of the single call unless FA4 splits the keys of

@@ -41,7 +41,6 @@ from dataclasses import dataclass
 from ._ulysses_peer_write_kernels import (
     BF16_BYTES,
     PeerWriteLaunch,
-    PeerWriteTile,
     check_geometry,
     default_tile,
     tile_constants,
@@ -154,7 +153,6 @@ def plan_output_part_launch(
     src_head_stride: int,
     dst_offset: int,
     word_bytes: int,
-    tile: PeerWriteTile | None = None,
 ) -> PeerWriteLaunch:
     """Launch of ``_peer_write_output_kernel`` that stores a rectangle of the output.
 
@@ -177,7 +175,6 @@ def plan_output_part_launch(
         src_head_stride: BF16 elements between consecutive source heads.
         dst_offset: BF16 elements from the pointer arguments to the ``[rows, heads, D]`` buffer.
         word_bytes: 8 or 2.
-        tile: Program tile; the default tile of ``num_heads`` heads when ``None``.
 
     Returns:
         The launch.
@@ -193,8 +190,7 @@ def plan_output_part_launch(
             f"Peer write: a partial output store serves 1 to {size} owners from a row at or "
             f"behind the first, got {owners} owners and row {first_row}"
         )
-    if tile is None:
-        tile = default_tile(num_heads, head_dim, word_bytes)
+    tile = default_tile(num_heads, head_dim, word_bytes)
     constants = tile_constants(num_heads, head_dim, word_bytes, tile)
     head_words = constants["HEAD_WORDS"]
     dst_base = word_count(dst_offset, word_bytes, "the output buffer offset")

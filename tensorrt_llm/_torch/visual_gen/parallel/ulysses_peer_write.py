@@ -886,8 +886,8 @@ class UlyssesPeerWrite:
     def _queue_ce_copies(self, copies: tuple[_CeCopy, ...], source: int) -> torch.cuda.Event | None:
         """Queue the copies behind everything on the compute stream; return the event behind them.
 
-        Peer copies of one GPU run one at a time whatever stream they are on, so they share one
-        side stream. ``None`` when there is nothing to copy.
+        On SM100 the peer copies of one GPU were seen to run one at a time whatever stream they
+        are on, so they share one side stream. ``None`` when there is nothing to copy.
         """
         if not copies:
             return None

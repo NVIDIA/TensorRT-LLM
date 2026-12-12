@@ -25,12 +25,7 @@ from tensorrt_llm._torch.visual_gen.parallel.ulysses_peer_write import UlyssesPe
 
 from ....catalog.comm.ulysses_peer_write import ulysses_peer_write_qkv
 from ..kernels.qkv_qk_rope_cute import HEAD_DIM, NUM_HEADS
-from ..kernels.qkv_qk_rope_push_cute import (
-    PUSH_GROUP_SIZES,
-    qkv_qk_rope_push,
-    qkv_qk_rope_push_available,
-    warm_push_kernel,
-)
+from ..kernels.qkv_qk_rope_push_cute import PUSH_GROUP_SIZES, qkv_qk_rope_push, warm_push_kernel
 from .qkv_qk_rope import h3_qkv_qk_norm_rope
 
 
@@ -54,9 +49,6 @@ class H3QkvQkNormRopePush(OpWrapper):
             spec=dict(ranks=8, rows=130),
         ),
     )
-
-    def available(self, device: torch.device | None = None) -> bool:
-        return qkv_qk_rope_push_available(device)
 
     def layer_decline_reason(
         self, *, group_size: int, local_heads: int, head_dim: int

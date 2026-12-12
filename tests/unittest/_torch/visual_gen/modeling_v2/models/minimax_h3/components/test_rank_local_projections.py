@@ -10,10 +10,10 @@ of the real ``H3SequenceSharder``. Only the all-gather is emulated, by concatena
 ranks hand to it.
 
 The reference is the forward of the same model on one rank, which runs the full-sequence
-statements. The rows a rank hands to the first block are compared bit for bit with that rank's
-shard of the one-rank rows. One row of a GEMM result does not depend, mathematically, on the
-other rows of the call, but a BLAS may round it differently in a smaller call, so the outputs
-are compared within that rounding.
+statements. One row of a GEMM result does not depend, mathematically, on the other rows of the
+call, but a BLAS may round it differently in a smaller call. The rows a rank hands to the first
+block are compared bit for bit with that rank's shard of the one-rank rows, which holds for the
+row counts used here, and the outputs are compared within that rounding.
 """
 
 import contextlib

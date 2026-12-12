@@ -63,6 +63,9 @@ _PEER_WRITE_KWARGS = frozenset({"batch_size", "seq_len", "seq_len_kv", "key_padd
 _KEEPS_ALL_TO_ALL = "keeps the all-to-all exchange"
 _KEEPS_LOCAL_QKV = "projects Q/K/V locally instead of storing them from the QKV GEMM"
 _KEEPS_OUTPUT_STORE = "returns its whole output with the store kernel"
+# Shapes whose output-return answer stays cached. The key holds the sequence length, and a
+# server sees many of them.
+_MAX_CE_OUTPUT_SHAPES = 64
 
 
 def _log_decline(group: Any, keeps: str, reason: str) -> None:
@@ -251,6 +254,8 @@ class H3UlyssesPeerWriteAttention(H3UlyssesAttention):
         # One answer per shape: the adapter asks the device for its architecture and SM count.
         shape = (q.shape, k.shape[1], q.device)
         if shape not in self._ce_output_declines:
+            if len(self._ce_output_declines) >= _MAX_CE_OUTPUT_SHAPES:
+                self._ce_output_declines.clear()
             self._ce_output_declines[shape] = self.inner.last_head_apart_decline(q, k)
         reason = self._ce_output_declines[shape]
         if reason is not None:
@@ -293,7 +298,11 @@ class H3UlyssesPeerWriteAttention(H3UlyssesAttention):
             that every rank shares.
         """
         exchange = self.peer_write
-        if not exchange.available or hidden_states.ndim != 3:
+        if (
+            not exchange.available
+            or hidden_states.ndim != 3
+            or hidden_states.device != exchange.device
+        ):
             return None
         batch, rows = hidden_states.shape[:2]
         # A call that the exchange cannot serve at all, pushed or not, returns None without a

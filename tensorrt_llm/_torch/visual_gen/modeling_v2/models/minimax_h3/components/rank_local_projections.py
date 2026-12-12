@@ -152,7 +152,8 @@ def embed_local_rows(
 
     Serves the contiguous layouts of the full-sequence ``torch.cat`` packing with unquantized
     projections. A row is then a cached text embedding, the projection of one media row or
-    zero, whichever other rows are projected in the same call.
+    zero, whichever other rows are projected in the same call. That holds in exact arithmetic:
+    a GEMM may round a row differently when its call holds few rows.
 
     Args:
         transformer: The sequence-sharded transformer; its sharder names the rank's rows.

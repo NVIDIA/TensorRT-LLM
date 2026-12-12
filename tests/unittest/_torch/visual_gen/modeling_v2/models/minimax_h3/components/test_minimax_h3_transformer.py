@@ -1863,6 +1863,17 @@ def test_ulysses_forward_aligns_metadata_and_unpads_outputs(
         with torch.inference_mode(inference_mode):
             actual = model(**inputs)
         handle.remove()
+        # After the gather the outputs are copies of the gathered rows, so un-padding, the
+        # channel split and the row selection stay pinned exactly.
+        channels = expected.sample.shape[-1]
+        assert torch.equal(
+            actual.sample,
+            baseline_projected[..., :channels].index_select(1, inputs["video_indices"]),
+        )
+        assert torch.equal(
+            actual.audio_sample,
+            baseline_projected[..., channels:].index_select(1, inputs["audio_indices"]),
+        )
         # The heads project all rows here and the video or audio rows alone on one rank, and a
         # GEMM may round a row differently when its call holds other rows.
         torch.testing.assert_close(actual.sample, expected.sample, rtol=0, atol=5e-4)
