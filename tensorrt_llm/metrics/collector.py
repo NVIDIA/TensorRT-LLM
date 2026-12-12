@@ -405,6 +405,29 @@ class PrometheusExposure:
              "only when a connector requires block-aligned reuse. Resets only "
              "when the serving process restarts."),
             labelnames=iteration_labelnames)
+        self.kv_cache_prefix_matched_tokens_total = Counter(
+            name=self.metric_prefix + "kv_cache_prefix_matched_tokens_total",
+            documentation=(
+                "Hybrid recurrent models: process-lifetime total prompt "
+                "tokens of this rank whose prefix matched in the attention KV "
+                "cache. Not reported when the KV cache is paired with a draft "
+                "KV pool, is mixed-precision or has a required sliding-window "
+                "attention buffer. Resets only when the serving process "
+                "restarts."),
+            labelnames=iteration_labelnames)
+        self.kv_cache_prefix_snapshot_lost_tokens_total = Counter(
+            name=self.metric_prefix +
+            "kv_cache_prefix_snapshot_lost_tokens_total",
+            documentation=(
+                "Hybrid recurrent models: process-lifetime total matched "
+                "prefix tokens of this rank recomputed because no "
+                "recurrent-state snapshot covered them; its ratio to "
+                "kv_cache_prefix_matched_tokens_total is the share of prefix "
+                "reuse lost. Not reported when the KV cache is paired with a "
+                "draft KV pool, is mixed-precision or has a required "
+                "sliding-window attention buffer. Resets only when the serving "
+                "process restarts."),
+            labelnames=iteration_labelnames)
         self.kv_cache_intra_device_copy_bytes_total = Counter(
             name=self.metric_prefix + "kv_cache_intra_device_copy_bytes_total",
             documentation=
@@ -754,6 +777,7 @@ class PrometheusExposure:
         # that zero-valued levels are still visible before their first cache hit.
         self._registered_cache_levels: set[str] = set()
         self._registered_connector_cache_tier: set[str] = set()
+        self._registered_prefix_loss_ranks: set[str] = set()
         self.histogram_tokens_cached_prompt = Histogram(
             name=self.metric_prefix + "prompt_cached_tokens_per_request",
             documentation="Histogram of cached prompt tokens per request.",
@@ -1142,6 +1166,28 @@ class PrometheusExposure:
         if count > 0:
             self._log_counter(self.counter_tokens_cached_prompt_by_tier, labels,
                               count)
+
+    def _log_prefix_snapshot_loss(self, iteration_stats: dict,
+                                  rank: str) -> None:
+        """Log the prefix tokens matched and lost to missing recurrent-state snapshots.
+
+        Reported only by managers that measure the loss; both series are created on the first
+        report so that the lost/matched ratio reads 0 before the first loss.
+        """
+        matched = iteration_stats.get("iterPrefixMatchedTokens")
+        if matched is None:
+            return
+        lost = iteration_stats.get("iterPrefixSnapshotLostTokens", 0)
+        labels = {self.labelname_dp_rank: rank}
+        counters = (self.kv_cache_prefix_matched_tokens_total,
+                    self.kv_cache_prefix_snapshot_lost_tokens_total)
+        if rank not in self._registered_prefix_loss_ranks:
+            for counter in counters:
+                counter.labels(**self._label_merge(labels))
+            self._registered_prefix_loss_ranks.add(rank)
+        for counter, count in zip(counters, (matched, lost)):
+            if count > 0:
+                self._log_counter(counter, labels, count)
 
     def _log_gauge(self,
                    gauge,
@@ -1818,6 +1864,7 @@ class PrometheusExposure:
             count = iteration_stats.get(key)
             if count:
                 self._log_counter(counter, rank_labels, count)
+        self._log_prefix_snapshot_loss(iteration_stats, rank)
 
         kv_iter = iteration_stats.get("kvCacheIterationStats")
         kv_iter_by_lifecycle = iteration_stats.get(
