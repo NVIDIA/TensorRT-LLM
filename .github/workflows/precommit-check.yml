@@ -36,6 +36,7 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.ref || github.ref }}
           persist-credentials: false
+          fetch-depth: 2
 
       - name: Test stale pull request cleanup workflow
         run: node .github/scripts/cleanup_stale_prs.test.js
@@ -95,6 +96,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           USE_FILES_FROM: ${{ steps.changed-files.outputs.use_files_from }}
           CHANGED_FILES_PATH: ${{ runner.temp }}/changed_files.txt
+          SKIP: ${{ github.event_name == 'pull_request' && 'check-added-lines' || '' }}
         run: |
           set -euo pipefail
           if [ "${EVENT_NAME}" = "pull_request" ] && [ "${USE_FILES_FROM}" = "true" ]; then
@@ -102,3 +104,11 @@ jobs:
           else
             python3 -u scripts/release_check.py
           fi
+
+      - name: Check added lines in the merge commit
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        run: |
+          set -euo pipefail
+          # The first parent is the target snapshot used to build the PR merge.
+          base_sha=$(git rev-parse HEAD^1)
+          pre-commit run check-added-lines --from-ref "${base_sha}" --to-ref HEAD
