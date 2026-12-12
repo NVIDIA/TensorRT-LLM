@@ -15,6 +15,9 @@ l0_cpu:
       orchestrator: mpi
   tests:
   - unittest/_torch/sampler
+  - accuracy/test_llm_api_pytorch.py::test_deepseekv4_pro_dspark_memory_eligibility[dp4-insufficient-memory]
+  - accuracy/test_llm_api_pytorch.py::test_deepseekv4_pro_dspark_memory_eligibility[dp4-sufficient-memory]
+  - accuracy/test_llm_api_pytorch.py::test_deepseekv4_pro_dspark_memory_eligibility[dp8-smaller-memory]
   - unittest/_torch/modeling_v2/models/minimax_m3/test_collective_launcher_cleanup.py
   # MiniMax-M3.1-Flash Rubin tp2ctx target: its device-free (cpu_only) tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2ctx
