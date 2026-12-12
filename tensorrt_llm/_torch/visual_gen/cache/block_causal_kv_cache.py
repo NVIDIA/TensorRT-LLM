@@ -158,8 +158,9 @@ class _CausalBlockLayout:
 @dataclass
 class _SpecState:
     """Device state a spec's forwards read, allocated the first time that spec is
-    opened and kept at the same addresses for the life of the cache, so a CUDA graph
-    captured over it stays valid when the spec is opened again.
+    opened and kept at the same addresses until the cache shuts down or the spec's
+    metadata is dropped, so a CUDA graph captured over it stays valid when the spec is
+    opened again.
     Every per-layout tensor is a view into one of two packed buffers, rewritten in
     place on the device by ``commit``."""
 
@@ -192,11 +193,13 @@ class BlockCausalKVCacheManager(KVCacheManagerV2, RolloutKVCacheInterface):
     one instance each.
 
     A pipeline drives the rollout through ``RolloutKVCacheInterface`` (``open``,
-    ``plan``, ``commit``, ``close``, ``shutdown``) and puts the prompt in with
-    ``write_range(layer_idx, 0, k, v)`` on every layer followed by ``commit`` of its
-    length. The other members are the paged layout's own and serve its attention
-    backends, tests and benchmark: ``write_staged``, ``write_range`` past the fixed
-    region, ``zero_values``, ``kv_buffer``, ``table``/``page_table``,
+    ``plan``, ``commit``, ``close``, ``drop_spec_metadata``, ``shutdown``) and puts the
+    prompt in with ``write_range(layer_idx, 0, k, v)`` on every layer followed by
+    ``commit`` of its length. ``drop_spec_metadata`` frees what the cache keeps for a
+    closed spec that will not be replayed; the pool is untouched. The other members
+    are the paged layout's own and serve its attention backends, tests and benchmark:
+    ``write_staged``, ``write_range`` past the fixed region, ``zero_values``,
+    ``kv_buffer``, ``table``/``page_table``,
     ``causal_block_pages``/``causal_block_lengths``/``causal_block_offsets``,
     ``cached_tokens``, ``staging_offset``, ``history_tokens``, ``capacity`` and the
     pool sizing helpers.
@@ -266,6 +269,16 @@ class BlockCausalKVCacheManager(KVCacheManagerV2, RolloutKVCacheInterface):
         this many tokens can ``open`` the spec."""
         resident, private = BlockCausalKVCacheManager._spec_pages(tokens_per_page, spec)
         return (resident + private) * tokens_per_page
+
+    @staticmethod
+    def window_tokens_for(pool_tokens: int, spec: RolloutSpec, *, tokens_per_page: int) -> int:
+        """The largest window, in tokens, a pool of ``pool_tokens`` can open ``spec`` with:
+        the inverse of ``pool_tokens_for`` in ``spec.window_tokens``, whose own value is
+        ignored. 0 when the pool cannot hold the rest of the spec."""
+        _, private = BlockCausalKVCacheManager._spec_pages(tokens_per_page, spec)
+        resident_pages = pool_tokens // tokens_per_page - private - 1
+        fixed = spec.max_pin_tokens + spec.max_staged_tokens
+        return max(0, resident_pages * tokens_per_page - fixed)
 
     @staticmethod
     def bytes_for_pool_tokens(
@@ -394,9 +407,10 @@ class BlockCausalKVCacheManager(KVCacheManagerV2, RolloutKVCacheInterface):
         self._kv_cache = None
         self._buffers: List[torch.Tensor] = []
         self._shut_down = False
-        # Metadata attention backends build over this cache, keyed by backend and
-        # causal block size. Kept here, not by the backend, so the cache's lifetime is the
-        # caller's; the entries hold the cache, so shutdown() clears them.
+        # Metadata attention backends build over this cache, keyed by tuples of the
+        # backend, the spec and a forward's causal blocks. Kept here, not by the backend,
+        # so the cache's lifetime is the caller's; the entries hold the cache, so
+        # shutdown() clears them.
         self.attention_metadata: Dict[Tuple, object] = {}
         # The open spec and its fields; set by open().
         self._spec: Optional[RolloutSpec] = None
@@ -463,9 +477,9 @@ class BlockCausalKVCacheManager(KVCacheManagerV2, RolloutKVCacheInterface):
                 any other tokens; a commit may exceed ``max_staged_tokens`` as long as
                 the excess is pinned.
 
-        Device state is allocated per spec the first time it is opened and kept, so
-        graphs captured over a spec replay after it is opened again, whatever
-        ``pin_tokens`` the reopen takes.
+        Device state is allocated per spec the first time it is opened and kept until
+        ``drop_spec_metadata`` or ``shutdown``, so graphs captured over a spec replay
+        after it is opened again, whatever ``pin_tokens`` the reopen takes.
         """
         if self._kv_cache is not None:
             raise RuntimeError("cache already open; call close() first")
@@ -595,6 +609,26 @@ class BlockCausalKVCacheManager(KVCacheManagerV2, RolloutKVCacheInterface):
         # graph before close() stay valid after the next open().
         self._offsets_causal_block_size = None
         self._remove_kv_cache(_ROLLOUT_REQUEST_ID)
+
+    def drop_spec_metadata(self, spec: RolloutSpec) -> None:
+        """Free what the cache keeps for ``spec`` besides K/V: the device state its
+        forwards read (index tables, offsets, copy lists) and the attention metadata
+        built over it. The pool and its K/V bytes are untouched; opening the spec again
+        allocates the state anew. The cache must be closed. A CUDA graph captured over
+        ``spec`` reads that state by address, so drop only a spec no graph was captured
+        over. A spec the cache keeps nothing for is left alone."""
+        if self._kv_cache is not None:
+            raise RuntimeError("cache is open; call close() before drop_spec_metadata()")
+        # Attention backends key their metadata by tuples that name the spec.
+        for key in [key for key in self.attention_metadata if spec in key]:
+            del self.attention_metadata[key]
+        state = self._states.pop(spec, None)
+        if state is not None and self._layouts is state.layouts:
+            # The closed rollout's tensors are still bound as the cache's own.
+            self._layouts = {}
+            self._commit_copy_src = self._commit_copy_dst = None
+            self._refill_src = self._refill_dst = None
+            self._staged_slots = None
 
     def shutdown(self) -> None:
         """Release the pool. Required, like ``free`` after ``malloc``: the cache's GPU

@@ -438,6 +438,7 @@ l0_b200:
   - unittest/_torch/visual_gen/test_attention_integration.py
   - unittest/_torch/visual_gen/test_wino_vae.py
   - unittest/_torch/visual_gen/test_wino_vae_kernels.py
+  - unittest/_torch/visual_gen/test_wino_vae_stream_decode.py
   - unittest/_torch/visual_gen/test_trtllm_attention_metadata.py
   - unittest/_torch/visual_gen/test_attention_fa4.py
   - unittest/_torch/visual_gen/test_attention_perf.py
@@ -472,6 +473,7 @@ l0_b200:
   - unittest/_torch/visual_gen/test_cosmos3_fp8.py
   - unittest/_torch/visual_gen/test_cosmos3_step_precision_component.py
   - unittest/_torch/visual_gen/test_cosmos3_transfer.py
+  - unittest/_torch/visual_gen/test_cosmos3_sim_transformer.py
   - unittest/_torch/visual_gen/test_control_kernels.py
   - examples/visual_gen/test_visual_gen_wan.py::test_wan_t2v_example
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_http TIMEOUT (15)

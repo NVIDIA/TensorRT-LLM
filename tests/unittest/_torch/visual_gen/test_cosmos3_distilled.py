@@ -42,8 +42,8 @@ from tensorrt_llm.visual_gen.params import VisualGenParams
 
 pytestmark = [pytest.mark.cosmos3, pytest.mark.usefixtures("disable_cosmos3_guardrails")]
 
-QWEN3_VIDEO_DEFAULTS = COSMOS3_DEFAULTS["qwen3"]["video"]
-QWEN3_IMAGE_DEFAULTS = COSMOS3_DEFAULTS["qwen3"]["image"]
+QWEN3_VIDEO_DEFAULTS = COSMOS3_DEFAULTS["base"]["video"]
+QWEN3_IMAGE_DEFAULTS = COSMOS3_DEFAULTS["base"]["image"]
 
 # The relevant subset of the 4-Step checkpoint's scheduler config
 # (values verbatim; keys unrelated to distilled detection omitted).
@@ -456,6 +456,25 @@ class TestInferModeResolution:
         assert got["width"] == QWEN3_IMAGE_DEFAULTS["width"]
         assert got["num_inference_steps"] == QWEN3_IMAGE_DEFAULTS["num_inference_steps"]
         assert got["guidance_scale"] == QWEN3_IMAGE_DEFAULTS["guidance_scale"]
+
+    def test_prompt_sentence_flags_reach_forward_as_the_request_set_them(self):
+        """``forward`` resolves an unset flag from the checkpoint's row, so ``infer``
+        hands it over unset; a value the request set arrives as set."""
+        pipeline = _bare_pipeline()
+        specs = pipeline.extra_param_specs
+        assert specs["use_duration_template"].default is None
+        assert specs["use_resolution_template"].default is None
+        assert not {"use_duration_template", "use_resolution_template"} & set(
+            pipeline.default_generation_params
+        )
+
+        got = self._captured_forward_kwargs(pipeline, _fake_request("video"))
+        assert (got["use_duration_template"], got["use_resolution_template"]) == (None, None)
+        req = _fake_request("video")
+        req.params.extra_params["use_duration_template"] = False
+        req.params.extra_params["use_resolution_template"] = True
+        got = self._captured_forward_kwargs(pipeline, req)
+        assert (got["use_duration_template"], got["use_resolution_template"]) == (False, True)
 
     def test_explicit_values_pass_through(self):
         req = _fake_request("image", height=512, num_inference_steps=20)
