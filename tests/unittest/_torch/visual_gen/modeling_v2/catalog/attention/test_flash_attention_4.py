@@ -334,9 +334,9 @@ def test_apart_adds_a_round_counts_both_calls():
     "seq, heads, declines",
     [
         # One block per SM for every head in front of the tail split: 6 + 1 rounds against 7.
-        (_SMS * 256 + 24, 7, False),
+        (_SMS * 256 + 40, 7, False),
         # 21 blocks a head in front of the tail split: 1 + 1 rounds against 1.
-        (21 * 256 + 24, 7, True),
+        (21 * 256 + 40, 7, True),
     ],
     ids=["one_block_per_sm", "less_than_one_round"],
 )
@@ -346,7 +346,7 @@ def test_last_head_apart_declines_where_it_would_add_a_round(b200, seq, heads, d
     assert fa4._last_head_apart_changes_bits(q, q) is None
     # Both lengths take the tail split, and the rounds are counted over the rows in front of
     # it: counted over all rows, both verdicts would be the other way round.
-    assert fa4._tail_split_rows(q, q, q, False) == seq - 24
+    assert fa4._tail_split_rows(q, q, q, False) == seq - 40
     reason = op.last_head_apart_decline(q, q)
     assert (reason is not None) == declines
     if declines:
