@@ -52,6 +52,7 @@ from ...utils import (
     is_gdn_replay_enabled,
     is_torch_compiling,
 )
+from ..deterministic_linear import deterministic_linear, use_deterministic_linear
 from ..fla.gdn_metadata import GDNMambaMetadata, InforwardSnapshotSplit
 from ..linear import (
     FP8QDQLinearMethod,
@@ -1311,7 +1312,10 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         """
         fused_weight = self._in_proj_fused_weight
         if fused_weight is not None:
-            projected = torch.nn.functional.linear(hidden_states, fused_weight)
+            if use_deterministic_linear(hidden_states, fused_weight):
+                projected = deterministic_linear(hidden_states, fused_weight)
+            else:
+                projected = torch.nn.functional.linear(hidden_states, fused_weight)
             num_tokens = projected.shape[0]
             n_gate = self.num_v_heads_per_tp
             mixed_qkv = projected[:, : self.conv_dim_per_tp]

@@ -63,6 +63,8 @@ from ..distributed import (AllReduce, AllReduceFusionOp, AllReduceParams,
 from ..locality_domain.policy import LocalityDomainPolicy
 from ..model_config import ModelConfig
 from ..modules.decoder_layer import DecoderLayer
+from ..modules.deterministic_linear import (deterministic_linear,
+                                            use_deterministic_linear)
 from ..modules.embedding import Embedding
 from ..moe.fused_moe import (DEFAULT_MOE_ACTIVATION, DeepSeekV3MoeRoutingMethod,
                              MoEWeightLoadingMode, SwigluActivation, create_moe,
@@ -844,8 +846,11 @@ class DeepseekV3Linear(Linear):
         num_tokens = input.shape[0]
         has_any_quant = self.has_any_quant
         # The fused op has no LoRA inputs; let Linear merge active adapters.
+        # Linear's fixed-K kernel serves every token count, so the fused op
+        # steps aside for the calls that take it.
         if (not has_any_quant and (self.lora is None or not lora_params)
-                and 1 <= num_tokens <= 16 and not is_sm_120f()):
+                and 1 <= num_tokens <= 16 and not is_sm_120f()
+                and not use_deterministic_linear(input, self.weight)):
             output = torch.ops.trtllm.dsv3_fused_a_gemm_op(
                 input, self.weight.t(), bias, None)
         else:
@@ -1007,6 +1012,13 @@ class DeepseekV3Gate(Linear):
             is_fused=fuse_routing_kernel)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # Weight shards of a locality domain keep their own GEMM below.
+        if (self._locality_domain_weight_shards is None
+                and use_deterministic_linear(hidden_states, self.weight)):
+            return deterministic_linear(hidden_states,
+                                        self.weight,
+                                        output_dtype=torch.float32)
+
         if self._locality_domain_weight_shards is not None:
             logits = self._run_bf16_linear_locality_domain(
                 hidden_states, None, output_dtype=torch.float32)

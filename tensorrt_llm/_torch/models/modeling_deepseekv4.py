@@ -73,6 +73,7 @@ from ..distributed import (
 from ..mmap_utils import pageout_file_backed_regions
 from ..model_config import ModelConfig
 from ..modules.decoder_layer import DecoderLayer
+from ..modules.deterministic_linear import deterministic_linear, use_deterministic_linear
 from ..modules.embedding import Embedding
 from ..modules.engram import Engram, EngramConfig, EngramHashProvider
 from ..modules.gated_mlp import GatedMLP
@@ -1623,11 +1624,15 @@ class DeepseekV4Gate(nn.Module):
         """FP32 router logits; with ``partials`` (the caller's MoE routes only in a launch that
         accepts ``RouterLogitPartials``) mid-size token counts get K-chunk partials and eligible
         SM103 large batches defer the router GEMM into the fused route+quant kernel when
-        ``defer`` is True and the autotuner is not tuning."""
+        ``defer`` is True and the autotuner is not tuning. Fixed-K BF16 projection returns
+        complete FP32 logits for every batch size."""
         if hidden_states.shape[0] == 0:
             # An empty attention-DP peer still joins expert communication, but
             # the router's cuBLAS fallback does not accept an empty GEMM.
             return hidden_states.new_empty((0, self.weight.shape[0]), dtype=torch.float32)
+        if use_deterministic_linear(hidden_states, self.weight):
+            # Preserve the same K reduction across token counts even when the caller accepts partials.
+            return deterministic_linear(hidden_states, self.weight, output_dtype=torch.float32)
         if partials and router_partials.applies(
             hidden_states, self.weight, small_m=self.small_m_logit_partials
         ):
