@@ -46,6 +46,13 @@ four more steps:
 mode. A target declares the modes it implements with `@MoeLoadBalancer.supported`
 (`_features.py`), and the resolver declines EPLB deployments in any other mode (see
 the Modeling V2 README).
+
+Adaptive EPLB (mode ``adaptive``) replicates hot experts while decoding, and a
+target that launches MegaMoE itself is the layer's backend. It reaches the
+balancer through `adaptive_eplb_balancer` (also the capacity check of the
+configuration), `adaptive_eplb_add_layer` (registration) and `adaptive_route`
+(a launch's route and statistics operands, by name). Its per-layer backend
+module derives from `AdaptiveEplbBackendModule`.
 """
 
 from __future__ import annotations
@@ -53,7 +60,7 @@ from __future__ import annotations
 import contextlib
 import weakref
 from dataclasses import dataclass
-from typing import Callable, Iterator, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterator, Mapping, NamedTuple, Optional, Sequence
 
 import torch
 from torch import nn
@@ -61,6 +68,8 @@ from torch import nn
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2._router_index import moe_eplb_mode
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.transport import AdaptiveEplbModule
+from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoEStaticCapability
 from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
     SingleLayerMoeLoadBalancer,
     get_moe_load_balancer,
@@ -764,3 +773,73 @@ def eplb_call(
         token_selected_experts, rows=rows, last=last, offset_by_ep_rank=offset_by_ep_rank
     ) as routed:
         yield routed
+
+
+def adaptive_eplb_balancer(num_experts: int) -> Optional[Any]:
+    """The engine's adaptive EPLB balancer (mode ``adaptive``) when it balances, else None.
+
+    Checks the configuration's capacity for ``num_experts`` first, also under ``balance: off``,
+    as the balancer checks every layer it registers: ``off`` then needs only ``num_slots`` of at
+    least ``num_experts`` (no replica is installed) and returns None, so the target builds as
+    without a load balancer. Raises ``ValueError`` for a capacity the configuration cannot serve.
+    """
+    balancer = get_moe_load_balancer()
+    config = getattr(balancer, "config", None)
+    if balancer is None or getattr(config, "mode", None) != "adaptive":
+        return None
+    config.validate_expert_capacity(int(num_experts))
+    if getattr(config, "balance", "on") == "off":
+        return None
+    return balancer
+
+
+class AdaptiveEplbBackendModule(AdaptiveEplbModule):
+    """Base of a target's adaptive EPLB backend: the module of one balanced MoE layer of a target that
+    launches its MoE kernels itself and holds the layer's slot planes in its own weight table.
+
+    The balancer finds it among the model's modules by the layer handle it keeps in
+    ``layer_load_balancer`` (the one ``adaptive_eplb_add_layer`` returns); its capabilities declare
+    adaptive EPLB. A subclass provides the methods of the balancer's backend protocol
+    (``adaptive_eplb.transport.AdaptiveEplbBackend``): the slot planes, their slot id dtype, the
+    movability check, the decode time model and the calibration's timed decode steps.
+    """
+
+    capabilities = MoEStaticCapability(supports_adaptive_eplb=True)
+
+
+def adaptive_eplb_add_layer(balancer: Any, num_experts: int, top_k: int, local_slots: int) -> Any:
+    """Register one MoE layer with the adaptive balancer, in the order the layers run, and return
+    its handle. ``local_slots`` is ``num_slots / ep_size``: the home experts, then the replica slots."""
+    return balancer.add_layer(
+        expert_count=int(num_experts), top_k=int(top_k), slot_count_per_rank=int(local_slots)
+    )
+
+
+class AdaptiveRoute(NamedTuple):
+    """One launch's adaptive route: the operands a dispatch router maps and counts expert ids with.
+
+    Attributes:
+        table: The layer's packed route table row.
+        stats: Its statistics rows.
+        forwards: Its forward count.
+        stats_enabled: The flag under which the router keeps the routes.
+        first_call: Whether the launch is the layer's first call in the forward (it counts the forward).
+    """
+
+    table: torch.Tensor
+    stats: torch.Tensor
+    forwards: torch.Tensor
+    stats_enabled: Any
+    first_call: bool
+
+
+def adaptive_route(handle: Any, first: bool) -> Optional[AdaptiveRoute]:
+    """The adaptive route of a launch on layer ``handle`` whose dispatch router maps the expert ids,
+    or None: a batch with context requests on a balancer that does not record routed rows, which
+    the route op then maps and counts. On a balancer that records routed rows the caller passes the
+    launch's expert ids to ``handle.record_routed_rows`` exactly once."""
+    if getattr(handle, "records_routed_rows", False):
+        route = handle.router_route(first, records_rows=True)
+    else:
+        route = handle.router_route(first)
+    return None if route is None else AdaptiveRoute(*route)
