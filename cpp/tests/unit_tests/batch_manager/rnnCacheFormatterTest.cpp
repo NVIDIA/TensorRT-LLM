@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include "tensorrt_llm/batch_manager/cacheFormatterRouting.h"
 #include "tensorrt_llm/batch_manager/rnnCacheRouting.h"
 #include "tensorrt_llm/common/tllmDataType.h"
 #include "tensorrt_llm/executor/cache_transmission/cacheSplitConcat.h"
@@ -869,4 +870,78 @@ TEST_F(HybridModelCounterpartsTest, AsymmetricContextPPGreaterThanGenPP)
 
     merged = mergeCounterparts(kvCounterParts, rnnCounterParts);
     EXPECT_EQ(merged, std::vector<SizeType32>({2}));
+}
+
+TEST_F(RnnTargetIRanksTest, ParallelConfigValidation)
+{
+    auto makeKvState = [](SizeType32 tp, SizeType32 pp, SizeType32 cp, bool enableAttentionDP, int dpRank, int dpSize)
+    {
+        return texec::kv_cache::CacheState{/*nbAttentionLayers=*/2, /*nbKvHeads=*/4, /*sizePerHead=*/64,
+            /*tokensPerBlock=*/16, tp, pp, cp, std::vector<SizeType32>{2}, tensorrt_llm::DataType::kFLOAT,
+            texec::kv_cache::CacheState::AttentionType::kDEFAULT, /*kvFactor=*/2, enableAttentionDP, dpRank, dpSize};
+    };
+
+    auto validSelf = makeKvState(2, 1, 1, true, 0, 2);
+    auto validPeer = makeKvState(2, 1, 1, true, 1, 2);
+    auto validDpOff = makeKvState(2, 1, 1, false, 0, 0);
+
+    auto targetInfo = texec::kv_cache::targetIRanks(validPeer, validSelf, 0);
+    EXPECT_EQ(targetInfo.mDomainTPSize, 1);
+    EXPECT_TRUE(tbm::cache_formatter_utils::needSendCache(validSelf, validPeer, 0, targetInfo));
+    EXPECT_EQ(texec::kv_cache::targetIRanks(validDpOff, validDpOff, 0).mDomainTPSize, 1);
+
+    auto dpZeroPeer = makeKvState(2, 1, 1, true, 0, 0);
+    auto dpNegPeer = makeKvState(2, 1, 1, true, 0, -1);
+    auto dpGtTpPeer = makeKvState(2, 1, 1, true, 0, 4);
+    auto tpZeroPeer = makeKvState(0, 1, 1, false, 0, 0);
+    auto tpCpOverflowPeer = makeKvState(65536, 1, 65536, false, 0, 0);
+
+    auto expectThrowContains = [](auto&& fn, std::string const& expectedSubstr)
+    {
+        try
+        {
+            fn();
+            FAIL() << "Expected exception containing: " << expectedSubstr;
+        }
+        catch (std::exception const& err)
+        {
+            EXPECT_NE(std::string(err.what()).find(expectedSubstr), std::string::npos) << err.what();
+        }
+    };
+
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(dpZeroPeer, validSelf, 0); },
+        "DPsize must be positive when attention DP is enabled");
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(validSelf, dpZeroPeer, 0); },
+        "DPsize must be positive when attention DP is enabled");
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(dpNegPeer, validSelf, 0); },
+        "DPsize must be positive when attention DP is enabled");
+    expectThrowContains(
+        [&]() { (void) texec::kv_cache::targetIRanks(dpGtTpPeer, validSelf, 0); }, "divisible by DPsize");
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(tpZeroPeer, validSelf, 0); },
+        "tensorParallelism must be positive");
+    expectThrowContains(
+        [&]() { (void) texec::kv_cache::targetIRanks(tpCpOverflowPeer, validSelf, 0); }, "overflows SizeType32");
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(validPeer, validSelf, -1); }, "Invalid selfRank");
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(validPeer, validSelf, 8); }, "Invalid selfPPRank");
+
+    expectThrowContains([&]()
+        { (void) tbm::cache_formatter_utils::needSendCache(dpZeroPeer, validPeer, 0, targetInfo); },
+        "DPsize must be positive when attention DP is enabled");
+    expectThrowContains([&]()
+        { (void) tbm::cache_formatter_utils::needSendCache(validSelf, dpZeroPeer, 0, targetInfo); },
+        "DPsize must be positive when attention DP is enabled");
+
+    auto validRnn = makeRnnCacheState(/*numLayers=*/4, /*tp=*/2, /*pp=*/1, {4});
+    auto invalidRnn = texec::kv_cache::CacheState{/*nbAttentionLayers=*/0, /*nbKvHeads=*/1, /*sizePerHead=*/64,
+        /*tokensPerBlock=*/32, /*tp=*/2, /*pp=*/1, /*cp=*/1, std::vector<SizeType32>{0}, tensorrt_llm::DataType::kFLOAT,
+        texec::kv_cache::CacheState::AttentionType::kDEFAULT, /*kvFactor=*/2,
+        /*enableAttentionDP=*/true, /*DPrank=*/0, /*DPsize=*/0};
+    invalidRnn.setRnnConfig(validRnn.getRnnModelConfig(), validRnn.getRnnCacheState().mLayerNumPerPP,
+        validRnn.getConvStateDataType(), validRnn.getSsmStateDataType());
+
+    EXPECT_TRUE(tbm::rnn_cache_routing::inquireSupport(validRnn, validRnn));
+    EXPECT_FALSE(tbm::rnn_cache_routing::inquireSupport(validRnn, invalidRnn));
+    EXPECT_FALSE(tbm::rnn_cache_routing::inquireSupport(invalidRnn, validRnn));
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanksForRnn(invalidRnn, validRnn, 0); },
+        "DPsize must be positive when attention DP is enabled");
 }

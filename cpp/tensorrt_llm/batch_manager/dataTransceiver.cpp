@@ -279,6 +279,11 @@ class CacheSender::Impl
 public:
     using RequestIdType = LlmRequest::RequestIdType;
 
+    struct UndecodablePeerRequestInfo : std::runtime_error
+    {
+        using std::runtime_error::runtime_error;
+    };
+
     Impl(executor::kv_cache::ConnectionManager* manager, SizeType32 selfIndex, CacheTransferLayer cacheLayer,
         std::string instanceId = "")
         : mManager{manager}
@@ -437,7 +442,14 @@ public:
             serializedInfo.resize(infoSize);
             connection->recv(DataContext{TransceiverTag::kINFO_TAG}, serializedInfo.data(), infoSize);
             std::istringstream iss(serializedInfo);
-            info = RequestInfo::deserialize(iss);
+            try
+            {
+                info = RequestInfo::deserialize(iss);
+            }
+            catch (std::exception const& err)
+            {
+                throw UndecodablePeerRequestInfo(err.what());
+            }
         }
 
         auto requestId = info.getRequestId();
@@ -847,7 +859,16 @@ private:
 
                 // Arbitrary transfers arrive without a pre-registered response; do not gate on
                 // mReadyResponses.
-                auto requestInfo = recvRequestInfo();
+                std::optional<RequestInfo> requestInfo;
+                try
+                {
+                    requestInfo = recvRequestInfo();
+                }
+                catch (UndecodablePeerRequestInfo const& err)
+                {
+                    TLLM_LOG_WARNING("Rejecting invalid peer RequestInfo: %s", err.what());
+                    continue;
+                }
                 if (!requestInfo.has_value() || mTerminate || !mManager->isRunning())
                 {
                     break;

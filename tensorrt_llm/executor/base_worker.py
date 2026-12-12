@@ -695,8 +695,12 @@ class BaseWorker(GenerationExecutor):
                         "config file for disaggregated serving")
                 disagg_request_id = request.disaggregated_params.disagg_request_id
                 if request_type == tllm.RequestType.REQUEST_TYPE_GENERATION_ONLY:
-                    context_phase_params = request.disaggregated_params.get_context_phase_params(
-                    )
+                    try:
+                        context_phase_params = request.disaggregated_params.get_context_phase_params(
+                        )
+                    except RuntimeError as e:
+                        raise RequestError(
+                            "Invalid disaggregated_params") from e
 
             # Dense embedding bias uses C++ path, sparse bias uses Python path
             embedding_bias = request.sampling_params.embedding_bias
@@ -796,6 +800,8 @@ class BaseWorker(GenerationExecutor):
             # The input envelope now owns the restored media tensors.
             request.multimodal_params = None
             return req_id
+        except RequestError:
+            raise
         except Exception as e:
             raise RequestError(str(e)) from e
 

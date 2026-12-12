@@ -67,6 +67,17 @@ add_tllm_gtest(
   "unit;batch-manager;gpu")
 
 add_tllm_gtest(
+  cacheFormatterValidationTest
+  OWNER
+  batch-manager
+  SOURCES
+  cacheFormatterValidationTest.cpp
+  LINK_LIBRARIES
+  tllm::batch_cache_transceiver
+  LABELS
+  "unit;batch-manager;gpu")
+
+add_tllm_gtest(
   bufferIndexHolderTest
   OWNER
   batch-manager

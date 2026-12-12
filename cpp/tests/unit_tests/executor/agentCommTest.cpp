@@ -17,11 +17,80 @@
 
 #include "tensorrt_llm/common/tllmDataType.h"
 #include "tensorrt_llm/executor/cache_transmission/agent_utils/connection.h"
+#include <chrono>
 #include <gtest/gtest.h>
+#include <optional>
+#include <sstream>
+#include <thread>
 
 using namespace tensorrt_llm::batch_manager::kv_cache_manager;
 using namespace tensorrt_llm::runtime;
 using namespace tensorrt_llm::executor::kv_cache;
+
+namespace
+{
+
+template <typename Fn>
+auto runWithBoundedTerminate(int timeoutMs, Fn&& fn)
+{
+    std::atomic<bool> terminateFlag{false};
+    std::atomic<bool> finished{false};
+    std::thread watchdog(
+        [&]()
+        {
+            for (int elapsed = 0; elapsed < timeoutMs && !finished.load(); elapsed += 25)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+            if (!finished.load())
+            {
+                terminateFlag.store(true);
+            }
+        });
+    auto cleanup = [&]()
+    {
+        finished.store(true);
+        watchdog.join();
+    };
+    try
+    {
+        auto result = fn(terminateFlag);
+        cleanup();
+        return std::make_pair(std::move(result), terminateFlag.load());
+    }
+    catch (...)
+    {
+        cleanup();
+        throw;
+    }
+}
+
+std::optional<RequestAndBufferInfo> takeRequestNotification(
+    BaseTransferAgent* agent, std::string const& remoteAgentName, int timeoutMs)
+{
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        auto notifs = agent->getNotifiedSyncMessages();
+        auto it = notifs.find(remoteAgentName);
+        if (it != notifs.end())
+        {
+            for (auto const& raw : it->second)
+            {
+                std::stringstream ss(raw);
+                auto notificationInfo = NotificationInfo::deserialize(ss);
+                if (std::holds_alternative<RequestAndBufferInfo>(notificationInfo.mInfo))
+                {
+                    return std::get<RequestAndBufferInfo>(notificationInfo.mInfo);
+                }
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return std::nullopt;
+}
+
+} // namespace
 
 std::vector<std::string> getAvailableBackends()
 {
@@ -230,6 +299,192 @@ TEST_P(AgentCommTest, AgentConnectionManagerConnect)
         ASSERT_EQ(recvData[i], 'a');
     }
     TLLM_LOG_INFO("after finish");
+}
+
+TEST_P(AgentCommTest, AgentConnectionManagerDiscardsInvalidParallelConfig)
+{
+    std::vector<tensorrt_llm::batch_manager::BaseTransBufferManager*> bufferManagers{mTransBufferManager.get()};
+    auto const& modelCfg = mCacheState->getModelConfig();
+    auto const& parCfg = mCacheState->getParallelConfig();
+    auto const& attnCfg = mCacheState->getAttentionConfig();
+    CacheState invalidCacheState{modelCfg.mNbKvHeadsPerLayer, modelCfg.mSizePerHead, modelCfg.mTokensPerBlock,
+        parCfg.mTensorParallelism, parCfg.mPipelineParallelism, parCfg.mContextParallelism,
+        parCfg.mAttentionLayerNumPerPP, mCacheState->getDataType(), attnCfg.mAttentionType, attnCfg.mKvFactor,
+        /*enableAttentionDP=*/true, /*DPrank=*/0, /*DPsize=*/0};
+
+    std::vector<std::optional<size_t>> cacheBufferIds{std::optional<size_t>{0}};
+    int constexpr kValidConnectionIdx = 0;
+
+    {
+        auto connectionManager0 = std::make_unique<AgentConnectionManager>(bufferManagers, *mCacheState, backend);
+        auto connectionManager1 = std::make_unique<AgentConnectionManager>(bufferManagers, *mCacheState, backend);
+
+        auto commState0 = connectionManager0->getCommState();
+        auto commState1 = connectionManager1->getCommState();
+        auto connection0 = connectionManager0->getConnections(commState1).at(0);
+        auto agentConnection0 = const_cast<AgentConnection*>(dynamic_cast<AgentConnection const*>(connection0));
+        ASSERT_NE(agentConnection0, nullptr);
+
+        tensorrt_llm::executor::DataTransceiverState invalidState{invalidCacheState, commState0};
+        tensorrt_llm::batch_manager::RequestInfo invalidRequestInfo{10, invalidState};
+        agentConnection0->sendRequestAndBufferInfo(invalidRequestInfo, cacheBufferIds, kValidConnectionIdx);
+
+        tensorrt_llm::executor::DataTransceiverState validState{*mCacheState, commState0};
+        tensorrt_llm::batch_manager::RequestInfo validRequestInfo{11, validState};
+        agentConnection0->sendRequestAndBufferInfo(validRequestInfo, cacheBufferIds, kValidConnectionIdx);
+
+        tensorrt_llm::batch_manager::RequestInfo recvRequestInfo;
+        auto [connection1, recvTimedOut] = runWithBoundedTerminate(10000,
+            [&](std::atomic<bool> const& terminateFlag)
+            { return connectionManager1->recvConnectionAndRequestInfo(recvRequestInfo, terminateFlag); });
+        ASSERT_FALSE(recvTimedOut);
+        ASSERT_NE(connection1, nullptr);
+        EXPECT_EQ(recvRequestInfo.getRequestId(), 11u);
+
+        tensorrt_llm::batch_manager::RequestInfo preAckRequestInfo{12, validState};
+        agentConnection0->sendRequestAndBufferInfo(preAckRequestInfo, cacheBufferIds, kValidConnectionIdx);
+        auto preAckNotif
+            = takeRequestNotification(connectionManager1->getAgent(), connectionManager0->getAgentName(), 10000);
+        ASSERT_TRUE(preAckNotif.has_value());
+        EXPECT_EQ(preAckNotif->mRequestInfo.getRequestId(), 12u);
+        EXPECT_TRUE(preAckNotif->mMetadata.has_value());
+
+        tensorrt_llm::batch_manager::RequestInfo repeatedMetaRequestInfo{15, validState};
+        agentConnection0->sendRequestAndBufferInfo(repeatedMetaRequestInfo, cacheBufferIds, kValidConnectionIdx);
+        tensorrt_llm::batch_manager::RequestInfo repeatedMetaRecvInfo;
+        auto [repeatedMetaConn, repeatedMetaTimedOut] = runWithBoundedTerminate(10000,
+            [&](std::atomic<bool> const& terminateFlag)
+            { return connectionManager1->recvConnectionAndRequestInfo(repeatedMetaRecvInfo, terminateFlag); });
+        ASSERT_FALSE(repeatedMetaTimedOut);
+        EXPECT_EQ(repeatedMetaConn, connection1);
+        EXPECT_EQ(repeatedMetaRecvInfo.getRequestId(), 15u);
+
+        connectionManager1->getAgent()->notifySyncMessage(
+            connectionManager0->getAgentName(), "undecodable-sync-notification");
+        DataContext syncContext{static_cast<int>(validRequestInfo.getRequestId())};
+        NotificationSyncInfo syncInfo{connectionManager0->getAgentName(), syncContext};
+        std::stringstream syncStream;
+        NotificationInfo::serialize(NotificationInfo{syncInfo}, syncStream);
+        connectionManager1->getAgent()->notifySyncMessage(connectionManager0->getAgentName(), syncStream.str());
+
+        auto [syncReceived, syncTimedOut] = runWithBoundedTerminate(10000,
+            [&](std::atomic<bool> const& terminateFlag)
+            {
+                DataContext recvContext{static_cast<int>(validRequestInfo.getRequestId()), terminateFlag};
+                connection0->recv(recvContext, nullptr, 0);
+                return !terminateFlag.load();
+            });
+        ASSERT_FALSE(syncTimedOut);
+        ASSERT_TRUE(syncReceived);
+
+        tensorrt_llm::batch_manager::RequestInfo postSyncAckRequestInfo{13, validState};
+        agentConnection0->sendRequestAndBufferInfo(postSyncAckRequestInfo, cacheBufferIds, kValidConnectionIdx);
+        auto postSyncAckNotif
+            = takeRequestNotification(connectionManager1->getAgent(), connectionManager0->getAgentName(), 10000);
+        ASSERT_TRUE(postSyncAckNotif.has_value());
+        EXPECT_EQ(postSyncAckNotif->mRequestInfo.getRequestId(), 13u);
+        EXPECT_FALSE(postSyncAckNotif->mMetadata.has_value());
+
+        tensorrt_llm::batch_manager::RequestInfo steadyStateRequestInfo{14, validState};
+        agentConnection0->sendRequestAndBufferInfo(steadyStateRequestInfo, cacheBufferIds, kValidConnectionIdx);
+        tensorrt_llm::batch_manager::RequestInfo steadyStateRecvInfo;
+        auto [steadyStateConn, steadyStateTimedOut] = runWithBoundedTerminate(10000,
+            [&](std::atomic<bool> const& terminateFlag)
+            { return connectionManager1->recvConnectionAndRequestInfo(steadyStateRecvInfo, terminateFlag); });
+        ASSERT_FALSE(steadyStateTimedOut);
+        ASSERT_NE(steadyStateConn, nullptr);
+        EXPECT_EQ(steadyStateRecvInfo.getRequestId(), 14u);
+    }
+
+    {
+        auto connectionManager0 = std::make_unique<AgentConnectionManager>(bufferManagers, *mCacheState, backend);
+        auto connectionManager1 = std::make_unique<AgentConnectionManager>(bufferManagers, *mCacheState, backend);
+
+        auto commState0 = connectionManager0->getCommState();
+        auto commState1 = connectionManager1->getCommState();
+        auto connection0 = connectionManager0->getConnections(commState1).at(0);
+        auto agentConnection0 = const_cast<AgentConnection*>(dynamic_cast<AgentConnection const*>(connection0));
+        ASSERT_NE(agentConnection0, nullptr);
+
+        tensorrt_llm::executor::DataTransceiverState invalidState{invalidCacheState, commState0};
+        tensorrt_llm::batch_manager::RequestInfo invalidRequestInfo{20, invalidState};
+        agentConnection0->sendRequestAndBufferInfo(invalidRequestInfo, cacheBufferIds, kValidConnectionIdx);
+
+        tensorrt_llm::executor::DataTransceiverState validState{*mCacheState, commState0};
+        tensorrt_llm::batch_manager::RequestInfo validRequestInfo{21, validState};
+        agentConnection0->sendRequestAndBufferInfo(validRequestInfo, cacheBufferIds, kValidConnectionIdx);
+
+        tensorrt_llm::batch_manager::RequestInfo recvRequestInfo;
+        auto [connection1, recvTimedOut] = runWithBoundedTerminate(10000,
+            [&](std::atomic<bool> const& terminateFlag)
+            { return connectionManager1->recvConnectionAndRequestInfo(recvRequestInfo, terminateFlag); });
+        ASSERT_FALSE(recvTimedOut);
+        ASSERT_NE(connection1, nullptr);
+        EXPECT_EQ(recvRequestInfo.getRequestId(), 21u);
+
+        DataContext readySendContext{static_cast<int>(validRequestInfo.getRequestId())};
+        ReadySignalInfo truncatedReadyInfo{connectionManager0->getAgentName(), readySendContext, true};
+        std::stringstream truncatedReadyStream;
+        NotificationInfo::serialize(NotificationInfo{truncatedReadyInfo}, truncatedReadyStream);
+        std::string truncatedReadyPayload = truncatedReadyStream.str();
+        ASSERT_FALSE(truncatedReadyPayload.empty());
+        truncatedReadyPayload.pop_back();
+        connectionManager1->getAgent()->notifySyncMessage(connectionManager0->getAgentName(), truncatedReadyPayload);
+        connection1->sendReadySignal(readySendContext, true);
+
+        auto [readyStatus, readyTimedOut] = runWithBoundedTerminate(10000,
+            [&](std::atomic<bool> const& terminateFlag)
+            {
+                DataContext readyRecvContext{static_cast<int>(validRequestInfo.getRequestId()), terminateFlag};
+                return agentConnection0->recvReadySignalWithStatus(readyRecvContext);
+            });
+        ASSERT_FALSE(readyTimedOut);
+        ASSERT_TRUE(readyStatus.has_value());
+        EXPECT_TRUE(*readyStatus);
+
+        tensorrt_llm::batch_manager::RequestInfo postReadyAckRequestInfo{22, validState};
+        agentConnection0->sendRequestAndBufferInfo(postReadyAckRequestInfo, cacheBufferIds, kValidConnectionIdx);
+        auto postReadyAckNotif
+            = takeRequestNotification(connectionManager1->getAgent(), connectionManager0->getAgentName(), 10000);
+        ASSERT_TRUE(postReadyAckNotif.has_value());
+        EXPECT_EQ(postReadyAckNotif->mRequestInfo.getRequestId(), 22u);
+        EXPECT_FALSE(postReadyAckNotif->mMetadata.has_value());
+    }
+}
+
+TEST_P(AgentCommTest, AgentConnectionManagerPropagatesPostDecodeError)
+{
+    std::vector<tensorrt_llm::batch_manager::BaseTransBufferManager*> bufferManagers{mTransBufferManager.get()};
+    auto connectionManager0 = std::make_unique<AgentConnectionManager>(bufferManagers, *mCacheState, backend);
+    auto connectionManager1 = std::make_unique<AgentConnectionManager>(bufferManagers, *mCacheState, backend);
+
+    auto commState0 = connectionManager0->getCommState();
+    auto commState1 = connectionManager1->getCommState();
+    auto connection0 = connectionManager0->getConnections(commState1).at(0);
+    auto agentConnection0 = const_cast<AgentConnection*>(dynamic_cast<AgentConnection const*>(connection0));
+    ASSERT_NE(agentConnection0, nullptr);
+
+    tensorrt_llm::executor::DataTransceiverState validState{*mCacheState, commState0};
+    tensorrt_llm::batch_manager::RequestInfo validRequestInfo{12, validState};
+    std::vector<std::optional<size_t>> cacheBufferIds{std::optional<size_t>{0}};
+    agentConnection0->sendRequestAndBufferInfo(validRequestInfo, cacheBufferIds, /*validConnectionIdx=*/-1);
+
+    tensorrt_llm::batch_manager::RequestInfo recvRequestInfo;
+    auto [threw, timedOut] = runWithBoundedTerminate(5000,
+        [&](std::atomic<bool> const& terminateFlag)
+        {
+            try
+            {
+                (void) connectionManager1->recvConnectionAndRequestInfo(recvRequestInfo, terminateFlag);
+                return false;
+            }
+            catch (std::exception const&)
+            {
+                return true;
+            }
+        });
+    EXPECT_FALSE(timedOut);
+    EXPECT_TRUE(threw);
 }
 
 INSTANTIATE_TEST_SUITE_P(AvailableBackends, AgentCommTest, ::testing::ValuesIn(getAvailableBackends()),

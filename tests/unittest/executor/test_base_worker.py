@@ -38,13 +38,16 @@ from utils.util import skip_single_gpu
 
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse, LlmResult
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
+from tensorrt_llm.disaggregated_params import DisaggregatedParams
 from tensorrt_llm.executor import base_worker
 from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
 from tensorrt_llm.executor.logprobs import LogProbsResult
 from tensorrt_llm.executor.request import GenerationRequest, LoRARequest
-from tensorrt_llm.executor.utils import (ErrorResponse, RequestError,
+from tensorrt_llm.executor.utils import (ErrorResponse, PostprocWorkerConfig,
+                                         RequestError,
                                          context_length_exceeded_message)
 from tensorrt_llm.executor.worker import GenerationExecutorWorker
+from tensorrt_llm.llmapi.engine_client.postproc_worker import PostprocWorker
 from tensorrt_llm.llmapi.engine_client.result import GenerationResult
 from tensorrt_llm.llmapi.engine_client.rpc_proxy_mixin import RpcExecutorMixin
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
@@ -446,6 +449,95 @@ def test_enqueue_request_wraps_lora_load_error():
     with pytest.raises(RequestError,
                        match="Failed to load LoRA adapter: bad adapter"):
         worker._enqueue_request(request)
+
+
+@pytest.mark.cpu_only
+def test_submit_invalid_disaggregated_params_delivers_error_via_postproc():
+
+    class _FakeEngine:
+        kv_cache_transceiver = object()
+        is_generation_model = True
+
+        def __init__(self):
+            self.enqueued = []
+
+        def enqueue_request(self, executor_request):
+            req_id = 100 + len(self.enqueued)
+            self.enqueued.append((req_id, executor_request))
+            return req_id
+
+        def can_enqueue_requests(self):
+            return False
+
+        def shutdown(self):
+            pass
+
+    class _TestWorker(BaseWorker):
+
+        def start(self):
+            pass
+
+    worker = _TestWorker(postproc_worker_config=PostprocWorkerConfig(
+        num_postprocess_workers=1))
+    worker.engine = _FakeEngine()
+    worker._lora_manager = None
+    postproc_queue = Queue()
+    worker.set_postproc_queues([postproc_queue])
+    try:
+        bad_request = GenerationRequest(
+            prompt_token_ids=[1, 2, 3],
+            sampling_params=SamplingParams(max_tokens=1),
+            disaggregated_params=DisaggregatedParams(
+                request_type="generation_only",
+                ctx_request_id=1,
+                opaque_state=bytes([0, 1]),
+            ),
+        ).set_id(1)
+
+        with pytest.raises(RequestError) as exc_info:
+            worker.submit(bad_request)
+
+        err = exc_info.value
+        assert str(err) == "Invalid disaggregated_params"
+        assert isinstance(err.__cause__, RuntimeError)
+        assert "Truncated CacheState" in str(err.__cause__)
+        assert bad_request.id not in worker._results
+
+        worker._await_response_helper.temp_error_responses.put(
+            ErrorResponse(bad_request.id, err, bad_request.id))
+
+        valid_request = GenerationRequest(
+            prompt_token_ids=[4, 5, 6],
+            sampling_params=SamplingParams(max_tokens=1),
+        ).set_id(2)
+        valid_result = worker.submit(valid_request)
+        assert valid_result is not None
+        assert len(worker.engine.enqueued) == 1
+
+        valid_rsp = _llm_response(valid_request.id, final=True)
+        worker._await_response_helper.process_and_handle_responses([valid_rsp])
+
+        forwarded = []
+        while not postproc_queue.empty():
+            forwarded.extend(postproc_queue.get_nowait())
+        assert len(forwarded) == 2
+        by_client_id = {inp.rsp.client_id: inp for inp in forwarded}
+        assert set(by_client_id) == {bad_request.id, valid_request.id}
+
+        err_inp = by_client_id[bad_request.id]
+        assert isinstance(err_inp, PostprocWorker.Input)
+        assert isinstance(err_inp.rsp, ErrorResponse)
+        assert str(err_inp.rsp.error_msg) == "Invalid disaggregated_params"
+        assert err_inp.sampling_params is None
+
+        valid_inp = by_client_id[valid_request.id]
+        assert isinstance(valid_inp, PostprocWorker.Input)
+        assert valid_inp.rsp.client_id == valid_request.id
+        assert valid_inp.rsp.result.is_final
+        assert valid_inp.sampling_params is not None
+        assert worker._results == {}
+    finally:
+        worker.shutdown()
 
 
 @pytest.mark.cpu_only
