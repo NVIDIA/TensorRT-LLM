@@ -603,7 +603,8 @@ def _cuda_stand_in(monkeypatch) -> tuple[list, list]:
     """A torch.cuda for ring_after: the ring streams it takes (private_stream), and its completion
     events, each with the stream it was recorded on and the events that stream had waited for by
     then. Its events complete at once. Its ``Stream()`` hands out a pool's 32 streams in turn, as
-    PyTorch's does on each device."""
+    PyTorch's does on each device. Its ``current_device()`` is its ``device``, 0 until a test
+    sets another."""
     events = []
 
     class Stream:
@@ -625,9 +626,8 @@ def _cuda_stand_in(monkeypatch) -> tuple[list, list]:
             pass
 
     pool, turn = [Stream() for _ in range(32)], itertools.count()
-    cuda = SimpleNamespace(
-        current_device=lambda: 0, Stream=lambda: pool[next(turn) % len(pool)], Event=Event
-    )
+    cuda = SimpleNamespace(device=0, Stream=lambda: pool[next(turn) % len(pool)], Event=Event)
+    cuda.current_device = lambda: cuda.device
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda))
     return _private_streams(monkeypatch, Stream), events
 
@@ -755,9 +755,12 @@ def test_a_ring_stream_whose_last_fence_went_unmarked_goes_to_no_later_executor(
     """A fence's ring stream waited for it, but the completion event after that wait could not be
     recorded: the stream may still wait for the fence, and no event tells when it is clear. At the
     executor's release its ring stream then goes to no later executor, as for one whose helper
-    never ran. A later fence of the same executor that records its event marks the stream again,
-    and after that executor's release a later one takes its stream back. Fail-before: the
-    released stream went to the next executor with the unmarked wait still on it."""
+    never ran, also after a fence of that executor's on another device recorded its event: that
+    event follows the other device's ring stream only. A later fence of the same executor on the
+    same device that records its event marks the stream again, and after that executor's release
+    a later one takes its stream back. Fail-before: the record on the other device cleared the
+    executor's mark, and the released stream went to the next executor with the unmarked wait
+    still on it."""
     _, events = _cuda_stand_in(monkeypatch)
     cuda = sys.modules["torch"].cuda
     make_event, refuse = cuda.Event, []
@@ -794,10 +797,15 @@ def test_a_ring_stream_whose_last_fence_went_unmarked_goes_to_no_later_executor(
         with pytest.raises(RuntimeError, match="out of memory"):
             doorbell.ring_after("first's unmarked fence", first)
         assert first_stream.waits_for[-1] == "first's unmarked fence"
+        cuda.device = 1
+        assert ring_after("first's fence on device 1", first).device == 1
+        cuda.device = 0
         release(first)
-        assert ring_after("second's fence", second) is not first_stream, (
+        second_stream = ring_after("second's fence", second)
+        assert second_stream is not first_stream, (
             "the released stream went on with an unmarked wait on it"
         )
+        assert "first's unmarked fence" not in second_stream.waits_for
         third_stream = ring_after("third's fence", third)
         refuse.append(True)
         with pytest.raises(RuntimeError, match="out of memory"):
