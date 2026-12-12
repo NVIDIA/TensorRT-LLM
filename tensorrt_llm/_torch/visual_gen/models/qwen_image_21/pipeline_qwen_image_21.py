@@ -18,9 +18,15 @@ from typing import Any, List, Optional, Tuple, Union
 import numpy as np
 import torch
 import torch.distributed as dist
+from diffusers.utils.torch_utils import randn_tensor
 
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
-from tensorrt_llm._torch.visual_gen.pipeline import ExtraParamSchema, RefSlotSpec, RoleSpec
+from tensorrt_llm._torch.visual_gen.pipeline import (
+    BasePipeline,
+    ExtraParamSchema,
+    RefSlotSpec,
+    RoleSpec,
+)
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent, register_pipeline
 from tensorrt_llm._torch.visual_gen.utils import make_noise_generator
 from tensorrt_llm.logger import logger
@@ -44,6 +50,10 @@ _QWEN_IMAGE_21_DEFAULT_GENERATION_PARAMS = {
     "guidance_scale": 1.0,
     "max_sequence_length": 4096,
 }
+
+
+class QwenImage21RequestError(ValueError):
+    """Invalid request content, distinct from internal model failures."""
 
 
 def _resolve_qwen_image_21_vae_fallback():
@@ -92,6 +102,8 @@ class QwenImage21Pipeline(QwenImagePipeline):
     kv_cache_class = QwenImage21KVCache
     scheduler_class = QwenImage21FlowMatchEulerScheduler
     default_num_inference_steps = DEFAULT_NUM_INFERENCE_STEPS
+    # infer() does not yet consume per-request seeds from batch_info.
+    supports_dynamic_batching = False
     vae_scale_factor = 16
     latent_channels = 64
     supports_image_edit = True
@@ -112,6 +124,12 @@ class QwenImage21Pipeline(QwenImagePipeline):
     )
 
     def __init__(self, pipeline_config):
+        if pipeline_config.cache_backend is not None:
+            raise ValueError("Qwen-Image 2.1 does not support diffusion caching backends.")
+        if pipeline_config.cpu_offload_config.enable:
+            raise ValueError("Qwen-Image 2.1 does not support CPU offloading.")
+        if pipeline_config.cuda_graph.enable:
+            raise ValueError("Qwen-Image 2.1 does not support CUDA graphs.")
         super().__init__(pipeline_config)
         self.vae_scale_factor = 16
         self.latent_channels = 64
@@ -121,6 +139,15 @@ class QwenImage21Pipeline(QwenImagePipeline):
         self.max_sequence_length = 4096
         self._drop_idx = None
         self._img_token_id = None
+
+    def post_load_weights(self) -> None:
+        # The 1.x hook registers an incompatible transformer and TeaCache extractor.
+        BasePipeline.post_load_weights(self)
+
+    def classify_request_failure(self, exc: BaseException) -> Optional[str]:
+        if isinstance(exc, QwenImage21RequestError):
+            return "client"
+        return super().classify_request_failure(exc)
 
     @property
     def default_warmup_resolutions(self) -> List[Tuple[int, int]]:
@@ -385,7 +412,10 @@ class QwenImage21Pipeline(QwenImagePipeline):
         }
         if not is_t2i:
             processor_kwargs["images"] = condition_pil_list
-        model_inputs = self.processor(**processor_kwargs).to(device)
+        model_inputs = self.processor(**processor_kwargs)
+        if model_inputs.input_ids.shape[1] > self.tokenizer_max_length + self._drop_idx:
+            raise QwenImage21RequestError("Prompt exceeds the Qwen-Image 2.1 text encoder limit.")
+        model_inputs = model_inputs.to(device)
 
         forward_kwargs = {
             "input_ids": model_inputs.input_ids,
@@ -480,7 +510,7 @@ class QwenImage21Pipeline(QwenImagePipeline):
         w = 2 * (int(width) // (self.vae_scale_factor * 2))
         if latents is None:
             shape = (batch_size, 1, num_channels_latents, h, w)
-            latents = torch.randn(shape, generator=generator, device=device, dtype=dtype)
+            latents = randn_tensor(shape, generator=generator, device=device, dtype=dtype)
             latents = self._pack_latents(latents, batch_size, num_channels_latents, h, w)
         else:
             latents = latents.to(device=device, dtype=dtype)
@@ -502,8 +532,6 @@ class QwenImage21Pipeline(QwenImagePipeline):
         )
         latents = latents * latents_std + latents_mean
         image = self.vae.decode(latents, return_dict=False)[0]
-        if image.shape[1] >= 3:
-            image = image[:, :3]
         image = image[:, :, 0]
         image = (image / 2 + 0.5).clamp(0, 1)
         image = image.permute(0, 2, 3, 1)
@@ -563,6 +591,24 @@ class QwenImage21Pipeline(QwenImagePipeline):
         if isinstance(prompt, str):
             prompt = [prompt]
         batch_size = len(prompt)
+        if not batch_size or any(not isinstance(text, str) for text in prompt):
+            raise QwenImage21RequestError("prompt must contain at least one string.")
+        negative_texts = (
+            [negative_prompt] if isinstance(negative_prompt, str) else (negative_prompt or [])
+        )
+        if any(not isinstance(text, str) for text in negative_texts):
+            raise QwenImage21RequestError("negative_prompt must contain strings.")
+        # Check both branches on every rank before any CFG-specific execution.
+        if any("<|image_pad|>" in text for text in [*prompt, *negative_texts]):
+            raise QwenImage21RequestError(
+                "Prompts must not contain the reserved <|image_pad|> token."
+            )
+        if (
+            isinstance(max_sequence_length, bool)
+            or not isinstance(max_sequence_length, int)
+            or not 1 <= max_sequence_length <= 4096
+        ):
+            raise QwenImage21RequestError("max_sequence_length must be an integer from 1 to 4096.")
         cfg_scale = negative_prompt_cfg_scale if true_cfg_scale is None else true_cfg_scale
         use_cfg = cfg_scale > 1.0 and negative_prompt is not None
         if cfg_scale > 1.0 and negative_prompt is None:
@@ -601,8 +647,16 @@ class QwenImage21Pipeline(QwenImagePipeline):
                 "height and width must be set for text-to-image requests without references."
             )
         multiple_of = self.vae_scale_factor * 2
-        width = int(width) // multiple_of * multiple_of
-        height = int(height) // multiple_of * multiple_of
+        for name, value in (("height", height), ("width", width)):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or not multiple_of <= value <= 4096
+                or value % multiple_of
+            ):
+                raise QwenImage21RequestError(
+                    f"{name} must be a multiple of {multiple_of} between {multiple_of} and 4096."
+                )
 
         logger.info("Encoding Qwen-Image 2.1 prompt...")
         prompt_embeds, prompt_embeds_mask, image_pad_mask = self._encode_prompt(
@@ -625,11 +679,6 @@ class QwenImage21Pipeline(QwenImagePipeline):
             device,
             generator,
         )
-        if input_images_latents is not None:
-            latent_model_token_count = input_images_latents.shape[1] + latents.shape[1]
-        else:
-            latent_model_token_count = latents.shape[1]
-        del latent_model_token_count
         img_shapes = [
             [(1, height // self.vae_scale_factor, width // self.vae_scale_factor)]
         ] * batch_size
@@ -715,7 +764,9 @@ class QwenImage21Pipeline(QwenImagePipeline):
 
         timer.mark_post_start()
         logger.info("Decoding Qwen-Image 2.1 latents...")
-        image = self._decode_latents(latents, height, width)
+        image = self.decode_latents(
+            latents, lambda value: self._decode_latents(value, height, width)
+        )
         logger.info("Qwen-Image 2.1 pipeline total: %.2fs", time.time() - pipeline_start)
         timer.mark_end()
         return timer.fill(PipelineOutput(image=image))

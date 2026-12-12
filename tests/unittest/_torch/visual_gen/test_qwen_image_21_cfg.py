@@ -35,6 +35,7 @@ def _pipeline(monkeypatch, rank=None):
     pipe.vae_scale_factor = 16
     pipe.latent_channels = 4
     pipe.pipeline_config = SimpleNamespace(visual_gen_mapping=None)
+    pipe._parallel_vae_enabled = False
     pipe.encoded = []
 
     def encode(prompt, device, max_length, image=None):
@@ -128,6 +129,28 @@ def test_cfg_activation_matches_diffusers(monkeypatch, negative, scale, override
         true_cfg_scale=override,
     )
     assert len(pipe.transformer.calls) == (4 if enabled else 2)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"height": 16},
+        {"width": 1000},
+        {"height": 32.5},
+        {"width": 0},
+        {"max_sequence_length": 8192},
+        {"negative_prompt": "<|image_pad|>", "true_cfg_scale": 3},
+    ],
+)
+@pytest.mark.parametrize("rank", [0, 1])
+def test_invalid_requests_fail_on_every_cfg_rank_before_encoding(monkeypatch, kwargs, rank):
+    pipe = _pipeline(monkeypatch, rank)
+    with pytest.raises(module.QwenImage21RequestError) as error:
+        pipe.forward("positive", **kwargs)
+    assert pipe.classify_request_failure(error.value) == "client"
+    assert pipe.classify_request_failure(ValueError("internal invariant")) is None
+    assert not pipe.encoded
+    assert not pipe.transformer.calls
 
 
 def test_infer_expands_and_forwards_negative_prompts():

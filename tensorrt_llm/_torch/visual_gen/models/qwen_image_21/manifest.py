@@ -17,7 +17,9 @@ def _load_yaml(text: str) -> dict[str, Any]:
         import yaml  # type: ignore[import-untyped]
     except ImportError as exc:  # pragma: no cover - yaml is present in CI images.
         raise RuntimeError("Reading Qwen-Image-2.1 YAML manifests requires PyYAML.") from exc
-    data = yaml.safe_load(text) or {}
+    data = yaml.safe_load(text)
+    if data is None:
+        return {}
     if not isinstance(data, dict):
         raise ValueError("Qwen-Image-2.1 manifest must contain a mapping at the top level.")
     return dict(data)

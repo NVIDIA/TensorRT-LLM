@@ -19,6 +19,7 @@ from tensorrt_llm._torch.visual_gen.models.qwen_image_21.pipeline_qwen_image_21 
 from tensorrt_llm._torch.visual_gen.models.qwen_image_21.transformer_qwen_image_21 import (
     QwenImage21Transformer2DModel,
 )
+from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
 
 
 def test_qwen_image_21_pipeline_runtime_contract_is_native_t2i_default():
@@ -113,3 +114,59 @@ def test_qwen_image_21_transformer_checkpoint_norm_keys_keep_distinct_semantics(
     torch.testing.assert_close(state["transformer_blocks.0.attn.norm_q.weight"], torch.ones(8))
     torch.testing.assert_close(state["transformer_blocks.0.attn.norm_k.weight"], torch.ones(8))
     torch.testing.assert_close(state["txt_in.text_norm.weight"], torch.zeros(16))
+
+
+def test_dynamic_batching_is_disabled():
+    pipeline = object.__new__(QwenImage21Pipeline)
+    assert pipeline.supports_dynamic_batching is False
+
+
+def test_post_load_uses_base_hook_not_qwen_image_1x(monkeypatch):
+    calls = []
+    monkeypatch.setattr(BasePipeline, "post_load_weights", lambda self: calls.append(self))
+    pipeline = object.__new__(QwenImage21Pipeline)
+    pipeline.post_load_weights()
+    assert calls == [pipeline]
+
+
+@pytest.mark.parametrize("option", ["cache_backend", "cpu_offload_config", "cuda_graph"])
+def test_unsupported_options_fail_before_pipeline_initialization(option):
+    config = types.SimpleNamespace(
+        cache_backend=None,
+        cpu_offload_config=types.SimpleNamespace(enable=False),
+        cuda_graph=types.SimpleNamespace(enable=False),
+    )
+    if option == "cache_backend":
+        config.cache_backend = "teacache"
+    else:
+        getattr(config, option).enable = True
+    with pytest.raises(ValueError, match="does not support"):
+        QwenImage21Pipeline(config)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_latents_accept_cpu_generator(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    pipeline = object.__new__(QwenImage21Pipeline)
+    pipeline.vae_scale_factor = 16
+    actual, _ = pipeline._prepare_latents(
+        1, 4, 32, 32, torch.float32, torch.device(device), torch.Generator().manual_seed(42)
+    )
+    expected = torch.randn((1, 1, 4, 2, 2), generator=torch.Generator().manual_seed(42))
+    expected = pipeline._pack_latents(expected, 1, 4, 2, 2)
+    torch.testing.assert_close(actual.cpu(), expected)
+
+
+def test_decode_preserves_alpha():
+    pipeline = QwenImage21Pipeline.__new__(QwenImage21Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.vae_scale_factor = 16
+    pipeline.vae = types.SimpleNamespace(
+        dtype=torch.float32,
+        config=types.SimpleNamespace(z_dim=4, latents_mean=[0] * 4, latents_std=[1] * 4),
+        decode=lambda *args, **kwargs: (torch.zeros(1, 4, 1, 32, 32),),
+    )
+    output = pipeline._decode_latents(torch.zeros(1, 4, 4), 32, 32)
+    assert output.shape == (1, 32, 32, 4)
+    assert torch.all(output[..., 3] == 128)
