@@ -415,7 +415,8 @@ class SamplingParams:
         if self.pad_id is None:
             self.pad_id = self.end_id
 
-        self.best_of = self.best_of or self.n
+        if self.best_of is None:
+            self.best_of = self.n
 
         self._validate()
 
