@@ -7118,11 +7118,14 @@ def test_the_leaders_connection_leaves_from_the_kernels_source_or_its_vrf(
         "default-route, storage on front0"
     )
 
-    # Its VRF's table routes it, through any device of the VRF: the screen asks for that route
-    # through the VRF device and judges the device it leaves through by NIQL's rules too.
-    def vrf_route(netdev):
-        def route(peer, *, port=0, oif=None):
+    # Its VRF's table routes it, through any device of the VRF, and so does a rule that selects by
+    # its source: the screen asks for that route through the VRF device, from the bound address,
+    # and judges the device it leaves through by NIQL's rules too.
+    def vrf_route(netdev, from_bound=None):
+        def route(peer, *, port=0, oif=None, src=None):
             assert oif == "plane1"
+            if from_bound is not None and src == "10.40.3.222":
+                return addresses["rail1v0"], from_bound  # a rule for the bound source
             return addresses["rail1v0"], netdev
 
         return route
@@ -7130,16 +7133,25 @@ def test_the_leaders_connection_leaves_from_the_kernels_source_or_its_vrf(
     bound = ("10.40.4.1", "10.40.3.222", False, root)
     assert _REFUSED_EGRESS(*bound, vrf_route("rail1v0"), oif="plane1") is None
     assert _REFUSED_EGRESS(*bound, vrf_route("stor1"), oif="plane1") == "storage, lnet on stor1"
+    # A rule for the bound source, ahead of the VRF's own, sends the connection out the storage
+    # port, though the VRF's table alone would take the rail. Fail-before: the route was asked
+    # without the source, so the screen judged the rail.
+    assert _REFUSED_EGRESS(*bound, vrf_route("rail1v0", from_bound="stor1"), oif="plane1") == (
+        "storage, lnet on stor1"
+    )
 
 
 def test_the_kernels_source_for_a_connection(niql_path_rules) -> None:
     assert _remote_wake.egress_address("127.0.0.1") == ("127.0.0.1", "lo")
+    # The same lookup asked with a bound source (the helper's niql_remote_egress_route_from).
+    assert _remote_wake.egress_address("127.0.0.1", src="127.0.0.1") == ("127.0.0.1", "lo")
 
 
 class _EgressLib:
     """NIQL's TCP route query (``niql_remote_egress_route``): records each query, and answers
-    ``result``, the source address and the device the route leaves through. Its earlier form,
-    ``niql_remote_egress_tcp``, answers the source alone."""
+    ``result``, the source address and the device the route leaves through. The same query with
+    a bound source (``niql_remote_egress_route_from``) is recorded with that source. Its earlier
+    form, ``niql_remote_egress_tcp``, answers the source alone."""
 
     def __init__(
         self, result: int = 0, source: bytes = b"10.0.0.7", device: bytes = b"rail0"
@@ -7149,6 +7161,12 @@ class _EgressLib:
 
     def egress_route(self, peer, port, oif, out):
         self.queries.append((peer, port, oif))
+        if self.result >= 0:
+            out._obj.src, out._obj.dev = self.source, self.device
+        return self.result
+
+    def egress_route_from(self, peer, port, oif, src, out):
+        self.queries.append((peer, port, oif, src))
         if self.result >= 0:
             out._obj.src, out._obj.dev = self.source, self.device
         return self.result
@@ -7175,6 +7193,47 @@ def test_the_route_query_asks_for_tcp_with_the_port_and_device(monkeypatch) -> N
     assert _REFUSED_EGRESS("10.0.0.9", port=4791, oif="rail0") is None
     assert lib.queries[-1] == (b"10.0.0.9", 4791, b"rail0")
     _remote_wake.path_rules.assert_called_once_with("10.0.0.7", None)
+
+
+def test_a_bound_connections_route_query_carries_its_source(monkeypatch) -> None:
+    """A socket bound inside its VRF is routed from the address it binds, so a policy rule that
+    selects by source applies to it: the screen asks NIQL's TCP route query with that source
+    (``niql_remote_egress_route_from``), through the VRF device and by the port, and judges the
+    bound address's own device. An unbound one is asked as before, without a source. Fail-before:
+    the bound connection's route was asked without its source."""
+    lib = _EgressLib(source=b"10.0.0.7", device=b"rail0")
+    monkeypatch.setattr(_remote_wake, "remote_library", lambda: lib)
+    assert _remote_wake.egress_address("10.0.0.9", port=4791, oif="vrf_r1", src="10.0.0.7") == (
+        "10.0.0.7",
+        "rail0",
+    )
+    assert lib.queries == [(b"10.0.0.9", 4791, b"vrf_r1", b"10.0.0.7")]
+    monkeypatch.setattr(_remote_wake, "path_rules", Mock(return_value=("rail0", ())))
+    assert _REFUSED_EGRESS("10.0.0.9", "10.0.0.7", port=4791, oif="vrf_r1") is None
+    assert lib.queries[-1] == (b"10.0.0.9", 4791, b"vrf_r1", b"10.0.0.7")
+    _remote_wake.path_rules.assert_called_once_with("10.0.0.7", None)
+
+
+@pytest.mark.parametrize(
+    "code, refused",
+    [
+        (errno.ENETUNREACH, f"no path to 10.70.0.5 ({os.strerror(errno.ENETUNREACH)})"),
+        (errno.ENODEV, "no network device holds or routes it"),
+        (
+            errno.EINVAL,
+            f"not screened (niql_remote_egress_route_from: {os.strerror(errno.EINVAL)})",
+        ),
+    ],
+    ids=["no_route", "not_a_device", "no_answer"],
+)
+def test_a_bound_connections_failed_route_query_refuses_it(monkeypatch, code, refused) -> None:
+    """The route query of a connection bound inside its VRF fails: the screen refuses the
+    connection as it refuses an unbound one's, and an unscreened answer names the query with the
+    source. Fail-before: the bound connection's route was asked without its source."""
+    lib = _EgressLib(result=-code)
+    monkeypatch.setattr(_remote_wake, "remote_library", lambda: lib)
+    assert _REFUSED_EGRESS("10.70.0.5", "172.16.1.5", oif="vrf_r1") == refused
+    assert lib.queries == [(b"10.70.0.5", 0, b"vrf_r1", b"172.16.1.5")]
 
 
 def test_a_kernel_without_the_tcp_route_query_logs_the_udp_answer_once(monkeypatch) -> None:
@@ -7235,9 +7294,10 @@ def test_an_unpinned_route_is_judged_by_the_device_it_leaves_through(
     lib.path_rules, lib.netdev_rules = path_rules, netdev_rules
     monkeypatch.setattr(_remote_wake, "remote_library", lambda: lib)
     assert _REFUSED_EGRESS("10.70.0.5", None, frontend) == refused
-    # Bound inside its VRF, the connection takes the VRF's route, asked through the VRF device.
+    # Bound inside its VRF, the connection takes the VRF's route from the address it binds, asked
+    # through the VRF device with that source.
     assert _REFUSED_EGRESS("10.70.0.5", "172.16.1.5", frontend, oif="vrf_r1") == refused
-    assert lib.queries[-1] == (b"10.70.0.5", 0, b"vrf_r1")
+    assert lib.queries[-1] == (b"10.70.0.5", 0, b"vrf_r1", b"172.16.1.5")
     # A bound source without its VRF is judged by its own device alone: no route is asked for.
     asked = len(lib.queries)
     assert _REFUSED_EGRESS("10.70.0.5", "172.16.1.5", frontend) is None
