@@ -222,7 +222,13 @@ def can_park_idle_requests(executor: PyExecutor, holds_requests: bool = False) -
         or bool(executor.control_requests)
         or bool(executor.request_accumulated)
     )
-    return not any(executor.dist.allgather(pending))
+    idle = not any(executor.dist.allgather(pending))
+    # Each rank entered the allgather only after it took every notice sent before it, so no
+    # follower still waits for one of those: the executor's notification runtime is told.
+    runtime = getattr(executor, "_idle_notification_runtime", None)
+    if runtime is not None:
+        runtime.vote_completed()
+    return idle
 
 
 def _validate_progress_modes(executor: PyExecutor) -> None:
@@ -1392,6 +1398,19 @@ class IdleNotificationRuntime:
         self._rdma_cards: dict[int, str] = {}
         self.remote_info: dict[str, object] | None = None
         """On an RDMA follower, where its wake lands (``Channel.info``)."""
+        # Whether the leader has put a notice on its ZeroMqQueues that no idle vote completed
+        # since (vote_completed): a follower of those queues may still wait for it.
+        self._noticed = False
+
+    def vote_completed(self) -> None:
+        """Record that every rank completed an idle vote (:func:`can_park_idle_requests`).
+
+        A rank enters the vote's allgather only after it took each notice sent
+        before it, so no follower of the leader's ZeroMqQueues still waits for
+        one of those: a completed loop's teardown counts their followers
+        unconfirmed only for a notice sent after the last vote.
+        """
+        self._noticed = False
 
     def _tier(self, rank: int) -> WakeTier:
         return WakeTier.REMOTE if self._tiers is None else self._tiers[rank]
@@ -2124,16 +2143,14 @@ class IdleNotificationRuntime:
         # with RDMA or ZeroMqQueue followers, which every rank knows from the
         # agreed setups.
         meet = False
-        # Whether the leader has put a notice on its ZeroMqQueues: before the
-        # first, no follower of those queues can be waiting for one.
-        noticed = False
+        # No notice is on the leader's ZeroMqQueues yet (send, vote_completed).
+        self._noticed = False
 
         def check_owner() -> None:
             if threading.get_ident() != owner:
                 raise RuntimeError("Idle notification socket used from another thread")
 
         def send(notice: Notice) -> None:
-            nonlocal noticed
             check_owner()
             # A group's remote followers use their own channels, so with a wake
             # group there are no ZeroMqQueue senders.
@@ -2147,7 +2164,7 @@ class IdleNotificationRuntime:
                 record = remote_wake.notice_record(*notice)
                 for _, channel, key in direct:
                     channel.send(remote_wake.seal(key, record))
-            noticed = noticed or bool(senders)
+            self._noticed = self._noticed or bool(senders)
             for queue in senders:
                 queue.put(notice)
             if node_group is not None:
@@ -2520,10 +2537,11 @@ class IdleNotificationRuntime:
                 ]
             # A queue's close sends what is queued only within its bounded linger, and
             # ZeroMqQueue reports no delivery: without the meeting, no follower of a
-            # completed loop's queues is confirmed once a notice went out on them. A
-            # loop that sent none (its shutdown came in an ordinary count) left no
-            # follower waiting for one.
-            if completed and not met and noticed:
+            # completed loop's queues is confirmed once a notice went out on them after
+            # the last idle vote (vote_completed). A loop whose last notice a later vote
+            # fenced, or that sent none, left no follower waiting for one: its shutdown
+            # came in an ordinary count.
+            if completed and not met and self._noticed:
                 unconfirmed += zmq_followers
             for channel in [entry[1] for entry in direct] + (
                 [direct_in[0]] if direct_in is not None else []
