@@ -1661,7 +1661,7 @@ def test_unfused_fp8_staging_matches_fused_bytes(monkeypatch):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @torch.inference_mode()
-def test_shared_active_rows_preserve_compaction_and_decode_once(dtype):
+def test_shared_active_rows_preserve_compaction_and_decode_once(dtype, monkeypatch):
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.attention.backends.sparse.csa2.kernel import stage_shared_rows
@@ -1806,6 +1806,153 @@ def test_shared_active_rows_preserve_compaction_and_decode_once(dtype):
         torch.testing.assert_close(
             bank[selected_main].view(torch.uint8), expected_main.view(torch.uint8), atol=0, rtol=0
         )
+        if getattr(torch.ops.trtllm, "csa2_aux_sm103_supported", lambda: False)():
+            from tensorrt_llm._torch.attention.backends.sparse.csa2 import kernel as csa2_kernel
+
+            monkeypatch.delenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", raising=False)
+            main_raw = torch.randn(32, 512, device="cuda", dtype=torch.bfloat16)
+            # Reused MAIN slot 9 (req 0, logical 1) holds a deterministic large scale to drive the
+            # deferred staging exponent and exercise reuse-mode scale folding.
+            main_raw[9].fill_(256.0)
+            main_a = pack_rows(main_raw, "main")
+            assert not csa2_kernel.can_use_sm103_shared_stage(bank, swa, main_a, plan, metadata, 5)
+            assert csa2_kernel.can_use_sm103_shared_stage(
+                bank, swa, main_a, SimpleNamespace(main_rows=32768), metadata, 5
+            )
+            monkeypatch.setattr(csa2_kernel, "_SM103_SHARED_STAGE_MIN_MAIN_ROWS", 1)
+            sm103_calls = [0, 0]
+            orig_cmp = torch.ops.trtllm.csa2_shared_compact_worklist_sm103
+            orig_dec = torch.ops.trtllm.csa2_shared_decode_worklist_sm103
+
+            def wrap_cmp(*a):
+                sm103_calls[0] += 1
+                return orig_cmp(*a)
+
+            def wrap_dec(*a):
+                sm103_calls[1] += 1
+                return orig_dec(*a)
+
+            monkeypatch.setattr(torch.ops.trtllm, "csa2_shared_compact_worklist_sm103", wrap_cmp)
+            monkeypatch.setattr(torch.ops.trtllm, "csa2_shared_decode_worklist_sm103", wrap_dec)
+            b_rows = [[0, 1, 3, -1], [2, 3, 0, -1], [-1] * 4, [0, 2, 3, -1], [0] * 4]
+            log_b = torch.tensor(b_rows, device="cuda", dtype=torch.int32)
+            vis_m, np2 = torch.full((5,), 4, device="cuda"), torch.tensor([0.3], device="cuda")
+            mp_arg = (plan.main_pages, 8, 16, plan.query_requests, vis_m)
+            qd = torch.randn(5, 8, 512, device="cuda", dtype=torch.bfloat16)
+
+            def cm():
+                it = vars(metadata).items()
+                d = {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in it}
+                d.pop("_csa2_wl_rows", None)
+                d.pop("_csa2_wl_slots", None)
+                d.pop("_csa2_wl_meta", None)
+                z2, z17 = (torch.zeros(n, device="cuda", dtype=torch.int32) for n in (2, 17))
+                d["shared_pool"], d["_csa2_shared_format"] = torch.zeros_like(bank), None
+                d["_csa2_shared_selected"] = torch.zeros_like(metadata._csa2_shared_selected)
+                d["_csa2_shared_main_scales"], d["_csa2_stage_scale_bitmap"] = z2, z17
+                d["_csa2_stage_kv_dequant"], d["_csa2_stage_kv_quant"] = unit.clone(), unit.clone()
+                return SimpleNamespace(**d)
+
+            def st(m, sm103=True, sw=swa, ms=main_slots, ml=logical, qs=unit, dqs=unit, **kw):
+                kw.update(kv_scale_orig_quant=qs, kv_scale_quant_orig=dqs, q_scale_quant_orig=unit)
+                stage_shared_rows(
+                    sw, swa_slots, main_a, ms, ml, m, plan, use_sm103_worklist=sm103, **kw
+                )
+
+            def eq(m1, m2):
+                for a in ("prepared_indices", "prepared_lens", "mla_bmm1_scale", "mla_bmm2_scale"):
+                    assert torch.equal(getattr(m1, a), getattr(m2, a))
+                u = sorted({int(x) for x in m2.prepared_indices.flatten().tolist() if x >= 0})
+                p1, p2 = m1.shared_pool[u].view(torch.uint8), m2.shared_pool[u].view(torch.uint8)
+                assert torch.equal(p1, p2)
+
+            rm, vm, om, rm0, rm2, mm, um, gm = (cm() for _ in range(8))
+            swa_sb0, q_hi = swa.clone(), torch.tensor([2.0**115], device="cuda")
+            swa_sb0[:, 512] = 0
+            kw1, kw2 = dict(main_mapping=mp_arg, parity=1), dict(main_mapping=mp_arg, compact=False)
+            for step_idx, step in enumerate(
+                (
+                    lambda m, s: st(
+                        m,
+                        s,
+                        qs=m._csa2_stage_kv_quant,
+                        dqs=m._csa2_stage_kv_dequant,
+                        scale=(qd, True, -12, 12),
+                    ),
+                    lambda m, s: st(
+                        m,
+                        s,
+                        other_swa,
+                        None,
+                        log_b,
+                        m._csa2_stage_kv_quant,
+                        m._csa2_stage_kv_dequant,
+                        scale=(qd, True, -12, 12),
+                        reuse_main=s,
+                        **kw1,
+                    ),
+                    lambda m, s: st(m, s, swa_sb0, None, log_b, q_hi, q_hi.reciprocal(), **kw2),
+                    lambda m, s: st(
+                        m, s, swa, None, log_b, np2.reciprocal(), np2, reuse_main=s, **kw1
+                    ),
+                    lambda m, s: st(
+                        m,
+                        s,
+                        other_swa,
+                        None,
+                        log_b,
+                        m._csa2_stage_kv_quant,
+                        m._csa2_stage_kv_dequant,
+                        scale=(qd, True, -12, 12),
+                        reuse_main=s,
+                        main_mapping=mp_arg,
+                        parity=0,
+                    ),
+                )
+            ):
+                step(rm, False)
+                step(vm, True)
+                assert vm._csa2_shared_format == "sm103_worklist"
+                if step_idx in (0, 1, 4):
+                    assert torch.equal(vm._csa2_stage_kv_dequant, rm._csa2_stage_kv_dequant)
+                    assert vm._csa2_stage_kv_dequant.item() >= 0.5
+                eq(vm, rm)
+            assert sm103_calls[0] >= 4 and sm103_calls[1] >= 5
+            om._csa2_wl_rows = z1 = torch.empty(1, dtype=torch.int32, device="cuda")
+            om._csa2_wl_slots = z1.clone()
+            om._csa2_wl_meta = torch.zeros(4, dtype=torch.int32, device="cuda")
+            s2, f1 = (other_swa, main_slots, logical, 2 * unit, unit / 2), dict(compact=False)
+            f1["parity"] = 1
+            with monkeypatch.context() as mp:
+                mp.setattr(csa2_kernel, "_shared_worklist_cap", lambda _m, _c: 1)
+                st(om, True)
+            for m, a in ((rm0, (False,)), (rm2, (False, *s2)), (gm, (True,))):
+                st(m, *a)
+            assert om._csa2_wl_meta[3].item() == 1
+            eq(om, rm0)
+            for a, kw, fmt, ref in (
+                ((False,), {}, "fallback", rm0),
+                ((True, *s2), f1, "fallback", rm2),
+                ((True,), dict(reuse_main=True), "sm103_worklist", rm0),
+                ((False, *s2), f1, "fallback", rm2),
+                ((True,), dict(compact=False), "fallback", rm0),
+            ):
+                st(mm, *a, **kw)
+                assert mm._csa2_shared_format == fmt
+                eq(mm, ref)
+            with torch.cuda.graph(torch.cuda.CUDAGraph()):
+                st(um, True)
+            assert getattr(um, "_csa2_wl_rows", None) is None
+            assert um._csa2_shared_format == "fallback"
+            cg, swa_bk, ref_g = torch.cuda.CUDAGraph(), swa.clone(), cm()
+            with torch.cuda.graph(cg):
+                st(gm, True)
+            assert gm._csa2_shared_format == "sm103_worklist"
+            swa.copy_(other_swa)
+            cg.replay()
+            st(ref_g, False)
+            eq(gm, ref_g)
+            swa.copy_(swa_bk)
     # A second, empty publication clears live indices/marks and the dummy row,
     # without reading or rewriting any unselected SWA row.
     previous = bank.clone()
@@ -2623,7 +2770,7 @@ def _prefix_gather_reference(
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("visible_dtype", [torch.int32, torch.int64])
 @torch.inference_mode()
-def test_prefix_gather_matches_reference(visible_dtype):
+def test_prefix_gather_matches_reference(visible_dtype, monkeypatch):
     """Key-major prefix gather: exact key rows, scales, validity and row bounds over pieces at
     unaligned key offsets, missing and out-of-pool pages, invalid requests and bounded positions,
     with misaligned table, descriptor and visible-length views."""
@@ -2680,6 +2827,37 @@ def test_prefix_gather_matches_reference(visible_dtype):
         assert torch.equal(valid.cpu(), expected[2])
         assert torch.equal(bounds.cpu(), expected[3])
         assert expected[2].any() and not expected[2].all()
+    if getattr(torch.ops.trtllm, "csa2_aux_sm103_supported", lambda: False)():
+        from tensorrt_llm._torch.attention.backends.sparse.csa2 import kernel as csa2_kernel
+
+        monkeypatch.delenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", raising=False)
+        pg_calls = []
+        orig_pg = torch.ops.trtllm.csa2_prefix_gather_sm103
+        monkeypatch.setattr(
+            torch.ops.trtllm,
+            "csa2_prefix_gather_sm103",
+            lambda *a: (pg_calls.append(1), orig_pg(*a))[1],
+        )
+        g, fb = torch.cuda.CUDAGraph(), [t.clone() for t in (data, scales, valid, bounds)]
+        with torch.cuda.graph(g):
+            gather_prefix_keys_(
+                pages, table, visible, descriptors, page_size, 90, data, scales, valid, bounds
+            )
+        assert len(pg_calls) == 1
+        visible.fill_(30)
+        pages.bitwise_xor_(0x3C)
+        g.replay()
+        with monkeypatch.context() as mp:
+            mp.setattr(csa2_kernel, "_SM103_PREFIX_GATHER_MAX_KEYS", keys - 1)
+            gather_prefix_keys_(pages, table, visible, descriptors, page_size, 90, *fb)
+        assert len(pg_calls) == 1
+        assert all(torch.equal(a, b) for a, b in zip((data, scales, valid, bounds), fb))
+        ed = torch.empty((0, 5), dtype=torch.int32, device="cuda")
+        with pytest.raises(RuntimeError):
+            orig_pg(pages, table, visible, ed, data, scales, valid, bounds, page_size, 90)
+        orig_pg(
+            pages, table, visible, ed, data[:0], scales[:0], valid[:0], bounds[:, :0], page_size, 90
+        )
 
 
 def _qs_values(rows, width, gen):
@@ -3246,3 +3424,54 @@ def test_sm103_stage_block8_pow2_overflow_and_extent_validation(monkeypatch):
         q_fix_target,
         ok_fix_scale,
     )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not getattr(torch.ops.trtllm, "csa2_aux_sm103_supported", lambda: False)(),
+    reason="SM103 CSA2 auxiliary kernels required",
+)
+@torch.inference_mode()
+def test_sm103_gather_rmsnorm_bf16_d512():
+    """gather_rmsnorm_bf16_d512_sm103: native parity, int32/int64, strided, empty, CUDA Graph."""
+    from tensorrt_llm._torch import custom_ops
+    from tensorrt_llm._torch.modules.rms_norm import IS_FLASHINFER_AVAILABLE
+
+    op = torch.ops.trtllm.csa2_gather_rmsnorm_bf16_d512_sm103
+    torch.manual_seed(1031)
+    src = torch.randn(512, 1024, device="cuda", dtype=torch.bfloat16)[:, :512]
+    src[0].zero_()
+    src[0, 0] = 1.0
+    src[1] = torch.tensor([1.0, 2.0], device="cuda", dtype=torch.bfloat16).repeat(256)
+    src[2] = torch.tensor([0.5, -1.5, 2.0, -0.25], device="cuda", dtype=torch.bfloat16).repeat(128)
+    src[3] = torch.linspace(-2.0, 2.0, 512, device="cuda", dtype=torch.bfloat16)
+    w, cg = (
+        torch.linspace(0.3, 2.1, 512, device="cuda", dtype=torch.bfloat16),
+        torch.cuda.CUDAGraph(),
+    )
+    w[0] = 1.1796875
+    for dt in (torch.int32, torch.int64):
+        idx = torch.randint(0, 512, (385,), device="cuda", dtype=dt)
+        idx[:4] = torch.arange(4, device="cuda", dtype=dt)
+        act, g_bf16 = op(src, idx, w, 1e-6), src.index_select(0, idx.long()).contiguous()
+        gr = g_bf16.float()
+        exp = (gr * torch.rsqrt(gr.pow(2).mean(-1, keepdim=True) + 1e-6) * w.float()).bfloat16()
+        assert torch.equal(act[0], exp[0])
+        torch.testing.assert_close(act, exp, atol=2e-2, rtol=2e-2)
+        if IS_FLASHINFER_AVAILABLE:
+            fi = custom_ops.flashinfer_rmsnorm(g_bf16, w, 1e-6)
+            assert torch.equal(act[:4], fi[:4])
+            # Reduction order differs from flashinfer 0.7.3 (16-col lane vs 2x8-col), so random
+            # rows match within 1 BF16 ULP while order-invariant rows match byte-for-byte.
+            ulp = (act.view(torch.int16).int() - fi.view(torch.int16).int()).abs()
+            assert ulp.max().item() <= 1
+    with torch.cuda.graph(cg):
+        g_out = op(src, idx, w, 1e-6)
+    idx[0], idx[1] = 2, 3
+    cg.replay()
+    ref_mut = op(src, idx, w, 1e-6)
+    assert torch.equal(g_out, ref_mut) and not torch.equal(g_out[0], act[0])
+    assert op(src, torch.empty(0, device="cuda", dtype=torch.int64), w, 1e-6).shape == (0, 512)
+    bad = torch.empty((4, 520), device="cuda", dtype=torch.bfloat16)[:, :512]
+    with pytest.raises(RuntimeError):
+        op(bad, torch.zeros(1, device="cuda", dtype=torch.int64), w, 1e-6)

@@ -73,7 +73,8 @@ add_th_common_family(
   trtllmGenQKVProcessOp.cpp
   csa2SparseContextOp.cpp
   csa2SparseDecodeOp.cpp
-  csa2IndexerOp.cpp)
+  csa2IndexerOp.cpp
+  csa2Sm103Op.cpp)
 target_include_directories(th_common_attention
                            PRIVATE ${TRTLLM_FMHA_PARAMS_GENERATED_INCLUDE_DIR})
 # pagedFp8ContextFmhaOp.cpp includes the trtllm-gen FMHA runner headers (see

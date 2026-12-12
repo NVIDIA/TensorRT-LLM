@@ -11,10 +11,10 @@ import torch
 #: Set to ``1``/``true`` to disable all SM103 CSA2 fast paths and fall back to upstream kernels.
 DISABLE_SM103_INDEXER_ENV = "TRTLLM_CSA2_DISABLE_SM103_INDEXER"
 
-# One cached ``(op_object, supported)`` entry per CUDA device index so decode dispatch
+# One cached ``(op_object, supported)`` entry per ``(op_name, device_index)`` so dispatch
 # does an O(1) dict lookup without repeated Torch op or ``cudaGetDevice`` overhead, while
-# monkeypatching ``torch.ops.trtllm.csa2_indexer_sm103_supported`` in tests bypasses the cache.
-_NATIVE_SUPPORT_CACHE: dict[int, tuple[object, bool]] = {}
+# monkeypatching ``torch.ops.trtllm.<op_name>`` in tests bypasses the cache.
+_NATIVE_SUPPORT_CACHE: dict[tuple[str, int], tuple[object, bool]] = {}
 _SM103_DEVICE_CACHE: dict[int, bool] = {}
 
 
@@ -58,15 +58,18 @@ def is_sm103_device(device: torch.device | int | None = None) -> bool:
     return cached and not sm103_indexer_disabled()
 
 
-def sm103_indexer_supported(device: torch.device | int | None = None) -> bool:
-    """Whether native SM103 CSA2 Torch ops are compiled and supported on ``device``."""
-    op = getattr(torch.ops.trtllm, "csa2_indexer_sm103_supported", None)
+def sm103_op_supported(op_name: str, device: torch.device | int | None = None) -> bool:
+    """Whether a native SM103 CSA2 Torch op is compiled and supported on ``device``."""
+    if sm103_indexer_disabled():
+        return False
+    op = getattr(torch.ops.trtllm, op_name, None)
     if op is None:
         return False
     dev_idx = _resolve_device_index(device)
     if dev_idx is None:
         return False
-    entry = _NATIVE_SUPPORT_CACHE.get(dev_idx)
+    key = (op_name, dev_idx)
+    entry = _NATIVE_SUPPORT_CACHE.get(key)
     if entry is not None and entry[0] is op:
         ok = entry[1]
     else:
@@ -75,5 +78,15 @@ def sm103_indexer_supported(device: torch.device | int | None = None) -> bool:
                 ok = bool(op())
         except (RuntimeError, AssertionError):
             ok = False
-        _NATIVE_SUPPORT_CACHE[dev_idx] = (op, ok)
+        _NATIVE_SUPPORT_CACHE[key] = (op, ok)
     return ok and not sm103_indexer_disabled()
+
+
+def sm103_indexer_supported(device: torch.device | int | None = None) -> bool:
+    """Whether native SM103 CSA2 indexer Torch ops are compiled and supported on ``device``."""
+    return sm103_op_supported("csa2_indexer_sm103_supported", device)
+
+
+def sm103_aux_supported(device: torch.device | int | None = None) -> bool:
+    """Whether native SM103 CSA2 auxiliary Torch ops are compiled and supported on ``device``."""
+    return sm103_op_supported("csa2_aux_sm103_supported", device)
