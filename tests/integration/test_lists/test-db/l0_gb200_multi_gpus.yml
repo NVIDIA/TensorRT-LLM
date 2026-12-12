@@ -28,6 +28,7 @@ l0_gb200_multi_gpus:
   - unittest/_torch/moe/multi_gpu/test_halo_r_relay.py::test_halo_q_cases -k "[halo_q_reference]" TIMEOUT (10)
   - unittest/_torch/modules/test_engram.py
   - unittest/_torch/modules/test_mhc.py
+  - unittest/_torch/multi_gpu/test_deterministic_allreduce.py
   # ------------- DeepSeek-V4.1 model, Engram and DSpark ---------------
   - unittest/_torch/modeling/test_modeling_deepseekv41.py
   - unittest/_torch/modules/test_engram_decode_hash.py

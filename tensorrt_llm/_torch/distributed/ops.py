@@ -31,7 +31,8 @@ from tensorrt_llm._torch.distributed.symm_mem_allreduce import \
 from tensorrt_llm._torch.memory.monitor import names as monitor_names
 from tensorrt_llm._torch.memory.monitor import startup as monitor_startup
 from tensorrt_llm._torch.utils import get_model_extra_attrs
-from tensorrt_llm._utils import mpi_comm, mpi_disabled, torch_pybind11_abi
+from tensorrt_llm._utils import (get_sm_version, mpi_comm, mpi_disabled,
+                                 torch_pybind11_abi)
 from tensorrt_llm.bindings import internal as _tllm_internal
 from tensorrt_llm.bindings.internal.runtime import McastGPUBuffer
 from tensorrt_llm.bindings.internal.thop import BufferKind
@@ -1637,6 +1638,60 @@ class AllReduce(nn.Module):
 
         if all_reduce_params is None:
             all_reduce_params = AllReduceParams()
+
+        force_deterministic = os.getenv("FORCE_DETERMINISTIC") == "1"
+        if (force_deterministic and self._disable_mpi
+                and not torch.compiler.is_compiling()):
+            logger.warning_once(
+                "FORCE_DETERMINISTIC=1 selects rank-ordered all-reduce for MPI TP groups only. "
+                "A TP group without MPI uses its configured all-reduce strategy, whose sum may "
+                "depend on the message size.",
+                key="deterministic_allreduce_without_mpi")
+
+        # Both MNNVL algorithms fold one group of four or eight BF16 partials
+        # from +0 in ascending TP-rank order and round once. Larger TP groups
+        # can use different rank chunks for one-shot and two-shot reductions.
+        ordered_mnnvl = (allreduce_strategy == AllReduceStrategy.MNNVL
+                         and self.mapping.tp_size in (4, 8)
+                         and input.dtype == torch.bfloat16 and
+                         not isinstance(all_reduce_params, MoEAllReduceParams))
+        if (force_deterministic and not self._disable_mpi and
+            (allreduce_strategy == AllReduceStrategy.NCCL or ordered_mnnvl)
+                and all_reduce_params.fusion_op
+                in (AllReduceFusionOp.NONE, AllReduceFusionOp.RMS_NORM,
+                    AllReduceFusionOp.RESIDUAL_RMS_NORM) and input.is_cuda and
+                input.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                and get_sm_version() in (100, 103)):
+            # Rank-ordered FP32 sum: the same additions for every message
+            # size, unlike the ring/tree selection inside NCCL allreduce.
+            from .deterministic import (allreduce_rank_ordered,
+                                        rms_norm_after_allreduce)
+
+            output = None
+            if (ordered_mnnvl and self.mnnvl_allreduce is not None
+                    and input.dim() >= 2 and input.numel() > 0
+                    and input.shape[-1] <= 65536 and input.shape[-1] % 8 == 0):
+                # A contiguous view or external storage may start off a float4
+                # boundary. Dynamo cannot trace pointers, so copy compiled inputs.
+                if torch.compiler.is_compiling() or input.data_ptr() % 16:
+                    input = input.clone()
+                # Keep the same bias/residual rounding and RMS reduction for
+                # eager and graph calls by sending only the sum through MNNVL.
+                output = self.mnnvl_allreduce(
+                    input, all_reduce_params=AllReduceParams())
+            if output is None:
+                output = allreduce_rank_ordered(input, self.mapping)
+            if all_reduce_params.fusion_op == AllReduceFusionOp.NONE:
+                return output
+            residual = (all_reduce_params.residual
+                        if all_reduce_params.fusion_op
+                        == AllReduceFusionOp.RESIDUAL_RMS_NORM else None)
+            norm_output, residual_output = rms_norm_after_allreduce(
+                output, residual, all_reduce_params.norm_weight,
+                all_reduce_params.bias, all_reduce_params.eps)
+            return (norm_output if all_reduce_params.fusion_op
+                    == AllReduceFusionOp.RMS_NORM else
+                    (norm_output, residual_output))
 
         # Try Symmetric Memory AllReduce first if available
         # Note: Currently only supports NONE fusion op (plain allreduce)
