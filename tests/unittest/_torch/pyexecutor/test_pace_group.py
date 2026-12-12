@@ -13,6 +13,7 @@ import ctypes
 import errno
 import multiprocessing
 import os
+import select
 import signal
 import socket
 import sys
@@ -344,19 +345,33 @@ def test_a_stale_go_costs_a_wake_not_a_pace(ranks):
     assert ended
 
 
+def _relay_landed(leader: PaceGroup) -> bool:
+    """Whether a relay waits for ``leader``, within 5 s: a record that one of its relay ends
+    reports when armed, or a source of its poll set that turns ready (its eventfd, which a
+    follower on its node writes, or a relay end)."""
+    if any(channel.arm() for _, channel, _ in leader._relays):
+        return True
+    return bool(leader._poller.poll(5000))
+
+
 def test_a_late_relay_ends_only_the_next_pace(ranks):
-    """A relay that lands after the leader drained ends its next pace at once, and no more."""
+    """A relay that lands after the leader drained ends its next pace at once, and no more. The
+    next pace starts once the relay has landed, and ends on it without a wait: a remote follower's
+    relay end reports the record as the pace arms, so the pace does not poll, and the write of a
+    follower on the leader's node is ready when the pace's poll starts. Fail-before (a fixed
+    sleep, and the pace's elapsed time): a relay that took longer to land, or a stalled test
+    thread, failed the test though the code was right."""
     lead, follow, leader, follower = ranks
     follower._relayed, follower._epoch = False, 1
     follower.relay()  # as if it arrived just after pace 1's drain
-    time.sleep(0.05)
-    start = time.monotonic()
+    assert _relay_landed(leader), "the relay did not reach the leader"
+    polled = leader._poller = _PollSignal(leader._poller)
     leader.pace(2, lead.rings(), 0.3)
-    first = time.monotonic() - start
+    at_once = [] if leader._relays else [[(lead.fileno(), select.POLLIN)]]
+    assert polled.returned == at_once, f"pace 2's polls returned {polled.returned}"
     start = time.monotonic()
     leader.pace(3, lead.rings(), 0.3)
     second = time.monotonic() - start
-    assert first < 0.1, f"the late relay did not end pace 2 ({first:.3f} s)"
     assert second >= 0.25, f"pace 3 ended early ({second:.3f} s)"
 
 
@@ -1294,39 +1309,52 @@ class _QueuedRelay:
                 os.close(fd)
 
 
-def test_a_wake_without_a_ring_or_relay_costs_the_leader_a_wake_not_a_pace():
+def test_a_wake_without_a_ring_or_relay_costs_the_leader_a_wake_not_a_pace(monkeypatch):
     """The leader's pace ends on a ring, a relay or its bound. A record that is not a relay (a
     stale go here) waiting when it arms, or its relay end turning readable with no record, only
     wakes it: it arms and waits on to its bound. The end turns readable once the wait polls, so
-    that pace reads it once, finds nothing and polls again. A relay then ends the next pace at
-    once. Fail-before (a timer): an end that turned readable before the arm only cost the arm's
-    read, and the test passed without the wake it claims."""
+    that pace reads it once, finds nothing and polls again for the rest of its bound. That pace
+    runs on a clock that moves only when its second poll ends, so no thread's timing decides it.
+    A relay then ends the next pace at once. Fail-before (a timer, then a writer thread): an end
+    that turned readable before the arm only cost the arm's read, and the test passed without the
+    wake it claims; a writer that ran after the pace's bound failed it though the code was
+    right."""
     progress = TransferProgress()
     assert progress.start()
     key = remote_wake.new_key()
     relay = _QueuedRelay()
     leader = PaceGroup(progress, leader=True, relays=[(2, relay, key)])
-    event = None
     try:
         relay.records.append(remote_wake.seal(key, remote_wake.pace_record(True, 1)))
         start = time.monotonic()
         leader.pace(2, progress.rings(), 0.2)
         assert time.monotonic() - start >= 0.19
-        polling, reads = _poll_signal(leader), relay.reads
-        event = _once_polling(polling, relay.event)
-        start = time.monotonic()
-        leader.pace(3, progress.rings(), 0.2)
-        assert time.monotonic() - start >= 0.19
-        event.join(5)
+        # Pace 3's poller, with no thread: the end turns readable as the first poll starts, and
+        # the second poll waits out the rest of the bound on the pace's clock.
+        clock, real, asked = {"now": 100.0}, leader._poller, []
+
+        def poll(timeout_ms):
+            asked.append(timeout_ms)
+            if len(asked) == 1:
+                relay.event()  # readable, with no record
+                return real.poll(timeout_ms)
+            clock["now"] += 0.2
+            return []
+
+        reads = relay.reads
+        with monkeypatch.context() as scripted:
+            scripted.setattr(pace_group, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
+            scripted.setattr(leader, "_poller", SimpleNamespace(poll=poll))
+            leader.pace(3, progress.rings(), 0.2)
         assert relay.reads == reads + 1, "the pace did not read the end that woke it"
-        assert leader._poller.polls >= 2, "the pace did not wait again after the empty wake"
+        assert asked == [pytest.approx(200), pytest.approx(200)], (
+            f"the pace polled for {asked} ms: it did not wait again after the empty wake"
+        )
         relay.records.append(remote_wake.seal(key, remote_wake.pace_record(False, 3)))
         start = time.monotonic()
         leader.pace(4, progress.rings(), 5.0)
         assert time.monotonic() - start < 1.0
     finally:
-        if event is not None:
-            event.join(5)
         leader.close()
         os.close(progress.fileno())
 
@@ -1336,18 +1364,21 @@ def _relay_record(key: bytes, epoch: int) -> bytes:
 
 
 class _PollSignal:
-    """A leader's poll set that sets ``polling`` each time the leader's wait polls it, and counts
-    the polls."""
+    """A leader's poll set that sets ``polling`` each time the leader's wait polls it, counts the
+    polls, and keeps what each returned."""
 
     def __init__(self, poller) -> None:
         self._poller = poller
         self.polling = threading.Event()
         self.polls = 0
+        self.returned: list = []
 
     def poll(self, *args):
         self.polls += 1
         self.polling.set()
-        return self._poller.poll(*args)
+        events = self._poller.poll(*args)
+        self.returned.append(events)
+        return events
 
     def __getattr__(self, name):
         return getattr(self._poller, name)

@@ -1243,28 +1243,32 @@ def test_a_context_send_failure_held_for_the_next_loop_head_ends_the_single_rank
 ):
     """A single rank whose pass's reap found a context send's failure after the send left the
     transfer manager does not pace: the next loop head fails the request and frees its KV, and
-    nothing rings for that. Without one, the same pass parks to its wait's bound. Fail-before: the
-    rank parked until a deadline or unrelated progress."""
+    nothing rings for that, so the pass neither waits nor sleeps. Without one, the same pass parks,
+    bounded by its wait's timeout. The doorbell's wait and the pace's sleep are recorded, not
+    taken, so no thread's timing decides the outcome. Fail-before: the rank parked until a
+    deadline or unrelated progress."""
     from tensorrt_llm._torch.disaggregation.orchestration import coordinator as coordinator_module
 
     monkeypatch.setattr(coordinator_module, "TRANSFER_PROGRESS", doorbell)
-    waits = []
-    real_wait = doorbell.wait
+    waits, sleeps = [], []
 
     def wait(*args, **kwargs):
         waits.append(args)
-        return real_wait(*args, **kwargs)
+        return False  # as at its bound, without waiting for it
 
     monkeypatch.setattr(doorbell, "wait", wait)
+    monkeypatch.setattr(
+        coordinator_module, "time", SimpleNamespace(monotonic=time.monotonic, sleep=sleeps.append)
+    )
+    since = doorbell.rings()
     for pending, parks in (({7}, False), (set(), True)):
         c = _paced_single_rank(coordinator_module, doorbell, lambda: False)
         c._idle_wait_timeout = lambda: (False, 0.3)
         c._pending_ctx_transfer_failures = set(pending)
         waits.clear()
-        start = time.monotonic()
         c.pace_idle()
-        took = time.monotonic() - start
-        assert bool(waits) is parks and (took >= 0.25) is parks, f"paced {took:.3f} s"
+        assert waits == ([(since, 0.3)] if parks else []), f"the pace's waits: {waits}"
+        assert sleeps == [], f"the pace slept {sleeps} s"
 
 
 def _governor_executor(queue):
@@ -1428,13 +1432,15 @@ def test_a_clock_event_ends_the_single_rank_pace(doorbell, monkeypatch, source):
 def test_another_executors_pace_leaves_a_due_clock_event(doorbell, monkeypatch):
     """Two single-rank executors pace in one process (in-process workers). The first registers a
     clock event that is already due: the second's pace runs to its own bound without taking it, and
-    the first's next pace ends at once on it. Fail-before: the second's wait took the first's
-    deadline and ended at once, and the first's pace then parked to its bound past the event."""
+    the first's next pace takes it and ends at once, its poll bounded at 0 ms. Fail-before: the
+    second's wait took the first's deadline and ended at once, and the first's pace then parked to
+    its bound past the event."""
     from tensorrt_llm._torch.disaggregation.orchestration import coordinator as coordinator_module
     from tensorrt_llm._torch.pyexecutor import py_executor
 
     monkeypatch.setattr(coordinator_module, "TRANSFER_PROGRESS", doorbell)
     monkeypatch.setattr(py_executor, "TRANSFER_PROGRESS", doorbell)
+    poll = doorbell._poller = _ArmedPoll(doorbell._poller)
     first, second = object(), object()
     paces = {
         owner: _paced_single_rank(coordinator_module, doorbell, lambda: False, owner)
@@ -1450,10 +1456,11 @@ def test_another_executors_pace_leaves_a_due_clock_event(doorbell, monkeypatch):
     assert took >= 0.25, (
         f"the second executor's pace ended after {took:.3f} s, on the first's event"
     )
-    start = time.monotonic()
     paces[first].pace_idle()
-    took = time.monotonic() - start
-    assert took < 0.2, f"the first executor's pace ended after {took:.3f} s, not at its due event"
+    assert poll.asked == [pytest.approx(300), 0], (
+        f"the paces polled for {poll.asked} ms: the first's did not end at its due event"
+    )
+    assert doorbell.next_deadline(first) is None, "the first executor's pace left its due event"
 
 
 @pytest.mark.parametrize(
