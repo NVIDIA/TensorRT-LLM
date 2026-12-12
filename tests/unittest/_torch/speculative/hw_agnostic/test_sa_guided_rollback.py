@@ -288,6 +288,9 @@ def test_rollback_indexes_counts_by_batch_position_not_seq_slot() -> None:
     assert logits[0, EOS] == float("-inf")
 
 
+FORCED = 9  # a draft token the grammar jump-forward writes
+
+
 class _RecordingGuidedDecoder:
     def __init__(self):
         self.calls = []
@@ -297,6 +300,13 @@ class _RecordingGuidedDecoder:
 
     def rollback_rejected_batch(self, num_accepted_tokens):
         self.calls.append(("rollback_rejected_batch", num_accepted_tokens.clone()))
+
+    def propose_jump_forward(self, next_draft_tokens, accepted_tokens, num_accepted_tokens):
+        self.calls.append(("propose_jump_forward", num_accepted_tokens.clone()))
+        self.draft_shape = tuple(next_draft_tokens.shape)
+        if next_draft_tokens.shape[1] > 0:
+            # The grammar forces tokens for row 1: its drafts are replaced in place.
+            next_draft_tokens[1] = FORCED
 
 
 def _worker_inputs(batch_size, num_contexts, runtime_draft_len):
@@ -327,10 +337,12 @@ def test_sa_worker_rolls_back_after_verification(monkeypatch):
 
     batch_size, num_contexts = 3, 1
     meta, attn, *inputs = _worker_inputs(batch_size, num_contexts, runtime_draft_len=K)
-    accepted = torch.zeros(batch_size, K + 1, dtype=torch.int32, device="cuda")
+    meta.batch_indices_cuda[:batch_size].copy_(torch.arange(batch_size))
+    accepted = torch.arange(batch_size * (K + 1), dtype=torch.int32, device="cuda").view(
+        batch_size, K + 1
+    )
     num_accepted = torch.tensor([1, 2, K + 1], dtype=torch.int32, device="cuda")
     drafts = torch.zeros(batch_size, K, dtype=torch.int32, device="cuda")
-    next_new = torch.zeros(batch_size, K + 1, dtype=torch.int32, device="cuda")
     monkeypatch.setattr(
         worker, "_sample_and_accept_draft_tokens", lambda *a, **k: (accepted, num_accepted)
     )
@@ -340,18 +352,32 @@ def test_sa_worker_rolls_back_after_verification(monkeypatch):
         return drafts
 
     monkeypatch.setattr(worker, "_generate_draft_tokens", generate_drafts)
-    monkeypatch.setattr(worker, "_prepare_next_new_tokens", lambda *a, **k: next_new)
 
     out = worker.forward(*inputs, attn, meta)
 
-    # Target mask first, then exactly one rollback fed the verification's own counts.
-    assert [name for name, _ in guided.calls] == ["execute", "draft", "rollback_rejected_batch"]
+    # Target mask first, then exactly one rollback fed the verification's own counts,
+    # then the grammar jump-forward drafts from the rolled-back state.
+    assert [name for name, _ in guided.calls] == [
+        "execute",
+        "draft",
+        "rollback_rejected_batch",
+        "propose_jump_forward",
+    ]
     assert torch.equal(guided.calls[2][1], num_accepted)
+    assert torch.equal(guided.calls[3][1], num_accepted)
     assert torch.equal(out["new_tokens_lens"], num_accepted)
+    # The next step's input is each row's last accepted token followed by its drafts, the replaced ones included.
+    last = accepted[torch.arange(batch_size, device="cuda"), num_accepted - 1]
+    assert out["next_new_tokens"][:, 0].tolist() == last.tolist()
+    assert out["next_new_tokens"][1, 1:].tolist() == [FORCED] * K
+    assert out["next_new_tokens"][0, 1:].tolist() == [0] * K
 
 
 def test_sa_worker_skips_the_rollback_when_not_drafting(monkeypatch):
-    """A zero runtime draft length verifies nothing, so there is nothing to roll back."""
+    """A zero runtime draft length verifies nothing, so there is nothing to roll back.
+
+    The grammar jump-forward still sees the step, with no drafts to replace, to follow the committed tokens.
+    """
     worker = SAWorker(SADecodingConfig(max_draft_len=K))
     guided = _RecordingGuidedDecoder()
     worker.guided_decoder = guided
@@ -363,5 +389,7 @@ def test_sa_worker_skips_the_rollback_when_not_drafting(monkeypatch):
 
     out = worker.forward(*inputs, attn, meta)
 
-    assert [name for name, _ in guided.calls] == ["execute"]
+    assert [name for name, _ in guided.calls] == ["execute", "propose_jump_forward"]
+    assert torch.equal(guided.calls[1][1], out["new_tokens_lens"])
+    assert guided.draft_shape == (batch_size, 0)
     assert out["next_draft_tokens"].shape == (batch_size, 0)

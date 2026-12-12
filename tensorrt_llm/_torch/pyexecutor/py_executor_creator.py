@@ -1599,6 +1599,11 @@ def _create_py_executor(
                         raise ValueError(
                             f"Failed to set guided decoder for speculative decoding mode: {spec_config.spec_dec_mode.name}."
                         )
+                    if spec_config.spec_dec_mode.is_sa(
+                    ) and spec_config.guided_jump_forward:
+                        capturable_guided_decoder.enable_jump_forward(
+                            lambda text: tokenizer.encode(
+                                text, add_special_tokens=False))
                 else:
                     raise ValueError(
                         f"Guided decoding is not supported for speculative decoding mode: {spec_config.spec_dec_mode.name}."

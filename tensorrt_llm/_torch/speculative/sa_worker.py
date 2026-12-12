@@ -163,7 +163,7 @@ class SAWorker(SpecWorkerBase):
         runtime_draft_len = spec_metadata.runtime_draft_len
 
         if runtime_draft_len == 0:
-            return self.skip_drafting(
+            outputs = self.skip_drafting(
                 input_ids,
                 position_ids,
                 hidden_states,
@@ -172,6 +172,12 @@ class SAWorker(SpecWorkerBase):
                 spec_metadata,
                 draft_model,
             )
+            if self.guided_decoder is not None:
+                # No drafts to replace, but grammar jump-forward still follows the committed tokens.
+                self.guided_decoder.propose_jump_forward(
+                    outputs["next_draft_tokens"], outputs["new_tokens"], outputs["new_tokens_lens"]
+                )
+            return outputs
 
         self._execute_guided_decoder_if_present(logits)
 
@@ -201,6 +207,11 @@ class SAWorker(SpecWorkerBase):
         )
 
         self._rollback_guided_decoder_after_verify(num_accepted_tokens)
+        if self.guided_decoder is not None:
+            # Where a JSON grammar forces the next tokens, draft them instead of the SA match.
+            self.guided_decoder.propose_jump_forward(
+                next_draft_tokens, accepted_tokens, num_accepted_tokens
+            )
 
         # Step 5: Prepare next_new_tokens for overlap scheduler
         next_new_tokens = self._prepare_next_new_tokens(
