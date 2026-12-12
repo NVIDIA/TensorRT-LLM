@@ -316,10 +316,14 @@ struct BufferConfig
 // ---------------------------------------------------------------------------
 struct SparseCacheConfig
 {
-    //! The 32-bit probe word packs a cache slot beside a unit ordinal. Both fields
-    //! reserve their all-ones value, so the largest ordinal is two below 2^18.
+    //! A probe word packs a cache slot beside a unit ordinal; both probe words use this many
+    //! slot bits. Both fields reserve their all-ones value, so the compact 32-bit word's
+    //! largest ordinal is two below 2^18.
     static constexpr uint32_t kProbeSlotBits = 14;
     static constexpr int32_t kMaxUnitOrdinal = static_cast<int32_t>((1U << (32 - kProbeSlotBits)) - 2U);
+    //! Inclusive cap on the wide probe word's unit ordinals, chosen below what the word and
+    //! SparseEntry's 24-bit ordinal could hold: 1 Mi units.
+    static constexpr int32_t kMaxWideUnitOrdinal = 1 << 20;
     //! Maximum cache entries per selection supported by the sparse resolve probe.
     static constexpr int32_t kMaxCacheEntries = static_cast<int32_t>((1U << kProbeSlotBits) - 2U);
 
@@ -358,6 +362,16 @@ struct SparseCacheConfig
     //! appended since the previous one, in the buffer's sparseWriteBackGranularity groups.
     //! False for compressed representations whose unit is produced only when complete.
     bool includePartialUnits = false;
+
+    //! Use a wider shared-memory probe word for long unit ordinals.
+    bool wideProbe = false;
+
+    //! Largest unit ordinal this config's probe word accepts: kMaxUnitOrdinal, or
+    //! kMaxWideUnitOrdinal with wideProbe.
+    [[nodiscard]] int32_t maxUnitOrdinal() const noexcept
+    {
+        return wideProbe ? kMaxWideUnitOrdinal : kMaxUnitOrdinal;
+    }
 
     //! The id this layer's selection goes by, which is its own when it named none.
     [[nodiscard]] int effectiveSelectionId(LayerId layerId) const noexcept
