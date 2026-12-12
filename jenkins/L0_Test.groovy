@@ -2642,7 +2642,33 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 def failSignaturesList = trtllm_utils.getFailSignaturesList().join(",")
 
                 // Generate Job Launch Script
-                def mounts = getMountListForSlurmTest(cluster, true).join(",")
+                def mounts = getMountListForSlurmTest(cluster, true)
+                def jetModelSetup = ""
+                def slurmRunCommand = scriptRunPathNode
+                if (testList == "l0_nsc_svg_jet") {
+                    if (partition.clusterName != "nsc-svg" || cluster.containerRuntime.toString() != "ENROOT") {
+                        error "JET model validation requires NSC-SVG with Enroot"
+                    }
+                    def jetRoot = "/scratch/fsw/portfolios/coreai/projects/coreai_dlalgo_ci/artifacts"
+                    def smallArtifact = "model/qwen_qwen3-0.6b/hf/hf-c1899de_orig"
+                    def largeArtifact = "model/nvidia_nvidia-nemotron-3-super-120b-a12b-fp8/hf/hf-1408abd_orig"
+                    mounts += ["${jetRoot}:/jet-artifacts:ro"]
+                    // Keep existing test-relative paths under a per-job model root.
+                    jetModelSetup = """
+                        test -r '${jetRoot}/${smallArtifact}/config.json'
+                        test -r '${jetRoot}/${largeArtifact}/config.json'
+                        export LLM_MODELS_ROOT='${jobWorkspace}/jet-models'
+                        mkdir -p "\$LLM_MODELS_ROOT/Qwen3"
+                        ln -sfnT '/jet-artifacts/${smallArtifact}' "\$LLM_MODELS_ROOT/Qwen3/Qwen3-0.6B"
+                        ln -sfnT '/jet-artifacts/${largeArtifact}' "\$LLM_MODELS_ROOT/NVIDIA-Nemotron-3-Super-120B-A12B-FP8"
+                        ln -sfnT '/scratch.trt_llm_data/llm-models/datasets' "\$LLM_MODELS_ROOT/datasets"
+                    """
+                    slurmRunCommand = """bash -ec 'test "\$LLM_MODELS_ROOT" = "${jobWorkspace}/jet-models"
+                        test -r "\$LLM_MODELS_ROOT/Qwen3/Qwen3-0.6B/config.json"
+                        test -r "\$LLM_MODELS_ROOT/NVIDIA-Nemotron-3-Super-120B-A12B-FP8/config.json"
+                        echo "JET model root: \$LLM_MODELS_ROOT"
+                        exec "\$1"' -- ${scriptRunPathNode}"""
+                }
                 // Request one Slurm segment for multi-node disaggregated/aggregated perf-sanity
                 // and SingleNvlinkDomain stages; the cluster defines its topology constraints.
                 String[] taskArgs = getNodeArgs(nodeCount, gpuCount, disaggMultiNodeMode || aggMultiNodeMode || singleNvlinkDomainMode)
@@ -2784,13 +2810,13 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     "--container-name=multi_node_test-\${SLURM_JOB_ID}",
                     "--container-image=$containerImageArg",
                     "--container-workdir=$jobWorkspace",
-                    "--container-mounts=$mounts",
+                    "--container-mounts=${mounts.join(",")}",
                     "--no-container-mount-home",
                     // Other CI variables inherit the exported job environment.
                     // BASH_ENV must override the CI image's /etc/bash.bashrc default.
                     // Put any image overrides in one comma-separated --container-env option;
                     // Repeating --container-env forwards only the last value.
-                    "--container-env=BASH_ENV"
+                    jetModelSetup ? "--container-env=BASH_ENV,LLM_MODELS_ROOT" : "--container-env=BASH_ENV"
                 ]
 
                 def exemptionComment = ""
@@ -2836,6 +2862,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     export llmTarfile=$llmTarfile
                     export llmSrcNode=$llmSrcNode
                     export stageName=$stageName
+                    ${jetModelSetup}
                     ${infraDryRun ? "export infraDryRun=true" : ""}
                     export resourcePathNode=$resourcePathNode
                     export pytestCommand="$pytestCommand"
@@ -2907,7 +2934,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
 
                     def scriptContent = """
                         ${scriptLaunchPrefix}
-                        srun --kill-on-bad-exit=1 ${srunArgs.join(" ")} ${scriptRunPathNode}
+                        srun --kill-on-bad-exit=1 ${srunArgs.join(" ")} ${slurmRunCommand}
                     """.replaceAll("(?m)^\\s*", "")
                     pipeline.writeFile(file: scriptLaunchPathLocal, text: scriptContent)
                 }
@@ -7536,6 +7563,8 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     }]]}
 
     x86SlurmTestConfigs = [
+        "DGX_B200-PyTorch-JET-OnDemand-1": ["b200-flex-nsc-svg", "l0_nsc_svg_jet", 1, 1, 1, 1, true],
+        "DGX_B200-4_GPUs-PyTorch-JET-OnDemand-1": ["b200-flex-nsc-svg", "l0_nsc_svg_jet", 1, 1, 4, 1, true],
         "DGX_H100-CPP-1": ["auto:dgx-h100-x1", "l0_h100", 1, 1],
         "DGX_H100-PyTorch-Ray-1": ["auto:dgx-h100-x1", "l0_h100", 1, 1],
         "DGX_H100-PyTorch-1": ["auto:dgx-h100-x1", "l0_h100", 1, 6],
