@@ -15,6 +15,7 @@
 
 """Focused architecture tests for the MiniMax-H3 transformer."""
 
+from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
@@ -1029,6 +1030,55 @@ def test_forward_builds_timestep_modality_adaln_indices() -> None:
         torch.tensor([1, 3, 5, 0], dtype=torch.int32, device="cuda"),
     )
     torch.testing.assert_close(capture_block.attention_timestep, torch.tensor([1.0], device="cuda"))
+
+
+@requires_cuda
+def test_stack_cache_reuses_normalized_state_for_video_and_audio() -> None:
+    model = h3.MiniMaxH3Transformer3DModel(_make_model_config(num_layers=2)).to("cuda")
+    _initialize_weights(model)
+    inputs = _model_inputs("cuda")
+    expected = model(**inputs)
+    cached_state: torch.Tensor | None = None
+    deferred_residual_seen = False
+
+    def observe_final_norm(
+        _norm: nn.Module, _args: tuple[object, ...], kwargs: dict[str, object]
+    ) -> None:
+        nonlocal deferred_residual_seen
+        deferred_residual_seen = kwargs.get("prev_residual_add") is not None
+
+    def compute_stack(
+        state: torch.Tensor, compute: Callable[[torch.Tensor], torch.Tensor]
+    ) -> torch.Tensor:
+        nonlocal cached_state
+        original_state = state.clone()
+        cached_state = compute(state)
+        torch.testing.assert_close(state, original_state, rtol=0, atol=0)
+        return cached_state
+
+    with model.norm_out.register_forward_pre_hook(observe_final_norm, with_kwargs=True):
+        computed = model(**inputs, stack_cache=compute_stack)
+    assert deferred_residual_seen
+
+    def reuse_stack(
+        state: torch.Tensor, compute: Callable[[torch.Tensor], torch.Tensor]
+    ) -> torch.Tensor:
+        del state, compute
+        assert cached_state is not None
+        return cached_state
+
+    def unexpected_block_call(*args: object) -> None:
+        pytest.fail("A cached step executed a transformer block")
+
+    hook = model.transformer_blocks[0].register_forward_pre_hook(unexpected_block_call)
+    try:
+        reused = model(**inputs, stack_cache=reuse_stack)
+    finally:
+        hook.remove()
+
+    for actual in (computed, reused):
+        torch.testing.assert_close(actual.sample, expected.sample, rtol=0, atol=0)
+        torch.testing.assert_close(actual.audio_sample, expected.audio_sample, rtol=0, atol=0)
 
 
 @requires_cuda
