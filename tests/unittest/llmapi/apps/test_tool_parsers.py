@@ -8808,8 +8808,52 @@ _GLM_ARGUMENT_TEXTS = [
     ("<arg_key>code</arg_key>junk<arg_value>ls</arg_value>", None),
     ("<arg_key>code<arg_value>ls</arg_value>", None),
     ("<arg_key>a</arg_key>" + _glm_pairs(("code", "ls")), None),
-    (_glm_pairs(("code", "x</arg_value><arg_key>y")), None),
+    # `<arg_key>y</arg_value>` is a key written without a value: it is dropped.
+    (_glm_pairs(("code", "x</arg_value><arg_key>y")), dict(code="x")),
     (_glm_pairs(("code", "a")) + "<arg_key>n</arg_key><arg_value>2", None),
+]
+
+_GLM_EXEC_COMMAND = _glm_tool(
+    "exec_command", {
+        "cmd": {
+            "type": "string"
+        },
+        "workdir": {
+            "type": "string"
+        },
+        "yield_time_ms": {
+            "type": "number"
+        },
+        "max_output_tokens": {
+            "type": "number"
+        },
+    }, {"required": ["cmd"]})
+
+# (argument text of a call to `exec_command`, delivered arguments or None for
+# no call). GLM-5.3 sometimes closes a key as a value, `<arg_key>K</arg_value>`,
+# writing no value for it; the first two are such calls from Codex sessions.
+_GLM_STRAY_KEY_TEXTS = [
+    ("<arg_key>cmd</arg_key><arg_value>sed -n '225,265p' solution_debug.json |"
+     " head</arg_value><arg_key>eval章程</arg_value>",
+     dict(cmd="sed -n '225,265p' solution_debug.json | head")),
+    ("<arg_key>cmd</arg_key><arg_value>cudagym evaluate --workload-index 1"
+     "</arg_value><arg_key>workdir</arg_key><arg_value>/workspace</arg_value>"
+     "<arg_key>1000</arg_value><arg_key>yield_time_ms</arg_key><arg_value>1000"
+     "</arg_value><arg_key>max_output_tokens</arg_key><arg_value>4000"
+     "</arg_value>",
+     dict(cmd="cudagym evaluate --workload-index 1",
+          workdir="/workspace",
+          yield_time_ms=1000,
+          max_output_tokens=4000)),
+    ("<arg_key>junk</arg_value>\n<arg_key>cmd</arg_key>\n<arg_value>ls"
+     "</arg_value>\n", dict(cmd="ls")),
+    # Without the required `cmd` the call is not delivered.
+    ("<arg_key>cmd</arg_value>", None),
+    ("<arg_key>cmd</arg_value><arg_key>workdir</arg_key><arg_value>/w"
+     "</arg_value>", None),
+    # A stray key does not excuse any other flaw.
+    (_glm_pairs(("cmd", "ls")) + "<arg_key>x</arg_value>.", None),
+    (_glm_pairs(("cmd", "ls")) + "<arg_key>x</arg_value><arg_key>w", None),
 ]
 
 _GLM_EXEC_TOOLS = [
@@ -8900,6 +8944,26 @@ class TestGlmStreamingMatchesWholeParse:
             assert (normal, calls) == (text, [])
         else:
             assert (normal, calls) == ("", [("f", expected)])
+
+    @pytest.mark.parametrize("argument_text,expected", _GLM_STRAY_KEY_TEXTS)
+    def test_a_key_written_without_a_value_is_dropped(self, parser_cls,
+                                                      argument_text,
+                                                      expected):
+        text = _glm_raw_call(parser_cls, "exec_command", argument_text)
+
+        normal, calls = _glm_parity(parser_cls, text, [_GLM_EXEC_COMMAND])
+
+        if expected is None:
+            assert (normal, calls) == (text, [])
+        else:
+            assert (normal, calls) == ("", [("exec_command", expected)])
+
+    def test_a_stray_key_keeps_an_undeclared_call_as_text(self, parser_cls):
+        text = _glm_raw_call(parser_cls, "no_such_tool",
+                             _GLM_STRAY_KEY_TEXTS[0][0])
+
+        assert _glm_parity(parser_cls, text,
+                           [_GLM_EXEC_COMMAND]) == (text, [])
 
     @pytest.mark.parametrize("text", [
         "To end a call the model writes </tool_call> and then stops.",
