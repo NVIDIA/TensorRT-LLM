@@ -70,10 +70,17 @@ class _Logger:
 
 
 def _catalog_backend_base() -> type:
-    """The catalog's ``AdaptiveEplbBackendModule``, read from its source over a stand-in of the balancer's
-    ``AdaptiveEplbModule`` base."""
+    """Catalog ``AdaptiveEplbBackendModule`` read from source over ``AdaptiveEplbModule``."""
+    transport = ROOT / "tensorrt_llm/_torch/moe/fused_moe/adaptive_eplb/transport.py"
+    base_ns = {
+        "torch": SimpleNamespace(nn=SimpleNamespace(Module=object), Tensor=object, device=object),
+        "time": __import__("time"),
+        "Callable": object,
+        "Sequence": object,
+    }
+    eplb_module = _load(["AdaptiveEplbModule"], base_ns, transport)["AdaptiveEplbModule"]
     namespace = {
-        "AdaptiveEplbModule": type("AdaptiveEplbModule", (), {}),
+        "AdaptiveEplbModule": eplb_module,
         "MoEStaticCapability": lambda **kw: SimpleNamespace(**kw),
     }
     return _load(["AdaptiveEplbBackendModule"], namespace, CATALOG_EPLB)[
@@ -369,13 +376,17 @@ def test_a_calibration_launch_votes_its_host_part_before_the_bucket_kernel(failu
         if error is not None or failure == "vote":
             raise RuntimeError("an EP rank could not stage its launch")
 
-    launch = backend._calibration_launch
-    args = (SimpleNamespace(top_k=16), bucket, (), None, SimpleNamespace(shape=(8, 64)), None)
+    stage_step, on_error = backend._calibration_stage(
+        8,
+        SimpleNamespace(shape=(8, 64)),
+        None,
+        overrides=(SimpleNamespace(top_k=16), bucket, (), None),
+    )
     if failure is None:
-        launch(*args, step, agree)
+        backend.run_calibration_launch(stage_step, step, agree, on_error=on_error)
     else:
         with pytest.raises(RuntimeError, match="could not stage"):
-            launch(*args, step, agree)
+            backend.run_calibration_launch(stage_step, step, agree, on_error=on_error)
     staged = ["route", "quantize", "stage"]
     expected = {
         None: [*staged, "kernel"],

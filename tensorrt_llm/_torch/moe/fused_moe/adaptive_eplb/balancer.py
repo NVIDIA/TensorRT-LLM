@@ -787,11 +787,20 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
         first = self.layers[0].layer_idx
         device = torch.device("cuda", torch.cuda.current_device())
         unprepared = None  # a local failure, voted below: a peer must not wait in a collective
+        invalid_slots = False
         try:
             backends = find_backends(model, self.layers)
+            validate_slots = getattr(backends[first], "validate_adaptive_num_slots", None)
+            if validate_slots is not None:
+                try:
+                    validate_slots(self.num_slots)
+                except ValueError:
+                    invalid_slots = True
+                    raise
             prepare_layers(backends, self.layers, device)
         except Exception as error:  # noqa: BLE001 - the vote carries any error to every rank
-            unprepared = f"{type(error).__name__}: {error} (EP rank {self.ep_rank})"
+            prefix = "invalid_slots: " if invalid_slots else ""
+            unprepared = f"{prefix}{type(error).__name__}: {error} (EP rank {self.ep_rank})"
         backend = backends.get(first)
         transport = PeerSlotTransport(self.mapping)
         why, hosts = nvlink_domain_error(transport)
@@ -810,6 +819,11 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
         votes = transport.allgather((why, len(self.layers), unprepared))
         failed = [error for *_, error in votes if error]
         if failed:  # a layer without device state cannot serve, so every rank stops start-up
+            slot_errors = [
+                e.removeprefix("invalid_slots: ") for e in failed if e.startswith("invalid_slots: ")
+            ]
+            if slot_errors:
+                raise ValueError(slot_errors[0])
             raise RuntimeError(f"adaptive EPLB could not prepare its layers: {'; '.join(failed)}")
         stopped = [f"{gap} (EP rank {rank})" for rank, (gap, *_) in enumerate(votes) if gap]
         if not stopped and len({layers for _, layers, _ in votes}) > 1:
@@ -822,10 +836,15 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
             if len({layers for _, layers, _ in votes}) == 1:
                 self._serve_home_slots(model, backends, transport)
             return
-        self.transport = transport
-        self.copy_stream = migrate_model_weights(backends, transport, device)
-        geometry = ExpertGeometry(self.layers[0].expert_count, self.num_slots, self.ep_size)
-        copy_ms = time_layer_copy(transport, first, geometry, self.copy_stream)
+        try:
+            copy_stream = migrate_model_weights(backends, transport, device)
+            geometry = ExpertGeometry(self.layers[0].expert_count, self.num_slots, self.ep_size)
+            copy_ms = time_layer_copy(transport, first, geometry, copy_stream)
+        except BaseException:
+            if hasattr(transport, "rollback_reservation"):
+                transport.rollback_reservation()
+            raise
+        self.transport, self.copy_stream = transport, copy_stream
         logger.info(
             f"adaptive EPLB balances {len(self.layers)} MoE layers; one layer's install copy "
             f"takes {copy_ms:.3f} ms per replica at start-up"
@@ -937,7 +956,7 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
 
     def _calibrate(self, backend, identity, expert_bytes, tokens, path) -> tuple:
         """``(time model, None)`` calibrated and cached, or ``(None, why)``. Collective over EP."""
-        model, why, replay = None, None, None
+        model, why, times = None, None, {}
         # Set in the try below. A rank where that raises votes the error and every rank returns,
         # so none is read.
         text = None
@@ -965,10 +984,6 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
                 gather=self.transport.allgather,
                 settings=calibrate.SETTINGS,
             )
-            if times and isinstance(path, Path) and self.ep_rank == 0:  # the times, to replay
-                replay = path.with_suffix(".times.json")
-                if calibrate.write_cache(replay, json.dumps(times)):
-                    replay = None
             for b in json.loads(text)["buckets"] if text and self.ep_rank == 0 else ():
                 keys = ("scale", "se", "holdout_z", "rmse_us", "median_us", "designs", "held")
                 line = ", ".join(f"{k} {b[k]}" for k in keys + ("per_active_slot_us",))
@@ -995,15 +1010,26 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
         why = next((gap for _, gap in votes if gap), None)
         keep = calibrate.CACHE_MAX_ENTRIES
         if why is not None:
-            # A replay written alone (no bucket held) is an entry of the cache too, the newest.
-            for kept in calibrate.evict(replay, keep) if replay is not None else ():
-                logger.warning(f"adaptive EPLB could not evict the old calibration {kept}")
+            # A replay written alone (no bucket held) is published after the state vote under lock.
+            if times and isinstance(path, Path) and self.ep_rank == 0:
+                replay = path.with_suffix(".times.json")
+                with calibrate.cache_lock(replay) as locked:
+                    if not locked and not calibrate.write_cache(replay, json.dumps(times)):
+                        for kept in calibrate.evict(replay, keep):
+                            logger.warning(
+                                f"adaptive EPLB could not evict the old calibration {kept}"
+                            )
             return None, f"the calibration failed: {why}"
-        failed = calibrate.write_cache(path, text) if self.ep_rank == 0 else None
-        if failed:
-            logger.warning(f"adaptive EPLB keeps its calibration in memory only: {failed}")
-        for kept in calibrate.evict(path, keep) if self.ep_rank == 0 and not failed else ():
-            logger.warning(f"adaptive EPLB could not evict the old calibration {kept}")
+        if self.ep_rank == 0:
+            with calibrate.cache_lock(path) as failed:
+                if not failed and times and isinstance(path, Path):
+                    calibrate.write_cache(path.with_suffix(".times.json"), json.dumps(times))
+                failed = failed or calibrate.write_cache(path, text)
+                if failed:
+                    logger.warning(f"adaptive EPLB keeps its calibration in memory only: {failed}")
+                else:
+                    for kept in calibrate.evict(path, keep):
+                        logger.warning(f"adaptive EPLB could not evict the old calibration {kept}")
         return model, None
 
     def platform_gap(self, backend: AdaptiveEplbBackend) -> str | None:

@@ -119,14 +119,7 @@ def _copy_batch(
 
 
 def dedicated_copy_stream(device: torch.device) -> torch.cuda.Stream:
-    """A non-blocking stream of the copies' own on ``device``, one per device and process, kept for
-    the life of the process: every adaptive engine the process builds on ``device`` copies on it, so
-    none leaks a stream (nothing destroys it).
-
-    ``torch.cuda.Stream()`` hands out the streams of a small per-device pool in turn, and other
-    components take theirs from the same pool: a pooled copy stream can be a stream that also runs
-    kernels, and the copies would then wait behind them instead of overlapping them.
-    """
+    """Process-lifetime private copy stream per device, isolated from compute-stream pools."""
     from tensorrt_llm._torch.modules.multi_stream_utils import private_stream
 
     index = device.index if device.index is not None else torch.cuda.current_device()
@@ -159,6 +152,7 @@ class PeerSlotTransport:
         self._layouts: dict[int, LayerBlockLayout] = {}
         self._plane_rows: dict[int, dict[str, torch.Tensor]] = {}
         self._addresses: dict[int, tuple[tuple[tuple[int, ...], int], ...]] = {}
+        self._pending_reservation: Callable[[], None] | None = None
 
     def add_layer(self, layer: int, layout: LayerBlockLayout) -> MnnvlMemory:
         """Allocate one layer's block on every rank and map them all; collective over EP.
@@ -178,16 +172,20 @@ class PeerSlotTransport:
         has one, and ``ValueError`` when a rank lays the block out differently.
         """
         signature = layout.signature()
-        views = self._comm.allgather((signature, failure))
-        failed = [f"rank {r}: {error}" for r, (_, error) in enumerate(views) if error]
-        if failed:
-            raise RuntimeError(f"adaptive EPLB weight migration failed: {'; '.join(failed)}")
-        differ = [r for r, (theirs, _) in enumerate(views) if theirs != signature]
-        if differ:
-            raise ValueError(
-                f"layer {layer}: ranks {differ} lay out the block differently from rank "
-                f"{self.ep_rank}, which has {signature}"
-            )
+        try:
+            views = self._comm.allgather((signature, failure))
+            failed = [f"rank {r}: {error}" for r, (_, error) in enumerate(views) if error]
+            if failed:
+                raise RuntimeError(f"adaptive EPLB weight migration failed: {'; '.join(failed)}")
+            differ = [r for r, (theirs, _) in enumerate(views) if theirs != signature]
+            if differ:
+                raise ValueError(
+                    f"layer {layer}: ranks {differ} lay out the block differently from rank "
+                    f"{self.ep_rank}, which has {signature}"
+                )
+        except BaseException:
+            self.rollback_reservation()
+            raise
 
     def map_layer(self, layer: int, layout: LayerBlockLayout) -> MnnvlMemory:
         """Allocate ``layer``'s block (:meth:`agree_layout` first) on every rank and map them all.
@@ -195,7 +193,12 @@ class PeerSlotTransport:
         Collective over EP until the ranks' handles are exchanged; a failure after that, in mapping
         the peers' handles, raises on this rank alone, for the caller to vote.
         """
-        block = self._memory(self._mapping, layout.nbytes)
+        try:
+            block = self._memory(self._mapping, layout.nbytes)
+        except BaseException:
+            self.rollback_reservation()
+            raise
+        self._pending_reservation = None
         self._blocks.append(block)
         rows_by_rank = block.as_torch_strided_tensor(torch.uint8)
         table = {}
@@ -210,16 +213,57 @@ class PeerSlotTransport:
         self._layouts[layer] = layout
         return block
 
+    def rollback_reservation(self) -> None:
+        """Free an address reservation made by :meth:`reserve_layer` before a block claimed it."""
+        pending = getattr(self, "_pending_reservation", None)
+        self._pending_reservation = None
+        if pending is not None:
+            pending()
+
     def reserve_layer(self, layout: LayerBlockLayout) -> None:
         """Reserve the address range ``layout``'s block maps into as ``open_mnnvl_memory`` would
         (which then reserves none), before the layout exchange that votes its failure."""
+        self.rollback_reservation()
         memory = self._memory
         if not hasattr(memory, "new_mnnvl_memory_address"):  # a memory without address ranges
             return
         memory.initialize()
         size = pad_up(layout.nbytes, memory.get_allocation_granularity(torch.cuda.current_device()))
-        if not memory._address_window_fits(size, self.ep_size):
-            memory.new_mnnvl_memory_address(self._mapping, size)
+        if memory._address_window_fits(size, self.ep_size):
+            return
+        attrs = (
+            "current_start_address",
+            "current_rank_stride",
+            "current_mem_offset",
+            "current_address_comm_size",
+        )
+        prev = (
+            tuple(getattr(memory, k) for k in attrs)
+            if all(hasattr(memory, k) for k in attrs)
+            else None
+        )
+        memory.new_mnnvl_memory_address(self._mapping, size)
+        if prev is None:
+            return
+        reserved = int(memory.current_start_address)
+        span = int(self.ep_size * memory.current_rank_stride)
+
+        def rollback() -> None:
+            if not reserved or getattr(memory, "address_refcnt", {}).get(reserved, 0) != 0:
+                return
+            from tensorrt_llm._torch.distributed import mnnvl_memory as mnnvl
+
+            try:
+                ptr = mnnvl.cuda.CUdeviceptr(reserved)
+                mnnvl._check_cu_result(mnnvl.cuda.cuMemAddressFree(ptr, span))
+            except Exception as error:  # noqa: BLE001 - cleanup must not mask start-up error
+                logger.warning(f"cuMemAddressFree failed rolling back MNNVL reservation: {error}")
+                return
+            if getattr(memory, "current_start_address", None) == reserved:
+                for k, v in zip(attrs, prev):
+                    setattr(memory, k, v)
+
+        self._pending_reservation = rollback
 
     def allgather(self, value: object) -> list[object]:
         """Every rank's ``value``, by rank; collective over the EP group."""
@@ -257,71 +301,185 @@ class PeerSlotTransport:
 
 
 class AdaptiveEplbBackend(Protocol):
-    """What a MoE backend whose capabilities include ``supports_adaptive_eplb`` provides.
-
-    Such a backend initializes ``torch.distributed`` by the end of its construction. A fresh
-    calibration calls ``route_staging(num_tokens, top_k, device)`` on every timed step, so the
-    backend must provide it, though it may return None: the staging of its next run that the route
-    op fills (see ``AdaptiveMoeLayerLoadBalancer.route``). Serving reads it with ``getattr``, so a
-    backend that only serves a cached calibration may omit it. It may also provide
-    ``record_decode_launches(on)``, which has its launches note the tactics
-    ``decode_calibration_identity`` reads, from start-up until the calibration has read them
-    (``balancer.note_decode_launches``). ``serve_home_slots`` is called under ``balance: off``,
-    and after a start-up veto that every rank shares (``time_model: off``, a failed topology or
-    platform check) on the backends that have it; one without it keeps the kernel of every slot
-    after a veto. A backend that never registers its layers under ``balance: off`` (a model-owned
-    module, as Kimi K3.1's) may omit it.
-    """
+    """Protocol of a MoE backend whose capabilities include ``supports_adaptive_eplb``."""
 
     slot_id_dtype: torch.dtype
-    """The integer dtype the backend reads slot ids in."""
-
     adaptive_eplb_block: object
-    """The MNNVL memory the slot parameters point into once moved; the backend keeps it alive."""
 
-    def slot_weight_planes(self) -> list[tuple[str, int]]:
-        """``(parameter name, byte alignment)`` of every parameter whose leading axis is the slot."""
-
-    def get_parameter(self, target: str) -> torch.nn.Parameter:
-        """The parameter ``slot_weight_planes`` names (``torch.nn.Module.get_parameter``)."""
-
-    def decode_calibration_identity(self, tokens: list[int]) -> dict:
-        """What a calibration of :meth:`decode_time_model` holds for: the kernels' geometry and, per
-        decode step of each of ``tokens`` tokens per GPU, its launch bucket, tactic and tile rows;
-        optionally ``launch_ladder``, the ascending launch buckets of every size, without which a
-        window's launches are priced by the calibrated bucket alone, not by their kernel."""
-
-    def route_staging(self, num_tokens: int, top_k: int, device: torch.device) -> object | None:
-        """The staging of the next run's launch bucket that the route op fills, or None when that
-        run stages no routes."""
-
-    def serve_home_slots(self) -> None:
-        """Serve the home slots alone, as without a load balancer (``balance: off``, or a shared
-        start-up veto); raise, before any launch, if the backend cannot."""
-
-    def check_weights_movable(self) -> None:
-        """Raise if the backend already holds views of its slot planes, e.g. after a forward."""
-
-    def decode_time_model(self, expert_bytes: int, rates: tuple, *, tile_rows: int) -> dict:
-        """The :class:`~.policy.TimeModel` fields of the backend's decode kernels at ``rates``
-        (bytes/s, FLOP/s) of a calibration; ``expert_bytes`` is the size of one expert's weights."""
-
-    def max_sm_clock_mhz(self) -> int:
-        """Maximum SM clock used to price the device sleep during calibration."""
-
-    def prepare_time_decode_steps(self, tokens: int, sm_clock_mhz: int) -> Callable:
-        """Locally allocate the phase inputs and return its collective timing callable,
-        ``time_steps(steps, *, warmup, iters, agree=None, probes=None)``. Its first, untimed
-        launches run ``probes`` (else the first step); with ``agree``, each such launch calls
-        ``agree(error or None)`` once after its host part and before its collective kernel, so that
-        when any rank's host part fails every rank raises there and none enters the kernel."""
+    def slot_weight_planes(self) -> list[tuple[str, int]]: ...
+    def get_parameter(self, target: str) -> torch.nn.Parameter: ...
+    def decode_calibration_identity(self, tokens: list[int]) -> dict: ...
+    def route_staging(self, num_tokens: int, top_k: int, device: torch.device) -> object | None: ...
+    def serve_home_slots(self) -> None: ...
+    def check_weights_movable(self) -> None: ...
+    def decode_time_model(self, expert_bytes: int, rates: tuple, *, tile_rows: int) -> dict: ...
+    def max_sm_clock_mhz(self) -> int: ...
+    def prepare_time_decode_steps(self, tokens: int, sm_clock_mhz: int) -> Callable: ...
 
 
 class AdaptiveEplbModule(torch.nn.Module):
-    """Base of a module that is a layer's :class:`AdaptiveEplbBackend` without being a ``MoEImplBase``: a model
-    target that launches its MoE kernels itself and holds the slot planes in its own weight table (Kimi K3.1's
-    sm_107 dep16 target). It sets ``capabilities`` (``supports_adaptive_eplb``) and ``layer_load_balancer`` like a
-    backend, and :func:`find_backends` takes it where it takes a ``MoEImplBase``."""
+    """Base of a module that is a layer's :class:`AdaptiveEplbBackend` without being a
+    ``MoEImplBase`` (Kimi K3.1's sm_107 dep16 target), and home of the shared MegaMoE decode
+    calibration helpers."""
+
+    @staticmethod
+    def decode_time_model_from_geometry(
+        hidden_size: int, inner_size: int, expert_bytes: int, rates: tuple, *, tile_rows: int
+    ) -> dict[str, float]:
+        bandwidth, peak = rates
+        row_us = 2.0 * int(hidden_size) * int(inner_size) / peak * 1e6
+        return dict(
+            per_active_slot_us=expert_bytes / bandwidth * 1e6,
+            per_extra_tile_us=tile_rows * row_us,
+            per_row_us=row_us,
+            hot_slot_extra_tile_us=tile_rows / 2 * row_us,
+            scale=1.0,
+            tile_rows=int(tile_rows),
+        )
+
+    def decode_time_model(self, expert_bytes: int, rates: tuple, *, tile_rows: int) -> dict:
+        return self.decode_time_model_from_geometry(
+            *self._decode_time_geometry(), expert_bytes, rates, tile_rows=tile_rows
+        )
+
+    @staticmethod
+    def max_sm_clock_mhz(device_uuid: Callable[[int], str] | None = None) -> int:
+        import pynvml
+
+        if device_uuid is None:
+            from tensorrt_llm._torch.utils import get_device_uuid as device_uuid
+        pynvml.nvmlInit()
+        try:
+            handle = pynvml.nvmlDeviceGetHandleByUUID(device_uuid(torch.cuda.current_device()))
+            return pynvml.nvmlDeviceGetMaxClockInfo(handle, pynvml.NVML_CLOCK_SM)
+        finally:
+            pynvml.nvmlShutdown()
+
+    @staticmethod
+    def run_calibration_launch(
+        stage_step: Callable,
+        step: Callable,
+        agree: Callable | None = None,
+        *,
+        on_error: Callable | None = None,
+        before_enqueue: Callable | None = None,
+    ) -> None:
+        """Stage one calibration step and enqueue its kernel; when ``agree`` is given (pass-0
+        probes), vote once via ``megamoe_before_enqueue`` so no rank enters the kernel alone."""
+        try:
+            try:
+                enqueue = stage_step(step)
+            except Exception as error:  # noqa: BLE001 - voted when agree is given
+                if agree is not None:
+                    agree(error)
+                raise
+            if agree is None:
+                enqueue()
+                return
+            if before_enqueue is None:
+                from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
+                    megamoe_before_enqueue as before_enqueue,
+                )
+            voted = []
+            vote = lambda err=None: None if voted else (voted.append(1), agree(err))  # noqa: E731
+            try:
+                with before_enqueue(vote):
+                    enqueue()
+            except Exception as error:  # noqa: BLE001 - a failure before the enqueue is voted
+                vote(error)
+                raise
+            vote(None)
+        except BaseException:
+            if on_error is not None:
+                on_error()
+            raise
+
+    @classmethod
+    def make_decode_step_timer(
+        cls,
+        tokens: int,
+        sm_clock_mhz: int,
+        hidden_size: int,
+        top_k: int,
+        ep_rank: int,
+        make_stage: Callable,
+        *,
+        before_enqueue: Callable | None = None,
+        perf_counter: Callable[[], float] = time.perf_counter,
+        torch_mod: object = torch,
+    ) -> Callable:
+        """Prepare seeded bf16 inputs and return ``time_steps(steps, *, warmup, iters, agree=None,
+        probes=None)``: only ``probes`` vote via ``agree`` (plus one sync vote once they drain);
+        ``host_us`` calibration and ``warmup + iters`` timed launches run with ``agree=None``."""
+        device = torch_mod.device("cuda", torch_mod.cuda.current_device())
+        tokens, top_k = int(tokens), int(top_k)
+        gen = torch_mod.Generator(device=device)
+        gen.manual_seed(int(ep_rank))
+        x = torch_mod.randn(
+            (tokens, int(hidden_size)), generator=gen, device=device, dtype=torch_mod.bfloat16
+        )
+        scales = torch_mod.full(
+            (tokens, top_k), 1.0 / top_k, dtype=torch_mod.float32, device=device
+        )
+        stage_step, on_error = make_stage(tokens, x, scales)
+
+        def launch(step: Callable, agree: Callable | None = None) -> None:
+            cls.run_calibration_launch(
+                stage_step, step, agree, on_error=on_error, before_enqueue=before_enqueue
+            )
+
+        @torch_mod.inference_mode()
+        def time_steps(steps, *, warmup, iters, agree=None, probes=None):
+            if probes is not None:
+                for step in probes:
+                    launch(step, agree)
+                sync_error = None
+                try:
+                    torch_mod.cuda.synchronize()
+                except Exception as error:  # noqa: BLE001 - voted before unvoted launches start
+                    sync_error = error
+                if agree is not None:
+                    agree(sync_error)
+                if sync_error is not None:
+                    raise sync_error
+            else:
+                launch(steps[0], None)
+                torch_mod.cuda.synchronize()
+            start = perf_counter()
+            for _ in range(warmup + iters):
+                launch(steps[0], None)
+            host_us = (perf_counter() - start) * 1e6 / (warmup + iters)
+            torch_mod.cuda.synchronize()
+            cycles = int(2 * host_us * (warmup + iters) * sm_clock_mhz)
+            events = []
+            for step in steps:
+                begin = torch_mod.cuda.Event(enable_timing=True)
+                end = torch_mod.cuda.Event(enable_timing=True)
+                torch_mod.cuda._sleep(cycles)
+                for _ in range(warmup):
+                    launch(step, None)
+                begin.record()
+                for _ in range(iters):
+                    launch(step, None)
+                end.record()
+                events.append((begin, end))
+            torch_mod.cuda.synchronize()
+            return [a.elapsed_time(b) * 1e3 / iters for a, b in events], host_us
+
+        return time_steps
+
+    def prepare_time_decode_steps(self, tokens: int, sm_clock_mhz: int) -> Callable:
+        hidden, top_k, ep_rank, perf_counter, torch_mod = self._calibration_geometry()
+        return self.make_decode_step_timer(
+            tokens,
+            sm_clock_mhz,
+            hidden,
+            top_k,
+            ep_rank,
+            self._calibration_stage,
+            perf_counter=perf_counter,
+            torch_mod=torch_mod,
+        )
 
 
 def _plan_layer(layer: int, backend: AdaptiveEplbBackend) -> LayerBlockLayout:
@@ -354,15 +512,8 @@ def migrate_backend_weights(
     device: torch.device,
     failure: str | None = None,
 ) -> int:
-    """Move every layer's slot planes into a block of ``transport``; collective over EP.
-
-    Every collective of the migration carries this rank's failure since the one before, and every
-    rank raises at the first one a rank brings a failure to, so no rank waits in a later one: all
-    ranks check all layers before any block is allocated (with ``failure``, the caller's own), a
-    layer's mapping and copies are voted at the next layer's layout exchange, and the last layer's
-    at the end, once this device finished its copies. Nothing rolls back: start-up stops. Returns
-    the bytes moved on this rank.
-    """
+    """Move every layer's slot planes into a block of ``transport``; collective over EP. Unclaimed
+    MNNVL address reservations roll back on failure; returns the bytes moved on this rank."""
     plans: dict[int, LayerBlockLayout] = {}
     if failure is None:
         try:
@@ -380,17 +531,21 @@ def migrate_backend_weights(
             torch.cuda.synchronize(device)  # the checkpoint load may still be writing the planes
     except Exception as exc:  # noqa: BLE001 - voted at the first layer's layout exchange
         failure = f"{type(exc).__name__}: {exc}"
-    for layer, layout in plans.items():
-        if failure is None:  # the block's address range: the one step before its handle exchange
-            try:  # that can fail on one rank alone, so it is voted at this layout exchange
-                transport.reserve_layer(layout)
-            except Exception as exc:  # noqa: BLE001 - voted at the layout exchange
+    try:
+        for layer, layout in plans.items():
+            if failure is None:  # reserve address range before handle exchange
+                try:
+                    transport.reserve_layer(layout)
+                except Exception as exc:  # noqa: BLE001 - voted at the layout exchange
+                    failure = f"layer {layer}: {type(exc).__name__}: {exc}"
+            transport.agree_layout(layer, layout, failure)
+            try:
+                moved += _migrate_layer(layer, backends[layer], layout, transport)
+            except Exception as exc:  # noqa: BLE001 - voted at the next collective
+                transport.rollback_reservation()
                 failure = f"layer {layer}: {type(exc).__name__}: {exc}"
-        transport.agree_layout(layer, layout, failure)
-        try:
-            moved += _migrate_layer(layer, backends[layer], layout, transport)
-        except Exception as exc:  # noqa: BLE001 - voted at the next collective
-            failure = f"layer {layer}: {type(exc).__name__}: {exc}"
+    finally:
+        transport.rollback_reservation()
     try:
         if failure is None and device.type == "cuda":
             torch.cuda.synchronize(device)  # every copy into this rank's blocks is done
@@ -450,12 +605,7 @@ def find_backends(
 
 
 def peer_copy_gap(mapping: ParallelMapping) -> str | None:
-    """Why this rank cannot copy experts from every EP rank, or ``None``.
-
-    The copies read the peers' memory over NVLink, so the EP ranks must share a node or one MNNVL
-    domain, and they run as ``cudaMemcpyBatchAsync`` batches, which need the CUDA 13 bindings
-    (``cuda-python>=13``, see :func:`_batch_attributes`).
-    """
+    """Why this rank cannot copy experts from every EP rank over NVLink/MNNVL, or ``None``."""
     nodes = {rank // mapping.gpus_per_node for rank in mapping.moe_ep_group}
     if len(nodes) > 1 and not MnnvlMemory.supports_mnnvl():
         return f"the EP ranks span {len(nodes)} nodes outside one MNNVL domain"

@@ -556,11 +556,6 @@ FIELDS = dict(zip(TimeModel.__dataclass_fields__, (1.0, 2.0, 3.0, 4.0, 0.9, 8)))
 
 
 def _prepare(monkeypatch, tokens=(8, 16), domain=(None, 1), others=(), *, capture=False, **fake):
-    """``prepare_runtime`` of rank ``fake["rank"]`` (0) of ``fake["layers"]`` (1) layers on fakes,
-    under ``time_model`` ``fake["mode"]`` (auto) and the config ``fake["config"]``, with
-    ``fake["cached"]`` as rank 0's cached calibration if given; see the other ``fake`` keys below;
-    the other ranks vote ``others`` unless ``fake["allgather"]`` does -> the balancer, its layer,
-    what the start-up saw and the warnings."""
     monkeypatch.delenv("TRTLLM_CACHE_DIR", raising=False)
     monkeypatch.setattr(calibrate, "platform_versions", lambda: dict(driver="580"))  # no NVML here
     if "cached" in fake:
@@ -657,7 +652,6 @@ def test_prepare_runtime_moves_the_weights_and_leaves_an_uncached_calibration_to
     assert (balancer.transport, balancer.copy_stream) == (seen["moved"][1], "stream")
     _observe(balancer, 4, warmup=True)
     assert not balancer.recording and not warnings and balancer._pending is not None
-    # Serving begins with no warmup having calibrated it (no CUDA graphs): off, said aloud, for good.
     _observe(balancer, 4)
     assert not balancer.recording and "no CUDA graph warmup" in warnings[0]
     balancer.before_capture()
@@ -668,9 +662,6 @@ def test_prepare_runtime_moves_the_weights_and_leaves_an_uncached_calibration_to
 def test_the_launches_note_their_tactics_only_while_a_calibration_waits_for_them(
     monkeypatch, serve_first
 ):
-    """The backend's launches note the tactics the calibration identity reads from start-up until
-    the warmup's before_capture has read them, or until serving begins without a warmup; a run that
-    calibrates nothing (here: no time model) has them note nothing, so its launches pay nothing."""
     balancer, _, seen, _ = _prepare(monkeypatch)
     assert seen["noted"] == [True]
     if serve_first:
@@ -678,7 +669,7 @@ def test_the_launches_note_their_tactics_only_while_a_calibration_waits_for_them
     else:
         balancer.before_capture()
     assert seen["noted"] == [True, False]
-    balancer.before_capture()  # nothing pending: nothing more
+    balancer.before_capture()
     assert seen["noted"] == [True, False]
     _, _, seen, _ = _prepare(monkeypatch, mode="off", capture=True)
     assert "noted" not in seen
@@ -689,22 +680,16 @@ def test_a_cached_calibration_prices_every_decode_bucket_at_its_own_scale(monkey
     balancer, _, seen, warnings = _prepare(monkeypatch, device="B200", cached=cached, capture=True)
     model = seen["start"][0]
     assert seen["priced"] == (1000, (4e12, 1e16)) and not warnings
-    # A bucket's read cost from the calibration's held-out checks also solves its shares by time.
     assert model.scales == ((16, 0.8, 0.0, 1.5, True, 8, True), (32, 1.1, 1.0, 0.0, False, 8, True))
-    assert model.route_us == 0.0 and not model.time_shares
-    assert model.launch_rows == ()  # a backend that names no launch ladder: priced by bucket alone
+    assert model.route_us == 0.0 and not model.time_shares and model.launch_rows == ()
 
 
 def test_a_time_model_knows_the_launches_that_run_each_buckets_kernel(monkeypatch):
-    """The bucket of 8 tokens launches the 8-token kernel, that of 16 the 32-token one: launches of up
-    to 8 tokens run the first, of 9 to 32 the second (rows: tokens times top-k 2)."""
     launches = dict(launch_ladder=[8, 32, 4096], launch_buckets={"8": 8, "16": 32})
     cached = _calibration(**launches)
     _, _, seen, warnings = _prepare(monkeypatch, cached=cached, capture=True, launches=launches)
     model = seen["start"][0]
     assert not warnings and model.launch_rows == ((0.0, 16.0), (16.0, 64.0))
-    # 30 rows (15 tokens) run the second bucket's kernel, and 18 rows too, past the first bucket's
-    # 16 rows and below the second's 32; 70 rows no calibrated kernel.
     assert [model.launch_bucket(rows) for rows in (10, 16, 18, 30, 64, 70)] == [0, 0, 1, 1, 1, None]
 
 
@@ -767,89 +752,54 @@ def test_without_a_time_model_adaptive_eplb_stays_off(monkeypatch):
     ],
 )
 def test_a_calibration_of_another_layout_or_run_gives_no_time_model(broken):
-    """Cached or just measured, such a calibration is stale: the warmup calibrates anew. It is a
-    refusal returned, not an error raised: the warmup takes a raised error for a failure of the
-    backend and stops instead of calibrating anew."""
     text = json.dumps(broken(json.loads(_calibration())))
     run = json.loads(_calibration())["identity"]
     model, why = module.load_time_model(None, "cached", 1000, run, [8, 16], text)
     assert model is None and "cached" in why
 
 
-def _vote(rank, error, barrier, folder):
-    """Rank ``rank`` of the test below, run from this file in a new process raising ``error``."""
-    rounds = iter(range(1 << 30))
-
-    def allgather(vote):
-        n = next(rounds)
-        (folder / f"vote{n}.{rank}").write_text(json.dumps(vote))
-        barrier.wait()
-        return [json.loads((folder / f"vote{n}.{r}").read_text()) for r in range(2)]
-
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(torch.ops.trtllm, "adaptive_eplb_route_into", reference.route_into, False)
-        mp.setattr(torch.ops.trtllm, "adaptive_eplb_record", reference.record, False)
-
-        for phase in ("identity", "cache", "probe"):
-            cached = _calibration() if phase == "cache" else None
-            timer = _timer(touch=pytest.fail)  # neither rank may enter timing
-            balancer, _, seen, _ = _warmup(
-                mp,
+def test_every_rank_votes_whatever_one_rank_raises(monkeypatch):
+    """Rank 1 of two ranks raises an error of any type: both vote, none waits."""
+    assert multiprocessing.get_context("spawn") is not None
+    monkeypatch.setattr(torch.ops.trtllm, "adaptive_eplb_route_into", reference.route_into, False)
+    monkeypatch.setattr(torch.ops.trtllm, "adaptive_eplb_record", reference.record, False)
+    error = ArithmeticError("an error of any type")
+    for phase in ("identity", "cache", "probe"):
+        timer = _timer(touch=pytest.fail)
+        balancers, records = [], []
+        for rank in range(2):
+            err = error if rank == 1 else None
+            b, _, seen, _ = _warmup(
+                monkeypatch,
                 timer=timer,
                 capture=False,
                 rank=rank,
-                allgather=allgather,
-                cached=cached,
-                error=error if phase == "identity" else None,
+                others=[(None, 1, None)],
+                cached=_calibration() if phase == "cache" else None,
+                error=err if phase == "identity" else None,
             )
-            if error and phase != "identity":
-                mp.setattr(balancer._pending[0], "decode_time_model", Mock(side_effect=error))
-            balancer.before_capture()
-            assert "start" not in seen and len(timer.made) == int(phase == "probe")
-            (folder / f"{phase}{rank}").write_text(balancer.off_reason)
+            if err and phase != "identity":
+                b._pending[0].decode_time_model = Mock(side_effect=err)
+            balancers.append(b)
+            records.append(seen)
 
+        def run(rank, gather, balancers=balancers):
+            balancers[rank].transport = SimpleNamespace(allgather=gather)
+            balancers[rank].before_capture()
+            return balancers[rank].off_reason
 
-def test_every_rank_votes_whatever_one_rank_raises(monkeypatch, tmp_path):
-    """Rank 1 of two processes raises an error of any type: both vote, none waits."""
-    error = ArithmeticError("an error of any type")
-    for name in [key for key in os.environ if key.startswith(("OMPI_", "PMIX_", "PMI_"))]:
-        monkeypatch.delenv(name)  # each rank starts MPI alone, not as a rank of this process's job
-    context = multiprocessing.get_context("spawn")  # a fork would share this process's MPI state
-    barrier = context.Barrier(2, timeout=120)
-    votes = [(0, None), (1, error)]
-    ranks = [context.Process(target=_vote, args=(*vote, barrier, tmp_path)) for vote in votes]
-    started = []
-    try:
-        for process in ranks:
-            process.start()
-            started.append(process)
-        for process in started:
-            process.join(300)
-        exitcodes = [process.exitcode for process in ranks]
-    finally:  # a rank that stalled is stopped and reaped, not left behind
-        for process in started:
-            if process.is_alive():
-                process.terminate()
-                process.join(10)
-            if process.is_alive():
-                process.kill()
-                process.join()
-    assert exitcodes == [0, 0]
-    for phase in ("identity", "cache", "probe"):
-        reasons = [(tmp_path / f"{phase}{rank}").read_text() for rank in range(2)]
+        reasons, _ = _two_ranks(run)
+        assert all("start" not in s for s in records)
+        assert len(timer.made) == 2 * int(phase == "probe")
         assert reasons[0] == reasons[1] and reasons[0].endswith(f"{error} (EP rank 1)")
 
 
 def test_a_model_without_a_balanced_layer_is_refused(monkeypatch):
-    """No backend of the model's layers supports adaptive EPLB (MXFP8 or MXFP4 experts): start-up
-    fails with a message that names the supported quantization, instead of an engine that serves
-    without the balancer."""
     with pytest.raises(ValueError, match=r"cannot start: .*NVFP4 experts .*MXFP8 and MXFP4"):
         _prepare(monkeypatch, layers=0)
 
 
 def test_ranks_balancing_different_numbers_of_layers_keep_adaptive_eplb_off(monkeypatch):
-    """The ranks vote, nothing starts."""
     balancer, *_ = _prepare(monkeypatch, others=[(None, 2, None)])
     assert balancer.off_reason == "the EP ranks balance different MoE layers"
 
@@ -1028,8 +978,6 @@ def _timer(read=6.0, held_out=1.0, touch=None, tiles=None, off=(8, 16)):
             truth = (calibrate.model_terms(xs, tile) @ unit).max(1)
             truth[3::4] *= held_out if tokens in off else 1.0
             (touch or (lambda: None))()
-            # Noise of 0.002 us: the fitted read cost then spreads by about 0.04 over noise draws,
-            # well inside the tests' 5% (0.3); at 0.02 it spread by 0.33.
             return 5.0 + 0.01 * truth + self.rng.normal(0.0, 0.002, (self.reps, len(xs)))
 
         def fixed(self, tokens, top_k, xs):
@@ -1043,8 +991,6 @@ SMALL = dict(designs=32, fixed_designs=4)  # fewer designs than calibrate.SETTIN
 
 
 def _warmup(monkeypatch, cache_dir=None, *, timer=None, capture=True, keep=None, **fake):
-    """:func:`_prepare` with the calibration's ``SMALL`` settings, ``keep`` cache entries if given
-    and the cache in ``cache_dir`` if given."""
     config = {} if cache_dir is None else {"calibration_cache_dir": str(cache_dir)}
     monkeypatch.setattr(calibrate, "SETTINGS", dataclasses.replace(calibrate.SETTINGS, **SMALL))
     if keep is not None:
@@ -1053,24 +999,25 @@ def _warmup(monkeypatch, cache_dir=None, *, timer=None, capture=True, keep=None,
     return _prepare(monkeypatch, config=config, capture=capture, **fake)
 
 
+def _cache_files(folder) -> list:
+    return sorted(p for p in folder.iterdir() if p.name != calibrate.CACHE_LOCK)
+
+
 def test_a_miss_calibrates_in_the_warmup_and_caches_it_for_the_next_start(monkeypatch, tmp_path):
     timer = _timer()
     balancer, _, seen, warnings = _warmup(monkeypatch, tmp_path, timer=timer, capture=False)
-    assert "start" not in seen and not timer.made and not list(tmp_path.iterdir())
+    assert "start" not in seen and not timer.made and not _cache_files(tmp_path)
     balancer.before_capture()
     model, *_ = seen["start"]
     assert balancer.off_reason is None and len(timer.made) == 1 and not warnings
     assert [read for _, _, read, *_ in model.scales] == pytest.approx([6.0, 6.0], rel=0.05)
     assert [scale for _, scale, *_ in model.scales] == pytest.approx([0.01, 0.01], rel=0.05)
     assert model.route_us == pytest.approx(2.0, abs=0.05) and model.time_shares
-    # The cache, and beside it every bucket's design times to replay the fit with.
-    cached, times = sorted(tmp_path.iterdir(), key=lambda p: p.name.endswith(".times.json"))
+    cached, times = sorted(_cache_files(tmp_path), key=lambda p: p.name.endswith(".times.json"))
     buckets = {str(b["tokens"]) for b in json.loads(cached.read_text())["buckets"]}
     assert set(json.loads(times.read_text())) == buckets
-    # The next start of the same run takes the cached calibration and calibrates nothing.
     balancer, _, seen, _ = _warmup(monkeypatch, tmp_path, timer=timer)
     assert seen["start"][0] == model and balancer.off_reason is None and len(timer.made) == 1
-    # Another identity (here its decode buckets) misses: its file is another one.
     balancer, _, seen, _ = _warmup(monkeypatch, tmp_path, timer=timer, tokens=(8,))
     assert (
         "start" in seen and len(timer.made) == 2 and len(list(tmp_path.glob("*[0-9a-f].json"))) == 2
@@ -1083,13 +1030,13 @@ def test_a_new_calibration_evicts_the_oldest_beyond_the_cache_entries(monkeypatc
     _warmup(monkeypatch, tmp_path, keep=1, tokens=(8,))  # another identity
     (second,) = tmp_path.glob("*[0-9a-f].json")
     left = [second, second.with_suffix(".times.json")]  # the first went with its times
-    assert second != first and sorted(tmp_path.iterdir()) == left
+    assert second != first and _cache_files(tmp_path) == left
 
 
 def test_an_unreadable_driver_version_calibrates_without_the_cache(monkeypatch, tmp_path):
     timer = _timer()
     _warmup(monkeypatch, tmp_path, timer=timer)
-    cached = sorted(tmp_path.iterdir())
+    cached = _cache_files(tmp_path)
 
     def no_nvml():
         raise RuntimeError("NVML Shared Library Not Found")
@@ -1098,7 +1045,7 @@ def test_an_unreadable_driver_version_calibrates_without_the_cache(monkeypatch, 
     monkeypatch.setattr(calibrate, "platform_versions", no_nvml)
     balancer.before_capture()  # the cached calibration is not read: it may be another driver's
     assert "start" in seen and balancer.off_reason is None and len(timer.made) == 2
-    assert sorted(tmp_path.iterdir()) == cached and len(warnings) == 1
+    assert _cache_files(tmp_path) == cached and len(warnings) == 1
     assert "in memory only: the GPU driver version is unreadable" in warnings[0]
 
 
@@ -1139,17 +1086,15 @@ def test_no_trusted_bucket_keeps_adaptive_eplb_off(monkeypatch, tmp_path, bad_bu
     cache = {"cached": _calibration(bad_bucket)} if bad_bucket else {}
     balancer, _, seen, warnings = _warmup(monkeypatch, tmp_path, **cache)
     assert "start" not in seen and "held-out designs" in balancer.off_reason and warnings
-    assert [p.name.endswith(".times.json") for p in tmp_path.iterdir()] == [True]  # no cache
+    assert [p.name.endswith(".times.json") for p in _cache_files(tmp_path)] == [True]  # no cache
 
 
 def test_a_replay_written_alone_counts_against_the_cache_entries(monkeypatch, tmp_path):
-    """Two identities whose buckets all fail the hold-out check write their replays only; with one
-    entry kept, the second evicts the first."""
     monkeypatch.setattr(calibrate, "fit_bucket", lambda p, y, rng: (0.01, 0.001, 9.0))  # z beyond 3
     _warmup(monkeypatch, tmp_path, keep=1)
-    (first,) = tmp_path.iterdir()
+    (first,) = _cache_files(tmp_path)
     _, _, seen, _ = _warmup(monkeypatch, tmp_path, keep=1, tokens=(8,))  # another identity
-    (second,) = tmp_path.iterdir()
+    (second,) = _cache_files(tmp_path)
     assert "start" not in seen and second != first and second.name.endswith(".times.json")
 
 
@@ -1166,14 +1111,15 @@ def test_the_calibration_must_leave_the_weights_and_the_balancer_state_unchanged
     tensors = {}
     timer = _timer(touch=lambda: tensors[touched].add_(1))
     monkeypatch.setattr(calibrate, "DIGEST_WORDS", 2)  # the weights by their digest
-    balancer, _, seen, _ = _warmup(monkeypatch, timer=timer, capture=False)
+    balancer, _, seen, _ = _warmup(monkeypatch, tmp_path, timer=timer, capture=False)
     tensors.update(
         route_tables=balancer.route_tables("cpu"), statistics=balancer._statistics["rows"]
     )
     tensors["weights"] = balancer._pending[0].get_parameter("w")
     with pytest.raises(RuntimeError, match="changed the weights or balancer state"):
         balancer.before_capture()
-    assert "start" not in seen
+    # Neither the model nor its .times.json replay is published when the state check fails.
+    assert "start" not in seen and not _cache_files(tmp_path)
 
 
 def test_a_state_change_on_another_rank_raises_on_every_rank_after_the_vote(monkeypatch):
@@ -1215,11 +1161,98 @@ def test_a_cache_that_does_not_parse_is_stale_and_recalibrated(monkeypatch, tmp_
 
 def test_the_calibration_settings_leave_every_fit_its_points():
     settings = calibrate.SETTINGS
-    # The held-out scale is a line fitted on three or more designs, the fewest with a residual.
-    assert settings.designs >= 12
-    assert settings.fixed_designs * settings.reps >= 2  # two timings for the route cost's SE
-    # A non-finite hold-out bound would accept every held-out error.
+    assert settings.designs >= 12 and settings.fixed_designs * settings.reps >= 2
     assert math.isfinite(settings.holdout_z) and settings.holdout_z > 0
+
+
+def test_snapshot_squares_widened_chunks_in_place_without_touching_the_source(monkeypatch):
+    monkeypatch.setattr(calibrate, "DIGEST_WORDS", 2)
+    no_sq = lambda s: (_ for _ in ()).throw(AssertionError("allocated .square()"))  # noqa: E731
+    monkeypatch.setattr(torch.Tensor, "square", no_sq)
+    src = torch.arange(1, 11, dtype=torch.int32)
+    orig = src.clone()
+    (digest,) = calibrate.snapshot([src])
+    assert torch.equal(src, orig)
+    want = torch.stack([torch.stack((c.sum(), (c * c).sum())) for c in orig.long().split(2)])
+    assert torch.equal(digest, want)
+
+
+def test_startup_refuses_num_slots_above_one_round_smem_or_plain_router_grid(monkeypatch):
+    from tensorrt_llm._torch.moe.fused_moe.mega_moe import mega_moe_cute_dsl as mm
+    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.api import ImplDesc, ProblemDesc
+    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.communication.nvlink_domain import (
+        one_round_router as orr,
+    )
+
+    impl = mm.TrtllmCutedslMegaMoeNvfp4Impl
+    monkeypatch.setattr(mm, "get_sm_version", lambda: 103)
+    ep, experts = 16, 3072
+    max_local = max(
+        m for m in range(1, 1025) if impl._one_round_router_smem_bytes(ep, experts, m * ep) <= 49152
+    )
+    max_slots = max_local * ep
+    prob = dict(
+        world_size=ep,
+        topk=6,
+        max_tokens_per_rank=64,
+        hidden_size=256,
+        quant_kind="nvfp4",
+        apply_topk_at_fc1=True,
+    )
+    idesc = ImplDesc(
+        dict(token_padding_block=64, one_round_cta_count=2, adaptive_route_experts=experts)
+    )
+    router = orr._OneRoundRouter(ProblemDesc(dict(expert_count=max_slots, **prob)), idesc)
+    assert router.router_smem_workspace.total_bytes == impl._one_round_router_smem_bytes(
+        ep, experts, max_slots
+    )
+    with pytest.raises(ValueError, match="SMEM plan needs .* exceeding 49152 bytes"):
+        orr._OneRoundRouter(ProblemDesc(dict(expert_count=max_slots + ep, **prob)), idesc)
+
+    stub = SimpleNamespace(
+        ep_size=ep,
+        num_experts=experts,
+        apply_topk_in_fc1=True,
+        activation_type=None,
+        _adaptive_router_buckets={256},
+        _promised_launchable_sm_count=1024,
+    )
+    impl.validate_adaptive_num_slots(stub, max_slots)
+    with pytest.raises(ValueError, match=f"one-round router upper bound of {max_slots}"):
+        impl.validate_adaptive_num_slots(stub, max_slots + ep)
+    stub.ep_size, stub.num_experts, stub._maxt_buckets = 32, 384, [256, 1024]
+    impl.validate_adaptive_num_slots(stub, 1696)
+    with pytest.raises(ValueError, match="plain router helper SMEM limit of 1696 slots"):
+        impl.validate_adaptive_num_slots(stub, 1728)
+    stub._promised_launchable_sm_count = 32  # 32 CTAs * 16 warps = 512 slots
+    impl.validate_adaptive_num_slots(stub, 512)
+    with pytest.raises(ValueError, match="plain router grid limit of 32 CTAs .* 512 slots"):
+        impl.validate_adaptive_num_slots(stub, 544)
+    monkeypatch.setattr(module, "PeerSlotTransport", lambda m: m)
+    monkeypatch.setattr(module, "nvlink_domain_error", lambda c: (None, 1))
+    monkeypatch.setattr(module, "prepare_layers", lambda *a: None)
+    monkeypatch.setattr(module, "migrate_model_weights", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(module.torch.cuda, "current_device", lambda: 0)
+    backend = SimpleNamespace(
+        validate_adaptive_num_slots=lambda s: impl.validate_adaptive_num_slots(stub, s)
+    )
+    monkeypatch.setattr(module, "find_backends", lambda *a: {0: backend})
+
+    def run(rank, gather):
+        state = SimpleNamespace(
+            mapping=SimpleNamespace(allgather=gather),
+            ep_rank=rank,
+            ep_size=32,
+            num_slots=544,
+            config=SimpleNamespace(balance="auto", time_model="auto"),
+            layers=[SimpleNamespace(layer_idx=0, expert_count=384)],
+            platform_gap=lambda b: None,
+        )
+        module.AdaptiveMoeLoadBalancer.prepare_runtime(state, None)
+
+    results, _ = _two_ranks(run)
+    assert all(r.startswith("ValueError:") and "plain router grid limit" in r for r in results)
+    module.migrate_model_weights.assert_not_called()
 
 
 def test_one_slow_pass_of_one_design_leaves_the_read_cost(monkeypatch):
@@ -1248,8 +1281,6 @@ def test_forced_routes_realize_a_design_with_distinct_slots_per_token():
 def test_single_pass_capture_is_refused_while_the_balancer_calibrates_between_the_passes(
     monkeypatch,
 ):
-    """A balancer with a time model to calibrate between the warmup's two passes (before_capture)
-    refuses the opt-in single-pass capture; one with nothing to calibrate leaves it."""
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import DecoderCudaGraphs
 
     monkeypatch.delenv("TLLM_CUDA_GRAPH_GEMM_TUNING", raising=False)
@@ -1266,8 +1297,6 @@ def test_single_pass_capture_is_refused_while_the_balancer_calibrates_between_th
     for balancer in (SimpleNamespace(calibrates_before_capture=False), None):
         graphs._moe_load_balancer = balancer
         assert DecoderCudaGraphs._single_pass_blocker(graphs) is None
-    # A real balancer: an uncached calibration is pending after prepare_runtime, until
-    # before_capture takes it (its first step).
     balancer, *_ = _prepare(monkeypatch)
     graphs._moe_load_balancer = balancer
     assert "before_capture" in DecoderCudaGraphs._single_pass_blocker(graphs)
@@ -1280,14 +1309,10 @@ def test_single_pass_capture_is_refused_while_the_balancer_calibrates_between_th
 def test_route_preparation_failure_precedes_timing(monkeypatch, phase, fault):
     backend = Mock(slot_id_dtype=torch.int32)
     peer_error = "route allocation failed" if fault == "peer" else None
-    gather = Mock(side_effect=lambda why: [why, peer_error])
-    kernels = []
-
-    def time_steps(steps, *, warmup, iters, agree=None, probes=None):
-        for step in probes:  # a probe's host part, its vote, then its collective kernel
-            agree(None)
-            kernels.append(step)
-
+    gather, kernels = Mock(side_effect=lambda why: [why, peer_error]), []
+    time_steps = lambda steps, *, probes=(), agree=None, **kw: [  # noqa: E731
+        (agree(None), kernels.append(s)) for s in probes
+    ]
     backend.prepare_time_decode_steps.return_value = Mock(side_effect=time_steps)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     timer = calibrate.LiveTimer(backend, 0, 4, SimpleNamespace(reps=3, warmup=1, iters=1), gather)
@@ -1297,18 +1322,17 @@ def test_route_preparation_failure_precedes_timing(monkeypatch, phase, fault):
     with pytest.raises(RuntimeError, match="route allocation failed"):
         getattr(timer, phase)(1, 1, np.array([[[1, 0, 0], [1, 0, 0]]]))
     gather.assert_called_once()
-    (vote,) = gather.call_args.args  # this rank's entry: its own error, or None when it prepared
+    (vote,) = gather.call_args.args
     if fault == "local":
         assert vote.startswith("MemoryError: route allocation failed (EP rank 0")
         backend.prepare_time_decode_steps.return_value.assert_not_called()
-    else:  # the preparation's vote is the first probe's: this rank staged it, the peer did not
+    else:
         assert vote is None
     assert not kernels
 
 
 def test_phase_preserves_order_and_slowest_rank(monkeypatch):
-    backend = Mock(max_sm_clock_mhz=Mock(return_value=1000))
-    probed = []
+    backend, probed = Mock(max_sm_clock_mhz=Mock(return_value=1000)), []
 
     def time_steps(steps, *, warmup, iters, agree=None, probes=None):
         probed.append(None if probes is None else len(probes))
@@ -1317,30 +1341,18 @@ def test_phase_preserves_order_and_slowest_rank(monkeypatch):
         return [s() for s in steps], 4
 
     backend.prepare_time_decode_steps.return_value = time_steps
-
-    def gather(value):
-        if value is None:
-            return [None, None]
-        times, _ = value
-        return [value, ([t + 2 for t in times], 7)]
-
+    gather = lambda v: [None, None] if v is None else [v, ([t + 2 for t in v[0]], 7)]  # noqa: E731
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     settings = SimpleNamespace(reps=3, warmup=2, iters=10)
     timer = calibrate.LiveTimer(backend, 0, 4, settings, Mock(side_effect=gather))
     monkeypatch.setattr(timer, "_ids", lambda x, k: x)
     np.testing.assert_array_equal(timer.designs(8, 1, np.arange(4)), [[2, 3, 4, 5]] * 3)
     backend.prepare_time_decode_steps.assert_called_once_with(8, 1000)
-    # The first pass probes its first launch and one of its forced routes (2 votes, the first of
-    # them also the preparation's); the later passes repeat their host paths and only report.
-    assert probed == [2, None, None]
-    assert timer.host_us == 7 and timer.gather.call_count == 2 + 3
+    assert probed == [2, None, None] and timer.host_us == 7 and timer.gather.call_count == 2 + 3
 
 
 def _two_ranks(run) -> tuple[list, list]:
-    """``run(rank, gather)`` on two threads whose ``gather`` all-gathers at a barrier, which times out
-    (``BrokenBarrierError``) when one rank waits alone -> each rank's outcome and its votes."""
-    barrier = Barrier(2, timeout=5)
-    votes = [[], []]
+    barrier, votes = Barrier(2, timeout=5), [[], []]
 
     def one(rank):
         def gather(value):
@@ -1351,7 +1363,7 @@ def _two_ranks(run) -> tuple[list, list]:
 
         try:
             return run(rank, gather)
-        except Exception as error:  # noqa: BLE001 - the outcome under test
+        except Exception as error:  # noqa: BLE001
             return f"{type(error).__name__}: {error}"
 
     with ThreadPoolExecutor(2) as pool:
@@ -1361,32 +1373,26 @@ def _two_ranks(run) -> tuple[list, list]:
 @pytest.mark.parametrize(
     "phase, failure",
     [
-        ("designs", "prepare"),  # rank 1 cannot materialize its forced routes
-        ("designs", 1),  # the host part of the first launch (the one that may build the staging)
-        ("designs", 2),  # of the first launch on the built staging
+        ("designs", "prepare"),
+        ("designs", 1),
+        ("designs", 2),
         ("fixed", 1),
-        ("fixed", 2),  # forced routes on the built staging
-        ("fixed", 3),  # the route op writing the route staging
+        ("fixed", 2),
+        ("fixed", 3),
     ],
 )
 def test_a_failed_launch_host_part_raises_on_every_rank_before_any_enters_the_exchange(
     monkeypatch, phase, failure
 ):
-    """Regression: a host-side failure after the readiness vote (``step()``, ``quantize_input``)
-    sent that rank to the result gather while its peer waited in the collective kernel."""
-    exchange = Barrier(2, timeout=5)  # the decode kernel's cross-rank exchange
+    exchange = Barrier(2, timeout=5)
 
     class Backend:
         slot_id_dtype = torch.int32
+        max_sm_clock_mhz = staticmethod(lambda: 1000)
+        route_staging = staticmethod(lambda *args: None)
 
         def __init__(self, rank):
             self.rank, self.hosts, self.kernels = rank, 0, 0
-
-        def max_sm_clock_mhz(self):
-            return 1000
-
-        def route_staging(self, *args):
-            return None
 
         def prepare_time_decode_steps(self, tokens, mhz):
             def launch(step, agree=None):
@@ -1396,7 +1402,7 @@ def test_a_failed_launch_host_part_raises_on_every_rank_before_any_enters_the_ex
                     self.hosts += 1
                     if self.rank == 1 and self.hosts == failure:
                         raise MemoryError("quantize_input")
-                except Exception as caught:  # noqa: BLE001 - voted when agree is given
+                except Exception as caught:  # noqa: BLE001
                     error = caught
                 if agree is not None:
                     agree(error)
@@ -1426,71 +1432,92 @@ def test_a_failed_launch_host_part_raises_on_every_rank_before_any_enters_the_ex
         return getattr(timer, phase)(1, 1, np.array([[[1, 0, 0], [1, 0, 0]]] * 2))
 
     results, votes = _two_ranks(run)
-    assert not any(str(r).startswith("BrokenBarrierError") for r in results), results
-    assert not exchange.broken  # no rank waited alone in the exchange
-    assert [str(r).split(":")[0] for r in results] == ["AgreedFailure"] * 2
+    assert not exchange.broken and [str(r).split(":")[0] for r in results] == ["AgreedFailure"] * 2
     assert results[0] == results[1] and "(EP rank 1, bucket 1)" in results[0]
     assert len(votes[0]) == len(votes[1]) == (1 if failure == "prepare" else failure)
-    assert (
-        backends[0].kernels == backends[1].kernels == (0 if failure == "prepare" else failure - 1)
-    )
+    want_kernels = 0 if failure == "prepare" else failure - 1
+    assert backends[0].kernels == backends[1].kernels == want_kernels
 
 
-@pytest.mark.parametrize("failure", [10, 19])  # a timed launch of the first pass; of the second
-def test_a_timed_launch_that_cannot_be_prepared_after_the_probes_stops_every_rank_there(
-    monkeypatch, failure
+@pytest.mark.parametrize("phase", ["designs", "fixed"])
+def test_pass_zero_probes_vote_and_timed_passes_run_without_votes_or_route_allocs(
+    monkeypatch, phase
 ):
-    """Every launch of the MegaMoE timing loop, in every pass, votes its host part before its
-    kernel: a host part that fails on one rank after the probes passed fails every rank there,
-    none waiting in the kernel's exchange alone."""
-    from tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_cute_dsl import (
-        TrtllmCutedslMegaMoeNvfp4Impl as MegaMoE,
-    )
+    from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.transport import AdaptiveEplbModule
 
-    exchange, event = Barrier(2, timeout=5), SimpleNamespace(record=lambda: None)
-    event.elapsed_time = lambda other: 1.0
-    for name, stub in (("synchronize", lambda *a: None), ("_sleep", lambda c: None)):
-        monkeypatch.setattr(torch.cuda, name, stub)
-    monkeypatch.setattr(torch.cuda, "Event", lambda enable_timing=False: event)
+    exchange = Barrier(2, timeout=5)
+    event = SimpleNamespace(record=lambda: None, elapsed_time=lambda o: 1.0)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.ops.trtllm, "adaptive_eplb_route_into", reference.route_into, False)
+    no_new_empty = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("new_empty"))  # noqa: E731
+    monkeypatch.setattr(torch.Tensor, "new_empty", no_new_empty)
+    fail_sync = False
+
+    class Hook:
+        def __init__(self, fn):
+            self.fn = fn
+
+        def __enter__(self):
+            self.fn()
+
+        def __exit__(self, *exc):
+            pass
 
     class Backend:
         slot_id_dtype = torch.int32
+        max_sm_clock_mhz = staticmethod(lambda: 1000)
+        route_staging = staticmethod(lambda *a: None)
 
         def __init__(self, rank):
-            self.rank, self.hosts, self.kernels = rank, 0, 0
-
-        def max_sm_clock_mhz(self):
-            return 1000
+            self.rank, self.kernels = rank, 0
 
         def prepare_time_decode_steps(self, tokens, mhz):
-            def launch(step, agree=None):
-                self.hosts += 1
-                error = (
-                    MemoryError("quantize_input")
-                    if (self.rank, self.hosts) == (1, failure)
-                    else None
-                )
-                if agree is not None:
-                    agree(error)
-                if error is not None:
-                    raise error
-                exchange.wait()
-                self.kernels += 1
+            def sync():
+                if fail_sync and self.rank == 1:
+                    raise RuntimeError("probe sync failed")
 
-            return lambda steps, **kw: MegaMoE._time_decode_launches(
-                launch, steps, sm_clock_mhz=mhz, **kw
+            cuda_ = SimpleNamespace(
+                current_device=lambda: 0,
+                synchronize=sync,
+                _sleep=lambda c: None,
+                Event=lambda enable_timing: event,
+            )
+            torch_ = SimpleNamespace(
+                device=lambda kind, idx: "cpu",
+                Generator=lambda device: SimpleNamespace(manual_seed=lambda seed: None),
+                randn=lambda shape, **kw: SimpleNamespace(shape=shape),
+                full=lambda *a, **kw: "scales",
+                float32="fp32",
+                bfloat16="bf16",
+                inference_mode=lambda: (lambda fn: fn),
+                cuda=cuda_,
+            )
+
+            def make_stage(n, x, s):
+                def stage_step(step):
+                    step()
+                    return lambda: (exchange.wait(), setattr(self, "kernels", self.kernels + 1))
+
+                return stage_step, None
+
+            return AdaptiveEplbModule.make_decode_step_timer(
+                tokens, mhz, 16, 1, self.rank, make_stage, before_enqueue=Hook, torch_mod=torch_
             )
 
     backends = [Backend(0), Backend(1)]
+    xs = np.array([[[1, 0, 0], [1, 0, 0]]] * 2)
 
     def run(rank, gather):
         timer = calibrate.LiveTimer(
-            backends[rank], rank, 4, SimpleNamespace(reps=2, warmup=1, iters=2), gather
+            backends[rank], rank, 2, SimpleNamespace(reps=3, warmup=1, iters=2), gather
         )
         timer.device = torch.device("cpu")
-        return timer.designs(1, 1, np.array([[[1, 0, 0], [1, 0, 0]]] * 2))
+        return getattr(timer, phase)(1, 1, xs)
 
+    ok, votes = _two_ranks(run)
+    assert not exchange.broken and all(isinstance(r, np.ndarray) for r in ok), ok
+    assert len(votes[0]) == len(votes[1]) == (2 if phase == "designs" else 3) + 1 + 3
+    fail_sync = True
     results, votes = _two_ranks(run)
     assert not exchange.broken and results[0] == results[1], results
     assert results[0].startswith("AgreedFailure") and backends[0].kernels == backends[1].kernels
@@ -1538,8 +1565,6 @@ def _fit_settings():
 def test_a_rank_local_failure_after_the_timing_ends_the_calibration_on_every_rank(
     monkeypatch, failure
 ):
-    """Regression: a fit (``read_cost``, ``fit_bucket``) or the serialization raising on one rank
-    sent it on while its peers posted the next collective with another payload."""
     worker, fit_bucket = local(), calibrate.fit_bucket
 
     def fit(*args, **kwargs):
@@ -1574,16 +1599,16 @@ def test_a_rank_local_failure_after_the_timing_ends_the_calibration_on_every_ran
 
     results, votes = _two_ranks(run)
     assert all(isinstance(r, tuple) for r in results), results
-    # The designs, the clocks with any fit failure, the text with any serialization failure.
     assert len(votes[0]) == len(votes[1]) == (2 if failure == "fit" else 3)
     if failure is None:
         assert results[0][0] == results[1][0] and results[0][0] is not None
         assert results[0][2] and results[0][2] == results[1][2]
     else:
         error = "MemoryError: bootstrap draws" if failure == "fit" else "ValueError"
-        for text, why, times in results:
-            assert text is None and times == {}
-            assert why.startswith(error) and why.endswith("(EP rank 1)")
+        assert all(
+            t is None and ts == {} and why.startswith(error) and why.endswith("(EP rank 1)")
+            for t, why, ts in results
+        )
 
 
 # ------ Start-up copy vote (was test_adaptive_eplb_startup_copy.py) -------------------------------
@@ -1591,20 +1616,11 @@ def test_a_rank_local_failure_after_the_timing_ends_the_calibration_on_every_ran
 
 @pytest.mark.parametrize("failure", [None, "event", "batch", "record_end", "wait", "time", "fence"])
 def test_prepare_runtime_copy_vote(monkeypatch, failure):
-    worker = local()
-    barrier = Barrier(2, timeout=5)
-    votes = [[], []]
-    batches, fences = [0, 0], [0, 0]
+    worker, batches, fences = local(), [0, 0], [0, 0]
 
     def check(stage):
         if worker.rank == 1 and stage == failure:
             raise RuntimeError(stage)
-
-    def gather(value):
-        mine = votes[worker.rank]
-        mine.append(value)
-        barrier.wait()
-        return [rank[len(mine) - 1] for rank in votes]
 
     class Event:
         def __init__(self, **kwargs):
@@ -1614,12 +1630,8 @@ def test_prepare_runtime_copy_vote(monkeypatch, failure):
             if batches[worker.rank]:
                 check("record_end")
 
-        def synchronize(self):
-            check("wait")
-
-        def elapsed_time(self, end):
-            check("time")
-            return 2 + worker.rank
+        synchronize = lambda self: check("wait")  # noqa: E731
+        elapsed_time = lambda self, end: check("time") or 2 + worker.rank  # noqa: E731
 
     def batch(*args):
         batches[worker.rank] += 1
@@ -1638,19 +1650,17 @@ def test_prepare_runtime_copy_vote(monkeypatch, failure):
     monkeypatch.setattr(module, "nvlink_domain_error", lambda comm: (None, 1))
     monkeypatch.setattr(module, "_plan_layer", lambda *args: SimpleNamespace(expert_bytes=8))
     monkeypatch.setattr(
-        module, "migrate_model_weights", lambda *args: SimpleNamespace(synchronize=fence)
+        module, "migrate_model_weights", lambda *a: SimpleNamespace(synchronize=fence)
     )
     monkeypatch.setattr(module.torch.cuda, "Event", Event)
     monkeypatch.setattr(module.torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(module.torch.cuda, "synchronize", lambda: check("ready"))
 
-    def run(rank):
+    def run(rank, gather):
         worker.rank = rank
         peer = object.__new__(transport)
-        peer.ep_rank = rank
-        peer._comm = SimpleNamespace(allgather=gather)
-        peer._addresses = {0: [((100, 200), 8)]}
-        peer._copy_batch = batch
+        peer.ep_rank, peer._comm = rank, SimpleNamespace(allgather=gather)
+        peer._addresses, peer._copy_batch = {0: [((100, 200), 8)]}, batch
         state = SimpleNamespace(
             mapping=peer,
             ep_rank=rank,
@@ -1658,19 +1668,16 @@ def test_prepare_runtime_copy_vote(monkeypatch, failure):
             num_slots=8,
             config=SimpleNamespace(balance="auto", time_model="auto"),
             layers=[SimpleNamespace(layer_idx=0, expert_count=4)],
-            platform_gap=lambda backend: None,
+            platform_gap=lambda b: None,
         )
-        try:
-            module.AdaptiveMoeLoadBalancer.prepare_runtime(state, None)
-        except RuntimeError as error:
-            return str(error)
+        module.AdaptiveMoeLoadBalancer.prepare_runtime(state, None)
         return state._pending[-1]
 
-    with ThreadPoolExecutor(2) as pool:
-        results = list(pool.map(run, range(2)))
-    expected = f"adaptive EPLB startup copy failed on EP rank 1: RuntimeError: {failure}"
+    results, votes = _two_ranks(run)
+    expected = (
+        f"RuntimeError: adaptive EPLB startup copy failed on EP rank 1: RuntimeError: {failure}"
+    )
     assert results == ([expected, expected] if failure else [3, 3])
-    # The start-up vote and the timing's: the migration's last vote fenced every rank's copies.
     assert [len(v) for v in votes] == [2, 2]
     if failure == "event":
         assert batches[1] == 0
@@ -1821,10 +1828,6 @@ class _HomeBackend(torch.nn.Module):
 @pytest.mark.parametrize("veto", ["time_model", "topology"])
 @pytest.mark.parametrize("peer", ["same", "other"])
 def test_a_shared_veto_serves_the_home_slots_of_every_layer_that_can(monkeypatch, veto, peer):
-    """A ``time_model`` off or topology veto (decided by the start-up vote, so on every rank) runs
-    the layers whose backend can launch on its home slots as under ``balance`` off; a layer that
-    cannot keeps the kernel of every slot. The ranks vote on which layers serve their home slots,
-    as they must launch the same kernel of a layer."""
     balancer = _balancer(ep_rank=0, time_model="off" if veto == "time_model" else "auto")
     handles = [balancer.add_layer(NUM_EXPERTS, TOP_K, NUM_SLOTS // EP_SIZE) for _ in range(2)]
     for handle in handles:
@@ -1834,19 +1837,16 @@ def test_a_shared_veto_serves_the_home_slots_of_every_layer_that_can(monkeypatch
     model.wrapper = torch.nn.Module()
     model.wrapper.layer_load_balancer = handles[0]
     sent = []
-
-    def allgather(vote):
-        sent.append(vote)
-        if len(sent) == 2 and peer == "other":
-            return [vote, [0, 1]]
-        return [vote, vote]
-
+    allgather = lambda v: (  # noqa: E731
+        sent.append(v),
+        [v, [0, 1]] if len(sent) == 2 and peer == "other" else [v, v],
+    )[1]
     domain = ("a GPU of the EP group has no NVLink with all links up", 1)
     monkeypatch.setattr(module, "find_backends", lambda *a: {0: model.moe0, 1: model.moe1})
     monkeypatch.setattr(module, "prepare_layers", lambda *args: None)
     monkeypatch.setattr(module, "PeerSlotTransport", lambda m: SimpleNamespace(allgather=allgather))
     monkeypatch.setattr(
-        module, "nvlink_domain_error", lambda comm: domain if veto == "topology" else (None, 1)
+        module, "nvlink_domain_error", lambda c: domain if veto == "topology" else (None, 1)
     )
     monkeypatch.setattr(module, "peer_copy_gap", lambda mapping: None)
     monkeypatch.setattr(module, "migrate_model_weights", Mock(side_effect=AssertionError))
@@ -1867,23 +1867,17 @@ def test_a_shared_veto_serves_the_home_slots_of_every_layer_that_can(monkeypatch
 
 
 def test_a_shared_veto_without_home_slot_kernels_keeps_every_layer_and_votes_nothing(monkeypatch):
-    """A backend without ``serve_home_slots`` (Kimi K3.1's dep16 target) keeps its handle: the veto
-    path adds no collective there."""
     sent = []
     balancer, _, seen, _ = _prepare(
         monkeypatch, mode="off", allgather=lambda v: sent.append(v) or [v]
     )
-    assert "time_model is off" in balancer.off_reason and "moved" not in seen
-    assert len(sent) == 1  # the start-up vote alone
+    assert "time_model is off" in balancer.off_reason and "moved" not in seen and len(sent) == 1
 
 
 def test_the_layers_of_one_balancer_have_one_expert_count():
-    """A draft model's MoE layers with another expert count than its target's (DSpark's 128 beside
-    DeepSeek-V4.1's 384) are refused when registered, naming both counts; under ``balance`` off,
-    where no table or statistics row is built, they register."""
     balancer = _balancer()
     balancer.add_layer(NUM_EXPERTS, TOP_K, NUM_SLOTS // EP_SIZE)
-    balancer.add_layer(NUM_EXPERTS, TOP_K, NUM_SLOTS // EP_SIZE)  # uniform counts register
+    balancer.add_layer(NUM_EXPERTS, TOP_K, NUM_SLOTS // EP_SIZE)
     with pytest.raises(ValueError, match=r"one expert count: MoE layer 2 has 4 experts, .* 8"):
         balancer.add_layer(NUM_EXPERTS // 2, TOP_K, NUM_SLOTS // EP_SIZE)
     assert len(balancer.layers) == 2
@@ -1894,24 +1888,19 @@ def test_the_layers_of_one_balancer_have_one_expert_count():
 
 
 def test_adaptive_eplb_refuses_a_mapping_with_helix_context_parallelism():
-    """Under Helix CP (TP1, CP8, EP8) every rank of the mapping the balancer is built with has MoE
-    EP rank 0, and the EP group of its MNNVL memory splits by CP rank into single ranks; the MoE
-    layers fold CP into TP (``repurpose_helix_cp_to_tp``), whose view has the right ranks."""
     from tensorrt_llm._torch.distributed.mnnvl_memory import EpMnnvlMemory
     from tensorrt_llm.mapping import CpType, Mapping
 
-    def helix(rank):
-        return Mapping(
-            world_size=8,
-            rank=rank,
-            gpus_per_node=8,
-            tp_size=1,
-            cp_size=8,
-            cp_config={"cp_type": CpType.HELIX},
-            moe_ep_size=8,
-            enable_attention_dp=True,
-        )
-
+    helix = lambda r: Mapping(  # noqa: E731
+        world_size=8,
+        rank=r,
+        gpus_per_node=8,
+        tp_size=1,
+        cp_size=8,
+        cp_config={"cp_type": CpType.HELIX},
+        moe_ep_size=8,
+        enable_attention_dp=True,
+    )
     mappings = [helix(rank) for rank in range(8)]
     assert {m.moe_ep_rank for m in mappings} == {0}
     assert len({EpMnnvlMemory.comm_split_color_key(m)[0] for m in mappings}) == 8
