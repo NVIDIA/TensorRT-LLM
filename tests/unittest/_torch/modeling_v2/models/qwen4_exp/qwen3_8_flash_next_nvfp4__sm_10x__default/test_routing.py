@@ -16,6 +16,7 @@ import pytest
 import torch
 from transformers import PretrainedConfig
 
+from tensorrt_llm._torch import cute_dsl_utils
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import modeling_v2_resolve
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs, ple_host_table, routing
@@ -498,12 +499,15 @@ def test_other_moe_backends_decline(backend):
     _declined(config, match="moe_config.backend")
 
 
-def test_the_cutedsl_backend_declines_where_its_fast_path_does_not_run(monkeypatch):
+def test_the_tp1_cutedsl_backend_matches_on_both_served_archs(monkeypatch):
     config = replace(_model_config(), moe_backend_requested="CUTEDSL")
     _claimed(config)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: archs.SM_107)
-    _declined(config, match="moe_config.backend='CUTEDSL'; at tp1 the target runs")
+    monkeypatch.setattr(cute_dsl_utils, "IS_CUTLASS_DSL_RUBIN_AVAILABLE", False)
+    _declined(config, match="CuTe DSL Rubin helpers")
     _claimed(replace(config, moe_backend_requested="TRTLLM"))
+    monkeypatch.setattr(cute_dsl_utils, "IS_CUTLASS_DSL_RUBIN_AVAILABLE", True)
+    _claimed(config)
 
 
 def test_a_float32_state_cache_declines():
@@ -595,4 +599,4 @@ def test_the_gpus_the_family_serves_and_each_fast_path_runs_on():
     assert archs.served_names() == "sm_103, sm_107" and not archs.served((10, 0))
     for name, capabilities in archs.FAST_PATHS.items():
         assert capabilities <= archs.SERVED, name
-        assert archs.fast_path(name, archs.SM_107) is (name != "cute_dsl_moe"), name
+        assert archs.fast_path(name, archs.SM_107), name

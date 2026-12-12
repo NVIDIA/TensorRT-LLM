@@ -57,12 +57,14 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmResult,
     PyResult,
     SamplingConfig,
+    SequenceGroupState,
 )
 from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm._torch.pyexecutor.py_executor import (
     _GPU_MEM_USAGE_REFRESH_INTERVAL_S,
     ATTENTION_DP_DUMMY_REQUEST_ID,
     BatchState,
+    BatchStatePP,
     EncoderStepResult,
     PyExecutor,
     _ADPForwardIntent,
@@ -88,6 +90,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
 )
 from tensorrt_llm.bindings.executor import KvCacheRetentionConfig, RequestType
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
+from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
 from tensorrt_llm.llmapi import DisaggScheduleStyle
 from tensorrt_llm.llmapi.llm_args import (
     EncodeCudaGraphConfig,
@@ -926,6 +929,7 @@ def _make_admission_executor(model, requests):
 def _make_admission_request(request_id: int) -> types.SimpleNamespace:
     return make_llm_request_stub(
         request_id=request_id,
+        child_requests=[],
         py_embedding_bias=None,
         py_disaggregated_params=None,
         sampling_config=None,
@@ -1014,7 +1018,7 @@ def test_embedding_bias_rejection_is_per_request(bad_id: int) -> None:
 def test_model_validation_fails_only_the_request_it_rejects() -> None:
     requests = [_make_admission_request(i) for i in range(3)]
 
-    def validate_request(request) -> None:
+    def validate_request(request: types.SimpleNamespace) -> None:
         if request.request_id == 1:
             raise ValueError("frame too large")
 
@@ -1031,6 +1035,378 @@ def test_model_validation_fails_only_the_request_it_rejects() -> None:
     assert [call.args[0] for call in model.validate_request.call_args_list] == requests
     # The checks after the model's still run for the requests it admitted.
     assert executor._validate_request_budget.call_count == 2
+
+
+def test_failed_parent_fails_its_child_sequences() -> None:
+    parent, child, other = (_make_admission_request(i) for i in (1, 10, 2))
+    parent.child_requests = [child]
+
+    def validate_request(request: types.SimpleNamespace) -> None:
+        if request.request_id == 1:
+            raise ValueError("over budget")
+
+    model = types.SimpleNamespace(validate_request=Mock(side_effect=validate_request))
+    executor = _make_admission_executor(model, [parent, child, other])
+
+    admitted = PyExecutor._fetch_and_activate_new_requests(executor)
+
+    assert admitted == [other]
+    executor._handle_errors.assert_called_once_with(
+        "over budget", requests=[parent, child], charge_budget=False
+    )
+    assert [call.args[0] for call in model.validate_request.call_args_list] == [parent, other]
+
+
+@pytest.mark.parametrize("child_first", [False, True])
+@pytest.mark.parametrize("separate_calls", [False, True])
+def test_failed_sequence_group_gets_one_error_response(
+    child_first: bool, separate_calls: bool
+) -> None:
+    group = SequenceGroupState(size=2)
+
+    def sequence(request_id: int, parent_id: int | None) -> types.SimpleNamespace:
+        return types.SimpleNamespace(
+            py_request_id=request_id,
+            is_child=parent_id is not None,
+            parent_request_id=parent_id,
+            py_client_id=7,
+            context_remaining_length=0,
+            py_sequence_group=group,
+        )
+
+    parent, child = sequence(1, None), sequence(10, 1)
+    executor = MagicMock(
+        enable_attention_dp=False,
+        kv_connector_manager=None,
+        _fatal_error=None,
+        active_requests=[parent, child],
+        _pending_transfer_responses=[],
+        _pending_response_terminations=[],
+    )
+    executor._transfer_owns_request_blocks.return_value = False
+    executor._held_transfer_failures.return_value = {}
+    executor._publish_responses_and_terminate = types.MethodType(
+        PyExecutor._publish_responses_and_terminate, executor
+    )
+    ended_groups: dict = {}
+    executor._ended_sequence_groups.return_value = ended_groups
+
+    failed = [child, parent] if child_first else [parent, child]
+    for requests in [failed[:1], failed[1:]] if separate_calls else [failed]:
+        PyExecutor._handle_errors(executor, "over budget", requests=requests, charge_budget=False)
+
+    responses = [
+        (req_id, response.request_id, response.has_error(), response.error_msg)
+        for call in executor._enqueue_responses.call_args_list
+        for req_id, response in call.args[0]
+    ]
+    assert responses == [(1, 1, True, "over budget")]
+    assert ended_groups == {id(group): group}
+    assert executor.active_requests == []
+    assert [call.args[0] for call in executor._terminate_request.call_args_list] == failed
+
+
+def test_child_waits_for_its_groups_buffered_error() -> None:
+    executor = types.SimpleNamespace(_pending_transfer_responses=[(1, object())])
+    child = types.SimpleNamespace(py_request_id=10, is_child=True, parent_request_id=1)
+    other = types.SimpleNamespace(py_request_id=20, is_child=True, parent_request_id=2)
+
+    assert PyExecutor._has_pending_response(executor, child)
+    assert not PyExecutor._has_pending_response(executor, other)
+
+
+@pytest.mark.parametrize("single", [False, True], ids=["await_any", "await_single"])
+def test_sequence_group_drains_in_publication_order(single: bool) -> None:
+    """A child's error drains after the group's tokens, and nothing drains after it."""
+    group = SequenceGroupState(size=2)
+
+    def sequence(request_id: int, parent_id: int | None) -> types.SimpleNamespace:
+        return types.SimpleNamespace(
+            py_request_id=request_id,
+            is_child=parent_id is not None,
+            parent_request_id=parent_id,
+            py_client_id=7,
+            context_remaining_length=0,
+            py_sequence_group=group,
+            py_decoding_iter=1,
+            py_batch_idx=None,
+        )
+
+    def token(request: types.SimpleNamespace, **_: object) -> LlmResponse:
+        # As LlmRequest.create_response: a child answers under its parent's id.
+        return LlmResponse(
+            request_id=request.parent_request_id if request.is_child else request.py_request_id,
+            result=types.SimpleNamespace(is_final=False, sequence=request.py_request_id),
+            client_id=request.py_client_id,
+        )
+
+    parent, child = sequence(1, None), sequence(10, 1)
+    channel = ResponseChannel()
+    executor = MagicMock(
+        enable_attention_dp=False,
+        kv_connector_manager=None,
+        _fatal_error=None,
+        active_requests=[parent, child],
+        _pending_transfer_responses=[],
+        _pending_response_terminations=[],
+    )
+    executor._transfer_owns_request_blocks.return_value = False
+    executor._held_transfer_failures.return_value = {}
+    executor._publish_responses_and_terminate = types.MethodType(
+        PyExecutor._publish_responses_and_terminate, executor
+    )
+    executor._enqueue_responses.side_effect = channel.publish
+
+    with patch("tensorrt_llm._torch.pyexecutor.py_executor.prepare_response", side_effect=token):
+        PyExecutor._handle_first_token_response(
+            executor, types.SimpleNamespace(generation_requests=[parent, child])
+        )
+    PyExecutor._handle_errors(executor, "bad grammar", requests=[child], charge_budget=False)
+    # The surviving parent's last token, published in the same pass.
+    channel.publish([(1, token(parent))])
+    drained = (
+        channel.await_single(1, 0, **_NO_EXECUTOR_ERROR)
+        if single
+        else channel.await_any(0, **_NO_SHUTDOWN)
+    )
+
+    assert [(r.request_id, r.error_msg, getattr(r.result, "sequence", None)) for r in drained] == [
+        (1, None, 1),
+        (1, None, 10),
+        (1, "bad grammar", None),
+    ]
+
+    # The single-process worker ends the shared result on the error; every
+    # token before it still finds the result.
+    delivered = []
+    worker = types.SimpleNamespace(
+        result_queue=None,
+        _results={7: types.SimpleNamespace(queue=types.SimpleNamespace(put=delivered.append))},
+        _refused_client_ids=set(),
+    )
+    worker.return_queue = types.MethodType(BaseWorker.return_queue, worker)
+    worker._pop_result = worker._results.pop
+    with patch("tensorrt_llm.executor.base_worker._maybe_wrap_response", lambda _, r: r):
+        AwaitResponseHelper.handle_for_worker(types.SimpleNamespace(worker=worker), drained)
+    assert delivered == drained
+    assert worker._results == {}
+
+    # After a reader took the error, a later token of the group stays dropped;
+    # another group still delivers.
+    other = sequence(2, None)
+    other.py_sequence_group = SequenceGroupState()
+    channel.publish([(1, token(parent)), (2, token(other))])
+    assert channel.await_single(1, 0, **_NO_EXECUTOR_ERROR) == []
+    assert [(r.request_id, r.result.sequence) for r in channel.await_any(0, **_NO_SHUTDOWN)] == [
+        (2, 2)
+    ]
+
+    # A later request reusing the key, whose group retired on another rank, delivers.
+    reused = sequence(1, None)
+    reused.py_client_id = 8
+    channel.publish([(1, token(reused))])
+    assert [r.client_id for r in channel.await_single(1, 0, **_NO_EXECUTOR_ERROR)] == [8]
+    assert 1 not in channel._ended
+
+
+_NO_SHUTDOWN = {"is_shutdown": lambda: False}
+_NO_EXECUTOR_ERROR = {
+    **_NO_SHUTDOWN,
+    "read_error": lambda: None,
+    "mark_error_delivered": lambda: None,
+}
+
+
+def test_ended_sequence_group_retires_without_another_response() -> None:
+    """A group's surviving sequence retires silently, and its key reopens once every sequence retired."""
+    group = SequenceGroupState(error_sent=True, size=2)
+    # A streaming step that would emit, were the group not ended.
+    parent = _make_gen_only_stream_request(1, decoding_iter=20)
+    parent.is_generation_only_request = False
+    parent.is_disagg_context_transmission_state = False
+    parent.is_disagg_context_complete_state = False
+    parent.py_sequence_group = group
+    executor = _make_stream_executor([parent])
+    executor.should_exclude_last_generation_logits = False
+    executor.force_terminate_ctx_for_partial_reuse = False
+    executor._terminate_request = MagicMock()
+    executor._ended_groups = {id(group): group}
+
+    PyExecutor._handle_responses(executor)
+
+    parent.create_response.assert_not_called()
+    assert parent.state == LlmRequestState.GENERATION_COMPLETE
+    executor._enqueue_responses.assert_called_once_with([])
+    executor._terminate_request.assert_called_once_with(parent)
+    assert executor.active_requests == []
+
+    channel = ResponseChannel()
+    channel.publish(
+        [(1, LlmResponse(request_id=1, error_msg="bad grammar", ends_sequence_group=True))]
+    )
+    channel.await_any(0, **_NO_SHUTDOWN)
+    executor._response_channel = channel
+    executor.gather_all_responses = False
+    executor._free_request_resources = MagicMock()
+    executor._release_multimodal_resources = MagicMock()
+    executor._can_release_request = MagicMock(return_value=True)
+
+    def late_token() -> list[LlmResponse]:
+        channel.publish([(1, LlmResponse(request_id=1, result=types.SimpleNamespace()))])
+        return channel.await_any(0, **_NO_SHUTDOWN)
+
+    # The parent's first termination only pauses it, which is no retirement;
+    # a failed KV transfer ends it as a finish does.
+    running, transfer_error = (
+        LlmRequestState.GENERATION_IN_PROGRESS,
+        LlmRequestState.DISAGG_TRANS_ERROR,
+    )
+    for request_id, is_child, finished, state, reopened in [
+        (1, False, False, running, False),
+        (10, True, True, running, False),
+        (1, False, False, transfer_error, True),
+    ]:
+        PyExecutor._do_terminate_request(
+            executor,
+            types.SimpleNamespace(
+                py_request_id=request_id,
+                is_child=is_child,
+                parent_request_id=1 if is_child else None,
+                is_finished=finished,
+                state=state,
+                py_sequence_group=group,
+                py_request_terminated=False,
+            ),
+        )
+        assert bool(late_token()) is reopened
+    assert executor._ended_groups == {}
+
+
+@pytest.mark.parametrize("pp", [True, False])
+def test_ended_group_survivor_queued_in_another_microbatch_stays(pp: bool) -> None:
+    """A survivor queued in a microbatch other than the handled one is not retired yet.
+
+    Under PP that includes one still in prefill, whose queued chunk carries no inflight id.
+    """
+    group = SequenceGroupState(error_sent=True, size=5)
+
+    def survivor(request_id: int, prefilling: bool = False) -> types.SimpleNamespace:
+        return types.SimpleNamespace(
+            py_request_id=request_id,
+            py_sequence_group=group,
+            is_disagg_context_transmission_state=False,
+            is_disagg_context_complete_state=False,
+            is_context_init_state=prefilling,
+            state=LlmRequestState.GENERATION_IN_PROGRESS,
+        )
+
+    queued, handled, idle, prefilling = survivor(1), survivor(10), survivor(11), survivor(12, True)
+    # Its context KV is still being sent: it stays until the transfer completes.
+    transmitting = survivor(13)
+    transmitting.is_disagg_context_transmission_state = True
+    transmitting.state = LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS
+    executor = _make_stream_executor([queued, handled, idle, prefilling, transmitting])
+    executor._ended_groups = {id(group): group}
+    # Outside PP no microbatch is being handled: only request 1 has a step in flight.
+    executor.inflight_req_ids = {1, 10} if pp else {1}
+
+    survivors = PyExecutor._take_ended_group_survivors(executor, [10] if pp else None)
+
+    staying = [queued, prefilling, transmitting] if pp else [queued, transmitting]
+    assert survivors == [r for r in [handled, idle, prefilling] if r not in staying]
+    assert executor.active_requests == staying
+    assert queued.state == LlmRequestState.GENERATION_IN_PROGRESS
+    assert transmitting.state == LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS
+
+
+def test_ended_group_key_stays_closed_for_its_staged_responses() -> None:
+    """A sibling response staged before its group retired is dropped when the stage flushes afterwards."""
+    group = SequenceGroupState(error_sent=True, size=2)
+    channel = ResponseChannel()
+    channel.publish(
+        [(1, LlmResponse(request_id=1, error_msg="bad grammar", ends_sequence_group=True))]
+    )
+    channel.await_any(0, **_NO_SHUTDOWN)
+    executor = _make_stream_executor([])
+    executor._response_channel = channel
+    executor.gather_all_responses = False
+    executor._free_request_resources = MagicMock()
+    executor._release_multimodal_resources = MagicMock()
+    executor._can_release_request = MagicMock(return_value=True)
+    executor._staged_responses = channel.route(
+        [(1, LlmResponse(request_id=1, result=types.SimpleNamespace()))]
+    )
+    executor._staged_retirements = []
+
+    for request_id, is_child in [(10, True), (1, False)]:
+        PyExecutor._do_terminate_request(
+            executor,
+            types.SimpleNamespace(
+                py_request_id=request_id,
+                is_child=is_child,
+                parent_request_id=1 if is_child else None,
+                is_finished=True,
+                py_sequence_group=group,
+                py_request_terminated=False,
+            ),
+        )
+    PyExecutor._flush_staged_responses(executor)
+
+    assert not channel.await_any(0, **_NO_SHUTDOWN)
+    channel.publish([(1, LlmResponse(request_id=1, result=types.SimpleNamespace()))])
+    assert channel.await_any(0, **_NO_SHUTDOWN)
+
+
+@pytest.mark.parametrize("cancel_releases", [False, True])
+def test_ended_sequence_group_waits_for_an_unpinned_send(cancel_releases: bool) -> None:
+    """A surviving sequence whose pipelined send reads its blocks unpinned is cancelled, and parked until it lets go."""
+    request = _make_gen_only_stream_request(1, decoding_iter=20)
+    request.is_generation_only_request = False
+    request.is_context_only_request = True
+    request.is_disagg_context_transmission_state = False
+    request.is_disagg_context_complete_state = False
+    request.state = LlmRequestState.CONTEXT_INIT
+    group = SequenceGroupState(error_sent=True, size=2)
+    request.py_sequence_group = group
+    executor = _make_stream_executor([request])
+    executor._ended_groups = {id(group): group}
+    executor.should_exclude_last_generation_logits = False
+    executor.force_terminate_ctx_for_partial_reuse = False
+    executor._terminate_request = MagicMock()
+    in_flight = [True]
+    executor.kv_cache_transceiver = MagicMock()
+    executor.kv_cache_transceiver.has_inflight_transfer.side_effect = lambda _: in_flight[0]
+    executor.async_transfer_manager = MagicMock()
+    executor.async_transfer_manager.requests_in_transfer.return_value = set()
+
+    def cancel(_: object) -> bool:
+        in_flight[0] = not cancel_releases
+        return cancel_releases
+
+    executor._disagg_coordinator = MagicMock()
+    executor.disagg.request_cancellation.side_effect = cancel
+
+    PyExecutor._handle_responses(executor)
+
+    executor.disagg.request_cancellation.assert_called_once_with(request)
+    if cancel_releases:
+        request.create_response.assert_not_called()
+        executor._terminate_request.assert_called_once_with(request)
+        assert executor.active_requests == []
+        assert executor._held_transfer_failures() == {}
+        return
+    executor._terminate_request.assert_not_called()
+    assert executor.active_requests == [request]
+    assert request.state == LlmRequestState.CONTEXT_INIT
+
+    executor._handle_errors = MagicMock()
+    PyExecutor._sweep_transfer_held_failures(executor)
+    executor._handle_errors.assert_not_called()
+    in_flight[0] = False
+    PyExecutor._sweep_transfer_held_failures(executor)
+    executor._handle_errors.assert_called_once_with(
+        "sequence group failed", requests=[request], charge_budget=False
+    )
 
 
 @pytest.mark.parametrize("replicas", [None, 1, 2])
@@ -6511,6 +6887,7 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
     executor.kv_connector_manager = None
     executor.dense_dwdp_manager = None
     batch = ScheduledRequests()
+    batch.added_inflight_req_ids = [7]
     metadata = object()
     executor._is_kv_manager_v2 = True
     executor.model_engine = types.SimpleNamespace(
@@ -6565,17 +6942,58 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
                     guided_batch_id=None,
                     guided_failures=None,
                     microbatch_id=-1,
+                    guided_decoder_failures=[],
                 ),
                 "tensorrt_llm._torch.pyexecutor.py_executor:BatchStatePP",
                 members_only=True,
             )
         )
+        # Only the handled microbatch's survivors may retire.
+        executor._handle_responses.assert_called_once_with(handled_inflight_ids=[7])
 
     assert events == ["target_update", "cancel", "responses", "other_updates"]
     executor.kv_cache_manager.update_resources.assert_called_once_with(batch, metadata, 2.0)
     executor.resource_manager.update_resources.assert_called_once_with(
         batch, metadata, 2.0, skip_kv_cache_manager=True
     )
+
+
+def test_pp_guided_failure_is_relayed_and_failed_when_its_microbatch_is_handled():
+    """Only the last PP rank finds guided decoding failures; the others fail them from the relay.
+
+    A failed request sends no KV, and its error precedes the batch's KV send and response flush.
+    """
+    request, sibling = (
+        types.SimpleNamespace(py_request_id=i, py_result=MagicMock()) for i in (7, 8)
+    )
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = [request, sibling]
+    executed = BatchStatePP(
+        scheduled_requests=batch,
+        sample_state=types.SimpleNamespace(requests=[request, sibling], host=None),
+        microbatch_id=0,
+    )
+    executor = MagicMock(enable_iter_perf_stats=False, _disagg_pp_termination_handler=None)
+    executor.dist = MagicMock(is_last_pp_rank=False, is_second_last_pp_rank=False)
+    executor.dist.recv_object.return_value = ("host", [None, None], [(7, "bad grammar")])
+    executor.send_handles = [None]
+    executor._handle_guided_decoder_errors = types.MethodType(
+        PyExecutor._handle_guided_decoder_errors, executor
+    )
+
+    PyExecutor._ring_broadcast_sample_state(executor, executed)
+    PyExecutor._handle_executed_batch(executor, executed)
+
+    # A middle rank relays them on to the next one.
+    assert executor.dist.isend_object.call_args.args[0][2] == [(7, "bad grammar")]
+    executor._handle_errors.assert_called_once_with(
+        "bad grammar", requests=[request], charge_budget=False
+    )
+    executor._send_kv_async.assert_called_once_with([sibling])
+    calls = [name for name, *_ in executor.method_calls]
+    assert calls.index("_handle_errors") < calls.index("_send_kv_async")
+    assert calls.index("_send_kv_async") < calls.index("_flush_pending_transfer_responses")
+    assert calls.index("_flush_pending_transfer_responses") < calls.index("_handle_responses")
 
 
 # -- first-token logprobs and logits transferred from prefill -----------------

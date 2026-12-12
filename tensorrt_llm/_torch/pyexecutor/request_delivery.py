@@ -14,6 +14,9 @@ if TYPE_CHECKING:
 
 __all__ = ["ResponseChannel", "mark_shutdown"]
 
+# Bound on the ended keys kept for groups whose sequences retire on another rank.
+_MAX_ENDED_KEYS = 1 << 16
+
 
 class ResponseChannel:
     """Local responses waiting for pickup and the condition their waiters sleep on."""
@@ -23,6 +26,9 @@ class ResponseChannel:
         self.response_cv = threading.Condition(self.response_lock)
         self.responses: dict[int, list[LlmResponse]] = {}
         self.result_wait_queues: dict[int, ActorHandle | None] = {}
+        # Keys whose error ended their client result, with that result's client
+        # id, oldest first.
+        self._ended: dict[int, int | None] = {}
         self._closed = False
 
     def close(self) -> None:
@@ -49,11 +55,21 @@ class ResponseChannel:
         """
         self.result_wait_queues.pop(request_id, None)
 
+    def retire(self, key: int) -> None:
+        """Accept responses under ``key`` again once every sequence of its group retired.
+
+        Args:
+            key: The group's parent request id; a key without an error is ignored.
+        """
+        with self.response_cv:
+            self._ended.pop(key, None)
+
     def clear(self) -> None:
-        """Drop every stored response and every registered queue."""
+        """Drop every stored response, every registered queue and every ended key."""
         with self.response_cv:
             self.responses.clear()
             self.result_wait_queues.clear()
+            self._ended.clear()
 
     def publish(self, responses: Iterable[tuple[int, LlmResponse]]) -> None:
         """Store responses for pickup, forward them to registered queues and wake the waiters.
@@ -88,10 +104,23 @@ class ResponseChannel:
             if self._closed:
                 return
             for req_id, resp, result_wait_queue in routed:
-                if req_id in self.responses.keys():
-                    self.responses[req_id].append(resp)
-                else:
-                    self.responses.update({req_id: [resp]})
+                # A sequence group's responses all carry its parent's id; one
+                # bucket keeps them in delivery order, ahead of its error. That
+                # error ends the client's result, so no token of that client
+                # follows it, even after a reader took the error, until
+                # ``retire``. A later request reusing the key reopens it.
+                key = resp.request_id if type(resp) is LlmResponse else req_id
+                if type(resp) is LlmResponse:
+                    if resp.ends_sequence_group:
+                        self._ended.pop(key, None)
+                        self._ended[key] = resp.client_id
+                        if len(self._ended) > _MAX_ENDED_KEYS:
+                            del self._ended[next(iter(self._ended))]
+                    elif key in self._ended and not resp.has_error():
+                        if self._ended[key] == resp.client_id:
+                            continue
+                        del self._ended[key]
+                self.responses.setdefault(key, []).append(resp)
                 if type(resp) is LlmResponse and result_wait_queue is not None:
                     result_wait_queue.put_response.remote(resp.client_id, resp)
             self.response_cv.notify_all()

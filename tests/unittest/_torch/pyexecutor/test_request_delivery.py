@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tensorrt_llm._torch.pyexecutor import request_delivery
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 
@@ -129,3 +130,37 @@ def test_a_routed_response_reaches_its_queue_after_the_request_is_released():
 
     assert wait_queue.received == [(70, staged)]
     assert _await_single(channel, 7, timeout=0) == [staged]
+
+
+def test_a_registered_queue_gets_no_token_after_its_groups_error():
+    channel = ResponseChannel()
+    wait_queue = _WaitQueue()
+    channel.register([1], wait_queue)
+    error = LlmResponse(request_id=1, error_msg="x", client_id=10, ends_sequence_group=True)
+    channel.publish([(1, error)])
+    channel.await_any(0, is_shutdown=lambda: False)
+
+    channel.publish([(1, LlmResponse(request_id=1, client_id=10))])
+
+    assert wait_queue.received == [(10, error)]
+
+
+def test_a_repeated_error_keeps_its_ended_key_past_eviction(monkeypatch):
+    monkeypatch.setattr(request_delivery, "_MAX_ENDED_KEYS", 2)
+    channel = ResponseChannel()
+    ends = [
+        LlmResponse(request_id=k, error_msg="x", ends_sequence_group=True) for k in (1, 2, 1, 3)
+    ]
+    channel.publish([(r.request_id, r) for r in ends])
+    channel.await_any(0, is_shutdown=lambda: False)
+
+    channel.publish([(key, LlmResponse(request_id=key)) for key in (1, 2)])
+
+    assert [r.request_id for r in channel.await_any(0, is_shutdown=lambda: False)] == [2]
+
+
+def test_a_single_sequence_error_does_not_end_its_key():
+    """A retry reusing the request id, with the default client id, still delivers."""
+    channel = ResponseChannel()
+    channel.publish([(1, _response(1, client_id=1)), (1, LlmResponse(request_id=1, client_id=1))])
+    assert len(channel.await_any(0, is_shutdown=lambda: False)) == 2

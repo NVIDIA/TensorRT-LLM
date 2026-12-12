@@ -50,6 +50,7 @@ dependencies = [
     "fastapi (>=0.136.3,<0.140.0)",
     "starlette (>=1.10.0)",
     "uvicorn (>=0.56.0,<0.57.0)",
+    "backports-zstd (>=1.0.0)",
     "setuptools (<80)",
     "packaging (>=24.2)",
     "ordered-set (>=4.1.0,<5.0.0)",

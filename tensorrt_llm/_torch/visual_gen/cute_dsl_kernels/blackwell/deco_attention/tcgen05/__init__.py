@@ -14,20 +14,21 @@
 # limitations under the License.
 """DeCo-Attention on the tcgen05 targets (B200 sm_100a, GB300 sm_103a, Rubin sm_107a).
 
-    workspace_size(b, s, h, device, pv, rank, bases)      # bytes of the caller's workspace for one call
-    prepare(q, k, v, workspace, pv, valid_seq_lens, comp) # BF16 q, k, v [B, S, H, 128] -> the buffers of the call
+    workspace_size(b, s, h, device, pv, rank, bases, qk, qk_smoothing)  # bytes of the caller's workspace for one call
+    prepare(q, k, v, workspace, pv, valid_seq_lens, comp, qk)  # BF16 q, k, v [B, S, H, 128] -> the buffers of the call
     attention(buffers, o, pv, rank, ...)                  # the buffers -> BF16 o [B, S, H, 128]
     basis(buffers, pv, bases)                             # the compensation basis of the call
 
 Kernels:
-    * One kernel, of PV format "fp8" (fp8pv/): NVFP4 QK and FP8 PV with V smoothing.
+    * One kernel, of PV format "fp8" (fp8pv/): NVFP4 or MXFP8 QK with residual compensation and FP8 PV with V smoothing.
     * rank is the pair (r_q, r_k) of the compensation channels of the two terms, r_q + r_k at most
-      max_comp_channels(): 64, and 128 on the targets with the K = 128 block-scaled MMA.
+      max_comp_channels(qk): 128 for "nvfp4" (256-channel QK) and 64 for "mxfp8" (192-channel QK).
 Files (what does not depend on the PV format is at this level):
     ptx.py   the inline PTX that the family alone issues
     tmem.py  tensor-memory loads and stores of register values
-    qk.py    the NVFP4 QK and its block-scaled layouts
-    prep/    the preparation passes of Q and K: rotation, NVFP4 codes and scales, compensation channels and basis
+    qk.py    the NVFP4 and MXFP8 QK and their block-scaled layouts
+    prep/    the preparation passes of Q and K: rotation, NVFP4 or MXFP8 codes and scales, compensation channels and
+             basis
     fp8pv/   the kernel package: its attention, its V pass and the chain of its preparation
 Calls:
     * The buffers of a call (operands and scratch of its launches) are views into the caller's workspace, laid out
@@ -37,24 +38,23 @@ Calls:
     * The callers' arguments are checked by deco_attention.api, not here.
 """
 
-import functools
-
 import torch
 
-from .. import target
-from ..constants import COMP_CHANNELS
+from ..constants import COMP_CHANNELS, DEFAULT_QK, MXFP8_COMP_CHANNELS, QK_FORMATS
 from ..inputs import Compensation
 from ..runtime import Basis, carve, check_caller_basis, num_sms, workspace_bytes
 from . import fp8pv
 
 __all__ = [
     "DEFAULT_PV",
+    "DEFAULT_QK",
     "attention",
     "basis",
     "max_comp_channels",
     "min_seq_len",
     "prepare",
     "pv_formats",
+    "qk_formats",
     "workspace_size",
 ]
 
@@ -68,23 +68,42 @@ def pv_formats() -> tuple[str, ...]:
     return tuple(_KERNELS)
 
 
+def qk_formats() -> tuple[str, ...]:
+    """Return the QK formats of the kernels of this family."""
+    return QK_FORMATS
+
+
 def min_seq_len(pv: str) -> int:
     """Return the shortest sequence of the kernel of PV format pv: one token."""
     return 1
 
 
-@functools.cache
-def max_comp_channels() -> int:
-    """Return the most compensation channels r_q + r_k of the compile target: those of the 256-channel QK build with
-    the K = 128 instruction, else those of the 192-channel build."""
-    return 2 * COMP_CHANNELS if target.has_k128_fp4_mma() else COMP_CHANNELS
+_MAX_COMP_CHANNELS = {"nvfp4": 2 * COMP_CHANNELS, "mxfp8": MXFP8_COMP_CHANNELS}
+
+
+def max_comp_channels(qk: str = DEFAULT_QK) -> int:
+    """Return the most compensation channels r_q + r_k of the compile target for QK format `qk`."""
+    if qk not in _MAX_COMP_CHANNELS:
+        raise ValueError(f"unsupported QK format {qk!r}; offered formats: {QK_FORMATS}")
+    return _MAX_COMP_CHANNELS[qk]
 
 
 def workspace_size(
-    b: int, s: int, h: int, device: torch.device | str, pv: str, rank: tuple[int, int], bases: str
+    b: int,
+    s: int,
+    h: int,
+    device: torch.device | str,
+    pv: str,
+    rank: tuple[int, int],
+    bases: str,
+    qk: str = DEFAULT_QK,
+    qk_smoothing: bool = False,
 ) -> int:
-    """Return the bytes of the workspace of one call of this shape, PV format, rank and bases on `device`."""
-    return workspace_bytes(_KERNELS[pv].layout(b, s, h, rank, bases, num_sms(device)))
+    """Return the bytes of the workspace of one call of this shape, PV/QK format, rank, bases and qk_smoothing on
+    `device`."""
+    return workspace_bytes(
+        _KERNELS[pv].layout(b, s, h, rank, bases, num_sms(device), qk, qk_smoothing)
+    )
 
 
 def prepare(
@@ -95,20 +114,16 @@ def prepare(
     pv: str,
     valid_seq_lens: torch.Tensor | None,
     comp: Compensation,
+    qk: str = DEFAULT_QK,
 ) -> dict[str, torch.Tensor]:
-    """Carve the buffers of a call from the workspace and fill the operands from raw q, k, v, on the current stream.
-
-    * valid_seq_lens, comp: the valid prefix lengths and the compensation of the call (fp8pv.prep.run).
-    * A caller's basis has the directions of the basis of these buffers, and one that overlaps the bytes of the
-      call in the workspace is that basis (runtime.check_caller_basis). Returns the buffers, name -> tensor.
-    """
+    """Carve the buffers of a call from the workspace and fill the operands from raw q, k, v, on the current stream."""
     b, s, h, _ = q.shape
     kernel = _KERNELS[pv]
-    layout = kernel.layout(b, s, h, comp.rank, comp.bases, num_sms(q.device))
+    layout = kernel.layout(b, s, h, comp.rank, comp.bases, num_sms(q.device), qk, comp.qk_smoothing)
     buffers = carve(workspace, layout)
     if comp.basis is not None:
         check_caller_basis(comp.basis, kernel.basis(buffers, comp.bases), workspace, layout)
-    kernel.prepare(q, k, v, buffers, valid_seq_lens, comp)
+    kernel.prepare(q, k, v, buffers, valid_seq_lens, comp, qk)
     return buffers
 
 
@@ -119,10 +134,10 @@ def attention(
     rank: tuple[int, int],
     valid_seq_lens: torch.Tensor | None,
     rescale_threshold: float,
+    qk: str = DEFAULT_QK,
 ) -> None:
-    """Run the attention on the buffers of prepare into BF16 o [B, S, H, 128], on the current stream. valid_seq_lens:
-    the lengths that prepare took; rescale_threshold: one of constants.RESCALE_THRESHOLDS[pv]."""
-    _KERNELS[pv].attention(buffers, o, rank, valid_seq_lens, rescale_threshold)
+    """Run the attention on the buffers of prepare into BF16 o [B, S, H, 128], on the current stream."""
+    _KERNELS[pv].attention(buffers, o, rank, valid_seq_lens, rescale_threshold, qk)
 
 
 def basis(buffers: dict[str, torch.Tensor], pv: str, bases: str) -> Basis:

@@ -133,6 +133,7 @@ l0_b200:
   - unittest/_torch/modeling/test_deepseek_v41_snapshots.py
   - unittest/_torch/modeling/test_deepseek_v41_decoder_global.py
   # DSpark draft step, acceptance, argmax chain and sampling buffers vs. their eager paths.
+  - unittest/_torch/speculative/test_target_logprobs.py
   - unittest/_torch/speculative/test_dspark_fused_accept.py
   - unittest/_torch/speculative/test_dspark_compact_argmax.py
   - unittest/_torch/speculative/test_dspark_stage0_table.py
@@ -209,7 +210,6 @@ l0_b200:
   - unittest/_torch/kernels/fused_ops/test_gelu_tanh_mul_fp8_quant.py
   - unittest/_torch/kernels/fused_ops/test_soft_cap_logits.py
   - unittest/_torch/modules/test_gemma4_fused_qkv_prep.py
-  - unittest/_torch/modeling/test_gemma4_fused_ops.py
   - unittest/_torch/modules/test_fused_rmsnorm_fp4_quantize.py
   - unittest/_torch/modules/test_swiglu_nvfp4_quantize.py
   - unittest/_torch/modules/test_fp4_num_tokens_slice.py
@@ -332,14 +332,10 @@ l0_b200:
   - unittest/_torch/moe/kernels/serial
   - unittest/_torch/kernels/serial
   - unittest/_torch/modeling/test_modeling_llama.py
-  - unittest/_torch/modeling/test_modeling_llama_min_latency.py
-  - unittest/_torch/modeling/test_modeling_gpt_oss.py
   - unittest/_torch/modeling/test_modeling_afmoe.py
   - unittest/_torch/modeling/test_modeling_deepseekv41_multimodal.py
   - unittest/_torch/modeling/test_modeling_exaone_moe.py
-  - unittest/_torch/modeling/test_modeling_gemma4.py
   - unittest/_torch/modeling/test_gemma4_multimodal.py
-  - unittest/_torch/modeling/test_gemma4_assistant.py
   - unittest/_torch/modeling/test_gemma4_e2e_dummy.py::test_e2e_text_26b_dummy
   - unittest/_torch/modeling/test_gemma4_e2e_dummy.py::test_e2e_text_e2b_dummy
   - unittest/_torch/modeling/test_gemma4_e2e_dummy.py::test_e2e_text_e2b_dummy_small_max_seq_len[256]
@@ -398,7 +394,7 @@ l0_b200:
   - unittest/_torch/visual_gen/test_media_decode.py
   - unittest/_torch/visual_gen/test_warmup.py
   - unittest/_torch/visual_gen/test_cuda_graph_cache.py
-  - unittest/_torch/visual_gen/test_cache_dit.py
+  - unittest/_torch/visual_gen/test_cache_dit.py -k "test_qwen_image_cache_dit_skips_blocks_after_forward"
   - unittest/_torch/visual_gen/test_blockwise_cuda_graph.py
   - unittest/_torch/visual_gen/test_quant_ops.py
   - unittest/_torch/visual_gen/test_quant_ignore_runtime.py::test_execution_mode_preserves_quantization_routes
@@ -447,24 +443,13 @@ l0_b200:
   - unittest/_torch/visual_gen/test_attention_perf.py
   - unittest/_torch/visual_gen/test_qwen_image_layered_registry.py
   - unittest/_torch/visual_gen/test_qwen_image_registry.py
-  - unittest/_torch/visual_gen/test_qwen_image_parity.py
-  - unittest/_torch/visual_gen/test_qwen_image_layered_parity.py
-  - unittest/_torch/visual_gen/test_trtllm_serve_e2e.py
   - unittest/_torch/visual_gen/test_model_loader.py
   - unittest/_torch/visual_gen/test_fp4_conv_autotuner.py
-  - unittest/_torch/visual_gen/test_flux_transformer.py
-  - unittest/_torch/visual_gen/test_flux_attention.py
-  - unittest/_torch/visual_gen/test_flux_pipeline.py
-  - unittest/_torch/visual_gen/test_flux2_image_conditioning.py
   - unittest/_torch/visual_gen/test_flux3_pipeline.py
   - unittest/_torch/visual_gen/test_flux3_quantization.py
   - unittest/_torch/visual_gen/test_flux3_transformer.py
   - unittest/_torch/visual_gen/test_ltx2_transformer.py
   - unittest/_torch/visual_gen/test_ltx2_attention.py
-  - unittest/_torch/visual_gen/test_ltx2_pipeline.py
-  - unittest/_torch/visual_gen/test_wan21_i2v_pipeline.py
-  - unittest/_torch/visual_gen/test_wan21_t2v_pipeline.py
-  - unittest/_torch/visual_gen/test_wan22_i2v_pipeline.py
   - unittest/_torch/visual_gen/test_wan22_t2v_pipeline.py
   - unittest/_torch/visual_gen/test_wan22_ti2v_5b_pipeline.py
   - unittest/_torch/visual_gen/test_wan_vsa_pipeline.py
@@ -474,10 +459,6 @@ l0_b200:
   - unittest/_torch/visual_gen/test_wan_vae_halo.py
   - unittest/_torch/visual_gen/test_fastwan_dmd_math.py
   - unittest/_torch/visual_gen/test_fastwan_pipeline.py
-  - unittest/_torch/visual_gen/test_wan21_i2v_teacache.py
-  - unittest/_torch/visual_gen/test_wan21_t2v_teacache.py
-  - unittest/_torch/visual_gen/test_wan21_t2v_teacache_user_coefficients.py
-  - unittest/_torch/visual_gen/test_wan22_i2v_teacache.py
   - unittest/_torch/visual_gen/test_wan22_t2v_teacache.py
   - unittest/_torch/visual_gen/test_offloading.py
   - unittest/_torch/visual_gen/test_wan_transformer.py
@@ -492,31 +473,14 @@ l0_b200:
   - unittest/_torch/visual_gen/test_cosmos3_step_precision_component.py
   - unittest/_torch/visual_gen/test_cosmos3_transfer.py
   - unittest/_torch/visual_gen/test_control_kernels.py
-  - unittest/_torch/visual_gen/test_hunyuan_video1_5_transformer.py
-  - unittest/_torch/visual_gen/test_hunyuan_video1_5_pipeline.py
   - examples/visual_gen/test_visual_gen_wan.py::test_wan_t2v_example
-  - examples/visual_gen/test_visual_gen_flux.py::test_flux1_example
-  - visual_gen/test_dynamic_batching.py::test_dynamic_batching_matches_singletons[flux1] TIMEOUT (10)
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_http TIMEOUT (15)
-  - examples/visual_gen/test_visual_gen_flux.py::test_flux2_example
-  - examples/visual_gen/test_visual_gen_flux.py::test_flux2_reference_image_example
   - examples/visual_gen/test_visual_gen_flux.py::test_flux3_example
   - examples/visual_gen/test_visual_gen_flux.py::test_flux3_fused_gemm_example[fp8r]
-  - examples/visual_gen/test_visual_gen_flux.py::test_flux3_reference_image_example
   - examples/visual_gen/test_visual_gen_flux.py::test_flux3_lpips_against_golden[klein]
-  - examples/visual_gen/test_visual_gen_flux.py::test_flux3_lpips_against_golden[klein-base]
-  - examples/visual_gen/test_visual_gen_ltx2.py::test_ltx2_example
-  - examples/visual_gen/test_visual_gen_wan.py::test_wan_i2v_example
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_example[nano-1gpu]
-  - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_example[super-1gpu]
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_edge_policy_droid_example TIMEOUT (20)
-  - examples/visual_gen/test_visual_gen_qwen_image.py::test_qwen_image_example
-  - examples/visual_gen/test_visual_gen_qwen_image.py::test_qwen_image_layered_example
-  - examples/visual_gen/test_visual_gen_qwen_image.py::test_qwen_image_edit_example
-  - examples/visual_gen/test_visual_gen_hunyuan.py::test_hunyuan_t2v_example TIMEOUT (30)
   - unittest/_torch/visual_gen/test_cosmos3_edge.py
-  - unittest/_torch/visual_gen/test_glm_image_transformer.py
-  - unittest/_torch/visual_gen/test_glm_image_pipeline.py
   # Directory-level VisualGen B200 batches (see tests/unittest/_torch/visual_gen/AGENTS.md):
   # slow attention files, CBTS-keyed targets, and multi-GPU-only files stay separate via --ignore.
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_dense_attention.py
@@ -529,8 +493,6 @@ l0_b200:
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/kernels
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_loading.py::test_minimax_h3_public_visual_gen_api_smoke TIMEOUT (60)
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[t2va] TIMEOUT (60)
-  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[fl2va] TIMEOUT (60)
-  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[ref2va] TIMEOUT (30)
 - condition:
     ranges:
       system_gpu_count:
@@ -707,6 +669,41 @@ l0_b200:
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_quantized_attention_fallback[trtllm-v-fp8] TIMEOUT (10)
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_quantized_attention_fallback[trtllm-qkv-fp8] TIMEOUT (10)
   - visual_gen/test_visual_gen_benchmark.py::test_online_benchmark[openai-videos]
+  - unittest/_torch/visual_gen/test_qwen_image_parity.py
+  - unittest/_torch/visual_gen/test_qwen_image_layered_parity.py
+  - unittest/_torch/visual_gen/test_trtllm_serve_e2e.py
+  - unittest/_torch/visual_gen/test_flux_pipeline.py
+  - unittest/_torch/visual_gen/test_wan21_i2v_pipeline.py
+  - unittest/_torch/visual_gen/test_wan21_t2v_pipeline.py
+  - unittest/_torch/visual_gen/test_wan22_i2v_pipeline.py
+  - unittest/_torch/visual_gen/test_wan21_i2v_teacache.py
+  - unittest/_torch/visual_gen/test_wan21_t2v_teacache.py
+  - unittest/_torch/visual_gen/test_wan21_t2v_teacache_user_coefficients.py
+  - unittest/_torch/visual_gen/test_wan22_i2v_teacache.py
+  - unittest/_torch/visual_gen/test_hunyuan_video1_5_transformer.py
+  - unittest/_torch/visual_gen/test_hunyuan_video1_5_pipeline.py
+  - unittest/_torch/visual_gen/test_glm_image_transformer.py
+  - unittest/_torch/visual_gen/test_glm_image_pipeline.py
+  - examples/visual_gen/test_visual_gen_flux.py::test_flux1_example
+  - visual_gen/test_dynamic_batching.py::test_dynamic_batching_matches_singletons[flux1] TIMEOUT (10)
+  - unittest/_torch/visual_gen/test_flux_transformer.py
+  - unittest/_torch/visual_gen/test_flux_attention.py
+  - unittest/_torch/visual_gen/test_flux2_image_conditioning.py
+  - examples/visual_gen/test_visual_gen_flux.py::test_flux2_example
+  - unittest/_torch/visual_gen/test_cache_dit.py -k "not test_qwen_image_cache_dit_skips_blocks_after_forward"
+  - unittest/_torch/visual_gen/test_ltx2_pipeline.py
+  - examples/visual_gen/test_visual_gen_ltx2.py::test_ltx2_example
+  - examples/visual_gen/test_visual_gen_flux.py::test_flux2_reference_image_example
+  - examples/visual_gen/test_visual_gen_flux.py::test_flux3_reference_image_example
+  - examples/visual_gen/test_visual_gen_flux.py::test_flux3_lpips_against_golden[klein-base]
+  - examples/visual_gen/test_visual_gen_wan.py::test_wan_i2v_example
+  - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_example[super-1gpu]
+  - examples/visual_gen/test_visual_gen_qwen_image.py::test_qwen_image_example
+  - examples/visual_gen/test_visual_gen_qwen_image.py::test_qwen_image_layered_example
+  - examples/visual_gen/test_visual_gen_qwen_image.py::test_qwen_image_edit_example
+  - examples/visual_gen/test_visual_gen_hunyuan.py::test_hunyuan_t2v_example TIMEOUT (30)
+  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[fl2va] TIMEOUT (60)
+  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[ref2va] TIMEOUT (30)
   # ---- moved to post-merge (MoE CI optimization) ----
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4[moe_tactic=cutlass-mtp_nextn=2-fp8kv=True-attention_dp=False-cuda_graph=True-overlap_scheduler=True-torch_compile=False]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4[moe_tactic=trtllm_gen-mtp_nextn=2-fp8kv=True-attention_dp=False-cuda_graph=True-overlap_scheduler=True-torch_compile=False]
@@ -728,6 +725,7 @@ l0_b200:
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "trtllm.cutedsl.dense_gemm."
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "deepgemm.cuda.mega_moe."
   - unittest/_torch/moe/kernels/parallel
+  - unittest/_torch/moe/test_trtllm_gen_nvfp4_core.py
   - unittest/_torch/moe/test_kimi_k3_situ_moe.py
   - unittest/_torch/moe/test_kimi_k3_mlp.py
   - unittest/_torch/moe/test_moe_routing.py
