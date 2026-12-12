@@ -37,6 +37,7 @@
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <variant>
 
 namespace tensorrt_llm::batch_manager
@@ -479,6 +480,35 @@ public:
     {
     };
 
+    [[noreturn]] void rejectLegacyRequest(Connection const* connection, bool quarantine, char const* reason)
+    {
+        if (quarantine)
+        {
+            // An unread INFO_TAG frame must never be matched to this peer's next request.
+            mQuarantinedConnections.insert(connection);
+        }
+        static std::atomic<uint64_t> rejectedRequests{0};
+        auto const count = ++rejectedRequests;
+        bool const logRejection = count <= 8 || (count & (count - 1)) == 0;
+        if (logRejection)
+        {
+            TLLM_LOG_WARNING("Rejecting cache transfer request (%s, occurrence %lu)", reason, count);
+        }
+        try
+        {
+            bool const ready = false;
+            connection->send(DataContext{TransceiverTag::kREADY_SIGNAL_TAG}, &ready, sizeof(ready));
+        }
+        catch (std::exception const&)
+        {
+            if (logRejection)
+            {
+                TLLM_LOG_WARNING("Failed to send cache transfer request rejection");
+            }
+        }
+        throw RejectedRequest{};
+    }
+
     [[nodiscard]] std::optional<RequestInfo> recvRequestInfo()
     {
         while (!mTerminate)
@@ -512,14 +542,37 @@ public:
 
         if (!isAgent)
         {
-            TLLM_CHECK(id == TransceiverTag::Id::REQUEST_SEND);
+            if (mQuarantinedConnections.count(connection) != 0)
+            {
+                throw RejectedRequest{};
+            }
+            if (id != TransceiverTag::Id::REQUEST_SEND)
+            {
+                rejectLegacyRequest(connection, true, "unexpected message type");
+            }
             std::uint64_t infoSize{0};
-            connection->recv(DataContext{TransceiverTag::kINFO_SIZE_TAG}, &infoSize, sizeof(infoSize));
-            TLLM_CHECK_WITH_INFO(infoSize <= kMaxSerializedRequestInfoBytes,
-                "Serialized cache transfer request exceeds the maximum size");
+            try
+            {
+                connection->recv(DataContext{TransceiverTag::kINFO_SIZE_TAG}, &infoSize, sizeof(infoSize));
+            }
+            catch (std::exception const&)
+            {
+                rejectLegacyRequest(connection, true, "invalid frame size");
+            }
+            if (infoSize > kMaxSerializedRequestInfoBytes)
+            {
+                rejectLegacyRequest(connection, true, "frame exceeds maximum size");
+            }
             std::string serializedInfo;
             serializedInfo.resize(infoSize);
-            connection->recv(DataContext{TransceiverTag::kINFO_TAG}, serializedInfo.data(), infoSize);
+            try
+            {
+                connection->recv(DataContext{TransceiverTag::kINFO_TAG}, serializedInfo.data(), infoSize);
+            }
+            catch (std::exception const&)
+            {
+                rejectLegacyRequest(connection, true, "invalid frame payload");
+            }
             std::istringstream iss(serializedInfo);
             try
             {
@@ -527,27 +580,7 @@ public:
             }
             catch (std::exception const&)
             {
-                static std::atomic<uint64_t> rejectedFrames{0};
-                auto const count = ++rejectedFrames;
-                bool const logRejection = count <= 8 || (count & (count - 1)) == 0;
-                if (logRejection)
-                {
-                    TLLM_LOG_WARNING("Rejecting malformed cache transfer request frame (%lu bytes, occurrence %lu)",
-                        infoSize, count);
-                }
-                try
-                {
-                    bool const ready = false;
-                    connection->send(DataContext{TransceiverTag::kREADY_SIGNAL_TAG}, &ready, sizeof(ready));
-                }
-                catch (std::exception const&)
-                {
-                    if (logRejection)
-                    {
-                        TLLM_LOG_WARNING("Failed to send cache transfer frame rejection");
-                    }
-                }
-                throw RejectedRequest{};
+                rejectLegacyRequest(connection, false, "malformed frame payload");
             }
         }
 
@@ -595,7 +628,7 @@ public:
         {
             if (!isAgent)
             {
-                throw;
+                rejectLegacyRequest(connection, false, "invalid peer state");
             }
             TLLM_LOG_WARNING("Rejecting invalid agent cache transfer request id %lu", requestId);
             try
@@ -1175,6 +1208,7 @@ private:
     int mDeviceId{-1};
 
     executor::kv_cache::ConnectionManager* mManager;
+    std::unordered_set<Connection const*> mQuarantinedConnections;
     std::map<LlmRequest::RequestIdType, TransferSession> mRequestToSession;
     executor::DataTransceiverState mSelfState;
     CacheTransferLayer mCacheTransferLayer;
@@ -1497,6 +1531,8 @@ public:
         RequestInfo::serialize(info, oss);
         auto const& serializedInfo = oss.str();
         std::size_t const infoSize = serializedInfo.size();
+        TLLM_CHECK_WITH_INFO(
+            infoSize <= kMaxSerializedRequestInfoBytes, "Serialized cache transfer request exceeds the maximum size");
         TransceiverTag::Id id{TransceiverTag::Id::REQUEST_SEND};
         connection->send(DataContext{TransceiverTag::kID_TAG}, &id, sizeof(id));
         connection->send(DataContext{TransceiverTag::kINFO_SIZE_TAG}, &infoSize, sizeof(infoSize));
