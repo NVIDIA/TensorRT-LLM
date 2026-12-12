@@ -1304,16 +1304,19 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
 
     def test_final_v1_probe_stops_before_partial_block_overflow(self) -> None:
         # 1024-token trials with 64-token blocks need 16 blocks each.
-        # Both 64 and 65 free blocks admit 4 requests without tripping V1's
-        # native "No free block found. This shouldn't happen!" error on trial 5.
-        for total_blocks in (64, 65):
-            with self.subTest(total_blocks=total_blocks):
+        for total_blocks, reuse, prefix_hit in (
+            (64, False, False),
+            (65, False, False),
+            (65, True, False),
+            (65, True, True),
+        ):
+            with self.subTest(total_blocks=total_blocks, reuse=reuse, prefix_hit=prefix_hit):
                 free = [total_blocks]
 
                 class _PartialBlockV1KV:
                     is_estimating_kv_cache = False
                     tokens_per_block = 64
-                    enable_block_reuse = False
+                    enable_block_reuse = reuse
                     num_extra_kv_tokens = 0
                     max_seq_len = 4096
 
@@ -1324,6 +1327,8 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
                         if free[0] < 1:
                             return None
                         need = (token_nums[0] + 63) // 64
+                        if prefix_hit and request_ids[0] == 4:
+                            need = 1
                         if free[0] < need:
                             raise RuntimeError("No free block found. This shouldn't happen!")
                         free[0] -= need
@@ -1336,13 +1341,13 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
                     expected_isl=512,
                     expected_osl=512,
                     enable_padding=False,
-                    sizes=[1, 2, 4, 8],
+                    sizes=[1, 2, 4, 5, 8],
                 )
                 runner = _make_runner(cfg.cuda_graph_batch_sizes)
                 admit_limit.apply_admit_limit(
                     cfg, runner, _make_rm(_PartialBlockV1KV()), None, _mapping()
                 )
-                self.assertEqual(cfg.cuda_graph_batch_sizes, [1, 2, 4])
+                self.assertEqual(cfg.cuda_graph_batch_sizes, [1, 2, 4, 5] if prefix_hit else [1, 2, 4])
                 self.assertEqual(free[0], total_blocks)
 
 

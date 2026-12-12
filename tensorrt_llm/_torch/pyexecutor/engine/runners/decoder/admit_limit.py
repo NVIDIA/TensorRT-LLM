@@ -289,8 +289,10 @@ def _v1_has_free_blocks(
     trial_tokens: int,
     draft_reserve: int,
     beam_width: int,
+    *,
+    check_with_reuse: bool = False,
 ) -> bool:
-    """Return False when a V1 manager demonstrably lacks enough free blocks for one trial.
+    """Return False when one trial needs more blocks than are free without reuse.
 
     V1's ``add_dummy_requests`` only checks ``free_blocks < 1`` before calling
     the native allocator, which throws an invariant-style ``RuntimeError`` when
@@ -300,7 +302,7 @@ def _v1_has_free_blocks(
         isinstance(kv_cache_manager, KVCacheManagerV2)
         or not hasattr(kv_cache_manager, "get_num_free_blocks")
         or getattr(kv_cache_manager, "is_vswa", False)
-        or getattr(kv_cache_manager, "enable_block_reuse", False)
+        or (not check_with_reuse and getattr(kv_cache_manager, "enable_block_reuse", False))
     ):
         return True
     tokens_per_block = getattr(kv_cache_manager, "tokens_per_block", None)
@@ -381,7 +383,22 @@ def _measure_final_admit_limit(
                     draft_kv_cache_manager=draft_kv,
                 )
             except RuntimeError as exc:
-                if isinstance(kv_cache_manager, KVCacheManagerV2) or not _is_kv_capacity_error(exc):
+                reuse_exhausted = (
+                    draft_kv is None
+                    and getattr(kv_cache_manager, "enable_block_reuse", False)
+                    and str(exc).partition(" (")[0] == "No free block found. This shouldn't happen!"
+                    and exc.__context__ is None
+                    and not _v1_has_free_blocks(
+                        kv_cache_manager,
+                        trial_tokens,
+                        draft_reserve,
+                        config.max_beam_width,
+                        check_with_reuse=True,
+                    )
+                )
+                if isinstance(kv_cache_manager, KVCacheManagerV2) or not (
+                    _is_kv_capacity_error(exc) or reuse_exhausted
+                ):
                     unexpected_exc = exc
                     raise
                 caught_exc = exc
