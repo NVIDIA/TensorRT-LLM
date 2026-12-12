@@ -157,6 +157,165 @@ def test_dynamic_tree_metadata_forces_target_mask_prepare_each_step() -> None:
     assert not metadata.force_prepare_spec_dec_tree_mask
 
 
+def _init_cpu_dynamic_tree_draft_loop(
+    worker: Eagle3OneModelDynamicTreeWorker | MTPEagleDynamicTreeWorker,
+    gather_ids: torch.Tensor,
+) -> None:
+    worker.K = 4
+    worker.spec_config = SimpleNamespace(max_draft_len=3)
+    worker.tokens_per_gen_step = 17
+    worker._max_path_len = worker.max_draft_len + 1
+    worker._kv_correction = worker.tokens_per_gen_step - worker._max_path_len
+    worker._max_batch_size = len(gather_ids)
+    worker._gather_ids_buf = gather_ids.clone()
+    worker.spec_tree_manager = None
+    draft_shape = (worker._max_batch_size, worker.K * worker.max_draft_len)
+    worker._accumulated_hs = torch.zeros(*draft_shape, worker.K)
+    worker.draft_tokens_buffer = torch.zeros(draft_shape, dtype=torch.int32)
+    worker.position_ids_buffer = torch.zeros_like(worker.draft_tokens_buffer)
+    worker._last_selected_parents = None
+
+    def sample(
+        logits: torch.Tensor,
+        max_top_k: int,
+        draft_model: SimpleNamespace | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        scores, tokens = logits.topk(max_top_k)
+        return tokens, scores
+
+    worker.sample = sample
+    worker.draft_kv_cache_context = MagicMock(return_value=nullcontext())
+    worker.update_draft_tokens_and_scores = MagicMock(return_value=None)
+    worker.update_hidden_states = MagicMock(return_value=None)
+    worker.resampling_final_draft_tokens = MagicMock(return_value=(None, None))
+
+
+def _dynamic_tree_draft_logits(hidden_states: torch.Tensor, _lm_head: object,
+                               _attn_metadata: SimpleNamespace,
+                               _return_context_logits: bool) -> torch.Tensor:
+    return hidden_states
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "num_gens, all_rank_num_gens, original_counts, expected_step0_counts, gather_ids",
+    [
+        pytest.param(1, [1, 2], [22, 34], [9, 8], [4, 8], id="mixed"),
+        pytest.param(0, [0, 0], [5, 7], [5, 7], [1, 4], id="context-only"),
+        pytest.param(0, None, [5, 7], [5, 7], [1, 4],
+                     id="no-generation-counts"),
+    ],
+)
+def test_eagle3_dynamic_tree_draft_loop_attention_dp(
+    num_gens: int,
+    all_rank_num_gens: list[int] | None,
+    original_counts: list[int],
+    expected_step0_counts: list[int],
+    gather_ids: list[int],
+) -> None:
+    worker = object.__new__(Eagle3OneModelDynamicTreeWorker)
+    gather_ids_tensor = torch.tensor(gather_ids)
+    _init_cpu_dynamic_tree_draft_loop(worker, gather_ids_tensor)
+    worker.prepare_for_generation = MagicMock(return_value=None)
+    metadata = SimpleNamespace(all_rank_num_tokens=original_counts,
+                               spec_decoding_generation_lengths=None)
+    spec_metadata = SimpleNamespace(all_rank_num_gens=all_rank_num_gens,
+                                    all_rank_num_seqs=[2, 2],
+                                    gather_ids=gather_ids_tensor)
+    calls = []
+
+    def forward(
+            *, input_ids: torch.Tensor, position_ids: torch.Tensor,
+            hidden_states: torch.Tensor, attn_metadata: SimpleNamespace,
+            spec_metadata: SimpleNamespace
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        calls.append(
+            (list(attn_metadata.all_rank_num_tokens), hidden_states.shape[0]))
+        return hidden_states, hidden_states
+
+    # The Eagle3 loop takes inputs that have already been repacked.
+    num_step0_rows = gather_ids[-1] + 1
+    draft_model = SimpleNamespace(model=forward,
+                                  lm_head=None,
+                                  logits_processor=_dynamic_tree_draft_logits)
+    worker._forward_draft_loop(
+        inputs=dict(input_ids=torch.zeros(num_step0_rows, dtype=torch.int32),
+                    position_ids=torch.arange(num_step0_rows),
+                    hidden_states=torch.zeros(num_step0_rows, worker.K),
+                    attn_metadata=metadata,
+                    spec_metadata=spec_metadata),
+        attn_metadata=metadata,
+        spec_metadata=spec_metadata,
+        draft_model=draft_model,
+        draft_kv_cache_manager=None,
+        num_contexts=2 - num_gens,
+        num_gens=num_gens,
+        batch_size=2,
+        num_accepted_tokens=None,
+        original_all_rank_num_tokens=original_counts,
+        resource_manager=None,
+        accepted_tokens=None,
+        pre_draft_seq_lens=None,
+    )
+
+    assert calls == [(expected_step0_counts, expected_step0_counts[0]),
+                     ([8, 8], 8), ([16, 16], 16)]
+
+
+@pytest.mark.cpu_only
+def test_mtp_dynamic_tree_draft_loop_attention_dp() -> None:
+    worker = object.__new__(MTPEagleDynamicTreeWorker)
+    _init_cpu_dynamic_tree_draft_loop(worker, torch.tensor([4, 8]))
+    worker._prepare_draft_layer_metadata = MagicMock(return_value=None)
+    metadata = SimpleNamespace(all_rank_num_tokens=[22, 34],
+                               seq_lens_cuda=torch.tensor([5, 17]),
+                               spec_decoding_generation_lengths=None)
+    spec_metadata = SimpleNamespace(all_rank_num_tokens=[22, 34],
+                                    all_rank_num_gens=[1, 2],
+                                    all_rank_num_seqs=[2, 2])
+    input_ids = torch.zeros(22, dtype=torch.int32)
+    position_ids = torch.arange(22)
+    hidden_states = torch.zeros(22, worker.K)
+    # Replace the CUDA repack with five context rows and four path rows.
+    worker._prepare_step0_drafter_inputs = MagicMock(
+        return_value=dict(input_ids=input_ids[:9],
+                          position_ids=position_ids[:9],
+                          hidden_states=hidden_states[:9],
+                          attn_metadata=metadata))
+    calls = []
+
+    def forward(*, input_ids: torch.Tensor, position_ids: torch.Tensor,
+                hidden_states: torch.Tensor, attn_metadata: SimpleNamespace,
+                embed_tokens: object,
+                all_rank_num_tokens: list[int]) -> torch.Tensor:
+        calls.append((list(attn_metadata.all_rank_num_tokens),
+                      list(all_rank_num_tokens), hidden_states.shape[0]))
+        return hidden_states
+
+    mtp_layer = MagicMock(side_effect=forward)
+    mtp_layer.shared_head = _dynamic_tree_draft_logits
+    draft_model = SimpleNamespace(mtp_layers=[mtp_layer],
+                                  embed_tokens=None,
+                                  lm_head=None)
+    worker._forward_draft_loop(
+        input_ids=input_ids,
+        position_ids=position_ids,
+        hidden_states=hidden_states,
+        accepted_tokens=None,
+        num_accepted_tokens=None,
+        attn_metadata=metadata,
+        spec_metadata=spec_metadata,
+        draft_model=draft_model,
+        draft_kv_cache_manager=None,
+        num_contexts=1,
+        num_gens=1,
+        batch_size=2,
+    )
+
+    assert calls == [([9, 8], [9, 8], 9), ([8, 8], [8, 8], 8),
+                     ([16, 16], [16, 16], 16)]
+
+
 def test_mtp_dynamic_tree_relocation_uses_full_attention_window(
         monkeypatch: pytest.MonkeyPatch) -> None:
     worker = object.__new__(MTPEagleDynamicTreeWorker)
