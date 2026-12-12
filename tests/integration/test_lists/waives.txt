@@ -56,7 +56,6 @@ full:GB300/accuracy/test_llm_api_pytorch.py::TestDeepSeekV4FlashBase::test_fp8_c
 full:GB300/accuracy/test_llm_api_pytorch.py::TestLagunaXS::test_fp8 SKIP (https://nvbugs/7204246)
 full:GB300/disaggregated/test_disaggregated.py::test_disaggregated_sa SKIP (https://nvbugs/7204251)
 full:GB300/examples/test_deepseek_v4_pro.py::test_short_token_boundary_smoke SKIP (https://nvbugs/7204246)
-full:GB300/unittest/_torch/modeling/test_modeling_gpt_oss.py::test_gpt_oss_trtllmgen[cutlass] SKIP (https://nvbugs/6633932)
 full:GB300/unittest/_torch/modules/tests_lora_modules/test_qwen3_sanity.py::TestQwen3LoRA::test_qwen3_fp8_lora SKIP (https://nvbugs/6668777)
 full:GR100/unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp8/norm --import-mode=importlib SKIP (https://nvbugs/7139921)
 full:GR100/unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp8/test_modeling_v2_m31_fc_shard.py::test_every_shard_is_the_full_fc_columns SKIP (https://nvbugs/7139921)
