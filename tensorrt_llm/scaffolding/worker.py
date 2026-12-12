@@ -28,6 +28,7 @@ import openai
 from transformers import AutoTokenizer
 
 from tensorrt_llm import LLM
+from tensorrt_llm._torch.deepseekv4_config import auto_tokenizer_from_pretrained
 from tensorrt_llm.executor import GenerationExecutor, GenerationResult
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig, SchedulerConfig
 from tensorrt_llm.sampling_params import SamplingParams
@@ -563,7 +564,7 @@ class TRTLLMWorker(Worker):
         kv_cache_config = KvCacheConfig(
             free_gpu_memory_fraction=kv_cache_free_gpu_memory_fraction, )
 
-        tokenizer = AutoTokenizer.from_pretrained(
+        tokenizer = auto_tokenizer_from_pretrained(
             model_dir,
             legacy=False,
             padding_side='left',
@@ -578,7 +579,8 @@ class TRTLLMWorker(Worker):
                   kv_cache_config=kv_cache_config,
                   max_batch_size=max_batch_size,
                   max_num_tokens=max_num_tokens,
-                  scheduler_config=scheduler_config)
+                  scheduler_config=scheduler_config,
+                  trust_remote_code=False)
 
         worker = cls(llm, tokenizer)
         worker.own_llm = True

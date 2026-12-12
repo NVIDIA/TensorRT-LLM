@@ -38,8 +38,8 @@ import torch
 from cuda.bindings import runtime as cudart
 from tokenizers import Regex, normalizers
 from torch import nn
-from transformers import AutoTokenizer
 
+from tensorrt_llm._torch.deepseekv4_config import auto_tokenizer_from_pretrained
 from tensorrt_llm._torch.host_staging import copy_host_to_device
 from tensorrt_llm._torch.kernels.blackwell.engram.decode_hash import (
     compile_engram_decode_hash,
@@ -152,6 +152,7 @@ class EngramConfig:
     hc_mult: int = 4
     norm_eps: float = 1e-5
     dtype: Optional[torch.dtype] = None
+    trust_remote_code: bool = False
 
 
 class CompressedTokenizer:
@@ -171,14 +172,15 @@ class CompressedTokenizer:
         tokenizer_name_or_path: str,
         lookup_table: Optional[torch.Tensor] = None,
         num_new_token: Optional[int] = None,
+        trust_remote_code: bool = False,
     ):
         if lookup_table is not None and num_new_token is not None:
             self.lookup_table = lookup_table
             self.num_new_token = num_new_token
             return
 
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            tokenizer_name_or_path, trust_remote_code=True
+        self.tokenizer = auto_tokenizer_from_pretrained(
+            tokenizer_name_or_path, trust_remote_code=trust_remote_code
         )
 
         SENTINEL = "\ue000"
@@ -294,6 +296,7 @@ class NgramHashMapping:
         tokenizer_name_or_path: str,
         pad_id: int,
         seed: int,
+        trust_remote_code: bool = False,
     ):
         self.vocab_size_per_ngram = engram_vocab_size
         self.max_ngram_size = max_ngram_size
@@ -303,7 +306,8 @@ class NgramHashMapping:
         self.layer_ids = layer_ids
 
         self.compressed_tokenizer = CompressedTokenizer(
-            tokenizer_name_or_path=tokenizer_name_or_path
+            tokenizer_name_or_path=tokenizer_name_or_path,
+            trust_remote_code=trust_remote_code,
         )
         self.tokenizer_vocab_size = len(self.compressed_tokenizer)
         if self.pad_id is not None:
@@ -447,6 +451,7 @@ class EngramHashProvider:
             tokenizer_name_or_path=config.tokenizer_name_or_path,
             pad_id=config.pad_id,
             seed=config.seed,
+            trust_remote_code=config.trust_remote_code,
         )
 
         # Store vocab sizes directly (needed by Engram layer init).
@@ -1771,6 +1776,7 @@ class Engram(nn.Module):
                 tokenizer_name_or_path=config.tokenizer_name_or_path,
                 pad_id=config.pad_id,
                 seed=config.seed,
+                trust_remote_code=config.trust_remote_code,
             )
             vocab_sizes_flat = [
                 x for y in hash_mapping.vocab_size_across_layers[layer_id] for x in y

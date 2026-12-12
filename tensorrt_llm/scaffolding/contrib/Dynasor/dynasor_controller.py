@@ -1,8 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 from enum import Enum
 from typing import List
 
-from transformers import AutoTokenizer
-
+from tensorrt_llm._torch.deepseekv4_config import auto_tokenizer_from_pretrained
 from tensorrt_llm.scaffolding import Controller, GenerationTask
 
 from .evaluator import equal_group
@@ -41,7 +54,7 @@ class DynasorGenerationController(Controller):
         self.probe_suffix = "... Oh, I suddenly got the answer to the whole problem, **Final Answer**\n\n\\[ \\boxed{"
         self.answer_suffix = "\n\n... Oh, I have got the answer to the whole problem\n**Final Answer:**\n\\[\n \\boxed{"
         self.answer_suffix_with_marker = "\n\n...</think>\n Oh, I have got the answer to the whole problem\n**Final Answer:**\n\\[\n \\boxed{"
-        self.tokenizer = AutoTokenizer.from_pretrained(
+        self.tokenizer = auto_tokenizer_from_pretrained(
             self.generation_dir,
             legacy=False,
             padding_side='left',

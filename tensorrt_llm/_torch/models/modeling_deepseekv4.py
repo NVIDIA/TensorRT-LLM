@@ -3332,6 +3332,7 @@ class DeepseekV4Model(DecoderModel):
                 hc_mult=config.hc_mult,
                 norm_eps=config.rms_norm_eps,
                 dtype=config.torch_dtype,
+                trust_remote_code=model_config.trust_remote_code,
             )
             self.engram_hash_provider = EngramHashProvider(engram_config)
             self.engram_layer_ids = engram_config.layer_ids

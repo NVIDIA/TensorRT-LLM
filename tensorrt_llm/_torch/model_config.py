@@ -460,6 +460,7 @@ class ModelConfig(Generic[TConfig]):
 
     is_generation: bool = True
     is_encoder_decoder: bool = False
+    trust_remote_code: bool = False
     max_num_tokens: int = 8192
     max_seq_len: Optional[int] = None
 
@@ -2532,6 +2533,7 @@ class ModelConfig(Generic[TConfig]):
         model_config = cls(pretrained_config=pretrained_config,
                            quant_config=quant_config,
                            quant_config_dict=layer_quant_config,
+                           trust_remote_code=trust_remote_code,
                            **kwargs)
         model_config._frozen = True
         return model_config

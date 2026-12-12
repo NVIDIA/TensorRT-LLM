@@ -17,8 +17,9 @@ from typing import Optional, Tuple
 
 import click
 from pydantic import BaseModel, model_validator
-from transformers import AutoTokenizer, PreTrainedTokenizerFast
+from transformers import PreTrainedTokenizerFast
 
+from tensorrt_llm._torch.deepseekv4_config import auto_tokenizer_from_pretrained
 from tensorrt_llm.bench.dataset.prepare_real_data import real_dataset
 from tensorrt_llm.bench.dataset.prepare_synthetic_data import token_norm_dist, token_unif_dist
 
@@ -44,7 +45,7 @@ class RootArgs(BaseModel):
                     self.tokenizer, padding_side="left"
                 )
             except (OSError, ValueError):
-                tokenizer = AutoTokenizer.from_pretrained(
+                tokenizer = auto_tokenizer_from_pretrained(
                     self.tokenizer, padding_side="left", trust_remote_code=self.trust_remote_code
                 )
         except EnvironmentError as e:
