@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Iterable, Iterator
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock
 
@@ -25,6 +26,7 @@ from tensorrt_llm._torch.disaggregation.native.auxiliary import (
     AuxBufferMeta,
     build_aux_transfer_layout,
 )
+from tensorrt_llm._torch.disaggregation.native.messenger import ZMQMessenger
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import (
     AttentionPolicy,
     HNDHeadMismatchMapper,
@@ -651,8 +653,11 @@ def _make_receiver_for_view_validation(
     messenger_factory = Mock(side_effect=make_messenger)
     monkeypatch.setattr(transfer_module, "ZMQMessenger", messenger_factory)
 
-    def receive_replies(dealers, *, deadline):
-        yield [(dealer.endpoint, dealer.receive()) for dealer in dealers]
+    def receive_replies(
+        dealers: Iterable[ZMQMessenger], *, deadline: float
+    ) -> Iterator[list[tuple[str, list[bytes]]]]:
+        for dealer in dealers:
+            yield [(dealer.endpoint, dealer.receive())]
 
     monkeypatch.setattr(transfer_module, "receive_ready_batches", receive_replies)
     receiver = transfer_module.Receiver(
@@ -1222,7 +1227,18 @@ def test_receiver_transient_sender_load_failure_fails_promptly_and_is_retryable(
         healthy_sender.shutdown()
 
 
-def test_receiver_registration_timeout_is_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("first_reply", "expected_error"),
+    [
+        (b"REGISTER_RANK_INFO_ACK", "Peer registration timed out"),
+        (b"REGISTER_RANK_INFO_RETRYABLE_ERROR", "Peer registration failed transiently"),
+        (b"unexpected", "Unexpected REGISTER_RANK_INFO reply"),
+    ],
+    ids=["ack", "retryable-error", "unexpected-reply"],
+)
+def test_receiver_registration_timeout_is_retryable(
+    monkeypatch: pytest.MonkeyPatch, first_reply: bytes, expected_error: str
+) -> None:
     import tensorrt_llm._torch.disaggregation.native.transfer as transfer_module
     from tensorrt_llm._torch.disaggregation.native.transfer import (
         MessageType,
@@ -1252,6 +1268,8 @@ def test_receiver_registration_timeout_is_retryable(monkeypatch: pytest.MonkeyPa
         messenger.endpoint = endpoint or "tcp://receiver"
         if endpoint == "tcp://info":
             messenger.receive.return_value = [sender_ri.to_bytes()]
+        elif endpoint == "tcp://sender-0" and not first_attempt["timed_out"]:
+            messenger.receive.return_value = [first_reply]
         elif endpoint == "tcp://sender-1" and not first_attempt["timed_out"]:
             first_attempt["timed_out"] = True
             messenger.receive.side_effect = TimeoutError("no reply")
@@ -1263,9 +1281,10 @@ def test_receiver_registration_timeout_is_retryable(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(transfer_module, "ZMQMessenger", Mock(side_effect=make_dealer))
     try:
         params = SimpleNamespace(ctx_info_endpoint="tcp://info", ctx_dp_rank=0)
-        with pytest.raises(PeerRegistrationError, match="Peer registration timed out"):
+        with pytest.raises(PeerRegistrationError, match=expected_error):
             receiver._get_sender_info(params)
 
+        messengers["tcp://sender-1"].receive.assert_called_once_with()
         assert "tcp://info" not in receiver._incompatible_peers
         assert "tcp://info" not in receiver._sender_ep_instance_map
         assert receiver._dealers == {}
@@ -1279,8 +1298,9 @@ def test_receiver_registration_timeout_is_retryable(monkeypatch: pytest.MonkeyPa
         receiver.shutdown()
 
 
-def test_receiver_prefers_incompatible_reply_in_ready_batch(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("separate_batches", [False, True], ids=["same-batch", "later-batch"])
+def test_receiver_prefers_incompatible_reply_over_retryable_error(
+    monkeypatch: pytest.MonkeyPatch, separate_batches: bool
 ) -> None:
     import tensorrt_llm._torch.disaggregation.native.transfer as transfer_module
     from tensorrt_llm._torch.disaggregation.native.transfer import (
@@ -1300,19 +1320,24 @@ def test_receiver_prefers_incompatible_reply_in_ready_batch(
         for name in ("receiver", "sender")
     ]
     sender_ri.sender_endpoints = ["tcp://sender-0", "tcp://sender-1"]
-    receiver, messengers, _ = _make_receiver_for_view_validation(
+    receiver, messengers, messenger_factory = _make_receiver_for_view_validation(
         monkeypatch, _make_peer_registrar(local_ri), {"tcp://info": sender_ri}, False
     )
-    replies = [
-        ("tcp://sender-0", [MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]),
-        ("tcp://sender-1", [MessageType.REGISTER_RANK_INFO_ERROR]),
-    ]
-    monkeypatch.setattr(transfer_module, "receive_ready_batches", Mock(return_value=[replies]))
+    retryable_reply = ("tcp://sender-1", [MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR])
+    incompatible_reply = ("tcp://sender-0", [MessageType.REGISTER_RANK_INFO_ERROR])
+    batches = (
+        [[retryable_reply], [incompatible_reply]]
+        if separate_batches
+        else [[retryable_reply, incompatible_reply]]
+    )
+    monkeypatch.setattr(transfer_module, "receive_ready_batches", Mock(return_value=batches))
     try:
         params = SimpleNamespace(ctx_info_endpoint="tcp://info", ctx_dp_rank=0)
-        with pytest.raises(PeerIncompatibleError, match="tcp://sender-1"):
-            receiver._get_sender_info(params)
+        for _ in range(2):
+            with pytest.raises(PeerIncompatibleError, match="tcp://sender-0"):
+                receiver._get_sender_info(params)
 
+        assert messenger_factory.call_count == 4
         assert "tcp://info" in receiver._incompatible_peers
         assert "tcp://info" not in receiver._sender_ep_instance_map
         for endpoint in sender_ri.sender_endpoints:

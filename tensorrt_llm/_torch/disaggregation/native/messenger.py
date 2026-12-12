@@ -253,7 +253,18 @@ class ZMQMessenger(MessengerInterface):
 def receive_ready_batches(
     messengers: Iterable[ZMQMessenger], *, deadline: float
 ) -> Iterator[list[tuple[str, list[bytes]]]]:
-    """Read one reply per socket in readiness batches until the monotonic deadline."""
+    """Read one reply per socket in readiness batches.
+
+    Args:
+        messengers: Messengers whose sockets the caller reads exclusively during iteration.
+        deadline: Absolute deadline in seconds on the `time.monotonic()` clock.
+
+    Yields:
+        Batches of endpoint and reply-frame pairs.
+
+    Raises:
+        TimeoutError: The deadline expires with replies outstanding.
+    """
     pending = {messenger._socket: messenger for messenger in messengers}
     poller = zmq.Poller()
     for socket in pending:

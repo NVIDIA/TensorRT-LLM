@@ -5195,42 +5195,39 @@ class Receiver(ReceiverBase):
                     generation = self._local_agent_generation()
                     registration = self._registrar.self_rank_info.to_bytes()
                 pending_dealers: list[ZMQMessenger] = []
+                registration_error: str | None = None
                 try:
                     for endpoint in sender_info.sender_endpoints:
                         dealer = ZMQMessenger(mode="DEALER", endpoint=endpoint)
                         pending_dealers.append(dealer)
                         dealer.send([MessageType.REGISTER_RANK_INFO, registration])
                     for replies in receive_ready_batches(pending_dealers, deadline=deadline):
-                        rejected_endpoint = next(
-                            (
-                                endpoint
-                                for endpoint, reply in replies
-                                if reply == [MessageType.REGISTER_RANK_INFO_ERROR]
-                            ),
-                            None,
-                        )
-                        if rejected_endpoint is not None:
-                            raise _record_incompatible(
-                                f"sender rank at '{rejected_endpoint}' rejected registration. "
-                                "See context worker logs."
-                            )
                         for endpoint, reply in replies:
                             if reply == [MessageType.REGISTER_RANK_INFO_ACK]:
                                 continue
+                            if reply == [MessageType.REGISTER_RANK_INFO_ERROR]:
+                                raise _record_incompatible(
+                                    f"sender rank at '{endpoint}' rejected registration. "
+                                    "See context worker logs."
+                                )
+                            if registration_error is not None:
+                                continue
                             if reply == [MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]:
-                                raise PeerRegistrationError(
+                                registration_error = (
                                     f"Peer registration failed transiently on sender endpoint "
                                     f"'{endpoint}'. Retry the request and see context worker logs."
                                 )
-                            raise PeerRegistrationError(
-                                f"Unexpected REGISTER_RANK_INFO reply from sender endpoint "
-                                f"'{endpoint}'"
-                            )
+                            else:
+                                registration_error = (
+                                    f"Unexpected REGISTER_RANK_INFO reply from sender endpoint "
+                                    f"'{endpoint}'"
+                                )
                 except TimeoutError as error:
-                    raise PeerRegistrationError(
-                        f"Peer registration timed out. {error}. "
-                        "Retry the request and verify peer availability."
-                    ) from error
+                    if registration_error is None:
+                        raise PeerRegistrationError(
+                            f"Peer registration timed out. {error}. "
+                            "Retry the request and verify peer availability."
+                        ) from error
                 finally:
                     # Handshake dealers are ephemeral: closing them on every exit
                     # keeps the long-lived request/cancel dealers in self._dealers
@@ -5244,6 +5241,8 @@ class Receiver(ReceiverBase):
                                 f"Failed to stop registration dealer for endpoint "
                                 f"'{dealer.endpoint}': {e}"
                             )
+                if registration_error is not None:
+                    raise PeerRegistrationError(registration_error)
                 with self._sessions_lock:
                     if self._local_agent_generation() == generation:
                         self._incompatible_peers.pop(info_endpoint, None)
