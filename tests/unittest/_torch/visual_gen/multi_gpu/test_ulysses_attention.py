@@ -123,6 +123,10 @@ class _PreparedCEContext:
             raise ValueError("One Ulysses group cannot use different CE head plans in one pipeline")
         return exchange
 
+    def before_graph_replay(self) -> None:
+        for exchange in self._exchanges.values():
+            exchange.before_graph_replay()
+
     def close(self) -> None:
         for exchange in self._exchanges.values():
             exchange.close()
