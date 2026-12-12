@@ -342,12 +342,18 @@ def test_disaggregated_params_generation_only_from_session() -> None:
 
     params = oe_disagg.disaggregated_params_from_request(request)
 
+    assert params is not None
     assert params.request_type == "generation_only"
     assert params.ctx_request_id == 42
     assert params.ctx_dp_rank == 1
     assert params.ctx_info_endpoint == "10.0.0.5:9100"
     assert params.opaque_state == b"kvstate"
     assert params.first_gen_tokens == [7, 8]
+    # A decode request repeats its media; without any, the prompt is text.
+    assert params.multimodal_positions == params.multimodal_lengths == []
+    request.media.add(modality=generation_pb2.MODALITY_IMAGE, raw_bytes=b"image")
+    media_params = oe_disagg.disaggregated_params_from_request(request)
+    assert media_params is not None and media_params.multimodal_positions is None
 
 
 def test_disaggregated_params_session_id_must_be_int() -> None:

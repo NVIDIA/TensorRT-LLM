@@ -24,7 +24,7 @@ import numpy as np
 from tensorrt_llm.bindings import executor as tllme
 
 if TYPE_CHECKING:
-    from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
+    from tensorrt_llm.inputs.multimodal import MultimodalInput, MultimodalInputLayout
     from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
 
 
@@ -60,6 +60,8 @@ class DisaggregatedParams:
         multimodal_hashes (List[List[int]]): The multimodal hashes of each multimodal item in the request.
         multimodal_positions (List[int]): Prompt-token offset of each multimodal item.
         multimodal_lengths (List[int]): Prompt-token count of each multimodal item.
+        multimodal_input (MultimodalInput): The context worker's KV cache identity, including
+         hashes, positions, lengths, UUIDs and runs. When present it supplies the item spans.
         multimodal_input_layout (MultimodalInputLayout): Exact encoder-side
          prompt and multimodal layout to preserve during E/P handoff.
         prompt_embeds (PromptEmbeds): Identity (no rows) of the context request's
@@ -93,6 +95,7 @@ class DisaggregatedParams:
     multimodal_hashes: Optional[List[List[int]]] = (
         None  # user provided mm hashes should be a list of 8 integers
     )
+    multimodal_input: Optional["MultimodalInput"] = None
     mrope_position_ids_handle: Optional[Dict[str, Any]] = None
     mrope_position_deltas_handle: Optional[Dict[str, Any]] = None
     multimodal_input_layout: Optional["MultimodalInputLayout"] = None
@@ -129,6 +132,22 @@ class DisaggregatedParams:
 
     def __post_init__(self):
         """Restore serialized layout and validate request and multimodal metadata."""
+        if self.multimodal_input is not None:
+            from tensorrt_llm.inputs.multimodal import MultimodalInput
+
+            if isinstance(self.multimodal_input, dict):
+                self.multimodal_input = MultimodalInput(**self.multimodal_input)
+            elif not isinstance(self.multimodal_input, MultimodalInput):
+                raise TypeError("multimodal_input must be MultimodalInput")
+            identity = self.multimodal_input
+            if self.multimodal_positions is None and self.multimodal_lengths is None:
+                self.multimodal_positions = identity.multimodal_positions
+                self.multimodal_lengths = identity.multimodal_lengths
+            elif (
+                self.multimodal_positions != identity.multimodal_positions
+                or self.multimodal_lengths != identity.multimodal_lengths
+            ):
+                raise ValueError("multimodal spans must match the context cache identity")
         if self.multimodal_input_layout is not None:
             # Defer the import because inputs and executor import these parameters.
             from tensorrt_llm.inputs.multimodal import MultimodalInputLayout

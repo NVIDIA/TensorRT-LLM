@@ -250,6 +250,13 @@ BlockRange getBlockRangeForSending(BaseKVCacheManager* cacheManager, std::option
             auto blockKeys = buildBlockKeys(blockedUniqueTokens, **llmRequest);
             return BlockRange::fromReuseTree(*cacheManager, blockKeys, indexFromEnd);
         }
+        // A directed transfer sends the context request's KV, which is stored under that request's salt.
+        if (auto contextSalt = (*llmRequest)->getCacheSalt(); contextSalt != lastBlockKey.cacheSalt)
+        {
+            auto contextKey = lastBlockKey;
+            contextKey.cacheSalt = std::move(contextSalt);
+            return BlockRange::fromReuseTree(*cacheManager, contextKey, indexFromEnd);
+        }
     }
 
     return BlockRange::fromReuseTree(*cacheManager, lastBlockKey, indexFromEnd);

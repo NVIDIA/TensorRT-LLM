@@ -1948,23 +1948,14 @@ class DecoderInputPreparer:
                 request.py_multimodal_data = multimodal_params.multimodal_data
             multimodal_params_list.append(multimodal_params)
 
-            # Re-register mrope tensors for context-only requests (EPD disaggregated serving).
-            # This creates new IPC handles owned by the prefill worker, so the decode worker
-            # can access them even after the encode worker's GC deallocates the original memory.
-            # Without this, the decode worker would receive handles pointing to freed memory.
+            # Only the final context response carries the full host snapshot.
             if (
-                request.is_context_only_request
-                and _use_mrope
-                and "mrope_config" in multimodal_params.multimodal_data
+                _use_mrope
+                and request.is_context_only_request
+                and request.is_last_context_chunk
+                and request._host_mrope_positions is not None
             ):
-                mrope_config = multimodal_params.multimodal_data["mrope_config"]
-                _mrope_position_ids = mrope_config.get("mrope_position_ids")
-                _mrope_position_deltas = mrope_config.get("mrope_position_deltas")
-                if _mrope_position_ids is not None and _mrope_position_deltas is not None:
-                    # Clone to allocate new memory owned by this (prefill) worker.
-                    request.py_result.set_mrope_position(
-                        _mrope_position_ids.clone(), _mrope_position_deltas.clone()
-                    )
+                request.py_result.set_mrope_position(*request._host_mrope_positions)
 
     def _classify_generation_requests(
         self,
@@ -2586,10 +2577,12 @@ class DecoderInputPreparer:
                             and mrope_position_delta.device == mrope_position_buffer.device
                             and mrope_position_delta.dtype == mrope_position_buffer.dtype
                         )
+                        # The delta shifts the rotary position. Under Helix
+                        # past_seen_token_num is only this rank's KV length.
                         if not can_batch_mrope:
-                            gen_mrope_position_ids = (
-                                past_seen_token_num + mrope_position_delta
-                            ).expand(3, 1, 1)
+                            gen_mrope_position_ids = (position_id + mrope_position_delta).expand(
+                                3, 1, 1
+                            )
                         update_mrope_delta = (
                             request.py_seq_slot is not None
                             and not request.is_dummy
@@ -2615,7 +2608,7 @@ class DecoderInputPreparer:
                             token_start = len(position_ids) - beam_width + beam
                             if can_batch_mrope and batched_mrope_generation_updates is not None:
                                 batched_mrope_generation_updates.append(
-                                    (token_start, past_seen_token_num, mrope_position_delta)
+                                    (token_start, position_id, mrope_position_delta)
                                 )
                             else:
                                 mrope_position_ids.append(

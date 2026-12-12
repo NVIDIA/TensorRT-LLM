@@ -47,7 +47,7 @@ from tensorrt_llm.executor.utils import (ErrorResponse, RequestError,
 from tensorrt_llm.executor.worker import GenerationExecutorWorker
 from tensorrt_llm.llmapi.engine_client.result import GenerationResult
 from tensorrt_llm.llmapi.engine_client.rpc_proxy_mixin import RpcExecutorMixin
-from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig, TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.sampling_params import LogprobParams, SamplingParams
 
@@ -1206,6 +1206,206 @@ def test_failed_enqueue_preserves_media_ownership(
         assert queued_request.py_multimodal_data is original_params.multimodal_data
     else:
         assert queue.request_queue.empty()
+
+
+@pytest.mark.cpu_only
+def test_generation_mrope_budget_stops_at_rotary_table():
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.inputs.multimodal import MultimodalParams
+
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    config = SimpleNamespace(max_position_embeddings=16)
+    model = SimpleNamespace(model_config=SimpleNamespace(
+        pretrained_config=config))
+    worker.engine = SimpleNamespace(is_generation_model=True,
+                                    kv_cache_transceiver=object(),
+                                    model_engine=SimpleNamespace(
+                                        model=model,
+                                        original_max_total_draft_tokens=0),
+                                    enqueue_request=Mock(return_value=42))
+    params = MultimodalParams(
+        multimodal_data={
+            "mrope_config": {
+                "mrope_position_deltas": torch.tensor([[-1]], dtype=torch.int32)
+            }
+        })
+    delta = params.multimodal_data["mrope_config"]["mrope_position_deltas"]
+
+    def make_request() -> GenerationRequest:
+        return GenerationRequest(prompt_token_ids=[1, 91, 91, 2],
+                                 sampling_params=SamplingParams(max_tokens=32),
+                                 disaggregated_params=DisaggregatedParams(
+                                     request_type="generation_only",
+                                     disagg_request_id=1),
+                                 multimodal_params=params).set_id(1)
+
+    def enqueued_max_tokens() -> int:
+        request = make_request()
+        assert worker._enqueue_request(request) == 42
+        max_tokens = worker.engine.enqueue_request.call_args.args[0].max_tokens
+        # A wire frontend is told the budget that the request runs with.
+        assert request._wire_effective_max_tokens == max_tokens
+        return max_tokens
+
+    # Decode starts at position 4 - 1 and forwards max_tokens - 2 more at
+    # most: the final sampled token is never forwarded. The worker's budget
+    # fits; a longer configured sequence stops at the table's end.
+    worker.max_seq_len = 16
+    assert enqueued_max_tokens() == 12
+    worker.max_seq_len = 32
+    assert enqueued_max_tokens() == 14
+    # The draft tokens of a step and of the overlap scheduler's next step,
+    # plus the one-model drafter's extra token, count as in the KV cache.
+    delta.fill_(0)
+    worker.engine.model_engine.original_max_total_draft_tokens = 2
+    worker.engine.model_engine.spec_config = SimpleNamespace(
+        max_draft_len=2,
+        spec_dec_mode=SimpleNamespace(use_one_engine=lambda: True))
+    worker.engine.disable_overlap_scheduler = True
+    assert enqueued_max_tokens() == 10
+    worker.engine.disable_overlap_scheduler = False
+    assert enqueued_max_tokens() == 8
+    # With no room for a decode step, a request that can finish on the first
+    # token from context gets that token only, up to a prompt that ends at
+    # the table's last position. A prompt outside the table fails, and
+    # prepared local state must fit the same lower bound as a wire handoff.
+    delta.fill_(6)
+    assert enqueued_max_tokens() == 2
+    for value in (7, 8, 12):
+        delta.fill_(value)
+        assert enqueued_max_tokens() == 1
+    for value in (13, -5):
+        delta.fill_(value)
+        with pytest.raises(RequestError, match="mRoPE decode positions exceed"):
+            worker._enqueue_request(make_request())
+    params.multimodal_data["mrope_config"][
+        "mrope_position_deltas"] = torch.tensor([[0.5]])
+    with pytest.raises(RequestError, match="integer position delta"):
+        worker._enqueue_request(make_request())
+    assert worker.engine.enqueue_request.call_count == 8
+
+
+@pytest.mark.cpu_only
+def test_generation_mrope_budget_after_speculation_is_disabled():
+    """Draft tokens are charged only while a step can still forward them."""
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.max_seq_len = 32
+    config = SimpleNamespace(max_position_embeddings=16)
+    model = SimpleNamespace(model_config=SimpleNamespace(
+        pretrained_config=config))
+    spec_config = SimpleNamespace(
+        max_draft_len=1,
+        is_linear_tree=True,
+        spec_dec_mode=SimpleNamespace(use_one_engine=lambda: False))
+    worker.engine = SimpleNamespace(is_generation_model=True,
+                                    kv_cache_transceiver=object(),
+                                    disable_overlap_scheduler=True,
+                                    speculation_permanently_disabled=False,
+                                    model_engine=SimpleNamespace(
+                                        model=model,
+                                        original_max_total_draft_tokens=1,
+                                        spec_config=spec_config),
+                                    enqueue_request=Mock(return_value=42))
+
+    def use_mapping(ranks: int, attention_dp: bool, cached=None) -> None:
+        # As PyExecutor holds them: the flag of its own mapping, and the
+        # communicator of Distributed.get. Its cache key leaves the flag out,
+        # so `cached` is the flag of an earlier executor's mapping.
+        mapping = Mapping(
+            world_size=ranks,
+            tp_size=ranks,
+            enable_attention_dp=attention_dp if cached is None else cached)
+        worker.engine.dist = SimpleNamespace(mapping=mapping, tp_size=ranks)
+        worker.engine.enable_attention_dp = attention_dp
+
+    def enqueued_max_tokens(context_drafts=None) -> int:
+        # First decode position 4 + 11 = 15, the last of the 16-entry table:
+        # the second token forwards it, and a draft token would forward 16.
+        request = GenerationRequest(
+            prompt_token_ids=[1, 91, 91, 2],
+            sampling_params=SamplingParams(max_tokens=2),
+            disaggregated_params=DisaggregatedParams(
+                request_type="generation_only",
+                disagg_request_id=1,
+                draft_tokens=context_drafts),
+            multimodal_params=MultimodalParams(
+                multimodal_data={
+                    "mrope_config": {
+                        "mrope_position_deltas":
+                        torch.tensor([[11]], dtype=torch.int32)
+                    }
+                })).set_id(1)
+        assert worker._enqueue_request(request) == 42
+        return worker.engine.enqueue_request.call_args.args[0].max_tokens
+
+    # While speculation can resume, the draft token of a step is charged.
+    for attention_dp in (False, True):
+        use_mapping(1, attention_dp)
+        assert enqueued_max_tokens() == 1
+    # After the cutoff no step forwards a draft, context's included, when one
+    # rank owns the requests: attention DP off, or on with a single rank.
+    worker.engine.speculation_permanently_disabled = True
+    for ranks, attention_dp in ((1, False), (1, True), (2, False)):
+        use_mapping(ranks, attention_dp)
+        assert enqueued_max_tokens() == 2
+        assert enqueued_max_tokens(context_drafts=[7]) == 2
+    # Attention DP over two ranks gives a request to either of them, and each
+    # reaches the cutoff on its own, so the count stays.
+    use_mapping(2, True)
+    assert enqueued_max_tokens() == 1
+    # The executor's own flag decides, as in its router, also when the
+    # communicator was cached for a mapping with the other value.
+    use_mapping(2, True, cached=False)
+    assert enqueued_max_tokens() == 1
+    use_mapping(2, False, cached=True)
+    assert enqueued_max_tokens() == 2
+    # A tree decoder keeps its width after the cutoff.
+    use_mapping(1, False)
+    spec_config.is_linear_tree = False
+    assert enqueued_max_tokens() == 1
+    spec_config.is_linear_tree = True
+    # A dynamic MTP tree as deep as its draft budget reports a linear tree
+    # and still runs the dynamic-tree worker, so it keeps the count as well.
+    dynamic_tree = MTPDecodingConfig(max_draft_len=1,
+                                     max_total_draft_tokens=1,
+                                     use_dynamic_tree=True,
+                                     dynamic_tree_max_topK=2)
+    assert dynamic_tree.is_linear_tree
+    worker.engine.model_engine.spec_config = dynamic_tree
+    assert enqueued_max_tokens() == 1
+
+
+@pytest.mark.cpu_only
+def test_identity_only_handoff_has_no_python_multimodal_payload():
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.inputs.multimodal import MultimodalInput, MultimodalParams
+
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.max_seq_len = 20
+    worker.engine = SimpleNamespace(is_generation_model=True,
+                                    kv_cache_transceiver=object(),
+                                    enqueue_request=Mock(return_value=42))
+    identity = MultimodalInput.from_components([[3] * 8], [1], [1])
+    request = GenerationRequest(
+        prompt_token_ids=[1, 91, 2],
+        sampling_params=SamplingParams(max_tokens=4),
+        disaggregated_params=DisaggregatedParams(request_type="generation_only",
+                                                 disagg_request_id=1,
+                                                 first_gen_tokens=[5]),
+        multimodal_params=MultimodalParams(multimodal_input=identity),
+    ).set_id(1)
+    worker._enqueue_request(request)
+    envelope = worker.engine.enqueue_request.call_args.args[0]
+    assert envelope.multimodal_input.multimodal_hashes == identity.multimodal_hashes
+    assert envelope.py_multimodal_data is None
 
 
 @pytest.mark.cpu_only

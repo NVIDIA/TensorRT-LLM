@@ -713,19 +713,113 @@ class BaseWorker(GenerationExecutor):
                 else:
                     raise ValueError("Unsupported embedding bias type")
 
-            deduced_max_tokens = _deduce_max_tokens(request)
-            request._wire_effective_max_tokens = deduced_max_tokens
+            max_tokens = _deduce_max_tokens(request)
+            sampling_config = request.sampling_params._get_sampling_config()
+            multimodal_data = None
+            if request.multimodal_params is not None:
+                # Resolve worker-handoff handles before constructing the input envelope.
+                request.multimodal_params.to_tensor("multimodal_data")
+                multimodal_data = request.multimodal_params.multimodal_data
+                if (request_type
+                        == tllm.RequestType.REQUEST_TYPE_GENERATION_ONLY
+                        and multimodal_input is not None
+                        and not multimodal_data):
+                    multimodal_data = None
+                handoff = request.disaggregated_params
+                if handoff is not None and handoff.request_type == "generation_only" and multimodal_data:
+                    mrope = multimodal_data.get("mrope_config")
+                    if mrope:
+                        engine = getattr(self.engine, "model_engine", None)
+                        if engine is None:
+                            raise ValueError(
+                                "Generation-only mRoPE input requires a language model worker"
+                            )
+                        config = engine.model.model_config.pretrained_config
+                        limit = getattr(config, "text_config",
+                                        config).max_position_embeddings
+                        deltas = mrope["mrope_position_deltas"]
+                        if deltas.dtype not in (torch.int32, torch.int64
+                                                ) or deltas.numel() != 1:
+                            raise ValueError(
+                                "mRoPE decode requires one integer position delta"
+                            )
+                        first = prompt_len + int(deltas.item())
+                        # As the KV cache is sized: the draft tokens of a step
+                        # and of the overlap scheduler's next step, plus extra
+                        # tokens of a one-engine drafter.
+                        from .._torch.speculative.utils import \
+                            get_num_extra_kv_tokens
+                        overlap = not getattr(
+                            self.engine, "disable_overlap_scheduler", False)
+                        lookahead = (engine.original_max_total_draft_tokens *
+                                     (2 if overlap else 1) +
+                                     get_num_extra_kv_tokens(
+                                         getattr(engine, "spec_config", None)))
+                        context_drafts = len(handoff.draft_tokens or [])
+                        # Once the acceptance-rate cutoff turns speculation off
+                        # it stays off: each later step of a linear decoder
+                        # clears its drafts, context's included, and runs with
+                        # width 0. A tree or dynamic tree may not. Attention
+                        # DP over several TP ranks gives the request to any
+                        # of them, and each reaches the cutoff on its own, so
+                        # the count drops only with one request owner. The
+                        # flag is the executor's, the one its router reads.
+                        if (getattr(self.engine,
+                                    "speculation_permanently_disabled", False)
+                                and engine.spec_config.is_linear_tree
+                                and not getattr(engine.spec_config,
+                                                "use_dynamic_tree", False)
+                                and not (getattr(self.engine,
+                                                 "enable_attention_dp", False)
+                                         and self.engine.dist.tp_size > 1)):
+                            lookahead = context_drafts = 0
+                        # The executor finishes a request on the first token
+                        # from context, except under beam search or with a KV
+                        # connector that moves KV: those need a decode step.
+                        can_finish_disagg_on_first_token = (
+                            self.engine.kv_cache_transceiver is not None
+                            and not getattr(self.engine,
+                                            "_kv_connector_moves_kv", False))
+                        needs_disagg_decode_check = (
+                            sampling_config.beam_width != 1
+                            or not can_finish_disagg_on_first_token)
+                        # The first token needs no forward here. Token k >= 2
+                        # forwards position first + k - 2, plus the lookahead,
+                        # and the first decode step can receive a wider draft
+                        # from context.
+                        fitting = limit + 1 - first - lookahead
+                        if first + context_drafts >= limit:
+                            fitting = min(fitting, 1)
+                        # The delta puts first right after the prompt's highest
+                        # position, which must be in this worker's table.
+                        if not 0 <= first <= limit or (needs_disagg_decode_check
+                                                       and fitting < 2):
+                            raise ValueError(
+                                "mRoPE decode positions exceed model bounds")
+                        fitting = max(fitting, 1)
+                        if max_tokens > fitting:
+                            # As max_tokens defaults to max_seq_len -
+                            # prompt_len, stop decoding at the end of the
+                            # rotary table.
+                            logger.debug(
+                                f"Request {request.id}: capping max_tokens "
+                                f"from {max_tokens} to {fitting} to fit the "
+                                "mRoPE rotary table.")
+                            max_tokens = fitting
+            # Report the max_tokens the request runs with: the mRoPE check
+            # above can lower the deduced value.
+            request._wire_effective_max_tokens = max_tokens
             if request._decoded_from_proto_wire:
                 from .zmq_wire.worker_bridge import \
                     record_request_effective_max_tokens
                 record_request_effective_max_tokens(self, request.id,
-                                                    deduced_max_tokens)
+                                                    max_tokens)
             executor_request = tllm.Request(
                 client_id=request.id,
                 input_token_ids=prompt_token_ids,
-                max_tokens=deduced_max_tokens,
+                max_tokens=max_tokens,
                 streaming=request.streaming,
-                sampling_config=request.sampling_params._get_sampling_config(),
+                sampling_config=sampling_config,
                 end_id=-1 if request.sampling_params.ignore_eos else
                 request.sampling_params.end_id,
                 output_config=request.sampling_params._get_output_config(),
@@ -747,9 +841,6 @@ class BaseWorker(GenerationExecutor):
                 disagg_request_id=disagg_request_id,
                 cache_salt=self._effective_cache_salt(request),
                 priority=request.priority)
-            if request.multimodal_params is not None:
-                # Resolve worker-handoff handles before constructing the input envelope.
-                request.multimodal_params.to_tensor("multimodal_data")
             processors = request.sampling_params.logits_processor
             executor_request = ExecutorRequest(
                 executor_request,
@@ -770,9 +861,7 @@ class BaseWorker(GenerationExecutor):
                     return_routed_experts=request.sampling_params.
                     return_routed_experts,
                     disaggregated_params=request.disaggregated_params,
-                    multimodal_data=(request.multimodal_params.multimodal_data
-                                     if request.multimodal_params is not None
-                                     else None),
+                    multimodal_data=multimodal_data,
                     logits_post_processors=(processors if isinstance(
                         processors, list) else [processors])
                     if processors else None,

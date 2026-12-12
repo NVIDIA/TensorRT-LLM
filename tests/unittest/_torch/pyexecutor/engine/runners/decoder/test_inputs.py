@@ -48,6 +48,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.interface import PreparedInpu
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._torch.speculative.interface import INVALID_PROMPT_LOOKAHEAD_TOKEN
 from tensorrt_llm._torch.speculative.spec_sampler_base import SampleStateTensorsSpec
 from tensorrt_llm._torch.utils import (
@@ -55,9 +56,11 @@ from tensorrt_llm._torch.utils import (
     set_per_request_prefill_cuda_graph_flag,
 )
 from tensorrt_llm.bindings import SamplingConfig
+from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalItemMetadata,
+    MultimodalParams,
     MultimodalRuntimeData,
     strip_mm_data_for_generation,
 )
@@ -422,6 +425,107 @@ def test_context_prompt_lookahead_stops_at_prompt_boundary() -> None:
     # back to the token the target just sampled.
     request.context_chunk_size = 3
     assert _get_context_prompt_lookahead_token(request, 5) == INVALID_PROMPT_LOOKAHEAD_TOKEN
+
+
+@pytest.mark.cpu_only
+def test_context_only_mrope_is_exported_once_on_last_chunk() -> None:
+    """A chunked context-only prefill copies its mRoPE state for decode only once."""
+    position_ids = torch.arange(15).reshape(3, 1, 5)
+    request = LlmRequest(
+        request_id=1,
+        max_new_tokens=1,
+        input_tokens=[10, 11, 12, 13, 14],
+        sampling_config=SamplingConfig(SamplingParams()._get_sampling_config()),
+        is_streaming=False,
+        llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+        py_multimodal_data={
+            "mrope_config": {
+                "mrope_position_ids": position_ids,
+                "mrope_position_deltas": torch.tensor([[-2]]),
+            }
+        },
+    )
+    export = Mock(wraps=request.py_result.set_mrope_position)
+    request.py_result.set_mrope_position = export
+    preparer = _input_preparer()
+    host = HostInputs(
+        use_mrope=True, mrope_dummy_seq_slot=0, extra_inputs=None, context_prompt_lookahead=None
+    )
+
+    # Prefetched tensors can already be staged before the first chunk. Meta
+    # tensors exercise that path on CPU-only CI and cannot be copied back.
+    assert request.py_multimodal_params is not None
+    request.py_multimodal_params.to_device("multimodal_data", "meta")
+    with (
+        patch.object(MultimodalParams, "to_device"),
+        patch.object(torch.Tensor, "cpu", side_effect=AssertionError("unexpected host copy")),
+    ):
+        for begin, end in ((0, 2), (2, 4), (4, 5)):
+            request.context_current_position = begin
+            request.context_chunk_size = end - begin
+            prompt_tokens = request.get_tokens(0)[begin:end]
+            preparer._pack_context_multimodal(host, request, begin, end, begin, prompt_tokens, 0)
+            assert export.call_count == (1 if end == 5 else 0)
+
+    exported = SharedTensorContainer.from_dict(request.py_result.mrope_position_ids_handle)
+    assert torch.equal(exported.get_local_view(), position_ids)
+    delta = SharedTensorContainer.from_dict(request.py_result.mrope_position_deltas_handle)
+    assert torch.equal(delta.get_local_view(), torch.tensor([[-2]]))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("delta_dtype", [torch.int32, torch.int64])
+def test_helix_generation_mrope_uses_the_global_position(delta_dtype: torch.dtype) -> None:
+    """Each Helix rank packs the global rotary position and keeps its own KV length."""
+    # A generation-only request with max_tokens=2: each rank holds 32 of the 64
+    # prompt tokens, and context sampled the first token. The forward for the
+    # second token takes that token at position 64; a delta of -4 makes it 60.
+    config = decoder_config(max_num_tokens=4, use_mrope=True)
+    for cp_rank in range(2):
+        mapping = Mapping(
+            world_size=2,
+            cp_size=2,
+            cp_config={"cp_type": CpType.HELIX, "tokens_per_block": 32},
+            rank=cp_rank,
+        )
+        buffers = SimpleNamespace(
+            position_ids_cuda=torch.empty(4, dtype=torch.int32),
+            mrope_position_ids_cuda=torch.empty((3, 1, 4), dtype=torch.int32),
+        )
+        preparer = input_preparer(config, model=None, mapping=mapping, buffers=buffers)
+        request = LlmRequest(
+            request_id=1,
+            max_new_tokens=2,
+            input_tokens=list(range(32)),
+            sampling_config=SamplingConfig(SamplingParams()._get_sampling_config()),
+            is_streaming=False,
+        )
+        request.add_new_token(7, 0)
+        request.py_decoding_iter = 1
+        request.py_seq_slot = 0
+        request.total_input_len_cp = 64
+        # Position 64 starts the third block, which rank 0 owns.
+        request.py_helix_is_inactive_rank = cp_rank != 0
+        request.seqlen_this_rank_cp = 33 if cp_rank == 0 else 32
+        # Where the first decode step keeps the delta after moving it to the device.
+        request.py_mrope_position_delta = torch.tensor([[-4]], dtype=delta_dtype)
+        host = HostInputs(
+            use_mrope=True,
+            mrope_dummy_seq_slot=config.max_num_tokens,
+            extra_inputs=_NO_EXTRA_INPUTS,
+            context_prompt_lookahead=None,
+        )
+        preparer._prepare_helix_state(host, None)
+        host.lists.generation_requests.append(request)
+        updates: list[tuple[int, int, torch.Tensor]] = []
+        preparer._pack_generation_requests(
+            host, frozenset(), None, batched_mrope_generation_updates=updates
+        )
+        host.total_num_tokens = 1
+        preparer._copy_position_ids_to_device(host, batched_mrope_generation_updates=updates)
+
+        assert buffers.mrope_position_ids_cuda[:, 0, 0].tolist() == [60, 60, 60]
+        assert host.lists.num_cached_tokens_per_seq == [32]
 
 
 @pytest.mark.cpu_only

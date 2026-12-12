@@ -346,6 +346,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                                 BaseMultimodalDummyInputsBuilder):
 
     supports_tokenization_cache = True
+    uses_mrope = True
 
     def export_decode_state(
             self, multimodal_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -403,24 +404,18 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             array = np.frombuffer(raw, dtype="<i8").astype(
                 np.int64).reshape(expected_shape)
             arrays[name] = array
+        # The prompt of prepared state is bounded by the checkpoint's rotary
+        # table before any tensor or handle is made.
         text_config = getattr(self.config, "text_config", self.config)
         max_positions = getattr(text_config, "max_position_embeddings", None)
         if type(max_positions) is not int or not 0 < max_positions <= 2**31:
             raise ValueError("invalid Qwen mRoPE model position bound")
-        if max_length is None:
-            max_length = max_positions
-        if prompt_length <= 0 or max_length < prompt_length:
-            raise ValueError("invalid Qwen mRoPE prompt length")
-        positions = arrays["mrope_position_ids"]
-        if np.any(positions < 0) or np.any(positions >= max_positions):
+        if np.any(arrays["mrope_position_ids"] >= max_positions):
             raise ValueError("Qwen mRoPE positions exceed model bounds")
-        delta = int(arrays["mrope_position_deltas"][0, 0])
-        if delta != int(positions.max()) + 1 - prompt_length:
-            raise ValueError("inconsistent Qwen mRoPE position delta")
-        # Include every possible decode position before handing state to the GPU.
-        last_position = max_length - 1 + delta
-        if not 0 <= last_position < max_positions:
-            raise ValueError("Qwen mRoPE decode positions exceed model bounds")
+        self.check_mrope_positions(
+            arrays["mrope_position_ids"],
+            int(arrays["mrope_position_deltas"][0, 0]), prompt_length,
+            max_positions if max_length is None else max_length)
         arrays["mrope_position_deltas"] = arrays[
             "mrope_position_deltas"].astype(np.int32)
         return {
@@ -429,6 +424,26 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                 for name, array in arrays.items()
             }
         }
+
+    def check_mrope_positions(self,
+                              positions: np.ndarray,
+                              delta: int,
+                              prompt_length: int,
+                              max_length: Optional[int] = None) -> None:
+        """Check the prompt's positions and delta for a handed-off prompt.
+
+        The delta places the first decode position right after the highest
+        prompt position. The rotary table is not read here: model_kwargs can
+        resize it on the worker, which bounds the prompt by its own table and
+        stops decoding at the table's end.
+        """
+        if prompt_length <= 0 or (max_length is not None
+                                  and max_length < prompt_length):
+            raise ValueError("invalid Qwen mRoPE prompt length")
+        if np.any(positions < 0):
+            raise ValueError("Qwen mRoPE positions exceed model bounds")
+        if delta != int(positions.max()) + 1 - prompt_length:
+            raise ValueError("inconsistent Qwen mRoPE position delta")
 
     def __init__(self,
                  model_path: str,

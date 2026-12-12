@@ -130,7 +130,7 @@ class PoolingCompletion:
 
 
 class MultimodalEmbeddingCompletion:
-    """Export each request's multimodal embeddings, and its MRoPE positions, as CUDA IPC handles.
+    """Export multimodal embeddings as shared handles and MRoPE positions by value.
 
     A request without multimodal items in the batch completes without a result. Only the rank
     whose responses reach the frontend exports: an exported allocation stays alive until a

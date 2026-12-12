@@ -167,6 +167,7 @@ def route_client(tmp_path):
 
     def generate_async(*, inputs, **kwargs):
         captured["inputs"] = inputs
+        captured["params"] = kwargs["disaggregated_params"]
         return SimpleNamespace(request_id=1, prompt_token_ids=RELAYED_TOKEN_IDS, finished=True)
 
     server = make_stub_openai_server(tmp_path, MODEL, _StubModelConfig(), generate_async)
@@ -204,6 +205,29 @@ def test_generation_only_drops_relayed_media(route_client, media_kind):
     assert "mm_item_order" not in prompt
 
 
+def test_generation_first_text_keeps_literal_placeholder(route_client, monkeypatch):
+    from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
+
+    async def render(resources, media, **kwargs):
+        return SimpleNamespace(text="<|image_pad|>", template_text="<|image_pad|>"), await media
+
+    monkeypatch.setattr("tensorrt_llm.serve.openai_server.render_conversation_with_media", render)
+    client, captured = route_client
+    response = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "Explain <|image_pad|>."}],
+            "disaggregated_params": {
+                "request_type": "generation_only",
+                "schedule_style": DisaggScheduleStyle.GENERATION_FIRST,
+            },
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert captured["params"].multimodal_positions == captured["params"].multimodal_lengths == []
+
+
 def test_generation_only_never_loads_relayed_media(route_client):
     """The media is not loaded at all, rather than loaded and then dropped.
 
@@ -219,6 +243,17 @@ def test_generation_only_never_loads_relayed_media(route_client):
 
     assert response.status_code == 200, response.text
     assert "multi_modal_data" not in captured["inputs"]
+
+
+def test_generation_first_resolves_media_with_token_ids(route_client):
+    """No context reply exists yet, so the media is this worker's to process."""
+    from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
+
+    disagg = {
+        "request_type": "generation_only",
+        "schedule_style": DisaggScheduleStyle.GENERATION_FIRST,
+    }
+    assert _post(route_client, "image_url", disagg)["multi_modal_data"]
 
 
 @pytest.mark.parametrize("media_kind", sorted(MEDIA_PARTS))

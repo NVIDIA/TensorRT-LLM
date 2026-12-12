@@ -42,6 +42,7 @@ from tensorrt_llm._startup import _StartupTimer
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._utils import EnergyMonitor
 from tensorrt_llm.checkpoint_format import CheckpointFormat
+from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 # yapf: disable
 from tensorrt_llm.executor import CppExecutorError
 from tensorrt_llm.executor.request import PostprocArgs, PostprocParams
@@ -2973,10 +2974,14 @@ class OpenAIServer(_VideoRoutesMixin):
             # a node-local path, or a single-use or expired URL.
             #
             # prompt_token_ids_b64 counts too; it is decoded into
-            # prompt_token_ids further below.
+            # prompt_token_ids further below. Under generation_first there is
+            # no context reply yet: the ids come from the router or the
+            # caller, so this worker resolves the media like the context one.
             resolve_media = not (disaggregated_params is not None
                                  and disaggregated_params.request_type
-                                 == "generation_only" and
+                                 == "generation_only"
+                                 and disaggregated_params.schedule_style
+                                 != DisaggScheduleStyle.GENERATION_FIRST and
                                  (request.prompt_token_ids is not None
                                   or request.prompt_token_ids_b64))
 
@@ -3027,6 +3032,7 @@ class OpenAIServer(_VideoRoutesMixin):
             rendered_prompt = None
             if request.prompt_token_ids is not None:
                 prompt = request.prompt_token_ids
+                mm_data, mm_embeddings = await mm_coroutines
             else:
                 # Render (and append the forced named-tool prefix, see
                 # ``_build_forced_tool_call_decoding``) while the media loads,
@@ -3091,8 +3097,14 @@ class OpenAIServer(_VideoRoutesMixin):
                     prompt_embeds_rows = None
             prompt = prompt_inputs(prompt)
 
-            if request.prompt_token_ids is not None:
-                mm_data, mm_embeddings = await mm_coroutines
+            if (disaggregated_params is not None
+                    and disaggregated_params.request_type == "generation_only"
+                    and resolve_media and not mm_item_order and not mm_data
+                    and not mm_embeddings
+                    and disaggregated_params.multimodal_positions is None):
+                # This worker rendered the original text without any media parts.
+                disaggregated_params.multimodal_positions = []
+                disaggregated_params.multimodal_lengths = []
             if mm_data:
                 self._attach_multimodal_data(prompt, request, mm_data,
                                              mm_item_order)
