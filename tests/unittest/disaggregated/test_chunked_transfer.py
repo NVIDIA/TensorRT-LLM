@@ -715,6 +715,23 @@ def test_receiver_keeps_a_non_success_status_that_carries_logprobs(status: Agent
     assert session._first_gen_log_probs is None
 
 
+@pytest.mark.parametrize("shape", ["extra-frame", "unknown-status", "non-ascii-status"])
+def test_receiver_fails_the_aux_transfer_on_a_malformed_authenticated_result(shape: str) -> None:
+    """An authenticated writer's malformed result fails the transfer instead of stalling it."""
+    session = _logprob_rx_session()
+    receiver = SimpleNamespace(_get_session=lambda _rid: session)
+    message = _make_aux_result_msg(
+        0, 42, AgentResult.SUCCESS, kv_result_report_token=b"token-0", first_gen_log_probs=b""
+    )
+    if shape == "extra-frame":
+        message.append(b"")
+    else:
+        status = b"NOT_A_STATUS" if shape == "unknown-status" else b"\xff"
+        message = message[:3] + [status] + message[4:5]
+    Receiver._process_aux_agent_result(receiver, b"", message)
+    assert session._aux_status == TaskStatus.ERROR
+
+
 def test_rx_session_wait_complete_reports_task_outcome():
     """RxSession.wait_complete blocks on its task future and reports its outcome."""
     session = _make_rx_session(1)

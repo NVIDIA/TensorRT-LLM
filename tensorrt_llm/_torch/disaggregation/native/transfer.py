@@ -5589,10 +5589,10 @@ class Receiver(ReceiverBase):
         )
 
     def _process_aux_agent_result(self, _send_id: bytes, message: list[bytes]):
-        if len(message) not in (5, 6):
+        if len(message) < 5:
             logger.error("_process_aux_agent_result: malformed auxiliary result, dropping")
             return
-        _msg_type, peer_rank, unique_rid, status = decode_message(message[:4])
+        _msg_type, peer_rank, unique_rid = decode_message(message[:3])
         peer_rank = int(peer_rank)
         unique_rid = int(unique_rid)
         session = self._get_session(unique_rid)
@@ -5616,7 +5616,24 @@ class Receiver(ReceiverBase):
                 f"{peer_rank} does not match its report token, dropping"
             )
             return
-        result = AgentResult(status)
+        try:
+            result = AgentResult(message[3].decode("ascii"))
+        except (UnicodeDecodeError, ValueError):
+            result = None
+        if result is None or len(message) > 6:
+            logger.error(
+                f"_process_aux_agent_result: malformed auxiliary result for request "
+                f"{unique_rid} from writer {peer_rank}; failing the auxiliary transfer"
+            )
+            # A malformed result does not prove the write stopped, so an owned
+            # destination stays retained until the writer settles it.
+            session.process_aux_agent_result(
+                peer_rank,
+                AgentResult.IN_DOUBT
+                if session._aux_physical_owner is not None
+                else AgentResult.FAILED,
+            )
+            return
         first_gen_log_probs = None
         if len(message) == 6 and result != AgentResult.SUCCESS:
             # Only a SUCCESS carries logprobs; the status itself is still the

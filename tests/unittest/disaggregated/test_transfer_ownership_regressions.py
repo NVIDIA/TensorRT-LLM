@@ -4449,6 +4449,44 @@ def test_ambiguous_sender_result_retains_source_and_reports_in_doubt(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("status", [AgentResult.SUCCESS.value.encode("ascii"), b"\xff"])
+def test_receiver_retains_destination_on_malformed_aux_result(status: bytes) -> None:
+    """A malformed authenticated aux result fails the transfer but keeps the slot owned."""
+    rid = 104
+    receiver = _make_owned_receiver()
+    session = RxSession(
+        request_id=rid,
+        params=DisaggregatedParams(
+            disagg_request_id=rid, schedule_style=DisaggScheduleStyle.GENERATION_FIRST
+        ),
+        receiver=receiver,
+        prompt_embeds_digest=None,
+    )
+    task = session.prepare_receive(_sole_piece())
+    task.expected_transfers = 1
+    assert session.try_begin_transfer(task.slice_id, set(), writer_cohort={0})
+    _publish_report_tokens(session)
+    session.process_kv_agent_result(
+        0, 0, True, AgentResult.FAILED, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+    )
+    message = transfer_mod._make_aux_result_msg(
+        0, rid, AgentResult.SUCCESS, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+    )
+    message[3] = status
+    message += [b"", b""] if status != b"\xff" else []
+    Receiver._process_aux_agent_result(
+        SimpleNamespace(_get_session=lambda _rid: session), b"", message
+    )
+
+    assert session._aux_status == transfer_mod.TaskStatus.ERROR
+    assert not session.resources_drained()
+    assert session.close() is False
+    # This test intentionally models evidence that never settles.
+    session._closed = True
+    receiver._sessions.clear()
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("auxiliary", [False, True])
 def test_receiver_in_doubt_retains_destination_and_closes_admission(
     auxiliary: bool,
