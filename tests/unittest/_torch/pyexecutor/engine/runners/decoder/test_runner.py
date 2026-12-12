@@ -339,7 +339,7 @@ def test_full_context_logits_mixed_with_decode() -> None:
     for request in (a, b):
         request.context_current_position = 0
         request.context_remaining_length = request.context_chunk_size = request.py_prompt_len
-        request.py_result = Mock()
+        request.py_result = Mock(context_rows_end=0)
     b.py_return_context_logits = b.py_context_logits_explicit = True
     b.prepopulated_prompt_len = 0
     b.py_prompt_logprobs = None
@@ -1374,6 +1374,8 @@ def test_full_context_rows_reach_their_own_requests() -> None:
         return SimpleNamespace(
             request_id=request_id,
             context_chunk_size=chunk,
+            context_current_position=0,
+            orig_prompt_len=chunk,
             prepopulated_prompt_len=0,
             py_return_context_logits=returns,
             py_context_logits_explicit=returns,
@@ -1383,7 +1385,9 @@ def test_full_context_rows_reach_their_own_requests() -> None:
             py_logits_post_processors=None,
             py_guided_decoding_params=guided,
             state=None,
-            py_result=SimpleNamespace(append_context_logits=append_context_logits),
+            py_result=SimpleNamespace(
+                append_context_logits=append_context_logits, context_rows_end=0
+            ),
         )
 
     # Prompt chunks of 2, 3 and 4 tokens (the middle request returns no

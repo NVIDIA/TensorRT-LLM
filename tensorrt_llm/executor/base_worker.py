@@ -64,7 +64,8 @@ from .request import GenerationRequest, LoRARequest, PostprocParams
 from .startup_checks import no_visible_gpu_error
 from .utils import (ErrorResponse, PackedResponses, PostprocWorkerConfig,
                     RequestError, ResponseWrapper, bucket_responses_by_frontend,
-                    context_length_exceeded_message, frontend_lane_index,
+                    context_length_exceeded_message,
+                    event_loop_terminated_message, frontend_lane_index,
                     get_metrics_dict, is_llm_response)
 
 if TYPE_CHECKING:
@@ -1917,7 +1918,7 @@ class AwaitResponseHelper:
         clear and the kill fires, which is the safe direction: a spurious
         world-kill costs a traceback, a missed one costs the job.
         """
-        error_msg = f"Event loop terminated with error: {error}"
+        error_msg = event_loop_terminated_message(error)
         can_reach_client = (
             self._resolve_handler_kind()
             is AwaitResponseHelper.HandlerKind.single_process_worker)

@@ -35,6 +35,8 @@ from tensorrt_llm._torch.pyexecutor.guided_decoder import (
     GuidedRequests,
     rows_have_valid_token,
 )
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
+from tensorrt_llm._torch.pyexecutor.py_executor import _UNBOUNDED_PAUSE_MAX_INPUT_LEN
 from tensorrt_llm.bindings.executor import GuidedDecodingParams
 from tensorrt_llm.llmapi.llm_args import GuidedDecodingConfig
 
@@ -1625,3 +1627,103 @@ def test_rank_split_fails_a_request_on_every_rank_when_the_ranks_built_different
         assert torch.equal(
             rows, reference[0][2][expected[reference[0][1].nonzero().flatten()].bool()]
         )
+
+
+# --- recompute: a new matcher replays the tokens generated before the recompute ------------------------------------
+
+
+def _recomputed_request(request_id: int, params, generated: List[int]) -> LlmRequest:
+    """A guided request in slot 0 that generated `generated` and was then recomputed, so its prompt ends with them
+    (a request that generated nothing is never recomputed)."""
+    request = LlmRequest(
+        request_id=request_id,
+        max_new_tokens=8,
+        input_tokens=_tokens("xyz"),
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+    )
+    request.py_guided_decoding_params = params
+    for token in generated:
+        request.add_new_token(token, 0)
+    if generated:
+        # Pause the request with the input-length cap that PyExecutor uses for a recompute.
+        request.reset_for_recompute(_UNBOUNDED_PAUSE_MAX_INPUT_LEN)
+    request.py_seq_slot = 0
+    return request
+
+
+def _build_context_chunk(decoder, request: LlmRequest, chunk_size=None) -> list:
+    """Build the next context chunk of `request`, of `chunk_size` tokens or the rest of its prompt."""
+    request.context_chunk_size = (
+        request.context_remaining_length if chunk_size is None else chunk_size
+    )
+    return decoder._build(
+        GuidedRequests(
+            [GuidedRequest.from_llm_request(request)],
+            num_contexts=1,
+            num_generations=0,
+            max_num_draft_tokens=0,
+        )
+    )
+
+
+@needs_gpu
+@pytest.mark.parametrize("backend", _BACKENDS)
+@pytest.mark.parametrize("accepts", [True, False], ids=["accepted", "rejected"])
+def test_recompute_replays_generated_tokens_into_matcher(backend, accepts):
+    """The new matcher of a recomputed request accepts the tokens the request generated, so its row guides the
+    token after them; a generated token the grammar rejects fails the request."""
+    decoder = _make_decoder(backend, 1, 0)
+    request = _recomputed_request(7, _regex("ab[0-9]"), _tokens("ab" if accepts else "ax"))
+
+    failed = _build_context_chunk(decoder, request)
+
+    if accepts:
+        assert failed == []
+        assert _allowed(decoder.bitmask_host[0]) == _tokens("0123456789")
+    else:
+        assert [request_id for request_id, _ in failed] == [7]
+        assert f"rejected token {ord('x')}" in failed[0][1]
+    # Only a request that is not failed gets a next-token mask.
+    assert decoder.token_mask_host[0].item() == int(accepts)
+
+
+@needs_gpu
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_recompute_replay_stops_at_terminated_matcher(backend):
+    """A request that generated past EOS (ignore_eos) replays only up to EOS, and its terminated matcher guides no
+    further token."""
+    decoder = _make_decoder(backend, 1, 0)
+    request = _recomputed_request(7, _regex("ab"), _tokens("ab") + [_EOS] + _tokens("c"))
+
+    assert _build_context_chunk(decoder, request) == []
+    assert decoder.grammar_matchers[0].is_terminated()
+    assert decoder.token_mask_host[0].item() == 0
+
+
+@needs_gpu
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_recompute_chunked_and_second_recompute_replay_exact_tokens(backend):
+    """A request never recomputed replays nothing; a recomputed one replays at its last context chunk only, and a
+    second recompute replays every token generated after the user's prompt."""
+    params = _regex("abc[0-9]")
+    decoder = _make_decoder(backend, 1, 0)
+    assert _build_context_chunk(decoder, _recomputed_request(8, params, [])) == []
+    assert _allowed(decoder.bitmask_host[0]) == _tokens("a")
+
+    decoder = _make_decoder(backend, 1, 0)
+    request = _recomputed_request(9, params, _tokens("ab"))
+    # A context chunk that is not the last one creates no matcher.
+    assert _build_context_chunk(decoder, request, chunk_size=2) == []
+    assert decoder.grammar_matchers[0] is None
+    request.move_to_next_context_chunk()
+    assert _build_context_chunk(decoder, request) == []
+    assert _allowed(decoder.bitmask_host[0]) == _tokens("c")
+
+    # One more token and a second recompute: the C++ orig_prompt_len still marks the end of the user's prompt.
+    request.move_to_next_context_chunk()
+    request.add_new_token(ord("c"), 0)
+    request.reset_for_recompute(_UNBOUNDED_PAUSE_MAX_INPUT_LEN)
+    request.py_seq_slot = 0
+    assert _build_context_chunk(decoder, request) == []
+    assert _allowed(decoder.bitmask_host[0]) == _tokens("0123456789")
