@@ -9827,6 +9827,40 @@ def _forward_in_two_chunks(backend) -> Tuple[torch.Tensor, torch.Tensor]:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "rank,all_rank_num_tokens,chunk_size",
+    [(2, [4, 6], 2), (1, [6, 2], 3)],
+    ids=["pipeline_parallel", "context_parallel"],
+)
+def test_attention_dp_multi_chunk_forward_uses_tp_rank(
+    rank: int, all_rank_num_tokens: list[int], chunk_size: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _FreshOutputBackend([_MAIN_STREAM])
+    run_moe = Mock(wraps=backend.run_moe)
+    monkeypatch.setattr(backend, "run_moe", run_moe)
+    moe = _chunking_moe(backend, num_chunks=2)
+    moe.use_dp = True
+    moe.rank = rank
+    moe.mapping = SimpleNamespace(tp_rank=0, tp_size=2)
+    moe.parallel_size = moe.mapping.tp_size
+    moe.aux_stream = None
+
+    num_tokens = all_rank_num_tokens[0]
+    x = torch.arange(num_tokens * 8, dtype=torch.bfloat16).reshape(num_tokens, 8)
+    out = ExternalCommMoEScheduler(moe).forward(
+        x,
+        torch.zeros((num_tokens, 4)),
+        do_finalize=True,
+        output_dtype=torch.bfloat16,
+        all_rank_num_tokens=all_rank_num_tokens,
+        use_dp_padding=False,
+    )
+
+    assert [call.args[0].x.shape[0] for call in run_moe.call_args_list] == [chunk_size, chunk_size]
+    torch.testing.assert_close(out, x * 2, rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
 def test_mxfp8_fused_fc12_forward_routes_before_run_moe_without_comm():
     """The MXFP8 fused FC12 op takes precomputed routing, so a single-rank
     layer with no communication strategy and no attention DP must still route
