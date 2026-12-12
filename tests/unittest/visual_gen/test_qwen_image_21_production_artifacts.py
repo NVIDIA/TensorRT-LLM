@@ -25,6 +25,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE = REPO_ROOT / "examples" / "visual_gen" / "models" / "qwen_image_21.py"
 CONFIG = REPO_ROOT / "examples" / "visual_gen" / "configs" / "qwen-image-2.1-bf16-1gpu.yaml"
@@ -41,6 +43,7 @@ PROHIBITED_DIFFUSERS_RUNTIME_IMPORTS = {
     "QwenImageTransformer2DModel",
     "AutoencoderKLQwenImage",
     "QwenImage21Pipeline",
+    "QwenImage21Transformer2DModel",
 }
 
 
@@ -49,19 +52,49 @@ def test_qwen_image_21_production_files_are_checked_in() -> None:
         assert path.is_file(), f"missing production artifact: {path.relative_to(REPO_ROOT)}"
 
 
-def test_qwen_image_21_example_does_not_import_upstream_pipeline_or_transformer() -> None:
-    tree = ast.parse(EXAMPLE.read_text(encoding="utf-8"), filename=str(EXAMPLE))
+def _prohibited_diffusers_imports(source: str) -> set[str]:
+    tree = ast.parse(source)
     imported_names: set[str] = set()
+    module_aliases: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("diffusers"):
             imported_names.update(alias.name for alias in node.names)
         elif isinstance(node, ast.Import):
-            imported_names.update(
-                alias.name.split(".")[0]
-                for alias in node.names
-                if alias.name.startswith("diffusers")
-            )
-    assert imported_names.isdisjoint(PROHIBITED_DIFFUSERS_RUNTIME_IMPORTS), imported_names
+            for alias in node.names:
+                if alias.name.startswith("diffusers"):
+                    module_aliases.add(alias.asname or alias.name.split(".")[0])
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            root = node.value
+            while isinstance(root, ast.Attribute):
+                root = root.value
+            if isinstance(root, ast.Name) and root.id in module_aliases:
+                imported_names.add(node.attr)
+    return imported_names & PROHIBITED_DIFFUSERS_RUNTIME_IMPORTS
+
+
+def test_qwen_image_21_example_does_not_import_upstream_pipeline_or_transformer() -> None:
+    assert not _prohibited_diffusers_imports(EXAMPLE.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from diffusers import QwenImage21Transformer2DModel",
+        "from diffusers import QwenImage21Transformer2DModel as Transformer",
+        "import diffusers; diffusers.QwenImage21Transformer2DModel()",
+        "import diffusers as d; d.QwenImage21Transformer2DModel()",
+        "import diffusers.models as m; m.QwenImage21Transformer2DModel()",
+    ],
+)
+def test_import_guard_detects_transformer_aliases(source):
+    assert _prohibited_diffusers_imports(source) == {"QwenImage21Transformer2DModel"}
+
+
+def test_import_guard_allows_reused_components():
+    assert not _prohibited_diffusers_imports(
+        "from diffusers import AutoencoderKLQwenImage21, FlowMatchEulerDiscreteScheduler"
+    )
 
 
 def test_qwen_image_21_config_records_production_defaults_without_unsupported_keys() -> None:

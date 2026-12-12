@@ -119,9 +119,9 @@ def _coerce_positive_int(value: object, *, key: str) -> int:
         raise ValueError(f"{key} must be a positive integer, got boolean {value!r}")
     try:
         parsed = int(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"{key} must be a positive integer, got {value!r}") from exc
-    if parsed <= 0:
+    if parsed <= 0 or (not isinstance(value, str) and parsed != value):
         raise ValueError(f"{key} must be a positive integer, got {parsed}")
     return parsed
 
@@ -144,7 +144,7 @@ def resolve_num_inference_steps(
         value = manifest.get(key)
         if value not in (None, ""):
             return _coerce_positive_int(value, key=key)
-    env = env or os.environ
+    env = os.environ if env is None else env
     for key in _STEP_ENV_KEYS:
         value = env.get(key)
         if value not in (None, ""):

@@ -18,6 +18,7 @@ from tensorrt_llm._torch.visual_gen.models.qwen_image_21.config import (
 from tensorrt_llm._torch.visual_gen.models.qwen_image_21.manifest import (
     candidate_metadata,
     flatten_generation_manifest,
+    load_generation_manifest,
 )
 
 
@@ -32,6 +33,43 @@ def test_qwen_image_21_step_resolution_honors_env_then_sdk_default():
     assert resolve_num_inference_steps({}, {}) == DEFAULT_NUM_INFERENCE_STEPS
     with pytest.raises(ValueError):
         resolve_num_inference_steps({"num_inference_steps": 0}, {})
+
+
+@pytest.mark.parametrize("value", [12.9, True, -1, 0, float("inf"), float("nan")])
+def test_step_resolution_rejects_invalid_integers(value):
+    with pytest.raises(ValueError, match="positive integer"):
+        resolve_num_inference_steps({"num_inference_steps": value}, {})
+
+
+def test_empty_environment_does_not_read_process_environment(monkeypatch):
+    monkeypatch.setenv("NUM_INFERENCE_STEPS", "7")
+    assert resolve_num_inference_steps({}, {}) == DEFAULT_NUM_INFERENCE_STEPS
+    assert resolve_num_inference_steps({}, None) == 7
+
+
+@pytest.mark.parametrize("text", ["[]", "false", "0", "''", "[1]", "hello"])
+def test_manifest_rejects_non_mapping_yaml(tmp_path, text):
+    path = tmp_path / "manifest.yaml"
+    path.write_text(text)
+    with pytest.raises(ValueError, match="mapping"):
+        load_generation_manifest(path)
+
+
+@pytest.mark.parametrize("text", ["", "null", "{}"])
+def test_manifest_accepts_empty_mapping(tmp_path, text):
+    path = tmp_path / "manifest.yaml"
+    path.write_text(text)
+    assert load_generation_manifest(path) == {}
+
+
+def test_markerless_checkpoint_falls_back_to_explicit_hf_id(tmp_path):
+    source = resolve_checkpoint_source(
+        {"local_path": str(tmp_path), "hf_model_id": "Qwen/Qwen-Image-2.1", "revision": "abc"}
+    )
+    assert source.source == "huggingface"
+    assert source.path_or_id == "Qwen/Qwen-Image-2.1"
+    assert source.revision == "abc"
+    assert not source.local_files_only
 
 
 def test_qwen_image_21_shape_defaults_match_native_pipeline():
