@@ -174,12 +174,24 @@ class TestMediaRefValidation:
                 image_reference=[MediaRef(content="a.png", format="path"), "b.png"],
             )
 
+    def test_bytes_content_is_shown_by_size_in_repr(self):
+        """The serve routes log the whole params object, so a payload must not be in it."""
+        from tensorrt_llm.visual_gen import MediaRef, VisualGenParams
+
+        params = VisualGenParams(image_reference=MediaRef(content=b"\x89PNG" * 64, format="bytes"))
+
+        shown = f"{params}"
+        assert "<256 bytes>" in shown
+        assert "PNG" not in shown
+        assert "a.png" in repr(MediaRef(content="a.png", format="path"))
+
     def test_format_is_required(self):
         from pydantic import ValidationError
 
         from tensorrt_llm.visual_gen import MediaRef
 
         with pytest.raises(ValidationError, match=r"format\s+Field required"):
+            # pyrefly: ignore [missing-argument]
             MediaRef(content="a.png")
 
     @pytest.mark.parametrize(
@@ -905,6 +917,16 @@ class TestRequestValidation:
         executor = self._make_mock_executor(LTX2Pipeline)
         req = self._make_request(extra_params={"stg_scale": 0.5})
         self._merge_and_validate(executor, req)  # should not raise
+
+    def test_deprecated_cosmos3_view_point_remains_accepted(self):
+        from tensorrt_llm._torch.visual_gen.models.cosmos3.defaults import COSMOS3_EXTRA_SPECS
+        from tensorrt_llm.visual_gen.params import VisualGenParams, validate_visual_gen_params
+
+        validate_visual_gen_params(
+            VisualGenParams(extra_params={"view_point": "ego_view"}),
+            declared_defaults={},
+            extra_param_specs=COSMOS3_EXTRA_SPECS,
+        )
 
     def test_spec_validator_runs_at_preflight(self):
         """Per-param validators turn deterministic client errors into 400s at

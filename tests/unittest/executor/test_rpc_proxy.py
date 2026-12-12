@@ -1,9 +1,12 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 import time
 
 import pytest
 from test_base_worker import create_fake_llm_args
 
-from tensorrt_llm.executor.rpc_proxy import GenerationExecutorRpcProxy
+from tensorrt_llm.llmapi.engine_client.rpc_proxy import \
+    GenerationExecutorRpcProxy
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.llmapi.tokenizer import TransformersTokenizer
 from tensorrt_llm.llmapi.utils import logger_debug
@@ -14,7 +17,7 @@ from utils.llm_data import llm_models_root
 from utils.util import similar, skip_single_gpu
 # isort: on
 
-model_path = llm_models_root() / "llama-models-v2/TinyLlama-1.1B-Chat-v1.0"
+model_path = llm_models_root() / "Qwen3/Qwen3-0.6B"
 
 
 class TestRpcProxy:
@@ -32,7 +35,6 @@ class TestRpcProxy:
 
         proxy = GenerationExecutorRpcProxy(
             worker_kwargs={
-                "engine": model_path,
                 "llm_args": llm_args,
                 "model_world_size": tp_size,
                 "hf_model_dir": model_path,

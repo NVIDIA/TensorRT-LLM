@@ -20,15 +20,17 @@ from openai_harmony import Message
 
 from tensorrt_llm.serve.responses_utils import ConversationHistoryStore
 
+pytestmark = pytest.mark.cpu_only
+
 
 @pytest.fixture
 def progress_checked_store(monkeypatch: pytest.MonkeyPatch) -> ConversationHistoryStore:
     store = ConversationHistoryStore()
     pop_conversation = store._pop_conversation_by_conversation_id
 
-    def pop_with_progress_check(conversation_id: str) -> None:
+    def pop_with_progress_check(conversation_id: str, *args: int) -> None:
         previous_length = len(store.conversations[conversation_id])
-        pop_conversation(conversation_id)
+        pop_conversation(conversation_id, *args)
         # Fail a non-progressing regression instead of hanging the test runner.
         assert len(store.conversations[conversation_id]) < previous_length
 
@@ -199,3 +201,17 @@ async def test_store_response_trims_harmony_history_without_final_channel(
 
     history = await store.get_conversation_history("resp_1")
     assert history == prefix + outputs[-(store.conversation_capacity - len(prefix)) :]
+
+
+@pytest.mark.asyncio
+async def test_store_messages_trims_unfinished_tail_after_completed_turn(
+    progress_checked_store: ConversationHistoryStore,
+) -> None:
+    store = progress_checked_store
+    instructions = [_message(role, role, False) for role in ("system", "developer")]
+    inputs = [_message("user", str(i), False) for i in range(store.conversation_capacity)]
+    messages = [instructions[0], *_turns(1), inputs[0], instructions[1], *inputs[1:]]
+
+    await store.store_messages("resp_1", messages, prev_resp_id=None)
+
+    assert await store.get_conversation_history("resp_1") == instructions + inputs[2:]

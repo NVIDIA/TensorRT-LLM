@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import io
 import os
 import tempfile
@@ -10,11 +13,12 @@ import pytest
 import torch
 import yaml
 from PIL import Image
+from transformers import AutoProcessor
 
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm.inputs import encode_base64_image
 
-from ..test_llm import get_model_path
+from ..model_paths import get_model_path
 from .openai_server import RemoteOpenAIServer
 
 pytestmark = pytest.mark.threadleak(enabled=False)
@@ -43,6 +47,7 @@ def temp_extra_llm_api_options_file(request):
             "kv_cache_config": {
                 "enable_block_reuse": False,
                 "free_gpu_memory_fraction": 0.6,
+                "use_kv_cache_manager_v2": True,
             },
         }
 
@@ -66,7 +71,11 @@ def server(model_name: str, temp_extra_llm_api_options_file: str):
         "--max_num_tokens",
         "16384",
     ]
-    with RemoteOpenAIServer(model_path, args) as remote_server:
+    # The tests below send media as local paths under the test data root.
+    env = os.environ.copy()
+    env["TRTLLM_MEDIA_ALLOWED_INPUT_DIR"] = str(llm_models_root() /
+                                                "multimodals" / "test_data")
+    with RemoteOpenAIServer(model_path, args, env=env) as remote_server:
         yield remote_server
 
 
@@ -134,6 +143,41 @@ def test_single_chat_session_image(client: openai.OpenAI, model_name: str):
         == chat_completion.choices[0].message.content
 
 
+@pytest.mark.parametrize("typed", [True, False], ids=["message", "untyped"])
+def test_responses_image_input(client: openai.OpenAI, model_name: str,
+                               typed: bool):
+    """An input_image sent to /v1/responses has to reach the model.
+
+    The text is the same with and without the image, so an image that never
+    reaches the model leaves the input token count of a text-only request.
+    """
+    image_url = str(llm_models_root() / "multimodals" / "test_data" /
+                    "seashore.png")
+    question = {
+        "type": "input_text",
+        "text": "Describe the natural environment in the image."
+    }
+    image = {"type": "input_image", "image_url": image_url, "detail": "auto"}
+
+    def user_item(*parts):
+        item = {"role": "user", "content": list(parts)}
+        if typed:
+            item["type"] = "message"
+        return item
+
+    with_image = client.responses.create(model=model_name,
+                                         input=[user_item(question, image)],
+                                         max_output_tokens=16,
+                                         temperature=0.0)
+    text_only = client.responses.create(model=model_name,
+                                        input=[user_item(question)],
+                                        max_output_tokens=16,
+                                        temperature=0.0)
+
+    assert with_image.output_text
+    assert with_image.usage.input_tokens > text_only.usage.input_tokens
+
+
 # used by mm_encoder_server
 @pytest.fixture(scope="module")
 def extra_encoder_options() -> bool:
@@ -173,10 +217,19 @@ def test_single_chat_session_image_embeds(
 
     image_content = messages[0]["content"][1]
     assert image_content["type"] == "image_url"
+    # mRoPE needs the image grid. The encoder's handle has it; it must match
+    # the model's image processor.
+    image_grid_thw = mm_embed_handle["metadata"]["image_grid_thw"]
+    image_processor = AutoProcessor.from_pretrained(
+        get_model_path(model_name)).image_processor
+    image = Image.open(image_content["image_url"]["url"]).convert("RGB")
+    assert image_grid_thw == image_processor(
+        images=image, return_tensors="pt")["image_grid_thw"][0].tolist()
     image_content.clear()
     image_content["type"] = "image_embeds"
     image_content["image_embeds"] = {
-        "data": b64encode(mm_embed_bytes).decode("ascii")
+        "data": b64encode(mm_embed_bytes).decode("ascii"),
+        "image_grid_thw": image_grid_thw,
     }
 
     chat_completion_embeds = client.chat.completions.create(
@@ -406,6 +459,7 @@ async def test_chat_streaming_image(async_client: openai.AsyncOpenAI,
     str_chunks: List[str] = []
 
     finish_reason_counter = 0
+    delta = None
     finish_reason: str = None
     async for chunk in stream:
         choice = chunk.choices[0]

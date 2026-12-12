@@ -1,4 +1,4 @@
-# Scaling Video Generation Across NVL72 rack with TensorRT-LLM
+# Scaling Video Generation Across NVL72 rack with TensorRT LLM
 
 By NVIDIA TensorRT LLM Team
 
@@ -6,7 +6,7 @@ By NVIDIA TensorRT LLM Team
 
 Modern Diffusion Transformer (DiT) video generation models such as [Wan 2.2 T2V-A14B](https://huggingface.co/Wan-AI/Wan2.2-T2V-A14B-Diffusers) and [Cosmos3-Super](https://huggingface.co/nvidia/Cosmos3-Super) model are computationally expensive: generating a single 5-second 720p clip takes over five minutes. Almost all of that time is the DiT denoising loop, which runs tens of full forward passes, each over a 70-150k-token sequence. Unlike LLM decode, every denoising step in DiT is a "prefill" - classifier-free guidance (CFG) evaluates the transformer twice, and the VAE decoder has its own peak both in compute and in activation memory. At these sequence lengths, the dense bidirectional attention — quadratic in the sequence — dominates the per-step compute cost. Pipeline parallelism cannot amortize a single-step single-request workload. Tensor parallelism reduces per-layer compute effectively within a node but adds communication in every layer including the FFN. Sequence-parallel methods restrict communication to inside the attention operation and directly attack the dominant cost, which is why the sequence is the natural multi-node scaling axis.
 
-This post describes how the [`VisualGen`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/visual_gen/visual_gen.py#L176) runtime in TensorRT-LLM scales the DiT denoising loop and the VAE decoder from a single NVIDIA B200 to a full GB200 NVL72 rack using techniques like - **CFG**, **Ulysses parallelism**, **Ring Attention**, **Attention2D context parallelism**, and **parallel VAE** - unified under a single PyTorch `DeviceMesh`. The first four shard the DiT's CFG streams and token sequence, while parallel VAE scales the decoder independently. All axes are declarative knobs on [`ParallelConfig`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/visual_gen/args.py#L165); no model code changes are required to go from 1 GPU to 72.
+This post describes how the [`VisualGen`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/visual_gen/visual_gen.py#L176) runtime in TensorRT LLM scales the DiT denoising loop and the VAE decoder from a single NVIDIA B200 to a full GB200 NVL72 rack using techniques like - **CFG**, **Ulysses parallelism**, **Ring Attention**, **Attention2D context parallelism**, and **parallel VAE** - unified under a single PyTorch `DeviceMesh`. The first four shard the DiT's CFG streams and token sequence, while parallel VAE scales the decoder independently. All axes are declarative knobs on [`ParallelConfig`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/visual_gen/args.py#L165); no model code changes are required to go from 1 GPU to 72.
 
 On Wan 2.2 T2V-A14B (a 5-second 1280×720 video, 40 steps), the `CFG=2 × Ulysses=4 × Attention2D 3×3` recipe shrinks the DiT denoising loop by **~53×** going from a single NVIDIA B200 to a full GB200 NVL72 rack - which in turn drives a **~41× end-to-end** speedup. End-to-end trails the denoise speedup because of a fixed tail that stays constant as the DiT is sharded wider, setting the floor by Amdahl's law.
 
@@ -35,7 +35,7 @@ The same runtime carries over unchanged to Cosmos3-Super (a 64B Mixture-of-Trans
 - [Serving with trtllm-serve](#serving-with-trtllm-serve)  
 - [Quality Evaluation](#quality-evaluation)  
 - [Conclusion](#conclusion)  
-- [Picking the Right Configuration](#picking-the-right-configuration)  
+- [Picking the Right Configuration](#picking-the-performant-configuration)  
 - [Limitations and Future Work](#limitations-and-future-work)  
 - [References](#references)
 - [Acknowledgement](#acknowledgement)
@@ -166,7 +166,7 @@ Rank r holds Q_r (fixed) and K/V block for step i
   running output merged after each step  -->  final O_r
 ```
 
-**Online-softmax merge.** Each step yields a partial output and a log-sum-exp (LSE) statistic; [`RingAttention`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/visual_gen/attention_backend/parallel.py) merges them with a streaming softmax recurrence in **fp32**, block by block, until the result matches one global attention pass.
+**Online-softmax merge.** Each step yields a partial output and a log-sum-exp (LSE) statistic; [`RingAttention`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/visual_gen/attention/backends/parallel.py) merges them with a streaming softmax recurrence in **fp32**, block by block, until the result matches one global attention pass.
 
 **Overlapping communication and compute.** The K/V exchange for the next block is posted with non-blocking point-to-point (`batch_isend_irecv`) *before* the current block's FA4 kernel runs, so the neighbor transfer overlaps with attention compute. Even ranks send-then-recv and odd ranks recv-then-send to avoid deadlock; the final ring step skips the exchange entirely.
 
@@ -191,7 +191,7 @@ So **Q expands by `col_size`** (a row holds `col_size` ranks → $S/\text{row si
 
 Members of a **row (Q) group** end up with identical Q but **disjoint** K/V slices; members of a **column (K/V) group** share identical K/V but hold different Q.
 
-**Local Attention.** The inner backend ([`Attention2DAttention`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/visual_gen/attention_backend/parallel.py)) runs attention with LSE returning a partial output $[B, S/\text{row size}, H, D]$ and a log-sum-exp (LSE) statistic $[B, H, S/\text{row size}]$. The LSE records the softmax normalizer for that partial pass.
+**Local Attention.** The inner backend ([`Attention2DAttention`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/visual_gen/attention/backends/parallel.py)) runs attention with LSE returning a partial output $[B, S/\text{row size}, H, D]$ and a log-sum-exp (LSE) statistic $[B, H, S/\text{row size}]$. The LSE records the softmax normalizer for that partial pass.
 
 **Merge phase.** The `col_size` ranks that share the same Q each attended over a **disjoint slice of K/V** (above: ranks `0`, `1`, `2` all hold queries `{0,1,2}` but keys `{0,3}`, `{1,4}`, `{2,5}` respectively). Their FA4 outputs are partial results for the **same query positions** over **complementary key spans**, so they must be combined **within that row group** to recover the full softmax. For `col_size = 3`, the partial results are spread across 3 GPUs. These are combined into the final output as follows: 
 
@@ -295,7 +295,7 @@ For the full property catalog (every `*_group`, `*_rank`, the flattened `seq_mes
 
 ## NVL72 Scaling Results
 
-All performance numbers in this section use the same measured workload and publish one distributed recipe: [`examples/visual_gen/configs/wan22_t2v_bf16_gb200_nvl72.yml`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/visual_gen/configs/wan22_t2v_bf16_gb200_nvl72.yml).
+All performance numbers in this section use the same measured workload and publish one distributed recipe: [`examples/visual_gen/configs/wan22_t2v_bf16_gb200_nvl72.yaml`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/visual_gen/configs/wan22_t2v_bf16_gb200_nvl72.yaml).
 
 | Item | Value |
 | :--- | :--- |
@@ -348,7 +348,7 @@ compilation_config:
 
 ### Cosmos3-Super
 
-The same runtime scales a very different model unchanged. Cosmos3-Super is a 64B Mixture-of-Transformers with 64 attention heads, generating a longer 189-frame clip — so each denoising step is an even larger dense prefill than Wan. Only the workload and the per-width recipe change; the CFG, Ulysses, Attention2D, and parallel-VAE knobs are identical ([`examples/visual_gen/configs/cosmos3_t2v_bf16_gb200_nvl72.yml`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/visual_gen/configs/cosmos3_t2v_bf16_gb200_nvl72.yml))
+The same runtime scales a very different model unchanged. Cosmos3-Super is a 64B Mixture-of-Transformers with 64 attention heads, generating a longer 189-frame clip — so each denoising step is an even larger dense prefill than Wan. Only the workload and the per-width recipe change; the CFG, Ulysses, Attention2D, and parallel-VAE knobs are identical ([`examples/visual_gen/configs/cosmos3_t2v_bf16_gb200_nvl72.yaml`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/visual_gen/configs/cosmos3_t2v_bf16_gb200_nvl72.yaml))
 
 | Item | Value |
 | :--- | :--- |
@@ -386,7 +386,7 @@ The same `--visual_gen_args` YAML drives `trtllm-serve` for online serving. Dist
 export CONTAINER_IMAGE=/path/to/tensorrt-llm.sqsh
 export PROJECT_ROOT=/path/to/TensorRT-LLM
 export MODEL=Wan-AI/Wan2.2-T2V-A14B-Diffusers
-export SERVER_CONFIG=examples/visual_gen/configs/wan22_t2v_bf16_gb200_nvl72.yml
+export SERVER_CONFIG=examples/visual_gen/configs/wan22_t2v_bf16_gb200_nvl72.yaml
 
 # Fill in <ACCOUNT_NAME> and <PARTITION> with your SLURM account and partition
 sbatch -A <ACCOUNT_NAME> -p <PARTITION> -N 18 --ntasks-per-node=4 --ntasks=72 examples/visual_gen/serve/benchmark_visual_gen_mgmn_distributed.sh
@@ -398,7 +398,7 @@ The script spawns `trtllm-serve` across all allocated ranks in the background, p
 
 We validate the implementation in two ways - **correctness** checks that every parallel configuration reproduces a single-GPU reference forward of the transformer, and **quality** compares full decoded video against a single-GPU reference across many prompts.
 
-#### Distributed correctness
+### Distributed correctness
 
 A single-node (4- and 8-GPU) parity harness ([`test_wan_transformer_parallel.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tests/unittest/_torch/visual_gen/multi_gpu/test_wan_transformer_parallel.py)) runs a BF16 `WanTransformer3DModel` forward (reduced layers, FA4) under each parallel configuration and compares it against an unsharded single-GPU reference on identical weights and seeded inputs.
 
@@ -435,7 +435,7 @@ Against that band, parallelism is essentially free. Every parallel configuration
 
 ## Conclusion
 
-Serving Diffusion Transformers for video generation is a different scaling problem from LLM serving: a single latency-bound request, no KV cache, and full bi-directional attention over a 70–150k-token sequence that dominates all of the tens of denoising steps. The [`VisualGen`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/visual_gen/visual_gen.py#L176) runtime in TensorRT-LLM attacks that cost by unifying four parallelism axes — CFG, Ulysses, Attention2D context parallelism, and parallel VAE — under a single PyTorch `DeviceMesh`, exposed as declarative knobs on `ParallelConfig`. All four axes work together to compress the latency: CFG splits the two guidance streams, halving per-rank compute across the CFG group (2 GPUs, ~2×). Ulysses then shards the sequence until it hits each model's head-count wall (`ulysses ≤ 8` for Wan and Cosmos3), taking the first 16 GPUs to ~14×. Context parallelism carries the DiT the rest of the way to the full rack: we use Attention2D rather than Ring Attention because its 2D row/column groups and $O(N/\sqrt{P})$ collectives hold near-linear scaling at 72 GPUs — where Ring Attention's $O(N)$ cost caps out around 64 — reaching ~49× on the denoise loop. Finally, parallel VAE scales out the decode, which becomes the bottleneck at NVL72 scale once the DiT is this small.
+Serving Diffusion Transformers for video generation is a different scaling problem from LLM serving: a single latency-bound request, no KV cache, and full bi-directional attention over a 70–150k-token sequence that dominates all of the tens of denoising steps. The [`VisualGen`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/visual_gen/visual_gen.py#L176) runtime in TensorRT LLM attacks that cost by unifying four parallelism axes — CFG, Ulysses, Attention2D context parallelism, and parallel VAE — under a single PyTorch `DeviceMesh`, exposed as declarative knobs on `ParallelConfig`. All four axes work together to compress the latency: CFG splits the two guidance streams, halving per-rank compute across the CFG group (2 GPUs, ~2×). Ulysses then shards the sequence until it hits each model's head-count wall (`ulysses ≤ 8` for Wan and Cosmos3), taking the first 16 GPUs to ~14×. Context parallelism carries the DiT the rest of the way to the full rack: we use Attention2D rather than Ring Attention because its 2D row/column groups and $O(N/\sqrt{P})$ collectives hold near-linear scaling at 72 GPUs — where Ring Attention's $O(N)$ cost caps out around 64 — reaching ~49× on the denoise loop. Finally, parallel VAE scales out the decode, which becomes the bottleneck at NVL72 scale once the DiT is this small.
 
 The result is near-ideal scaling of the DiT denoising steps. On Wan 2.2 T2V-A14B, the `CFG=2 × Ulysses=4 × Attention2D 3×3` recipe shrinks the DiT denoise loop ~53× from a single B200 to a full GB200 NVL72 rack (~41× end-to-end), and the *same* recipe applies unchanged to the 64B Cosmos3-Super (~55× denoise, ~33× end-to-end), confirming that the sequence-length sharding pattern generalizes across very different model sizes and sequence lengths. Concretely, a video clip that once took over five minutes to generate now finishes in ~9 seconds on the full GB200 NVL72 rack — and we expect the same approach to carry over to the next generation of longer, higher-resolution video models.
 
@@ -462,7 +462,7 @@ Future directions:
 
 - VisualGen runtime: [`tensorrt_llm/_torch/visual_gen/`](https://github.com/NVIDIA/TensorRT-LLM/tree/main/tensorrt_llm/_torch/visual_gen)  
   - Mesh: [`mapping.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/visual_gen/mapping.py)  
-  - Parallelism wrappers: [`attention_backend/parallel.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/visual_gen/attention_backend/parallel.py)  
+  - Parallelism wrappers: [`attention/backends/parallel.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/visual_gen/attention/backends/parallel.py)  
   - Pipeline base: [`pipeline.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/visual_gen/pipeline.py)  
   - Config models: [`config.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/visual_gen/config.py)  
   - Parallel VAE: [`modules/vae/parallel_vae_interface.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/visual_gen/modules/vae/parallel_vae_interface.py)  
@@ -477,4 +477,4 @@ Future directions:
 
 ## Acknowledgement
 
-Scaling video generation across the GB200 NVL72 rack in TensorRT-LLM is the result of close collaboration spanning multiple people and teams. We are grateful to the dedicated team of engineers whose collective expertise has helped advance the state-of-the-art in terms of video generation performance in TensorRT LLM. We hope that the techniques and the experience shared in this blog will help the developer community better leverage NVIDIA GPU capabilities in their critical video generation applications.
+Scaling video generation across the GB200 NVL72 rack in TensorRT LLM is the result of close collaboration spanning multiple people and teams. We are grateful to the dedicated team of engineers whose collective expertise has helped advance the state-of-the-art in terms of video generation performance in TensorRT LLM. We hope that the techniques and the experience shared in this blog will help the developer community better leverage NVIDIA GPU capabilities in their critical video generation applications.

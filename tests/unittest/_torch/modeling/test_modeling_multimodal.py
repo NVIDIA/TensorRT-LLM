@@ -13,10 +13,14 @@ from typing import Dict, List, Optional, Tuple, Type
 import torch
 from _torch.helpers import create_mock_cuda_graph_runner
 from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig, PreTrainedModel
+from typing_extensions import NotRequired, TypedDict
 from utils.llm_data import llm_models_root
 
 import tensorrt_llm
-from tensorrt_llm._torch.attention.backends.interface import AttentionRuntimeFeatures
+from tensorrt_llm._torch.attention.backends.interface import (
+    AttentionMetadata,
+    AttentionRuntimeFeatures,
+)
 from tensorrt_llm._torch.attention.backends.utils import get_attention_backend
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.model_config import ModelConfig
@@ -26,10 +30,10 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
     is_nemotron_hybrid,
     is_qwen3_hybrid,
 )
-from tensorrt_llm._torch.pyexecutor.mamba_cache_manager import CppMambaHybridCacheManager
-from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
+from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import CppMambaHybridCacheManager
 from tensorrt_llm._utils import str_dtype_to_torch
-from tensorrt_llm.bindings.executor import KvCacheConfig
 from tensorrt_llm.inputs import (
     create_input_processor,
     create_input_processor_with_hash,
@@ -37,8 +41,17 @@ from tensorrt_llm.inputs import (
     prompt_inputs,
 )
 from tensorrt_llm.inputs.multimodal import MultimodalParams, MultimodalRuntimeData
-from tensorrt_llm.llmapi.llm_args import KvCacheConfig as PyKvCacheConfig
+from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
+
+
+class MultimodalForwardInputs(TypedDict):
+    input_ids: torch.Tensor
+    position_ids: torch.Tensor
+    attn_metadata: AttentionMetadata
+    multimodal_params: list[MultimodalParams]
+    mrope_delta_read_seq_slots: NotRequired[torch.Tensor]
+    mrope_delta_write_seq_slots: NotRequired[torch.Tensor]
 
 
 @dataclass(repr=False)
@@ -87,6 +100,8 @@ class MultimodalScenario:
 
 
 class TestModelingMultimodal(unittest.TestCase, ABC):
+    cuda_graph_use_mrope = False
+
     @abstractmethod
     def get_model_config(self) -> Dict:
         """Return the model configuration dictionary."""
@@ -210,7 +225,7 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
                 ):
                     module.post_load_weights()
 
-        # PyTorchModelEngine builds the vision encoders' AttentionMetadata after
+        # ModelEngine builds the vision encoders' AttentionMetadata after
         # load via `setup_mm_encoder_attn_metadata`. These standalone
         # model tests don't go through the engine, so mirror that walk here --
         # otherwise the encoder forward raises on an uninitialized attn_metadata.
@@ -303,12 +318,13 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
         # VL configs (e.g. Qwen3VLConfig) in transformers 5.x no longer
         # proxy text_config attributes to the outer config level.
         text_config = getattr(config, "text_config", config)
-        kv_cache_manager = KVCacheManager(
+        kv_cache_manager = KVCacheManagerV2(
             kv_cache_config,
             tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
             num_layers=text_config.num_hidden_layers,
             num_kv_heads=text_config.num_key_value_heads,
-            head_dim=text_config.hidden_size // text_config.num_attention_heads,
+            head_dim=getattr(text_config, "head_dim", None)
+            or text_config.hidden_size // text_config.num_attention_heads,
             tokens_per_block=tokens_per_block,
             max_seq_len=max_seq_len,
             max_batch_size=batch_size,
@@ -350,9 +366,7 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
         multimodal_params_list = []
         for input in inputs:
             input_processor_with_hash = create_input_processor_with_hash(processor)
-            prompt_token_ids, extra_processed_inputs = input_processor_with_hash(
-                input, sampling_params=None
-            )
+            prompt_token_ids, extra_processed_inputs = input_processor_with_hash(input, None)
             input_ids.extend(prompt_token_ids)
             multimodal_params = MultimodalParams(
                 multimodal_data=extra_processed_inputs.get("multimodal_data"),
@@ -370,12 +384,12 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
 
     def get_trtllm_inputs(
         self,
-        input_ids,
-        multimodal_params_list,
+        input_ids: torch.Tensor,
+        multimodal_params_list: list[MultimodalParams],
         is_gen: bool = False,
-        num_cached_tokens_per_seq: Optional[List[int]] = None,
-        total_prompt_len: Optional[int] = None,
-    ):
+        num_cached_tokens_per_seq: int | list[int] | None = None,
+        total_prompt_len: int | None = None,
+    ) -> MultimodalForwardInputs:
         """Prepare inputs for TensorRT-LLM model forward pass.
 
         `total_prompt_len`: full request prompt length. Required for chunked
@@ -388,6 +402,8 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
             raise ValueError("attn_metadata must be initialized before calling get_trtllm_inputs")
 
         request_ids = [1]
+        if isinstance(num_cached_tokens_per_seq, int):
+            num_cached_tokens_per_seq = [num_cached_tokens_per_seq]
         prompt_lens = [input_ids.size(-1)]
         if is_gen:
             gen_input_ids = torch.tensor([900], dtype=torch.int, device="cuda")
@@ -511,13 +527,15 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
         # keep it in the inputs to satisfy the new HF reference path.
         return processor_inputs
 
-    def run_trtllm_forward(self, trtllm_inputs, use_cuda_graph: bool = False):
+    def run_trtllm_forward(
+        self, trtllm_inputs: MultimodalForwardInputs, use_cuda_graph: bool = False
+    ) -> torch.Tensor:
         """Run forward pass on TensorRT-LLM model."""
         if not use_cuda_graph:
             trtllm_inputs["attn_metadata"].prepare()
             return self.trtllm_model.forward(**trtllm_inputs)
         else:
-            graph_runner = create_mock_cuda_graph_runner(1)
+            graph_runner = create_mock_cuda_graph_runner(1, use_mrope=self.cuda_graph_use_mrope)
             trtllm_inputs["attn_metadata"] = trtllm_inputs[
                 "attn_metadata"
             ].create_cuda_graph_metadata(1)
@@ -525,7 +543,7 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
             # Prepare metadata before capture
             trtllm_inputs["attn_metadata"].prepare()
 
-            key = (1, 0, False)
+            key = KeyType(batch_size=1, draft_len=0)
             graph_runner.capture(
                 key=key,
                 forward_fn=lambda inputs: self.trtllm_model.forward(**inputs),
@@ -638,11 +656,8 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
         if not isinstance(head_dim, int):
             head_dim = text_config.hidden_size // text_config.num_attention_heads
 
-        # CppMambaHybridCacheManager reads Pydantic-only fields
-        # (mamba_state_config, enable_block_reuse) so we have to
-        # construct the llmapi.llm_args.KvCacheConfig here, not the C++
-        # bindings KvCacheConfig that the standard KVCacheManager path uses.
-        kv_cache_config = PyKvCacheConfig(max_tokens=num_blocks * tokens_per_block)
+        # Hybrid managers read Pydantic-only Mamba fields from KvCacheConfig.
+        kv_cache_config = KvCacheConfig(max_tokens=num_blocks * tokens_per_block)
         mapping = Mapping(world_size=1, tp_size=1, rank=0)
 
         return CppMambaHybridCacheManager(
@@ -705,6 +720,7 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
         # Context Phase
         print("  Running context phase...")
         with torch.inference_mode():
+            logits = None
             if scenario.chunked_prefill:
                 chunk_size = 128
                 total_prompt_len = len(trtllm_input_ids)

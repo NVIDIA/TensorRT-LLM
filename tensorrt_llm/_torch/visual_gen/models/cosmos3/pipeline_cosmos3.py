@@ -18,6 +18,7 @@ import json
 import math
 import os
 import time
+from dataclasses import dataclass
 from io import BytesIO
 from typing import Any, Iterable, List, Optional, Union
 
@@ -42,6 +43,7 @@ from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, RefSlotSpec, R
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent, register_pipeline
 from tensorrt_llm._torch.visual_gen.utils import (
     classify_worker_error,
+    make_noise_generator,
     postprocess_video_tensor,
     synchronize_media_prepare_status,
 )
@@ -52,41 +54,54 @@ from tensorrt_llm.media.decoding import decode_video_reference_window, video_str
 
 from .action import (
     ACTION_MODE_INVERSE_DYNAMICS,
-    DEFAULT_ACTION_VIEW_POINT,
+    ACTION_MODE_POLICY,
     action_reference_frame_step,
     action_reference_size,
     action_start_frame_offset,
-    build_action_json_prompt,
     build_vision_condition_mask,
+    crop_action_latent,
     normalize_action_mode,
     pil_to_rgb,
     prepare_action_latents,
     resize_and_pad_action_image,
+    resolve_action_content_size,
     resolve_action_size,
     resolve_domain_id,
 )
 from .defaults import (
-    COSMOS3_720P_PARAMS,
+    COSMOS3_ASPECT_RATIO_BUCKETS,
+    COSMOS3_DEFAULT_RESOLUTION_TEMPLATE,
+    COSMOS3_DEFAULT_SYSTEM_PROMPT,
+    COSMOS3_DEFAULTS,
+    COSMOS3_DURATION_TEMPLATE,
     COSMOS3_ENVELOPES,
     COSMOS3_EXTRA_SPECS,
-    COSMOS3_GENERATION_DEFAULTS,
-    COSMOS3_V2V_DEFAULT_FLOW_SHIFT,
+    COSMOS3_IMAGE_RESOLUTION_TEMPLATE,
+    COSMOS3_T2I_SYSTEM_PROMPT,
     _normalize_condition_video_keep,
     _normalize_condition_video_latent_indexes,
-    resolve_domain_action_config,
+    find_closest_target_size,
 )
 from .guardrails import check_video_safety, download_guardrail_checkpoint
 from .negative_prompt import COSMOS3_VIDEO_NEGATIVE_PROMPT
-from .sampling import DISTILLED_GUIDANCE_SCALE, Cosmos3SamplingPolicy, load_scheduler
+from .overrides import COSMOS3_OVERRIDES
+from .parameter_resolver import ParameterResolver, RequestParameters
+from .sampling import (
+    DISTILLED_GUIDANCE_SCALE,
+    Cosmos3SamplingPolicy,
+    SamplingSchedule,
+    SigmaGrid,
+    load_scheduler,
+    resolve_sampling_schedule,
+)
 from .sound_tokenizer import LatentAutoEncoderV2
 from .transfer import (
-    TRANSFER_DEFAULTS,
     Cosmos3TransferConfig,
     decode_media_to_uint8_cthw,
-    find_closest_target_size,
     load_or_compute_control_frames,
     pad_temporal_frames,
     resolve_transfer_config,
+    transfer_defaults,
     uint8_cthw_to_normalized_5d,
 )
 from .transformer_cosmos3 import NEMOTRON_DENSE_RECIPE, Cosmos3VFMTransformer, resolve_arch_recipe
@@ -119,22 +134,94 @@ def default_negative_prompt(output_type: str) -> str:
     )
 
 
-# NOTE: Intentional typo in "give" instead of "given" to match training setup.
-COSMOS3_DEFAULT_SYSTEM_PROMPT = (
-    "You are a helpful assistant who will generate videos from a give prompt."
-)
-COSMOS3_T2I_SYSTEM_PROMPT = (
-    "You are a helpful assistant who will generate images from a give prompt."
-)
-COSMOS3_V2V_FLOW_SHIFT = 10.0
+def _validate_request_compatibility(
+    *,
+    output_type: str,
+    image: Any,
+    video: Any,
+    action_mode: Optional[str],
+    action_gen: bool,
+    audio_gen: bool,
+    enable_audio: bool,
+    transfer_config: Optional[Cosmos3TransferConfig],
+) -> None:
+    """Reject incompatible Cosmos3 workflows before request preparation."""
+    is_t2i = output_type == "image"
+    has_image = image is not None
+    has_video = video is not None
+    do_action = action_mode is not None
+    do_transfer = transfer_config is not None
+    if do_action and not action_gen:
+        raise ValueError(
+            "Cosmos3 action generation was requested, but this checkpoint "
+            "does not enable action_gen."
+        )
+    if do_action and enable_audio:
+        raise ValueError("Cosmos3 does not support joint action and audio generation.")
+    if has_image and has_video:
+        raise ValueError(
+            "Cosmos3 generation supports text-only, text + image, "
+            "or text + video input, but not both image and video."
+        )
+    if is_t2i and has_video:
+        raise ValueError("Cosmos3 video-to-video generation is supported only for video outputs.")
+    if do_action and do_transfer:
+        raise ValueError("Cosmos3 action generation cannot be combined with transfer inference.")
+    if do_transfer:
+        if is_t2i:
+            raise ValueError("Cosmos3 transfer inference is supported only for video outputs.")
+        if enable_audio:
+            raise ValueError("Cosmos3 transfer inference cannot be combined with sound generation.")
+        if has_image:
+            raise ValueError(
+                "Cosmos3 transfer inference cannot be combined with an image reference; "
+                "pass the conditioning clip through video_reference instead."
+            )
+    if is_t2i and has_image:
+        raise ValueError(
+            "Cosmos3 text-to-image (output_type='image') does not accept an image input."
+        )
+    if is_t2i and do_action:
+        raise ValueError("Cosmos3 action generation does not support output_type='image'.")
+    if enable_audio and not is_t2i and not audio_gen:
+        raise ValueError(
+            "enable_audio=True, but this checkpoint has no audio tower "
+            "(transformer config declares sound_gen=false). Drop enable_audio "
+            "or use an audio-capable Cosmos3 checkpoint."
+        )
+    if do_action and (isinstance(image, torch.Tensor) or isinstance(video, torch.Tensor)):
+        raise ValueError(
+            "Cosmos3 action generation does not support tensor image/video inputs; "
+            "pass a PIL image or encoded image bytes, or encoded MP4/AVI video bytes."
+        )
+    if (
+        action_mode == ACTION_MODE_INVERSE_DYNAMICS
+        and video is not None
+        and not isinstance(video, bytes)
+    ):
+        raise ValueError(
+            "Cosmos3 inverse_dynamics requires encoded MP4/AVI bytes "
+            f"from video_reference, got {type(video).__name__}."
+        )
+    is_v2v = has_video and not is_t2i and not do_action and not do_transfer
+    if is_v2v and not isinstance(video, bytes):
+        raise ValueError(
+            "Cosmos3 V2V reference must be encoded MP4/AVI bytes "
+            f"from video_reference, got {type(video).__name__}."
+        )
+    if image is not None and not isinstance(image, (PIL.Image.Image, torch.Tensor, bytes)):
+        raise ValueError(
+            f"`image` must be a PIL.Image, torch.Tensor, or encoded bytes, "
+            f"got {type(image)}. Batch of different images is not supported; "
+            f"use a single image with multiple prompts instead."
+        )
+
+
 # Fraction of a transfer hint that may be mirror-padding before it is worth a
 # warning. A few frames of tail ping-pong is normal when clips differ slightly;
 # beyond this the control is mostly invented and the client likely sent clips of
 # different videos.
 CONTROL_LENGTH_MISMATCH_RATIO = 0.10
-COSMOS3_DURATION_TEMPLATE = "The video is {duration:.1f} seconds long and is of {fps:.0f} FPS."
-COSMOS3_DEFAULT_RESOLUTION_TEMPLATE = "This video is of {height}x{width} resolution."
-COSMOS3_IMAGE_RESOLUTION_TEMPLATE = "This image is of {height}x{width} resolution."
 
 TRTLLM_DISABLE_COSMOS3_GUARDRAILS = os.environ.get("TRTLLM_DISABLE_COSMOS3_GUARDRAILS", "0") == "1"
 
@@ -153,13 +240,6 @@ _COSMOS3_DEFAULT_OFFLOAD_STAGES = (
     (COSMOS3_REASONER_OFFLOAD_COMPONENT,),
     (COSMOS3_GENERATOR_OFFLOAD_COMPONENT,),
 )
-
-# ``W,H`` bucket names the reference builds requests from. A request there starts
-# as a (resolution, bucket) pair and the bucket string is carried into the prompt
-# verbatim; we only ever see the resolved height/width, so map back to the nearest
-# bucket. Emitting the exact reduced ratio instead would put a string the model
-# never saw in training into the caption (832x480 reduces to "15,26", not "16,9").
-COSMOS3_ASPECT_RATIO_BUCKETS = ("1,1", "4,3", "3,4", "16,9", "9,16")
 
 
 def _aspect_ratio_bucket(height: int, width: int) -> str:
@@ -217,19 +297,6 @@ def _assert_anchor_matches(image_latent: torch.Tensor, latents: torch.Tensor) ->
         )
 
 
-def _validate_temporal_compression(transformer, vae_scale_factor_temporal: int) -> None:
-    """A config-declared temporal compression factor must match the VAE."""
-    if (
-        getattr(transformer, "temporal_compression_factor_declared", False)
-        and transformer.temporal_compression_factor != vae_scale_factor_temporal
-    ):
-        raise ValueError(
-            f"Transformer config declares temporal_compression_factor="
-            f"{transformer.temporal_compression_factor}, but the VAE reports "
-            f"scale_factor_temporal={vae_scale_factor_temporal}."
-        )
-
-
 def _condition_pixel_frame_count(
     condition_video_latent_indexes: Iterable[int],
     temporal_compression: int,
@@ -248,17 +315,67 @@ def _load_reference_image(data: bytes):
     """
     try:
         image = PIL.Image.open(BytesIO(data))
-        # open() reads the header only. Truncated pixel data raises here and
-        # nowhere else: an already-RGB image never reaches a decoding convert.
         image.load()
-        # convert_image_mode composites RGBA onto white, which is what this
-        # pipeline's references went through before.
         return convert_image_mode(image, "RGB")
     except OSError as exc:
         raise ValueError(
             f"Image reference could not be decoded; it may be truncated, "
             f"corrupt, or in an unsupported format: {exc}"
         ) from exc
+
+
+def _load_action_reference_image(image: Any) -> PIL.Image.Image:
+    """Decode an action image from the internal PIL-or-bytes contract."""
+    if isinstance(image, bytes):
+        return _load_reference_image(image)
+    return pil_to_rgb(image)
+
+
+@dataclass(frozen=True)
+class _ResolvedRequest:
+    """Internal request facts after defaults and workflow rules are applied."""
+
+    output_type: str
+    action_mode: Optional[str]
+    do_action: bool
+    is_t2i: bool
+    height: int
+    width: int
+    num_frames: int
+    num_inference_steps: int
+    guidance_scale: float
+    guidance_interval: Optional[tuple[float, float]]
+    max_sequence_length: int
+    frame_rate: float
+    use_system_prompt: bool
+    enable_audio: bool
+    image: Any
+    domain_name: Optional[str]
+    domain_id: Optional[int]
+    raw_action_dim: Optional[int]
+    action_chunk_size: Optional[int]
+    action_fps: float
+    use_state: bool
+    action_content_height: Optional[int]
+    action_content_width: Optional[int]
+    schedule: SamplingSchedule
+
+
+@dataclass
+class _PreparedLatents:
+    """Video and optional action streams prepared for one denoise request."""
+
+    video_latents: Optional[torch.Tensor] = None
+    condition_latents: Optional[torch.Tensor] = None
+    image_latent: Optional[torch.Tensor] = None
+    velocity_mask: Optional[torch.Tensor] = None
+    action_latents: Optional[torch.Tensor] = None
+    action_velocity_mask: Optional[torch.Tensor] = None
+    action_condition_latents: Optional[torch.Tensor] = None
+    action_domain_id: Optional[int] = None
+    action_frame_offset: int = 1
+    action_state_rows: int = 0
+    raw_action_dim: Optional[int] = None
 
 
 @register_pipeline(
@@ -271,6 +388,8 @@ def _load_reference_image(data: bytes):
         "nvidia/Cosmos3-Super-Text2Image",
         "nvidia/Cosmos3-Super-Text2Image-4Step",
         "nvidia/Cosmos3-Edge",
+        "nvidia/Cosmos3-Edge-FP8",
+        "nvidia/Cosmos3-Edge-Policy-DROID",
     ],
     doc="Cosmos3 Omnimodal world models.",
 )
@@ -278,20 +397,17 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
     def __init__(self, pipeline_config):
         primary_pretrained_config = pipeline_config.primary_pretrained_config
         self.audio_gen = False
-        # Checkpoint fact vs runtime capability: the checkpoint may ship
-        # action weights, but action generation is not implemented here.
+        # Checkpoint fact vs runtime capability: action generation is enabled
+        # only when the transformer config declares and loads its action heads.
         self.has_action_weights = False
         self.action_gen = False
-        # Pre-load placeholder; load_standard_components derives the real
-        # policy from the checkpoint's scheduler via from_scheduler().
+        # Pre-load placeholder; load_standard_components derives the real policy
+        # from the checkpoint's scheduler.
         self.sampling = Cosmos3SamplingPolicy()
-        # Independent of the extra-param spec, whose default stays None so an
-        # omitted value survives the executor's default merge and reaches
-        # forward() as "unset".
-        self.default_use_system_prompt = False
         self.use_native_flow_schedule = False
         self.family = resolve_arch_recipe(primary_pretrained_config).name
-        # Schedulers are identified by their resolved (flow_shift, karras) pair
+        self._resolver: Optional[ParameterResolver] = None
+        # Schedulers are identified by their resolved (grid, flow_shift, stream) recipe
         self._scheduler_cache: dict = {}
         if getattr(
             primary_pretrained_config,
@@ -308,25 +424,17 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
 
         super().__init__(pipeline_config)
 
-    def _mode_params(self, mode: str) -> dict:
-        """Generation default table for this checkpoint family and request mode."""
-        return COSMOS3_GENERATION_DEFAULTS[(self.family, mode)]
+    @property
+    def resolver(self) -> ParameterResolver:
+        """The checkpoint's settings; available once ``load_transformer_weights`` has
+        read them."""
+        if self._resolver is None:
+            raise RuntimeError("Cosmos3 pipeline: the checkpoint has not been loaded yet.")
+        return self._resolver
 
-    def _resolve_generation_params(self, mode: str, **values) -> dict:
-        """Fill None values: sampling-policy overrides win, then the mode
-        table, then the video table (for fields the image table omits)."""
-        mode_params = self._mode_params(mode)
-        video_params = self._mode_params("video")
-        sampling_overrides = self.sampling.generation_default_overrides()
-        resolved = {}
-        for key, value in values.items():
-            if value is None:
-                if key in sampling_overrides:
-                    value = sampling_overrides[key]
-                else:
-                    value = mode_params.get(key, video_params.get(key))
-            resolved[key] = value
-        return resolved
+    @resolver.setter
+    def resolver(self, resolver: ParameterResolver) -> None:
+        self._resolver = resolver
 
     def _log_envelope_advisory(
         self,
@@ -448,25 +556,27 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
             self.transformer.load_weights(transformer_weights)
             self.transformer.eval()
 
+    def _read_checkpoint_settings(self, checkpoint_dir: str) -> None:
+        """Resolve the checkpoint's settings from its JSON files. Raises on a checkpoint
+        whose files omit a required setting or disagree on one."""
+        self.resolver = ParameterResolver.from_checkpoint(
+            checkpoint_dir, self.family, log=self.rank == 0
+        )
+        cfg = self.resolver.config()
+        if self.rank == 0:
+            logger.info(cfg.describe())
+        self.use_native_flow_schedule = cfg.sampling.native_flow_schedule
+
+    def load_transformer_weights(self, checkpoint_dir: str) -> dict[str, torch.Tensor]:
+        # Settings first: a checkpoint they reject fails before its weights are read.
+        self._read_checkpoint_settings(checkpoint_dir)
+        return super().load_transformer_weights(checkpoint_dir)
+
     def load_standard_components(
         self, checkpoint_dir: str, device: torch.device, skip_components: Optional[list] = []
     ) -> None:
         skip_components = skip_components or []
-
-        # Prompting defaults are checkpoint-declared: distilled conversions
-        # carry ``default_use_system_prompt`` in model_index.json (diffusers'
-        # distilled blocks default it to True); older checkpoints omit it and
-        # keep the historical False.
-        model_index_path = os.path.join(checkpoint_dir, "model_index.json")
-        if os.path.exists(model_index_path):
-            with open(model_index_path) as f:
-                model_index = json.load(f)
-            self.default_use_system_prompt = bool(
-                model_index.get("default_use_system_prompt", self.default_use_system_prompt)
-            )
-            self.use_native_flow_schedule = bool(
-                model_index.get("use_native_flow_schedule", self.use_native_flow_schedule)
-            )
+        cfg = self.resolver.config()
 
         if self.audio_gen and PipelineComponent.SOUND_TOKENIZER not in skip_components:
             logger.info("Loading audio tokenizer...")
@@ -487,11 +597,11 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                 subfolder="text_tokenizer",
             )
 
-        # Cosmos3 canonical defaults — overwritten if VAE is loaded
-        self.vae_scale_factor_temporal = 4
-        self.vae_scale_factor_spatial = 16
+        self.vae_scale_factor_temporal = cfg.vae.temporal_compression
+        self.vae_scale_factor_spatial = cfg.vae.spatial_compression
 
         if PipelineComponent.VAE not in skip_components:
+            cfg.require_vae_compression(checkpoint_dir)
             logger.info("Loading VAE...")
             vae_device = (
                 torch.device("cpu")
@@ -504,13 +614,6 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                 dtype=torch.bfloat16,
             )
 
-            self.vae_scale_factor_temporal = getattr(
-                self.vae.config, "scale_factor_temporal", self.vae_scale_factor_temporal
-            )
-            self.vae_scale_factor_spatial = getattr(
-                self.vae.config, "scale_factor_spatial", self.vae_scale_factor_spatial
-            )
-            _validate_temporal_compression(self.transformer, self.vae_scale_factor_temporal)
             self.transformer.temporal_compression_factor = self.vae_scale_factor_temporal
 
         if PipelineComponent.SCHEDULER not in skip_components:
@@ -520,7 +623,9 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
             # distilled ones. The policy holds the derived immutable facts.
             self.scheduler = load_scheduler(checkpoint_dir)
             self.sampling = Cosmos3SamplingPolicy.from_scheduler(
-                self.scheduler, native_flow_schedule=self.use_native_flow_schedule
+                self.scheduler,
+                native_flow_schedule=self.use_native_flow_schedule,
+                fixed_sigmas=cfg.sampling.fixed_sigmas,
             )
             _validate_sampling_recipe(self.family, self.use_native_flow_schedule, self.sampling)
             # Each stream's variants derive from that stream's own instance, so
@@ -553,7 +658,8 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                     "Please run the following installation commands or "
                     "explicitly disable guardrails by setting TRTLLM_DISABLE_COSMOS3_GUARDRAILS=1 "
                     "(user is responsible for deploying the model without guardrails). "
-                    "- `pip install cosmos_guardrail==0.3.0 && pip uninstall opencv-python`"
+                    "- `pip install cosmos_guardrail==0.3.2 && pip uninstall opencv-python "
+                    "&& pip install opencv-python-headless`"
                 )
             # Guardrails are only evaluated on rank 0; load them only there to avoid
             # dead model weights occupying GPU memory on every other rank.
@@ -564,35 +670,41 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                 self.safety_checker = CosmosSafetyChecker()
                 self.safety_checker.to(device)
 
-        self.video_processor = VideoProcessor(vae_scale_factor=self.vae_scale_factor_spatial)
+        if self.vae_scale_factor_spatial is not None:
+            self.video_processor = VideoProcessor(vae_scale_factor=self.vae_scale_factor_spatial)
 
     @property
     def default_warmup_resolutions(self):
-        video = self._mode_params("video")
+        video = self.default_generation_params
         return [(video["height"], video["width"])]
 
     @property
     def default_warmup_num_frames(self):
-        return [self._mode_params("video")["num_frames"]]
+        return [self.default_generation_params["num_frames"]]
 
     @property
     def default_warmup_steps(self):
+        steps = super().default_warmup_steps
+        # A step policy's edge windows cover every step of a short warmup; one
+        # more step than both windows reaches the FP8 middle as well.
+        controller = getattr(self.transformer, "step_precision_controller", None)
+        if controller is not None:
+            steps = max(steps, controller.first_steps + controller.last_steps + 1)
         # Distilled checkpoints only run their fixed schedule length.
-        return self.sampling.num_steps(super().default_warmup_steps)
+        return self.sampling.num_steps(steps)
 
     @property
     def default_generation_params(self):
         """Fields merged by the executor into every request.
 
-        These are the video-mode values — what an unmodified request runs.
-        A request that selects another mode re-resolves them in ``infer()``,
-        which tells a merged default from a caller-supplied value via
-        ``model_fields_set``. Key membership also declares these fields
-        supported during request validation. ``flow_shift`` is
-        pipeline-internal, not a request field.
+        These are the video-mode values by the request rules — what an unmodified
+        request runs, the distilled schedule included. A request that selects another
+        mode re-resolves them in ``infer()``, which tells a merged default from a
+        caller-supplied value via ``model_fields_set``. Key membership also declares
+        these fields supported during request validation.
         """
-        defaults = {k: v for k, v in self._mode_params("video").items() if k != "flow_shift"}
-        return {**defaults, **self.sampling.generation_default_overrides()}
+        params = self.resolver.request(RequestParameters(mode="video"))
+        return {k: getattr(params, k) for k in COSMOS3_DEFAULTS[self.family]["video"]}
 
     def classify_request_failure(self, exc: BaseException) -> Optional[str]:
         """Cosmos3 rejects unusable request content with ``ValueError`` and
@@ -605,14 +717,17 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         # ``use_system_prompt`` keeps its None default here on purpose: the
         # executor materializes these into every request, so publishing the
         # checkpoint's boolean would destroy "unset" before forward() can
-        # resolve it by mode. The checkpoint value is exposed separately as
-        # ``default_use_system_prompt``.
-        return dict(COSMOS3_EXTRA_SPECS)
+        # resolve it by mode. The checkpoint value lives in the resolver.
+        specs = dict(COSMOS3_EXTRA_SPECS)
+        if self.resolver.policy_defaults:
+            specs["action_mode"] = specs["action_mode"].model_copy(
+                update={"default": ACTION_MODE_POLICY}
+            )
+        return specs
 
     @property
     def ref_slot_specs(self) -> dict[str, RefSlotSpec]:
         return {
-            # Both optional: Cosmos3 also runs T2V with neither.
             "image_reference": RefSlotSpec(
                 modality="image",
                 roles=[RoleSpec(role="first_frame", min=0, max=1)],
@@ -624,12 +739,8 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         }
 
     def _run_warmup(self, height: int, width: int, num_frames: int, steps: int) -> None:
-        # Checkpoint-aware guidance: distilled defaults carry a concrete 1.0;
-        # base defaults leave it None ("by mode") — warmup runs the video mode.
-        defaults = self.default_generation_params
+        defaults = self.default_generation_params  # the video mode, distilled schedule included
         guidance_scale = defaults["guidance_scale"]
-        if guidance_scale is None:
-            guidance_scale = self._mode_params("video")["guidance_scale"]
         with torch.no_grad():
             self.forward(
                 prompt="warmup",
@@ -646,21 +757,18 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                 enable_audio=False,
             )
 
-    def _scheduler_for(
-        self,
-        target_shift: Optional[float],
-        use_karras_sigmas: Optional[bool] = None,
-        *,
-        stream: str = "video",
-    ) -> Any:
-        """The scheduler for one resolved sampling configuration, built once.
+    def _scheduler_for(self, schedule: SamplingSchedule, *, stream: str = "video") -> Any:
+        """The scheduler ``schedule`` runs on for ``stream``.
 
-        A scheduler's identity is its resolved ``(flow_shift, karras)`` pair,
-        not the request mode: modes that resolve to the same pair share an
-        instance, and a pair is never rebuilt once seen. Streams get separate
-        instances at the same configuration because schedulers mutate internal
-        state on every ``.step()`` — video and audio denoise in lockstep, so
-        they must share the knobs but not the object.
+        Schedulers are cached by their ``(grid, flow_shift, stream)`` recipe, not by
+        the request mode: modes that resolve to the same recipe reuse one entry. Only
+        shifts this checkpoint resolves to on its own are cached (see
+        ``_cacheable_flow_shifts``); a caller-supplied shift outside them gets a
+        scheduler built for the request. Entries whose knobs match the stream's base
+        scheduler may hold that same object; that is safe because ``set_timesteps``
+        programs the scheduler for every request. Streams build from their own base
+        instances, since schedulers mutate internal state on every ``.step()`` and
+        video and audio denoise in lockstep.
         """
         if stream == "audio":
             base = getattr(self, "_base_audio_scheduler", None) or self.audio_scheduler
@@ -673,51 +781,103 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         # domain, so caching every value seen would let a client grow the cache
         # for the worker's lifetime; a one-off value builds a scheduler that is
         # discarded with the request instead.
-        if target_shift is not None and target_shift not in self._cacheable_flow_shifts():
-            return self.sampling.set_flow_shift(
-                base, target_shift, use_karras_sigmas=use_karras_sigmas
-            )
+        if schedule.flow_shift not in self._cacheable_flow_shifts():
+            return self.sampling.set_flow_shift(base, schedule)
 
         cache = getattr(self, "_scheduler_cache", None)
         if cache is None:
             cache = self._scheduler_cache = {}
-        key = (target_shift, use_karras_sigmas, stream)
+        key = (schedule.grid, schedule.flow_shift, stream)
         if key not in cache:
-            cache[key] = self.sampling.set_flow_shift(
-                base, target_shift, use_karras_sigmas=use_karras_sigmas
-            )
+            cache[key] = self.sampling.set_flow_shift(base, schedule)
         return cache[key]
 
-    def _cacheable_flow_shifts(self) -> frozenset:
-        """Flow shifts reachable without a caller override, for this checkpoint.
+    def _resolve_schedule(
+        self,
+        *,
+        sigma_grid: Optional[SigmaGrid],
+        flow_shift: Optional[float],
+        mode_flow_shift: float,
+        mode_use_karras_sigmas: Optional[bool],
+    ) -> SamplingSchedule:
+        """Resolve a request's sampling schedule; see ``resolve_sampling_schedule``."""
+        schedule = resolve_sampling_schedule(
+            self.sampling,
+            sigma_grid=sigma_grid,
+            flow_shift=flow_shift,
+            mode_flow_shift=mode_flow_shift,
+            mode_use_karras_sigmas=mode_use_karras_sigmas,
+        )
+        if schedule.inactive_flow_shift and self.rank == 0:
+            logger.warning(
+                f"Cosmos3 flow_shift={flow_shift} has no effect: this request samples the "
+                "checkpoint's Karras sigma grid, which is not flow-shifted. Set "
+                "extra_params sigma_grid='native' or 'diffusers' to apply a flow shift."
+            )
+        return schedule
 
-        Derived rather than fixed so a new family or mode table is picked up
-        automatically: the per-mode generation tables, the checkpoint's own
-        shift, V2V's stronger shift, and the per-hint transfer presets. Entries
-        are still created lazily, so a mode that is never served never builds
-        one.
+    def _schedule(
+        self,
+        *,
+        sigma_grid: Optional[SigmaGrid] = None,
+        flow_shift: Optional[float] = None,
+        mode: str = "video",
+        is_v2v: bool = False,
+        transfer_config: Optional[Cosmos3TransferConfig] = None,
+    ) -> SamplingSchedule:
+        """The schedule a request samples with.
 
-        Transfer's shifts are included even though every hint currently declares
-        the same value as V2V: tuning one off that value would otherwise drop it
-        out of the cache silently and rebuild a scheduler on every request for
-        that hint.
+        The grid is the request's ``sigma_grid``, else the one this kind of request
+        or the checkpoint selects. The shift is the request's (``flow_shift``, or
+        ``transfer_config.flow_shift`` for a transfer request), else the resolver's:
+        an override, then the checkpoint scheduler's. A transfer request the resolver
+        has no shift for takes its control row's. ``mode`` is ``"video"``, ``"image"``
+        or ``"action"``.
         """
+        is_transfer = transfer_config is not None
+        requested = transfer_config.flow_shift if is_transfer else flow_shift
+        kind = {"mode": mode, "is_v2v": is_v2v, "is_transfer": is_transfer}
+        resolved = self.resolver.flow_shift(requested, **kind)
+        if resolved is not None:
+            mode_shift = float(resolved.value)
+        elif is_transfer:
+            mode_shift = float(transfer_defaults(transfer_config.hints)["flow_shift"])
+        else:
+            mode_shift = self.sampling.checkpoint_flow_shift
+        return self._resolve_schedule(
+            sigma_grid=sigma_grid,
+            flow_shift=requested,
+            mode_flow_shift=mode_shift,
+            mode_use_karras_sigmas=self.resolver.use_karras_sigmas(**kind),
+        )
+
+    def _transfer_schedule(
+        self,
+        transfer_config: Cosmos3TransferConfig,
+        *,
+        sigma_grid: Optional[SigmaGrid] = None,
+    ) -> SamplingSchedule:
+        """The schedule a transfer request samples with; see :meth:`_schedule`."""
+        return self._schedule(sigma_grid=sigma_grid, transfer_config=transfer_config)
+
+    def _cacheable_flow_shifts(self) -> frozenset:
+        """Flow shifts reachable without the caller naming one, for this checkpoint:
+        the checkpoint's own shift, the overrides and the transfer defaults. Entries are
+        still created lazily, so a configuration that is never served never builds
+        one."""
         cached = getattr(self, "_cacheable_flow_shifts_cache", None)
         if cached is not None:
             return cached
-        shifts = {COSMOS3_V2V_FLOW_SHIFT, COSMOS3_V2V_DEFAULT_FLOW_SHIFT}
+        shifts: set[float] = set()
         checkpoint_shift = getattr(self.sampling, "checkpoint_flow_shift", None)
         if checkpoint_shift is not None:
             shifts.add(float(checkpoint_shift))
-        for mode in ("video", "image"):
-            table = COSMOS3_GENERATION_DEFAULTS.get((self.family, mode)) or {}
-            mode_shift = table.get("flow_shift")
-            if mode_shift is not None:
-                shifts.add(float(mode_shift))
-        for hint_defaults in TRANSFER_DEFAULTS.values():
-            hint_shift = hint_defaults.get("flow_shift")
-            if hint_shift is not None:
-                shifts.add(float(hint_shift))
+        rows = [*COSMOS3_DEFAULTS.get(self.family, {}).get("transfer", {}).values()]
+        for row in COSMOS3_OVERRIDES.get(self.family, {}).values():
+            rows.append({name: override.value for name, override in row.items()})
+        for row in rows:
+            if row.get("flow_shift") is not None:
+                shifts.add(float(row["flow_shift"]))
         cached = self._cacheable_flow_shifts_cache = frozenset(shifts)
         return cached
 
@@ -750,6 +910,11 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
 
     def infer(self, req):
         extra_params = req.params.extra_params or {}
+        if extra_params.get("view_point") is not None:
+            logger.warning(
+                "Cosmos3 extra_params['view_point'] is deprecated and ignored; "
+                "supply any trained structured action caption directly in the request prompt."
+            )
         output_type = extra_params.get("output_type", "video")
         is_t2i = str(output_type).lower() == "image"
         transfer_config = resolve_transfer_config(extra_params, req.params, req.prompt)
@@ -764,10 +929,13 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
             return value if field_name in specified else None
 
         refs_v = req.params.video_reference
-        # Container and modality are already checked at the coordinator's
-        # reference choke point, so the bytes reaching here are known video.
         video = refs_v[0].content if refs_v else None
-        is_action = extra_params.get("action_mode") is not None
+        action_mode = extra_params.get("action_mode")
+        if action_mode is None and self.resolver.policy_defaults:
+            # A checkpoint with a policy manifest has one supported action
+            # workflow, so callers need not restate it on every request.
+            action_mode = ACTION_MODE_POLICY
+        is_action = normalize_action_mode(action_mode) is not None
         if is_action:
             # Action resolves its whole recipe in forward() -- the canvas from
             # the resolution bucket, the frame rate from the embodiment, the
@@ -782,7 +950,7 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
             frame_rate = as_given("frame_rate")
         else:
             # Source-derived sizes go in as non-None, so they win over the mode
-            # table: _resolve_generation_params only fills what is still None.
+            # table: the resolver only fills what is still None.
             height, width = as_given("height"), as_given("width")
             frame_rate = req.params.frame_rate
             wants_source_size = "height" not in specified and "width" not in specified
@@ -820,17 +988,20 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                             f"Cosmos3 following the source: "
                             f"{width}x{height} (WxH) @ {frame_rate} fps"
                         )
-            resolved = self._resolve_generation_params(
-                "image" if is_t2i else "video",
-                height=height,
-                width=width,
-                num_inference_steps=as_given("num_inference_steps"),
-                guidance_scale=as_given("guidance_scale"),
+            resolved = self.resolver.request(
+                RequestParameters(
+                    mode="image" if is_t2i else "video",
+                    height=height,
+                    width=width,
+                    num_inference_steps=as_given("num_inference_steps"),
+                    guidance_scale=as_given("guidance_scale"),
+                )
             )
-            height = resolved["height"]
-            width = resolved["width"]
-            num_inference_steps = resolved["num_inference_steps"]
-            guidance_scale = resolved["guidance_scale"]
+            height = resolved.height
+            width = resolved.width
+            num_inference_steps = resolved.num_inference_steps
+            guidance_scale = resolved.guidance_scale
+
         refs_i = req.params.image_reference
 
         return self.forward(
@@ -861,16 +1032,18 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
             video=video,
             condition_video_latent_indexes=extra_params.get("condition_video_latent_indexes"),
             condition_video_keep=extra_params.get("condition_video_keep"),
-            flow_shift=extra_params.get("flow_shift"),
-            action_mode=extra_params.get("action_mode"),
+            # A transfer request's flow_shift travels in transfer_config.
+            flow_shift=None if transfer_config is not None else extra_params.get("flow_shift"),
+            sigma_grid=extra_params.get("sigma_grid"),
+            action_mode=action_mode,
             domain_name=extra_params.get("domain_name"),
             domain_id=extra_params.get("domain_id"),
             raw_action_dim=extra_params.get("raw_action_dim"),
             action_chunk_size=extra_params.get("action_chunk_size"),
             action=extra_params.get("action"),
+            use_state=extra_params.get("use_state"),
             action_resolution=extra_params.get("action_resolution"),
             action_fps=extra_params.get("action_fps"),
-            view_point=extra_params.get("view_point", DEFAULT_ACTION_VIEW_POINT),
             transfer_config=transfer_config,
         )
 
@@ -894,6 +1067,9 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         come here, matching the reference, so a JSON negative prompt keeps its
         serialized form and gains the sentences after it.
         """
+        if duration_template is None and resolution_template is None:
+            return prompt
+
         parts: List[str] = []
         head = prompt.rstrip(".").strip()
         if head:
@@ -922,7 +1098,7 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         resolution_template: Optional[str],
         force_duration_template: bool = False,
     ) -> str:
-        """Apply cosmos-framework-style metadata to plain text or JSON prompts."""
+        """Fill missing JSON metadata or append it to a plain-text prompt."""
         stripped = prompt.strip()
         if stripped.startswith("{"):
             try:
@@ -931,22 +1107,23 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                 data = None
             else:
                 if isinstance(data, dict):
+                    metadata_defaults = {}
                     if duration_template is not None and (
                         num_frames > 1 or force_duration_template
                     ):
                         # Truncated, not rounded, and integer-valued even though the
-                        # text template above stays fractional: both mirror the
-                        # reference (cosmos-framework _format_json_prompt_with_template).
-                        data["duration"] = f"{int(num_frames / frame_rate)}s"
-                        data["fps"] = float(frame_rate)
-                    else:
-                        # A still carries no duration: drop whatever the caller's
-                        # JSON declared rather than leaving it stale.
-                        data.pop("duration", None)
-                        data.pop("fps", None)
+                        # text template above stays fractional.
+                        metadata_defaults["duration"] = f"{int(num_frames / frame_rate)}s"
+                        metadata_defaults["fps"] = float(frame_rate)
                     if resolution_template is not None:
-                        data["resolution"] = {"H": int(height), "W": int(width)}
-                        data["aspect_ratio"] = _aspect_ratio_bucket(height, width)
+                        metadata_defaults["resolution"] = {"H": int(height), "W": int(width)}
+                        metadata_defaults["aspect_ratio"] = _aspect_ratio_bucket(height, width)
+                    missing_defaults = {
+                        key: value for key, value in metadata_defaults.items() if key not in data
+                    }
+                    if not missing_defaults:
+                        return prompt
+                    data.update(missing_defaults)
                     return json.dumps(data)
 
         return self._apply_metadata_templates(
@@ -1334,7 +1511,9 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         points produce the same conditioning for the same picture.
         """
         if image is not None:
-            return self._preprocess_action_image(pil_to_rgb(image), target_h, target_w)
+            return self._preprocess_action_image(
+                _load_action_reference_image(image), target_h, target_w
+            )
         if not isinstance(video, bytes):
             raise ValueError(
                 "Cosmos3 action conditioning requires an image or encoded MP4/AVI "
@@ -1357,24 +1536,34 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         mode: str,
         num_frames: int,
         generator: torch.Generator,
+        *,
+        content_h: int,
+        content_w: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         C = self.transformer.latent_channel_size
         T_lat = (num_frames - 1) // self.vae_scale_factor_temporal + 1
         H_lat = video_tensor.shape[-2] // self.vae_scale_factor_spatial
         W_lat = video_tensor.shape[-1] // self.vae_scale_factor_spatial
 
+        cond_latent = self._encode_video_tensor(video_tensor)
+        if cond_latent.shape[2:] != (T_lat, H_lat, W_lat):
+            raise ValueError(
+                "Cosmos3 action video latent shape mismatch: "
+                f"encoded={tuple(cond_latent.shape)}, "
+                f"expected spatial-temporal shape={(T_lat, H_lat, W_lat)}."
+            )
+        cond_latent = crop_action_latent(
+            cond_latent,
+            content_h,
+            content_w,
+            self.vae_scale_factor_spatial,
+        )
         noise = randn_tensor(
-            (1, C, T_lat, H_lat, W_lat),
+            (1, C, T_lat, cond_latent.shape[-2], cond_latent.shape[-1]),
             generator=generator,
             device=self.device,
             dtype=self.dtype,
         )
-        cond_latent = self._encode_video_tensor(video_tensor)
-        if cond_latent.shape[2:] != noise.shape[2:]:
-            raise ValueError(
-                "Cosmos3 action video latent shape mismatch: "
-                f"encoded={tuple(cond_latent.shape)}, expected={tuple(noise.shape)}."
-            )
         condition_mask = build_vision_condition_mask(
             mode,
             num_frames,
@@ -1394,6 +1583,7 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         raw_action_dim: Optional[int],
         generator: torch.Generator,
         action_input: Any = None,
+        use_state: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
         return prepare_action_latents(
             mode=mode,
@@ -1404,6 +1594,7 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
             device=self.device,
             dtype=self.dtype,
             action_input=action_input,
+            use_state=use_state,
         )
 
     # =========================================================================
@@ -1438,6 +1629,810 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         latents = condition_mask * condition_latents + (1.0 - condition_mask) * noise
         velocity_mask = 1.0 - condition_mask
         return latents, velocity_mask, condition_mask * condition_latents
+
+    def _resolve_request(
+        self,
+        *,
+        image: Any,
+        height: Optional[int],
+        width: Optional[int],
+        num_frames: Optional[int],
+        num_inference_steps: Optional[int],
+        guidance_scale: Optional[float],
+        max_sequence_length: Optional[int],
+        frame_rate: Optional[float],
+        use_system_prompt: Optional[bool],
+        enable_audio: bool,
+        output_type: str,
+        video: Optional[bytes],
+        flow_shift: Optional[float],
+        action_mode: Optional[str],
+        domain_name: Optional[str],
+        domain_id: Optional[int],
+        raw_action_dim: Optional[int],
+        action_chunk_size: Optional[int],
+        use_state: Optional[bool],
+        action_resolution: Optional[int],
+        action_fps: Optional[float],
+        transfer_config: Optional[Cosmos3TransferConfig],
+        sigma_grid: Optional[SigmaGrid] = None,
+    ) -> _ResolvedRequest:
+        """Resolve workflow defaults, schedulers, and action canvas geometry."""
+        normalized_action_mode = normalize_action_mode(action_mode)
+        do_action = normalized_action_mode is not None
+
+        output_type = str(output_type).lower()
+        if output_type not in ("video", "image"):
+            raise ValueError(f"output_type must be 'video' or 'image', got {output_type!r}.")
+        is_t2i = output_type == "image"
+        _validate_request_compatibility(
+            output_type=output_type,
+            image=image,
+            video=video,
+            action_mode=normalized_action_mode,
+            action_gen=getattr(self, "action_gen", False),
+            audio_gen=getattr(self, "audio_gen", False),
+            enable_audio=enable_audio,
+            transfer_config=transfer_config,
+        )
+
+        is_v2v = video is not None and not is_t2i and not do_action
+        params = self.resolver.request(
+            RequestParameters(
+                mode=output_type,
+                action_mode=normalized_action_mode,
+                is_v2v=is_v2v,
+                is_transfer=transfer_config is not None,
+                domain_name=domain_name,
+                domain_id=domain_id,
+                height=None if do_action else height,
+                width=None if do_action else width,
+                num_frames=None if do_action else num_frames,
+                frame_rate=frame_rate,
+                num_inference_steps=num_inference_steps,
+                guidance_scale=guidance_scale,
+                flow_shift=flow_shift,
+                max_sequence_length=max_sequence_length,
+                use_system_prompt=use_system_prompt,
+                raw_action_dim=raw_action_dim,
+                action_chunk_size=action_chunk_size,
+                action_resolution=action_resolution,
+                action_fps=action_fps,
+                use_state=use_state,
+            )
+        )
+        num_inference_steps = params.num_inference_steps
+        guidance_scale = params.guidance_scale
+        guidance_interval = params.guidance_interval
+        requested_flow_shift = flow_shift
+        max_sequence_length = params.max_sequence_length
+        use_system_prompt = params.use_system_prompt
+        if not do_action:
+            height = params.height
+            width = params.width
+            num_frames = params.num_frames
+            frame_rate = params.frame_rate
+
+        self.sampling.validate_request(num_inference_steps, guidance_scale)
+        if not do_action:
+            self._log_envelope_advisory(
+                is_t2i=is_t2i,
+                height=height,
+                width=width,
+                num_frames=num_frames,
+                frame_rate=frame_rate,
+                max_sequence_length=max_sequence_length,
+            )
+
+        resolved_action_fps: Optional[float] = None
+        if is_t2i:
+            num_frames = 1
+            enable_audio = False
+
+        if do_action:
+            if self.rank == 0 and params.preset_key is not None:
+                logger.info(
+                    f"Cosmos3 action domain preset {params.preset_key!r}: "
+                    f"raw_action_dim={params.raw_action_dim}, "
+                    f"action_chunk_size={params.action_chunk_size}, "
+                    f"action_resolution={params.action_resolution}, "
+                    f"frame_rate={params.frame_rate:.1f}, "
+                    f"action_fps={params.action_fps:.1f}, "
+                    f"use_state={params.use_state}, "
+                    f"num_frames={params.num_frames}"
+                )
+            domain_name = params.domain_name
+            raw_action_dim = params.raw_action_dim
+            action_chunk_size = params.action_chunk_size
+            action_resolution = params.action_resolution
+            num_frames = params.num_frames
+            frame_rate = params.frame_rate
+            resolved_action_fps = params.action_fps
+            use_state = params.use_state
+            enable_audio = False
+
+        if transfer_config is not None and requested_flow_shift is not None:
+            raise ValueError(
+                "A Cosmos3 transfer request takes its flow_shift from the transfer "
+                "config; set Cosmos3TransferConfig.flow_shift instead."
+            )
+        # Resolved here so an unsupported selection is rejected before any input is
+        # decoded; _forward_transfer builds its scheduler from this schedule.
+        schedule = self._schedule(
+            sigma_grid=sigma_grid,
+            flow_shift=requested_flow_shift,
+            mode="action" if do_action else output_type,
+            is_v2v=is_v2v,
+            transfer_config=transfer_config,
+        )
+        if transfer_config is None:
+            self.scheduler = self._scheduler_for(schedule)
+            if getattr(self, "audio_scheduler", None) is not None:
+                self.audio_scheduler = self._scheduler_for(schedule, stream="audio")
+            if getattr(self, "action_scheduler", None) is not None:
+                self.action_scheduler = self._scheduler_for(schedule, stream="action")
+
+        if self.rank == 0:
+            logger.info(
+                f"Cosmos3 generation dims: {width}x{height} (WxH), num_frames={num_frames}, "
+                f"num_inference_steps={num_inference_steps}, guidance_scale={guidance_scale:.2f}, "
+                f"frame_rate={frame_rate:.1f}"
+            )
+
+        if resolved_action_fps is None:
+            resolved_action_fps = frame_rate
+
+        action_source_h = action_source_w = None
+        action_content_h = action_content_w = None
+        if do_action:
+            probe_error: Optional[Exception] = None
+            try:
+                if image is not None and not isinstance(image, PIL.Image.Image):
+                    image = _load_action_reference_image(image)
+                action_source_h, action_source_w = action_reference_size(
+                    action_mode=normalized_action_mode,
+                    image=image,
+                    video=video,
+                )
+            except Exception as exc:
+                probe_error = exc
+            synchronize_media_prepare_status(probe_error)
+            height, width = resolve_action_size(
+                height, width, action_source_h, action_source_w, action_resolution
+            )
+            action_content_h, action_content_w = resolve_action_content_size(
+                action_source_h, action_source_w, height, width
+            )
+
+        if self.rank == 0:
+            logger.info(
+                f"Cosmos3 generation dims: {width}x{height} (WxH), num_frames={num_frames}, "
+                f"num_inference_steps={num_inference_steps}, guidance_scale={guidance_scale:.2f}, "
+                f"frame_rate={frame_rate:.1f}"
+            )
+            if do_action:
+                logger.info(
+                    f"Cosmos3 action dims: action_chunk_size={action_chunk_size}, "
+                    f"action_resolution={action_resolution}, "
+                    f"action_fps={resolved_action_fps:.1f}, "
+                    f"source={action_source_w}x{action_source_h} "
+                    f"(aspect {action_source_w / action_source_h:.3f})"
+                )
+
+        return _ResolvedRequest(
+            output_type=output_type,
+            action_mode=normalized_action_mode,
+            do_action=do_action,
+            is_t2i=is_t2i,
+            height=height,
+            width=width,
+            num_frames=num_frames,
+            num_inference_steps=num_inference_steps,
+            guidance_scale=guidance_scale,
+            guidance_interval=guidance_interval,
+            max_sequence_length=max_sequence_length,
+            frame_rate=frame_rate,
+            use_system_prompt=use_system_prompt,
+            enable_audio=enable_audio,
+            image=image,
+            domain_name=domain_name,
+            domain_id=domain_id,
+            raw_action_dim=raw_action_dim,
+            action_chunk_size=action_chunk_size,
+            action_fps=resolved_action_fps,
+            use_state=bool(use_state),
+            action_content_height=action_content_h,
+            action_content_width=action_content_w,
+            schedule=schedule,
+        )
+
+    def _is_text_blocked(
+        self,
+        prompt: list[str],
+        negative_prompt: Optional[str],
+        use_guardrails: bool,
+    ) -> bool:
+        """Run the rank-zero text guardrail and broadcast its decision."""
+        text_blocked = torch.zeros((), device=self.device, dtype=torch.int32)
+        if self.rank == 0 and use_guardrails and self.safety_checker is not None:
+            prompts_to_check = list(prompt)
+            if negative_prompt is not None:
+                prompts_to_check.append(negative_prompt)
+            with self.offloader.context_if_requested(COSMOS3_TEXT_GUARDRAIL_OFFLOAD_COMPONENT):
+                for value in prompts_to_check:
+                    if not self.safety_checker.check_text_safety(value):
+                        logger.warning("Text guardrail blocked prompt")
+                        text_blocked.fill_(1)
+                        break
+
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.broadcast(text_blocked, src=0)
+        return bool(text_blocked.item())
+
+    def _tokenize_request_prompts(
+        self,
+        request: _ResolvedRequest,
+        prompt: list[str],
+        negative_prompt: Optional[str],
+        *,
+        use_duration_template: bool,
+        use_resolution_template: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Apply request metadata and tokenize the conditional pair."""
+        if negative_prompt is None:
+            negative_prompt = (
+                ""
+                if request.action_mode == ACTION_MODE_POLICY
+                else default_negative_prompt(request.output_type)
+            )
+
+        if not request.do_action:
+            duration_template = COSMOS3_DURATION_TEMPLATE if use_duration_template else None
+            if use_resolution_template:
+                resolution_template = (
+                    COSMOS3_IMAGE_RESOLUTION_TEMPLATE
+                    if request.is_t2i
+                    else COSMOS3_DEFAULT_RESOLUTION_TEMPLATE
+                )
+            else:
+                resolution_template = None
+
+            negative_prompt = self._apply_metadata_templates(
+                negative_prompt,
+                height=request.height,
+                width=request.width,
+                num_frames=request.num_frames,
+                frame_rate=request.frame_rate,
+                duration_template=duration_template,
+                resolution_template=resolution_template,
+                force_duration_template=False,
+            )
+            prompt = [
+                self._format_prompt_with_metadata(
+                    value,
+                    height=request.height,
+                    width=request.width,
+                    num_frames=request.num_frames,
+                    frame_rate=request.frame_rate,
+                    duration_template=duration_template,
+                    resolution_template=resolution_template,
+                )
+                for value in prompt
+            ]
+
+        logger.info(f"Prompt with metadata: '{prompt}'")
+        system_prompt = (
+            COSMOS3_T2I_SYSTEM_PROMPT if request.is_t2i else COSMOS3_DEFAULT_SYSTEM_PROMPT
+        )
+        cond_ids, cond_mask = self._tokenize_prompt(
+            prompt[0],
+            request.max_sequence_length,
+            request.use_system_prompt,
+            system_prompt=system_prompt,
+        )
+        uncond_ids, uncond_mask = self._tokenize_prompt(
+            negative_prompt,
+            request.max_sequence_length,
+            request.use_system_prompt,
+            system_prompt=system_prompt,
+        )
+        return cond_ids, cond_mask, uncond_ids, uncond_mask
+
+    def _prepare_request_latents(
+        self,
+        request: _ResolvedRequest,
+        *,
+        video: Optional[bytes],
+        condition_video_latent_indexes: Optional[Iterable[int]],
+        condition_video_keep: Optional[str],
+        action: Any,
+        generator: torch.Generator,
+    ) -> _PreparedLatents:
+        """Prepare video conditioning and the optional action stream."""
+        prepared = _PreparedLatents(raw_action_dim=request.raw_action_dim)
+
+        if request.do_action:
+            if request.action_chunk_size not in {request.num_frames, request.num_frames - 1}:
+                raise ValueError(
+                    "Cosmos3 num_frames must equal action_chunk_size or action_chunk_size + 1."
+                )
+            prepared.action_domain_id = resolve_domain_id(
+                domain_id=request.domain_id,
+                domain_name=request.domain_name,
+                require_explicit=True,
+            )
+            num_domains = getattr(self.transformer, "num_embodiment_domains", None)
+            if num_domains is not None and not 0 <= prepared.action_domain_id < num_domains:
+                raise ValueError(
+                    f"Cosmos3 action domain_id must be in [0, {num_domains}), "
+                    f"got {prepared.action_domain_id}."
+                )
+            prepared.action_state_rows = 1 if request.use_state else 0
+            prepared.action_frame_offset = action_start_frame_offset(
+                request.action_mode,
+                request.action_chunk_size + prepared.action_state_rows,
+                request.num_frames,
+            )
+
+            prepare_error: Optional[Exception] = None
+            try:
+                if request.action_mode == ACTION_MODE_INVERSE_DYNAMICS:
+                    source_info = video_stream_info(video)
+                    source_frame_rate = source_info.frame_rate if source_info else None
+                    frame_step = action_reference_frame_step(source_frame_rate, request.frame_rate)
+                    if self.rank == 0:
+                        if frame_step > 1:
+                            logger.info(
+                                f"Cosmos3 action reference: {source_frame_rate} fps source "
+                                f"thinned to {request.frame_rate} fps, keeping every "
+                                f"{frame_step} frames of "
+                                f"{(request.num_frames - 1) * frame_step + 1}"
+                            )
+                        elif (
+                            source_frame_rate is not None and source_frame_rate < request.frame_rate
+                        ):
+                            logger.warning(
+                                f"Cosmos3 action reference is {source_frame_rate} fps but "
+                                f"{request.action_mode} expects {request.frame_rate} fps: "
+                                "frames are further apart than the model was trained on and "
+                                "cannot be thinned to match. Re-encode the reference at the "
+                                "higher rate, or pass frame_rate explicitly to accept this "
+                                "spacing."
+                            )
+                    frames_u8 = decode_video_reference_window(
+                        video,
+                        first_frame=0,
+                        last_frame=(request.num_frames - 1) * frame_step,
+                        target_h=request.height,
+                        target_w=request.width,
+                        device=self.device,
+                        resize="fit",
+                        frame_step=frame_step,
+                    )
+                    if frames_u8.shape[0] < request.num_frames:
+                        raise ValueError(
+                            f"Cosmos3 inverse_dynamics requires {request.num_frames} frames at "
+                            f"{request.frame_rate} fps; a {source_frame_rate} fps reference "
+                            f"supplies {frames_u8.shape[0]} once thinned by {frame_step} "
+                            f"({(request.num_frames - 1) * frame_step + 1} source frames "
+                            "needed)."
+                        )
+                    video_tensor = self._condition_frames_to_video_tensor(frames_u8)
+                    del frames_u8
+                else:
+                    image_tensor = self._preprocess_action_first_frame(
+                        request.image,
+                        video,
+                        request.height,
+                        request.width,
+                    )
+                    if image_tensor.ndim == 4:
+                        video_tensor = (
+                            image_tensor.unsqueeze(2)
+                            .expand(-1, -1, request.num_frames, -1, -1)
+                            .contiguous()
+                        )
+                    else:
+                        video_tensor = image_tensor
+
+                (
+                    prepared.video_latents,
+                    prepared.velocity_mask,
+                    prepared.condition_latents,
+                ) = self._prepare_latents_action_video(
+                    video_tensor,
+                    request.action_mode,
+                    request.num_frames,
+                    generator,
+                    content_h=request.action_content_height,
+                    content_w=request.action_content_width,
+                )
+                del video_tensor
+            except Exception as exc:
+                prepare_error = exc
+            synchronize_media_prepare_status(prepare_error)
+
+            (
+                prepared.action_latents,
+                prepared.action_velocity_mask,
+                prepared.action_condition_latents,
+                prepared.raw_action_dim,
+            ) = self._prepare_action_latents(
+                mode=request.action_mode,
+                action_chunk_size=request.action_chunk_size,
+                raw_action_dim=request.raw_action_dim,
+                generator=generator,
+                action_input=action,
+                use_state=request.use_state,
+            )
+            return prepared
+
+        if request.image is not None:
+            prepare_error = None
+            try:
+                image = request.image
+                if isinstance(image, bytes):
+                    image = _load_reference_image(image)
+                if isinstance(image, PIL.Image.Image):
+                    image = image.convert("RGB")
+                    image = self._resize_and_center_crop_image(
+                        image, height=request.height, width=request.width
+                    )
+                    image = self.video_processor.preprocess(
+                        image,
+                        height=request.height,
+                        width=request.width,
+                    )
+
+                (
+                    prepared.video_latents,
+                    prepared.velocity_mask,
+                    prepared.image_latent,
+                ) = self._prepare_latents_i2v(
+                    image,
+                    height=request.height,
+                    width=request.width,
+                    num_frames=request.num_frames,
+                    generator=generator,
+                )
+            except Exception as exc:
+                prepare_error = exc
+            synchronize_media_prepare_status(prepare_error)
+            return prepared
+
+        if video is not None:
+            prepare_error = None
+            try:
+                latent_indexes = _normalize_condition_video_latent_indexes(
+                    condition_video_latent_indexes
+                )
+                num_latent_frames = (request.num_frames - 1) // self.vae_scale_factor_temporal + 1
+                out_of_range = [index for index in latent_indexes if index >= num_latent_frames]
+                if out_of_range:
+                    raise ValueError(
+                        f"Cosmos3 condition_video_latent_indexes {out_of_range} are out "
+                        f"of range for a {request.num_frames}-frame output "
+                        f"({num_latent_frames} latent frames)."
+                    )
+                window = _condition_pixel_frame_count(
+                    latent_indexes, self.vae_scale_factor_temporal
+                )
+                if _normalize_condition_video_keep(condition_video_keep) == "first":
+                    first_frame, last_frame = 0, window - 1
+                else:
+                    first_frame, last_frame = -window, -1
+                frames_u8 = decode_video_reference_window(
+                    video,
+                    first_frame=first_frame,
+                    last_frame=last_frame,
+                    target_h=request.height,
+                    target_w=request.width,
+                    device=self.device,
+                )
+                condition_pixels = self._condition_frames_to_video_tensor(frames_u8)
+                del frames_u8
+
+                if self.rank == 0:
+                    logger.info(
+                        f"Cosmos3 V2V conditioning: frames={condition_pixels.shape[2]}, "
+                        f"latent_indexes={latent_indexes}"
+                    )
+                (
+                    prepared.video_latents,
+                    prepared.velocity_mask,
+                    prepared.condition_latents,
+                ) = self._prepare_latents_v2v(
+                    condition_pixels,
+                    num_frames=request.num_frames,
+                    generator=generator,
+                    condition_video_latent_indexes=latent_indexes,
+                )
+                del condition_pixels
+            except Exception as exc:
+                prepare_error = exc
+            synchronize_media_prepare_status(prepare_error)
+            return prepared
+
+        prepared.video_latents = self._prepare_latents(
+            request.height,
+            request.width,
+            request.num_frames,
+            generator,
+        )
+        return prepared
+
+    def _select_step_precision(self, step_index: int) -> None:
+        """Select this denoising step's activation precision on the transformer.
+
+        A pure function of step_index, so the conditional and unconditional CFG
+        branches of one step always select the same path even though each
+        calls this separately. No-op unless the checkpoint declares a step
+        policy.
+        """
+        # getattr: the transformer is not always a Cosmos3Transformer.
+        # Distilled-pipeline tests substitute a lightweight stand-in, and a
+        # transformer with no step policy has no reason to carry these.
+        set_step = getattr(self.transformer, "set_denoising_step", None)
+        if set_step is not None:
+            set_step(step_index=step_index, num_steps=len(self.scheduler.timesteps))
+
+    def _denoise_request(
+        self,
+        request: _ResolvedRequest,
+        prepared: _PreparedLatents,
+        *,
+        cond_ids: torch.Tensor,
+        cond_mask: torch.Tensor,
+        uncond_ids: torch.Tensor,
+        uncond_mask: torch.Tensor,
+        generator: torch.Generator,
+        timer: CudaPhaseTimer,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], bool]:
+        """Run the video denoiser with the optional audio or action stream."""
+        if prepared.video_latents is None:
+            raise RuntimeError("Cosmos3 request reached denoising without prepared video latents.")
+        latents = prepared.video_latents
+        video_shape = tuple(latents.shape[2:5])
+
+        self.sampling.set_timesteps(
+            self.scheduler,
+            request.num_inference_steps,
+            device=self.device,
+            schedule=request.schedule,
+        )
+        if request.do_action:
+            self.sampling.set_timesteps(
+                self.action_scheduler,
+                request.num_inference_steps,
+                device=self.device,
+                schedule=request.schedule,
+            )
+
+        do_audio = request.enable_audio and self.audio_gen and hasattr(self, "audio_tokenizer")
+        audio_latents = None
+        if do_audio:
+            audio_cfg = self.audio_tokenizer.model_config
+            n_audio_samples = int(
+                request.num_frames / request.frame_rate * audio_cfg["sampling_rate"]
+            )
+            hop_size = math.prod(audio_cfg["dec_strides"])
+            audio_length = (n_audio_samples + hop_size - 1) // hop_size
+            audio_latents = randn_tensor(
+                (1, self.transformer.audio_dim, audio_length),
+                generator=generator,
+                device=self.device,
+                dtype=latents.dtype,
+            )
+            self.sampling.set_timesteps(
+                self.audio_scheduler,
+                request.num_inference_steps,
+                device=self.device,
+                schedule=request.schedule,
+            )
+
+        action_domain_ids_tensor = None
+        if request.do_action and prepared.action_domain_id is not None:
+            action_domain_ids_tensor = torch.tensor(
+                [prepared.action_domain_id], dtype=torch.long, device=self.device
+            )
+
+        def forward_fn(
+            latent_input,
+            extra_stream_latents,
+            step_index,
+            timestep,
+            encoder_hidden_states,
+            extra_tensors,
+        ):
+            self._select_step_precision(step_index)
+
+            current_audio = extra_stream_latents.get("audio") if extra_stream_latents else None
+            current_action = extra_stream_latents.get("action") if extra_stream_latents else None
+
+            action_domain_ids = action_domain_ids_tensor
+            if (
+                action_domain_ids is not None
+                and current_action is not None
+                and action_domain_ids.shape[0] == 1
+                and current_action.shape[0] > 1
+            ):
+                action_domain_ids = action_domain_ids.expand(current_action.shape[0])
+
+            result = self.transformer(
+                hidden_states=latent_input,
+                timestep=timestep / self.scheduler.config.num_train_timesteps,
+                raw_timestep=timestep,
+                text_ids=extra_tensors["text_ids"],
+                text_mask=extra_tensors["text_mask"],
+                video_shape=video_shape,
+                fps=request.frame_rate,
+                noisy_frame_mask=prepared.velocity_mask,
+                audio_latents=current_audio,
+                offload_context=self.offloader.context_if_requested,
+                action_latents=current_action,
+                action_domain_ids=action_domain_ids,
+                action_noisy_mask=prepared.action_velocity_mask,
+                action_start_frame_offset=prepared.action_frame_offset,
+                action_fps=request.action_fps,
+            )
+
+            video_noise_pred = result.video
+            audio_noise_pred = result.audio
+            action_noise_pred = result.action
+
+            if prepared.velocity_mask is not None:
+                video_noise_pred = video_noise_pred * prepared.velocity_mask
+
+            if action_noise_pred is not None:
+                if prepared.action_velocity_mask is not None:
+                    action_noise_pred = action_noise_pred * prepared.action_velocity_mask
+                if (
+                    prepared.raw_action_dim is not None
+                    and 0 < prepared.raw_action_dim < action_noise_pred.shape[-1]
+                ):
+                    action_noise_pred = action_noise_pred.clone()
+                    action_noise_pred[..., prepared.raw_action_dim :] = 0
+                return video_noise_pred, {"action": action_noise_pred}
+
+            if audio_noise_pred is not None:
+                return video_noise_pred, {"audio": audio_noise_pred}
+            return video_noise_pred
+
+        def post_step_fn(step_latents, step_extra_stream_latents):
+            if prepared.velocity_mask is not None and prepared.condition_latents is not None:
+                step_latents = (
+                    prepared.velocity_mask * step_latents
+                    + (1.0 - prepared.velocity_mask) * prepared.condition_latents
+                )
+            if (
+                prepared.action_velocity_mask is not None
+                and prepared.action_condition_latents is not None
+                and step_extra_stream_latents is not None
+                and "action" in step_extra_stream_latents
+            ):
+                action_key = step_extra_stream_latents["action"]
+                step_extra_stream_latents["action"] = (
+                    prepared.action_velocity_mask * action_key
+                    + (1.0 - prepared.action_velocity_mask) * prepared.action_condition_latents
+                )
+            return step_latents, step_extra_stream_latents
+
+        extra_cfg_tensors = {
+            "text_ids": (cond_ids, uncond_ids),
+            "text_mask": (cond_mask, uncond_mask),
+        }
+        for _, model in self.transformer_quant_models("transformer"):
+            model.reset_cache()
+
+        timer.mark_denoise_start()
+        extra_streams = None
+        if request.do_action:
+            extra_streams = {"action": (prepared.action_latents, self.action_scheduler)}
+        elif do_audio:
+            extra_streams = {"audio": (audio_latents, self.audio_scheduler)}
+
+        should_pin_condition = (
+            prepared.condition_latents is not None and prepared.velocity_mask is not None
+        )
+        try:
+            denoise_result = self.denoise(
+                latents=latents,
+                scheduler=self.scheduler,
+                prompt_embeds=cond_ids,
+                neg_prompt_embeds=uncond_ids,
+                guidance_scale=request.guidance_scale,
+                forward_fn=forward_fn,
+                extra_cfg_tensors=extra_cfg_tensors,
+                extra_streams=extra_streams,
+                guidance_interval=request.guidance_interval,
+                post_step_fn=(
+                    post_step_fn
+                    if (request.do_action or should_pin_condition)
+                    else self._conditioning_anchor_post_step(prepared.image_latent)
+                ),
+                scheduler_step_kwargs=self.sampling.scheduler_step_kwargs(generator),
+            )
+        finally:
+            # In a finally because a failed request must not leave the selection
+            # latched. The transfer path runs the transformer without selecting
+            # a step, so it would inherit whatever the failed request left
+            # behind and run every call in 16-bit with nothing to indicate it.
+            reset_step = getattr(self.transformer, "reset_denoising_step", None)
+            if reset_step is not None:
+                reset_step()
+
+        action_latents = prepared.action_latents
+        if extra_streams is not None:
+            latents, extra_latents = denoise_result
+            audio_latents = extra_latents.get("audio")
+            if request.do_action:
+                action_latents = extra_latents.get("action")
+        else:
+            latents = denoise_result
+            audio_latents = None
+
+        self._release_scheduler_solver_state()
+        return latents, audio_latents, action_latents, do_audio
+
+    def _decode_request_output(
+        self,
+        request: _ResolvedRequest,
+        prepared: _PreparedLatents,
+        *,
+        latents: torch.Tensor,
+        audio_latents: Optional[torch.Tensor],
+        action_latents: Optional[torch.Tensor],
+        do_audio: bool,
+        use_guardrails: bool,
+        pipeline_start: float,
+        timer: CudaPhaseTimer,
+    ) -> PipelineOutput:
+        """Decode generated streams, run video safety, and package the result."""
+        timer.mark_post_start()
+        logger.info("Decoding video...")
+        decode_start = time.time()
+
+        if prepared.image_latent is not None:
+            _assert_anchor_matches(prepared.image_latent, latents)
+            latents[:, :, 0:1] = prepared.image_latent
+
+        video = self.decode_latents(latents, self._decode_latents)
+        waveform = None
+        if do_audio and audio_latents is not None:
+            logger.info("Decoding audio...")
+            waveform = self.decode_audio(audio_latents)
+
+        if self.rank == 0:
+            logger.info(f"Video decoded in {time.time() - decode_start:.2f}s")
+            logger.info(f"Total pipeline time: {time.time() - pipeline_start:.2f}s")
+            if use_guardrails and self.safety_checker is not None:
+                with self.offloader.context_if_requested(COSMOS3_VIDEO_GUARDRAIL_OFFLOAD_COMPONENT):
+                    video = check_video_safety(video, self.safety_checker)
+
+        timer.mark_end()
+        if request.is_t2i:
+            image = video[:, 0] if video is not None else None
+            return timer.fill(PipelineOutput(image=image))
+
+        return timer.fill(
+            PipelineOutput(
+                video=video,
+                frame_rate=request.frame_rate,
+                audio=waveform,
+                audio_sample_rate=(
+                    self.audio_tokenizer.model_config["sampling_rate"]
+                    if waveform is not None
+                    else None
+                ),
+                action=(
+                    action_latents[:, prepared.action_state_rows :, : prepared.raw_action_dim]
+                    .float()
+                    .cpu()
+                    if request.do_action and action_latents is not None
+                    else None
+                ),
+            )
+        )
 
     # =========================================================================
     # Forward (main generation entry point)
@@ -1474,10 +2469,11 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         raw_action_dim: Optional[int] = None,
         action_chunk_size: Optional[int] = None,
         action: Any = None,
+        use_state: Optional[bool] = None,
         action_resolution: Optional[int] = None,
         action_fps: Optional[float] = None,
-        view_point: Optional[str] = DEFAULT_ACTION_VIEW_POINT,
         transfer_config: Optional[Cosmos3TransferConfig] = None,
+        sigma_grid: Optional[SigmaGrid] = None,
     ):
         """Run one generation. ``infer()`` is the resolved entry point.
 
@@ -1497,256 +2493,31 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         timer.mark_pre_start()
 
         use_guardrails = use_guardrails and not TRTLLM_DISABLE_COSMOS3_GUARDRAILS
-
-        normalized_action_mode = normalize_action_mode(action_mode)
-        do_action = normalized_action_mode is not None
-        if do_action and not self.action_gen:
-            raise ValueError(
-                "Cosmos3 action generation was requested, but this checkpoint "
-                "does not enable action_gen."
-            )
-        if do_action and enable_audio:
-            raise ValueError("Cosmos3 does not support joint action and audio generation.")
-
-        # Text-to-image mode: same checkpoint/forward path as T2V, but a single
-        # latent frame, image-flavored prompt templates, flow_shift=3.0, a CFG
-        # guidance interval, and an image (rather than video) output.
-        output_type = str(output_type).lower()
-        if output_type not in ("video", "image"):
-            raise ValueError(f"output_type must be 'video' or 'image', got {output_type!r}.")
-        is_t2i = output_type == "image"
-
-        mode_params = self._mode_params(output_type)
-        if do_action:
-            # The embodiment resolves the canvas, clip length and frame rate
-            # below; only the sampling recipe and the text budget come from
-            # tables (distilled overrides still win inside the resolver).
-            resolved = self._resolve_generation_params(
-                "action",
-                num_inference_steps=num_inference_steps,
-                guidance_scale=guidance_scale,
-                max_sequence_length=max_sequence_length,
-            )
-            num_inference_steps = resolved["num_inference_steps"]
-            guidance_scale = resolved["guidance_scale"]
-            max_sequence_length = resolved["max_sequence_length"]
-        else:
-            resolved = self._resolve_generation_params(
-                output_type,
-                height=height,
-                width=width,
-                num_frames=num_frames,
-                num_inference_steps=num_inference_steps,
-                guidance_scale=guidance_scale,
-                max_sequence_length=max_sequence_length,
-                frame_rate=frame_rate,
-            )
-            height = resolved["height"]
-            width = resolved["width"]
-            num_frames = resolved["num_frames"]
-            num_inference_steps = resolved["num_inference_steps"]
-            guidance_scale = resolved["guidance_scale"]
-            max_sequence_length = resolved["max_sequence_length"]
-            frame_rate = resolved["frame_rate"]
-
-        self.sampling.validate_request(num_inference_steps, guidance_scale)
-
-        # Skipped for action: its dims resolve from the embodiment below, and
-        # the envelope is a video/image model-card claim.
-        if not do_action:
-            self._log_envelope_advisory(
-                is_t2i=is_t2i,
-                height=height,
-                width=width,
-                num_frames=num_frames,
-                frame_rate=frame_rate,
-                max_sequence_length=max_sequence_length,
-            )
-
-        if image is not None and video is not None:
-            raise ValueError(
-                "Cosmos3 generation supports text-only, text + image, "
-                "or text + video input, but not both image and video."
-            )
-        if is_t2i and video is not None:
-            raise ValueError(
-                "Cosmos3 video-to-video generation is supported only for video outputs."
-            )
-        # Action reads its reference through the same `video` bytes, but it is
-        # not V2V: the reference is an observation, not a clip to continue. Left
-        # in, an action request's prompt would depend on whether the caller
-        # passed the same frame as an image or as a one-frame clip.
-        is_v2v = video is not None and not is_t2i and not do_action
-        if use_system_prompt is None:
-            # V2V always wants it; otherwise the checkpoint declares the default.
-            # Transfer opts out for reference parity (vllm-omni
-            # `_forward_transfer` defaults it False).
-            if transfer_config is not None:
-                use_system_prompt = False
-            else:
-                use_system_prompt = is_v2v or self.default_use_system_prompt
-        else:
-            use_system_prompt = bool(use_system_prompt)
-        if transfer_config is not None:
-            if is_t2i:
-                raise ValueError("Cosmos3 transfer inference is supported only for video outputs.")
-            if enable_audio:
-                raise ValueError(
-                    "Cosmos3 transfer inference cannot be combined with sound generation."
-                )
-            if image is not None:
-                # _forward_transfer takes no image: structure comes from the
-                # control hints and the first chunk conditions on `video`. Say
-                # so rather than dropping the reference silently.
-                raise ValueError(
-                    "Cosmos3 transfer inference cannot be combined with an image reference; "
-                    "pass the conditioning clip as the 'video' extra param instead."
-                )
-
-        guidance_interval = None
-        resolved_action_fps: Optional[float] = None
-        if is_t2i:
-            if image is not None:
-                raise ValueError(
-                    "Cosmos3 text-to-image (output_type='image') does not accept an image input."
-                )
-            if do_action:
-                raise ValueError("Cosmos3 action generation does not support output_type='image'.")
-            num_frames = 1
-            # T2I force-disables audio instead of rejecting it, so an image
-            # request never trips the audio-weight presence check below.
-            enable_audio = False
-            guidance_interval = mode_params["guidance_interval"]
-
-        if do_action:
-            # num_frames is derived from the action chunk, never taken from the
-            # request: both references fix it at chunk_size + 1 (diffusers
-            # rejects a caller-supplied num_frames for action runs outright).
-            action_cfg = resolve_domain_action_config(
-                domain_name=domain_name,
-                domain_id=domain_id,
-                raw_action_dim=raw_action_dim,
-                action_chunk_size=action_chunk_size,
-                action_resolution=action_resolution,
-                frame_rate=frame_rate,
-                action_fps=action_fps,
-            )
-            if self.rank == 0:
-                for warning in action_cfg["warnings"]:
-                    logger.warning(warning)
-                if action_cfg["preset_key"] is not None:
-                    logger.info(
-                        f"Cosmos3 action domain preset {action_cfg['preset_key']!r}: "
-                        f"raw_action_dim={action_cfg['raw_action_dim']}, "
-                        f"action_chunk_size={action_cfg['action_chunk_size']}, "
-                        f"action_resolution={action_cfg['action_resolution']}, "
-                        f"frame_rate={action_cfg['frame_rate']:.1f}, "
-                        f"action_fps={action_cfg['action_fps']:.1f}, "
-                        f"num_frames={action_cfg['num_frames']}"
-                    )
-
-            raw_action_dim = action_cfg["raw_action_dim"]
-            action_chunk_size = action_cfg["action_chunk_size"]
-            action_resolution = action_cfg["action_resolution"]
-            num_frames = action_cfg["num_frames"]
-            frame_rate = action_cfg["frame_rate"]
-            resolved_action_fps = action_cfg["action_fps"]
-            enable_audio = False
-
-        # Flow shift is a mode table fact unless the request overrides it, and
-        # V2V additionally wants the uniform sigma grid. Both streams take the
-        # same knobs so video and audio never step on different schedules.
-        mode_shift = mode_params.get("flow_shift")
-        if mode_shift is None:
-            mode_shift = self.sampling.checkpoint_flow_shift
-        if is_v2v:
-            # V2V wants a stronger shift and the uniform sigma schedule.
-            target_shift = COSMOS3_V2V_FLOW_SHIFT if flow_shift is None else flow_shift
-            target_karras = False
-        else:
-            target_shift = mode_shift if flow_shift is None else flow_shift
-            target_karras = None
-        if transfer_config is None:
-            # Transfer applies the hint's own shift inside _forward_transfer, so
-            # rebuilding the schedulers here would only be undone a few lines later.
-            # Action never arrives with a transfer_config (the two are mutually
-            # exclusive), so its stream is always rebuilt here.
-            self.scheduler = self._scheduler_for(target_shift, target_karras)
-            if getattr(self, "audio_scheduler", None) is not None:
-                self.audio_scheduler = self._scheduler_for(
-                    target_shift, target_karras, stream="audio"
-                )
-            if getattr(self, "action_scheduler", None) is not None:
-                self.action_scheduler = self._scheduler_for(
-                    target_shift, target_karras, stream="action"
-                )
-
-        if self.rank == 0:
-            logger.info(
-                f"Cosmos3 generation dims: {width}x{height} (WxH), num_frames={num_frames}, "
-                f"num_inference_steps={num_inference_steps}, guidance_scale={guidance_scale:.2f}, "
-                f"frame_rate={frame_rate:.1f}"
-            )
-
-        # Weight-presence guard, not workflow policy: the request explicitly
-        # asks for audio, but the checkpoint ships no audio tower. Silently
-        # returning a silent video would hide the capability limit.
-        if enable_audio and not self.audio_gen:
-            raise ValueError(
-                "enable_audio=True, but this checkpoint has no audio tower "
-                "(transformer config declares sound_gen=false). Drop enable_audio "
-                "or use an audio-capable Cosmos3 checkpoint."
-            )
-
-        if resolved_action_fps is None:
-            resolved_action_fps = frame_rate
-
-        action_source_h = action_source_w = None
-        if do_action:
-            if isinstance(image, torch.Tensor) or isinstance(video, torch.Tensor):
-                raise ValueError(
-                    "Cosmos3 action generation does not support tensor image/video inputs; "
-                    "pass a PIL image or image path, or encoded MP4/AVI video bytes."
-                )
-            # Header probe for video bytes, direct measure for an image: the
-            # canvas is the bucket closest to the source's shape, so the size
-            # has to be known before anything is decoded at it.
-            #
-            # This is the first per-rank read of the reference, so it converges
-            # like the decode below: a missing file or an unreachable URL on one
-            # rank must not leave the others walking into the collectives.
-            probe_error: Optional[Exception] = None
-            try:
-                if image is not None and not isinstance(image, PIL.Image.Image):
-                    # Resolve once: the bundled prompts point at https frames,
-                    # and the probe and the conditioning frame both read it.
-                    image = pil_to_rgb(image)
-                action_source_h, action_source_w = action_reference_size(
-                    action_mode=normalized_action_mode,
-                    image=image,
-                    video=video,
-                )
-            except Exception as exc:
-                probe_error = exc
-            synchronize_media_prepare_status(probe_error)
-            height, width = resolve_action_size(
-                height, width, action_source_h, action_source_w, action_resolution
-            )
-
-        if self.rank == 0:
-            logger.info(
-                f"Cosmos3 generation dims: {width}x{height} (WxH), num_frames={num_frames}, "
-                f"num_inference_steps={num_inference_steps}, guidance_scale={guidance_scale:.2f}, "
-                f"frame_rate={frame_rate:.1f}"
-            )
-            if do_action:
-                logger.info(
-                    f"Cosmos3 action dims: action_chunk_size={action_chunk_size}, "
-                    f"action_resolution={action_resolution}, "
-                    f"action_fps={resolved_action_fps:.1f}, "
-                    f"source={action_source_w}x{action_source_h} "
-                    f"(aspect {action_source_w / action_source_h:.3f})"
-                )
+        request = self._resolve_request(
+            image=image,
+            height=height,
+            width=width,
+            num_frames=num_frames,
+            num_inference_steps=num_inference_steps,
+            guidance_scale=guidance_scale,
+            max_sequence_length=max_sequence_length,
+            frame_rate=frame_rate,
+            use_system_prompt=use_system_prompt,
+            enable_audio=enable_audio,
+            output_type=output_type,
+            video=video,
+            flow_shift=flow_shift,
+            action_mode=action_mode,
+            domain_name=domain_name,
+            domain_id=domain_id,
+            raw_action_dim=raw_action_dim,
+            action_chunk_size=action_chunk_size,
+            use_state=use_state,
+            action_resolution=action_resolution,
+            action_fps=action_fps,
+            transfer_config=transfer_config,
+            sigma_grid=sigma_grid,
+        )
 
         if isinstance(prompt, str):
             prompt = [prompt]
@@ -1756,583 +2527,69 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
             # TODO: support batch generation
             raise ValueError("Batch generation is not supported for Cosmos3")
 
-        # Validate image input — only single image is supported for batch generation
-        if image is not None and not isinstance(image, (PIL.Image.Image, torch.Tensor, bytes)):
-            raise ValueError(
-                f"`image` must be a PIL.Image, torch.Tensor, or encoded bytes, "
-                f"got {type(image)}. Batch of different images is not supported; "
-                f"use a single image with multiple prompts instead."
-            )
-
-        # Text guardrail — check both positive and user-supplied negative prompts.
-        # None negative_prompt means the empty default will be used (safe); skip it.
-        text_blocked = torch.zeros((), device=self.device, dtype=torch.int32)
-        if self.rank == 0 and use_guardrails and self.safety_checker is not None:
-            prompts_to_check = list(prompt)
-            if negative_prompt is not None:
-                prompts_to_check.append(negative_prompt)
-            with self.offloader.context_if_requested(COSMOS3_TEXT_GUARDRAIL_OFFLOAD_COMPONENT):
-                for p in prompts_to_check:
-                    is_safe = self.safety_checker.check_text_safety(p)
-                    if not is_safe:
-                        logger.warning("Text guardrail blocked prompt")
-                        text_blocked.fill_(1)
-                        break
-
-        if torch.distributed.is_available() and torch.distributed.is_initialized():
-            torch.distributed.broadcast(text_blocked, src=0)
-
-        if text_blocked.item():
+        if self._is_text_blocked(prompt, negative_prompt, use_guardrails):
             return PipelineOutput()
 
         if transfer_config is not None:
             return self._forward_transfer(
                 prompt=prompt,
                 negative_prompt=negative_prompt,
-                height=height,
-                width=width,
+                height=request.height,
+                width=request.width,
                 max_frames=transfer_config.max_frames,
-                num_inference_steps=num_inference_steps,
-                max_sequence_length=max_sequence_length,
-                use_system_prompt=use_system_prompt,
+                num_inference_steps=request.num_inference_steps,
+                max_sequence_length=request.max_sequence_length,
+                use_system_prompt=request.use_system_prompt,
                 use_duration_template=False,
                 use_resolution_template=False,
                 seed=seed,
-                frame_rate=frame_rate,
-                num_frames=num_frames,
+                frame_rate=request.frame_rate,
+                num_frames=request.num_frames,
                 use_guardrails=use_guardrails,
                 timer=timer,
                 transfer_config=transfer_config,
                 video=video,
+                schedule=request.schedule,
             )
 
-        generator = torch.Generator(device=self.device).manual_seed(seed)
-
-        if negative_prompt is None:
-            negative_prompt = default_negative_prompt(output_type)
-
-        if do_action:
-            # Action checkpoints were trained on a structured JSON caption that
-            # already carries duration/fps/resolution/aspect_ratio, so the flat
-            # templates are skipped here and the negative prompt stays verbatim.
-            prompt = [
-                build_action_json_prompt(
-                    p,
-                    view_point=view_point,
-                    num_frames=num_frames,
-                    frame_rate=frame_rate,
-                    height=height,
-                    width=width,
-                )
-                for p in prompt
-            ]
-        else:
-            # Positive prompt: forward duration/resolution templates.  T2I has no
-            # duration concept (single image) and uses the image-flavored
-            # resolution template.
-            use_duration_template = use_duration_template and not is_t2i
-            dur_tmpl = COSMOS3_DURATION_TEMPLATE if use_duration_template else None
-            if use_resolution_template:
-                res_tmpl = (
-                    COSMOS3_IMAGE_RESOLUTION_TEMPLATE
-                    if is_t2i
-                    else COSMOS3_DEFAULT_RESOLUTION_TEMPLATE
-                )
-            else:
-                res_tmpl = None
-
-            # Negative prompt: mirror positive metadata (cosmos-framework CLI default
-            # when ``negative_prompt_keep_metadata`` promotes mode to ``same``).
-            # Always the plain-text templates, never the JSON field injection the
-            # positive branch uses: the reference appends these sentences to the
-            # negative prompt whether or not it is a JSON object, so a JSON negative
-            # prompt ends up as the serialized object followed by the sentences.
-            negative_prompt = self._apply_metadata_templates(
-                negative_prompt,
-                height=height,
-                width=width,
-                num_frames=num_frames,
-                frame_rate=frame_rate,
-                duration_template=dur_tmpl,
-                resolution_template=res_tmpl,
-                force_duration_template=False,
-            )
-
-            prompt = [
-                self._format_prompt_with_metadata(
-                    p,
-                    height=height,
-                    width=width,
-                    num_frames=num_frames,
-                    frame_rate=frame_rate,
-                    duration_template=dur_tmpl,
-                    resolution_template=res_tmpl,
-                )
-                for p in prompt
-            ]
-        logger.info(f"Prompt with metadata: '{prompt}'")
-
-        prompt = prompt[0]
-
-        # 1. Tokenize prompts (no separate text encoder — transformer embeds internally)
+        generator = make_noise_generator(seed, self.device)
         logger.info("Tokenizing prompts...")
-        system_prompt = COSMOS3_T2I_SYSTEM_PROMPT if is_t2i else COSMOS3_DEFAULT_SYSTEM_PROMPT
-        cond_ids, cond_mask = self._tokenize_prompt(
-            prompt, max_sequence_length, use_system_prompt, system_prompt=system_prompt
+        cond_ids, cond_mask, uncond_ids, uncond_mask = self._tokenize_request_prompts(
+            request,
+            prompt,
+            negative_prompt,
+            use_duration_template=use_duration_template,
+            use_resolution_template=use_resolution_template,
         )
-        uncond_ids, uncond_mask = self._tokenize_prompt(
-            negative_prompt, max_sequence_length, use_system_prompt, system_prompt=system_prompt
+
+        prepared = self._prepare_request_latents(
+            request,
+            video=video,
+            condition_video_latent_indexes=condition_video_latent_indexes,
+            condition_video_keep=condition_video_keep,
+            action=action,
+            generator=generator,
         )
-
-        # 2. Prepare latents
-        condition_latents = None
-        image_latent = None
-        velocity_mask = None
-        action_latents = None
-        action_velocity_mask = None
-        action_condition_latents = None
-        action_domain_id = None
-        action_frame_offset = 1
-        resolved_raw_action_dim = raw_action_dim
-
-        if do_action:
-            if action_chunk_size not in {num_frames, num_frames - 1}:
-                raise ValueError(
-                    "Cosmos3 num_frames must equal action_chunk_size or action_chunk_size + 1."
-                )
-            action_domain_id = resolve_domain_id(
-                domain_id=domain_id,
-                domain_name=domain_name,
-                require_explicit=True,
-            )
-            num_domains = getattr(self.transformer, "num_embodiment_domains", None)
-            if num_domains is not None and not 0 <= action_domain_id < num_domains:
-                raise ValueError(
-                    f"Cosmos3 action domain_id must be in [0, {num_domains}), "
-                    f"got {action_domain_id}."
-                )
-            action_frame_offset = action_start_frame_offset(
-                normalized_action_mode, action_chunk_size, num_frames
-            )
-
-            if normalized_action_mode == ACTION_MODE_INVERSE_DYNAMICS:
-                if not isinstance(video, bytes):
-                    raise ValueError(
-                        "Cosmos3 inverse_dynamics requires encoded MP4/AVI bytes "
-                        f"(the 'video' extra-param contract), got {type(video).__name__}."
-                    )
-                prepare_error: Optional[Exception] = None
-                try:
-                    source_info = video_stream_info(video)
-                    source_frame_rate = source_info.frame_rate if source_info else None
-                    frame_step = action_reference_frame_step(source_frame_rate, frame_rate)
-                    if self.rank == 0:
-                        if frame_step > 1:
-                            logger.info(
-                                f"Cosmos3 action reference: {source_frame_rate} fps source "
-                                f"thinned to {frame_rate} fps, keeping every {frame_step} "
-                                f"frames of {(num_frames - 1) * frame_step + 1}"
-                            )
-                        elif source_frame_rate is not None and source_frame_rate < frame_rate:
-                            logger.warning(
-                                f"Cosmos3 action reference is {source_frame_rate} fps but "
-                                f"{normalized_action_mode} expects {frame_rate} fps: frames are "
-                                "further apart than the model was trained on and cannot be "
-                                "thinned to match. Re-encode the reference at the higher rate, "
-                                "or pass frame_rate explicitly to accept this spacing."
-                            )
-                    # "fit" rather than the V2V default: an action reference is
-                    # padded to the canvas, never cropped to it, because the
-                    # gripper and target sit at the frame edge.
-                    frames_u8 = decode_video_reference_window(
-                        video,
-                        first_frame=0,
-                        last_frame=(num_frames - 1) * frame_step,
-                        target_h=height,
-                        target_w=width,
-                        device=self.device,
-                        resize="fit",
-                        frame_step=frame_step,
-                    )
-                    if frames_u8.shape[0] < num_frames:
-                        raise ValueError(
-                            f"Cosmos3 inverse_dynamics requires {num_frames} frames at "
-                            f"{frame_rate} fps; a {source_frame_rate} fps reference supplies "
-                            f"{frames_u8.shape[0]} once thinned by {frame_step} "
-                            f"({(num_frames - 1) * frame_step + 1} source frames needed)."
-                        )
-                    video_tensor = self._condition_frames_to_video_tensor(frames_u8)
-                    del frames_u8
-                    latents, velocity_mask, condition_latents = self._prepare_latents_action_video(
-                        video_tensor,
-                        normalized_action_mode,
-                        num_frames,
-                        generator,
-                    )
-                    del video_tensor
-                except Exception as exc:
-                    prepare_error = exc
-                # Every rank decodes independently; converge before the
-                # transformer's collectives so a failure cannot hang the job.
-                synchronize_media_prepare_status(prepare_error)
-            else:
-                prepare_error = None
-                try:
-                    image_tensor = self._preprocess_action_first_frame(image, video, height, width)
-                    if image_tensor.ndim == 4:
-                        video_tensor = (
-                            image_tensor.unsqueeze(2)
-                            .expand(-1, -1, num_frames, -1, -1)
-                            .contiguous()
-                        )
-                    else:
-                        video_tensor = image_tensor
-                    latents, velocity_mask, condition_latents = self._prepare_latents_action_video(
-                        video_tensor,
-                        normalized_action_mode,
-                        num_frames,
-                        generator,
-                    )
-                except Exception as exc:
-                    prepare_error = exc
-                synchronize_media_prepare_status(prepare_error)
-                image_latent = None
-
-            (
-                action_latents,
-                action_velocity_mask,
-                action_condition_latents,
-                resolved_raw_action_dim,
-            ) = self._prepare_action_latents(
-                mode=normalized_action_mode,
-                action_chunk_size=action_chunk_size,
-                raw_action_dim=raw_action_dim,
-                generator=generator,
-                action_input=action,
-            )
-        elif image is not None:
-            prepare_error: Optional[Exception] = None
-            try:
-                if isinstance(image, bytes):
-                    image = _load_reference_image(image)
-
-                if isinstance(image, PIL.Image.Image):
-                    image = image.convert("RGB")
-                    image = self._resize_and_center_crop_image(image, height=height, width=width)
-                    image = self.video_processor.preprocess(
-                        image,
-                        height=height,
-                        width=width,
-                    )
-
-                latents, velocity_mask, image_latent = self._prepare_latents_i2v(
-                    image, height=height, width=width, num_frames=num_frames, generator=generator
-                )
-            except Exception as exc:
-                prepare_error = exc
-            # Same convergence as the V2V branch: every rank loads the image
-            # independently, so a rank that failed while others entered the
-            # transformer's collectives would hang the job.
-            synchronize_media_prepare_status(prepare_error)
-        elif video is not None:
-            prepare_error: Optional[Exception] = None
-            try:
-                condition_video_latent_indexes = _normalize_condition_video_latent_indexes(
-                    condition_video_latent_indexes
-                )
-                # Bound-check the indexes against the OUTPUT latent length
-                # before any window math: an out-of-range index would
-                # otherwise size the decode ring (keep="last" decodes to EOF
-                # through it) from a request that is deterministically
-                # invalid.
-                num_latent_frames = (num_frames - 1) // self.vae_scale_factor_temporal + 1
-                out_of_range = [i for i in condition_video_latent_indexes if i >= num_latent_frames]
-                if out_of_range:
-                    raise ValueError(
-                        f"Cosmos3 condition_video_latent_indexes {out_of_range} are out "
-                        f"of range for a {num_frames}-frame output "
-                        f"({num_latent_frames} latent frames)."
-                    )
-                if isinstance(video, bytes):
-                    window = _condition_pixel_frame_count(
-                        condition_video_latent_indexes, self.vae_scale_factor_temporal
-                    )
-                    # The conditioning window is a Cosmos3 constraint: it is
-                    # derived from indexes into the *output* latent timeline,
-                    # already bound-checked above. The decoder just returns
-                    # the frames asked for. "last" is a negative range, which
-                    # costs a decode to EOS -- the caller's choice to make.
-                    if _normalize_condition_video_keep(condition_video_keep) == "first":
-                        first_frame, last_frame = 0, window - 1
-                    else:
-                        first_frame, last_frame = -window, -1
-                    frames_u8 = decode_video_reference_window(
-                        video,
-                        first_frame=first_frame,
-                        last_frame=last_frame,
-                        target_h=height,
-                        target_w=width,
-                        device=self.device,
-                    )
-                else:
-                    raise ValueError(
-                        "Cosmos3 V2V reference must be encoded MP4/AVI bytes "
-                        f"(the 'video' extra-param contract), got "
-                        f"{type(video).__name__}."
-                    )
-                condition_pixels = self._condition_frames_to_video_tensor(frames_u8)
-                del frames_u8
-
-                if self.rank == 0:
-                    logger.info(
-                        f"Cosmos3 V2V conditioning: frames={condition_pixels.shape[2]}, "
-                        f"latent_indexes={condition_video_latent_indexes}"
-                    )
-                latents, velocity_mask, condition_latents = self._prepare_latents_v2v(
-                    condition_pixels,
-                    num_frames=num_frames,
-                    generator=generator,
-                    condition_video_latent_indexes=condition_video_latent_indexes,
-                )
-                # The VAE-encoded condition latents are all the denoise loop
-                # needs; drop the decoded pixels before the long generation.
-                del condition_pixels
-            except Exception as exc:
-                prepare_error = exc
-            # Per-rank decode/prepare can fail non-uniformly (NVDEC init,
-            # corrupt stream, allocation); converge all ranks on one outcome
-            # before any model collective so healthy ranks cannot hang.
-            synchronize_media_prepare_status(prepare_error)
-        else:
-            latents = self._prepare_latents(height, width, num_frames, generator)
-
-        # Compute video shape in latent space
-        T_latent = latents.shape[2]
-        H_latent = latents.shape[3]
-        W_latent = latents.shape[4]
-        video_shape = (T_latent, H_latent, W_latent)
-
-        # 3. Set up scheduler
-        self.sampling.set_timesteps(self.scheduler, num_inference_steps, device=self.device)
-        if do_action:
-            self.sampling.set_timesteps(
-                self.action_scheduler, num_inference_steps, device=self.device
-            )
-
-        # 3b. Audio noise init — latent length matches diffusers Cosmos3OmniPipeline.prepare_latents.
-        do_audio = enable_audio and self.audio_gen and hasattr(self, "audio_tokenizer")
-        audio_latents = None
-        if do_audio:
-            audio_cfg = self.audio_tokenizer.model_config
-            n_audio_samples = int(num_frames / frame_rate * audio_cfg["sampling_rate"])
-            hop_size = math.prod(audio_cfg["dec_strides"])
-            T_audio = (n_audio_samples + hop_size - 1) // hop_size
-            audio_latents = randn_tensor(
-                (1, self.transformer.audio_dim, T_audio),
-                generator=generator,
-                device=self.device,
-                dtype=latents.dtype,
-            )
-            # Audio uses the same scheduler type/config as video.
-            self.sampling.set_timesteps(
-                self.audio_scheduler, num_inference_steps, device=self.device
-            )
-
-        # 4. Build forward_fn for the denoise loop
-        action_domain_ids_tensor = None
-        if do_action and action_domain_id is not None:
-            action_domain_ids_tensor = torch.tensor(
-                [action_domain_id], dtype=torch.long, device=self.device
-            )
-
-        def forward_fn(
-            latent_input,
-            extra_stream_latents,
-            step_index,
-            timestep,
-            encoder_hidden_states,
-            extra_tensors,
-        ):
-            """Cosmos3 forward function for BasePipeline.denoise().
-
-            Since Cosmos3 embeds text internally, we pass token IDs via extra_tensors
-            rather than through encoder_hidden_states.
-            """
-            current_audio = extra_stream_latents.get("audio") if extra_stream_latents else None
-            current_action = extra_stream_latents.get("action") if extra_stream_latents else None
-
-            action_domain_ids = action_domain_ids_tensor
-            if (
-                action_domain_ids is not None
-                and current_action is not None
-                and action_domain_ids.shape[0] == 1
-                and current_action.shape[0] > 1
-            ):
-                action_domain_ids = action_domain_ids.expand(current_action.shape[0])
-
-            result = self.transformer(
-                hidden_states=latent_input,
-                timestep=timestep / self.scheduler.config.num_train_timesteps,
-                raw_timestep=timestep,
-                text_ids=extra_tensors["text_ids"],
-                text_mask=extra_tensors["text_mask"],
-                video_shape=video_shape,
-                fps=frame_rate,
-                noisy_frame_mask=velocity_mask,
-                audio_latents=current_audio,
-                offload_context=self.offloader.context_if_requested,
-                action_latents=current_action,
-                action_domain_ids=action_domain_ids,
-                action_noisy_mask=action_velocity_mask,
-                action_start_frame_offset=action_frame_offset,
-                action_fps=resolved_action_fps,
-            )
-
-            video_noise_pred = result.video
-            audio_noise_pred = result.audio
-            action_noise_pred = result.action
-
-            if velocity_mask is not None:
-                video_noise_pred = video_noise_pred * velocity_mask
-
-            if action_noise_pred is not None:
-                if action_velocity_mask is not None:
-                    action_noise_pred = action_noise_pred * action_velocity_mask
-                if (
-                    resolved_raw_action_dim is not None
-                    and 0 < resolved_raw_action_dim < action_noise_pred.shape[-1]
-                ):
-                    action_noise_pred = action_noise_pred.clone()
-                    action_noise_pred[..., resolved_raw_action_dim:] = 0
-                return video_noise_pred, {"action": action_noise_pred}
-
-            if audio_noise_pred is not None:
-                return video_noise_pred, {"audio": audio_noise_pred}
-            return video_noise_pred
-
-        def post_step_fn(step_latents, step_extra_stream_latents):
-            # V2V (and action's clean vision frames): re-impose the condition
-            # latents after every scheduler step. I2V deliberately keeps its
-            # pre-existing behavior -- velocity mask during the loop, one
-            # write-back after it -- so this does not alter I2V denoising.
-            if velocity_mask is not None and condition_latents is not None:
-                step_latents = (
-                    velocity_mask * step_latents + (1.0 - velocity_mask) * condition_latents
-                )
-            if (
-                action_velocity_mask is not None
-                and action_condition_latents is not None
-                and step_extra_stream_latents is not None
-                and "action" in step_extra_stream_latents
-            ):
-                action_key = step_extra_stream_latents["action"]
-                step_extra_stream_latents["action"] = (
-                    action_velocity_mask * action_key
-                    + (1.0 - action_velocity_mask) * action_condition_latents
-                )
-            return step_latents, step_extra_stream_latents
-
-        # 5. Build CFG tensors — text_ids and text_mask need to be split for CFG
-        #    BasePipeline.denoise batches [uncond, cond] when guidance_scale > 1
-        #    We pass text IDs/masks through extra_cfg_tensors so they get split correctly
-        extra_cfg_tensors = {
-            "text_ids": (cond_ids, uncond_ids),
-            "text_mask": (cond_mask, uncond_mask),
-        }
-
-        self.transformer.reset_cache()
-
-        # 6. Denoise
-        timer.mark_denoise_start()
-        extra_streams = None
-        if do_action:
-            extra_streams = {"action": (action_latents, self.action_scheduler)}
-        elif do_audio:
-            extra_streams = {"audio": (audio_latents, self.audio_scheduler)}
-        # FUTURE(action+audio): merge both keys; extend forward_fn return dict and post_step_fn.
-        should_pin_condition_latents = condition_latents is not None and velocity_mask is not None
-        denoise_result = self.denoise(
+        latents, audio_latents, action_latents, do_audio = self._denoise_request(
+            request,
+            prepared,
+            cond_ids=cond_ids,
+            cond_mask=cond_mask,
+            uncond_ids=uncond_ids,
+            uncond_mask=uncond_mask,
+            generator=generator,
+            timer=timer,
+        )
+        return self._decode_request_output(
+            request,
+            prepared,
             latents=latents,
-            scheduler=self.scheduler,
-            prompt_embeds=cond_ids,  # placeholder — actual conditioning via extra_cfg_tensors
-            neg_prompt_embeds=uncond_ids,
-            guidance_scale=guidance_scale,
-            forward_fn=forward_fn,
-            extra_cfg_tensors=extra_cfg_tensors,
-            extra_streams=extra_streams,
-            guidance_interval=guidance_interval,
-            # V2V and action pin the conditioning latents; distilled I2V
-            # re-anchors the conditioning frame. A request carries an image or
-            # a video, never both, so at most one of these applies.
-            post_step_fn=(
-                post_step_fn
-                if (do_action or should_pin_condition_latents)
-                else self._conditioning_anchor_post_step(image_latent)
-            ),
-            scheduler_step_kwargs=self.sampling.scheduler_step_kwargs(generator),
-        )
-
-        if extra_streams is not None:
-            latents, extra_latents = denoise_result
-            audio_latents = extra_latents.get("audio")
-            if do_action:
-                action_latents = extra_latents.get("action")
-        else:
-            latents = denoise_result
-            audio_latents = None
-
-        self._release_scheduler_solver_state()
-
-        timer.mark_post_start()
-
-        # 7. Decode video
-        logger.info("Decoding video...")
-        decode_start = time.time()
-
-        if image_latent is not None:
-            # In-place: the loop output is consumed only by the decode below.
-            _assert_anchor_matches(image_latent, latents)
-            latents[:, :, 0:1] = image_latent
-
-        video = self.decode_latents(latents, self._decode_latents)
-
-        # 7b. Decode audio
-        waveform = None
-        if do_audio and audio_latents is not None:
-            logger.info("Decoding audio...")
-            waveform = self.decode_audio(audio_latents)  # [B, audio_channels, N_samples]
-
-        # Video guardrail
-        if self.rank == 0:
-            logger.info(f"Video decoded in {time.time() - decode_start:.2f}s")
-            logger.info(f"Total pipeline time: {time.time() - pipeline_start:.2f}s")
-
-            if use_guardrails and self.safety_checker is not None:
-                with self.offloader.context_if_requested(COSMOS3_VIDEO_GUARDRAIL_OFFLOAD_COMPONENT):
-                    video = check_video_safety(video, self.safety_checker)
-
-        timer.mark_end()
-
-        if is_t2i:
-            # Collapse the single decoded frame [B, T=1, H, W, C] -> [B, H, W, C].
-            image = video[:, 0] if video is not None else None
-            return timer.fill(PipelineOutput(image=image))
-
-        return timer.fill(
-            PipelineOutput(
-                video=video,
-                frame_rate=frame_rate,
-                audio=waveform,
-                audio_sample_rate=self.audio_tokenizer.model_config["sampling_rate"]
-                if waveform is not None
-                else None,
-                # Sliced to the embodiment's real width, so the trailing dim is
-                # raw_action_dim; the mode and embodiment are the caller's own
-                # request and are not echoed back.
-                action=action_latents[:, :, :resolved_raw_action_dim].float().cpu()
-                if do_action and action_latents is not None
-                else None,
-            )
+            audio_latents=audio_latents,
+            action_latents=action_latents,
+            do_audio=do_audio,
+            use_guardrails=use_guardrails,
+            pipeline_start=pipeline_start,
+            timer=timer,
         )
 
     @staticmethod
@@ -2453,21 +2710,31 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
     ) -> torch.Tensor:
         """Run Cosmos3 transfer denoising with sequential control/text CFG branches."""
 
-        branch_caches: dict[str, tuple[Any, Any]] = {}
+        branch_caches: dict[
+            tuple[str, Cosmos3VFMTransformer, bool],
+            tuple[Any, Any, torch.Tensor | None, list[int] | None, bool | None],
+        ] = {}
 
         def run_branch(
-            cache_key: str,
+            branch: str,
             *,
             text_ids: torch.Tensor,
             text_mask: torch.Tensor,
             branch_control_latents: list[torch.Tensor] | None,
             timestep: torch.Tensor,
         ) -> torch.Tensor:
-            self.transformer.cached_kv, self.transformer.cached_freqs_gen = branch_caches.get(
-                cache_key,
-                (None, None),
-            )
-            result = self.transformer(
+            transformer = self.transformer
+            state = transformer.model_config.attention_metadata_state
+            attention_ignored = state is not None and state.get("attention_quant_ignored", False)
+            cache_key = (branch, transformer, attention_ignored)
+            (
+                transformer.cached_kv,
+                transformer.cached_freqs_gen,
+                transformer.cached_real_text_lens,
+                transformer.cached_real_text_lens_host,
+                transformer.cached_text_lengths_uniform,
+            ) = branch_caches.get(cache_key, (None, None, None, None, None))
+            result = transformer(
                 hidden_states=latents,
                 timestep=timestep / self.scheduler.config.num_train_timesteps,
                 raw_timestep=timestep,
@@ -2478,14 +2745,18 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                 **shared_kwargs,
             )
             branch_caches[cache_key] = (
-                self.transformer.cached_kv,
-                self.transformer.cached_freqs_gen,
+                transformer.cached_kv,
+                transformer.cached_freqs_gen,
+                transformer.cached_real_text_lens,
+                transformer.cached_real_text_lens_host,
+                transformer.cached_text_lengths_uniform,
             )
             if result.video is None:
                 raise ValueError("Cosmos3 transfer diffusion expects video predictions.")
             return result.video
 
-        self.transformer.reset_cache()
+        for _, model in self.transformer_quant_models("transformer"):
+            model.reset_cache()
         try:
             transfer_steps = tqdm(
                 timesteps,
@@ -2494,7 +2765,7 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                 disable=self.rank != 0,
                 dynamic_ncols=True,
             )
-            for t in transfer_steps:
+            for _, t in self._profile_denoise_steps(transfer_steps):
                 timestep = t.expand(latents.shape[0])
                 step_guidance = (
                     float(guidance_scale) if self._transfer_active_at(t, guidance_interval) else 1.0
@@ -2549,7 +2820,8 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                 )[0]
                 latents = velocity_mask * latents + (1.0 - velocity_mask) * condition_latents
         finally:
-            self.transformer.reset_cache()
+            for _, model in self.transformer_quant_models("transformer"):
+                model.reset_cache()
 
         return latents
 
@@ -2573,6 +2845,7 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         timer: CudaPhaseTimer,
         transfer_config: Cosmos3TransferConfig,
         video: Optional[bytes],
+        schedule: SamplingSchedule,
     ) -> PipelineOutput:
         if self.rank == 0:
             logger.info(f"Cosmos3 transfer target={width}x{height} (WxH)")
@@ -2660,11 +2933,11 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         frame_rate = (
             self._positive_float(transfer_config.fps) or self._positive_float(frame_rate) or 24.0
         )
-        num_inference_steps = num_inference_steps or COSMOS3_720P_PARAMS["num_inference_steps"]
-        guidance_scale = (
-            float(transfer_config.guidance_scale)
+        defaults = transfer_defaults(transfer_config.hints)
+        guidance_scale = float(
+            transfer_config.guidance_scale
             if transfer_config.guidance_scale is not None
-            else COSMOS3_720P_PARAMS["guidance_scale"]
+            else defaults["guidance_scale"]
         )
         if self.sampling.is_distilled:
             # A distilled checkpoint runs one schedule and bakes guidance into
@@ -2678,20 +2951,14 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                     f"{DISTILLED_GUIDANCE_SCALE}; per-hint guidance presets do not apply."
                 )
             guidance_scale = DISTILLED_GUIDANCE_SCALE
-        flow_shift_target = float(
-            transfer_config.flow_shift
-            if transfer_config.flow_shift is not None
-            else COSMOS3_V2V_DEFAULT_FLOW_SHIFT
-        )
-        max_sequence_length = max_sequence_length or COSMOS3_720P_PARAMS["max_sequence_length"]
         self._guidance_scale = guidance_scale
         self._num_timesteps = num_inference_steps
         # forward() skips its own scheduler rebuild for transfer, so this is the
         # only setup on this path: assigning is what keeps a previous request's
         # scheduler from carrying over on a reused worker.
-        self.scheduler = self._scheduler_for(flow_shift_target, use_karras_sigmas=False)
+        self.scheduler = self._scheduler_for(schedule)
 
-        generator = torch.Generator(device=self.device).manual_seed(seed)
+        generator = make_noise_generator(seed, self.device)
 
         if negative_prompt is None:
             negative_prompt = COSMOS3_DEFAULT_NEGATIVE_PROMPT
@@ -2831,7 +3098,9 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                 transfer_share_vision_temporal_positions=transfer_config.share_vision_temporal_positions,
             )
 
-            self.sampling.set_timesteps(self.scheduler, num_inference_steps, device=self.device)
+            self.sampling.set_timesteps(
+                self.scheduler, num_inference_steps, device=self.device, schedule=schedule
+            )
             latents = self.diffuse_transfer(
                 latents=latents,
                 timesteps=self.scheduler.timesteps,

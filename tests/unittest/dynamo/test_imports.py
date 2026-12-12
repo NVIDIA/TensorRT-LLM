@@ -65,6 +65,8 @@ DYNAMO_IMPORTS = [
     # -- executor --
     ("tensorrt_llm.executor.result", "GenerationResult"),
     ("tensorrt_llm.executor.result", "Logprob"),
+    ("tensorrt_llm.llmapi.engine_client.result", "GenerationResult"),
+    ("tensorrt_llm.llmapi.engine_client.result", "Logprob"),
     ("tensorrt_llm.executor.utils", "RequestError"),
     # -- metrics --
     ("tensorrt_llm.metrics", "MetricsCollector"),
@@ -86,9 +88,6 @@ DYNAMO_IMPORTS = [
     ("tensorrt_llm._torch.visual_gen.executor", "DiffusionRequest"),
     ("tensorrt_llm._torch.visual_gen.output", "PipelineOutput"),
     ("tensorrt_llm._torch.visual_gen.pipeline", "BasePipeline"),
-    # -- _torch / auto_deploy --
-    ("tensorrt_llm._torch.auto_deploy", "LLM"),
-    ("tensorrt_llm._torch.auto_deploy", "LlmArgs"),
     # -- _torch / shared_tensor --
     ("tensorrt_llm._torch.shared_tensor", "SharedTensorContainer"),
     ("tensorrt_llm._torch.shared_tensor.shared_tensor", "SharedTensorContainer"),

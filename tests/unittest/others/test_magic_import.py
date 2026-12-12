@@ -450,6 +450,7 @@ def test_importing_the_module_installs_the_finder():
         env={**os.environ, "PYTHONPATH": str(tests_root)},
         capture_output=True,
         text=True,
+        timeout=60,
     )
 
     assert result.stdout.strip() == "True", result.stderr
@@ -775,6 +776,38 @@ def test_sys_path_check_ignores_paths_outside_the_project(sys_path_report, tmp_p
     assert sys_path_report(outside, "/usr/lib/python3", "") == []
 
 
+def test_sys_path_check_ignores_the_environment_running_pytest(sys_path_report, tree, monkeypatch):
+    """The entry script's bin directory and the directories packages append to themselves."""
+    env = tree.project_root / "env"
+    entries = [env / "bin", env / "lib" / "site-packages" / "dsl"]
+    for entry in entries:
+        entry.mkdir(parents=True)
+    monkeypatch.setattr(sys, "prefix", str(env))
+
+    assert sys_path_report(*entries) == []
+
+
+def test_sys_path_check_does_not_exempt_a_prefix_that_is_the_project_root(
+    sys_path_report, tree, monkeypatch
+):
+    (tree.project_root / "bin").mkdir()
+    monkeypatch.setattr(sys, "prefix", str(tree.project_root))
+
+    assert sys_path_report(tree.project_root / "bin") == ["bin"]
+
+
+def test_sys_path_check_skips_only_relative_entries_that_name_no_directory(
+    sys_path_report, tree, monkeypatch
+):
+    """An editable install registers a marker, not a path; a removed path is still a leak."""
+    monkeypatch.chdir(tree.project_root)
+    removed = tree.project_root / "tests" / "removed"
+
+    assert sys_path_report("__editable__.pkg.finder.__path_hook__", removed) == [
+        os.path.join("tests", "removed")
+    ]
+
+
 @pytest.mark.parametrize("ignored_tree", _NON_TEST_TREES)
 def test_sys_path_check_ignores_every_non_test_tree(sys_path_report, tree, ignored_tree):
     """Entries the product or a vendored package adds when imported.
@@ -920,6 +953,7 @@ def _run_pytest_with_the_check(
         },
         capture_output=True,
         text=True,
+        timeout=300,
     )
 
 
@@ -936,20 +970,17 @@ def test_check_passes_end_to_end_on_a_real_pytest_run(tmp_path):
     assert "sys.path check failed" not in result.stdout
 
 
-def test_relative_pythonpath_is_reported_before_any_test(tmp_path):
-    """A malformed environment is named at configure time, not as a later symptom.
-
-    Only the report is asserted: failing the run on this is currently commented
-    out in pytest_configure, so the run still proceeds. Assert the exit status
-    here once that is turned on.
-    """
+def test_relative_pythonpath_fails_the_run_before_any_test(tmp_path):
+    """A malformed environment fails the run at configure time, not as a later symptom."""
     result = _run_pytest_with_the_check(
         tmp_path / "repo", leak=False, extra_pythonpath="relative/dir"
     )
     output = result.stdout + result.stderr
 
+    assert result.returncode == pytest.ExitCode.USAGE_ERROR, output
     assert "PYTHONPATH check failed" in output, output
     assert "not absolute paths" in output and "'relative/dir'" in output
+    assert "passed" not in output, "the run must abort before executing any test"
 
 
 def test_check_reports_end_to_end_when_a_conftest_leaks(tmp_path):
@@ -957,8 +988,7 @@ def test_check_reports_end_to_end_when_a_conftest_leaks(tmp_path):
     result = _run_pytest_with_the_check(tmp_path / "repo", leak=True)
     output = result.stdout + result.stderr
 
-    # TODO: enable return code assertion
-    # assert result.returncode == pytest.ExitCode.USAGE_ERROR, result.stdout + result.stderr
+    assert result.returncode == pytest.ExitCode.USAGE_ERROR, result.stdout + result.stderr
     assert "sys.path check failed" in output, output
     assert os.path.join("tests", "helpers") in output
 

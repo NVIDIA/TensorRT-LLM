@@ -7,45 +7,73 @@ Run:
     pytest tests/unittest/_torch/visual_gen/test_cosmos3_action.py -v
 """
 
-import json
+import dataclasses
+from collections.abc import Mapping
+from typing import Any, Optional
 
 import numpy as np
 import PIL.Image
 import pytest
 import torch
+from cosmos3_fixtures import bare_resolver
 
 from tensorrt_llm._torch.visual_gen.models.cosmos3.action import (
-    ACTION_ASPECT_RATIO_LABELS,
-    ACTION_VIEWPOINT_TEMPLATES,
-    DEFAULT_ACTION_VIEW_POINT,
+    ACTION_MODE_FORWARD_DYNAMICS,
+    ACTION_MODE_POLICY,
+    action_reference_frame_step,
+    action_reference_size,
+    crop_action_latent,
+    prepare_action_latents,
+    resize_and_pad_action_image,
+    resolve_action_content_size,
+    resolve_action_size,
+    resolve_domain_id,
+)
+from tensorrt_llm._torch.visual_gen.models.cosmos3.defaults import (
+    COSMOS3_ASPECT_RATIO_BUCKETS,
+    COSMOS3_DEFAULTS,
+    COSMOS3_DOMAIN_PRESET_ALIASES,
+    COSMOS3_EXTRA_SPECS,
     EMBODIMENT_TO_DOMAIN_ID,
     EMBODIMENT_TO_RAW_ACTION_DIM,
     VIDEO_RES_SIZE_INFO,
-    action_aspect_ratio_label,
-    action_reference_frame_step,
-    action_reference_size,
-    build_action_json_prompt,
     find_closest_target_size,
+    get_domain_preset,
     normalize_action_resolution,
-    prepare_action_latents,
-    resize_and_pad_action_image,
-    resolve_action_size,
-    resolve_domain_id,
+    resolve_checkpoint_policy_defaults,
     resolve_raw_action_dim,
 )
-from tensorrt_llm._torch.visual_gen.models.cosmos3.defaults import (
-    COSMOS3_DOMAIN_PRESET_ALIASES,
-    COSMOS3_DOMAIN_PRESETS,
-    COSMOS3_EXTRA_SPECS,
-    get_domain_preset,
-    resolve_domain_action_config,
-)
+from tensorrt_llm._torch.visual_gen.models.cosmos3.parameter_resolver import RequestParameters
 from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
     compute_mrope_position_ids_action,
     compute_mrope_position_ids_vision,
 )
 
 pytestmark = pytest.mark.cosmos3
+
+ACTION_GENERATION_DEFAULTS = COSMOS3_DEFAULTS["qwen3"]["action"]["common"]
+DROID_POLICY_DEFAULTS = COSMOS3_DEFAULTS["nemotron_dense"]["policy"]["droid_lerobot"]
+
+
+def resolve_action_request(
+    checkpoint_policy: Optional[Mapping[str, Any]] = None, **given: Any
+) -> dict[str, Any]:
+    """The action fields a request runs with, as a dict with the warnings and origins:
+    against the raw ``checkpoint.json`` policy block when one is given, else the domain
+    preset."""
+    resolver = bare_resolver("qwen3", policy=checkpoint_policy)
+    params, warnings, origins = resolver._resolve(
+        RequestParameters(
+            action_mode=ACTION_MODE_POLICY if checkpoint_policy else ACTION_MODE_FORWARD_DYNAMICS,
+            **given,
+        )
+    )
+    return {
+        **dataclasses.asdict(params),
+        "checkpoint_policy_domain_matches": params.policy_active,
+        "warnings": warnings,
+        "origins": origins,
+    }
 
 
 class TestFindClosestTargetSize:
@@ -70,14 +98,14 @@ class TestFindClosestTargetSize:
         )
 
     def test_unknown_resolution_raises(self):
-        with pytest.raises(ValueError, match="Unknown Cosmos3 action resolution"):
+        with pytest.raises(ValueError, match="Unknown Cosmos3 resolution"):
             find_closest_target_size(480, 832, 1080)
 
     @pytest.mark.parametrize("action_resolution", sorted(VIDEO_RES_SIZE_INFO))
     def test_all_buckets_have_aspect_entries(self, action_resolution):
         # find_closest_target_size picks from whatever entries exist, so a bucket
         # that lost "9,16" would silently land portrait sources on another canvas.
-        assert set(VIDEO_RES_SIZE_INFO[action_resolution]) == set(ACTION_ASPECT_RATIO_LABELS)
+        assert set(VIDEO_RES_SIZE_INFO[action_resolution]) == set(COSMOS3_ASPECT_RATIO_BUCKETS)
 
 
 class TestResolveActionSize:
@@ -105,7 +133,7 @@ class TestActionResolutionExtraParam:
 
 class TestDomainActionPresets:
     def test_bridge_preset_fills_missing_fields(self):
-        cfg = resolve_domain_action_config(domain_name="bridge_orig_lerobot")
+        cfg = resolve_action_request(domain_name="bridge_orig_lerobot")
         assert cfg["raw_action_dim"] == 10
         assert cfg["action_chunk_size"] == 16
         assert cfg["num_frames"] == 17
@@ -114,13 +142,13 @@ class TestDomainActionPresets:
         assert cfg["warnings"] == []
 
     def test_av_preset_uses_longer_chunk(self):
-        cfg = resolve_domain_action_config(domain_name="av")
+        cfg = resolve_action_request(domain_name="av")
         assert cfg["action_chunk_size"] == 60
         assert cfg["num_frames"] == 61
         assert cfg["raw_action_dim"] == 9
 
     def test_mismatch_emits_warning(self):
-        cfg = resolve_domain_action_config(
+        cfg = resolve_action_request(
             domain_name="bridge_orig_lerobot",
             raw_action_dim=9,
         )
@@ -129,12 +157,12 @@ class TestDomainActionPresets:
         assert "raw_action_dim=9" in cfg["warnings"][0]
 
     def test_action_fps_defaults_to_frame_rate(self):
-        cfg = resolve_domain_action_config(domain_name="av")
+        cfg = resolve_action_request(domain_name="av")
         assert cfg["frame_rate"] == 10.0
         assert cfg["action_fps"] == 10.0
 
     def test_explicit_action_fps_overrides_default(self):
-        cfg = resolve_domain_action_config(domain_name="av", action_fps=5.0, frame_rate=24.0)
+        cfg = resolve_action_request(domain_name="av", action_fps=5.0, frame_rate=24.0)
         assert cfg["frame_rate"] == 24.0
         assert cfg["action_fps"] == 5.0
 
@@ -145,7 +173,7 @@ class TestDomainActionPresets:
 
     def test_presets_carry_sampling_settings_only(self):
         """Width is per-embodiment; aliases share presets, so it must not live there."""
-        for preset in COSMOS3_DOMAIN_PRESETS.values():
+        for preset in COSMOS3_DEFAULTS["qwen3"]["action"].values():
             assert "raw_action_dim" not in preset
 
     @pytest.mark.parametrize(
@@ -170,7 +198,7 @@ class TestDomainActionPresets:
     )
     def test_canonical_action_width_per_embodiment(self, domain_name, expected):
         assert resolve_raw_action_dim(domain_name=domain_name) == expected
-        assert resolve_domain_action_config(domain_name=domain_name)["raw_action_dim"] == expected
+        assert resolve_action_request(domain_name=domain_name)["raw_action_dim"] == expected
 
     def test_aliased_domains_keep_their_own_width(self):
         """Sharing a sampling preset must not import that preset's action width."""
@@ -185,13 +213,13 @@ class TestDomainActionPresets:
     def test_libero_has_no_canonical_width(self):
         """LIBERO's width depends on the dataset's rotation space (7/10/13)."""
         assert "libero" not in EMBODIMENT_TO_RAW_ACTION_DIM
-        cfg = resolve_domain_action_config(domain_name="libero")
+        cfg = resolve_action_request(domain_name="libero")
         assert cfg["raw_action_dim"] is None
         assert cfg["action_resolution"] == 256  # sampling preset still applies
         assert any("canonical action width" in w for w in cfg["warnings"])
 
     def test_explicit_raw_action_dim_overrides_with_warning(self):
-        cfg = resolve_domain_action_config(domain_name="libero", raw_action_dim=7)
+        cfg = resolve_action_request(domain_name="libero", raw_action_dim=7)
         assert cfg["raw_action_dim"] == 7
         assert cfg["warnings"] == []
 
@@ -206,7 +234,7 @@ class TestDomainActionPresets:
         assert set(EMBODIMENT_TO_RAW_ACTION_DIM) <= set(EMBODIMENT_TO_DOMAIN_ID)
 
     def test_unknown_domain_warns_and_uses_generic_defaults(self):
-        cfg = resolve_domain_action_config(domain_name="typo_domain")
+        cfg = resolve_action_request(domain_name="typo_domain")
         assert cfg["action_chunk_size"] == 16
         assert cfg["action_resolution"] == 480
         assert cfg["warnings"]
@@ -214,11 +242,67 @@ class TestDomainActionPresets:
 
     def test_non_positive_action_timing_raises(self):
         with pytest.raises(ValueError, match="action_fps must be positive"):
-            resolve_domain_action_config(domain_name="av", action_fps=0.0)
+            resolve_action_request(domain_name="av", action_fps=0.0)
 
     def test_unknown_resolution_raises(self):
         with pytest.raises(ValueError, match="Unknown Cosmos3 action_resolution"):
             normalize_action_resolution(1080)
+
+
+class TestCheckpointPolicyDefaults:
+    METADATA = {
+        "action_chunk_size": 32,
+        "conditioning_fps": 15.0,
+        "domain_name": "droid_lerobot",
+    }
+
+    def test_edge_policy_metadata_resolves_reference_recipe(self):
+        policy = resolve_checkpoint_policy_defaults(self.METADATA)
+        assert policy == {
+            **DROID_POLICY_DEFAULTS,
+            "domain_name": "droid_lerobot",
+            "raw_action_dim": 8,
+            "action_resolution": 480,
+            "use_state": True,
+            "action_chunk_size": 32,
+            "frame_rate": 15.0,
+            "action_fps": 15.0,
+        }
+
+        cfg = resolve_action_request(checkpoint_policy=self.METADATA)
+        assert cfg["domain_name"] == "droid_lerobot"
+        assert cfg["raw_action_dim"] == 8
+        assert cfg["action_chunk_size"] == 32
+        assert cfg["num_frames"] == 33
+        assert cfg["frame_rate"] == 15.0
+        assert cfg["action_fps"] == 15.0
+        assert cfg["use_state"] is True
+        assert cfg["checkpoint_policy_domain_matches"] is True
+        assert cfg["warnings"] == []
+
+    def test_explicit_non_policy_domain_does_not_inherit_droid_width(self):
+        cfg = resolve_action_request(
+            domain_name="bridge_orig_lerobot",
+            checkpoint_policy=self.METADATA,
+        )
+        assert cfg["raw_action_dim"] == 10
+        assert cfg["action_chunk_size"] == 16
+        assert cfg["use_state"] is False
+        assert cfg["checkpoint_policy_domain_matches"] is False
+        assert any("overrides checkpoint policy" in warning for warning in cfg["warnings"])
+
+    @pytest.mark.parametrize(
+        "metadata,error",
+        [
+            ({"action_chunk_size": 0}, "action_chunk_size"),
+            ({"conditioning_fps": 0}, "conditioning_fps"),
+            ({"domain_name": ""}, "domain_name"),
+            ({"use_state": "yes"}, "use_state"),
+        ],
+    )
+    def test_invalid_checkpoint_policy_metadata_raises(self, metadata, error):
+        with pytest.raises(ValueError, match=error):
+            resolve_checkpoint_policy_defaults(metadata)
 
 
 class TestActionReferenceSize:
@@ -317,143 +401,6 @@ class TestActionReferenceFrameStep:
         assert action_reference_frame_step(source_frame_rate, target_frame_rate) == expected
 
 
-class TestActionJsonPrompt:
-    """The trained action caption: structured JSON, not the flat video templates."""
-
-    BRIDGE = dict(num_frames=17, frame_rate=5.0, height=480, width=832)
-
-    def test_matches_trained_shape(self):
-        payload = json.loads(
-            build_action_json_prompt(
-                "Pick up the pear and place it in the bag",
-                view_point="ego_view",
-                **self.BRIDGE,
-            )
-        )
-        assert payload == {
-            "cinematography": {
-                "framing": (
-                    "This video is captured from a first-person perspective looking at the scene."
-                )
-            },
-            "actions": [
-                {
-                    "time": "0:00-0:03",
-                    "description": "Pick up the pear and place it in the bag.",
-                }
-            ],
-            "duration": "3s",
-            "fps": 5.0,
-            "resolution": {"H": 480, "W": 832},
-            "aspect_ratio": "16,9",
-        }
-
-    def test_key_order_is_preserved(self):
-        """Field order is part of the trained caption format."""
-        text = build_action_json_prompt("Do a thing", view_point="ego_view", **self.BRIDGE)
-        assert list(json.loads(text).keys()) == [
-            "cinematography",
-            "actions",
-            "duration",
-            "fps",
-            "resolution",
-            "aspect_ratio",
-        ]
-
-    @pytest.mark.parametrize("view_point", sorted(ACTION_VIEWPOINT_TEMPLATES))
-    def test_every_viewpoint_emits_its_trained_sentence(self, view_point):
-        payload = json.loads(
-            build_action_json_prompt("Do a thing", view_point=view_point, **self.BRIDGE)
-        )
-        assert payload["cinematography"]["framing"] == ACTION_VIEWPOINT_TEMPLATES[view_point]
-
-    def test_default_view_point_is_known(self):
-        assert DEFAULT_ACTION_VIEW_POINT in ACTION_VIEWPOINT_TEMPLATES
-
-    @pytest.mark.parametrize("view_point", [None, "sideways_view"])
-    def test_unknown_or_missing_view_point_drops_framing(self, view_point):
-        payload = json.loads(
-            build_action_json_prompt("Do a thing", view_point=view_point, **self.BRIDGE)
-        )
-        assert "cinematography" not in payload
-        assert list(payload.keys())[0] == "actions"
-
-    @pytest.mark.parametrize(
-        "description,expected",
-        [
-            ("Pick up the pear", "Pick up the pear."),
-            ("Pick up the pear.", "Pick up the pear."),
-            ("Is it a pear?", "Is it a pear?"),
-            ("Grab it!", "Grab it!"),
-            ("  padded  ", "padded."),
-            ("", ""),
-        ],
-    )
-    def test_description_is_terminated_once(self, description, expected):
-        payload = json.loads(build_action_json_prompt(description, view_point=None, **self.BRIDGE))
-        assert payload["actions"][0]["description"] == expected
-
-    @pytest.mark.parametrize(
-        "num_frames,frame_rate,duration,time_range",
-        [
-            (17, 5.0, "3s", "0:00-0:03"),  # bridge: 3.4s truncates, rounds to 3
-            (17, 24.0, "0s", "0:00-0:01"),  # 0.708s truncates to 0, rounds to 1
-            (61, 10.0, "6s", "0:00-0:06"),  # av preset
-            (241, 2.0, "120s", "0:00-2:00"),  # crosses the minute boundary
-        ],
-    )
-    def test_duration_truncates_while_time_range_rounds(
-        self, num_frames, frame_rate, duration, time_range
-    ):
-        payload = json.loads(
-            build_action_json_prompt(
-                "Do a thing",
-                view_point=None,
-                num_frames=num_frames,
-                frame_rate=frame_rate,
-                height=480,
-                width=832,
-            )
-        )
-        assert payload["duration"] == duration
-        assert payload["actions"][0]["time"] == time_range
-        assert payload["fps"] == float(frame_rate)
-
-    @pytest.mark.parametrize("action_resolution", sorted(VIDEO_RES_SIZE_INFO))
-    def test_aspect_label_matches_the_bucket_it_came_from(self, action_resolution):
-        """Every canvas is a bucket entry, so its label must round-trip."""
-        for label, (width, height) in VIDEO_RES_SIZE_INFO[action_resolution].items():
-            assert action_aspect_ratio_label(height, width) == label
-
-    def test_aspect_label_is_not_a_reduced_fraction(self):
-        """832x480 reduces to 26,15 but the trained label is 16,9."""
-        assert action_aspect_ratio_label(480, 832) == "16,9"
-
-    def test_resolution_is_reported_as_the_padded_canvas(self):
-        payload = json.loads(build_action_json_prompt("Do a thing", view_point=None, **self.BRIDGE))
-        assert payload["resolution"] == {"H": 480, "W": 832}
-
-    def test_zero_frame_rate_does_not_raise(self):
-        payload = json.loads(
-            build_action_json_prompt(
-                "Do a thing",
-                view_point=None,
-                num_frames=17,
-                frame_rate=0.0,
-                height=480,
-                width=832,
-            )
-        )
-        assert payload["duration"] == "0s"
-        assert payload["actions"][0]["time"] == "0:00-0:00"
-
-    def test_view_point_spec_defaults_to_ego_view(self):
-        spec = COSMOS3_EXTRA_SPECS["view_point"]
-        assert spec.default == DEFAULT_ACTION_VIEW_POINT
-        for view_point in ACTION_VIEWPOINT_TEMPLATES:
-            assert repr(view_point) in spec.type
-
-
 def _reference_scaled_positions(
     *,
     grid_t: int,
@@ -533,7 +480,7 @@ class TestActionMropePositionIds:
     @pytest.mark.parametrize(
         "action_chunk_size,num_frames,fps",
         [
-            (16, 17, 24.0),  # generic COSMOS3_ACTION_PARAMS default
+            (16, 17, 24.0),  # generic ACTION_GENERATION_DEFAULTS default
             (16, 17, 5.0),  # bridge_orig_lerobot preset
             (60, 61, 10.0),  # av preset
         ],
@@ -741,6 +688,41 @@ class TestPrepareActionLatents:
                 action_input=[[0.0, 1.0], [2.0, 3.0]],
             )
 
+    def test_policy_state_is_a_clean_leading_row(self):
+        state = [0.1, 0.2]
+        latents, velocity_mask, clean, raw_dim = self._prepare(
+            "policy",
+            raw_action_dim=2,
+            action_input=state,
+            use_state=True,
+        )
+        assert raw_dim == 2
+        assert latents.shape == (1, self.CHUNK + 1, self.ACTION_DIM)
+        assert velocity_mask.shape == (1, self.CHUNK + 1, 1)
+        assert torch.all(velocity_mask[:, 0] == 0.0)
+        assert torch.all(velocity_mask[:, 1:] == 1.0)
+        torch.testing.assert_close(clean[0, 0, :2], torch.tensor(state))
+        torch.testing.assert_close(latents[:, 0], clean[:, 0])
+        assert torch.any(latents[:, 1:, :2] != 0.0)
+
+    def test_policy_state_width_must_match_raw_action_dim(self):
+        with pytest.raises(ValueError, match="current state width"):
+            self._prepare(
+                "policy",
+                raw_action_dim=3,
+                action_input=[0.1, 0.2],
+                use_state=True,
+            )
+
+    def test_use_state_rejects_non_policy_modes(self):
+        with pytest.raises(ValueError, match="only for policy"):
+            self._prepare(
+                "inverse_dynamics",
+                raw_action_dim=2,
+                action_input=[0.1, 0.2],
+                use_state=True,
+            )
+
 
 class TestResizeAndPadActionImage:
     """Action pads to the canvas where V2V crops to it: a gripper works at the
@@ -772,6 +754,32 @@ class TestResizeAndPadActionImage:
         # A square source contained in a 16:9 canvas fills the height, so the
         # scaled content is square and the pad lands on the right.
         assert out[:480, :480].any()
+
+
+class TestActionContentLatent:
+    def test_droid_content_keeps_source_size_before_padding(self):
+        assert resolve_action_content_size(540, 640, 544, 736) == (540, 640)
+
+    def test_large_source_is_scaled_to_fit_canvas(self):
+        assert resolve_action_content_size(1080, 1920, 544, 736) == (414, 736)
+
+    def test_droid_padding_is_removed_at_vae_resolution(self):
+        latent = torch.zeros(1, 2, 3, 34, 46)
+        cropped = crop_action_latent(latent, 540, 640, spatial_compression_factor=16)
+
+        assert cropped.shape == (1, 2, 3, 33, 40)
+        assert cropped.data_ptr() == latent.data_ptr()
+
+    def test_bucket_sized_content_is_a_noop(self):
+        latent = torch.zeros(1, 2, 3, 34, 46)
+        cropped = crop_action_latent(latent, 544, 736, spatial_compression_factor=16)
+
+        assert cropped is latent
+
+    def test_content_cannot_exceed_encoded_canvas(self):
+        latent = torch.zeros(1, 2, 3, 34, 46)
+        with pytest.raises(ValueError, match="content exceeds encoded latent size"):
+            crop_action_latent(latent, 560, 752, spatial_compression_factor=16)
 
 
 class TestResolveDomainId:

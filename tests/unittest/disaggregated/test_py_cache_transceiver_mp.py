@@ -1,14 +1,19 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Multi-process test for KvCacheTransceiverV2 (V2 backend).
 
 This test uses torch.multiprocessing to spawn multiple processes simulating
 ctx and gen instances with different TP/PP configurations.
 """
 
+import gc
 import os
 import signal
 import sys
 import time
 import uuid
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -20,20 +25,49 @@ import torch.multiprocessing as mp
 os.environ["UCX_TLS"] = "^ib,gdr_copy"
 os.environ["TRTLLM_NIXL_NUM_THREADS"] = "1"
 
+from kv_cache_manager_v2_test_utils import allocate_request, initialize_cache, request_block_data
+
 import tensorrt_llm
 import tensorrt_llm.bindings
-import tensorrt_llm.bindings.executor as trtllm
-from tensorrt_llm import DisaggregatedParams, Mapping, SamplingParams
+from tensorrt_llm import DisaggregatedParams, SamplingParams
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestType
-from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm.bindings import DataType, LlmRequestState
-from tensorrt_llm.bindings.internal.testing import simulate_prefill_completion_only_use_for_testing
 from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
-from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
+from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, KvCacheConfig
+from tensorrt_llm.mapping import MpiTopology as Mapping
+
+
+class _GlooQuotaSync:
+    def __init__(self, group: dist.ProcessGroup) -> None:
+        self.group = group
+
+    def allreduce(self, value: float, op: object) -> float:
+        del op
+        tensor = torch.tensor(value, dtype=torch.float64)
+        dist.all_reduce(tensor, op=dist.ReduceOp.MIN, group=self.group)
+        return tensor.item()
+
+
+def _create_cache_manager(group: dist.ProcessGroup, *args, **kwargs) -> KVCacheManagerV2:
+    """Synchronize the V2 constructor's capacity within this instance's Gloo group."""
+    with patch(
+        "tensorrt_llm._torch.distributed.communicator.Distributed.get",
+        return_value=_GlooQuotaSync(group),
+    ):
+        return KVCacheManagerV2(*args, **kwargs)
+
+
+def _instance_mapping(**kwargs) -> Mapping:
+    """Use explicit instance-local ranks for the ctx/gen Gloo process groups."""
+    mapping = object.__new__(Mapping)
+    Mapping.__init__(mapping, **kwargs)
+    return mapping
 
 
 def broadcast_string(s: str | None, src: int, group: dist.ProcessGroup | None = None) -> str:
     """Broadcast a string from src rank to all other ranks in the group."""
+    encoded = None
     if dist.get_rank(group) == src:
         encoded = s.encode("utf-8")
         length = torch.tensor([len(encoded)], dtype=torch.long)
@@ -200,6 +234,14 @@ class TorchDistributedWrapper:
         return ret[0]
 
 
+# How the two instances order a transfer (see the _run_*_transfer functions):
+#   ctx_first       ctx sends, then gen receives asynchronously
+#   ctx_first_sync  ctx sends, then gen receives with request_and_receive_sync
+#   gen_first1      ctx prepares (prepare_context_requests), then gen receives and ctx sends
+#   gen_first2      gen posts its receives first, then ctx prepares and sends
+WORKFLOWS = ("ctx_first", "ctx_first_sync", "gen_first1", "gen_first2")
+
+
 def worker_fn(
     rank: int,
     world_size: int,
@@ -212,17 +254,13 @@ def worker_fn(
     ctx_enable_dp: bool = False,
     gen_enable_dp: bool = False,
     is_mla: bool = False,
-    ctx_gen_workflow: str = "ctx_first",
-):
-    """Worker function for each process.
+    workflows: tuple[str, ...] = WORKFLOWS,
+) -> None:
+    """Join the Gloo world, then run each workflow in ``workflows`` in turn.
 
-    When gen_first=False (default, context-first): the context instance sends
-    KV cache data first, then the generation instance receives it.
-
-    When gen_first=True (generation-first): the generation instance sends a
-    REQUEST_DATA message first. The context side uses prepare_context_requests()
-    to create a TxSession eagerly and waits for peer request info, then sends
-    KV cache + auxiliary (first-gen / draft) tokens.
+    Each workflow builds its own cache manager and transceiver, so its NIXL
+    agents and connections start cold; the process, its CUDA context and the
+    Gloo world are shared.
     """
 
     # Signal handler for graceful termination
@@ -246,6 +284,58 @@ def worker_fn(
     dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
     tensorrt_llm.logger.set_level("info")
 
+    mismatched_workflows = []
+    for workflow in workflows:
+        try:
+            verified = _run_workflow(
+                rank=rank,
+                ctx_tp=ctx_tp,
+                ctx_pp=ctx_pp,
+                gen_tp=gen_tp,
+                gen_pp=gen_pp,
+                ctx_enable_dp=ctx_enable_dp,
+                gen_enable_dp=gen_enable_dp,
+                is_mla=is_mla,
+                ctx_gen_workflow=workflow,
+            )
+        except Exception as e:
+            earlier = (
+                f" (KV mismatch earlier in {mismatched_workflows})" if mismatched_workflows else ""
+            )
+            raise RuntimeError(f"[Rank {rank}] workflow {workflow} failed{earlier}") from e
+        if not verified:
+            mismatched_workflows.append(workflow)
+        # transceiver.shutdown() released this workflow's agents; collect objects still held in
+        # reference cycles and wait for every rank before any rank creates the next workflow's.
+        gc.collect()
+        dist.barrier()
+
+    dist.destroy_process_group()
+    # Rank 0 broadcasts each workflow's verdict, so every rank fails together here.
+    assert not mismatched_workflows, f"KV mismatch in workflows {mismatched_workflows}"
+
+
+def _run_workflow(
+    rank: int,
+    ctx_tp: int,
+    ctx_pp: int,
+    gen_tp: int,
+    gen_pp: int,
+    ctx_enable_dp: bool,
+    gen_enable_dp: bool,
+    is_mla: bool,
+    ctx_gen_workflow: str,
+) -> bool:
+    """Transfer a batch of requests under one workflow; return whether the received KV matched.
+
+    Context-first workflows: the context instance sends KV cache data first,
+    then the generation instance receives it.
+
+    Generation-first workflows: the generation instance sends a REQUEST_DATA
+    message first. The context side uses prepare_context_requests() to create a
+    TxSession eagerly and waits for peer request info, then sends KV cache +
+    auxiliary (first-gen / draft) tokens.
+    """
     ctx_instance_num = ctx_tp * ctx_pp
     gen_instance_num = gen_tp * gen_pp
 
@@ -332,7 +422,7 @@ def worker_fn(
         # Create ctx mapping
         pp_rank = local_rank // ctx_tp
         tp_rank = local_rank % ctx_tp
-        mapping = Mapping(
+        mapping = _instance_mapping(
             world_size=ctx_instance_num,
             rank=local_rank,
             tp_size=ctx_tp,
@@ -347,8 +437,9 @@ def worker_fn(
         ctx_pp_ranks_local = [i * ctx_tp + tp_rank for i in range(ctx_pp)]
 
         # Create KVCacheManager
-        kv_cache_manager = KVCacheManager(
-            trtllm.KvCacheConfig(max_tokens=2048, enable_block_reuse=False),
+        kv_cache_manager = _create_cache_manager(
+            ctx_group if is_ctx else gen_group,
+            KvCacheConfig(max_tokens=2048, enable_block_reuse=False, host_cache_size=0),
             cache_type,
             num_layers=num_layers,
             num_kv_heads=num_kv_heads,
@@ -358,23 +449,12 @@ def worker_fn(
             max_batch_size=max_batch_size,
             mapping=mapping,
             dtype=dtype,
+            vocab_size=32000,
         )
 
         # Initialize with random data
         # For MLA without DP, all TP ranks within ctx/gen must have the same data (use fixed seed)
-        block_data_pool = kv_cache_manager.get_unique_primary_pool()
-        if is_mla and not ctx_enable_dp:
-            # Use seed=42 for ctx ranks to ensure they have identical data
-            generator = torch.Generator(device=block_data_pool.device).manual_seed(42)
-        else:
-            generator = None
-        random_values = torch.rand(
-            block_data_pool.shape,
-            dtype=torch.float32,
-            device=block_data_pool.device,
-            generator=generator,
-        )
-        block_data_pool.copy_(random_values)
+        initialize_cache(kv_cache_manager, seed=42 if is_mla and not ctx_enable_dp else None)
 
         # Create Distributed wrapper (ctx_group contains all ctx ranks)
         dist_wrapper = TorchDistributedWrapper(
@@ -408,7 +488,7 @@ def worker_fn(
         # Create gen mapping
         pp_rank = local_rank // gen_tp
         tp_rank = local_rank % gen_tp
-        mapping = Mapping(
+        mapping = _instance_mapping(
             world_size=gen_instance_num,
             rank=local_rank,
             tp_size=gen_tp,
@@ -423,8 +503,9 @@ def worker_fn(
         gen_pp_ranks_local = [ctx_instance_num + i * gen_tp + tp_rank for i in range(gen_pp)]
 
         # Create KVCacheManager
-        kv_cache_manager = KVCacheManager(
-            trtllm.KvCacheConfig(max_tokens=2048, enable_block_reuse=False),
+        kv_cache_manager = _create_cache_manager(
+            ctx_group if is_ctx else gen_group,
+            KvCacheConfig(max_tokens=2048, enable_block_reuse=False, host_cache_size=0),
             cache_type,
             num_layers=num_layers,
             num_kv_heads=num_kv_heads,
@@ -434,14 +515,11 @@ def worker_fn(
             max_batch_size=max_batch_size,
             mapping=mapping,
             dtype=dtype,
+            vocab_size=32000,
         )
 
         # Initialize gen with random data (to verify transfer overwrites it)
-        block_data_pool = kv_cache_manager.get_unique_primary_pool()
-        random_values = torch.rand(
-            block_data_pool.shape, dtype=torch.float32, device=block_data_pool.device
-        )
-        block_data_pool.copy_(random_values)
+        initialize_cache(kv_cache_manager)
 
         # Create Distributed wrapper (gen_group contains all gen ranks)
         dist_wrapper = TorchDistributedWrapper(
@@ -593,11 +671,10 @@ def worker_fn(
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """Gather block data from all ranks to local_rank 0, then verify on world rank 0.
 
-        All ranks have all requests' block data (via add_sequence_batch), so gather is simple.
+        All ranks have all requests' block data (via V2 allocation), so gather is simple.
         In DP mode, merge_block_data knows which ranks have valid (transferred) data.
         """
-        blocks = kv_cache_manager.get_batch_cache_indices([request.py_request_id])[0]
-        block_data = kv_cache_manager.get_unique_primary_pool()[blocks]
+        block_data = request_block_data(kv_cache_manager, request)
         block_data_cpu = block_data.cpu()
 
         ctx_block_datas = None
@@ -687,11 +764,9 @@ def worker_fn(
             # Generation DP: only handle if request_index % gen_tp == tp_rank
             should_handle = i % gen_tp == tp_rank
 
-        # All ranks add_sequence_batch so they have block data for verification
+        # All ranks allocate KV pages so they have block data for verification
         # But only ranks that should_handle will submit to transceiver
-        kv_cache_manager.impl.add_sequence_batch(
-            [(request.py_request_id, request.prompt_len, 1)], [request]
-        )
+        allocate_request(kv_cache_manager, request)
 
         if should_handle:
             my_requests.append((i, request))  # Store index and request for transfer
@@ -711,10 +786,12 @@ def worker_fn(
         _run_ctx_first_sync_transfer(
             rank, is_ctx, transceiver, my_requests, ctx_enable_dp, gen_enable_dp
         )
-    else:
+    elif ctx_gen_workflow == "ctx_first":
         _run_ctx_first_transfer(
             rank, is_ctx, transceiver, my_requests, ctx_enable_dp, gen_enable_dp
         )
+    else:
+        raise ValueError(f"unknown workflow {ctx_gen_workflow!r}")
 
     # ===== Phase 3: Wait for remaining transfers to complete =====
     # Synchronize before checking completion
@@ -800,25 +877,25 @@ def worker_fn(
         else:
             print(f"\n[Rank {rank}] Some requests FAILED verification!", flush=True)
 
-    # Broadcast pass/fail to all ranks for assertion
+    # Broadcast pass/fail so every rank returns the same verdict
     pass_tensor = torch.tensor([1 if all_passed else 0], dtype=torch.int)
     dist.broadcast(pass_tensor, src=0)
-    assert pass_tensor.item() == 1, "Some requests failed verification!"
+    verified = pass_tensor.item() == 1
 
     dist.barrier()
 
     # ===== Phase 5: Cleanup requests =====
     # All ranks added all requests, so all need to remove them
     for request in all_requests:
-        # remove_sequence(request_id, llm_request, release_blocks)
-        simulate_prefill_completion_only_use_for_testing(request)
-        kv_cache_manager.impl.remove_sequence(request.py_request_id, request, True)
+        kv_cache_manager.free_resources(request)
 
     if rank == 0:
         print(f"[Rank {rank}] Cleanup completed ({mode_str})")
 
     # Cleanup
-    dist.destroy_process_group()
+    transceiver.shutdown()
+    kv_cache_manager.shutdown()
+    return verified
 
 
 def _run_ctx_first_transfer(rank, is_ctx, transceiver, my_requests, ctx_enable_dp, gen_enable_dp):
@@ -950,9 +1027,8 @@ def _run_gen_first1_transfer(rank, is_ctx, transceiver, my_requests):
     """Generation-first transfer: ctx prepares first, then gen receives and ctx sends."""
     # Step 1: Context side calls prepare_context_requests, no kvcache request is sent, thus no request
     # can reach CONTEXT_INIT state.
+    ctx_my_requests = [req for _, req in my_requests] if is_ctx else []
     if is_ctx:
-        ctx_my_requests = [req for _, req in my_requests]
-
         transceiver.prepare_context_requests(ctx_my_requests)
         print(f"[Rank {rank}] CTX: Called prepare_context_requests", flush=True)
 
@@ -1045,10 +1121,19 @@ def run_v2_transceiver_mp(
     ctx_enable_dp: bool = False,
     gen_enable_dp: bool = False,
     is_mla: bool = False,
-    ctx_gen_workflow: str = "ctx_first",
+    workflows: tuple[str, ...] = WORKFLOWS,
     max_port_retries: int = 5,
-):
-    """Multi-process test for KvCacheTransceiverV2 using mp.spawn."""
+) -> None:
+    """Multi-process test for KvCacheTransceiverV2 using mp.spawn.
+
+    ``workflows`` is a non-empty tuple of names from WORKFLOWS, run in order by one set of
+    processes. A tuple keeps every rank on the same workflow at each step; a set could iterate
+    in a different order in each spawned process.
+    """
+    if not isinstance(workflows, tuple) or not workflows or not set(workflows) <= set(WORKFLOWS):
+        raise ValueError(
+            f"workflows must be a non-empty tuple of names from {WORKFLOWS}, got {workflows!r}"
+        )
     world_size = ctx_tp * ctx_pp + gen_tp * gen_pp
 
     master_addr = "127.0.0.1"
@@ -1059,7 +1144,7 @@ def run_v2_transceiver_mp(
         else ""
     )
     mla_str = ", MLA" if is_mla else ""
-    mode_str = ", " + ctx_gen_workflow
+    mode_str = ", " + "/".join(workflows)
 
     for attempt in range(max_port_retries):
         master_port = find_free_port()
@@ -1085,7 +1170,7 @@ def run_v2_transceiver_mp(
                     ctx_enable_dp,
                     gen_enable_dp,
                     is_mla,
-                    ctx_gen_workflow,
+                    workflows,
                 ),
                 nprocs=world_size,
                 join=True,
@@ -1103,7 +1188,7 @@ def run_v2_transceiver_mp(
     print(f"Test passed: ctx_tp={ctx_tp}, ctx_pp={ctx_pp}, gen_tp={gen_tp}, gen_pp={gen_pp}\n")
 
 
-# Context-first test configurations
+# Topologies for test_v2_transceiver_mp; one spawn per topology runs every workflow in WORKFLOWS.
 # Reference: cpp/tests/unit_tests/multi_gpu/cacheTransceiverTest.cpp
 MP_TEST_CONFIGS = [
     # (ctx_tp, ctx_pp, gen_tp, gen_pp, ctx_enable_dp, gen_enable_dp, is_mla, test_id)
@@ -1127,20 +1212,26 @@ MP_TEST_CONFIGS = [
 ]
 
 
-@pytest.mark.timeout(180)
+@pytest.mark.timeout(300)
 @pytest.mark.parametrize(
     "ctx_tp,ctx_pp,gen_tp,gen_pp,ctx_enable_dp,gen_enable_dp,is_mla",
     [(c[0], c[1], c[2], c[3], c[4], c[5], c[6]) for c in MP_TEST_CONFIGS],
     ids=[c[7] for c in MP_TEST_CONFIGS],
 )
-@pytest.mark.parametrize(
-    "workflow",
-    ["ctx_first", "ctx_first_sync", "gen_first1", "gen_first2"],
-)
 def test_v2_transceiver_mp(
-    ctx_tp, ctx_pp, gen_tp, gen_pp, ctx_enable_dp, gen_enable_dp, is_mla, workflow
+    ctx_tp, ctx_pp, gen_tp, gen_pp, ctx_enable_dp, gen_enable_dp, is_mla, monkeypatch
 ):
-    """Test KvCacheTransceiverV2 with context-first multi-process configurations."""
+    """Test KvCacheTransceiverV2 across processes.
+
+    One spawn per topology runs every workflow in WORKFLOWS. A KV mismatch is reported at
+    the end with every mismatched workflow; an exception names its workflow and stops the
+    topology's remaining workflows.
+    """
+    # Gloo workers own their rank identities and must not inherit the enclosing MPI job.
+    monkeypatch.setenv("TLLM_DISABLE_MPI", "1")
+    for name in list(os.environ):
+        if name.startswith(("SLURM_", "PMIX_", "PMI_", "OMPI_", "I_MPI_", "HYDRA_", "MPI_")):
+            monkeypatch.delenv(name)
     try:
         mp.set_start_method("spawn", force=True)
     except RuntimeError:
@@ -1154,5 +1245,4 @@ def test_v2_transceiver_mp(
         ctx_enable_dp=ctx_enable_dp,
         gen_enable_dp=gen_enable_dp,
         is_mla=is_mla,
-        ctx_gen_workflow=workflow,
     )

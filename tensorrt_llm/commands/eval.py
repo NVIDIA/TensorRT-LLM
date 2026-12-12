@@ -20,17 +20,19 @@ import yaml
 import tensorrt_llm.profiler as profiler
 
 from .. import LLM as PyTorchLLM
+from .._errors import ConfigInputError
 from ..evaluate import (AALCR, AIME2025, AIME2026, GSM8K, HLE, MMLU, MMMU,
                         ArenaHard, CnnDailymail, CoVoST2, GPQADiamond,
-                        GPQAExtended, GPQAMain, GPQANemoSkills, IFBench,
-                        ImageGenerationEval, JsonModeEval, LongBenchV1,
-                        LongBenchV2, MMMUPro, SciCode)
+                        GPQAExtended, GPQAMain, GPQANemoSkills, GSM8KInferenceX,
+                        IFBench, ImageGenerationEval, JsonModeEval, LongBenchV1,
+                        LongBenchV2, MMMUPro, SciCode, VideoGenerationEval)
 from ..llmapi import KvCacheConfig
 from ..llmapi.llm_args import TorchLlmArgs
 from ..llmapi.llm_utils import update_llm_args_with_extra_dict
 from ..logger import logger, severity_map
 from ..usage import apply_usage_session_config
 from ..usage import config as _telemetry_config
+from ..usage.usage_lib import _mark_visual_gen
 from ._telemetry import TelemetryGroup, apply_raw_config_telemetry_opt_out
 from .utils import collect_explicit_cli_keys
 
@@ -59,13 +61,12 @@ _CLICK_TO_LLM_ARG = {
     "--model",
     required=True,
     type=str,
-    help="model name | HF checkpoint path | TensorRT engine path",
+    help="Model name or Hugging Face checkpoint path.",
 )
 @click.option("--tokenizer",
               type=str,
               default=None,
-              help="Path | Name of the tokenizer."
-              "Specify this value only if using TensorRT engine as model.")
+              help="Path or name of the tokenizer.")
 @click.option(
     "--custom_tokenizer",
     type=str,
@@ -77,8 +78,10 @@ _CLICK_TO_LLM_ARG = {
 @click.option(
     "--backend",
     type=click.Choice(["pytorch"]),
-    default="pytorch",
-    help="The backend to use for evaluation. Default is pytorch backend.")
+    default=None,
+    help=
+    "The backend to use for evaluation. This option is deprecated and will be removed in future versions."
+)
 @click.option('--log_level',
               type=click.Choice(severity_map.keys()),
               default='info',
@@ -90,7 +93,7 @@ _CLICK_TO_LLM_ARG = {
 @click.option("--max_batch_size",
               type=int,
               default=_LLM_ARGS_FIELDS["max_batch_size"].default,
-              help="Maximum number of requests that the engine can schedule.")
+              help="Maximum number of requests that can be scheduled.")
 @click.option(
     "--max_num_tokens",
     type=int,
@@ -158,12 +161,25 @@ def main(ctx, model: str, tokenizer: Optional[str],
          telemetry: bool):
     logger.set_level(log_level)
 
-    if ctx.invoked_subcommand == _IMAGE_GENERATION_EVAL_COMMAND:
+    if backend is not None:
+        logger.warning(
+            "The --backend option is deprecated and will be removed in future versions."
+        )
+        if backend != "pytorch":
+            raise click.BadParameter(
+                f"{backend} is not a known backend, check help for available options.",
+                param_hint="backend")
+
+    if ctx.invoked_subcommand in (_IMAGE_GENERATION_EVAL_COMMAND,
+                                  "video_generation_eval"):
+        _mark_visual_gen()
         ctx.obj = {
             "model": model,
             "extra_llm_api_options": extra_llm_api_options,
             "log_level": log_level,
             "telemetry": telemetry,
+            "explicit_cli_telemetry": "telemetry"
+            in collect_explicit_cli_keys(),
         }
         return
 
@@ -200,18 +216,15 @@ def main(ctx, model: str, tokenizer: Optional[str],
         _telemetry_config.TelemetryConfig(
             disabled=not telemetry,
             usage_context=_telemetry_config.UsageContext.CLI_EVAL),
+        "max_batch_size":
+        max_batch_size,
+        "max_num_tokens":
+        max_num_tokens,
+        "max_beam_width":
+        max_beam_width,
+        "max_seq_len":
+        max_seq_len,
     }
-
-    if backend == 'pytorch':
-        llm_cls = PyTorchLLM
-        llm_args.update(max_batch_size=max_batch_size,
-                        max_num_tokens=max_num_tokens,
-                        max_beam_width=max_beam_width,
-                        max_seq_len=max_seq_len)
-    else:
-        raise click.BadParameter(
-            f"{backend} is not a known backend, check help for available options.",
-            param_hint="backend")
 
     # Pre-check YAML telemetry settings before full config validation.
     if extra_llm_api_options is not None:
@@ -220,7 +233,7 @@ def main(ctx, model: str, tokenizer: Optional[str],
         if llm_args_extra_dict is None:
             llm_args_extra_dict = {}
         elif not isinstance(llm_args_extra_dict, dict):
-            raise ValueError("Configuration file root must be a mapping.")
+            raise ConfigInputError("Configuration file root must be a mapping.")
         apply_raw_config_telemetry_opt_out(
             llm_args_extra_dict,
             usage_context=_telemetry_config.UsageContext.CLI_EVAL,
@@ -242,7 +255,7 @@ def main(ctx, model: str, tokenizer: Optional[str],
     )
 
     profiler.start("trtllm init")
-    llm = llm_cls(**llm_args)
+    llm = PyTorchLLM(**llm_args)
     profiler.stop("trtllm init")
     elapsed_time = profiler.elapsed_time_in_sec("trtllm init")
     logger.info(f"TRTLLM initialization time: {elapsed_time:.3f} seconds.")
@@ -255,6 +268,7 @@ def main(ctx, model: str, tokenizer: Optional[str],
 main.add_command(CnnDailymail.command)
 main.add_command(MMLU.command)
 main.add_command(GSM8K.command)
+main.add_command(GSM8KInferenceX.command)
 main.add_command(GPQADiamond.command)
 main.add_command(GPQAMain.command)
 main.add_command(GPQAExtended.command)
@@ -270,6 +284,7 @@ main.add_command(GPQANemoSkills.command)
 main.add_command(IFBench.command)
 main.add_command(SciCode.command)
 main.add_command(ImageGenerationEval.command)
+main.add_command(VideoGenerationEval.command)
 main.add_command(HLE.command)
 main.add_command(AALCR.command)
 main.add_command(ArenaHard.command)
