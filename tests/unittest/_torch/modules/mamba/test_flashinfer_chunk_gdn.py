@@ -10,7 +10,7 @@ across the call shapes used by ``Qwen3NextGatedDeltaNet.forward_extend``.
 import pytest
 import torch
 
-from tensorrt_llm._utils import is_sm_100f
+from tensorrt_llm._utils import is_flashinfer_gdn_prefill_supported_arch, is_sm_100f
 
 # Skip rules ---------------------------------------------------------------
 
@@ -18,22 +18,12 @@ from tensorrt_llm._utils import is_sm_100f
 def _supported_arch() -> bool:
     if not torch.cuda.is_available():
         return False
-    major, _ = torch.cuda.get_device_capability(0)
-    # SM90 (Hopper) or SM100 (Blackwell)
-    return major in (9, 10)
+    return is_flashinfer_gdn_prefill_supported_arch()
 
 
 skip_unsupported = pytest.mark.skipif(
     not _supported_arch(),
-    reason="FlashInfer GDN prefill requires SM90 (Hopper) or SM100 (Blackwell)",
-)
-
-# Reuse the wrapper's own predicate so the gate cannot drift from the dispatch
-# condition in ``flashinfer_chunk.chunk_gated_delta_rule``. CPU-safe:
-# ``get_sm_version()`` returns -1 when no CUDA device is present.
-skip_unless_indexed_pool_io = pytest.mark.skipif(
-    not is_sm_100f(),
-    reason="FlashInfer implements indexed state-pool I/O only on SM100/SM103",
+    reason="FlashInfer GDN prefill requires SM90, SM100/SM103/SM107 or SM120/SM121",
 )
 
 
@@ -46,19 +36,40 @@ skip_unless_indexed_pool_io = pytest.mark.skipif(
         (90, True),  # Hopper
         (100, True),  # datacenter Blackwell (B200)
         (103, True),  # datacenter Blackwell (B300/GB200)
-        (120, False),  # consumer Blackwell (RTX 5090 / PRO 6000) -> Triton
-        (121, False),  # other consumer Blackwell -> Triton
+        (107, True),
+        (120, True),  # consumer Blackwell (RTX 5090 / PRO 6000)
+        (121, True),  # consumer Blackwell (GB10 / DGX Spark)
         (89, False),  # Ada
         (80, False),  # Ampere
     ],
 )
-def test_is_flashinfer_gdn_supported_arch(sm_version, expected):
-    """FlashInfer ships GDN prefill/decode kernels only for SM90/SM100/SM103;
-    every other arch (notably SM120) must fall back to Triton. Pure predicate,
-    no GPU required."""
-    from tensorrt_llm._utils import is_flashinfer_gdn_supported_arch
+def test_is_flashinfer_gdn_prefill_supported_arch(sm_version, expected):
+    """Pure predicate, no GPU required."""
+    from tensorrt_llm._utils import is_flashinfer_gdn_prefill_supported_arch
 
-    assert is_flashinfer_gdn_supported_arch(sm_version) is expected
+    assert is_flashinfer_gdn_prefill_supported_arch(sm_version) is expected
+
+
+@pytest.mark.parametrize(
+    "sm_version, expected",
+    [
+        (90, True),  # Hopper
+        (100, True),  # datacenter Blackwell (B200)
+        (103, True),  # datacenter Blackwell (B300/GB200)
+        (107, False),  # FlashInfer prefill only; decode stays on Triton
+        (120, False),  # consumer Blackwell: prefill kernel exists, decode does not
+        (121, False),  # consumer Blackwell: prefill kernel exists, decode does not
+        (89, False),  # Ada
+        (80, False),  # Ampere
+    ],
+)
+def test_is_flashinfer_gdn_decode_supported_arch(sm_version, expected):
+    """The bf16-state decode / MTP-verify kernels are SM90/SM100/SM103 only --
+    narrower than the prefill set, which also covers SM107/SM120/SM121. Pure
+    predicate, no GPU required."""
+    from tensorrt_llm._utils import is_flashinfer_gdn_decode_supported_arch
+
+    assert is_flashinfer_gdn_decode_supported_arch(sm_version) is expected
 
 
 # Input factory ------------------------------------------------------------
@@ -152,13 +163,8 @@ def test_preallocated_state_workspace(num_seqs, inplace):
         actual, actual_state = chunk_gated_delta_rule(
             initial_state=initial, state_workspace=workspace, **args
         )
-    if inplace and is_sm_100f():
-        assert call.call_args.kwargs["initial_state"].data_ptr() == initial.data_ptr()
-        assert call.call_args.kwargs["output_state"].data_ptr() == initial.data_ptr()
-        assert all(torch.isnan(buffer).all() for buffer in workspace)
-    else:
-        assert call.call_args.kwargs["initial_state"].data_ptr() == workspace[0].data_ptr()
-        assert call.call_args.kwargs["output_state"].data_ptr() == workspace[1].data_ptr()
+    assert call.call_args.kwargs["initial_state"].data_ptr() == workspace[0].data_ptr()
+    assert call.call_args.kwargs["output_state"].data_ptr() == workspace[1].data_ptr()
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     torch.testing.assert_close(initial, expected_pool, rtol=0, atol=0)
     if not inplace:
@@ -216,9 +222,10 @@ def test_state_workspace_rejects_invalid_buffer(monkeypatch, buffer_index, inval
     kernel.assert_not_called()
 
 
+@pytest.mark.parametrize("with_offsets", [False, True])
 @pytest.mark.parametrize("with_workspace", [False, True])
-def test_state_workspace_dispatch(monkeypatch, with_workspace):
-    """Do not pass the FlashInfer-only option to the Triton fallback."""
+def test_state_workspace_dispatch(monkeypatch, with_workspace, with_offsets):
+    """Do not pass the FlashInfer-only options to the Triton fallback."""
     from unittest.mock import Mock
 
     import tensorrt_llm._torch.modules.mamba.gdn_mixer as mixer
@@ -226,8 +233,47 @@ def test_state_workspace_dispatch(monkeypatch, with_workspace):
     impl = Mock()
     monkeypatch.setattr(mixer, "_resolve_chunk_gated_delta_rule", lambda: impl)
     workspace = (torch.empty(1), torch.empty(1)) if with_workspace else None
-    mixer.chunk_gated_delta_rule(state_workspace=workspace)
-    assert impl.call_args.kwargs == ({"state_workspace": workspace} if with_workspace else {})
+    offsets = torch.zeros(2, dtype=torch.int64) if with_offsets else None
+    mixer.chunk_gated_delta_rule(state_workspace=workspace, cu_seqlens_cpu=offsets)
+    expected = {}
+    if with_workspace:
+        expected["state_workspace"] = workspace
+        if with_offsets:
+            expected["cu_seqlens_cpu"] = offsets
+    assert impl.call_args.kwargs == expected
+
+
+def test_prefill_cu_seqlens_cpu_matches_mamba_metadata():
+    """Host prefill offsets equal the prefill prefix of ``Mamba2Metadata.query_start_loc``."""
+    import tensorrt_llm._torch.modules.mamba.gdn_mixer as mixer
+
+    seq_lens = torch.tensor([5, 1, 300, 2, 1, 1], dtype=torch.int32)
+    offsets = mixer._prefill_cu_seqlens_cpu(seq_lens, num_prefills=4)
+    assert offsets.device.type == "cpu" and offsets.dtype == torch.int64
+    assert offsets.tolist() == [0, 5, 6, 306, 308]
+
+
+def test_state_workspace_capacity_is_bounded(monkeypatch):
+    """Large states and batches reserve at most the byte bound per buffer."""
+    from types import SimpleNamespace
+
+    import tensorrt_llm._torch.modules.mamba.gdn_mixer as mixer
+
+    monkeypatch.setattr(mixer, "_use_flashinfer_gdn_prefill", lambda: True)
+    monkeypatch.setattr(mixer, "is_sm_100f", lambda: False)
+    layer = SimpleNamespace(model_config=SimpleNamespace(extra_attrs={}))
+    metadata = SimpleNamespace(max_num_sequences=512, max_num_requests=512, max_num_tokens=2048)
+    state = torch.empty(1, 16, 128, 128, dtype=torch.bfloat16)
+    state_bytes = 16 * 128 * 128 * torch.float32.itemsize
+    workspace = mixer.Qwen3NextGatedDeltaNet._get_prefill_state_workspace(layer, metadata, state)
+    for buffer in workspace:
+        assert buffer.shape == (mixer._PREFILL_STATE_WORKSPACE_BYTES // state_bytes, 16, 128, 128)
+        assert buffer.numel() * buffer.element_size() <= mixer._PREFILL_STATE_WORKSPACE_BYTES
+    # A state larger than the bound still gets room for one sequence.
+    huge = torch.empty(1, mixer._PREFILL_STATE_WORKSPACE_BYTES // (128 * 128 * 4) + 1, 128, 128)
+    layer = SimpleNamespace(model_config=SimpleNamespace(extra_attrs={}))
+    workspace = mixer.Qwen3NextGatedDeltaNet._get_prefill_state_workspace(layer, metadata, huge)
+    assert all(buffer.shape[0] == 1 for buffer in workspace)
 
 
 @pytest.mark.parametrize("metadata_backend", ["base", "trtllm"])
@@ -318,11 +364,91 @@ def test_state_workspace_warmup_growth(monkeypatch):
 
 
 @skip_unsupported
-@pytest.mark.skipif(is_sm_100f(), reason="Mixer-managed state workspace is only used on Hopper")
+@pytest.mark.parametrize("capacity", [1, 3, 64])
+@pytest.mark.parametrize("inplace", [False, True])
+# 6 value heads (Qwen3.5-27B at TP8) make a g/beta row 24 bytes, so groups that
+# start at an odd token have g/beta views off FlashInfer's 16-byte alignment.
+@pytest.mark.parametrize("num_q_heads,num_v_heads", [(4, 16), (2, 6)])
+def test_state_workspace_smaller_than_batch(capacity, inplace, num_q_heads, num_v_heads):
+    """A batch larger than the workspace runs in groups and matches one call over the batch."""
+    from unittest.mock import patch
+
+    import flashinfer
+
+    from tensorrt_llm._torch.modules.fla.flashinfer_chunk import chunk_gated_delta_rule
+
+    seq_lens = [37, 1, 1, 130, 1, 64, 1, 9]
+    num_seqs = len(seq_lens)
+    q, k, v, g, beta, cu = _make_inputs(seq_lens, num_q_heads=num_q_heads, num_v_heads=num_v_heads)
+    torch.manual_seed(1)
+    num_heads, head_dim = v.shape[2], v.shape[3]
+    pool = torch.randn(num_seqs + 4, num_heads, head_dim, head_dim, device="cuda") * 0.01
+    pool = pool.to(torch.bfloat16)
+    if inplace:
+        # Nonsequential slots; four slots stay untouched.
+        indices = torch.tensor([9, 0, 4, 11, 2, 7, 5, 1], dtype=torch.int32, device="cuda")
+        initial = pool
+    else:
+        indices, initial = None, pool[:num_seqs]
+    args = dict(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        cu_seqlens=cu,
+        initial_state_indices=indices,
+        inplace_indexed_state_update=inplace,
+        output_final_state=not inplace,
+    )
+    expected_initial = initial.clone()
+    expected, expected_state = chunk_gated_delta_rule(initial_state=expected_initial, **args)
+    state_dtype = pool.dtype if is_sm_100f() else torch.float32
+    workspace = tuple(
+        torch.full((capacity, *pool.shape[1:]), float("nan"), dtype=state_dtype, device="cuda")
+        for _ in range(2)
+    )
+    with patch.object(
+        flashinfer, "chunk_gated_delta_rule", wraps=flashinfer.chunk_gated_delta_rule
+    ) as call:
+        actual, actual_state = chunk_gated_delta_rule(
+            initial_state=initial, state_workspace=workspace, cu_seqlens_cpu=cu.cpu(), **args
+        )
+    num_groups = -(-num_seqs // capacity)
+    assert call.call_count == num_groups
+    # Evenly sized groups: as few as fit, without a small remainder group.
+    group_sizes = [c.kwargs["cu_seqlens"].shape[0] - 1 for c in call.call_args_list]
+    assert sum(group_sizes) == num_seqs and max(group_sizes) - min(group_sizes) <= 1
+    assert max(group_sizes) <= capacity
+    for c in call.call_args_list:
+        assert c.kwargs["g"].data_ptr() % 16 == 0 and c.kwargs["beta"].data_ptr() % 16 == 0
+    # FlashInfer runs a call on its chunk-parallel kernel when the call has few
+    # sequence-heads for the SM count, and sizes the chunks from the call's tokens
+    # and sequences. A group can therefore run a different kernel or chunking than
+    # one call over the batch, so groups match the whole-batch call to accumulation
+    # error rather than bitwise. These bounds are far tighter than the adapter's
+    # parity tolerances against the Triton kernel.
+    torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1.6e-2)
+    state_tolerance = dict(atol=2e-3, rtol=1.6e-2)
+    if inplace:
+        torch.testing.assert_close(initial, expected_initial, **state_tolerance)
+        untouched = sorted(set(range(pool.shape[0])) - set(indices.tolist()))
+        torch.testing.assert_close(initial[untouched], expected_initial[untouched], rtol=0, atol=0)
+    else:
+        torch.testing.assert_close(initial, expected_initial, rtol=0, atol=0)
+        torch.testing.assert_close(actual_state, expected_state, **state_tolerance)
+    if capacity < num_seqs:
+        with pytest.raises(AssertionError, match="cu_seqlens_cpu"):
+            chunk_gated_delta_rule(initial_state=initial.clone(), state_workspace=workspace, **args)
+
+
+@skip_unsupported
+@pytest.mark.skipif(is_sm_100f(), reason="Mixer-managed state workspace is not used on SM100f")
 def test_state_workspace_maximum_batch_and_cuda_graph():
-    """A one-sequence warmup must provision state scratch for a full mixed batch."""
+    """A one-sequence warmup provisions bounded scratch that serves a full batch in groups."""
     from types import SimpleNamespace
 
+    import tensorrt_llm._torch.modules.mamba.gdn_mixer as mixer
     from tensorrt_llm._torch.modules.fla.flashinfer_chunk import chunk_gated_delta_rule
     from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
 
@@ -332,6 +458,11 @@ def test_state_workspace_maximum_batch_and_cuda_graph():
     get_workspace = Qwen3NextGatedDeltaNet._get_prefill_state_workspace
     workspace = get_workspace(layer, metadata, pool)
     assert workspace is not None
+    assert all(
+        buffer.numel() * buffer.element_size() <= mixer._PREFILL_STATE_WORKSPACE_BYTES
+        for buffer in workspace
+    )
+    assert workspace[0].shape[0] < 512
     peaks = []
     for num_seqs in (1, 512):
         q, k, v, g, beta, cu = _make_inputs([2048 // num_seqs] * num_seqs)
@@ -347,6 +478,7 @@ def test_state_workspace_maximum_batch_and_cuda_graph():
             initial_state_indices=indices,
             inplace_indexed_state_update=True,
             state_workspace=workspace,
+            cu_seqlens_cpu=cu.cpu(),
         )
         out, _ = chunk_gated_delta_rule(**args)
         torch.cuda.synchronize()
@@ -578,35 +710,11 @@ def test_packed_initial_state_with_output_final_state_matches_triton():
 
 
 @skip_unsupported
-@pytest.mark.parametrize(
-    "pool_dtype",
-    [torch.float32, torch.bfloat16],
-    ids=["fp32_pool", "bf16_pool"],
-)
-def test_indexed_gather_inplace_scatter_matches_triton(monkeypatch, pool_dtype):
-    """Non-spec prefill path via the **gather/scatter** branch: caller passes the
-    full SSM pool plus cache_indices, the wrapper gathers into FlashInfer's packed
-    layout and scatters the result back (inplace_indexed_state_update=True,
-    output_final_state=False).
-
-    ``is_sm_100f`` is forced False to pin the wrapper to that branch. Without the
-    pin this test would take the indexed-pool fast path on SM100/SM103 -- which
-    ``test_indexed_state_pool_fast_path_bf16_matches_triton`` already covers --
-    and since l0_b200/l0_b300 are the only test-db entries for this directory,
-    gather/scatter (still the production path on SM90/SM120) would have no CI
-    coverage at all.
-
-    The pin also forces ``state_dtype`` to fp32, so the ``bf16_pool`` case
-    exercises the up-cast/down-cast that SM90/SM120 require (bf16 -> fp32 on
-    gather, fp32 -> bf16 on scatter). With ``fp32_pool`` no cast happens and the
-    two helpers degenerate to a plain indexed gather/scatter, which is why both
-    dtypes are covered.
-    """
-    from tensorrt_llm._torch.modules.fla import flashinfer_chunk
+def test_indexed_gather_inplace_scatter_matches_triton():
+    """Non-spec prefill path: caller passes the full SSM pool plus cache_indices,
+    kernel does inplace gather/scatter (inplace_indexed_state_update=True, output_final_state=False)."""
     from tensorrt_llm._torch.modules.fla.chunk import chunk_gated_delta_rule as triton_cgdr
-
-    fi_cgdr = flashinfer_chunk.chunk_gated_delta_rule
-    monkeypatch.setattr(flashinfer_chunk, "is_sm_100f", lambda *a, **kw: False)
+    from tensorrt_llm._torch.modules.fla.flashinfer_chunk import chunk_gated_delta_rule as fi_cgdr
 
     seq_lens = [4096, 8192]
     q, k, v, g, beta, cu = _make_inputs(seq_lens)
@@ -617,7 +725,7 @@ def test_indexed_gather_inplace_scatter_matches_triton(monkeypatch, pool_dtype):
     cache_indices = torch.tensor([3, 7], dtype=torch.int32, device=q.device)
     pool_init = (
         torch.randn(pool_slots, num_v_heads, head_dim, head_dim, device=q.device) * 0.01
-    ).to(pool_dtype)
+    ).to(torch.float32)
 
     pool_triton = pool_init.clone()
     out_triton, _ = triton_cgdr(
@@ -665,106 +773,14 @@ def test_indexed_gather_inplace_scatter_matches_triton(monkeypatch, pool_dtype):
     torch.testing.assert_close(pool_fi[untouched], pool_init[untouched], atol=0.0, rtol=0.0)
 
 
-@skip_unless_indexed_pool_io
-@pytest.mark.parametrize(
-    "cache_indices_list",
-    [
-        [11, 2, 14, 5],  # scattered and out of ascending order
-        [15, 0],  # both pool edges, descending
-    ],
-    ids=["scattered_unsorted", "edges_descending"],
-)
-def test_indexed_state_pool_fast_path_bf16_matches_triton(monkeypatch, cache_indices_list):
-    """SM100/SM103 fast path: the pool and its slot indices go straight to the
-    kernel (no gather/scatter passes, see ``flashinfer_chunk.py`` "Fast path").
-
-    Covers the production prefill configuration the fast path was written for --
-    a **bf16** state pool (SM100/SM103 keep the recurrent state fp32 in TMEM, so
-    the pool needs no fp32 round-trip) addressed by **non-contiguous, unsorted**
-    ``cache_indices``. Since the kernel now writes the pool itself, the slot
-    addressing is its responsibility rather than the wrapper's scatter, so this
-    asserts all three: the output, the updated slots, and that every other slot
-    is left bit-identical.
-    """
-    from tensorrt_llm._torch.modules.fla import flashinfer_chunk
-    from tensorrt_llm._torch.modules.fla.chunk import chunk_gated_delta_rule as triton_cgdr
-
-    fi_cgdr = flashinfer_chunk.chunk_gated_delta_rule
-
-    seq_lens = [4096, 8192, 1024, 2048][: len(cache_indices_list)]
-    q, k, v, g, beta, cu = _make_inputs(seq_lens)
-    num_v_heads, head_dim = v.shape[2], v.shape[3]
-
-    pool_slots = 16
-    cache_indices = torch.tensor(cache_indices_list, dtype=torch.int32, device=q.device)
-    # bf16 pool, matching the SM100/SM103 production dtype.
-    pool_init = (
-        torch.randn(pool_slots, num_v_heads, head_dim, head_dim, device=q.device) * 0.01
-    ).to(torch.bfloat16)
-
-    common = dict(
-        q=q,
-        k=k,
-        v=v,
-        g=g,
-        beta=beta,
-        initial_state_indices=cache_indices,
-        inplace_indexed_state_update=True,
-        output_final_state=False,
-        cu_seqlens=cu,
-        head_first=False,
-        use_qk_l2norm_in_kernel=True,
-    )
-
-    pool_triton = pool_init.clone()
-    out_triton, _ = triton_cgdr(initial_state=pool_triton, **common)
-
-    # Prove the *direct* indexed-pool dispatch, not just a matching result: the
-    # value assertions below would also pass through the gather/scatter
-    # fallback, so a regression that silently disables the fast path would go
-    # unnoticed. Trip on the fallback's first step instead.
-    def _no_gather(*args, **kwargs):
-        raise AssertionError(
-            "indexed-pool fast path must not gather: gather_cast_vk_to_fp32_vk was called"
-        )
-
-    monkeypatch.setattr(flashinfer_chunk, "gather_cast_vk_to_fp32_vk", _no_gather)
-
-    pool_fi = pool_init.clone()
-    out_fi, final_fi = fi_cgdr(initial_state=pool_fi, **common)
-
-    assert final_fi is None  # inplace=True returns no separate final state
-    assert pool_fi.dtype == torch.bfloat16  # fast path must not silently up-cast
-    torch.testing.assert_close(out_fi, out_triton, atol=2e-2, rtol=2e-2)
-
-    # Written slots: compare per index so a mis-addressed write (e.g. writing in
-    # cu_seqlens order instead of slot order) fails here rather than averaging out.
-    for seq_id, slot in enumerate(cache_indices_list):
-        torch.testing.assert_close(
-            pool_fi[slot].to(torch.float32),
-            pool_triton[slot].to(torch.float32),
-            atol=5e-2,
-            rtol=5e-2,
-            msg=lambda s, seq_id=seq_id, slot=slot: f"seq {seq_id} -> pool slot {slot}: {s}",
-        )
-
-    # Every other slot must be bit-identical to the pre-call pool: the kernel
-    # writes the pool directly now, so an off-by-one or a full-pool store would
-    # corrupt live state belonging to other requests.
-    untouched = [i for i in range(pool_slots) if i not in cache_indices_list]
-    assert torch.equal(pool_fi[untouched], pool_init[untouched]), (
-        f"fast path modified untouched pool slots {untouched}"
-    )
-
-
 # Env-flag routing test (no GPU required) ---------------------------------
 
 
 def test_gdn_mixer_resolve_chunk_gated_delta_rule(monkeypatch):
     """gdn_mixer resolves its prefill kernel lazily (``_resolve_chunk_gated_delta_rule``):
     the FlashInfer wrapper when the env opt-in is set (default) *and* the arch is
-    supported (SM90/SM100/SM103), otherwise the vendored Triton kernel (env
-    opt-out, or an unsupported arch such as SM120).
+    supported (SM90/SM100/SM103/SM107/SM120/SM121), otherwise the vendored Triton kernel
+    (env opt-out, or an unsupported arch such as SM89).
 
     The arch predicate is monkeypatched so the routing is checked independent of
     the actual GPU; only dispatch wiring is exercised (no kernel launch).
@@ -780,7 +796,9 @@ def test_gdn_mixer_resolve_chunk_gated_delta_rule(monkeypatch):
             monkeypatch.delenv("TLLM_USE_FLASHINFER_GDN_PREFILL", raising=False)
         else:
             monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", env)
-        monkeypatch.setattr(gdn_mixer, "is_flashinfer_gdn_supported_arch", lambda: arch_supported)
+        monkeypatch.setattr(
+            gdn_mixer, "is_flashinfer_gdn_prefill_supported_arch", lambda: arch_supported
+        )
         gdn_mixer._resolve_chunk_gated_delta_rule.cache_clear()
         return gdn_mixer._resolve_chunk_gated_delta_rule()
 
@@ -790,7 +808,7 @@ def test_gdn_mixer_resolve_chunk_gated_delta_rule(monkeypatch):
     assert resolve("1", True) is flashinfer_fn
     # Opt-out env -> Triton even on a supported arch.
     assert resolve("0", True) is triton_fn
-    # Unsupported arch (e.g. SM120) -> Triton even with the default opt-in.
+    # Unsupported arch (e.g. SM89) -> Triton even with the default opt-in.
     assert resolve(None, False) is triton_fn
 
     # Clear the cached resolution so later tests re-resolve against the real

@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Run benchmarking with `trtllm-serve`
 
 TensorRT LLM provides the OpenAI-compatible API via `trtllm-serve` command.
@@ -53,13 +58,18 @@ EOF
 trtllm-serve ${model_path} \
     --max_batch_size 1024 \
     --max_num_tokens 2048 \
-    --max_seq_len 1024 \
+    --max_seq_len 4096 \
     --kv_cache_free_gpu_memory_fraction 0.9 \
     --tp_size 1 \
     --ep_size 1 \
     --trust_remote_code \
     --config ${config_file}
 ```
+
+`--max_seq_len` bounds the combined input and output length. It must cover the
+1024-token input and 1024-token output configured below, plus any special tokens
+added during tokenization.
+
 > [!NOTE]
 > The trtllm-llmapi-launch is a script that launches the LLM-API code on
 > Slurm-like systems, and can support multi-node and multi-GPU setups.
@@ -155,25 +165,30 @@ P99 E2EL (ms):                           1643.44
   * The typical time elapsed from when a request is sent until the first output token is generated.
 
 #### Time Per Output Token (TPOT) and Inter-Token Latency (ITL)
-  * TPOT is the typical time required to generate each token *after* the first one.
-  * ITL is the typical time delay between the completion of one token and the completion of the next.
-  * Both TPOT and ITL ignore TTFT.
 
-For a single request, ITLs are the time intervals between tokens, while TPOT is the average of those intervals:
+* TPOT is the typical time required to generate each token *after* the first one.
+* The streaming benchmark records ITLs as gaps between consecutive streamed response chunks. A chunk can contain multiple output tokens or no text.
+* Both TPOT and ITL exclude the initial wait represented by TTFT. With MTP or `stream_interval` greater than one, tokens can arrive in groups; use TPOT for per-token decode comparisons.
+
+For a successful streaming request with a measured TTFT and more than one output token, the benchmark computes:
 
 $$
-\text{TPOT (1 request)} = \text{Avg(ITL)} = \frac{\text{E2E latency} - \text{TTFT}}{\text{Num Output Tokens} - 1}
+\text{TPOT (1 request)} = \frac{\text{E2E latency} - \text{TTFT}}{\text{Num Output Tokens} - 1}
 $$
 
-Across different requests, **average TPOT** is the mean of each request's TPOT (all requests weighted equally), while **average ITL** is token-weighted (all tokens weighted equally):
+TPOT equals Avg(ITL) only when there is one recorded interval per output token after the first, with matching measurement endpoints. Grouped tokens, empty content chunks, and the timing of final metadata events can break this equality.
+
+Across requests, **average TPOT** weights each request with a measured TPOT equally, while **average ITL** weights each recorded interval equally, so requests with more intervals count more:
 
 $$
 \text{Avg TPOT (N requests)} = \frac{\text{TPOT}_1 + \text{TPOT}_2 + \cdots + \text{TPOT}_N}{N}
 $$
 
 $$
-\text{Avg ITL (N requests)} = \frac{\text{Sum of all ITLs across requests}}{\text{Num Output Tokens across requests}}
+\text{Avg ITL (N requests)} = \frac{\text{Sum of all recorded ITLs across requests}}{\text{Num recorded intervals}}
 $$
+
+Requests without a measured TTFT, including `--non-streaming` requests, have no TPOT statistic and report `N/A`. Requests with at most one output token are also excluded from TPOT statistics. When there are no recorded intervals, ITL statistics are unavailable.
 
 #### End-to-End (E2E) Latency
   * The typical total time from when a request is submitted until the final token of the response is received.
@@ -198,7 +213,7 @@ To get more detailed metrics besides the key metrics above, there is an [experim
 
 ## Profile a server with HTTP API endpoints
 
-> **Beta.** PyTorch backend only. No-op on the TensorRT backend.
+> **Beta.** Applies to the PyTorch executor (`PyExecutor`).
 
 `trtllm-serve` exposes two HTTP endpoints that control iteration-scoped profiling of the backend engine at runtime — no restart and no env vars required:
 
@@ -289,7 +304,13 @@ curl -s -X POST http://127.0.0.1:8000/start_profile \
    :end-before: .. end-note-config-flag-alias
 ```
 
-`trtllm-serve` provides `--config` to **overwrite** the parameters specified by `trtllm-serve`.
+`trtllm-serve` provides `--config` for supplying LLM arguments that do not
+have dedicated command-line options. Explicit dedicated CLI flags override
+conflicting values in the YAML file. To override an individual YAML field
+without editing the file, use the repeatable `--set PATH=YAML_VALUE` option;
+`--set` has the highest precedence. See
+[Configuring with YAML Files and `--set`](./trtllm-serve.rst#configuring-with-yaml-files)
+for its supported scope and reserved paths.
 Generally, we create a YAML file that contains various performance switches. For example:
 
 ```yaml
@@ -342,7 +363,7 @@ The following is a list of common performance switches.
 
 &emsp;&emsp;**Default**: CUTLASS
 
-### `attention_backend`
+### `attn_backend`
 
 &emsp;**Description**: The backend to use for attention calculations.
 

@@ -650,7 +650,7 @@ and the two launch shapes differ:
 
 - **Bare `trtllm-serve`** (no `mpirun`, no `srun`): the LLM API creates
   its workers with `MPI.COMM_SELF.Spawn`
-  (`tensorrt_llm/llmapi/mpi_session.py`, `MpiPoolSession`). Spawned
+  (`tensorrt_llm/executor/mpi_session.py`, `MpiPoolSession`). Spawned
   processes are **not** fork-before-exec children, so
   `--trace-fork-before-exec=true` does not follow them and nsys traces
   only the parent — which holds no model rank. Expect a trace with no
@@ -1083,6 +1083,15 @@ optimizations, edit configs, or run extra experiments from it — building
 the evidence is this stage's only job; acting on a precedent is out of
 scope. If the skill is not available in this environment, note that in one
 line and proceed — never block the run on it.
+"""
+
+CASEBOOK_DISABLED = """\
+## Casebook experiment
+
+This run intentionally disables `perf-optimization-casebook`. Do not invoke or
+use that skill, even if an earlier section asks for it. Ground conclusions only
+in the task, source, measurements, and other enabled skills; `casebook_ref` may
+be omitted.
 """
 
 

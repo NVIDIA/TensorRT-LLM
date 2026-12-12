@@ -28,12 +28,14 @@ namespace kernels::kimiK3AttnRes
 
 //! Parameters for the fused Kimi K3 attention-residual forward kernel
 //! (warp-specialised online softmax + residual selection + RMSNorm,
-//! Blackwell sm_100/sm_103 only).
+//! sm_100 family only: sm_100/sm_103/sm_107).
 //!
 //! Contract (checked at the Torch-op bridge): B == 1, N in [1, 12],
 //! T in [1, 16384], H a multiple of 1024 in [4096, 8192]; all residual
 //! tensors bf16 contiguous, rsigma/probs/logits fp32 [N, T, B] when requested.
-//! blockResidual may be nullptr when N == 1.
+//! blockResidual may be nullptr when N == 1. That is the contract of the
+//! per-token entry points declared here; invokeAttnResPersistentFusedFwd
+//! (attnResFwdPersistentFused.h) takes the same struct under its own contract.
 struct AttnResFwdParams
 {
     __nv_bfloat16 const* blockResidual;    // [N-1, T, B, H], nullptr iff N == 1

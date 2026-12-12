@@ -131,6 +131,12 @@ WAN22_LPIPS_TP_VARIANTS = [
         {"tp_size": 2, "attn2d_size": (2, 1)},
         WAN_MULTI_GPU_REORDERED_WITHIN_BUILD_LPIPS_THRESHOLD,
     ),
+    # Token-sharded TP: bitwise equal to all-reduce TP at TP2; the worker asserts it engaged.
+    (
+        "cfg2_tp2_ts",
+        {"cfg_size": 2, "tp_size": 2, "tp_layout": "token_sharded"},
+        WAN_MULTI_GPU_REORDERED_WITHIN_BUILD_LPIPS_THRESHOLD,
+    ),
 ]
 
 
@@ -146,7 +152,7 @@ def _cleanup_mpi_env():
 
 
 def init_distributed_worker(rank: int, world_size: int, backend: str = "nccl", port: int = 29500):
-    os.environ["MASTER_ADDR"] = "localhost"
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
     os.environ["RANK"] = str(rank)
     os.environ["WORLD_SIZE"] = str(world_size)
@@ -202,11 +208,9 @@ def _distributed_worker(rank, world_size, backend, test_fn, port, kwargs, tllm_s
 
 
 def run_test_in_distributed(world_size: int, test_fn: Callable, use_cuda: bool = True, **kwargs):
-    try:
-        import tensorrt_llm.bindings as tllm_bindings
-        from tensorrt_llm._utils import get_free_port
-    except ImportError:
-        pytest.skip("Required modules not available")
+    import tensorrt_llm.bindings as tllm_bindings
+    from tensorrt_llm._utils import get_free_port
+
     if use_cuda and torch.cuda.device_count() < world_size:
         pytest.skip(f"Test requires {world_size} GPUs, only {torch.cuda.device_count()} available")
     backend = "nccl" if use_cuda else "gloo"
@@ -273,12 +277,11 @@ def wan22_within_build_reference(tmp_path_factory):
     from whole-build numerics drift: both sides of the comparison shift
     together when bf16 numerics legitimately change (nvbug 6655990).
     """
-    try:
-        import tensorrt_llm.bindings as tllm_bindings
-    except ImportError:
-        pytest.skip("Required modules not available")
     if torch.cuda.device_count() < 1:
         pytest.skip("Within-build reference generation requires a GPU")
+
+    import tensorrt_llm.bindings as tllm_bindings
+
     model_path = get_checkpoint("Wan2.2-T2V-A14B-Diffusers")
     tllm_site = _validated_tllm_site(
         os.path.dirname(os.path.dirname(os.path.abspath(tllm_bindings.__file__)))

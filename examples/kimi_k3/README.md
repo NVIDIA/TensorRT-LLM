@@ -21,7 +21,7 @@ architectures may be added in a future release.
   the TensorRT-LLM container, from the repository root:
 
   ```bash
-  python3 scripts/build_wheel.py --cuda_architectures 103-real --skip_building_wheel --yes
+  python3 scripts/build_wheel.py --cuda_architectures 103 --skip_building_wheel --yes
   .venv-3.12/bin/python -m pip install --no-deps -e .
   ```
   Using editable mode is recommended for development and testing; see
@@ -34,8 +34,8 @@ architectures may be added in a future release.
   for `.venv-3.12` in every command below and export
   `TRTLLM_VENV=/path/to/repo/.venv-<major>.<minor>` when submitting the
   Slurm jobs (they default to the repository-root `.venv-3.12`). Adjust
-  `--cuda_architectures` to the target GPUs (`103-real` for GB300,
-  `100-real` for B200).
+  `--cuda_architectures` to the target GPUs (`103` for GB300,
+  `100` for B200).
 - A complete Hugging Face-format Kimi K3 checkpoint and tokenizer, e.g.
   [moonshotai/Kimi-K3](https://huggingface.co/moonshotai/Kimi-K3) downloaded
   from the Hugging Face Hub (the example scripts take a local filesystem
@@ -50,7 +50,7 @@ architectures may be added in a future release.
   that virtual environment are available. Packages installed only in the preparation
   container's base environment are not:
   repository-root `.venv-3.12` is the build environment created by `build_wheel.py`
-  (it contains Conan and pip, not PyTorch or Transformers), and `pip install
+  (it contains build-time packages installed by pip, not PyTorch or Transformers), and `pip install
   --no-deps -e .` installs `tensorrt_llm` alone. With an image that lacks the dependencies, every rank
   fails with a `ModuleNotFoundError` that does not name the image, such as
   `No module named 'transformers'`.
@@ -115,8 +115,9 @@ sbatch examples/kimi_k3/run_eval_kimi_k3.sbatch \
     --sa
 ```
 
-This selects `eval_extra_llm_options_sa.yaml` (see Current limitations
-below for what SA changes) and logs a speculative-decoding acceptance
+This selects `eval_extra_llm_options_sa.yaml` (see the suffix-automaton
+section and its restrictions under Current limitations below for what SA
+changes) and logs a speculative-decoding acceptance
 summary at the end of the run. SA is lossless, so the scores should match
 the non-SA run within noise. Speedup is workload-dependent, proportional
 to the n-gram repetition in the generated output.
@@ -201,7 +202,102 @@ sbatch examples/kimi_k3/run_eval_kimi_k3.sbatch \
 ```
 
 Block reuse stays off by default because suffix-automaton speculative
-decoding requires the default cache manager, which cannot reuse blocks.
+decoding is incompatible with KV-cache block reuse.
+
+## Suffix-automaton speculative decoding
+
+Suffix-automaton (SA) speculation is supported for aggregated serving: set
+`speculative_config: {decoding_type: SA, max_draft_len: 2}` in the extra LLM API options. For
+GSM8K evaluation, pass `--sa` to the eval job (see "Run the model" above),
+which selects `eval_extra_llm_options_sa.yaml`.
+
+SA also works under disaggregated serving: enable it on the generation
+server with `examples/kimi_k3/disagg/gen_config.yaml`, and see
+`examples/kimi_k3/disagg/README.md` for the full walkthrough.
+
+The configuration restrictions that apply to SA are listed under "Current
+limitations" below.
+
+## DSpark confidence scheduling (prototype)
+
+Kimi K3 can run with a standalone DSpark drafter, for example
+[Inferact/Kimi-K3-DSpark](https://huggingface.co/Inferact/Kimi-K3-DSpark),
+which proposes a block of `max_draft_len` tokens per step for the target to
+verify. With confidence scheduling, decode-only steps may verify fewer of
+the drafted tokens, chosen by the drafter's confidence head and a cost table
+of measured step times. The feature, its options and the cost table are
+described in the DeepSeek-V4
+[DSpark confidence scheduling](../models/core/deepseek_v4/README.md#dspark-confidence-scheduling-prototype)
+section. It is off by default; this section covers what is specific to
+Kimi K3.
+
+### Enable it
+
+Set the drafter and the confidence fields in the extra LLM API options:
+
+```yaml
+cuda_graph_config:
+  enable_padding: true
+  batch_sizes: [1, 2, 4, 8, 16]   # the cost table must cover every entry
+speculative_config:
+  decoding_type: DSpark
+  speculative_model: /path/to/kimi-k3-dspark-drafter
+  max_draft_len: 7
+  enable_confidence_scheduling: true
+  confidence_cost_table_path: /path/to/kimi-k3-dspark-costs.json
+```
+
+The drafter checkpoint must include a confidence head.
+`dspark_confidence_tep8.yaml` is a complete TEP8 configuration.
+
+### Get a cost table
+
+Generate the table on the nodes and with the configuration you serve with.
+Kimi K3 is launched through `trtllm-llmapi-launch`, so run the profiling
+tool the same way: use the `srun` command of the
+[deployment guide](../../docs/source/deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.md#launch-the-tensorrt-llm-server)
+with one task per GPU (`-N 2 --ntasks 8` for TEP8), add the drafter, the
+output directory and the work directory to `--container-mounts`, and replace
+the `trtllm-serve` command:
+
+```bash
+exec ${REPO}/tensorrt_llm/llmapi/trtllm-llmapi-launch \
+    python -m tensorrt_llm.tools.dspark_profile_costs \
+        --model ${MODEL} --config ${EXTRA_LLM_API_FILE} --k 7 \
+        --tier-fractions 0.29 0.43 0.57 0.71 \
+        --output /path/to/kimi-k3-dspark-costs.json \
+        --workdir /path/to/profile-workdir
+```
+
+Every rank reads `--workdir` and the cost table, so both have to be on the
+shared filesystem.
+
+`--tier-fractions` sets the budgets the table measures, as the average
+fraction of the `K` drafted tokens verified per request: 2, 3, 4 and 5 of 7
+here. The defaults start at half of the block, and a TEP8 table measured
+with them gave no gain over the best fixed draft length.
+
+Profile and serve in the same environment. The TEP8 recipe in
+`perf_sweep/perf_sweep.sbatch` exports
+`TLLM_TRTLLMGEN_FORCE_SEPARATED_ROUTING=1`, and a table measured without it
+does not describe the step times of a server that runs with it.
+
+### Results and limitations
+
+On GB300 with the MXFP4 checkpoint, confidence scheduling raised output
+throughput over the best fixed draft length by 1.8% to 5.2% for TEP8 at
+concurrency 16, and by 3.2% to 4.3% for DEP16 at concurrency 512
+(`trtllm-bench`, Arena-Hard prompts). The DEP16 runs set
+`kv_cache_config.dtype: fp8`; the TEP8 range covers runs with that setting
+and with the default BF16 KV cache, which had the same decode step times.
+GSM8K accuracy matched the fixed draft length within noise. No gain was
+measured for TEP8 at 8 or fewer concurrent requests, or for TEP16.
+
+Confidence scheduling is validated for TEP8 and DEP16 on GB300. The
+limitations of the DeepSeek-V4 section apply. In addition, Kimi K3 requires
+KV cache manager V2 (`kv_cache_config.use_kv_cache_manager_v2: true`, the
+default) and rejects an NVFP4 or mixed-precision KV cache when confidence
+scheduling is enabled.
 
 ## Current limitations
 
@@ -224,4 +320,14 @@ decoding requires the default cache manager, which cannot reuse blocks.
   and the TEP16/TEP8 latency recipes are unaffected. Tracked as
   TRTLLM-14904.
 - FP8 KV cache (`kv_cache_config.dtype: fp8`) is not yet supported.
-- Speculative decoding: suffix-automaton speculation is supported for aggregated serving (`speculative_config: {decoding_type: SA}` in the extra LLM API options). For evaluation, use `eval_extra_llm_options_sa.yaml` (the `--sa` flag of the GSM8K job): that configuration runs with the overlap scheduler off, `max_batch_size` 8, and a matching CUDA-graph `max_batch_size`. Suffix-automaton speculation also works under disaggregated serving; enable it on the generation server with `examples/kimi_k3/disagg/gen_config.yaml` (SA runs eager with `max_batch_size` ≤ 8; see `examples/kimi_k3/disagg/README.md`).
+- Suffix-automaton speculative decoding (see the dedicated section above)
+  carries configuration restrictions. SA is incompatible with KV-cache
+  block reuse. The evaluated
+  aggregated configuration (`eval_extra_llm_options_sa.yaml`) runs with the
+  overlap scheduler off, chunked prefill off, and `max_batch_size` 8 with a
+  matching CUDA-graph `max_batch_size`. Under disaggregated serving, SA runs
+  without the overlap scheduler and requires `max_batch_size` ≤ 8 on the
+  generation server (`examples/kimi_k3/disagg/gen_config.yaml`). That
+  example configuration also disables CUDA graphs; SA with CUDA graphs is
+  functional, but its disaggregated performance points have not been
+  re-measured yet.

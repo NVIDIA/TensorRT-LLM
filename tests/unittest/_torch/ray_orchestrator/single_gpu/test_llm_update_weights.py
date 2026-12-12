@@ -1,7 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import base64
 import gc
 import pickle
-import re
 from typing import Callable, List, Optional, Tuple
 
 import pytest
@@ -10,11 +24,11 @@ from torch.multiprocessing.reductions import reduce_tensor
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from utils.llm_data import llm_models_root
 from utils.torch_ref import RefHFModel
-from utils.util import getSMVersion, skip_pre_hopper
+from utils.util import skip_pre_hopper
 
 from tensorrt_llm import LLM
 from tensorrt_llm._torch.utils import get_device_uuid
-from tensorrt_llm.llmapi import KvCacheConfig, MoeConfig, SamplingParams
+from tensorrt_llm.llmapi import KvCacheConfig, SamplingParams
 
 # Ray-backed LLM teardown spawns the executor main-loop, GC and log/error
 # listener threads in ray-core. These are torn down only when ``ray.shutdown()``
@@ -25,6 +39,11 @@ from tensorrt_llm.llmapi import KvCacheConfig, MoeConfig, SamplingParams
 # file (matches the sibling pattern at
 # tests/unittest/_torch/ray_orchestrator/multi_gpu/test_executor.py).
 pytestmark = pytest.mark.threadleak(enabled=False)
+
+# Tokens generated per prompt before comparing logits against the HF reference. The
+# top-k overlap check does not need long generations, and the HF eager reference
+# pass scales linearly with this value.
+NUM_COMPARE_TOKENS = 32
 
 
 @pytest.fixture(autouse=True)
@@ -47,14 +66,11 @@ class RefHFModelWithIPCHandles(RefHFModel):
         device_id: int = 0,
         *,
         num_hidden_layers: Optional[int] = None,
-        layers_block_type: Optional[List[str]] = None,
     ):
         self.device_id = device_id
         model_kwargs = {}
         if num_hidden_layers is not None:
             model_kwargs["num_hidden_layers"] = num_hidden_layers
-        if layers_block_type is not None:
-            model_kwargs["layers_block_type"] = layers_block_type
         self.model = AutoModelForCausalLM.from_pretrained(
             model_dir,
             torch_dtype=torch.bfloat16,
@@ -62,9 +78,7 @@ class RefHFModelWithIPCHandles(RefHFModel):
             **model_kwargs,
         ).to(f"cuda:{device_id}")
         # Hybrid configs (e.g. NemotronH) derive num_hidden_layers from
-        # ``layers_block_type`` and silently ignore the num_hidden_layers
-        # override; callers must pass a truncated ``layers_block_type`` for
-        # such models. Catch a silently ignored override loudly here.
+        # ``layers_block_type`` and silently ignore the override. Catch that loudly.
         if num_hidden_layers is not None:
             assert self.model.config.num_hidden_layers == num_hidden_layers, (
                 f"num_hidden_layers override silently ignored: "
@@ -137,16 +151,16 @@ def compare_logits(
         assert logits_list[i].shape == ref_logits_list[i].shape
         lhs_idx = torch.topk(logits_list[i], topk, dim=-1).indices
         rhs_idx = torch.topk(ref_logits_list[i], topk, dim=-1).indices
-        # Token wise comparison
-        ratios = []
+        # Token wise comparison. Sum integer overlaps so a ratio exactly at the
+        # threshold (e.g. 144/160) compares equal instead of off by an ulp.
+        num_overlap = 0
         for j in range(lhs_idx.shape[0]):
             lhs_idx_j = lhs_idx[j].tolist()
             rhs_idx_j = rhs_idx[j].tolist()
-            overlap = set(lhs_idx_j) & set(rhs_idx_j)
-            ratios.append(len(overlap) / len(lhs_idx_j))
+            num_overlap += len(set(lhs_idx_j) & set(rhs_idx_j))
 
-        mean_ratio = sum(ratios) / len(ratios)
-        assert mean_ratio > threshold, (
+        mean_ratio = num_overlap / lhs_idx.numel()
+        assert mean_ratio >= threshold, (
             f"Prompt {i}: overlap ratio: {mean_ratio:.2%} is less than {threshold:.2%}"
         )
 
@@ -173,23 +187,20 @@ def run_generate(
 @skip_pre_hopper
 @pytest.mark.parametrize(
     "model_dir",
-    [
-        "llama-models-v2/TinyLlama-1.1B-Chat-v1.0",
-        "Qwen3/Qwen3-0.6B",
-        "Qwen3/Qwen3-8B",
-        "Qwen3/Qwen3-30B-A3B",
-        "Qwen3/Qwen3-8B-FP8",
-        "Qwen3/Qwen3-30B-A3B-FP8",
-    ],
+    ["Qwen3/Qwen3-8B"],
 )
-@pytest.mark.part0
 def test_llm_update_weights(model_dir):
+    """End to end ``update_weights`` into a dummy-initialized LLM, checked against HF.
+
+    The one single-GPU end-to-end check of the refit: the CUDA IPC transport, the engine around
+    ``update_weights``, and agreement with HF. Partial (bucketed) loading, per model and per
+    precision, is covered without an LLM by ``test_partial_loading.py`` in this directory.
+    """
     model_dir = str(llm_models_root() / model_dir)
     num_hidden_layers = 1
     hf_model = RefHFModelWithIPCHandles(model_dir, num_hidden_layers=num_hidden_layers)
     tokenizer = AutoTokenizer.from_pretrained(model_dir)
     kv_cache_config = KvCacheConfig(enable_block_reuse=True, free_gpu_memory_fraction=0.1)
-    moe_config = MoeConfig(backend="DEEPGEMM" if getSMVersion() >= 100 else "CUTLASS")
     with LLM(
         model=model_dir,
         ray_worker_extension_cls="tensorrt_llm.llmapi.rlhf_utils.WorkerExtension",
@@ -198,7 +209,6 @@ def test_llm_update_weights(model_dir):
         pipeline_parallel_size=1,
         kv_cache_config=kv_cache_config,
         model_kwargs={"num_hidden_layers": num_hidden_layers},
-        moe_config=moe_config,
     ) as llm:
         # Generate texts from the prompts.
         prompts_texts = [
@@ -210,144 +220,7 @@ def test_llm_update_weights(model_dir):
         prompts = [tokenizer.encode(prompt) for prompt in prompts_texts]
         del tokenizer
         sampling_params = SamplingParams(
-            temperature=0, return_generation_logits=True, max_tokens=1024
-        )
-
-        ipc_handles = hf_model.get_weight_ipc_handles_serialized([0])
-
-        llm._collective_rpc("update_weights", (ipc_handles,))
-        # Finalize the update weights
-        llm._collective_rpc("update_weights", (None,))
-
-        llm_logits, ref_logits = run_generate(llm, hf_model, prompts, sampling_params)
-        compare_logits(llm_logits, ref_logits)
-
-    del hf_model
-
-
-@skip_pre_hopper
-@pytest.mark.parametrize(
-    "model_dir",
-    [
-        "llama-models-v2/TinyLlama-1.1B-Chat-v1.0",
-        "Qwen3/Qwen3-0.6B",
-        "Qwen3/Qwen3-8B",
-        "Qwen3/Qwen3-30B-A3B",
-        "Qwen3/Qwen3-8B-FP8",
-        "Qwen3/Qwen3-30B-A3B-FP8",
-    ],
-)
-@pytest.mark.part1
-def test_llm_partial_update_weights(model_dir):
-    model_dir = str(llm_models_root() / model_dir)
-    num_hidden_layers = 1
-    hf_model = RefHFModelWithIPCHandles(model_dir, num_hidden_layers=num_hidden_layers)
-    tokenizer = AutoTokenizer.from_pretrained(model_dir)
-    kv_cache_config = KvCacheConfig(enable_block_reuse=True, free_gpu_memory_fraction=0.1)
-    moe_config = MoeConfig(backend="DEEPGEMM" if getSMVersion() >= 100 else "CUTLASS")
-    with LLM(
-        model=model_dir,
-        ray_worker_extension_cls="tensorrt_llm.llmapi.rlhf_utils.WorkerExtension",
-        tensor_parallel_size=1,
-        load_format="dummy",
-        pipeline_parallel_size=1,
-        kv_cache_config=kv_cache_config,
-        model_kwargs={"num_hidden_layers": num_hidden_layers},
-        moe_config=moe_config,
-    ) as llm:
-        # Generate texts from the prompts.
-        prompts_texts = [
-            "Hello, my name is",
-            "The president of the United States is",
-            "The capital of France is",
-            "The future of AI is",
-        ]
-        prompts = [tokenizer.encode(prompt) for prompt in prompts_texts]
-        del tokenizer
-
-        sampling_params = SamplingParams(
-            temperature=0, return_generation_logits=True, max_tokens=1024
-        )
-
-        def common_filter(filter_name: str) -> Callable[[str], bool]:
-            def filter_fn(name: str) -> bool:
-                return name.endswith(filter_name)
-
-            return filter_fn
-
-        # Generate filter_list from model weight keys by removing layer prefix
-        # e.g., "model.layers.41.input_layernorm.weight" -> "input_layernorm.weight"
-        layer_prefix_pattern = re.compile(r"^model\.layers\.\d+\.")
-        filter_set = set()
-        for name, _ in hf_model.all_weights[hf_model.device_id]:
-            suffix = layer_prefix_pattern.sub("", name)
-            filter_set.add(suffix)
-        filter_list = list(filter_set)
-
-        for filter_name in filter_list:
-            weight_filter = common_filter(filter_name=filter_name)
-            ipc_handles = hf_model.get_weight_ipc_handles_serialized(
-                [0], weight_filter=weight_filter
-            )
-            llm._collective_rpc("update_weights", (ipc_handles,))
-        # Finalize the update weights
-        llm._collective_rpc("update_weights", (None,))
-
-        llm_logits, ref_logits = run_generate(llm, hf_model, prompts, sampling_params)
-        compare_logits(llm_logits, ref_logits)
-
-    del hf_model
-
-
-@skip_pre_hopper
-@pytest.mark.parametrize(
-    "model_dir, fp8_model_dir",
-    [
-        ("Qwen3/Qwen3-8B", "Qwen3/Qwen3-8B-FP8"),
-        ("Qwen3/Qwen3-30B-A3B", "Qwen3/Qwen3-30B-A3B-FP8"),
-    ],
-)
-@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
-@pytest.mark.part2
-def test_llm_update_weights_with_quant_config(model_dir, fp8_model_dir, kv_cache_dtype):
-    model_dir = str(llm_models_root() / model_dir)
-    fp8_model_dir = str(llm_models_root() / fp8_model_dir)
-    num_hidden_layers = 1
-    hf_model = RefHFModelWithIPCHandles(fp8_model_dir, num_hidden_layers=num_hidden_layers)
-    tokenizer = AutoTokenizer.from_pretrained(fp8_model_dir)
-    kv_cache_config = KvCacheConfig(
-        enable_block_reuse=True, free_gpu_memory_fraction=0.1, dtype=kv_cache_dtype
-    )
-    moe_config = MoeConfig(backend="DEEPGEMM" if getSMVersion() >= 100 else "CUTLASS")
-    with LLM(
-        model=model_dir,
-        ray_worker_extension_cls="tensorrt_llm.llmapi.rlhf_utils.WorkerExtension",
-        tensor_parallel_size=1,
-        load_format="dummy",
-        pipeline_parallel_size=1,
-        kv_cache_config=kv_cache_config,
-        model_kwargs={
-            "num_hidden_layers": num_hidden_layers,
-            "quantization_config": {
-                "activation_scheme": "dynamic",
-                "fmt": "e4m3",
-                "quant_method": "fp8",
-                "weight_block_size": [128, 128],
-            },
-        },
-        moe_config=moe_config,
-    ) as llm:
-        # Generate texts from the prompts.
-        prompts_texts = [
-            "Hello, my name is",
-            "The president of the United States is",
-            "The capital of France is",
-            "The future of AI is",
-        ]
-        prompts = [tokenizer.encode(prompt) for prompt in prompts_texts]
-        del tokenizer
-        sampling_params = SamplingParams(
-            temperature=0, return_generation_logits=True, max_tokens=1024
+            temperature=0, return_generation_logits=True, max_tokens=NUM_COMPARE_TOKENS
         )
 
         ipc_handles = hf_model.get_weight_ipc_handles_serialized([0])

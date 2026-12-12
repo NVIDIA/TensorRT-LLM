@@ -59,7 +59,11 @@ def _checkpoint(k, n, group_size, dtype, checkpoint_format, seed=0):
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("group_size", [64, 128])
 @pytest.mark.parametrize("checkpoint_format", ["gptq", "gptq_v2"])
-def test_gptq_conversion(group_size, checkpoint_format):
+def test_gptq_conversion(group_size, checkpoint_format, monkeypatch):
+    # Force a short final chunk without allocating a large matrix in CPU CI.
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.models.checkpoints.hf.gptq._MAX_UNPACKED_ELEMENTS", 3 * 8 * 128
+    )
     raw, expected = _checkpoint(256, 128, group_size, torch.float32, checkpoint_format)
     original = {key: value.clone() for key, value in raw.items()}
     result = convert_gptq_weights(raw, group_size, checkpoint_format)
@@ -71,6 +75,7 @@ def test_gptq_conversion(group_size, checkpoint_format):
     actual += result["weight_zero"].T.repeat_interleave(group_size, dim=0)
     torch.testing.assert_close(actual, expected)
     assert result["weight"].dtype == torch.int8
+    assert result["weight"].is_contiguous()
     for key in raw:
         assert torch.equal(raw[key], original[key])
 
@@ -255,6 +260,33 @@ def test_gptq_partial_loading_rejected():
         _mapper("gptq").handle_special_instance_module(
             linear, "o_proj", raw, allow_partial_loading=True
         )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("mode", [WeightMode.FUSED_QKV_LINEAR, WeightMode.FUSED_GATE_UP_LINEAR])
+def test_gptq_fused_loading_rejects_partial_or_unconverted_shards(mode):
+    """Do not copy a subset of a fused projection or accept a raw GPTQ shard."""
+    linear = Linear(
+        256,
+        128 * len(mode.shard_keys),
+        dtype=torch.float16,
+        quant_config=_quant_config(128),
+        weights_loading_config=WeightsLoadingConfig(weight_mode=mode),
+    )
+    raw, _ = _checkpoint(256, 128, 128, torch.float16, "gptq")
+    weights = [convert_gptq_weights(raw, 128) for _ in mode.shard_keys]
+    with pytest.raises(AssertionError, match="does not support allow_partial_loading"):
+        linear.load_weights(weights, allow_partial_loading=True)
+    weights[-1] = raw
+    with pytest.raises(ValueError, match="converted weights with weight_zero"):
+        linear.load_weights(weights)
+
+
+@pytest.mark.cpu_only
+def test_gptq_rejects_incomplete_group():
+    """The grouped kernel requires the local input dimension to contain whole groups."""
+    with pytest.raises(ValueError, match="divisible by group_size"):
+        Linear(192, 256, dtype=torch.float16, quant_config=_quant_config(128))
 
 
 def test_gptq_cuda_graph():
