@@ -45,6 +45,7 @@ def _channels(rank: tuple[int, int], qk: str) -> int:
 def layout(
     b: int,
     s: int,
+    sk: int,
     h: int,
     rank: tuple[int, int],
     bases: str,
@@ -53,21 +54,21 @@ def layout(
     qk_smoothing: bool = False,
 ) -> Layout:
     """Return the buffers of one call in workspace order, name -> (dtype, shape): the operands, then the scratch."""
-    tiles = key_tiles(s)
+    q_tiles, k_tiles = key_tiles(s), key_tiles(sk)
     ch = _channels(rank, qk)
     rbytes = qk_row_bytes(ch, qk)
     atoms = qk_scale_atoms(ch, qk)
     return {
         "q4": (torch.uint8, (b, s, h, rbytes)),
-        "k4": (torch.uint8, (b, s, h, rbytes)),
-        "q_sf": (torch.uint8, (b, h, tiles, atoms, 512)),
-        "k_sf": (torch.uint8, (b, h, tiles, atoms, 512)),
-        "v8": (torch.float8_e4m3fn, (b, s, h, HEAD_DIM)),
-        "v_mean": (torch.bfloat16, (b, h, tiles, HEAD_DIM)),
+        "k4": (torch.uint8, (b, sk, h, rbytes)),
+        "q_sf": (torch.uint8, (b, h, q_tiles, atoms, 512)),
+        "k_sf": (torch.uint8, (b, h, k_tiles, atoms, 512)),
+        "v8": (torch.float8_e4m3fn, (b, sk, h, HEAD_DIM)),
+        "v_mean": (torch.bfloat16, (b, h, k_tiles, HEAD_DIM)),
         "score_scale": (torch.float32, (1,)),
         "v8_scale": (torch.float32, (1,)),
-        **prep.scratch(b, s, h, rank, bases, qk, qk_smoothing),
-        **launch.scratch(b, s, h, nsm),
+        **prep.scratch(b, s, sk, h, rank, bases, qk, qk_smoothing),
+        **launch.scratch(b, s, sk, h, nsm),
     }
 
 
@@ -90,13 +91,15 @@ def prepare(
 def attention(
     buffers: dict[str, torch.Tensor],
     o: torch.Tensor,
+    sk: int,
     rank: tuple[int, int],
     lens: torch.Tensor | None,
     rescale_threshold: float,
     qk: str = DEFAULT_QK,
 ) -> None:
-    """Run the attention of this kernel into BF16 o on the buffers that prepare filled; lens: those prepare took."""
-    launch.run(buffers, o, _channels(rank, qk), lens, rescale_threshold, qk)
+    """Run the attention of this kernel into BF16 o on the buffers that prepare filled; sk: the sequence length of k
+    and v; lens: those prepare took."""
+    launch.run(buffers, o, sk, _channels(rank, qk), lens, rescale_threshold, qk)
 
 
 basis = prep.basis

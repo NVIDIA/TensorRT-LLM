@@ -225,13 +225,14 @@ def _body_block(bo, x, side, proj, uts, stg, sst, g, t):
     return cute.arch.fmax(sc0, sc1)
 
 
-def _item_coords(item, T, BH, H):
-    bhs = item // T
-    tile = item - bhs * T
-    side = bhs // BH
-    bh = bhs - side * BH
+def _item_coords(item, T, TK, BH, H):
+    """The coordinates of an item: the T tiles of every (batch, head) of q, then the TK tiles of every one of k."""
+    side = Int32(item >= BH * T)
+    tiles = Int32(cutlass.select_(side != 0, TK, T))
+    bh = (item - side * BH * T) // tiles
+    tile = item - side * BH * T - bh * tiles
     bb = bh // H
-    return bhs, tile, side, bh, bb, bh - bb * H
+    return side * BH + bh, tile, side, bh, bb, bh - bb * H
 
 
 def _side_pitch(pitches, side):
@@ -239,9 +240,15 @@ def _side_pitch(pitches, side):
     return Int64(cutlass.select_(side != 0, pitches[1], pitches[0]))
 
 
-def _rows_base(qk, pitches, side, bb, hh, rg, S, t):
+def _side_len(seqs, side):
+    """The sequence length of the side's tensor: seqs = (that of q, that of k)."""
+    return Int32(cutlass.select_(side != 0, seqs[1], seqs[0]))
+
+
+def _rows_base(qk, pitches, head_groups, side, bb, hh, rg, S, t):
     base = Int64(cutlass.select_(side != 0, qk[1], qk[0]))
-    return tok_addr(base, bb, rg, hh, S, _side_pitch(pitches, side)) + t * 8
+    head = Int32(cutlass.select_(side != 0, hh // head_groups, hh))
+    return tok_addr(base, bb, rg, head, S, _side_pitch(pitches, side)) + t * 8
 
 
 def _load_rows(afn, base, rstride, rg, nv, live=None):
@@ -277,7 +284,7 @@ def ntile_row(r):
     return 8 * (8 * (r >> 6) + 4 * ((r >> 5) & 1) + ((rp & 7) >> 1)) + 2 * (rp >> 3) + (rp & 1)
 
 
-def _store_tile(stg, lane, warp, tok0, kimg, S):
+def _store_tile(stg, lane, warp, tok0, kimg, SK):
     """Store the warp's staged K' rows in the tile image at kimg: K_CHUNKS arrays of 128 16-byte rows, n-tile order."""
     rl = lane & 15
     chn = lane >> 4
@@ -285,7 +292,7 @@ def _store_tile(stg, lane, warp, tok0, kimg, S):
     key_dst = kimg + (chn * K_ARRAY + ntile_row(warp * 16 + rl) * 16)
     for m in range(K_CHUNKS // 2):
         wv = load_vector(sptr(Uint32, src + 32 * m, 16), 4)
-        kv = [Uint32(cutlass.select_(tok0 + rl < S, w, Uint32(0))) for w in wv]
+        kv = [Uint32(cutlass.select_(tok0 + rl < SK, w, Uint32(0))) for w in wv]
         store_vector(gptr(Uint32, key_dst + 2 * K_ARRAY * m, 16), kv, cop="cs")
 
 
@@ -301,11 +308,13 @@ def qk_kernel(
     prov_p: Int64,
     gmax_p: Int64,
     B: Int32,
-    S: Int32,
+    SQ: Int32,
+    SK: Int32,
     H: Int32,
     QP: Int32,
     KP: Int32,
     T: Int32,
+    TK: Int32,
     nitems: Int32,
     ncta: Int32,
     lens_p,
@@ -313,10 +322,15 @@ def qk_kernel(
     tile_pitch: cutlass.Constexpr = None,
     rank: cutlass.Constexpr,
     separate: cutlass.Constexpr,
+    head_groups: cutlass.Constexpr,
     qk_smoothing: cutlass.Constexpr = False,
     tr_p=None,
 ):
-    """Run the Q'/K' pass of the CTA's share of the nitems items (side, batch, head, tile)."""
+    """Run the Q'/K' pass of the CTA's share of the nitems items (side, batch, head, tile).
+
+    * SQ, T and SK, TK: the tokens and the 128-token tiles of q and of k.
+    * head_groups: the Q heads per head of k (chain.make_host): the k tile of head h reads head h // head_groups.
+    """
     tid, _, _ = cute.arch.thread_idx()
     cta, _, _ = cute.arch.block_idx()
     lane = tid & 31
@@ -377,6 +391,7 @@ def qk_kernel(
     item_hi = ((cta + 1) * nitems) // ncta
     cur = Int32(-1)
     pitches = (QP, KP)
+    seqs = (SQ, SK)
     BH = B * H
     af = cute.make_rmem_tensor((32,), Uint32)
     afn = cute.make_rmem_tensor((32,), Uint32)
@@ -384,12 +399,14 @@ def qk_kernel(
         fac = Uint32(0x3F80)
 
     if item_lo < item_hi:
-        _, tile0, side0, _, bb0, hh0 = _item_coords(item_lo, T, BH, H)
+        _, tile0, side0, _, bb0, hh0 = _item_coords(item_lo, T, TK, BH, H)
         rg0 = tile0 * 128 + warp * 16 + g
-        nv0 = valid_len(lens_p, bb0, S)
+        nv0 = valid_len(lens_p, bb0, _side_len(seqs, side0))
         _load_rows(
             afn,
-            _rows_base((q_p, k_p), pitches, side0, bb0, hh0, rg0, S, t),
+            _rows_base(
+                (q_p, k_p), pitches, head_groups, side0, bb0, hh0, rg0, _side_len(seqs, side0), t
+            ),
             _side_pitch(pitches, side0),
             rg0,
             nv0,
@@ -397,22 +414,25 @@ def qk_kernel(
     for item in cutlass.range(item_lo, item_hi, unroll=1):
         for i in cutlass.range_constexpr(32):
             af[i] = afn[i]
-        bhs, tile, side, bh, bb, hh = _item_coords(item, T, BH, H)
-        # prefetch the next item's rows (zeros past the range / past S)
+        bhs, tile, side, bh, bb, hh = _item_coords(item, T, TK, BH, H)
+        seq = _side_len(seqs, side)
+        # prefetch the next item's rows (zeros past the range / past the sequence)
         nitem = item + 1
-        _, ntile, nside, _, nbb, nhh = _item_coords(nitem, T, BH, H)
+        _, ntile, nside, _, nbb, nhh = _item_coords(nitem, T, TK, BH, H)
         nrg = ntile * 128 + warp * 16 + g
         nok = Int32(nitem < item_hi)
-        nvn = valid_len(lens_p, cutlass.min(nbb, B - 1), S)
+        nvn = valid_len(lens_p, cutlass.min(nbb, B - 1), _side_len(seqs, nside))
         _load_rows(
             afn,
-            _rows_base((q_p, k_p), pitches, nside, nbb, nhh, nrg, S, t),
+            _rows_base(
+                (q_p, k_p), pitches, head_groups, nside, nbb, nhh, nrg, _side_len(seqs, nside), t
+            ),
             _side_pitch(pitches, nside),
             nrg,
             nvn,
             nok,
         )
-        live = cutlass.const_expr(lens_p is None) or tile * 128 < valid_len(lens_p, bb, S)
+        live = cutlass.const_expr(lens_p is None) or tile * 128 < valid_len(lens_p, bb, seq)
         if live:
             if bhs != cur:
                 cute.arch.sync_threads()
@@ -466,7 +486,7 @@ def qk_kernel(
             pre = Float32(cutlass.select_(side != 0, Float32(1.0), Float32(QPRE)))
             tok0 = tile * 128 + warp * 16
             if cutlass.const_expr(qk_smoothing):
-                held = valid_len(lens_p, bb, S)
+                held = valid_len(lens_p, bb, seq)
                 on_row = [tok0 + g + 8 * hh < held for hh in range(2)]
             # the projections (module docstring), 4 accumulators per 8 directions: the body and the residual on the
             # directions both terms have, and the wider term's further directions, from their rows of the stage
@@ -576,17 +596,15 @@ def qk_kernel(
                     gm[3 + j], Float32(cutlass.select_(isk != 0, groups[j], Float32(0.0)))
                 )
             cute.arch.sync_warp()
-            # codes: 16 rows x 128 B (tile_pitch: K' to the tile images that many bytes apart from k4_p, zero past S)
+            # codes: 16 rows x 128 B (tile_pitch: K' to the tile images that many bytes apart from k4_p, zero past SK)
             if cutlass.const_expr(tile_pitch is None):
-                _store_rows(stg, lane, tok0, dst, bb, hh, S, H)
+                _store_rows(stg, lane, tok0, dst, bb, hh, seq, H)
             elif side == 0:
-                _store_rows(stg, lane, tok0, q4_p, bb, hh, S, H)
+                _store_rows(stg, lane, tok0, q4_p, bb, hh, SQ, H)
             else:
-                _store_tile(stg, lane, warp, tok0, k4_p + Int64(bh * T + tile) * tile_pitch, S)
+                _store_tile(stg, lane, warp, tok0, k4_p + Int64(bh * TK + tile) * tile_pitch, SK)
             # provisional scales: 16 rows x 3 atoms x 8 B
-            pbase = prov_p + ((Int64(side) * Int64(BH) + Int64(bh)) * Int64(T) + Int64(tile)) * (
-                2 * TILE_SCALES
-            )
+            pbase = prov_p + Int64(item) * (2 * TILE_SCALES)
             for m in cutlass.range_constexpr(2):
                 idx = lane + 32 * m
                 if idx < 48:
@@ -603,9 +621,7 @@ def qk_kernel(
             cute.arch.sync_warp()
         else:
             # a tile past the valid length writes no codes, and zero provisional scales: the encode kernel reads them
-            pbase = prov_p + ((Int64(side) * Int64(BH) + Int64(bh)) * Int64(T) + Int64(tile)) * (
-                2 * TILE_SCALES
-            )
+            pbase = prov_p + Int64(item) * (2 * TILE_SCALES)
             if tid < TILE_SCALES // 8:
                 store_vector(
                     gptr(Uint32, pbase + Int64(tid) * 16, 16),
