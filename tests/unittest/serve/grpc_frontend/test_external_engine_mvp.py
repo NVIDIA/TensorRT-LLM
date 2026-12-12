@@ -121,6 +121,20 @@ def test_serve_env_endpoint_validation_and_dispatch(
     assert res_grpc.exit_code != 0
     assert "TLLM_ENGINE_ENDPOINT cannot be combined with --grpc" in res_grpc.output
 
+    res_oe_load = runner.invoke(
+        serve_mod.serve,
+        [
+            str(tmp_path),
+            "--grpc",
+            "--grpc-protocol",
+            "openengine",
+            "--openengine-enable-load-metrics",
+        ],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_oe_load.exit_code != 0
+    assert "--openengine-enable-load-metrics" in res_oe_load.output
+
     res_hook = runner.invoke(
         serve_mod.serve,
         [str(tmp_path), "--post_processor_hook", "my.mod:hook"],
@@ -953,20 +967,36 @@ def test_self_review_regressions_perf_metrics_redaction_and_logprobs() -> None:
     assert record is not None
     assert record["phases"]["server"]["timing_metrics"]["kv_cache_size"] == 0
 
-    # 2. redact_addresses strips bare UDS paths, IPv4:port, and [IPv6]:port without corrupting words.
-    assert "<engine>" in errors_mod.redact_addresses(
-        "failed to open /run/trtllm/engine.sock", "unix:///run/trtllm/engine.sock"
+    # 2. Public-error policy replaces all remote engine messages with stable endpoint-free text
+    #    while preserving proto-allowlisted logical fields on non-fatal client faults.
+    internal_err = errors_mod.error_info_to_exception(
+        pb.common_pb2.ErrorInfo(
+            code=pb.common_pb2.ERROR_CODE_INTERNAL,
+            message="failed to open /run/trtllm/engine.sock at 10.20.30.40:50051 and [::1]:8000",
+            field="route[10.20.30.40:50051]",
+        ),
+        target="unix:///run/trtllm/engine.sock",
     )
-    assert "/run/trtllm/engine.sock" not in errors_mod.redact_addresses(
-        "failed to open /run/trtllm/engine.sock", "unix:///run/trtllm/engine.sock"
+    assert "/run/trtllm/engine.sock" not in str(internal_err)
+    assert "10.20.30.40:50051" not in str(internal_err)
+    assert "[::1]:8000" not in str(internal_err)
+    assert internal_err.field is None
+    assert internal_err.engine_message == errors_mod.error_code_to_public_message(
+        pb.common_pb2.ERROR_CODE_INTERNAL
     )
-    redacted_ip = errors_mod.redact_addresses("peer 10.20.30.40:50051 and [::1]:8000 failed")
-    assert "10.20.30.40:50051" not in redacted_ip
-    assert "[::1]:8000" not in redacted_ip
-    assert (
-        errors_mod.redact_addresses("unsupported option on port:50051", "port:50051")
-        == "unsupported option on <engine>"
+    client_err = errors_mod.error_info_to_exception(
+        pb.common_pb2.ErrorInfo(
+            code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+            message="sampling.top_k is not supported on 10.20.30.40:50051",
+            field="sampling.top_k",
+        ),
+        target="dns:///sampling:50051",
     )
+    assert client_err.field == "sampling.top_k"
+    assert client_err.engine_message == errors_mod.error_code_to_public_message(
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    )
+    assert "10.20.30.40" not in str(client_err)
 
     # 3. _format_token_logprob preserves topk rank ordering with sampled token fallback.
     formatted = facade_mod._format_token_logprob(

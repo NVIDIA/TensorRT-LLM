@@ -52,10 +52,17 @@ from tensorrt_llm.llmapi.engine_client.proxy import (
 )
 from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_send_request
 from tensorrt_llm.llmapi.llm_args import NGramDecodingConfig
-from tensorrt_llm.sampling_params import SamplingParams
+from tensorrt_llm.sampling_params import LogitsProcessor, SamplingParams
 
 from .llm_test_utils import global_kvcache_config, prompts
 from .model_paths import llama_model_path
+
+
+class _NoOpLogitsProcessor(LogitsProcessor):
+    """Picklable custom logits processor that exercises auto-mode pickle fallback."""
+
+    def __call__(self, req_id, logits, token_ids, stream_ptr, client_id):
+        pass
 
 
 def _read_wire_stats(stats_path: pathlib.Path) -> list[dict[str, object]]:
@@ -555,7 +562,7 @@ def test_engine_proto_auto_fallbacks_real_gpu_shared_tensors_and_postproc(
                 sampling_params=SamplingParams(
                     max_tokens=4,
                     temperature=0.0,
-                    exclude_input_from_output=False,
+                    logits_processor=_NoOpLogitsProcessor(),
                 ),
             )
             assert len(out_fallback.outputs[0].token_ids) > 0
@@ -581,7 +588,7 @@ def test_engine_proto_auto_fallbacks_real_gpu_shared_tensors_and_postproc(
     finally:
         reset_global_wire_stats()
 
-    # 3. Real postprocess worker startup: auto falls back cleanly, strict fails fast.
+    # 3. Real postprocess worker startup: both auto and strict run cleanly via frontend postproc.
     stats_pp = tmp_path / "auto_postproc_stats.jsonl"
     monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", "auto")
     monkeypatch.setenv("TLLM_ENGINE_PROTO_STATS_PATH", str(stats_pp))
@@ -599,13 +606,21 @@ def test_engine_proto_auto_fallbacks_real_gpu_shared_tensors_and_postproc(
             )
             assert len(pp_out.outputs[0].token_ids) > 0
 
+        stats_pp_strict = tmp_path / "strict_postproc_stats.jsonl"
         monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", "strict")
-        with pytest.raises(ValueError, match="postprocess workers"):
-            LLM(
-                model=llama_model_path,
-                kv_cache_config=global_kvcache_config,
-                num_postprocess_workers=1,
-                postprocess_tokenizer_dir=llama_model_path,
+        monkeypatch.setenv("TLLM_ENGINE_PROTO_STATS_PATH", str(stats_pp_strict))
+        reset_global_wire_stats()
+        with LLM(
+            model=llama_model_path,
+            kv_cache_config=global_kvcache_config,
+            num_postprocess_workers=1,
+            postprocess_tokenizer_dir=llama_model_path,
+        ) as llm:
+            strict_pp_out = llm.generate(
+                "A B C",
+                sampling_params=SamplingParams(max_tokens=4, temperature=0.0),
             )
+            assert len(strict_pp_out.outputs[0].token_ids) > 0
+        _assert_strict_zero_fallback(stats_pp_strict)
     finally:
         reset_global_wire_stats()

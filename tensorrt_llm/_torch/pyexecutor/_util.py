@@ -82,7 +82,8 @@ from ..speculative import (draft_prompt_lookahead, get_draft_block_width,
                            get_spec_decoder, should_use_separate_draft_kv_cache)
 from ..speculative.dflash_attention import (DFLASH_FOLDED_DECODE_LOWERING,
                                             dflash_trtllm_supports_page_size)
-from ..speculative.spec_sampler_base import SpecSampler
+from ..speculative.spec_sampler_base import (
+    SpecSampler, model_target_logprobs_unsupported_reason)
 from ..virtual_memory import preserve_contents
 from . import config_utils
 from .config_utils import (MambaKVCacheParams, _is_sliding_attention_layer,
@@ -2371,12 +2372,21 @@ class KvCacheCreator:
             "override.")
         self._kv_cache_config.max_gpu_total_bytes = budget_bytes
 
-    def configure_kv_cache_capacity(self,
-                                    py_executor: PyExecutor = None) -> None:
-        """Perform KV cache capacity estimation.
+    def configure_kv_cache_capacity(
+        self,
+        py_executor: PyExecutor = None,
+        *,
+        preserve_kv_cache_managers: bool = False,
+    ) -> None:
+        """Perform KV cache capacity estimation and update ``kv_cache_config``.
+
         NOTE: for VSWA case, we calculate and set kv cache memory instead of using max_tokens in kv_cache_config.
 
-        This updates `kv_cache_config`.
+        Args:
+            py_executor: Profiling executor used for memory estimation, if any.
+            preserve_kv_cache_managers: When True, keep KV cache managers alive
+                during ``py_executor.release_resources()`` so the caller can
+                expand them in place instead of rebuilding.
         """
         mapping = self._mapping
 
@@ -2474,7 +2484,11 @@ class KvCacheCreator:
                     kv_stats_draft.allocated_bytes
                     if kv_stats_draft is not None else 0)
                 warmup.close()
-                py_executor.release_resources()
+                if preserve_kv_cache_managers:
+                    py_executor.release_resources(
+                        preserve_kv_cache_managers=True)
+                else:
+                    py_executor.release_resources()
                 py_executor.enable_iter_perf_stats = origin_iter_stats
                 py_executor.set_gather_responses(False)
 
@@ -4845,9 +4859,9 @@ class KvCacheCreator:
                         budget_attr, self_kv_cache_config,
                         draft_kv_cache_config))
 
-        # Estimation managers are throwaway probes; the real build that
-        # follows runs the check against the same engine and scheduler
-        # settings.
+        # Estimation managers are throwaway probes; the real build or in-place
+        # expansion that follows runs the check against the same engine and
+        # scheduler settings.
         if not estimating_kv_cache:
             self._warn_if_admitted_concurrency_outruns_graph_capture()
 
@@ -4978,6 +4992,104 @@ class KvCacheCreator:
         if donor is not None:
             donor.close(error)
 
+    def can_reuse_kv_cache_manager_after_estimation(
+            self, resources: Dict, final_max_seq_len: int) -> bool:
+        """Return whether the estimation-phase KVCacheManagerV2 can be expanded in place.
+
+        When True, profiling can keep the existing VMM-backed KVCacheManagerV2
+        alive and resize its pools to the final capacity instead of tearing down
+        and constructing a second manager.
+
+        Args:
+            resources: Mapping from ``ResourceManagerType`` to estimation-phase managers.
+            final_max_seq_len: Final serving maximum sequence length.
+
+        Returns:
+            ``True`` when the estimation manager can safely be expanded in place.
+        """
+        if self._skip_est or not self._is_kv_cache_manager_v2:
+            return False
+        if self._llm_args.sleep_config is not None:
+            # Under sleep mode, INIT_KV_CACHE runs outside virtual_memory_scope
+            # ("_no_capture_init_kv_cache"), so any auxiliary torch tensors
+            # allocated during estimation construction would not be tagged under
+            # ExecutorMemoryType.KV_CACHE. Keep the final build under KV_CACHE.
+            return False
+        if (self._is_disagg and self._mapping.pp_size > 1
+                and self._kv_cache_config.enable_block_reuse):
+            # Disagg PP with block reuse uses DisaggPPTerminationHandler, whose
+            # termination ring frees the final profiling requests one round late;
+            # those caches remain open at profiling shutdown, so keep rebuild.
+            return False
+        if self._is_encoder_decoder(
+        ) or self._should_create_separate_draft_kv_cache():
+            return False
+        if self._llm_args.kv_cache_compression_config is not None:
+            return False
+        if getattr(self._speculative_config, "enable_confidence_scheduling",
+                   False):
+            return False
+        kv_cache_manager = resources.get(ResourceManagerType.KV_CACHE_MANAGER)
+        if type(kv_cache_manager) is not KVCacheManagerV2:
+            return False
+        if resources.get(
+                ResourceManagerType.DRAFT_KV_CACHE_MANAGER) is not None:
+            return False
+        if resources.get(
+                ResourceManagerType.CROSS_KV_CACHE_MANAGER) is not None:
+            return False
+        if resources.get(
+                ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER) is not None:
+            return False
+
+        # Reconstruct the final config view that build_managers(..., False)
+        # would see so we don't reuse a manager whose final build would derive
+        # different per-layer windows or pool ratios.
+        final_cfg = self._kv_cache_config.model_copy(
+            update={
+                "pool_ratio": self._pool_ratio_in,
+                "avg_seq_len": self._avg_seq_len_in,
+                "max_tokens": self._max_kv_tokens_in,
+            })
+        model_config = self._model_engine.model.model_config
+        if _derive_v2_layer_type_attention_windows(
+                final_cfg, type(kv_cache_manager), model_config,
+                final_max_seq_len) is not None:
+            return False
+
+        return kv_cache_manager.can_expand_from_estimation(
+            final_cfg,
+            kv_connector_manager=self._kv_connector_manager,
+            enable_stats=self._enable_kv_cache_stats(),
+            kv_events_config=self._llm_args.kv_cache_config.kv_events_config,
+            cold_page_codec_provider=None,
+            remote_donor=self._remote_donor,
+        )
+
+    def expand_managers(self, resources: Dict, final_max_seq_len: int) -> bool:
+        """Expand the preserved estimation-phase KVCacheManagerV2 in place.
+
+        Args:
+            resources: Resource dictionary holding the preserved ``KV_CACHE_MANAGER``.
+            final_max_seq_len: Final serving maximum sequence length.
+
+        Returns:
+            ``True`` if expanded in place, or ``False`` if in-place resize was
+            rejected on any rank and the caller should fall back to rebuilding.
+        """
+        kv_cache_manager = resources[ResourceManagerType.KV_CACHE_MANAGER]
+        assert isinstance(kv_cache_manager, KVCacheManagerV2)
+        self._max_seq_len = final_max_seq_len
+        self._warn_if_admitted_concurrency_outruns_graph_capture()
+        if not kv_cache_manager.expand_from_estimation(
+                self._kv_cache_config,
+                max_seq_len=final_max_seq_len,
+        ):
+            return False
+        self._max_seq_len = kv_cache_manager.max_seq_len
+        kv_cache_manager.fp8_ctx_mla_kv_len_cap = self._fp8_ctx_mla_kv_len_cap
+        return True
+
     def teardown_managers(self, resources: Dict) -> None:
         """Clean up KV caches for model, draft model, and cross pool."""
         # The memory monitor stops reporting the pools being released. A
@@ -4992,19 +5104,18 @@ class KvCacheCreator:
             ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER, None)
         if compression_manager is not None:
             compression_manager.shutdown()
-        resources[ResourceManagerType.KV_CACHE_MANAGER].shutdown()
-        del resources[ResourceManagerType.KV_CACHE_MANAGER]
-        draft_kv_cache_manager = resources[
-            ResourceManagerType.DRAFT_KV_CACHE_MANAGER]
-        if draft_kv_cache_manager:
+        kv_cache_manager = resources.pop(ResourceManagerType.KV_CACHE_MANAGER,
+                                         None)
+        if kv_cache_manager is not None:
+            kv_cache_manager.shutdown()
+        draft_kv_cache_manager = resources.pop(
+            ResourceManagerType.DRAFT_KV_CACHE_MANAGER, None)
+        if draft_kv_cache_manager is not None:
             draft_kv_cache_manager.shutdown()
-        del resources[ResourceManagerType.DRAFT_KV_CACHE_MANAGER]
-        cross_kv_cache_manager = resources.get(
-            ResourceManagerType.CROSS_KV_CACHE_MANAGER)
+        cross_kv_cache_manager = resources.pop(
+            ResourceManagerType.CROSS_KV_CACHE_MANAGER, None)
         if cross_kv_cache_manager is not None:
             cross_kv_cache_manager.shutdown()
-        if ResourceManagerType.CROSS_KV_CACHE_MANAGER in resources:
-            del resources[ResourceManagerType.CROSS_KV_CACHE_MANAGER]
 
 
 def _build_per_layer_num_kv_heads(
@@ -5443,6 +5554,10 @@ def _create_kv_cache_manager(
             manager_extra_kwargs["bounded_replay_on_generation"] = (
                 _model_config.extra_attrs.get("bounded_replay_on_generation",
                                               False))
+        elif (getattr(sparse_attention_config, "algorithm", None) == "dsa"
+              and issubclass(kv_cache_manager_cls, KVCacheManagerV2)):
+            manager_extra_kwargs[
+                "modeling_v2_target"] = _model_config.modeling_v2_target
         kv_cache_manager = construct_manager(
             kv_cache_config,
             tensorrt_llm.bindings.internal.batch_manager.CacheType.SELFKONLY,
@@ -6467,6 +6582,11 @@ def instantiate_sampler(
         sampler = get_spec_decoder(sampler_args, engine.spec_config)
         runtime_hooks = runtime_hooks_of(engine.model)
         if isinstance(sampler, SpecSampler):
+            # Answered once, here: a closure over the engine would keep the model's weights reachable from
+            # the sampler after the executor shuts down.
+            logprobs_reason = model_target_logprobs_unsupported_reason(
+                engine.model)
+            sampler.bind_model_logprobs_check(lambda: logprobs_reason)
             if runtime_hooks.spec_step_fold is not None:
                 sampler.bind_spec_step_fold(runtime_hooks.spec_step_fold)
             sampler.d2h_side_stream_copies = runtime_hooks.sampler_d2h_side_stream
