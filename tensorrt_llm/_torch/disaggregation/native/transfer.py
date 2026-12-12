@@ -5620,7 +5620,7 @@ class Receiver(ReceiverBase):
             result = AgentResult(message[3].decode("ascii"))
         except (UnicodeDecodeError, ValueError):
             result = None
-        if result is None or len(message) > 6:
+        if result in (None, AgentResult.NOT_SUBMITTED) or len(message) > 6:
             logger.error(
                 f"_process_aux_agent_result: malformed auxiliary result for request "
                 f"{unique_rid} from writer {peer_rank}; failing the auxiliary transfer"

@@ -715,7 +715,9 @@ def test_receiver_keeps_a_non_success_status_that_carries_logprobs(status: Agent
     assert session._first_gen_log_probs is None
 
 
-@pytest.mark.parametrize("shape", ["extra-frame", "unknown-status", "non-ascii-status"])
+@pytest.mark.parametrize(
+    "shape", ["extra-frame", "unknown-status", "non-ascii-status", "not-submitted"]
+)
 def test_receiver_fails_the_aux_transfer_on_a_malformed_authenticated_result(shape: str) -> None:
     """An authenticated writer's malformed result fails the transfer instead of stalling it."""
     session = _logprob_rx_session()
@@ -726,7 +728,11 @@ def test_receiver_fails_the_aux_transfer_on_a_malformed_authenticated_result(sha
     if shape == "extra-frame":
         message.append(b"")
     else:
-        status = b"NOT_A_STATUS" if shape == "unknown-status" else b"\xff"
+        status = {
+            "unknown-status": b"NOT_A_STATUS",
+            "non-ascii-status": b"\xff",
+            "not-submitted": AgentResult.NOT_SUBMITTED.value.encode("ascii"),
+        }[shape]
         message = message[:3] + [status] + message[4:5]
     Receiver._process_aux_agent_result(receiver, b"", message)
     assert session._aux_status == TaskStatus.ERROR
