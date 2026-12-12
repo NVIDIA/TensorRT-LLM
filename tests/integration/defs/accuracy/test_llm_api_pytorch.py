@@ -3300,6 +3300,53 @@ class TestDeepSeekV4FlashBase(LlmapiAccuracyTestHarness):
                              eplb_config)
 
 
+def _observe_qwen3_attention_epilogue(report_dir):
+    from tensorrt_llm._torch.distributed import AllReduceFusionOp
+    from tensorrt_llm._torch.models.modeling_qwen3 import Qwen3Attention
+    from tensorrt_llm._utils import mpi_rank
+
+    forward = Qwen3Attention.forward
+
+    def observe(self, *args, **kwargs):
+        output = forward(self, *args, **kwargs)
+        params = kwargs["all_reduce_params"]
+        if params.fusion_op == AllReduceFusionOp.RESIDUAL_RMS_NORM:
+            (report_dir / f"rank-{mpi_rank()}").touch()
+            Qwen3Attention.forward = forward
+        return output
+
+    Qwen3Attention.forward = observe
+
+
+class TestQwen3_14B(LlmapiAccuracyTestHarness):
+    MODEL_NAME = "Qwen3/Qwen3-14B"
+
+    @skip_pre_hopper
+    @pytest.mark.skip_less_device(2)
+    def test_bf16_tp2_gsm8k(self, tmp_path):
+        from tensorrt_llm.llmapi.mpi_session import MpiPoolSession
+
+        session = MpiPoolSession(n_workers=2,
+                                 env_overrides={
+                                     "FORCE_DETERMINISTIC": "0",
+                                     "FORCE_ALL_REDUCE_DETERMINISTIC": "0",
+                                     "TRTLLM_QWEN3_EAGER_FUSION_DISABLED": "0",
+                                 })
+        try:
+            session.submit_sync(_observe_qwen3_attention_epilogue, tmp_path)
+            with LLM(f"{llm_models_root()}/{self.MODEL_NAME}",
+                     dtype="bfloat16",
+                     tensor_parallel_size=2,
+                     _mpi_session=session) as llm:
+                GSM8K(self.MODEL_NAME).evaluate(llm)
+            for rank in range(2):
+                assert (tmp_path / f"rank-{rank}").is_file(), (
+                    f"TP rank {rank} did not execute the fused Qwen3 attention epilogue"
+                )
+        finally:
+            session.shutdown()
+
+
 class TestQwen3_8B(LlmapiAccuracyTestHarness):
     MODEL_NAME = "Qwen3/Qwen3-8B"
 
