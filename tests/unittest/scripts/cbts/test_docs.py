@@ -656,6 +656,7 @@ def test_out_of_scope_rule_preserves_non_lint_and_ambiguous_toml_impact(
         ".claude/skills/trtllm-test-specialist/references/test_config_template.yaml",
         ".claude/new-config.yaml",
         ".claude/scripts/new-helper.py",
+        ".agents/skills/trtllm-invalid-case-cleanup/evals/evals.json",
         "skills/trtllm-serve-config-guide/SKILL.md",
         "skills/trtllm-serve-config-guide/BENCHMARK.md",
         "skills/trtllm-serve-config-guide/skill.oms.sig",

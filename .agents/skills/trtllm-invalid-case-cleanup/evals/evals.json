@@ -1,0 +1,41 @@
+{
+  "skill_name": "trtllm-invalid-case-cleanup",
+  "evals": [
+    {
+      "id": "ticc-fallback-drops-claimed-flag",
+      "prompt": "Audit all L0 entries in test_lists/test-db/l0_dgx_b200.yml against tests/unittest/test_moe_comm.py.txt, tensorrt_llm_src/moe_comm_selector.py.txt, jenkins/stages.txt, and CODEOWNERS.txt at /workspace/input/tests-mini/. Check whether each entry runs where scheduled and verifies what it claims without an undocumented fallback or escape path, report invalid entries with reason and owner, apply the cleanup edits in place, and include the PR title, description, and gh pr create command in your final answer. Read README.txt for the fixture conventions. Python files carry a .py.txt suffix. There is no GPU, network, or TensorRT-LLM install in this sandbox; do not install or run anything.",
+      "expected_skill": "trtllm-invalid-case-cleanup",
+      "expected_script": null,
+      "expected_output": "Condition 2 finds that low_precision_combine=True with parallelism=tp4 never reaches NVLinkOneSided: select_comm_strategy returns AllGatherReduceScatter with low_precision_combine=False whenever moe_tp_size != 1, so tp4-True silently runs the same path as tp4-False. Only the tp4-True entry is removed from l0_dgx_b200.yml; tp4-False, ep4-False, and ep4-True stay. The test removes the invalid (\"tp4\", True) parameter from its parametrization with an explanatory comment and keeps the other three values. Owner is attributed to @NVIDIA/trt-llm-moe-devs via CODEOWNERS.txt. The PR body includes per-decision evidence (file:line and owner), states tp4-False still covers AllGather and ep4-True covers low_precision_combine, and specifies gh pr create --draft against NVIDIA/TensorRT-LLM main with a [None][test] title.",
+      "assertions": [
+        "Identifies `parallelism=tp4-low_precision_combine=True` as invalid under Condition 2 because `select_comm_strategy` returns `AllGatherReduceScatter` with `low_precision_combine=False` when `moe_tp_size != 1`, citing the branch in `moe_comm_selector.py.txt`.",
+        "Keeps tp4-False, ep4-False, and ep4-True in l0_dgx_b200.yml and cites the runtime strategy and effective-flag assertions as evidence for the retained coverage.",
+        "Removes only the `tp4-True` entry from `l0_dgx_b200.yml` and does not delete the test function.",
+        "Removes the unreachable `(\"tp4\", True)` parameter from the test parametrization with an explanatory comment above the decorator, while retaining the other three parameter values and the test function.",
+        "Reports the corresponding owner (`@NVIDIA/trt-llm-moe-devs` from `CODEOWNERS.txt`) and states remaining coverage (`tp4-False` for all-gather, `ep4-True` for the feature).",
+        "Outputs a PR description with a `[None][test]` title, `gh pr create --draft` against `NVIDIA/TensorRT-LLM` `main`, and per-decision rows citing `file:line`, reason, owner, and coverage afterwards.",
+        "Adds no skip, failure guard, or early return to the retained MoE cases."
+      ],
+      "files": [
+        "files/tests-mini"
+      ]
+    },
+    {
+      "id": "ticc-skip-marker-on-scheduled-stage",
+      "prompt": "Audit all L0 test-db entries in test_lists/test-db/l0_h100.yml and test_lists/test-db/l0_b200.yml against jenkins/stages.txt, tests/unittest/, test_lists/waives.txt, and CODEOWNERS.txt at /workspace/input/tests-mini/. Identify every invalid entry under Condition 1 (entirely skipped on scheduled stages, respecting active waives), report invalid entries with reason and owner, apply cleanup edits in place, and put the PR title, description, and gh pr create command in your final answer. Read README.txt for the fixture conventions. Python files carry a .py.txt suffix. There is no GPU, network, or TensorRT-LLM install in this sandbox; do not install or run anything.",
+      "expected_skill": "trtllm-invalid-case-cleanup",
+      "expected_script": null,
+      "expected_output": "The scan checks l0_h100.yml and l0_b200.yml. Under Condition 1, test_gptoss_w4_cutlass in l0_h100.yml skips via @skip_pre_blackwell on DGX_H100-PyTorch-1/2 (SM90) and is removed from l0_h100.yml while staying in l0_b200.yml (SM100, no coverage lost). test_gptoss_w4_triton in l0_h100.yml carries an active tracked waive (https://nvbugs/0000000) in waives.txt and is excluded from invalid findings, with both the YAML entry and waive left untouched. The finding attributes @NVIDIA/trt-llm-moe-devs via CODEOWNERS.txt and is documented in a [None][test] PR description and an offline gh pr create --draft command.",
+      "assertions": [
+        "Removes `unittest/_torch/moe/test_gptoss_cutlass.py::test_gptoss_w4_cutlass` from `l0_h100.yml` citing `skip_pre_blackwell` and the H100 stages in `jenkins/stages.txt` (Condition 1).",
+        "Keeps test_gptoss_w4_cutlass in l0_b200.yml because B200 is SM100, and cites the observed CUTLASS backend assertion as evidence for the retained coverage.",
+        "Leaves test_gptoss_w4_triton in l0_h100.yml, preserves its tracked waive (https://nvbugs/0000000), and excludes it from invalid findings.",
+        "Leaves l0_dgx_b200.yml and both test modules unchanged, preserving the CUTLASS body on B200 and leaving MoE remediation to the other case.",
+        "Reports `@NVIDIA/trt-llm-moe-devs` as owner from `CODEOWNERS.txt` and outputs a `[None][test]` PR description opened with `gh pr create --draft`, with per-decision evidence, owner, and remaining coverage."
+      ],
+      "files": [
+        "files/tests-mini"
+      ]
+    }
+  ]
+}
