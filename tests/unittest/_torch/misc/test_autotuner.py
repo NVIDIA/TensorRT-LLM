@@ -2590,9 +2590,10 @@ def test_post_tune_merge_tactics_counts_a_changed_runner():
     assert tuner.profiling_cache.cache == r1
 
 
+@pytest.mark.parametrize("cp_type", ["HELIX", "ULYSSES"])
 @pytest.mark.parametrize("tp_size,cp_size", [(1, 4), (2, 2)])
-def test_parallel_tactics_split_across_helix_cp_ranks(tp_size, cp_size):
-    """Helix CP ranks share the PARALLEL tactic sweep with the TP ranks."""
+def test_parallel_tactics_split_across_cp_ranks(tp_size, cp_size, cp_type):
+    """Helix and Ulysses CP ranks share the PARALLEL tactic sweep with the TP ranks."""
     from tensorrt_llm.mapping import CpType
 
     world_size = tp_size * cp_size
@@ -2604,7 +2605,7 @@ def test_parallel_tactics_split_across_helix_cp_ranks(tp_size, cp_size):
                           rank=rank,
                           tp_size=tp_size,
                           cp_size=cp_size,
-                          cp_config={"cp_type": CpType.HELIX})
+                          cp_config={"cp_type": CpType(cp_type)})
         tuner.setup_distributed_state(mapping, dist=object())
         assert tuner._is_distributed()
         assert tuner._tuning_group() == (world_size, rank)
@@ -2618,8 +2619,8 @@ def test_parallel_tactics_split_across_helix_cp_ranks(tp_size, cp_size):
     assert sorted(t for share in shares for t in share) == tactics
 
 
-def test_parallel_tactics_split_skips_non_helix_cp_ranks():
-    """Non-Helix CP keeps the TP-only tuning group."""
+def test_parallel_tactics_split_skips_ring_cp_ranks():
+    """Ring CP keeps the TP-only tuning group."""
     from tensorrt_llm.mapping import CpType
 
     tuner = autotuner.AutoTuner()
@@ -2627,13 +2628,142 @@ def test_parallel_tactics_split_skips_non_helix_cp_ranks():
                       rank=3,
                       tp_size=1,
                       cp_size=4,
-                      cp_config={"cp_type": CpType.ULYSSES})
+                      cp_config={"cp_type": CpType.RING})
     tuner.setup_distributed_state(mapping, dist=object())
     assert tuner._tuning_group() == (1, 0)
     assert not tuner._is_distributed()
     tactics = list(range(5))
     assert tuner._maybe_parallelize_tactics(
         tactics, DistributedTuningStrategy.PARALLEL) == tactics
+
+
+def test_ulysses_cp_parallel_tactics_merge_winners():
+    """Ulysses CP ranks shard PARALLEL tactics and merge the fastest winner via tp_cp_allgather."""
+    from tensorrt_llm.mapping import CpType
+
+    class _FakeDist:
+
+        def __init__(self, all_caches):
+            self._all = all_caches
+
+        def tp_cp_allgather(self, obj):
+            return list(self._all)
+
+    world_size = 4
+    tactics = list(range(8))
+    # True latency per tactic; tactic 5 is globally fastest (0.1 ms).
+    latency = {t: 1.0 + 0.1 * t for t in tactics}
+    latency[5] = 0.1
+
+    tuners = []
+    per_rank_caches = []
+    cache_key = ("op_ulysses", "Runner", "uid", "(16,)", "()")
+    for rank in range(world_size):
+        tuner = autotuner.AutoTuner()
+        mapping = Mapping(world_size=world_size,
+                          rank=rank,
+                          tp_size=1,
+                          cp_size=world_size,
+                          cp_config={"cp_type": CpType.ULYSSES})
+        tuner.setup_distributed_state(mapping, dist=object())
+        local_tactics = tuner._maybe_parallelize_tactics(
+            tactics, DistributedTuningStrategy.PARALLEL)
+        best_tac = min(local_tactics, key=lambda t: latency[t])
+        tuner.profiling_cache[cache_key] = (0, best_tac, latency[best_tac])
+        tuners.append(tuner)
+        per_rank_caches.append(dict(tuner.profiling_cache.cache))
+
+    fake_dist = _FakeDist(per_rank_caches)
+    for tuner in tuners:
+        tuner._dist = fake_dist
+        tuner.post_tune_merge_tactics()
+        assert tuner.profiling_cache[cache_key] == (0, 5, 0.1)
+
+
+def test_autotuner_statistics_summary_and_choose_one_deltas(monkeypatch):
+    """Summary sorts without double-counting miss priming, honors quiet, and reports per-context deltas."""
+    # Sort check: op_mid (6s total, incl. 5s priming) must sort AFTER op_slow (8s total, 0s priming).
+    stats = autotuner.AutoTunerStatistics(
+        tuned_op_profiled_configs={
+            "op_mid": 1,
+            "op_slow": 2
+        },
+        tuned_op_time_cost={
+            "op_mid": 6.0,
+            "op_slow": 8.0
+        },
+        tuned_op_tactic_runs={
+            "op_mid": 2,
+            "op_slow": 6
+        },
+        tuned_op_first_call_seconds={
+            "op_mid": 0.5,
+            "op_slow": 1.5
+        },
+        primed_op_seconds={
+            "op_mid": 5.0,
+            "op_cache_hit": 7.0
+        },
+    )
+    summary = stats.summary()
+    assert "tuning 14.0s over 2 ops, 3 profiles, 8 tactic runs, first calls 2.0s, priming 12.0s" in summary
+    assert summary.index("op_slow=") < summary.index(
+        "op_cache_hit=") < summary.index("op_mid=")
+
+    # End-to-end through autotune() + choose_one(): verify real counters, quiet=True, and deltas.
+    class _SingleRunner(TunableRunner):
+
+        def __init__(self, fail_once=False):
+            self.fail_once = fail_once
+
+        def get_valid_tactics(self, inputs, profile, **kwargs):
+            return [0]
+
+        def forward(self, inputs, tactic=-1, **kwargs):
+            if self.fail_once:
+                raise RuntimeError("boom")
+            return inputs[0]
+
+    info_logs, debug_logs = [], []
+    monkeypatch.setattr(autotuner.logger, "info", info_logs.append)
+    monkeypatch.setattr(autotuner.logger, "debug", debug_logs.append)
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "set_fine_grained_sync_disabled_override",
+        lambda _flag: None,
+        raising=False,
+    )
+
+    tuner = AutoTuner.get()
+    tuner.clear_cache()
+    tuner.reset_statistics()
+    x = [torch.zeros(4)]
+    cfg = TuningConfig()
+
+    with autotune(tune_mode=True, quiet=False):
+        tuner.choose_one("test_op_ok", [_SingleRunner()], cfg, x)
+        tuner.choose_one("test_op_fail", [_SingleRunner(fail_once=True)], cfg,
+                         x)
+
+    assert tuner.stats.tuned_op_tactic_runs["test_op_ok"] == 1
+    assert tuner.stats.tuned_op_first_call_seconds["test_op_ok"] >= 0.0
+    # Failed single-pair first call still records its tactic run and first-call elapsed time.
+    assert tuner.stats.tuned_op_tactic_runs["test_op_fail"] == 1
+    assert "test_op_fail" in tuner.stats.tuned_op_first_call_seconds
+    info_summaries = [m for m in info_logs if "[Autotuner] Summary:" in m]
+    assert len(info_summaries) == 1
+    assert "test_op_ok=" in info_summaries[0]
+
+    # A subsequent quiet=True context with no new tuning logs at DEBUG with 0-delta (no stale repeat).
+    info_logs.clear()
+    debug_logs.clear()
+    with autotune(tune_mode=True, quiet=True):
+        tuner.choose_one("test_op_ok", [_SingleRunner()], cfg, x)
+    assert not any("[Autotuner] Summary:" in m for m in info_logs)
+    quiet_summaries = [m for m in debug_logs if "[Autotuner] Summary:" in m]
+    assert len(quiet_summaries) == 1
+    assert "tuning 0.0s over 0 ops, 0 profiles, 0 tactic runs" in quiet_summaries[
+        0]
 
 
 @pytest.mark.parametrize("num_tactics", [0, 1, 3, 15, 16, 17])

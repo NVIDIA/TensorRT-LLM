@@ -92,6 +92,16 @@ def _unified_cache_defaults(cache_root: str) -> dict[str, str]:
     }
 
 
+def _setup_rank_local_compile_cache() -> None:
+    """Opt-in (``TLLM_RANK_LOCAL_CACHE=1``): private node-local Triton/Inductor caches per rank.
+
+    Runs before :func:`_setup_unified_cache` so its ``setdefault`` keeps the private directories.
+    """
+    from ._rank_local_cache import setup
+
+    setup()
+
+
 def _setup_unified_cache() -> None:
     """Configure compiled-artifact cache defaults before framework imports."""
     cache_root = os.environ.get(_UNIFIED_CACHE_ROOT_ENV)
@@ -300,6 +310,7 @@ def _prepare_environment() -> None:
     """Phase 1: environment and library preparation, before the Torch import."""
     # The legacy NCCL process group honors the CUDA device selected by each worker.
     os.environ.setdefault("TORCH_DIST_USE_NCCL2", "0")
+    _setup_rank_local_compile_cache()
     _set_numexpr_thread_default()
     _keep_inductor_compile_pool_alive()
     _setup_jit_share()
