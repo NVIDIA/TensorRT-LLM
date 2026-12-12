@@ -1,0 +1,95 @@
+diff --git a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
+index 0f1ea866062baa3ab8646e1f714b16a945b7e5f1..10d438eabe8966c6522dd5b0b16b667973b3c655 100644
+--- a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
++++ b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
+@@ -267,6 +267,7 @@ from tensorrt_llm.logger import logger
+ from tensorrt_llm.quantization.mode import QuantAlgo
+ 
+ if TYPE_CHECKING:
++    from tensorrt_llm._torch.modules.mxfp8_draft_head import MXFP8DraftHead
+     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+ 
+ from .. import ple_host_table as _ple_host
+@@ -6738,14 +6739,19 @@ class MTPLayer:
+             and lm_head.padding_size == 0
+         )
+ 
+-    def shared_head(self, hidden_states, lm_head, attn_metadata, return_context_logits):
+-        """The module's own stack-final mixer, then `lm_head`; with the key exchange
+-        (`_sharded_head`) this rank's bf16 vocabulary shard."""
++    def head_input(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        """Mix the selected residual rows for projection, not for the next draft pass."""
+         core = self.core
+         M = core._mtp
+         _, final, _ = _hc_site(
+             core, hidden_states, None, None, M.fhc_norm, M.fhc_first, M.fhc_up, False
+         )
++        return final
++
++    def shared_head(self, hidden_states, lm_head, attn_metadata, return_context_logits):
++        """The module's own stack-final mixer, then `lm_head`; with the key exchange
++        (`_sharded_head`) this rank's bf16 vocabulary shard."""
++        final = self.head_input(hidden_states)
+         if self._sharded_head(lm_head, final.shape[0]):
+             return lm_head(final, gather_output=False)
+         return self.logits_processor.forward(final, lm_head, attn_metadata, return_context_logits)
+@@ -6769,6 +6775,19 @@ class MTPLayer:
+         return target.mtp_forward(*args, attn_metadata, **kwargs)
+ 
+ 
++class _MtpDraftHead(NamedTuple):
++    """Greedy proposals from the draft's final mix and a private MXFP8 vocabulary shard."""
++
++    layer: MTPLayer
++    head: MXFP8DraftHead
++
++    def supports(self, rows: int) -> bool:
++        return self.head.supports(rows)
++
++    def sample(self, hidden_states: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
++        return self.head.sample(self.layer.head_input(hidden_states), out=out)
++
++
+ class DraftModel:
+     """The spec worker's handle on the drafter: `mtp_layers`, `embed_tokens` and `lm_head`.
+     `embed_tokens` reads through the core, since materialization replaces the meta tensors."""
+@@ -7544,6 +7563,39 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
+         self.model._prefill = self.model._decode = None
+         _weights.MODEL_WEIGHTS.load(self, weights)
+ 
++    def cache_derived_state(self) -> None:
++        super().cache_derived_state()
++        spec, worker = self.spec_config, self.spec_worker
++        if spec is None or spec.draft_lm_head_dtype != "mxfp8" or not self.lm_head.weight.is_cuda:
++            return
++        if (
++            self.model.hidden != _QWEN4_35B_A3B_SHAPE[1]
++            or (self.model.attn_tp_size, self.model.mapping.moe_tp_size) != (4, 4)
++            or worker is None
++            or worker.key_exchange is None
++            or spec.use_rejection_sampling
++            or spec.use_relaxed_acceptance_for_thinking
++        ):
++            logger.warning(
++                "MXFP8 draft head not used: requires Qwen4 TP4, key exchange and strict acceptance"
++            )
++            return
++        from tensorrt_llm._torch.modules.mxfp8_draft_head import (
++            build_mxfp8_draft_head,
++            quantize_mxfp8_rows,
++        )
++
++        if worker.draft_head is None:
++            head = build_mxfp8_draft_head(self.lm_head, self.model.mapping, worker.key_exchange)
++            if head is not None:
++                worker.draft_head = _MtpDraftHead(self.draft_model.mtp_layers[0], head)
++        else:
++            # Captured graphs reference the existing shard and key buffer. Refresh in place.
++            head = worker.draft_head.head
++            values, scales = quantize_mxfp8_rows(self.lm_head.weight.detach())
++            head.values.copy_(values)
++            head.scales.copy_(scales)
++
+     def post_load_weights(self):
+         super().post_load_weights()
+         self.model.post_load_weights()

@@ -1,0 +1,1265 @@
+{
+  "schema_version": 1,
+  "source_revision": "b6155672f2fe81d47a8e239121daf13e201f6465",
+  "checkpoint_revision": "4d35041",
+  "paths_relative_to": "this index",
+  "configs": {
+    "formal/tp4-host64": {
+      "file": "configs/formal/tp4-host64.yaml",
+      "sha256": "0caa13f273103e1d02d10bcc3b0204cbe414ddc2602ab22ab1890df0f06037fe"
+    },
+    "formal/tp1-host160": {
+      "file": "configs/formal/tp1-host160.yaml",
+      "sha256": "edaf059323809b9f4019386ecfecfc467cc65d370d713cb8779b2b9cf718fe58"
+    },
+    "formal/tp1-host320-capped": {
+      "file": "configs/formal/tp1-host320-capped.yaml",
+      "sha256": "bf46ff7a684d3121c480b13356865c1c65ddb5c06c5e69319ecbd372b1b4e80d"
+    },
+    "aggregate/tp1-auto-mbs4": {
+      "file": "configs/aggregate/tp1-auto-mbs4.yaml",
+      "sha256": "4876a1255805f3113abc49789036b041f0d9b2273b6c4d970183a766ae6cedbc"
+    },
+    "mps/nvfp4-prefill": {
+      "file": "configs/mps/nvfp4-prefill.yaml",
+      "sha256": "7df0cee25451244a8dfd5fb2b1593d5cb173c0978c75004109f6b23244a9a9c3"
+    },
+    "mps/nvfp4-decode-end-snapshot": {
+      "file": "configs/mps/nvfp4-decode-end-snapshot.yaml",
+      "sha256": "b4b3fb42d85b133e3933d96baf76f1bc4aa151abfa16c3ddab7d90d3017577b8"
+    },
+    "mps/nvfp4-decode-spec-stats": {
+      "file": "configs/mps/nvfp4-decode-spec-stats.yaml",
+      "sha256": "d58d97375c5eea0225e15f4795b64968c3794ed174c55a58fe04e83ef51cc2a9"
+    },
+    "pd/router": {
+      "file": "configs/pd/router.yaml",
+      "sha256": "78689ba86055e8f98ad27db41c33d244694145a80418c63ac8810645502d8637"
+    },
+    "mps/nvfp4-prefill-fixed-pool": {
+      "file": "configs/mps/nvfp4-prefill-fixed-pool.yaml",
+      "sha256": "2c17b0015e116acaf3c96035aa653a3071aa24878da3eadf23152a9e45eb2698"
+    },
+    "mps/nvfp4-decode-fixed-pool-end-snapshot": {
+      "file": "configs/mps/nvfp4-decode-fixed-pool-end-snapshot.yaml",
+      "sha256": "469d03e435d6ca2fc3e709aedd9917308aa2e6b8cb16c66d1a1908cc8832addc"
+    },
+    "mps/nvfp4-decode": {
+      "file": "configs/mps/nvfp4-decode.yaml",
+      "sha256": "c3e6d6a0b4340f1a67688b563437cfcbd595fd07abc7b4631aa2f3c965044df2"
+    },
+    "aggregate/tp1-mbs160-spec-stats": {
+      "file": "configs/aggregate/tp1-mbs160-spec-stats.yaml",
+      "sha256": "9f0c3079349604990b8151b78361923be022ca11562d8c4ac2711690972ab960"
+    },
+    "mps/smoke-prefill": {
+      "file": "configs/mps/smoke-prefill.yaml",
+      "sha256": "d25f64a94ff8ece55363b4f84c93f97ce03774fee077da32a11ed92034dfeef2"
+    },
+    "mps/smoke-decode": {
+      "file": "configs/mps/smoke-decode.yaml",
+      "sha256": "b81a1e9490c39e93c1c9ff85cb66e43f5f149c16d2a8df975509653d3811e3bc"
+    },
+    "mps/auto-c1-prefill": {
+      "file": "configs/mps/auto-c1-prefill.yaml",
+      "sha256": "e939750c69b67ce245c941cb5febb0ea0c2894598e26e6c0f473cb987797fad5"
+    },
+    "mps/auto-c1-decode": {
+      "file": "configs/mps/auto-c1-decode.yaml",
+      "sha256": "7eeffc97135f1e00fe4e4291aa98e02ee0eb13200c7919590c8854441f829549"
+    },
+    "aggregate/tp1-natural-smoke": {
+      "file": "configs/aggregate/tp1-natural-smoke.yaml",
+      "sha256": "11df41e41ac919a9ec8ea6e7ebc9f1b121997e40df1923f8880b550c90b80096"
+    },
+    "pd/c160-prefill": {
+      "file": "configs/pd/c160-prefill.yaml",
+      "sha256": "a986d16bbc608890a056da5ced761fe935640a4bc201830873c245d1226b39cd"
+    },
+    "pd/c160-decode": {
+      "file": "configs/pd/c160-decode.yaml",
+      "sha256": "30e61c8cd7207d277dd5308f8f5f8a36fcfb51b9f287d8aa38c0a732e29180b2"
+    },
+    "pd/c1-prefill": {
+      "file": "configs/pd/c1-prefill.yaml",
+      "sha256": "1aa41a919b48a80ce3aee2a7dd71d57eb26c300cc2cecd1aa9d22288d215882b"
+    },
+    "pd/c1-decode": {
+      "file": "configs/pd/c1-decode.yaml",
+      "sha256": "750fc3453e07960fc16c30992b2a8871b4bff9c0bf5f90510866457cd166ad94"
+    },
+    "pd/smoke-prefill-mtp3": {
+      "file": "configs/pd/smoke-prefill-mtp3.yaml",
+      "sha256": "d577d0979c534caa086577be29224ce888d4d576caf86f44034c427238a42545"
+    },
+    "pd/smoke-decode": {
+      "file": "configs/pd/smoke-decode.yaml",
+      "sha256": "9aa44f05c41ea5e9655314dc99a8940478ea6bdf3a9fce0cbd476a112982c0d4"
+    },
+    "pd/smoke-prefill-no-mtp": {
+      "file": "configs/pd/smoke-prefill-no-mtp.yaml",
+      "sha256": "5682c2d5edc96d0bc768f194ed31ab0019e2ad5929783236ac3f7e38986f1e38"
+    },
+    "aggregate/tp1-mbs160-host320": {
+      "file": "configs/aggregate/tp1-mbs160-host320.yaml",
+      "sha256": "57cc3b8ab949a94704de49b258ebf2efa9557495c0602988663a11a0b9e8b992"
+    },
+    "aggregate/tp1-prefill-8192-extended-grid": {
+      "file": "configs/aggregate/tp1-prefill-8192-extended-grid.yaml",
+      "sha256": "8eb59abff0a632cb34e4c664c5121a51a949eb3425fc79746ae1646972455103"
+    },
+    "aggregate/tp1-prefill-12288-extended-grid": {
+      "file": "configs/aggregate/tp1-prefill-12288-extended-grid.yaml",
+      "sha256": "d3eed4b756d014b31b9d7bacd9deca7b7ba384216d9878ce5b3c032369c4283c"
+    },
+    "aggregate/tp1-mbs128-host160": {
+      "file": "configs/aggregate/tp1-mbs128-host160.yaml",
+      "sha256": "5b2428d2e0e2c8aa6b3c72652a84c25db33e28fa23e86e05251582798a55b175"
+    },
+    "aggregate/tp1-mbs144-host160": {
+      "file": "configs/aggregate/tp1-mbs144-host160.yaml",
+      "sha256": "43c411e0c23b7ddf15ef1ecda0c3bd6642a6e1a9bc8a012b2ff5d8f8c1ded5d4"
+    },
+    "aggregate/tp1-mbs176-host160": {
+      "file": "configs/aggregate/tp1-mbs176-host160.yaml",
+      "sha256": "65fa21b2138dcf0a61535917c069477656ba725b5ecc1bc75b8362c1a3cdda3d"
+    },
+    "aggregate/tp1-mbs192-host160": {
+      "file": "configs/aggregate/tp1-mbs192-host160.yaml",
+      "sha256": "fea0940e809a5d4ce103b20ab000dffba8c20cea9335e610ac30c102efc6f2f0"
+    },
+    "aggregate/tp1-mbs208-host160": {
+      "file": "configs/aggregate/tp1-mbs208-host160.yaml",
+      "sha256": "df14ed5eb383bd8e9c882d1a4ae5d2f86f12ebc20cbfbea3308decb3e9530681"
+    },
+    "aggregate/tp1-mbs224-host160": {
+      "file": "configs/aggregate/tp1-mbs224-host160.yaml",
+      "sha256": "3150ea887b3d2abc12afb69b97a9f7cc2f6ed2c77d3d333c0aa8e5bdd8aaa569"
+    },
+    "aggregate/tp1-mbs176-host320": {
+      "file": "configs/aggregate/tp1-mbs176-host320.yaml",
+      "sha256": "1d20c6a46ddfdf6d32f7997dc15b8c74e4b2c2f4deccf4bfd99f0e687ca895e5"
+    },
+    "aggregate/tp1-mbs192-host320": {
+      "file": "configs/aggregate/tp1-mbs192-host320.yaml",
+      "sha256": "b3715c75ce89acf6cbba133dd6dba8bd4442db9ec3cf1a16bc9bbbe3d6a05eac"
+    },
+    "aggregate/tp1-mbs208-host320": {
+      "file": "configs/aggregate/tp1-mbs208-host320.yaml",
+      "sha256": "545b590bf1c7887a3833c7c325debcf0d26115e4861e4203984f3b746d6504a4"
+    },
+    "aggregate/tp1-retain-one-turn": {
+      "file": "configs/aggregate/tp1-retain-one-turn.yaml",
+      "sha256": "455be169a07a678db97fdf1791238eafe52e249d3851bb780ae288de01a7b6c0"
+    },
+    "aggregate/tp4-natural-mtp2": {
+      "file": "configs/aggregate/tp4-natural-mtp2.yaml",
+      "sha256": "34d831f8d9fadd2d25b44b6b23ed921e78c76c0e0a130e1801f42fc7ef7f43f7"
+    },
+    "aggregate/tp4-natural-mtp3": {
+      "file": "configs/aggregate/tp4-natural-mtp3.yaml",
+      "sha256": "acdbcde4bc194079524da93ec58f0dc67bfbb5a32c66ed61e7ee94f8ede85919"
+    },
+    "aggregate/tp4-natural-mtp4": {
+      "file": "configs/aggregate/tp4-natural-mtp4.yaml",
+      "sha256": "efedb9c37a0519795d6e254014393f87b5968956a9434c893c637369a5ea1f85"
+    },
+    "aggregate/tp4-auto-kv-stats": {
+      "file": "configs/aggregate/tp4-auto-kv-stats.yaml",
+      "sha256": "9b9f19c02f95ac18c70edf733b75a444588b58bc4247220451cfd082363ab3d6"
+    },
+    "aggregate/tp4-fp8-kv-stats": {
+      "file": "configs/aggregate/tp4-fp8-kv-stats.yaml",
+      "sha256": "804578fee27dd059f1fcd0928dcf9d6f1239c2c06622ffb2043d3af439cd0a4c"
+    },
+    "aggregate/tp4-draft-head-mxfp8": {
+      "file": "configs/aggregate/tp4-draft-head-mxfp8.yaml",
+      "sha256": "57ac389981d1e7390d9dcc15639329a5dc3c3d00778bd50eb70a9d8786f5479d"
+    },
+    "aggregate/tp4-natural-draft-head-auto": {
+      "file": "configs/aggregate/tp4-natural-draft-head-auto.yaml",
+      "sha256": "fb6d180294c4012bc8f7dd98102e54a7a9e14eebc7f30133f05855c8cefb2e00"
+    },
+    "aggregate/tp4-natural-draft-head-mxfp8": {
+      "file": "configs/aggregate/tp4-natural-draft-head-mxfp8.yaml",
+      "sha256": "19cf31d5a022daf236c73869dc9c553656acec6e798a9e8829c2a7ef339b9ac9"
+    },
+    "aggregate/tp1-mbs192-explicit-tp": {
+      "file": "configs/aggregate/tp1-mbs192-explicit-tp.yaml",
+      "sha256": "59807c69c49a5768e739d97c67faaf8b1d87954638cce616104c3912e9e29248"
+    }
+  },
+  "variants": {
+    "tp4-host64": {
+      "kind": "formal-deployment",
+      "engines": {
+        "aggregate": "formal/tp4-host64"
+      },
+      "server_env": "tp4-formal",
+      "workload": "formal_workloads"
+    },
+    "tp1-host160": {
+      "kind": "formal-deployment",
+      "engines": {
+        "aggregate": "formal/tp1-host160"
+      },
+      "server_env": "tp1-stock",
+      "workload": "formal_workloads"
+    },
+    "tp1-host320-capped": {
+      "kind": "formal-deployment",
+      "engines": {
+        "aggregate": "formal/tp1-host320-capped"
+      },
+      "server_env": "tp1-stock",
+      "workload": "formal_workloads"
+    },
+    "batch-matched-128-host160": {
+      "kind": "screen-configuration",
+      "engines": {
+        "aggregate": "aggregate/tp1-mbs128-host160"
+      },
+      "server_env": "tp1-stock",
+      "workload": "offered concurrency matches engine cap; not the fixed-cap formal curve",
+      "offered_concurrency": 128
+    },
+    "batch-matched-144-host160": {
+      "kind": "screen-configuration",
+      "engines": {
+        "aggregate": "aggregate/tp1-mbs144-host160"
+      },
+      "server_env": "tp1-stock",
+      "workload": "offered concurrency matches engine cap; not the fixed-cap formal curve",
+      "offered_concurrency": 144
+    },
+    "batch-matched-160-host160": {
+      "kind": "screen-configuration",
+      "engines": {
+        "aggregate": "formal/tp1-host160"
+      },
+      "server_env": "tp1-stock",
+      "workload": "offered concurrency matches engine cap; not the fixed-cap formal curve",
+      "offered_concurrency": 160
+    },
+    "batch-matched-176-host160": {
+      "kind": "screen-configuration",
+      "engines": {
+        "aggregate": "aggregate/tp1-mbs176-host160"
+      },
+      "server_env": "tp1-stock",
+      "workload": "offered concurrency matches engine cap; not the fixed-cap formal curve",
+      "offered_concurrency": 176
+    },
+    "batch-matched-192-host160": {
+      "kind": "screen-configuration",
+      "engines": {
+        "aggregate": "aggregate/tp1-mbs192-host160"
+      },
+      "server_env": "tp1-stock",
+      "workload": "offered concurrency matches engine cap; not the fixed-cap formal curve",
+      "offered_concurrency": 192
+    },
+    "batch-matched-208-host160": {
+      "kind": "screen-configuration",
+      "engines": {
+        "aggregate": "aggregate/tp1-mbs208-host160"
+      },
+      "server_env": "tp1-stock",
+      "workload": "offered concurrency matches engine cap; not the fixed-cap formal curve",
+      "offered_concurrency": 208
+    },
+    "batch-matched-224-host160": {
+      "kind": "screen-configuration",
+      "engines": {
+        "aggregate": "aggregate/tp1-mbs224-host160"
+      },
+      "server_env": "tp1-stock",
+      "workload": "offered concurrency matches engine cap; not the fixed-cap formal curve",
+      "offered_concurrency": 224
+    },
+    "batch-matched-160-host320": {
+      "kind": "screen-configuration",
+      "engines": {
+        "aggregate": "aggregate/tp1-mbs160-host320"
+      },
+      "server_env": "tp1-stock",
+      "workload": "host-only capacity or coupled batch-cap comparison",
+      "offered_concurrency": 160
+    },
+    "batch-matched-176-host320": {
+      "kind": "screen-configuration",
+      "engines": {
+        "aggregate": "aggregate/tp1-mbs176-host320"
+      },
+      "server_env": "tp1-stock",
+      "workload": "host-only capacity or coupled batch-cap comparison",
+      "offered_concurrency": 176
+    },
+    "batch-matched-192-host320": {
+      "kind": "screen-configuration",
+      "engines": {
+        "aggregate": "aggregate/tp1-mbs192-host320"
+      },
+      "server_env": "tp1-stock",
+      "workload": "host-only capacity or coupled batch-cap comparison",
+      "offered_concurrency": 192
+    },
+    "batch-matched-208-host320": {
+      "kind": "screen-configuration",
+      "engines": {
+        "aggregate": "aggregate/tp1-mbs208-host320"
+      },
+      "server_env": "tp1-stock",
+      "workload": "host-only capacity or coupled batch-cap comparison",
+      "offered_concurrency": 208
+    },
+    "host320-uncapped-c176": {
+      "kind": "incomplete",
+      "engines": {
+        "aggregate": "aggregate/tp1-mbs160-host320"
+      },
+      "server_env": "tp1-stock",
+      "workload": "no fixed device cap; failed capacity admission",
+      "offered_concurrency": 176
+    },
+    "retention-one-turn": {
+      "kind": "screen-configuration",
+      "engines": {
+        "aggregate": "aggregate/tp1-retain-one-turn"
+      },
+      "server_env": "tp1-stock",
+      "workload": "three / one / three retained turns, c160"
+    },
+    "extended-prefill-grid-8192": {
+      "kind": "instrumented-diagnostic",
+      "engines": {
+        "aggregate": "aggregate/tp1-prefill-8192-extended-grid"
+      },
+      "server_env": "tp1-stock",
+      "workload": "c160; same grid includes 12288 on both arms; only max_num_tokens differs",
+      "instrument": "diagnostics/prefill-budget"
+    },
+    "extended-prefill-grid-12288": {
+      "kind": "instrumented-diagnostic",
+      "engines": {
+        "aggregate": "aggregate/tp1-prefill-12288-extended-grid"
+      },
+      "server_env": "tp1-stock",
+      "workload": "c160; same grid includes 12288 on both arms; only max_num_tokens differs",
+      "instrument": "diagnostics/prefill-budget"
+    },
+    "natural-depth-2": {
+      "kind": "diagnostic",
+      "engines": {
+        "aggregate": "aggregate/tp4-natural-mtp2"
+      },
+      "server_env": "tp4-natural",
+      "workload": "fixed work, depth order 3/2/4/3; never a formal AgentX hour"
+    },
+    "natural-depth-3": {
+      "kind": "diagnostic",
+      "engines": {
+        "aggregate": "aggregate/tp4-natural-mtp3"
+      },
+      "server_env": "tp4-natural",
+      "workload": "fixed work, depth order 3/2/4/3; never a formal AgentX hour"
+    },
+    "natural-depth-4": {
+      "kind": "diagnostic",
+      "engines": {
+        "aggregate": "aggregate/tp4-natural-mtp4"
+      },
+      "server_env": "tp4-natural",
+      "workload": "fixed work, depth order 3/2/4/3; never a formal AgentX hour"
+    },
+    "natural-kv-auto": {
+      "kind": "diagnostic",
+      "engines": {
+        "aggregate": "aggregate/tp4-auto-kv-stats"
+      },
+      "server_env": "tp4-natural",
+      "workload": "auto / fp8 / auto, natural acceptance, instrumented pools",
+      "instrument": "diagnostics/kv-bind.patch"
+    },
+    "natural-kv-fp8": {
+      "kind": "diagnostic",
+      "engines": {
+        "aggregate": "aggregate/tp4-fp8-kv-stats"
+      },
+      "server_env": "tp4-natural",
+      "workload": "auto / fp8 / auto, natural acceptance, instrumented pools",
+      "instrument": "diagnostics/kv-bind.patch"
+    },
+    "draft-head-screen": {
+      "kind": "conditional-configuration",
+      "engines": {
+        "aggregate": "aggregate/tp4-draft-head-mxfp8"
+      },
+      "server_env": "tp4-screen",
+      "workload": "also requires a different implementation; YAML alone does not reproduce this arm"
+    },
+    "natural-draft-head-auto": {
+      "kind": "diagnostic",
+      "engines": {
+        "aggregate": "aggregate/tp4-natural-draft-head-auto"
+      },
+      "server_env": "tp4-screen-natural",
+      "workload": "fixed work with explicit draft-head selection; not a formal launch"
+    },
+    "natural-draft-head-mxfp8": {
+      "kind": "diagnostic",
+      "engines": {
+        "aggregate": "aggregate/tp4-natural-draft-head-mxfp8"
+      },
+      "server_env": "tp4-screen-natural",
+      "workload": "fixed work with explicit draft-head selection; not a formal launch"
+    },
+    "base-c1-screen": {
+      "kind": "screen-configuration",
+      "engines": {
+        "aggregate": "formal/tp4-host64"
+      },
+      "server_env": "tp4-screen",
+      "workload": "initial TP4/c1 screening (no explicit PDL override in this launcher)"
+    },
+    "natural-qa-tp4": {
+      "kind": "quality-contract",
+      "engines": {
+        "aggregate": "formal/tp4-host64"
+      },
+      "server_env": "tp4-natural",
+      "workload": "natural acceptance; same YAML does not certify quality",
+      "offered_concurrency": 4
+    },
+    "natural-qa-tp1": {
+      "kind": "quality-contract",
+      "engines": {
+        "aggregate": "formal/tp1-host160"
+      },
+      "server_env": "tp1-natural",
+      "workload": "natural acceptance; same YAML does not certify quality",
+      "offered_concurrency": 64
+    },
+    "natural-qa-tp1-host320": {
+      "kind": "quality-contract",
+      "engines": {
+        "aggregate": "aggregate/tp1-mbs160-host320"
+      },
+      "server_env": "tp1-natural",
+      "workload": "natural acceptance; same YAML does not certify quality",
+      "offered_concurrency": 64
+    },
+    "natural-qa-tp1-fixed": {
+      "kind": "quality-contract",
+      "engines": {
+        "aggregate": "formal/tp1-host320-capped"
+      },
+      "server_env": "tp1-natural",
+      "workload": "natural acceptance; same YAML does not certify quality",
+      "offered_concurrency": 64
+    },
+    "aggregate-natural-smoke": {
+      "kind": "diagnostic",
+      "engines": {
+        "aggregate": "aggregate/tp1-natural-smoke"
+      },
+      "server_env": "tp1-natural",
+      "workload": "fixed lengths, multi-turn reuse and a small semantic smoke"
+    },
+    "separate-smoke-prefill-mtp-off": {
+      "kind": "negative-control",
+      "engines": {
+        "prefill": "pd/smoke-prefill-no-mtp",
+        "decode": "pd/smoke-decode",
+        "router": "pd/router"
+      },
+      "placement": "separate-gpus",
+      "workload": "natural handoff smoke",
+      "acceptance": "natural",
+      "transfer_diagnostics": true
+    },
+    "separate-smoke-prefill-mtp-on": {
+      "kind": "diagnostic",
+      "engines": {
+        "prefill": "pd/smoke-prefill-mtp3",
+        "decode": "pd/smoke-decode",
+        "router": "pd/router"
+      },
+      "placement": "separate-gpus",
+      "workload": "natural handoff smoke",
+      "acceptance": "natural",
+      "transfer_diagnostics": true
+    },
+    "separate-screen-c1": {
+      "kind": "incomplete-screen",
+      "engines": {
+        "prefill": "pd/c1-prefill",
+        "decode": "pd/c1-decode",
+        "router": "pd/router"
+      },
+      "placement": "separate-gpus",
+      "workload": "requested 300 s warm + 900 s screen; no admitted score",
+      "acceptance": "proxy-2.32-decode-only",
+      "offered_concurrency": 1
+    },
+    "separate-screen-c160": {
+      "kind": "incomplete-screen",
+      "engines": {
+        "prefill": "pd/c160-prefill",
+        "decode": "pd/c160-decode",
+        "router": "pd/router"
+      },
+      "placement": "separate-gpus",
+      "workload": "requested 300 s warm + 900 s screen; no admitted score",
+      "acceptance": "proxy-2.32-decode-only",
+      "offered_concurrency": 160
+    },
+    "registered-stream-check": {
+      "kind": "diagnostic",
+      "engines": {
+        "prefill": "pd/c1-prefill",
+        "decode": "pd/c1-decode",
+        "router": "pd/router"
+      },
+      "placement": "separate-gpus",
+      "workload": "router stream observation on unscored c1 warm traffic",
+      "acceptance": "proxy-2.32-decode-only"
+    },
+    "mps-smoke-full": {
+      "kind": "diagnostic",
+      "engines": {
+        "prefill": "mps/smoke-prefill",
+        "decode": "mps/smoke-decode",
+        "router": "pd/router"
+      },
+      "placement": "same-gpu-mps",
+      "workload": "natural semantic/transfer smoke; A/B/A2 uses 100/100,25/75,100/100",
+      "acceptance": "natural",
+      "thread_cap_pct": [
+        100,
+        100
+      ],
+      "transfer_diagnostics": true
+    },
+    "mps-smoke-quarter-three-quarters": {
+      "kind": "diagnostic",
+      "engines": {
+        "prefill": "mps/smoke-prefill",
+        "decode": "mps/smoke-decode",
+        "router": "pd/router"
+      },
+      "placement": "same-gpu-mps",
+      "workload": "natural semantic/transfer smoke; A/B/A2 uses 100/100,25/75,100/100",
+      "acceptance": "natural",
+      "thread_cap_pct": [
+        25,
+        75
+      ],
+      "transfer_diagnostics": true
+    },
+    "tp1-auto-c1-control": {
+      "kind": "diagnostic",
+      "engines": {
+        "aggregate": "aggregate/tp1-auto-mbs4"
+      },
+      "server_env": "tp1-stock",
+      "workload": "c1 unscored trace warm and stream instrumentation"
+    },
+    "mps-auto-c1": {
+      "kind": "diagnostic",
+      "engines": {
+        "prefill": "mps/auto-c1-prefill",
+        "decode": "mps/auto-c1-decode",
+        "router": "pd/router"
+      },
+      "placement": "same-gpu-mps",
+      "workload": "c1 trace warm only; no admitted measurement",
+      "acceptance": "proxy-2.32-decode-only",
+      "thread_cap_pct": [
+        100,
+        100
+      ]
+    },
+    "aggregate-nvfp4-fit": {
+      "kind": "diagnostic",
+      "engines": {
+        "aggregate": "formal/tp1-host160"
+      },
+      "server_env": "tp1-natural",
+      "workload": "stock full-card control for fit and packing"
+    },
+    "aggregate-nvfp4-fit-stats": {
+      "kind": "diagnostic",
+      "engines": {
+        "aggregate": "aggregate/tp1-mbs160-spec-stats"
+      },
+      "server_env": "tp1-natural",
+      "workload": "same full-card control with per-request speculation counters"
+    },
+    "colocated-fit": {
+      "kind": "diagnostic",
+      "engines": {
+        "prefill": "mps/nvfp4-prefill",
+        "decode": "mps/nvfp4-decode",
+        "router": "pd/router"
+      },
+      "placement": "same-gpu-mps",
+      "workload": "natural fixed requests / burst conditioning, not the public AgentX trace",
+      "acceptance": "natural",
+      "thread_cap_pct": [
+        100,
+        100
+      ],
+      "transfer_diagnostics": true
+    },
+    "colocated-stats": {
+      "kind": "diagnostic",
+      "engines": {
+        "prefill": "mps/nvfp4-prefill",
+        "decode": "mps/nvfp4-decode-spec-stats",
+        "router": "pd/router"
+      },
+      "placement": "same-gpu-mps",
+      "workload": "natural fixed requests / burst conditioning, not the public AgentX trace",
+      "acceptance": "natural",
+      "thread_cap_pct": [
+        100,
+        100
+      ],
+      "transfer_diagnostics": true
+    },
+    "colocated-direct": {
+      "kind": "diagnostic",
+      "engines": {
+        "prefill": "mps/nvfp4-prefill",
+        "decode": "mps/nvfp4-decode-spec-stats",
+        "router": "pd/router"
+      },
+      "placement": "same-gpu-direct",
+      "workload": "natural fixed requests / burst conditioning, not the public AgentX trace",
+      "acceptance": "natural",
+      "thread_cap_pct": null,
+      "transfer_diagnostics": true
+    },
+    "colocated-end": {
+      "kind": "diagnostic",
+      "engines": {
+        "prefill": "mps/nvfp4-prefill",
+        "decode": "mps/nvfp4-decode-end-snapshot",
+        "router": "pd/router"
+      },
+      "placement": "same-gpu-mps",
+      "workload": "natural fixed requests / burst conditioning, not the public AgentX trace",
+      "acceptance": "natural",
+      "thread_cap_pct": [
+        100,
+        100
+      ],
+      "transfer_diagnostics": true
+    },
+    "colocated-end-prefill-half": {
+      "kind": "diagnostic",
+      "engines": {
+        "prefill": "mps/nvfp4-prefill",
+        "decode": "mps/nvfp4-decode-end-snapshot",
+        "router": "pd/router"
+      },
+      "placement": "same-gpu-mps",
+      "workload": "natural fixed requests / burst conditioning, not the public AgentX trace",
+      "acceptance": "natural",
+      "thread_cap_pct": [
+        50,
+        100
+      ],
+      "transfer_diagnostics": true
+    },
+    "colocated-fixed-pools": {
+      "kind": "diagnostic",
+      "engines": {
+        "prefill": "mps/nvfp4-prefill-fixed-pool",
+        "decode": "mps/nvfp4-decode-fixed-pool-end-snapshot",
+        "router": "pd/router"
+      },
+      "placement": "same-gpu-mps",
+      "workload": "natural fixed requests / burst conditioning, not the public AgentX trace",
+      "acceptance": "natural",
+      "thread_cap_pct": [
+        100,
+        100
+      ],
+      "transfer_diagnostics": true
+    },
+    "colocated-fixed-pools-prefill-half": {
+      "kind": "diagnostic",
+      "engines": {
+        "prefill": "mps/nvfp4-prefill-fixed-pool",
+        "decode": "mps/nvfp4-decode-fixed-pool-end-snapshot",
+        "router": "pd/router"
+      },
+      "placement": "same-gpu-mps",
+      "workload": "natural fixed requests / burst conditioning, not the public AgentX trace",
+      "acceptance": "natural",
+      "thread_cap_pct": [
+        50,
+        100
+      ],
+      "transfer_diagnostics": true
+    },
+    "experiment-shared-page-layout": {
+      "kind": "experimental-code",
+      "engines": {
+        "aggregate": "formal/tp1-host160"
+      },
+      "server_env": "see diagnostic contract",
+      "workload": "non-stock implementation; not one of the three formal deployments",
+      "implementation": "../early/candidates/context-page-layout/historical.patch",
+      "implementation_sha256": "b8384dc1a4b0d4c7787b2efcd7c5dd417bbc43464b263ddc0a605eebbb008249"
+    },
+    "experiment-grouped-context": {
+      "kind": "experimental-code",
+      "engines": {
+        "aggregate": "aggregate/tp1-mbs192-host160"
+      },
+      "server_env": "see diagnostic contract",
+      "workload": "non-stock implementation; not one of the three formal deployments",
+      "implementation": "../early/candidates/mixed-context-groups/change.patch",
+      "implementation_sha256": "82dc50f5db787165ab327fe08a91e80cfe7feb94d2b7ad32b48ed75480114fae"
+    },
+    "experiment-draft-row-mask": {
+      "kind": "experimental-code",
+      "engines": {
+        "aggregate": "aggregate/tp1-mbs192-explicit-tp"
+      },
+      "server_env": "see diagnostic contract",
+      "workload": "non-stock implementation; not one of the three formal deployments",
+      "implementation": "../early/candidates/draft-expert-mask/change.patch",
+      "implementation_sha256": "8bab55e6ad4872c7d08843a4835c0d0aa8f749ae2ca8475b2125a2fafd2fdc3e"
+    }
+  },
+  "formal_workloads": {
+    "tp4-host64-c1": {
+      "deployment": "tp4-host64",
+      "config": "formal/tp4-host64",
+      "offered_concurrency": 1,
+      "engine_max_batch_size": 4,
+      "serving_gpus": 4,
+      "acceptance": "proxy-2.32",
+      "primer": "tp4-trace",
+      "trace_primer_concurrency": 1,
+      "trace_primer_seconds": 3600,
+      "trace_primers_completed": 1,
+      "historical_required_compiler_groups": null,
+      "final_warm_seconds": 300,
+      "final_timed_seconds": 3600
+    },
+    "tp1-host160-c128": {
+      "deployment": "tp1-host160",
+      "config": "formal/tp1-host160",
+      "offered_concurrency": 128,
+      "engine_max_batch_size": 160,
+      "serving_gpus": 1,
+      "acceptance": "proxy-2.32",
+      "primer": "four-single-then-trace",
+      "trace_primer_concurrency": 160,
+      "trace_primer_seconds": 900,
+      "trace_primers_completed": 1,
+      "historical_required_compiler_groups": 13,
+      "final_warm_seconds": 300,
+      "final_timed_seconds": 3600
+    },
+    "tp1-host160-c160": {
+      "deployment": "tp1-host160",
+      "config": "formal/tp1-host160",
+      "offered_concurrency": 160,
+      "engine_max_batch_size": 160,
+      "serving_gpus": 1,
+      "acceptance": "proxy-2.32",
+      "primer": "two-trace",
+      "trace_primer_concurrency": 160,
+      "trace_primer_seconds": 900,
+      "trace_primers_completed": 2,
+      "historical_required_compiler_groups": 9,
+      "final_warm_seconds": 300,
+      "final_timed_seconds": 3600
+    },
+    "tp1-host160-c176": {
+      "deployment": "tp1-host160",
+      "config": "formal/tp1-host160",
+      "offered_concurrency": 176,
+      "engine_max_batch_size": 160,
+      "serving_gpus": 1,
+      "acceptance": "proxy-2.32",
+      "primer": "paired-single-in-trace",
+      "trace_primer_concurrency": 160,
+      "trace_primer_seconds": 900,
+      "trace_primers_completed": 2,
+      "historical_required_compiler_groups": 9,
+      "final_warm_seconds": 300,
+      "final_timed_seconds": 3600
+    },
+    "tp1-host160-c184": {
+      "deployment": "tp1-host160",
+      "config": "formal/tp1-host160",
+      "offered_concurrency": 184,
+      "engine_max_batch_size": 160,
+      "serving_gpus": 1,
+      "acceptance": "proxy-2.32",
+      "primer": "row-classes-then-trace",
+      "trace_primer_concurrency": 160,
+      "trace_primer_seconds": 900,
+      "trace_primers_completed": 1,
+      "historical_required_compiler_groups": 31,
+      "final_warm_seconds": 300,
+      "final_timed_seconds": 3600
+    },
+    "tp1-host160-c192": {
+      "deployment": "tp1-host160",
+      "config": "formal/tp1-host160",
+      "offered_concurrency": 192,
+      "engine_max_batch_size": 160,
+      "serving_gpus": 1,
+      "acceptance": "proxy-2.32",
+      "primer": "row-classes-then-trace",
+      "trace_primer_concurrency": 160,
+      "trace_primer_seconds": 900,
+      "trace_primers_completed": 1,
+      "historical_required_compiler_groups": 31,
+      "final_warm_seconds": 300,
+      "final_timed_seconds": 3600
+    },
+    "tp1-host320-capped-c176": {
+      "deployment": "tp1-host320-capped",
+      "config": "formal/tp1-host320-capped",
+      "offered_concurrency": 176,
+      "engine_max_batch_size": 160,
+      "serving_gpus": 1,
+      "acceptance": "proxy-2.32",
+      "primer": "row-classes-then-trace",
+      "trace_primer_concurrency": 160,
+      "trace_primer_seconds": 900,
+      "trace_primers_completed": 1,
+      "historical_required_compiler_groups": 32,
+      "final_warm_seconds": 300,
+      "final_timed_seconds": 3600
+    },
+    "tp1-host320-capped-c180": {
+      "deployment": "tp1-host320-capped",
+      "config": "formal/tp1-host320-capped",
+      "offered_concurrency": 180,
+      "engine_max_batch_size": 160,
+      "serving_gpus": 1,
+      "acceptance": "proxy-2.32",
+      "primer": "row-classes-then-trace",
+      "trace_primer_concurrency": 160,
+      "trace_primer_seconds": 900,
+      "trace_primers_completed": 1,
+      "historical_required_compiler_groups": 32,
+      "final_warm_seconds": 300,
+      "final_timed_seconds": 3600
+    }
+  },
+  "study_aliases": {
+    "aggregate-no-polling": {
+      "maps_to": [
+        "tp4-host64-c1",
+        "tp1-host160"
+      ],
+      "kind": "mixed",
+      "difference": "No metrics requests; the first TP1 retry had timed compilation."
+    },
+    "fixed-engine-neighbors": {
+      "maps_to": [
+        "tp1-host160"
+      ],
+      "kind": "design",
+      "difference": "Only offered c128/c176 changes; batch and capture cap remain 160."
+    },
+    "coverage-nine": {
+      "maps_to": [
+        "tp1-host160-c160"
+      ],
+      "kind": "formal-workload",
+      "difference": "two trace primers"
+    },
+    "paired-requests": {
+      "maps_to": [
+        "tp1-host160-c176"
+      ],
+      "kind": "formal-workload",
+      "difference": "two trace primers with one targeted request each"
+    },
+    "four-requests": {
+      "maps_to": [
+        "tp1-host160-c128"
+      ],
+      "kind": "formal-workload",
+      "difference": "four separate shape services then trace"
+    },
+    "row-classes-at-184": {
+      "maps_to": [
+        "tp1-host160-c184"
+      ],
+      "kind": "formal-workload",
+      "difference": "14 shapes then trace"
+    },
+    "row-classes-at-192": {
+      "maps_to": [
+        "tp1-host160-c192"
+      ],
+      "kind": "formal-workload",
+      "difference": "14 shapes then trace"
+    },
+    "initial-shape-at-176": {
+      "maps_to": [
+        "tp1-host160"
+      ],
+      "kind": "primer-only",
+      "difference": "One extra request only in the non-scoring primer."
+    },
+    "nine-group-retry-128": {
+      "maps_to": [
+        "tp1-host160"
+      ],
+      "kind": "rejected-hour",
+      "difference": "Two targeted trace primers; admitting nine keys still missed a timed specialization."
+    },
+    "nine-group-retry-192": {
+      "maps_to": [
+        "tp1-host160"
+      ],
+      "kind": "rejected-hour",
+      "difference": "Two targeted trace primers; admitting nine keys still missed a timed specialization."
+    },
+    "thirteen-group-retry-192": {
+      "maps_to": [
+        "tp1-host160"
+      ],
+      "kind": "rejected-hour",
+      "difference": "Thirteen keys did not prevent a timed compile at c192."
+    },
+    "cold-neighbor-witness": {
+      "maps_to": [
+        "tp1-host160"
+      ],
+      "kind": "shape-diagnostic",
+      "difference": "One synthetic shape per cold service; distinguish request-level cache changes from actual per-role launches."
+    },
+    "binder-and-cache-coverage": {
+      "maps_to": [
+        "tp1-host160"
+      ],
+      "kind": "primer-design",
+      "difference": "Offline binder/capture recipes. An input length or the presence of a cache directory is not proof of a live launch."
+    },
+    "completion-mix": {
+      "maps_to": [
+        "tp1-host160"
+      ],
+      "kind": "workload-analysis",
+      "difference": "Closed-request subsets/intervals and counterfactual graph ladders. No serving configuration or extra measurement."
+    },
+    "neighbor-selection": {
+      "maps_to": [
+        "tp1-host160"
+      ],
+      "kind": "workload-design",
+      "difference": "Decision rule choosing which offered concurrency to test; not a new engine."
+    },
+    "uncapped-host-change": {
+      "maps_to": [
+        "host320-uncapped-c176"
+      ],
+      "kind": "incomplete",
+      "difference": "Increased host tier without pinning device bytes; no complete accepted hour."
+    },
+    "fixed-cap-176": {
+      "maps_to": [
+        "tp1-host320-capped-c176"
+      ],
+      "kind": "formal-workload",
+      "difference": "Same engine and cache budget; distinct offered load and fresh formal service."
+    },
+    "fixed-cap-180": {
+      "maps_to": [
+        "tp1-host320-capped-c180"
+      ],
+      "kind": "formal-workload",
+      "difference": "Same engine and cache budget; distinct offered load and fresh formal service."
+    },
+    "quality-storage-retries": {
+      "maps_to": [
+        "natural-qa-tp1-fixed"
+      ],
+      "kind": "incomplete-quality",
+      "difference": "Both attempts ended at workspace preflight. No suite count or natural quality certification."
+    },
+    "stream-stage-reentry": {
+      "maps_to": [
+        "tp1-auto-c1-control"
+      ],
+      "kind": "instrumentation",
+      "difference": "Frontend observer in the aggregate warm service, including an eight-frontend re-entry variant. Neither produced a complete export."
+    },
+    "semantic-transfer": {
+      "maps_to": [
+        "aggregate-natural-smoke",
+        "separate-smoke-prefill-mtp-off",
+        "separate-smoke-prefill-mtp-on"
+      ],
+      "kind": "handoff-diagnostic",
+      "difference": "Natural MTP, paired role descriptors; P missing MTP is a negative control."
+    },
+    "separate-trace-retries-1": {
+      "maps_to": [
+        "separate-screen-c1"
+      ],
+      "kind": "incomplete-screen",
+      "difference": "Three client-preparation variants, unchanged role YAMLs (raw tokenizer, offline alias, prepared trace cache). Not a scored deployment."
+    },
+    "separate-trace-retries-160": {
+      "maps_to": [
+        "separate-screen-c160"
+      ],
+      "kind": "incomplete-screen",
+      "difference": "Three client-preparation variants, unchanged role YAMLs (raw tokenizer, offline alias, prepared trace cache). Not a scored deployment."
+    },
+    "wire-stream": {
+      "maps_to": [
+        "registered-stream-check"
+      ],
+      "kind": "stream-diagnostic",
+      "difference": "Router output-frame classification only; cannot establish wire speed."
+    },
+    "smoke-rank-bringup": {
+      "maps_to": [
+        "mps-smoke-quarter-three-quarters"
+      ],
+      "kind": "diagnostic",
+      "difference": "TP1 rank launch and role binding; a recipe does not establish successful placement."
+    },
+    "smoke-share-triplet": {
+      "maps_to": [
+        "mps-smoke-full",
+        "mps-smoke-quarter-three-quarters"
+      ],
+      "kind": "diagnostic",
+      "difference": "Fixed-at-launch caps, full/quarter-three-quarters/full; a port-isolation retry does not change engine semantics."
+    },
+    "warm-full-card-versus-colocated": {
+      "maps_to": [
+        "tp1-auto-c1-control",
+        "mps-auto-c1"
+      ],
+      "kind": "warm-only",
+      "difference": "One physical GPU in each case. Forced unscored trace warm, not the TP4/c1 point."
+    },
+    "nvfp4-fit-and-rank": {
+      "maps_to": [
+        "aggregate-nvfp4-fit",
+        "colocated-fit"
+      ],
+      "kind": "diagnostic",
+      "difference": "Full-card versus split NVFP4 pools; rank launch correction and natural-acceptance request probes."
+    },
+    "nvfp4-fit-with-spec-stats": {
+      "maps_to": [
+        "aggregate-nvfp4-fit-stats",
+        "colocated-stats"
+      ],
+      "kind": "diagnostic",
+      "difference": "Per-request speculation counters explicitly on for aggregate/decode."
+    },
+    "direct-mps-direct": {
+      "maps_to": [
+        "colocated-direct",
+        "colocated-stats"
+      ],
+      "kind": "diagnostic",
+      "difference": "Same GPU: direct, private MPS 100/100, direct. Synthetic burst, no formal score."
+    },
+    "receiver-descriptor": {
+      "maps_to": [
+        "colocated-stats"
+      ],
+      "kind": "diagnostic",
+      "difference": "Observe the receiver at descriptor construction and before/after verified commit; do not change its reuse decisions."
+    },
+    "end-snapshot-triplet": {
+      "maps_to": [
+        "colocated-stats",
+        "colocated-end"
+      ],
+      "kind": "diagnostic",
+      "difference": "Decode offsets [2], [2,0], [2] with unchanged prefill; sparse synthetic subset, then expanded fixed load/conditioning variants."
+    },
+    "fixed-compute-share": {
+      "maps_to": [
+        "colocated-end",
+        "colocated-end-prefill-half"
+      ],
+      "kind": "diagnostic",
+      "difference": "P 100/50/100; D always 100; verify effective SM count in the model ranks. Not hard SM partitioning."
+    },
+    "fixed-compute-share-and-pools": {
+      "maps_to": [
+        "colocated-fixed-pools",
+        "colocated-fixed-pools-prefill-half"
+      ],
+      "kind": "diagnostic",
+      "difference": "Same cap triplet and fixed device pool limits on every arm. Conditioning incomplete; no timing claim."
+    },
+    "receiver-closed-accounting": {
+      "maps_to": [
+        "colocated-direct",
+        "colocated-stats",
+        "colocated-end"
+      ],
+      "kind": "analysis-only",
+      "difference": "Closed-log attribution, forward-work observer and CPU-only controlled-load admission. Not extra services."
+    },
+    "batch-matched-curves": {
+      "maps_to": [
+        "batch-matched-128-host160",
+        "batch-matched-144-host160",
+        "batch-matched-160-host160",
+        "batch-matched-176-host160",
+        "batch-matched-192-host160",
+        "batch-matched-208-host160",
+        "batch-matched-224-host160"
+      ],
+      "kind": "settings",
+      "difference": "Initial screens with matching capture/engine/client caps; separate from the formal fixed-engine curve."
+    },
+    "host-capacity-sweep": {
+      "maps_to": [
+        "batch-matched-160-host320",
+        "batch-matched-176-host320",
+        "batch-matched-192-host320",
+        "batch-matched-208-host320"
+      ],
+      "kind": "settings",
+      "difference": "Dedicated host-tier and offered-load sweeps. Evidence for materializing these settings, not for formal rankability."
+    },
+    "host-size-at-192": {
+      "maps_to": [
+        "batch-matched-192-host160",
+        "batch-matched-192-host320"
+      ],
+      "kind": "screen",
+      "difference": "160/320 GiB host tier and same-node seeded comparisons."
+    },
+    "host-size-at-160": {
+      "maps_to": [
+        "batch-matched-160-host160",
+        "batch-matched-160-host320"
+      ],
+      "kind": "screen",
+      "difference": "160/320 GiB host tier, engine cap 160."
+    },
+    "early-equal-batch-hours": {
+      "maps_to": [
+        "batch-matched-128-host160",
+        "batch-matched-176-host160",
+        "batch-matched-208-host160"
+      ],
+      "kind": "settings",
+      "difference": "Early long-window candidates: the engine cap followed the offered concurrency. An hour in a plan is not evidence of a clean accepted hour."
+    },
+    "initial-controls": {
+      "maps_to": [
+        "base-c1-screen",
+        "tp4-host64",
+        "tp1-host160"
+      ],
+      "kind": "settings",
+      "difference": "Original control recipes/primers; only the eight aliases in formal_workloads refer to the qualified clean windows."
+    },
+    "trace-compile-probes": {
+      "maps_to": [
+        "batch-matched-192-host160"
+      ],
+      "kind": "diagnostic",
+      "difference": "Unscored preparation, compile re-use and key witnesses, fixed engine cap 192."
+    },
+    "mixed-step-profiling": {
+      "maps_to": [
+        "batch-matched-192-host160"
+      ],
+      "kind": "diagnostic",
+      "difference": "Pure stock aggregate instrumented during replay; not a scored sample."
+    },
+    "host-turn-retention": {
+      "maps_to": [
+        "tp1-host160",
+        "retention-one-turn"
+      ],
+      "kind": "screen",
+      "difference": "Fixed c160, retention 3/1/3; conversation depth is a service knob, not actual completed-turn distribution."
+    },
+    "prefill-budget-observation": {
+      "maps_to": [
+        "extended-prefill-grid-8192",
+        "extended-prefill-grid-12288"
+      ],
+      "kind": "diagnostic",
+      "difference": "Same extended capture ladder, cap 8192 versus 12288; schedule/graph probes not present in formal runs."
+    },
+    "natural-draft-depth": {
+      "maps_to": [
+        "natural-depth-3",
+        "natural-depth-2",
+        "natural-depth-4"
+      ],
+      "kind": "diagnostic",
+      "difference": "Fixed-work unforced MTP, unrelated to the forced 2.32 trace metric."
+    },
+    "natural-kv-stats": {
+      "maps_to": [
+        "natural-kv-auto",
+        "natural-kv-fp8"
+      ],
+      "kind": "diagnostic",
+      "difference": "FP8 vs auto KV, both instrumented, not a change in weight precision."
+    },
+    "shared-layout-candidate": {
+      "maps_to": [
+        "experiment-shared-page-layout",
+        "tp1-host160",
+        "draft-head-screen",
+        "natural-draft-head-auto",
+        "natural-draft-head-mxfp8"
+      ],
+      "kind": "diagnostic",
+      "difference": "High-throughput model-only candidate and separate draft-head configuration; not folded into stock hours."
+    },
+    "mixed-model-variants": {
+      "maps_to": [
+        "experiment-draft-row-mask",
+        "experiment-grouped-context"
+      ],
+      "kind": "diagnostic",
+      "difference": "Non-stock model implementations. Row grouping also has operator-only coverage; model-entry observers are not production launch code."
+    },
+    "online-splitk-witness": {
+      "maps_to": [
+        "batch-matched-176-host160"
+      ],
+      "kind": "diagnostic",
+      "difference": "Witness actual host-side launches in unscored traffic; the engine is unchanged."
+    },
+    "natural-thinking-quality": {
+      "maps_to": [
+        "natural-qa-tp4",
+        "natural-qa-tp1",
+        "natural-qa-tp1-host320"
+      ],
+      "kind": "quality",
+      "difference": "Separate natural evaluation and candidates; a changed model or storage budget is not a certificate for another deployment."
+    },
+    "time-budget-only": {
+      "maps_to": [],
+      "kind": "excluded",
+      "difference": "Admission, elapsed-time and campaign monitoring; no replayable service."
+    }
+  }
+}

@@ -1,0 +1,417 @@
+diff --git a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/fake_ops.py b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/fake_ops.py
+index 2fee2e64c7fa57320317dd620bc6fa6499a0da0c..a87a744450bb1ffc9e751f21bd39e0a31c416fea 100644
+--- a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/fake_ops.py
++++ b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/fake_ops.py
+@@ -46,6 +46,11 @@ def _(
+     return logits.new_empty((logits.shape[0], xq.shape[1]))
+ 
+ 
++@torch.library.register_fake(f"{_NS}::hc_mnnvl_inject")
++def _(partial, hc, inject, comm_buffer, buffer_flags):
++    return hc.new_empty(hc.shape)
++
++
+ @torch.library.register_fake(f"{_NS}::hc_allreduce_inject_norm")
+ def _(
+     partial,
+diff --git a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
+index 0f1ea866062baa3ab8646e1f714b16a945b7e5f1..6845dedba992a1b95608377aa80e5c0d13ea8465 100644
+--- a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
++++ b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
+@@ -273,6 +273,7 @@ from .. import ple_host_table as _ple_host
+ from ..ops.ssm.fused_recurrent_gated_delta_rule_cached_replay_update import (
+     fused_recurrent_gated_delta_rule_cached_replay_update,
+ )
++from . import native_ops
+ from . import pool as _pool
+ from . import vision as _vision
+ from . import weights as _weights
+@@ -914,13 +915,18 @@ def _hc_ar_inject_defers(core, rows: int) -> bool:
+     ) <= rows < min(_HC_RSTD_MIN_ROWS, fused.max_rows + 1)
+ 
+ 
+-def _tp_partial(core, x: torch.Tensor):
++def _tp_partial(core, x: torch.Tensor, *, allow_hc_mnnvl: bool = True):
+     """A decode block's partial output for the next hyper-connection site.
+ 
+-    Left unsummed (`_TpPartial`) where that site sums it itself, else `core.tp_sum(x)`. A core
+-    without `hc_ar_inject` (another layout, or a test's stand-in core) always sums.
++    Left unsummed only for a site that can take a deferred partial. A separate shared-expert
++    fork keeps the tiny MNNVL sum before its stream join.
+     """
+-    if _hc_ar_inject_defers(core, x.shape[0]):
++    if (
++        allow_hc_mnnvl
++        and getattr(core, "hc_mnnvl_workspace", None) is not None
++        and core._decode_graph_step
++        and x.shape[0] in (1, 4)
++    ) or _hc_ar_inject_defers(core, x.shape[0]):
+         return _TpPartial(x)
+     return core.tp_sum(x)
+ 
+@@ -1190,6 +1196,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
+         self._side_fork: torch.cuda.Event | None = None
+         self._side_join: torch.cuda.Event | None = None
+         self.tp_sum = None
++        self.hc_mnnvl_workspace = None
+         self.expert_sum = None
+         self._prefill: "PrefillTarget | None" = None
+         self._decode: "DecodeTarget | None" = None
+@@ -1372,6 +1379,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
+         At AUTO or MNNVL, where the platform supports MNNVL, rows up to `_TP_SUM_MNNVL_MAX_ROWS`
+         take the MNNVL kernel; every other sum is the raw all-reduce, called at AUTO for MNNVL
+         and SYMM_MEM (`_MODULE_ONLY_STRATEGIES`)."""
++        self.hc_mnnvl_workspace = None
+         if self.attn_tp_size == 1:
+             return lambda x: x
+         strategy = self.allreduce_strategy
+@@ -1400,6 +1408,19 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
+         mnnvl = mnnvl_workspace_args(
+             self.mapping, _TP_SUM_MNNVL_MAX_ROWS, self.hidden, torch.bfloat16
+         )
++        if (
++            os.environ.get("TRTLLM_QWEN4_MNNVL_INJECT") == "1"
++            and not os.environ.get("TLLM_MNNVL_ONESHOT_THRESHOLD_BYTES")
++            and self.attn_tp_size == self.mapping.world_size == 4
++            and self.dp_size == 1
++            and self.mtp_enabled
++            and self.spec_config.max_draft_len == 3
++            and (self.hidden, self.hc_count, self.hc_lowrank) == (2048, 4, 256)
++            and self.hc_rows_tc
++            and torch.cuda.get_device_capability() == (10, 3)
++        ):
++            # Exactly the state also used by plain sums (including PLE) between joined sites.
++            self.hc_mnnvl_workspace = (mnnvl["comm_buffer"], mnnvl["buffer_flags"])
+         ipc_sum = tp_sum
+ 
+         def tp_sum(x: torch.Tensor) -> torch.Tensor:  # noqa: F811
+@@ -3012,7 +3033,31 @@ def _hc_site(
+         getattr(core, "hc_rows_tc", True)
+         and _HC_ROWS_TC_MIN_ROWS <= hc.shape[0] <= _HC_ROWS_TC_MAX_ROWS
+     ):
+-        assert partial is None, "a deferred TP partial reached a site that does not sum it"
++        if partial is not None:
++            workspace = getattr(core, "hc_mnnvl_workspace", None)
++            assert workspace is not None, (
++                "a deferred TP partial reached a site that does not sum it"
++            )
++            if (
++                shared is None
++                and gate_logits is None
++                and inject is not None
++                and hc.shape == (partial.shape[0], 8192)
++                and partial.shape[0] in (1, 4)
++                and partial.shape[1:] == (2048,)
++                and inject.shape == (partial.shape[0], 4)
++                and hc.dtype == partial.dtype == inject.dtype == torch.bfloat16
++                and partial.is_contiguous()
++                and inject.is_contiguous()
++                and hc.stride(1) == 1
++                and hc.stride(0) % 8 == 0
++                and hc.storage_offset() % 8 == partial.storage_offset() % 8 == 0
++            ):
++                hc = native_ops.hc_mnnvl_inject(partial, hc, inject, *workspace)
++                # The same first projection, now reading the already BF16-rounded residual.
++                block_out = inject = None
++            else:
++                block_out = core.tp_sum(partial)
+         n_cols = core.hc_lowrank + (core.hc_count if with_inject else 0)
+         hc, low, inject, rstd = qwen4_exp_hc_decode_rows_first(
+             hc,
+@@ -3130,7 +3175,7 @@ def _moe_block(
+         fork_shared()
+     run = _WindowRun(core, L.router, L.experts, mm, pad_mask, fork_shared if late else None)
+     if defer and getattr(core, "dp_size", 1) == 1:
+-        routed = _tp_partial(core, run(x))
++        routed = _tp_partial(core, run(x), allow_hc_mnnvl=False)
+     else:
+         routed = core.expert_sum(run, x, pad_rows)
+     if not forked:
+diff --git a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/csrc/hcMnnvlInject.h b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/csrc/hcMnnvlInject.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..93299652f632280b983e1f87829fa93221f3f3cb
+--- /dev/null
++++ b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/csrc/hcMnnvlInject.h
+@@ -0,0 +1,38 @@
++/*
++ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ * SPDX-License-Identifier: Apache-2.0
++ */
++#pragma once
++
++#include "tensorrt_llm/modeling_v2/common/namespace.h"
++
++#include <cstdint>
++#include <cuda_runtime_api.h>
++
++TRTLLM_MV2_NAMESPACE_BEGIN
++
++namespace kernels
++{
++
++//! The one-shot workspace is the same allocation/flags pair used by mnnvl_fusion_allreduce(NONE).
++struct HcMnnvlInjectParams
++{
++    void* local;
++    void* multicast;
++    uint32_t* flags;
++    void const* partial; //!< contiguous BF16 [R, 2048]
++    void const* hc;      //!< BF16 [R, 8192], unit inner stride
++    void const* inject;  //!< contiguous BF16 [R, 4]
++    void* output;        //!< fresh contiguous BF16 [R, 8192]
++    int64_t hcStride;
++    int rows;
++    int rank;
++    cudaStream_t stream;
++};
++
++//! Multicast the partial once, sum the four ranks, round, then inject into all four local residual streams.
++void launchHcMnnvlInject(HcMnnvlInjectParams const& params);
++
++} // namespace kernels
++
++TRTLLM_MV2_NAMESPACE_END
+diff --git a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/csrc/hcMnnvlInject.cu b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/csrc/hcMnnvlInject.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..f254d91a9b409e2b9f82d975ddc9bbac0d3a5fb1
+--- /dev/null
++++ b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/csrc/hcMnnvlInject.cu
+@@ -0,0 +1,157 @@
++/*
++ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ * SPDX-License-Identifier: Apache-2.0
++ */
++#include "qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/csrc/hcMnnvlInject.h"
++#include "tensorrt_llm/common/cudaUtils.h"
++#include "tensorrt_llm/common/envUtils.h"
++#include "tensorrt_llm/common/lamportUtils.cuh"
++
++#include <cuda_bf16.h>
++#include <cuda_runtime.h>
++
++TRTLLM_MV2_NAMESPACE_BEGIN
++
++namespace kernels
++{
++namespace
++{
++namespace tc = tensorrt_llm::common;
++constexpr int kRanks = 4;
++constexpr int kStreams = 4;
++constexpr int kHidden = 2048;
++constexpr int kElems = sizeof(float4) / sizeof(__nv_bfloat16);
++constexpr int kPacks = kHidden / kElems;
++constexpr int kThreads = 64;
++constexpr int kCtas = kPacks / kThreads;
++static_assert(kCtas == 4 && kCtas * kThreads * kElems == kHidden);
++
++union Pack
++{
++    float4 raw;
++    __nv_bfloat16 values[kElems];
++};
++
++template <int Rank>
++__device__ Pack reduce(Pack local, float4 const* row, int col)
++{
++    Pack parts[kRanks];
++    parts[Rank] = local;
++    bool valid;
++    do
++    {
++        valid = true;
++#pragma unroll
++        for (int r = 0; r < kRanks; ++r)
++        {
++            if (r != Rank)
++            {
++                auto const load = tc::loadPackedVolatile<float4>(row + r * kPacks + col);
++                parts[r].raw = load.packed;
++                valid &= !tc::isLamportDirty(load);
++            }
++        }
++    } while (!valid);
++
++    Pack block;
++#pragma unroll
++    for (int j = 0; j < kElems; ++j)
++    {
++        float sum = 0.F;
++#pragma unroll
++        for (int r = 0; r < kRanks; ++r)
++        {
++            sum = __fadd_rn(sum, tc::cuda_cast<float, __nv_bfloat16>(parts[r].values[j]));
++        }
++        block.values[j] = tc::cuda_cast<__nv_bfloat16, float>(sum);
++    }
++    return block;
++}
++
++// _First2 uses an FP32 FMA on BF16 operands and rounds once more. Do not contract across the AR's BF16 boundary.
++__device__ Pack injectPack(Pack block, __nv_bfloat16 weight, Pack residual)
++{
++    Pack result;
++    uint16_t const g = __bfloat16_as_ushort(weight);
++#pragma unroll
++    for (int j = 0; j < kElems; ++j)
++    {
++        float value;
++        asm("fma.rn.f32.bf16 %0, %1, %2, %3;"
++            : "=f"(value)
++            : "h"(__bfloat16_as_ushort(block.values[j])), "h"(g), "f"(__bfloat162float(residual.values[j])));
++        result.values[j] = __float2bfloat16_rn(value);
++    }
++    return result;
++}
++
++template <int Rank>
++__global__ void __launch_bounds__(kThreads) hcMnnvlInjectKernel(HcMnnvlInjectParams p)
++{
++    int const row = blockIdx.x;
++    int const col = blockIdx.y * kThreads + threadIdx.x;
++    int const rowOff = row * kRanks * kPacks;
++    cudaGridDependencySynchronize();
++    // Only prologues can get ahead; reading the fresh output requires the dependent wait.
++    cudaTriggerProgrammaticLaunchCompletion();
++
++    tc::LamportFlags<float4> flags(p.flags, 1);
++    auto* tx = static_cast<float4*>(flags.getCurLamportBuf(p.multicast));
++    auto* rx = static_cast<float4*>(flags.getCurLamportBuf(p.local));
++    Pack local;
++    local.raw = static_cast<float4 const*>(p.partial)[row * kPacks + col];
++#pragma unroll
++    for (int j = 0; j < kElems; ++j)
++    {
++        if (tc::isNegZero(local.values[j]))
++        {
++            local.values[j] = __float2bfloat16_rn(0.F);
++        }
++    }
++    tx[rowOff + Rank * kPacks + col] = local.raw;
++    flags.ctaArrive();
++    flags.clearDirtyLamportBuf(p.local); // Previous call's local dirty extent, not this call's footprint.
++
++    auto const* hcRow = static_cast<__nv_bfloat16 const*>(p.hc) + row * p.hcStride;
++    Pack residual[kStreams];
++    __nv_bfloat16 weight[kStreams];
++#pragma unroll
++    for (int s = 0; s < kStreams; ++s)
++    {
++        residual[s].raw = reinterpret_cast<float4 const*>(hcRow)[s * kPacks + col];
++        weight[s] = static_cast<__nv_bfloat16 const*>(p.inject)[row * kStreams + s];
++    }
++    Pack const block = reduce<Rank>(local, rx + rowOff, col);
++#pragma unroll
++    for (int s = 0; s < kStreams; ++s)
++    {
++        static_cast<float4*>(p.output)[(row * kStreams + s) * kPacks + col]
++            = injectPack(block, weight[s], residual[s]).raw;
++    }
++    flags.waitAndUpdate({static_cast<uint32_t>(p.rows * kRanks * kHidden * sizeof(__nv_bfloat16)), 0, 0, 0});
++}
++
++} // namespace
++
++void launchHcMnnvlInject(HcMnnvlInjectParams const& p)
++{
++    cudaLaunchAttribute attrs[2]{};
++    attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
++    attrs[0].val.programmaticStreamSerializationAllowed = tensorrt_llm::common::getEnvEnablePDL();
++    attrs[1].id = cudaLaunchAttributeClusterDimension;
++    attrs[1].val.clusterDim = {1, kCtas, 1};
++    cudaLaunchConfig_t config{};
++    config.gridDim = dim3(p.rows, kCtas, 1);
++    config.blockDim = dim3(kThreads);
++    config.stream = p.stream;
++    config.attrs = attrs;
++    config.numAttrs = 2;
++    using Kernel = decltype(&hcMnnvlInjectKernel<0>);
++    Kernel const kernel[kRanks]{
++        hcMnnvlInjectKernel<0>, hcMnnvlInjectKernel<1>, hcMnnvlInjectKernel<2>, hcMnnvlInjectKernel<3>};
++    TLLM_CUDA_CHECK(cudaLaunchKernelEx(&config, kernel[p.rank], p));
++}
++
++} // namespace kernels
++
++TRTLLM_MV2_NAMESPACE_END
+diff --git a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/csrc/hcMnnvlInjectOp.cpp b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/csrc/hcMnnvlInjectOp.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9e80fe9163e6ac28fab205e142bcf9d2a50d5c7
+--- /dev/null
++++ b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/csrc/hcMnnvlInjectOp.cpp
+@@ -0,0 +1,75 @@
++/*
++ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ * SPDX-License-Identifier: Apache-2.0
++ */
++#include "qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/csrc/hcMnnvlInject.h"
++#include "tensorrt_llm/common/mcastDevMemUtils.h"
++#include "tensorrt_llm/modeling_v2/common/namespace.h"
++#include "tensorrt_llm/modeling_v2/common/torchLibrary.h"
++#include "tensorrt_llm/runtime/mcastDeviceMemory.h"
++
++#include <ATen/ATen.h>
++#include <ATen/cuda/CUDAContext.h>
++#include <c10/cuda/CUDAGuard.h>
++
++TRTLLM_MV2_NAMESPACE_BEGIN
++
++namespace
++{
++constexpr int kHidden = 2048;
++constexpr int kStreams = 4;
++constexpr int kRanks = 4;
++
++//! Accepts the target's paired mnnvl_workspace_args views; never cache a raw multicast address across calls.
++at::Tensor hcMnnvlInject(
++    at::Tensor const& partial, at::Tensor const& hc, at::Tensor const& inject, at::Tensor commBuffer, at::Tensor flags)
++{
++    TORCH_CHECK(partial.is_cuda(), "expected CUDA partial");
++    c10::cuda::CUDAGuard const guard(partial.device());
++    for (auto const* t : {&partial, &hc, &inject})
++    {
++        TORCH_CHECK(t->device() == partial.device() && t->scalar_type() == at::kBFloat16 && t->dim() == 2,
++            "expected BF16 matrices on the same device");
++    }
++    auto const rows = partial.size(0);
++    TORCH_CHECK((rows == 1 || rows == 4) && partial.size(1) == kHidden && partial.is_contiguous(), "invalid partial");
++    TORCH_CHECK(hc.size(0) == rows && hc.size(1) == kStreams * kHidden && hc.stride(1) == 1 && hc.stride(0) % 8 == 0,
++        "invalid HC layout");
++    TORCH_CHECK(reinterpret_cast<uintptr_t>(hc.data_ptr()) % 16 == 0
++            && reinterpret_cast<uintptr_t>(partial.data_ptr()) % 16 == 0,
++        "expected 16-byte aligned vector inputs");
++    TORCH_CHECK(inject.size(0) == rows && inject.size(1) == kStreams && inject.is_contiguous(), "invalid inject");
++    TORCH_CHECK(commBuffer.device() == hc.device() && commBuffer.scalar_type() == at::kBFloat16
++            && commBuffer.is_contiguous() && commBuffer.dim() == 2 && commBuffer.size(0) == 3
++            && commBuffer.size(1) >= rows * kRanks * kHidden,
++        "expected stock TP4 MNNVL triple buffer");
++    TORCH_CHECK(flags.device() == hc.device() && flags.scalar_type() == at::kUInt32 && flags.is_contiguous()
++            && flags.numel() == 9,
++        "expected stock MNNVL protocol state");
++    auto* mem = tensorrt_llm::common::findMcastDevMemBuffer(commBuffer.data_ptr());
++    TORCH_CHECK(mem && mem->isMapped() && mem->getWorldSize() == kRanks && mem->getRank() < kRanks,
++        "expected attached TP4 multicast allocation");
++    TORCH_CHECK(mem->getUnicastPtr(mem->getRank()) == commBuffer.data_ptr(), "expected this rank's unicast base");
++    auto output = at::empty({rows, kStreams * kHidden}, hc.options());
++    kernels::HcMnnvlInjectParams const p{commBuffer.mutable_data_ptr(), mem->getMulticastPtr(),
++        flags.mutable_data_ptr<uint32_t>(), partial.const_data_ptr(), hc.const_data_ptr(), inject.const_data_ptr(),
++        output.mutable_data_ptr(), hc.stride(0), static_cast<int>(rows), static_cast<int>(mem->getRank()),
++        at::cuda::getCurrentCUDAStream(hc.get_device())};
++    kernels::launchHcMnnvlInject(p);
++    return output;
++}
++} // namespace
++
++TRTLLM_MV2_NAMESPACE_END
++
++TRTLLM_MV2_LIBRARY_FRAGMENT(m)
++{
++    // Opaque, stream-ordered communication scratch, as for trtllm::mnnvl_fusion_allreduce.
++    m.def(
++        "hc_mnnvl_inject(Tensor partial, Tensor hc, Tensor inject, Tensor comm_buffer, Tensor buffer_flags) -> Tensor");
++}
++
++TRTLLM_MV2_LIBRARY_IMPL(CUDA, m)
++{
++    m.impl("hc_mnnvl_inject", &TRTLLM_MV2_NS::hcMnnvlInject);
++}

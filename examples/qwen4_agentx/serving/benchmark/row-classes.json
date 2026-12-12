@@ -1,0 +1,696 @@
+{
+  "source": "fixed non-row operand signature, CPU binder expectations, not timed requests or a universal cache-key list",
+  "triton_version": "3.8.0",
+  "rows": [
+    {
+      "rep": 111,
+      "all_rows": [
+        65,
+        66,
+        67,
+        68,
+        69,
+        70,
+        71,
+        72,
+        73,
+        74,
+        75,
+        76,
+        77,
+        78,
+        79,
+        81,
+        82,
+        83,
+        84,
+        85,
+        86,
+        87,
+        88,
+        89,
+        90,
+        91,
+        92,
+        93,
+        94,
+        95,
+        97,
+        98,
+        99,
+        100,
+        101,
+        102,
+        103,
+        104,
+        105,
+        106,
+        107,
+        108,
+        109,
+        110,
+        111,
+        113,
+        114,
+        115,
+        116,
+        117,
+        118,
+        119,
+        120,
+        121,
+        122,
+        123,
+        124,
+        125,
+        126,
+        127
+      ],
+      "row_type": [
+        "i32",
+        ""
+      ],
+      "grid": [
+        111,
+        2,
+        8
+      ],
+      "launch_options": {
+        "launch_pdl": false,
+        "num_stages": 2,
+        "num_warps": 2
+      },
+      "constexpr": {
+        "BLOCK_M": 16,
+        "BLOCK_N": 32,
+        "GROUP_SIZE": 8,
+        "HEAD_DIM": 256,
+        "NUM_QUERY_HEADS": 16,
+        "NUM_SPLITS": 8,
+        "NUM_TILES": 65,
+        "TOKENS_PER_BLOCK": 32,
+        "TOPK": 2051,
+        "USE_PDL": false
+      }
+    },
+    {
+      "rep": 112,
+      "all_rows": [
+        80,
+        96,
+        112,
+        128
+      ],
+      "row_type": [
+        "i32",
+        "D"
+      ],
+      "grid": [
+        112,
+        2,
+        8
+      ],
+      "launch_options": {
+        "launch_pdl": false,
+        "num_stages": 2,
+        "num_warps": 2
+      },
+      "constexpr": {
+        "BLOCK_M": 16,
+        "BLOCK_N": 32,
+        "GROUP_SIZE": 8,
+        "HEAD_DIM": 256,
+        "NUM_QUERY_HEADS": 16,
+        "NUM_SPLITS": 8,
+        "NUM_TILES": 65,
+        "TOKENS_PER_BLOCK": 32,
+        "TOPK": 2051,
+        "USE_PDL": false
+      }
+    },
+    {
+      "rep": 63,
+      "all_rows": [
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        47,
+        49,
+        50,
+        51,
+        52,
+        53,
+        54,
+        55,
+        56,
+        57,
+        58,
+        59,
+        60,
+        61,
+        62,
+        63
+      ],
+      "row_type": [
+        "i32",
+        ""
+      ],
+      "grid": [
+        63,
+        2,
+        4
+      ],
+      "launch_options": {
+        "launch_pdl": false,
+        "num_stages": 2,
+        "num_warps": 2
+      },
+      "constexpr": {
+        "BLOCK_M": 16,
+        "BLOCK_N": 64,
+        "GROUP_SIZE": 8,
+        "HEAD_DIM": 256,
+        "NUM_QUERY_HEADS": 16,
+        "NUM_SPLITS": 4,
+        "NUM_TILES": 33,
+        "TOKENS_PER_BLOCK": 32,
+        "TOPK": 2051,
+        "USE_PDL": false
+      }
+    },
+    {
+      "rep": 64,
+      "all_rows": [
+        48,
+        64
+      ],
+      "row_type": [
+        "i32",
+        "D"
+      ],
+      "grid": [
+        64,
+        2,
+        4
+      ],
+      "launch_options": {
+        "launch_pdl": false,
+        "num_stages": 2,
+        "num_warps": 2
+      },
+      "constexpr": {
+        "BLOCK_M": 16,
+        "BLOCK_N": 64,
+        "GROUP_SIZE": 8,
+        "HEAD_DIM": 256,
+        "NUM_QUERY_HEADS": 16,
+        "NUM_SPLITS": 4,
+        "NUM_TILES": 33,
+        "TOKENS_PER_BLOCK": 32,
+        "TOPK": 2051,
+        "USE_PDL": false
+      }
+    },
+    {
+      "rep": 24,
+      "all_rows": [
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31
+      ],
+      "row_type": [
+        "i32",
+        ""
+      ],
+      "grid": [
+        24,
+        2,
+        4
+      ],
+      "launch_options": {
+        "launch_pdl": false,
+        "num_stages": 2,
+        "num_warps": 4
+      },
+      "constexpr": {
+        "BLOCK_M": 16,
+        "BLOCK_N": 32,
+        "GROUP_SIZE": 8,
+        "HEAD_DIM": 256,
+        "NUM_QUERY_HEADS": 16,
+        "NUM_SPLITS": 4,
+        "NUM_TILES": 65,
+        "TOKENS_PER_BLOCK": 32,
+        "TOPK": 2051,
+        "USE_PDL": false
+      }
+    },
+    {
+      "rep": 16,
+      "all_rows": [
+        16
+      ],
+      "row_type": [
+        "i32",
+        "D"
+      ],
+      "grid": [
+        16,
+        2,
+        8
+      ],
+      "launch_options": {
+        "launch_pdl": false,
+        "num_stages": 2,
+        "num_warps": 4
+      },
+      "constexpr": {
+        "BLOCK_M": 16,
+        "BLOCK_N": 32,
+        "GROUP_SIZE": 8,
+        "HEAD_DIM": 256,
+        "NUM_QUERY_HEADS": 16,
+        "NUM_SPLITS": 8,
+        "NUM_TILES": 65,
+        "TOKENS_PER_BLOCK": 32,
+        "TOPK": 2051,
+        "USE_PDL": false
+      }
+    },
+    {
+      "rep": 15,
+      "all_rows": [
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15
+      ],
+      "row_type": [
+        "i32",
+        ""
+      ],
+      "grid": [
+        15,
+        2,
+        8
+      ],
+      "launch_options": {
+        "launch_pdl": false,
+        "num_stages": 2,
+        "num_warps": 4
+      },
+      "constexpr": {
+        "BLOCK_M": 16,
+        "BLOCK_N": 32,
+        "GROUP_SIZE": 8,
+        "HEAD_DIM": 256,
+        "NUM_QUERY_HEADS": 16,
+        "NUM_SPLITS": 8,
+        "NUM_TILES": 65,
+        "TOKENS_PER_BLOCK": 32,
+        "TOPK": 2051,
+        "USE_PDL": false
+      }
+    },
+    {
+      "rep": 32,
+      "all_rows": [
+        32
+      ],
+      "row_type": [
+        "i32",
+        "D"
+      ],
+      "grid": [
+        32,
+        2,
+        4
+      ],
+      "launch_options": {
+        "launch_pdl": false,
+        "num_stages": 2,
+        "num_warps": 4
+      },
+      "constexpr": {
+        "BLOCK_M": 16,
+        "BLOCK_N": 32,
+        "GROUP_SIZE": 8,
+        "HEAD_DIM": 256,
+        "NUM_QUERY_HEADS": 16,
+        "NUM_SPLITS": 4,
+        "NUM_TILES": 65,
+        "TOKENS_PER_BLOCK": 32,
+        "TOPK": 2051,
+        "USE_PDL": false
+      }
+    },
+    {
+      "rep": 144,
+      "all_rows": [
+        144,
+        160,
+        176,
+        192,
+        208,
+        224,
+        240,
+        256
+      ],
+      "row_type": [
+        "i32",
+        "D"
+      ],
+      "grid": [
+        144,
+        2,
+        4
+      ],
+      "launch_options": {
+        "launch_pdl": false,
+        "num_stages": 2,
+        "num_warps": 2
+      },
+      "constexpr": {
+        "BLOCK_M": 16,
+        "BLOCK_N": 32,
+        "GROUP_SIZE": 8,
+        "HEAD_DIM": 256,
+        "NUM_QUERY_HEADS": 16,
+        "NUM_SPLITS": 4,
+        "NUM_TILES": 65,
+        "TOKENS_PER_BLOCK": 32,
+        "TOPK": 2051,
+        "USE_PDL": false
+      }
+    },
+    {
+      "rep": 151,
+      "all_rows": [
+        129,
+        130,
+        131,
+        132,
+        133,
+        134,
+        135,
+        136,
+        137,
+        138,
+        139,
+        140,
+        141,
+        142,
+        143,
+        145,
+        146,
+        147,
+        148,
+        149,
+        150,
+        151,
+        152,
+        153,
+        154,
+        155,
+        156,
+        157,
+        158,
+        159,
+        161,
+        162,
+        163,
+        164,
+        165,
+        166,
+        167,
+        168,
+        169,
+        170,
+        171,
+        172,
+        173,
+        174,
+        175,
+        177,
+        178,
+        179,
+        180,
+        181,
+        182,
+        183,
+        184,
+        185,
+        186,
+        187,
+        188,
+        189,
+        190,
+        191,
+        193,
+        194,
+        195,
+        196,
+        197,
+        198,
+        199,
+        200,
+        201,
+        202,
+        203,
+        204,
+        205,
+        206,
+        207,
+        209,
+        210,
+        211,
+        212,
+        213,
+        214,
+        215,
+        216,
+        217,
+        218,
+        219,
+        220,
+        221,
+        222,
+        223,
+        225,
+        226,
+        227,
+        228,
+        229,
+        230,
+        231,
+        232,
+        233,
+        234,
+        235,
+        236,
+        237,
+        238,
+        239,
+        241,
+        242,
+        243,
+        244,
+        245,
+        246,
+        247,
+        248,
+        249,
+        250,
+        251,
+        252,
+        253,
+        254,
+        255
+      ],
+      "row_type": [
+        "i32",
+        ""
+      ],
+      "grid": [
+        151,
+        2,
+        4
+      ],
+      "launch_options": {
+        "launch_pdl": false,
+        "num_stages": 2,
+        "num_warps": 2
+      },
+      "constexpr": {
+        "BLOCK_M": 16,
+        "BLOCK_N": 32,
+        "GROUP_SIZE": 8,
+        "HEAD_DIM": 256,
+        "NUM_QUERY_HEADS": 16,
+        "NUM_SPLITS": 4,
+        "NUM_TILES": 65,
+        "TOKENS_PER_BLOCK": 32,
+        "TOPK": 2051,
+        "USE_PDL": false
+      }
+    },
+    {
+      "rep": 8,
+      "all_rows": [
+        5,
+        6,
+        7,
+        8
+      ],
+      "row_type": [
+        "i32",
+        ""
+      ],
+      "grid": [
+        8,
+        2,
+        16
+      ],
+      "launch_options": {
+        "launch_pdl": false,
+        "num_stages": 2,
+        "num_warps": 4
+      },
+      "constexpr": {
+        "BLOCK_M": 16,
+        "BLOCK_N": 32,
+        "GROUP_SIZE": 8,
+        "HEAD_DIM": 256,
+        "NUM_QUERY_HEADS": 16,
+        "NUM_SPLITS": 16,
+        "NUM_TILES": 65,
+        "TOKENS_PER_BLOCK": 32,
+        "TOPK": 2051,
+        "USE_PDL": false
+      }
+    },
+    {
+      "rep": 4,
+      "all_rows": [
+        3,
+        4
+      ],
+      "row_type": [
+        "i32",
+        ""
+      ],
+      "grid": [
+        4,
+        2,
+        16
+      ],
+      "launch_options": {
+        "launch_pdl": true,
+        "num_stages": 2,
+        "num_warps": 4
+      },
+      "constexpr": {
+        "BLOCK_M": 16,
+        "BLOCK_N": 32,
+        "GROUP_SIZE": 8,
+        "HEAD_DIM": 256,
+        "NUM_QUERY_HEADS": 16,
+        "NUM_SPLITS": 16,
+        "NUM_TILES": 65,
+        "TOKENS_PER_BLOCK": 32,
+        "TOPK": 2051,
+        "USE_PDL": true
+      }
+    },
+    {
+      "rep": 1,
+      "all_rows": [
+        1
+      ],
+      "row_type": [
+        "constexpr",
+        1
+      ],
+      "grid": [
+        1,
+        2,
+        64
+      ],
+      "launch_options": {
+        "launch_pdl": true,
+        "num_stages": 2,
+        "num_warps": 4
+      },
+      "constexpr": {
+        "BLOCK_M": 16,
+        "BLOCK_N": 32,
+        "GROUP_SIZE": 8,
+        "HEAD_DIM": 256,
+        "NUM_QUERY_HEADS": 16,
+        "NUM_SPLITS": 64,
+        "NUM_TILES": 65,
+        "TOKENS_PER_BLOCK": 32,
+        "TOPK": 2051,
+        "USE_PDL": true
+      }
+    },
+    {
+      "rep": 2,
+      "all_rows": [
+        2
+      ],
+      "row_type": [
+        "i32",
+        ""
+      ],
+      "grid": [
+        2,
+        2,
+        64
+      ],
+      "launch_options": {
+        "launch_pdl": true,
+        "num_stages": 2,
+        "num_warps": 4
+      },
+      "constexpr": {
+        "BLOCK_M": 16,
+        "BLOCK_N": 32,
+        "GROUP_SIZE": 8,
+        "HEAD_DIM": 256,
+        "NUM_QUERY_HEADS": 16,
+        "NUM_SPLITS": 64,
+        "NUM_TILES": 65,
+        "TOKENS_PER_BLOCK": 32,
+        "TOPK": 2051,
+        "USE_PDL": true
+      }
+    }
+  ]
+}

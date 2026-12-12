@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+backend: pytorch
+context_servers:
+  num_instances: 1
+  urls:
+  - 127.0.0.1:18240
+generation_servers:
+  num_instances: 1
+  urls:
+  - 127.0.0.1:18241
+hostname: 127.0.0.1
+port: 18242

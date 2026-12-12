@@ -1,0 +1,115 @@
+diff --git a/tiny_front.cuh b/tiny_front.cuh
+new file mode 100644
+--- /dev/null
++++ b/tiny_front.cuh
+@@ -0,0 +1,110 @@
++// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++// SPDX-License-Identifier: Apache-2.0
++// Included inside fp8BlockScaleMoeFront.cu's anonymous namespace, after quantizeGroup.
++// Only the full, row-major [256, 2*512, 2048] tensor from ExpertWindow is accepted by the host.
++namespace tiny_tp1
++{
++constexpr int H = 2048, I = 512, E = 256, K = 8;
++
++// Same integer order as RoutingKernelTopK.cuh::TopKRedType::makeCmpVal for finite BF16.
++// Keep signed zero distinct, as in CUB TwiddleIn. A lower expert id wins a bitwise tie.
++__device__ __forceinline__ unsigned int key(unsigned short bits, int expert)
++{
++    unsigned int hi = bits ^ ((bits & 0x8000u) ? 0xffffu : 0x8000u);
++    return (hi << 16) | (65535u - expert);
++}
++
++// Each warp owns a complete row. Only selected rows' FC1 codes are hinted, never inferred ids.
++__device__ __forceinline__ void routeRow(Data p, int row, int lane, int* ids, cg::thread_block_tile<32> warp)
++{
++    auto const* scores = static_cast<unsigned short const*>(p.ptrScores) + row * E;
++    unsigned int v[8];
++#pragma unroll
++    for (int i = 0; i < 8; ++i) v[i] = key(scores[32*i + lane], 32*i + lane);
++    unsigned int mine = 0;
++#pragma unroll
++    for (int slot = 0; slot < K; ++slot)
++    {
++        unsigned int best = 0;
++#pragma unroll
++        for (int i = 0; i < 8; ++i) best = best < v[i] ? v[i] : best;
++        unsigned int win = __reduce_max_sync(0xffffffff, best);
++        if (lane == slot) mine = win;
++#pragma unroll
++        for (int i = 0; i < 8; ++i) if (v[i] == win) v[i] = 0;
++    }
++    int expert = 65535 - int(mine & 65535u);
++    // Warp-local publication: all eight winners exist in registers; no consumer CTA polls a flag.
++    int picked = __shfl_sync(0xffffffff, expert, lane / 4);
++    auto const* prefix = static_cast<unsigned char const*>(p.ptrTinyFc1)
++        + static_cast<unsigned long long>(picked) * (2 * I * H) + (lane % 4) * 128;
++    asm volatile("prefetch.global.L2 [%0];" :: "l"(prefix) : "memory");
++    asm volatile("prefetch.global.L2 [%0];" :: "l"(prefix + I * H) : "memory");
++    unsigned short hi = mine >> 16;
++    auto score = __ushort_as_bfloat16(hi ^ ((hi & 0x8000u) ? 0x8000u : 0xffffu));
++    // Use the native runner front's device function for max, exp, sum and BF16 rounding.
++    auto weight = routing::calcSoftmax(warp, score, lane, K);
++    if (lane < K)
++    {
++        ids[row*K + lane] = expert;
++        static_cast<__nv_bfloat16*>(p.ptrTopKWeights)[row*K + lane] = weight;
++    }
++}
++
++template <int M>
++__global__ __launch_bounds__(E) void tp1ExpertFront(Data p)
++{
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    static_assert(M == 1 || M == 4);
++    // PDL eligibility does not publish inputs. No x/logits/selected-weight address is used before wait.
++    if (p.usePdl) cudaGridDependencySynchronize();
++    int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
++    __shared__ int ids[M*K];
++    __shared__ unsigned masks[8];
++    if (blockIdx.x != 0)
++    {
++        int row = blockIdx.x - 1;
++        auto in = reinterpret_cast<uint4 const*>(p.ptrHiddenBf16)[row*E + tid];
++        auto* out = static_cast<__nv_fp8_e4m3*>(p.ptrHiddenFp8) + row*H + tid*8;
++        // 16 lanes * 8 BF16 values = one 1x128 group. Dequant scales are [16, M], not [M, 16].
++        quantizeGroup(in, out, p.ptrHiddenScale + (tid / 16)*M + row, lane % 16);
++    }
++    else
++    {
++        auto group = cg::tiled_partition<32>(cg::this_thread_block());
++        if (warp < M) routeRow(p, warp, lane, ids, group);
++        __syncthreads();
++        // One thread per expert, one CTA owns ALL route maps. count<=M<=4<tileN (8..128).
++        int count = 0;
++#pragma unroll
++        for (int s = 0; s < M*K; ++s) count += ids[s] == tid;
++        unsigned active = __ballot_sync(0xffffffff, count != 0);
++        if (lane == 0) masks[warp] = active;
++        __syncthreads();
++        int tile = __popc(active & ((1u << lane)-1u));
++        for (int w = 0; w < warp; ++w) tile += __popc(masks[w]);
++        int start = tile * p.tileTokensDim;
++        if (count)
++        {
++            p.ptrCtaIdxXyToBatchIdx[tile] = tid;
++            p.ptrCtaIdxXyToMnLimit[tile] = start + count;
++            int r = start;
++#pragma unroll
++            for (int s = 0; s < M*K; ++s) if (ids[s] == tid)
++            {
++                p.ptrExpandedIdxToPermutedIdx[s] = r;
++                p.ptrPermutedIdxToTokenIdx[r++] = s / K;
++            }
++        }
++        if (tid == 255)
++        {
++            int tiles = tile + (count != 0);
++            *p.ptrNumNonExitingCtas = tiles;
++            *p.ptrPermutedIdxSize = tiles * p.tileTokensDim;
++        }
++    }
++    __syncthreads();
++    if (p.usePdl) cudaTriggerProgrammaticLaunchCompletion();
++#endif
++}
++} // namespace tiny_tp1

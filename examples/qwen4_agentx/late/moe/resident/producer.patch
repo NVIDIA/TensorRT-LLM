@@ -1,0 +1,306 @@
+--- a/resident.cu
++++ b/resident.cu
+@@ -25,6 +25,7 @@
+ 
+ #include "qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/csrc/fp8BlockMoeTpb.h"
+ 
++#include <cuda.h>
+ #include <cuda_bf16.h>
+ #include <cuda_fp8.h>
+ 
+@@ -438,8 +439,8 @@
+ 
+ // Geo: the Geometry; CS: CTAs a cluster (4 or 8); kSh: also fold in this rank's shared-expert slice.
+ template <class Geo, int CS, bool kSh>
+-__global__ void __launch_bounds__(Geo::kThreads, 1) fp8BlockMoeTpbKernel(
+-    TpbParams const p, int const numStages, int const xbufOffset, int const ringOffset, int const shXOffset)
++__global__ void __launch_bounds__(Geo::kThreads, 1) isolated_routed_full(
++    TpbParams const p, int const numStages, int const xbufOffset, int const ringOffset, int const shXOffset, const __grid_constant__ CUtensorMap down)
+ {
+ #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900)
+     static_assert(!kSh || CS == 4, "the shared-expert fold takes 4-CTA clusters");
+@@ -477,9 +478,9 @@
+     int const cl = cta / kCs;
+     int const NC = G / kCs;
+ 
+-    unsigned long long* counter = static_cast<unsigned long long*>(p.workspace);
+-    float* part = reinterpret_cast<float*>(static_cast<uint8_t*>(p.workspace) + kWsPart);
+-
++    // p.workspace: [T,8,4,H] complete FC2 partials, then [T,8] actual BF16 routing weights widened to FP32.
++    float* const partial = static_cast<float*>(p.workspace);
++    float* const weights = partial + size_t(T)*kK*4*kH;
+     if (threadIdx.x == 0)
+     {
+         for (int i = 0; i < numStages; ++i)
+@@ -503,13 +504,6 @@
+     clusterSync();
+ 
+     gridDepWait();
+-    if (threadIdx.x == 0)
+-    {
+-        // Read past the wait, so the previous call's arrivals have all landed, and before arriving: the counter is a
+-        // multiple of kStride plus fewer than all of this call's arrivals.
+-        s.barTarget = (ldAcquireGpu64(counter) / kStride + 1) * kStride;
+-    }
+-
+     for (int t = warp; t < T; t += kThreads / 32)
+     {
+         routeRow<Geo>(p, t, lane, s);
+@@ -550,66 +544,22 @@
+         int const wd = myExpert >> 5;
+         int const bit = myExpert & 31;
+         int const d = s.wordBase[wd] + __popc(s.bitmap[wd] & ((1u << bit) - 1u));
+-        s.expertOf[d] = myExpert;
+         s.slotOf[d][t] = static_cast<int8_t>(threadIdx.x);
+     }
+     __syncthreads();
++    for(int e=threadIdx.x;e<kE;e+=kThreads){const int wd=e>>5,b=e&31;if(s.bitmap[wd]&(1u<<b)){
++        const int pos=s.wordBase[wd]+__popc(s.bitmap[wd]&((1u<<b)-1));s.expertOf[pos]=e;
++    }}__syncthreads();
+     int const D = s.numDistinct;
+-    // This rank's blocks: entry d is block (rank - e) % 4 of expert e = expertOf[d], then the block-4 entries of an
+-    // expert of five blocks, then shared.
+-    if (warp == 0)
+-    {
+-        int base = 0;
+-        for (int d0 = 0; d0 < D; d0 += 32)
+-        {
+-            int const d = d0 + lane;
+-            int extra = 0;
+-            if (d < D)
+-            {
+-                int const e = s.expertOf[d];
+-                int const b0 = (p.rank - e) & (kTpbRanks - 1);
+-                s.blkJ[d] = static_cast<uint16_t>(e);
+-                s.blkD[d] = static_cast<uint8_t>(d);
+-                extra = Geo::kBlocks > kTpbRanks && b0 == 0;
+-            }
+-            uint32_t const bal = __ballot_sync(0xffffffffu, extra);
+-            if (extra)
+-            {
+-                int const pos = D + base + __popc(bal & ((1u << lane) - 1u));
+-                s.blkJ[pos] = static_cast<uint16_t>(kE + (s.expertOf[d] >> 2));
+-                s.blkD[pos] = static_cast<uint8_t>(d);
+-            }
+-            base += __popc(bal);
+-        }
+-        if constexpr (kSh)
+-        {
+-            if (lane < p.shBlocks)
+-            {
+-                s.blkJ[D + base + lane] = static_cast<uint16_t>(kShMark + lane);
+-                s.blkD[D + base + lane] = 0;
+-            }
+-        }
+-        if (lane == 0)
+-        {
+-            s.numBlk = D + base + (kSh ? p.shBlocks : 0);
+-        }
+-    }
++    // Every CTA in this cluster sees the same logits and therefore the same distinct expert list.
++    // No dependency on a different cluster: all four input-channel blocks belong to this physical GPU.
++    static_assert(!kSh && Geo::kH == 2048 && Geo::kK == 8 && Geo::kBlocks == 4);
++    if (cta==0 && threadIdx.x<nSlots) weights[threadIdx.x]=s.topkW[threadIdx.x/kK][threadIdx.x%kK];
++    if (cl>=D*4) return;
++    const int distinct=cl/4, ib=cl%4, expert=s.expertOf[distinct];
++    if (!threadIdx.x){s.blkJ[0]=expert;s.blkD[0]=distinct;}
+     __syncthreads();
+-    // Every CTA is resident by now: the next kernel may start its prologue.
+-    gridDepLaunchDependents();
+-    int const nB = s.numBlk;
+-    if (nB == 0)
+-    {
+-        __nv_bfloat162* o = static_cast<__nv_bfloat162*>(p.out);
+-        for (int q = cta * kThreads + threadIdx.x; q < T * kH / 2; q += G * kThreads)
+-        {
+-            o[q] = __floats2bfloat162_rn(0.f, 0.f);
+-        }
+-        return;
+-    }
+-    int const NCa = min(NC, nB);
+-    int const nMy = cl < NCa ? (nB - cl + NC - 1) / NC : 0;
+-
++    const int nMy=1;
+     if (warp == kProducerWarp)
+     {
+         // ---- producer: per block the up / gate items (16 FC1 rows + kKb scales), then FC2 items (kItemFc2Rows rows +
+@@ -617,7 +567,7 @@
+         Ring rs{0, 0u, numStages};
+         for (int n = 0; n < nMy; ++n)
+         {
+-            int const j = s.blkJ[cl + n * NC];
++            int const j = s.blkJ[0];
+             if (kSh && j >= kShMark)
+             {
+                 // Shared item: 2 x 8 bf16 FC1 rows ([gate 4 ; up 4]), then this CTA's kH / 4 down rows x 32 columns.
+@@ -648,20 +598,20 @@
+                 if (lane == 0)
+                 {
+                     uint8_t* dst = ring + rs.stage * kStageBytes;
+-                    mbarArriveExpectTx(&s.fullBar[rs.stage], kItemRowBytes + kKb * 4);
++                    mbarArriveExpectTx(&s.fullBar[rs.stage], kItemRowBytes + (kind < 2 ? kKb * 4 : 0));
+                     if (kind < 2)
+                     {
+-                        size_t const row = static_cast<size_t>(j) * kBlkRows + kind * 128 + crank * kUpRows + u * 16;
++                        size_t const row = (static_cast<size_t>(expert) * 1024 + kind * 512 + ib * 128 + crank * kUpRows + u * 16);
+                         bulkG2S(dst, p.w1 + row * kH, kItemRowBytes, &s.fullBar[rs.stage]);
+-                        bulkG2S(dst + kItemRowBytes, p.s1 + (static_cast<size_t>(j) * 2 + kind) * kKb, kKb * 4,
++                        bulkG2S(dst + kItemRowBytes, p.s1 + (static_cast<size_t>(expert)*8 + kind*4 + ib) * kKb, kKb * 4,
+                             &s.fullBar[rs.stage]);
+                     }
+                     else
+                     {
+-                        size_t const row = static_cast<size_t>(j) * kH + crank * kFc2Rows + u * kItemFc2Rows;
+-                        bulkG2S(dst, p.w2 + row * 128, kItemRowBytes, &s.fullBar[rs.stage]);
+-                        bulkG2S(
+-                            dst + kItemRowBytes, p.s2 + static_cast<size_t>(j) * kKb, kKb * 4, &s.fullBar[rs.stage]);
++                        // Natural FC2 bank is [E,H,512]. Read [256 output rows,128 input columns] directly.
++                        int const startRow=expert*kH+crank*kFc2Rows+u*kItemFc2Rows;
++                        asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2,%3}], [%4];"
++                            :: "r"(smemAddr(dst)),"l"(&down),"r"(ib*128),"r"(startRow),"r"(smemAddr(&s.fullBar[rs.stage])) : "memory");
+                     }
+                 }
+                 __syncwarp();
+@@ -676,7 +626,7 @@
+         int const g = lane >> 2;
+         int const tig = lane & 3;
+         int const t0 = 2 * tig, t1 = 2 * tig + 1;
+-        auto fc1Items = [&](int n) { return kSh && s.blkJ[cl + n * NC] >= kShMark ? 2 : 2 * kNh; };
++        auto fc1Items = [&](int n) { return kSh && s.blkJ[0] >= kShMark ? 2 : 2 * kNh; };
+         int nFc1 = 0;
+         for (int n = 0; n < nMy; ++n)
+         {
+@@ -779,7 +729,7 @@
+             bool anySh = false;
+             for (int n = 0; n < nMy; ++n)
+             {
+-                anySh |= s.blkJ[cl + n * NC] >= kShMark;
++                anySh |= s.blkJ[0] >= kShMark;
+             }
+             if (anySh)
+             {
+@@ -840,10 +790,10 @@
+         for (int n = 0; n < nMy; ++n)
+         {
+             int const pb = n & 1;
+-            int const d = s.blkD[cl + n * NC];
++            int const d = s.blkD[0];
+             if constexpr (kSh)
+             {
+-                if (s.blkJ[cl + n * NC] >= kShMark)
++                if (s.blkJ[0] >= kShMark)
+                 {
+                     // ---- shared item: bf16 FC1 of 2 x 8 rows, warp w over k [512 w, 512 w + 512)
+                     for (int q = 0; q < 2; ++q, ++jf)
+@@ -1033,7 +983,7 @@
+                 *reinterpret_cast<uint32_t*>(&s.actC[pb][t][lane * 4]) = packed;
+                 if (lane == 0)
+                 {
+-                    s.actF[pb][t] = sA * s.topkW[t][sl % kK];
++                    s.actF[pb][t] = sA; // do not weight four partials separately
+                 }
+             }
+             namedBarSync(8, kConsumerThreads);
+@@ -1076,7 +1026,7 @@
+                     {
+                         acc[r] += acc1[r];
+                     }
+-                    float const s2 = sc2[(crank * kFc2Rows + u * kItemFc2Rows + mt * 16) >> 7];
++                    float const s2=p.s2[(expert*kKb+((crank*kFc2Rows+u*kItemFc2Rows+mt*16)>>7))*4+ib];
+                     float const f0 = s2 * fa;
+                     float const f1 = s2 * fb;
+                     out[u][mi][0] = fmaf(acc[0], f0, out[u][mi][0]);
+@@ -1102,25 +1052,74 @@
+                 for (int mi = 0; mi < kMtPerWarp; ++mi)
+                 {
+                     int const row = crank * kFc2Rows + u * kItemFc2Rows + (warp + kConsumerWarps * mi) * 16 + g;
+-                    float* pp = part + static_cast<size_t>(cl) * kRows * kH + row;
+-                    if (t0 < T)
+-                    {
+-                        __stcg(pp + t0 * kH, out[u][mi][0]);
+-                        __stcg(pp + t0 * kH + 8, out[u][mi][2]);
+-                    }
+-                    if (t1 < T)
+-                    {
+-                        __stcg(pp + t1 * kH, out[u][mi][1]);
+-                        __stcg(pp + t1 * kH + 8, out[u][mi][3]);
+-                    }
+-                }
+-            }
+-        }
+-    }
+-
++                    if (t0<T && s.slotOf[distinct][t0]>=0){
++                        float* pp=partial+(size_t(s.slotOf[distinct][t0])*4+ib)*kH+row;
++                        __stcg(pp,out[u][mi][0]);__stcg(pp+8,out[u][mi][2]);
++                    }
++                    if (t1<T && s.slotOf[distinct][t1]>=0){
++                        float* pp=partial+(size_t(s.slotOf[distinct][t1])*4+ib)*kH+row;
++                        __stcg(pp,out[u][mi][1]);__stcg(pp+8,out[u][mi][3]);
++                    }
++                }
++            }
++        }
++    }
++
++    // No inter-cluster spin or consumption of data that another grid block has yet to publish.
++    // Finish all DSMEM users before letting a peer CTA in this cluster retire.
++    __syncthreads();clusterSync();
+ #endif
+ }
+-
+-} // anonymous
+-} // kernels::fp8_block_moe_tpb
++// SPDX-License-Identifier: Apache-2.0
++// No global spin or dependence on a concurrently scheduled CTA. An ordinary same-stream boundary separates kernels.
++template<int M> __global__ void tp1Finish(float const* partial,__nv_bfloat16* out){
++    constexpr int H=2048,K=8,B=4;
++    int const t=blockIdx.y,h=blockIdx.x*blockDim.x+threadIdx.x;
++    float const* weights=partial+M*K*B*H;float v=0;
++#pragma unroll
++    for(int k=0;k<K;k++){
++        float const* pp=partial+((t*K+k)*B)*H+h;
++        float e=__fadd_rn(__fadd_rn(__fadd_rn(pp[0],pp[H]),pp[2*H]),pp[3*H]);
++        v=__fmaf_rn(e,weights[t*K+k],v);
++    }
++    out[t*H+h]=__float2bfloat16_rn(v);
++}
++
++} // anonymous namespace
++// SPDX-License-Identifier: Apache-2.0
++// Diagnostic C interface. The descriptor must be built outside timing, once per actual layer and device.
++struct PreparedDown { CUtensorMap map; uint8_t const* base; int device; };
++static_assert(alignof(PreparedDown)>=alignof(CUtensorMap), "descriptor must keep its native alignment");
++extern "C" size_t isolated_down_desc_bytes(){return sizeof(PreparedDown);}
++extern "C" size_t isolated_down_desc_alignment(){return alignof(PreparedDown);}
++extern "C" int isolated_prepare_full_down(PreparedDown* result, uint8_t const* weights,int device){
++    if(!result || reinterpret_cast<uintptr_t>(result)%alignof(PreparedDown) || !weights || reinterpret_cast<uintptr_t>(weights)%16) return -1;
++    int current=-1;if(cudaGetDevice(&current)!=cudaSuccess||current!=device)return -2;
++    cuuint64_t dims[2]={512,256*2048},stride[1]={512};cuuint32_t box[2]={128,256},step[2]={1,1};
++    const auto err=cuTensorMapEncodeTiled(&result->map,CU_TENSOR_MAP_DATA_TYPE_UINT8,2,const_cast<uint8_t*>(weights),dims,stride,box,step,CU_TENSOR_MAP_INTERLEAVE_NONE,CU_TENSOR_MAP_SWIZZLE_NONE,CU_TENSOR_MAP_L2_PROMOTION_NONE,CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
++    if(err!=CUDA_SUCCESS)return -1000-int(err);
++    result->base=weights;result->device=current;return 0;
++}
++template<int T,int CS> int tp1RoutedLaunch(TpbParams const& p,PreparedDown const& down,cudaStream_t stream){
++    using G=Qwen4A3b;int device=-1,maxsm=0,cap=0,minor=0,cluster=0;
++    if(cudaGetDevice(&device)!=cudaSuccess || device!=down.device || cudaDeviceGetAttribute(&cap,cudaDevAttrComputeCapabilityMajor,device)!=cudaSuccess || cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,device)!=cudaSuccess || cap!=10 || minor!=3)return -3;
++    if(cudaDeviceGetAttribute(&cluster,cudaDevAttrClusterLaunch,device)!=cudaSuccess || !cluster || cudaDeviceGetAttribute(&maxsm,cudaDevAttrMaxSharedMemoryPerBlockOptin,device)!=cudaSuccess)return -4;
++    const int x=kStaticBytes<G,false>,ring=x+((2*T*kBlkRows*4+127)/128)*128;
++    const int stages=std::min(kDefaultStages,(maxsm-ring)/G::kStageBytes);if(stages<3)return -5;
++    const int smem=ring+stages*G::kStageBytes;
++    auto e=cudaFuncSetAttribute(isolated_routed_full<G,CS,false>,cudaFuncAttributeMaxDynamicSharedMemorySize,smem);if(e!=cudaSuccess)return e;
++    cudaLaunchConfig_t cfg{};cfg.gridDim=dim3(T*8*4*CS);cfg.blockDim=dim3(G::kThreads);cfg.stream=stream;cfg.dynamicSmemBytes=smem;
++    cudaLaunchAttribute a{};a.id=cudaLaunchAttributeClusterDimension;a.val.clusterDim.x=CS;a.val.clusterDim.y=1;a.val.clusterDim.z=1;cfg.attrs=&a;cfg.numAttrs=1;
++    int active=0;e=cudaOccupancyMaxActiveClusters(&active,isolated_routed_full<G,CS,false>,&cfg);if(e!=cudaSuccess)return int(e);if(active<1)return -6;
++    e=cudaLaunchKernelEx(&cfg,isolated_routed_full<G,CS,false>,p,stages,x,ring,ring,down.map);if(e!=cudaSuccess)return int(e);
++    tp1Finish<T><<<dim3(2048/256,T),256,0,stream>>>(static_cast<float const*>(p.workspace),static_cast<__nv_bfloat16*>(p.out));return int(cudaGetLastError());
++}
++extern "C" size_t isolated_internal_workspace(int rows){return rows==1||rows==4?size_t(rows)*8*(4*2048+1)*sizeof(float):0;}
++// Diagnostic caller must prove the current layer's full FP8 bank shapes/strides, disjoint buffers and physical TP1 worker.
++extern "C" int isolated_routed_probe(TpbParams const* p,PreparedDown const* down,size_t workBytes,cudaStream_t stream){
++    if(!p||!down||reinterpret_cast<uintptr_t>(down)%alignof(PreparedDown)||down->base!=p->w2 || !p->logits||!p->xq||!p->xsf||!p->w1||!p->w2||!p->s1||!p->s2||!p->out||!p->workspace || p->shBlocks!=0 || p->rank!=0 || p->hidden!=2048 || p->experts!=256 || p->topK!=8 || (p->numRows!=1 && p->numRows!=4) || p->xsfStride<p->numRows || workBytes<isolated_internal_workspace(p->numRows))return -7;
++    return p->numRows==1?tp1RoutedLaunch<1,8>(*p,*down,stream):tp1RoutedLaunch<4,4>(*p,*down,stream);
++}
++
++} // namespace kernels::fp8_block_moe_tpb
+ TRTLLM_MV2_NAMESPACE_END

@@ -1,0 +1,86 @@
+diff --git a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/ops/attention/qsa_paged_index_scores.py b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/ops/attention/qsa_paged_index_scores.py
+index dc6e67c8c700296aa7f64b18433184ed65d5b352..536421583b2380c79c31490c1b1a0dfacfad5960 100644
+--- a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/ops/attention/qsa_paged_index_scores.py
++++ b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/ops/attention/qsa_paged_index_scores.py
+@@ -219,8 +219,9 @@ def _qsa_index_scores_visible_split(
+     num_warps: int = _SPLIT_NUM_WARPS,
+     num_stages: int = 2,
+     wide: bool = False,
++    single_request: bool = False,
+ ) -> torch.Tensor:
+-    """One launch of the visible-split kernel after the callable's own checks."""
++    """Visible-split scores. `single_request` requires all rows to belong to one request."""
+     if index_cache.ndim != 4 or index_cache.shape[2] != 1:
+         raise ValueError("QSA index cache must have shape [pages, tokens, 1, dim]")
+     if block_table.ndim != 2 or block_table.dtype != torch.int32:
+@@ -263,7 +264,10 @@ def _qsa_index_scores_visible_split(
+         triton.cdiv(max_compressed_blocks, block_n),
+         max(1, triton.cdiv(programs_per_sm * _sm_count(q.device), row_tiles * rows_per_tile)),
+     )
+-    _qsa_index_scores_visible_split_kernel[(row_tiles, rows_per_tile, split)](
++    # Keep slot zero's original split, dot lanes and stores. The other group slots
++    # cannot own a column in a tile containing just one distinct request.
++    request_slots = 1 if single_request else rows_per_tile
++    _qsa_index_scores_visible_split_kernel[(row_tiles, request_slots, split)](
+         q,
+         index_cache,
+         block_table,
+diff --git a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
+index 0f1ea866062baa3ab8646e1f714b16a945b7e5f1..d861bc71fd42d89cd9b1ae92b672e4d20c9129fc 100644
+--- a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
++++ b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
+@@ -141,6 +141,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_mtp_reus
+     qsa_mtp_reuse_topk,
+ )
+ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_index_scores import (
++    _qsa_index_scores_visible_split,
+     _takes_prefill_query_tile,
+     qsa_paged_index_scores,
+ )
+@@ -1138,6 +1139,20 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
+         self.dims = d
+         self.heads_q = d.heads_q
+         self.heads_kv = d.heads_kv
++        self.qsa_verify4_one_slot = (
++            _weights.switch("TRTLLM_MODELING_V2_Q4_QSA_ONE_SLOT")
++            and torch.cuda.get_device_capability() == archs.SM_103
++            and self.hidden == _QWEN4_35B_A3B_SHAPE[1]
++            and (self.attn_tp_size, mapping.moe_tp_size, self.dp_size) == (4, 4, 1)
++            and not self.bf16_experts
++            and self.kv_cache_quant_algo is None
++            and (self.heads_q, self.heads_kv, self.head_dim) == (4, 1, 256)
++            and (self.index_heads, self.index_kv_heads, self.index_head_dim) == (4, 1, 128)
++            and (self.token_topk, self.compress_ratio) == (2048, 4)
++            and self.mtp_index_share
++            and getattr(spec_config, "max_draft_len", None) == 3
++            and _INDEX_SCORES_PDL
++        )
+         self.kv_head_start = d.kv_head_start
+         self.q_width = d.q_width
+         self.kv_width = d.kv_width
+@@ -3553,6 +3568,25 @@ def _decode_index_selection(
+             _INDEX_SCORES_PDL,
+             rpr,
+         )
++    elif (
++        getattr(core, "qsa_verify4_one_slot", False)
++        and part is None
++        and num_tokens == p == 4
++        and tokens_per_block == 32
++    ):
++        # The packed decode metadata has four rows per request and four rows in total.
++        # Only slot zero can score a column; every row still uses its own q and position.
++        scores = _qsa_index_scores_visible_split(
++            q_rows,
++            index_cache,
++            block_table,
++            r_logical,
++            r_req,
++            tokens_per_block,
++            core.compress_ratio,
++            _INDEX_SCORES_PDL,
++            single_request=True,
++        )
+     else:
+         scores = qsa_paged_index_scores(
+             q=q_rows,

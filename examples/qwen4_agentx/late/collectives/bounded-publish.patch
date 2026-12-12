@@ -1,0 +1,177 @@
+--- a/collective.cu
++++ b/collective.cu
+@@ -25,6 +25,7 @@
+ 
+ #include "qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/csrc/fp8BlockMoeTpb.h"
+ 
++#include "tensorrt_llm/common/lamportUtils.cuh"
+ #include <cuda_bf16.h>
+ #include <cuda_fp8.h>
+ 
+@@ -437,8 +438,71 @@
+ #endif // !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900)
+ 
+ // Geo: the Geometry; CS: CTAs a cluster (4 or 8); kSh: also fold in this rank's shared-expert slice.
+-extern "C" __global__ void __launch_bounds__(192, 1) q4_expert_stock(
+-    TpbParams const p, int const numStages, int const xbufOffset, int const ringOffset, int const shXOffset)
++// SPDX-License-Identifier: Apache-2.0
++// Standalone device prototype for the four-row shared-folded Qwen4 expert path only.
++// Insert inside the native target's anonymous namespace. Peers need the SAME enabled shape/grid.
++__device__ __forceinline__ uint32_t positiveZeros(uint32_t word)
++{
++    uint32_t const low = (word & 0xffffu) == 0x8000u ? 0u : word & 0xffffu;
++    uint32_t const high = (word >> 16) == 0x8000u ? 0u : word & 0xffff0000u;
++    return high | low;
++}
++
++// Each producer stores four *rounded* BF16 elements, the same pack the original epilogue writes.
++__device__ __forceinline__ uint2 publishExpert4(uint2* tx, int rank, int row, int unit, uint2 packed)
++{
++    packed.x = positiveZeros(packed.x);
++    packed.y = positiveZeros(packed.y);
++    // Use byte address scaling for the new uint2 ABI, NOT the plain all-reduce's float4 index.
++    asm volatile("st.global.v2.u32 [%0], {%1, %2};" :: "l"(tx + (row * 4 + rank) * 512 + unit),
++                 "r"(packed.x), "r"(packed.y) : "memory");
++    return packed;
++}
++
++__device__ __forceinline__ unsigned long long q4TimeNs() {
++    unsigned long long now; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now)); return now;
++}
++__device__ __forceinline__ void q4CheckDeadline(unsigned long long start, unsigned int &poll) {
++    if (((++poll & 63u) == 0u) && q4TimeNs() - start > 2000000000ull) asm volatile("trap;");
++}
++
++__device__ __forceinline__ uint2 waitExpert4(uint2 const* address)
++{
++    uint2 v; unsigned int poll = 0; unsigned long long start = 0;
++    do
++    {
++        asm volatile("ld.volatile.global.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(address) : "memory");
++        if (v.x == 0x80000000u || v.y == 0x80000000u) {
++            if (poll == 0u) start = q4TimeNs(); q4CheckDeadline(start, poll);
++        }
++    } while (v.x == 0x80000000u || v.y == 0x80000000u);
++    return v;
++}
++
++__device__ __forceinline__ void readReduceExpert4(uint2 const* rx, int row, int unit, int localRank, uint2 saved, uint2* out)
++{
++    float sums[4] = {};
++#pragma unroll
++    for (int rank = 0; rank < 4; ++rank)
++    {
++        uint2 v = rank == localRank ? saved : waitExpert4(rx + (row * 4 + rank) * 512 + unit);
++#pragma unroll
++        for (int j = 0; j < 4; ++j)
++        {
++            unsigned w = j < 2 ? v.x : v.y;
++            float x = __uint_as_float(((j & 1) ? w : (w << 16)) & 0xffff0000u);
++            sums[j] = __fadd_rn(sums[j], x); // rank order 0,1,2,3, including the matching local slot
++        }
++    }
++    union { __nv_bfloat162 bf; uint32_t w; } lo, hi;
++    lo.bf = __floats2bfloat162_rn(sums[0], sums[1]);
++    hi.bf = __floats2bfloat162_rn(sums[2], sums[3]);
++    out[row * 512 + unit] = make_uint2(lo.w, hi.w);
++}
++
++extern "C" __global__ void __launch_bounds__(192, 1) q4_expert_publish_reduce(
++    TpbParams const p, int const numStages, int const xbufOffset, int const ringOffset, int const shXOffset,
++    void* multicast, void* local, uint32_t* flags)
+ {
+ #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900)
+     using Geo = Qwen4A3b; constexpr int CS = 4; constexpr bool kSh = true;
+@@ -472,6 +536,11 @@
+     int const T = p.numRows;
+     int const G = gridDim.x;
+     int const cta = blockIdx.x;
++    // Test-only ABI: no unsupported launch silently inherits this specialization.
++    // The host must check full grid residency for THIS compiled binary, on ALL ranks, before launch.
++    if (T != 4 || G != 144 || gridDim.y != 1 || gridDim.z != 1 || blockDim.x != kThreads || blockDim.y != 1
++        || blockDim.z != 1 || p.shBlocks != 4 || static_cast<unsigned>(p.rank) >= 4u)
++    { asm volatile("trap;"); return; }
+     int const nSlots = T * kK;
+     int const crank = static_cast<int>(clusterCtaRank());
+     int const cl = cta / kCs;
+@@ -1127,8 +1196,9 @@
+         fenceAcqRelGpu();
+         redAddRelease64(counter, cta == 0 ? kStride - static_cast<unsigned long long>(G - 1) : 1ull);
+         unsigned long long const target = s.barTarget;
+-        while (ldAcquireGpu64(counter) < target)
+-        {
++        unsigned int poll = 0; unsigned long long start = 0;
++        while (ldAcquireGpu64(counter) < target) {
++            if (poll == 0u) start = q4TimeNs(); q4CheckDeadline(start, poll);
+         }
+     }
+     __syncthreads();
+@@ -1142,7 +1212,11 @@
+         // A thread's partials of a unit are k = q, q + 16, q + 32 (at most kMaxClusters of them): loaded together, for
+         // two units a pass, before any is summed; each unit's sum keeps the order of the cluster index.
+         static_assert(kMaxClusters <= 48, "three partials a thread");
+-        __nv_bfloat16* o = static_cast<__nv_bfloat16*>(p.out);
++        // All CTA members take a snapshot of this invocation's flags AFTER the producer PDL wait.
++        tensorrt_llm::common::LamportFlags<float4> collective(flags, 1);
++        auto* tx = static_cast<uint2*>(collective.getCurLamportBuf(multicast));
++        auto const* rx = static_cast<uint2 const*>(collective.getCurLamportBuf(local));
++        uint2 owned[2] = {};
+         for (int ub = u0; ub < u1; ub += 2 * kGroups)
+         {
+             float4 x[2][3];
+@@ -1195,12 +1269,33 @@
+                     uint2 pk;
+                     pk.x = *reinterpret_cast<uint32_t const*>(&lo);
+                     pk.y = *reinterpret_cast<uint32_t const*>(&hi);
+-                    *reinterpret_cast<uint2*>(o + static_cast<size_t>(tt[h]) * kH + rr[h]) = pk;
+-                }
+-            }
+-        }
++                    owned[h] = publishExpert4(tx, p.rank, tt[h], rr[h] / 4, pk);
++                }
++            }
++        }
++        // No spin before publication: every CTA has issued all its owned words before it polls.
++        collective.ctaArrive();
++        collective.clearDirtyLamportBuf(local, -1); // original TRI-ring, using the PRIOR invocation's extent
++        // 2,048 units / 144 CTAs: 14 or 15 per CTA, at most one pair of the 12 groups.
++        if (q == 0)
++        {
++#pragma unroll
++            for (int h = 0; h < 2; ++h)
++            {
++                int const u = u0 + h * kGroups + grp;
++                if (u < u1) readReduceExpert4(rx, u / 512, u % 512, p.rank, owned[h], static_cast<uint2*>(p.out));
++            }
++        }
++        collective.waitAndUpdate({static_cast<uint32_t>(T * kH * 4 * sizeof(__nv_bfloat16)), 0, 0, 0});
+     }
+ #endif // !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900)
++}
++
++extern "C" __global__ void q4_multicast_probe(unsigned int* mc, unsigned int word, unsigned int value) {
++    if (blockIdx.x == 0 && threadIdx.x == 0) {
++        asm volatile("st.volatile.global.u32 [%0], %1;" :: "l"(mc+word), "r"(value) : "memory");
++        __threadfence_system();
++    }
+ }
+ 
+ } // anonymous
+--- a/tensorrt_llm/common/lamportUtils.cuh
++++ b/tensorrt_llm/common/lamportUtils.cuh
+@@ -281,13 +281,14 @@
+         {
+             uint4* flagPtr = reinterpret_cast<uint4*>(mBufferFlagsPtr);
+ #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700))
+-            uint32_t arrivedCount;
++            uint32_t arrivedCount; unsigned int polls = 0; unsigned long long start; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
+             do
+             {
+                 asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                              : "=r"(arrivedCount)
+                              : "l"(mFlagAccessPtr)
+                              : "memory");
++                if ((++polls & 63u) == 0u) { unsigned long long now; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now)); if (now-start > 2000000000ull) asm volatile("trap;"); }
+             } while (arrivedCount < static_cast<uint32_t>(targetCount));
+ #else
+             while (*reinterpret_cast<uint32_t volatile*>(mFlagAccessPtr) < static_cast<uint32_t>(targetCount))

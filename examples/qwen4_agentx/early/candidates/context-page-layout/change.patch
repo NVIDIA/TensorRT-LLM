@@ -1,0 +1,207 @@
+diff --git a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
+index 0f1ea866062baa3ab8646e1f714b16a945b7e5f1..99a2cf519cb64c690d785ca41281762fcc40e300 100644
+--- a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
++++ b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
+@@ -4030,9 +4030,33 @@ def _rowtile_scratch_groups(md, page_bytes: int) -> tuple | None:
+     return tuple((starts[a], starts[b], n) for a, b, n in fill(lo))
+ 
+ 
++class _WideningLayout(NamedTuple):
++    block_table: torch.Tensor
++    slots: torch.Tensor
++    counts: torch.Tensor
++    offsets: torch.Tensor
++
++
++def _widening_layout(
++    block_table: torch.Tensor,
++    request_indices: torch.Tensor,
++    query_positions: torch.Tensor,
++    tpb: int,
++) -> _WideningLayout:
++    """Reached pages per table slot for exactly these rows, in table order."""
++    slots = torch.arange(
++        block_table.shape[0], dtype=request_indices.dtype, device=request_indices.device
++    )
++    held = request_indices[None, :] == slots[:, None]
++    last = torch.where(held, query_positions[None, :].long(), -1).amax(1)
++    counts = torch.div(last + tpb, tpb, rounding_mode="floor")
++    return _WideningLayout(block_table, slots.int(), counts, torch.cumsum(counts, 0) - counts)
++
++
+ def _sparse_gqa_rowtile(
+-    core, kv, q, block_table, selected, request_indices, tpb, query_positions, fp8_pages
+-):
++    core, kv, q, block_table, selected, request_indices, tpb, query_positions, fp8_pages,
++    widening_layout: _WideningLayout | None = None,
++):  # fmt: skip
+     """The row-tile pass over a context launch, or None where it does not serve it.
+ 
+     An fp8 or NVFP4 pool's reached pages are widened exactly into a bf16 scratch pool;
+@@ -4043,12 +4067,9 @@ def _sparse_gqa_rowtile(
+     if page_bytes is not None:
+         if fp8_pages is None or fp8_pages * page_bytes > _FP8_ROWTILE_MAX_SCRATCH:
+             return None
+-        # Each slot's highest position, -1 if absent: a compare-and-max over `[slots, rows]`
+-        # (a scatter max would serialize a request's rows on one address).
+-        slots = torch.arange(block_table.shape[0], dtype=request_indices.dtype, device=q.device)
+-        held = request_indices[None, :] == slots[:, None]
+-        last = torch.where(held, query_positions[None, :].long(), -1).amax(1)
+-        counts = torch.div(last + tpb, tpb, rounding_mode="floor")
++        if widening_layout is None:
++            widening_layout = _widening_layout(block_table, request_indices, query_positions, tpb)
++        block_table, slots, counts, offsets = widening_layout
+         heads, page_tokens = kv.k.shape[1], kv.k.shape[2]
+         k_cache = torch.empty(
+             [fp8_pages, heads, page_tokens, core.head_dim], dtype=q.dtype, device=q.device
+@@ -4060,9 +4081,9 @@ def _sparse_gqa_rowtile(
+                 kv.k,
+                 kv.v,
+                 block_table,
+-                slots.int(),
++                slots,
+                 counts,
+-                torch.cumsum(counts, 0) - counts,
++                offsets,
+                 table,
+                 k_cache,
+                 v_cache,
+@@ -4075,9 +4096,9 @@ def _sparse_gqa_rowtile(
+                 kv.v_scale,
+                 core.kv_scale_quant_orig,
+                 block_table,
+-                slots.int(),
++                slots,
+                 counts,
+-                torch.cumsum(counts, 0) - counts,
++                offsets,
+                 table,
+                 k_cache,
+                 v_cache,
+@@ -4110,6 +4131,7 @@ def _sparse_gqa(
+     fp8_pages=None,
+     output_gate=None,
+     rows_per_request=1,
++    widening_layout: _WideningLayout | None = None,
+ ):
+     """Sparse GQA over the layer's paged pool.
+ 
+@@ -4159,8 +4181,9 @@ def _sparse_gqa(
+                 output_gate,
+             )
+     out = _sparse_gqa_ungated(
+-        core, kv, q, block_table, selected, request_indices, tpb, query_positions, fp8_pages
+-    )
++        core, kv, q, block_table, selected, request_indices, tpb, query_positions, fp8_pages,
++        widening_layout,
++    )  # fmt: skip
+     if output_gate is not None:
+         fused_sigmoid_mul_inplace(
+             torch.reshape(out, [out.shape[0], -1]), output_gate, direct_launch=True
+@@ -4169,16 +4192,18 @@ def _sparse_gqa(
+ 
+ 
+ def _sparse_gqa_ungated(
+-    core, kv, q, block_table, selected, request_indices, tpb, query_positions, fp8_pages=None
+-):
++    core, kv, q, block_table, selected, request_indices, tpb, query_positions, fp8_pages=None,
++    widening_layout: _WideningLayout | None = None,
++):  # fmt: skip
+     """`_sparse_gqa` without the CuTe decode kernels and without the output gate."""
++    if query_positions is not None and q.shape[0] >= _ROWTILE_MIN_ROWS:
++        out = _sparse_gqa_rowtile(
++            core, kv, q, block_table, selected, request_indices, tpb, query_positions, fp8_pages,
++            widening_layout,
++        )  # fmt: skip
++        if out is not None:
++            return out
+     if kv.k_scale is None:
+-        if query_positions is not None and q.shape[0] >= _ROWTILE_MIN_ROWS:
+-            out = _sparse_gqa_rowtile(
+-                core, kv, q, block_table, selected, request_indices, tpb, query_positions, fp8_pages
+-            )
+-            if out is not None:
+-                return out
+         return qsa_paged_sparse_gqa(
+             q=q,
+             k_cache=kv.k,
+@@ -4192,12 +4217,6 @@ def _sparse_gqa_ungated(
+             compress_ratio=None if query_positions is None else core.compress_ratio,
+             output_gate=None,
+         )
+-    if query_positions is not None and q.shape[0] >= _ROWTILE_MIN_ROWS:
+-        out = _sparse_gqa_rowtile(
+-            core, kv, q, block_table, selected, request_indices, tpb, query_positions, fp8_pages
+-        )
+-        if out is not None:
+-            return out
+     if query_positions is None:
+         return qsa_paged_sparse_gqa_nvfp4_decode(
+             q,
+@@ -4367,6 +4386,8 @@ class _PrefillStep(NamedTuple):
+     sel_cuts: tuple | None = None
+     # The generation rows' `_RowOrder`, shared by the step's sparse layers.
+     gen_order: _RowOrder | None = None
++    # Unsplit quantized context launch only; the widened K/V and selection stay per layer.
++    widening_layout: _WideningLayout | None = None
+ 
+ 
+ class PrefillTarget:
+@@ -4406,6 +4427,7 @@ class PrefillTarget:
+             )
+         self._selection_split = split
+         self._rowtile_groups = _weights.switch(ROWTILE_SCRATCH_GROUPS_ENV)
++        self._reuse_widening_layout = _weights.switch("TRTLLM_MODELING_V2_REUSE_WIDENING_LAYOUT")
+         self._sequence_parallel = split
+         # TP sum, or reduce-scatter under SP; set by `forward`, a capture-time constant per bucket.
+         self._block_sum = core.tp_sum
+@@ -4838,6 +4860,7 @@ class PrefillTarget:
+                     tokens_per_block,
+                     logical[lo:hi] if context_rows else None,
+                     pages,
++                    widening_layout=step.widening_layout if context_rows else None,
+                 )
+                 attn_out[lo:hi].copy_(torch.reshape(out, [hi - lo, core.q_width]))
+         else:
+@@ -5448,14 +5471,25 @@ class PrefillTarget:
+         ):
+             fp8_pages = _fp8_context_pages(md, md.tokens_per_block)
+         rowtile_groups = None
+-        if (
+-            fp8_pages is not None
+-            and core.quant_mode == QM_FP8_KV_CACHE
+-            and self._rowtile_groups
+-            and num_decodes == 0
+-        ):
+-            kv0 = core._bound.pools.kv[core.attn_layers[0]]
+-            rowtile_groups = _rowtile_scratch_groups(md, kv0.k[0].numel() * 4)
++        widening_layout = None
++        use_groups = core.quant_mode == QM_FP8_KV_CACHE and self._rowtile_groups and num_decodes == 0
++        if fp8_pages is not None and (self._reuse_widening_layout or use_groups):
++            kv0 = pools.kv[core.attn_layers[0]]
++            if use_groups:
++                rowtile_groups = _rowtile_scratch_groups(md, kv0.k[0].numel() * 4)
++            if (
++                self._reuse_widening_layout
++                and rowtile_groups is None
++                and _rowtile_takes(kv0, num_prefill_tokens, fp8_pages)
++            ):
++                # Packed context request IDs are [0, num_prefills), even in a mixed step. Use
++                # only their live rows, not graph padding or the generation suffix.
++                widening_layout = _widening_layout(
++                    md.qsa_block_table[:num_prefills],
++                    md.qsa_req_idx_per_token[:num_prefill_tokens],
++                    md.qsa_logical_positions[:num_prefill_tokens],
++                    md.tokens_per_block,
++                )
+         qsa_rows = None
+         if (
+             sparse
+@@ -5488,6 +5522,7 @@ class PrefillTarget:
+             stage=is_verify,
+             fp8_pages=fp8_pages,
+             rowtile_groups=rowtile_groups,
++            widening_layout=widening_layout,
+             split=self._split_of(mm, num_prefills, num_decodes, hi_p, num_tokens),
+             qsa_rows=qsa_rows,
+             sel_cuts=sel_cuts,

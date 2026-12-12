@@ -1,0 +1,78 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+--- a/tensorrt_llm/_torch/disaggregation/transceiver.py
++++ b/tensorrt_llm/_torch/disaggregation/transceiver.py
+@@ -414,6 +414,54 @@
+     alias_enrollment_started: bool = False
+ 
+ 
++def _agentx_rx_counts(transceiver, req, phase, **extra):
++    import json
++    import os
++    import sys
++    if os.environ.get('TRTLLM_DISAGG_ROLE') != 'generation' or os.environ.get('AGENTX_RX_OBSERVE') != '1':
++        return
++    if not req.is_generation_only_request or req.is_dummy_request:
++        return
++    diag = disagg_diagnostics
++    rid = diag.get_request_id(req)
++    if type(rid) is not int or diag.get_request_id_scope(req.py_disaggregated_params) != 'run':
++        raise ValueError('receiver request identity not in diagnostic scope')
++    assert phase in ('begin_descriptor','before_verified_commit','after_verified_commit')
++    if phase == 'begin_descriptor':
++        if sys._getframe(2).f_code.co_name != '_create_cache_extent':
++            return
++        caller = sys._getframe(3).f_code.co_name
++        if caller not in ('_start_async_receive', 'request_and_receive_sync'):
++            return
++        extra['receive_mode'] = 'async' if caller == '_start_async_receive' else 'sync'
++        cached = extra.pop('cached'); windows = extra.pop('windows')
++        groups = transceiver._page_table.layer_groups
++        assert len(cached) == len(windows) == len(groups) <= 64
++        extra['group_counts'] = [[int(lg.kind == CacheKind.STATE),int(cached[i]),int(windows[i].size),
++                                  int((windows[i] >= 0).sum())] for i,lg in enumerate(groups)]
++    adapter = transceiver._reuse_adapter
++    mgr = adapter._mgr
++    kv = mgr.kv_cache_map.get(req.py_request_id)
++    assert kv is not None and type(req.prompt_len) is int and 0 < req.prompt_len <= 262144
++    points = list(req.expect_snapshot_points)
++    assert len(points) <= 64 and all(type(p) is int and 0 <= p <= req.prompt_len for p in points)
++    groups = transceiver._page_table.layer_groups
++    assert 1 <= len(groups) <= 64 and transceiver._mapping.rank == 0
++    scalar = int(kv.num_committed_tokens); history = int(kv.history_length)
++    n,present,end_min,end_max = len(points),req.context_current_position in points,min(points,default=None),max(points,default=None)
++    req_verified = getattr(req,'py_kv_transfer_verified',None)
++    assert req_verified is None or type(req_verified) is bool
++    base = dict(phase=phase,run_id=os.environ['TRTLLM_DISAGG_TRANSFER_DIAGNOSTICS_RUN_ID'],pid=os.getpid(),rid=rid,
++                isl=req.prompt_len,committed=scalar,history=history,position=int(req.context_current_position),snapshot_count=n,
++                position_is_snapshot=present,end_is_snapshot=req.prompt_len in points,snapshot_min=end_min,snapshot_max=end_max,
++                transfer_verified=req_verified,enabled=bool(adapter.enable_block_reuse),is_draft=bool(mgr.is_draft),
++                tokens_per_page=int(adapter.tokens_per_block),local_recurrent=int(mgr.local_num_mamba_layers),**extra)
++    assert 0<=scalar<=262144 and 0<=history<=262144 and base['enabled'] and not base['is_draft'] and base['tokens_per_page']==32
++    assert len(json.dumps(base))<8192
++    # One line, emitted synchronously in the worker's own private stdout; no prompts, page ids, pointers, GPU reads or perf metrics.
++    print('AGENTX_RX_CALL '+json.dumps(base,allow_nan=False,sort_keys=True,separators=(',',':')),file=sys.stderr,flush=True)
++
++
+ class KvCacheTransceiverV2(KvCacheTransceiver):
+     # GEN idle-poll skip state; _init_gen_idle_poll sets the instance values.
+     _gen_idle_poll_skip: bool = False
+@@ -980,6 +1028,7 @@
+                 group = self._positional_window(ordinals, prompt_blocks, cached_per_lg[idx] // tpb)
+             groups.append(group)
+ 
++        _agentx_rx_counts(self, req, "begin_descriptor", cached=cached_per_lg, windows=groups)
+         return Chunk(
+             block_ids_per_layer_groups=groups,
+             kind_per_layer_group=kinds,
+@@ -3360,7 +3409,9 @@
+                 "destination on every rank)"
+             )
+             return
++        _agentx_rx_counts(self, req, "before_verified_commit")
+         self._reuse_adapter.commit_blocks_for_reuse(req)
++        _agentx_rx_counts(self, req, "after_verified_commit")
+ 
+     def get_context_state(self):
+         raise NotImplementedError("get_context_state is not implemented")

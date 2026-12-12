@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+trust_remote_code: true
+max_batch_size: 4
+enable_chunked_prefill: true
+disable_overlap_scheduler: true
+kv_cache_config:
+  free_gpu_memory_fraction: 0.8
+  mamba_ssm_cache_dtype: bfloat16
+  dtype: auto
+  use_kv_cache_manager_v2: true
+  enable_block_reuse: true
+  block_reuse_config:
+    policy: per_conversation
+    max_num_turns: 3
+  mamba_state_config:
+    additional_snapshot_offsets_from_end:
+    - 2
+  host_cache_size: 34359738368
+  avg_seq_len: 65536
+cache_transceiver_config:
+  backend: NIXL
+  transceiver_runtime: PYTHON
+max_num_tokens: 8192
+max_seq_len: 262144
+print_iter_log: true
+tensor_parallel_size: 1
+speculative_config:
+  decoding_type: MTP
+  max_draft_len: 3
+  use_rejection_sampling: false
+modeling_v2: require
+moe_config:
+  backend: TRTLLM

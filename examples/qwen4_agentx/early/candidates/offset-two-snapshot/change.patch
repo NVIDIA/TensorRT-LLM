@@ -1,0 +1,106 @@
+diff --git a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
+index 0f1ea866062baa3ab8646e1f714b16a945b7e5f1..3cd2238e659931a5990b7408d5ffeb7e3d9a6488 100644
+--- a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
++++ b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
+@@ -751,6 +751,7 @@ _LOG_PREFIX = "modeling_v2 qwen4_exp fp8 target"
+ # (9 columns, 2 ids) windows that end at P. The manager plans the splits, so the bind declines one
+ # whose `inforward_snapshot_min_main` is lower (`_inforward_stage`).
+ _INFORWARD_MIN_MAIN = _GDN_INPLACE_MAX_TOKENS + 1
++_INFORWARD_ENV = "TRTLLM_MODELING_V2_QWEN4_35B_INFORWARD_SNAPSHOT"
+ 
+ #: Rows up to which `tp_sum` takes the multicast NVLink one-shot kernel
+ #: (`ops/comm/mnnvl_allreduce__tp_sum`) instead of the IPC one, where the platform supports MNNVL
+@@ -7360,6 +7361,23 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
+         state_dtype = effective_mamba_ssm_cache_dtype(
+             model_config, llm_args.kv_cache_config.mamba_ssm_cache_dtype
+         )
++        kv = llm_args.kv_cache_config
++        if _weights.switch(_INFORWARD_ENV) and not (
++            qwen4
++            and quant_algo == _QUANT_ALGO
++            and layout == "tp1"
++            and kv_cache_quant_algo == QuantAlgo.NVFP4
++            and state_dtype == torch.bfloat16
++            and kv.enable_block_reuse
++            and kv.block_reuse_config.policy == "per_conversation"
++            and kv.mamba_state_config.additional_snapshot_offsets_from_end == [2]
++            and spec is not None
++            and spec.max_draft_len == 3
++        ):
++            raise NoTarget(
++                f"{_INFORWARD_ENV} requires Qwen4-35B-A3B FP8 at tp1, NVFP4 KV, bf16 state, "
++                "MTP3 and per_conversation block reuse with snapshot offset [2]"
++            )
+         state_dtypes = _ONE_RANK_SSM_STATE_DTYPES if layout == "tp1" else _SSM_STATE_DTYPES
+         if state_dtype not in state_dtypes:
+             served = " or ".join(str(dtype).removeprefix("torch.") for dtype in state_dtypes)
+@@ -7395,6 +7413,10 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
+             f"expected a bf16 lm_head; the shell built {self.lm_head.weight.dtype}"
+         )
+         self.logits_processor = _WideningLogitsProcessor()
++        # Read by the target's hybrid manager at construction; the separate draft has no model.
++        self.inforward_snapshot_min_main = (
++            _INFORWARD_MIN_MAIN if _weights.switch(_INFORWARD_ENV) else 0
++        )
+         # No separate draft checkpoint: the MTP module's weights are the target's own.
+         self.draft_config = None
+         self.spec_config = getattr(model_config, "spec_config", None)
+diff --git a/tests/unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_inforward_snapshot.py b/tests/unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_inforward_snapshot.py
+index 7cc71ec53a2975a16401b1eca6e66def4309d3bf..bb1477c3eee26e6631838c882c07f3d78ff990b4 100644
+--- a/tests/unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_inforward_snapshot.py
++++ b/tests/unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_inforward_snapshot.py
+@@ -284,6 +284,24 @@ def test_split_states_are_the_two_iteration_schedule(name, state) -> None:
+     (_gdn_split if state == "gdn" else _ple_split)(batch, _batch_split(batch), _Rows(batch))
+ 
+ 
++@pytest.mark.parametrize(
++    "batch", [[(1, 3, 67, False, 2)], BATCHES["3req"]], ids=["fresh-floor", "carried"]
++)
++def test_qwen4_35b_tp1_offset_two_states(monkeypatch, batch) -> None:
++    """Repeat both state oracles at the smaller checkpoint's unsharded GDN and PLE widths."""
++    for key, value in {
++        "H": 16,
++        "HV": 32,
++        "CONV_DIM": 8192,
++        "CKPT_HIDDEN": 2048,
++        "STREAM": 8192,
++    }.items():
++        monkeypatch.setitem(globals(), key, value)
++    rows, metadata = _Rows(batch), _batch_split(batch)
++    _gdn_split(batch, metadata, rows)
++    _ple_split(batch, metadata, rows)
++
++
+ def _padded_gdn_call(rows, padded, seqs, zero_pad) -> None:
+     """`_gdn_core_graph`'s CP and carried calls over a bucket's `padded` rows are bitwise the
+     unpadded call; rows past the batch are zero or, without `zero_pad`, values never read."""
+diff --git a/tests/unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_routing_and_layout.py b/tests/unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_routing_and_layout.py
+index 22ac2dca172f3ae7e3244f5ccabba476774457b1..3e9ac60cdd33442616d39bfb7864f74d61fa784d 100644
+--- a/tests/unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_routing_and_layout.py
++++ b/tests/unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_routing_and_layout.py
+@@ -298,6 +298,25 @@ def test_qwen4_35b_a3b_fp8_is_admitted(on_sm103, spec_config, llm_args_kwargs):
+     _admitted(config, **llm_args_kwargs)
+ 
+ 
++@pytest.mark.cpu_only
++def test_snapshot_opt_in_requires_the_offset_two_deployment(on_sm103, monkeypatch):
++    config = _routed_config("tp1", _mtp_with(), pretrained_config=_qwen4_35b_a3b_config())
++    kv = KvCacheConfig(
++        dtype="nvfp4",
++        mamba_ssm_cache_dtype="bfloat16",
++        enable_block_reuse=True,
++        block_reuse_config={"policy": "per_conversation"},
++        mamba_state_config={"additional_snapshot_offsets_from_end": [2]},
++    )
++    monkeypatch.setenv(M._INFORWARD_ENV, "1")
++    _admitted(config, kv_cache_config=kv)
++    kv.mamba_state_config.additional_snapshot_offsets_from_end = [3]
++    with pytest.raises(ValueError, match=r"snapshot offset \[2\]"):
++        modeling_v2_resolve(config, _llm_args("require", kv_cache_config=kv))
++    monkeypatch.delenv(M._INFORWARD_ENV)
++    _admitted(config, kv_cache_config=kv)
++
++
+ @pytest.mark.cpu_only
+ @pytest.mark.parametrize(
+     "text_overrides",

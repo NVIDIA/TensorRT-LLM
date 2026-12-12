@@ -1,0 +1,86 @@
+diff --git a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
+index 0f1ea866062baa3ab8646e1f714b16a945b7e5f1..f57018a2c073c84de41c2ca6d77a428da250afe5 100644
+--- a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
++++ b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
+@@ -721,6 +721,8 @@ _FP8_ROWTILE_MAX_SCRATCH = 1 << 30  # capacity: fixed: bounds a per-call scratch
+ #: outputs then move by rounding. Read once, when the target is built; `check_deployment`
+ #: declines it without an FP8 KV cache, where it does nothing.
+ ROWTILE_SCRATCH_GROUPS_ENV = "TRTLLM_MODELING_V2_ROWTILE_SCRATCH_GROUPS"
++# Opt-in: grouping can change softmax rounding relative to direct NVFP4 prefill.
++_NVFP4_MIXED_GROUPS_ENV = "TRTLLM_MODELING_V2_NVFP4_MIXED_ROWTILE_GROUPS"
+ #: The stock MoE communication override (`communication_factory`), compared upper-cased like the
+ #: stock factory and, like it, read only under attention DP with `dp_size > 1`: other layouts
+ #: have no MoE round trip and ignore it. There `NVLINK_ONE_SIDED` runs the round trip as an
+@@ -4030,6 +4032,36 @@ def _rowtile_scratch_groups(md, page_bytes: int) -> tuple | None:
+     return tuple((starts[a], starts[b], n) for a, b, n in fill(lo))
+ 
+ 
++def _mixed_nvfp4_rowtile_groups(md, listed: int, page_bytes: int) -> tuple | None:
++    """Two complete, row-tile-sized context parts, each within the combined K/V scratch cap.
++
++    Split only between requests. Among feasible cuts prefer the smallest peak page count.
++    If either part would require a small-row or over-budget fallback, keep the original call.
++    """
++    cap = _FP8_ROWTILE_MAX_SCRATCH // page_bytes
++    n = md.num_ctx_tokens
++    if not cap < listed <= 2 * cap or n < 2 * _ROWTILE_MIN_ROWS:
++        return None
++    rows = md.seq_lens[: md.num_contexts].tolist()
++    lens = md.kv_lens_runtime[: md.num_contexts].tolist()
++    tpb = md.tokens_per_block
++    if len(rows) != md.num_contexts or len(lens) != md.num_contexts or sum(rows) != n:
++        return None
++    cut = None
++    best_peak = cap + 1
++    end = pages = 0
++    for r, k in zip(rows, lens):
++        if r <= 0 or k < r:
++            return None
++        end += r
++        pages += -(-k // tpb)
++        peak = max(pages, listed - pages)
++        if _ROWTILE_MIN_ROWS <= end <= n - _ROWTILE_MIN_ROWS and peak < best_peak:
++            cut = ((0, end, pages), (end, n, listed - pages))
++            best_peak = peak
++    return cut if pages == listed else None
++
++
+ def _sparse_gqa_rowtile(
+     core, kv, q, block_table, selected, request_indices, tpb, query_positions, fp8_pages
+ ):
+@@ -4358,7 +4390,7 @@ class _PrefillStep(NamedTuple):
+     stage: bool = False
+     # fp8 or NVFP4 pool only: `_fp8_context_pages`, the pages the row-tile pass widens.
+     fp8_pages: int | None = None
+-    # fp8 pool only: `_rowtile_scratch_groups`, None for one launch.
++    # Consecutive context row ranges and their page budgets, or None for one launch.
+     rowtile_groups: tuple | None = None
+     split: _Split | None = None
+     # Graph-replayable steps only: QSA per-row metadata over all `T` rows (padding = last row).
+@@ -4406,6 +4438,15 @@ class PrefillTarget:
+             )
+         self._selection_split = split
+         self._rowtile_groups = _weights.switch(ROWTILE_SCRATCH_GROUPS_ENV)
++        self._mixed_nvfp4_token_bytes = 0
++        if (
++            _weights.switch(_NVFP4_MIXED_GROUPS_ENV)
++            and core.mapping.world_size == 1
++            and core.num_layers == _QWEN4_35B_A3B_SHAPE[0]
++            and core.quant_mode == QM_NVFP4_KV_CACHE
++        ):
++            # Bytes per token after widening: K and V, both bf16, not packed NVFP4.
++            self._mixed_nvfp4_token_bytes = core.heads_kv * core.head_dim * 4
+         self._sequence_parallel = split
+         # TP sum, or reduce-scatter under SP; set by `forward`, a capture-time constant per bucket.
+         self._block_sum = core.tp_sum
+@@ -5456,6 +5497,10 @@ class PrefillTarget:
+         ):
+             kv0 = core._bound.pools.kv[core.attn_layers[0]]
+             rowtile_groups = _rowtile_scratch_groups(md, kv0.k[0].numel() * 4)
++        elif self._mixed_nvfp4_token_bytes and fp8_pages is not None and num_decode_tokens > 0:
++            rowtile_groups = _mixed_nvfp4_rowtile_groups(
++                md, fp8_pages, md.tokens_per_block * self._mixed_nvfp4_token_bytes
++            )
+         qsa_rows = None
+         if (
+             sparse

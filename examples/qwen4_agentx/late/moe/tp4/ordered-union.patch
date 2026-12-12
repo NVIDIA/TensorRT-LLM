@@ -1,0 +1,64 @@
+--- a/fp8BlockMoeTpb.cu
++++ b/fp8BlockMoeTpb.cu
+@@ -515,6 +515,53 @@
+         routeRow<Geo>(p, t, lane, s);
+     }
+     __syncthreads();
++    constexpr bool q4Trunk = Geo::kH == 2048 && Geo::kE == 256 && Geo::kK == 8 && Geo::kBlocks == 4
++        && Geo::kShItems == 4 && CS == 4 && kSh;
++    if (q4Trunk && T == 4 && p.shBlocks == 4)
++    {
++        // The TP4 trunk supplies 32 winning slots. Keep the ascending cross-row union and its
++        // logical cluster positions: a fixed per-row slot changes the BF16 summation order.
++        if (warp == 0)
++        {
++            constexpr unsigned mask = 0xffffffffu;
++            int const expert = s.topkId[lane / 8][lane % 8];
++            unsigned const equal = __match_any_sync(mask, expert);
++            unsigned const leaders = __ballot_sync(mask, lane == __ffs(equal) - 1);
++            unsigned lt = 0;
++            unsigned samePrefix = leaders;
++#pragma unroll
++            for (int bit = 7; bit >= 0; --bit)
++            {
++                bool const one = (expert & (1 << bit)) != 0;
++                unsigned const ones = __ballot_sync(mask, one);
++                if (one)
++                {
++                    lt |= samePrefix & ~ones;
++                }
++                samePrefix &= one ? ones : ~ones;
++            }
++            int const d = __popc(lt);
++            if (lane == __ffs(equal) - 1)
++            {
++                s.blkJ[d] = static_cast<uint16_t>(expert);
++                s.blkD[d] = static_cast<uint8_t>(d);
++            }
++            // Winners in one row are distinct: exactly one writer per [d][row].
++            s.slotOf[d][lane / 8] = static_cast<int8_t>(lane);
++            int const distinct = __popc(leaders);
++            if (lane < p.shBlocks)
++            {
++                s.blkJ[distinct + lane] = static_cast<uint16_t>(kShMark + lane);
++                s.blkD[distinct + lane] = 0;
++            }
++            if (lane == 0)
++            {
++                s.numBlk = distinct + p.shBlocks;
++            }
++        }
++    }
++    else
++    {
+     int myExpert = -1;
+     if (threadIdx.x < nSlots)
+     {
+@@ -593,6 +640,7 @@
+         {
+             s.numBlk = D + base + (kSh ? p.shBlocks : 0);
+         }
++    }
+     }
+     __syncthreads();
+     // Every CTA is resident by now: the next kernel may start its prologue.
