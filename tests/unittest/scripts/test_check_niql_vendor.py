@@ -14,23 +14,54 @@ import pytest
 pytestmark = pytest.mark.cpu_only
 ROOT = Path(__file__).resolve().parents[3]
 NIQL = Path("cpp/tensorrt_llm/thop/niql")
+# The home and configuration directory of the tests' git and check commands (_env): an empty
+# directory of each test's own (_empty_home).
+_HOME = Path(os.devnull)
+
+
+def _vendored_copy(source: Path, destination: Path) -> Path:
+    """Copy the checker and the vendored NIQL directory from the tree at ``source``.
+
+    The directory is copied as the check defines it, NIQL_VERSION and the files its manifest lists,
+    so another file beside them in ``source``, such as a local build's object, stays behind.
+    Returns ``destination``, the copy's root.
+    """
+    (destination / "scripts").mkdir(parents=True)
+    shutil.copy(source / "scripts/check_niql_vendor.py", destination / "scripts")
+    lines = (source / NIQL / "NIQL_VERSION").read_text().splitlines()
+    entries = lines[lines.index("files:") + 1 :]
+    listed = [line.split(None, 1)[1].strip() for line in entries if line.strip()]
+    for name in ("NIQL_VERSION", *listed):
+        (destination / NIQL / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(source / NIQL / name, destination / NIQL / name)
+    return destination
+
+
+@pytest.fixture(autouse=True)
+def _empty_home(tmp_path: Path, monkeypatch) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setitem(globals(), "_HOME", home)
 
 
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
-    (tmp_path / "scripts").mkdir()
-    shutil.copy(ROOT / "scripts/check_niql_vendor.py", tmp_path / "scripts")
-    shutil.copytree(ROOT / NIQL, tmp_path / NIQL)
-    return tmp_path
+    return _vendored_copy(ROOT, tmp_path / "repo")
 
 
 def _env(**overrides: str) -> dict[str, str]:
     """The process's environment for the tests' git and check commands, with ``overrides``.
 
     It drops every inherited GIT_* variable: a Git hook that runs pytest sets GIT_INDEX_FILE and
-    GIT_DIR, which would point the scratch repository's commands at the caller's repository.
+    GIT_DIR, which would point the scratch repository's commands at the caller's repository. It
+    also gives them an empty home and configuration directory, and no system configuration, so no
+    Git setting of the developer's or the host's (an excludes file, attributes, a line-ending
+    conversion) changes what they stage. The overrides come last.
     """
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(
+        HOME=str(_HOME), XDG_CONFIG_HOME=str(_HOME), GIT_CONFIG_NOSYSTEM="1", GIT_ATTR_NOSYSTEM="1"
+    )
     env.update(overrides)
     return env
 
@@ -65,6 +96,19 @@ def staged(repo: Path) -> Path:
 
 def test_the_vendored_copy_matches_its_manifest(repo: Path):
     result = _check(repo)
+    assert result.returncode == 0, result.stderr
+
+
+def test_the_copy_leaves_files_the_manifest_does_not_list_behind(tmp_path: Path):
+    """The tests' copy of the vendored directory holds NIQL_VERSION and the files it lists.
+
+    So a local build's object beside them in the tree the tests run from, as the index check's
+    test below makes, does not fail every check that expects a clean copy. Fail-before: the copy
+    took the directory whole, and the check of a copy returned 1 for the object.
+    """
+    source = _vendored_copy(ROOT, tmp_path / "source")
+    (source / NIQL / "niql_lib.o").write_bytes(b"\x7fELF")
+    result = _check(_vendored_copy(source, tmp_path / "copy"))
     assert result.returncode == 0, result.stderr
 
 
@@ -119,7 +163,22 @@ def test_the_index_check_ignores_files_the_index_does_not_hold(staged: Path):
     assert "niql/niql_lib.o: not listed in NIQL_VERSION" in result.stderr
 
 
-def test_the_index_check_refuses_a_staged_file_the_manifest_does_not_list(staged: Path):
+@pytest.mark.parametrize("excluded", [False, True], ids=["plain", "developer_excludes"])
+def test_the_index_check_refuses_a_staged_file_the_manifest_does_not_list(
+    staged: Path, excluded: bool, tmp_path: Path, monkeypatch
+):
+    """The index check refuses a staged file that the manifest does not list.
+
+    ``excluded``: the developer's own Git excludes file names extra.c. The tests' git commands
+    read no user or system configuration, so the explicit add still stages the file.
+    Fail-before (``excluded``): the add failed, the path being ignored.
+    """
+    if excluded:
+        developer = tmp_path / "developer"
+        (developer / "git").mkdir(parents=True)
+        (developer / "git" / "ignore").write_text("extra.c\n")
+        monkeypatch.setenv("HOME", str(developer))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(developer))
     (staged / NIQL / "src/extra.c").write_text("int extra;\n")
     _git(staged, "add", str(NIQL / "src/extra.c"))
     result = _check(staged, "--index")
