@@ -683,6 +683,18 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
                 f"projections {stale[:5]}; send input_scale or run with "
                 "force_dynamic_quantization=True"
             )
+        missing_ws2 = [
+            name
+            for name, m in self.named_modules()
+            if getattr(m, "tmp_nvfp4_input_scales_list", None)
+            and not getattr(m, "tmp_nvfp4_weight_scale_2_list", None)
+            and isinstance(getattr(m, "quant_method", None), NVFP4LinearMethod)
+        ]
+        if missing_ws2:
+            raise ValueError(
+                "glm5_next weight update sent input_scale without weight_scale_2 for NVFP4 "
+                f"projections {missing_ws2[:5]}"
+            )
         super().post_load_weights()
 
     def load_weights(
@@ -968,11 +980,19 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
                     staging = self.__dict__.setdefault("_partial_fused_staging", {})
                     written = self.__dict__.setdefault("_partial_fused_written", set())
                     key = (owner, fused_path)
+                    if key not in staging:
+                        direct_slots = [parts.get(i, {}) for i in range(expected_parts)]
+                        if all(coupled <= s.keys() for s in direct_slots) or (
+                            key in written and not any(coupled & s.keys() for s in direct_slots)
+                        ):
+                            written.add(key)
+                            load_linear(fused_path, direct_slots)
+                            continue
                     group_state = staging.setdefault(key, {})
                     for pos, part_dict in parts.items():
                         slot = group_state.setdefault(pos, {})
                         for label, tensor in part_dict.items():
-                            slot[label] = tensor.detach().cpu().clone()
+                            slot[label] = tensor.detach().to(device="cpu", copy=True)
                     slots = [group_state.get(i, {}) for i in range(expected_parts)]
                     if all(coupled <= s.keys() for s in slots) or (
                         key in written and not any(coupled & s.keys() for s in slots)
@@ -1006,16 +1026,36 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
                         "(weight_scale_2, input_scale); exclude the sources from quantization"
                     )
                 if allow_partial_loading and expected_parts is not None:
-                    # Stage parts split across byte-based refit buckets off the
-                    # caller's IPC buffers, loading each label once every source
-                    # part has arrived.
+                    # Fast path when no parts are staged yet: load any complete label
+                    # directly on its incoming device, staging only genuinely split halves.
                     staging = self.__dict__.setdefault("_partial_fused_staging", {})
                     key = (owner, fused_path)
+                    remaining = parts
+                    if key not in staging:
+                        flushed_labels: set[str] = set()
+                        for label in ("weight", "weight_scale_inv"):
+                            if all(label in parts.get(i, {}) for i in range(expected_parts)):
+                                merged_tensor = torch.cat(
+                                    [parts[i][label] for i in range(expected_parts)], dim=0
+                                )
+                                load_linear(fused_path, [{label: merged_tensor}])
+                                flushed_labels.add(label)
+                        remaining = {
+                            pos: {
+                                label: tensor
+                                for label, tensor in part_dict.items()
+                                if label not in flushed_labels
+                            }
+                            for pos, part_dict in parts.items()
+                        }
+                        remaining = {pos: d for pos, d in remaining.items() if d}
+                        if not remaining:
+                            continue
                     group_state = staging.setdefault(key, {})
-                    for pos, part_dict in parts.items():
+                    for pos, part_dict in remaining.items():
                         slot = group_state.setdefault(pos, {})
                         for label, tensor in part_dict.items():
-                            slot[label] = tensor.detach().cpu().clone()
+                            slot[label] = tensor.detach().to(device="cpu", copy=True)
                     for label in ("weight", "weight_scale_inv"):
                         if all(label in group_state.get(i, {}) for i in range(expected_parts)):
                             merged_tensor = torch.cat(
@@ -1509,11 +1549,13 @@ class Glm5NextSparseAttention(nn.Module):
                 "glm5_next sparse MLA absorption expects the BF16-excluded "
                 f"kv_b_proj weight, got dtype {weight.dtype}"
             )
-        per_head = weight.view(
-            self.num_heads, self.qk_nope_head_dim + self.v_head_dim, self.kv_lora_rank
-        )
-        w_k = per_head[:, : self.qk_nope_head_dim, :].contiguous()
-        w_v_t = per_head[:, self.qk_nope_head_dim :, :].transpose(1, 2).contiguous()
+        with torch.inference_mode(False):
+            w = weight.detach().clone() if weight.is_inference() else weight.detach()
+            per_head = w.view(
+                self.num_heads, self.qk_nope_head_dim + self.v_head_dim, self.kv_lora_rank
+            )
+            w_k = per_head[:, : self.qk_nope_head_dim, :].contiguous()
+            w_v_t = per_head[:, self.qk_nope_head_dim :, :].transpose(1, 2).contiguous()
         self._absorbed_kv_b_cache = (key, w_k, w_v_t)
         return w_k, w_v_t
 
@@ -1528,10 +1570,19 @@ class Glm5NextSparseAttention(nn.Module):
         if cached is None:
             self.absorbed_kv_b()
             return
+        _, w_k, w_v_t = cached
+        if (
+            w_k.is_inference()
+            or w_v_t.is_inference()
+            or w_k.device != weight.device
+            or w_v_t.device != weight.device
+        ):
+            self._absorbed_kv_b_cache = None
+            self.absorbed_kv_b()
+            return
         per_head = weight.view(
             self.num_heads, self.qk_nope_head_dim + self.v_head_dim, self.kv_lora_rank
         )
-        _, w_k, w_v_t = cached
         w_k.copy_(per_head[:, : self.qk_nope_head_dim, :])
         w_v_t.copy_(per_head[:, self.qk_nope_head_dim :, :].transpose(1, 2))
         self._absorbed_kv_b_cache = ((weight.data_ptr(), weight._version), w_k, w_v_t)

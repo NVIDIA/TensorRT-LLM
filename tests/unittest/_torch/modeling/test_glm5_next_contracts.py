@@ -2125,14 +2125,17 @@ def test_glm5_next_bf16_and_partial_loading(monkeypatch) -> None:
     assert torch.equal(kda._packed_conv_weight[:4], q_conv_new.squeeze(1))
     assert torch.equal(kda._mtp_conv_weights[0], q_conv_new.squeeze(1).float())
 
-    # 4. Sparse attention post_load_weights refreshes absorbed_kv_b in place after .data.copy_.
+    # 4. Sparse attention post_load_weights refreshes absorbed_kv_b in place after .data.copy_,
+    #    including when absorbed_kv_b() was first materialized under torch.inference_mode().
     sparse = Glm5NextSparseAttention.__new__(Glm5NextSparseAttention)
     torch.nn.Module.__init__(sparse)
     sparse.num_heads, sparse.qk_nope_head_dim, sparse.v_head_dim, sparse.kv_lora_rank = 2, 2, 2, 4
     sparse.kv_b_proj = SimpleNamespace(
         weight=torch.nn.Parameter(torch.ones(8, 4, dtype=torch.bfloat16))
     )
-    w_k0, w_v_t0 = sparse.absorbed_kv_b()
+    with torch.inference_mode():
+        w_k0, w_v_t0 = sparse.absorbed_kv_b()
+    assert not w_k0.is_inference() and not w_v_t0.is_inference()
     wk_ptr, wv_ptr = w_k0.data_ptr(), w_v_t0.data_ptr()
     sparse.kv_b_proj.weight.data.copy_(torch.full((8, 4), 4.0, dtype=torch.bfloat16))
     sparse.post_load_weights()
@@ -2140,6 +2143,16 @@ def test_glm5_next_bf16_and_partial_loading(monkeypatch) -> None:
     assert (w_k1.data_ptr(), w_v_t1.data_ptr()) == (wk_ptr, wv_ptr)
     assert torch.equal(w_k1, torch.full((2, 2, 4), 4.0, dtype=torch.bfloat16))
     assert torch.equal(w_v_t1, torch.full((2, 4, 2), 4.0, dtype=torch.bfloat16))
+    # Fallback rebuilds if a pre-existing cached tensor is an inference tensor.
+    with torch.inference_mode():
+        sparse._absorbed_kv_b_cache = (
+            (sparse.kv_b_proj.weight.data_ptr(), sparse.kv_b_proj.weight._version),
+            w_k1.clone(),
+            w_v_t1.clone(),
+        )
+    sparse.post_load_weights()
+    w_k2, w_v_t2 = sparse.absorbed_kv_b()
+    assert not w_k2.is_inference() and not w_v_t2.is_inference()
 
     # 5. Split fused projections: gate_up_proj loads per-shard; replicated fusions stage across buckets.
     gate_w = torch.full((2, 4), 5.0, dtype=torch.bfloat16)
@@ -2212,8 +2225,14 @@ def test_glm5_next_bf16_and_partial_loading(monkeypatch) -> None:
     del nvfp4_static.tmp_nvfp4_input_scales_list
     nvfp4_static.force_dynamic_quantization = True
     model.post_load_weights()
+    # Reverse mismatch: input_scale without weight_scale_2 fails even when dynamic quant is on.
+    del nvfp4_static.tmp_nvfp4_weight_scale_2_list
+    nvfp4_static.tmp_nvfp4_input_scales_list = [torch.tensor(1.0)]
+    with pytest.raises(ValueError, match="without weight_scale_2"):
+        model.post_load_weights()
     model.pre_reload_weights()
     assert not hasattr(nvfp4_static, "tmp_nvfp4_weight_scales")
+    assert not hasattr(nvfp4_static, "tmp_nvfp4_input_scales_list")
     assert not hasattr(nvfp4_static, "tmp_nvfp4_weight_scale_2_list")
     delattr(model, "nvfp4_static")
 
@@ -2223,6 +2242,18 @@ def test_glm5_next_bf16_and_partial_loading(monkeypatch) -> None:
     _reload({"model.layers.0.fused.a_proj.weight": "k_a"}, {"k_a": part_a})
     _reload({"model.layers.0.fused.b_proj.weight": "k_b"}, {"k_b": part_b})
     assert torch.equal(layer0.fused.fused_ab.weight.data, torch.cat([part_a, part_b], dim=0))
+    # Two-bucket FP8 weight_scale_inv staging concatenates scales in source order.
+    scale_a = torch.full((1, 1), 1.25, dtype=torch.float32)
+    scale_b = torch.full((1, 1), 2.5, dtype=torch.float32)
+    layer0.fused.fused_ab.calls.clear()
+    _reload({"model.layers.0.fused.a_proj.weight_scale_inv": "ks_a"}, {"ks_a": scale_a})
+    assert layer0.fused.fused_ab.calls == []
+    _reload({"model.layers.0.fused.b_proj.weight_scale_inv": "ks_b"}, {"ks_b": scale_b})
+    assert len(layer0.fused.fused_ab.calls) == 1
+    assert torch.equal(
+        layer0.fused.fused_ab.calls[0][0][0]["weight_scale_inv"],
+        torch.cat([scale_a, scale_b], dim=0),
+    )
     model.post_load_weights()
     # Incomplete staged group raises at post_load_weights() and stays pending until pre_reload_weights().
     _reload({"model.layers.0.fused.a_proj.weight": "k_a"}, {"k_a": part_a})
@@ -2254,8 +2285,25 @@ def test_glm5_next_bf16_and_partial_loading(monkeypatch) -> None:
 
     vit = Glm5NextVisionModel.__new__(Glm5NextVisionModel)
     torch.nn.Module.__init__(vit)
+    vit.spatial_merge_size = 2
+    vit.post_layernorm = torch.nn.Identity()
+    vit.merger = torch.nn.Identity()
+    vit._downsample_gemm_weight = None
     vit.downsample = torch.nn.Conv2d(2, 4, kernel_size=2, stride=2, dtype=torch.bfloat16)
     vit.downsample.weight.data.fill_(1.0)
+    vit.downsample.bias.data.zero_()
+    # Materializing _downsample_gemm_weight via project_merged() under inference_mode() yields a
+    # non-inference buffer that post_load_weights() refreshes in place.
+    with torch.inference_mode():
+        vit.project_merged(torch.ones(4, 2, dtype=torch.bfloat16))
+    assert vit._downsample_gemm_weight is not None
+    assert not vit._downsample_gemm_weight.is_inference()
+    ds_ptr = vit._downsample_gemm_weight.data_ptr()
+    vit.downsample.weight.data.fill_(3.0)
+    vit.post_load_weights()
+    assert vit._downsample_gemm_weight.data_ptr() == ds_ptr
+    assert torch.equal(vit._downsample_gemm_weight, torch.full((4, 8), 3.0, dtype=torch.bfloat16))
+    # Fallback also recovers if an inference tensor was somehow cached directly.
     with torch.inference_mode():
         vit._downsample_gemm_weight = (
             vit.downsample.weight.permute(0, 2, 3, 1).reshape(4, -1).contiguous()
@@ -2264,8 +2312,3 @@ def test_glm5_next_bf16_and_partial_loading(monkeypatch) -> None:
     vit.post_load_weights()
     assert not vit._downsample_gemm_weight.is_inference()
     assert torch.equal(vit._downsample_gemm_weight, torch.full((4, 8), 2.0, dtype=torch.bfloat16))
-    ds_ptr = vit._downsample_gemm_weight.data_ptr()
-    vit.downsample.weight.data.fill_(3.0)
-    vit.post_load_weights()
-    assert vit._downsample_gemm_weight.data_ptr() == ds_ptr
-    assert torch.equal(vit._downsample_gemm_weight, torch.full((4, 8), 3.0, dtype=torch.bfloat16))

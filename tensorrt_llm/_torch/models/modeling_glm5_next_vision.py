@@ -731,7 +731,8 @@ class Glm5NextVisionModelBase(nn.Module):
             params_map={r"(.*?)attn\.proj\.(.*)": r"\1attn.o_proj.\2"},
             allow_partial_loading=allow_partial_loading,
         )
-        self.visual._refresh_downsample_weight()
+        if "downsample.weight" in converted:
+            self.visual._refresh_downsample_weight()
 
     def enable_blocks_cuda_graph(self, *, device: Optional[torch.device] = None) -> None:
         """Capture the configured encoder CUDA graphs (no-op when not configured)."""
