@@ -33,6 +33,7 @@ from .attention_adapters.runtime import H3AttentionRuntime
 from .linear import Linear, shard_bounds
 from .norm import PerHeadRMSNorm
 from .ulysses_attention import H3UlyssesAttention, wrap_parallel_attention
+from .ulysses_peer_write_attention import H3UlyssesPeerWriteAttention
 
 
 class QKVMode(str, Enum):
@@ -196,8 +197,14 @@ class MiniMaxH3Attention(nn.Module):
             runtime=runtime,
         )
         self.attn = wrap_parallel_attention(
-            inner, visual_gen_mapping=vgm, async_ulysses=self.use_async_ulysses, runtime=runtime
+            inner,
+            visual_gen_mapping=vgm,
+            async_ulysses=self.use_async_ulysses,
+            runtime=runtime,
+            fused_qkv_epilogue=self.fuse_qkv_qk_epilogue,
         )
+        # Whether the fused QKV kernel of this layer stores into the Ulysses head owners.
+        self._peer_push = isinstance(self.attn, H3UlyssesPeerWriteAttention) and self.attn.peer_push
 
     def _inner_attention_config(self, model_config: DiffusionModelConfig) -> DiffusionModelConfig:
         return _dense_attention_model_config(model_config)
@@ -271,6 +278,19 @@ class MiniMaxH3Attention(nn.Module):
                 valid_seq_len=valid_seq_len,
                 token_tags=token_tags,
             )
+        # The QKV GEMM of a peer-write layer stores Q/K/V straight into the Ulysses head owners.
+        if self._peer_push and self.fuse_qk_norm_rope and rotary_emb is not None:
+            pushed = self._forward_peer_push(
+                hidden_states,
+                rotary_emb,
+                key_padding_mask=key_padding_mask,
+                discard_padded_queries=True,
+                valid_seq_len=valid_seq_len,
+                timestep=timestep,
+                token_tags=token_tags,
+            )
+            if pushed is not None:
+                return self.to_out[0](pushed)
         query, key, value = self._project_qkv(hidden_states, rotary_emb)
         hidden_states = self._attn_impl(
             query,
@@ -283,6 +303,23 @@ class MiniMaxH3Attention(nn.Module):
             token_tags=token_tags,
         )
         return self.to_out[0](hidden_states)
+
+    def _forward_peer_push(self, hidden_states, rotary_emb, **kwargs):
+        """Project, exchange and attend with the QKV GEMM storing into the Ulysses head owners.
+
+        Returns the attention output ``[batch, rows, hidden]`` (a borrowed view: feed ``to_out``
+        at once), or None when this call cannot push and takes the regular path.
+        """
+        assert isinstance(self.attn, H3UlyssesPeerWriteAttention)
+        out = self.attn.forward_push(
+            hidden_states,
+            rotary_emb,
+            self.qkv_proj.weight,
+            self.norm_q.weight,
+            self.norm_k.weight,
+            filter_adapter_inputs(self.attn.inner, kwargs),
+        )
+        return None if out is None else out.flatten(2)
 
     def _project_qkv(self, hidden_states, rotary_emb):
         batch_size, sequence_length = hidden_states.shape[:2]

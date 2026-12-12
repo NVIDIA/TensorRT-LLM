@@ -4,8 +4,9 @@
 """Helpers shared by the tests of the MiniMax-H3 peer-write Ulysses exchange.
 
 For CPU tests: a pure-torch stand-in for ``triton.language`` that executes the peer-write
-kernels' own program text, and a stand-in for the symmetric-memory pool that holds the receive
-buffers of every rank of a group in one process. For GPU tests: the launcher of real ranks.
+kernels' own program text, a stand-in for the symmetric-memory pool that holds the receive
+buffers of every rank of a group in one process, and a stand-in for the PUSH QKV kernel that
+performs the kernel's stores. For GPU tests: the launcher of real ranks and their inputs.
 """
 
 import inspect
@@ -27,7 +28,22 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
     H3AttentionRuntime,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.ulysses_peer_write_attention import (
+    H3UlyssesPeerWriteAttention,
     H3UlyssesPeerWriteExchanges,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels import (
+    qkv_qk_rope_push_cute as push_module,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels.qkv_qk_rope_cute import (
+    HD,
+    HEAD_DIM,
+    K_DIM,
+    N_QKV,
+    NUM_HEADS,
+    ROT,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.qkv_qk_rope import (
+    h3_qkv_qk_norm_rope,
 )
 from tensorrt_llm._torch.visual_gen.parallel import _ulysses_peer_write_kernels as kernels
 from tensorrt_llm._torch.visual_gen.parallel import ulysses_peer_write as peer_write_module
@@ -283,6 +299,101 @@ class SumAttention:
 
 
 # ---------------------------------------------------------------------------------------------
+# The PUSH QKV kernel on CPU: a stand-in that performs the kernel's stores
+# ---------------------------------------------------------------------------------------------
+
+_TILE_ROWS, _SUBTILE = 128, 32
+_N_TILES = NUM_HEADS // 2  # an N tile of the kernel holds two heads of one kind
+
+
+def stand_in_qkv(x: torch.Tensor) -> torch.Tensor:
+    """Q, K and V ``[3, rows, 7168]`` as an exact function of ``x``: the tests are about where
+    values go, not about the projection."""
+    wide = torch.cat((x, x[:, : HD - K_DIM]), dim=1)
+    return torch.stack((wide, wide * 2, wide * 4))
+
+
+def stand_in_qkv_4d(x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """``stand_in_qkv`` as the ``[1, rows, 56, 128]`` tensors the peer-write exchange takes."""
+    return tuple(t.view(1, x.shape[0], NUM_HEADS, HEAD_DIM) for t in stand_in_qkv(x))
+
+
+def emulate_push_stores(values: torch.Tensor, destinations: list[torch.Tensor]) -> int:
+    """Do what the PUSH kernel's epilogue does with ``values`` (``[3, rows, 7168]``).
+
+    One store per (128-row CTA block, kind, N tile, subtile), addressed by the kernel's own
+    ``push_store_target``. A store moves a ``(128, 32)`` box and, like a TMA store, drops what
+    lies beyond the destination tensor. The grid covers whole 256-row clusters, so blocks may
+    start at or behind this rank's last row. Returns the number of stores that moved anything.
+    """
+    rows = values.shape[1]
+    heads_per_rank = NUM_HEADS // len(destinations)
+    blocks = 2 * -(-rows // (2 * _TILE_ROWS))
+    stores = 0
+    for kind in range(3):
+        for tile in range(_N_TILES):
+            for sub in range(8):
+                # The kernel's three call sites: (tile * 2 + h, s) and (tile * 2 + h, 3) for
+                # Q and K, (tile * 2 + sub // 4, sub % 4) for V. The same eight pairs.
+                head, quarter = tile * 2 + sub // 4, sub % 4
+                select, coordinates = push_module.push_store_target(
+                    heads_per_rank, kind, head, quarter
+                )
+                target = destinations[select]
+                column = coordinates[0] * _SUBTILE
+                assert column + _SUBTILE <= target.shape[1], "a store may only be clipped in rows"
+                assert 0 <= coordinates[1] < target.shape[2]
+                target = target[:, :, coordinates[1]]
+                source_column = (tile * 8 + sub) * _SUBTILE
+                for block in range(blocks):
+                    first = block * _TILE_ROWS
+                    last = min(first + _TILE_ROWS, target.shape[0])
+                    if last <= first:
+                        continue
+                    box = target[first:last, column : column + _SUBTILE]
+                    # The receive buffers start as NaN: every element is stored exactly once.
+                    assert torch.isnan(box).all(), (kind, head, quarter, block)
+                    box.copy_(values[kind, first:last, source_column : source_column + _SUBTILE])
+                    stores += 1
+    return stores
+
+
+def push_kernel(monkeypatch: pytest.MonkeyPatch) -> list[tuple]:
+    """Replace the compiled PUSH kernel by the stand-in and pretend the GPU can run it.
+
+    Returns the list that records every launch as ``(shape of x, number of destinations)``.
+    """
+    launches: list[tuple] = []
+
+    def run_push(x, weight, weight_q, weight_k, cos, sin, destinations):
+        launches.append((tuple(x.shape), len(destinations)))
+        emulate_push_stores(stand_in_qkv(x), destinations)
+
+    monkeypatch.setattr(push_module, "run_push", run_push)
+    monkeypatch.setattr(push_module, "qkv_qk_rope_push_available", lambda device=None: True)
+    # The local fused kernel's gate refuses CPU tensors; the PUSH gate asks it first.
+    monkeypatch.setattr(type(h3_qkv_qk_norm_rope), "can_use", lambda self, **kwargs: True)
+    return launches
+
+
+def projection_inputs(rows: int, generator: torch.Generator) -> tuple[torch.Tensor, ...]:
+    """One rank's operator inputs. The weight is never read by the stand-in kernel."""
+    x = torch.randn(rows, K_DIM, generator=generator).to(torch.bfloat16)
+    weight = torch.empty(N_QKV, K_DIM, dtype=torch.bfloat16)
+    norm_weight = torch.ones(HEAD_DIM, dtype=torch.bfloat16)
+    cos = torch.zeros(rows, ROT)
+    return x, weight, norm_weight, norm_weight, cos, cos
+
+
+def push_wrapper(
+    exchange: UlyssesPeerWrite, inner, group=None, **options
+) -> H3UlyssesPeerWriteAttention:
+    """The H3 peer-write wrapper of ``inner`` on a CPU exchange, built without a process group."""
+    with patch.object(dist, "get_world_size", return_value=exchange.size):
+        return H3UlyssesPeerWriteAttention(inner, group or SimpleNamespace(), exchange, **options)
+
+
+# ---------------------------------------------------------------------------------------------
 # Real ranks
 # ---------------------------------------------------------------------------------------------
 
@@ -360,3 +471,30 @@ def poison(exchange: UlyssesPeerWrite) -> None:
     exchange.fill_local(float("nan"))
     torch.cuda.synchronize()
     dist.barrier()
+
+
+def gpu_weights(device: torch.device) -> dict[str, torch.Tensor]:
+    """Weights of an H3 attention layer from a CPU generator: the same values on every rank."""
+    generator = torch.Generator().manual_seed(11)
+    weight = (torch.randn(N_QKV, K_DIM, generator=generator) * 0.02).to(torch.bfloat16)
+    to_out = (torch.randn(K_DIM, HD, generator=generator) * 0.02).to(torch.bfloat16)
+    norms = [
+        (2.0 * (1.0 + 0.1 * torch.randn(HEAD_DIM, generator=generator))).to(torch.bfloat16)
+        for _ in range(2)
+    ]
+    state = {
+        "qkv_proj.weight": weight,
+        "norm_q.weight": norms[0],
+        "norm_k.weight": norms[1],
+        "to_out.0.weight": to_out,
+    }
+    return {name: tensor.to(device) for name, tensor in state.items()}
+
+
+def gpu_rows(rank: int, rows: int, device: torch.device) -> tuple[torch.Tensor, ...]:
+    """Layer input and RoPE table of ``rank``, the same on whichever rank computes them."""
+    generator = torch.Generator().manual_seed(1000 + rank)
+    x = torch.randn(rows, K_DIM, generator=generator).to(torch.bfloat16)
+    angle = torch.rand(rows, ROT // 2, generator=generator) * 6.283
+    angle = torch.cat((angle, angle), dim=-1)
+    return x.to(device), angle.cos().to(device), angle.sin().to(device)

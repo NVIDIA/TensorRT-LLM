@@ -49,6 +49,15 @@ stream, hence after every kernel the peer queued before it. So:
 
 That is two cross-rank waits per attention call. No barrier precedes a store.
 
+Producer-side stores
+--------------------
+``push_qkv`` is ``exchange_qkv`` for a caller whose projection kernel can write through
+peer-mapped tensors: it hands the caller this rank's row window of every rank's planes, the
+caller's kernel stores Q, K and V there itself, and the same barrier follows. The transport
+launch disappears; the planes, the barrier, the returned view and its lifetime are those of
+``exchange_qkv``, so the two can alternate freely on one exchange and ``exchange_output``
+follows either. Rank 0 logs the first producer-side store.
+
 Every rank must issue the same sequence of exchanges with the same shapes: decide eligibility
 only from facts all ranks share (``decline_reason``). A barrier whose peer never arrives (a rank
 that raised or died between two barriers) traps on the device after ``timeout_ms`` with PyTorch's
@@ -102,7 +111,7 @@ graphs.
 """
 
 import socket
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import count
@@ -186,6 +195,8 @@ class UlyssesPeerWrite:
         self.unavailable_reason: str | None = None
         self.completed = 0
         """int: Exchanges (Q/K/V and output) this rank has finished."""
+        self.pushed = 0
+        """int: Q/K/V exchanges of this rank whose stores a producer kernel made (``push_qkv``)."""
         self.reallocations = 0
         self.last_qkv_word_bytes = 0
         self.last_output_word_bytes = 0
@@ -193,6 +204,7 @@ class UlyssesPeerWrite:
         self._prepared = False
         self._plans: dict[tuple[int, int, int], _Plan] = {}
         self._targets: dict[int, list[torch.Tensor]] = {}
+        self._push_views: dict[tuple[int, int, int], list[torch.Tensor]] = {}
         self._launches: dict[tuple, PeerWriteLaunch] = {}
         self._active: _Plan | None = None
         self._in_flight = ""
@@ -200,6 +212,15 @@ class UlyssesPeerWrite:
         _exchanges[self.identifier] = self
 
     # --- setup ------------------------------------------------------------------------------
+
+    @classmethod
+    def lookup(cls, identifier: int, group_size: int) -> "UlyssesPeerWrite":
+        """The live exchange that a custom operator names by ``identifier``.
+
+        Operators carry the exchange as an integer so that a compiled graph holds no reference
+        to it. Raises when the exchange is gone or serves another group size.
+        """
+        return _exchange(identifier, group_size)
 
     @property
     def available(self) -> bool:
@@ -232,15 +253,27 @@ class UlyssesPeerWrite:
                 f"{self.size} ranks, barrier deadline {self.timeout_ms} ms."
             )
 
-    def _collective_decline_reason(self) -> str:
-        """Why the group cannot run peer writes, the same string on every rank; empty if it can."""
-        # These first facts are the same on every rank, so no rank enters a collective alone.
+    def host_decline_reason(self) -> str:
+        """Why the group cannot run peer writes, from what a rank knows without a collective.
+
+        The same string on every rank; empty when the group passes these checks. ``prepare``
+        starts with them, so a group that fails here never becomes available. A caller that
+        compiles a producer kernel for ``push_qkv`` at load time asks here first.
+        """
         if self.size not in _SUPPORTED_SIZES:
             return f"a group of 2, 4 or 8 ranks is required, the group has {self.size}"
         # Symmetric-memory rendezvous counts are process-wide, so a subgroup cannot allocate
         # beside other users of the allocator.
         if self.size != dist.get_world_size():
             return "symmetric memory does not support this subgroup"
+        return ""
+
+    def _collective_decline_reason(self) -> str:
+        """Why the group cannot run peer writes, the same string on every rank; empty if it can."""
+        # These first facts are the same on every rank, so no rank enters a collective alone.
+        reason = self.host_decline_reason()
+        if reason:
+            return reason
         hostname, uuid, arch, error = "", "", (None, None), ""
         try:
             hostname = socket.gethostname()
@@ -333,6 +366,22 @@ class UlyssesPeerWrite:
             return "autograd is enabled"
         return None
 
+    def push_decline_reason(self, batch: int, rows: int, heads: int, dim: int) -> str | None:
+        """Why ``push_qkv`` cannot serve Q/K/V of this geometry, or ``None`` when it can.
+
+        ``decline_reason`` for a caller that has no Q/K/V tensors, because its projection kernel
+        is going to write them. Reads only facts that every rank of the group shares.
+
+        Args:
+            batch: Batch size of the projection.
+            rows: This rank's sequence rows.
+            heads: Heads of the whole group.
+            dim: Head dimension.
+        """
+        if self._pool is None:
+            return self.unavailable_reason or "the peer-write exchange was not prepared"
+        return self._geometry_decline_reason(batch, rows, heads, dim)
+
     # --- exchanges --------------------------------------------------------------------------
 
     def exchange_qkv(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
@@ -362,6 +411,70 @@ class UlyssesPeerWrite:
             next ``exchange_qkv``.
         """
         return _peer_write_output_op(output, self.identifier, self.size)
+
+    def push_qkv(
+        self,
+        rows: int,
+        heads: int,
+        dim: int,
+        store: Callable[[list[torch.Tensor]], None],
+    ) -> torch.Tensor:
+        """Let the producer of Q/K/V store them into every head owner; return this rank's heads.
+
+        ``exchange_qkv`` without the transport launch. ``store`` is called once with this
+        rank's row window of every rank's planes, in rank order, and must queue on the current
+        stream the kernel that writes every (row, head) of this rank's Q, K and V there. The
+        Q/K/V barrier follows, so the same protocol and lifetime rules apply, and
+        ``exchange_output`` completes the attention call.
+
+        The windows are views of BF16 memory, 16-byte aligned whenever the slots are, whose
+        dimension 0 is exactly ``rows``: one ``[rows, hpr * dim, 3]`` tensor per rank with
+        strides ``(hpr * dim, 1, S * hpr * dim)`` elements, the kind (Q, K, V) last.
+        ``hpr = heads / size``, ``S = size * rows``. Row ``i`` of a window is this rank's row
+        ``i``, which is row ``rank * rows + i`` of the owner's sequence.
+
+        Every rank must make this call for the same exchange, as for ``exchange_qkv``: decide
+        with ``push_decline_reason`` only. An exception raised by ``store`` leaves the exchange
+        refusing further calls, because the peers wait for this rank in the barrier.
+
+        Args:
+            rows: This rank's sequence rows.
+            heads: Heads of the whole group.
+            dim: Head dimension.
+            store: Receives the destination tensors and queues the producer kernel.
+
+        Returns:
+            What ``exchange_qkv`` returns: the planes of this rank's heads, a borrowed view
+            valid until this rank's next ``exchange_output``.
+        """
+        pool = self._usable_pool()
+        if self._active is not None:
+            raise RuntimeError(
+                "Ulysses peer write: push_qkv was called without exchange_output for the "
+                f"previous Q/K/V exchange on rank {self.rank}. Restart the process group."
+            )
+        reason = self.push_decline_reason(1, rows, heads, dim)
+        if reason is not None:
+            raise RuntimeError(
+                f"Ulysses peer write: push_qkv was called on an ineligible input ({reason}); "
+                "check push_decline_reason before the exchange."
+            )
+        # The reservation is collective and may fail: before any store, as in _write_qkv.
+        plan = self._plan(rows, heads, dim)
+        with self._critical("pushing Q/K/V"):
+            self._join_stream()
+            store(self._push_destinations(plan))
+            pool.barrier(_QKV_CHANNEL)
+        self._active = plan
+        self.pushed += 1
+        if self.pushed == 1 and self.rank == 0:
+            # Which kernel stored Q/K/V is invisible in the result: without this line a log
+            # cannot show that a producer ever did.
+            logger.info(
+                f"Ulysses peer-write exchange for {self.group.group_name}: the producer kernel "
+                "stored Q/K/V for the first time."
+            )
+        return plan.qkv.view(plan.qkv.shape)
 
     def _usable_pool(self) -> SymmMemPool:
         if self._pool is None:
@@ -544,6 +657,7 @@ class UlyssesPeerWrite:
     def _drop_views(self) -> None:
         self._plans.clear()
         self._targets.clear()
+        self._push_views.clear()
         self._launches.clear()
 
     def _cache_launch(self, key: tuple, launch: PeerWriteLaunch) -> None:
@@ -616,6 +730,29 @@ class UlyssesPeerWrite:
         return plan
 
     @torch.inference_mode(False)
+    def _push_destinations(self, plan: _Plan) -> list[torch.Tensor]:
+        """This rank's row window of every rank's Q/K/V planes (see ``push_qkv``), cached."""
+        key = (plan.rows, plan.heads, plan.head_dim)
+        views = self._push_views.get(key)
+        if views is not None:
+            return views
+        assert self._pool is not None
+        local_heads = plan.heads // self.size
+        sequence = self.size * plan.rows
+        elements = plan.rows * plan.heads * plan.head_dim  # one plane of the whole sequence
+        first_row = self.rank * plan.rows
+        views = []
+        for peer in range(self.size):
+            planes = self._pool.peer_slot(peer, 0).view(torch.bfloat16).narrow(0, 0, 3 * elements)
+            window = planes.view(3, sequence, local_heads * plan.head_dim)
+            window = window.narrow(1, first_row, plan.rows)
+            views.append(window.permute(1, 2, 0))
+        if len(self._push_views) >= _MAX_PLANS:
+            self._push_views.clear()
+        self._push_views[key] = views
+        return views
+
+    @torch.inference_mode(False)
     def _slot_targets(self, word_bytes: int) -> list[torch.Tensor]:
         """Every peer's slot as a word-typed tensor, padded to the kernels' pointer count."""
         targets = self._targets.get(word_bytes)
@@ -655,6 +792,7 @@ class UlyssesPeerWrite:
             available=self.available,
             unavailable_reason=self.unavailable_reason,
             completed=self.completed,
+            pushed=self.pushed,
             reallocations=self.reallocations,
             slot_nbytes=pool.slot_nbytes if pool is not None else 0,
             cached_shapes=sorted(self._plans),

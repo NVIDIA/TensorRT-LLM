@@ -18,6 +18,12 @@ for the others:
 
 Every check reads facts that all ranks of the group share, so the ranks decide alike.
 
+A layer of the wrapper that runs the fused QKV projection kernel also stores Q/K/V from that
+kernel's epilogue straight into the head owners (``forward_push``), which removes the Q/K/V
+store launch of the exchange. ``_select_peer_push`` decides this per layer at construction,
+where the kernel is compiled, and ``h3_qkv_qk_norm_rope_push.decline_reason`` per call; a layer
+or a call that cannot push projects Q/K/V locally and hands them to the exchange.
+
 Only a pipeline prepares the exchange (``H3PipelineBase.post_load_weights``), so a model built
 without one keeps the all-to-all exchange. There is no CUDA-graph check for the same reason:
 MiniMax-H3 pipelines refuse CUDA graphs.
@@ -34,6 +40,7 @@ from tensorrt_llm._torch.visual_gen.parallel.ulysses_peer_write import UlyssesPe
 from tensorrt_llm.logger import logger
 
 from ....catalog.comm.ulysses_peer_write import ulysses_peer_write_output, ulysses_peer_write_qkv
+from ..ops.qkv_qk_rope_push import h3_qkv_qk_norm_rope_push
 from .attention_adapters.fa4 import H3FA4Attention
 from .ulysses_attention import H3UlyssesAttention
 
@@ -47,6 +54,7 @@ _PEER_WRITE_ADAPTERS = (H3FA4Attention,)
 _PEER_WRITE_KWARGS = frozenset({"batch_size", "seq_len", "seq_len_kv", "key_padding_mask"})
 # What a declining layer or call keeps: the first half of its one log line.
 _KEEPS_ALL_TO_ALL = "keeps the all-to-all exchange"
+_KEEPS_LOCAL_QKV = "projects Q/K/V locally instead of storing them from the QKV GEMM"
 
 
 def _log_decline(group: Any, keeps: str, reason: str) -> None:
@@ -105,7 +113,9 @@ class H3UlyssesPeerWriteExchanges:
 class H3UlyssesPeerWriteAttention(H3UlyssesAttention):
     """Sync Ulysses around an H3 adapter with the peer-write exchange where a call can use it."""
 
-    def __init__(self, inner: Any, group: Any, exchange: UlyssesPeerWrite) -> None:
+    def __init__(
+        self, inner: Any, group: Any, exchange: UlyssesPeerWrite, *, peer_push: bool = False
+    ) -> None:
         """Initialize the wrapper.
 
         Args:
@@ -113,9 +123,12 @@ class H3UlyssesPeerWriteAttention(H3UlyssesAttention):
                 tensors.
             group: Ulysses process group.
             exchange: The group's peer-write exchange.
+            peer_push: Whether the layer's QKV GEMM stores Q/K/V into the head owners
+                (``forward_push``).
         """
         super().__init__(inner, group)
         self.peer_write = exchange
+        self.peer_push = peer_push
 
     def _inputs_decline(
         self, batch: int, rows: int, device: torch.device, kwargs: dict[str, Any]
@@ -184,6 +197,76 @@ class H3UlyssesPeerWriteAttention(H3UlyssesAttention):
         out = out.reshape(batch, seq, self.inner.num_heads, self.inner.head_dim)
         return ulysses_peer_write_output(self.peer_write, out)
 
+    def forward_push(
+        self,
+        hidden_states: torch.Tensor,
+        rotary_emb: tuple[torch.Tensor, torch.Tensor] | None,
+        weight: torch.Tensor,
+        norm_q_weight: torch.Tensor,
+        norm_k_weight: torch.Tensor,
+        kwargs: dict[str, Any],
+    ) -> torch.Tensor | None:
+        """One attention call whose QKV projection stores into the head owners.
+
+        The fused QKV GEMM of this rank writes every (row, head) of Q, K and V straight into
+        the receive planes of the rank that owns the head, the inner attention runs on this
+        rank's planes, and the peer-write output exchange returns the result.
+
+        Args:
+            hidden_states: The layer input ``[1, rows, hidden]``.
+            rotary_emb: ``(cos, sin)`` of this rank's rows, or None.
+            weight: The stacked ``[Q; K; V]`` projection weight.
+            norm_q_weight: Per-head Q RMSNorm weight.
+            norm_k_weight: Per-head K RMSNorm weight.
+            kwargs: The inner adapter's optional inputs, as ``forward`` receives them.
+
+        Returns:
+            ``[batch, rows, heads, dim]``, a borrowed view with the lifetime of
+            ``_peer_write_forward``'s result, or None when this call cannot push: the caller
+            then projects Q/K/V itself and calls ``forward``. The decision reads only facts
+            that every rank shares.
+        """
+        exchange = self.peer_write
+        if not exchange.available or hidden_states.ndim != 3:
+            return None
+        batch, rows = hidden_states.shape[:2]
+        # A call that the exchange cannot serve at all, pushed or not, returns None without a
+        # line: the caller takes ``forward`` next, which declines it for the same reason and
+        # reports it.
+        if (
+            exchange.push_decline_reason(
+                batch, rows, self.size * self.inner.num_heads, self.inner.head_dim
+            )
+            is not None
+            or self._inputs_decline(batch, rows, hidden_states.device, kwargs) is not None
+        ):
+            return None
+        reason = h3_qkv_qk_norm_rope_push.decline_reason(
+            exchange,
+            weight=weight,
+            norm_q_weight=norm_q_weight,
+            norm_k_weight=norm_k_weight,
+            hidden_states=hidden_states,
+            rotary_emb=rotary_emb,
+        )
+        if reason is not None:
+            # Compiled code traces the decline and does not log it.
+            if not torch.compiler.is_compiling():
+                _log_decline(self.group, _KEEPS_LOCAL_QKV, reason)
+            return None
+        assert rotary_emb is not None
+        cos, sin = rotary_emb
+        qkv = h3_qkv_qk_norm_rope_push(
+            exchange,
+            hidden_states.reshape(rows, hidden_states.shape[-1]),
+            weight,
+            norm_q_weight,
+            norm_k_weight,
+            cos,
+            sin,
+        )
+        return self._peer_write_attend(qkv, batch, rows, kwargs)
+
     def forward(
         self,
         q: torch.Tensor,
@@ -200,8 +283,39 @@ class H3UlyssesPeerWriteAttention(H3UlyssesAttention):
         return super().forward(q, k, v, **kwargs)
 
 
+def _select_peer_push(inner: Any, exchange: UlyssesPeerWrite, fused_qkv_epilogue: bool) -> bool:
+    """Whether a peer-write layer also stores Q/K/V from its QKV GEMM, from load-time facts.
+
+    Which kernel stores Q/K/V is the sending rank's business: the receive planes, the barrier
+    and the returned view are the same either way.
+
+    Args:
+        inner: Local-head H3 attention adapter.
+        exchange: The peer-write exchange of the layer's group.
+        fused_qkv_epilogue: Whether the layer runs the fused QKV projection kernel.
+    """
+    # ``prepare`` is going to decline such a group, and says why: its layers keep the
+    # all-to-all exchange, and no kernel is compiled for them.
+    if exchange.host_decline_reason():
+        return False
+    if not fused_qkv_epilogue:
+        reason = "the layer does not run the fused QKV projection kernel"
+    else:
+        reason = h3_qkv_qk_norm_rope_push.layer_decline_reason(
+            group_size=exchange.size, local_heads=inner.num_heads, head_dim=inner.head_dim
+        )
+    # Compile now, where an error is a load error on this rank. At the first attention call it
+    # would strike between the kernel's stores and the barrier the peers wait in.
+    if reason is None and not h3_qkv_qk_norm_rope_push.warm(group_size=exchange.size):
+        reason = "the PUSH kernel cannot run on this device"
+    if reason is None:
+        return True
+    _log_decline(exchange.group, _KEEPS_LOCAL_QKV, reason)
+    return False
+
+
 def wrap_peer_write_attention(
-    inner: Any, group: Any, runtime: H3AttentionRuntime
+    inner: Any, group: Any, runtime: H3AttentionRuntime, *, fused_qkv_epilogue: bool
 ) -> H3UlyssesPeerWriteAttention | None:
     """Return the peer-write wrapper of a sync-Ulysses layer, or None for the stock wrapper.
 
@@ -209,9 +323,12 @@ def wrap_peer_write_attention(
         inner: Local-head H3 attention adapter.
         group: Ulysses process group.
         runtime: The ``H3AttentionRuntime`` that owns the group's exchange.
+        fused_qkv_epilogue: Whether the layer runs the fused QKV projection kernel.
     """
     if type(inner) not in _PEER_WRITE_ADAPTERS:
         _log_decline(group, _KEEPS_ALL_TO_ALL, f"{type(inner).__name__} has no peer-write path")
         return None
     exchange = runtime.get_resource(H3UlyssesPeerWriteExchanges).get_exchange(group)
-    return H3UlyssesPeerWriteAttention(inner, group, exchange)
+    return H3UlyssesPeerWriteAttention(
+        inner, group, exchange, peer_push=_select_peer_push(inner, exchange, fused_qkv_epilogue)
+    )

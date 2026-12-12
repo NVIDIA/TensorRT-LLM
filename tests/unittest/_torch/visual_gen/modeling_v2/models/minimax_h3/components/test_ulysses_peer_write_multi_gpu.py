@@ -18,6 +18,12 @@ from tensorrt_llm._torch.visual_gen.config import (
     create_attention_metadata_state,
 )
 from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
+from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.comm.ulysses_peer_write import (
+    ulysses_peer_write_qkv,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
+    MiniMaxH3Attention,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters.fa4 import (
     H3FA4Attention,
 )
@@ -33,12 +39,26 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.uly
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.ulysses_peer_write_attention import (
     H3UlyssesPeerWriteAttention,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels.qkv_qk_rope_cute import (
+    HEAD_DIM,
+    K_DIM,
+    NUM_HEADS,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.qkv_qk_rope import (
+    h3_qkv_qk_norm_rope,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.qkv_qk_rope_push import (
+    h3_qkv_qk_norm_rope_push,
+)
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.visual_gen.args import AttentionConfig, ParallelConfig
 
 from .._peer_write_fixtures import (
     SumAttention,
+    bits,
+    gpu_rows,
+    gpu_weights,
     poison,
     prepared_exchange,
     rank_inputs,
@@ -260,3 +280,152 @@ def _logic_peer_write_transformer(rank: int, world_size: int) -> None:
 @pytest.mark.parametrize("world_size", [2], ids=["2gpu"])
 def test_peer_write_transformer_matches_the_all_to_all_exchange(world_size: int, run_ranks) -> None:
     run_ranks(world_size, _logic_peer_write_transformer)
+
+
+# ---------------------------------------------------------------------------------------------
+# The QKV GEMM that stores into the head owners
+# ---------------------------------------------------------------------------------------------
+
+
+def _logic_qkv_push(rank: int, world_size: int, rows: int) -> None:
+    """The PUSH kernel through its entry: every rank's planes hold the bits of the local fused
+    kernel, laid out as the peer-write Q/K/V exchange delivers them."""
+    device = torch.device("cuda", rank)
+    runtime = H3AttentionRuntime()
+    exchange = prepared_exchange(runtime, dist.group.WORLD)
+    try:
+        # As a layer does when it is built: the kernel is compiled before the first exchange.
+        assert h3_qkv_qk_norm_rope_push.warm(group_size=world_size)
+        # Every rank computes every rank's Q/K/V with the local kernel (the same binary and
+        # inputs on every GPU), which gives each rank the whole expected exchange.
+        weights = gpu_weights(device)
+        projection = (
+            weights["qkv_proj.weight"],
+            weights["norm_q.weight"],
+            weights["norm_k.weight"],
+        )
+        per_rank_inputs = []
+        for source in range(world_size):
+            x, cos, sin = gpu_rows(source, rows, device)
+            per_rank_inputs.append((x, *projection, cos, sin))
+        with torch.inference_mode():
+            per_rank_qkv = [
+                tuple(t.view(1, rows, NUM_HEADS, HEAD_DIM) for t in h3_qkv_qk_norm_rope(*inputs))
+                for inputs in per_rank_inputs
+            ]
+            expected = ulysses_peer_write_qkv.reference(per_rank_qkv, rank)
+            x, weight, weight_q, weight_k, cos, sin = per_rank_inputs[rank]
+            assert (
+                h3_qkv_qk_norm_rope_push.decline_reason(
+                    exchange,
+                    weight=weight,
+                    norm_q_weight=weight_q,
+                    norm_k_weight=weight_k,
+                    hidden_states=x[None],
+                    rotary_emb=(cos, sin),
+                )
+                is None
+            )
+            output_shape = (1, world_size * rows, NUM_HEADS // world_size, HEAD_DIM)
+            for call in range(3):
+                if call:
+                    poison(exchange)  # a missing or misplaced store then shows as NaN
+                planes = h3_qkv_qk_norm_rope_push(exchange, x, weight, weight_q, weight_k, cos, sin)
+                # A borrowed view: compare before the output exchange.
+                assert planes.shape == expected.shape
+                assert torch.equal(bits(planes), bits(expected)), (rank, call)
+                assert exchange.pushed == call + 1, exchange.facts()
+                exchange.exchange_output(
+                    torch.zeros(output_shape, dtype=torch.bfloat16, device=device)
+                )
+        assert exchange.completed == 3, exchange.facts()
+        dist.barrier()
+    finally:
+        runtime.cleanup()
+
+
+@pytest.mark.no_xdist
+@pytest.mark.parametrize(
+    "cell",
+    h3_qkv_qk_norm_rope_push.CELLS,
+    ids=lambda cell: f"{cell.spec['ranks']}gpu-{cell.spec['rows']}rows",
+)
+def test_qkv_push_stores_the_local_kernels_bits_into_the_head_owners(cell, run_ranks) -> None:
+    run_ranks(cell.spec["ranks"], _logic_qkv_push, cell.spec["rows"])
+
+
+def _logic_attention_layer_push(rank: int, world_size: int) -> None:
+    """The whole attention layer, its QKV GEMM storing into the head owners, bit for bit
+    against the same layer on the all-to-all exchange."""
+    device = torch.device("cuda", rank)
+    vgm = VisualGenMapping(world_size=world_size, rank=rank, tp_size=1, ulysses_size=world_size)
+
+    def build(runtime: H3AttentionRuntime) -> MiniMaxH3Attention:
+        config = DiffusionModelConfig(
+            pretrained_config=SimpleNamespace(
+                num_attention_heads=NUM_HEADS,
+                attention_head_dim=HEAD_DIM,
+                hidden_size=K_DIM,
+                qk_norm_eps=1e-5,
+            ),
+            quant_config=QuantConfig(),
+            mapping=Mapping(),
+            attention=AttentionConfig(backend="FA4"),
+            attention_metadata_state=create_attention_metadata_state(),
+            parallel=ParallelConfig(ulysses_size=world_size),
+        )
+        config.visual_gen_mapping = vgm
+        config.mapping = vgm.to_llm_mapping()
+        module = MiniMaxH3Attention(
+            hidden_size=K_DIM,
+            num_attention_heads=NUM_HEADS,
+            attention_head_dim=HEAD_DIM,
+            qk_norm_eps=1e-5,
+            model_config=config,
+            layer_idx=0,
+            module_name="transformer_blocks.0.attn",
+            attention_runtime=runtime,
+        )
+        return module.to(device).eval()
+
+    # Both layers select the exchange and the push by rule, each on its own runtime. Only a
+    # prepared exchange is used, so the reference projects Q/K/V with the local fused kernel
+    # and runs the all-to-all exchange, as every layer does that no pipeline prepared.
+    runtime = H3AttentionRuntime()
+    reference, candidate = build(H3AttentionRuntime()), build(runtime)
+    weights = gpu_weights(device)
+    reference.load_state_dict(weights, strict=True)
+    candidate.load_state_dict(weights, strict=True)
+    assert candidate._peer_push and reference._peer_push
+    unprepared = reference.attn.peer_write
+    exchange = prepared_exchange(runtime, vgm.ulysses_group)
+    try:
+        assert candidate.attn.peer_write is exchange
+        assert unprepared is not exchange and not unprepared.available
+        for rows in (130, 67):
+            x, cos, sin = gpu_rows(rank, rows, device)
+            sequence = world_size * rows
+            mask = torch.ones(1, sequence, dtype=torch.bool, device=device)
+            mask[:, sequence - 3 :] = False
+            for key_padding_mask in (None, mask):
+                with torch.inference_mode():
+                    expected = reference(x[None], (cos, sin), key_padding_mask)
+                    pushed = exchange.pushed
+                    poison(exchange)
+                    actual = candidate(x[None], (cos, sin), key_padding_mask)
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                    # The PUSH kernel ran: a fall-back to the peer-write kernel would also pass.
+                    assert exchange.pushed == pushed + 1, exchange.facts()
+        assert exchange.completed == exchange.pushed == 4, exchange.facts()
+        assert unprepared.completed == 0 and unprepared.pushed == 0
+        dist.barrier()
+    finally:
+        runtime.cleanup()
+
+
+@pytest.mark.no_xdist
+@pytest.mark.parametrize("world_size", [4], ids=["4gpu"])
+def test_attention_layer_with_push_matches_the_all_to_all_exchange(
+    world_size: int, run_ranks
+) -> None:
+    run_ranks(world_size, _logic_attention_layer_push)

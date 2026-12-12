@@ -473,7 +473,9 @@ def test_wrap_selects_the_peer_write_exchange_by_rule() -> None:
         # Async Ulysses and a layer without a runtime: the stock wrapper, and nothing to own.
         assert type(wrap(fa4(), async_ulysses=True, runtime=other)) is H3UlyssesAttention
         assert type(wrap(fa4(), runtime=None)) is H3UlyssesAttention
-        assert emitted.call_count == 0
+        # One line so far, for all layers of the group: they do not run the fused QKV kernel,
+        # so their QKV GEMM does not store into the head owners.
+        assert emitted.call_count == 1 and not first.peer_push and not second.peer_push
         # A VANILLA adapter keeps the stock exchange. Rank 0 says so once; other ranks do not.
         for _ in range(2):
             vanilla = H3VanillaAttention(num_heads=2, head_dim=16)
@@ -485,8 +487,9 @@ def test_wrap_selects_the_peer_write_exchange_by_rule() -> None:
         with patch.object(UlyssesPeerWrite, "release") as release:
             runtime.cleanup()
         release.assert_called_once_with()
-    (line,) = [call.args for call in emitted.call_args_list]
-    assert line[0] == logger.INFO
+    local_qkv, line = [call.args for call in emitted.call_args_list]
+    assert local_qkv[0] == line[0] == logger.INFO
+    assert "projects Q/K/V locally instead of storing them from the QKV GEMM" in local_qkv[1]
     assert "keeps the all-to-all exchange: H3VanillaAttention has no peer-write path" in line[1]
 
 
