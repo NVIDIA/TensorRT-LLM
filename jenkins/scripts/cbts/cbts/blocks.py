@@ -13,7 +13,7 @@
 # limitations under the License.
 """YAML test-db loading and block/stage matching for CBTS.
 
-- `Stage` carries stage metadata (yaml_stem, cpu_arch, mako) as provided by Groovy.
+- `Stage` carries stage metadata (yaml_stem, cpu_arch, mako) as expanded from jenkins/scripts/test_stage_configs.json.
 - `Block` is a condition-block within a test-db YAML.
 - `YAMLIndex` loads all test-db YAMLs and provides a test_id -> blocks lookup.
 - `block_matches_stage` implements the trt-test-db matching semantics:
@@ -29,7 +29,7 @@ import shutil
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable, Mapping, Optional
 
 import yaml
 
@@ -422,49 +422,8 @@ def _range_in(val_str: str | None, gte, lte) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Stage config parsing from jenkins/L0_Test.groovy
+# Stage config parsing from jenkins/scripts/test_stage_configs.json
 # ---------------------------------------------------------------------------
-
-# Matches a single entry like:
-#   "A10-PyTorch-1": ["a10", "l0_a10", 1, 2],
-#   "DGX_H100-4_GPUs-CPP-1": ["dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
-#   "DGX_B200-PyTorch-1": ["auto:dgx-b200-flex", "l0_b200", 1, 3, 1, 1, true],
-# Same shape as scripts/test_to_stage_mapping.py::_STAGE_RE, extended to
-# capture split_id / total_splits / gpu_count and tolerate any number of
-# trailing positional args (e.g. SLURM configs append a boolean flag).
-_STAGE_ENTRY_RE = re.compile(
-    r'"(?P<stage>[^"]+)"\s*:\s*\['
-    r'\s*"(?P<platform>[^"]+)"\s*,'
-    r'\s*"(?P<yml>[^"]+)"'
-    r"(?:\s*,\s*(?P<split_id>\d+))?"
-    r"(?:\s*,\s*(?P<total_splits>\d+))?"
-    r"(?:\s*,\s*(?P<gpu_count>\d+))?"
-    r"(?:\s*,[^\]]*)?"  # tolerate trailing positional args before `]`
-    r"\s*\]"
-)
-
-# Detects assignments opening a map literal, e.g. `x86TestConfigs = [`.
-# Used to track which cpu_arch bucket the stage entries below belong to.
-_MAP_OPEN_RE = re.compile(r"\b(?P<var>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*\[\s*$")
-
-# Literal calls to the Groovy stage generator, including optional execution/schedule args.
-_STAGE_BUILDER_RE = re.compile(
-    r'(?P<var>\w+)\s*\+=\s*buildStageConfigs\(\s*"(?P<stage>[^"]+)"\s*,'
-    r'\s*"[^"]+"\s*,\s*"(?P<yml>[^"]+)"\s*,'
-    r"\s*(?P<total_splits>\d+)\s*,\s*(?P<gpu_count>\d+)\s*,\s*\d+"
-    r"(?:\s*,\s*(?:true|false|\d+))*\s*\)"
-)
-
-
-def _classify_map_var(var_name: str) -> Optional[str]:
-    """Map a Groovy variable name to cpu_arch bucket, or None if unknown."""
-    v = var_name.lower()
-    if "sbsa" in v or "aarch64" in v:
-        return "sbsa"
-    if "x86" in v:
-        return "x86"
-    return None
-
 
 # The `cpu` value trt-test-db renders a stage's list with, per cpu_arch bucket: renderTestDB
 # passes the build architecture for CPU- stages, and the node's sysinfo gives it elsewhere.
@@ -535,71 +494,56 @@ def derive_mako_from_stage(stage_name: str) -> dict[str, str]:
     return mako
 
 
-def parse_stages_from_groovy(
-    groovy_path: Path, include_post_merge: bool = False
-) -> dict[str, Stage]:
-    """Parse `jenkins/L0_Test.groovy` and return {stage_name -> Stage}.
+def stage_key_for_split(name: str, k: int, split_count: int) -> str:
+    """Stage name of shard k of a family spec named `name`.
 
-    - cpu_arch is determined by which map literal (x86TestConfigs,
-      SBSATestConfigs, ...) the entry lives in; falls back to stage-name
-      heuristic if the map var is unfamiliar.
+    Mirrors stageKeyForSplit in jenkins/L0_Test.groovy. This is the one
+    Python implementation of the expansion: parse_stages and
+    scripts/test_to_stage_mapping.py both use it.
+    """
+    if "{split}" in name:
+        return name.replace("{split}", str(k))
+    if split_count == 1 and re.search(r"-\d+_of_\d+$", name):
+        return name
+    return f"{name}-{k}"
+
+
+def parse_stages(
+    config_path: Path,
+    include_post_merge: bool = False,
+    split_counts: Mapping[str, int] | None = None,
+) -> dict[str, Stage]:
+    """Expand `jenkins/scripts/test_stage_configs.json` into {stage_name -> Stage}.
+
+    Mirrors `buildStageConfigsFromSpecs` in jenkins/L0_Test.groovy: each
+    family spec yields shards `<name>-1 .. <name>-<splits>`. `splits` is the
+    spec's static value unless `split_counts` (family name -> shard count, as
+    computed by `test_to_stage_mapping.py --emit-splits` and applied by
+    L0_Test.groovy's applyDynamicSplitCounts) overrides it. Pass the same
+    counts Jenkins uses, or the shard names differ from the real stages.
+
+    - cpu_arch comes from the spec's `arch` ("x86" or "SBSA").
     - mako is derived via `derive_mako_from_stage` (pure stage-name logic), plus
       `cpu`, the architecture trt-test-db renders the stage's list with, so a
       block conditioned on `cpu` matches only the stages of that architecture.
     - Post-Merge stages are excluded by default (CBTS runs in pre-merge CI).
     """
+    split_counts = split_counts or {}
     stages: dict[str, Stage] = {}
-    current_arch: Optional[str] = None
-
-    source = "\n".join(
-        line for line in groovy_path.read_text().splitlines() if not line.lstrip().startswith("//")
-    )
-    for line in source.splitlines():
-        open_match = _MAP_OPEN_RE.search(line.rstrip())
-        if open_match:
-            # Reset on every map opening — including unfamiliar ones — so a
-            # later map between classified sections can't inherit a stale
-            # arch. Unknown maps fall back to the stage-name heuristic below.
-            current_arch = _classify_map_var(open_match.group("var"))
-
-        m = _STAGE_ENTRY_RE.search(line)
-        if not m:
+    for spec in json.loads(config_path.read_text())["configs"]:
+        name = spec["name"]
+        if not include_post_merge and "Post-Merge" in name:
             continue
-        stage_name = m.group("stage")
-        if not include_post_merge and "Post-Merge" in stage_name:
-            continue
-
-        # Fallback heuristic if we haven't seen an obvious map-var yet.
-        arch = current_arch
-        if arch is None:
-            arch = "sbsa" if ("GH200" in stage_name or "SBSA" in stage_name) else "x86"
-
-        stages[stage_name] = Stage(
-            name=stage_name,
-            yaml_stem=m.group("yml"),
-            cpu_arch=arch,
-            split_id=int(m.group("split_id") or 1),
-            total_splits=int(m.group("total_splits") or 1),
-            mako={**derive_mako_from_stage(stage_name), "cpu": _RENDER_CPU[arch]},
-        )
-
-    for match in _STAGE_BUILDER_RE.finditer(source):
-        prefix = match.group("stage")
-        if not include_post_merge and "Post-Merge" in prefix:
-            continue
-        for split_id in range(1, int(match.group("total_splits")) + 1):
-            stage_name = (
-                prefix.replace("{split}", str(split_id))
-                if "{split}" in prefix
-                else f"{prefix}-{split_id}"
-            )
-            arch = _classify_map_var(match.group("var")) or "x86"
+        splits = int(split_counts.get(name, spec["splits"]))
+        arch = "sbsa" if str(spec["arch"]).lower() == "sbsa" else "x86"
+        for k in range(1, splits + 1):
+            stage_name = stage_key_for_split(name, k, splits)
             stages[stage_name] = Stage(
                 name=stage_name,
-                yaml_stem=match.group("yml"),
+                yaml_stem=spec["testDB"],
                 cpu_arch=arch,
-                split_id=split_id,
-                total_splits=int(match.group("total_splits")),
+                split_id=k,
+                total_splits=splits,
                 mako={**derive_mako_from_stage(stage_name), "cpu": _RENDER_CPU[arch]},
             )
     return stages
@@ -621,7 +565,7 @@ def block_matches_stage(block: Block, stage: Stage) -> bool:
     When a key referenced by the block is NOT present in stage.mako, we treat
     it as "unknown -> assume match". The mako we receive is derived from the
     stage name (stage/backend/auto_trigger/orchestrator/gpu/system_gpu_count)
-    plus the stage's `cpu` architecture (`parse_stages_from_groovy`), and
+    plus the stage's `cpu` architecture (`parse_stages`), and
     doesn't include other runtime sysinfo fields like `linux_distribution_name`
     that trt-test-db adds at execution time. Over-including in this case is
     safe (might launch one extra stage); under-including would mean silently
@@ -730,16 +674,26 @@ def _avg_duration(durations: dict[str, float]) -> float:
     return (sum(durations.values()) / len(durations)) if durations else 1.0
 
 
-def _estimate_entries_seconds(entries: list[str], durations: dict[str, float], avg: float) -> float:
-    """Sum entries' wall-time: exact node-id, else subtree-sum (deduped), else avg."""
+def estimate_entries_duration(
+    entries: list[str], durations: dict[str, float], avg: float | None = None
+) -> tuple[float, int]:
+    """Estimate `entries`' wall-time as (seconds, unmatched_entry_count).
+
+    Per entry: exact node-id (with, then without, -k/-m options), else subtree-sum (deduped across entries), else
+    `avg` (counted as unmatched). Every split-sizing path goes through this so
+    they agree on what a YAML entry costs.
+    """
+    if avg is None:
+        avg = _avg_duration(durations)
     matched: set[str] = set()
     unknown = 0
     for entry in entries:
-        full = normalize_test_id(entry)
-        if full in durations:
-            matched.add(full)
+        normalized = normalize_test_id(entry)
+        # .test_durations can key an entry with its -k/-m options intact.
+        if normalized in durations:
+            matched.add(normalized)
             continue
-        bare = _strip_pytest_options(full)
+        bare = _strip_pytest_options(normalized)
         if bare in durations:
             matched.add(bare)
             continue
@@ -754,7 +708,12 @@ def _estimate_entries_seconds(entries: list[str], durations: dict[str, float], a
             matched.update(subtree)
         else:
             unknown += 1
-    return sum(durations[nid] for nid in matched) + unknown * avg
+    return sum(durations[nid] for nid in matched) + unknown * avg, unknown
+
+
+def _estimate_entries_seconds(entries: list[str], durations: dict[str, float], avg: float) -> float:
+    """Sum entries' wall-time: exact node-id, else subtree-sum (deduped), else avg."""
+    return estimate_entries_duration(entries, durations, avg)[0]
 
 
 def compute_stage_split_counts(

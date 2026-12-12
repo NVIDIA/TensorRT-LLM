@@ -225,6 +225,11 @@ def CBTS_COVERAGE = "cbts_coverage"
 def DISABLE_CBTS = "disable_cbts"
 @Field
 def INFRA_DRY_RUN = "infra_dry_run"
+// Dynamic split-count overrides for L0_Test.groovy's sharded stage families,
+// propagated downstream via the `testFilter` job parameter.
+// See computeDynamicSplitCounts.
+@Field
+def DYNAMIC_SPLIT_COUNTS = "dynamic_split_counts"
 // CBTS per-test coverage is limited to the official post-merge pipeline.
 @Field
 def ENABLE_CBTS_COVERAGE = true
@@ -303,6 +308,7 @@ def testFilter = [
     (CBTS_COVERAGE): false,
     (DISABLE_CBTS): gitlabParamsFromBot.get((DISABLE_CBTS), false),
     (INFRA_DRY_RUN): (params.InfraDryRun?.toString()?.toBoolean() ?: false),
+    (DYNAMIC_SPLIT_COUNTS): null,
 ]
 
 String reuseBuild = gitlabParamsFromBot.get('reuse_build', null)
@@ -630,6 +636,7 @@ def setupPipelineEnvironment(pipeline, testFilter, globalVars)
         testFilter[(MULTI_GPU_FILE_CHANGED)] = getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         testFilter[(ONLY_ONE_GROUP_CHANGED)] = getOnlyOneGroupChanged(pipeline, testFilter, globalVars)
         testFilter[(AUTO_TRIGGER_TAG_LIST)] = getAutoTriggerTagList(pipeline, testFilter, globalVars)
+        testFilter[(DYNAMIC_SPLIT_COUNTS)] = computeDynamicSplitCounts(pipeline)
         testFilter[(CBTS_RESULT)] = getCbtsResult(pipeline, testFilter, globalVars)
         // L0_Test applies stage eligibility after the pipeline-level gate.
         testFilter[(CBTS_COVERAGE)] = ENABLE_CBTS_COVERAGE && (env.JOB_NAME ==~ /.*PostMerge.*/)
@@ -1470,6 +1477,7 @@ def getCbtsResult(pipeline, testFilter, globalVars)
         def inputJson = groovy.json.JsonOutput.toJson([
             changed_files: changedFiles,
             diffs: diffs,
+            dynamic_split_counts: testFilter[(DYNAMIC_SPLIT_COUNTS)] ?: [:],
         ])
         def inputPath = "${LLM_ROOT}/cbts_input.json"
         writeFile file: inputPath, text: inputJson
@@ -1572,6 +1580,36 @@ def getCbtsResult(pipeline, testFilter, globalVars)
         throw e
     } catch (Exception e) {
         pipeline.echo("CBTS failed, falling back to command-selected stages: ${e}")
+        return null
+    }
+}
+
+// Computes dynamic split counts for L0_Test.groovy's sharded stage families by
+// shelling out to scripts/test_to_stage_mapping.py --emit-splits, which sizes
+// every stage family from its actual (mako-filtered) test set using
+// block_matches_stage()/derive_mako_from_stage() from blocks.py -- the same
+// matching trt-test-db performs at runtime via L0_Test.groovy's
+// getMakoArgsFromStageName(). Delegating keeps that matching logic in exactly
+// one place instead of a second Groovy port that could drift out of sync.
+def computeDynamicSplitCounts(pipeline)
+{
+    try {
+        // pyyaml is needed by jenkins/scripts/cbts/blocks.py (used by test_to_stage_mapping.py)
+        // to parse test-db YAMLs. Retry so that a transient apt failure does not drop the
+        // dynamic split sizing.
+        trtllm_utils.llmExecStepWithRetry(pipeline, script: "apt-get update -qq && apt-get install -y -qq python3-yaml")
+        def output = sh(
+            label: "Compute dynamic split counts",
+            script: "cd ${LLM_ROOT} && python3 -B scripts/test_to_stage_mapping.py --emit-splits",
+            returnStdout: true,
+        ).trim()
+        return output ? readJSON(text: output, returnPojo: true) : [:]
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        pipeline.echo("computeDynamicSplitCounts: failed to size splits via test_to_stage_mapping.py " +
+                      "(${e.class.simpleName}: ${e.message}); L0_Test.groovy will keep hardcoded splits " +
+                      "from test_stage_configs.json")
         return null
     }
 }
