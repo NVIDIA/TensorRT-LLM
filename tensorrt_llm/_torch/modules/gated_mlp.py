@@ -70,6 +70,16 @@ class GatedMLP(nn.Module):
             swiglu_beta) if swiglu_beta is not None else None
 
         config = config or ModelConfig()
+        self._fp8_block_gate_up = None
+        enable_fp8_block_gate_up = getattr(config.pretrained_config,
+                                           "use_fp8_block_gate_up", False)
+        if type(enable_fp8_block_gate_up) is not bool:
+            raise ValueError("use_fp8_block_gate_up must be a bool")
+        if (enable_fp8_block_gate_up and config.mapping.tp_size ==
+                config.mapping.cp_size == config.mapping.pp_size == 1
+                and not config.mapping.enable_attention_dp):
+            from .fp8_block_gate_up import Fp8BlockGateUp
+            self._fp8_block_gate_up = Fp8BlockGateUp()
         locality_domain_policy = getattr(config, "locality_domain_policy", None)
         use_cute_dsl_bf16_gemm = getattr(config, "use_cute_dsl_bf16_gemm",
                                          False)
@@ -318,6 +328,8 @@ class GatedMLP(nn.Module):
         A checkpoint whose scales disagree quantizes each projection instead
         of loading incorrectly.
         """
+        if self._fp8_block_gate_up is not None and not self.split_gate_up:
+            self._fp8_block_gate_up.refresh(self.gate_up_proj)
         self._maybe_share_gate_up_quantize = False
         # Sharing hands both GEMMs a tensor quantized with the stored scale, so
         # a dynamic scale computed per call has no way to reach them.
@@ -337,6 +349,16 @@ class GatedMLP(nn.Module):
                 "instead of sharing one quantized activation.")
             return
         self._maybe_share_gate_up_quantize = True
+
+    def cache_derived_state(self) -> None:
+        """Refresh the optional epilogue layout after post-transform sharing."""
+        if self._fp8_block_gate_up is not None and not self.split_gate_up:
+            self._fp8_block_gate_up.refresh(self.gate_up_proj)
+
+    def pre_reload_weights(self) -> None:
+        """Drop optional epilogue buffers before loading new source weights."""
+        if self._fp8_block_gate_up is not None:
+            self._fp8_block_gate_up.reset()
 
     def _can_fuse_gate_up_swiglu(self) -> bool:
         """Check if fused GEMM + SwiGLU path is available.
@@ -477,7 +499,14 @@ class GatedMLP(nn.Module):
                                   layer_idx=self.layer_idx)
 
         fused_output_shape = None
-        if self._can_fuse_gate_up_swiglu_fp4out():
+        block_fp8 = None
+        if (self._fp8_block_gate_up is not None and self.swiglu_limit is None
+                and self._can_fuse_swiglu_fp8_quant() and getattr(
+                    self.down_proj, "weight_scale_block128", None) is None):
+            block_fp8 = self._fp8_block_gate_up(self.gate_up_proj, x)
+        if block_fp8 is not None:
+            h2 = block_fp8
+        elif self._can_fuse_gate_up_swiglu_fp4out():
             # During torch.compile the token dim is a SymInt, so `m >= MIN_M`
             # would create a SymBool guard that breaks piecewise CUDA graph
             # capture. The kernel internally pads m up to the CTA tile height,

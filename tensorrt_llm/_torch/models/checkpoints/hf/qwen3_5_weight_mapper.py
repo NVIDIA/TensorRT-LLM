@@ -412,13 +412,22 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
             target_dtype = torch.bfloat16
         return (weight.to(torch.float32) * expanded_scales).to(target_dtype).contiguous()
 
-    def _dequantize_linear_attn_fp8_qkvz(self, weights: dict) -> dict:
+    def _prepare_linear_attn_fp8_qkvz(self, weights: dict) -> dict:
+        """Retain TP1 block-FP8 QKVZ only when the resolved config requests it."""
         updated_weights = dict(weights)
         for name in list(weights):
             if not name.endswith(".linear_attn.in_proj_qkvz.weight"):
                 continue
             scale_name = name.replace(".weight", ".weight_scale_inv")
             if scale_name not in weights:
+                continue
+            module_name = name.removesuffix(".weight")
+            if not self.config.quant_config.is_module_excluded_from_quantization(module_name):
+                if self.config.mapping.tp_size != 1:
+                    raise ValueError(
+                        "Qwen3.5 block-FP8 in_proj_qkvz requires tensor_parallel_size=1; "
+                        "keep in_proj_qkvz excluded from quantization for tensor parallel loading."
+                    )
                 continue
             updated_weights[name] = self._dequantize_fp8_block_scale_weight(
                 weights[name], weights[scale_name]
@@ -860,7 +869,7 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
             )
         packed_weights = self._pack_split_projections(normalized_weights, dense_layout=dense_layout)
         if quant_algo == QuantAlgo.FP8_BLOCK_SCALES and not is_modelopt_pb_wo:
-            packed_weights = self._dequantize_linear_attn_fp8_qkvz(packed_weights)
+            packed_weights = self._prepare_linear_attn_fp8_qkvz(packed_weights)
 
         if not getattr(self.config.pretrained_config, "num_experts", 0):
             packed_weights = self._remap_dense_mlp_weights(packed_weights)

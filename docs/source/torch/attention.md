@@ -30,6 +30,32 @@ The TRT-LLM backend, `TrtllmAttention`, serves as the default backend and suppor
 1. **Fused QKV Input**: It can accept a single QKV tensor as input, which is more efficient compared to using separate Q, K, and V tensors.
 2. **FP8 Output**: It supports outputting the attention result in FP8 format, fusing quantization into the attention computation process.
 
+## Opt-in BF16 Vision Context Attention on B300
+
+The TRT-LLM backend provides an optional FlashAttention-4 library for full-attention
+vision segments. Enable it before creating the model:
+
+```bash
+export TLLM_FMHA_LIBS=+flash_attn4_context
+```
+
+The leading `+` retains the normal library order as fallback. This library currently
+supports eager BF16 inputs on B300 (SM103), with 16 query heads, 16 KV heads, and
+head dimension 72. It consumes packed or separate Q/K/V after positional embeddings
+have been applied, using the independent segment lengths in the encoder metadata.
+Consecutive equal-length segments are processed as one dense FA4 batch.
+
+Causal/windowed attention, KV caches, cross-attention, quantized or gated outputs,
+and CUDA Graph vision calls retain the normal backend. Language-model decode CUDA
+graphs and the checkpoint's quantization recipe are unaffected. The library adds
+no FP8 attention or other quantization.
+
+Use the FA4, QuACK and CUTLASS DSL versions pinned by this checkout's
+`requirements.txt`. The vision path calls FA4's public Python entry point directly;
+it requires no startup hook or third-party namespace aliases. Attention outputs
+remain BF16, although a different attention implementation need not be bitwise
+identical to the default backend.
+
 ## Implement a New Attention Backend
 
 You can implement a new attention backend to integrate other attention libraries.

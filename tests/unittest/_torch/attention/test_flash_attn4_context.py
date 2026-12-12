@@ -1,0 +1,149 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Small B300 correctness and fallback checks for packed BF16 vision attention."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from tensorrt_llm._torch.attention.backends.fmha.flash_attn4_context import FlashAttn4ContextFmha
+from tensorrt_llm._torch.attention.backends.interface import (
+    AttentionForwardArgs,
+    AttentionInputType,
+    PredefinedAttentionMask,
+)
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
+from tensorrt_llm._torch.models.modeling_multimodal_encoder import prepare_encoder_attn_metadata
+from tensorrt_llm.functional import PositionEmbeddingType
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="FlashAttention-4 vision context requires B300",
+)
+
+
+def _case(packed: bool, q_scaling: float = 1.0):
+    heads, dim, lengths = 16, 72, [8, 8, 13, 0]
+    tokens, width = sum(lengths), heads * dim
+    attn = SimpleNamespace(
+        head_dim=dim,
+        num_heads=heads,
+        num_kv_heads=heads,
+        q_scaling=q_scaling,
+        is_mla_enable=False,
+        quant_mode=0,
+        position_embedding_type=PositionEmbeddingType.learned_absolute,
+        skip_correction_threshold=0.0,
+    )
+    # Fmha holds a weakref: use a normal instance instead of SimpleNamespace.
+    owner = type("VisionAttention", (), vars(attn))()
+    if not FlashAttn4ContextFmha.is_available(owner):
+        pytest.skip("FlashAttention-4 dependency is unavailable")
+    fmha = FlashAttn4ContextFmha(owner)
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    raw = torch.randn(
+        tokens + 3, 3 * width + 8, dtype=torch.bfloat16, device="cuda", generator=generator
+    )
+    qkv = raw[:, : 3 * width]
+    q, k, v = qkv.split(width, dim=-1)
+    output = torch.full((tokens + 3, width), float("nan"), dtype=q.dtype, device=q.device)
+    args = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.context_only,
+        attention_mask=PredefinedAttentionMask.FULL,
+        output=output,
+    )
+    metadata = SimpleNamespace(
+        num_contexts=len(lengths),
+        num_generations=0,
+        num_tokens=tokens,
+        seq_lens=torch.tensor(lengths, dtype=torch.int32),
+        is_cuda_graph=False,
+        kv_cache_manager=None,
+        kv_cache_params=None,
+        use_spec_decoding=False,
+    )
+    operands = (qkv, None, None) if packed else (q, k, v)
+    return owner, fmha, metadata, args, operands, (q, k, v), output
+
+
+@pytest.mark.parametrize("packed,q_scaling", [(True, 1.0), (False, 1.7)])
+def test_context_segments_match_reference(packed: bool, q_scaling: float) -> None:
+    owner, fmha, metadata, args, operands, qkv, storage = _case(packed, q_scaling)
+    assert fmha.is_supported(*operands, metadata, args)
+    fmha.forward(*operands, metadata, args)
+    offset = 0
+    for length in metadata.seq_lens.tolist():
+        if not length:
+            continue
+        rows = slice(offset, offset + length)
+        q, k, v = (x[rows].view(length, 16, 72).transpose(0, 1).float() for x in qkv)
+        probabilities = (q @ k.transpose(-1, -2) / (72**0.5 * q_scaling)).softmax(-1)
+        reference = (probabilities @ v).transpose(0, 1).reshape(length, -1)
+        torch.testing.assert_close(args.output[rows].float(), reference, atol=0.02, rtol=0.02)
+        offset += length
+    assert torch.isnan(storage[metadata.num_tokens :]).all()
+    assert fmha.attn is owner
+
+
+@pytest.mark.parametrize(
+    "unsupported", ["graph", "cache", "causal", "quantized", "gate", "strided_output"]
+)
+def test_context_declines_unsupported_requests(unsupported: str) -> None:
+    owner, fmha, metadata, args, operands, _, _ = _case(True)
+    assert fmha.is_supported(*operands, metadata, args)
+    if unsupported == "graph":
+        metadata.is_cuda_graph = True
+    elif unsupported == "cache":
+        metadata.kv_cache_manager = object()
+    elif unsupported == "causal":
+        args.attention_mask = PredefinedAttentionMask.CAUSAL
+    elif unsupported == "quantized":
+        args.out_scale = torch.ones((), device="cuda")
+    elif unsupported == "gate":
+        args.output_gate = torch.empty_like(args.output)
+    else:
+        padded = torch.empty(
+            (metadata.num_tokens, args.output.shape[1] + 4), device="cuda", dtype=args.output.dtype
+        )
+        args.output = padded[:, : args.output.shape[1]]
+    assert not fmha.is_supported(*operands, metadata, args)
+    assert fmha.attn is owner
+
+
+@torch.inference_mode()
+def test_full_window_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the encoder metadata through the backend that resolves the default window."""
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "+flash_attn4_context")
+    attention = TrtllmAttention(layer_idx=0, num_heads=16, num_kv_heads=16, head_dim=72)
+    assert FlashAttn4ContextFmha.is_available(attention)
+    lengths = [8, 13]
+    metadata = TrtllmAttentionMetadata(max_num_requests=8, max_num_tokens=32, kv_cache_manager=None)
+    prepare_encoder_attn_metadata(lengths, metadata, max_seq_len=32)
+    qkv = torch.randn(
+        sum(lengths),
+        3 * 16 * 72,
+        dtype=torch.bfloat16,
+        device="cuda",
+        generator=torch.Generator(device="cuda").manual_seed(42),
+    )
+    used = []
+    forward = FlashAttn4ContextFmha.forward
+
+    def record_dispatch(self, q, k, v, metadata, forward_args):
+        used.append(forward_args.attention_window_size)
+        return forward(self, q, k, v, metadata, forward_args)
+
+    monkeypatch.setattr(FlashAttn4ContextFmha, "forward", record_dispatch)
+    for window, expected in ((None, [32]), (4, [32]), (None, [32, 32])):
+        output = attention.forward(
+            qkv,
+            None,
+            None,
+            metadata,
+            forward_args=AttentionForwardArgs(
+                attention_mask=PredefinedAttentionMask.FULL, attention_window_size=window
+            ),
+        )
+        assert output.shape == (sum(lengths), 16 * 72)
+        assert used == expected

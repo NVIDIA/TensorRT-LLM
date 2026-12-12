@@ -103,6 +103,7 @@ add_th_common_family(
   fp4BatchedQuantize.cpp
   fp4xFp8GemmTrtllmGen.cpp
   fp8BlockScalingGemm.cpp
+  fp8BlockGateUp.cpp
   fp8RowwiseGemm.cpp
   fp8Quantize.cpp
   dsv3FusedAGemmOp.cpp
@@ -121,6 +122,11 @@ add_th_common_family(
   finegrained_mixed_dtype_gemm_thop.cpp
   lmHeadArgmaxOp.cpp
   tinygemm2.cpp)
+
+if(BUILD_DEEP_GEMM)
+  set_property(SOURCE fp8BlockGateUp.cpp APPEND
+               PROPERTY COMPILE_DEFINITIONS TLLM_ENABLE_FP8_BLOCK_GATE_UP)
+endif()
 
 # TODO: th_common_moe does not compile with USING_OSS_CUTLASS_MOE_GEMM=OFF
 # because moe/utils/moeUtilOp.cpp depends on OSS-specific MoE utility types and

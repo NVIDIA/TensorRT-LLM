@@ -73,6 +73,22 @@ endif()
 
 add_tllm_kernel_library(tllm_kernel_rms_norm SOURCES rmsnormKernels.cu)
 
+if(BUILD_DEEP_GEMM)
+  add_tllm_kernel_library(
+    tllm_kernel_fp8_block_gate_up
+    SOURCES
+    fp8BlockGateUp/fp8BlockGateUp.cu
+    LINK_LIBRARIES
+    CUDA::cuda_driver
+    INCLUDE_DIRECTORIES
+    ${CMAKE_CURRENT_LIST_DIR}/fp8BlockGateUp
+    ${CMAKE_BINARY_DIR}/_deps/deepgemm-src/deep_gemm/include
+    ${CMAKE_BINARY_DIR}/_deps/deepgemm-src/third-party/cutlass/include)
+  set_cuda_architectures(tllm_kernel_fp8_block_gate_up 103)
+  target_compile_options(tllm_kernel_fp8_block_gate_up
+                         PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
+endif()
+
 add_tllm_kernel_library(
   tllm_kernel_all_reduce_fusion
   SOURCES

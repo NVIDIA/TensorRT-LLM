@@ -6,7 +6,7 @@ import contextlib
 import itertools
 import math
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, fields, replace
 from itertools import accumulate
 from typing import Any, Literal
@@ -210,6 +210,44 @@ def _zero_fill_row_spans(buffer: torch.Tensor, spans: list[tuple[int, int]]) -> 
         buffer[merged_begin:merged_end].fill_(0)
         merged_begin, merged_end = row_begin, row_end
     buffer[merged_begin:merged_end].fill_(0)
+
+
+def _coalesce_device_mrope_spans(
+    spans: Sequence[tuple[int, int, torch.Tensor]],
+) -> Iterator[tuple[int, int, torch.Tensor]]:
+    """Combine adjacent, well-formed CUDA spans without mutating request metadata."""
+    index = 0
+    while index < len(spans):
+        start, end, tensor = spans[index]
+        stop = index + 1
+        if (
+            tensor.is_cuda
+            and tensor.ndim == 3
+            and tensor.shape[:2] == (3, 1)
+            and 0 < end - start <= tensor.shape[2]
+        ):
+            pieces = [tensor[:, :, : end - start]]
+            while stop < len(spans):
+                next_start, next_end, next_tensor = spans[stop]
+                if (
+                    next_start != end
+                    or next_tensor.device != tensor.device
+                    or next_tensor.dtype != tensor.dtype
+                    or next_tensor.ndim != 3
+                    or next_tensor.shape[:2] != (3, 1)
+                    or not 0 < next_end - next_start <= next_tensor.shape[2]
+                ):
+                    break
+                pieces.append(next_tensor[:, :, : next_end - next_start])
+                end = next_end
+                stop += 1
+            if stop > index + 1:
+                yield start, end, torch.cat(pieces, dim=2)
+            else:
+                yield spans[index]
+        else:
+            yield spans[index]
+        index = stop
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -3067,7 +3105,9 @@ class DecoderInputPreparer:
                 non_blocking=True,
             )
             # Overwrite multimodal spans with per-axis MRoPE positions.
-            for start_idx, end_idx, segment in host.lists.mrope_position_ids:
+            for start_idx, end_idx, segment in _coalesce_device_mrope_spans(
+                host.lists.mrope_position_ids
+            ):
                 if segment.ndim != 3:
                     raise RuntimeError(
                         f"Expected 3D mrope_position_ids, got shape {tuple(segment.shape)}"

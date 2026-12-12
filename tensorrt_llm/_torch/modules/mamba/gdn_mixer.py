@@ -59,6 +59,7 @@ from ..linear import (
     Linear,
     TensorParallelMode,
     UnquantizedLinearMethod,
+    can_fuse_fp8_block_input,
 )
 from ..low_m_gemm import low_m_gemm_dispatcher
 from ..low_m_mma_gemm import conv_supported, low_m_mma_gemm, warp_mma_supported
@@ -1392,6 +1393,34 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         # gated norm reads it through its token stride instead of packing a
         # copy.
         attn_out = attn_out.reshape(-1, self.head_v_dim)
+        if (
+            self.head_v_dim == 128
+            and self.value_dim_per_tp == 6144
+            and self.mapping.tp_size == self.mapping.cp_size == self.mapping.pp_size == 1
+            and not self.mapping.enable_attention_dp
+            and not self._out_proj_fp8_per_token
+            and self.norm.fp8_scale is None
+            and self.out_proj.lora is None
+            and self.norm.eps == 1e-6
+            and self.norm.weight.dtype == torch.bfloat16
+            and self.norm.weight.shape == (128,)
+            and self.norm.weight.is_contiguous()
+            and self.norm.weight.device == attn_out.device
+            and z.dtype == torch.bfloat16
+            and z.device == attn_out.device
+            and z.ndim == 3
+            and z.shape[1:] == (48, 128)
+            and z.stride() == (16384, 128, 1)
+            and attn_out.shape == (z.shape[0] * 48, 128)
+            and attn_out.is_contiguous()
+            and self.out_proj.weight.shape == (5120, 6144)
+            and can_fuse_fp8_block_input(self.out_proj, attn_out.view(-1, 6144), min_tokens=768)
+        ):
+            from ...kernels.fused_ops.gdn_fp8_block_quant import gdn_norm_fp8_block_quant
+
+            logger.info_once("Using GDN gated norm/block-FP8 fusion", key="gdn_norm_block_fp8")
+            quant, scales = gdn_norm_fp8_block_quant(attn_out, z, self.norm.weight, self.norm.eps)
+            return self.out_proj((quant, scales), all_reduce_params=all_reduce_params)
         if self._out_proj_fp8_per_token and (rms_norm_gated_fp8_per_token_eligible(attn_out, z)):
             fp8_out, scale = rms_norm_gated_fp8_per_token(
                 attn_out, z, self.norm.weight, self.norm.eps

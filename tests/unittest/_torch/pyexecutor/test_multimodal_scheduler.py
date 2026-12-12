@@ -40,6 +40,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
     is_multimodal_encoder_ready,
     release_consumed_mm_items,
 )
+from tensorrt_llm._torch.pyexecutor.multimodal_release import MultimodalDataReleaser
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
     MultimodalEagerEncoderScheduler,
@@ -126,6 +127,64 @@ def test_generic_metadata_does_not_enable_item_scheduling():
     request.py_multimodal_data["multimodal_embedding"] = torch.zeros(1, 2)
     initialize_multimodal_encoder_request(request, 32)
     assert request.py_multimodal_params.encoder_state is None
+
+
+def test_multimodal_cleanup_releases_payload_off_executor_and_retains_delta() -> None:
+    started, finish = threading.Event(), threading.Event()
+    release_threads = []
+
+    class Payload:
+        def __del__(self) -> None:
+            release_threads.append(threading.current_thread())
+            started.set()
+            finish.wait(5)
+
+    delta = torch.tensor([[7]], dtype=torch.int32)
+    request = make_llm_request(
+        1, {"video": {"pixels": Payload()}, "mrope_config": {"mrope_position_deltas": delta}}
+    )
+    releaser = MultimodalDataReleaser(max_pending=1)
+    executor = make_partial_executor(_mm_data_releaser=releaser)
+    try:
+        executor._release_multimodal_resources(request)
+        assert started.wait(5)
+        assert release_threads[0] is not threading.current_thread()
+        assert request.py_multimodal_data == {"mrope_config": {"mrope_position_deltas": delta}}
+        executor._release_multimodal_resources(request)
+        assert request.py_multimodal_data["mrope_config"]["mrope_position_deltas"] is delta
+    finally:
+        finish.set()
+        releaser.close()
+    assert not release_threads[0].is_alive()
+
+
+def test_multimodal_release_queue_is_bounded_and_closed_pool_releases_synchronously() -> None:
+    started, finish = threading.Event(), threading.Event()
+    threads = {}
+
+    class Payload:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def __del__(self) -> None:
+            threads[self.name] = threading.current_thread()
+            if self.name == "first":
+                started.set()
+                finish.wait(5)
+
+    releaser = MultimodalDataReleaser(max_pending=1)
+    try:
+        releaser.release([Payload("first")])
+        assert started.wait(5)
+        releaser.release([Payload("full")])
+        assert threads["full"] is threading.current_thread()
+    finally:
+        finish.set()
+        releaser.close()
+    assert not threads["first"].is_alive()
+    releaser.release([Payload("closed")])
+    assert threads["closed"] is threading.current_thread()
+    releaser.close()
 
 
 def test_child_creation_cannot_duplicate_admitted_cache_ownership():
