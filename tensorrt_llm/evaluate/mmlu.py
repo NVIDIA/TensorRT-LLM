@@ -16,7 +16,6 @@
 # limitations under the License.
 
 import json
-import math
 from typing import Any, Iterable, List, Optional
 
 import click
@@ -130,11 +129,10 @@ class MMLU(Evaluator):
         if dataset_path is None:
             dataset_path = self.dowload_dataset()
         self.dataset_path = dataset_path
-        if num_samples is None:
-            self.num_samples_per_subject = None
-        else:
-            self.num_samples_per_subject = math.ceil(
-                num_samples / len(self.SUBJECT_TO_SUBCATEGORIES))
+        if num_samples is not None and num_samples < 0:
+            raise ValueError(
+                f"num_samples must be non-negative, got {num_samples}.")
+        self.num_samples = num_samples
         self.num_fewshot = num_fewshot
 
     def dowload_dataset(self):
@@ -183,28 +181,105 @@ class MMLU(Evaluator):
             prompt += self.format_example(train_df, i)
         return prompt
 
+    @staticmethod
+    def _allocate_subject_quotas(
+        subject_sizes: dict[str, int],
+        num_samples: Optional[int],
+    ) -> dict[str, int]:
+        """Allocate a total sample budget across subjects.
+
+        Distributes equal base shares in rounds, capping subjects that reach
+        their available row count and redistributing any unused quota to the
+        remaining active subjects. Any leftover remainder (< active count) is
+        assigned deterministically to the first active subjects in dict order
+        (alphabetical for ``SUBJECT_TO_SUBCATEGORIES``).
+        """
+        if num_samples is None:
+            return dict(subject_sizes)
+
+        quotas = {subject: 0 for subject in subject_sizes}
+        remaining = min(num_samples, sum(subject_sizes.values()))
+        active = [
+            subject for subject, size in subject_sizes.items() if size > 0
+        ]
+
+        while remaining > 0 and active:
+            base = remaining // len(active)
+            if base == 0:
+                for subject in active[:remaining]:
+                    quotas[subject] += 1
+                break
+
+            next_active = []
+            for subject in active:
+                capacity = subject_sizes[subject] - quotas[subject]
+                grant = min(base, capacity)
+                quotas[subject] += grant
+                remaining -= grant
+                if quotas[subject] < subject_sizes[subject]:
+                    next_active.append(subject)
+            active = next_active
+
+        return quotas
+
+    def _yield_subject_samples(self, subject: str,
+                               test_df: pd.DataFrame) -> Iterable[tuple]:
+        dev_df = pd.read_csv(f"{self.dataset_path}/dev/{subject}_dev.csv",
+                             header=None)
+        train_prompt = self.gen_prompt(dev_df, subject, self.num_fewshot)
+        for i in range(test_df.shape[0]):
+            prompt_end = self.format_example(test_df, i, include_answer=False)
+            prompt = train_prompt + prompt_end
+            label = test_df.iloc[i, test_df.shape[1] - 1]
+            yield prompt, None, label, subject
+
     def generate_samples(self) -> Iterable[tuple]:
-        for subject in self.SUBJECT_TO_SUBCATEGORIES.keys():
-            dev_df = pd.read_csv(f"{self.dataset_path}/dev/{subject}_dev.csv",
-                                 header=None)
-            train_prompt = self.gen_prompt(dev_df, subject, self.num_fewshot)
+        if self.num_samples == 0:
+            return
 
-            test_df = pd.read_csv(
-                f"{self.dataset_path}/test/{subject}_test.csv", header=None)
-            if self.num_samples_per_subject is not None and self.num_samples_per_subject < test_df.shape[
-                    0]:
-                test_df = test_df.sample(self.num_samples_per_subject)
+        subjects = list(self.SUBJECT_TO_SUBCATEGORIES.keys())
+        if self.num_samples is None:
+            for subject in subjects:
+                test_df = pd.read_csv(
+                    f"{self.dataset_path}/test/{subject}_test.csv", header=None)
+                yield from self._yield_subject_samples(subject, test_df)
+            return
 
-            for i in range(test_df.shape[0]):
-                prompt_end = self.format_example(test_df,
-                                                 i,
-                                                 include_answer=False)
-                prompt = train_prompt + prompt_end
-                label = test_df.iloc[i, test_df.shape[1] - 1]
-                yield prompt, None, label, subject
+        test_dfs = {
+            subject:
+            pd.read_csv(f"{self.dataset_path}/test/{subject}_test.csv",
+                        header=None)
+            for subject in subjects
+        }
+        quotas = self._allocate_subject_quotas(
+            {
+                subject: df.shape[0]
+                for subject, df in test_dfs.items()
+            },
+            self.num_samples,
+        )
 
-    def compute_score(self, outputs: List[RequestOutput], references: List[str],
-                      subjects: List[str]) -> float:
+        for subject in subjects:
+            quota = quotas[subject]
+            if quota == 0:
+                continue
+
+            test_df = test_dfs[subject]
+            if quota < test_df.shape[0]:
+                test_df = test_df.sample(quota)
+
+            yield from self._yield_subject_samples(subject, test_df)
+
+    def compute_score(self,
+                      outputs: List[RequestOutput],
+                      references: List[str],
+                      subjects: Optional[List[str]] = None) -> float:
+        if subjects is None:
+            if outputs or references:
+                raise ValueError(
+                    "subjects must be provided when outputs or references are "
+                    "non-empty.")
+            subjects = []
         subject_corrections = {
             key: []
             for key in self.SUBJECT_TO_SUBCATEGORIES.keys()
@@ -232,21 +307,32 @@ class MMLU(Evaluator):
             all_corrections.extend(corrections)
 
         for subject, corrections in subject_corrections.items():
+            if not corrections:
+                continue
             acc = np.mean(corrections) * 100
             logger.info(
                 f"Average accuracy {acc:.2f} ({len(corrections)}) - {subject}")
 
         for subcat, corrections in subcategory_corrections.items():
+            if not corrections:
+                continue
             acc = np.mean(corrections) * 100
             logger.info(
                 f"Average accuracy {acc:.2f} ({len(corrections)}) - {subcat}")
 
         for cat, corrections in category_corrections.items():
+            if not corrections:
+                continue
             acc = np.mean(corrections) * 100
             logger.info(
                 f"Average accuracy {acc:.2f} ({len(corrections)}) - {cat}")
 
-        weighted_acc = np.mean(all_corrections) * 100
+        if all_corrections:
+            weighted_acc = float(np.mean(all_corrections) * 100)
+        else:
+            logger.warning(
+                "No MMLU samples were evaluated; returning 0.0 accuracy.")
+            weighted_acc = 0.0
         logger.info(
             f"MMLU weighted average accuracy: {weighted_acc:.2f} ({len(all_corrections)})"
         )
