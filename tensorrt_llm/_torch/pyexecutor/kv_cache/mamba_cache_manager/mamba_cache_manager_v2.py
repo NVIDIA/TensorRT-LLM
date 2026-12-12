@@ -871,6 +871,30 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             for buffer in self._get_recurrent_buffer_configs(layer_id)
         )
 
+    @override
+    def committed_prompt_depth(self, prompt_len: int) -> int:
+        """A later prompt reuses a finished prefill up to a recurrent-state snapshot: the
+        deepest aligned one its from-end offsets place (``mamba_state_config``); 0 without one (a
+        snapshot grid alone is not taken as committed)."""
+        if not self.kv_cache_config.enable_block_reuse:
+            return 0
+        offsets = self.kv_cache_config.mamba_state_config.additional_snapshot_offsets_from_end
+        points = sorted({prompt_len - offset for offset in offsets if 0 < offset < prompt_len})
+        if not points:
+            return 0
+        if getattr(self, "_has_cp_helix", False):
+            block = self._ledger_tokens_per_block
+            points = [p - p % block for p in points if p >= block]
+        else:
+            layout_policy = getattr(self, "_attention_cache_layout_policy", None)
+            if layout_policy is not None:
+                from types import SimpleNamespace
+
+                probe = SimpleNamespace(py_request_id=-1, expect_snapshot_points=points)
+                layout_policy.align_snapshot_points(self, probe)
+                points = list(probe.expect_snapshot_points)
+        return max(points, default=0)
+
     def _num_ssm_snapshots_for_capacity(
         self,
         capacity: int,

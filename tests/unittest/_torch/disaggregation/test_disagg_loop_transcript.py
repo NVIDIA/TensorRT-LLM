@@ -147,6 +147,14 @@ def _idle_executor(monkeypatch, calls: list) -> PyExecutor:
     executor.iter_counter = 0
     executor._resource_governor_enabled = False
     executor._is_kv_manager_v2 = False
+    # The kv_cache_config fields the overlap loop reads: every deferred release and host helper off.
+    executor._execution_config = SimpleNamespace(
+        defer_generation_only_release=False,
+        defer_context_only_release=False,
+        deferred_release_thread=False,
+        context_prefetch_blocks=0,
+        enable_kv_pool_rebalance=False,
+    )
     executor._mm_encoder_item_scheduling_enabled = False
     executor.enable_early_first_token_response = False
     executor.drafter = None
@@ -292,8 +300,11 @@ def _deferred_close_executor(monkeypatch, calls: list) -> PyExecutor:
     executor = _idle_executor(monkeypatch, calls)
     executor.dist = Mock(tp_size=1, world_size=1)
     executor._defer_generation_only_release = True
+    executor._execution_config.defer_generation_only_release = True
     executor.kv_cache_manager = SimpleNamespace(
-        enable_deferred_close=lambda enabled: calls.append(("enable_deferred_close", enabled)),
+        enable_deferred_close=lambda enabled, **kinds: calls.append(
+            ("enable_deferred_close", enabled)
+        ),
         flush_deferred_closes=lambda: calls.append(("flush_deferred_closes",)),
     )
     return executor

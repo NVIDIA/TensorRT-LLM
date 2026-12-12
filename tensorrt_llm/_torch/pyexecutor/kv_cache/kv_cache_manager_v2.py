@@ -168,6 +168,7 @@ from ..resource_manager import (
     scan_kv_buffer_for_invalid_values,
 )
 from ..scheduler import ScheduledRequests
+from .host_helper import PREFETCH, RELEASE, KvHostHelper
 from .page_table import ByHead, PageTableSpec, Replicated, explicit_layer_specs, kv_dtype_name
 from .regions import RegionLayout, RegionProvider, lay_out_regions
 from .sparse_offload_memory import (
@@ -255,6 +256,22 @@ _GUARD_PAGE_REQUEST_ID = CUDA_GRAPH_DUMMY_REQUEST_ID - _CUDA_GRAPH_DUMMY_RESERVE
 # Caches the manager holds for itself rather than for a request. Anything that
 # reasons about "no request is active" has to exclude these.
 _RESERVED_REQUEST_IDS = frozenset({_GUARD_PAGE_REQUEST_ID})
+
+
+@dataclass(eq=False)
+class _ContextPrefetch:
+    """A waiting context request's reusable prefix, brought to the GPU tier on the host helper.
+    Its blocks count against the prefetch bound until the request's cache is created or freed."""
+
+    request_id: int
+    num_blocks: int
+    cancelled: bool = False
+    # Set by the helper when the prefetch raised, brought nothing up or matched nothing; the
+    # executor then gives its blocks back to the bound (offer_context_prefetch).
+    failed: bool = False
+    # The helper item until it has run (it holds the token list).
+    item: object = None
+
 
 # Storage dtypes accepted as the history half of a mixed-precision KV cache.
 _MIXED_PRECISION_LOW_DTYPES = {"nvfp4": DataType.NVFP4}
@@ -616,6 +633,8 @@ class _RetainedTurn:
     num_committed_tokens: int = 0
     reuse_scope: Optional[ReuseScope] = None
     committed_digest: bytes = b""
+    full_prefix_key: Optional[bytes] = None
+    tail_words: bytes = b""
 
 
 @dataclass(slots=True)
@@ -678,7 +697,9 @@ class ConversationManager:
             # Plan the new turn before dropping older ones: pages the turns
             # share keep a planned drop and stay reusable.
             if self._drop_extended_turns:
-                turn = self._retain_and_drop_extended(state, drop_handle, kv_cache)
+                turn = self._retain_and_drop_extended(
+                    request, state, drop_handle, kv_cache, prefix_length, prefix_hash
+                )
             else:
                 turn = _RetainedTurn(drop_handle)
             state.retained_turns.append(turn)
@@ -689,27 +710,114 @@ class ConversationManager:
 
     @staticmethod
     def _retain_and_drop_extended(
-        state: _ConversationState, drop_handle: PlannedDropHandle, kv_cache: _KVCache
+        request: LlmRequest,
+        state: _ConversationState,
+        drop_handle: PlannedDropHandle,
+        kv_cache: _KVCache,
+        prefix_length: int,
+        prefix_hash: bytes | None,
     ) -> _RetainedTurn:
         """Drop the retained turns the new turn extends and describe the new turn."""
         num_committed_tokens = kv_cache.num_committed_tokens
         reuse_scope = kv_cache.reuse_scope
-        words = _token_words(kv_cache.committed_tokens)
+        tpb = kv_cache.tokens_per_block
         candidates = [
             turn
             for turn in state.retained_turns
             if turn.reuse_scope == reuse_scope and turn.num_committed_tokens <= num_committed_tokens
         ]
-        digests = _prefix_digests(
-            words, [turn.num_committed_tokens for turn in candidates] + [num_committed_tokens]
+        is_text_only = (
+            not getattr(request, "multimodal_hashes", None)
+            and not getattr(request, "multimodal_positions", None)
+            and not getattr(request, "multimodal_lengths", None)
+            and getattr(request, "py_prompt_embeds", None) is None
         )
-        extended = {
-            id(turn)
-            for turn in candidates
-            if digests[turn.num_committed_tokens] == turn.committed_digest
-        }
+        full_prefix_key: Optional[bytes] = (
+            None if not is_text_only else (b"" if prefix_length == 0 else prefix_hash)
+        )
+        get_tokens_view = getattr(request, "get_tokens_view", None) if is_text_only else None
+        tokens_view = get_tokens_view(DEFAULT_BEAM_INDEX) if get_tokens_view is not None else None
+        can_fast = (
+            full_prefix_key is not None
+            and tokens_view is not None
+            and len(tokens_view) >= num_committed_tokens
+            and all(turn.full_prefix_key is not None for turn in candidates)
+        )
+        extended: set[int] = set()
+        if can_fast:
+            fast_ok = True
+            for turn in candidates:
+                t_full = (turn.num_committed_tokens // tpb) * tpb
+                if t_full == 0:
+                    cur_key: Optional[bytes] = b""
+                elif t_full == prefix_length:
+                    cur_key = full_prefix_key
+                else:
+                    cur_key = kv_cache._get_committed_prefix_key(t_full)
+                if cur_key is None:
+                    fast_ok = False
+                    break
+                if cur_key == turn.full_prefix_key:
+                    tail_slice = tokens_view[t_full : turn.num_committed_tokens]
+                    cur_tail = _token_words(
+                        tail_slice.tolist() if hasattr(tail_slice, "tolist") else tail_slice
+                    )
+                    if cur_tail == turn.tail_words:
+                        extended.add(id(turn))
+            if fast_ok:
+                self_tail_slice = tokens_view[prefix_length:num_committed_tokens]
+                tail_words = _token_words(
+                    self_tail_slice.tolist()
+                    if hasattr(self_tail_slice, "tolist")
+                    else self_tail_slice
+                )
+                if extended:
+                    kept: deque[_RetainedTurn] = deque()
+                    for turn in state.retained_turns:
+                        if id(turn) in extended:
+                            turn.drop_handle.drop()
+                        else:
+                            kept.append(turn)
+                    state.retained_turns = kept
+                return _RetainedTurn(
+                    drop_handle,
+                    num_committed_tokens=num_committed_tokens,
+                    reuse_scope=reuse_scope,
+                    full_prefix_key=full_prefix_key,
+                    tail_words=tail_words,
+                )
+            extended.clear()
+
+        words = _token_words(kv_cache.committed_tokens)
+        digest_candidates = [turn for turn in candidates if turn.committed_digest]
+        digests = _prefix_digests(
+            words,
+            [turn.num_committed_tokens for turn in digest_candidates] + [num_committed_tokens],
+        )
+        for turn in candidates:
+            if turn.committed_digest:
+                if digests[turn.num_committed_tokens] == turn.committed_digest:
+                    extended.add(id(turn))
+            elif turn.full_prefix_key is not None:
+                t_full = (turn.num_committed_tokens // tpb) * tpb
+                cur_key = b"" if t_full == 0 else kv_cache._get_committed_prefix_key(t_full)
+                if cur_key is not None:
+                    if (
+                        cur_key == turn.full_prefix_key
+                        and words[
+                            t_full * _TOKEN_WORD_BYTES : turn.num_committed_tokens
+                            * _TOKEN_WORD_BYTES
+                        ]
+                        == turn.tail_words
+                    ):
+                        extended.add(id(turn))
+                elif turn.num_committed_tokens == 0 or (
+                    t_full == 0
+                    and words[: turn.num_committed_tokens * _TOKEN_WORD_BYTES] == turn.tail_words
+                ):
+                    extended.add(id(turn))
         if extended:
-            kept: deque[_RetainedTurn] = deque()
+            kept = deque()
             for turn in state.retained_turns:
                 if id(turn) in extended:
                     turn.drop_handle.drop()
@@ -721,6 +829,12 @@ class ConversationManager:
             num_committed_tokens=num_committed_tokens,
             reuse_scope=reuse_scope,
             committed_digest=digests[num_committed_tokens],
+            full_prefix_key=full_prefix_key,
+            tail_words=(
+                words[prefix_length * _TOKEN_WORD_BYTES : num_committed_tokens * _TOKEN_WORD_BYTES]
+                if full_prefix_key is not None
+                else b""
+            ),
         )
 
     def prepare_request(self, request: LlmRequest) -> None:
@@ -2578,6 +2692,24 @@ class KVCacheManagerV2(BaseResourceManager):
     # __init__ gives each instance its own queue.
     _defer_close_enabled: bool = False
     _deferred_closes: "deque[tuple[int, _KVCache]] | tuple[()]" = ()
+    # Which finished requests defer their close: generation-only (defer_generation_only_release)
+    # and context-only (defer_context_only_release, a disaggregated context server).
+    _defer_generation_close: bool = False
+    _defer_context_close: bool = False
+    # Background thread for deferred closes, context claims ahead and context prefetches
+    # (enable_host_helper); None runs everything on the calling thread.
+    _host_helper: KvHostHelper | None = None
+    _helper_releases: bool = False
+    # Deferred closes the helper has finished (only grows; flush_deferred_closes compares it).
+    _num_helper_closes: int = 0
+    # Of those, the ones that ended after the executor had left the window they ran in, so possibly
+    # after an allocation of the executor failed (only grows), and how many a flush has reported.
+    _num_late_helper_closes: int = 0
+    _late_helper_closes_reported: int = 0
+    # Context prefetch: prefetched blocks not yet claimed stay within _prefetch_block_limit.
+    _prefetch_block_limit: int = 0
+    _prefetches: "dict[int, _ContextPrefetch]" = {}
+    _prefetch_blocks: int = 0
     # Local layer id -> storage of the draft-owned layers a subclass appends
     # after the layers it describes itself (KimiK3HybridCacheManager).
     # Empty when ``layer_specs`` describes every layer.
@@ -3600,7 +3732,12 @@ class KVCacheManagerV2(BaseResourceManager):
             )
             if kv_cache_config.host_cache_bind_to_gpu_numa_node:
                 host_tier_numa_node = _host_tier_numa_node(int(host_quota), mapping)
-            cache_tiers.append(HostCacheTierConfig(quota=int(host_quota)))
+            cache_tiers.append(
+                HostCacheTierConfig(
+                    quota=int(host_quota),
+                    free_reserve_fraction=kv_cache_config.host_cache_free_reserve_fraction,
+                )
+            )
         self._donation_prefers_gpu_node = host_tier_numa_node is None
         disk_cache_size = kv_cache_config.disk_cache_size
         if disk_cache_size is not None and disk_cache_size > 0:
@@ -3615,6 +3752,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     keep_copy_after_restore=kv_cache_config.disk_keep_copy_after_restore,
                     write_through=kv_cache_config.disk_write_through,
                     protected_copy_fraction=kv_cache_config.disk_protected_copy_fraction,
+                    write_behind_bytes=kv_cache_config.disk_write_behind_mib << 20,
                 )
             )
             logger.info(
@@ -3622,7 +3760,8 @@ class KVCacheManagerV2(BaseResourceManager):
                 f"at {disk_cache_path} (io_threads={kv_cache_config.disk_io_threads}, "
                 f"keep_copy_after_restore={kv_cache_config.disk_keep_copy_after_restore}, "
                 f"write_through={kv_cache_config.disk_write_through}, "
-                f"protected_copy_fraction={kv_cache_config.disk_protected_copy_fraction})"
+                f"protected_copy_fraction={kv_cache_config.disk_protected_copy_fraction}, "
+                f"write_behind_mib={kv_cache_config.disk_write_behind_mib})"
             )
         if kv_cache_config.remote_cache_config is not None and remote_init_error is None:
             try:
@@ -5497,6 +5636,10 @@ class KVCacheManagerV2(BaseResourceManager):
                 if kv_cache_config.cold_tier_offload_min_priority is None
                 else kv_cache_config.cold_tier_offload_min_priority
             ),
+            host_copy_threads=kv_cache_config.host_copy_threads,
+            copy_stream_busy_skip=kv_cache_config.copy_stream_busy_skip,
+            page_staging_mib=kv_cache_config.page_staging_mib,
+            page_staging_depth=kv_cache_config.page_staging_depth,
         )
 
     def _sync_gpu_quota_across_ranks(self, quota: int, max_util_for_resume: float) -> int:
@@ -11102,12 +11245,19 @@ class KVCacheManagerV2(BaseResourceManager):
 
             publish_donation_failure(planned, error)
 
-    def enable_deferred_close(self, enabled: bool) -> None:
-        """Turn the deferred close of finished generation-only requests on or off
-        (the overlap executor's switch). Turning it off runs any closes still pending."""
+    def enable_deferred_close(
+        self, enabled: bool, *, context_only: bool = False, generation_only: bool = True
+    ) -> None:
+        """Turn the deferred close of finished disaggregated requests on or off (the overlap
+        executor's switch): generation-only requests with ``generation_only``, context-only ones
+        with ``context_only``. Turning it off runs any closes still pending."""
         if not enabled:
             self.flush_deferred_closes()
-        self._defer_close_enabled = bool(enabled) and not self.is_draft
+        self._defer_close_enabled = (
+            bool(enabled) and not self.is_draft and (generation_only or context_only)
+        )
+        self._defer_generation_close = self._defer_close_enabled and generation_only
+        self._defer_context_close = self._defer_close_enabled and context_only
 
     def _defer_remove_kv_cache(self, request_id: int) -> bool:
         """`_remove_kv_cache` except for the close, which `flush_deferred_closes` runs later.
@@ -11123,26 +11273,241 @@ class KVCacheManagerV2(BaseResourceManager):
         self._early_freed_index_requests.discard(request_id)
         self.kv_cache_map.pop(request_id, None)
         kv_cache.discard_pending_stats()
+        self._mixed_precision_low_prefix_len.pop(request_id, None)
+        if self.num_locality_domains > 1:
+            self._locality_domain_load[kv_cache.locality_domain_id] -= 1
         self._deferred_closes.append((request_id, kv_cache))
+        if self._helper_releases:
+            self._host_helper.submit(RELEASE, self._close_next_deferred)
+        return True
+
+    def _close_deferred(self, request_id: int, kv_cache: _KVCache) -> None:
+        try:
+            if self._sharing is not None:
+                self._sharing._on_free(request_id, kv_cache)
+            kv_cache.close()
+        finally:
+            self.impl.clear_stats_excluded(request_id)
+
+    def _close_next_deferred(self) -> None:
+        """The host helper's release item: the oldest deferred close, if one is left."""
+        if not isinstance(self._deferred_closes, deque):
+            return
+        try:
+            request_id, kv_cache = self._deferred_closes.popleft()
+        except IndexError:
+            return  # flushed on the executor thread already
+        try:
+            self._close_deferred(request_id, kv_cache)
+        finally:
+            self._num_helper_closes += 1
+            helper = self._host_helper
+            if helper is None or not helper.in_window(RELEASE):
+                self._num_late_helper_closes += 1
+
+    def _flush_deferred_closes_here(self) -> bool:
+        if not isinstance(self._deferred_closes, deque) or not self._deferred_closes:
+            return False
+        while self._deferred_closes:
+            self._close_deferred(*self._deferred_closes.popleft())
         return True
 
     def flush_deferred_closes(self) -> bool:
-        """Close the KvCaches `_defer_remove_kv_cache` left open, oldest first.
+        """Close the KvCaches `_defer_remove_kv_cache` left open, oldest first, on this thread.
+        With the host helper, first wait for the close it may be running.
 
-        Returns whether any was pending. A close that raises leaves the later ones queued; its own
-        request is forgotten all the same.
+        Returns whether any was pending, or the helper finished one while this call waited for
+        it, or after the window it ran in had closed and no flush has reported it yet. Closes the
+        helper finished inside a window gave their pages back before the caller ran out, so they
+        do not count: a context request out of pages would otherwise keep waiting for pages that
+        are not coming instead of preempting. A close that ran past its window may have finished
+        between the caller's failed allocation and this call, so it counts, once. A close that
+        raises leaves the later ones queued; its own request is forgotten all the same.
         """
-        if not self._deferred_closes:
-            return False
-        while self._deferred_closes:
-            request_id, kv_cache = self._deferred_closes.popleft()
+        helper = self._host_helper
+        if not self._helper_releases:
+            return self._flush_deferred_closes_here()
+        flushed = []
+        closed_before = self._num_helper_closes
+        helper.drain(RELEASE, lambda: flushed.append(self._flush_deferred_closes_here()))
+        late = self._num_late_helper_closes
+        unreported_late = late != self._late_helper_closes_reported
+        self._late_helper_closes_reported = late
+        return flushed[0] or self._num_helper_closes != closed_before or unreported_late
+
+    def enable_host_helper(
+        self,
+        device: int | None,
+        *,
+        releases: bool = False,
+        prefetch_blocks: int = 0,
+        start_thread: bool = True,
+    ) -> KvHostHelper | None:
+        """Start the background thread that runs deferred closes (``releases``) and GPU-tier
+        context prefetches (up to ``prefetch_blocks`` prefetched, unclaimed blocks) beside the
+        executor thread, in the windows the executor opens on the returned helper. Returns None
+        when nothing applies.
+        """
+        reasons = []
+        if self.is_draft:
+            reasons.append("a draft pool")
+        if prefetch_blocks and not self.enable_block_reuse:
+            reasons.append("block reuse is off")
+            prefetch_blocks = 0
+        if releases and self._sharing is not None:
+            reasons.append("deferred closes notify a cache lender on the executor thread")
+            releases = False
+        if reasons:
+            logger.warning(f"KV cache host helper: {'; '.join(reasons)}")
+        if self.is_draft or not (releases or prefetch_blocks):
+            return None
+        self.stop_host_helper()
+        self._host_helper = KvHostHelper(device, start_thread=start_thread)
+        self._helper_releases = releases
+        self._prefetch_block_limit = prefetch_blocks
+        self._prefetches = {}
+        self._prefetch_blocks = 0
+        logger.info(f"KV cache host helper: releases={releases}, prefetch_blocks={prefetch_blocks}")
+        return self._host_helper
+
+    def stop_host_helper(self) -> None:
+        """Run the deferred closes and stop the helper thread.
+
+        Every step runs even when an earlier one raises (a close that fails, say); the first
+        error is raised once all of them have run. A call after a failed one finishes what that
+        one left: the remaining deferred closes."""
+        helper = self._host_helper
+        if helper is None and not self._deferred_closes and not self._prefetches:
+            return
+        errors: list[BaseException] = []
+        if helper is not None:
             try:
-                if self._sharing is not None:
-                    self._sharing._on_free(request_id, kv_cache)
-                kv_cache.close()
-            finally:
-                self.impl.clear_stats_excluded(request_id)
-        return True
+                self.flush_deferred_closes()
+            except Exception as error:  # noqa: BLE001 - raised below, after the cleanup
+                errors.append(error)
+            self._helper_releases = False
+            try:
+                helper.stop()
+            except Exception as error:  # noqa: BLE001
+                errors.append(error)
+            try:
+                helper.raise_pending_error()
+            except Exception as error:  # noqa: BLE001
+                errors.append(error)
+            self._host_helper = None
+        # Each close takes its item off the queue before it runs, so one that raises does not
+        # stop the rest.
+        while self._deferred_closes:
+            try:
+                self._close_deferred(*self._deferred_closes.popleft())
+            except Exception as error:  # noqa: BLE001
+                errors.append(error)
+        for prefetch in self._prefetches.values():
+            prefetch.cancelled = True
+        self._prefetches = {}
+        self._prefetch_blocks = 0
+        self._prefetch_block_limit = 0
+        if errors:
+            raise errors[0]
+
+    def committed_prompt_depth(self, prompt_len: int) -> int:
+        """Prompt tokens a finished prefill of ``prompt_len`` tokens leaves reusable for a
+        later prompt that extends it, as a lower bound: its full blocks. Managers whose reuse
+        ends at recurrent-state snapshots override it."""
+        if not self.enable_block_reuse:
+            return 0
+        return prompt_len // self.tokens_per_block * self.tokens_per_block
+
+    # ---- context prefetch (host helper) ------------------------------------------------------
+
+    @property
+    def context_prefetch_block_limit(self) -> int:
+        """Blocks the host helper may prefetch ahead (kv_cache_config.context_prefetch_blocks);
+        0 when off or without a cache tier below GPU."""
+        return self._prefetch_block_limit if self.can_evict else 0
+
+    def context_prefetch_block_room(self) -> int:
+        """Remaining block budget for `offer_context_prefetch`; 0 when off or without a lower tier."""
+        if not self._prefetch_block_limit or not self.can_evict:
+            return 0
+        for prefetch in [p for p in self._prefetches.values() if p.failed]:
+            self._prefetch_blocks -= prefetch.num_blocks
+            prefetch.num_blocks = 0
+        return max(self._prefetch_block_limit - self._prefetch_blocks, 0)
+
+    def has_context_prefetch(self, request_id: int) -> bool:
+        """Whether a prefetch has already been queued/run for this request."""
+        return request_id in self._prefetches
+
+    def offer_context_prefetch(self, requests: Sequence[LlmRequest]) -> int:
+        """Queue a GPU-tier prefetch of each new first context chunk's reusable prefix on the host
+        helper, while the prefetched blocks not yet claimed stay within the bound. Returns the
+        number queued."""
+        if not self._prefetch_block_limit or not self.can_evict:
+            return 0  # nothing below the GPU tier to bring up
+        # A prefetch that raised or brought nothing up gives its blocks back to the bound now,
+        # not when its request is admitted or freed. Its request is not offered again.
+        for prefetch in [p for p in self._prefetches.values() if p.failed]:
+            self._prefetch_blocks -= prefetch.num_blocks
+            prefetch.num_blocks = 0
+        queued = 0
+        for req in requests:
+            request_id = req.py_request_id
+            if (
+                request_id in self._prefetches
+                or request_id in self.kv_cache_map
+                or not req.is_first_context_chunk
+                or req.is_dummy
+                or req.is_disagg_generation_init_state
+            ):
+                continue
+            tokens = self._context_reuse_tokens(req)
+            num_blocks = len(tokens) // self.tokens_per_block
+            if num_blocks == 0 or self._prefetch_blocks + num_blocks > self._prefetch_block_limit:
+                continue
+            prefetch = _ContextPrefetch(request_id, num_blocks)
+            self._prefetches[request_id] = prefetch
+            self._prefetch_blocks += num_blocks
+            scope = ReuseScope(
+                lora_id=req.lora_task_id, salt=self._derive_reuse_salt(req.cache_salt)
+            )
+            prefetch.item = functools.partial(self._run_prefetch, prefetch, scope, tokens)
+            self._host_helper.submit(PREFETCH, prefetch.item)
+            queued += 1
+        return queued
+
+    def _run_prefetch(self, prefetch: _ContextPrefetch, scope, tokens) -> None:
+        """The host helper's prefetch item. A failure is only flagged on the prefetch: the
+        executor thread owns the prefetch bound."""
+        if prefetch.cancelled:
+            prefetch.item = None
+            return
+        try:
+            # The native prefetch also succeeds when nothing matches, so a lookup that matches
+            # no token is found here: like a failure, it gives its blocks back to the bound.
+            if self.impl.probe_reuse(scope, tokens) == 0:
+                prefetch.failed = True
+            elif self.impl.prefetch_reuse(scope, tokens, GPU_LEVEL) is False:
+                prefetch.failed = True
+        except Exception as error:  # noqa: BLE001 - the request restores its prefix inline
+            prefetch.failed = True
+            logger.warning(f"context prefetch of request {prefetch.request_id} failed: {error!r}")
+        finally:
+            # The record stays (its request is not offered again), but not the item: it holds the
+            # request's token list.
+            prefetch.item = None
+
+    def _end_prefetch(self, request_id: int) -> None:
+        prefetch = self._prefetches.pop(request_id, None)
+        if prefetch is not None:
+            prefetch.cancelled = True
+            self._prefetch_blocks -= prefetch.num_blocks
+            prefetch.num_blocks = 0
+            # Read once: the helper clears it when the item has run.
+            item = prefetch.item
+            if self._host_helper is not None and item is not None:
+                self._host_helper.withdraw(PREFETCH, item)
+            prefetch.item = None
 
     def free_resources(self, request: LlmRequest, pin_on_release: bool = False):
         # A request awaiting preemption can still be cancelled or fail while
@@ -11189,10 +11554,15 @@ class KVCacheManagerV2(BaseResourceManager):
         self._disagg_receive_ready.pop(request.py_request_id, None)
         self._on_allocation_stream.discard(request.py_request_id)
         self._allocation_ready.pop(request.py_request_id, None)
+        if self._prefetches:
+            self._end_prefetch(request.py_request_id)
         # Dummies reuse request ids, so their closes stay immediate.
         if (
             self._defer_close_enabled
-            and request.is_generation_only_request
+            and (
+                (self._defer_generation_close and request.is_generation_only_request)
+                or (self._defer_context_close and request.is_context_only_request)
+            )
             and not pin_on_release
             and not request.is_dummy
             # Host history reservations back admission; keep their release with the close.
@@ -11625,7 +11995,8 @@ class KVCacheManagerV2(BaseResourceManager):
             self.event_manager.shutdown()
 
     def _shutdown_caches(self) -> None:
-        # impl.shutdown() raises while any cache is open, deferred ones included.
+        # impl.shutdown() raises while any cache is open, deferred and claimed ones included.
+        self.stop_host_helper()
         self.enable_deferred_close(False)
         # Before the caches close: a lender waiting on a lease has to be told to stop while
         # the caches it lent against are still alive.
@@ -12665,6 +13036,53 @@ class KVCacheManagerV2(BaseResourceManager):
             if expected_prompt_length is None and input_tokens is not None:
                 expected_prompt_length = len(input_tokens)
             input_tokens = None
+        scope, create_kwargs = self._impl_create_args(
+            lora_task_id,
+            cache_salt=cache_salt,
+            is_dummy=is_dummy,
+            enable_request_stats=enable_request_stats,
+            expected_prompt_length=expected_prompt_length,
+            kv_cache_retention_config=kv_cache_retention_config,
+            custom_priority_callback=custom_priority_callback,
+        )
+        kv_cache = self.impl.create_kv_cache(
+            scope,
+            input_tokens,
+            id=request_id,
+            locality_domain_id=locality_domain_id,
+            optional_reuse_max_backtrack=optional_reuse_max_backtrack,
+            **create_kwargs,
+        )
+        if self._prefetches:
+            self._end_prefetch(request_id)
+        enable_request_stats = enable_request_stats and not is_dummy and not self.is_draft
+        self.kv_cache_map[request_id] = kv_cache
+        if locality_domain_id is not None:
+            self._locality_domain_load[locality_domain_id] += 1
+            if not is_dummy and self._locality_domain_pending[locality_domain_id] > 0:
+                self._locality_domain_pending[locality_domain_id] -= 1
+        if enable_request_stats and not self.enable_stats:
+            self._request_stats_enabled_ids.add(request_id)
+        if is_dummy:
+            kv_cache.stop_committing()
+            self.impl.mark_stats_excluded(request_id)
+            kv_cache.discard_pending_stats()
+        self.index_mapper.add_new_sequence(request_id)
+        self._set_page_index_bufs(request_id, kv_cache)
+        return kv_cache
+
+    def _impl_create_args(
+        self,
+        lora_task_id: int | None,
+        *,
+        cache_salt: str | None,
+        is_dummy: bool,
+        enable_request_stats: bool,
+        expected_prompt_length: int | None,
+        kv_cache_retention_config: KvCacheRetentionConfig | None,
+        custom_priority_callback: PagePriorityCallback | None,
+    ) -> tuple[ReuseScope, dict]:
+        """The reuse scope and the request-dependent keywords of `impl.create_kv_cache`."""
         reuse_salt = self._derive_reuse_salt(cache_salt)
         enable_request_stats = enable_request_stats and not is_dummy and not self.is_draft
         priority_kwargs = {}
@@ -12691,31 +13109,12 @@ class KVCacheManagerV2(BaseResourceManager):
                     return custom_priority_callback(ordinal, life_cycle)
 
                 priority_kwargs["custom_priority_callback"] = priority
-        kv_cache = self.impl.create_kv_cache(
-            ReuseScope(lora_id=lora_task_id, salt=reuse_salt),
-            input_tokens,
-            id=request_id,
+        return ReuseScope(lora_id=lora_task_id, salt=reuse_salt), dict(
             enable_request_stats=enable_request_stats,
             expected_prompt_length=expected_prompt_length,
             kv_cache_retention_config=kv_cache_retention_config,
-            locality_domain_id=locality_domain_id,
-            optional_reuse_max_backtrack=optional_reuse_max_backtrack,
             **priority_kwargs,
         )
-        self.kv_cache_map[request_id] = kv_cache
-        if locality_domain_id is not None:
-            self._locality_domain_load[locality_domain_id] += 1
-            if not is_dummy and self._locality_domain_pending[locality_domain_id] > 0:
-                self._locality_domain_pending[locality_domain_id] -= 1
-        if enable_request_stats and not self.enable_stats:
-            self._request_stats_enabled_ids.add(request_id)
-        if is_dummy:
-            kv_cache.stop_committing()
-            self.impl.mark_stats_excluded(request_id)
-            kv_cache.discard_pending_stats()
-        self.index_mapper.add_new_sequence(request_id)
-        self._set_page_index_bufs(request_id, kv_cache)
-        return kv_cache
 
     def probe_prefix_match_length(self, input_tokens, lora_task_id=None, cache_salt=None):
         """Probe the v2 KV cache radix tree for prefix match length.
@@ -12885,6 +13284,13 @@ class KVCacheManagerV2(BaseResourceManager):
                 key=("kv_sleep_host_shortfall", weakref.ref(self), gpu_quota, host_quota),
             )
 
+    def _drain_host_helper_work(self) -> None:
+        """Flush helper-deferred closes and withdraw queued prefetches before native bulk state
+        transitions (reuse clear, sleep preflight, memory release)."""
+        self.flush_deferred_closes()
+        for request_id in list(self._prefetches):
+            self._end_prefetch(request_id)
+
     def validate_memory_release(
         self, mode: RestoreMode, *, retiring_padding_ids: set[int] | None = None
     ) -> None:
@@ -12900,6 +13306,7 @@ class KVCacheManagerV2(BaseResourceManager):
             RuntimeError: Native ownership or transition state is invalid.
         """
         self.validate_sleep_config(mode)
+        self._drain_host_helper_work()
         discard = mode in (RestoreMode.NONE, RestoreMode.MEMSET)
         retiring = []
         if not discard and retiring_padding_ids is not None:
@@ -12937,6 +13344,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 raise ValueError("KV cache is already asleep with a different restore mode")
             return
         self.validate_sleep_config(mode)
+        self._drain_host_helper_work()
         discard = mode in (RestoreMode.NONE, RestoreMode.MEMSET)
         if discard and any(
             not self.impl.is_stats_excluded(req_id) or cache.num_committed_tokens != 0
@@ -13035,8 +13443,10 @@ class KVCacheManagerV2(BaseResourceManager):
         *,
         on_cleared: Optional[Callable[[], None]] = None,
     ):
-        # A deferred close commits its pages for reuse, which must not outlive the clear.
-        self.flush_deferred_closes()
+        # A deferred close commits its pages for reuse, which must not outlive the clear, and a
+        # parked claim ahead holds an open cache, which the native clear refuses. Its request is
+        # not given up and may be claimed again.
+        self._drain_host_helper_work()
         try:
             self.impl.clear_reusable_blocks()
             self._clear_reuse_metadata(on_cleared)
