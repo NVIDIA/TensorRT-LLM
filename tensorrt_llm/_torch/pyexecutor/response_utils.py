@@ -39,6 +39,9 @@ def prepare_response(
         return None
     result = response.result
     result.cached_tokens = request.cached_tokens
+    # Admission can lower the budget after the worker recorded its own value: the wire's
+    # first row reports this one.
+    result.admitted_max_tokens = getattr(request, "py_admitted_max_tokens", None)
     result.ctx_computed_tokens = getattr(request, "py_ctx_computed_tokens", 0)
     result.ctx_first_begin = getattr(request, "py_ctx_first_begin", -1)
     result.ctx_num_chunks = getattr(request, "py_ctx_num_chunks", 0)
