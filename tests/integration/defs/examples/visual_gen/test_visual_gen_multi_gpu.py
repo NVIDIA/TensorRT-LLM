@@ -17,8 +17,10 @@
 import glob
 import os
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Callable
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -328,20 +330,41 @@ def _wan22_lpips_distributed_worker(rank: int, world_size: int, **kwargs) -> Non
     parallel = kwargs["parallel"]
     _parallel_config(**parallel).validate_world_size(world_size)
 
-    generated_video = _run_wan_lpips_pipeline(
-        kwargs["model_path"],
-        kwargs["prompt"],
-        kwargs["negative_prompt"],
-        kwargs["height"],
-        kwargs["width"],
-        kwargs["num_frames"],
-        kwargs["num_inference_steps"],
-        kwargs["guidance_scale"],
-        kwargs["seed"],
-        attention_backend=kwargs["attention_backend"],
-        parallel=parallel,
-        fully_eager=True,
-    )
+    # The CE quality arm must actually complete an exchange on every worker.
+    # This helper loads with skip_warmup=True, so finish() here runs during generation.
+    use_ce = parallel.get("ulysses_head_plan") is not None
+    ce_completed = False
+    if use_ce:
+        from tensorrt_llm._torch.visual_gen.ulysses_ce_context import HeadChunkedUlysses
+
+        original_finish = HeadChunkedUlysses.finish
+
+        def record_finish(exchange: HeadChunkedUlysses, *, capturing: bool) -> None:
+            nonlocal ce_completed
+            original_finish(exchange, capturing=capturing)
+            ce_completed = True
+
+        finish_patch = patch.object(HeadChunkedUlysses, "finish", record_finish)
+    else:
+        finish_patch = nullcontext()
+
+    with finish_patch:
+        generated_video = _run_wan_lpips_pipeline(
+            kwargs["model_path"],
+            kwargs["prompt"],
+            kwargs["negative_prompt"],
+            kwargs["height"],
+            kwargs["width"],
+            kwargs["num_frames"],
+            kwargs["num_inference_steps"],
+            kwargs["guidance_scale"],
+            kwargs["seed"],
+            attention_backend=kwargs["attention_backend"],
+            parallel=parallel,
+            fully_eager=True,
+        )
+    if use_ce:
+        assert ce_completed, f"Rank {rank} did not complete a Ulysses CE exchange"
 
     if rank == 0:
         assert generated_video is not None, (

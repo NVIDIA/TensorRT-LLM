@@ -625,7 +625,10 @@ def check_ulysses_parallel_vae_lpips(tmp_path, ulysses_size, vae_size, backend):
             cuda_graph_config={"enable": False},
             compilation_config={"skip_warmup": True},
         )
-        engine = load_default_h3_visual_gen(args)
+        ce_marker_dir = (
+            tmp_path / "h3_ce_worker_markers" if head_plan is not None else None
+        )
+        engine = load_default_h3_visual_gen(args, ce_marker_dir=ce_marker_dir)
         try:
             assert engine.default_params.num_inference_steps == 50
             output = engine.generate(
@@ -638,6 +641,12 @@ def check_ulysses_parallel_vae_lpips(tmp_path, ulysses_size, vae_size, backend):
                     seed=42,
                 ),
             )
+            if ce_marker_dir is not None:
+                observed_ranks = {int(path.name) for path in ce_marker_dir.iterdir()}
+                assert observed_ranks == set(range(args.parallel_config.n_workers)), (
+                    "The H3 generation did not complete a Ulysses CE exchange on every rank: "
+                    f"observed {observed_ranks}"
+                )
             video = torch.as_tensor(output.video).cpu()
             if video.ndim == 4:
                 video = video.unsqueeze(0)
