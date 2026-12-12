@@ -1,7 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import time
 from abc import ABC, abstractmethod
+from collections.abc import Iterable, Iterator
 from threading import Event, Lock, Thread
 from typing import Callable, Optional
 
@@ -246,3 +248,38 @@ class ZMQMessenger(MessengerInterface):
         self, exc_type: Optional[type], exc_val: Optional[BaseException], exc_tb: Optional
     ) -> None:
         self.stop()
+
+
+def receive_ready_batches(
+    messengers: Iterable[ZMQMessenger], *, deadline: float
+) -> Iterator[list[tuple[str, list[bytes]]]]:
+    """Read one reply per socket in readiness batches.
+
+    Args:
+        messengers: Messengers whose sockets the caller reads exclusively during iteration.
+        deadline: Absolute deadline in seconds on the `time.monotonic()` clock.
+
+    Yields:
+        Batches of endpoint and reply-frame pairs.
+
+    Raises:
+        TimeoutError: The deadline expires with replies outstanding.
+    """
+    pending = {messenger._socket: messenger for messenger in messengers}
+    poller = zmq.Poller()
+    for socket in pending:
+        poller.register(socket, zmq.POLLIN)
+
+    while pending:
+        timeout_ms = max(0, int((deadline - time.monotonic()) * 1000))
+        readable = [socket for socket, events in poller.poll(timeout_ms) if events & zmq.POLLIN]
+        if not readable:
+            endpoints = ", ".join(messenger.endpoint for messenger in pending.values())
+            raise TimeoutError(f"No reply from {endpoints}")
+
+        replies = []
+        for socket in readable:
+            messenger = pending.pop(socket)
+            poller.unregister(socket)
+            replies.append((messenger.endpoint, messenger.receive()))
+        yield replies

@@ -19,7 +19,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from types import SimpleNamespace
 from unittest.mock import DEFAULT, Mock
 
@@ -32,6 +32,7 @@ from tensorrt_llm import DisaggregatedParams
 from tensorrt_llm._torch.disaggregation.base import CacheKind, TokenRange
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
 from tensorrt_llm._torch.disaggregation.native.extent import CacheExtent, Chunk
+from tensorrt_llm._torch.disaggregation.native.messenger import ZMQMessenger
 from tensorrt_llm._torch.disaggregation.native.transfer import (
     AgentResult,
     KVRecvTask,
@@ -5419,12 +5420,20 @@ def test_registration_raced_by_agent_recovery_publishes_the_new_descriptor(monke
                 recover()
 
         return SimpleNamespace(
+            endpoint=endpoint,
             send=send,
             receive=lambda timeout_ms=None: [transfer_mod.MessageType.REGISTER_RANK_INFO_ACK],
             stop=lambda: None,
         )
 
     monkeypatch.setattr(transfer_mod, "ZMQMessenger", make_messenger)
+
+    def receive_replies(
+        dealers: Iterable[ZMQMessenger], *, deadline: float
+    ) -> Iterator[list[tuple[str, list[bytes]]]]:
+        yield [(dealer.endpoint, dealer.receive()) for dealer in dealers]
+
+    monkeypatch.setattr(transfer_mod, "receive_ready_batches", receive_replies)
     monkeypatch.setattr(transfer_mod.RankInfo, "from_bytes", Mock(return_value=sender_info))
     monkeypatch.setattr(transfer_mod, "validate_protocol_version", Mock())
     monkeypatch.setattr(transfer_mod.MambaPolicy, "validate_peer_compatible", Mock())

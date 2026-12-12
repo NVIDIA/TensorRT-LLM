@@ -1,11 +1,18 @@
 import socket
 import time
 import unittest
+from unittest.mock import Mock, call
 
 import pytest
+import zmq
 from parameterized import parameterized
 
-from tensorrt_llm._torch.disaggregation.native.messenger import ZMQMessenger, decode_message
+from tensorrt_llm._torch.disaggregation.native import messenger as messenger_module
+from tensorrt_llm._torch.disaggregation.native.messenger import (
+    ZMQMessenger,
+    decode_message,
+    receive_ready_batches,
+)
 from tensorrt_llm._torch.disaggregation.native.utils import get_local_ip
 
 pytestmark = pytest.mark.cpu_only
@@ -124,6 +131,31 @@ def test_req_rep(create_messenger_pair):
 
     req.stop()
     rep.stop()
+
+
+@pytest.mark.timeout(5)
+def test_receive_ready_batches_uses_remaining_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    with (
+        ZMQMessenger("ROUTER", "tcp://127.0.0.1:*") as replying_rank,
+        ZMQMessenger("ROUTER", "tcp://127.0.0.1:*") as silent_rank,
+        ZMQMessenger("DEALER", replying_rank.endpoint) as ready_dealer,
+        ZMQMessenger("DEALER", silent_rank.endpoint) as waiting_dealer,
+    ):
+        ready_dealer.send([b"register"])
+        routing_id, _ = replying_rank.receive(timeout_ms=1000)
+        replying_rank.send([b"ack"], recipient=routing_id)
+
+        poller = Mock(wraps=zmq.Poller())
+        monkeypatch.setattr(messenger_module.zmq, "Poller", Mock(return_value=poller))
+        clock = Mock(monotonic=Mock(side_effect=[100.0, 100.875]))
+        monkeypatch.setattr(messenger_module, "time", clock)
+
+        batches = receive_ready_batches([ready_dealer, waiting_dealer], deadline=101.0)
+        assert next(batches) == [(replying_rank.endpoint, [b"ack"])]
+        with pytest.raises(TimeoutError, match=silent_rank.endpoint):
+            next(batches)
+
+        assert poller.poll.call_args_list == [call(1000), call(125)]
 
 
 def test_zmq_messenger_context_manager(dynamic_endpoint):
