@@ -3032,11 +3032,14 @@ class OpenAIServer(_VideoRoutesMixin):
                 # ``_build_forced_tool_call_decoding``) while the media loads,
                 # or once it has loaded for a renderer that needs it.
                 # Tokenization stays with the engine's input processor, except
-                # that a tokenizer-native renderer's own ids are taken: it
-                # keeps control-token strings in message content as text, and
-                # encoding its rendered string would not. Allowed with raw media
-                # only when the input processor expands placeholders in token
-                # IDs directly.
+                # for a prompt that comes back as ids: a tokenizer-native
+                # renderer's own ids, which keep control-token strings in
+                # message content as text (with raw media only when the input
+                # processor expands placeholders in token IDs directly), or a
+                # prompt whose control-token text from the request was encoded
+                # as text. The engine adds no special tokens to ids and does
+                # not truncate them: native ids are taken only when neither is
+                # asked for, and the renderer applies both to the others.
                 rendered, (
                     mm_data,
                     mm_embeddings) = await render_conversation_with_media(
@@ -3052,6 +3055,7 @@ class OpenAIServer(_VideoRoutesMixin):
                         injected_chat_template_kwargs=request.
                         injected_chat_template_kwargs,
                         forced_prefix=forced_tool_begin_prefix,
+                        forced_tool_name=forced_tool_name,
                         prefer_native_ids=prefer_native_ids_for_chat(
                             conversation,
                             render_resources.input_processor,
@@ -3064,9 +3068,12 @@ class OpenAIServer(_VideoRoutesMixin):
                 # suffix of native token IDs) for resolve_prefilled_thinking().
                 rendered_prompt = rendered.template_text
                 if rendered.text is None:
-                    if forced_tool_begin_prefix is not None:
+                    if (forced_tool_begin_prefix is not None
+                            and not rendered.prefix_applied):
                         # The prefix is text; appending it to rendered token
                         # ids would need a re-encode that loses control tokens.
+                        # Ids that encode control-token text as text carry
+                        # the prefix already (``prefix_applied``).
                         raise ValueError(
                             "tool_choice with a named function is not "
                             "supported for this model, whose chat template "

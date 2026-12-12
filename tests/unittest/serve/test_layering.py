@@ -41,6 +41,7 @@ CONTRACTS = (
         name="render core has no HTTP or executor dependency",
         importers=(
             "tensorrt_llm.serve.render.chat",
+            "tensorrt_llm.serve.render.control_tokens",
             "tensorrt_llm.serve.render.decisions",
             "tensorrt_llm.serve.render.pplx_decision",
             "tensorrt_llm.serve.render.resources",
