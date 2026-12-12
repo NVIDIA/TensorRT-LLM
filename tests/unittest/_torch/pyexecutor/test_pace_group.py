@@ -1681,14 +1681,19 @@ class _WorldComm:
         return SimpleNamespace(Incl=incl, Free=lambda: None)
 
     def Create(self, group) -> "_WorldComm | None":
-        """``group``'s communicator, which every member of this one makes; None off the group."""
-        members = list(group)
-        self._all("create", tuple(members))
+        """``group``'s communicator, which every member of this one makes with the same group, as
+        the setup does; None off the group."""
+        members = tuple(group)
+        groups = self._all("create", members)
+        # Raised, not asserted: pytest appends its own explanation to a failed assert's message,
+        # and the relay-pair test compares this message whole.
+        if not all(other == members for other in groups):
+            raise AssertionError(f"mismatched groups on {self._key}: {groups}")
         self._made += 1
         if self._world_rank not in members:
             return None
-        key = self._key + (self._made, "group", tuple(members))
-        return _WorldComm(self._world, key, members, self._world_rank)
+        key = self._key + (self._made, "group", members)
+        return _WorldComm(self._world, key, list(members), self._world_rank)
 
     def Free(self) -> None:
         pass
@@ -2057,6 +2062,40 @@ def test_a_relay_pair_refused_on_one_rank_only_is_raised_after_the_meeting(two_h
         assert isinstance(outcome, threading.BrokenBarrierError), outcome  # still in the call
     assert len(unmet) == 1 and error.call_count == 1
     assert "the communicator of the relay pair with rank 2" in error.call_args.args[0]
+
+
+def test_a_relay_pair_named_differently_on_one_rank_fails_every_rank_at_once(
+    two_hosts, monkeypatch
+):
+    """Every rank makes each relay pair's communicator with that pair's member group, as the setup
+    does; MPI requires every process in a group to pass that same group. Should one rank name
+    another group (here rank 1, in neither pair, names the second follower's pair at the first
+    pair's Create), the stand-in's Create fails on every rank at that call, not at a later
+    collective's timeout, and nothing the setup opened stays open: every member group is freed.
+    Fail-before: the stand-in took each rank's group as given, and the setup passed with rank 1's
+    other group."""
+    real = _WorldComm.Get_group
+
+    def get_group(self):
+        group = real(self)
+        if self._world_rank != 1:
+            return group
+        named = []
+
+        def incl(ranks):
+            if not named:
+                ranks = [3, 0]  # the second relay pair's group, where the others name rank 2's
+            named.append(list(ranks))
+            return group.Incl(ranks)
+
+        return SimpleNamespace(Incl=incl, Free=group.Free)
+
+    monkeypatch.setattr(_WorldComm, "Get_group", get_group)
+    outcomes = two_hosts.run(timeout=2.0, caught=True)
+    two_hosts.close(outcomes)
+    at_the_first_create = "mismatched groups on ('world',): [(2, 0), (3, 0), (2, 0), (2, 0)]"
+    assert all(isinstance(outcome, AssertionError) for outcome in outcomes), outcomes
+    assert [str(outcome) for outcome in outcomes] == [at_the_first_create] * len(_HOSTS)
 
 
 def test_a_log_line_that_raises_changes_no_outcome(two_hosts, monkeypatch):

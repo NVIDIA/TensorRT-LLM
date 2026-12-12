@@ -212,9 +212,12 @@ def test_a_ring_calls_the_relay_while_one_is_set(doorbell):
 
 def test_a_wait_on_a_poll_set_ends_when_another_source_is_ready(doorbell):
     """A group's leader polls its eventfd together with its followers' relay endpoints. Another
-    source ends the wait without a ring (False); a write to the eventfd, as a follower on the
-    leader's node relays, ends it as a ring does (True)."""
+    source ends the wait without a ring (False), and the wait reports it in ``ready``, which a
+    timeout leaves empty, so that the leader reads only that source; a write to the eventfd, as a
+    follower on the leader's node relays, ends it as a ring does (True), and is no source to
+    report."""
     read_end, write_end = os.pipe()
+    os.set_blocking(read_end, False)  # its drain below cannot block, whatever the writer did
     relay = os.dup(doorbell.fileno())
     # Each writer is stopped and joined before the descriptors close, also when an assertion
     # fails first: a late write must not land on a closed or reused descriptor.
@@ -225,16 +228,18 @@ def test_a_wait_on_a_poll_set_ends_when_another_source_is_ready(doorbell):
         poller.register(read_end, select.POLLIN)
         writers.append(threading.Timer(0.05, os.write, (write_end, b"x")))
         writers[-1].start()
-        start = time.monotonic()
-        assert doorbell.wait(doorbell.rings(), 5.0, poller=poller) is False
-        assert time.monotonic() - start < 1.0
+        ready = []
+        assert doorbell.wait(doorbell.rings(), 5.0, poller=poller, ready=ready) is False
+        assert ready == [read_end], f"the wait reported {ready}, not the source that ended it"
         writers[-1].join()
         os.read(read_end, 1)
         writers.append(threading.Timer(0.05, os.eventfd_write, (relay, 1)))
         writers[-1].start()
         start = time.monotonic()
-        assert doorbell.wait(doorbell.rings(), 5.0, poller=poller) is True
+        ready = []
+        assert doorbell.wait(doorbell.rings(), 5.0, poller=poller, ready=ready) is True
         assert time.monotonic() - start < 1.0
+        assert ready == [], f"the wait reported {ready} as other sources"
         writers[-1].join()
     finally:
         for writer in writers:

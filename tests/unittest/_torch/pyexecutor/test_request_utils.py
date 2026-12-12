@@ -2071,13 +2071,20 @@ class TestBroadcasterClock:
         b = RequestBroadcaster(single, self._hang_detector(), sync_clock=True)
         assert b.broadcast([]) == []
         assert (b.rank0_now, b.rank0_local) == (pytest.approx(5.0), 77.0)
+        # The next single round takes both again, with a request this time.
+        clock["now"] = 80.0
+        item = _make_broadcast_item(1)
+        single.broadcast_or_none_with_header.side_effect = received(
+            ((6_000_000, -1), [item]), at=88.0
+        )
+        assert b.broadcast([]) == [item]
+        assert (b.rank0_now, b.rank0_local) == (pytest.approx(6.0), 88.0)
 
         # A count of one: the request comes in a second collective, received at 90.0 here. A
         # clock deadline from rank 0's read still counts from the count's receipt at 77.0.
         clock["now"] = 70.0
         counted = self._dist(rank=1)
         counted.broadcast_int64 = Mock(side_effect=received([1, 6_000_000, -1]))
-        item = _make_broadcast_item(1)
         counted.broadcast = Mock(side_effect=received([item], at=90.0))
         b = RequestBroadcaster(counted, self._hang_detector(), sync_clock=True)
         assert b.broadcast([]) == [item]
