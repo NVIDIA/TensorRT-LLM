@@ -132,6 +132,19 @@ def test_a_routed_response_reaches_its_queue_after_the_request_is_released():
     assert _await_single(channel, 7, timeout=0) == [staged]
 
 
+def test_a_registered_queue_gets_no_token_after_its_groups_error():
+    channel = ResponseChannel()
+    wait_queue = _WaitQueue()
+    channel.register([1], wait_queue)
+    error = LlmResponse(request_id=1, error_msg="x", client_id=10, ends_sequence_group=True)
+    channel.publish([(1, error)])
+    channel.await_any(0, is_shutdown=lambda: False)
+
+    channel.publish([(1, LlmResponse(request_id=1, client_id=10))])
+
+    assert wait_queue.received == [(10, error)]
+
+
 def test_a_repeated_error_keeps_its_ended_key_past_eviction(monkeypatch):
     monkeypatch.setattr(request_delivery, "_MAX_ENDED_KEYS", 2)
     channel = ResponseChannel()

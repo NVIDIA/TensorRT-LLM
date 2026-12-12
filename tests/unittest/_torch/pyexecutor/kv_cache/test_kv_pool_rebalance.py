@@ -1460,6 +1460,8 @@ def test_pp_chunk_made_last_by_kv_reuse_is_inflight(monkeypatch):
     batch.context_requests_last_chunk = [MagicMock(request_id=2)]
     batch.generation_requests = [MagicMock(request_id=1, py_batch_idx=0)]
     batch.added_inflight_req_ids = []
+    # Still chunking after prepare_resources, so its next chunk stays schedulable.
+    batch.context_requests_chunking = [MagicMock(request_id=3)]
     promoted = MagicMock(request_id=7)
     exe.resource_manager.prepare_resources.side_effect = (
         lambda scheduled: scheduled.context_requests_last_chunk.append(promoted)
