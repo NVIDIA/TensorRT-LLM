@@ -3,7 +3,9 @@
 
 # Swapped-AB Tiles & Direct Row-Strided Outputs
 
-Orients A/B operands in persistent MMA loops for higher tensor-core utilization at low `M`, or writes outputs directly into row-strided target slices without staging buffers.
+*(See [Swap-AB GEMM & MegaMoE](../algorithm_and_instruction_selection/swap_ab_gemm.md) for the full 6-model / 33-target adoption breakdown of Swap-AB MMA orientation across `deepseek_v41`, `glm_moe_dsa`, `kimi_k31`, `kimi_k3_vl`, `minimax_m3`, and `mistral_large4`.)*
+
+Orients A/B operands in persistent MMA loops for higher tensor-core utilization at low `M` (avoiding output transposes), or writes outputs directly into row-strided target slices without staging buffers.
 
 ## Eligibility & Adoption Statistics
 
