@@ -1,0 +1,177 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""qwen3_5_27b_fp8__sm_120__tp4 routing, driven by synthetic configs on CPU.
+
+The target claims exactly one deployment; every other configuration must resolve as it did
+before it existed (the NVFP4 tp1 target or the built-in implementation).
+"""
+
+import pytest
+import torch
+from _torch.modeling_v2.models.qwen3_5._qwen38_configs import _llm_args as _nvfp4_llm_args
+from _torch.modeling_v2.models.qwen3_5._qwen38_configs import _model_config as _nvfp4_model_config
+from _torch.modeling_v2.models.qwen3_5._qwen38_configs import _qwen38_config
+
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._router_index import modeling_v2_resolve
+from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MTPDecodingConfig, TorchLlmArgs
+from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.quantization.mode import QuantAlgo
+
+pytestmark = pytest.mark.cpu_only
+
+_TARGET = "models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.modeling.ModelingV2Qwen3527BFp8Sm120Tp4"
+_NVFP4_TARGET = (
+    "models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp1.modeling.ModelingV2Qwen3827BNvfp4Sm120Tp1"
+)
+
+
+def _qualified(target) -> str:
+    return f"{target.__module__.split('.modeling_v2.')[1]}.{target.__name__}"
+
+
+@pytest.fixture(autouse=True)
+def _on_sm120(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (12, 0))
+
+
+_TP4 = dict(world_size=4, tp_size=4, rank=0, gpus_per_node=4)
+
+
+def _fp8_config(**kwargs):
+    """The Qwen3.6-27B-FP8 checkpoint: same text tower, 128x128 block-scale FP8 export."""
+    return _qwen38_config(**kwargs)
+
+
+def _config(
+    pretrained=None, spec_config=None, mapping_kwargs=None, quant=None, **attrs
+) -> ModelConfig:
+    pretrained = pretrained if pretrained is not None else _fp8_config()
+    for key, value in attrs.items():
+        setattr(pretrained, key, value)
+    return ModelConfig(
+        pretrained_config=pretrained,
+        mapping=Mapping(**(_TP4 if mapping_kwargs is None else mapping_kwargs)),
+        spec_config=spec_config,
+        quant_config=quant or QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES, group_size=128),
+    )
+
+
+def _args(mode="auto", kv=None, **kwargs) -> TorchLlmArgs:
+    kv = dict(mamba_ssm_cache_dtype="float32") if kv is None else kv
+    extra = {} if mode is None else dict(modeling_v2=mode)
+    return TorchLlmArgs(
+        model="/tmp/dummy_model", kv_cache_config=KvCacheConfig(**kv), **extra, **kwargs
+    )
+
+
+@pytest.mark.parametrize("mode", ["auto", "require"])
+@pytest.mark.parametrize("spec", [None, 1, 3, 7], ids=["no-spec", "mtp1", "mtp3", "mtp7"])
+def test_target_deployment_matches(mode, spec):
+    spec_config = None if spec is None else MTPDecodingConfig(max_draft_len=spec)
+    config = _config(spec_config=spec_config)
+    assert _qualified(modeling_v2_resolve(config, _args(mode))) == _TARGET
+
+
+def test_default_mode_keeps_the_builtin_implementation():
+    """The target is disabled by default: only an explicit modeling_v2 builds it."""
+    assert modeling_v2_resolve(_config(), _args(mode=None)) is None
+
+
+@pytest.mark.parametrize(
+    "build, missed",
+    [
+        (lambda: _config(spec_config=MTPDecodingConfig(max_draft_len=8)), "max_draft_len=8"),
+        (lambda: _config(mapping_kwargs=dict(world_size=2, tp_size=2, rank=0)), "world_size=2"),
+        (lambda: _config(mapping_kwargs=dict(world_size=1)), "world_size=1"),
+        (
+            lambda: _config(mapping_kwargs=dict(_TP4, enable_attention_dp=True)),
+            "enable_attention_dp",
+        ),
+        (
+            lambda: _config(
+                mapping_kwargs=dict(world_size=4, tp_size=2, pp_size=2, rank=0, gpus_per_node=4)
+            ),
+            "tp=2",
+        ),
+        (lambda: _config(mapping_kwargs=dict(_TP4, gpus_per_node=2)), "multi-node"),
+        (lambda: _config(pretrained=_fp8_config(num_hidden_layers=48)), "text shape"),
+        (lambda: _config(pretrained=_fp8_config(tie_word_embeddings=True)), "tie_word_embeddings"),
+        (lambda: _config(pretrained=_fp8_config(hidden_act="gelu")), "hidden_act"),
+    ],
+    ids=[
+        "mtp8",
+        "tp2",
+        "tp1",
+        "attention-dp",
+        "pp2",
+        "multi-node",
+        "other-shape",
+        "tied-embeddings",
+        "gelu",
+    ],
+)
+def test_near_misses_do_not_match(build, missed):
+    config = build()
+    assert modeling_v2_resolve(config, _args("auto")) is None
+    with pytest.raises(ValueError, match=missed):
+        modeling_v2_resolve(config, _args("require"))
+
+
+@pytest.mark.parametrize(
+    "args, missed",
+    [
+        (lambda: _args(kv=dict(dtype="fp8", mamba_ssm_cache_dtype="float32")), "KV cache"),
+        (lambda: _args(kv=dict(mamba_ssm_cache_dtype="bfloat16")), "recurrent-state cache"),
+        (
+            lambda: _args(kv=dict(use_kv_cache_manager_v2=False, mamba_ssm_cache_dtype="float32")),
+            "use_kv_cache_manager_v2",
+        ),
+        (lambda: _args(attn_backend="FLASHINFER"), "attn_backend"),
+    ],
+    ids=["fp8-kv", "bf16-state", "no-v2-cache-manager", "flashinfer"],
+)
+def test_engine_choices_the_target_would_refuse_are_declined(args, missed):
+    config = _config()
+    assert modeling_v2_resolve(config, args()) is None
+    with pytest.raises(ValueError, match=missed):
+        modeling_v2_resolve(config, args().model_copy(update={"modeling_v2": "require"}))
+
+
+def test_other_spec_mode_does_not_match():
+    spec = MTPDecodingConfig(max_draft_len=3, use_mtp_vanilla=True)
+    config = _config(spec_config=spec)
+    assert modeling_v2_resolve(config, _args("auto")) is None
+
+
+@pytest.mark.parametrize(
+    "quant",
+    [
+        QuantConfig(),
+        QuantConfig(quant_algo=QuantAlgo.FP8),
+        QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES, group_size=64),
+        QuantConfig(quant_algo=QuantAlgo.MIXED_PRECISION),
+    ],
+    ids=["bf16", "per-tensor-fp8", "block-64", "mixed"],
+)
+def test_other_quantization_does_not_match(quant):
+    assert modeling_v2_resolve(_config(quant=quant), _args("auto")) is None
+
+
+def test_other_compute_capability_does_not_match(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 3))
+    assert modeling_v2_resolve(_config(), _args("auto")) is None
+
+
+def test_nvfp4_tp1_target_still_resolves():
+    """The family's other target is untouched by the new branch."""
+    config = _nvfp4_model_config(_qwen38_config())
+    assert _qualified(modeling_v2_resolve(config, _nvfp4_llm_args("auto"))) == _NVFP4_TARGET
+
+
+def test_fp8_tp1_still_falls_back():
+    """The new target claims tp4 only: FP8 on one GPU keeps the built-in implementation."""
+    config = _config(mapping_kwargs=dict(world_size=1))
+    assert modeling_v2_resolve(config, _args("auto")) is None

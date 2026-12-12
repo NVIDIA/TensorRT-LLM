@@ -1,0 +1,97 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""What the qwen3_5_27b_fp8__sm_120__tp4 target claims: the one deployment it is written for.
+
+Raises `NoTarget` (from `_router_index`) naming the first fact that rules it out, so `auto`
+falls back to the built-in implementation. Light imports only: no modeling code.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import torch
+
+from tensorrt_llm.quantization.mode import QuantAlgo
+
+from ...._router_index import NoTarget, engine_kv_cache_quant_algo
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
+TP_SIZE = 4
+MAX_DRAFT_LEN = 7
+
+
+def fp8_block_scales_recipe(model_config: ModelConfig) -> bool:
+    """The FP8 export with 128x128 block scales (`weight_block_size` = [128, 128])."""
+    quant = model_config.quant_config
+    return (
+        quant is not None
+        and quant.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
+        and quant.group_size == 128
+    )
+
+
+def check_topology(model_config: ModelConfig) -> None:
+    mapping = model_config.mapping
+    if mapping.enable_attention_dp:
+        raise NoTarget("enable_attention_dp; the target is one tensor-parallel group")
+    if (
+        mapping.world_size != TP_SIZE
+        or mapping.tp_size != TP_SIZE
+        or mapping.pp_size != 1
+        or mapping.cp_size != 1
+    ):
+        raise NoTarget(
+            f"world_size={mapping.world_size}, tp={mapping.tp_size}, pp={mapping.pp_size}, "
+            f"cp={mapping.cp_size}; the target is tp{TP_SIZE} with pp=cp=1"
+        )
+    if mapping.is_multi_node():
+        raise NoTarget("a multi-node mapping; the target's all-reduce path is single node")
+
+
+def check_speculative(spec_config) -> None:
+    """No speculation, or one-model MTP or DFlash with up to `MAX_DRAFT_LEN` draft tokens."""
+    if spec_config is None:
+        return
+    mode = spec_config.spec_dec_mode
+    if not (mode.is_mtp_eagle_one_model() or mode.is_dflash()):
+        raise NoTarget(f"speculative decoding {mode.name}; the target runs MTP and DFlash one-model")
+    draft_len = getattr(spec_config, "max_draft_len", None)
+    if not draft_len or not 1 <= draft_len <= MAX_DRAFT_LEN:
+        raise NoTarget(
+            f"max_draft_len={draft_len}; the target runs 1..{MAX_DRAFT_LEN} draft tokens"
+        )
+    if mode.is_dflash():
+        backend = getattr(spec_config, "attention_backend", "VANILLA")
+        if backend != "VANILLA":
+            raise NoTarget(
+                f"DFlash attention_backend={backend!r}; the drafter runs the contiguous-cache "
+                "attention (VANILLA), which keeps its context outside the KV cache manager"
+            )
+
+
+def check_engine(model_config: ModelConfig, llm_args: TorchLlmArgs) -> None:
+    """Decline engine choices the target's constructor would refuse (bf16 KV, fp32 state)."""
+    kv = engine_kv_cache_quant_algo(model_config, llm_args)
+    if kv is not None:
+        raise NoTarget(f"a {kv} KV cache; the target's attention reads a bf16 KV pool")
+    if model_config.torch_dtype != torch.bfloat16:
+        raise NoTarget(
+            f"the engine runs the model in {model_config.torch_dtype}; the target is bf16"
+        )
+    from tensorrt_llm._torch.pyexecutor.model_loader import effective_mamba_ssm_cache_dtype
+
+    state = effective_mamba_ssm_cache_dtype(
+        model_config, llm_args.kv_cache_config.mamba_ssm_cache_dtype
+    )
+    if state != torch.float32:
+        raise NoTarget(
+            f"a {state} recurrent-state cache; the target keeps fp32 state "
+            "(kv_cache_config.mamba_ssm_cache_dtype='float32')"
+        )
+    backend = str(llm_args.prefill_cuda_graph_backend.value)
+    if backend != "disabled":
+        raise NoTarget(f"prefill_cuda_graph_backend={backend!r}; the target runs prefill eagerly")
