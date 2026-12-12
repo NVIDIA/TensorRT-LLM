@@ -845,7 +845,13 @@ def test_h3_forward_holds_generation_scope(
     def forward(**kwargs) -> object:
         assert torch.is_inference_mode_enabled()
         assert (manager._generation_thread is not None) == enabled
-        assert kwargs == dict(request, keyframes=None, keyframe_anchors=None, references=references)
+        assert kwargs == dict(
+            request,
+            keyframes=None,
+            keyframe_anchors=None,
+            references=references,
+            output_type="pt",
+        )
         assert kwargs["references"] is references
         if raises:
             raise ValueError("generation failed")
