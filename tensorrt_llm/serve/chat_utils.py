@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import json
 import os
 import secrets
@@ -335,6 +336,84 @@ def parse_chat_message_content_part(
     raise NotImplementedError(f"Unknown part type: {part_type}")
 
 
+_MEDIA_PART_MODALITY: dict[str, str] = {
+    "image_url": "image",
+    "image_embeds": "image",
+    "video_url": "video",
+    "video_embeds": "video",
+    "audio_url": "audio",
+    "input_audio": "audio",
+}
+
+
+def _no_input_reason(model_type: str, modality: str) -> str:
+    """Why a model of ``model_type`` cannot be given ``modality`` input."""
+    if MULTIMODAL_PLACEHOLDER_REGISTRY.get_registered_modalities(model_type):
+        return f"this model does not accept {modality} input"
+    return "this model accepts text only"
+
+
+def omitted_tool_media_note(part: Any, model_type: str) -> Optional[str]:
+    """Return the omission note for a tool-result media part, or ``None``.
+
+    Returns ``None`` when ``part`` is not a valid media part or when
+    ``model_type`` accepts its modality. Otherwise returns the exact note
+    :func:`_media_or_note` inserts on the chat path.
+    """
+    if not isinstance(part, dict):
+        return None
+    part_type = part.get("type")
+    if not isinstance(part_type, str):
+        return None
+    modality = _MEDIA_PART_MODALITY.get(part_type)
+    if modality is None or not isinstance(part.get(part_type), dict):
+        return None
+    content = MM_PARSER_MAP[part_type](part)
+    if content is None:
+        return None
+    if part_type in ("input_audio", "image_embeds", "video_embeds"):
+        if (not isinstance(content, dict)
+                or not isinstance(content.get("data"), str)
+                or not content["data"]):
+            return None
+    if MULTIMODAL_PLACEHOLDER_REGISTRY.is_valid(model_type, modality):
+        return None
+    return f"[{modality} omitted: {_no_input_reason(model_type, modality)}]"
+
+
+def _media_or_note(role: str, media: MultimodalData,
+                   model_type: str) -> Union[MultimodalData, str]:
+    """Return ``media``, or a note in its place if the model cannot take it.
+
+    The modalities a model takes are those it registers a placeholder for.
+    In a tool result, media of any other modality is replaced by a note that
+    says what was left out: the client's tool attached it, and the client
+    sends the tool result again with every later request of the
+    conversation, so refusing it would fail each of those requests. Media in
+    any other message is refused.
+
+    Raises:
+        ValueError: The model cannot take the media's modality and ``role``
+            is not ``"tool"``.
+    """
+    modality = media["modality"]
+    if MULTIMODAL_PLACEHOLDER_REGISTRY.is_valid(model_type, modality):
+        return media
+    if asyncio.iscoroutine(media["data"]):
+        # Close the unstarted load so it is not reported as never awaited.
+        media["data"].close()
+    reason = _no_input_reason(model_type, modality)
+    if role != "tool":
+        raise ValueError(f"The request carries {modality} input, but {reason} "
+                         f"(model type {model_type!r}).")
+    logger.warning_once(
+        f"A tool result carries {modality} input, but {reason} (model type "
+        f"{model_type!r}); the model is shown a note in its place. Later "
+        "occurrences are not logged.",
+        key=f"tool_result_{modality}_omitted")
+    return f"[{modality} omitted: {reason}]"
+
+
 def parse_chat_message_content_parts(
     role: str,
     parts: Iterable[ChatCompletionContentPartParam],
@@ -346,6 +425,7 @@ def parse_chat_message_content_parts(
 
     Builds both the flattened text (`content`) for backward compatibility and an ordered
     `content_parts` list that preserves the interleaved positions of text and media items.
+    Media the model cannot take is handled by `_media_or_note`.
     `content_parts` is kept for text-only messages too when `keep_content_parts` is set.
     `prompt_embeds` parts render as markers and are appended to
     `prompt_embeds_parts`; with None they are refused.
@@ -370,6 +450,9 @@ def parse_chat_message_content_parts(
                 content_parts.append(embeds_part.marker)
                 continue
             parse_res = parse_chat_message_content_part(part, mm_data_tracker)
+            if parse_res and not isinstance(parse_res, str):
+                parse_res = _media_or_note(role, parse_res,
+                                           mm_data_tracker._model_type)
             if parse_res:
                 if isinstance(parse_res, str):
                     text_parts.append(parse_res)

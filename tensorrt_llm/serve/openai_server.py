@@ -24,8 +24,8 @@ from datetime import datetime
 from http import HTTPStatus
 from pathlib import Path
 from typing import (TYPE_CHECKING, Annotated, Any, AsyncGenerator,
-                    AsyncIterator, Callable, Dict, List, Optional, Tuple,
-                    TypeVar, Union)
+                    AsyncIterator, Callable, Dict, List, Literal, Optional,
+                    Tuple, TypeVar, Union)
 
 import torch
 import uvicorn
@@ -136,8 +136,9 @@ from tensorrt_llm.serve.openai_protocol import (
     StartProfileRequest, TokenizeRequest, TokenizeResponse,
     UpdateWeightsRequest, UsageInfo, VideoGenerationRequest,
     _response_format_to_guided_decoding_params,
-    ensure_request_chat_template_allowed, to_llm_conversation_params,
-    to_llm_disaggregated_params)
+    ensure_request_chat_template_allowed, summarize_validation_errors,
+    to_llm_conversation_params, to_llm_disaggregated_params,
+    validation_error_body)
 from tensorrt_llm.serve.openai_video_routes import _VideoRoutesMixin
 from tensorrt_llm.serve.perf_metrics import (PerfMetricsJsonlWriter,
                                              _input_processing_context,
@@ -257,6 +258,17 @@ def _warn_unresolvable_thinking_once(reasoning_parser: str) -> None:
         "a relayed mode from a context worker. Reasoning content will not be "
         "separated correctly. Check that the context worker is running a "
         "build that relays 'resolved_thinking'.")
+
+
+# The request field that asks each generation route for a structured output.
+# The Anthropic Messages route runs on the chat route, which receives the
+# Messages `output_config.format` as `response_format`.
+_OUTPUT_FORMAT_FIELDS = {
+    "chat": ("Chat Completions API: 'response_format' (Anthropic Messages "
+             "API: 'output_config.format')"),
+    "completions": ("Completions API: 'response_format'"),
+    "responses": ("Responses API: 'text.format'"),
+}
 
 
 def _validate_required_tool_grammar_request(
@@ -1076,31 +1088,8 @@ class OpenAIServer(_VideoRoutesMixin):
         self.app.state.trust_kv_hints = os.getenv("TRTLLM_TRUST_KV_HINTS",
                                                   "0") == "1"
 
-        @self.app.exception_handler(RequestValidationError)
-        async def validation_exception_handler(request, exc):
-            if request.url.path.startswith("/v1/messages"):
-                # Anthropic clients expect a 400 with the Anthropic error
-                # envelope, not FastAPI's 422 shape.
-                if self.metrics_collector:
-                    self.metrics_collector.log_request_error(http_code=400)
-                return anthropic_error_response(str(exc),
-                                                "invalid_request_error", 400)
-            if self.server_role is ServerRole.VISUAL_GEN:
-                return render_visual_gen_validation_error(
-                    exc, self.create_error_response)
-            # Non-visual-gen roles keep the shared 400 + ``{"error": ...}``
-            # response shape that integration tests (e.g.
-            # ``test_malformed_json_request``) and existing clients
-            # expect.
-            if self.metrics_collector:
-                self.metrics_collector.log_request_error(http_code=400)
-            # pydantic echoes each failing input verbatim, which can be
-            # megabytes of base64; the error locations are what matters.
-            detail = str(exc)
-            if len(detail) > 4096:
-                detail = detail[:4096] + " ... [truncated %d bytes]" % (
-                    len(detail) - 4096)
-            return JSONResponse(status_code=400, content={"error": detail})
+        self.app.add_exception_handler(RequestValidationError,
+                                       self._handle_request_validation_error)
 
         # Every role serves the system endpoints. The composition root owns
         # the health probe's executor inspection and shutdown side effects.
@@ -1421,6 +1410,29 @@ class OpenAIServer(_VideoRoutesMixin):
                 getattr(self, "server_role", None),
                 None if raw_request is None else raw_request.headers))
 
+    def _warn_if_output_format_unenforced(
+            self, sampling_params: Optional[SamplingParams],
+            route: Literal["chat", "completions", "responses"]) -> None:
+        """Warn, once per route, that a requested output format is not enforced.
+
+        A requested output format arrives as
+        ``sampling_params.guided_decoding``. Without a guided decoding backend
+        the engine builds no grammar for it and generates unconstrained, so
+        the request is served as if no format had been requested; this
+        warning is the only sign of that.
+        """
+        if (sampling_params is None or sampling_params.guided_decoding is None
+                or getattr(getattr(self.generator, "args", None),
+                           "guided_decoding_backend", None) is not None):
+            return
+        logger.warning_once(
+            f"{_OUTPUT_FORMAT_FIELDS[route]} is accepted but not enforced: "
+            "the server has no guided decoding backend, so the output is not "
+            "constrained to the requested format. Set "
+            "`guided_decoding_backend: xgrammar` in the --config YAML to "
+            "enforce it.",
+            key=f"{route}_output_format_unenforced")
+
     def _has_cache_transceiver_config(self) -> bool:
         cache_transceiver_config = getattr(
             getattr(self.generator, "args", None), "cache_transceiver_config",
@@ -1517,6 +1529,31 @@ class OpenAIServer(_VideoRoutesMixin):
             message=message,
             status_code=HTTPStatus.NOT_IMPLEMENTED,
         )
+
+    async def _handle_request_validation_error(
+            self, request: Request, exc: RequestValidationError) -> Response:
+        """Handle a request that failed FastAPI/Pydantic validation.
+
+        /v1/messages answers 400 in the Anthropic envelope, visual generation
+        answers 422 in its own envelope, and every other route answers 400 in
+        OpenAI's ``{"error": {...}}``, whose top-level ``error`` key existing
+        clients look for. The message comes from ``exc.errors()``, never
+        ``str(exc)``: that quotes every rejected value (an inline image is
+        megabytes of base64) and names the endpoint's source file and line.
+        """
+        if request.url.path.startswith("/v1/messages"):
+            if self.metrics_collector:
+                self.metrics_collector.log_request_error(http_code=400)
+            message, _ = summarize_validation_errors(exc.errors())
+            return anthropic_error_response(message, "invalid_request_error",
+                                            400)
+        if self.server_role is ServerRole.VISUAL_GEN:
+            return render_visual_gen_validation_error(
+                exc, self.create_error_response)
+        if self.metrics_collector:
+            self.metrics_collector.log_request_error(http_code=400)
+        return JSONResponse(status_code=400,
+                            content=validation_error_body(exc.errors()))
 
     def _check_health(self) -> bool:
         # Encode-only requests flow through the batcher worker; if it has
@@ -2807,6 +2844,12 @@ class OpenAIServer(_VideoRoutesMixin):
                         status_code=HTTPStatus.BAD_REQUEST)
                 forced_tool_name = request.tool_choice.function.name
 
+            # Record before tool handling below may install a guided decoding
+            # mode of its own; emit the warning only after generation is
+            # accepted so rejected requests cannot consume the once-per-route
+            # warning.
+            has_requested_output_format = (sampling_params.guided_decoding
+                                           is not None)
             reasoning_parser_name = self.generator.args.reasoning_parser
             sampling_params._omit_chat_eos = extension.omit_chat_eos
             _configure_parser_special_token_decoding(
@@ -3166,6 +3209,8 @@ class OpenAIServer(_VideoRoutesMixin):
             )
             _record_input_processing("total", input_started)
             input_started = None
+            if has_requested_output_format:
+                self._warn_if_output_format_unenforced(sampling_params, "chat")
             # The engine keeps only the identity of prompt_embeds rows it was given.
             prompt = generate_inputs = None
 
@@ -3895,6 +3940,8 @@ class OpenAIServer(_VideoRoutesMixin):
 
             _record_input_processing("total", input_started)
             input_started = None
+            self._warn_if_output_format_unenforced(sampling_params,
+                                                   "completions")
             # The engine keeps only the identity of prompt_embeds rows it was given.
             prompts = prompt = tokens_prompt = None
 
@@ -4072,6 +4119,7 @@ class OpenAIServer(_VideoRoutesMixin):
             )
             _record_input_processing("total", input_started)
             input_started = None
+            self._warn_if_output_format_unenforced(sampling_params, "chat")
 
             if not self.postproc_worker_enabled:
                 postproc_args.num_prompt_tokens = len(promise.prompt_token_ids)
@@ -4393,6 +4441,7 @@ class OpenAIServer(_VideoRoutesMixin):
             )
             _record_input_processing("total", input_started)
             input_started = None
+            self._warn_if_output_format_unenforced(sampling_params, "responses")
 
             if not self.postproc_worker_enabled:
                 # Set by the executor only for postprocessing it runs itself.
