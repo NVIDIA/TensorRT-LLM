@@ -14,6 +14,10 @@ from tensorrt_llm._torch.models.modeling_qwen3vl import (
     Qwen3VLInputProcessorBase,
     _expand_prompt_token_ids_for_mm_handoff,
 )
+from tensorrt_llm._torch.shared_tensor import (
+    SharedTensorContainer,
+    _SharedTensorRebuildMethodRegistry,
+)
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
@@ -727,3 +731,461 @@ def test_prefill_drops_consumed_layout_before_executor(video_handoff, preprocess
     assert asdict(original) == expected
     expected["multimodal_input_layout"] = None
     assert asdict(submitted.kwargs["disaggregated_params"]) == expected
+
+
+@pytest.mark.parametrize(
+    "entry,rejection",
+    [
+        ("generate_async", "too_long"),
+        ("generate_async", "invalid_hidden"),
+        ("preprocess", "invalid_hidden"),
+        ("preprocessed_inputs", "too_long"),
+        ("preprocessed_inputs", "shutdown"),
+        ("preprocessed_token_only", "too_long"),
+        ("preprocessed_token_only", "shutdown"),
+        ("cpu_duplicate_raw", "shutdown"),
+        ("cpu_shared_prepared_and_raw", "too_long"),
+        ("generate_async", None),
+    ],
+)
+def test_prefill_releases_each_handoff_export_it_does_not_submit(
+    video_handoff, monkeypatch, entry, rejection
+):
+    """Release every encoder export exactly once when prefill rejects before submit."""
+    processor, token_ids, params = video_handoff
+    llm = object.__new__(BaseLLM)
+    llm._encode_only = False
+    llm.args = SimpleNamespace(mm_encoder_only=False, return_perf_metrics=False)
+    llm.input_processor = processor
+    llm._executor = Mock()
+    llm._executor.is_shutdown.return_value = rejection == "shutdown"
+    llm._executor.generate_async.side_effect = RuntimeError("submitted")
+    llm._is_encoder_decoder_model = Mock(return_value=False)
+    llm._prepare_sampling_params = Mock(return_value=SamplingParams(max_tokens=1))
+    llm._check_arguments = Mock(
+        side_effect=ValueError("too long") if rejection == "too_long" else None
+    )
+
+    def export(size):
+        return {
+            "method_key": _SharedTensorRebuildMethodRegistry.REBUILD_CUDA,
+            "tensor_size": size,
+            "storage_handle": "handle",
+            "storage_device": 0,
+        }
+
+    if entry in ("cpu_duplicate_raw", "cpu_shared_prepared_and_raw"):
+        cpu_view = torch.zeros((4, 16), dtype=torch.float32)
+        if entry == "cpu_duplicate_raw":
+            # Two independent dump_to_dict() calls on the same CPU view produce equal
+            # descriptors, each incrementing the shared-storage refcount once.
+            exports = [
+                SharedTensorContainer.from_tensor(cpu_view).dump_to_dict(),
+                SharedTensorContainer.from_tensor(cpu_view).dump_to_dict(),
+            ]
+            assert exports[0] == exports[1]
+            handoff = DisaggregatedParams(
+                request_type="context_and_generation",
+                multimodal_embedding_handles=exports,
+            )
+            inputs = {"prompt": "video prompt"}
+        else:
+            single_export = SharedTensorContainer.from_tensor(cpu_view).dump_to_dict()
+            exports = [single_export]
+            handoff = DisaggregatedParams(
+                request_type="context_and_generation",
+                multimodal_embedding_handles=[dict(single_export)],
+            )
+            inputs = PreprocessedInputs(
+                prompt_token_ids=token_ids,
+                multimodal_params=MultimodalParams(
+                    multimodal_data={"multimodal_embedding": [single_export]}
+                ),
+            )
+        released = []
+        real_release = SharedTensorContainer.release_dict
+
+        def record_cpu_release(handle):
+            real_release(handle)
+            released.append(handle)
+
+        monkeypatch.setattr(SharedTensorContainer, "release_dict", record_cpu_release)
+        with pytest.raises((ValueError, RuntimeError), match="too long|shutting down"):
+            llm.generate_async(inputs, disaggregated_params=handoff)
+        assert not llm._executor.generate_async.called
+        assert len(released) == len(exports)
+        assert released == exports
+        return
+
+    width = 17 if rejection == "invalid_hidden" else 16
+    handoff = DisaggregatedParams(
+        request_type="context_and_generation",
+        multimodal_embedding_handles=[export([4, width])],
+        multimodal_hashes=[[1] * 8],
+        multimodal_input_layout=processor.get_disagg_prefill_inputs(token_ids, params),
+        mrope_position_ids_handle=export([3, 1, len(token_ids)]),
+        mrope_position_deltas_handle=export([1, 1]),
+    )
+    exports = [
+        *handoff.multimodal_embedding_handles,
+        handoff.mrope_position_ids_handle,
+        handoff.mrope_position_deltas_handle,
+    ]
+    released = Mock()
+    monkeypatch.setattr(SharedTensorContainer, "release_dict", released)
+    inputs = {"prompt": "video prompt"}
+    if entry == "preprocessed_inputs":
+        inputs = llm.preprocess(inputs, disaggregated_params=handoff)
+    elif entry == "preprocessed_token_only":
+        inputs = PreprocessedInputs(prompt_token_ids=token_ids, multimodal_params=None)
+    run = llm.preprocess if entry == "preprocess" else llm.generate_async
+
+    with pytest.raises(
+        (ValueError, RuntimeError), match="too long|hidden size|shutting down|submitted"
+    ):
+        run(inputs, disaggregated_params=handoff)
+
+    if rejection is None:
+        assert llm._executor.generate_async.called
+        released.assert_not_called()
+    else:
+        assert not llm._executor.generate_async.called
+        assert sorted(id(call.args[0]) for call in released.call_args_list) == sorted(
+            map(id, exports)
+        )
+
+
+@pytest.mark.parametrize(
+    "source,failure,entry",
+    [
+        ("borrowed", "missing_features", "preprocess"),
+        ("borrowed", "decoder_prefix", "generate_async"),
+        ("local", "missing_features", "generate_async"),
+        ("local", "decoder_prefix", "preprocess"),
+    ],
+)
+def test_encoder_decoder_rejection_releases_each_export_once(monkeypatch, source, failure, entry):
+    """Release borrowed handoff and locally created exports once on encoder-decoder rejection."""
+    token_ids = [11, 12, 13]
+
+    def export(size, tag):
+        return {
+            "method_key": _SharedTensorRebuildMethodRegistry.REBUILD_CUDA,
+            "tensor_size": size,
+            "storage_handle": tag,
+            "storage_device": 0,
+        }
+
+    exports = [export([3, 1, len(token_ids)], "ids"), export([1, 1], "deltas")]
+    llm = object.__new__(BaseLLM)
+    llm._encode_only = False
+    llm.args = SimpleNamespace(
+        mm_encoder_only=False, return_perf_metrics=False, multimodal_config=None
+    )
+    llm.input_processor = SimpleNamespace(requires_encoder_features=failure == "missing_features")
+    llm._executor = Mock()
+    llm._executor.is_shutdown.return_value = False
+    llm._is_encoder_decoder_model = Mock(return_value=True)
+    llm._prepare_sampling_params = Mock(return_value=SamplingParams(max_tokens=1))
+    llm._get_decoder_prompt_token_ids = Mock(
+        side_effect=ValueError("decoder_start_token_id is required")
+    )
+    released = Mock()
+    monkeypatch.setattr(SharedTensorContainer, "release_dict", released)
+    if source == "borrowed":
+        inputs = {"prompt_token_ids": token_ids}
+        handoff = DisaggregatedParams(
+            request_type="context_and_generation",
+            mrope_position_ids_handle=exports[0],
+            mrope_position_deltas_handle=exports[1],
+        )
+    else:
+        inputs = {"prompt": "image prompt", "multi_modal_data": {"image": [object()]}}
+        handoff = None
+        mrope = {
+            "mrope_position_ids": torch.zeros((3, 1, len(token_ids)), dtype=torch.long),
+            "mrope_position_deltas": torch.zeros((1, 1), dtype=torch.long),
+        }
+        monkeypatch.setattr(
+            "tensorrt_llm.llmapi.llm.create_input_processor_with_hash",
+            lambda proc, **kwargs: lambda inputs, sampling_params: (
+                token_ids,
+                {"multimodal_data": {"mrope_config": mrope}},
+            ),
+        )
+        export_iter = iter(exports)
+        monkeypatch.setattr(
+            SharedTensorContainer,
+            "from_tensor",
+            classmethod(
+                lambda cls, tensor: SimpleNamespace(dump_to_dict=lambda: next(export_iter))
+            ),
+        )
+
+    run = llm.preprocess if entry == "preprocess" else llm.generate_async
+    with pytest.raises(ValueError, match="encoder input|decoder_start_token_id"):
+        run(inputs, disaggregated_params=handoff)
+
+    assert not llm._executor.generate_async.called
+    assert sorted(id(call.args[0]) for call in released.call_args_list) == sorted(map(id, exports))
+
+
+def test_partial_release_failure_detaches_handles_before_openengine_abandon(
+    video_handoff, monkeypatch
+):
+    """Detaching handles before release prevents abandon() from double-releasing on partial error."""
+    from tensorrt_llm.grpc.openengine.servicer import _PreprocessingWork
+
+    processor, token_ids, params = video_handoff
+    llm = object.__new__(BaseLLM)
+    llm._encode_only = False
+    llm.args = SimpleNamespace(mm_encoder_only=False, return_perf_metrics=False)
+    llm.input_processor = processor
+    llm._executor = Mock()
+    llm._executor.is_shutdown.return_value = False
+    llm._is_encoder_decoder_model = Mock(return_value=False)
+    llm._prepare_sampling_params = Mock(return_value=SamplingParams(max_tokens=1))
+    llm._check_arguments = Mock(side_effect=ValueError("too long"))
+
+    def export(size, tag):
+        return {
+            "method_key": _SharedTensorRebuildMethodRegistry.REBUILD_CUDA,
+            "tensor_size": size,
+            "storage_handle": tag,
+            "storage_device": 0,
+        }
+
+    handoff = DisaggregatedParams(
+        request_type="context_and_generation",
+        multimodal_embedding_handles=[export([4, 16], "embed")],
+        multimodal_hashes=[[1] * 8],
+        multimodal_input_layout=processor.get_disagg_prefill_inputs(token_ids, params),
+        mrope_position_ids_handle=export([3, 1, len(token_ids)], "mrope_ids"),
+        mrope_position_deltas_handle=export([1, 1], "mrope_deltas"),
+    )
+    exports = [
+        *handoff.multimodal_embedding_handles,
+        handoff.mrope_position_ids_handle,
+        handoff.mrope_position_deltas_handle,
+    ]
+    work = _PreprocessingWork()
+    prepared = work.run(
+        lambda: llm.preprocess({"prompt": "video prompt"}, disaggregated_params=handoff)
+    )
+
+    attempted = []
+
+    def release_dict(handle):
+        attempted.append(id(handle))
+        if len(attempted) == 2:
+            raise RuntimeError("ipc release failed")
+
+    monkeypatch.setattr(SharedTensorContainer, "release_dict", release_dict)
+    with pytest.raises(ValueError, match="too long"):
+        llm.generate_async(prepared, disaggregated_params=handoff)
+
+    assert sorted(attempted) == sorted(map(id, exports))
+    # Subsequent OpenEngine abandon() must not release any handle a second time.
+    work.abandon()
+    assert sorted(attempted) == sorted(map(id, exports))
+
+
+def test_batched_generate_isolates_scalar_disaggregated_params_and_rejects_shared_handles(
+    video_handoff, monkeypatch
+):
+    """Batched generate() isolates empty scalar params per prompt and forbids shared IPC handles."""
+    processor, token_ids, _ = video_handoff
+    llm = object.__new__(BaseLLM)
+    llm._encode_only = False
+    llm.tokenizer = None
+    llm.args = SimpleNamespace(
+        mm_encoder_only=False, return_perf_metrics=False, multimodal_config=None
+    )
+    llm.input_processor = processor
+    llm._is_encoder_decoder_model = Mock(return_value=False)
+    llm._prepare_sampling_params = Mock(return_value=SamplingParams(max_tokens=1))
+    llm._configure_bart_decoder_prefix = Mock()
+    llm._post_processor_hook = None
+    llm._check_arguments = Mock(
+        side_effect=lambda prompt_len, *args, **kwargs: (
+            (_ for _ in ()).throw(ValueError("too long")) if prompt_len > 20 else None
+        )
+    )
+
+    queued = []
+    llm._executor = Mock()
+    llm._executor.is_shutdown.return_value = False
+    llm._executor.generate_async.side_effect = lambda *args, **kwargs: (
+        queued.append(kwargs),
+        SimpleNamespace(result=lambda: None, metrics_dict={}),
+    )[1]
+
+    mrope_ids = torch.zeros((3, 1, len(token_ids)), dtype=torch.long)
+    mrope_deltas = torch.zeros((1, 1), dtype=torch.long)
+
+    def fake_processor(inputs, sampling_params):
+        return token_ids, {
+            "multimodal_data": {
+                "mrope_config": {
+                    "mrope_position_ids": mrope_ids,
+                    "mrope_position_deltas": mrope_deltas,
+                }
+            }
+        }
+
+    def export(size, tag):
+        return {
+            "method_key": _SharedTensorRebuildMethodRegistry.REBUILD_CUDA,
+            "tensor_size": size,
+            "storage_handle": tag,
+            "storage_device": 0,
+        }
+
+    exported_handles = [
+        export([3, 1, len(token_ids)], "a_ids"),
+        export([1, 1], "a_deltas"),
+    ]
+    export_iter = iter(exported_handles)
+    release_counts = {id(h): 0 for h in exported_handles}
+
+    monkeypatch.setattr(
+        "tensorrt_llm.llmapi.llm.create_input_processor_with_hash",
+        lambda proc, **kwargs: fake_processor,
+    )
+    monkeypatch.setattr(
+        SharedTensorContainer,
+        "from_tensor",
+        classmethod(lambda cls, tensor: SimpleNamespace(dump_to_dict=lambda: next(export_iter))),
+    )
+    monkeypatch.setattr(
+        SharedTensorContainer,
+        "release_dict",
+        classmethod(
+            lambda cls, handle: release_counts.__setitem__(
+                id(handle), release_counts.get(id(handle), 0) + 1
+            )
+        ),
+    )
+
+    scalar_ctx = DisaggregatedParams(request_type="context_only")
+    prompt_a = {"prompt": "video prompt", "multi_modal_data": {"image": [object()]}}
+    prompt_b = {"prompt_token_ids": list(range(30))}
+
+    with patch(
+        "tensorrt_llm.llmapi.llm.RequestOutput._from_generation_result",
+        side_effect=lambda r, *a, **k: r,
+    ):
+        with pytest.raises(ValueError, match="too long"):
+            llm.generate([prompt_a, prompt_b], disaggregated_params=scalar_ctx, use_tqdm=False)
+
+    assert len(queued) == 1
+    assert scalar_ctx.mrope_position_ids_handle is None
+    assert scalar_ctx.mrope_position_deltas_handle is None
+    # Request B's rejection must not release Request A's queued mRoPE handles, and
+    # Request A's submitted disaggregated_params carries the propagated mRoPE handles.
+    assert release_counts == {id(h): 0 for h in exported_handles}
+    queued_disagg = queued[0]["disaggregated_params"]
+    assert queued_disagg is not scalar_ctx
+    assert queued_disagg.mrope_position_ids_handle is exported_handles[0]
+    assert queued_disagg.mrope_position_deltas_handle is exported_handles[1]
+    queued_params = queued[0]["multimodal_params"]
+    assert (
+        queued_params.multimodal_data["mrope_config"]["mrope_position_ids"] is exported_handles[0]
+    )
+    assert (
+        queued_params.multimodal_data["mrope_config"]["mrope_position_deltas"]
+        is exported_handles[1]
+    )
+    queued_params.release_handles()
+    assert release_counts == {id(h): 1 for h in exported_handles}
+
+    # Repeated object references in a list or tuple stay isolated for the same reason.
+    for container in (list, tuple):
+        queued.clear()
+        seq_handles = [
+            export([3, 1, len(token_ids)], f"{container.__name__}_ids"),
+            export([1, 1], f"{container.__name__}_deltas"),
+        ]
+        export_iter = iter(seq_handles)
+        for h in seq_handles:
+            release_counts[id(h)] = 0
+        shared_ctx = DisaggregatedParams(request_type="context_only")
+        with patch(
+            "tensorrt_llm.llmapi.llm.RequestOutput._from_generation_result",
+            side_effect=lambda r, *a, **k: r,
+        ):
+            with pytest.raises(ValueError, match="too long"):
+                llm.generate(
+                    [prompt_a, prompt_b],
+                    disaggregated_params=container([shared_ctx, shared_ctx]),
+                    use_tqdm=False,
+                )
+        assert len(queued) == 1
+        assert shared_ctx.mrope_position_ids_handle is None
+        assert shared_ctx.mrope_position_deltas_handle is None
+        assert queued[0]["disaggregated_params"].mrope_position_ids_handle is seq_handles[0]
+        assert queued[0]["disaggregated_params"].mrope_position_deltas_handle is seq_handles[1]
+        assert [release_counts[id(h)] for h in seq_handles] == [0, 0]
+        queued[0]["multimodal_params"].release_handles()
+        assert [release_counts[id(h)] for h in seq_handles] == [1, 1]
+
+    # Aligned tuple dispatches each DisaggregatedParams to its matching prompt in order.
+    queued.clear()
+    distinct_a = DisaggregatedParams(request_type="context_only", disagg_request_id=11)
+    distinct_b = DisaggregatedParams(request_type="context_only", disagg_request_id=22)
+    with patch(
+        "tensorrt_llm.llmapi.llm.RequestOutput._from_generation_result",
+        side_effect=lambda r, *a, **k: r,
+    ):
+        llm.generate(
+            [{"prompt_token_ids": [1, 2]}, {"prompt_token_ids": [3, 4]}],
+            disaggregated_params=(distinct_a, distinct_b),
+            use_tqdm=False,
+        )
+    assert [entry["disaggregated_params"] for entry in queued] == [distinct_a, distinct_b]
+
+    # Public preprocess() followed by generate_async() keeps the caller's empty
+    # context params unchanged and propagates the prepared mRoPE handles on a copy.
+    queued.clear()
+    prep_handles = [
+        export([3, 1, len(token_ids)], "prep_ids"),
+        export([1, 1], "prep_deltas"),
+    ]
+    export_iter = iter(prep_handles)
+    prep_ctx = DisaggregatedParams(request_type="context_only")
+    prepared = llm.preprocess(prompt_a, disaggregated_params=prep_ctx)
+    assert prep_ctx.mrope_position_ids_handle is None
+    assert prep_ctx.mrope_position_deltas_handle is None
+    with patch(
+        "tensorrt_llm.llmapi.llm.RequestOutput._from_generation_result",
+        side_effect=lambda r, *a, **k: r,
+    ):
+        llm.generate_async(prepared, disaggregated_params=prep_ctx)
+    assert len(queued) == 1
+    assert prep_ctx.mrope_position_ids_handle is None
+    assert prep_ctx.mrope_position_deltas_handle is None
+    submitted_prep = queued[0]["disaggregated_params"]
+    assert submitted_prep is not prep_ctx
+    assert submitted_prep.mrope_position_ids_handle is prep_handles[0]
+    assert submitted_prep.mrope_position_deltas_handle is prep_handles[1]
+
+    # Broadcasting a scalar carrying IPC handles or passing a mismatched sequence length
+    # is rejected before submitting any prompt.
+    queued.clear()
+    shared_embed = export([4, 16], "shared_embed")
+    populated = DisaggregatedParams(
+        request_type="context_and_generation",
+        multimodal_embedding_handles=[shared_embed],
+        multimodal_hashes=[[1] * 8],
+    )
+    for bad_params, pattern in [
+        (populated, "one DisaggregatedParams per prompt"),
+        ([distinct_a], "does not match number of prompts"),
+        ([distinct_a, distinct_b, distinct_a], "does not match number of prompts"),
+        ((distinct_a,), "does not match number of prompts"),
+        ((distinct_a, distinct_b, distinct_a), "does not match number of prompts"),
+    ]:
+        with pytest.raises(ValueError, match=pattern):
+            llm.generate([prompt_a, prompt_b], disaggregated_params=bad_params, use_tqdm=False)
+    assert queued == []
+    assert release_counts.get(id(shared_embed), 0) == 0
