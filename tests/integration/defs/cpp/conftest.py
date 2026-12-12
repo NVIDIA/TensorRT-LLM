@@ -223,6 +223,20 @@ def build_haloq_planner_tests(request: pytest.FixtureRequest,
 
 
 @pytest.fixture(scope="session")
+def build_modeling_v2_moe_routing_padding_tests(build_type: str,
+                                                build_dir: _pl.Path) -> None:
+    """Use the prebuilt modelingV2MoeRoutingPaddingTest executable without compiling on test nodes."""
+    _cpp.prepare_test_bundle(build_type)
+    binary = (build_dir /
+              "tests/unit_tests/kernels/moe/modelingV2MoeRoutingPaddingTest")
+    if not binary.is_file():
+        pytest.fail(
+            f"modelingV2MoeRoutingPaddingTest not found at {binary}; "
+            "expected the build-stage cpp_test_bundle or a prebuilt binary "
+            "(build with --target modelingV2MoeRoutingPaddingTest).")
+
+
+@pytest.fixture(scope="session")
 def build_fmha_head104_tests(request: pytest.FixtureRequest,
                              build_type: str) -> None:
     """Build the packed-QKV numerical regression and its native library."""

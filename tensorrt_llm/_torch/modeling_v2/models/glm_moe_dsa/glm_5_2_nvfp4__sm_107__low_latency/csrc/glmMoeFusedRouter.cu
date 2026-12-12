@@ -415,8 +415,11 @@ __global__ void __launch_bounds__(kNumThreads, 1) routingFusedRouterKernel(Fused
         {
             uint2 const kRow = *reinterpret_cast<uint2 const*>(&smemKIdx[expert * kKIdxRowBytes]);
             int32_t const count = __popc(__vsetne4(kRow.x, 0xFFFFFFFFu)) + __popc(__vsetne4(kRow.y, 0xFFFFFFFFu));
+            int32_t const mnLimit1 = tileRows(rank + 1);
+            int32_t const mnLimit2 = tileRows(rank) + count;
             params.mPtrCtaIdxXyToBatchIdx[rank] = expert - localBegin;
-            params.mPtrCtaIdxXyToMnLimit[rank] = min(tileRows(rank + 1), tileRows(rank) + count);
+            params.mPtrCtaIdxXyToMnLimit[rank] = min(mnLimit1, mnLimit2);
+            fillPermutedIdxPadding(params.mPtrPermutedIdxToTokenIdx, mnLimit2, mnLimit1);
         }
     }
     if (threadIdx.x == 0)
@@ -909,9 +912,14 @@ __device__ __forceinline__ void routingClusterTail(FusedRouterParams const& p, u
             smemCtaOffset[expert] = ctaOffset;
             for (int32_t cta = 0; cta < numCta[j]; ++cta)
             {
+                int32_t const mnLimit1 = tileRows(ctaOffset + cta + 1);
+                int32_t const mnLimit2 = tileRows(ctaOffset) + count[j];
                 params.mPtrCtaIdxXyToBatchIdx[ctaOffset + cta] = expert - localBegin;
-                params.mPtrCtaIdxXyToMnLimit[ctaOffset + cta]
-                    = min(tileRows(ctaOffset + cta + 1), tileRows(ctaOffset) + count[j]);
+                params.mPtrCtaIdxXyToMnLimit[ctaOffset + cta] = min(mnLimit1, mnLimit2);
+                if (live)
+                {
+                    fillPermutedIdxPadding(params.mPtrPermutedIdxToTokenIdx, mnLimit2, mnLimit1);
+                }
             }
             ctaOffset += numCta[j];
         }

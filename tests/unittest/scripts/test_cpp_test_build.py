@@ -16,6 +16,7 @@
 """Coverage and report ownership for incremental C++ test builds."""
 
 import importlib.util
+import os
 import subprocess
 import sys
 import types
@@ -148,3 +149,83 @@ def test_retry_preserves_successes_and_replaces_failed_case(cpp_common, monkeypa
     assert report.attrib["time"] == "3"
     assert report.attrib["parallel"] == "2"
     assert unrelated.read_text() == "another group"
+
+
+def _run_padding_unit_test(
+    tmp_path: Path, *, packaged: bool
+) -> tuple[subprocess.CompletedProcess[str], Path, Path, Path]:
+    shims = tmp_path / "shims"
+    (shims / "tensorrt_llm/libs").mkdir(parents=True)
+    dist_info = shims / "tensorrt_llm-0.0.0.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: tensorrt-llm\nVersion: 0.0.0\n"
+    )
+    (shims / "build_wheel.py").write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "def get_build_dir(*args, **kwargs):\n"
+        "    return Path(os.environ['TEST_BUILD_DIR'])\n"
+        "def main(*args, **kwargs):\n"
+        "    Path(os.environ['BUILD_MARKER']).write_text('built')\n"
+        "    raise RuntimeError('unexpected test-node source build')\n"
+    )
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    run_marker = tmp_path / "ran.txt"
+    build_marker = tmp_path / "built.txt"
+    if packaged:
+        (bundle / "CTestTestfile.cmake.in").write_text(
+            "__TRTLLM_CPP_BUNDLE_ROOT__\n__TRTLLM_CPP_SOURCE_ROOT__\n"
+        )
+        binary = bundle / "tests/unit_tests/kernels/moe/modelingV2MoeRoutingPaddingTest"
+        binary.parent.mkdir(parents=True)
+        binary.write_text('#!/bin/sh\necho "$@" > "$RUN_MARKER"\nexit 0\n')
+        binary.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if k not in ("TRTLLM_BUILD_ROOT", "PYTEST_ADDOPTS")}
+    env["PYTHONPATH"] = f"{shims}:{_ROOT / 'tests/integration'}"
+    env["TLLM_BUILD_TYPE"] = "Release"
+    env["TEST_BUILD_DIR"] = str(bundle)
+    env["RUN_MARKER"] = str(run_marker)
+    env["BUILD_MARKER"] = str(build_marker)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-o",
+            "addopts=",
+            f"--confcutdir={_ROOT / 'tests/integration/defs/cpp'}",
+            str(_ROOT / "tests/integration/defs/cpp/test_unit_tests.py"),
+            "-k",
+            "test_modeling_v2_moe_routing_padding_unit_tests",
+        ],
+        cwd=_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result, bundle, run_marker, build_marker
+
+
+def test_modeling_v2_moe_routing_padding_runs_packaged_binary(tmp_path: Path) -> None:
+    result, bundle, run_marker, build_marker = _run_padding_unit_test(tmp_path, packaged=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (bundle / "CTestTestfile.cmake").is_file()
+    assert run_marker.is_file()
+    assert run_marker.read_text().strip() == (
+        f"--gtest_output=xml:{bundle}/results-unit-tests-modeling_v2_moe_routing_padding.xml"
+    )
+    assert not build_marker.exists()
+
+
+def test_modeling_v2_moe_routing_padding_fails_without_building_on_bundle_miss(
+    tmp_path: Path,
+) -> None:
+    result, _, run_marker, build_marker = _run_padding_unit_test(tmp_path, packaged=False)
+    assert result.returncode != 0
+    assert not build_marker.exists(), result.stdout + result.stderr
+    assert not run_marker.exists()
+    assert "modelingV2MoeRoutingPaddingTest not found" in result.stdout + result.stderr
