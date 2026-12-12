@@ -6603,7 +6603,6 @@ def runKitmakerWheelDryRun(pipeline, wheel_path, python_bin, publish_to)
                     kitmakerDryRunMetadata = [
                         releaseUuid: resultJson["release_uuid"],
                         releaseScriptsDir: releaseScriptsDir,
-                        pythonBin: python_bin,
                     ]
                 }
             }
@@ -6613,22 +6612,35 @@ def runKitmakerWheelDryRun(pipeline, wheel_path, python_bin, publish_to)
 }
 
 
-def checkKitmakerWheelDryRun(pipeline, kitmakerDryRunMetadata)
+def checkKitmakerWheelDryRun(pipeline, image, k8sArch, kitmakerDryRunMetadata)
 {
     if (!kitmakerDryRunMetadata?.releaseUuid) {
         echo "Skipping Kitmaker wheel dry run check because publish did not return a release UUID"
         return
     }
-    stage("Kitmaker Check Dry Run") {
-        catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
-            retry(3) {
-                echo "Checking Kitmaker wheel dry run ${kitmakerDryRunMetadata.releaseUuid}"
-                withCredentials([string(credentialsId: KITMAKER_CREDENTIALS_ID, variable: 'KITMAKER_API_TOKEN')]) {
-                    sh """${kitmakerDryRunMetadata.pythonBin} ${kitmakerDryRunMetadata.releaseScriptsDir}/kitmaker_wheel.py check \
-                        ${kitmakerDryRunMetadata.releaseUuid} \
-                        --wait \
-                        --ignore-missing-logs-error
-                    """
+    def stageName = "Kitmaker Check Dry Run"
+    stage(stageName) {
+        catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE', catchInterruptions: false) {
+            // Reuse the CPU dispatcher pod to run the Kitmaker client.
+            def podSpec = createKubernetesPodConfig(image, "slurm", k8sArch)
+            launchKubernetesStagePod(pipeline, podSpec, "trt-llm", stageName, [reportFailure: false]) {
+                def releaseScriptsDir = kitmakerDryRunMetadata.releaseScriptsDir
+                def pythonBin = ".kitmaker-venv/bin/python3"
+                trtllm_utils.checkoutSource(TRTLLM_RELEASE_REPO.url, TRTLLM_RELEASE_REPO.commit, releaseScriptsDir, false, true)
+                sh "python3 -m venv .kitmaker-venv"
+                trtllm_utils.llmExecStepWithRetry(
+                    pipeline,
+                    script: "${pythonBin} -m pip install -r ${releaseScriptsDir}/requirements.txt")
+                retry(3) {
+                    echo "Checking Kitmaker wheel dry run ${kitmakerDryRunMetadata.releaseUuid}"
+                    withCredentials([string(credentialsId: KITMAKER_CREDENTIALS_ID, variable: 'KITMAKER_API_TOKEN')]) {
+                        sh """${pythonBin} ${releaseScriptsDir}/kitmaker_wheel.py check \
+                            ${kitmakerDryRunMetadata.releaseUuid} \
+                            --wait \
+                            --wait-timeout-seconds=300 \
+                            --ignore-missing-logs-error
+                        """
+                    }
                 }
             }
         }
@@ -6880,9 +6892,8 @@ def runLLMBuild(
                 trtllm_utils.llmArtifactsRepoPath("aws", "${UPLOAD_PATH}/${cpu_arch}/attribution/${wheel_path}${wheelBase}/"), "aws")
         }
     }
-    checkKitmakerWheelDryRun(pipeline, kitmakerDryRunMetadata)
 
-    return wheelPath
+    return [wheelPath: wheelPath, kitmakerDryRunMetadata: kitmakerDryRunMetadata]
 }
 
 
@@ -7928,7 +7939,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
             sanityRunner = runInKubernetes(pipeline, sanitySpec, "trt-llm")
 
             def isDlfw = values[4]
-            def wheelPath = ""
+            def wheelBuild = null
             def cpver = cpverFromSanityCheckKey(key)
 
             // Same switch the build helpers use for the tarball, so the released
@@ -7943,11 +7954,12 @@ def launchTestJobs(pipeline, testFilter, globalVars)
             def kitmakerDryRun = testFilter[(IS_POST_MERGE)] ?: false
 
             buildRunner("[${toStageName(values[1], key)}] Build") {
-                wheelPath = runLLMBuild(
+                wheelBuild = runLLMBuild(
                     pipeline, cpu_arch, values[3], "", versionOverride, cpver,
                     values[7], isDlfw, boltConsume, boltProfileRef, boltProfileBranch,
                     kitmakerDryRun)
             }
+            def wheelPath = wheelBuild.wheelPath
 
             // TODO: Re-enable the sanity check after updating GPU testers' driver version.
             // sanityRunner("Sanity check") {
@@ -7961,7 +7973,10 @@ def launchTestJobs(pipeline, testFilter, globalVars)
                 checkPipStage = true
             }
 
-            if (checkPipStage) {
+            def runSanityTests = {
+                if (!checkPipStage) {
+                    return
+                }
                 stage("[${toStageName(values[1], key)}] Run LLMAPI Test") {
                     def pipInstallSanitySpec = createKubernetesPodConfig(values[5], gpu_type, k8s_arch)
                     runKubernetesPodWithInfraRetry(pipeline, pipInstallSanitySpec, "trt-llm", toStageName(values[1], key), { attemptTag, isFinalAttempt, retryContext = null ->
@@ -8081,6 +8096,19 @@ def launchTestJobs(pipeline, testFilter, globalVars)
                             runLLMTestlistOnPlatform(pipeline, gpu_type, "l0_sanity_check", config, toStageName(values[1], key), 1, 1, true, sanityPostTag, isFinalAttempt, retryContext, false, packageFile, sanityReads)
                         }
                     })
+                }
+            }
+            Throwable sanityFailure = null
+            try {
+                runSanityTests()
+            } catch (Exception e) {
+                sanityFailure = e
+                throw e
+            } finally {
+                if (!(sanityFailure instanceof InterruptedException)) {
+                    preservePrimaryFailure(sanityFailure) {
+                        checkKitmakerWheelDryRun(pipeline, values[0], k8s_arch, wheelBuild.kitmakerDryRunMetadata)
+                    }
                 }
             }
         }, {}, true)
