@@ -2029,6 +2029,9 @@ def getPytestBaseCommandLine(
     // basic cases, so the normal cpu_only / not-cpu_only split does not apply.
     def unittestMarkExpr = (stageName.startsWith("CPU-")) ? "cpu_only" :
         (stageName =~ /PackageSanityCheck|-Sanity-Test/) ? "" : "not cpu_only"
+    if (!isPostMergeStage(stageName)) {
+        unittestMarkExpr = unittestMarkExpr ? "(${unittestMarkExpr}) and not post_merge" : "not post_merge"
+    }
     testCmdLine += ["--unittest-markexpr='${unittestMarkExpr}'"]
     if (extraArgs) {
         testCmdLine += extraArgs
@@ -5218,10 +5221,12 @@ def parseTaskConfigFromStageName(String stageName) {
     return taskConfig
 }
 
+boolean isPostMergeStage(String stageName) {
+    return stageName.contains("Post-Merge")
+}
+
 def getMakoArgsFromStageName(stageName, parseSysinfo=false) {
-    def makoArgs = []
-    def isPostMerge = stageName.contains("Post-Merge")
-    makoArgs += [isPostMerge ? "stage=post_merge" : "stage=pre_merge"]
+    def makoArgs = [isPostMergeStage(stageName) ? "stage=post_merge" : "stage=pre_merge"]
     // Determine the backend type based on keywords in stageName
     if (stageName.contains("-PyTorch-")) {
         // If stageName contains "-PyTorch-", add "backend=pytorch" to makoArgs

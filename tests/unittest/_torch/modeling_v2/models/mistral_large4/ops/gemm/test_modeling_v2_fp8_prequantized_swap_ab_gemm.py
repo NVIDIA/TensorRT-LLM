@@ -283,10 +283,11 @@ def _points(spec, seed: int) -> None:
 
 
 def _cell_params():
-    """`op.CELLS`, a cell whose spec says `large` under pytest's `large` marker: pre-merge
-    deselects it, and the stage that runs the rest drives it."""
+    """`op.CELLS`, a cell whose spec says `large` under pytest's `post_merge` marker: pre-merge
+    deselects it, and the post-merge stage drives it."""
     return [
-        pytest.param(c, marks=pytest.mark.large) if c.spec.get("large") else c for c in op.CELLS
+        pytest.param(c, marks=pytest.mark.post_merge) if c.spec.get("large") else c
+        for c in op.CELLS
     ]
 
 

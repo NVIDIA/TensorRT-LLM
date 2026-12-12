@@ -77,7 +77,8 @@ def _compare(out: torch.Tensor, ref: torch.Tensor) -> float:
 
 def _cell_params():
     return [
-        pytest.param(c, marks=pytest.mark.large) if c.spec.get("large") else c for c in op.CELLS
+        pytest.param(c, marks=pytest.mark.post_merge) if c.spec.get("large") else c
+        for c in op.CELLS
     ]
 
 
