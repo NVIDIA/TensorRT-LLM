@@ -240,7 +240,10 @@ participating MPI rank through the launcher's normal environment mechanism:
 ``TLLM_NODE_WAKE_LIBRARY`` and ``TLLM_REMOTE_WAKE_LIBRARY``
     For tests: the path of a library that exports the native node-wake helper,
     or NIQL's ``niql_remote`` functions, built separately. Unset uses
-    ``tensorrt_llm/libs/libth_common.so``.
+    ``tensorrt_llm/libs/libth_common.so``. A ``niql_remote`` library must be
+    NIQL ABI 2.7 (1.0.0-rc8.32) or newer: the remote tier binds every function
+    it calls when it loads the library, and a library that lacks one does not
+    load.
 
 ``TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES``
     Optional, and not needed: each remote follower's socket address is its

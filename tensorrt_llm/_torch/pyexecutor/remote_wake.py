@@ -660,8 +660,9 @@ _SIGNATURES = {
 
 @functools.cache
 def _load(path: str) -> types.SimpleNamespace:
-    # The path rules and the topology are bound with the rest: a helper old enough to lack
-    # them lacks the endpoints' calls too.
+    # Every function bound here is needed, the path rules and the topology too, so a helper that
+    # lacks one is refused whole, naming that export (bind_native). The newest is the TCP route
+    # query by source address, NIQL ABI 2.7 (1.0.0-rc8.32): the oldest helper that loads.
     lib = bind_native(
         path, {**_SIGNATURES, **_PATH_SIGNATURES, **_TOPOLOGY_SIGNATURES}, "niql_remote_"
     )
@@ -1414,10 +1415,14 @@ class Measured:
 def remote_library() -> types.SimpleNamespace:
     """Load NIQL's ``niql_remote`` from ``TLLM_REMOTE_WAKE_LIBRARY`` or TensorRT-LLM's ``libth_common.so``.
 
+    Every function this module binds is needed, so the library must be NIQL
+    ABI 2.7 (1.0.0-rc8.32) or newer, the first with the TCP route query by
+    source address (``niql_remote_egress_route_from``).
+
     Raises:
-        OSError: The library cannot be loaded, it predates NIQL ABI 2.1
-            (the send by a deadline and the TCP route query), or it lays out
-            a mirrored struct otherwise.
+        OSError: The library cannot be loaded, it lacks one of the functions
+            this module binds (as a library older than NIQL ABI 2.7 does),
+            which the error names, or it lays out a mirrored struct otherwise.
     """
     return _load(os.environ.get(_LIBRARY_ENV) or _TH_COMMON_LIBRARY)
 
