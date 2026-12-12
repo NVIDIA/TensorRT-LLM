@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test for the cached_replay entry: the 32-wide value tile equals the stock launch bitwise (output and the
-committed checkpoint), over the TP4 shape (4 key / 12 value heads, K = V = 128)."""
+"""GPU test for the cached_replay entry: the default launch equals the reference bitwise (output and the committed
+checkpoint), over the TP4 shape (4 key / 12 value heads, K = V = 128). The 32-wide value tile is in
+``test_modeling_v2_cached_replay_tile.py``."""
 
 import pytest
 import torch
