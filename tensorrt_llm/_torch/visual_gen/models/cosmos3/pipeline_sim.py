@@ -1165,7 +1165,9 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             0, (total - free) - stats["reserved_bytes.all.current"] - measuring_pool
         )
         peak = torch_peak + outside_torch
-        available = int((total - peak) * fraction)
+        # Other processes can hold more now than they did at torch's peak, which puts
+        # the sum above the device's memory: nothing is left for the pool then.
+        available = max(0, int((total - peak) * fraction))
         self._settle_pool_tokens(self._pool_tokens_for_bytes(available))
         gib = 1 << 30
         pool_gib = self._pool_bytes_for_tokens(self._pool_tokens) / gib
@@ -1415,8 +1417,10 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         return self._kv_cache
 
     def _chunk_generator(self, seed: int, first_frame: int) -> torch.Generator:
-        """The random stream of one chunk, seeded by the request seed and the chunk's
-        first latent frame: a chunk's noise does not depend on the chunks before it."""
+        """The random stream of one chunk, seeded by the request seed plus the chunk's
+        first latent frame, as the vLLM-Omni Sim pipeline seeds its chunks: a chunk's
+        noise does not depend on the chunks before it. Requests whose seeds differ by a
+        chunk's length draw each other's noise one chunk apart."""
         # Seeds are unsigned 64-bit: the request's may be the top of that range.
         return make_noise_generator((int(seed) + first_frame) % 2**64, self.device)
 

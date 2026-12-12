@@ -930,13 +930,22 @@ def test_warmup_needs_room_for_one_chunk_of_full_history(monkeypatch):
         pipe._run_warmup_pass([(480, 832, 21)], 4)
     assert len(runs) == 2 and runs[0][0].is_shut_down
 
+    # Another process holds 40 GiB now that it did not hold at torch's 79 GiB peak: the
+    # sum is above the device's 80 GiB, and the pool gets nothing, not a negative size.
+    _fake_gpu_memory(monkeypatch, total=80 * GIB, free=0, reserved=40 * GIB, reserved_peak=79 * GIB)
+    shared = _sizing_pipe()
+    shared._is_warmup = True
+    with pytest.raises(RuntimeError, match=r"leaves 0\.00 GiB for the K/V cache"):
+        shared._run_warmup_pass([(480, 832, 21)], 4)
+    assert shared._pool_tokens == 0 and len(runs) == 4
+
     _fake_gpu_memory(
         monkeypatch, total=80 * GIB, free=62 * GIB, reserved=12 * GIB, reserved_peak=31 * GIB
     )
     windowed = _sizing_pipe(window_frames=3)  # 2 frames of history, half a chunk
     windowed._is_warmup = True
     windowed._run_warmup_pass([(480, 832, 21)], 4)
-    assert len(runs) == 5 and runs[-1][0] is windowed._kv_cache
+    assert len(runs) == 7 and runs[-1][0] is windowed._kv_cache
 
 
 def test_ranks_serve_from_the_smallest_pool(monkeypatch):
