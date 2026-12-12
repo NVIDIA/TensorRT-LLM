@@ -159,19 +159,22 @@ def test_gate_up_slot_rows_limits() -> None:
 def test_gate_up_slot_sizes_give_the_same_bits(monkeypatch: pytest.MonkeyPatch, rows: int) -> None:
     """On the GPU: the slot size moves tiles between SMs and leaves every output bit alone."""
     module = ffn_swiglu_cute_module
-    generator = torch.Generator(device="cuda").manual_seed(rows)
-    x = torch.randn(rows, module.K_DIM, device="cuda", generator=generator).to(torch.bfloat16)
+    device_index = torch.cuda.current_device()
+    device = torch.device("cuda", device_index)
+    generator = torch.Generator(device=device).manual_seed(rows)
+    x = torch.randn(rows, module.K_DIM, device=device, generator=generator).to(torch.bfloat16)
     weight = (
-        torch.randn(module.N_DIM, module.K_DIM, device="cuda", generator=generator) * 0.02
+        torch.randn(module.N_DIM, module.K_DIM, device=device, generator=generator) * 0.02
     ).to(torch.bfloat16)
-    chosen = module._slot_rows(rows, torch.cuda.get_device_properties(0).multi_processor_count)
+    sms = torch.cuda.get_device_properties(device_index).multi_processor_count
+    chosen = module._slot_rows(rows, sms)
     by_rule = module.ffn_swiglu_cute(x, weight)
-    assert (0, chosen) in module._compiled
+    assert (device_index, chosen) in module._compiled
     outputs = {}
     for slot_rows in (512, 256):
         monkeypatch.setattr(module, "_slot_rows", lambda _rows, _sms, slot=slot_rows: slot)
         outputs[slot_rows] = module.ffn_swiglu_cute(x, weight)
-    assert module._compiled[(0, 256)] is not module._compiled[(0, 512)]
+    assert module._compiled[(device_index, 256)] is not module._compiled[(device_index, 512)]
     assert torch.isfinite(outputs[512].float()).all()
     assert torch.equal(outputs[256], outputs[512])
     assert torch.equal(by_rule, outputs[512])

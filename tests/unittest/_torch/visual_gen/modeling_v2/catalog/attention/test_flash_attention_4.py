@@ -140,16 +140,18 @@ def test_tail_split_assembles_both_calls(monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="FA4 needs CUDA")
 def test_tail_split_matches_reference():
+    device = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.get_device_capability(device)[0] != 10:
+        pytest.skip("the tail split applies to SM100-class GPUs")
     # A quarter of the SMs as heads and four full blocks per head: the tail call splits its keys.
-    heads = torch.cuda.get_device_properties(0).multi_processor_count // 4
-    generator = torch.Generator(device="cuda").manual_seed(41)
+    heads = torch.cuda.get_device_properties(device).multi_processor_count // 4
+    generator = torch.Generator(device=device).manual_seed(41)
     q, k, v = (
-        torch.randn(1, 1030, heads, 128, dtype=torch.bfloat16, device="cuda", generator=generator)
+        torch.randn(1, 1030, heads, 128, dtype=torch.bfloat16, device=device, generator=generator)
         for _ in range(3)
     )
-    if fa4._tail_split_rows(q, k, False) != 1024:
-        pytest.skip("this GPU does not take the tail split for four blocks per head plus a tail")
-    lengths = torch.tensor([1019], dtype=torch.int32, device="cuda")
+    assert fa4._tail_split_rows(q, k, False) == 1024
+    lengths = torch.tensor([1019], dtype=torch.int32, device=device)
     kwargs = dict(softmax_scale=0.09375, seqused_k=lengths)
     op = fa4.flash_attention_4
     out, lse = op(q, k, v, **kwargs)
