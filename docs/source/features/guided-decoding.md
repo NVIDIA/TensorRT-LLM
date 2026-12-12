@@ -12,9 +12,9 @@ TensorRT LLM supports two grammar backends:
 If you are using `trtllm-serve`, enable guided decoding by specifying `guided_decoding_backend` with `xgrammar` or `llguidance` in the YAML configuration file, and pass it to `--config`. For example,
 
 ```{note}
-**Limitation when `guided_decoding_backend` is unset:** The BaseLLM-backed `trtllm-serve` HTTP server (for best-effort `response_format`, `text.format`, `output_config.format`, and strict-tool requests where the tool parser builds a structural tag; mandatory named tool choices requiring a grammar are still rejected, and parsers that do not build a structural tag keep their own warning) and SMG gRPC return unconstrained output with no error, logging a one-time warning when an active guide reaches `BaseLLM`. OpenEngine gRPC rejects the request. Set `guided_decoding_backend` to enforce structured output.
+**Limitation when `guided_decoding_backend` is unset:** With a local engine, the `trtllm-serve` HTTP server (for best-effort `response_format`, `text.format`, `output_config.format`, and strict-tool requests where the tool parser builds a structural tag; mandatory named tool choices requiring a grammar are still rejected, and parsers that do not build a structural tag keep their own warning) and SMG gRPC return unconstrained output with no error, logging a one-time warning when an active guide reaches `BaseLLM`. OpenEngine gRPC rejects the request. Set `guided_decoding_backend` to enforce structured output.
 
-The external-engine HTTP frontend (`TLLM_ENGINE_ENDPOINT`) instead checks the engine's advertised guide capabilities and returns HTTP 400 for guide kinds the engine does not advertise.
+When `trtllm-serve` connects through `TLLM_ENGINE_ENDPOINT`, the same `LLM`/`OpenAIServer` path instead checks the remote engine's advertised guide capabilities and returns HTTP 400 for guide kinds the engine does not advertise. The serving compatibility keyword does not bypass the proxy's capability validation.
 ```
 
 ```{eval-rst}

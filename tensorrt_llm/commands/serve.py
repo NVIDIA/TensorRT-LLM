@@ -54,7 +54,8 @@ from tensorrt_llm.commands._config_overrides import (ConfigOverride,
                                                      apply_config_overrides,
                                                      parse_config_overrides)
 from tensorrt_llm.commands._serve_stability import stability_option
-from tensorrt_llm.commands.mooncake import mooncake_master, mooncake_pool_report
+from tensorrt_llm.commands.mooncake import (mooncake_donor, mooncake_master,
+                                            mooncake_pool_report)
 from tensorrt_llm.commands.serve_cli._net import (_bind_listener,
                                                   _diagnose_port_in_use,
                                                   _listener_address_family,
@@ -788,8 +789,9 @@ def launch_server(
                 _diagnose_port_in_use) as
               (affinity_socket, attached_affinity_sockets),
               _provision_kv_cache_pool(
-                  llm_args, owns_engine=not multi_frontend.is_attached_frontend)
-              as llm_args):
+                  llm_args,
+                  owns_engine=not multi_frontend.is_attached_frontend
+                  and os.getenv("TLLM_ENGINE_ENDPOINT") is None) as llm_args):
             if backend == 'pytorch':
                 llm_args.pop("build_config", None)
                 llm = PyTorchLLM(**llm_args)
@@ -799,9 +801,9 @@ def launch_server(
                     param_hint="backend")
 
             # The finally below is the cleanup boundary for the attached
-            # frontends: it must cover everything from their spawn through
-            # server construction, middleware registration, and runtime, or a
-            # failure in between leaks the child processes.
+            # frontends and for llm (whose shutdown() is idempotent if
+            # uvicorn lifespan already closed it, and otherwise closes it
+            # when server setup or uvloop.run fails before lifespan).
             frontend_children = []
             stop_watching_frontends = None
             sockets = [s]
@@ -855,16 +857,51 @@ def launch_server(
                 if os.getenv("TRTLLM_SERVER_DISABLE_GC", "0") == "1":
                     gc.disable()
 
+                executor = getattr(llm, "_executor", None)
+                set_on_engine_lost = getattr(executor, "set_on_engine_lost",
+                                             None)
+                if callable(set_on_engine_lost):
+
+                    def _stop_on_engine_lost(proxy: object) -> None:
+                        if getattr(proxy, "doing_shutdown", False):
+                            return
+                        endpoint = getattr(proxy, "endpoint", "<engine>")
+                        reason = (
+                            f"External trtllm.engine.v1 engine {endpoint} was lost; "
+                            "initiating frontend shutdown")
+                        signal_once = getattr(server, "_signal_shutdown_once",
+                                              None)
+                        if callable(signal_once):
+                            signal_once(reason)
+                        else:
+                            logger.error(reason)
+                            signal.raise_signal(signal.SIGINT)
+
+                    set_on_engine_lost(_stop_on_engine_lost)
+
                 _signal_frontend_ready(multi_frontend)
                 uvloop.run(server(host, port, sockets=sockets))
             finally:
-                if stop_watching_frontends is not None:
-                    stop_watching_frontends.set()
-                if frontend_children:
-                    _terminate_attached_frontends(frontend_children)
-                if launcher_uds_sock is not None:
-                    # Its file goes with the ipc dir (see _listen_on_launcher_uds).
-                    launcher_uds_sock.close()
+                try:
+                    if stop_watching_frontends is not None:
+                        stop_watching_frontends.set()
+                    if frontend_children:
+                        _terminate_attached_frontends(frontend_children)
+                    if launcher_uds_sock is not None:
+                        # Its file goes with the ipc dir (see _listen_on_launcher_uds).
+                        launcher_uds_sock.close()
+                finally:
+                    shutdown = getattr(llm, "shutdown", None)
+                    if callable(shutdown):
+                        if sys.exc_info()[0] is not None:
+                            try:
+                                shutdown()
+                            except Exception as shutdown_exc:
+                                logger.error(
+                                    f"Failed to shut down LLM during launch_server cleanup: {shutdown_exc}"
+                                )
+                        else:
+                            shutdown()
 
 
 def launch_mm_encoder_server(
@@ -937,18 +974,14 @@ def _is_pplx_decider_checkpoint(model: str,
         )
         return False
 
-    if not isinstance(decision_config, dict):
+    from tensorrt_llm.serve.render.pplx_decision import \
+        validate_pplx_checkpoint_contract
+    try:
+        validate_pplx_checkpoint_contract(decision_config,
+                                          require_calibration=False)
+    except ValueError:
         return False
-    from tensorrt_llm._torch.models.modeling_pplx_decider import \
-        PPLX_DECIDER_NUM_LABELS
-    codes = decision_config.get("codes")
-    token_ids = decision_config.get("token_ids")
-    return (decision_config.get("attention_mode") == "noncausal_full_attention"
-            and decision_config.get("pooling") == "last"
-            and isinstance(codes, list)
-            and len(codes) == PPLX_DECIDER_NUM_LABELS
-            and isinstance(token_ids, list)
-            and len(token_ids) == PPLX_DECIDER_NUM_LABELS)
+    return True
 
 
 def _resolve_embedding_architecture_override(
@@ -978,7 +1011,9 @@ def _resolve_embedding_architecture_override(
     architecture = architectures[0]
     if architecture == "Qwen3_5Model" and _is_pplx_decider_checkpoint(
             model, revision):
-        target = "PplxDeciderForDecision"
+        from tensorrt_llm.serve.render.pplx_decision import \
+            PPLX_DECIDER_ARCHITECTURE
+        target = PPLX_DECIDER_ARCHITECTURE
     else:
         target = _EMBEDDING_ARCH_MAP.get(architecture)
     if target is None:
@@ -1745,13 +1780,13 @@ def serve(
                 f"{env_name} must be a finite number greater than 0")
         return value
 
-    engine_ready_timeout = _parse_engine_timeout_env(
-        "TLLM_ENGINE_READY_TIMEOUT")
-    engine_control_timeout = _parse_engine_timeout_env(
-        "TLLM_ENGINE_CONTROL_TIMEOUT")
+    _parse_engine_timeout_env("TLLM_ENGINE_READY_TIMEOUT")
+    _parse_engine_timeout_env("TLLM_ENGINE_CONTROL_TIMEOUT")
     if engine_endpoint is not None:
         conflicting = {
-            "--grpc": grpc,
+            "--grpc (--grpc-protocol smg)": grpc
+            and grpc_protocol != "openengine",
+            "--openengine-enable-load-metrics": openengine_enable_load_metrics,
             "--enable_sleep_mode": enable_sleep_mode,
             "--enable_checkpoint_mode": enable_checkpoint_mode,
             "--metadata_server_config_file": metadata_server_config_file,
@@ -1999,6 +2034,54 @@ def serve(
             except Exception:
                 pass
         nonlocal server_role, allow_request_chat_template
+        llm_args_extra_dict = dict(raw_llm_args_extra_dict)
+        extra_allow_request_chat_template = _pop_bool_config_option(
+            llm_args_extra_dict, "allow_request_chat_template")
+        allow_request_chat_template = (allow_request_chat_template
+                                       or extra_allow_request_chat_template)
+        internal_disagg_auth_key = validate_internal_request_auth_key(
+            llm_args_extra_dict.pop("internal_request_auth_key", None))
+        # Apply to the raw mapping first so a higher-precedence override can
+        # replace an invalid YAML value before nested config construction.
+        llm_args_extra_dict = _apply_config_overrides(llm_args_extra_dict,
+                                                      parsed_config_overrides)
+        env_overrides = llm_args_extra_dict.get("env_overrides")
+        if isinstance(env_overrides, dict):
+            if ("TLLM_ENGINE_ENDPOINT" in env_overrides
+                    and str(env_overrides["TLLM_ENGINE_ENDPOINT"]).strip()
+                    != engine_endpoint):
+                prefix = ("OpenEngine requires TLLM_ENGINE_ENDPOINT"
+                          if grpc and grpc_protocol == "openengine" else
+                          "TLLM_ENGINE_ENDPOINT must be set")
+                raise click.UsageError(
+                    f"{prefix} in the process environment and does not allow "
+                    "env_overrides to change it.")
+            for timeout_env in (
+                    "TLLM_ENGINE_READY_TIMEOUT",
+                    "TLLM_ENGINE_CONTROL_TIMEOUT",
+            ):
+                if timeout_env not in env_overrides:
+                    continue
+                raw_proc = os.getenv(timeout_env)
+                override_raw = env_overrides[timeout_env]
+                override_str = ("" if override_raw is None else
+                                str(override_raw).strip())
+                same_timeout = False
+                if raw_proc is not None:
+                    proc_str = raw_proc.strip()
+                    if override_str == proc_str:
+                        same_timeout = True
+                    else:
+                        try:
+                            same_timeout = (
+                                float(override_str) == float(proc_str))
+                        except ValueError:
+                            same_timeout = False
+                if not same_timeout:
+                    raise click.UsageError(
+                        f"{timeout_env} must be set in the process environment "
+                        "and does not allow env_overrides to change it.")
+
         llm_args, _ = get_llm_args(
             model=model,
             tokenizer=tokenizer,
@@ -2033,17 +2116,6 @@ def serve(
             agent_types=agent_types,
             explicit_cli_keys=explicit_cli_keys)
 
-        llm_args_extra_dict = dict(raw_llm_args_extra_dict)
-        extra_allow_request_chat_template = _pop_bool_config_option(
-            llm_args_extra_dict, "allow_request_chat_template")
-        allow_request_chat_template = (allow_request_chat_template
-                                       or extra_allow_request_chat_template)
-        internal_disagg_auth_key = validate_internal_request_auth_key(
-            llm_args_extra_dict.pop("internal_request_auth_key", None))
-        # Apply to the raw mapping first so a higher-precedence override can
-        # replace an invalid YAML value before nested config construction.
-        llm_args_extra_dict = _apply_config_overrides(llm_args_extra_dict,
-                                                      parsed_config_overrides)
         set_top_level_fields = {
             override.path[0]
             for override in parsed_config_overrides if len(override.path) == 1
@@ -2136,6 +2208,15 @@ def serve(
             if llm_args.get("sleep_config") is not None:
                 raise click.UsageError(
                     "TLLM_ENGINE_ENDPOINT does not support sleep_config")
+            if llm_args.get("enable_lora") or llm_args.get(
+                    "lora_config") is not None:
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT does not support LoRA (enable_lora / lora_config)"
+                )
+            if llm_args.get("skip_tokenizer_init"):
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT requires tokenizer; do not set "
+                    "skip_tokenizer_init")
             if explicit_frontends_requested:
                 coerced_frontends = _coerce_external_engine_int(
                     "num_serve_frontends",
@@ -2304,40 +2385,22 @@ def serve(
                         metrics_port=8001 if openengine_metrics_port is None
                         else openengine_metrics_port,
                         subagent_affinity_auth_key=internal_disagg_auth_key)
-        elif engine_endpoint is not None:
-            if disagg_cluster_config is not None or server_role is not None:
-                raise click.UsageError(
-                    "TLLM_ENGINE_ENDPOINT serves aggregated requests only; "
-                    "do not set disagg_cluster or --server_role")
-            try:
-                from tensorrt_llm.serve.grpc_frontend.launch import \
-                    launch_engine_frontend
-            except ImportError as error:
-                raise click.ClickException(
-                    f"Failed to import the trtllm.engine.v1 gRPC client: {error}. "
-                    "Restore its runtime with `python -m pip install "
-                    "\"grpcio>=1.73.1,<2\" "
-                    "\"grpcio-health-checking>=1.73.1,<1.82\" "
-                    "\"protobuf>=6.30.2,<7\" \"uvloop>=0.19.0,<0.23.0\"`."
-                ) from error
-            launch_engine_frontend(
-                host=host,
-                port=port,
-                llm_args=llm_args,
-                endpoint=engine_endpoint,
-                tool_parser=tool_parser,
-                middleware=middleware,
-                chat_template=chat_template,
-                served_model_name=served_model_name,
-                allow_request_chat_template=allow_request_chat_template,
-                multimodal_server_config=multimodal_server_config,
-                num_input_processor_workers=num_input_processor_workers,
-                num_media_load_workers=num_media_load_workers,
-                ready_timeout=engine_ready_timeout,
-                control_timeout=engine_control_timeout,
-                report_addr=report_addr,
-            )
         else:
+            if engine_endpoint is not None:
+                if disagg_cluster_config is not None or server_role is not None:
+                    raise click.UsageError(
+                        "TLLM_ENGINE_ENDPOINT serves aggregated requests only; "
+                        "do not set disagg_cluster or --server_role")
+                try:
+                    import tensorrt_llm.llmapi.engine_client.grpc_proxy  # noqa: F401
+                except ImportError as error:
+                    raise click.ClickException(
+                        f"Failed to import the trtllm.engine.v1 gRPC client: {error}. "
+                        "Restore its runtime with `python -m pip install "
+                        "\"grpcio>=1.73.1,<2\" "
+                        "\"grpcio-health-checking>=1.73.1,<1.82\" "
+                        "\"protobuf>=6.30.2,<7\" \"uvloop>=0.19.0,<0.23.0\"`."
+                    ) from error
             # Default: launch OpenAI HTTP server
             launch_server(
                 host=host,
@@ -3901,7 +3964,9 @@ main = DefaultGroup(
         "mm_embedding_serve": serve_encoder,
         "embeddings": serve_embedding,
         # The part of a Mooncake pool that outlives and is shared by every
-        # server, and the report of what they collectively contributed to it.
+        # server, a donor lending a node's memory to it, and the report of
+        # what they collectively contributed to it.
+        "mooncake_donor": mooncake_donor,
         "mooncake_master": mooncake_master,
         "mooncake_pool_report": mooncake_pool_report,
         "rerank": serve_rerank,

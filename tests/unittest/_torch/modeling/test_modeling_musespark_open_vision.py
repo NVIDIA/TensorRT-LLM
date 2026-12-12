@@ -22,6 +22,7 @@ projection and norm -- is the shipping code.
 
 import inspect
 import math
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -952,3 +953,39 @@ class TestVisionAttnBackend:
             f"tower resolved backends {sorted(set(seen))}; every tower-side "
             "resolution must see the swapped backend"
         )
+
+
+# ---------------------------------------------------------------------------
+# Layer registry
+# ---------------------------------------------------------------------------
+
+
+class TestLayerRegistry:
+    """The tower's attention stays out of the registry the custom-op path reads.
+
+    Under torch.compile or a breakable prefill CUDA graph, a registered
+    attention layer runs through the custom op with the decoder's metadata.
+    The tower's config is a shallow copy of the decoder's, so a tower built
+    after the decoder would share the decoder's registry if it registered.
+    """
+
+    def test_the_breakable_prefill_registry_check_accepts_the_tower(self):
+        from tensorrt_llm._torch.pyexecutor.engine.multimodal import (  # noqa: PLC0415
+            check_layer_registries_in_language_model,
+        )
+
+        model_config = _tiny_model_config()
+        decoder = torch.nn.Linear(1, 1)
+        model_config.extra_attrs["attn_layers"] = {"0": weakref.ref(decoder)}
+        model = torch.nn.Module()
+        model.tower = MuseSparkOpenNaViTVisionTower(model_config)
+        model.decoder = decoder
+        model.model_config = model_config
+
+        attention = [
+            m for m in model.tower.modules() if isinstance(m, MuseSparkOpenVisionAttention)
+        ]
+        assert attention
+        assert not any(layer.register_to_config for layer in attention)
+        assert list(model_config.extra_attrs["attn_layers"]) == ["0"]
+        check_layer_registries_in_language_model(model, decoder)

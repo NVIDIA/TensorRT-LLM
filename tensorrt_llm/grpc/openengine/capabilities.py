@@ -3,9 +3,11 @@
 
 """Shared capability resolution for OpenEngine Control and Generate."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Collection, Mapping
+from typing import TYPE_CHECKING, Any, Collection, Mapping
 
 from tensorrt_llm.inputs.model_config import resolve_top_level_model_type
 from tensorrt_llm.inputs.registry import (
@@ -14,6 +16,9 @@ from tensorrt_llm.inputs.registry import (
 )
 
 from .kv_events import events_config
+
+if TYPE_CHECKING:
+    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
 
 # Guides each grammar backend can build, keyed by the `GuidedDecoding` oneof
 # field name. Control advertises from this table and Generate enforces it, so
@@ -48,6 +53,11 @@ class MediaCapabilities:
     def placeholder(self, modality: str, item_number: int) -> str:
         """Format the model placeholder for a one-based media item."""
         return self.placeholder_templates[modality].format(item_number)
+
+
+def remote_engine_capabilities(llm: Any) -> CapabilityCache | None:
+    """Return the capability cache for an engine.v1 executor, when attached."""
+    return getattr(getattr(llm, "_executor", None), "capabilities", None)
 
 
 def supported_guides(backend: str | None) -> frozenset[str]:
@@ -129,6 +139,7 @@ def resolve_media_capabilities(
 __all__ = [
     "GUIDE_SUPPORT_BY_BACKEND",
     "MediaCapabilities",
+    "remote_engine_capabilities",
     "resolve_media_capabilities",
     "supported_guides",
     "supports_image_routing",

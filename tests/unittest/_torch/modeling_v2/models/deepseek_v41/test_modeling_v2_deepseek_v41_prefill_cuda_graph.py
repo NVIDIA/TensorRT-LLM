@@ -16,9 +16,18 @@ import pytest
 pytestmark = pytest.mark.cpu_only
 
 
-@pytest.mark.parametrize("target", ["dep2", "dep", "tep8_moe_tp4_ep2"])
-def test_no_whole_body_prefill_graph(target):
+@pytest.mark.parametrize(
+    "mod_path",
+    [
+        "flash_nvfp4__sm_103__dep2.modeling",
+        "flash_nvfp4__sm_103__dep.modeling",
+        "flash_nvfp4__sm_103__tep8_moe_tp4_ep2.modeling",
+        "flash_nvfp4__sm_103__default.attention_dp.core",
+        "flash_nvfp4__sm_103__default.attention_tp.core",
+    ],
+)
+def test_no_whole_body_prefill_graph(mod_path):
     module = importlib.import_module(
-        f"tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__{target}.modeling"
+        f"tensorrt_llm._torch.modeling_v2.models.deepseek_v41.{mod_path}"
     )
     assert module.ModelingV2Core.supports_prefill_cuda_graph is False

@@ -176,7 +176,7 @@ def test_lpips_frame_pairing(tmp_path, monkeypatch, failure):
         assert "frame_index=" in message
         expected = {
             "frames": "after 1 paired frames",
-            "shape": "(3, 8, 8) vs (3, 9, 8)",
+            "shape": "(8, 8, 3) vs (9, 8, 3)",
             "fps": "generated 24 fps vs reference 30 fps",
             "empty": "Empty video pair",
             "nonfinite": "Non-finite LPIPS score: nan",
@@ -683,3 +683,154 @@ def test_script_lpips_failure_precedes_generator_initialization(tmp_path, monkey
     )
     with pytest.raises(ImportError, match="missing LPIPS"):
         module._evaluate(args)
+
+
+@pytest.mark.parametrize("metric", ["psnr", "ssim"])
+def test_pixel_metric_known_values_and_rgb(metric):
+    import math
+
+    import numpy as np
+
+    from tensorrt_llm.evaluate.visual_gen.pixel_metrics import score_frame
+
+    black = np.zeros((16, 16, 3), dtype=np.uint8)
+    white = np.full_like(black, 255)
+    assert score_frame(black, black, metric) == pytest.approx(120 if metric == "psnr" else 1)
+    assert score_frame(white, black, metric) == pytest.approx(
+        0 if metric == "psnr" else 0.01**2 / (1 + 0.01**2)
+    )
+    red = black.copy()
+    red[..., 0] = 255
+    assert score_frame(red, black, metric) == pytest.approx(
+        10 * math.log10(3) if metric == "psnr" else (2 + 0.01**2 / (1 + 0.01**2)) / 3
+    )
+
+
+def test_ssim_spatial_structure():
+    import numpy as np
+
+    from tensorrt_llm.evaluate.visual_gen.pixel_metrics import score_frame
+
+    pattern = np.zeros((24, 24, 3), dtype=np.uint8)
+    pattern[::2] = 255
+    # Same global mean/variance, opposite local structure.
+    assert score_frame(pattern, 255 - pattern, "ssim") < -0.9
+    assert score_frame(pattern, pattern, "ssim") == pytest.approx(1)
+
+
+@pytest.mark.parametrize("bad", ["shape", "dtype", "empty", "small"])
+def test_pixel_metric_rejects_invalid_frames(bad):
+    import numpy as np
+
+    from tensorrt_llm.evaluate.visual_gen.pixel_metrics import score_frame
+
+    baseline = np.zeros((16, 16, 3), dtype=np.uint8)
+    candidate = baseline
+    if bad == "shape":
+        candidate = baseline[:12]
+    elif bad == "dtype":
+        candidate = baseline.astype(float)
+    elif bad == "empty":
+        candidate = baseline = baseline[:0]
+    else:
+        candidate = baseline = baseline[:8]
+    with pytest.raises(ValueError):
+        score_frame(candidate, baseline, "ssim")
+
+
+@pytest.mark.parametrize("metric", ["psnr", "ssim"])
+@pytest.mark.parametrize("generate", [False, True])
+def test_pixel_metrics_cli_real_videos(tmp_path, monkeypatch, metric, generate):
+    import shutil
+
+    import cv2
+    import numpy as np
+
+    from tensorrt_llm.evaluate.visual_gen.pixel_metrics import score_frame
+
+    references, candidates = tmp_path / "reference", tmp_path / "candidate"
+    references.mkdir()
+    candidates.mkdir()
+
+    def write(path, value):
+        writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 24, (16, 16))
+        assert writer.isOpened()
+        try:
+            for _ in range(2):
+                writer.write(np.full((16, 16, 3), value, dtype=np.uint8))
+        finally:
+            writer.release()
+
+    for i, value in enumerate([32, 96]):
+        write(references / f"{i:04d}.mp4", 0)
+        write(candidates / f"{i:04d}.mp4", value)
+    prompts = tmp_path / "prompts.txt"
+    prompts.write_text("fox\nbeach\n")
+    options = tmp_path / "options.yaml"
+    options.write_text(
+        "reference_dir: reference\n" + ("" if generate else "generated_dir: candidate\n")
+    )
+    closed = []
+    if generate:
+        params = SimpleNamespace(seed=None, model_dump=lambda **kwargs: {"seed": 42})
+
+        def generate_video(inputs, params):
+            index = ["fox", "beach"].index(inputs[0])
+            return [
+                SimpleNamespace(
+                    error=None,
+                    video=True,
+                    save=lambda path: shutil.copyfile(candidates / f"{index:04d}.mp4", path),
+                )
+            ]
+
+        monkeypatch.setattr(
+            cli,
+            "build_visual_generator",
+            lambda *args: (
+                SimpleNamespace(generate=generate_video, close=lambda: closed.append(True)),
+                params,
+            ),
+        )
+    else:
+        monkeypatch.setattr(cli, "build_visual_generator", lambda *args: pytest.fail("offline"))
+    result = CliRunner().invoke(
+        cli.VideoGenerationEval.command,
+        [
+            "--evaluator",
+            metric,
+            "--prompts",
+            str(prompts),
+            "--evaluator-options",
+            str(options),
+            "--output-dir",
+            str(tmp_path / "reports"),
+        ],
+        obj={"model": "unused"},
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads((tmp_path / "reports/results.json").read_text())
+    expected = []
+    for index in range(2):
+        captures = [
+            cv2.VideoCapture(str(folder / f"{index:04d}.mp4"))
+            for folder in (candidates, references)
+        ]
+        try:
+            frames = [cap.read()[1] for cap in captures]
+            expected.append(
+                score_frame(*[cv2.cvtColor(f, cv2.COLOR_BGR2RGB) for f in frames], metric)
+            )
+        finally:
+            for cap in captures:
+                cap.release()
+    assert [row["scores"][metric] for row in payload["results"]] == pytest.approx(expected)
+    assert payload["aggregate_scores"][metric] == pytest.approx(sum(expected) / 2)
+    assert len((tmp_path / "reports/results.jsonl").read_text().splitlines()) == 2
+    assert closed == ([True] if generate else [])
+
+
+@pytest.mark.parametrize("metric", ["psnr", "ssim"])
+def test_pixel_options_reject_lpips_settings(tmp_path, metric):
+    with pytest.raises(click.BadParameter, match="Unknown"):
+        evaluators.build_video_evaluator(metric, {"net": "alex"}, tmp_path, ["0"])

@@ -923,6 +923,7 @@ def test_pyexecutor_shutdown_tail_failure_is_retryable():
             "_release_execution_resources",
             "_release_execution_pools",
             "_shutdown_resource_managers",
+            "_retire_store_host_donor",
         },
         {
             "AsyncWorkerMixin": AsyncWorkerMixin,
@@ -957,6 +958,7 @@ def test_pyexecutor_shutdown_tail_failure_is_retryable():
     executor.hang_detector = SimpleNamespace(detected=lambda: False)
     executor.worker_thread = SimpleNamespace(join=lambda: events.append("worker_join"))
     executor.kv_connector_manager = None
+    executor.store_host_donor = None
     executor.enable_attention_dp = False
     executor._kv_connector_failed = False
     executor.dist = SimpleNamespace(pp_size=1)
@@ -2123,6 +2125,8 @@ def _autotune_helpers(torch):
         "_sm107_kimi_k3_problem_key",
         "_sm107_decode_tactic",
         "_sm107_genphase_shape_tactic",
+        "_sm107_genphase_sf_plain_transport",
+        "megamoe_activation_sf_bytes_per_row",
         "default_megamoe_tactic",
     }
     constants = {
@@ -2164,6 +2168,10 @@ def _autotune_helpers(torch):
         "_SM107_GENPHASE_SHAPE_TACTICS",
         "_SM107_GENPHASE_TACTICS",
         "_SM107_GENPHASE_MAX_TOKENS_PER_RANK",
+        "_SM107_GENPHASE_SF_PLAIN_ENV_VAR",
+        "_SM107_GENPHASE_SF_PLAIN_WORLD_SIZES",
+        "_SM107_GENPHASE_SF_PLAIN_MIN_BYTES",
+        "_SM107_GENPHASE_SF_PLAIN_MAX_ROW_BYTES",
         "_WEIGHT_EVICT_FIRST_MAX_ROWS_PER_EXPERT",
         "_WEIGHT_EVICT_FIRST_MAX_ROWS_PER_RANK",
     }
@@ -2185,6 +2193,8 @@ def _autotune_helpers(torch):
         "Optional": Optional,
         "Any": Any,
         "logger": SimpleNamespace(debug=lambda *args: None),
+        "ceil_div": lambda a, b: (a + b - 1) // b,
+        "pad_up": lambda a, b: (a + b - 1) // b * b,
     }
     exec(
         compile(
@@ -2686,11 +2696,20 @@ def test_fused_comm_chunk_routes_once_after_recording_the_planner_input(mode, ta
         "Fp4QuantizedTensor": type("Fp4QuantizedTensor", (), {}),
         "RouterLogitPartials": type("RouterLogitPartials", (), {}),
         "MoERunContext": lambda **kwargs: SimpleNamespace(**kwargs),
+        "functools": functools,
     }
     _extract_function(source, "_record_routes", namespace)
     _extract_function(source, "_leading_rows", namespace)
+    _extract_function(source, "_routes_recorded", namespace)
     _extract_function(source, "_num_rows", namespace)
-    _extract_class(source, "MoEScheduler", {"_try_fused_route_quant"}, namespace)
+    methods = {
+        "_try_fused_route_quant",
+        "_router_route",
+        "_route_quant_eligible",
+        "_partials_route",
+        "_route_only",
+    }
+    _extract_class(source, "MoEScheduler", methods, namespace)
     scheduler_cls = _extract_class(
         source, "FusedCommMoEScheduler", {"_forward_chunk"}, namespace, bases=("MoEScheduler",)
     )
@@ -2705,7 +2724,7 @@ def test_fused_comm_chunk_routes_once_after_recording_the_planner_input(mode, ta
         )
     )
 
-    def route(routes, use_dp):
+    def route(routes, use_dp, token_final_scales=None):
         trace.append(("route", routes.name))
         return _ChunkRoutes("physical" if mode == "per_layer_dynamic" else "slots")
 
