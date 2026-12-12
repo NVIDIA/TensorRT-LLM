@@ -17,6 +17,7 @@ _ROLE_ENV = "TRTLLM_DISAGG_ROLE"
 
 
 def _launch_until_configured(monkeypatch: pytest.MonkeyPatch, llm_args: dict, role) -> dict:
+    monkeypatch.setenv("TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE", "0")
     # Stop before binding a socket or constructing a model.
     configure = Mock(side_effect=RuntimeError("configured"))
     monkeypatch.setattr(serve, "_init_multi_frontend_mode", configure)

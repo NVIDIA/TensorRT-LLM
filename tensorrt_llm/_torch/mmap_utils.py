@@ -26,8 +26,10 @@ that a tensor is file-backed before using `advise_tensor_pageout`.
 
 import ctypes
 import errno as errno_codes
+import glob
 import mmap
 import os
+import sys
 import time
 from collections.abc import Callable, Iterable
 
@@ -39,6 +41,12 @@ __all__ = [
     "release_file_page_cache",
     "page_cache_bytes",
     "wait_for_page_migration_to_settle",
+    "RELEASE_CHECKPOINT_PAGE_CACHE_ENV",
+    "AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS",
+    "has_lustre_client",
+    "lustre_lock_max_age_ms",
+    "is_lustre_path",
+    "filter_lustre_paths",
 ]
 
 _MADV_DONTNEED = 4
@@ -279,6 +287,11 @@ def advise_tensor_pageout(tensor, mode: str = "dontneed"):
 
 _MEMINFO_PATH = "/proc/meminfo"
 _VMSTAT_PATH = "/proc/vmstat"
+RELEASE_CHECKPOINT_PAGE_CACHE_ENV = "TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE"
+# Lustre 2.16+ defaults LDLM lru_max_age to 600 s (600000 ms).
+AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS = 10 * 60 * 1000
+_MOUNTS_PATH = "/proc/mounts"
+_LUSTRE_LDLM_NAMESPACES_DIR = "/sys/fs/lustre/ldlm/namespaces"
 
 
 def release_file_page_cache(paths: Iterable[str]) -> int:
@@ -365,3 +378,99 @@ def wait_for_page_migration_to_settle(
         previous, previous_time = current, now
         if now - quiet_since >= quiet_s or now - start >= max_wait_s:
             return now - start
+
+
+def has_lustre_client() -> bool:
+    """Return whether the host exposes Lustre LDLM namespaces in sysfs."""
+    return os.path.isdir(_LUSTRE_LDLM_NAMESPACES_DIR)
+
+
+def lustre_lock_max_age_ms() -> int | None:
+    """Shortest idle-lock lifetime (``lru_max_age``, ms) of this node's Lustre client.
+
+    Returns None when no Lustre LDLM namespace exposes a readable integer age.
+    """
+    ages: list[int] = []
+    pattern = os.path.join(_LUSTRE_LDLM_NAMESPACES_DIR, "*", "lru_max_age")
+    for path in glob.glob(pattern):
+        try:
+            with open(path) as age_file:
+                ages.append(int(age_file.read().strip()))
+        except (OSError, ValueError):
+            continue
+    return min(ages) if ages else None
+
+
+def _unescape_mount_field(field: str) -> str:
+    return (
+        field.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+    )
+
+
+def _read_mounts() -> list[tuple[str, str]]:
+    """Return ``(mount_point, fstype)`` entries in mount order from ``/proc/mounts``."""
+    try:
+        with open(
+            _MOUNTS_PATH, encoding=sys.getfilesystemencoding(), errors="surrogateescape"
+        ) as mounts_file:
+            mount_lines = mounts_file.readlines()
+    except OSError:
+        return []
+
+    mounts: list[tuple[str, str]] = []
+    for line in mount_lines:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mount_point = _unescape_mount_field(parts[1])
+        if mount_point != "/":
+            mount_point = mount_point.rstrip("/")
+        mounts.append((mount_point, parts[2]))
+    return mounts
+
+
+def _is_resolved_lustre_path(resolved: str, mounts: list[tuple[str, str]]) -> bool:
+    best_len = -1
+    best_fstype = ""
+    for mount_point, fstype in mounts:
+        if mount_point == "/":
+            matches = resolved.startswith("/")
+        else:
+            matches = resolved == mount_point or resolved.startswith(mount_point + "/")
+        if matches and len(mount_point) >= best_len:
+            best_len = len(mount_point)
+            best_fstype = fstype
+    return best_fstype == "lustre"
+
+
+def is_lustre_path(path: str) -> bool:
+    """Return whether ``path`` resolves to a Lustre mount according to ``/proc/mounts``."""
+    try:
+        resolved = os.path.realpath(path)
+    except OSError:
+        return False
+    mounts = _read_mounts()
+    return _is_resolved_lustre_path(resolved, mounts)
+
+
+def filter_lustre_paths(paths: Iterable[str]) -> list[str]:
+    """Return paths whose resolved target lies on a Lustre mount, deduplicated by target."""
+    mounts = _read_mounts()
+    if not mounts:
+        return []
+    matched: list[str] = []
+    seen_targets: set[str] = set()
+    for path in paths:
+        try:
+            resolved = os.path.realpath(path)
+        except OSError:
+            continue
+        if resolved in seen_targets:
+            continue
+        if _is_resolved_lustre_path(resolved, mounts):
+            seen_targets.add(resolved)
+            matched.append(resolved)
+    return matched

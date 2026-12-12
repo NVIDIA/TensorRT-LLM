@@ -23,8 +23,8 @@ from tensorrt_llm._torch.weight_sharing import (
     ArtifactIdentity, PostTransformConfigIdentity,
     PostTransformQualificationDecision, SourceIdentity)
 from tensorrt_llm._utils import (ENABLE_MULTI_DEVICE, get_sm_version,
-                                 local_mpi_comm, mpi_disabled,
-                                 str_dtype_to_torch)
+                                 local_mpi_comm, mpi_allgather, mpi_disabled,
+                                 mpi_world_size, str_dtype_to_torch)
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
                                           DSparkDecodingConfig,
@@ -44,7 +44,11 @@ from ...llmapi.llm_args import CheckpointIOPolicy, LoadFormat
 from ..locality_domain.policy import LocalityDomainPolicy
 from ..memory.monitor import claims as monitor_claims
 from ..memory.monitor import names as monitor_names
-from ..mmap_utils import (page_cache_bytes, release_file_page_cache,
+from ..mmap_utils import (AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS,
+                          RELEASE_CHECKPOINT_PAGE_CACHE_ENV,
+                          filter_lustre_paths, has_lustre_client,
+                          lustre_lock_max_age_ms, page_cache_bytes,
+                          release_file_page_cache,
                           wait_for_page_migration_to_settle)
 from ..model_config import ModelConfig
 from ..modeling_v2 import modeling_v2_resolve, modeling_v2_resolve_on_all_ranks
@@ -1201,15 +1205,23 @@ def captured_cuda_graph_batch_sizes(
                                       config.enable_padding))
 
 
-_RELEASE_CHECKPOINT_PAGE_CACHE_ENV = "TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE"
+_RELEASE_CHECKPOINT_PAGE_CACHE_ENV = RELEASE_CHECKPOINT_PAGE_CACHE_ENV
 _CHECKPOINT_PAGE_CACHE_RELEASE_SECONDS = "checkpoint_page_cache_release_seconds"
 # Smaller files can free too little memory to set off compaction worth
 # waiting for.
 _MIN_ADVISED_BYTES_TO_SETTLE = 1 << 30
+_AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS = AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS
 
 
-def _drop_page_cache_of_dirs(checkpoint_dirs: list[str]) -> None:
+def _drop_page_cache_of_dirs(checkpoint_dirs: list[str],
+                             *,
+                             lustre_only: bool = False) -> bool:
     """Drop the page cache of the top-level files in ``checkpoint_dirs``.
+
+    When ``lustre_only`` is True, filters the enumerated entries to resolved
+    paths on a Lustre mount (so symlinks from a local checkpoint view directory
+    to Lustre-backed weight shards are released while local files are skipped)
+    and returns False if no Lustre-backed files are found.
 
     Then waits for the page migration that follows to settle, unless the files
     total less than 1 GiB. The wait depends on the files' size, not on how
@@ -1225,7 +1237,11 @@ def _drop_page_cache_of_dirs(checkpoint_dirs: list[str]) -> None:
                 files += [entry.path for entry in entries if entry.is_file()]
     except OSError as error:
         logger.warning(f"Skipping the checkpoint page-cache release: {error}")
-        return
+        return False
+    if lustre_only:
+        files = filter_lustre_paths(files)
+        if not files:
+            return False
     start = time.monotonic()
     cached_before = page_cache_bytes()
     advised_bytes = release_file_page_cache(files)
@@ -1243,18 +1259,26 @@ def _drop_page_cache_of_dirs(checkpoint_dirs: list[str]) -> None:
         f"Advised DONTNEED on {len(files)} checkpoint files "
         f"({advised_bytes / 2**30:.1f} GiB) in {release_seconds:.1f} s; "
         f"the host's page cache shrank {shrank}; {settle}")
+    return True
 
 
 def _release_checkpoint_page_cache(
-        checkpoint_dirs: list[str]) -> Optional[float]:
+        checkpoint_dirs: list[str | os.PathLike[str]]) -> Optional[float]:
     """Drop the page cache of the checkpoint files this server read on this node.
 
-    Opt-in with ``TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE=1``. The weights are on the
-    GPU at this point. Left cached, the files are dropped later, at a time the
-    process does not choose, and the kernel's compaction of the freed memory then
-    stalls the server's host threads while it serves. Dropping them here, and
-    waiting for the page migration that follows to settle, moves both into
-    startup. A later restart reads the checkpoint from storage again.
+    Controlled by ``TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE``:
+    - ``"1"``: always drop after loading.
+    - ``"auto"``: drop Lustre-backed checkpoint files (resolving symlinks) when
+      this node's Lustre client expires idle locks within 10 minutes
+      (``lru_max_age <= 600000`` ms).
+    - unset, ``"0"``, or any other value: off.
+
+    The weights are on the GPU at this point. Left cached on a short-lifetime
+    Lustre mount, the files are dropped later, at a time the process does not
+    choose, and the kernel's compaction of the freed memory then stalls the
+    server's host threads while it serves. Dropping them here, and waiting for
+    the page migration that follows to settle, moves both into startup. A later
+    restart reads the checkpoint from storage again.
 
     Every rank of this server calls it after loading, with the directories it
     read files from (top-level files only). Once all of them have finished,
@@ -1262,18 +1286,49 @@ def _release_checkpoint_page_cache(
     read; the others wait for it. Other servers on the node that read the same
     files are not coordinated with.
 
-    Returns the seconds this rank spent here, or None if the release is off.
+    Returns the seconds this rank spent here in mode ``"1"``, or in mode
+    ``"auto"`` when the dropper rank advised at least one Lustre-backed file;
+    returns ``None`` when disabled, skipped, or no release ran.
     """
-    if os.environ.get(_RELEASE_CHECKPOINT_PAGE_CACHE_ENV, "0") != "1":
+    raw_env = os.environ.get(_RELEASE_CHECKPOINT_PAGE_CACHE_ENV, "0")
+    raw_setting = raw_env.strip().lower()
+    if raw_setting == "1":
+        auto_mode = False
+    elif raw_setting == "auto":
+        auto_mode = True
+    else:
+        if raw_setting not in ("", "0"):
+            logger.warning_once(
+                f"Ignoring unrecognized {_RELEASE_CHECKPOINT_PAGE_CACHE_ENV}={raw_env!r}; "
+                "expected '0', '1', or 'auto'. Checkpoint page-cache release is disabled.",
+                key=_RELEASE_CHECKPOINT_PAGE_CACHE_ENV)
         return None
+
     if ENABLE_MULTI_DEVICE and mpi_disabled():
-        logger.warning_once(
-            f"{_RELEASE_CHECKPOINT_PAGE_CACHE_ENV}=1 is ignored without MPI, which "
-            "tells when every rank on the node has finished reading.",
-            key=_RELEASE_CHECKPOINT_PAGE_CACHE_ENV)
+        if not auto_mode:
+            logger.warning_once(
+                f"{_RELEASE_CHECKPOINT_PAGE_CACHE_ENV}=1 is ignored without MPI, which "
+                "tells when every rank on the node has finished reading.",
+                key=_RELEASE_CHECKPOINT_PAGE_CACHE_ENV)
+        else:
+            logger.debug(
+                f"{_RELEASE_CHECKPOINT_PAGE_CACHE_ENV}=auto skipped: MPI is disabled."
+            )
         return None
+    if auto_mode:
+        has_lustre = has_lustre_client()
+        if ENABLE_MULTI_DEVICE and mpi_world_size() > 1:
+            has_lustre = any(mpi_allgather(has_lustre))
+        if not has_lustre:
+            logger.debug(
+                f"{_RELEASE_CHECKPOINT_PAGE_CACHE_ENV}=auto skipped: no Lustre client detected."
+            )
+            return None
+
     start = time.monotonic()
-    checkpoint_dirs = sorted({d for d in checkpoint_dirs if d})
+    checkpoint_dirs = sorted(
+        {os.fspath(directory)
+         for directory in checkpoint_dirs if directory})
     node_comm = None
     is_dropper = True
     if ENABLE_MULTI_DEVICE:
@@ -1282,12 +1337,38 @@ def _release_checkpoint_page_cache(
         checkpoint_dirs = sorted(
             set().union(*node_comm.allgather(checkpoint_dirs)))
         is_dropper = node_comm.Get_rank() == 0
+
+    did_drop = False
     try:
         if is_dropper and checkpoint_dirs:
-            _drop_page_cache_of_dirs(checkpoint_dirs)
+            if auto_mode:
+                max_age_ms = lustre_lock_max_age_ms()
+                if (max_age_ms is not None
+                        and max_age_ms <= _AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS):
+                    did_drop = _drop_page_cache_of_dirs(checkpoint_dirs,
+                                                        lustre_only=True)
+                    if not did_drop:
+                        logger.info(
+                            f"{_RELEASE_CHECKPOINT_PAGE_CACHE_ENV}=auto skipped: "
+                            f"lustre lru_max_age={max_age_ms} ms, but no Lustre-backed "
+                            f"checkpoint files were found in {checkpoint_dirs}."
+                        )
+                else:
+                    logger.info(
+                        f"{_RELEASE_CHECKPOINT_PAGE_CACHE_ENV}=auto skipped: "
+                        f"lustre lru_max_age={max_age_ms} ms exceeds "
+                        f"{_AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS} ms or is unavailable."
+                    )
+            else:
+                did_drop = _drop_page_cache_of_dirs(checkpoint_dirs)
     finally:
         if node_comm is not None:
             node_comm.Barrier()
+            if auto_mode:
+                did_drop = bool(node_comm.bcast(did_drop, root=0))
+
+    if auto_mode and not did_drop:
+        return None
     return time.monotonic() - start
 
 
@@ -1570,7 +1651,7 @@ class ModelLoader:
         # Reset before the total timer starts: the timer writes into this dict.
         self._metrics = {}
         # Directories _timed_load read checkpoint files from.
-        self._checkpoint_dirs_read: list[str] = []
+        self._checkpoint_dirs_read: list[str | os.PathLike[str]] = []
         # Track the model until it is returned: localized MoE banks are driver
         # mappings that outlive it, so any failure before then must release them.
         self._model_in_load = None
