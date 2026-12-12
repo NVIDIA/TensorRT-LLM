@@ -2985,8 +2985,11 @@ def test_tokenized_image_and_video_preserve_prompt_order():
     tokenizer = transformers.AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
     assert tokenizer is not None
     processor = create_input_processor(model_path, tokenizer=tokenizer)
+    assert isinstance(processor, NemotronHMultimodalInputProcessor)
     process = create_input_processor_with_hash(processor)
-    prompt = "First <video> then <image>."
+    # The text before the video ends in a line break, which does not merge with
+    # the video's first word, so the text and the token request expand alike.
+    prompt = "First\n<video> then <image>."
     frame = Image.new("RGB", (64, 64))
     inputs = {
         "multi_modal_data": {
@@ -3017,8 +3020,24 @@ def test_tokenized_image_and_video_preserve_prompt_order():
     assert plain["multimodal_input"] == identity
     metadata = plain["multimodal_data"][MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
     assert metadata.item_refs == (("video", 0), ("image", 0))
+    # A caller's IDs stay as supplied around both items: "a" and "b" encode to
+    # two IDs, and their text "ab" to another one.
+    apart = [i for piece in "ab" for i in tokenizer.encode(piece, add_special_tokens=False)]
+    assert apart != tokenizer.encode("ab", add_special_tokens=False)
+    video_id, image_id = tokenizer.convert_tokens_to_ids(["<video>", "<image>"])
+    pieces = [*apart, video_id, *apart, image_id, *apart]
+    kept, kept_extra = process({"prompt_token_ids": pieces, **inputs}, None)
+    spans = kept_extra["multimodal_input"]
+    (video, image), (video_size, image_size) = spans.multimodal_positions, spans.multimodal_lengths
+    assert kept[: len(apart)] == apart
+    assert kept[video + video_size : image] == apart
+    assert kept[image + image_size :] == apart
     # EVS cannot prune a mixed request, so it is rejected before encoding.
     processor.video_pruning_rate = 0.5
     for request in ({"prompt": prompt, "mm_item_order": order}, {"prompt_token_ids": tokens}):
         with pytest.raises(ValueError, match="EVS video pruning"):
             process({**request, **inputs}, None)
+    # A tokenizer that splits the video marker cannot keep the IDs next to it.
+    processor._video_placeholder_token_ids = [1060, 24073, 1062]
+    with pytest.raises(ValueError, match="not one token"):
+        process({"prompt_token_ids": tokens, **inputs}, None)
