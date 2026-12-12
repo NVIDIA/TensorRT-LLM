@@ -1,17 +1,25 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The rubin_route_topk_out entry: a sample of its cells writes noaux_tc_op's bits into the caller's rows on
-SM107, and nothing past them."""
+"""The rubin_route_topk_out entry: its cells write noaux_tc_op's bits (or adaptive EPLB slot ids)
+into the caller's rows across 1..2048 tokens on SM107, and nothing past them."""
 
+import inspect
 import zlib
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_107__dep16.adaptive_eplb import (
+    RouteSlotMap,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_107__dep16.ops.moe.rubin_route_topk_out import (  # noqa: E501
+    RubinRouteTopkOut,
     rubin_route_topk_out,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.moe._rubin_moe_common import TOP_K
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.communication.nvlink_domain.adaptive_route import (
+    slots_of,
+)
 
 __extra_import_path__ = ["../../../../..", "../../../kernels/moe", "../../.."]
 from _k31_utils import cpu_or_sm, on_sm, sample_cells
@@ -24,10 +32,57 @@ gpu = on_sm(107)
 STALE_ID = -7
 
 
+def _aligned(t: torch.Tensor) -> torch.Tensor:
+    if t.data_ptr() % 16 == 0:
+        return t
+    raw = torch.empty(t.numel() * t.element_size() + 16, dtype=torch.uint8, device=t.device)
+    off = (-raw.data_ptr()) % 16
+    out = raw[off : off + t.numel() * t.element_size()].view(t.dtype).reshape(t.shape)
+    out.copy_(t)
+    return out
+
+
 def _outputs(out_rows, device):
     return (
-        torch.full((out_rows, TOP_K), STALE_ID, dtype=torch.int32, device=device),
-        torch.full((out_rows, TOP_K), float("nan"), device=device),
+        _aligned(torch.full((out_rows, TOP_K), STALE_ID, dtype=torch.int32, device=device)),
+        _aligned(torch.full((out_rows, TOP_K), float("nan"), device=device)),
+    )
+
+
+def _route_table(seed):
+    """A planned layout of 896 experts on 960 slots (EP16, 64 replica slots) with random shares."""
+    import numpy as np
+
+    from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb import policy
+
+    rng = np.random.default_rng(seed)
+    geo = policy.ExpertGeometry(num_experts=896, num_slots=960, ep_size=16)
+    homes = geo.home_layout()
+    load = rng.pareto(1.2, 896) * 50
+    layout = policy.plan_layout(load, geo, homes, homes, policy.active_slots(geo)).layout
+    shares = [float(rng.random()) if e >= 0 else 0.0 for e in layout]
+    return policy.build_route_tables(layout, shares, 896, 960).packed()
+
+
+def _slot_map(
+    m, device, *, real=None, requests=None, recording=1, first=True, rank=3, num_slots=960
+):
+    real = m if real is None else real
+    requests = m if requests is None else requests
+    packed = _route_table(m)
+    return (
+        RouteSlotMap(
+            tables=torch.tensor(packed, dtype=torch.int32, device=device),
+            stats=torch.zeros(896, dtype=torch.float32, device=device),
+            forwards=torch.zeros(1, dtype=torch.int64, device=device),
+            stats_enabled=torch.tensor([recording], dtype=torch.int32, device=device),
+            live_word=torch.tensor([(requests << 16) | real], dtype=torch.int32, device=device),
+            stats_tokens=m,
+            stats_first=first,
+            ep_rank=rank,
+            num_slots=num_slots,
+        ),
+        packed,
     )
 
 
@@ -45,7 +100,42 @@ def _check_today(m, logits, bias, scale, ids, weights):
     )
 
 
-CELLS = sample_cells(rubin_route_topk_out.CELLS, size_key="rows")[:2]
+@pytest.mark.cpu_only
+def test_signatures_and_cpu_reference_with_slot_map():
+    params = lambda fn: list(inspect.signature(fn).parameters.values())  # noqa: E731
+    assert params(RubinRouteTopkOut.__call__) == params(RubinRouteTopkOut.reference)
+    assert params(RubinRouteTopkOut.__call__) == params(RubinRouteTopkOut.is_valid)
+
+    for m in (32, 96, 257):
+        gen = torch.Generator().manual_seed(m)
+        logits = _aligned(torch.randn(m, 896, generator=gen) * 2)
+        bias = _aligned(torch.zeros(896))
+        ids, weights = _outputs(m + 8, "cpu")
+        slot_map, packed = _slot_map(m, "cpu", rank=3)
+        rubin_route_topk_out.is_valid(logits, bias, 2.5, ids, weights)
+        rubin_route_topk_out.is_valid(logits, bias, 2.5, ids, weights, slot_map=slot_map)
+        raw_ids, raw_w = rubin_route_topk_out.reference(logits, bias, 2.5, ids, weights)
+        mapped_ids, mapped_w = rubin_route_topk_out.reference(
+            logits, bias, 2.5, ids, weights, slot_map=slot_map
+        )
+        assert mapped_ids.dtype == torch.int32 and torch.equal(mapped_w, raw_w)
+        assert mapped_ids.tolist() == slots_of(raw_ids.tolist(), 3, packed, 896, 960)
+        assert not torch.equal(mapped_ids, raw_ids)
+        other_rank, _ = _slot_map(m, "cpu", rank=4)
+        other_ids, _ = rubin_route_topk_out.reference(
+            logits, bias, 2.5, ids, weights, slot_map=other_rank
+        )
+        assert not torch.equal(mapped_ids, other_ids)
+
+    bad_slots = slot_map._replace(num_slots=512)
+    with pytest.raises(AssertionError, match="num_slots"):
+        rubin_route_topk_out.is_valid(logits, bias, 2.5, ids, weights, slot_map=bad_slots)
+    bad_tables = slot_map._replace(tables=slot_map.tables[:-1])
+    with pytest.raises(AssertionError, match="slot_map.tables"):
+        rubin_route_topk_out.is_valid(logits, bias, 2.5, ids, weights, slot_map=bad_tables)
+
+
+CELLS = sample_cells(rubin_route_topk_out.CELLS, size_key="rows", group_keys=("slot_map",))
 
 
 @gpu
@@ -58,89 +148,61 @@ def test_certified_cells(cell, certifying):  # noqa: F811 -- fixture resolved by
         m, zlib.crc32(cell.why.encode()), spec.get("mode", "realistic"), "cuda"
     )
     ids, weights = _outputs(spec["out_rows"], "cuda")
-    rubin_route_topk_out(logits, bias, scale, ids, weights)
+    slot_map = _slot_map(m, "cuda")[0] if spec.get("slot_map") else None
+    rubin_route_topk_out(logits, bias, scale, ids, weights, slot_map=slot_map)
     torch.cuda.synchronize()
-    _check_today(m, logits, bias, scale, ids, weights)
-    ref_ids, ref_weights = rubin_route_topk_out.reference(logits, bias, scale, ids, weights)
-    assert torch.equal(ids[:m], ref_ids), "selected experts differ from the reference"
-    # The reference's FP32 sum of the 16 picks may take another order: two ulp at most.
-    torch.testing.assert_close(weights[:m], ref_weights, rtol=2**-22, atol=0)
-
-
-# ---- the slot map (adaptive EPLB): the routing launch writes the dispatch router's slots and counts ------------------
-
-
-def _router_reference():
-    import importlib.util
-    import pathlib
-
-    path = pathlib.Path(__file__).resolve().parents[6] / "moe" / "adaptive_eplb_router_reference.py"
-    spec = importlib.util.spec_from_file_location("adaptive_eplb_router_reference", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def _route_table(seed):
-    """A planned layout of 896 experts on 960 slots (EP16, 32 replicas) with random shares, packed."""
-    import numpy as np
-
-    from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb import policy
-
-    rng = np.random.default_rng(seed)
-    geo = policy.ExpertGeometry(num_experts=896, num_slots=960, ep_size=16)
-    homes = geo.home_layout().tolist()
-    home_slot = [s[0] for s in policy._expert_slots_of(homes, 896)]
-    load = rng.pareto(1.2, 896) * 50
-    slots_of = policy._place_replicas(
-        load.tolist(), homes, home_slot, geo, policy.active_slots(geo)
+    if slot_map is None:
+        _check_today(m, logits, bias, scale, ids, weights)
+    else:
+        assert bool((ids[m:] == STALE_ID).all()) and bool(weights[m:].isnan().all())
+    ref_ids, ref_weights = rubin_route_topk_out.reference(
+        logits, bias, scale, ids, weights, slot_map=slot_map
     )
-    layout = [-1] * 960
-    for expert, slots in enumerate(slots_of):
-        for slot in slots:
-            layout[slot] = expert
-    shares = [float(rng.random()) if e >= 0 else 0.0 for e in layout]
-    return policy.build_route_tables(layout, shares, 896, 960).packed()
+    assert torch.equal(ids[:m], ref_ids), "selected picks differ from the reference"
+    torch.testing.assert_close(weights[:m], ref_weights, rtol=2**-22, atol=0)
 
 
 @gpu
 @pytest.mark.parametrize(
     "m, real, requests, recording, first, rank",
     [
-        (510, 102, 102, 1, True, 3),
-        (300, 4, 6, 1, False, 0),
-        (384, 384, 384, 0, True, 15),
+        (1, 1, 1, 1, True, 0),
+        (32, 8, 8, 1, True, 5),
+        (96, 12, 16, 1, False, 2),
+        (256, 256, 256, 0, True, 15),
         (257, 0, 0, 1, True, 7),
+        (510, 102, 102, 1, True, 3),
     ],
-    ids=["b102", "padding-requests", "not-recording", "no-requests"],
+    ids=["one-row", "2-warp-team", "cluster-padding", "cluster-max-off", "wide-empty", "wide-b102"],
 )
 def test_a_slot_map_writes_the_dispatch_routers_slots_and_counts_its_picks(
-    m, real, requests, recording, first, rank
+    m,
+    real,
+    requests,
+    recording,
+    first,
+    rank,
+    certifying,  # noqa: F811
 ):
-    """The slot-mapping launch (``slot_map``) against the same logits' expert ids mapped by the dispatch router's
-    reference (``adaptive_eplb_router_reference.slots_of``, token row = row, this rank), the weights unchanged, the
-    live rows' picks counted under the recording flag and the forward added on the first call."""
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_107__dep16.adaptive_eplb import (
-        RouteSlotMap,
-    )
-
-    ref = _router_reference()
+    """Across both the cluster kernel (1..256 rows, dual- and single-warp teams) and the multi-CTA
+    grid (257..2048 rows), ``slot_map`` writes the dispatch router's slots and counts its picks."""
+    certifying(rubin_route_topk_out)
     gen = torch.Generator(device="cuda").manual_seed(m)
     logits = torch.randn(m, 896, device="cuda", generator=gen) * 2
     bias = torch.zeros(896, device="cuda")
     ids, weights = _outputs(m, "cuda")
     rubin_route_topk_out(logits, bias, 2.5, ids, weights)
-    packed = _route_table(m)
-    stats = torch.zeros(896, dtype=torch.float32, device="cuda")
-    forwards = torch.zeros(1, dtype=torch.int64, device="cuda")
-    enabled = torch.tensor([recording], dtype=torch.int32, device="cuda")
-    word = torch.tensor([(requests << 16) | real], dtype=torch.int32, device="cuda")
-    tables = torch.tensor(packed, dtype=torch.int32, device="cuda")
+    slot_map, packed = _slot_map(
+        m, "cuda", real=real, requests=requests, recording=recording, first=first, rank=rank
+    )
     slots, slot_weights = _outputs(m, "cuda")
-    slot_map = RouteSlotMap(tables, stats, forwards, enabled, word, m, first, rank, 960)
     rubin_route_topk_out(logits, bias, 2.5, slots, slot_weights, slot_map=slot_map)
     torch.cuda.synchronize()
-    assert slots.tolist() == ref.slots_of(ids.tolist(), rank, packed, 896, 960)
+    ref_ids, _ = rubin_route_topk_out.reference(
+        logits, bias, 2.5, slots, slot_weights, slot_map=slot_map
+    )
+    assert torch.equal(slots, ref_ids)
+    assert slots.tolist() == slots_of(ids.tolist(), rank, packed, 896, 960)
     assert torch.equal(slot_weights.view(torch.int32), weights.view(torch.int32))
     counted = m
     if requests == 0:
@@ -150,16 +212,5 @@ def test_a_slot_map_writes_the_dispatch_routers_slots_and_counts_its_picks(
     if not recording:
         counted = 0
     want = torch.bincount(ids[:counted].reshape(-1).long(), minlength=896).float()
-    assert torch.equal(stats, want)
-    assert int(forwards.item()) == (1 if recording and first else 0)
-
-
-def test_a_slot_map_needs_the_multi_cta_launch():
-    if not torch.cuda.is_available():
-        pytest.skip("needs a device for the operands")
-    logits = torch.zeros(256, 896, device="cuda")
-    ids, weights = _outputs(256, "cuda")
-    with pytest.raises(ValueError, match="more than 256 rows"):
-        rubin_route_topk_out(
-            logits, torch.zeros(896, device="cuda"), 1.0, ids, weights, slot_map=object()
-        )
+    assert torch.equal(slot_map.stats, want)
+    assert int(slot_map.forwards.item()) == (1 if recording and first else 0)

@@ -11,9 +11,10 @@ itself (``kernels/moe/rubin_megamoe.py``) from its own weight table, so it suppl
   slots) through ``catalog/moe/eplb.py``. :class:`K31Dep16AdaptiveBackend` is the layer's ``AdaptiveEplbBackend``:
   it names the seven slot planes of the weight table (``core.w``; no copy), which the balancer moves into MNNVL
   memory and installs replicas into, and times the decode kernels for the time model.
-* **The route.** A routing launch of more than 256 rows (the multi-CTA top-16) maps the expert ids to slots and
-  counts them itself (:func:`route_slot_map`), with the dispatch router's device code, and the launch takes no
-  adaptive route. Below that, and in a batch with context requests, :func:`router_kwargs` hands the balancer's
+* **The route.** A pure-decode routing launch of 1 to 2048 rows (the cluster and multi-CTA top-16 kernels) maps the
+  expert ids to slots and counts them itself (:func:`route_slot_map`), with the dispatch router's device code, and
+  the MegaMoE launch takes no adaptive route. Outside that range, and in a batch with context requests,
+  :func:`router_kwargs` hands the balancer's
   ``router_route`` to the launch (the op's ``adaptive_route_*`` tail), so the dispatch router maps the expert ids
   that the bucket routing writes into the launch bucket to slots and counts them. The gate is the bucket's kernel
   capability and the balancer, not the routing method (the router reads ids only).
@@ -440,14 +441,8 @@ def router_kwargs(
     )
 
 
-#: Routing launches of at least this many rows (the multi-CTA top-16) write slot ids themselves
-#: (``ops.moe.rubin_route_topk_out``'s ``slot_map``); the cluster kernel of fewer rows has no slot map, so the
-#: dispatch router maps those. A measurement that compares the two paths at one width raises it past that width.
-ROUTE_SLOT_MAP_MIN_ROWS = 257
-
-
 class RouteSlotMap(NamedTuple):
-    """The operands of a routing launch that writes slot ids (``kernels.moe.rubin_route_slots``): the layer's packed
+    """The operands of a routing launch that writes slot ids (``ops.moe.rubin_route_topk_out``): the layer's packed
     route table row (int32 ``counts | starts | slots | cumulative_shares``), statistics row (float32 per expert),
     forward count (int64), recording flag (int32), live-row word (int32), the rows the launch counts at most, whether
     it is the layer's first call of the forward, this EP rank and the layer's slots (all ranks)."""
@@ -469,13 +464,12 @@ def route_slot_map(
     """The ``slot_map`` of the routing launch of ``num_tokens`` rows into ``bucket``, or None: the routing then
     writes expert ids and the launch maps them as before (:func:`router_kwargs`, else :func:`route_fallback`).
 
-    None without a balancer, below ``ROUTE_SLOT_MAP_MIN_ROWS`` rows (the cluster kernel has no slot map), and in a
-    batch with context requests (only its generation rows count, which the router's ``record_routed_rows`` path
-    counts from the expert ids). Otherwise it takes the layer's route
-    exactly as :func:`router_kwargs` would (one ``router_route`` per launch, the same live-row word rule and
-    counted rows), so the slots and the statistics are the router's; the MegaMoE launch then takes no
-    ``adaptive_route_*`` arguments (its kernel without the adaptive route)."""
-    if handle is None or num_tokens < ROUTE_SLOT_MAP_MIN_ROWS:
+    None without a balancer, outside ``1 <= num_tokens <= 2048``, and in a batch with context requests (only its
+    generation rows count, which the router's ``record_routed_rows`` path counts from the expert ids). Otherwise it
+    takes the layer's route exactly as :func:`router_kwargs` would (one ``router_route`` per launch, the same
+    live-row word rule and counted rows), so the slots and the statistics are the router's; the MegaMoE launch then
+    takes no ``adaptive_route_*`` arguments (its kernel without the adaptive route)."""
+    if handle is None or not 1 <= num_tokens <= 2048:
         return None
     manager = getattr(handle, "manager", None)
     if manager is None or getattr(manager, "counted_rows", None) is not None:

@@ -3235,10 +3235,25 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         )
         if self._ugpu_weight_layout != "none":
             key += (self._ugpu_weight_layout,)
-        if key in primed_ladders:
+        adaptive_buckets = tuple(sorted(getattr(self, "_adaptive_router_buckets", ())))
+        wants_adaptive = bool(adaptive_buckets) and (
+            self._adaptive_route_launch is not None
+            or (
+                not getattr(self, "tactic_autotune", False)
+                and getattr(self, "_slot_of_expert", None) is None
+                and getattr(getattr(self, "layer_load_balancer", None), "router_route", None)
+                is not None
+            )
+        )
+        adaptive_key = (
+            (*key, ("adaptive_route", int(self.num_experts), adaptive_buckets))
+            if wants_adaptive
+            else key
+        )
+        if adaptive_key in primed_ladders:
             return
         primed = []
-        self._prime_ladder_buckets(
+        used_adaptive = self._prime_ladder_buckets(
             live_T=live_T,
             top_k=top_k,
             hidden=hidden,
@@ -3248,12 +3263,32 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             primed=primed,
             replica_plan=replica_plan,
         )
-        primed_ladders.add(key)
+        primed_ladders.add(adaptive_key if used_adaptive else key)
         if self.ep_rank == 0:
             logger.debug(
                 "[MegaMoECuteDsl] adaptive bucket priming complete: count=%s",
                 len(primed),
             )
+
+    def _prime_adaptive_route(self, adaptive_route, top_k: int, device) -> Optional[tuple]:
+        if adaptive_route is not None:
+            return (*adaptive_route[:4], 0, False)
+        if (
+            getattr(self, "tactic_autotune", False)
+            or getattr(self, "_slot_of_expert", None) is not None
+        ):
+            return None
+        balancer = getattr(self, "layer_load_balancer", None)
+        router_route = getattr(balancer, "router_route", None)
+        if router_route is None:
+            return None
+        records = bool(getattr(balancer, "records_routed_rows", False))
+        route = router_route(False, records_rows=True) if records else router_route(False)
+        if route is None:
+            return None
+        if records:
+            balancer.record_routed_rows(torch.empty((0, top_k), dtype=torch.int32, device=device))
+        return (*route[:4], 0, False)
 
     def _prime_ladder_buckets(
         self,
@@ -3267,9 +3302,14 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         primed,
         replica_plan=None,
     ):
-        """Prime each max-token bucket. An adaptive route handed to the live launch stays for it:
-        the priming launches of the other buckets carry no route of their own."""
+        """Prime each max-token bucket. Buckets in ``_adaptive_router_buckets`` prime their
+        adaptive-router variant with a 0-row, ``first=False`` route; an adaptive route handed to
+        the live launch stays for it."""
         adaptive_route, self._adaptive_route_launch = self._adaptive_route_launch, None
+        adaptive_buckets = getattr(self, "_adaptive_router_buckets", ())
+        primed_route = (
+            self._prime_adaptive_route(adaptive_route, top_k, device) if adaptive_buckets else None
+        )
         # A failed priming leaves the forward before its live launch, which drops the route.
         restored = None
         try:
@@ -3297,6 +3337,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                     top_k=top_k,
                     stage_activation=False,
                 )
+                self._adaptive_route_launch = primed_route if max_T in adaptive_buckets else None
                 self._launch_megamoe_kernel(
                     activation=bufs.activation,
                     activation_sf=bufs.activation_sf,
@@ -3319,6 +3360,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             restored = adaptive_route
         finally:
             self._adaptive_route_launch = restored
+        return primed_route is not None
 
     def _run_moe(
         self,
