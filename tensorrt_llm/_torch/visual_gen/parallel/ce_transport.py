@@ -149,6 +149,11 @@ class CeTransport:
         return self._unfinished
 
     @property
+    def can_start_boundary(self) -> bool:
+        """Whether this transport can begin another exchange without recovery."""
+        return self._enabled and not self._unfinished and self._expected is None
+
+    @property
     def _completion_channel(self) -> int:
         return self.pool.channels - 1
 

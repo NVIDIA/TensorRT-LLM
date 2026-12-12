@@ -638,6 +638,28 @@ def _logic_graph_replay_stream_handoff(rank: int, world_size: int) -> None:
             (replay_after_eager, references[0]),
         ):
             torch.testing.assert_close(actual, reference)
+
+        transport = exchange.transport
+        assert transport is not None
+        for attribute, unavailable in (("_unfinished", True), ("_enabled", False)):
+            original = getattr(transport, attribute)
+            try:
+                setattr(transport, attribute, unavailable)
+                with pytest.raises(RuntimeError, match="restart the process group"):
+                    context.before_graph_replay()
+            finally:
+                setattr(transport, attribute, original)
+
+        exchange.transport = None
+        try:
+            with pytest.raises(RuntimeError, match="lost its transport"):
+                context.before_graph_replay()
+        finally:
+            exchange.transport = transport
+
+        native_context = _PipelineUlyssesCEContext(torch.device("cuda"))
+        native_context.get_exchange(dist.group.WORLD, "auto")
+        native_context.before_graph_replay()
     finally:
         torch.cuda.synchronize()
         runner.clear()

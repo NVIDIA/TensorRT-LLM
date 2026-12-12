@@ -86,9 +86,18 @@ class HeadChunkedUlysses:
         self._last_stream = compute
 
     def before_graph_replay(self) -> None:
-        """Order a VisualGen graph replay before it can reuse this exchange's scratch."""
-        if self.transport is not None:
-            self._handoff_stream()
+        """Validate and order a graph replay before it can reuse CE scratch."""
+        transport = self.transport
+        if transport is None:
+            if self._captured:
+                raise RuntimeError("Captured Ulysses CE graph lost its transport; restart the process group.")
+            return  # An auto fallback may have captured only native Ulysses.
+        if self._closed or not transport.can_start_boundary:
+            raise RuntimeError(
+                "Ulysses CE transport is closed, active, or interrupted; "
+                "restart the process group before graph replay."
+            )
+        self._handoff_stream()
 
     def _decline(self, reason: str) -> None:
         self.unavailable_reason = self.unavailable_reason or reason
