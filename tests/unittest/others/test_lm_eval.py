@@ -584,6 +584,7 @@ def test_extract_translation_marker_case_insensitive():
     extract = CoVoST2._extract_translation
     assert extract("Hola\n\nenglish: Hello", "English") == "Hello"
     assert extract("Hola\n\nENGLISH: Hello", "English") == "Hello"
+    assert extract("İstanbul.\r\n\tGeRmAn:Fertig.", "German") == "Fertig."
 
 
 def test_extract_translation_picks_last_marker():
@@ -604,22 +605,46 @@ def test_extract_translation_picks_last_marker():
     assert extract(response, "Chinese") == "你好"
 
 
+def test_extract_translation_preserves_inline_language_label():
+    extract = CoVoST2._extract_translation
+    translation = "Das Schild trägt die Aufschrift German: hier entlang."
+    assert extract("The guide points to the sign.\nGerman: " + translation, "German") == translation
+
+
+@pytest.mark.parametrize("prefix", ["\ufeff", "\u200b", "\u00a0", "\u3000"])
+def test_extract_translation_recognizes_header_after_ignorable_prefix(prefix):
+    extract = CoVoST2._extract_translation
+    assert extract(prefix + "German: Fertig.", "German") == "Fertig."
+    assert extract("Draft.\n\t" + prefix + "German: Fertig.", "German") == "Fertig."
+
+
+@pytest.mark.parametrize("line_break", ["\r", "\u2028"])
+def test_extract_translation_recognizes_header_after_non_lf_line_break(line_break: str) -> None:
+    extract = CoVoST2._extract_translation
+    assert extract(f"İstanbul.{line_break}\u3000GeRmAn: Fertig.", "German") == "Fertig."
+
+
 def test_extract_translation_falls_back_to_normalize_when_no_marker():
     """If the model ignored the format, fall back to generic normalization."""
     extract = CoVoST2._extract_translation
     # Plain response without the AST marker.
     assert extract("Translation: Hello world", "Chinese") == "Hello world"
+    inline = "The sign reads German: right this way."
+    assert extract(inline, "German") == inline
 
 
-def test_extract_translation_stops_at_double_newline():
-    """Translation region ends at the next double-newline.
+@pytest.mark.parametrize("line_break", ["\n", "\r\n", "\r", "\u2028"])
+def test_extract_translation_stops_at_double_newline(line_break: str) -> None:
+    """Translation region ends at the next blank line.
 
     Trailing chain-of-thought after the translation must not be
     included in the BLEU input.
     """
     extract = CoVoST2._extract_translation
-    response = "Hola\n\nEnglish: Hello\n\nAdditional explanation goes here."
-    assert extract(response, "English") == "Hello"
+    response = line_break.join(
+        ["Hola", "English:", "Hello", "Goodbye", "", "Additional explanation goes here."]
+    )
+    assert extract(response, "English") == line_break.join(["Hello", "Goodbye"])
 
 
 def test_extract_translation_empty_input():
