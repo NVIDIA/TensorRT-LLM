@@ -216,6 +216,7 @@ l0_cpu:
   - unittest/executor/test_layering.py
   - unittest/executor/test_generation_request_array_prompt.py
   - unittest/executor/test_postproc_worker_request_end.py
+  - unittest/executor/test_raw_output_hook.py
   - unittest/executor/test_cancelled_decoder_prefix.py
   - unittest/executor/test_llm_result_unpickle.py
   - unittest/executor/test_undelivered_exports.py
