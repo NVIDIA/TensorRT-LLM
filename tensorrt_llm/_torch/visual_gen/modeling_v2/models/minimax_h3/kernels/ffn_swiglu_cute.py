@@ -1184,6 +1184,52 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
 _compiled = {}
 # grid.z = num_m_clusters * num_n_tiles = ceil(M / 512) * 56 must stay <= 65535 (CUDA limit).
 _MAX_ROWS_PER_LAUNCH = (65535 // 56) * 512  # 599,040
+# A work slot is 128 rows per CTA of its cluster: 512 rows with CONFIG's preferred (4, 1) cluster,
+# 256 with the plain (2, 1) cluster. Every slot tile spans 512 weight rows (nsub = 2 output
+# tiles of 128 columns, gate and up), so a launch has ceil(M / slot rows) * 56 slot tiles.
+_CTA_ROWS = 128
+_WIDE_SLOT_ROWS = 512
+_NARROW_SLOT_ROWS = 256
+_SLOT_N_TILES = I_DIM // 128 // 2  # 56
+_MAX_ROWS_PER_NARROW_LAUNCH = (65535 // _SLOT_N_TILES) * _NARROW_SLOT_ROWS  # 299,520
+_num_sms = {}
+
+
+def _waves(rows: int, slot_rows: int, num_sms: int) -> int:
+    """Tile-times a launch of ``rows`` rows takes with slots of ``slot_rows`` rows.
+
+    The persistent clusters share the slot tiles out in whole tiles, so the launch runs for
+    ``ceil(slot tiles / clusters)`` tile-times, the last of them on the few clusters that got
+    one tile more. A 512-row slot tile on four SMs and a 256-row one on two SMs take the same
+    time, so the counts of the two slot sizes compare directly.
+    """
+    clusters = max(1, num_sms // (slot_rows // _CTA_ROWS))
+    slot_tiles = -(-rows // slot_rows) * _SLOT_N_TILES
+    return -(-slot_tiles // clusters)
+
+
+def _slot_rows(rows: int, num_sms: int) -> int:
+    """Rows of a work slot for a launch of ``rows`` rows: 512, or 256 where that saves a wave.
+
+    With 512-row slots a launch wastes up to one tile-time when its slot tiles are not a
+    multiple of the cluster count, which is the rule at the rows a rank holds under sequence
+    sharding (on 148 SMs: 1,280 rows are 3 slots = 4.54 -> 5 waves; with 256-row slots
+    5 x 56 / 74 = 3.78 -> 4). The slot size changes which SM computes a tile, not how an
+    output element accumulates over K: both give the same bits. On a tie the 512-row slot
+    stays.
+    """
+    if rows > _MAX_ROWS_PER_NARROW_LAUNCH:
+        return _WIDE_SLOT_ROWS
+    narrow = _waves(rows, _NARROW_SLOT_ROWS, num_sms)
+    return _NARROW_SLOT_ROWS if narrow < _waves(rows, _WIDE_SLOT_ROWS, num_sms) else _WIDE_SLOT_ROWS
+
+
+def _device_sms(device: torch.device) -> int:
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    count = _num_sms.get(index)
+    if count is None:
+        count = _num_sms[index] = torch.cuda.get_device_properties(index).multi_processor_count
+    return count
 
 
 def _is_sm100_device(device: torch.device | None = None) -> bool:
@@ -1212,13 +1258,15 @@ def _ensure_aligned_contiguous(tensor: torch.Tensor) -> torch.Tensor:
     return tensor
 
 
-def _get_compiled(device: torch.device):
+def _get_compiled(device: torch.device, slot_rows: int = _WIDE_SLOT_ROWS):
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    key = (dev_idx,)
+    key = (dev_idx, slot_rows)
     fn = _compiled.get(key)
     if fn is None:
+        # 256-row slots: no preferred cluster, so a slot is one plain (2, 1) cluster.
+        config = CONFIG if slot_rows == _WIDE_SLOT_ROWS else dict(CONFIG, preferred_cluster_mn=None)
         with torch.cuda.device(device):
-            gemm = GateUpSwiGLU(**CONFIG)
+            gemm = GateUpSwiGLU(**config)
             s_sym = cute.sym_int()
             x_fake = cute.runtime.make_fake_tensor(
                 cutlass.BFloat16, (s_sym, K_DIM), stride=(K_DIM, 1), assumed_align=16
@@ -1244,11 +1292,12 @@ def _get_compiled(device: torch.device):
 @torch.no_grad()
 def run(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> None:
     """Execute the compiled CuTe-DSL FFN Gate+Up+SwiGLU kernel into preallocated ``out``."""
-    fn = _get_compiled(x.device)
     rows = x.shape[0]
     if rows <= _MAX_ROWS_PER_LAUNCH:
+        fn = _get_compiled(x.device, _slot_rows(rows, _device_sms(x.device)))
         fn(x, weight, out)
         return
+    fn = _get_compiled(x.device)
     for start in range(0, rows, _MAX_ROWS_PER_LAUNCH):
         end = min(start + _MAX_ROWS_PER_LAUNCH, rows)
         fn(_ensure_aligned_contiguous(x[start:end]), weight, out[start:end])
