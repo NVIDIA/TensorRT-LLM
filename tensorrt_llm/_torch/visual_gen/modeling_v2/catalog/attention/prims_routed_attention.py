@@ -48,14 +48,16 @@ def _sage_config(spec: PrimsSageQuantization):
 def supports_dense_sage_profile(
     q: torch.Tensor, k: torch.Tensor, sage: PrimsSageQuantization
 ) -> bool:
-    from tensorrt_llm._torch.attention.backends.prims_ts._block_sparse.config import (
-        _validate_block_sparse_static_profile,
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.block_sparse.config import (
+        validate_block_sparse_static_profile,
     )
-    from tensorrt_llm._torch.attention.backends.prims_ts.sage.config import _validate_int8_qk_device
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.sage.config import (
+        validate_int8_qk_device,
+    )
 
     batch, q_len, heads, dim = q.shape
     try:
-        _validate_block_sparse_static_profile(
+        validate_block_sparse_static_profile(
             batch_size=batch,
             seq_len_q=q_len,
             seq_len_kv=k.shape[1],
@@ -74,7 +76,7 @@ def supports_dense_sage_profile(
             sage=_sage_config(sage),
         )
         if q.is_cuda:
-            _validate_int8_qk_device(sage.qk_dtype, q.device.index)
+            validate_int8_qk_device(sage.qk_dtype, q.device.index)
     except (ValueError, TypeError, OverflowError, NotImplementedError):
         return False
     return True
