@@ -175,8 +175,10 @@ attention(prepare(q, k, v, workspace, valid_seq_lens=lens), out)
 tokens on its first n = clamp(valid_seq_lens[b], 0, S) positions and padding after them.
 
 - **Output.** The rows below n are the attention of the first n queries over the first n keys, and the rows from n
-  on are zero, whatever `q`, `k` and `v` hold from n on. `None` (the default) is a call without padding; a call with
-  every length equal to S returns the same bits. The kernels compute only the tiles that hold a valid token.
+  on are zero, whatever `q`, `k` and `v` hold from n on. `None` (the default) is a call without padding. The kernels
+  compute only the tiles that hold a valid token.
+- **Key scores.** On `tcgen05` a call with lengths keeps the plain V means and the caller's key order (Method). A
+  call with every length equal to S therefore returns other bits than a call without lengths.
 - **Lifetime.** The kernels read the tensor in place, in `prepare` and in `attention`, so it must hold until
   `attention` has run. A CUDA graph captured with a lengths tensor holds its address: the caller writes other
   lengths into the same tensor before a replay. A graph captured without lengths takes none later.
@@ -208,6 +210,23 @@ binades (4 by default). The E4M3 codes of P hold weights down to 2^-(18 - T) of 
 default T; a smaller weight rounds to zero and leaves the row sum with it, so a row whose mass lies in thousands of
 keys that far below its maximum loses that mass. V smoothing subtracts from V its means over blocks of keys before
 the cast and adds them back weighted by the block sums of P.
+
+A softmax that a few keys dominate gives these keys nearly all of the weight of their 128-key tile. The plain mean
+of the tile is far from V at these keys, and the E4M3 cast then rounds a large remainder there. On `tcgen05` the
+preparation of a call without valid lengths scores every key by the dot product of its row of K with the mean of the
+sampled rows of Q, both of head 0, scaled as the attention scores are. The rows are the default draw of
+`sample_rows`, the rows of the basis of a call without `rows`, `grams` or `basis`, so the scores do not depend on
+how the basis is given. The scores are used twice.
+
+- **Weighted means.** V smoothing subtracts from V of every tile its mean weighted by
+  exp(score - highest score of the tile) + 2^-20. A key of high score lies near that mean and rounds with a small
+  error, and the mean of a tile without a dominant key stays near the plain mean.
+- **Key tile order.** The 8 full tiles that hold the highest scores (every full tile of a sequence with fewer) are
+  written last in the operands, the tile of the highest score at the end. The other tiles keep their order, and a
+  partial last tile keeps its place. The attention reads keys and values in the order of the operands, which leaves
+  the exact result unchanged, and its online softmax meets the largest scores in its last key tiles.
+
+The first launch of the preparation sums the sampled rows, and a launch after it scores the keys before the V scan.
 
 ## Layout
 
