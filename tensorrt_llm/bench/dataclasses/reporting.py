@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import os
 from collections import defaultdict
-from typing import Any, Dict, List, NamedTuple, Optional
+from typing import Any, Callable, Dict, List, NamedTuple, Optional
 
 import torch
 
@@ -45,7 +45,7 @@ class PerfItemTuple(NamedTuple):
     error: bool
     tokens: List[int]
     decoding_iteration: int
-    time_on_first_token: int
+    time_on_first_token: int | None
 
 
 class StatsKeeper:
@@ -185,9 +185,13 @@ class StatsKeeper:
 
             request_latencies.append(entry.end_to_end_latency)
             generation_latencies.append(entry.generation_time)
-            generation_throughputs.append(entry.generation_token_throughput)
             ttft_times.append(entry.time_to_first_token)
-            intertoken_avg_latencies.append(entry.intertoken_latency)
+            tpot = entry.intertoken_latency
+            if tpot is not None:
+                intertoken_avg_latencies.append(tpot)
+            generation_throughput = entry.generation_token_throughput
+            if generation_throughput is not None:
+                generation_throughputs.append(generation_throughput)
             output_throughput_per_user.append(entry.output_token_throughput)
             total_decoding_iterations += entry.decode_iteration + 1
 
@@ -248,12 +252,12 @@ class StatsKeeper:
             request_latency_percentiles=PercentileStats.from_iterable(
                 request_latencies),
             tpot_percentiles=PercentileStats.from_iterable(
-                intertoken_avg_latencies),
+                intertoken_avg_latencies) if intertoken_avg_latencies else None,
             output_throughput_percentiles=PercentileStats.from_iterable(
                 output_throughput_per_user),
             ttft_percentiles=PercentileStats.from_iterable(ttft_times),
             generation_tp_percentiles=PercentileStats.from_iterable(
-                generation_throughputs),
+                generation_throughputs) if generation_throughputs else None,
             generation_latency_percentiles=PercentileStats.from_iterable(
                 generation_latencies),
             token_percentiles=PercentileStats.from_iterable(output_tokens),
@@ -384,6 +388,17 @@ class ReportUtility:
         """Convert rate to seconds."""
         return rate * 1.0e9
 
+    @staticmethod
+    def _convert_percentiles(
+            stats: PercentileStats | None,
+            convert: Callable[[float], float]) -> dict[str, float] | None:
+        if stats is None:
+            return None
+        return {
+            name: convert(value)
+            for name, value in stats.model_dump().items()
+        }
+
     @property
     def request_throughput_req_s(self) -> float:
         """Request throughput in requests per second."""
@@ -408,10 +423,10 @@ class ReportUtility:
             self.statistics.total_token_throughput_tok_ns)
 
     @property
-    def per_user_generation_token_throughput_s(self) -> float:
+    def per_user_generation_token_throughput_s(self) -> float | None:
         """Output throughput per user in tokens per second."""
-        return self.convert_rate_to_s(
-            self.statistics.per_user_generation_token_throughput_ns)
+        rate = self.statistics.per_user_generation_token_throughput_ns
+        return self.convert_rate_to_s(rate) if rate is not None else None
 
     @property
     def per_user_output_throughput_tok_s(self) -> float:
@@ -551,8 +566,7 @@ class ReportUtility:
             }
 
         if self.streaming:
-            avg_tpot = self.convert_to_ms(
-                self.statistics.per_user_time_per_output_token_ns)
+            avg_tpot_ns = self.statistics.per_user_time_per_output_token_ns
 
             stats_dict["streaming_metrics"] = {
                 # NOTE: Excludes TTFT by nature as this is a genphase calculation.
@@ -564,30 +578,20 @@ class ReportUtility:
                     self.statistics.per_user_time_to_first_token_ns),
                 # Average per request token time-per-output-token (TPOT)
                 "avg_tpot_ms":
-                avg_tpot,
+                self.convert_to_ms(avg_tpot_ns)
+                if avg_tpot_ns is not None else None,
                 # Average per request Time-per-output-token percentiles (TPOT)
                 "tpot_percentiles":
-                self.statistics.tpot_percentiles.model_dump(
-                    exclude_none=True, by_alias=True, mode='json') | {
-                        k: self.convert_to_ms(v)
-                        for k, v in
-                        self.statistics.tpot_percentiles.model_dump().items()
-                    },
+                self._convert_percentiles(self.statistics.tpot_percentiles,
+                                          self.convert_to_ms),
                 # Per request Time-to-first-token percentiles (TTFT)
                 "ttft_percentiles":
-                self.statistics.ttft_percentiles.model_dump(
-                    exclude_none=True, by_alias=True, mode='json') | {
-                        k: self.convert_to_ms(v)
-                        for k, v in
-                        self.statistics.ttft_percentiles.model_dump().items()
-                    },
+                self._convert_percentiles(self.statistics.ttft_percentiles,
+                                          self.convert_to_ms),
                 "gen_tps_percentiles":
-                self.statistics.generation_tp_percentiles.model_dump(
-                    exclude_none=True, by_alias=True, mode='json') | {
-                        k: self.convert_rate_to_s(v)
-                        for k, v in self.statistics.generation_tp_percentiles.
-                        model_dump().items()
-                    },
+                self._convert_percentiles(
+                    self.statistics.generation_tp_percentiles,
+                    self.convert_rate_to_s),
             }
 
         spec_decoding, decoding_mode = False, None
@@ -733,27 +737,33 @@ class ReportUtility:
         )
 
         if streaming:
-            streaming = stats_dict["streaming_metrics"]
-            itl = streaming["tpot_percentiles"]
-            ttft = streaming["ttft_percentiles"]
 
-            tpot_stats = "\n".join(
-                f"[TPOT] {key.upper():<7}: {itl[key]:.4f}" for key in
-                ["minimum", "maximum", "average", "p50", "p90", "p95", "p99"])
+            def format_percentiles(metrics: dict[str, float] | None,
+                                   label: str) -> str:
+                if metrics is None:
+                    return f"[{label}] N/A"
+                return "\n".join(
+                    f"[{label}] {key.upper():<7}: {metrics[key]:.4f}"
+                    for key in [
+                        "minimum", "maximum", "average", "p50", "p90", "p95",
+                        "p99"
+                    ])
 
-            ttft_stats = "\n".join(
-                f"[TTFT] {key.upper():<7}: {ttft[key]:.4f}" for key in
-                ["minimum", "maximum", "average", "p50", "p90", "p95", "p99"])
-
-            gen_tps_stats = "\n".join(
-                f"[GTPS] {key.upper():<7}: {streaming['gen_tps_percentiles'][key]:.4f}"
-                for key in
-                ["minimum", "maximum", "average", "p50", "p90", "p95", "p99"])
+            tpot_stats = format_percentiles(streaming["tpot_percentiles"],
+                                            "TPOT")
+            ttft_stats = format_percentiles(streaming["ttft_percentiles"],
+                                            "TTFT")
+            gen_tps_stats = format_percentiles(streaming["gen_tps_percentiles"],
+                                               "GTPS")
+            avg_tpot = streaming["avg_tpot_ms"]
+            avg_tpot_text = f"{avg_tpot:.4f}" if avg_tpot is not None else "N/A"
+            output_speed = streaming["token_output_speed_tok_s"]
+            output_speed_text = f"{output_speed:.4f}" if output_speed is not None else "N/A"
 
             perf_stats += (
                 f"Average time-to-first-token [TTFT] (ms):          {streaming['avg_ttft_ms']:.4f}\n"
-                f"Average time-per-output-token [TPOT] (ms):        {streaming['avg_tpot_ms']:.4f}\n"
-                f"Per User Output Speed (tps/user):                 {streaming['token_output_speed_tok_s']:.4f}\n"
+                f"Average time-per-output-token [TPOT] (ms):        {avg_tpot_text}\n"
+                f"Per User Output Speed (tps/user):                 {output_speed_text}\n"
                 "\n-- Per-Request Time-per-Output-Token [TPOT] Breakdown (ms)\n\n"
                 f"{tpot_stats}\n"
                 "\n-- Per-Request Time-to-First-Token [TTFT] Breakdown (ms) \n\n"
