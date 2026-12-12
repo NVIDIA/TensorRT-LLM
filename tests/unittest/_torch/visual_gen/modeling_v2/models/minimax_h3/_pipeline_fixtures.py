@@ -15,20 +15,134 @@
 
 """Synthetic pipeline-level tests for MiniMax-H3."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from types import SimpleNamespace
 
+import pytest
 import torch
 from diffusers import MiniMaxH3Scheduler
 from PIL import Image
 
+from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3 import pipeline as family_pipeline
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.fasth3.pipeline import (
     FastH3Pipeline,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline import (
+    pipeline as h3_pipeline,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pipeline import (
     MiniMaxH3Pipeline,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.packing import MINIMAX_H3_TEXT_TAG
 from tensorrt_llm._torch.visual_gen.offloading import PipelineOffloader
+from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
+from tensorrt_llm.visual_gen.args import AttentionConfig, CpuOffloadConfig, CudaGraphConfig
+
+
+class _InjectedInterrupt(BaseException):
+    pass
+
+
+class _CheckpointTextEncoder(torch.nn.Module):
+    def __init__(self, *, fused: bool, encode_error: type[BaseException] | None = None) -> None:
+        super().__init__()
+        self.fused = fused
+        self._text_encoder_is_fused = fused
+        self.encode_error = encode_error
+        self.weight = torch.nn.Parameter(torch.full((1 if fused else 65,), 1.0 if fused else 3.0))
+        self.config = SimpleNamespace(text_config=SimpleNamespace(num_hidden_layers=51))
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self.weight.dtype
+
+    @property
+    def model(self) -> "_CheckpointTextEncoder":
+        return self
+
+    def to(self, *args: object, **kwargs: object) -> "_CheckpointTextEncoder":
+        del args, kwargs
+        return self
+
+    def encode(self, input_ids: torch.Tensor) -> torch.Tensor:
+        if self.encode_error is not None:
+            raise self.encode_error("checkpoint encoder failed")
+        return input_ids.unsqueeze(-1).float() + self.weight[:1]
+
+    def forward(self, input_ids: torch.Tensor, **kwargs: object) -> SimpleNamespace:
+        embeds = self.encode(input_ids)
+        pixel_values = kwargs.get("pixel_values")
+        if pixel_values is not None:
+            assert isinstance(pixel_values, torch.Tensor)
+            embeds = embeds + pixel_values.sum()
+        return SimpleNamespace(hidden_states=(embeds,) * 51)
+
+
+@contextmanager
+def _checkpoint_text_pipeline(
+    monkeypatch: pytest.MonkeyPatch,
+    offload_config: CpuOffloadConfig,
+    *,
+    failure: str | None = None,
+    execution_device: str = "cpu",
+) -> Iterator[tuple[MiniMaxH3Pipeline, dict[str, torch.device]]]:
+    loaded_devices: dict[str, torch.device] = {}
+
+    def load_fused(
+        pipeline: MiniMaxH3Pipeline, checkpoint_dir: str, device: torch.device
+    ) -> _CheckpointTextEncoder:
+        del pipeline, checkpoint_dir
+        loaded_devices["fused"] = device
+        return _CheckpointTextEncoder(fused=True)
+
+    def load_hf(*args: object, **kwargs: object) -> _CheckpointTextEncoder:
+        del args, kwargs
+        if failure == "load":
+            raise RuntimeError("checkpoint loading failed")
+        encode_error = {"encode": RuntimeError, "interrupt": _InjectedInterrupt}.get(failure)
+        return _CheckpointTextEncoder(fused=False, encode_error=encode_error)
+
+    monkeypatch.setattr(
+        h3_pipeline,
+        "MiniMaxH3Transformer3DModel",
+        lambda *args, **kwargs: torch.nn.Linear(2, 2, bias=False),
+    )
+    monkeypatch.setattr(h3_pipeline, "text_causal_attention_available", lambda: True)
+    monkeypatch.setattr(MiniMaxH3Pipeline, "_load_tensor_parallel_text_encoder", load_fused)
+    monkeypatch.setattr(family_pipeline.Qwen3VLForConditionalGeneration, "from_pretrained", load_hf)
+    monkeypatch.setattr(
+        family_pipeline.Qwen3VLProcessor,
+        "from_pretrained",
+        lambda *args, **kwargs: SimpleNamespace(
+            create_mm_token_type_ids=lambda tokens: [[0] * len(tokens[0])]
+        ),
+    )
+    config = DiffusionPipelineConfig(
+        model_configs={"transformer": DiffusionModelConfig(pretrained_config=SimpleNamespace())},
+        device=execution_device,
+        attention=AttentionConfig(backend="VANILLA"),
+        cuda_graph=CudaGraphConfig(enable=False),
+        cpu_offload_config=offload_config,
+    )
+    pipeline = MiniMaxH3Pipeline(config)
+    try:
+        pipeline.load_standard_components(
+            "checkpoint",
+            torch.device("cuda"),
+            skip_components=[
+                PipelineComponent.TOKENIZER,
+                PipelineComponent.VAE,
+                PipelineComponent.AUDIO_VAE,
+                PipelineComponent.SCHEDULER,
+                PipelineComponent.AUDIO_SCHEDULER,
+            ],
+        )
+        pipeline.initialize_offload_pipeline()
+        yield pipeline, loaded_devices
+    finally:
+        pipeline.offloader.cleanup()
 
 
 class _FakeMiniMaxH3Transformer(torch.nn.Module):

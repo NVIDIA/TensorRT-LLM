@@ -104,4 +104,3 @@ unittest/llmapi/test_llm_pytorch_disagg.py::test_llm_disagg_streaming_gen_cancel
 unittest/llmapi/test_llm_pytorch_lora.py::test_gqa_nemo_lora[None] SKIP (https://nvbugs/6162504)
 unittest/llmapi/test_llm_pytorch_lora.py::test_gqa_nemo_lora[cuda_graph_config0] SKIP (https://nvbugs/6162504)
 unittest/scripts/cbts/test_p0_selection.py::test_visualgen_single_file_edit_respects_ignore_and_keeps_one_cpu_split SKIP (https://nvbugs/7235315)
-visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_minimax_h3_offload.py::test_minimax_h3_offload_memory_and_parity SKIP (https://nvbugs/7224546)

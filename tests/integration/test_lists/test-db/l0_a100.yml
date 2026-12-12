@@ -178,6 +178,7 @@ l0_a100:
     - test_e2e.py::test_openai_chat_with_logit_bias
     - test_e2e.py::test_ptp_quickstart_bert[TRTLLM-BertForSequenceClassification-bert/bert-base-uncased-yelp-polarity]
     # visual_gen
+    - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/test_text_encoder_offload.py
     - unittest/_torch/visual_gen/test_profiler.py
     - unittest/_torch/visual_gen/test_sleep_gpu.py
     - unittest/visual_gen/test_executor_shared_tensor_ipc.py
