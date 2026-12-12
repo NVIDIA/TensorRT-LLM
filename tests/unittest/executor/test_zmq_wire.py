@@ -2321,8 +2321,22 @@ def test_worker_publish_emits_effective_max_tokens_on_first_row_only() -> None:
         reset_worker_wire_state(worker)
 
 
-def test_worker_first_row_reports_the_admitted_max_tokens() -> None:
-    """Admission can lower the budget the worker recorded; the first row reports the lower one."""
+@pytest.mark.parametrize(
+    ("max_tokens", "recorded", "pair", "replay_first"),
+    [
+        (64, 64, (28, True), False),
+        (None, 123, (28, False), False),
+        (16, 16, (16, False), False),
+        (64, 64, (28, True), True),
+    ],
+)
+def test_worker_first_row_reports_the_admitted_max_tokens(
+    max_tokens: int | None, recorded: int, pair: tuple[int, bool], replay_first: bool
+) -> None:
+    """Admission can lower the budget the worker recorded; the first row reports the lower one.
+
+    It is flagged as clamped only when the caller's own limit was above it.
+    """
     import queue
     from types import SimpleNamespace
 
@@ -2375,7 +2389,7 @@ def test_worker_first_row_reports_the_admitted_max_tokens() -> None:
     }
     wire_req = GenerationRequest(
         [1, 2, 3, 4, 5],
-        sampling_params=SamplingParams(max_tokens=None, end_id=2),
+        sampling_params=SamplingParams(max_tokens=max_tokens, end_id=2),
         streaming=True,
         multimodal_params=MultimodalParams(multimodal_data={"mrope_config": mrope_config}),
     ).set_id(79)
@@ -2383,8 +2397,9 @@ def test_worker_first_row_reports_the_admitted_max_tokens() -> None:
     try:
         (decoded_req,) = worker_decode_raw_frame(req_q.sent[0], key, worker=worker)
         worker._enqueue_request(decoded_req)
-        # The worker records max_seq_len - prompt_len before the engine admits the request.
-        assert decoded_req._wire_effective_max_tokens == 123
+        # The worker records the caller's limit, or max_seq_len - prompt_len without one, before
+        # the engine admits the request.
+        assert decoded_req._wire_effective_max_tokens == recorded
         request = executor_request_to_llm_request(
             1, enqueued[0], child_req_ids=[], exclude_last_generation_logits=False
         )
@@ -2395,23 +2410,34 @@ def test_worker_first_row_reports_the_admitted_max_tokens() -> None:
             0,
             can_finish_disagg_on_first_token=True,
         )
-        request.state = LlmRequestState.GENERATION_IN_PROGRESS
-        request.add_new_tokens([10])
+        # Decoding stops at the last table position, 127: at most 28 tokens.
+        limit = request.py_max_new_tokens
+
+        def generate(token: int, replay: bool = False) -> None:
+            if replay:
+                # Moves the generated token into the prompt and keeps the rest of the budget.
+                request.reset_for_recompute(128)
+            request.state = LlmRequestState.GENERATION_IN_PROGRESS
+            request.add_new_tokens([token])
+
+        generate(10)
+        if replay_first:
+            generate(11, replay=True)
         assert worker_publish_responses(worker, [prepare_response(request)], mode="strict")
         (first_row,) = proxy_decode_raw_frame(res_q.sent[0], key)
-        # Decoding stops at the last table position, 127.
-        assert request.py_max_new_tokens == first_row.result.effective_max_tokens == 28
-        # A replay moves the generated token into the prompt and keeps the rest of the budget:
-        # the request's limit stays 28, and a later row with new context counters repeats none.
-        request.reset_for_recompute(128)
-        request.state = LlmRequestState.GENERATION_IN_PROGRESS
-        request.add_new_tokens([11])
+        first = first_row.result
+        assert (limit, limit < (max_tokens or 0)) == pair
+        assert (first.effective_max_tokens, first.max_tokens_clamped) == pair
+        generate(12, replay=not replay_first)
+        # The request's limit stays after the replay, and a later row with new context counters
+        # repeats neither field.
         request.py_ctx_num_chunks = 1
         later = prepare_response(request)
-        assert (request.py_max_new_tokens, later.result.admitted_max_tokens) == (27, 28)
+        assert (request.py_max_new_tokens, later.result.admitted_max_tokens) == (limit - 1, limit)
         assert worker_publish_responses(worker, [later], mode="strict")
         (later_row,) = proxy_decode_raw_frame(res_q.sent[1], key)
-        assert later_row.result.ctx_num_chunks == 1 and not later_row.result.effective_max_tokens
+        assert later_row.result.ctx_num_chunks == 1
+        assert not later_row.result.effective_max_tokens and not later_row.result.max_tokens_clamped
     finally:
         reset_worker_wire_state(worker)
 
