@@ -167,6 +167,66 @@ _INKLING2_MIN_CONFIG = {
 }
 
 
+def test_kimi_k31_dsa_indexer_config():
+    dsa = {
+        "dsa_layers": [2],
+        "index_k_norm_type": "layernorm",
+        "index_num_heads": 8,
+        "index_head_dim": 64,
+        "index_topk": 128,
+        "index_rope_dim": 32,
+        "index_topk_freq": 3,
+        "index_skip_topk_offset": 4,
+    }
+    config = AutoConfig.for_model("kimi_k31", text_config={"dsa_config": dsa, "rms_norm_eps": 1e-5})
+    indexer = config.dsa_indexer_config
+    assert indexer is config.text_config
+    assert not indexer.is_dsa_layer(0)
+    assert indexer.is_dsa_layer(1)
+    assert indexer.index_n_heads == 8
+    assert indexer.index_head_dim == 64
+    assert indexer.index_topk == 128
+    assert indexer.index_rope_dim == 32
+    assert indexer.index_k_norm_eps == 1e-5
+    assert indexer.index_topk_freq == 3
+    assert indexer.index_skip_topk_offset == 4
+
+
+def test_kimi_k31_without_dsa():
+    config = AutoConfig.for_model("kimi_k31", text_config={})
+    text = config.text_config
+    assert config.dsa_indexer_config is None
+    assert not text.is_dsa_layer(0)
+    assert text.index_n_heads is None
+    assert text.index_head_dim is None
+    assert text.index_topk is None
+    assert text.index_rope_dim is None
+    assert text.index_k_norm_eps is None
+    assert text.index_topk_freq == 1
+    assert text.index_skip_topk_offset == 2
+
+
+@pytest.mark.parametrize("norm", [{}, {"index_k_norm_type": "rmsnorm"}], ids=["omitted", "rmsnorm"])
+def test_kimi_k31_rejects_unsupported_index_key_norm(norm):
+    with pytest.raises(NotImplementedError, match="index_k_norm_type='rmsnorm'"):
+        AutoConfig.for_model("kimi_k31", text_config={"dsa_config": {"dsa_layers": [1], **norm}})
+
+
+@pytest.mark.parametrize(
+    "arch", [{}, {"architectures": ["KimiLinearForCausalLM"]}], ids=["omitted", "text_architecture"]
+)
+def test_kimi_k31_normalizes_checkpoint_architecture_for_processor(tmp_path, arch):
+    from tensorrt_llm._torch.modeling_v2._router_index import modeling_v2_input_processor
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.input_processor import K31InputProcessor
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "kimi_k31", "text_config": {}, **arch})
+    )
+    config = AutoConfig.from_pretrained(tmp_path)
+    assert config.architectures == ["KimiK31ForConditionalGeneration"]
+    assert modeling_v2_input_processor(config) is K31InputProcessor
+
+
 def _verify_autoconfig_from_pretrained(cfg, model_type: str, config_cls) -> None:
     assert isinstance(cfg, config_cls)
     assert cfg.model_type == model_type
