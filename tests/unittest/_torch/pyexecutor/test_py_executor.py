@@ -144,6 +144,58 @@ def _run_forward_step(executor, batch, new_tensors=None):
         return PyExecutor._forward_step(executor, batch, new_tensors)
 
 
+@pytest.mark.usefixtures("host_completion_mode")
+def test_intermediate_pp_records_blocking_sampler_event_before_host_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise the actual intermediate-PP producer and SamplerEvent host wait.
+
+    CUDA work is substituted here; GPU ordering/liveness validation remains
+    separate. The factory arguments catch an ordinary-event regression.
+    """
+    from tensorrt_llm._torch.pyexecutor.sampler import SampleState
+
+    operations = []
+    event = Mock()
+    event.record.side_effect = lambda: operations.append("record")
+    event.synchronize.side_effect = lambda: operations.append("host-wait")
+    factory = Mock(side_effect=lambda **kwargs: operations.append(("event", kwargs)) or event)
+    monkeypatch.setattr(torch.cuda, "Event", factory)
+    context_request, generation_request = object(), object()
+    batch = types.SimpleNamespace(
+        context_requests_last_chunk=[context_request], generation_requests=[generation_request]
+    )
+    start, end = object(), object()
+    perf = Mock(record_perf_events=Mock(return_value=nullcontext()))
+    executor = types.SimpleNamespace(
+        perf_manager=perf,
+        _forward_step=Mock(
+            side_effect=lambda value, *, microbatch_id=None: operations.append("forward")
+        ),
+        _update_request_states=Mock(side_effect=lambda value: operations.append("update")),
+        sampler=types.SimpleNamespace(SampleState=SampleState),
+        runtime_draft_len=0,
+    )
+
+    state = PyExecutor._forward_step_inter_pp(executor, batch, start, end)
+
+    factory.assert_called_once_with(blocking=True)
+    perf.record_perf_events.assert_called_once_with(start, end)
+    executor._forward_step.assert_called_once_with(batch, microbatch_id=None)
+    executor._update_request_states.assert_called_once_with(batch)
+    event.record.assert_called_once_with()
+    event.synchronize.assert_not_called()
+    assert state.requests == [context_request, generation_request]
+    assert state.runtime_draft_len == 0
+    assert operations == ["forward", ("event", {"blocking": True}), "record", "update"]
+
+    # The PP loop performs this exact wrapper wait before relaying a batch;
+    # do not substitute a GPU stream wait for its host completion contract.
+    state.sampler_event.synchronize()
+    event.synchronize.assert_called_once_with()
+    assert operations[-1] == "host-wait"
+
+
 @pytest.mark.parametrize(
     ("shutdown_method", "releases_model_owned_graphs"),
     [
@@ -1822,6 +1874,47 @@ def test_async_encoder_step_lifecycle():
     executor.execution_stream.wait_event.assert_not_called()
     encoder_output.record_stream.assert_called_once_with(executor.execution_stream)
     assert active_request.py_encoder_output_ready_event is None
+
+
+@pytest.mark.parametrize(("mode", "event_kwargs"), [("auto", {"blocking": True}), ("default", {})])
+def test_an_encoder_step_returns_a_ready_event_of_the_selected_host_completion_mode(
+    host_completion_mode, monkeypatch: pytest.MonkeyPatch, mode: str, event_kwargs: dict
+) -> None:
+    """Run the encoder step's producer on substituted CUDA bindings.
+
+    The TP encoder paths wait on the step's ready event from the host, so the producer creates
+    it through the host-completion factory: blocking under ``auto``, a default event under
+    ``default``. It records the event on the encoder stream after the encoder's forward and
+    returns that same event.
+    """
+    host_completion_mode(mode)
+    operations = []
+    event = Mock()
+    event.record.side_effect = lambda stream: operations.append(("record", stream))
+    factory = Mock(side_effect=lambda **kwargs: operations.append(("event", kwargs)) or event)
+    monkeypatch.setattr(torch.cuda, "Event", factory)
+    monkeypatch.setattr(torch.cuda, "set_device", Mock())
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    hidden_states, sequence_lengths = object(), object()
+
+    def forward_encoder(requests, *, resource_manager):
+        operations.append("forward")
+        return hidden_states, sequence_lengths
+
+    executor = types.SimpleNamespace(
+        device_id=0,
+        encoder_stream=object(),
+        resource_manager=object(),
+        model_engine=types.SimpleNamespace(forward_encoder=forward_encoder),
+    )
+
+    result = PyExecutor._run_encoder_step_unchecked(executor, [object()])
+
+    factory.assert_called_once_with(**event_kwargs)
+    assert operations == ["forward", ("event", event_kwargs), ("record", executor.encoder_stream)]
+    assert result.ready_event is event
+    assert result.hidden_states is hidden_states
+    assert result.sequence_lengths is sequence_lengths
 
 
 def test_tp_encoder_step_synchronizes_and_publishes_inline():

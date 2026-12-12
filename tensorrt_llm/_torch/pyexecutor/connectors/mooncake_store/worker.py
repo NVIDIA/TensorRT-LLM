@@ -56,6 +56,7 @@ from tensorrt_llm._utils import mpi_rank, mpi_world_size
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
 
+from ....host_completion import host_completion_event, synchronize_stream
 from ..kv_cache_connector import KvCacheConnectorWorker
 from ..kv_cache_layout import KvCacheLayout
 from ..page_codec import KvCachePageCodec
@@ -79,7 +80,6 @@ from .staging import (
     stage_batch_for_put,
     unstage_batch_after_get,
 )
-from .staging import sync_stream as _sync_stream
 from .validation import validate_layout, validate_llm_args, validate_node_budget
 
 __all__ = ["MooncakeStoreConnectorWorker", "resolve_local_worker"]
@@ -177,11 +177,14 @@ def _stream_handle(stream: Optional[torch.cuda.Stream]) -> int:
     return int(stream.cuda_stream)
 
 
-def _record_event(stream: Optional[torch.cuda.Stream]) -> Optional[torch.cuda.Event]:
-    """An event marking the work enqueued on `stream` so far; None without a GPU."""
+def _record_event(stream: Optional[torch.cuda.Stream], kind: str) -> Optional[torch.cuda.Event]:
+    """An event marking the work enqueued on `stream` so far; None without a GPU.
+
+    `kind` is the host-completion kind of the host's wait on the event.
+    """
     if not torch.cuda.is_available():
         return None
-    event = torch.cuda.Event()
+    event = host_completion_event(kind)
     event.record(stream if stream is not None else torch.cuda.default_stream())
     return event
 
@@ -765,7 +768,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 unstage_batch_after_get(staging, batch_addresses, batch_sizes, handle)
                 # The next batch reuses the slots and the forward pass reads
                 # these pages, so the scatter has to complete before either.
-                _sync_stream(handle)
+                synchronize_stream(handle, "result")
 
         logger.debug(f"mooncake-store rank {self._rank} loaded {total_pages} pages")
 
@@ -840,7 +843,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 finally:
                     # Also when a decode raised: the ones enqueued before it
                     # still read this half.
-                    last = _record_event(decode_stream)
+                    last = _record_event(decode_stream, "result")
                     self._load_half_ready[which] = last
         except BaseException:
             # Earlier batches may still be decoding out of the arena; nothing
@@ -878,7 +881,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # The pages are written by kernels still queued on this stream, so the
         # event is the handoff: the thread reads GPU memory only after the
         # pass retires, without the executor loop waiting for it.
-        event = torch.cuda.Event()
+        event = host_completion_event("background")
         event.record(stream)
 
         with self._save_lock:
@@ -1004,7 +1007,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     staging, source_addresses, source_sizes, handle
                 )
                 # The store reads the slots on this thread, so fill them first.
-                _sync_stream(handle)
+                synchronize_stream(handle, "background")
             results = self._store.batch_put_from_multi_buffers(
                 [batch_keys[i] for i in pending],
                 source_addresses,
@@ -1062,7 +1065,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                         group.pages,
                         handle,
                     )
-                encoded = _record_event(self._save_stream)
+                encoded = _record_event(self._save_stream, "background")
                 if written is not None:
                     # Overlaps the encode above, which fills the other half.
                     self._put_staged(*written)
@@ -1075,7 +1078,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             # for the next batch may still be reading this request's GPU pages;
             # drain it before the caller retires the request.
             if self._save_stream is not None:
-                self._save_stream.synchronize()
+                synchronize_stream(self._save_stream, "background")
 
     def _put_staged(self, batch: EncodedBatch, base: int) -> None:
         """Write one encoded batch from the arena; a failed write is only a future miss."""

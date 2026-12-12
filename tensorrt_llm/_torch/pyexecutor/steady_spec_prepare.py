@@ -44,6 +44,7 @@ from tensorrt_llm.logger import logger
 
 from ..attention.backends.interface import AttentionMetadata
 from ..attention.backends.trtllm import TrtllmAttentionMetadata
+from ..host_completion import host_completion_event
 from ..speculative.spec_sampler_base import SampleStateTensorsSpec, StepOutputRows
 from .llm_request import get_draft_token_length
 
@@ -1337,7 +1338,7 @@ class SteadyMtpPrepare:
         # itself) has run.
         event = self.slab_events[k]
         if event is None:
-            event = self.slab_events[k] = torch.cuda.Event()
+            event = self.slab_events[k] = host_completion_event("fence")
         event.record(current_cuda_stream())
         if stores_ready is not None and (rows is not None or from_host):
             # The replay overwrites the outputs the side stream's store update reads.

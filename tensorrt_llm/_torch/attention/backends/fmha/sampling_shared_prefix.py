@@ -72,6 +72,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
     PredefinedAttentionMask,
 )
+from tensorrt_llm._torch.host_completion import host_completion_event
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.logger import logger
@@ -679,7 +680,7 @@ class _StepBuffers:
             shared=shared,
             empty=empty,
             staging=staging,
-            copied=torch.cuda.Event(),
+            copied=host_completion_event("fence"),
         )
 
     def upload(self, grouping: _Grouping) -> None:

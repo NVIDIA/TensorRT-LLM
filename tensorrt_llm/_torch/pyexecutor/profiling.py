@@ -58,6 +58,7 @@ from tensorrt_llm.metrics.perf import PerfMetricsRecord
 from tensorrt_llm.tools.layer_wise_benchmarks.calibrator import Calibrator, get_calibrator
 from tensorrt_llm.tools.profiler.host_profile_tools.host_profiler import get_global_profiler
 
+from ..host_completion import host_completion_event
 from .host_stall import arm_executor_thread
 from .perf_metrics_manager import GpuTimestamp, timing_event
 from .runtime_hooks import runtime_hooks_of
@@ -1025,7 +1026,7 @@ class PyExecutorProfileManager:
         else:
 
             def make_event():
-                return torch.cuda.Event(enable_timing=True)
+                return host_completion_event("fence", enable_timing=True)
 
         start_event_2 = None
         end_event_2 = make_event()

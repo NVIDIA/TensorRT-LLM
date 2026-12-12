@@ -29,6 +29,7 @@ from tensorrt_llm.llmapi.utils import _reapply_current_thread_affinity_to_all_th
 from tensorrt_llm.logger import logger
 from tensorrt_llm.tools.profiler.host_profile_tools.host_profiler import host_profiler_context
 
+from ..host_completion import host_completion_event
 from ..memory.monitor import providers as monitor_providers
 from ..moe.fused_moe.moe_comm_timeout_guard import set_moe_comm_warmup
 from .engine.model_setup import build_encoder_runner, build_mm_encoder_runner
@@ -723,7 +724,7 @@ class ScheduledEncoderExecutor:
                 request.set_first_scheduled_time()
         batch = ScheduledRequests()
         batch.context_requests_last_chunk = requests
-        staged = torch.cuda.Event()
+        staged = host_completion_event("fence")
         inputs = ScheduledInputs(
             batch=batch,
             gather_context_logits=any(request.py_return_context_logits for request in requests),
@@ -764,7 +765,7 @@ class ScheduledEncoderExecutor:
                         timing.end_time,
                     )
                 self._complete(requests, outputs)
-                done = torch.cuda.Event()
+                done = host_completion_event("background")
                 done.record()
         except Exception as error:
             self._slots.release()

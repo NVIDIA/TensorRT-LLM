@@ -23,6 +23,7 @@ from tensorrt_llm.mapping import Mapping
 from ..attention.backends.interface import GraphVariant
 from ..attention.backends.trtllm import TrtllmAttentionMetadata
 from ..distributed import Distributed
+from ..host_completion import host_completion_event
 from ..hostfunc import HOSTFUNC_USER_DATA_HANDLES, record_hostfunc_graph_replay
 from ..memory_buffer_utils import Buffers, get_memory_buffers
 from ..modules.multi_stream_utils import with_multi_stream
@@ -2908,7 +2909,8 @@ class EncoderCUDAGraphRunner:
                 for _ in range(self.FEATURE_MIRROR_SLOTS)
             ]
             self._feature_h2d_events = [
-                torch.cuda.Event() for _ in range(self.FEATURE_MIRROR_SLOTS)
+                host_completion_event("fence")
+                for _ in range(self.FEATURE_MIRROR_SLOTS)
             ]
             # Record once so the first use of each slot does not block.
             for event in self._feature_h2d_events:
@@ -3908,7 +3910,7 @@ class EncoderCUDAGraphRunner:
                 stored_meta["attn_metadata"]._seq_lens, non_blocking=True)
 
         self.graphs[key].replay()
-        self._staging_retirement_event = torch.cuda.Event()
+        self._staging_retirement_event = host_completion_event("result")
         self._staging_retirement_event.record(torch.cuda.current_stream())
 
         return self.graph_outputs[key]

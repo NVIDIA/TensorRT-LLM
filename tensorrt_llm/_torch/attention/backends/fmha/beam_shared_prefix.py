@@ -52,6 +52,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     PredefinedAttentionMask,
 )
 from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
+from tensorrt_llm._torch.host_completion import host_completion_event
 from tensorrt_llm._utils import maybe_pin_memory, prefer_pinned
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.logger import logger
@@ -295,7 +296,7 @@ class _Fa4Slot:
         staging = tuple(
             torch.zeros(t.shape, dtype=t.dtype, pin_memory=pinned) for t in prefix.table_arrays()
         )
-        return cls(prefix=prefix, rows=rows, staging=staging, copied=torch.cuda.Event())
+        return cls(prefix=prefix, rows=rows, staging=staging, copied=host_completion_event("fence"))
 
     def upload(self, groups: PrefixGroups) -> None:
         """Upload the step's prefix request tables."""

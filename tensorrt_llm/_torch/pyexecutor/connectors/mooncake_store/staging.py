@@ -40,10 +40,9 @@ try:
 except ImportError:
     from cuda import cudart
 
-from tensorrt_llm._utils import CUASSERT
 from tensorrt_llm.logger import logger
 
-__all__ = ["MAX_STAGING_BUFFER_BYTES", "HostStagingPool", "plan_slot_geometry", "sync_stream"]
+__all__ = ["MAX_STAGING_BUFFER_BYTES", "HostStagingPool", "plan_slot_geometry"]
 
 #: Ceiling on the pinned allocation per direction, bounding what a large page
 #: times a large batch could demand. The memory is pinned for the process's
@@ -72,11 +71,6 @@ def _memcpy_async(dst: int, src: int, size: int, kind, stream: int) -> None:
         "happens when a thread issues the copy without inheriting the rank's "
         "device, since torch's current device is thread-local."
     )
-
-
-def sync_stream(stream: int) -> None:
-    """Wait for a stream's copies to finish, given its raw handle."""
-    CUASSERT(cudart.cudaStreamSynchronize(stream))
 
 
 def plan_slot_geometry(

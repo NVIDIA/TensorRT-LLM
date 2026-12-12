@@ -266,6 +266,15 @@ def _site_name(site: CopySiteEnum) -> str:
     return f"{type(site).__name__}.{site.name}"
 
 
+def _fence_event(*, external: bool = False) -> torch.cuda.Event:
+    """A ``fence`` event from the shared host-completion factory."""
+    # Imported on first use: this module loads with only torch and ``tensorrt_llm._utils`` (its tests load it by
+    # path, outside the PyTorch backend's package).
+    from tensorrt_llm._torch.host_completion import host_completion_event
+
+    return host_completion_event("fence", external=external)
+
+
 # One compiled variant for every descriptor offset: specializing ``first`` (== 1, divisible by 16) would compile a
 # new kernel when a step's segment first holds a new number of copies, after the warm-up.
 @triton.jit(do_not_specialize=["first"])
@@ -437,7 +446,7 @@ class _Pack:
                 self.GRAPH_WINDOW, dtype=torch.uint8, pin_memory=prefer_pinned()
             )
             # Recorded by every replayed prologue right after it copied the window (an event node).
-            self.ghost_free = torch.cuda.Event(external=True)
+            self.ghost_free = _fence_event(external=True)
         if parallel_scatter:
             self._warm_up(device)
             if in_graph is not None:
@@ -692,7 +701,7 @@ class _Pack:
             torch.ops.trtllm.step_inputs_scatter(self.dev[seg:])
         event = self.events[self.slot]
         if event is None:
-            event = self.events[self.slot] = torch.cuda.Event()
+            event = self.events[self.slot] = _fence_event()
         event.record()
         # The scatter is queued on the current stream: the caching allocator keeps the staged tensors' memory for it.
         self.seg = (self.used + self.ALIGN - 1) // self.ALIGN * self.ALIGN

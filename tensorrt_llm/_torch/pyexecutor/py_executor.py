@@ -91,6 +91,7 @@ from ..disaggregation.orchestration.transfer_manager import AsyncTransferManager
 from ..distributed import Distributed
 from ..distributed.communicator import ReduceOp
 from ..distributed.mpi_polling import recv_until, try_recv
+from ..host_completion import host_completion_event, synchronize_stream
 from ..memory.monitor import providers as monitor_providers
 from ..memory.monitor import settings as monitor_settings
 from ..memory.monitor import triggers as monitor_triggers
@@ -9499,7 +9500,7 @@ class PyExecutor:
         if not self._agreed_need_adjustment():
             return
 
-        torch.cuda.current_stream().synchronize()
+        synchronize_stream(torch.cuda.current_stream(), "result")
         self._consume_previous_batch_for_rebalance()
         self._rebalance_kv_pools_now()
 
@@ -9617,11 +9618,11 @@ class PyExecutor:
             self._pp_rebalance_drain_iters = None
             return
 
-        torch.cuda.current_stream().synchronize()
+        synchronize_stream(torch.cuda.current_stream(), "result")
         if self.pp_multi_stream_sample:
             # Sampling for the last microbatch runs on its own stream; its
             # writes must land before pages move underneath them.
-            self.sample_stream.synchronize()
+            synchronize_stream(self.sample_stream, "result")
         self._rebalance_kv_pools_now()
         self._pp_rebalance_drain_iters = None
 
@@ -10337,7 +10338,7 @@ class PyExecutor:
         with self.perf_manager.record_perf_events(gpu_forward_start,
                                                   gpu_forward_end):
             self._forward_step(scheduled_batch, microbatch_id=microbatch_id)
-        sampler_event = torch.cuda.Event()
+        sampler_event = host_completion_event("result")
         sampler_event.record()
         self._update_request_states(scheduled_batch)
         sampling_requests = scheduled_batch.context_requests_last_chunk + scheduled_batch.generation_requests
@@ -13125,7 +13126,7 @@ class PyExecutor:
                     resource_manager=self.resource_manager,
                 ))
 
-        ready_event = torch.cuda.Event()
+        ready_event = host_completion_event("result")
         ready_event.record(self.encoder_stream)
         return EncoderStepResult(
             hidden_states=encoder_hidden_states,

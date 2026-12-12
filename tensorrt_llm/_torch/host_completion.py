@@ -1,0 +1,140 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""CUDA events and stream fences that a host thread waits on.
+
+A default CUDA event makes ``Event.synchronize()`` spin the calling CPU thread
+until the GPU work completes, and ``Stream.synchronize()`` spins the same way.
+A blocking event (``cudaEventBlockingSync``) puts the thread to sleep in the
+driver until the work completes instead. Only the host wait changes: recording,
+``query()``, ``Stream.wait_event()`` and timing behave the same.
+
+Each host-waited event is created here with the kind of wait it serves:
+
+``"result"``
+    The executor waits for a step's results, such as sampled tokens copied to
+    the host. The wait usually spans the forward pass.
+``"background"``
+    A helper thread waits off the executor loop, such as a connector's save or
+    load handoff or the sampler's asynchronous copy worker.
+``"fence"``
+    The executor waits on a short ordering fence that has usually completed by
+    the time it is checked, such as the input-copy fence or a timing event that
+    is read after the step.
+
+``TLLM_HOST_COMPLETION_EVENTS`` selects which kinds block, once per process:
+
+``auto`` (default)
+    ``result`` and ``background`` waits block. ``fence`` waits spin, because
+    a driver wake can take longer than a short spin.
+``default``
+    No kind blocks: every event is a default ``torch.cuda.Event``, and
+    :func:`synchronize_stream` calls ``Stream.synchronize()``.
+"""
+
+import functools
+import os
+import threading
+from collections.abc import Mapping
+from types import MappingProxyType
+
+import torch
+
+from tensorrt_llm.logger import logger
+
+HOST_COMPLETION_KINDS = ("result", "background", "fence")
+_MODES = {
+    "auto": frozenset({"result", "background"}),
+    "default": frozenset(),
+}
+
+_tail_events = threading.local()
+
+
+@functools.cache
+def host_completion_policy() -> Mapping[str, bool]:
+    """Return whether each kind's host waits block, from ``TLLM_HOST_COMPLETION_EVENTS``."""
+    value = os.environ.get("TLLM_HOST_COMPLETION_EVENTS", "auto")
+    blocking = _MODES.get(value)
+    if blocking is None:
+        raise ValueError(
+            f"TLLM_HOST_COMPLETION_EVENTS must be one of {', '.join(_MODES)}, got {value!r}"
+        )
+    return MappingProxyType({kind: kind in blocking for kind in HOST_COMPLETION_KINDS})
+
+
+def host_completion_blocking(kind: str) -> bool:
+    """Return whether host waits of ``kind`` sleep instead of spinning.
+
+    Args:
+        kind: One of ``"result"``, ``"background"`` or ``"fence"``.
+    """
+    if kind not in HOST_COMPLETION_KINDS:
+        raise ValueError(f"Unknown host-completion kind: {kind!r}")
+    return host_completion_policy()[kind]
+
+
+def host_completion_event(
+    kind: str, *, enable_timing: bool = False, external: bool = False
+) -> torch.cuda.Event:
+    """Create a CUDA event that a host thread will ``synchronize()`` on.
+
+    Args:
+        kind: One of ``"result"``, ``"background"`` or ``"fence"``.
+        enable_timing: Whether the event also records timing.
+        external: Whether the event is recorded inside a captured CUDA graph
+            (``torch.cuda.Event(external=True)``).
+    """
+    flags = {}
+    if enable_timing:
+        flags["enable_timing"] = True
+    if external:
+        flags["external"] = True
+    if host_completion_blocking(kind):
+        return torch.cuda.Event(**flags, blocking=True)
+    return torch.cuda.Event(**flags)
+
+
+def synchronize_stream(
+    stream: torch.cuda.Stream | int, kind: str, *, device: int | None = None
+) -> None:
+    """Wait on the host until all work queued on ``stream`` so far completes.
+
+    When ``kind`` blocks, the wait records a blocking event at the stream's
+    tail and synchronizes on it. That is the same completion point as
+    ``stream.synchronize()``. Each thread reuses one event per stream, so no
+    event is created per call. If the event cannot be created or recorded,
+    the wait calls ``stream.synchronize()`` instead, so it never returns
+    before the stream's work completes.
+
+    Args:
+        stream: The CUDA stream to wait for, or its raw handle.
+        kind: One of ``"result"``, ``"background"`` or ``"fence"``.
+        device: The device of a raw handle; the current device if omitted.
+    """
+    if isinstance(stream, int):
+        stream = torch.cuda.ExternalStream(stream, device=device)
+    if not host_completion_blocking(kind):
+        stream.synchronize()
+        return
+    events = getattr(_tail_events, "events", None)
+    if events is None:
+        events = _tail_events.events = {}
+    key = (stream.device_index, stream.cuda_stream)
+    try:
+        event = events.get(key)
+        if event is None:
+            event = events[key] = torch.cuda.Event(blocking=True)
+        event.record(stream)
+    except RuntimeError as error:
+        # Callers release memory the queued work reads, such as KV pages a
+        # copy is still gathering, once this returns. Without a recorded
+        # event, wait on the stream itself.
+        events.pop(key, None)
+        logger.warning_once(
+            f"Could not record a host-completion event; waiting on the stream instead: {error}",
+            key="host_completion_tail_event",
+        )
+        stream.synchronize()
+        return
+    event.synchronize()

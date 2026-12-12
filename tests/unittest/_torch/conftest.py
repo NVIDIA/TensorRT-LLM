@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared lifetime fixtures for PyTorch runtime unit tests."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 
 import pytest
@@ -12,3 +12,21 @@ import pytest
 def exit_stack() -> Iterator[ExitStack]:
     with ExitStack() as stack:
         yield stack
+
+
+@pytest.fixture
+def host_completion_mode(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[str], None]]:
+    """Pin ``TLLM_HOST_COMPLETION_EVENTS`` to ``auto`` for one test, whatever the environment says.
+
+    The mode is read once per process, so the cache is cleared after every change and again at
+    teardown. The yielded function sets another mode.
+    """
+    from tensorrt_llm._torch.host_completion import host_completion_policy
+
+    def set_mode(mode: str) -> None:
+        monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", mode)
+        host_completion_policy.cache_clear()
+
+    set_mode("auto")
+    yield set_mode
+    host_completion_policy.cache_clear()

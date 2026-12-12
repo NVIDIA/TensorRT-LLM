@@ -45,7 +45,7 @@ from tensorrt_llm.llmapi.llm_args import (
 from tensorrt_llm.mapping import Mapping
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 pytestmark = pytest.mark.cpu_only
 
@@ -496,6 +496,41 @@ def test_captured_feature_metadata_avoids_eager_metadata_build() -> None:
     runner.retire_staging.reset_mock()
     assert runner.captured_graph_metadata({"seq_lens": [fixed_seq_len]}) == (None, None)
     runner.retire_staging.assert_not_called()
+
+
+@pytest.mark.parametrize(("mode", "expected"), [("auto", {"blocking": True}), ("default", {})])
+def test_token_encoder_replay_records_staging_retirement_in_the_selected_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    host_completion_mode: Callable[[str], None],
+    mode: str,
+    expected: dict[str, bool],
+) -> None:
+    # The next replay waits on this event before reusing the staging buffers.
+    host_completion_mode(mode)
+    created = []
+
+    def create_event(**kwargs: bool) -> Mock:
+        created.append(kwargs)
+        return Mock(name="retirement_event")
+
+    stream = object()
+    monkeypatch.setattr(torch.cuda, "Event", create_event)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    key = (1, 4, 4)
+    metadata = object()
+    runner = EncoderCUDAGraphRunner.__new__(EncoderCUDAGraphRunner)
+    runner.feature_mode = False
+    runner._staging_retirement_event = None
+    runner._capture_h2d_copy = True
+    runner._stage_inputs = Mock()
+    runner.graph_metadata = {key: {"attn_metadata": metadata}}
+    runner.graphs = {key: Mock()}
+    runner.graph_outputs = {key: "outputs"}
+
+    assert runner.replay(key, {"attn_metadata": metadata}) == "outputs"
+
+    assert created == [expected]
+    runner._staging_retirement_event.record.assert_called_once_with(stream)
 
 
 @pytest.mark.parametrize(

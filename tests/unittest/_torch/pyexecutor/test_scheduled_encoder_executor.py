@@ -424,6 +424,66 @@ def test_multimodal_encoder_rejects_unknown_output_lengths_before_batching(monke
         assert [item.id for item in h.executor._waiting_queue] == [image, text]
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(("mode", "done_flags"), [("auto", {"blocking": True}), ("default", {})])
+def test_a_launch_waits_on_events_of_the_selected_host_completion_mode(
+    monkeypatch, host_completion_mode, mode, done_flags
+):
+    """The completion thread synchronizes each launched batch's done event, a background wait:
+    blocking under ``auto``, CUDA's default event under ``default``. The next launch synchronizes
+    the staged-inputs event, a fence: the default event under both. ``_run`` launches one batch on
+    a stand-in runner, and the test reads the events it created."""
+    host_completion_mode(mode)
+    events = []
+
+    def create_event(**flags):
+        events.append((flags, Mock(name=f"event{len(events)}")))
+        return events[-1][1]
+
+    monkeypatch.setattr(torch.cuda, "Event", create_event)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(
+        scheduled_encoder_executor,
+        "merge_requests_to_llm_requests",
+        lambda items, **_kwargs: [
+            SimpleNamespace(return_perf_metrics=False, py_return_context_logits=False)
+            for _ in items
+        ],
+    )
+    flights = []
+    executor = object.__new__(ScheduledEncoderExecutor)
+    executor.__dict__.update(
+        _perf_manager=SimpleNamespace(
+            enabled=False,
+            create_timing_events=lambda: (None, None, None),
+            record_perf_events=lambda start, end: nullcontext(),
+        ),
+        _iter_log=False,
+        _last_staged=None,
+        _slots=threading.Semaphore(2),
+        _execution_stream=None,
+        _runner=Mock(),
+        _complete=Mock(),
+        _completion=Mock(),
+        _fail=Mock(),
+        _cancel_lock=threading.Lock(),
+        _launched_ids=set(),
+        _in_flight=SimpleNamespace(put=flights.append),
+        _iter_counter=0,
+        _waiting_queue=[],
+    )
+
+    executor._run([_item(1, 4)])
+
+    executor._fail.assert_not_called()
+    (flight,) = flights
+    (inputs,), _ = executor._runner.forward.call_args
+    assert [flags for flags, _ in events] == [{}, done_flags]
+    assert inputs.inputs_staged is events[0][1]
+    assert flight.done is events[1][1]
+    flight.done.record.assert_called_once_with()
+
+
 @pytest.mark.parametrize(
     ("max_seq_len", "max_num_tokens"), [(32, 64), (64, 32)], ids=["max_seq_len", "max_num_tokens"]
 )

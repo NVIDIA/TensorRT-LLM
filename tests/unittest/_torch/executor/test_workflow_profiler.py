@@ -884,7 +884,7 @@ def test_pp_loop_call_propagates_actual_slot(
     owner._forward_step_inter_pp = lambda *args, **kwargs: (
         py_executor.PyExecutor._forward_step_inter_pp(owner, *args, **kwargs)
     )
-    monkeypatch.setattr(torch.cuda, "Event", lambda: SimpleNamespace(record=lambda: None))
+    monkeypatch.setattr(torch.cuda, "Event", lambda **flags: SimpleNamespace(record=lambda: None))
     monkeypatch.setattr(py_executor, "SamplerEvent", lambda **kwargs: None, raising=False)
     with (
         execution_trace_observer(tmp_path / "pp.json") as observer,
