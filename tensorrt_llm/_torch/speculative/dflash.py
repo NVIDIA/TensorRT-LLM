@@ -33,7 +33,12 @@ from ..attention.backends import AttentionMetadata
 from ..modules.logits_processor import LogitsProcessor
 from ..pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from ..pyexecutor.llm_request import ATTENTION_DP_DUMMY_REQUEST_ID
-from ..pyexecutor.resource_manager import BaseResourceManager, SpeculativeAcceptance
+from ..pyexecutor.resource_manager import (
+    BaseResourceManager,
+    SpeculativeAcceptance,
+    SpeculativeAcceptanceCapabilities,
+    SpeculativeAcceptancePhase,
+)
 from .accept_stats import maybe_create_recorder
 from .dflash_attention import (
     DFLASH_FOLDED_DECODE_LOWERING,
@@ -910,6 +915,10 @@ class DFlashWorker(SpecWorkerBase):
 
     Reference: https://arxiv.org/pdf/2602.06036
     """
+
+    acceptance_capabilities = SpeculativeAcceptanceCapabilities(
+        phases=frozenset({SpeculativeAcceptancePhase.BASE_STATE}),
+    )
 
     # Whether the block decode reads _ctx_block_tables_read, the per-slot view
     # rebased past _ctx_base_pages. Only then can a slot on the managed pool

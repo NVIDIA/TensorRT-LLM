@@ -41,6 +41,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_man
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import PageTableSpec
 from tensorrt_llm._torch.pyexecutor.kv_cache.regions import RegionProvider
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
+from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm._torch.virtual_memory import RestoreMode
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.logger import logger
@@ -1606,7 +1607,7 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
         self._kda_replay: KDAReplayState | None = None
         self._kda_replay_region: KDAReplayRegion | None = None
         pool_args.setdefault("conv_state_layout", "q_k_v")
-        super().__init__(**pool_args)
+        super().__init__(model_config=model_config, **pool_args)
 
     @staticmethod
     def _append_draft_layers(
@@ -1795,15 +1796,40 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
             attention_page_bytes = attention_intercept // max_resident_sequences
         return attention_slope, attention_intercept, attention_page_bytes
 
+    @classmethod
+    @override
+    def _supported_host_drafter_modes_for_config(
+        cls,
+        spec_config: object | None,
+        *,
+        model_config: object | None = None,
+    ) -> frozenset[SpeculativeDecodingMode]:
+        del model_config
+        num_spec = get_kda_replay_num_spec(spec_config, manager_supports_replay=True)
+        if num_spec is not None and num_spec > 0:
+            return frozenset({SpeculativeDecodingMode.NGRAM})
+        return frozenset()
+
+    @override
+    def _supported_host_drafter_modes(self) -> frozenset[SpeculativeDecodingMode]:
+        num_spec = self._requested_num_spec
+        if num_spec is None:
+            num_spec = get_kda_replay_num_spec(self.spec_config, manager_supports_replay=True)
+        if num_spec is not None and num_spec > 0:
+            return frozenset({SpeculativeDecodingMode.NGRAM})
+        return frozenset()
+
     @override
     def _initialize_spec_state(self) -> KDAIntermediateState | KDAReplayState | None:
         num_spec = self._requested_num_spec
         if num_spec is None:
             num_spec = get_kda_replay_num_spec(self.spec_config, manager_supports_replay=True)
-        self.kda_context_only = self.kda_context_only and num_spec is not None
+        has_replay = num_spec is not None and num_spec > 0
+        self.kda_context_only = self.kda_context_only and has_replay
         if self.kda_context_only:
             return None
-        if num_spec is not None:
+        if has_replay:
+            assert num_spec is not None
             self._kda_replay = create_kda_replay_state(
                 num_spec,
                 self._state_layout,

@@ -3125,6 +3125,14 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
         llm_config = getattr(pretrained_config, "llm_config", None) or pretrained_config
         return NemotronHForCausalLM.get_recurrent_kv_cache_manager_cls(llm_config)
 
+    @staticmethod
+    def validate_spec_config(
+        spec_config: Optional[object], pretrained_config: Optional[object] = None
+    ) -> None:
+        """Forward speculative decoding validation to the NemotronH backbone."""
+        llm_config = getattr(pretrained_config, "llm_config", None) or pretrained_config
+        NemotronHForCausalLM.validate_spec_config(spec_config, llm_config)
+
     def post_config(self):
         # use llm.config as config for pytorch model engine
         self.config = self.llm.config

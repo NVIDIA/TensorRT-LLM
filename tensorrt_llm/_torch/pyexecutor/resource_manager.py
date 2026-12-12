@@ -256,6 +256,27 @@ class SpeculativeAcceptance(NamedTuple):
     leaf_positions: Optional[Callable[[], torch.Tensor]] = None
 
 
+@dataclass(frozen=True)
+class SpeculativeAcceptanceCapabilities:
+    """Acceptance events a speculative worker emits on the cache manager.
+
+    Workers declare what they actually emit during verification; cache managers
+    check those facts against the events they require.
+
+    Attributes:
+        phases: Acceptance phases this worker emits via
+            ``on_speculative_acceptance``.
+        verifies_tree: Whether this worker verifies a token tree rather than a
+            linear chain.
+        provides_leaf_positions: Whether ``SpeculativeAcceptance.leaf_positions``
+            is populated on ``BASE_STATE``.
+    """
+
+    phases: frozenset[SpeculativeAcceptancePhase] = frozenset()
+    verifies_tree: bool = False
+    provides_leaf_positions: bool = False
+
+
 class BaseResourceManager(ABC):
     # A cache that omits generation-only state overrides this; see
     # is_context_only_kv_cache.

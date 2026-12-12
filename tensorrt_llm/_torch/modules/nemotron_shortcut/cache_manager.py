@@ -73,6 +73,7 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
             pretrained_config=config,
             dtype=dtype,
             conv_section_widths=config.gdp_conv_section_widths,
+            model_config=model_config,
             **kwargs,
         )
 

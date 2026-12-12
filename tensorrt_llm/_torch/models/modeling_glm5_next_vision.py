@@ -1125,6 +1125,13 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
         return Glm5NextForCausalLM.get_recurrent_kv_cache_manager_cls(pretrained_config)
 
     @staticmethod
+    def validate_spec_config(
+        spec_config: Optional[object], pretrained_config: Optional[object] = None
+    ) -> None:
+        """Forward speculative decoding validation to the text decoder."""
+        Glm5NextForCausalLM.validate_spec_config(spec_config, pretrained_config)
+
+    @staticmethod
     def requires_kv_cache_manager_v2(pretrained_config: Any = None) -> bool:
         return Glm5NextForCausalLM.requires_kv_cache_manager_v2(pretrained_config)
 

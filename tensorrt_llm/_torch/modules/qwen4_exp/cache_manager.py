@@ -58,6 +58,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.regions import RegionProvider
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     KVCacheManager,
     SpeculativeAcceptance,
+    SpeculativeAcceptancePhase,
     get_pp_layers,
 )
 from tensorrt_llm._utils import TensorWrapper, binding_to_torch_dtype, convert_to_torch_tensor
@@ -278,7 +279,7 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
                 pretrained_config = model_config.pretrained_config
             # QSA selects this manager for other GDN models too; they have no PLE
             # state and no in-forward snapshot split of it.
-            if not is_qwen4_exp(model_config.pretrained_config):
+            if not self._is_qwen4_exp_config(model_config.pretrained_config):
                 sparse_attention_config = None
             elif inforward_snapshot_min_main is None and model is not None:
                 inforward_snapshot_min_main = int(
@@ -321,7 +322,7 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
             self.qsa_sparse_layer_ids = [i for i, active in enumerate(layer_mask) if active]
         self._is_ple_draft = pool_args.get("is_draft", False)
         pool_args.setdefault("conv_state_layout", "q_k_v")
-        super().__init__(layer_mask=layer_mask, **pool_args)
+        super().__init__(layer_mask=layer_mask, model_config=model_config, **pool_args)
 
     @cached_property
     def qsa_local_sparse_layer_ids(self) -> list[int]:
@@ -867,20 +868,150 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
             return None
         return self._ple_speculative_records[layer_idx]
 
+    @staticmethod
+    def _supports_side_state_spec_config(spec_config: object | None) -> bool:
+        """Whether ``spec_config`` routes to a linear one-model MTP worker that commits PLE/QSA."""
+        mode = getattr(spec_config, "spec_dec_mode", None)
+        if mode is None:
+            return False
+        return mode.is_mtp_vanilla() or (
+            mode.is_mtp_eagle_one_model() and not getattr(spec_config, "use_dynamic_tree", False)
+        )
+
+    @classmethod
+    def validate_side_state_spec_config(
+        cls, spec_config: object | None, *, check_host_drafter: bool = True
+    ) -> None:
+        """Require linear one-model MTP whenever QSA or PLE side state is active.
+
+        With ``check_host_drafter=False`` a host-drafter mode is left to the cache manager
+        the executor builds.
+        """
+        from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
+
+        if spec_config is None:
+            return
+        mode = getattr(spec_config, "spec_dec_mode", None)
+        if not isinstance(mode, SpeculativeDecodingMode):
+            raise ValueError(
+                f"{cls.__name__} requires spec_config.spec_dec_mode to be a "
+                f"SpeculativeDecodingMode; got {type(mode).__name__}."
+            )
+        if mode.is_none() or (mode.has_spec_drafter() and not check_host_drafter):
+            return
+        if cls._supports_side_state_spec_config(spec_config):
+            return
+        detail = (
+            f"{mode.name} with use_dynamic_tree=True"
+            if mode.is_mtp_eagle_one_model() and getattr(spec_config, "use_dynamic_tree", False)
+            else mode.name
+        )
+        raise ValueError(
+            f"Qwen4-Exp does not support speculative decoding mode {detail} because PLE and QSA "
+            "side states are only committed under linear one-model MTP. Use linear MTP or "
+            "MTP-Eagle (use_dynamic_tree=False), or disable speculative decoding."
+        )
+
+    @staticmethod
+    def _is_qwen4_exp_config(pretrained_config: object | None) -> bool:
+        """Whether ``pretrained_config`` is Qwen4-Exp or wraps a Qwen4-Exp ``text_config``."""
+        if pretrained_config is None:
+            return False
+        text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
+        return is_qwen4_exp(pretrained_config) or is_qwen4_exp(text_config)
+
+    @classmethod
+    def _has_qwen4_side_state_config(
+        cls,
+        pretrained_config: object | None,
+        *,
+        qsa_enabled: bool = False,
+        ple_enabled: bool = False,
+    ) -> bool:
+        if qsa_enabled or ple_enabled:
+            return True
+        if pretrained_config is None:
+            return False
+        text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
+        return (
+            cls._is_qwen4_exp_config(pretrained_config)
+            or bool(getattr(pretrained_config, "ple_layer_ids", None))
+            or bool(getattr(text_config, "ple_layer_ids", None))
+        )
+
+    @classmethod
+    def _validate_side_state_contract(
+        cls,
+        spec_config: object | None,
+        *,
+        model_config: object | None = None,
+        check_host_drafter: bool = True,
+    ) -> None:
+        if spec_config is None:
+            return
+        cls.validate_side_state_spec_config(spec_config, check_host_drafter=check_host_drafter)
+        mode = getattr(spec_config, "spec_dec_mode", None)
+        if mode.is_none() or mode.has_spec_drafter():
+            return
+        from tensorrt_llm._torch.speculative.utils import resolve_spec_worker_cls
+
+        worker_cls = resolve_spec_worker_cls(spec_config, model_config)
+        if worker_cls is None:
+            raise ValueError(
+                f"{cls.__name__} cannot validate speculative decoding mode "
+                f"{mode.name}: no one-engine worker is registered for it."
+            )
+        cls._validate_worker_acceptance_capabilities(
+            worker_cls.__name__,
+            worker_cls.acceptance_capabilities,
+            required_phases=frozenset(
+                {
+                    SpeculativeAcceptancePhase.BASE_STATE,
+                    SpeculativeAcceptancePhase.AUXILIARY_STATE,
+                }
+            ),
+        )
+
+    @classmethod
+    @override
+    def validate_spec_config(
+        cls,
+        spec_config: object | None,
+        *,
+        model_config: object | None = None,
+        check_host_drafter: bool = True,
+    ) -> None:
+        pretrained_config = getattr(model_config, "pretrained_config", None)
+        sparse_cfg = getattr(model_config, "sparse_attention_config", None)
+        qsa_enabled = getattr(sparse_cfg, "algorithm", None) == "qsa" and (
+            pretrained_config is None or cls._is_qwen4_exp_config(pretrained_config)
+        )
+        if cls._has_qwen4_side_state_config(pretrained_config, qsa_enabled=qsa_enabled):
+            cls._validate_side_state_contract(
+                spec_config, model_config=model_config, check_host_drafter=check_host_drafter
+            )
+            return
+        super().validate_spec_config(
+            spec_config, model_config=model_config, check_host_drafter=check_host_drafter
+        )
+
+    @override
+    def _validate_spec_config(self) -> None:
+        if self._has_qwen4_side_state_config(
+            self._pretrained_config,
+            qsa_enabled=self._qsa_enabled,
+            ple_enabled=self._ple_params is not None,
+        ):
+            type(self)._validate_side_state_contract(
+                self.spec_config, model_config=self._model_config
+            )
+            return
+        super()._validate_spec_config()
+
     @cached_property
     def _commits_speculative_records(self) -> bool:
-        """Whether the worker of this configuration has the PLE and QSA state committed.
-
-        The one-model MTP workers do, except the MTP-Eagle dynamic tree, which raises no
-        auxiliary phase.
-        """
-        spec_config = self.spec_config
-        if spec_config is None:
-            return False
-        mode = spec_config.spec_dec_mode
-        return mode.is_mtp_vanilla() or (
-            mode.is_mtp_eagle_one_model() and not spec_config.use_dynamic_tree
-        )
+        """Whether the worker of this configuration has the PLE and QSA state committed."""
+        return self._supports_side_state_spec_config(self.spec_config)
 
     @override
     def _commit_auxiliary_speculative_state(self, acceptance: SpeculativeAcceptance) -> None:

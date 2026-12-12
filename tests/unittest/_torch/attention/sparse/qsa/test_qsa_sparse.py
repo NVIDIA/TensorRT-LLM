@@ -2141,6 +2141,16 @@ def test_qsa_mixed_batch_restores_each_target_layers_rejected_entries() -> None:
         assert torch.all(cache[~restored] == -1)
 
 
+def test_qsa_draft_layer_takes_no_speculative_snapshot() -> None:
+    """Only target layers capture QSA speculative snapshots; a draft layer drops any prior
+    record and holds none."""
+    manager = _qsa_record_manager({1: object()}, None)
+
+    _capture_four_token_verification(manager, layer_idx=1)
+
+    assert manager._qsa_speculative_records == {}
+
+
 @pytest.mark.parametrize(
     ("seq_lens", "num_contexts", "use_graph"),
     [
@@ -2229,24 +2239,25 @@ def test_qsa_speculative_snapshot_takes_the_generation_suffix(
 
 
 @pytest.mark.parametrize(
-    ("spec_config", "layer_idx"),
+    "spec_config",
     [
-        (None, 1),
-        (Eagle3DecodingConfig(max_draft_len=3, speculative_model="draft"), 0),
-        (MTPDecodingConfig(**_MTP_EAGLE_TREE), 0),
+        Eagle3DecodingConfig(max_draft_len=3, speculative_model="draft"),
+        MTPDecodingConfig(**_MTP_EAGLE_TREE),
     ],
-    ids=["mtp_draft_layer", "eagle3_target_layer", "mtp_eagle_tree_target_layer"],
+    ids=["eagle3", "mtp_eagle_tree"],
 )
-def test_qsa_layer_whose_entries_no_acceptance_restores_takes_no_snapshot(
-    spec_config: MTPDecodingConfig | Eagle3DecodingConfig | None, layer_idx: int
+def test_qsa_manager_rejects_spec_configs_without_side_state_commit(
+    spec_config: MTPDecodingConfig | Eagle3DecodingConfig,
 ) -> None:
-    """Acceptance restores rejected entries in the target's layers, under MTPWorker and
-    MTPEagleWorker. A verification anywhere else drops the layer's earlier record and holds none."""
-    manager = _qsa_record_manager({layer_idx: object()}, spec_config)
+    """Qwen4ExpHybridCacheManager rejects speculative modes whose workers do not restore QSA
+    and PLE side state."""
+    manager = _qsa_record_manager(spec_config=spec_config)
+    manager._qsa_enabled = True
+    manager._ple_params = None
+    manager._model_config = None
 
-    _capture_four_token_verification(manager, layer_idx)
-
-    assert manager._qsa_speculative_records == {}
+    with pytest.raises(ValueError, match="Qwen4-Exp does not support speculative decoding mode"):
+        manager._validate_spec_config()
 
 
 class _QsaPageConverter:

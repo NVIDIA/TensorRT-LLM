@@ -71,6 +71,7 @@ from .modeling_utils import (
     register_auto_model,
     resolve_recurrent_kv_cache_manager_cls,
     resolve_recurrent_state_spec,
+    validate_model_spec_config,
 )
 
 if TYPE_CHECKING:
@@ -932,6 +933,14 @@ class MiniCPMV4_6Model(PreTrainedModel):
         """Return the cache manager class of the language model that ``text_config`` selects."""
         text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
         return resolve_recurrent_kv_cache_manager_cls(text_config)
+
+    @staticmethod
+    def validate_spec_config(
+        spec_config: Optional[object], pretrained_config: Optional[object] = None
+    ) -> None:
+        """Forward speculative decoding validation to the language model of ``text_config``."""
+        text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
+        validate_model_spec_config(spec_config, text_config)
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig], *args, **kwargs):
         config = model_config.pretrained_config

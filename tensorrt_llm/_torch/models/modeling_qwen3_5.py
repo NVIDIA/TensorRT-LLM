@@ -814,6 +814,14 @@ class _Qwen3_5VLModel(Qwen3VLModelBase):
         text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
         return Qwen3NextForCausalLM.get_recurrent_kv_cache_manager_cls(text_config)
 
+    @staticmethod
+    def validate_spec_config(
+        spec_config: Optional[object], pretrained_config: Optional[object] = None
+    ) -> None:
+        """Forward speculative decoding validation to the hybrid text decoder."""
+        text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
+        Qwen3NextForCausalLM.validate_spec_config(spec_config, text_config)
+
     def __init__(self, model_config: ModelConfig[PretrainedConfig], *args, **kwargs):
         kwargs["vision_model_class"] = Qwen3VisionModel
         kwargs["disable_fuse_rope"] = kwargs.get("disable_fuse_rope", False)

@@ -30,7 +30,11 @@ import torch
 
 from tensorrt_llm._utils import prefer_pinned
 
-from ..pyexecutor.resource_manager import SpeculativeAcceptance
+from ..pyexecutor.resource_manager import (
+    SpeculativeAcceptance,
+    SpeculativeAcceptanceCapabilities,
+    SpeculativeAcceptancePhase,
+)
 from .interface import SpecMetadata, SpecWorkerBase
 from .suffix_automaton import SuffixAutomatonManager
 
@@ -108,6 +112,9 @@ class SAWorker(SpecWorkerBase):
     """
 
     verifies_on_target_shard = True
+    acceptance_capabilities = SpeculativeAcceptanceCapabilities(
+        phases=frozenset({SpeculativeAcceptancePhase.BASE_STATE}),
+    )
 
     def __init__(self, spec_config: "SADecodingConfig", model_config=None):
         super().__init__()

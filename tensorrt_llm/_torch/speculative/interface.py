@@ -46,6 +46,7 @@ from ..pyexecutor.device_copy import CopySite
 from ..pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
 from ..pyexecutor.resource_manager import (ResourceManagerType,
                                            SpeculativeAcceptance,
+                                           SpeculativeAcceptanceCapabilities,
                                            SpeculativeAcceptancePhase)
 
 if TYPE_CHECKING:
@@ -2383,6 +2384,13 @@ class SpecWorkerBase(nn.Module, ABC):
     # reads every tree node's logits) and DFlash / DSpark (their own
     # VocabParallelHead selection) leave it False.
     verifies_on_target_shard: ClassVar[bool] = False
+
+    # Acceptance events this worker emits on ``attn_metadata.kv_cache_manager``.
+    # Defaults to empty so a new worker fails closed against recurrent cache
+    # managers until it explicitly commits accepted state.
+    acceptance_capabilities: ClassVar[
+        SpeculativeAcceptanceCapabilities] = SpeculativeAcceptanceCapabilities(
+        )
 
     def __init__(self,
                  use_separate_draft_kv_cache: bool = False,

@@ -58,7 +58,10 @@ from ..models.checkpoints.mx import model_loading as mx_loading
 from ..models.checkpoints.weight_load_plan import WeightLoadPlan
 from ..models.modeling_utils import (DecoderModelForCausalLM,
                                      ModelLoaderMetricNames,
-                                     get_registered_model_class, timing_metric)
+                                     get_registered_model_class,
+                                     resolve_recurrent_state_spec,
+                                     timing_metric, validate_model_spec_config,
+                                     validate_recurrent_manager_spec_config)
 from ..modules.embedding import Embedding, LMHead
 from ..modules.low_m_gemm import LOW_M_GEMM_ACTIVE, prepare_low_m_gemm
 from ..moe.fused_moe.moe_load_balancer import (BaseMoeLoadBalancer,
@@ -493,6 +496,23 @@ def release_localized_moe_weights(model: torch.nn.Module) -> None:
             f"Releasing a localized MoE weight bank also failed: {error!r}")
     if errors:
         raise errors[0]
+
+
+def validate_recurrent_spec_config(config: ModelConfig,
+                                   llm_args: TorchLlmArgs) -> None:
+    """Validate speculative decoding contracts for recurrent-state models before weight load."""
+    spec_config = config.spec_config
+    if spec_config is None:
+        return
+    pretrained_config = config.pretrained_config
+    validate_model_spec_config(spec_config, pretrained_config)
+    spec = resolve_recurrent_state_spec(pretrained_config)
+    if spec is None or not any(spec.recurrent_layer_mask):
+        return
+    uses_v2 = llm_args.kv_cache_config.use_kv_cache_manager_v2 is True
+    validate_recurrent_manager_spec_config(config,
+                                           check_host_drafter=uses_v2,
+                                           use_kv_cache_manager_v2=uses_v2)
 
 
 def validate_lm_head_output_dtype(model: torch.nn.Module,
@@ -2091,6 +2111,7 @@ class ModelLoader:
             config, self.llm_args.kv_cache_config.mamba_ssm_cache_dtype,
             self.llm_args.kv_cache_config.mamba_ssm_stochastic_rounding,
             self.llm_args.kv_cache_config.mamba_ssm_philox_rounds)
+        validate_recurrent_spec_config(config, self.llm_args)
 
         # Allow overriding the number of layers via environment variable
         # Note: This is kept for backward compatibility, but model_kwargs is preferred

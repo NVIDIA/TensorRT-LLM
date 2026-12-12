@@ -135,6 +135,7 @@ from ..moe.fused_moe.interface import MoESchedulerKind
 from ..moe.fused_moe.routing import DeepSeekV3MoeRoutingMethod
 from ..nccl_window_tensor_scope import nccl_window_tensor_scoped_module
 from ..recurrent_state_spec import RecurrentStateSpec, recurrent_state_spec_from_mamba_params
+from ..speculative.interface import SpeculativeDecodingMode
 from ..utils import AuxStreamType, Fp4QuantizedTensor
 from .modeling_kimi_k3_loader import (
     _KIMI_K3_MXFP8_SHARED_EXPERT_ENV,
@@ -2833,9 +2834,6 @@ class KimiLinearForCausalLM(
         cfg = _get_text_config(model_config.pretrained_config)
         assert model_config.mapping.pp_size == 1, "Kimi K3 does not support pipeline parallelism"
         spec_config = getattr(model_config, "spec_config", None)
-
-        # Helix: swap in the repurposed mapping; restored after super().__init__.
-        self._setup_helix_mappings(model_config, cfg, spec_config)
         # Supported spec-dec modes:
         # - SA (suffix automaton): one-engine in-forward drafting, no draft
         #   weights; the KDA/MLA verify paths below implement multi-token
@@ -2852,12 +2850,10 @@ class KimiLinearForCausalLM(
         #   only place the mode has to be admitted.
         # Modes needing draft heads (MTP/Eagle) are blocked until a
         # draft-head checkpoint exists.
-        assert (
-            spec_config is None
-            or spec_config.spec_dec_mode.is_sa()
-            or spec_config.spec_dec_mode.is_dflash()
-            or spec_config.spec_dec_mode.is_dspark()
-        ), "Kimi K3 supports speculative decoding only with SA, DFlash or DSpark"
+        self.validate_spec_config(spec_config, cfg)
+
+        # Helix: swap in the repurposed mapping; restored after super().__init__.
+        self._setup_helix_mappings(model_config, cfg, spec_config)
         super().__init__(
             KimiLinearModel(model_config),
             model_config,
@@ -3069,3 +3065,35 @@ class KimiLinearForCausalLM(
         from ..modules.kimi_kda.cache_manager import KimiK3HybridCacheManager
 
         return KimiK3HybridCacheManager
+
+    @staticmethod
+    def validate_spec_config(
+        spec_config: Optional[object], pretrained_config: Optional[object] = None
+    ) -> None:
+        """Validate speculative decoding modes supported by Kimi K3."""
+        del pretrained_config
+        if spec_config is None:
+            return
+        mode = getattr(spec_config, "spec_dec_mode", None)
+        if not isinstance(mode, SpeculativeDecodingMode):
+            raise ValueError(
+                "Kimi K3 requires spec_config.spec_dec_mode to be a SpeculativeDecodingMode; "
+                f"got {type(mode).__name__}."
+            )
+        if mode.is_none():
+            return
+        if mode.is_sa() or mode.is_dflash():
+            return
+        if mode.is_dspark():
+            if getattr(spec_config, "draft_is_embedded_in_target", False):
+                raise ValueError(
+                    "Kimi K3 does not support embedded DSpark "
+                    "(draft_is_embedded_in_target=True) because its worker does not commit "
+                    "recurrent state after verification. Use SA, DFlash, or a standalone "
+                    "DSpark drafter."
+                )
+            return
+        raise ValueError(
+            "Kimi K3 supports speculative decoding only with SA, DFlash, or a standalone DSpark "
+            f"drafter; got {mode.name}."
+        )

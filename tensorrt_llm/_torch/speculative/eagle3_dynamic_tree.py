@@ -24,6 +24,10 @@ import triton.language as tl
 from tensorrt_llm._utils import get_sm_version, is_sm_100f, nvtx_range
 
 from ..attention.backends import AttentionMetadata
+from ..pyexecutor.resource_manager import (
+    SpeculativeAcceptanceCapabilities,
+    SpeculativeAcceptancePhase,
+)
 from .eagle3 import Eagle3OneModelWorker
 
 if TYPE_CHECKING:
@@ -178,6 +182,16 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
 
     # Tree verification reads the target logits of every tree node itself.
     verifies_on_target_shard = False
+    acceptance_capabilities = SpeculativeAcceptanceCapabilities(
+        phases=frozenset(
+            {
+                SpeculativeAcceptancePhase.BASE_STATE,
+                SpeculativeAcceptancePhase.AUXILIARY_STATE,
+            }
+        ),
+        verifies_tree=True,
+        provides_leaf_positions=False,
+    )
 
     def __init__(
         self, spec_config: "EagleDecodingConfig", mapping, use_separate_draft_kv_cache: bool = False

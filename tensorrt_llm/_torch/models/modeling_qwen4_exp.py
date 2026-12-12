@@ -1167,6 +1167,7 @@ class Qwen4ExpForCausalLM(SpecDecOneEngineForCausalLM[Qwen4ExpModel, PretrainedC
         _normalize_qwen35_exclude_modules(model_config)
         _normalize_qwen35_quant_config_dict(model_config)
         spec_config = getattr(model_config, "spec_config", None)
+        self.validate_spec_config(spec_config, model_config.pretrained_config)
         if spec_config is not None and spec_config.spec_dec_mode.is_mtp_one_model():
             # The checkpoint contains one trained layer. Multi-token drafting
             # replays that layer recurrently rather than expecting distinct weights.
@@ -1243,6 +1244,16 @@ class Qwen4ExpForCausalLM(SpecDecOneEngineForCausalLM[Qwen4ExpModel, PretrainedC
         from ..modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
 
         return Qwen4ExpHybridCacheManager
+
+    @staticmethod
+    def validate_spec_config(
+        spec_config: Optional[object], pretrained_config: Optional[object] = None
+    ) -> None:
+        """Validate speculative decoding modes supported by Qwen4-Exp."""
+        del pretrained_config
+        from ..modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
+
+        Qwen4ExpHybridCacheManager.validate_side_state_spec_config(spec_config)
 
     def load_weights(
         self,
@@ -1469,6 +1480,14 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLModelBase):
         """Return the text core's cache manager class."""
         text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
         return Qwen4ExpForCausalLM.get_recurrent_kv_cache_manager_cls(text_config)
+
+    @staticmethod
+    def validate_spec_config(
+        spec_config: Optional[object], pretrained_config: Optional[object] = None
+    ) -> None:
+        """Forward speculative decoding validation to the text core."""
+        text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
+        Qwen4ExpForCausalLM.validate_spec_config(spec_config, text_config)
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig], *args, **kwargs) -> None:
         kwargs["vision_model_class"] = Qwen3VisionModel

@@ -4631,14 +4631,14 @@ def _build_v2_hybrid_with_mamba_layer(
 def _make_wide_spec_config(max_draft_len=2, tokens_per_gen_step=5):
     """Spec config whose per-step token width is wider than draft depth.
 
-    This mirrors parallel-draft style metadata closely enough for cache-manager
-    sizing without constructing the full speculative worker stack.
+    Uses a real dynamic-tree MTP config so V2 cache-manager contract validation
+    sees a genuine SpeculativeDecodingMode.
     """
-    return SimpleNamespace(
+    return MTPDecodingConfig(
         max_draft_len=max_draft_len,
+        use_dynamic_tree=True,
+        dynamic_tree_max_topK=2,
         max_total_draft_tokens=tokens_per_gen_step - 1,
-        tokens_per_gen_step=tokens_per_gen_step,
-        spec_dec_mode=SimpleNamespace(use_one_engine=lambda: False),
     )
 
 
@@ -12279,51 +12279,26 @@ def test_mtp_eagle_acceptance_keeps_the_accepted_ple_state_after_drafting() -> N
 
 
 @skip_no_cuda
-def test_eagle3_acceptance_leaves_the_ple_state_as_verification_wrote_it() -> None:
-    """Qwen4-Exp keeps the accepted PLE state under one-model MTP only. Under Eagle3 the PLE layer has no record to
-    leave candidates on, and a step that accepts fewer tokens leaves the state after all three verified tokens."""
-    mgr = _build_ple_acceptance_manager(
-        Eagle3DecodingConfig(max_draft_len=2, speculative_model="draft")
-    )
-    try:
-        mgr._refresh_dummy_request_mask([False] * 2)
-        initial = _fill_ple_pools(mgr)
-        verify, tokens, values = _ple_layer_verification(mgr)
-        verify(mgr)
-        assert mgr.ple_speculative_record(0) is None
-        worker = _acceptance_worker("eagle3", torch.tensor([2, 1], dtype=torch.int32).cuda())
-        _run_whole_step(worker, mgr, lambda **kwargs: None)
-        _assert_ple_prefix_state(mgr, initial, tokens, values, accepted=[3, 3])
-    finally:
-        mgr.shutdown()
-
-
-@skip_no_cuda
-def test_mtp_eagle_tree_step_stages_no_ple_or_qsa_state() -> None:
-    """MTPEagleDynamicTreeWorker raises no auxiliary phase, so the manager hands the PLE layer no record and lets no
-    QSA layer take a snapshot. A step that accepts only the golden token leaves the state after all three verified
-    tokens."""
-    mgr = _build_ple_acceptance_manager(
+@pytest.mark.parametrize(
+    "spec_config",
+    [
+        Eagle3DecodingConfig(max_draft_len=2, speculative_model="draft"),
         MTPDecodingConfig(
             max_draft_len=2,
             use_dynamic_tree=True,
             dynamic_tree_max_topK=2,
             max_total_draft_tokens=4,
-        )
-    )
-    try:
-        mgr._refresh_dummy_request_mask([False] * 2)
-        initial = _fill_ple_pools(mgr)
-        verify, tokens, values = _ple_layer_verification(mgr)
-        verify(mgr)
-        assert mgr.ple_speculative_record(0) is None
-        assert not mgr.commits_qsa_speculative_record(2)
-        worker = _acceptance_worker("mtp_eagle_tree", torch.ones(2, dtype=torch.int32).cuda())
-        with pytest.raises(_DraftStarted):
-            _run_acceptance(worker, mgr, num_seqs=2, num_contexts=0, state_slots=_PLE_SLOTS)
-        _assert_ple_prefix_state(mgr, initial, tokens, values, accepted=[3, 3])
-    finally:
-        mgr.shutdown()
+        ),
+        SADecodingConfig(max_draft_len=2),
+        DFlashDecodingConfig(max_draft_len=2, speculative_model="draft"),
+    ],
+    ids=["eagle3", "mtp_eagle_tree", "sa", "dflash"],
+)
+def test_qwen4_exp_cache_manager_rejects_unsupported_spec_config(spec_config) -> None:
+    """Qwen4-Exp only commits PLE and QSA side state under linear one-model MTP, so its cache
+    manager rejects other speculative decoding configurations at construction."""
+    with pytest.raises(ValueError, match="Qwen4-Exp does not support speculative decoding mode"):
+        _build_ple_acceptance_manager(spec_config)
 
 
 def _hold_qsa_record(mgr: Qwen4ExpHybridCacheManager, layer_idx: int) -> torch.Tensor:
@@ -12368,22 +12343,6 @@ def test_mtp_acceptance_restores_the_qsa_entries_of_rejected_tokens_in_target_la
         )
         with pytest.raises(_DraftStarted):
             _run_acceptance(worker, mgr, num_seqs=2, num_contexts=0, state_slots=[3, 1])
-    finally:
-        mgr.shutdown()
-
-
-@skip_no_cuda
-def test_eagle3_acceptance_leaves_the_qsa_entries_as_verification_wrote_them() -> None:
-    mgr = _build_ple_acceptance_manager(
-        Eagle3DecodingConfig(max_draft_len=2, speculative_model="draft")
-    )
-    try:
-        mgr._refresh_dummy_request_mask([False] * 2)
-        assert not mgr.commits_qsa_speculative_record(2)
-        target_entries = _hold_qsa_record(mgr, layer_idx=2)
-        worker = _acceptance_worker("eagle3", torch.tensor([2, 3], dtype=torch.int32).cuda())
-        _run_whole_step(worker, mgr, lambda **kwargs: None)
-        assert target_entries.tolist() == [1, 1, 1, 1]
     finally:
         mgr.shutdown()
 

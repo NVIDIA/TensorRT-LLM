@@ -607,6 +607,7 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
 
     _speculative_state: Mamba2State | ReplayHistory
     mamba_metadata_cls = ReplayMamba2Metadata
+    supports_tree_spec_acceptance = True
     _replay_region: Mamba2ReplayRegion | None = None
     _context_only = False
 
@@ -645,7 +646,7 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
         self._context_only = _is_disagg_context_server(pool_args.get("is_disagg", False))
         self._replay_region = None
         pool_args.setdefault("conv_state_layout", "x_b_c")
-        super().__init__(**pool_args)
+        super().__init__(model_config=model_config, **pool_args)
 
     @override
     def _initialize_spec_state(self) -> Mamba2State | ReplayHistory:
