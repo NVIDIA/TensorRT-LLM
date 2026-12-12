@@ -485,12 +485,14 @@ so no rank frees it alone. ``MPI_Finalize`` releases it with the process. If
 the leader also could not confirm its last notices to a
 remote follower, even with one more look after the meeting, that follower may
 still be waiting for them; without the meeting, no ``ZeroMqQueue`` follower is
-confirmed once the leader has put a notice on its queue. The leader's executor
-then fails as a crashed loop does, and the
-rank-crash kill ends the world even when a client has received the error,
+confirmed once the leader has put a notice on its queue after the last
+quiescence vote. The leader's executor then fails as a crashed loop does, and
+the rank-crash kill ends the world even when a client has received the error,
 unless ``TLLM_RANK_CRASH_HARD_KILL_GRACE=-1`` disables it: launcher containment
-then has to end it, as below. A loop that put no notice on its queues left no
-``ZeroMqQueue`` follower waiting for one, so its missed meeting is only logged.
+then has to end it, as below. Every rank enters the quiescence vote only after
+it took each notice sent before it, so a loop whose last notice on its queues
+was followed by a vote, or that put none on them, left no ``ZeroMqQueue``
+follower waiting for one: its missed meeting is only logged.
 A failed loop closes at once. The ready path keeps
 its existing count/payload behavior; active single-round broadcasting is not
 routed through notification. No Python polling thread or periodic wake timer is

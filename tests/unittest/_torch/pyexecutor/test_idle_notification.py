@@ -1227,7 +1227,7 @@ def test_real_fetch_has_one_original_batch_deadline_and_parks_only_if_idle(
         control_requests=[],
         is_shutdown=False,
         _has_pending_connector_transfers=lambda: False,
-        _idle_notification_runtime=object(),
+        _idle_notification_runtime=Mock(spec=IdleNotificationRuntime),
         dist=dist,
         request_accumulated=[],
         hang_detector=SimpleNamespace(pause=nullcontext),
@@ -1302,7 +1302,7 @@ def test_real_fetch_does_not_park_while_a_peer_has_pending_work(
     executor.dist.supports_single_round_broadcast = False
     executor.dist.allgather = Mock(return_value=[False, True])
     executor.is_shutdown = shutdown
-    executor._idle_notification_runtime = object() if enabled else None
+    executor._idle_notification_runtime = Mock(spec=IdleNotificationRuntime) if enabled else None
     executor.hang_detector = SimpleNamespace(pause=nullcontext)
     executor.executor_request_queue = SimpleNamespace(
         get_from_request_queue=Mock(return_value=[]),
@@ -1346,7 +1346,7 @@ def test_real_fetch_does_not_block_while_a_receive_retires(enabled) -> None:
         has_retiring_gen_receives=True, has_local_retiring_gen_receives=True
     )
     executor.is_shutdown = False
-    executor._idle_notification_runtime = object() if enabled else None
+    executor._idle_notification_runtime = Mock(spec=IdleNotificationRuntime) if enabled else None
     executor.hang_detector = SimpleNamespace(pause=nullcontext)
     executor.executor_request_queue = SimpleNamespace(get_from_request_queue=Mock(return_value=[]))
     executor.request_broadcaster = SimpleNamespace(broadcast=Mock(return_value=[]))
@@ -1387,7 +1387,7 @@ def test_a_tracked_send_bounds_the_idle_fetch_by_the_poll_interval(enabled) -> N
     executor.kv_cache_transceiver = SimpleNamespace(check_gen_transfer_complete=lambda: True)
     executor.async_transfer_manager.has_any_inflight_requests = lambda: True
     executor._idle_kv_transfer_poll_timeout = lambda: interval
-    executor._idle_notification_runtime = object() if enabled else None
+    executor._idle_notification_runtime = Mock(spec=IdleNotificationRuntime) if enabled else None
     executor.hang_detector = SimpleNamespace(pause=nullcontext)
     executor.executor_request_queue = SimpleNamespace(get_from_request_queue=Mock(return_value=[]))
     executor.request_broadcaster = SimpleNamespace(broadcast=Mock(return_value=[]))
@@ -1458,7 +1458,7 @@ def test_two_rank_fetch_preserves_collective_order_and_progress(
         executor.dist.allgather = lambda value: gather(rank, value)
         executor.dist.broadcast_int64 = lambda header, **kwargs: gather(rank, header)[0]
         executor.is_shutdown = False
-        executor._idle_notification_runtime = object()
+        executor._idle_notification_runtime = Mock(spec=IdleNotificationRuntime)
         executor.hang_detector = SimpleNamespace(pause=nullcontext)
         # Nothing is queued at the leader's last check before its proposal.
         executor.executor_request_queue = SimpleNamespace(
@@ -1627,7 +1627,9 @@ def test_a_two_rank_benchmark_transition_with_different_local_live_counts(attent
         executor.dist.broadcast_int64 = lambda header, **kw: collective(rank, "count", header)[0]
         executor.dist.broadcast = lambda payload, root=0: collective(rank, "payload", payload)[0]
         executor.is_shutdown = False
-        executor._idle_notification_runtime = None if refused else object()
+        executor._idle_notification_runtime = (
+            None if refused else Mock(spec=IdleNotificationRuntime)
+        )
         executor.hang_detector = SimpleNamespace(pause=nullcontext)
         batches = iter([[], [item]])
 
@@ -1714,7 +1716,7 @@ def _paired_rank(rank: int, collective, notices: list) -> SimpleNamespace:
     executor.dist.allgather = lambda value: collective(rank, "allgather", value)
     executor.dist.broadcast_int64 = lambda header, **kw: collective(rank, "count", header)[0]
     executor.dist.broadcast = lambda payload, root=0: collective(rank, "payload", payload)[0]
-    executor._idle_notification_runtime = object()
+    executor._idle_notification_runtime = Mock(spec=IdleNotificationRuntime)
     executor.hang_detector = SimpleNamespace(pause=nullcontext)
     executor._handle_special_queue_items = lambda items: items
     broadcaster = RequestBroadcaster(executor.dist, executor.hang_detector)
@@ -2324,37 +2326,60 @@ def test_last_notice_reaches_a_socket_follower_before_close(monkeypatch, complet
     comm.Free.assert_not_called()
 
 
-@pytest.mark.parametrize("noticed", [True, False], ids=["noticed", "no_notice"])
+@pytest.mark.parametrize("notice", ["noticed", "fenced", "no_notice"])
 @pytest.mark.parametrize("met", [True, False], ids=["met", "unmet"])
-def test_a_zeromq_follower_that_misses_teardown_ends_the_world(monkeypatch, met, noticed) -> None:
+def test_a_zeromq_follower_that_misses_teardown_ends_the_world(monkeypatch, met, notice) -> None:
     """ZeroMqQueue reports no delivery, and its close sends a queued notice only within its linger:
     only the meeting shows that a follower had its last notice. So a completed loop's ranks meet
     before any queue closes. If not every rank arrives once a notice went out (here the one that
     carries the shutdown request, still queued at teardown), the leader fails the loop with
     IdleNotificationUndelivered, and the executor's rank-crash kill ends a world in which the
     follower may still wait. A loop that sent no notice (its shutdown came in an ordinary count)
-    left no follower waiting for one: the missed meeting is only logged. Fail-before: a
-    ZeroMqQueue group never met, and its leader's loop ended as completed; then a missed meeting
-    ended the world even when no notice had gone out."""
+    left no follower waiting for one: the missed meeting is only logged. So did a loop whose last
+    notice an idle vote followed ("fenced"): each rank enters the vote's allgather only after it
+    took that notice, and here a busy rank ends the vote, so the shutdown request comes in an
+    ordinary count. Fail-before: a ZeroMqQueue group never met, and its leader's loop ended as
+    completed; then a missed meeting ended the world even when no notice had gone out, or when an
+    idle vote had followed the last one."""
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm.logger import logger
 
     monkeypatch.setattr(runtime, "_REMOTE_MEET_S", 0.05)
     warning = Mock()
     monkeypatch.setattr(logger, "warning", warning)
-    _, _, queues, comm, executor = _held_notice_group(monkeypatch, met=met)
-    worker = IdleNotificationRuntime(comm, None).worker(executor)
-    escalates = noticed and not met
+    delivered, _, queues, comm, executor = _held_notice_group(monkeypatch, met=met)
+    notifier = IdleNotificationRuntime(comm, None)
+    worker = notifier.worker(executor)
+    escalates = notice == "noticed" and not met
     with (
         pytest.raises(runtime.IdleNotificationUndelivered, match=r"followers \[1\]")
         if escalates
         else nullcontext()
     ):
         with worker:
-            if noticed:
-                notification = executor.request_broadcaster.idle_notification
+            notification = executor.request_broadcaster.idle_notification
+            if notice == "noticed":
                 notification.count(0, [], Mock(side_effect=[-1]), lambda: ["shutdown"])
                 assert queues[0].pending == [(0, True, 1)]
+            elif notice == "fenced":
+                notification.count(0, [], Mock(side_effect=[-1]), lambda: ["request"])
+                # The follower takes the notice, then reaches the next vote, which a busy rank
+                # ends; the leader takes the shutdown request without waiting.
+                delivered.extend(queues[0].pending)
+                queues[0].pending.clear()
+                voter = _ordinary_executor()
+                voter._idle_notification_runtime = notifier
+                voter.dist.allgather = Mock(return_value=[False, True])
+                taken = notification.count(
+                    0,
+                    [],
+                    Mock(side_effect=[-1, 1]),
+                    lambda: pytest.fail("a busy vote's leader waited for a request"),
+                    vote=lambda: can_park_idle_requests(voter),
+                    take=lambda: ["shutdown"],
+                )
+                assert taken == (["shutdown"], 1)
+                voter.dist.allgather.assert_called_once_with(False)
             executor._event_loop_completed = True
     assert comm.Ibarrier.call_count == 1
     comm.Free.assert_not_called()
@@ -3858,7 +3883,7 @@ def test_two_rank_idle_transitions_make_the_same_collectives(tier, case) -> None
         executor.dist.broadcast_int64 = lambda header, **kw: collective(rank, "count", header)[0]
         executor.dist.broadcast = lambda payload, root=0: collective(rank, "payload", payload)[0]
         executor.is_shutdown = False
-        executor._idle_notification_runtime = object()
+        executor._idle_notification_runtime = Mock(spec=IdleNotificationRuntime)
         executor.hang_detector = SimpleNamespace(pause=nullcontext)
         fetched = iter([first, [item]])
 
