@@ -117,7 +117,8 @@ class KimiK3ToolParser(BaseToolParser):
         # The same opener for search(): no leading whitespace, which would make
         # a search over a long whitespace run quadratic.
         self._element_opener_regex = re.compile(
-            r"<\|open\|>(?P<kind>argument|json)" + attrs_pattern + r"<\|sep\|>", re.DOTALL
+            r"<\|open\|>(?P<kind>argument|json)(?=\s|<\|sep\|>)" + attrs_pattern + r"<\|sep\|>",
+            re.DOTALL,
         )
         # A call header followed straight by an element opener: used inside a
         # matched element so an unclosed value does not swallow the next call's
