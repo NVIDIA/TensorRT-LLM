@@ -388,12 +388,14 @@ def check_and_rerun(
             "stage's rerun policy (the rerun list log above says why)."
         )
 
+    rerun_attempted = False
     for times in [1, 2]:
         rerun_list = os.path.join(rerun_dir, f"rerun_{times}.txt")
         if not os.path.exists(rerun_list):
             print(f"No failed {rerun_tag} tests need to be rerun {times} time(s)")
             continue
 
+        rerun_attempted = True
         print(f"Rerun test list ({times}):")
         print(Path(rerun_list).read_text())
 
@@ -414,6 +416,10 @@ def check_and_rerun(
                 print(f"The {rerun_tag} tests crashed during rerun attempt (no XML produced).")
                 break
             print(f"The {rerun_tag} tests still failed after rerun attempt.")
+
+    # This function handles a failed session; no candidates do not mean it recovered.
+    if not rerun_attempted:
+        outcome.not_rerun = True
 
     return outcome
 

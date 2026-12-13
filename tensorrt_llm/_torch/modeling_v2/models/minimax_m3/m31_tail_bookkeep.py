@@ -5,91 +5,13 @@
 TP8 retains its specialized FOLD_F3 producer; this mixin changes no TP8 path.
 """
 
-from typing import Optional
-
 import torch
 
-from tensorrt_llm._torch.speculative.interface import _RNG_SLOT_SPAN
-from tensorrt_llm.logger import logger
-
-# ``SpecMetadata.tail_bookkeep``: the per-token buffers a single decode request's rows are read from, with the dtype
-# ``populate_sampling_params_for_one_model`` / ``_populate_request_rng_state`` allocate them with.
-_TAIL_BOOKKEEP_ROW_BUFFERS = (
-    ("temperatures", torch.float32),
-    ("top_ks", torch.int32),
-    ("top_ps", torch.float32),
-    ("min_ps", torch.float32),
-    ("seeds", torch.int64),
-    ("offsets", torch.int64),
+from tensorrt_llm._torch.speculative.interface import (
+    _RNG_SLOT_SPAN,
+    tail_bookkeep_draft_len,
+    tail_bookkeep_log_once,
 )
-# The tail bookkeeping items that already logged their first use.
-_TAIL_BOOKKEEP_LOGGED: set = set()
-_TAIL_BOOKKEEP_USES: dict = {}
-
-
-def tail_bookkeep_log_once(item: str, message: str) -> None:
-    """Log a tail bookkeeping item's engagement line once per process, and its use count at every power of two.
-
-    Host only, so a captured step logs it while it is captured: the count is the item's host executions (eager steps
-    and graph captures), not graph replays.
-    """
-    uses = _TAIL_BOOKKEEP_USES[item] = _TAIL_BOOKKEEP_USES.get(item, 0) + 1
-    if item not in _TAIL_BOOKKEEP_LOGGED:
-        _TAIL_BOOKKEEP_LOGGED.add(item)
-        logger.info(f"[M3 host] tail bookkeeping {item}: {message}")
-    elif uses & (uses - 1) == 0:
-        logger.info(f"[M3 host] tail bookkeeping {item}: used {uses} times")
-
-
-def tail_bookkeep_draft_len(spec_metadata, num_contexts: int, batch_size: Optional[int]) -> int:
-    """The draft length when one request owns the per-token rows, else 0.
-
-    ``K`` when this step's one request owns rows ``[0, K]`` of the per-token sampling and Philox buffers, and the
-    metadata enables tail bookkeeping (``spec_metadata.tail_bookkeep``; 0 when the runtime does not set it).
-
-    ``SpecMetadata._scan_one_model_sampling`` lays the per-token buffers out as ``[ctx: 1 row, gen: 1 +
-    runtime_draft_len rows]`` per request, and ``populate_sampling_params_for_one_model`` /
-    ``_populate_request_rng_state`` fill a generation request's rows with its per-request values: the same normalized
-    temperature / top-k / top-p / min-p as ``request_*``, its seed, and offsets ``request_offsets + r *
-    _RNG_SLOT_SPAN`` for row ``r``. With tail bookkeeping on, a decode-only step of one request (no tree, no ragged
-    verification, the static draft length) can read its draft block's parameters and Philox state from those rows
-    instead of expanding the per-request buffers.
-
-    Host state and shapes only (no device read), so it is fixed per captured graph.
-    """
-    if not getattr(spec_metadata, "tail_bookkeep", False):
-        return 0
-    if num_contexts != 0 or batch_size != 1:
-        return 0
-    if (
-        spec_metadata.is_spec_dec_tree
-        or spec_metadata.is_spec_dec_dynamic_tree
-        or spec_metadata.is_ragged_verify
-    ):
-        return 0
-    draft_len = spec_metadata.max_draft_len
-    if draft_len < 1 or spec_metadata.runtime_draft_len != draft_len:
-        return 0
-    for name, dtype in _TAIL_BOOKKEEP_ROW_BUFFERS:
-        buf = getattr(spec_metadata, name, None)
-        if (
-            not isinstance(buf, torch.Tensor)
-            or buf.dim() != 1
-            or buf.dtype != dtype
-            or buf.numel() < draft_len + 1
-            or not buf.is_contiguous()
-        ):
-            return 0
-    for name in ("request_seeds", "request_offsets"):
-        buf = getattr(spec_metadata, name, None)
-        if (
-            not isinstance(buf, torch.Tensor)
-            or buf.dim() != 1
-            or buf.dtype != torch.int64
-            or buf.numel() < 1
-        ):
-            return 0
-    return draft_len
 
 
 class TailBookkeepMixin:
@@ -143,7 +65,8 @@ class TailBookkeepMixin:
         else:
             win = spec_metadata.offsets[: k + 1] + first * _RNG_SLOT_SPAN
         tail_bookkeep_log_once(
-            "R1", "Philox seeds / offsets from the per-token window (one add per step)"
+            "one_request_rng_rows",
+            "Philox seeds / offsets from the per-token window (one add per step)",
         )
         if accept:
             self._tailbk_win = (spec_metadata, win)
@@ -161,7 +84,8 @@ class TailBookkeepMixin:
         *,
         packed_verify: bool = False,
     ):
-        """TAILBK Z1: no padding-row zeroing while a batch-1 decode graph is captured, else the in-tree zeroing.
+        """TAILBK skip_pad_row_zeroing: no padding-row zeroing while a batch-1 decode graph is captured, else the
+        in-tree zeroing.
 
         Why the in-tree result is a bitwise copy of ``logits`` on every replay of such a graph:
         (i) a batch-1 graph replays exactly one real request. ``CUDAGraphRunner._get_padded_batch`` only appends
@@ -182,7 +106,9 @@ class TailBookkeepMixin:
         Eager steps (the graph warmup's dummy included) keep the in-tree zeroing; so do padded graphs (2..8), which
         can hold dummies, and ragged verification (its layout check). Host state only, fixed per captured graph."""
         if self._tailbk_skips_padding_rows(logits, spec_metadata, num_contexts, batch_size):
-            tail_bookkeep_log_once("Z1", "padding-row zeroing skipped in captured batch-1 graphs")
+            tail_bookkeep_log_once(
+                "skip_pad_row_zeroing", "padding-row zeroing skipped in captured batch-1 graphs"
+            )
             return logits
         return super()._zero_padding_rows(
             logits,
@@ -196,9 +122,9 @@ class TailBookkeepMixin:
     def _tailbk_skips_padding_rows(
         self, logits, spec_metadata, num_contexts: int, batch_size: int
     ) -> bool:
-        """Z1's exact condition: tail bookkeeping on, one generation request and no context rows (num_gens == 1),
-        no ragged verification, a non-fused sampling mode, no attention DP, contiguous 256-byte aligned logits and a
-        capturing stream."""
+        """skip_pad_row_zeroing's exact condition: tail bookkeeping on, one generation request and no context rows
+        (num_gens == 1), no ragged verification, a non-fused sampling mode, no attention DP, contiguous 256-byte aligned
+        logits and a capturing stream."""
         if not getattr(spec_metadata, "tail_bookkeep", False):
             return False
         if not logits.is_contiguous() or logits.data_ptr() % 256 != 0:

@@ -47,7 +47,11 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline im
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pipeline import (
     MiniMaxH3Pipeline,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.packing import resolve_canvas_size
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.packing import (
+    MINIMAX_H3_KEYFRAME_NOISE_AUG,
+    build_row_timesteps,
+    resolve_canvas_size,
+)
 from tensorrt_llm._torch.visual_gen.offloading import PipelineOffloader
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 from tensorrt_llm._torch.visual_gen.pipeline_registry import AutoPipeline, PipelineComponent
@@ -246,6 +250,67 @@ def test_pipeline_reuses_static_context_across_joint_denoise_steps(ignore_linear
     torch.testing.assert_close(actual_times, expected_times)
     assert bool(((actual_times >= 0) & (actual_times <= 1)).all())
     assert bool((actual_times[1:] <= actual_times[:-1]).all())
+
+
+def test_pipeline_clears_denoise_step_on_all_dispatcher_variants() -> None:
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        H3AttentionRuntime,
+    )
+
+    pipeline = _SyntheticMiniMaxH3Pipeline()
+    shared_runtime = H3AttentionRuntime()
+    pipeline.attention_runtime = shared_runtime
+    quantized = pipeline.transformer
+    bf16 = _FakeMiniMaxH3Transformer()
+    quantized.attention_runtime = shared_runtime
+    bf16.attention_runtime = shared_runtime
+
+    observed_prepare_steps: list[tuple[str, tuple[int, int] | None]] = []
+    observed_forward_steps: list[tuple[str, tuple[int, int] | None]] = []
+    for name, model in (("quantized", quantized), ("bf16", bf16)):
+        orig_prepare = model.prepare_static_context
+        orig_forward = model.forward
+
+        def _wrap_prepare(*args, _name=name, _model=model, _orig=orig_prepare, **kwargs):
+            observed_prepare_steps.append((_name, _model.attention_runtime.denoise_step))
+            return _orig(*args, **kwargs)
+
+        def _wrap_forward(*args, _name=name, _model=model, _orig=orig_forward, **kwargs):
+            observed_forward_steps.append((_name, _model.attention_runtime.denoise_step))
+            return _orig(*args, **kwargs)
+
+        model.prepare_static_context = _wrap_prepare
+        model.forward = _wrap_forward
+
+    # Final step (index 2 of 3) runs on bf16 while denoise() restores quantized onto pipeline.transformer.
+    schedule = TransformerQuantSchedule(linear=frozenset({2}))
+    dispatcher = TransformerQuantDispatcher(schedule)
+    dispatcher.add(False, quantized)
+    dispatcher.add(True, bf16)
+    pipeline._transformer_quant_dispatchers = torch.nn.ModuleDict({"transformer": dispatcher})
+    pipeline._transformer_quant_schedules = {"transformer": schedule}
+
+    for _ in range(2):
+        pipeline.forward(
+            prompt="a synthetic prompt",
+            seed=42,
+            height=32,
+            width=32,
+            num_frames=124,
+            frame_rate=24.0,
+            num_inference_steps=4,
+        )
+        assert pipeline.transformer is quantized
+        assert pipeline.attention_runtime.denoise_step is None
+        assert quantized.attention_runtime.denoise_step is None
+        assert bf16.attention_runtime.denoise_step is None
+
+    assert observed_forward_steps[:3] == [
+        ("quantized", (0, 3)),
+        ("quantized", (1, 3)),
+        ("bf16", (2, 3)),
+    ]
+    assert all(step is None for _, step in observed_prepare_steps)
 
 
 def test_shared_denoise_refreshes_cache_state_per_request() -> None:
@@ -1683,6 +1748,8 @@ def test_ref2va_freezes_audio_and_video_conditions(monkeypatch: pytest.MonkeyPat
     pipeline = _SyntheticMiniMaxH3Pipeline()
     pipeline.workflow = "ref2va"
     captured = []
+    layouts = []
+    row_timesteps = []
 
     def prepare(
         pipeline: _SyntheticMiniMaxH3Pipeline,
@@ -1705,6 +1772,7 @@ def test_ref2va_freezes_audio_and_video_conditions(monkeypatch: pytest.MonkeyPat
             num_condition_video_rows=1,
             num_condition_audio_rows=1,
         )
+        layouts.append(layout)
         return torch.ones(1, 1, 4), layout, torch.full((1, 8), 7.0), torch.full((1, 3), 9.0)
 
     monkeypatch.setattr(h3_pipeline, "prepare_references", prepare)
@@ -1716,6 +1784,7 @@ def test_ref2va_freezes_audio_and_video_conditions(monkeypatch: pytest.MonkeyPat
         captured.append(
             (kwargs["hidden_states"][:, :1].clone(), kwargs["audio_hidden_states"][:, :1].clone())
         )
+        row_timesteps.append((kwargs["conditioning_timesteps"], kwargs["timestep_indices"]))
         return original(self, **kwargs)
 
     monkeypatch.setattr(_FakeMiniMaxH3Transformer, "forward", observe)
@@ -1733,6 +1802,20 @@ def test_ref2va_freezes_audio_and_video_conditions(monkeypatch: pytest.MonkeyPat
     for video, audio in captured:
         assert (video == 7).all()
         assert (audio == 9).all()
+    # Condition rows keep their own times: video at max(t, noise augmentation), audio at 1.
+    (layout,) = layouts
+    for (values, indices), video_time, audio_time in zip(
+        row_timesteps, pipeline.scheduler.timesteps, pipeline.audio_scheduler.timesteps, strict=True
+    ):
+        expected_values, expected_indices = build_row_timesteps(
+            layout,
+            float(video_time),
+            float(audio_time),
+            max(float(video_time), MINIMAX_H3_KEYFRAME_NOISE_AUG),
+            1.0,
+        )
+        assert values.numpy().tobytes() == expected_values.numpy().tobytes()
+        assert indices.numpy().tobytes() == expected_indices.numpy().tobytes()
 
 
 @pytest.mark.parametrize("workflow,hidden_size", [("fl2va", 32), ("ref2va", 64)])

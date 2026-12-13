@@ -37,7 +37,7 @@ def test_lora_cuda_graph_params_filling_kernel_special_cases():
     mask[0, 0] = False
     mask[1, 7] = False
     mask[2, 3] = False
-    test_params4 = replace(test_params3, layer_module_mask=mask)
+    test_params4 = replace(test_params3, batch_slot_ids=[0, 7, 3] + [0] * 7, layer_module_mask=mask)
     compare_cuda_graph_lora_params_filler(test_params4)
 
     # test mixed slot ids case
@@ -55,7 +55,7 @@ def test_lora_cuda_graph_params_filling_kernel_special_cases():
 
     # test mixed slot with invalid weight pointers
     mask = torch.full((test_params5.module_count, test_params5.slot_count), True, dtype=torch.bool)
-    mask[1, 3] = False
+    mask[1, 1] = False
     mask[2, 5] = False
     mask[-1, -4] = False
     test_params6 = replace(test_params5, layer_module_mask=mask)
