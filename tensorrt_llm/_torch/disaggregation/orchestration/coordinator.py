@@ -1413,8 +1413,10 @@ class DisaggTransferCoordinator:
         request; ``AsyncTransferManager`` counts them. A request that is still
         active gets its response created here (the transfer completed before
         the response pass could run) and staged for the rank-synchronized
-        flush. An active failed request stays on the synchronized error path;
-        a departed request is reclaimed when its final owner releases it.
+        flush. Staging the response retires the logical request while any
+        remaining transfer claims keep its resources alive. An active failed
+        request stays on the synchronized error path; a departed request is
+        reclaimed when its final owner releases it.
         """
         if request.py_request_id in self._context_cancellation_drains:
             # The logical response is owned by the executor, or was already
@@ -1434,7 +1436,7 @@ class DisaggTransferCoordinator:
             # (required by C++ createResult).
             response = prepare_response(request, publish_metadata=True)
             released = self._transfers.end_transfer(request)
-            if released:
+            if response or released:
                 self._registry.remove(request)
             if response:
                 self._effects.stage_transfer_response(

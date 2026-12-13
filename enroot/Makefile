@@ -3,6 +3,7 @@ MAKEFILE_PYXIS_INCLUDED := 1
 
 BASE_IMAGE         ?= $(shell grep '^ARG BASE_IMAGE=' ../docker/Dockerfile.multi | grep -o '=.*' | tr -d '="')
 BASE_TAG           ?= $(shell grep '^ARG BASE_TAG=' ../docker/Dockerfile.multi | grep -o '=.*' | tr -d '="')
+CUDA_TOOLKIT_VERSION ?= $(shell grep '^ARG CUDA_TOOLKIT_VERSION=' ../docker/Dockerfile.multi | grep -o '=.*' | tr -d '="')
 SQSH_PATH          ?= tensorrt_llm.devel.sqsh
 SOURCE_DIR         ?= $(shell readlink -f ..)
 CODE_DIR           ?= /code/tensorrt_llm
@@ -27,7 +28,7 @@ build_sqsh:
 		--container-save "$(SQSH_PATH)" \
 		--container-mounts "$(SOURCE_DIR):$(CODE_DIR)" --container-workdir $(CODE_DIR)/docker/common \
 		--container-mount-home --container-remap-root \
-		--export PYTHON_VERSION=$(PYTHON_VERSION),GITHUB_MIRROR=$(GITHUB_MIRROR),TORCH_INSTALL_TYPE=$(TORCH_INSTALL_TYPE),CUDA_VER=$(CUDA_VERSION),CUDNN_VER=$(CUDNN_VERSION),NCCL_VER=$(NCCL_VERSION),CUBLAS_VER=$(CUBLAS_VERSION),TRT_VER=$(TRT_VERSION) \
+		--export PYTHON_VERSION=$(PYTHON_VERSION),GITHUB_MIRROR=$(GITHUB_MIRROR),TORCH_INSTALL_TYPE=$(TORCH_INSTALL_TYPE),CUDA_TOOLKIT_VERSION=$(CUDA_TOOLKIT_VERSION),CUDA_VER=$(CUDA_VERSION),CUDNN_VER=$(CUDNN_VERSION),NCCL_VER=$(NCCL_VERSION),CUBLAS_VER=$(CUBLAS_VERSION),TRT_VER=$(TRT_VERSION) \
 		./install.sh --all
 
 run_sqsh:

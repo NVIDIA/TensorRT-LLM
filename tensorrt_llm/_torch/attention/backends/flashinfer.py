@@ -18,6 +18,7 @@ import math
 import os
 import sys
 import weakref
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from itertools import chain
 from typing import Any, Dict, NewType, Optional, Tuple, TypeAlias, cast
@@ -1853,14 +1854,19 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         wrappers.decode_block_table_active_width = max_n
         return block_tables[:num_gens]
 
-    def _clean_cached_plans(self, *, defer_plan: bool):
+    def _clean_cached_plans(
+        self,
+        *,
+        defer_plan: bool,
+        refreshed_plans: AbstractSet[PlanParams] = frozenset()):
         for plan_params in list(self._plan_params_to_wrappers.keys()):
             # Generally, plan_params with non-trivial attention masking are relevant only the
             # corresponding forward pass. So, flush them out here as they won't be relevant for
             # subsequent forward calls.
             if plan_params.attention_mask_data is None and plan_params.multi_item_params is None:
                 wrappers = self._plan_params_to_wrappers[plan_params]
-                if wrappers.fa2_plan_num_blocks is not None:
+                if (wrappers.fa2_plan_num_blocks is not None
+                        or plan_params in refreshed_plans):
                     continue
                 wrappers.is_planned = False
                 if not defer_plan:
@@ -2182,12 +2188,18 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         self._debug_validate_page_table(kv_lens_host, logical_num_blocks,
                                         num_blocks)
 
+        active_wrappers = sum(pp.attention_mask_data is None
+                              for pp in self._plan_params_to_wrappers)
+        multiple_plans = active_wrappers > 1
+        graph_decode = self.is_cuda_graph and self.num_generations > 0
+        refreshed_plans = set()
         # CUDA graph + trtllm-gen: update _block_tables and _kv_lens_buffer
         # so the trtllm-gen decode kernel uses current page indices.
-        if (self.is_cuda_graph and self._vswa_layer_to_pool is not None
-                and self._vswa_pool_indices_cache is not None
-                and self.num_generations > 0):
+        if graph_decode and (multiple_plans
+                             or self._vswa_pool_indices_cache is not None):
             decode_blocks = num_blocks[self.num_contexts:]
+            max_blocks = int(decode_blocks.max())
+            max_plan_len = None
             for plan_params, wrappers in self._plan_params_to_wrappers.items():
                 if plan_params.attention_mask_data is not None:
                     continue
@@ -2196,7 +2208,12 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 if block_tables is None:
                     continue
                 pool_id = plan_params.kv_pool_id
-                if pool_id is None:
+                reuse_plan = (multiple_plans
+                              and decode_wrapper._backend == "trtllm-gen"
+                              and wrappers.is_planned
+                              and not self._is_separate_kv_draft_view
+                              and max_blocks <= block_tables.size(1))
+                if pool_id is None and not reuse_plan:
                     continue
                 batch_size, table_width = block_tables.shape
                 rows = min(batch_size, self.num_generations)
@@ -2231,7 +2248,9 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 # `arange`, `gather`, `where`, `zero`, and copy kernels on every decode step.
                 host_table = host_block_tables[:update_rows, :update_width]
                 host_table.zero_()
-                host_pool_indices = self._host_pool_indices[pool_id]
+                host_pool_indices = (self._host_paged_kv_indices
+                                     if pool_id is None else
+                                     self._host_pool_indices[pool_id])
                 # Pool indices are flattened as context blocks followed by each generation request's
                 # blocks.
                 source_offset = self.num_context_blocks
@@ -2255,6 +2274,17 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 wrappers.decode_block_table_active_rows = rows
                 wrappers.decode_block_table_active_width = active_width
                 kv_lens_buf = getattr(decode_wrapper, '_kv_lens_buffer', None)
+                if reuse_plan:
+                    # run() also reads the host launch bound during capture. Account
+                    # for reserved pages just as plan(indptr, last_page_len) does.
+                    if max_plan_len is None:
+                        plan_lens = flashinfer.get_seq_lens(
+                            paged_kv_indptr_decode,
+                            paged_kv_last_page_len[self.num_contexts:],
+                            self.page_size)
+                        max_plan_len = int(plan_lens.max())
+                    decode_wrapper._max_kv_len = max_plan_len
+                    refreshed_plans.add(plan_params)
                 if kv_lens_buf is not None:
                     decode_kv_lens = _to_int32_tensor(
                         kv_lens_host[self.num_contexts:self.num_contexts +
@@ -2268,17 +2298,13 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         # Under CUDA graphs every non-trtllm-gen decode wrapper carries
         # fa2_plan_num_blocks, so this is what keeps replayed plans current;
         # the deferral below only affects wrappers without a recorded tuple.
-        # Defer ordinary multi-wrapper plans to forward_impl; single-wrapper
-        # models still plan eagerly because forward_impl cannot plan during
-        # graph capture.
-        active_wrappers = [
-            pp for pp in self._plan_params_to_wrappers
-            if pp.attention_mask_data is None
-        ]
-        defer_plan = len(active_wrappers) > 1
+        # Eager multi-wrapper batches plan on demand. Graph batches must have
+        # every warmed decode wrapper ready before the next forward starts.
         if not (self._is_separate_kv_draft_view and self.is_cuda_graph):
             self._refresh_fa2_cuda_graph_plans()
-            self._clean_cached_plans(defer_plan=defer_plan)
+            self._clean_cached_plans(defer_plan=multiple_plans
+                                     and not graph_decode,
+                                     refreshed_plans=refreshed_plans)
 
         if (not self._is_shared_kv_draft_view
                 and not self._is_separate_kv_draft_view
@@ -2328,7 +2354,10 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             window_left=attention_window_size
             if attention_window_size is not None else -1,
             attention_mask_type=AttentionMaskType(attention_mask_type),
-            attention_mask_data=attention_mask_data,
+            # Only the prefill planner consumes the mask tensor. Decode graphs
+            # reuse the same wrapper if a caller provides a fresh tensor.
+            attention_mask_data=None if self.is_cuda_graph
+            and self.num_contexts == 0 else attention_mask_data,
             multi_item_params=self._multi_item_params,
             kv_pool_id=getattr(self, "_vswa_active_pool_id", None),
             q_len_per_req=q_len_per_req,
@@ -2568,9 +2597,16 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             if decode_wrapper._backend == 'trtllm-gen':
                 block_tables = self._build_decode_block_tables(
                     plan_params, wrappers)
+            page_indices = self.paged_kv_indices
+            if (block_tables is None and decode_wrapper._backend == "trtllm-gen"
+                    and plan_params.kv_pool_id is not None):
+                # FlashInfer builds its own block table when memory profiling
+                # cannot allocate a full-width one. Use this wrapper's KV pool.
+                page_indices = self._vswa_pool_indices_cache[
+                    plan_params.kv_pool_id][:len(page_indices)]
             decode_wrapper.plan(
                 paged_kv_indptr[:self.num_generations + 1],
-                self.paged_kv_indices[self.num_context_blocks:],
+                page_indices[self.num_context_blocks:],
                 self.paged_kv_last_page_len[self.num_contexts:],
                 plan_params.num_heads,
                 plan_params.num_kv_heads,
@@ -3068,15 +3104,18 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
             if self.has_fp8_kv_cache:
                 assert kv_cache.dtype == torch.float8_e4m3fn, (
                     f"KV cache should have fp8 dtype, but get {kv_cache.dtype}")
-                k = k.to(torch.float8_e4m3fn)
-                v = v.to(torch.float8_e4m3fn)
-            assert k.dtype == v.dtype == kv_cache.dtype, (
-                f"KV cache dtype {kv_cache.dtype} does not match k/v dtype {k.dtype}/{v.dtype}"
+                append_k = k.to(torch.float8_e4m3fn)
+                append_v = v.to(torch.float8_e4m3fn)
+            else:
+                append_k = k
+                append_v = v
+            assert append_k.dtype == append_v.dtype == kv_cache.dtype, (
+                f"KV cache dtype {kv_cache.dtype} does not match k/v dtype {append_k.dtype}/{append_v.dtype}"
             )
 
             _append_paged_kv_cache(
-                append_key=k,
-                append_value=v,
+                append_key=append_k,
+                append_value=append_v,
                 batch_indices=metadata.batch_indices,
                 positions=metadata.positions,
                 paged_kv_cache=kv_cache,
@@ -3086,13 +3125,33 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
                 kv_last_page_len=metadata.paged_kv_last_page_len,
                 kv_layout=metadata.kv_layout)
 
+        # Triton prefill fallback: trtllm-gen cannot handle custom
+        # (bidirectional) attention masks for head_dim>256 layers.  Use a
+        # Triton prefill kernel for those layers during multimodal prefill,
+        # while keeping FlashInfer for decode and all other cases.
+        # Per-query variable windows also use Triton to avoid dense mask materialization.
+        # KV-shared layers (k is None) keep the causal fallback below.
+        use_triton_prefill = (has_variable_window
+                              or (self.flashinfer_backend == "trtllm-gen"
+                                  and attention_mask_data is not None
+                                  and num_contexts > 0 and k is not None))
+        assert not (use_triton_prefill and xqa_target_decode)
+
         # For trtllm-gen + FP8 KV cache: cast Q to FP8 so context cubins
         # (QkvE4m3OBfloat16) can be used.  trtllm-gen context cubins
-        # require same Q/KV dtype; only decode cubins support mixed dtypes.
-        # Guard on flashinfer_backend to avoid affecting fa2/fa3 paths.
+        # require same Q/KV dtype; decode cubins support mixed dtypes, but we
+        # still cast decode rows to FP8 here so decode keeps using the same
+        # FP8-Q kernels it used before.  Guard on flashinfer_backend to avoid
+        # affecting fa2/fa3 paths, and preserve compute-dtype Q for Triton
+        # prefill (which expects compute-dtype Q/K/V and casts only cached FP8
+        # prefix tiles).
+        q_decode = None
         if (self.flashinfer_backend == "trtllm-gen" and self.has_fp8_kv_cache
                 and q.dtype != kv_cache.dtype):
-            q = q.to(kv_cache.dtype)
+            if not use_triton_prefill:
+                q = q.to(kv_cache.dtype)
+            elif num_generations > 0:
+                q_decode = q[num_ctx_tokens:].to(kv_cache.dtype)
 
         def prefill_forward(plan_params: PlanParams, out: torch.Tensor):
             wrapper = metadata.get_prefill_wrapper(plan_params)
@@ -3120,20 +3179,10 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
 
         def decode_forward(plan_params: PlanParams, out: torch.Tensor):
             wrapper = metadata.get_decode_wrapper(plan_params)
-            wrapper.run(q[num_ctx_tokens:],
-                        kv_cache,
-                        out=out.view(-1, self.num_heads, self.head_dim))
-
-        # Triton prefill fallback: trtllm-gen cannot handle custom
-        # (bidirectional) attention masks for head_dim>256 layers.  Use a
-        # Triton prefill kernel for those layers during multimodal prefill,
-        # while keeping FlashInfer for decode and all other cases.
-        # Per-query variable windows also use Triton to avoid dense mask materialization.
-        # KV-shared layers (k is None) keep the causal fallback below.
-        use_triton_prefill = (has_variable_window
-                              or (self.flashinfer_backend == "trtllm-gen"
-                                  and attention_mask_data is not None
-                                  and num_contexts > 0 and k is not None))
+            wrapper.run(
+                q_decode if q_decode is not None else q[num_ctx_tokens:],
+                kv_cache,
+                out=out.view(-1, self.num_heads, self.head_dim))
 
         if use_triton_prefill:
             from .triton_prefill import triton_prefill_with_custom_mask
@@ -3175,11 +3224,13 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
             if num_generations > 0:
                 # Custom masks and per-query bounds apply only to prefill.
                 # Generation tokens use the layer's causal sliding window.
+                decode_q_dtype = (q_decode.dtype
+                                  if q_decode is not None else q.dtype)
                 decode_plan_params = metadata.plan(
                     self.num_heads,
                     self.num_kv_heads,
                     self.head_dim,
-                    q_dtype=q.dtype,
+                    q_dtype=decode_q_dtype,
                     kv_dtype=kv_cache.dtype,
                     q_scaling=self.q_scaling,
                     attention_window_size=attention_window_size,

@@ -964,7 +964,7 @@ def test_control_drain_cancels_admitted_work_without_admitting_future_work(
         assert executor._progress_context_cancellations([request]) == []
         executor.disagg.request_logical_context_cancellation.assert_called_once_with(request)
     else:
-        executor._cancel_queued_context_requests(executor.waiting_queue)
+        executor._cancel_queued_requests(executor.waiting_queue)
         executor.disagg.request_logical_context_cancellation.assert_not_called()
         executor._do_terminate_request.assert_not_called()
     executor._enqueue_responses.assert_called_once()

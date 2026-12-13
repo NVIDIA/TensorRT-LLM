@@ -269,30 +269,28 @@ class ViTPatchGenerator(nn.Module):
         self, patches: torch.Tensor, image_sizes: List[Tuple[int, int]]
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Add per-image position encodings for variable-size images."""
-        if not self.abs_pos:
+        if not self.abs_pos or not image_sizes:
             return patches, None
 
-        current_length = 0
-        pos_enc_list = []
-
+        pos_enc_by_size: dict[Tuple[int, int], torch.Tensor] = {}
         for size in image_sizes:
-            seq_length = calc_seq_len(size, self.patch_size)
-            img_patches = patches[:,
-                                  current_length:current_length + seq_length, :]
-            pos_enc = self.get_pos_enc(input_size=size)
-            img_patches_with_pos = img_patches + pos_enc
+            key = (size[0], size[1])
+            if key not in pos_enc_by_size:
+                pos_enc_by_size[key] = self.get_pos_enc(input_size=key)
+        full_pos_enc = torch.cat(
+            [pos_enc_by_size[(size[0], size[1])] for size in image_sizes],
+            dim=1,
+        )
+        pos_len = full_pos_enc.shape[1]
+        if pos_len == patches.shape[1]:
+            return patches + full_pos_enc, full_pos_enc
 
-            patches = torch.cat([
-                patches[:, :current_length, :],
-                img_patches_with_pos,
-                patches[:, current_length + seq_length:, :],
-            ],
-                                dim=1)
-            pos_enc_list.append(pos_enc)
-            current_length += seq_length
-
-        full_pos_enc = torch.cat(pos_enc_list, dim=1) if pos_enc_list else None
-        return patches, full_pos_enc
+        updated = torch.cat([
+            patches[:, :pos_len, :] + full_pos_enc,
+            patches[:, pos_len:, :],
+        ],
+                            dim=1)
+        return updated, full_pos_enc
 
     def cls_token_dynamic(self, patches: torch.Tensor,
                           image_sizes: List[Tuple[int, int]]) -> torch.Tensor:

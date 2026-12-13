@@ -25,6 +25,7 @@ import pytest
 import torch
 from backend_case import BackendCase, _tolerances, generate_inputs, run_backend
 
+from tensorrt_llm._torch.attention.backends.fmha import registry
 from tensorrt_llm._torch.attention.backends.fmha.flash_attn4_generation import (
     FlashAttn4GenerationFmha,
 )
@@ -96,6 +97,7 @@ def _run(case, monkeypatch, libs):
     # Short cached lengths keep the reference cheap; serve them with FA4 regardless of length.
     monkeypatch.setenv("TLLM_FLASH_ATTN4_GENERATION_MIXED_MIN_KV", "0")
     monkeypatch.setenv("TLLM_FMHA_LIBS", libs)
+    monkeypatch.setattr(registry, "INITIALIZED_FMHA_LIBS", set())
     inputs = generate_inputs(case, seed=7)
     golden = run_backend(case, "VANILLA", inputs, kv_dtype=torch.bfloat16, kv_layout="NHD")
     out = run_backend(

@@ -112,6 +112,7 @@ from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
 from tensorrt_llm._torch.distributed import AllReduce, AllReduceFusionOp, AllReduceParams
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import (
     ANY_MOE_IMPL,
     ModelingV2Mode,
@@ -2932,6 +2933,7 @@ def _run_routed_chunks(
     return torch.cat(outs)
 
 
+@PrefillCudaGraph.supported()
 class PrefillTarget:
     """A step with context rows: prefill chunks, and the mixed steps that carry generation rows beside them. Every
     layer runs in its generic form; the attention core is the MSA backend's for every row.
@@ -3253,6 +3255,12 @@ class PrefillTarget:
         return output
 
 
+def _decode_left_uncompiled(feature: PrefillCudaGraph) -> bool:
+    """A prefill graph that leaves the steps without context rows uncompiled (``use_fx_for_pcg_fallback=False``)."""
+    return not feature.compiles_decode
+
+
+@PrefillCudaGraph.supported(when=_decode_left_uncompiled)
 class DecodeTarget:
     """A pure generation step (no context rows), of any width.
 
@@ -5418,6 +5426,17 @@ class M3Eagle3Worker(Eagle3OneModelWorker):
             self._m3_capture_norm = (fc_norm_w[1], draft_model.rms_eps)
             _log_engaged(CAPTURE_NORM.path, self.mapping)
 
+    def target_logprobs_unsupported_reason(self) -> Optional[str]:
+        """Sampled verify rows take the fused op, which passes no target logits, whenever the deploy's
+        advanced_sampling_mode is no_topk (see ``_m3_sampled_verify_ok``), so nothing can score them."""
+        mode = getattr(self.spec_config, "advanced_sampling_mode", None)
+        if mode is not None and mode.skips_top_k and not mode.skips_top_p:
+            return (
+                "Target logprobs are not supported with advanced_sampling_mode=no_topk on this model: its fused "
+                "sampled verify does not materialise the target logits. Use another advanced_sampling_mode."
+            )
+        return None
+
     @staticmethod
     def _m3_sampled_verify_ok(spec_metadata) -> bool:
         """Whether sampled verify rows can use the fused sampled op: only under advanced_sampling_mode=no_topk, the
@@ -6098,13 +6117,15 @@ class ModelingV2MiniMaxM3Nvfp4Sm107Tp2(
     # selects the drafter as it does built-in. The trunk runs its own expert kernels, which no
     # moe_config.tactic names, so it declares no moe_impls_honored.
     draft_moe_impls_honored = frozenset({ANY_MOE_IMPL})
+    #: The step targets ``_select_target`` hands the steps to.
+    step_targets = (PrefillTarget, DecodeTarget)
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
         assert torch.cuda.get_device_capability() == _SM, (
             f"this target is built for sm_{_SM[0]}{_SM[1]}, the device is sm_"
             f"{''.join(map(str, torch.cuda.get_device_capability()))}"
         )
-        # The fused all-reduces and the long-context sparse decode (LC2) run the family library's fixed copies: an
+        # The fused all-reduces and the long-context sparse decode (LC2) run the family library's kernels: an
         # installation without the library refuses here (NoTarget), and modeling_v2='auto' keeps the built-in model.
         family_ops()
         # Under modeling_v2='require' a covered decode shape that cannot take its fast path raises.

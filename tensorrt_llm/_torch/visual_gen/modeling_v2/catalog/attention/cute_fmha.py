@@ -16,6 +16,7 @@ from ._cute_fmha_launcher import (
     cutlass,
     is_cute_fmha_supported,
 )
+from ._key_padding import KeyPadding
 
 __all__ = ["cute_fmha", "is_cute_fmha_supported"]
 
@@ -51,6 +52,9 @@ class CuteFMHA(OpWrapper):
             dict(qk_dtype="nvfp4", v_scale_granularity="per_channel"),
         ),
     )
+
+    def key_padding(self) -> KeyPadding:
+        return KeyPadding.NONE
 
     def __call__(
         self,

@@ -78,6 +78,27 @@ download_cpp_tests() {
     fi
 }
 
+_phase_now_ms() {
+    local ms
+    ms=$(date +%s%3N 2>/dev/null || true)
+    if [[ "$ms" =~ ^[0-9]{13,}$ ]]; then
+        echo "$ms"
+    else
+        echo "$(date +%s)000"
+    fi
+}
+
+_emit_install_phase_event() {
+    if [ "${SLURM_PROCID:-0}" -ne 0 ] || [ -z "${jobWorkspace:-}" ]; then
+        return 0
+    fi
+    local start_ms="$1" end_ms="$2" fat_hit="$3"
+    mkdir -p "$jobWorkspace" 2>/dev/null || true
+    printf '{"v":1,"layer":"L3","kind":"phase","phase_id":"container_install","start_ms":%s,"end_ms":%s,"meta":{"fat_sqsh_hit":%s}}\n' \
+        "$start_ms" "$end_ms" "$fat_hit" \
+        >> "$jobWorkspace/phase_timeline.jsonl" 2>/dev/null || true
+}
+
 slurm_install_setup() {
     : "${tarName:?tarName is required}"
     : "${llmTarArtifactPath:?llmTarArtifactPath is required}"
@@ -96,6 +117,9 @@ slurm_install_setup() {
     lock_file="install_lock_job_${SLURM_JOB_ID:-local}_node_${SLURM_NODEID:-0}.lock"
 
     if [ $SLURM_LOCALID -eq 0 ]; then
+        local _install_start_ms _fat_sqsh_hit
+        _install_start_ms=$(_phase_now_ms)
+        _fat_sqsh_hit=false
         # Authenticate github.com traffic. GITHUB_CLONE_TOKEN is exported by the sbatch launch script
         set +x
         if [ -n "${GITHUB_CLONE_TOKEN:-}" ]; then
@@ -111,18 +135,28 @@ slurm_install_setup() {
         fi
 
         nvidia-smi && nvidia-smi -q && nvidia-smi topo -m
+        local _fat_root=""
+        local _fat_sqsh_dir="${FAT_SQSH_DIR:-/opt/trtllm-fat}"
         if [[ "${SKIP_INSTALL:-0}" == "1" ]]; then
-            # Fat sqsh: source tree and packages are already in the container at /tmp/TensorRT-LLM/.
-            echo "SKIP_INSTALL=1: using the source and wheel pre-baked in fat sqsh at /tmp/TensorRT-LLM/"
+            if [ -f "$_fat_sqsh_dir/trtllm_installed.txt" ] && [ -d "$_fat_sqsh_dir/TensorRT-LLM/src" ]; then
+                _fat_root="$_fat_sqsh_dir"
+            elif [ -f "$resourcePathNode/trtllm_installed.txt" ] && [ -d "$resourcePathNode/TensorRT-LLM/src" ]; then
+                _fat_root="$resourcePathNode"
+            else
+                echo "WARNING: SKIP_INSTALL=1 but pre-baked TensorRT-LLM tree was not found under $_fat_sqsh_dir or $resourcePathNode; falling back to full install."
+            fi
+        fi
+        if [[ -n "$_fat_root" ]]; then
+            # Fat sqsh: source tree and packages are already in the container.
+            echo "SKIP_INSTALL=1: using the source and wheel pre-baked in fat sqsh at ${_fat_root}/TensorRT-LLM/"
+            _fat_sqsh_hit=true
             resourcePathNode=/tmp
+            if [[ "$_fat_root" != "$resourcePathNode" ]]; then
+                rm -rf "$resourcePathNode/TensorRT-LLM"
+                ln -sfn "$_fat_root/TensorRT-LLM" "$resourcePathNode/TensorRT-LLM"
+            fi
             download_cpp_tests
             remove_artifactory_netrc
-            # mamba-ssm and causal-conv1d are compiled here rather than baked into the fat
-            # sqsh, as on the agent path in L0_Test.groovy: only Ray jobs pay for the build,
-            # and other stages keep the same environment as the non-fat path.
-            if [[ $pytestCommand == *--run-ray* ]]; then
-                retry_command --timeout 2700 bash "$resourcePathNode/TensorRT-LLM/src/jenkins/scripts/install_mamba.sh"
-            fi
         else
             cd "$resourcePathNode"
             archive_path="$resourcePathNode/$tarName"
@@ -155,9 +189,6 @@ slurm_install_setup() {
             llmSrcNode=$resourcePathNode/TensorRT-LLM/src
             retry_command --timeout 2700 bash -c "cd $llmSrcNode && pip3 install --retries 10 -r requirements-dev.txt"
             retry_command --timeout 2700 bash -c "cd $llmSrcNode && pip3 install --retries 10 -r requirements-grpc-smg.txt"
-            if [[ $pytestCommand == *--run-ray* ]]; then
-                retry_command --timeout 2700 bash "$llmSrcNode/jenkins/scripts/install_mamba.sh"
-            fi
             retry_command --timeout 2700 bash -c "cd $resourcePathNode && pip3 install --retries 10 --force-reinstall --no-deps TensorRT-LLM/tensorrt_llm-*.whl"
         fi
         llmSrcNode=$resourcePathNode/TensorRT-LLM/src
@@ -170,6 +201,7 @@ slurm_install_setup() {
         echo "HOST_NODE_NAME = $hostNodeName ; GPU_UUIDS = $gpuUuids ; STAGE_NAME = $stageName"
         echo "(Writing install lock) Current directory: $(pwd)"
         touch "$lock_file"
+        _emit_install_phase_event "$_install_start_ms" "$(_phase_now_ms)" "$_fat_sqsh_hit"
     else
         echo "(Waiting for install lock) Current directory: $(pwd)"
         while [ ! -f "$lock_file" ]; do

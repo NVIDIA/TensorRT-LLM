@@ -30,6 +30,8 @@ The PyTorch backend provides LoRA support, allowing you to:
 - Use LoRA with quantized models
 - Support both HuggingFace and NeMo LoRA formats
 
+**Limitation:** DoRA adapters are rejected at load time on the PyTorch backend, regardless of module type or adapter dtype.
+
 ## Basic Usage
 
 ### Single LoRA Adapter
@@ -138,7 +140,7 @@ backend; see [Routed-Expert MoE LoRA](#routed-expert-moe-lora).
 
 For routed-expert adapters, native FP8 is selected from the checkpoint's `float8_e4m3fn` dtype.
 All adapter matrices must have one dtype, and the rank, input dimension, and output dimension must be
-multiples of 16. DoRA is unsupported. Save the adapter matrices as BF16 or FP16 to use the compute-dtype
+multiples of 16. Save the adapter matrices as BF16 or FP16 to use the compute-dtype
 path instead.
 
 Native FP8 reduces adapter tensor storage from two bytes per element (BF16/FP16) to one byte. This
@@ -189,7 +191,6 @@ LoRA can be applied to the routed-expert projections of a Mixture-of-Experts (Mo
 | Execution modes | Eager and CUDA-graph capture/replay (see below). Both feed the same grouped-GEMM LoRA core. |
 | min-latency mode | Not supported with MoE LoRA. |
 | Alltoall (WideEP) | Not supported with MoE LoRA. |
-| DoRA on MoE modules | Not supported (and rejected at load time). |
 | `register_to_config` + `torch.compile` | Not supported with MoE LoRA. |
 
 #### Enabling routed-expert MoE LoRA

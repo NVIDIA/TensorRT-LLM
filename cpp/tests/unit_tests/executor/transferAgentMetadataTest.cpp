@@ -15,11 +15,43 @@
  * limitations under the License.
  */
 
+#include "tensorrt_llm/common/tllmException.h"
 #include "tensorrt_llm/executor/transferAgent.h"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <string>
+
 using namespace tensorrt_llm::executor::kv_cache;
+using tensorrt_llm::common::TllmException;
+using ::testing::HasSubstr;
+
+namespace
+{
+// Append a size field as AgentDesc's wire format stores it.
+void appendSize(std::string& wire, std::size_t value)
+{
+    wire.append(reinterpret_cast<char const*>(&value), sizeof(value));
+}
+
+// The message of the TllmException that AgentDesc::deserialize throws for `wire`, or an empty string if it throws none.
+std::string deserializeError(std::string const& wire)
+{
+    try
+    {
+        static_cast<void>(AgentDesc::deserialize(wire));
+    }
+    catch (TllmException const& e)
+    {
+        return e.what();
+    }
+    return {};
+}
+} // namespace
 
 // ── AgentDesc serialization tests (no backend needed) ──
 
@@ -103,6 +135,62 @@ TEST(AgentDescTest, SerializeDeserializeUnalignedBase)
     EXPECT_NE(wrongOffset, offsetInChunk);
 }
 
+// Each count, length or size field that the record cannot hold is refused by its own check, before anything is
+// allocated for it: for the largest sizes, an allocation made first would throw std::length_error instead.
+TEST(AgentDescTest, DeclaredSizesBeyondTheRecordAreRefusedBeforeAllocation)
+{
+    // A table this large exceeds a vector's maximum size, and its size in bytes wraps to 0 in 64 bits.
+    std::string hugeRegions;
+    appendSize(hugeRegions, 0); // empty backend blob
+    appendSize(hugeRegions, std::size_t{1} << 61);
+    EXPECT_THAT(deserializeError(hugeRegions), HasSubstr("regions declared"));
+
+    // Two regions declared, one present.
+    std::string regions;
+    appendSize(regions, 0); // empty backend blob
+    appendSize(regions, 2);
+    regions.append(sizeof(uintptr_t) + 2 * sizeof(std::size_t), '\0');
+    EXPECT_THAT(deserializeError(regions), HasSubstr("2 regions declared"));
+
+    // A short overrun first: a reader that appends past the end of the record fails here quickly, before the
+    // largest length below.
+    std::string backendOverrun;
+    appendSize(backendOverrun, std::size_t{1} << 20);
+    ASSERT_THAT(deserializeError(backendOverrun), HasSubstr("the backend descriptor declares"));
+
+    std::string backend;
+    appendSize(backend, std::numeric_limits<std::size_t>::max());
+    EXPECT_THAT(deserializeError(backend), HasSubstr("the backend descriptor declares"));
+
+    // The handshake declares one byte more than the record still holds.
+    std::string const kBody = "short";
+    std::string handshake;
+    appendSize(handshake, 0); // empty backend blob
+    appendSize(handshake, 0); // no regions
+    appendSize(handshake, kBody.size() + 1);
+    handshake += kBody;
+    EXPECT_THAT(deserializeError(handshake), HasSubstr("the bounce handshake declares"));
+
+    // The record ends three bytes into the handshake's length.
+    std::string truncatedSize;
+    appendSize(truncatedSize, 0); // empty backend blob
+    appendSize(truncatedSize, 0); // no regions
+    truncatedSize.append(3, '\0');
+    EXPECT_THAT(deserializeError(truncatedSize), HasSubstr("before the size of the bounce handshake"));
+}
+
+// Transfers to and from a peer are split at its regions' chunk boundaries, so a peer must not declare a chunk size
+// below 4 KiB or a region that ends beyond the address space. A chunk size of 0 marks memory that is not split.
+TEST(AgentDescTest, RegionGeometryIsChecked)
+{
+    AgentDesc const unsplit{"backend", {{0x200000, 64ULL << 20, 0}}};
+    EXPECT_EQ(AgentDesc::deserialize(unsplit.serialize()).getVramRegions().at(0).chunkSize, 0U);
+    AgentDesc const subPage{"backend", {{0x200000, 64ULL << 20, 4095}}};
+    EXPECT_THROW(static_cast<void>(AgentDesc::deserialize(subPage.serialize())), TllmException);
+    AgentDesc const wrapping{"backend", {{std::numeric_limits<uintptr_t>::max() - 16, 32, 0}}};
+    EXPECT_THROW(static_cast<void>(AgentDesc::deserialize(wrapping.serialize())), TllmException);
+}
+
 TEST(AgentDescTest, DeserializeTruncatedData)
 {
     // Serialize a valid AgentDesc, then truncate the data
@@ -113,7 +201,99 @@ TEST(AgentDescTest, DeserializeTruncatedData)
 
     // Truncate to half the data
     std::string truncated = serialized.substr(0, serialized.size() / 2);
-    EXPECT_THROW(AgentDesc::deserialize(truncated), std::exception);
+    EXPECT_THROW(static_cast<void>(AgentDesc::deserialize(truncated)), std::exception);
+}
+
+TEST(AgentDescTest, SerializeDeserializeWithDramRegions)
+{
+    std::string const nixlBlob = "nixl_blob_dram";
+    std::vector<VramRegionMeta> const vramRegions{{0x7f0000000000UL, 67108864, 2097152}};
+    std::vector<VramRegionMeta> const dramRegions{
+        {0x550000000000UL, 1073741824, 0},
+        {0x550040000000UL, 536870912, 0},
+    };
+    AgentDesc const original{nixlBlob, vramRegions, /*bounceHandshake=*/"", dramRegions};
+    auto const serialized = original.serialize();
+
+    auto const decoded = AgentDesc::deserialize(serialized);
+    EXPECT_EQ(decoded.getBackendAgentDesc(), nixlBlob);
+    ASSERT_EQ(decoded.getVramRegions().size(), 1);
+    ASSERT_EQ(decoded.getDramRegions().size(), 2);
+    EXPECT_EQ(decoded.getDramRegions()[0].baseAddr, 0x550000000000UL);
+    EXPECT_EQ(decoded.getDramRegions()[0].totalLen, 1073741824U);
+    EXPECT_EQ(decoded.getDramRegions()[0].chunkSize, 0U);
+    EXPECT_EQ(decoded.getDramRegions()[1].baseAddr, 0x550040000000UL);
+    EXPECT_EQ(decoded.getDramRegions()[1].totalLen, 536870912U);
+
+    // Empty DRAM regions must keep the legacy wire representation byte-for-byte unchanged
+    // (no trailing tag or count), while non-empty DRAM regions are prefixed by the 8-byte tag.
+    AgentDesc const noDram{nixlBlob, vramRegions};
+    std::string legacyWithoutDram;
+    appendSize(legacyWithoutDram, nixlBlob.size());
+    legacyWithoutDram += nixlBlob;
+    appendSize(legacyWithoutDram, vramRegions.size());
+    for (auto const& r : vramRegions)
+    {
+        legacyWithoutDram.append(reinterpret_cast<char const*>(&r.baseAddr), sizeof(r.baseAddr));
+        appendSize(legacyWithoutDram, r.totalLen);
+        appendSize(legacyWithoutDram, r.chunkSize);
+    }
+    appendSize(legacyWithoutDram, 0); // empty bounce handshake
+    EXPECT_EQ(noDram.serialize(), legacyWithoutDram);
+    EXPECT_TRUE(AgentDesc::deserialize(noDram.serialize()).getDramRegions().empty());
+
+    // Optional DRAM tail parsing is lenient: unknown tags, truncated tails, or malformed DRAM
+    // entries degrade gracefully to an empty DRAM table while preserving backend blob, VRAM table,
+    // and bounce handshake intact.
+    std::string const baseWithHandshake = AgentDesc{nixlBlob, vramRegions, "bounce_hs"}.serialize();
+    auto const expectLenientEmptyDram = [&](std::string const& wire)
+    {
+        auto const res = AgentDesc::deserialize(wire);
+        EXPECT_EQ(res.getBackendAgentDesc(), nixlBlob);
+        ASSERT_EQ(res.getVramRegions().size(), 1U);
+        EXPECT_EQ(res.getVramRegions()[0].baseAddr, vramRegions[0].baseAddr);
+        EXPECT_EQ(res.getBounceHandshake(), "bounce_hs");
+        EXPECT_TRUE(res.getDramRegions().empty());
+    };
+
+    constexpr std::uint64_t kDramTag = 0x4452414D52454731ULL;
+    auto const appendTag
+        = [](std::string& wire, std::uint64_t tag) { wire.append(reinterpret_cast<char const*>(&tag), sizeof(tag)); };
+
+    // 1. Short truncated tail (< 8-byte tag).
+    expectLenientEmptyDram(baseWithHandshake + std::string("\x01\x02\x03", 3));
+
+    // 2. Unknown future tail tag.
+    std::string unknownTag = baseWithHandshake;
+    appendTag(unknownTag, 0x4655545552453939ULL);
+    appendSize(unknownTag, 42);
+    expectLenientEmptyDram(unknownTag);
+
+    // 3. Valid DRAM tag with truncated count (< sizeof(size_t)).
+    std::string truncatedCount = baseWithHandshake;
+    appendTag(truncatedCount, kDramTag);
+    truncatedCount.append("\x01\x02", 2);
+    expectLenientEmptyDram(truncatedCount);
+
+    // 4. Valid DRAM tag with huge declared region count (must refuse before allocation).
+    std::string hugeDram = baseWithHandshake;
+    appendTag(hugeDram, kDramTag);
+    appendSize(hugeDram, std::size_t{1} << 61);
+    expectLenientEmptyDram(hugeDram);
+
+    // 5. Valid DRAM tag with address-wrapping region.
+    AgentDesc const wrappingDram{
+        nixlBlob, vramRegions, "bounce_hs", {{std::numeric_limits<uintptr_t>::max() - 16, 32, 0}}};
+    expectLenientEmptyDram(wrappingDram.serialize());
+
+    // 6. Valid DRAM tag with nonzero DRAM chunkSize.
+    AgentDesc const chunkedDram{nixlBlob, vramRegions, "bounce_hs", {{0x550000000000UL, 65536, 4096}}};
+    expectLenientEmptyDram(chunkedDram.serialize());
+
+    // 7. Valid first DRAM entry followed by a bad second entry discards the whole DRAM table.
+    AgentDesc const laterBadDram{
+        nixlBlob, vramRegions, "bounce_hs", {{0x550000000000UL, 65536, 0}, {0x550010000000UL, 65536, 4096}}};
+    expectLenientEmptyDram(laterBadDram.serialize());
 }
 
 // ── VmmDescSplitter tests (backend-agnostic, no NIXL dependency) ──

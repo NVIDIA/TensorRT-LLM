@@ -3705,3 +3705,64 @@ def test_hf_draft_loader_without_target_body_keeps_existing_weight_path(monkeypa
     loader._load_weights_impl(weights)
     forwarded.assert_called_once_with(weights, skip_modules=[])
     assert loader.census is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "path,mode_name,num_ctx_tokens,extra_kw,breakable_cg,expected_skip",
+    [
+        ("split", "SWA", 0, {}, False, True),
+        ("deferred", "REUSE", 0, {}, False, True),
+        ("split", "SWA", 16, {}, False, False),
+        ("deferred", "REUSE", 16, {}, False, False),
+        ("split", "SWA", 0, {"row_split": object()}, False, False),
+        ("split", "SWA", 0, {"live_rows": object()}, False, False),
+        ("split", "SWA", 0, {}, True, False),
+        ("split", "FULL", 0, {}, False, False),
+        ("deferred", "REINDEX", 0, {}, False, False),
+    ],
+)
+def test_decoder_skip_bf16_gated_to_decode_only_swa_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    mode_name: str,
+    num_ctx_tokens: int,
+    extra_kw: dict[str, object],
+    breakable_cg: bool,
+    expected_skip: bool,
+) -> None:
+    """skip_bf16 omits BF16 layer_input only on decode-only SWA/REUSE attention without row splits."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Mode
+
+    mode = getattr(CSA2Mode, mode_name)
+    layer, _ = _build_layer(monkeypatch, tp_size=1, attention_dp=False, eager_fusion=True)
+    layer.self_attn.layer = SimpleNamespace(mode=mode)
+    layer.self_attn.takes_mxfp8_input_for = lambda rows: True
+    monkeypatch.setattr(v41, "is_in_breakable_cuda_graph", lambda: breakable_cg)
+    monkeypatch.setattr(
+        layer, "_mhc_split", lambda rows, post_update=True, ffn=False: path == "split" and not ffn
+    )
+
+    seen_skip: list[bool] = []
+    residual = torch.ones((4, 4, 8), dtype=torch.bfloat16)
+    pre = torch.full((4, 4, 1), 0.25)
+    post = torch.ones((4, 4, 1))
+    comb = torch.eye(4).expand(4, -1, -1).clone()
+    x_prev = torch.ones((4, 8), dtype=torch.bfloat16)
+    dummy_mxfp8 = (torch.zeros((4, 8), dtype=torch.uint8), torch.zeros((128,), dtype=torch.uint8))
+
+    def fake_split(*args, **kwargs):
+        seen_skip.append(bool(kwargs["skip_bf16"]))
+        return residual, pre, post, comb, x_prev, None, dummy_mxfp8
+
+    def fake_fused(*args, **kwargs):
+        seen_skip.append(bool(kwargs["skip_bf16"]))
+        return residual, pre, post, comb, x_prev, dummy_mxfp8
+
+    monkeypatch.setattr(layer.hc_attn, "split_hc_lagged", fake_split, raising=False)
+    monkeypatch.setattr(layer.hc_attn, "fused_hc_lagged", fake_fused, raising=False)
+
+    state = HCState.deferred(residual, pre_mix=pre, x_prev=x_prev, post_mix=post, comb_mix=comb)
+    metadata = SimpleNamespace(num_ctx_tokens=num_ctx_tokens, all_rank_num_tokens=[4])
+    layer(torch.arange(4), state, metadata, **extra_kw)
+    assert seen_skip == [expected_skip]

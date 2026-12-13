@@ -18,6 +18,7 @@ Tests for DeepSeek-V4 sparse MLA attention.
 """
 
 import math
+import os
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -25,7 +26,10 @@ import pytest
 import torch
 from utils.util import skip_pre_blackwell
 
-from tensorrt_llm._torch.attention.backends.fmha.prims_ts_sparse_mla import PrimsTSSparseMlaFmha
+from tensorrt_llm._torch.attention.backends.fmha.prims_ts_sparse_mla import (
+    PrimsTSSparseMlaFmha,
+    get_prims_ts_toolchain_unsupported_reason,
+)
 from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen import TrtllmGenFmha
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
@@ -49,6 +53,7 @@ from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.utils import AuxStreamType
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.bindings import DataType, SamplingConfig
 from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeCpp
 from tensorrt_llm.functional import PositionEmbeddingType, RopeEmbeddingUtils
@@ -1136,8 +1141,36 @@ def test_deepseek_v4_sparse_mla_single_token_tp4_local_heads_repro():
         ([14, 508, 3947], [2, 2, 2]),
     ],
 )
-def test_deepseek_v4_sparse_mla(context_lengths: List[int], generation_seq_len_q: int | List[int]):
+def test_deepseek_v4_sparse_mla(
+    context_lengths: List[int], generation_seq_len_q: int | List[int], monkeypatch
+):
+    expected_rows = (
+        sum(generation_seq_len_q)
+        if isinstance(generation_seq_len_q, list)
+        else len(context_lengths) * generation_seq_len_q
+    )
+    # On qualified SM100 the default generation backend must receive one row
+    # per query token, including draft tokens from ragged requests.
+    check_prims_rows = (
+        expected_rows > len(context_lengths)
+        and get_sm_version() == 100
+        and not os.environ.get("TLLM_FMHA_LIBS")
+        and get_prims_ts_toolchain_unsupported_reason() is None
+    )
+    rows_seen: set[int] = set()
+    if check_prims_rows:
+        original_forward = PrimsTSSparseMlaFmha.forward
+
+        def record_rows(self, q, k, v, metadata, forward_args):
+            rows_seen.add(q.shape[0])
+            return original_forward(self, q, k, v, metadata, forward_args)
+
+        monkeypatch.setattr(PrimsTSSparseMlaFmha, "forward", record_rows)
+
     _run_deepseek_v4_sparse_mla(context_lengths, generation_seq_len_q)
+
+    if check_prims_rows:
+        assert rows_seen == {expected_rows}, "PrimTS must serve all generation query rows"
 
 
 @skip_pre_blackwell
@@ -2155,4 +2188,4 @@ def test_deepseek_v4_sparse_mla_mixed_batch(context_lengths: List[int]):
 
 
 if __name__ == "__main__":
-    test_deepseek_v4_sparse_mla(context_lengths=[4399], generation_seq_len_q=1)
+    _run_deepseek_v4_sparse_mla(context_lengths=[4399], generation_seq_len_q=1)

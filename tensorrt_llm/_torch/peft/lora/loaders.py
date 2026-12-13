@@ -98,6 +98,7 @@ def get_all_nemo_lora_weights(
     Raises:
         KeyError: If unsupported keys are found or layer extraction fails
         ValueError: If a key belongs to another owner or duplicates a destination
+        NotImplementedError: If a selected weight is a DoRA magnitude vector
     """
     layer_weights: Dict[int, Dict[str, torch.Tensor]] = defaultdict(dict)
     adapter_key = "self_attention.adapter_layer.lora_kqv_adapter"
@@ -172,6 +173,8 @@ def iterate_hf_lora(
             saved_module = re.search(r"(?:^|\.)(?:lm_head|embed_tokens)(?:\.|$)", key)
             if saved_module is not None:
                 _validate_owner_prefix(key, key[: saved_module.start()], owner, "HF", layered=False)
+                if owner.strict_hf_targets:
+                    raise ValueError(f"Only decoder LoRA projections are supported, found '{key}'")
                 continue
             _validate_unparsed_key_owner(key, owner, "HF")
             raise KeyError(f"unsupported key {key} from HF LoRA weights")
@@ -188,6 +191,11 @@ def iterate_hf_lora(
         else:
             module_name = m.group(4)
             hf_module = m.group(3) + "." + module_name
+        # A leaf like q_proj can name both the decoder attention and its indexer.
+        if owner.strict_hf_targets and hf_module not in hf_modules:
+            raise ValueError(
+                f"Unsupported decoder LoRA projection in '{key}'; expected {sorted(hf_modules)}"
+            )
         if hf_module not in hf_modules:
             hf_module = module_name
 
@@ -239,6 +247,10 @@ def iterate_hf_lora(
         )
         if component is not None and component not in m.group(1):
             continue
+        if inout_or_mag == "magnitude":
+            raise NotImplementedError(
+                f"DoRA adapters are not supported: {key} is a DoRA magnitude vector"
+            )
         iter_fn(layer_idx, hf_module, expert_idx, inout_or_mag, weights)
         if not is_moe:
             all_weights[layer_idx][hf_module][inout_or_mag] = weights
@@ -270,6 +282,8 @@ def get_all_hf_lora_weights(
     """
 
     def iter_fn(layer_idx, hf_module, expert_idx, inout, weights):
+        # Prepare the decoder's row layout before the PEFT cache splits adapter weights across ranks.
+        weights = owner.prepare_hf_weight(hf_module, inout, weights)
         if expert_idx is None:
             all_weights[layer_idx][hf_module][inout] = weights
         else:
@@ -367,6 +381,10 @@ class HfLoraLoader:
         lora_dir = lora_dirs[0]
         with open(f"{lora_dir}/adapter_config.json") as f:
             adapter_config = json.load(f)
+        if adapter_config.get("use_dora", False):
+            raise NotImplementedError(
+                f"DoRA adapters are not supported: {lora_dir}/adapter_config.json sets use_dora"
+            )
 
         model_path = get_model_path(lora_dir, "adapter_model")
         if model_path is None:

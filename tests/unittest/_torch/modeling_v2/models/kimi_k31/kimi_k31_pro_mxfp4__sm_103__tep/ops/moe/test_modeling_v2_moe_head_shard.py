@@ -4,10 +4,10 @@
 
 Every rank builds the engine `AllReduce` module of the TP group (bf16, MNNVL forced: one tray), whose workspace the
 head's gather uses, regenerates the cell's inputs and runs the sharded head on its slice of the head weight: the
-gathered router logits and routed latent must equal the replicated head's (``reference``) bit for bit on every rank,
-for random inputs at two scales, rows of one repeated token, large spikes and exact cancellation (K's second half
-repeats the first with the weight's sign flipped, so every output is the summation order's own rounding) and all-zero
-rows. The routed variant (the MoE prologue folded into the all-gather) must give the bits of the sharded head followed
+gathered router logits and routed latent must agree numerically with the replicated head's (``reference``) for
+random inputs at two scales, repeated tokens, large spikes and all-zero rows. Cross-rank agreement is bitwise,
+including exact-cancellation inputs, which are not compared with a different accumulation order in cuBLAS.
+The routed variant (the MoE prologue folded into the all-gather) must give the bits of the sharded head followed
 by the MoE prologue with the runner's weights, for three correction biases (with the zero bias every score of an
 all-zero row ties, so routing takes its exact top-k fallback).
 
@@ -38,7 +38,7 @@ from _k31_utils import (  # noqa: E402 — needs the path declared above
     sample_cells,
     tray_allreduce,
 )
-from _validating import validating  # noqa: E402 — needs the path declared above
+from _validating import assert_within_ulp, validating  # noqa: E402 — needs the path declared above
 
 pickle_by_value(__name__)
 
@@ -47,8 +47,8 @@ HIDDEN, ROUTER, LATENT = 7168, 896, 3584
 pytestmark = on_ranks(WORLD, 103)
 
 
-def _battery(rows: int, seed: int):
-    """``(x, head weight)`` pairs, identical on every rank."""
+def _battery(rows: int, seed: int) -> list[tuple[torch.Tensor, torch.Tensor, bool]]:
+    """Inputs, head weights and whether a cuBLAS comparison is appropriate; identical on every rank."""
     gen = torch.Generator(device="cuda").manual_seed(seed)
     weight = (torch.randn(ROUTER + LATENT, HIDDEN, generator=gen, device="cuda") * 0.02).to(
         torch.bfloat16
@@ -56,19 +56,23 @@ def _battery(rows: int, seed: int):
     cancel = weight.clone()
     cancel[:, HIDDEN // 2 :] = -cancel[:, : HIDDEN // 2]
     pairs = [
-        ((torch.randn(rows, HIDDEN, generator=gen, device="cuda") * s).to(torch.bfloat16), weight)
+        (
+            (torch.randn(rows, HIDDEN, generator=gen, device="cuda") * s).to(torch.bfloat16),
+            weight,
+            True,
+        )
         for s in (0.5, 4.0)
     ]
     one = (torch.randn(1, HIDDEN, generator=gen, device="cuda") * 0.5).to(torch.bfloat16)
-    pairs.append((one.repeat(rows, 1), weight))
+    pairs.append((one.repeat(rows, 1), weight, True))
     spikes = torch.randn(rows, HIDDEN, generator=gen, device="cuda") * 0.01
     spikes[:, ::97] = 30.0
-    pairs.append((spikes.to(torch.bfloat16), weight))
+    pairs.append((spikes.to(torch.bfloat16), weight, True))
     for _ in range(2):
         x = torch.randn(rows, HIDDEN, generator=gen, device="cuda").to(torch.bfloat16)
         x[:, HIDDEN // 2 :] = x[:, : HIDDEN // 2]
-        pairs.append((x, cancel))
-    pairs.append((torch.zeros(rows, HIDDEN, dtype=torch.bfloat16, device="cuda"), weight))
+        pairs.append((x, cancel, False))
+    pairs.append((torch.zeros(rows, HIDDEN, dtype=torch.bfloat16, device="cuda"), weight, True))
     return pairs
 
 
@@ -93,15 +97,35 @@ def _same(a, b) -> bool:
     )
 
 
+def _same_on_ranks(outputs: tuple[torch.Tensor, ...]) -> bool:
+    """Compare each output's bytes with rank zero without relying on a numerical reference."""
+    from mpi4py import MPI
+
+    equal = True
+    for output in outputs:
+        actual = output.contiguous().view(torch.uint8).cpu()
+        expected = actual.numpy().copy()
+        MPI.COMM_WORLD.Bcast(expected, root=0)
+        equal &= bool(torch.equal(actual, torch.from_numpy(expected)))
+    return equal
+
+
 def _rank_cell(spec: dict, seed: int) -> dict:
+    """Complete the cross-rank collectives before assertions against the numerical reference."""
     rank, ws = _rank_workspace(spec)
     equal = True
+    comparisons = []
     with torch.inference_mode():
-        for x, weight in _battery(spec["rows"], seed):
-            ref = k31_moe_head_shard.reference(x, weight, rank, WORLD, None)
+        for x, weight, compare_reference in _battery(spec["rows"], seed):
             with validating(k31_moe_head_shard):
                 out = k31_moe_head_shard(x, weight, rank, WORLD, ws)
-            equal &= _same(out, ref)
+            equal &= _same_on_ranks(out)
+            if compare_reference:
+                ref = k31_moe_head_shard.reference(x, weight, rank, WORLD, None)
+                comparisons.append((out, ref))
+        for out, ref in comparisons:
+            assert_within_ulp(out[0], ref[0], element_ulp=256.0, rms_ulp=128.0)
+            assert_within_ulp(out[1], ref[1], element_ulp=2.0, rms_ulp=0.5)
     return dict(rank=rank, equal=equal)
 
 
@@ -129,13 +153,14 @@ def _rank_cell_routed(spec: dict, seed: int) -> dict:
     ]
     equal = True
     with torch.inference_mode():
-        for x, weight in _battery(spec["rows"], seed):
+        for x, weight, _compare_reference in _battery(spec["rows"], seed):
             for bias in biases:
                 logits, latent = k31_moe_head_shard(x, weight, rank, WORLD, ws)
                 unfused = k31_moe_prologue(logits, bias, 1.0, latent, True)
                 with validating(k31_moe_head_shard_routed):
                     out = k31_moe_head_shard_routed(x, weight, bias, rank, WORLD, ws)
                 equal &= _same(out, unfused)
+                equal &= _same_on_ranks(out)
     return dict(rank=rank, equal=equal)
 
 

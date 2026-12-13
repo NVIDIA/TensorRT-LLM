@@ -31,6 +31,7 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
+    BatchingConfig,
     CacheBackendName,
     CacheConfig,
     CacheDiTConfig,
@@ -214,6 +215,7 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
     compilation: CompilationConfig = PydanticField(default_factory=CompilationConfig)
     torch_compile: TorchCompileConfig = PydanticField(default_factory=TorchCompileConfig)
     cuda_graph: CudaGraphConfig = PydanticField(default_factory=CudaGraphConfig)
+    batching: BatchingConfig = PydanticField(default_factory=BatchingConfig)
     cpu_offload_config: CpuOffloadConfig = PydanticField(default_factory=CpuOffloadConfig)
     attention: AttentionConfig = PydanticField(default_factory=AttentionConfig)
     # Seed state copied into each model component before attention metadata is created.
@@ -647,6 +649,7 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
         compilation_cfg = args.compilation_config if args else CompilationConfig()
         torch_compile_cfg = args.torch_compile_config if args else TorchCompileConfig()
         cuda_graph_cfg = args.cuda_graph_config if args else CudaGraphConfig()
+        batching_cfg = args.batching_config if args else BatchingConfig()
         offload_cfg = args.cpu_offload_config if args else CpuOffloadConfig()
         attention_cfg = args.attention_config if args else AttentionConfig()
         parallel_cfg = args.parallel_config if args else ParallelConfig()
@@ -654,7 +657,7 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
         runtime_lora_cfg = args.runtime_lora_config if args else None
         enable_layerwise_nvtx_marker = bool(args.enable_layerwise_nvtx_marker) if args else False
 
-        from .pipeline_registry import PIPELINE_REGISTRY, PipelineComponent
+        from .pipeline_registry import PipelineComponent
 
         component = PipelineComponent.TRANSFORMER
         checkpoint_path = Path(checkpoint_dir)
@@ -847,9 +850,8 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
             vae_conv_dynamic_weight_quant = None
             vae_conv_dynamic_activation_quant = None
 
-        entry = PIPELINE_REGISTRY.get(family)
-        h3_v2 = family == "MiniMaxH3ModularPipeline" and entry is not None and entry.opt_in_enabled
-        if not h3_v2:
+        # MiniMax-H3 selects its own quantization kernels.
+        if family != "MiniMaxH3ModularPipeline":
             if QuantAlgo.NVFP4 in transformer_quant_algos:
                 from tensorrt_llm._torch.modules.linear import NVFP4LinearMethod
 
@@ -884,6 +886,7 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
             compilation=compilation_cfg,
             torch_compile=torch_compile_cfg,
             cuda_graph=cuda_graph_cfg,
+            batching=batching_cfg,
             cpu_offload_config=offload_cfg,
             attention=attention_cfg,
             attention_metadata_state=attention_metadata_state,

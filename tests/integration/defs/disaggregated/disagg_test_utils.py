@@ -24,8 +24,11 @@ import tempfile
 import time
 import traceback
 import uuid
+from collections.abc import Sequence
 from functools import wraps
+from typing import Any
 
+import aiohttp
 import openai
 import pytest
 import requests
@@ -33,6 +36,7 @@ import yaml
 from defs.common import get_free_port_in_ci as get_free_port
 from defs.common import single_host_ucx_env
 from defs.trt_test_alternative import cleanup_process_tree
+from test_common.disagg_timeout import ReadinessBudget
 
 from tensorrt_llm.logger import logger
 
@@ -117,6 +121,8 @@ def _run_worker(
     save_log=False,
     env=None,
     worker_index=0,
+    *,
+    startup_budget: ReadinessBudget | None = None,
 ):
     """Run a worker process (context or generation).
 
@@ -132,6 +138,7 @@ def _run_worker(
             replaces its UCX_TLS and UCX_NET_DEVICES.
         worker_index: Index used for log/config filenames (avoids collisions when
             multiple workers share port=0)
+        startup_budget: Loading deadline for the optional worker startup probe.
 
     Returns:
         ProcessWrapper: Wrapped subprocess
@@ -167,6 +174,10 @@ def _run_worker(
         # Every worker started here serves on localhost, so its UCX peers all
         # run on this host.
         env.update(single_host_ucx_env())
+        if device != -1:
+            env["CUDA_VISIBLE_DEVICES"] = str(device)
+        if startup_budget is not None:
+            startup_budget.require_worker_startup_events(env)
         log_file = None
         log_path = None
         # WAR for QA env (pytest --capture=tee-sys): sys.stdout/sys.stderr lack
@@ -179,8 +190,6 @@ def _run_worker(
             log_file = open(log_path, "w+")
             stdout = log_file
             stderr = log_file
-        if device != -1:
-            env["CUDA_VISIBLE_DEVICES"] = str(device)
         return ProcessWrapper(
             subprocess.Popen(cmd, env=env, stdout=stdout, stderr=stderr, start_new_session=True),
             log_file=log_file,
@@ -198,6 +207,8 @@ def run_ctx_worker(
     env=None,
     save_log=False,
     worker_index=0,
+    *,
+    startup_budget: ReadinessBudget | None = None,
 ):
     """Launch a context worker with service discovery.
 
@@ -213,6 +224,7 @@ def run_ctx_worker(
         save_log=save_log,
         env=env,
         worker_index=worker_index,
+        startup_budget=startup_budget,
     )
 
 
@@ -225,6 +237,8 @@ def run_gen_worker(
     env=None,
     save_log=False,
     worker_index=0,
+    *,
+    startup_budget: ReadinessBudget | None = None,
 ):
     """Launch a generation worker with service discovery.
 
@@ -240,6 +254,7 @@ def run_gen_worker(
         save_log=save_log,
         env=env,
         worker_index=worker_index,
+        startup_budget=startup_budget,
     )
 
 
@@ -283,7 +298,9 @@ def run_disagg_server(
     return ProcessWrapper(p, log_file=log_file, log_path=log_path, port=port)
 
 
-async def _wait_for_disagg_server_status(port, ready, min_ctx_workers=-1, min_gen_workers=-1):
+async def _wait_for_disagg_server_status(
+    port, ready, min_ctx_workers=-1, min_gen_workers=-1, request_timeout: float = 5
+):
     """Check disagg server status via /cluster_info endpoint.
 
     Args:
@@ -291,15 +308,18 @@ async def _wait_for_disagg_server_status(port, ready, min_ctx_workers=-1, min_ge
         ready: Whether to check is_ready flag
         min_ctx_workers: Minimum context workers (-1 to skip check)
         min_gen_workers: Minimum generation workers (-1 to skip check)
+        request_timeout: HTTP request timeout in seconds
 
     Returns:
         bool: True if all conditions are met
     """
     try:
-        info_resp = requests.get(f"http://localhost:{port}/cluster_info", timeout=5)
-        if info_resp.status_code != 200:
-            return False
-        info = info_resp.json()
+        client_timeout = aiohttp.ClientTimeout(total=request_timeout)
+        async with aiohttp.ClientSession(timeout=client_timeout) as session:
+            async with session.get(f"http://localhost:{port}/cluster_info") as info_resp:
+                if info_resp.status != 200:
+                    return False
+                info = await info_resp.json()
 
         if ready and not info.get("is_ready", False):
             return False
@@ -320,10 +340,18 @@ async def _wait_for_disagg_server_status(port, ready, min_ctx_workers=-1, min_ge
         return False
 
 
-async def wait_for_disagg_server_ready(port, timeout=DEFAULT_SERVER_START_TIMEOUT, processes=None):
-    """Wait for disagg server to be ready, failing fast if any child exits."""
-    start_time = time.time()
-    while time.time() - start_time < timeout:
+async def _poll_disagg_server(
+    port: int,
+    *,
+    ready: bool,
+    min_ctx_workers: int = -1,
+    min_gen_workers: int = -1,
+    timeout: float = DEFAULT_SERVER_START_TIMEOUT,
+    processes: Sequence[Any] | None = None,
+) -> bool:
+    """Poll /cluster_info until ready/worker counts match, failing fast on exits."""
+    deadline = time.monotonic() + timeout
+    while (remaining := deadline - time.monotonic()) > 0:
         for proc_wrapper in processes or ():
             proc = (
                 proc_wrapper.process if isinstance(proc_wrapper, ProcessWrapper) else proc_wrapper
@@ -333,16 +361,46 @@ async def wait_for_disagg_server_ready(port, timeout=DEFAULT_SERVER_START_TIMEOU
                     f"Process {proc.pid} exited early with code {proc.returncode} "
                     f"while waiting for disagg server on port {port}"
                 )
-        if await _wait_for_disagg_server_status(port, True):
+        if await _wait_for_disagg_server_status(
+            port,
+            ready,
+            min_ctx_workers=min_ctx_workers,
+            min_gen_workers=min_gen_workers,
+            request_timeout=min(5.0, remaining),
+        ):
             return True
-        await asyncio.sleep(3)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(3, remaining))
     raise TimeoutError(f"Timeout after {timeout}s waiting for disagg server on port {port}")
 
 
-@periodic_check(timeout=300, interval=3)
-async def wait_for_disagg_server_status(port, min_ctx_workers=-1, min_gen_workers=-1):
+async def wait_for_disagg_server_ready(
+    port: int,
+    timeout: float = DEFAULT_SERVER_START_TIMEOUT,
+    processes: Sequence[Any] | None = None,
+) -> bool:
+    """Wait for disagg server to be ready, failing fast if any child exits."""
+    return await _poll_disagg_server(port, ready=True, timeout=timeout, processes=processes)
+
+
+async def wait_for_disagg_server_status(
+    port: int,
+    min_ctx_workers: int = -1,
+    min_gen_workers: int = -1,
+    timeout: float = DEFAULT_SERVER_START_TIMEOUT,
+    processes: Sequence[Any] | None = None,
+) -> bool:
     """Wait for disagg server to have minimum number of workers."""
-    return await _wait_for_disagg_server_status(port, False, min_ctx_workers, min_gen_workers)
+    return await _poll_disagg_server(
+        port,
+        ready=False,
+        min_ctx_workers=min_ctx_workers,
+        min_gen_workers=min_gen_workers,
+        timeout=timeout,
+        processes=processes,
+    )
 
 
 @periodic_check(timeout=300, interval=3)
@@ -356,8 +414,7 @@ async def wait_for_worker_ready(port):
         return False
 
 
-@periodic_check(timeout=300, interval=3)
-async def wait_for_port_released(port):
+async def wait_for_port_released(port: int, timeout: float = 300) -> bool:
     """Wait for port to be released after killing a process.
 
     When we kill a server, the port is not released immediately.
@@ -365,13 +422,20 @@ async def wait_for_port_released(port):
     """
     import socket
 
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("localhost", port))
-            print(f"Port {port} is released")
-            return True
-    except OSError:
-        return False
+    deadline = time.monotonic() + timeout
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("localhost", port))
+                print(f"Port {port} is released")
+                return True
+        except OSError:
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(3, remaining))
+    raise TimeoutError(f"Timeout after {timeout}s waiting for wait_for_port_released")
 
 
 def get_registered_worker_urls(port: int) -> tuple[list[str], list[str]]:

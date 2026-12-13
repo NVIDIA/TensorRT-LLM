@@ -116,7 +116,7 @@ _MTP_LAYOUT_IDS = ("dep4", "tp4", "tp4_ep4", "dep4_moetp4", "tp8_moetp2_ep4", "d
 _MTP_LAYOUTS = [p for i in _MTP_LAYOUT_IDS for p in _LAYOUTS if p.id == i]
 
 
-# The layouts the target runs static EPLB at: attention DP over ranks holding whole experts.
+# The layouts the target runs EPLB at: attention DP over ranks holding whole experts.
 _EPLB_LAYOUTS = [p for i in ("dep4", "dep8") for p in _LAYOUTS if p.id == i]
 
 
@@ -336,29 +336,11 @@ class TestModelingV2DeepseekR10528Nvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
             task = GSM8K(self.MODEL_NAME)
             task.evaluate(llm)
 
-    @skip_not_sm10x
-    @pytest.mark.parametrize("mtp", [False, True], ids=["no_spec", "mtp3"])
-    @pytest.mark.parametrize("parallel", _EPLB_LAYOUTS)
-    def test_gsm8k_static_eplb(self, mocker, parallel, mtp):
-        """Static EPLB at a placement drawn per layer, the MTP layer included.
+    def _gsm8k_eplb(self, parallel, mtp: bool, load_balancer: MoeLoadBalancerConfig) -> None:
+        """GSM8K on the target under `load_balancer`, the MTP layer included when `mtp`.
 
-        288 slots hold the 256 experts of every routed layer. Every layer registers
-        with the engine's load balancer, loads its experts by slot and routes the
-        router's ids to slots, so this is the whole EPLB path of the target against
-        the same GSM8K reference as the identity cases. With the MTP layer the acceptance
-        length is read against the target's MTP minimum too: EPLB changes no expert's math,
-        and a draft routed to the wrong slots would be rejected without moving the score.
+        With the MTP layer the acceptance length is held to the target's MTP minimum too.
         """
-        mocker.patch.dict(GSM8K.EVALUATE_KWARGS, _SCORES_FILTER)
-        cfg_layers, first_moe, num_slots = 61, 3, 288
-        ep_size = parallel["moe_expert_parallel_size"]
-        assignments = {
-            i: _eplb_placement(i, 256, num_slots, ep_size)
-            for i in range(first_moe, cfg_layers + int(mtp))
-        }
-        load_balancer = MoeLoadBalancerConfig(
-            num_slots=num_slots, initial_global_assignments=assignments
-        )
         spec = (
             dict(
                 speculative_config=self.MTP3,
@@ -385,3 +367,47 @@ class TestModelingV2DeepseekR10528Nvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
             task.evaluate(llm)
             if mtp:
                 assert_acceptance_length_for_llm(self.ACCEPTANCE_KEY, llm)
+
+    @skip_not_sm10x
+    @pytest.mark.parametrize("mtp", [False, True], ids=["no_spec", "mtp3"])
+    @pytest.mark.parametrize("parallel", _EPLB_LAYOUTS)
+    def test_gsm8k_static_eplb(self, mocker, parallel, mtp):
+        """Static EPLB at a placement drawn per layer, the MTP layer included.
+
+        288 slots hold the 256 experts of every routed layer. Every layer registers
+        with the engine's load balancer, loads its experts by slot and routes the
+        router's ids to slots, so this is the whole EPLB path of the target against
+        the same GSM8K reference as the identity cases. With the MTP layer the acceptance
+        length is read against the target's MTP minimum too: EPLB changes no expert's math,
+        and a draft routed to the wrong slots would be rejected without moving the score.
+        """
+        mocker.patch.dict(GSM8K.EVALUATE_KWARGS, _SCORES_FILTER)
+        cfg_layers, first_moe, num_slots = 61, 3, 288
+        ep_size = parallel["moe_expert_parallel_size"]
+        assignments = {
+            i: _eplb_placement(i, 256, num_slots, ep_size)
+            for i in range(first_moe, cfg_layers + int(mtp))
+        }
+        load_balancer = MoeLoadBalancerConfig(
+            num_slots=num_slots, initial_global_assignments=assignments
+        )
+        self._gsm8k_eplb(parallel, mtp, load_balancer)
+
+    @skip_not_sm10x
+    @pytest.mark.parametrize("mtp", [False, True], ids=["no_spec", "mtp3"])
+    @pytest.mark.parametrize("parallel", _EPLB_LAYOUTS)
+    def test_gsm8k_online_eplb(self, mocker, parallel, mtp):
+        """Online EPLB from the built-in default placement, the MTP layer included.
+
+        Two layers are rebalanced per forward. Every routed layer hands the engine's load
+        balancer host copies of its share of the experts and binds its slot weights to it,
+        every forward records which experts its tokens chose, and between forwards the
+        balancer copies experts into slots and reroutes to them. An expert copied wrong, a
+        statistic that stalls the balancer or a view left on the storage the balancer no
+        longer writes shows up here, against the same GSM8K reference as the identity cases.
+        With the MTP layer the acceptance length is read against the target's MTP minimum
+        too: a draft routed to the wrong slots is rejected without moving the score.
+        """
+        mocker.patch.dict(GSM8K.EVALUATE_KWARGS, _SCORES_FILTER)
+        load_balancer = MoeLoadBalancerConfig(num_slots=288, layer_updates_per_iter=2)
+        self._gsm8k_eplb(parallel, mtp, load_balancer)

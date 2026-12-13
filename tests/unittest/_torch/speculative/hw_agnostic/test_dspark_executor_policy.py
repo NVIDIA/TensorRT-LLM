@@ -488,11 +488,17 @@ def test_cost_profiler_schedule_replaces_the_policy(monkeypatch):
     assert fit_kwargs["exact_shape"] == (4, 12, 1)
 
 
-@pytest.mark.parametrize("enable_attention_dp", [False, True])
-def test_tp_ranks_fit_rank_zero_verify_lens(monkeypatch, enable_attention_dp):
+@pytest.mark.parametrize(
+    ("enable_attention_dp", "cached_attention_dp"),
+    [(False, False), (True, True), (False, True), (True, False)],
+)
+def test_tp_ranks_fit_rank_zero_verify_lens(
+    monkeypatch: pytest.MonkeyPatch, enable_attention_dp: bool, cached_attention_dp: bool
+) -> None:
     from tensorrt_llm._torch.speculative import dspark_planner
 
     executor, batch, _worker = _policy_executor()
+    executor.enable_attention_dp = enable_attention_dp
     monkeypatch.setattr(dspark_planner, "select_exact_sps_candidate", lambda **_kwargs: 12)
     broadcasts = []
 
@@ -502,7 +508,7 @@ def test_tp_ranks_fit_rank_zero_verify_lens(monkeypatch, enable_attention_dp):
 
     executor.dist = SimpleNamespace(
         tp_size=2,
-        mapping=SimpleNamespace(enable_attention_dp=enable_attention_dp),
+        mapping=SimpleNamespace(enable_attention_dp=cached_attention_dp),
         tp_allgather_int64=lambda payload: SimpleNamespace(tolist=lambda: [payload, list(payload)]),
         tp_cp_broadcast_int64=broadcast,
     )

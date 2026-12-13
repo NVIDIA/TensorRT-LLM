@@ -36,7 +36,6 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from ...memory_buffer_utils import Buffers, get_memory_buffers
 from ...metadata import KVCacheParams
 from ...pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from ...pyexecutor.kv_cache.mamba_cache_manager import BaseMambaCacheManager
 from ...pyexecutor.resource_manager import KVCacheManager
 from ...pyexecutor.trace_log_utils import log_tensor_size
 from ...utils import get_model_extra_attrs
@@ -542,7 +541,8 @@ class AttentionMetadata:
             return
 
         if self.mamba_metadata is None:
-            if isinstance(self.kv_cache_manager, BaseMambaCacheManager):
+            if (self.kv_cache_manager is not None
+                    and self.kv_cache_manager.keeps_recurrent_state):
                 metadata_cls = self.mamba_metadata_cls or getattr(
                     self.kv_cache_manager, "mamba_metadata_cls", None)
                 if metadata_cls is None:
@@ -958,7 +958,12 @@ class RopeParams:
         if not isinstance(head_dim, int):
             head_dim = hidden_size // num_attention_heads
         rope_scaling = getattr(config, 'rope_scaling', None)
-        if rope_scaling is None and normalized_rope_parameters is not None:
+        # In transformers 5.x ``rope_scaling`` is an alias of
+        # ``rope_parameters``, so for a per-layer-type config it is the dict
+        # keyed by layer type. Read the scaling from the selected entry, or the
+        # full-attention scaling (e.g. Gemma 3's linear factor 8) is dropped.
+        if normalized_rope_parameters is not None and (
+                rope_scaling is None or rope_scaling is hf_rope_parameters):
             rope_scaling = normalized_rope_parameters
         rope_params.max_positions = config.max_position_embeddings
         rope_params.theta = get_hf_rope_theta(config, 10000.0)

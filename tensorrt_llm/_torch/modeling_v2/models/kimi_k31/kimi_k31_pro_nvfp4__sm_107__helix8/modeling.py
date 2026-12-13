@@ -80,12 +80,18 @@ from ..ops.attention.fused_cat_fp8 import fused_cat_fp8
 from ..ops.attention.indexer_k_cache_scatter_op import indexer_k_cache_scatter_op
 from ..ops.attention.indexer_topk_decode import indexer_topk_decode
 from ..ops.attention.rubin_dsa_backend import rubin_dsa_backend_cls
+from ..ops.attention.rubin_dsa_key_shard import (
+    rubin_dsa_key_shard_merge,
+    rubin_dsa_key_shard_pack,
+    rubin_dsa_key_shard_ws,
+)
 from ..ops.attention.rubin_dsa_topk_remap import rubin_dsa_topk_remap
 from ..ops.attention.rubin_fp8_paged_mqa_logits import rubin_fp8_paged_mqa_logits
 from ..ops.attention.rubin_gvr_topk_decode import rubin_gvr_topk_decode
 from ..ops.attention.rubin_idx_weights import rubin_idx_weights
 from ..ops.attention.rubin_merge_helix_topk import rubin_merge_helix_topk
 from ..ops.attention.rubin_pad_heads import rubin_pad_heads
+from ..ops.attention.rubin_topk_decode_cute import rubin_topk_decode_cute
 from ..ops.comm.allgather_module import allgather_module
 from ..ops.comm.allreduce_module import allreduce_module
 from ..ops.comm.rubin_comm import rubin_all_reduce, rubin_latent_ar_workspace
@@ -143,13 +149,7 @@ from ..ops.ssm.rubin_kda_dsa_cache_manager import bind_kv_cache_args, rubin_runt
 from ..ops.ssm.rubin_kda_metadata import RubinKdaMetadata
 from ..ops.ssm.rubin_kda_mtp_verify import rubin_kda_mtp_verify
 from . import weights as _weights
-from .ops.attention.rubin_dsa_key_shard import (
-    rubin_dsa_key_shard_merge,
-    rubin_dsa_key_shard_pack,
-    rubin_dsa_key_shard_ws,
-)
 from .ops.attention.rubin_helix_zero_or_empty_rows import rubin_helix_zero_or_empty_rows
-from .ops.attention.rubin_topk_decode_cute import rubin_topk_decode_cute
 from .ops.spec.rubin_dflash2_helix_combine import rubin_dflash2_helix_combine
 from .ops.spec.rubin_dflash2_window_plan import plan_buffers, rubin_dflash2_window_plan
 from .ops.spec.rubin_dflash2_window_triton import (
@@ -175,7 +175,6 @@ _DRAFT_HISTORY_DTYPE = torch.float8_e4m3fn
 _K31 = MappingProxyType(
     {
         "hidden_size": 7168,
-        "num_hidden_layers": 93,
         "vocab_size": 163840,
         "num_attention_heads": 96,
         "q_lora_rank": 1536,

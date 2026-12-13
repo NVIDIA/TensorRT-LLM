@@ -9,14 +9,18 @@ vision BF16; a DSA indexer on every MLA layer) has a general target and two SM 1
 and sm_107 (Rubin). It derives its layout from the engine's ``Mapping`` and serves attention TP
 (1, 2, 4, 8, 16 or 32 ranks, experts split by any MoE TP x EP that divides the 96 heads and 896
 experts) and attention DP (2, 4, 8, 16 or 32 ranks, EP-only), as context, generation or
-aggregated servers, and Helix context parallelism (TP 1 without attention DP, CP over 2, 4, 8, 16 or
-32 ranks, the experts split over the TP x CP group, block reuse disabled; functional only, as the
-engine's Helix support runs it), with the TRTLLM attention backend, an FP8 latent KV cache
+aggregated servers, and Helix context parallelism (no attention DP; TP x CP over 2, 4, 8, 16 or 32
+ranks, such as TP 1 x CP 8, TP 2 x CP 4 or TP 4 x CP 2, the heads and the experts split over the
+TP x CP group, block reuse disabled; TP above 1 without speculative decoding or with DSpark, TP 1
+with DFlash2; functional only, as the engine's Helix support runs it), with the TRTLLM attention
+backend, an FP8 latent KV cache
 (``kv_cache_config.dtype='fp8'``) or the checkpoint's BF16 latents (``auto``: the checkpoint declares no
 KV-cache scheme), FP8 index keys, a position-free DSA indexer (``dsa_config``
 ``index_rope_dim`` 0) on the GVR / CUDA radix Top-K (no ``use_cute_dsl_topk``), an FP32 KDA recurrent
 state, and DFlash2 speculative decoding (one-engine DFlash with the DFlash2 MLA drafter, its context
-in the drafter's own dtype) or none. The text config must have the layer layout the targets build:
+in the drafter's own dtype), DSpark speculative decoding (one-engine DSpark with a standalone GQA
+drafter that decodes with one causal sliding window, ``_dspark_mismatch``; a fixed block on every
+step, no confidence scheduling) or none. The text config must have the layer layout the targets build:
 every layer KDA or MLA, every MLA layer a DSA layer, attention-residual blocks, and the latent routed
 MoE with its SiTu betas, whose experts load as MXFP4 (not excluded from quantization). Everything
 else raises ``NoTarget`` with the reason, below in the order checked.
@@ -33,8 +37,8 @@ it also admits a static expert placement from the engine's EP load balancer conf
 permutation of the experts for every routed-MoE layer, as
 ``examples/wide_ep/ep_load_balancer/generate_eplb_config.py`` writes it; a placement other than the
 identity takes ``max_num_tokens`` up to 256). Every other admitted
-deployment, every sm_107 one and every one with BF16 latents runs the general target, which takes no
-static expert placement.
+deployment, every sm_107 one, every one with BF16 latents and every one with DSpark runs the general
+target, which takes no static expert placement.
 
 The ModelOpt NVFP4 export (routed experts NVFP4, shared experts and KDA projections MXFP8, the rest
 BF16; ``config.modelopt_nvfp4_mismatch``) runs on sm_103 and sm_107; the general target and the sm_103
@@ -45,7 +49,11 @@ take the layouts, server roles, MoE backends and draft lengths of ``_SPECIALIZED
 else; a context server keeps just the drafter history (``context_kv_only``). Their drafter
 history lives in the unified draft cache of KV cache manager V2. The server role is the
 one the runtime publishes for the server's ranks (:func:`server_role`); the targets read the same
-role at construction.
+role at construction. ``dep16`` also takes a static expert placement (``moe_config.load_balancer``)
+on either role, and on a generation server adaptive EPLB (mode ``adaptive``; a context server
+refuses it: adaptive EPLB applies to generation servers only); ``tep8`` and ``helix8`` take none.
+Adaptive EPLB, and for the export the MEGAMOE_CUTEDSL routed experts, are the sm_107 dep16 target's alone: a
+deployment on another GPU that asks for either is refused saying so (:func:`_rubin_dep16_only_mismatch`).
 
 ``kimi_k31_pro_nvfp4__sm_10x__default`` takes the export on sm_103, and on sm_107 the deployments
 the specialized targets refuse, on its validated cells only (``_NVFP4_DEFAULT_CELLS``): TP8 with MoE
@@ -54,7 +62,8 @@ sm_103 also as disaggregated servers (TP8 context servers without the vision tow
 generation servers, and Helix generation servers over CP 8, ``helix8``, without block reuse); the
 CUTEDSL MoE backend (``AUTO`` when the arguments leave it unset), an FP8 latent KV cache, FP8 index
 keys, an FP32 KDA state and DFlash2 speculative decoding, whose drafter history stays in the
-drafter's BF16. Everything else is refused as not validated.
+drafter's BF16. Everything else is refused as not validated, DSpark included: the NVFP4 targets
+draft with DFlash2.
 
 ``modeling_v2="off"`` has no built-in K3.1 implementation to fall back to.
 """
@@ -70,6 +79,14 @@ from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, input_processor_for, routes
+from .ops.spec.dspark_config import (
+    dspark_backbone_config,
+    dspark_checkpoint_config,
+    dspark_drafter_mismatch,
+    dspark_head_setting,
+    dspark_sliding_window,
+    is_standalone_dspark,
+)
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -446,11 +463,177 @@ def _dflash2_settings_mismatch(spec_config) -> Optional[str]:
     return None
 
 
+def _dspark_mismatch(spec_config, mapping) -> Optional[str]:
+    """Why ``spec_config`` is not DSpark as the general target runs it, or None: the first check that fails.
+
+    One-engine DSpark with a standalone drafter (Kimi K3.1 has no draft embedded in the target checkpoint), which
+    decodes its block with its own attention (``attention_backend`` VANILLA; ``AUTO`` stands for it) and keeps its
+    context in the worker's ring or the unified draft cache. The target verifies a fixed block on every step, so
+    the confidence head's verification scheduling is off; sampled drafts are drawn at every position at once from
+    the greedy-chained Markov logits, so ancestral draft sampling is off; and no prompt tail is recomputed on a
+    prefix-cache hit: the drafter's window of a reused prefix comes with the draft pages on disaggregated and
+    Helix servers, and on an aggregated server the drafter starts from the uncached tokens. The drafter's
+    config, once it is a local file, must be the GQA drafter the target builds
+    (``ops/spec/dspark_config.dspark_drafter_mismatch``), name a mask token, and have heads and an MLP width that
+    split over the layout's ranks; a ``markov_rank`` or ``markov_head_type`` the arguments set must be the
+    checkpoint's.
+    :func:`route` also refuses rejection sampling on a disaggregated server, whose generation requests arrive
+    with a block it did not draft.
+    """
+    if not is_standalone_dspark(spec_config):
+        return (
+            "Kimi K3.1 DSpark is one-engine DSpark with a standalone drafter checkpoint "
+            "(speculative_model); the Kimi K3.1 checkpoint embeds no DSpark draft"
+        )
+    backend = getattr(spec_config, "attention_backend", "AUTO")
+    if str(backend).upper() not in ("VANILLA", "AUTO"):
+        return (
+            f"speculative_config.attention_backend {backend!r}: the Kimi K3.1 DSpark drafter decodes its block "
+            "with its own attention (VANILLA); leave attention_backend unset or set it to VANILLA"
+        )
+    if getattr(spec_config, "enable_confidence_scheduling", False):
+        return (
+            "the Kimi K3.1 target verifies a fixed block on every step (the KDA replay width): no DSpark "
+            "confidence scheduling (enable_confidence_scheduling)"
+        )
+    if getattr(spec_config, "use_ancestral_draft_sampling", False):
+        return (
+            "the Kimi K3.1 DSpark worker draws a sampled block at every position at once: no "
+            "use_ancestral_draft_sampling"
+        )
+    tail = getattr(spec_config, "context_recompute_tail", 0)
+    if tail != 0:
+        return (
+            f"speculative_config.context_recompute_tail {tail!r}: the Kimi K3.1 target recomputes no prompt tail "
+            "on a prefix-cache hit (the KDA recurrent state would turn it into a full re-prefill); leave it at 0"
+        )
+    raw = dspark_checkpoint_config(getattr(spec_config, "speculative_model", None))
+    if raw is None:
+        # A hub drafter before download: its config is checked once it is a local file.
+        return None
+    if (mismatch := dspark_drafter_mismatch(raw)) is not None:
+        return mismatch
+    if getattr(spec_config, "mask_token_id", None) is None:
+        return (
+            "the DSpark drafter's config names no mask token (mask_token_id or dspark_noise_token_id), and "
+            "the Kimi K3.1 embedding has no row past its vocabulary to stand for one; set "
+            "speculative_config.mask_token_id"
+        )
+    # The drafter builds the Markov head its checkpoint declares: an override that asks for another one is
+    # refused, not dropped.
+    drafter_rank = int(dspark_head_setting(raw, "markov_rank") or 0)
+    rank = getattr(spec_config, "markov_rank", None)
+    if rank is not None and int(rank) != drafter_rank:
+        return (
+            f"speculative_config.markov_rank {rank!r}: the Kimi K3.1 DSpark drafter runs the Markov head of "
+            f"its checkpoint (markov_rank {drafter_rank}); leave markov_rank unset"
+        )
+    drafter_head_type = str(dspark_head_setting(raw, "markov_head_type") or "vanilla").lower()
+    head_type = getattr(spec_config, "markov_head_type", None)
+    if head_type is not None and str(head_type).lower() != drafter_head_type:
+        return (
+            f"speculative_config.markov_head_type {head_type!r}: the Kimi K3.1 DSpark drafter runs the "
+            f"Markov head of its checkpoint (markov_head_type {drafter_head_type!r}); leave markov_head_type "
+            "unset"
+        )
+    backbone = dspark_backbone_config(raw)
+    heads, kv_heads = backbone["num_attention_heads"], backbone["num_key_value_heads"]
+    if mapping.has_cp_helix():
+        # The query heads split over the TP ranks and each TP rank's share again over its CP group, whose ranks
+        # each hold some pages of the context; a TP rank reads its own KV heads out of the context rows.
+        ranks = mapping.tp_size * mapping.cp_size
+        if heads % ranks:
+            return (
+                f"{_layout_facts(mapping)}: the DSpark drafter shards its {heads} query heads over the {ranks} "
+                "Helix ranks (tp x cp), which must divide them"
+            )
+        if kv_heads % mapping.tp_size:
+            return (
+                f"{_layout_facts(mapping)}: the DSpark drafter splits its {kv_heads} KV heads over the "
+                f"{mapping.tp_size} TP ranks of the Helix layout, which must divide them"
+            )
+    elif not mapping.enable_attention_dp and (
+        heads % mapping.tp_size or kv_heads % mapping.tp_size
+    ):
+        return (
+            f"{_layout_facts(mapping)}: the DSpark drafter splits its {heads} query heads and {kv_heads} KV heads "
+            f"over the {mapping.tp_size} attention TP ranks, which must divide both"
+        )
+    # The MLP is split over the TP group (the TP x CP group under Helix) and replicated under attention DP; a
+    # context server's drafter builds none.
+    mlp_ranks = 1 if mapping.enable_attention_dp else mapping.tp_size * mapping.cp_size
+    if server_role() != "context":
+        width = backbone.get("intermediate_size")
+        if type(width) is not int or width <= 0:
+            return "the DSpark drafter's config declares no intermediate_size"
+        if width % mlp_ranks:
+            return (
+                f"{_layout_facts(mapping)}: the DSpark drafter splits its MLP width {width} (intermediate_size) "
+                f"over the {mlp_ranks} ranks, which must divide it"
+            )
+    return None
+
+
+#: The most of a rank's memory the DSpark drafter's context ring may take.
+_DSPARK_RING_BUDGET_BYTES = 16 << 30
+#: Tokens per page of the worker's private context arena.
+_DSPARK_RING_PAGE_SIZE = 32
+
+
+def _dspark_ring_mismatch(llm_args: TorchLlmArgs, spec_config, mapping) -> Optional[str]:
+    """Why the DSpark drafter's context ring does not fit ``max_batch_size``, or None.
+
+    Outside Helix the worker keeps a ring of the drafter's window for every sequence slot (``max_batch_size`` and
+    a scratch slot): each layer's ``[K | V]`` row of every KV head, whole on every rank, in BF16. The ring is
+    allocated beside the KV cache, which ``free_gpu_memory_fraction`` does not bound, so a batch size whose ring
+    passes ``_DSPARK_RING_BUDGET_BYTES`` is refused here instead of running out of memory at startup. Under
+    Helix the context lives in the unified draft cache and there is no ring.
+    """
+    from .ops.spec.dflash2_ring import dflash2_ring_rows
+
+    raw = dspark_checkpoint_config(getattr(spec_config, "speculative_model", None))
+    max_batch = llm_args.max_batch_size
+    if raw is None or mapping.has_cp_helix() or not max_batch:
+        return None
+    backbone = dspark_backbone_config(raw)
+    head_dim = (
+        backbone.get("head_dim") or backbone["hidden_size"] // backbone["num_attention_heads"]
+    )
+    shift_label = dspark_head_setting(raw, "shift_label")
+    block = spec_config.max_draft_len + (0 if shift_label is None or shift_label else 1)
+    rows = dflash2_ring_rows(
+        dspark_sliding_window(raw), spec_config.max_draft_len + 1, block, _DSPARK_RING_PAGE_SIZE
+    )
+    slot_bytes = (
+        rows * backbone["num_hidden_layers"] * 2 * backbone["num_key_value_heads"] * head_dim * 2
+    )
+    if (max_batch + 1) * slot_bytes <= _DSPARK_RING_BUDGET_BYTES:
+        return None
+    unset = "" if "max_batch_size" in llm_args.model_fields_set else " (the default; it is unset)"
+    return (
+        f"max_batch_size {max_batch}{unset}: the DSpark drafter's context ring takes {slot_bytes / 2**20:.1f} MiB "
+        f"per sequence slot on every rank, {(max_batch + 1) * slot_bytes / 2**30:.1f} GiB here, and the target "
+        f"gives it {_DSPARK_RING_BUDGET_BYTES >> 30} GiB; set max_batch_size to at most "
+        f"{_DSPARK_RING_BUDGET_BYTES // slot_bytes - 1}"
+    )
+
+
 def _draft_heads_mismatch(spec_config, mapping) -> Optional[str]:
-    """Why the DFlash2 drafter's attention heads do not split over the Helix ranks, or None: no
-    Helix, or a drafter config.json that is not a local file yet (a hub drafter before download)."""
+    """Why the DFlash2 drafter does not run on the Helix layout, or None: no Helix, or attention heads
+    that split over the Helix ranks (a drafter config.json that is not a local file yet, a hub
+    drafter before download, is checked once it is).
+
+    The drafter keeps one context latent per token, which it shards by page over every rank of the
+    layout, and the unified draft cache holds a drafter's pages on the target's CP groups: the two
+    agree at TP 1 only. DSpark takes Helix with TP above 1 (:func:`_dspark_mismatch`)."""
     if not mapping.has_cp_helix():
         return None
+    if mapping.tp_size != 1:
+        return (
+            f"{_layout_facts(mapping)}: the DFlash2 drafter shards its context latents by page over "
+            "every rank of the layout, which the target's Helix CP groups hold at TP 1 only; run "
+            "Helix with DFlash2 at tp_size 1, or draft with DSpark"
+        )
     heads = (_draft_checkpoint_config(spec_config) or {}).get("num_attention_heads")
     ranks = mapping.tp_size * mapping.cp_size
     if isinstance(heads, int) and heads % ranks:
@@ -499,7 +682,7 @@ def _draft_cache_mismatch(
     if server_role() == "context" and not disaggregated:
         return (
             "a disaggregated context server (TRTLLM_DISAGG_ROLE=context) without "
-            "cache_transceiver_config: its DFlash2 drafter only builds the prompt's context for the "
+            "cache_transceiver_config: its drafter only builds the prompt's context for the "
             "generation server, which the cache transceiver carries; set cache_transceiver_config"
         )
     helix = mapping.has_cp_helix() or getattr(mapping, "helix_repurposed_cp_size", 1) > 1
@@ -508,12 +691,12 @@ def _draft_cache_mismatch(
     kv = llm_args.kv_cache_config
     if getattr(kv, "enable_swa_scratch_reuse", False):
         return (
-            "kv_cache_config.enable_swa_scratch_reuse: the DFlash2 drafter's context lives in the "
+            "kv_cache_config.enable_swa_scratch_reuse: the drafter's context lives in the "
             "unified draft cache here, whose draft layers take no SWA scratch reuse; turn it off"
         )
     if getattr(kv, "pool_ratio", None) is not None:
         return (
-            "kv_cache_config.pool_ratio: the DFlash2 drafter's context lives in the unified draft "
+            "kv_cache_config.pool_ratio: the drafter's context lives in the unified draft "
             "cache here, and pool_ratio has no weight for its draft layers' group; drop pool_ratio"
         )
     return None
@@ -557,10 +740,8 @@ def _mapping_mismatch(mapping) -> Optional[str]:
             f"the Kimi K3.1 target has no pipeline parallelism "
             f"(pp={mapping.pp_size}, cp={mapping.cp_size})"
         )
-    if mapping.cp_size > 1 and (
-        not mapping.has_cp_helix() or mapping.tp_size != 1 or mapping.enable_attention_dp
-    ):
-        return "Kimi K3.1 Helix requires TP1 without attention DP"
+    if mapping.cp_size > 1 and (not mapping.has_cp_helix() or mapping.enable_attention_dp):
+        return "Kimi K3.1 context parallelism is Helix (cp_type HELIX) without attention DP"
     tp = mapping.tp_size * mapping.cp_size
     moe_tp, moe_ep = _moe_split(mapping)
     if mapping.enable_attention_dp:
@@ -569,6 +750,12 @@ def _mapping_mismatch(mapping) -> Optional[str]:
         if moe_tp != 1:
             return f"attention DP runs the experts EP-only, got moe_tp={moe_tp}"
     elif tp not in _ATTENTION_TP_SIZES:
+        if mapping.cp_size > 1:
+            return (
+                f"Helix TP {mapping.tp_size} x CP {mapping.cp_size}: the target splits the heads over the "
+                f"tp x cp ranks, and runs {_ATTENTION_TP_SIZES} of them (divisors of the {_NUM_HEADS} heads "
+                "with an even drafter MLP)"
+            )
         return (
             f"attention TP {tp} without attention DP: the target runs {_ATTENTION_TP_SIZES} "
             f"(divisors of the {_NUM_HEADS} heads with an even drafter MLP)"
@@ -601,6 +788,39 @@ def static_placement_mismatch(config, num_experts: int) -> Optional[str]:
             f"moe_config.load_balancer has num_slots={config.num_slots}: the Kimi K3.1 routed MoE holds one slot "
             f"per expert (num_slots {num_experts}), no redundant expert slots"
         )
+    return None
+
+
+def _dep16_placement_mismatch(llm_args: TorchLlmArgs, text) -> Optional[str]:
+    """Why the sm_107 dep16 target cannot run ``moe_config.load_balancer``, or None: it takes a
+    static placement only (one slot per expert, no online updates, a permutation per MoE layer)."""
+    placement = llm_args.moe_config.load_balancer
+    if placement is None:
+        return None
+    mode = getattr(placement, "mode", "standard")
+    if mode != "standard" or getattr(placement, "warmup_placement", None) is not None:
+        what = f"mode {mode!r}" if mode != "standard" else "warmup_placement"
+        return (
+            f"moe_config.load_balancer {what}: a dep16 server takes a static expert placement only "
+            "(the standard load balancer, layer_updates_per_iter 0, no warmup_placement)"
+        )
+    if (mismatch := static_placement_mismatch(placement, _NUM_EXPERTS)) is not None:
+        return mismatch
+    assignments = getattr(placement, "initial_global_assignments", None)
+    if assignments is None:
+        return None
+    what = "moe_config.load_balancer initial_global_assignments"
+    for layer in _moe_layers(text):
+        if layer not in assignments:
+            return f"{what} has no entry for routed-MoE layer {layer}"
+        slots = [int(expert) for expert in assignments[layer]]
+        if len(slots) != placement.num_slots:
+            return (
+                f"{what} of layer {layer} has {len(slots)} entries, not one per slot "
+                f"(num_slots {placement.num_slots})"
+            )
+        if sorted(slots) != list(range(_NUM_EXPERTS)):
+            return f"{what} of layer {layer} is not a permutation of the {_NUM_EXPERTS} experts"
     return None
 
 
@@ -880,10 +1100,16 @@ def _draft_schedule_mismatch(
 
 
 def _engine_settings_mismatch(
-    llm_args: TorchLlmArgs, targets: str = "the specialized targets"
+    llm_args: TorchLlmArgs,
+    targets: str = "the specialized targets",
+    placement_checked: bool = False,
+    *,
+    admit_adaptive_eplb: bool = False,
 ) -> Optional[str]:
     """Why the engine settings rule the sm_107 targets out, or None. ``targets`` names the targets
-    the reason is about."""
+    the reason is about; ``placement_checked``: the caller has ruled on ``moe_config.load_balancer``.
+    With ``admit_adaptive_eplb`` (routed experts on MegaMoE that register with the engine's balancer) a load
+    balancer of mode ``adaptive`` is admitted: :func:`_adaptive_eplb_mismatch`."""
     if str(llm_args.prefill_cuda_graph_backend.value) != "disabled":
         return (
             f"prefill_cuda_graph_backend {str(llm_args.prefill_cuda_graph_backend.value)!r}: "
@@ -892,8 +1118,12 @@ def _engine_settings_mismatch(
         )
     if llm_args.torch_compile_config is not None:
         return f"{targets}' kernels are not torch ops: no torch_compile_config"
-    if llm_args.moe_config.load_balancer is not None:
-        return f"{targets} have a static expert partition: no MoE load balancer"
+    balancer = llm_args.moe_config.load_balancer
+    if balancer is not None and not placement_checked:
+        if not admit_adaptive_eplb:
+            return f"{targets} have a static expert partition: no MoE load balancer"
+        if (mismatch := _adaptive_eplb_mismatch(llm_args, targets)) is not None:
+            return mismatch
     kv = llm_args.kv_cache_config
     if kv.use_kv_cache_manager_v2 is False:
         return f"{targets} keep the index keys and the drafter history in KV-V2"
@@ -923,9 +1153,97 @@ def _engine_settings_mismatch(
     return None
 
 
-def _specialized_engine_mismatch(llm_args: TorchLlmArgs, spec_config) -> Optional[str]:
-    """Why the engine settings rule the specialized targets out, or None."""
-    return _draft_schedule_mismatch(spec_config) or _engine_settings_mismatch(llm_args)
+def _adaptive_eplb_mismatch(llm_args: TorchLlmArgs, targets: str) -> Optional[str]:
+    """Why ``moe_config.load_balancer`` is not an adaptive EPLB the MegaMoE routed experts take, or None: mode
+    ``adaptive`` (the balancer the MegaMoE dispatch router maps and counts for), with the MoE EP split set by the
+    arguments (the engine creates the balancer over ``moe_expert_parallel_size``; the auto split has no MoE EP)."""
+    balancer = llm_args.moe_config.load_balancer
+    mode = getattr(balancer, "mode", "standard")
+    if mode != "adaptive":
+        return (
+            f"moe_config.load_balancer mode {mode!r}: {targets} take adaptive EPLB only (mode 'adaptive'), "
+            "no static, online or per-layer dynamic EPLB"
+        )
+    if llm_args.moe_expert_parallel_size is None:
+        return (
+            f"adaptive EPLB on {targets}: set moe_expert_parallel_size to the world size (the engine creates "
+            "the balancer over the MoE EP group)"
+        )
+    return None
+
+
+# Adaptive EPLB and the MegaMoE routed experts of Kimi K3.1: the sm_107 dep16 target launches MegaMoE itself and
+# registers its MoE layers with the engine's balancer; no other target does either (_rubin_dep16_only_mismatch).
+_ADAPTIVE_EPLB_ON_RUBIN_DEP16 = (
+    "adaptive EPLB for Kimi K3.1 is available on SM107 (dep16) only: the ModelOpt NVFP4 export on the "
+    "sm_107 dep16 generation (or aggregated) server, whose routed experts run MEGAMOE_CUTEDSL"
+)
+
+
+def _rubin_dep16_only_mismatch(
+    llm_args: TorchLlmArgs, compute_capability: Tuple[int, int], *, nvfp4: bool
+) -> Optional[str]:
+    """Why a deployment off sm_107 asks for what only the sm_107 dep16 target runs, or None: adaptive EPLB
+    (``moe_config.load_balancer`` mode ``adaptive``) on any checkpoint, and for the NVFP4 export (``nvfp4``) the
+    MEGAMOE_CUTEDSL routed experts. The Blackwell targets run their routed experts on their own backends (CUTEDSL
+    for the NVFP4 export, TRTLLM for the MXFP4 checkpoint) without an adaptive balancer."""
+    if compute_capability == _RUBIN:
+        return None
+    gpu = f"sm_{compute_capability[0]}{compute_capability[1]}"
+    moe = llm_args.moe_config
+    if getattr(moe.load_balancer, "mode", None) == "adaptive":
+        return (
+            f"moe_config.load_balancer mode 'adaptive' on {gpu}: {_ADAPTIVE_EPLB_ON_RUBIN_DEP16}; on {gpu} "
+            "drop the adaptive load balancer"
+        )
+    if nvfp4 and str(moe.backend).upper() == "MEGAMOE_CUTEDSL":
+        return (
+            f"moe_config.backend MEGAMOE_CUTEDSL on {gpu}: the Kimi K3.1 MegaMoE routed experts run on the "
+            f"sm_107 dep16 target only ({_ADAPTIVE_EPLB_ON_RUBIN_DEP16}); on {gpu} leave moe_config.backend unset "
+            "(the NVFP4 default target runs CUTEDSL)"
+        )
+    return None
+
+
+_ADAPTIVE_GENERATION_ONLY = (
+    "adaptive EPLB applies to generation servers only (moe_config.load_balancer mode 'adaptive' replicates hot "
+    "experts for the decode steps): a dep16 context server takes a static expert placement (mode 'standard') or "
+    "no load balancer"
+)
+
+
+def _specialized_engine_mismatch(
+    llm_args: TorchLlmArgs, spec_config, text, layout: str, *, admit_adaptive_eplb: bool = False
+) -> Optional[str]:
+    """Why the engine settings rule the specialized target of ``layout`` out, or None.
+
+    ``dep16`` rules on ``moe_config.load_balancer`` by its mode. ``adaptive``: a generation server
+    (``admit_adaptive_eplb``) goes to the settings check, which admits it (:func:`_adaptive_eplb_mismatch`);
+    any other server refuses it (``_ADAPTIVE_GENERATION_ONLY``; ``_specialized_decision`` already refuses a dep16
+    context server so, before its backend check). Every other mode goes to the static placement
+    check, whatever the role. Without a balancer nothing changes."""
+    balancer = llm_args.moe_config.load_balancer
+    adaptive = getattr(balancer, "mode", "standard") == "adaptive"
+    if layout == "dep16" and adaptive:
+        if admit_adaptive_eplb:
+            return _draft_schedule_mismatch(spec_config) or _engine_settings_mismatch(
+                llm_args, admit_adaptive_eplb=True
+            )
+        placement = _ADAPTIVE_GENERATION_ONLY
+    elif layout == "dep16":
+        placement = _dep16_placement_mismatch(llm_args, text)
+    elif balancer is not None:
+        placement = (
+            f"{layout} has a static expert partition: no MoE load balancer (dep16 takes a static "
+            "expert placement)"
+        )
+    else:
+        placement = None
+    return (
+        _draft_schedule_mismatch(spec_config)
+        or placement
+        or _engine_settings_mismatch(llm_args, placement_checked=True)
+    )
 
 
 def _helix8_mismatch(llm_args: TorchLlmArgs) -> Optional[str]:
@@ -997,6 +1315,12 @@ def _specialized_decision(
         return None, (
             f"max_draft_len {draft_len}: a {layout} {role} server runs one of {draft_lens}{why}"
         )
+    # Adaptive EPLB balances generation servers only. A dep16 context server refuses it by name
+    # before the MoE backend check: the backend adaptive EPLB runs on is not the one this server
+    # runs, so the backend refusal would not say why.
+    adaptive = getattr(llm_args.moe_config.load_balancer, "mode", None) == "adaptive"
+    if layout == "dep16" and role != "generation" and adaptive:
+        return None, _ADAPTIVE_GENERATION_ONLY
     if str(llm_args.moe_config.backend).upper() != backend:
         return None, (
             f"moe_config.backend {llm_args.moe_config.backend}: a {layout} {role} server runs "
@@ -1007,7 +1331,14 @@ def _specialized_decision(
             None,
             f"{layout} requires MNNVL MoE collectives, got allreduce_strategy={llm_args.allreduce_strategy}",
         )
-    if (mismatch := _specialized_engine_mismatch(llm_args, spec_config)) is not None:
+    # A dep16 generation (or aggregated) server runs its decode steps on MegaMoE, whose dispatch router maps and
+    # counts an adaptive balancer's routes (``kimi_k31_pro_nvfp4__sm_107__dep16/adaptive_eplb.py``).
+    admit_adaptive = layout == "dep16" and role == "generation"
+    if (
+        mismatch := _specialized_engine_mismatch(
+            llm_args, spec_config, text, layout, admit_adaptive_eplb=admit_adaptive
+        )
+    ) is not None:
         return None, mismatch
     if mapping.enable_attention_dp and llm_args.enable_lm_head_tp_in_adp:
         return None, _LM_HEAD_TP_IN_ADP
@@ -1084,6 +1415,11 @@ def _nvfp4_default_mismatch(
     spec_config = model_config.spec_config
     if spec_config is None:
         return f"no speculative decoding: {_NOT_VALIDATED_ON_DEFAULT}; {_NVFP4_DEFAULT_RECIPE}"
+    if spec_config.spec_dec_mode.is_dspark():
+        return (
+            f"DSpark speculative decoding: {_NOT_VALIDATED_ON_DEFAULT} (the MXFP4 checkpoint's general target "
+            f"runs it); {_NVFP4_DEFAULT_RECIPE}"
+        )
     if (mismatch := _dflash2_mla_mismatch(spec_config)) is not None:
         return mismatch
     if (draft_len := spec_config.max_draft_len) not in _NVFP4_DEFAULT_DRAFT_LENS:
@@ -1143,6 +1479,10 @@ def _modelopt_target(
     """The target of a deployment of the ModelOpt NVFP4 export by layout: on sm_107 a specialized
     target first (``dep16``, ``helix8`` or ``tep8``), else ``default``, or ``NoTarget``;
     :func:`route` returns its class."""
+    if (
+        mismatch := _rubin_dep16_only_mismatch(llm_args, compute_capability, nvfp4=True)
+    ) is not None:
+        raise NoTarget(mismatch)
     if compute_capability in _NOT_VALIDATED:
         raise NoTarget(_NOT_VALIDATED[compute_capability])
     if compute_capability not in _COMPUTE_CAPABILITIES:
@@ -1198,10 +1538,15 @@ def route(
     if (
         llm_args.watermark_config is not None
         and spec is not None
-        and spec.spec_dec_mode.is_dflash()
+        and (spec.spec_dec_mode.is_dflash() or spec.spec_dec_mode.is_dspark())
     ):
-        raise NoTarget("Kimi K3.1 DFlash2 verification does not support watermark_config")
+        method = "DSpark" if spec.spec_dec_mode.is_dspark() else "DFlash2"
+        raise NoTarget(f"Kimi K3.1 {method} verification does not support watermark_config")
 
+    if (
+        mismatch := _rubin_dep16_only_mismatch(llm_args, compute_capability, nvfp4=False)
+    ) is not None:
+        raise NoTarget(mismatch)
     mxfp4 = mxfp4_experts(pretrained_config)
     nvfp4 = None
     if routes_to_nvfp4_targets(
@@ -1291,31 +1636,41 @@ def route(
             "recurrent state in FP32 ('auto' or 'float32')"
         )
     spec_config = model_config.spec_config
+    # DSpark runs on the general target only: the perf targets draft with DFlash2.
+    dspark = spec_config is not None and spec_config.spec_dec_mode.is_dspark()
     if spec_config is not None:
-        if (mismatch := _dflash2_mla_mismatch(spec_config)) is not None:
+        if not dspark and (mismatch := _dflash2_mla_mismatch(spec_config)) is not None:
             raise NoTarget(mismatch)
         if (draft_len := spec_config.max_draft_len) > _MAX_DRAFT_LEN:
             raise NoTarget(
                 f"max_draft_len {draft_len}: the Kimi K3.1 targets verify at most {_MAX_DRAFT_LEN} "
                 f"drafts; {_LONGER_DRAFT}"
             )
+        if (
+            model_config.mapping.has_cp_helix()
+            and getattr(spec_config, "max_concurrency", None) is not None
+        ):
+            raise NoTarget(
+                "Kimi K3.1 Helix drafts on every step: no max_concurrency (the cutoff turns drafting off "
+                "mid-flight, which leaves in-flight Helix requests on a one-token-per-step position formula)"
+            )
         if getattr(spec_config, "draft_len_schedule", None) is not None:
             raise NoTarget(
-                "DFlash2 verifies a fixed block (the KDA replay width): no draft_len_schedule"
+                "the Kimi K3.1 targets verify a fixed block (the KDA replay width): no draft_len_schedule"
             )
         if (
             getattr(spec_config, "acceptance_rate_window_size", None) is not None
             or getattr(spec_config, "acceptance_rate_threshold", None) is not None
         ):
             raise NoTarget(
-                "DFlash2 runs without the speculation gate (acceptance_rate_window_size / "
+                "the Kimi K3.1 targets draft without the speculation gate (acceptance_rate_window_size / "
                 "acceptance_rate_threshold): a trip turns drafting off mid-flight, which moves "
                 "helix requests to a one-token-per-step position formula (wrong positions and "
                 "KV slots, no error) and changes the KDA replay width"
             )
         if model_config.mapping.enable_attention_dp and llm_args.enable_lm_head_tp_in_adp:
             raise NoTarget(
-                "the DFlash2 candidate selector reads full-vocabulary draft logits: no "
+                "the drafter's block logits are read over the full vocabulary: no "
                 "enable_lm_head_tp_in_adp with speculative decoding"
             )
     if (mismatch := _mapping_mismatch(model_config.mapping)) is not None:
@@ -1323,10 +1678,27 @@ def route(
     if (mismatch := _kda_heads_mismatch(text, model_config.mapping)) is not None:
         raise NoTarget(mismatch)
     if spec_config is not None:
-        if (mismatch := _draft_heads_mismatch(spec_config, model_config.mapping)) is not None:
+        heads_mismatch = _dspark_mismatch if dspark else _draft_heads_mismatch
+        if (mismatch := heads_mismatch(spec_config, model_config.mapping)) is not None:
+            raise NoTarget(mismatch)
+        if (
+            dspark
+            and (mismatch := _dspark_ring_mismatch(llm_args, spec_config, model_config.mapping))
+            is not None
+        ):
             raise NoTarget(mismatch)
         if (mismatch := _draft_cache_mismatch(llm_args, model_config.mapping)) is not None:
             raise NoTarget(mismatch)
+        if (
+            dspark
+            and getattr(spec_config, "use_rejection_sampling", False)
+            and (_disaggregated(llm_args) or server_role() == "context")
+        ):
+            raise NoTarget(
+                "DSpark rejection sampling (use_rejection_sampling) on a disaggregated server: a generation "
+                "request arrives with a block this server did not draft, and the worker holds no proposals to "
+                "verify it against; turn use_rejection_sampling off (sampled requests verify by exact match)"
+            )
     if model_config.mapping.has_cp_helix():
         kv = llm_args.kv_cache_config
         if "enable_block_reuse" in kv.model_fields_set and kv.enable_block_reuse:
@@ -1337,6 +1709,7 @@ def route(
         compute_capability == _PERF_COMPUTE_CAPABILITY
         and _layout(model_config.mapping) in _SM103_DEP_LAYOUTS
         and not bf16_latents
+        and not dspark
     )
     if (mismatch := _engine_mismatch(llm_args, dep_perf_layout)) is not None:
         raise NoTarget(mismatch)
@@ -1349,7 +1722,7 @@ def route(
     # `from .<target>.modeling import <Class>` lines.
     # fmt: off
     # isort: off
-    if compute_capability == _PERF_COMPUTE_CAPABILITY and not bf16_latents:
+    if compute_capability == _PERF_COMPUTE_CAPABILITY and not bf16_latents and not dspark:
         layout = _layout(model_config.mapping)
         if layout in _SM103_TEP_LAYOUTS:
             from .kimi_k31_pro_mxfp4__sm_103__tep.modeling import ModelingV2KimiK31ProMxfp4Sm103Tep

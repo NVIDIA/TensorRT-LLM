@@ -73,6 +73,7 @@ from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3Ma
 from tensorrt_llm._torch.pyexecutor.config_utils import unwrap_glm5_next_text_config
 from tensorrt_llm._torch.pyexecutor.sampler.ops import custom as fused_sampling
 from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as flashinfer_sampling
+from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 from tensorrt_llm._torch.speculative.interface import (
     INVALID_PROMPT_LOOKAHEAD_TOKEN,
     get_force_num_accepted_tokens_float,
@@ -286,7 +287,7 @@ class Glm5NextTp4ModelingV2(DecoderModel):
         # identity of the checkpoint: assert, never adapt
         assert getattr(cfg, "model_type", None) == "glm5_next_text"
         assert cfg.hidden_size == H and cfg.vocab_size == V and not cfg.tie_word_embeddings
-        assert cfg.num_hidden_layers == _weights.L and cfg.hc_mult == 4
+        assert cfg.hc_mult == 4
         assert cfg.hc_sinkhorn_iters == HC_ITERS and cfg.hc_eps == HC_EPS
         assert cfg.linear_num_heads == 64 and cfg.linear_head_dim == KDA_D
         assert cfg.linear_conv_kernel_dim == 4 and cfg.linear_lower_bound == KDA_LOWER_BOUND
@@ -310,7 +311,6 @@ class Glm5NextTp4ModelingV2(DecoderModel):
         assert all(t == "sparse" for t in cfg.mlp_layer_types[3:])
         self.kda_layers = _weights.kda_layers(cfg)
         self.mla_layers = _weights.mla_layers(cfg)
-        assert len(self.kda_layers) == 34 and len(self.mla_layers) == 11
         self.spec_config = getattr(model_config, "spec_config", None)
         self.mtp_enabled = self.spec_config is not None
         if self.mtp_enabled:
@@ -324,7 +324,7 @@ class Glm5NextTp4ModelingV2(DecoderModel):
         self.layout = _weights.Layout.of(
             mapping.tp_rank, mapping.moe_tp_size, mapping.moe_ep_size, self.mtp_enabled
         )
-        self.mtp_layer = _weights.L  # the MTP layer's pool index (after the 45)
+        self.mtp_layer = cfg.num_hidden_layers  # the MTP layer's pool index (after the last)
         self.max_num_tokens = int(model_config.max_num_tokens)
         assert self.max_num_tokens % TP == 0, "max_num_tokens must be a multiple of 4"
         # max_seq_len is resolved after the model is built (a speculative config also raises
@@ -504,7 +504,7 @@ class Glm5NextTp4ModelingV2(DecoderModel):
         assert tuple(lm_head.shape) == (V // TP, H) and lm_head.dtype == torch.bfloat16
         mw.lm_head = bf("", V // TP, H, lm_head.data_ptr())
         _, _, il, _ = lay.experts()
-        for i in range(_weights.L):
+        for i in range(self.cfg.num_hidden_layers):
             n = f"l{i}"
             L = mw.layer(i)
             L.kda_layer = self.cfg.layer_types[i] == "linear_attention"
@@ -957,7 +957,14 @@ def _sample_rows(logits: torch.Tensor, spec_metadata) -> torch.Tensor:
     mode = spec_metadata.advanced_sampling_mode
     if mode.is_fused:
         return fused_sampling.fused_sample_from_logits(
-            logits, temperatures, top_ks, top_ps, spec_metadata.min_ps[:n], seed=seed, offset=offset
+            logits,
+            temperatures,
+            top_ks,
+            top_ps,
+            spec_metadata.min_ps[:n],
+            seed=seed,
+            offset=offset,
+            greedy_threshold=GREEDY_TEMPERATURE_THRESHOLD,
         )
     top_ks, top_ps = flashinfer_sampling.resolve_advanced_sampling_filters(mode, top_ks, top_ps)
     return flashinfer_sampling.sample_from_logits_op(

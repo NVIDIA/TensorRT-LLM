@@ -349,6 +349,7 @@ def test_timeout_description_selects_local_session_without_polling(context: bool
                 setup_session=Mock(),
                 clear_session=Mock(),
             ),
+            prompt_embeds_digest=None,
         )
     )
     progress = f"progress_at_observation={'tx' if context else 'rx'}"
@@ -926,6 +927,7 @@ def test_tx_session_first_send_anchors_deadline_once(monkeypatch) -> None:
         prompt_len=8,
         timeout_s=0.25,
         overall_timeout_s=2.0,
+        prompt_embeds_digest=None,
     )
 
     assert session._deadline_monotonic_s is None
@@ -951,6 +953,9 @@ def _make_cache_config(**overrides) -> SimpleNamespace:
         kv_transfer_sender_future_timeout_ms=1_000,
         kv_cache_bounce_size_mb=0,
         agent_bounce_params=None,
+        nixl_progress_thread_delay_us=2000,
+        nixl_num_workers=None,
+        enable_nixl_numa_affinity=True,
         enable_pipelined_transfer=False,
     )
     fields.update(overrides)
@@ -1149,6 +1154,62 @@ def test_transceiver_routes_bounce_capacity_to_agent_buffer(
     assert worker_config.agent_bounce_params == params
 
 
+@pytest.mark.parametrize(
+    ("delay_us", "num_workers", "enable_numa"),
+    [
+        (None, None, False),
+        (1500, 4, True),
+    ],
+)
+def test_transceiver_routes_nixl_tuning_to_worker_config(
+    monkeypatch, delay_us: Optional[int], num_workers: Optional[int], enable_numa: bool
+) -> None:
+    default_worker_cfg = TransferWorkerConfig(
+        kv_cache_manager=make_host_cache_manager(),
+        device_id=0,
+        instance_name="ctx",
+    )
+    assert default_worker_cfg.agent_progress_thread_delay_us is None
+    assert default_worker_cfg.agent_num_workers is None
+    assert default_worker_cfg.agent_enable_numa_affinity is False
+
+    worker_config = _construct_worker_config(
+        monkeypatch,
+        _make_cache_config(
+            nixl_progress_thread_delay_us=delay_us,
+            nixl_num_workers=num_workers,
+            enable_nixl_numa_affinity=enable_numa,
+        ),
+    )
+    assert worker_config.agent_progress_thread_delay_us == delay_us
+    assert worker_config.agent_num_workers == num_workers
+    assert worker_config.agent_enable_numa_affinity is enable_numa
+
+
+def test_transceiver_warns_when_pure_python_agent_ignores_explicit_nixl_tuning(
+    monkeypatch,
+) -> None:
+    import tensorrt_llm._torch.disaggregation.nixl.agent as nixl_agent_mod
+
+    class _FakePurePyAgent:
+        pass
+
+    warnings: list[str] = []
+    monkeypatch.setattr(nixl_agent_mod, "NixlTransferAgent", _FakePurePyAgent)
+    monkeypatch.setattr(
+        transceiver_mod.logger, "warning", lambda msg, *a, **kw: warnings.append(msg)
+    )
+
+    cfg = _make_cache_config(nixl_progress_thread_delay_us=0, enable_nixl_numa_affinity=False)
+    cfg.model_fields_set = {"nixl_progress_thread_delay_us", "enable_nixl_numa_affinity"}
+    _construct_worker_config(monkeypatch, cfg)
+
+    assert any(
+        "enable_nixl_numa_affinity" in msg and "nixl_progress_thread_delay_us" in msg
+        for msg in warnings
+    ), warnings
+
+
 def test_transceiver_rejects_unset_transfer_timeout() -> None:
     cache_config = SimpleNamespace(
         kv_transfer_timeout_ms=None,
@@ -1204,6 +1265,7 @@ def test_transfer_worker_passes_overall_timeout_to_tx_session(monkeypatch) -> No
         prompt_len=128,
         overall_timeout_s=60.0,
         retirement_watchdog=None,
+        prompt_embeds_digest=None,
     )
 
 
@@ -1777,6 +1839,7 @@ def test_sync_receive_timeout_keeps_destination_until_silent_writer_reports(
         params=DisaggregatedParams(disagg_request_id=rid),
         receiver=receiver,
         timeout_s=0.01,
+        prompt_embeds_digest=None,
     )
 
     def publish(task: KVRecvTask) -> None:

@@ -74,7 +74,9 @@ class WaivesRule(Rule):
         # Unmatchable waives (no YAML entry shares lineage) are pre-merge
         # no-ops: the test isn't in any pre-merge YAML test list, so
         # adding/removing its SKIP doesn't affect what runs.
-        block_filters, misses = lookup_ids_into_block_filters(self.yaml_index, changed_test_ids)
+        block_filters, misses = lookup_ids_into_block_filters(
+            self.yaml_index, changed_test_ids, per_context=True
+        )
 
         if not block_filters:
             # All waives unmatchable -> scope="noop" so other rules can
