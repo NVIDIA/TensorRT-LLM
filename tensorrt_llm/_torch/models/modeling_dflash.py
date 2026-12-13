@@ -918,6 +918,23 @@ class DFlashForCausalLM(nn.Module):
         self.mlp_convs = None
         self.candidate_selector = None
 
+        # A narrow drafter (hidden_size below the target's) maps the target-width
+        # token embedding in with input_adapter and its normed output back out with
+        # output_adapter. Both are built in load_weights() from the checkpoint.
+        self.target_hidden_size = (
+            getattr(pretrained_config, "target_hidden_size", None) or pretrained_config.hidden_size
+        )
+        self.input_adapter = None
+        self.output_adapter = None
+        is_narrow = self.target_hidden_size != pretrained_config.hidden_size
+        if is_narrow and (type(self) is not DFlashForCausalLM or self._is_dflash2):
+            raise NotImplementedError(
+                f"{type(self).__name__}: a narrow drafter (hidden_size="
+                f"{pretrained_config.hidden_size}, target_hidden_size="
+                f"{self.target_hidden_size}) is supported only for generic DFlash, "
+                "not DFlash 2, LiLiCorr, DSpark or Laguna drafters."
+            )
+
         self.logits_processor = None  # Set by caller after construction
 
         # RoPE - lazily initialized from draft model's attention module
@@ -1247,7 +1264,9 @@ class DFlashForCausalLM(nn.Module):
         # Remap: add 'model.' prefix where needed, and extract DFlash-specific weights
         remapped = {}
         for key, value in weights.items():
-            if key.startswith("fc.") or key == "hidden_norm.weight":
+            if key.startswith(("fc.", "input_adapter.", "output_adapter.")) or (
+                key == "hidden_norm.weight"
+            ):
                 # DFlash-specific projection weights - store directly
                 remapped[key] = value
             elif key == "norm.weight":
@@ -1268,6 +1287,7 @@ class DFlashForCausalLM(nn.Module):
                 "which this wrapper owns and builds from the checkpoint."
             )
 
+        self._load_adapters(remapped)
         # Load DFlash-specific weights directly
         self._load_target_projection(remapped)
 
@@ -1315,6 +1335,37 @@ class DFlashForCausalLM(nn.Module):
             weight.shape[1], weight.shape[0], bias=False, device="cuda", dtype=weight.dtype
         )
         self.fc.weight.data.copy_(weight)
+
+    def _load_adapters(self, weights: Dict) -> None:
+        """Build a narrow drafter's bias-free input/output adapters from the checkpoint.
+
+        A full-width drafter has neither. A narrow one must ship both:
+        ``input_adapter.weight`` [hidden_size, target_hidden_size] and
+        ``output_adapter.weight`` [target_hidden_size, hidden_size].
+        """
+        hidden_size = self.config.hidden_size
+        if self.target_hidden_size == hidden_size:
+            return
+        expected = {
+            "input_adapter": (hidden_size, self.target_hidden_size),
+            "output_adapter": (self.target_hidden_size, hidden_size),
+        }
+        adapter_weights = {name: weights.pop(f"{name}.weight", None) for name in expected}
+        for name, shape in expected.items():
+            weight = adapter_weights[name]
+            if weight is None or tuple(weight.shape) != shape:
+                raise ValueError(
+                    f"{type(self).__name__}: a narrow drafter (hidden_size={hidden_size}, "
+                    f"target_hidden_size={self.target_hidden_size}) needs {name}.weight "
+                    f"of shape {list(shape)}; the checkpoint has "
+                    f"{None if weight is None else list(weight.shape)}."
+                )
+        for name, weight in adapter_weights.items():
+            adapter = nn.Linear(
+                weight.shape[1], weight.shape[0], bias=False, device="cuda", dtype=weight.dtype
+            )
+            adapter.weight.data.copy_(weight)
+            setattr(self, name, adapter)
 
     def _load_dflash2_weights(self, weights: Dict, *, load_selector: bool = True) -> Dict:
         """Build the DFlash 2 convolutions and candidate selector.
@@ -1929,7 +1980,7 @@ class DFlashForCausalLM(nn.Module):
         All shapes are fixed so the forward is CUDA-graph compatible.
 
         Args:
-            noise_embedding: [B, block_size, hidden_size]
+            noise_embedding: [B, block_size, target_hidden_size]
             query_positions: [B, block_size]
             num_ctx_per_req: [B] — per-batch context length in the pool
             ctx_k_cache: [pool_batch, L, max_ctx+block_size, nkv, hd]
@@ -1939,8 +1990,12 @@ class DFlashForCausalLM(nn.Module):
                 context pages, from the worker's paged single-latent
                 preparation; a drafter that appends the block itself ignores it
         Returns:
-            [B * block_size, hidden_size]
+            [B * block_size, target_hidden_size]
         """
+        if self.input_adapter is not None:
+            noise_embedding = self.input_adapter(
+                noise_embedding.to(self.input_adapter.weight.dtype)
+            )
         is_paged = self.dflash_attention_backend in ("TRTLLM", "FA4")
         if is_paged:
             if ctx_kv_cache is None or ctx_page_table is None:
@@ -2442,11 +2497,13 @@ class DFlashForCausalLM(nn.Module):
                 self.model.norm,
                 self._dflash_fused_ar_norm_op,
             )
-            return hidden_states_out
-        hidden_states_out, _ = self.model.norm(
-            hidden_states.reshape(-1, hidden_states.shape[-1]),
-            residual.reshape(-1, residual.shape[-1]),
-        )
+        else:
+            hidden_states_out, _ = self.model.norm(
+                hidden_states.reshape(-1, hidden_states.shape[-1]),
+                residual.reshape(-1, residual.shape[-1]),
+            )
+        if self.output_adapter is not None:
+            hidden_states_out = self.output_adapter(hidden_states_out)
         return hidden_states_out
 
     def forward(
@@ -2622,6 +2679,17 @@ def _build_dflash_draft(model_config, draft_config, lm_head, model):
             "use_confidence_head, markov_rank > 0), which decoding_type "
             "'DFlash' does not implement. Set speculative_config.decoding_type "
             "to 'DSpark' to run it."
+        )
+    # The drafter reads the target's hidden states and token embeddings, so a
+    # declared target width must be the target's.
+    target_hidden_size = getattr(draft_config.pretrained_config, "target_hidden_size", None)
+    if (
+        target_hidden_size is not None
+        and target_hidden_size != model_config.pretrained_config.hidden_size
+    ):
+        raise ValueError(
+            f"The DFlash drafter was trained for target_hidden_size={target_hidden_size}, "
+            f"but the target model's hidden_size is {model_config.pretrained_config.hidden_size}."
         )
     draft_arches = getattr(draft_config.pretrained_config, "architectures", None) or []
     dflash_attention_backend = model_config.spec_config.attention_backend
