@@ -1931,6 +1931,23 @@ def test_mpi_session_destructors_survive_cleared_module_globals(
     normal_pool_mock.shutdown.assert_called_once_with(wait=True)
     normal_wait_exit_mock.assert_called_once_with()
 
+    # Active finalization (sys present, sys.is_finalizing() is True) skips _wait_workers_exit().
+    finalizing_pool_session = MpiPoolSession.__new__(MpiPoolSession)
+    finalizing_pool_mock = Mock()
+    finalizing_wait_exit_mock = Mock()
+    finalizing_pool_session.mpi_pool = finalizing_pool_mock
+    finalizing_pool_session.n_workers = 1
+    finalizing_pool_session._wait_shutdown = True
+    finalizing_pool_session._worker_identities = ((os.getpid(), 0), )
+    finalizing_pool_session._wait_workers_exit = finalizing_wait_exit_mock
+    finalizing_sys = ModuleType("sys")
+    finalizing_sys.is_finalizing = lambda: True
+    monkeypatch.setattr(mpi_session, "sys", finalizing_sys)
+    finalizing_pool_session.shutdown()
+    finalizing_pool_mock.shutdown.assert_called_once_with(wait=True)
+    finalizing_wait_exit_mock.assert_not_called()
+    assert finalizing_pool_session.mpi_pool is None
+
     comm_session = MpiCommSession.__new__(MpiCommSession)
     comm_pool_mock = Mock()
     dispatcher_mock = Mock()
