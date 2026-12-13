@@ -212,7 +212,11 @@ def test_closed_csv_loading_accepts_smoke_files():
 def test_closed_attention_csv_only_accepts_registered_trailing_columns(tmp_path):
     columns = (*ATTENTION_CSV_COLUMNS, *ATTENTION_OPTIONAL_CSV_COLUMNS)
     path = tmp_path / "attention.csv"
-    _write_csv(path, columns, [_attention_row(impl="v2_faked", index_pattern="hotspot")])
+    _write_csv(
+        path,
+        columns,
+        [_attention_row(impl="v2_faked", attention_family="dsa", index_pattern="hotspot")],
+    )
     module, rows = load_case_rows(path)
     assert module == "attention"
     assert case_spec_from_attention_row(rows[0].row).workload["index_pattern"] == "hotspot"

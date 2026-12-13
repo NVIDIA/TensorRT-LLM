@@ -20,27 +20,37 @@ from moduleperf.recipes.faked import deepseek_v41_moe as faked
 from moduleperf.recipes.production import deepseek_v41_moe as production
 
 pytestmark = pytest.mark.cpu_only
-_CASES = Path(__file__).resolve().parents[1] / "cases" / "smoke_moe_module.csv"
+_CASES = Path(__file__).resolve().parents[1] / "cases"
 _MODELING = Path(__file__).resolve().parents[4] / production._TARGET / "modeling.py"
 
 
 def _runs():
-    with _CASES.open(newline="") as handle:
-        rows = list(csv.DictReader(handle))
+    rows = []
+    for path in ("smoke_moe_module.csv", "faked/deepseek_v41_moe.csv"):
+        with (_CASES / path).open(newline="") as handle:
+            rows.extend(csv.DictReader(handle))
     native = MoeV2ModuleAdapter()
     adapter = MoeV2FakedAdapter()
     anchor = next(row for row in rows if row["recipe"] == production.RECIPE_NAME)
-    variants = {row["comm_pattern"]: row for row in rows if row["recipe"] == faked.RECIPE_NAME}
+    variants = {
+        (row["comm_pattern"], row["expert_pattern"]): row
+        for row in rows
+        if row["recipe"] == faked.RECIPE_NAME
+    }
     return next(iter(native.expand(native.validate_row(anchor)))), adapter, variants
 
 
 def test_live_dispatch_pair_preserves_expert_bundles_and_production_seeds():
     native, adapter, variants = _runs()
-    assert set(variants) == {"balanced_alltoall", "local_only"}
+    assert set(variants) == {
+        ("balanced_alltoall", "balanced"),
+        ("local_only", "balanced"),
+        ("balanced_alltoall", "hotspot"),
+    }
     realized = {}
-    for comm, row in variants.items():
+    for (comm, expert), row in variants.items():
         assert row["case_id"] == native.case.case_id.replace(
-            "moe_module__time", f"moe_faked__{comm}_balanced__time"
+            "moe_module__time", f"moe_faked__{comm}_{expert}__time"
         )
         run = next(iter(adapter.expand(adapter.validate_row(row))))
         assert _paired_moe.production_run(run, production).candidate_id == native.candidate_id
@@ -61,16 +71,22 @@ def test_live_dispatch_pair_preserves_expert_bundles_and_production_seeds():
                 len(set(row)) == 6 and all(e // 192 == dst for e in row)
                 for row in dest_rows[-1].values()
             )
-        realized[comm] = (dest_rows, metadata)
+        realized[comm, expert] = (dest_rows, metadata)
 
-    balanced_rows, balanced = realized["balanced_alltoall"]
-    local_rows, local = realized["local_only"]
+    balanced_rows, balanced = realized["balanced_alltoall", "balanced"]
+    local_rows, local = realized["local_only", "balanced"]
+    hotspot_rows, hotspot = realized["balanced_alltoall", "hotspot"]
     assert balanced_rows == local_rows
     assert balanced["token_dispatch_matrix"] == [[32, 32], [32, 32]]
     assert local["token_dispatch_matrix"] == [[64, 0], [0, 64]]
     assert balanced["inter_rank_payload_rows"] == 64 and local["inter_rank_payload_rows"] == 0
     assert balanced["expert_histogram"] == local["expert_histogram"] == [[2] * 192] * 2
     assert balanced["weight_per_expert_slot"] == local["weight_per_expert_slot"] == 0.25
+    assert hotspot["token_dispatch_matrix"] == balanced["token_dispatch_matrix"]
+    assert hotspot["inter_rank_payload_rows"] == balanced["inter_rank_payload_rows"]
+    assert hotspot["weight_per_expert_slot"] == balanced["weight_per_expert_slot"]
+    assert [list(dst) for dst in hotspot_rows] == [list(dst) for dst in balanced_rows]
+    assert all(sorted(hist) == [0] * 186 + [64] * 6 for hist in hotspot["expert_histogram"])
 
 
 @pytest.mark.parametrize(
@@ -79,6 +95,7 @@ def test_live_dispatch_pair_preserves_expert_bundles_and_production_seeds():
         ({"routing_mode": "native"}, "routing_mode=forced"),
         ({"comm_pattern": "ring"}, "balanced_alltoall or local_only"),
         ({"expert_pattern": "random"}, "expert_pattern=balanced"),
+        ({"expert_pattern": "hotspot"}, "hotspot requires comm_pattern=balanced_alltoall"),
         ({"num_tokens": "63"}, "even token counts"),
         ({"per_rank_num_tokens": "[62,66]"}, "equal, positive, even"),
     ],
@@ -86,7 +103,7 @@ def test_live_dispatch_pair_preserves_expert_bundles_and_production_seeds():
 def test_reject_unpaired_or_unsupported_routing(overrides, message):
     _, adapter, variants = _runs()
     with pytest.raises(ValueError, match=message):
-        adapter.validate_row({**variants["local_only"], **overrides})
+        adapter.validate_row({**variants["local_only", "balanced"], **overrides})
 
 
 @pytest.fixture
@@ -180,7 +197,7 @@ def test_adapter_exercises_production_ffn_and_dispatch_without_global_patch(mode
     )
     ctx = SimpleNamespace(rank=0, device="cpu", random_seed=7)
     anchor_inputs = production.make_inputs(native, handle, ctx)
-    for comm, row in variants.items():
+    for (comm, _), row in variants.items():
         run = next(iter(adapter.expand(adapter.validate_row(row))))
         inputs = adapter.make_inputs(run, handle, ctx)
         ids, weights = inputs.tensors["expert_ids"], inputs.tensors["expert_weights"]
@@ -225,7 +242,7 @@ def test_adapter_exercises_production_ffn_and_dispatch_without_global_patch(mode
 
 def test_missing_version_skips_but_present_boundary_drift_fails(monkeypatch, modeling):
     _, adapter, variants = _runs()
-    run = next(iter(adapter.expand(adapter.validate_row(variants["local_only"]))))
+    run = next(iter(adapter.expand(adapter.validate_row(variants["local_only", "balanced"]))))
     ctx = SimpleNamespace(world_size=2)
     monkeypatch.setitem(sys.modules, production._MODELING_MODULE, None)
     with pytest.raises(ModuleAdapterSkip, match="version_incompatible"):
@@ -243,7 +260,7 @@ def test_missing_version_skips_but_present_boundary_drift_fails(monkeypatch, mod
 def test_present_deepseek_target_geometry_drift_enters_repair(monkeypatch, modeling):
     pytest.importorskip("torch")
     _, adapter, variants = _runs()
-    run = next(iter(adapter.expand(adapter.validate_row(variants["local_only"]))))
+    run = next(iter(adapter.expand(adapter.validate_row(variants["local_only", "balanced"]))))
     monkeypatch.setitem(sys.modules, production._MODELING_MODULE, modeling)
     for module in (production._WEIGHTS_MODULE, production._SHARED_MODULE):
         monkeypatch.setitem(sys.modules, module, ModuleType(module))
@@ -261,7 +278,7 @@ def test_present_deepseek_target_geometry_drift_enters_repair(monkeypatch, model
 def test_faked_reports_actual_attention_dp_and_keeps_csv_identity(monkeypatch, modeling):
     torch = pytest.importorskip("torch")
     _, adapter, variants = _runs()
-    run = next(iter(adapter.expand(adapter.validate_row(variants["local_only"]))))
+    run = next(iter(adapter.expand(adapter.validate_row(variants["local_only", "balanced"]))))
     monkeypatch.setitem(sys.modules, production._MODELING_MODULE, modeling)
     native = ModuleHandle(
         module=None,

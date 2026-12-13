@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Control sparse KV locality after Helix8's native key-sharded CP merge."""
+"""Control sparse KV locality on ``kimi_k31_pro_nvfp4__sm_107__helix8``.
+
+Inject after the native key-sharded CP merge.
+"""
 
 from __future__ import annotations
 
@@ -13,11 +16,12 @@ from typing import Any, Literal
 
 from ...adapters.base import InputPack, ModuleHandle
 from ...inputs.dsa_index import index_rows
-from ...specs import CaseSpec, RunContext, RunSpec, make_run_spec
+from ...specs import CaseSpec, RunContext, RunSpec
 from ..production import kimi_k31_helix8_attention as production
 from ..production import production_calls
 from ..production.kimi_k31_attention import CompositionMismatch, composition_source
 from ..subgraph import SubgraphRecipe, register
+from ._paired_attention import production_run
 from ._paired_moe import rebind
 from ._sparse_flow import branch, references_only, statement
 
@@ -50,15 +54,6 @@ def validate(case: CaseSpec) -> None:
         case.timing["cuda_graph"],
     ) != (8, 8191, 1, True):
         raise ValueError(f"{RECIPE.name} controls the b8 / KV8k single-token Helix8 graph anchor")
-
-
-def _production_run(run: RunSpec) -> RunSpec:
-    workload = {key: value for key, value in run.case.workload.items() if key != "index_pattern"}
-    return make_run_spec(
-        replace(
-            run.case, impl=production.RECIPE.impl, recipe=production.RECIPE.name, workload=workload
-        )
-    )
 
 
 def local_index_rows(
@@ -237,7 +232,7 @@ def _control_step(handle: ModuleHandle, rows: list[list[int]], kept: int) -> Mod
 
 
 def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
-    anchor = _production_run(run)
+    anchor = production_run(run, production.RECIPE)
     modeling = importlib.import_module(f"{production._TARGET}.modeling")
     check_injection_boundary(modeling)
     try:
@@ -262,7 +257,7 @@ def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
 
 
 def make_inputs(run: RunSpec, handle: ModuleHandle, ctx: RunContext) -> InputPack:
-    return production.make_inputs(_production_run(run), handle, ctx)
+    return production.make_inputs(production_run(run, production.RECIPE), handle, ctx)
 
 
 chain = production.chain

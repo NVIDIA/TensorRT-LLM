@@ -3,8 +3,8 @@
 """DeepSeek-V4.1-Flash dep2 (deepseek_v4_1_flash_nvfp4__sm_103__dep2) with forced routing.
 
 Each DP rank owns different token rows. Route each row to exactly one EP
-rank to keep the number of live receive rows and expert assignments fixed
-while changing which rows cross NVLink. Keep production router/quantization:
+rank: hold expert bundles fixed when varying live NVLink dispatch, or hold
+dispatch fixed when concentrating expert load. Keep production router/quantization:
 the small-row kernel fuses them, so discard only its IDs and weights.
 """
 
@@ -28,7 +28,7 @@ RECIPE_NAME = "deepseek_v41_moe_faked"
 QUANT = production.QUANT
 RECIPE = register(
     SubgraphRecipe(
-        name=RECIPE_NAME,
+        name="deepseek_v41_moe_faked",
         module="moe",
         model_core="deepseek_v41",
         import_path=__name__,
@@ -71,7 +71,7 @@ def specialize(case: CaseSpec) -> CaseSpec:
 
 def validate(case: CaseSpec) -> None:
     production.validate(case)
-    _paired_moe.validate_physical_routing(case)
+    _paired_moe.validate_physical_routing(case, allow_hotspot=True)
     if case.config["cuda_graph"]:
         raise ValueError(f"{RECIPE_NAME} requires the native dep2 eager timing boundary")
 

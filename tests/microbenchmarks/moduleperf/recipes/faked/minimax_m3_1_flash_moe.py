@@ -93,7 +93,9 @@ def _expert_ids(case: CaseSpec) -> list[list[int]]:
 
 def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
     paired = _paired_moe.production_run(run, production)
-    handle = _paired_moe.build_production(production, RECIPE.name, paired, ctx)
+    handle = _paired_moe.build_production(
+        production, RECIPE.name, paired, ctx, modeling_path=production._MODELING
+    )
     handle.introspection.update(
         actual_backend=RECIPE.name, op_name=RECIPE.name, chain=chain_provenance()
     )

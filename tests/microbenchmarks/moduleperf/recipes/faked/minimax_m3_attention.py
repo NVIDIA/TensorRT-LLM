@@ -14,12 +14,13 @@ from typing import Any, Literal
 
 from ...adapters.base import InputPack, ModuleHandle
 from ...inputs.dsa_index import index_rows
-from ...specs import CaseSpec, RunContext, RunSpec, make_run_spec
+from ...specs import CaseSpec, RunContext, RunSpec
 from ..production import ProductionCompositionMismatch, check_composition
 from ..production import minimax_m3_attention as production
 from ..production.kimi_k31_attention import CompositionMismatch
 from ..subgraph import SubgraphRecipe, register
 from . import _paired_moe
+from ._paired_attention import production_run
 
 RECIPE = register(
     SubgraphRecipe(
@@ -44,16 +45,6 @@ def validate(case: CaseSpec) -> None:
         or case.workload["num_contexts"] != 0
     ):
         raise ValueError(f"{RECIPE.name} requires single-token custom decode and balanced/hotspot")
-
-
-def _production_run(run: RunSpec) -> RunSpec:
-    workload = dict(run.case.workload)
-    workload.pop("index_pattern", None)
-    return make_run_spec(
-        replace(
-            run.case, impl=production.RECIPE.impl, recipe=production.RECIPE.name, workload=workload
-        )
-    )
 
 
 def block_rows(
@@ -152,10 +143,13 @@ def _check_boundary(target: Any) -> None:
             source = inspect.getsource(method)
             check_composition(RECIPE.name, method.__name__, source, names)
         _check_selection_flow(source)
-        # The instance override replaces the method's globals, not a local or closure binding.
+        # The bare selector call must load our replacement global, not a local or closure.
         selector = "long_select_blocks"
         selector_ops = [
-            instr.opname for instr in dis.get_instructions(decode_core) if instr.argval == selector
+            instr.opname
+            for instr in dis.get_instructions(decode_core)
+            if instr.argval == selector
+            and instr.opname in {"LOAD_GLOBAL", "STORE_GLOBAL", "DELETE_GLOBAL"}
         ]
         if selector_ops != ["LOAD_GLOBAL"] or not callable(decode_core.__globals__.get(selector)):
             raise ValueError(f"{selector} must be an unmodified module-global callable")
@@ -173,7 +167,7 @@ def _check_boundary(target: Any) -> None:
 def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
     modeling = _paired_moe.import_modeling(f"{production._TARGET}.modeling", RECIPE.name)
     _check_boundary(getattr(modeling, "DecodeTarget", None))
-    paired = _production_run(run)
+    paired = production_run(run, production.RECIPE)
     handle = _paired_moe.build_production(production, RECIPE.name, paired, ctx)
     handle.state["recipe"] = RECIPE.name
     handle.introspection["step"].update(
@@ -202,7 +196,7 @@ def _install_topk(target: Any, topk: Any) -> None:
 def make_inputs(run: RunSpec, handle: ModuleHandle, ctx: RunContext) -> InputPack:
     import torch
 
-    anchor = _production_run(run)
+    anchor = production_run(run, production.RECIPE)
     inputs = production.make_inputs(anchor, handle, ctx)
     state = handle.state
     plan = state["plan"]

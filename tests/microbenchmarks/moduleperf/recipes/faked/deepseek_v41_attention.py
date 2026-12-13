@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""DeepSeek V4.1 Flash CSA2 decode with controlled compressed-row locality."""
+"""Control compressed-row locality in CSA2 decode on ``flash_nvfp4__sm_103__dep``."""
 
 from __future__ import annotations
 
@@ -10,10 +10,11 @@ from typing import Any, Callable, Literal
 
 from ...adapters.base import InputPack, ModuleHandle
 from ...inputs.dsa_index import index_rows
-from ...specs import CaseSpec, RunContext, RunSpec, make_run_spec
+from ...specs import CaseSpec, RunContext, RunSpec
 from ..production import deepseek_v41_attention as production
 from ..production.kimi_k31_attention import CompositionMismatch
 from ..subgraph import SubgraphRecipe, register
+from ._paired_attention import production_run
 from ._sparse_flow import branch, references_only, statement
 from .kimi_k31_attention import _method_ast
 
@@ -45,15 +46,6 @@ def validate(case: CaseSpec) -> None:
         True,
     ):
         raise ValueError(f"{RECIPE.name} controls the b32 / KV8k CSA2 graph decode anchor")
-
-
-def _production_run(run: RunSpec) -> RunSpec:
-    workload = {key: value for key, value in run.case.workload.items() if key != "index_pattern"}
-    return make_run_spec(
-        replace(
-            run.case, impl=production.RECIPE.impl, recipe=production.RECIPE.name, workload=workload
-        )
-    )
 
 
 def _decode_operands(body: list[ast.stmt], callee: str, request: int, pool: int) -> list[ast.expr]:
@@ -95,7 +87,9 @@ def check_injection_boundary(attn: Any) -> None:
         forward = _method_ast(attn.forward, "CSA2 forward")
         fused = _method_ast(attn._forward_fused, "CSA2 fused forward")
         index = _method_ast(attn._index_topk, "CSA2 indexer")
-        if [ast.unparse(node) for node in forward.body[-3:]] != [
+        dispatch = forward.body[1:] if ast.get_docstring(forward) is not None else forward.body
+        # An earlier return could bypass the checked fused path for paged B32.
+        if [ast.unparse(node) for node in dispatch] != [
             "n = x.shape[0]",
             "if not ctx.paged and 0 < ctx.nctx < n:\n    return self._forward_mixed(x, ctx, x_mxfp8)",
             "return self._forward_fused(x, ctx, x_mxfp8)",
@@ -172,7 +166,7 @@ def compressed_index_rows(
 def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
     import torch
 
-    anchor = _production_run(run)
+    anchor = production_run(run, production.RECIPE)
     try:
         handle = production.build(anchor, ctx)
     except (AttributeError, TypeError) as exc:
@@ -216,7 +210,7 @@ def _controlled_topk(indexer: Callable[..., Any], fixed: Any) -> Callable[..., N
 
 
 def make_inputs(run: RunSpec, handle: ModuleHandle, ctx: RunContext) -> InputPack:
-    return production.make_inputs(_production_run(run), handle, ctx)
+    return production.make_inputs(production_run(run, production.RECIPE), handle, ctx)
 
 
 chain = production.chain

@@ -1075,6 +1075,9 @@ def case_spec_from_attention_row(
         raise ValueError(f"{source}: enabled continuous case_id must end with '_time'")
     module = _enum_value(row, "module", {"attention"}, source=source)
     impl = _enum_value(row, "impl", ATTENTION_IMPLS, source=source)
+    attention_family = _enum_value(
+        row, "attention_family", {"gqa", "mla", "dsa", "custom"}, source=source, default=None
+    )
     index_pattern = _enum_value(
         row, "index_pattern", {"balanced", "hotspot"}, source=source, default=None
     )
@@ -1083,9 +1086,11 @@ def case_spec_from_attention_row(
     kv_page_pattern = _enum_value(
         row, "kv_page_pattern", {"balanced", "hotspot"}, source=source, default=None
     )
-    if kv_page_pattern is not None and (
-        impl != "v2_faked" or _text(row, "attention_family") != "gqa"
-    ):
+    if index_pattern is not None and kv_page_pattern is not None:
+        raise ValueError(f"{source}: index_pattern and kv_page_pattern are mutually exclusive")
+    if index_pattern is not None and attention_family not in {"dsa", "custom"}:
+        raise ValueError(f"{source}: index_pattern requires DSA or custom sparse attention")
+    if kv_page_pattern is not None and (impl != "v2_faked" or attention_family != "gqa"):
         raise ValueError(f"{source}: kv_page_pattern requires v2_faked GQA")
     phase = _enum_value(row, "phase", {"context", "generation", "mixed"}, source=source)
     world_size = _positive_int_value(row, "world_size", source=source)
@@ -1115,13 +1120,7 @@ def case_spec_from_attention_row(
 
     workload = _compact(
         {
-            "attention_family": _enum_value(
-                row,
-                "attention_family",
-                {"gqa", "mla", "dsa", "custom"},
-                source=source,
-                default=None,
-            ),
+            "attention_family": attention_family,
             "batch_size": batch_size,
             "seq_len": seq_len,
             "num_cached_tokens": _nonnegative_int_value(

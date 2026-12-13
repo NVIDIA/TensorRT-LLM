@@ -24,7 +24,7 @@ from moduleperf.adapters.attention_module import AttentionModuleAdapter
 from moduleperf.adapters.base import InputPack, ModuleAdapterSkip, ModuleHandle
 from moduleperf.adapters.moe_faked import MoeV2FakedAdapter
 from moduleperf.adapters.moe_module import MoeV2ModuleAdapter
-from moduleperf.recipes.faked import _paired_moe
+from moduleperf.recipes.faked import _paired_attention, _paired_moe
 from moduleperf.recipes.faked import deepseek_v41_attention as csa
 from moduleperf.recipes.faked import kimi_k31_helix8_attention as dsa
 from moduleperf.recipes.faked import kimi_k31_helix8_moe as moe
@@ -108,7 +108,7 @@ def test_attention_anchor_and_locality(
     for row, touched in zip(faked_rows, page_counts):
         case = AttentionFakedAdapter().validate_row(row)
         run = make_run_spec(case)
-        paired = recipe._production_run(run)
+        paired = _paired_attention.production_run(run, recipe.production.RECIPE)
         assert (
             paired.candidate_id == native_run.candidate_id
         )  # both fixture seed functions use this ID
@@ -148,6 +148,22 @@ def csa_model() -> SimpleNamespace:
     loaded.ratio = 2
     loaded.is_cand_source = loaded.uses_cands = False
     return loaded
+
+
+def test_csa_rejects_paged_b32_dispatch_bypass(
+    csa_model: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    csa.check_injection_boundary(csa_model)
+    csa_model.forward = _mutate(
+        csa_model.forward,
+        "    n = x.shape[0]",
+        "    if ctx.paged and x.shape[0] == 32:\n"
+        "        return self._forward_paged(x, ctx, x_mxfp8)\n"
+        "    n = x.shape[0]",
+        monkeypatch,
+    )
+    with pytest.raises(csa.CompositionMismatch, match="changed paged forward"):
+        csa.check_injection_boundary(csa_model)
 
 
 @pytest.mark.parametrize("overwrite", ["topk = native_topk", "topk.copy_(native_topk)"])
@@ -546,6 +562,43 @@ def test_helix_routes_distinguish_absent_module_from_drift(monkeypatch: pytest.M
         moeadapter.build(moe_run, ctx)
 
 
+@pytest.mark.parametrize(
+    "refresh", [None, 0, lambda _required: None], ids=["absent", "not_callable", "wrong_signature"]
+)
+def test_helix_attention_adapter_reports_metadata_refresh_drift(
+    helix_attention_model: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, refresh: Any
+) -> None:
+    adapter = AttentionFakedAdapter()
+    [row, *_] = _rows("faked/kimi_k31_helix8_attention.csv", dsa.RECIPE.name)
+    run = make_run_spec(adapter.validate_row(row))
+    ctx = SimpleNamespace(world_size=8, rank=0)
+    target = f"{dsa.production._TARGET}.modeling"
+    real_import = dsa.importlib.import_module
+
+    def import_target(path: str) -> Any:
+        return helix_attention_model if path == target else real_import(path)
+
+    metadata = SimpleNamespace(update_helix_param=_noop, prepare=_noop)
+    if refresh is not None:
+        metadata.on_update_kv_lens = refresh
+
+    def prepare_fixture(anchor: Any, context: Any) -> ModuleHandle:
+        dsa.production._prepare_decode_metadata(
+            metadata, dsa.production.step_plan(anchor.case, context.rank)
+        )
+        raise AssertionError("metadata refresh drift was not detected")
+
+    monkeypatch.setattr(dsa.importlib, "import_module", import_target)
+    monkeypatch.setattr(dsa.production, "check_composition", _noop)
+    monkeypatch.setattr(dsa.production, "build", prepare_fixture)
+
+    with pytest.raises(
+        ModuleAdapterSkip, match=r"version_incompatible:CompositionMismatch:.*on_update_kv_lens"
+    ) as error:
+        adapter.build(run, ctx)
+    assert isinstance(error.value.__cause__, dsa.CompositionMismatch)
+
+
 @pytest.fixture
 def helix_moe_model() -> SimpleNamespace:
     names = {
@@ -604,10 +657,8 @@ def test_helix_moe_rejects_t64_fallback(
         moe.check_injection_boundary(model)
 
 
-@pytest.mark.parametrize("pattern", ["balanced", "hotspot"])
-def test_helix_moe_stages_token_ordered_fc12_tables(
-    pattern: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.fixture
+def sort_reference(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     torch = pytest.importorskip("torch")
     common = _MODELS / "kimi_k31/ops/moe/_rubin_moe_common.py"
     # Load the real reference but not its GPU-only package imports.
@@ -623,13 +674,51 @@ def test_helix_moe_stages_token_ordered_fc12_tables(
     reference.token_ordered_sort.__globals__["torch"] = torch
     module = ModuleType("tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.moe._rubin_moe_common")
     module.token_ordered_sort = reference.token_ordered_sort
+    module.sort_buffer_sizes = reference.sort_buffer_sizes
     monkeypatch.setitem(sys.modules, module.__name__, module)
+    return module
+
+
+@pytest.mark.parametrize(
+    ("pattern", "drift", "mismatch"),
+    [
+        pytest.param("balanced", "", "", id="balanced"),
+        pytest.param("hotspot", "", "", id="hotspot"),
+        pytest.param("hotspot", "signature", "positional argument", id="signature"),
+        pytest.param("hotspot", "length", "expected six", id="length"),
+        pytest.param("hotspot", "shape", "table 0", id="shape"),
+        pytest.param("hotspot", "dtype", "table 0", id="dtype"),
+        pytest.param("hotspot", "device", "table 0", id="device"),
+        pytest.param("hotspot", "stride", "table 0", id="stride"),
+        pytest.param("hotspot", "swapped_counts", "512 tiles, 4 padded rows", id="swapped-counts"),
+        pytest.param("hotspot", "padded", "4 tiles, 513 padded rows", id="bad-padding"),
+        pytest.param("hotspot", "swapped_owners", "owners or row limits", id="swapped-owners"),
+        pytest.param("hotspot", "past_end", "outside the expanded route range", id="p2e-past-end"),
+        pytest.param("hotspot", "negative", "outside the expanded route range", id="p2e-negative"),
+        pytest.param("hotspot", "wrong_owner", "tile owner and expert offset", id="wrong-owner"),
+        pytest.param("hotspot", "duplicate", "maps are not inverses", id="duplicate-live-route"),
+        pytest.param("hotspot", "wrong_inverse", "maps are not inverses", id="wrong-inverse"),
+        pytest.param(
+            "hotspot", "missing", "do not cover the local expert window", id="missing-route"
+        ),
+        pytest.param("hotspot", "nonlocal", "must not map nonlocal routes", id="nonlocal-e2p"),
+        pytest.param("balanced", "capacity", r"table 0.*\(230,\)", id="coherent-wrong-capacity"),
+    ],
+)
+def test_helix_moe_stages_token_ordered_fc12_tables(
+    pattern: str,
+    drift: str,
+    mismatch: str,
+    sort_reference: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch
 
     adapter = MoeV2FakedAdapter()
     row = next(
         row
         for row in _rows("faked/kimi_k31_helix8_moe.csv", moe.RECIPE.name)
-        if row["expert_pattern"] == pattern
+        if row["expert_pattern"] == pattern and row["cuda_graph"] == "true"
     )
     run = next(iter(adapter.expand(adapter.validate_row(row))))
     # Use a nonzero offset and a production CPU activation fixture.
@@ -639,6 +728,60 @@ def test_helix_moe_stages_token_ordered_fc12_tables(
     handle = ModuleHandle(
         model, {"local_expert_offset": offset, "local_num_experts": local}, {"actual_config": {}}
     )
+    if drift:
+        reference = sort_reference.token_ordered_sort
+
+        def stale_tables(ids: Any, offset: int, local: int, tile: int) -> Any:
+            owners, limits, e2p, p2e, padded, active = reference(ids, offset, local, tile)
+            if drift == "length":
+                return owners, limits, e2p, p2e, padded
+            if drift == "swapped_counts":
+                return owners, limits, e2p, p2e, active, padded
+            if drift == "padded":
+                return owners, limits, e2p, p2e, padded + 1, active
+            if drift == "swapped_owners":
+                return limits, owners, e2p, p2e, padded, active
+            if drift == "past_end":
+                p2e[0] = ids.numel()
+            elif drift == "negative":
+                p2e[0] = -1
+            elif drift == "wrong_owner":
+                owners[0] = owners[1]
+            elif drift == "duplicate":
+                p2e[1] = p2e[0]
+            elif drift == "wrong_inverse":
+                e2p.flatten()[p2e[0].item()] = 1
+            elif drift == "missing":
+                limits[0] -= 1
+            elif drift == "nonlocal":
+                e2p[0, 0] = 0  # Slot zero belongs to EP window 0, not this rank's window 2.
+            else:
+                owners = {
+                    "shape": lambda: owners[:-1],
+                    "dtype": owners.long,
+                    "device": lambda: owners.to("meta"),
+                    "stride": lambda: owners.repeat_interleave(2)[::2],
+                }[drift]()
+            return owners, limits, e2p, p2e, padded, active
+
+        if drift == "signature":
+            sort_reference.token_ordered_sort = lambda ids, offset, local: reference(
+                ids, offset, local
+            )
+        elif drift == "capacity":
+
+            def oversized(_rows: int, _local: int, tile: int) -> tuple[int, int]:
+                return 512, 512 * tile
+
+            # The same changed sizing helper is visible to the reference and its caller.
+            monkeypatch.setattr(sort_reference, "sort_buffer_sizes", oversized)
+            monkeypatch.setitem(reference.__globals__, "sort_buffer_sizes", oversized)
+        else:
+            sort_reference.token_ordered_sort = stale_tables
+        with pytest.raises(RuntimeError, match=f"CompositionMismatch.*{mismatch}"):
+            moe.make_inputs(run, handle, ctx)
+        return
+
     inputs = moe.make_inputs(run, handle, ctx)
     native = moe.production.make_inputs(
         _paired_moe.production_run(run, moe.production), handle, ctx

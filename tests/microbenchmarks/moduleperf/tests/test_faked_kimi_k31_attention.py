@@ -16,6 +16,7 @@ from moduleperf.adapters.attention_module import AttentionModuleAdapter, inputs_
 from moduleperf.adapters.base import InputPack, ModuleAdapterSkip, ModuleHandle
 from moduleperf.cli import build_plan, dry_run_payload, load_cases
 from moduleperf.inputs.dsa_index import index_rows
+from moduleperf.recipes.faked import _paired_attention
 from moduleperf.recipes.faked import kimi_k31_attention as faked
 from moduleperf.recipes.production import kimi_k31_attention as production
 from moduleperf.recipes.subgraph import ChainStage, get_recipe
@@ -65,7 +66,7 @@ def test_paired_rows_keep_the_production_fixture_and_seeds():
         run = make_run_spec(case)
         assert run.candidate_id not in seen
         seen.add(run.candidate_id)
-        anchor = faked._production_run(run)
+        anchor = _paired_attention.production_run(run, production.RECIPE)
         assert anchor.candidate_id == prod_run.candidate_id
         assert anchor.requested_config == prod_run.requested_config
         assert weight_seed(anchor, ctx, production.RECIPE) == weight_seed(
@@ -79,7 +80,7 @@ def test_paired_rows_keep_the_production_fixture_and_seeds():
     [
         ({"index_pattern": ""}, "requires index_pattern"),
         ({"index_pattern": "other"}, "index_pattern"),
-        ({"attention_family": "gqa"}, "attention_family=dsa"),
+        ({"attention_family": "custom"}, "attention_family=dsa"),
         ({"index_topk": "1024"}, "index_topk=2048"),
         ({"world_size": "8"}, "world_size=1"),
         ({"seq_len": "2", "num_contexts": "1"}, "seq_len=1 and num_contexts=0"),

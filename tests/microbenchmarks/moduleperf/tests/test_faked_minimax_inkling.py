@@ -19,6 +19,7 @@ import pytest
 from moduleperf.adapters.base import InputPack, ModuleHandle
 from moduleperf.adapters.registry import create_adapter_for_impl
 from moduleperf.recipes.faked import (
+    _paired_attention,
     _paired_moe,
     inkling2_attention,
     inkling2_moe,
@@ -87,7 +88,7 @@ def test_catalog_controls_recover_the_native_candidate_identity(recipe):
         paired = (
             _paired_moe.production_run(actual, prod)
             if module == "moe"
-            else recipe._production_run(actual)
+            else _paired_attention.production_run(actual, prod.RECIPE)
         )
         assert paired.candidate_id == expected.candidate_id
         assert paired.requested_config == expected.requested_config
@@ -95,6 +96,17 @@ def test_catalog_controls_recover_the_native_candidate_identity(recipe):
     assert recipe.RECIPE.stages == prod.RECIPE.stages
     assert recipe.RECIPE.weight_layout_source == prod.RECIPE.weight_layout_source
     assert recipe.RECIPE.weight_semantics == prod.RECIPE.weight_semantics
+
+
+@pytest.mark.parametrize(
+    ("page_pattern", "reason"),
+    [("balanced", "mutually exclusive"), ("", "index_pattern requires.*sparse attention")],
+)
+def test_inkling_dense_rows_reject_index_control(page_pattern: str, reason: str) -> None:
+    row = _rows(_CASES / "faked" / "inkling2_attention.csv")[0]
+    adapter = create_adapter_for_impl("attention", "v2_faked")
+    with pytest.raises(ValueError, match=reason):
+        adapter.validate_row({**row, "index_pattern": "hotspot", "kv_page_pattern": page_pattern})
 
 
 def test_minimax_selected_blocks_go_through_the_actual_decode_remap(monkeypatch):
@@ -263,6 +275,31 @@ def test_inkling_dense_remaps_append_and_reads_without_changing_logical_kv(live_
         )
 
 
+def test_inkling_rejects_separate_append_and_read_page_tables(monkeypatch):
+    paged_cls = _production_class(
+        "tensorrt_llm._torch.modeling_v2.models.inkling2.ops.attention.inkling2_paged_attention",
+        "Inkling2PagedAttention",
+        {"__call__"},
+    )
+    core_cls = _production_class(
+        inkling2_attention.production._MODELING, "Inkling2SmallCore", {"_attention"}
+    )
+    inkling2_attention._check_boundary(core_cls, paged_cls())
+    source = dedent(inspect.getsource(paged_cls.__call__))
+    source = source.replace(
+        "    return attention(", "    page_table = page_table.roll(1, 0)\n    return attention("
+    )
+    filename = "<mutated Inkling2 KV reads>"
+    monkeypatch.setitem(
+        linecache.cache, filename, (len(source), None, source.splitlines(True), filename)
+    )
+    namespace = {}
+    exec(compile(source, filename, "exec", dont_inherit=False), namespace)
+    paged_cls.__call__ = namespace["__call__"]
+    with pytest.raises(CompositionMismatch, match="same page table"):
+        inkling2_attention._check_boundary(core_cls, paged_cls())
+
+
 def test_inkling_forced_routes_preserve_per_rank_work_and_feed_native_experts(monkeypatch):
     recipe = inkling2_moe
     prod = recipe.production
@@ -363,10 +400,16 @@ def test_inkling_forced_routes_preserve_per_rank_work_and_feed_native_experts(mo
             "unmodified module-global callable",
             id="selector-globally-reassigned",
         ),
+        pytest.param(
+            "            table = long_select_blocks(",
+            '            _record("long_select_blocks", num_tokens)',
+            None,
+            id="selector-name-as-label",
+        ),
     ],
 )
-def test_minimax_present_boundary_rejects_bypassed_selection(
-    monkeypatch: pytest.MonkeyPatch, anchor: str, insertion: str, detail: str
+def test_minimax_present_boundary_checks_selection(
+    monkeypatch: pytest.MonkeyPatch, anchor: str, insertion: str, detail: str | None
 ) -> None:
     recipe = minimax_m3_attention
     target = _production_class(
@@ -387,8 +430,11 @@ def test_minimax_present_boundary_rejects_bypassed_selection(
     namespace = dict(method.__globals__)
     exec(compile(changed, filename, "exec"), namespace)
     target._decode_sparse_core = namespace["_decode_sparse_core"]
-    with pytest.raises(CompositionMismatch, match=detail):
+    if detail is None:
         recipe._check_boundary(target)
+    else:
+        with pytest.raises(CompositionMismatch, match=detail):
+            recipe._check_boundary(target)
 
 
 def test_boundary_drift_does_not_silently_run_uncontrolled():

@@ -12,6 +12,7 @@ from typing import Any
 from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
 from moduleperf.adapters.moe_module import _candidate_id, _tokens_for_rank
 from moduleperf.inputs.moe_routing import (
+    RoutingPattern,
     materialize_topk_ids_list,
     materialize_topk_weights_list,
     parse_comm_pattern,
@@ -50,13 +51,18 @@ def production_run(run: RunSpec, recipe: ModuleType) -> RunSpec:
     )
 
 
-def validate_physical_routing(case: CaseSpec) -> None:
+def validate_physical_routing(case: CaseSpec, *, allow_hotspot: bool = False) -> None:
     name, config = case.recipe, case.config
     if config["routing_mode"] != "forced":
         raise ValueError(f"{name} requires routing_mode=forced")
-    if parse_comm_pattern(config["comm_pattern"]).name not in {"balanced_alltoall", "local_only"}:
+    comm = parse_comm_pattern(config["comm_pattern"]).name
+    if comm not in {"balanced_alltoall", "local_only"}:
         raise ValueError(f"{name} supports comm_pattern=balanced_alltoall or local_only")
-    if parse_expert_pattern(config["expert_pattern"]).name != "balanced":
+    expert = config["expert_pattern"]
+    if expert == "hotspot" and allow_hotspot:
+        if comm != "balanced_alltoall":
+            raise ValueError(f"{name} hotspot requires comm_pattern=balanced_alltoall")
+    elif parse_expert_pattern(expert).name != "balanced":
         raise ValueError(f"{name} requires expert_pattern=balanced to isolate communication")
     counts = [_tokens_for_rank(case, rank) for rank in range(case.world_size)]
     if len(set(counts)) != 1 or counts[0] <= 0 or counts[0] % case.world_size:
@@ -71,7 +77,11 @@ def physical_routing(
     cfg, ep, rows = case.config, case.world_size, _tokens_for_rank(case, 0)
     k, local, seed = case.workload["top_k"], cfg["local_num_experts"], cfg["routing_seed"]
     comm = parse_comm_pattern(cfg["comm_pattern"]).name
-    bundles = materialize_topk_ids_list(num_tokens=rows, num_experts=local, top_k=k)
+    expert = cfg["expert_pattern"]
+    pattern = RoutingPattern("hotspot", {"active_experts": k}) if expert == "hotspot" else expert
+    bundles = materialize_topk_ids_list(
+        num_tokens=rows, num_experts=local, top_k=k, pattern=pattern, seed=seed
+    )
     shifts = [stable_seed(seed, dst) % local for dst in range(ep)]
     rotation = stable_seed(seed, case.recipe, "peer-rows") % ep
     row_dispatch = [[0] * ep for _ in range(ep)]
@@ -93,7 +103,7 @@ def physical_routing(
     return sources, {
         "mode": "forced",
         "comm_pattern": comm,
-        "expert_pattern": "balanced",
+        "expert_pattern": expert,
         "routing_seed": seed,
         "transport": transport,
         "id_layout": "global int32 [local_tokens, top_k]; attention DP, disjoint source rows",
@@ -142,7 +152,15 @@ def composition_mismatch(recipe_name: str, detail: str) -> RuntimeError:
     return RuntimeError(f"version_incompatible:CompositionMismatch: {recipe_name}: {detail}")
 
 
-def build_production(recipe: ModuleType, name: str, run: RunSpec, ctx: RunContext) -> ModuleHandle:
+def build_production(
+    recipe: ModuleType,
+    name: str,
+    run: RunSpec,
+    ctx: RunContext,
+    *,
+    modeling_path: str | None = None,
+) -> ModuleHandle:
+    """Build the anchor, identifying an absent target if it is first imported in this build."""
     try:
         return recipe.build(run, ctx)
     except (
@@ -153,6 +171,8 @@ def build_production(recipe: ModuleType, name: str, run: RunSpec, ctx: RunContex
         KeyError,
         TypeError,
     ) as exc:
+        if modeling_path and _is_missing_target(exc, modeling_path):
+            raise  # The adapter records a version_incompatible skip only for an absent target.
         raise composition_mismatch(name, f"production fixture interface changed: {exc}") from exc
 
 
@@ -163,12 +183,18 @@ def rebind(fn: FunctionType, **bindings: Any) -> FunctionType:
     )
 
 
+def _is_missing_target(exc: Exception, path: str) -> bool:
+    return (
+        isinstance(exc, ModuleNotFoundError)
+        and exc.name is not None
+        and (exc.name == path or path.startswith(exc.name + "."))
+    )
+
+
 def import_modeling(path: str, recipe_name: str) -> ModuleType:
     try:
         return importlib.import_module(path)
-    except ModuleNotFoundError as exc:
-        if exc.name and (exc.name == path or path.startswith(exc.name + ".")):
-            raise  # An absent target is the adapter's version_incompatible skip.
-        raise composition_mismatch(recipe_name, f"production import failed: {exc}") from exc
     except ImportError as exc:
+        if _is_missing_target(exc, path):
+            raise  # An absent target is the adapter's version_incompatible skip.
         raise composition_mismatch(recipe_name, f"production import failed: {exc}") from exc

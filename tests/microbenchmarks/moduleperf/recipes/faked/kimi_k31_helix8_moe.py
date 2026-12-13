@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Helix8 expert locality controls with the same expert-slot count on every EP window."""
+"""Control expert locality on ``kimi_k31_pro_nvfp4__sm_107__helix8``.
+
+Keep the same expert-slot count in every EP window.
+"""
 
 from __future__ import annotations
 
@@ -10,7 +13,7 @@ from collections import Counter
 from dataclasses import replace
 from textwrap import dedent
 from types import FunctionType, SimpleNamespace
-from typing import Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from ...adapters.base import InputPack, ModuleHandle
 from ...inputs.synthetic import stable_seed
@@ -20,7 +23,13 @@ from ..production import production_calls
 from ..subgraph import ChainStage, SubgraphRecipe, register
 from . import _paired_moe
 
+if TYPE_CHECKING:
+    import torch
+
 RECIPE_NAME = "kimi_k31_helix8_moe_faked"
+# Native _moe_fc12_zeroed budgets 230 tiles for T64, top-16, 224 local experts
+# and 128 rows per tile. FC12 infers its launch capacity from the full p2e length.
+_FC12_T64_SORT_CAPACITY = (230, 29_440)
 QUANT = production.QUANT
 RECIPE = register(
     SubgraphRecipe(
@@ -216,6 +225,59 @@ def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
     )
 
 
+def _validate_sort_tables(
+    tables: object, ids: torch.Tensor, tile: int, offset: int, local: int
+) -> None:
+    import torch
+
+    if not isinstance(tables, tuple) or len(tables) != 6:
+        raise ValueError("expected six FC12 sort tables")
+    max_tiles, max_rows = _FC12_T64_SORT_CAPACITY
+    shapes = ((max_tiles,), (max_tiles,), tuple(ids.shape), (max_rows,), (1,), (1,))
+    for index, (table, shape) in enumerate(zip(tables, shapes)):
+        if not (
+            isinstance(table, torch.Tensor)
+            and table.layout == torch.strided
+            and table.shape == shape
+            and table.dtype == torch.int32
+            and table.device == ids.device
+            and table.is_contiguous()
+        ):
+            raise ValueError(
+                f"FC12 sort table {index} must be contiguous int32 {shape} on {ids.device}"
+            )
+
+    owners, limits, e2p, p2e, padded, active = tables
+    # FC12 reads the active count directly on device. Inspect the two counters before capture.
+    count, rows = active.item(), padded.item()
+    if not (0 < count <= max_tiles and rows == count * tile <= max_rows):
+        raise ValueError(f"invalid FC12 sort-table counts: {count} tiles, {rows} padded rows")
+    owners, limits = owners[:count], limits[:count]
+    starts = torch.arange(count, device=ids.device) * tile
+    valid = (0 <= owners) & (owners < local) & (starts < limits) & (limits <= starts + tile)
+    if not valid.all().item():
+        raise ValueError("invalid FC12 sort-table owners or row limits")
+
+    # Only the live prefix of each active tile is read by FC12; padding is not a route.
+    permuted = torch.arange(rows, device=ids.device)
+    permuted = permuted[permuted < limits[permuted // tile]]
+    expanded = p2e[permuted].long()
+    if not ((0 <= expanded) & (expanded < ids.numel())).all().item():
+        raise ValueError("live FC12 p2e index outside the expanded route range")
+
+    flat_ids, flat_e2p = ids.flatten(), e2p.flatten()
+    if not (flat_ids[expanded] == owners[permuted // tile] + offset).all().item():
+        raise ValueError("live FC12 route does not match its tile owner and expert offset")
+    if not (flat_e2p[expanded] == permuted).all().item():
+        raise ValueError("live FC12 p2e and e2p maps are not inverses")
+    # The inverse check makes the live routes unique. Count them to prove full local coverage.
+    local_routes = (offset <= flat_ids) & (flat_ids < offset + local)
+    if expanded.numel() != local_routes.sum().item():
+        raise ValueError("live FC12 routes do not cover the local expert window")
+    if not (flat_e2p[~local_routes] == -1).all().item():
+        raise ValueError("FC12 e2p must not map nonlocal routes")
+
+
 def make_inputs(run: RunSpec, handle: ModuleHandle, ctx: RunContext) -> InputPack:
     import torch
 
@@ -236,15 +298,17 @@ def make_inputs(run: RunSpec, handle: ModuleHandle, ctx: RunContext) -> InputPac
 
     # The native fused tail keeps tokens in ascending order within each expert. The
     # generic GPU moe_sort fallback need not, so do not use it to stage these tables.
-    with torch.inference_mode():
-        tables = token_ordered_sort(
-            inputs.tensors["expert_ids"],
-            handle.state["local_expert_offset"],
-            handle.state["local_num_experts"],
-            handle.module._MOE_TILE,
-        )
-    if len(tables) != 6:
-        raise _paired_moe.composition_mismatch(RECIPE_NAME, "changed FC12 sort-table layout")
+    ids = inputs.tensors["expert_ids"]
+    offset, local = handle.state["local_expert_offset"], handle.state["local_num_experts"]
+    tile = handle.module._MOE_TILE
+    try:
+        with torch.inference_mode():
+            tables = token_ordered_sort(ids, offset, local, tile)
+            _validate_sort_tables(tables, ids, tile, offset, local)
+    except (AttributeError, IndexError, TypeError, ValueError) as exc:
+        raise _paired_moe.composition_mismatch(
+            RECIPE_NAME, f"changed FC12 sort-table ABI: {exc}"
+        ) from exc
     return replace(inputs, tensors={**inputs.tensors, "expert_tables": tables})
 
 

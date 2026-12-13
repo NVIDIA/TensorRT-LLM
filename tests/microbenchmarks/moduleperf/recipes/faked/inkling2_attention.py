@@ -11,11 +11,13 @@ from textwrap import dedent
 from typing import Any
 
 from ...adapters.base import InputPack, ModuleHandle
-from ...specs import CaseSpec, RunContext, RunSpec, make_run_spec
+from ...specs import CaseSpec, RunContext, RunSpec
 from ..production import inkling2_attention as production
 from ..production.kimi_k31_attention import CompositionMismatch
 from ..subgraph import SubgraphRecipe, register
 from . import _paired_moe
+from ._paired_attention import production_run
+from ._sparse_flow import references_only, statement
 
 RECIPE = register(
     SubgraphRecipe(
@@ -45,59 +47,44 @@ def validate(case: CaseSpec) -> None:
         )
 
 
-def _production_run(run: RunSpec) -> RunSpec:
-    workload = dict(run.case.workload)
-    workload.pop("kv_page_pattern", None)
-    return make_run_spec(
-        replace(
-            run.case, impl=production.RECIPE.impl, recipe=production.RECIPE.name, workload=workload
-        )
-    )
-
-
 def _check_boundary(core_cls: type, paged_attention: Any) -> None:
     """The same step table and HND storage must address both appends and attention reads."""
     try:
-        for method, expected in (
-            (
-                core_cls._attention,
-                {
-                    "inkling2_paged_attention": (
-                        3,
-                        (
-                            "manager.get_buffers(layer, kv_layout='HND')",
-                            "step.page_tables[layer]",
-                            "step.query_start",
-                            "step.kv_len",
-                            "step.token_request",
-                        ),
-                    ),
-                },
-            ),
-            (
-                type(paged_attention).__call__,
-                {
-                    "append_kv": (
-                        2,
-                        ("kv_pool", "page_table", "query_start", "kv_len", "token_request"),
-                    ),
-                    "attention": (1, ("kv_pool", "page_table", "query_start", "kv_len")),
-                },
-            ),
+        (core,) = ast.parse(dedent(inspect.getsource(core_cls._attention))).body
+        (paged,) = ast.parse(dedent(inspect.getsource(type(paged_attention).__call__))).body
+        if not isinstance(core, ast.FunctionDef) or not isinstance(paged, ast.FunctionDef):
+            raise ValueError("expected production Python methods")
+        binding = statement(core.body, "manager: Inkling2KVCacheManager = md.kv_cache_manager")
+        (call,) = (
+            node.value
+            for node in core.body
+            if isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Call)
+            and ast.unparse(node.value.func) == "inkling2_paged_attention"
+        )
+        if [ast.unparse(arg) for arg in call.args[3:8]] != [
+            "manager.get_buffers(layer, kv_layout='HND')",
+            "step.page_tables[layer]",
+            "step.query_start",
+            "step.kv_len",
+            "step.token_request",
+        ] or not references_only(core, {".kv_cache_manager", ".page_tables"}, binding, call):
+            raise ValueError("production core no longer uses the expected page-table bindings")
+
+        body = paged.body[1:] if ast.get_docstring(paged) is not None else paged.body
+        if len(body) != 2:
+            raise ValueError("paged op must only append and read through the same page table")
+        append, attend = body
+        if (
+            ast.unparse(append)
+            != "append_kv(k, v, kv_pool, page_table, query_start, kv_len, token_request)"
+            or not isinstance(attend, ast.Return)
+            or not isinstance(attend.value, ast.Call)
+            or ast.unparse(attend.value.func) != "attention"
+            or [ast.unparse(arg) for arg in attend.value.args[1:5]]
+            != ["kv_pool", "page_table", "query_start", "kv_len"]
         ):
-            tree = ast.parse(dedent(inspect.getsource(method)))
-            for name, (start, args) in expected.items():
-                calls = [
-                    node
-                    for node in ast.walk(tree)
-                    if isinstance(node, ast.Call) and ast.unparse(node.func) == name
-                ]
-                if (
-                    len(calls) != 1
-                    or tuple(ast.unparse(arg) for arg in calls[0].args[start : start + len(args)])
-                    != args
-                ):
-                    raise ValueError(f"{name} no longer uses the expected page-table bindings")
+            raise ValueError("paged op no longer appends and reads through the same page table")
     except (AttributeError, OSError, SyntaxError, TypeError, ValueError) as exc:
         raise CompositionMismatch(f"{RECIPE.name}: dense KV page boundary changed: {exc}") from exc
 
@@ -164,11 +151,11 @@ def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
         _check_boundary(modeling.Inkling2SmallCore, modeling.inkling2_paged_attention)
     except AttributeError as exc:
         raise CompositionMismatch(f"{RECIPE.name}: missing dense attention seam: {exc}") from exc
-    anchor = _production_run(run)
+    anchor = production_run(run, production.RECIPE)
     handle = _paired_moe.build_production(production, RECIPE.name, anchor, ctx)
     state = handle.state
-    plan, layer = state["plan"], state["layer"]
     try:
+        plan, layer = state["plan"], state["layer"]
         manager, step = state["manager"], state["step"]
         page = production.GEOMETRY["tokens_per_block"]
         pool = manager.get_buffers(layer, kv_layout="HND")
@@ -205,7 +192,7 @@ def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
 
 
 def make_inputs(run: RunSpec, handle: ModuleHandle, ctx: RunContext) -> InputPack:
-    anchor = _production_run(run)
+    anchor = production_run(run, production.RECIPE)
     inputs = production.make_inputs(anchor, handle, ctx)
     return replace(inputs, metadata={**inputs.metadata, **handle.state["physical_layout"]})
 

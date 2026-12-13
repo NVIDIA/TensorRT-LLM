@@ -17,9 +17,10 @@ from typing import Any, Callable
 
 from ...adapters.base import InputPack, ModuleHandle
 from ...inputs.dsa_index import index_rows
-from ...specs import CaseSpec, RunContext, RunSpec, make_run_spec
+from ...specs import CaseSpec, RunContext, RunSpec
 from ..production import kimi_k31_attention as production
 from ..subgraph import ChainStage, SubgraphRecipe, register
+from ._paired_attention import production_run
 
 RECIPE = register(
     SubgraphRecipe(
@@ -44,16 +45,6 @@ def validate(case: CaseSpec) -> None:
         raise ValueError(f"{RECIPE.name} requires seq_len=1 and num_contexts=0")
     if case.workload.get("index_pattern") not in ("balanced", "hotspot"):
         raise ValueError(f"{RECIPE.name} requires index_pattern=balanced or hotspot")
-
-
-def _production_run(run: RunSpec) -> RunSpec:
-    # Both variants use the production candidate's seed identity, not their reporting IDs.
-    workload = dict(run.case.workload)
-    workload.pop("index_pattern", None)
-    case = replace(
-        run.case, impl=production.RECIPE.impl, recipe=production.RECIPE.name, workload=workload
-    )
-    return make_run_spec(case)
 
 
 def _method_ast(fn: Any, name: str) -> ast.FunctionDef:
@@ -201,7 +192,7 @@ def _decode_indexer(backend: Any) -> Any:
 
 def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
     """Build the exact production fixture and verify the measured wheel's prediction seam."""
-    anchor = _production_run(run)
+    anchor = production_run(run, production.RECIPE)
     handle = production.build(anchor, ctx)
     try:
         backend = handle.state["mixer"].mqa
@@ -261,7 +252,7 @@ def make_inputs(run: RunSpec, handle: ModuleHandle, ctx: RunContext) -> InputPac
     """Materialize the only varied input before warmup or CUDA graph capture."""
     import torch
 
-    inputs = production.make_inputs(_production_run(run), handle, ctx)
+    inputs = production.make_inputs(production_run(run, production.RECIPE), handle, ctx)
     state = handle.state
     plan = state["plan"]
     width = production.GEOMETRY["index_topk"]

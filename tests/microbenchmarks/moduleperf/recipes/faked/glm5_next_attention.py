@@ -19,11 +19,12 @@ from typing import Any, Callable, Literal
 
 from ...adapters.base import InputPack, ModuleHandle
 from ...inputs.dsa_index import index_rows
-from ...specs import CaseSpec, RunContext, RunSpec, make_run_spec
+from ...specs import CaseSpec, RunContext, RunSpec
 from ..production import ProductionCompositionMismatch
 from ..production import glm5_next_attention as production
 from ..subgraph import ChainStage, SubgraphRecipe, register
 from . import _paired_moe
+from ._paired_attention import production_run
 
 RECIPE = register(
     SubgraphRecipe(
@@ -52,15 +53,6 @@ def validate(case: CaseSpec) -> None:
         raise ValueError(f"{RECIPE.name} requires the DSA B8/KV8k single-token CUDA graph decode")
     if workload.get("index_pattern") not in {"balanced", "hotspot"}:
         raise ValueError(f"{RECIPE.name} requires index_pattern=balanced or hotspot")
-
-
-def _production_run(run: RunSpec) -> RunSpec:
-    workload = {k: v for k, v in run.case.workload.items() if k != "index_pattern"}
-    return make_run_spec(
-        replace(
-            run.case, impl=production.RECIPE.impl, recipe=production.RECIPE.name, workload=workload
-        )
-    )
 
 
 def check_injection_boundary(mla: ModuleType) -> None:
@@ -125,7 +117,7 @@ def check_injection_boundary(mla: ModuleType) -> None:
 def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
     mla = _paired_moe.import_modeling(f"{production._TARGET}.layers.mla", RECIPE.name)
     check_injection_boundary(mla)
-    anchor = _production_run(run)
+    anchor = production_run(run, production.RECIPE)
     handle = _paired_moe.build_production(production, RECIPE.name, anchor, ctx)
     return replace(
         handle,
@@ -152,7 +144,7 @@ def pool_rows(
 def make_inputs(run: RunSpec, handle: ModuleHandle, ctx: RunContext) -> InputPack:
     import torch
 
-    anchor = _production_run(run)
+    anchor = production_run(run, production.RECIPE)
     inputs = production.make_inputs(anchor, handle, ctx)
     layer = handle.module
     step = inputs.metadata["step"]
