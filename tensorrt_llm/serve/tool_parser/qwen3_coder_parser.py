@@ -84,16 +84,8 @@ def _trim_wrapping_newlines(value: str) -> str:
     return value
 
 
-def _extract_types_from_schema(schema: Any) -> list[str]:
-    """Return every JSON Schema type a parameter accepts.
-
-    Reads ``type`` (a string or a list), infers types from ``enum`` values and
-    recurses into ``anyOf``/``oneOf``/``allOf``. A schema that names no type
-    accepts ``["string"]``.
-    """
-    if not isinstance(schema, dict):
-        return ["string"]
-
+def _own_schema_types(schema: dict) -> set[str]:
+    """Return the types ``schema`` names in its own ``type`` and ``enum``."""
     types = set()
     type_value = schema.get("type")
     if isinstance(type_value, str):
@@ -118,41 +110,62 @@ def _extract_types_from_schema(schema: Any) -> list[str]:
                 types.add("array")
             elif isinstance(value, dict):
                 types.add("object")
-
-    for keyword in ("anyOf", "oneOf", "allOf"):
-        choices = schema.get(keyword)
-        if isinstance(choices, list):
-            for choice in choices:
-                types.update(_extract_types_from_schema(choice))
-
-    return list(types) if types else ["string"]
+    return types
 
 
-def _inline_local_refs(schema: Any, root: dict, seen: frozenset[str] = frozenset()) -> Any:
-    """Replace local ``$ref`` pointers in ``schema`` with the schemas they name.
+def _local_ref_target(ref: str, root: dict) -> dict | None:
+    """Return the schema a local ``$ref`` such as ``#/$defs/Day`` names, if any."""
+    target: Any = root
+    for part in ref[1:].split("/")[1:]:
+        part = part.replace("~1", "/").replace("~0", "~")
+        target = target.get(part) if isinstance(target, dict) else None
+    return target if isinstance(target, dict) else None
 
-    Follows refs at the top level and inside ``anyOf``/``oneOf``/``allOf``,
-    which is where ``_extract_types_from_schema`` looks for types. Sibling
-    keywords next to a ``$ref`` win over the referenced ones. A ref that is
-    not local, does not resolve, or loops back is left as it is.
+
+def _extract_types_from_schema(schema: Any, root: dict | None = None) -> list[str]:
+    """Return every JSON Schema type a parameter accepts.
+
+    Reads ``type`` (a string or a list), infers types from ``enum`` values and
+    recurses into ``anyOf``/``oneOf``/``allOf``. A schema that names no type
+    accepts ``["string"]``.
+
+    With ``root``, a local ``$ref`` is read as the schema it names in ``root``,
+    and sibling keywords next to the ``$ref`` win over the referenced ones. A
+    ref that is not local, does not resolve, or loops back is read as written.
+    Each subschema is read once per call, so branches that share a ref do not
+    repeat the work and the cost stays linear in the size of the schema.
     """
-    if not isinstance(schema, dict):
-        return schema
-    ref = schema.get("$ref")
-    if isinstance(ref, str) and ref.startswith("#") and ref not in seen:
-        target: Any = root
-        for part in ref[1:].split("/")[1:]:
-            part = part.replace("~1", "/").replace("~0", "~")
-            target = target.get(part) if isinstance(target, dict) else None
-        if isinstance(target, dict):
-            siblings = {key: value for key, value in schema.items() if key != "$ref"}
-            return _inline_local_refs({**target, **siblings}, root, seen | {ref})
-    inlined = dict(schema)
-    for keyword in ("anyOf", "oneOf", "allOf"):
-        choices = schema.get(keyword)
-        if isinstance(choices, list):
-            inlined[keyword] = [_inline_local_refs(choice, root, seen) for choice in choices]
-    return inlined
+    types_by_id: dict[int, tuple[Any, frozenset[str]]] = {}
+
+    def visit(node: Any, refs_in_progress: frozenset[str]) -> frozenset[str]:
+        if not isinstance(node, dict):
+            return frozenset(["string"])
+        cached = types_by_id.get(id(node))
+        if cached is not None:
+            return cached[1]
+        ref = node.get("$ref") if root is not None else None
+        target = (
+            _local_ref_target(ref, root)
+            if isinstance(ref, str) and ref.startswith("#") and ref not in refs_in_progress
+            else None
+        )
+        if target is not None:
+            siblings = {key: value for key, value in node.items() if key != "$ref"}
+            resolved = {**target, **siblings} if siblings else target
+            types = visit(resolved, refs_in_progress | {ref})
+        else:
+            found = _own_schema_types(node)
+            for keyword in ("anyOf", "oneOf", "allOf"):
+                choices = node.get(keyword)
+                if isinstance(choices, list):
+                    for choice in choices:
+                        found.update(visit(choice, refs_in_progress))
+            types = frozenset(found) if found else frozenset(["string"])
+        # Keep ``node`` alive so its id is not reused within this call.
+        types_by_id[id(node)] = (node, types)
+        return types
+
+    return list(visit(schema, frozenset()))
 
 
 def _is_json_finite(value: Any) -> bool:
@@ -255,6 +268,8 @@ class Qwen3CoderToolParser(BaseToolParser):
             re.DOTALL,
         )
         self._buf: str = ""
+        # Parameter types per function name, with the schema they were read from.
+        self._arguments_config_cache: dict[str, tuple[Any, dict[str, list[str] | None]]] = {}
 
         # Streaming state variables
         self._current_function_name: str = ""
@@ -870,7 +885,11 @@ class Qwen3CoderToolParser(BaseToolParser):
         raise NotImplementedError
 
     def _get_arguments_config(self, func_name: str, tools: list[Tool] | None) -> dict:
-        """Return the property schemas of a tool's parameters, or {} if it declares none."""
+        """Return the types each of a tool's parameters accepts, or {} if it declares none.
+
+        A parameter whose schema is not an object maps to None. Streaming asks
+        again on every increment, so the result is kept per tool schema.
+        """
         if tools is None:
             return {}
         for config in tools:
@@ -883,9 +902,17 @@ class Qwen3CoderToolParser(BaseToolParser):
                 properties = params.get("properties") if isinstance(params, dict) else None
                 if not isinstance(properties, dict):
                     return {}
-                return {
-                    name: _inline_local_refs(schema, params) for name, schema in properties.items()
+                cached = self._arguments_config_cache.get(func_name)
+                if cached is not None and cached[0] is params:
+                    return cached[1]
+                arguments_config = {
+                    name: _extract_types_from_schema(schema, params)
+                    if isinstance(schema, dict)
+                    else None
+                    for name, schema in properties.items()
                 }
+                self._arguments_config_cache[func_name] = (params, arguments_config)
+                return arguments_config
         logger.warning(f"Tool '{func_name}' is not defined in the tools list.")
         return {}
 
@@ -897,15 +924,15 @@ class Qwen3CoderToolParser(BaseToolParser):
         A parameter without a schema keeps its raw text, as does every
         parameter of a tool that declares no properties.
         """
-        schema = param_config.get(param_name)
-        if not isinstance(schema, dict):
+        types = param_config.get(param_name)
+        if types is None:
             if param_config:
                 logger.warning(
                     f"Parsed parameter '{param_name}' is not defined in the tool "
                     f"parameters for tool '{func_name}', directly returning the string value."
                 )
             return param_value
-        return _coerce_to_schema_type(param_value, _extract_types_from_schema(schema))
+        return _coerce_to_schema_type(param_value, types)
 
 
 class Qwen4ToolParser(Qwen3CoderToolParser):
