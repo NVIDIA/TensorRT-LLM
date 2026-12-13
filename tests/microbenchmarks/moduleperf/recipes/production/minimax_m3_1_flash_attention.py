@@ -17,12 +17,12 @@
 
 The module is the production target's own: ``ModelingV2MiniMaxM31FlashNvfp4Sm107Tp4`` (the
 ``minimax_m3_1_flash_nvfp4__sm_107__tp4`` package of the installed wheel) built from a truncated text
-config -- two layers, dense layer 0 and sparse MSA layer 1 (the layout of the TP4 attention unit
-tests), one TP4 rank's heads (16 query, 1 KV, 1 index head) on a one-rank ``Mapping``. Synthetic
-checkpoint tensors in the MiniMax-M3.1 NVFP4 checkpoint's key names, dtypes and per-rank shapes go
-through the production ``load_weights`` (``MODEL_WEIGHTS.load``: the five-way QKV/index packing, the
-MXFP8 block-scale swizzles, the Gemma norm folds, the trtllm-gen expert relayouts), then
-``post_load_weights`` derives the KV scales, prebuilds the decode GEMVs, MoE engines and index
+config -- two layers, both MSA sparse (MiniMax-M3.1 keeps MSA block-sparse attention on every
+layer) with the dense SwiGLU-OAI MLP of production layers 0-2, one TP4 rank's heads (16 query, 1 KV,
+1 index head) on a one-rank ``Mapping``. Synthetic checkpoint tensors in the MiniMax-M3.1 NVFP4
+checkpoint's key names, dtypes and per-rank shapes go through the production ``load_weights``
+(``MODEL_WEIGHTS.load``: the five-way QKV/index packing, the MXFP8 block-scale swizzles, the Gemma
+norm folds), then ``post_load_weights`` derives the KV scales, prebuilds the decode GEMVs and index
 scorer, and builds the ``DecodeTarget`` that ``chain()`` calls.
 
 The step state is the runtime's: a real ``MiniMaxM31KVCacheManagerV2`` (NVFP4 main cache, FP8
@@ -118,7 +118,8 @@ TEXT_CONFIG: Mapping[str, Any] = {
     "swiglu_alpha": 1.702,
     "swiglu_limit": 7.0,
     "rms_norm_eps": 1e-6,
-    "rope_theta": 5000000,
+    # MiniMax-M3.1's RoPE base (``routing._M31_ROPE_THETA`` = 1e7), not MiniMax-M3's 5e6.
+    "rope_theta": 10000000,
     "rotary_dim": 64,
     "partial_rotary_factor": 0.5,
     "max_position_embeddings": 1048576,
@@ -128,6 +129,12 @@ TEXT_CONFIG: Mapping[str, Any] = {
 #: The timed layer: the sparse MSA layer of the two-layer core.
 LAYER = 1
 NUM_LAYERS = 2
+
+#: MiniMax-M3.1 keeps MSA block-sparse attention on every layer (``routing._M31_SPARSE_ATTENTION_FREQ``
+#: is all ones), so both layers of this two-layer truncation are sparse.
+SPARSE_ATTENTION_FREQ = [1, 1]
+#: MiniMax-M3.1 keeps the dense SwiGLU-OAI MLP on layers 0-2, so both truncation layers are dense MLP.
+MOE_LAYER_FREQ = [0, 0]
 
 #: Synthetic checkpoint magnitudes (per-tensor multipliers as the MoE recipe's).
 _INPUT_GLOBAL_SCALE = 2688.0 / 4.5
@@ -194,7 +201,12 @@ def production(owner: Any, name: str) -> Any:
 
 
 def text_config(torch: Any) -> Any:
-    """The truncated MiniMax-M3.1 text config: two layers (dense, sparse) of one TP4 rank."""
+    """The truncated MiniMax-M3.1 text config: two MSA-sparse layers of one TP4 rank.
+
+    MiniMax-M3.1 keeps MSA block-sparse attention on every layer (``routing._M31_SPARSE_ATTENTION_FREQ``
+    is all ones) and the dense SwiGLU-OAI MLP on layers 0-2, so this two-layer truncation is all-sparse
+    with both layers dense MLP (``moe_layer_freq`` 0), unlike MiniMax-M3's dense/sparse split.
+    """
     from transformers import PretrainedConfig
 
     cfg = PretrainedConfig()
@@ -204,13 +216,13 @@ def text_config(torch: Any) -> Any:
     cfg.vocab_size = ENGINE["vocab"]
     cfg.torch_dtype = torch.bfloat16
     cfg.sparse_attention_config = {
-        "sparse_attention_freq": [0, 1],
+        "sparse_attention_freq": SPARSE_ATTENTION_FREQ,
         "sparse_num_index_heads": GEOMETRY["index_n_heads"],
         "sparse_index_dim": GEOMETRY["index_head_dim"],
         "sparse_topk_blocks": GEOMETRY["index_topk"],
         "sparse_block_size": GEOMETRY["tokens_per_block"],
     }
-    cfg.moe_layer_freq = [0, 1]
+    cfg.moe_layer_freq = MOE_LAYER_FREQ
     return cfg
 
 

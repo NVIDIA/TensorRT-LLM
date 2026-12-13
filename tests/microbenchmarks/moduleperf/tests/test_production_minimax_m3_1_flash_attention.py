@@ -99,6 +99,15 @@ def test_csv_header_and_row_identity():
     assert row["model"] == "minimax_m3_1_flash"
 
 
+def test_config_matches_production_minimax_m3_1_flash():
+    # RoPE base is MiniMax-M3.1's 1e7 (``routing._M31_ROPE_THETA``), not MiniMax-M3's 5e6.
+    assert recipe.TEXT_CONFIG["rope_theta"] == 10_000_000
+    # MSA block-sparse attention on every layer (``routing._M31_SPARSE_ATTENTION_FREQ`` is all ones).
+    assert recipe.SPARSE_ATTENTION_FREQ == [1, 1]
+    # The dense SwiGLU-OAI MLP of production layers 0-2 (not a MoE layer).
+    assert recipe.MOE_LAYER_FREQ == [0, 0]
+
+
 def test_v2_module_row_validates_and_reports_production_stages():
     adapter = create_adapter_for_impl("attention", "v2_module")
     assert isinstance(adapter, dispatch.AttentionModuleAdapter)
