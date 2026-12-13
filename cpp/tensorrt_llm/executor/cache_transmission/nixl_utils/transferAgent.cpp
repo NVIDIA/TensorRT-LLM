@@ -419,9 +419,15 @@ bool NixlTransferAgent::shouldUseBounce(TransferRequest const& request) const
 
 bool NixlTransferAgent::setScatterOrderStream(std::uintptr_t stream)
 {
+    if (mShutdown.load())
+    {
+        std::unique_lock<std::shared_mutex> lock(mLock);
+        return mBounce && mBounce->transport
+            && mBounce->transport->setScatterOrderStream(reinterpret_cast<cudaStream_t>(stream));
+    }
     // shutdown() resets mBounce under the exclusive lock: hold the shared one across the check and the call.
     std::shared_lock<std::shared_mutex> lock(mLock);
-    if (mShutdown.load() || !mBounce || !mBounce->transport)
+    if (!mBounce || !mBounce->transport)
     {
         return false;
     }
@@ -1426,6 +1432,7 @@ std::vector<int> NixlTransferAgent::parseCpuList(std::string_view cpuList)
 
 void NixlTransferAgent::registerMemory(RegisterDescs const& descs)
 {
+    TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::registerMemory called after shutdown");
     std::unique_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::registerMemory called after shutdown");
     // Split VRAM descriptors at VMM chunk boundaries so each sub-descriptor
@@ -1459,6 +1466,7 @@ void NixlTransferAgent::registerMemory(RegisterDescs const& descs)
 
 void NixlTransferAgent::deregisterMemory(RegisterDescs const& descs)
 {
+    TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::deregisterMemory called after shutdown");
     std::unique_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::deregisterMemory called after shutdown");
     // Split using per-region registry info to match what was registered
@@ -1487,6 +1495,7 @@ void NixlTransferAgent::deregisterMemory(RegisterDescs const& descs)
 
 void NixlTransferAgent::loadRemoteAgent(std::string const& name, AgentDesc const& agentDesc)
 {
+    TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::loadRemoteAgent called after shutdown");
     std::unique_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::loadRemoteAgent called after shutdown");
     nixl_status_t status;
@@ -1539,6 +1548,7 @@ void NixlTransferAgent::loadRemoteAgent(std::string const& name, AgentDesc const
 
 AgentDesc NixlTransferAgent::getLocalAgentDesc()
 {
+    TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::getLocalAgentDesc called after shutdown");
     std::shared_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::getLocalAgentDesc called after shutdown");
     nixl_blob_t nixlBlob;
@@ -1576,7 +1586,7 @@ AgentDesc NixlTransferAgent::getLocalAgentDesc()
 void NixlTransferAgent::invalidateRemoteAgent(std::string const& name)
 {
     std::unique_lock<std::shared_mutex> lock(mLock);
-    if (mShutdown.load())
+    if (!mRawAgent)
     {
         // shutdown() already cleaned everything; treat as no-op for late callers.
         return;
@@ -1599,6 +1609,10 @@ void NixlTransferAgent::invalidateRemoteAgent(std::string const& name)
 bool NixlTransferAgent::peerSupportsBounce(std::string const& name) const
 {
 #ifdef TLLM_BOUNCE_V2
+    if (mShutdown.load())
+    {
+        return false;
+    }
     std::shared_lock<std::shared_mutex> lock(mLock);
     return mBounce && mBounce->transport && mBounce->transport->hasPeerHandshake(name);
 #else
@@ -1608,6 +1622,7 @@ bool NixlTransferAgent::peerSupportsBounce(std::string const& name) const
 
 [[nodiscard]] std::unique_ptr<TransferStatus> NixlTransferAgent::submitTransferRequests(TransferRequest const& request)
 {
+    TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::submitTransferRequests called after shutdown");
     std::shared_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::submitTransferRequests called after shutdown");
 
@@ -1743,6 +1758,7 @@ void NixlTransferAgent::deregisterRegionImpl(void* base, std::size_t bytes, int 
 
 void NixlTransferAgent::notifySyncMessage(std::string const& name, SyncMessage const& syncMessage)
 {
+    TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::notifySyncMessage called after shutdown");
     std::shared_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::notifySyncMessage called after shutdown");
     auto status = mRawAgent->genNotif(name, syncMessage);
@@ -1752,6 +1768,7 @@ void NixlTransferAgent::notifySyncMessage(std::string const& name, SyncMessage c
 
 [[nodiscard]] std::unordered_map<std::string, std::vector<SyncMessage>> NixlTransferAgent::getNotifiedSyncMessages()
 {
+    TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::getNotifiedSyncMessages called after shutdown");
     std::shared_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::getNotifiedSyncMessages called after shutdown");
     nixl_notifs_t notifs;
@@ -1771,6 +1788,7 @@ ConnectionInfoType NixlTransferAgent::getLocalConnectionInfo()
 
 void NixlTransferAgent::loadRemoteAgent(std::string const& name, ConnectionInfoType const& connectionInfo)
 {
+    TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::loadRemoteAgent called after shutdown");
     std::unique_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::loadRemoteAgent called after shutdown");
     // Bounce bootstrap is handled on the AgentDesc overload, which is the production path.
@@ -1816,6 +1834,7 @@ void NixlTransferAgent::loadRemoteAgent(std::string const& name, ConnectionInfoT
 
 bool NixlTransferAgent::checkRemoteDescs(std::string const& name, MemoryDescs const& memoryDescs)
 {
+    TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::checkRemoteDescs called after shutdown");
     std::shared_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::checkRemoteDescs called after shutdown");
     static VramRegionMap const kEmptyMap;
@@ -1830,10 +1849,10 @@ bool NixlTransferAgent::checkRemoteDescs(std::string const& name, MemoryDescs co
 
 void NixlTransferAgent::shutdown() noexcept
 {
+    mShutdown.store(true);
     // unique_lock drains all in-flight shared_lock holders (submit / getDesc / etc.).
-    // A concurrent second shutdown() blocks here, then sees mShutdown=true and returns.
     std::unique_lock<std::shared_mutex> lock(mLock);
-    if (mShutdown.exchange(true))
+    if (!mRawAgent)
     {
         return;
     }
@@ -1936,9 +1955,10 @@ NixlLoopbackAgent::NixlLoopbackAgent(BaseAgentConfig const& config)
 
 void NixlLoopbackAgent::shutdown() noexcept
 {
+    mShutdown.store(true);
     // unique_lock drains all in-flight shared_lock holders before destroying the agent.
     std::unique_lock<std::shared_mutex> lock(mLock);
-    if (mShutdown.exchange(true))
+    if (!mRawAgent)
     {
         return;
     }
@@ -2018,6 +2038,7 @@ std::unique_ptr<TransferStatus> NixlLoopbackAgent::submitLoopbackRequests(
 void NixlLoopbackAgent::executeLoopbackRequest(
     MemoryDescs const& memoryDescs, FileDescs const& fileDescs, bool isOffload)
 {
+    TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlLoopbackAgent::executeLoopbackRequest called after shutdown");
     std::shared_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlLoopbackAgent::executeLoopbackRequest called after shutdown");
     bool fallback = false;
