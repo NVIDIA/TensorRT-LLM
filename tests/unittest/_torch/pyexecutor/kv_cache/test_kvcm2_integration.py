@@ -799,6 +799,7 @@ def test_zero_size_layers_are_removed_before_pool_allocation(
     [
         pytest.param(16 << 20, 32 << 20, True, id="same-allocation-granularity"),
         pytest.param(16 << 20, 2 << 30, False, id="larger-allocation-granularity"),
+        pytest.param(1 << 30, 2 << 30, True, id="equal-chunk-counts"),
         pytest.param(2047 << 20, 2048 << 20, True, id="already-mapped-across-boundary"),
         pytest.param(2047 << 20, 2052 << 20, True, id="small-growth-across-boundary"),
     ],
