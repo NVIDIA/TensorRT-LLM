@@ -2868,3 +2868,197 @@ def test_pp_agent_recovery_preserves_group_agreement_and_reopens_admission(monke
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+
+@pytest.mark.cpu_only
+def test_pp_follower_continuation_reclaims_pending_rejected_claim_both_orders(monkeypatch):
+    """Cover both local completion orders when Stage 0 settles a rejected first-chunk claim A,
+    releases its page, and schedules continuation B on that page while A is absent from
+    ``forced_chunks``, plus Stage-0-only rejected-ID tracking and an accepted-A control."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        pp_runtime,
+    )
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
+        ScheduledRequests,
+        SerializableSchedulerOutput,
+    )
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+
+    saved_cfg = dict(pp_runtime._PP_RUNTIME_CFG)
+    env_keys = (
+        "TRTLLM_DISAGG_ROLE",
+        "TRTLLM_K31_PP_PIPELINE_OVERLAP",
+        "TRTLLM_K31_PP_AGREE_REUSE",
+        "TRTLLM_PP_MULTI_STREAM_SAMPLE",
+        "TLLM_PP_ASYNC_BROADCAST_SAMPLE_STATE",
+        "TLLM_PP_MPI_PROGRESS_INTERVAL_US",
+        "TLLM_PP_MPI_PROGRESS_POLL_MS",
+        "TRTLLM_MLA_Q_QUANT_GRID_USE_Q_LEN",
+    )
+    saved_env = {k: os.environ.get(k) for k in env_keys}
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    monkeypatch.setenv("TRTLLM_K31_PP_PIPELINE_OVERLAP", "1")
+    monkeypatch.setenv("TRTLLM_K31_PP_AGREE_REUSE", "0")
+    try:
+        pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+
+        class _Vote:
+            def __init__(self, ready: bool):
+                self.ready = ready
+                self.waited = 0
+
+            def Test(self):
+                return self.ready
+
+            def Wait(self):
+                self.waited += 1
+                self.ready = True
+
+        def _run_case(*, local_test_ready: bool, claim_rejected: bool, piggyback_settled: bool):
+            free_pages = [0]
+            released: list[int] = []
+            alloc_attempts = [0]
+            req_a = SimpleNamespace(
+                request_id=10,
+                py_request_id=10,
+                context_current_position=0,
+                context_chunk_size=64,
+                context_remaining_length=128,
+                is_context_init_state=True,
+                is_first_context_chunk=True,
+                is_last_context_chunk=False,
+                _k31_pp_pending=True,
+            )
+            req_b = SimpleNamespace(
+                request_id=20,
+                py_request_id=20,
+                context_current_position=64,
+                context_chunk_size=64,
+                context_remaining_length=128,
+                is_context_init_state=True,
+                is_first_context_chunk=False,
+                is_last_context_chunk=False,
+                draft_tokens=[],
+                py_draft_tokens=None,
+            )
+
+            def _release_admission(req):
+                released.append(req.request_id)
+                free_pages[0] += 1
+
+            def _alloc_ctx(_req, _tokens):
+                alloc_attempts[0] += 1
+                if free_pages[0] > 0:
+                    free_pages[0] -= 1
+                    return True
+                return False
+
+            pos_buf = np.array([0, 0 if claim_rejected else 1, 1], dtype=np.int64)
+            vote = _Vote(ready=local_test_ready)
+            batch = SimpleNamespace(
+                context_requests=[req_b],
+                generation_requests=[],
+                encoder_requests=[],
+                _k31_ctx_chunks={20: (64, 64, ())},
+                _k31_ctx_lookup_points={},
+                _k31_pp_proposals=(),
+                _k31_reused_ctx=(),
+            )
+            if piggyback_settled and claim_rejected:
+                batch._k31_pp_settled_rejected_ids = (10,)
+
+            sched = SimpleNamespace(
+                _k31_pp_forced_batch=(batch, []),
+                _k31_pp_votes=[(vote, pos_buf, [(req_a, (0, 64, ()))])],
+                _k31_pp_executor=None,
+                _sched_iter=0,
+                _reuse_probes={},
+                _failed_requests=[],
+                kv_cache_manager=SimpleNamespace(is_request_active=lambda _rid: False),
+                release_context_admission=_release_admission,
+                _prepare_context_pair=lambda _req: True,
+                _try_allocate_context=_alloc_ctx,
+                _suspend_request=lambda _req: None,
+            )
+            return (
+                KVCacheV2Scheduler.schedule_request(sched, [req_a, req_b], set()),
+                vote,
+                released,
+                req_a,
+                sched,
+                alloc_attempts[0],
+            )
+
+        # 1. Local vote already completed before schedule_request: A releases immediately, B runs
+        #    on the first allocation attempt, and follower does NOT accumulate rejected IDs.
+        out1, vote1, rel1, req_a1, sched1, tries1 = _run_case(
+            local_test_ready=True, claim_rejected=True, piggyback_settled=False
+        )
+        assert [r.request_id for r in out1.context_requests] == [20]
+        assert (
+            rel1 == [10] and vote1.waited == 0 and tries1 == 1 and req_a1._k31_pp_pending is False
+        )
+        assert not getattr(sched1, "_k31_pp_recently_rejected_ids", None)
+
+        # 2. Local vote still pending (`Test() == False`), Stage 0 piggybacked rejected ID 10:
+        #    follower waits for claim A up front before B allocates (strictly 1 alloc attempt).
+        out2, vote2, rel2, req_a2, sched2, tries2 = _run_case(
+            local_test_ready=False, claim_rejected=True, piggyback_settled=True
+        )
+        assert [r.request_id for r in out2.context_requests] == [20]
+        assert (
+            rel2 == [10] and vote2.waited == 1 and tries2 == 1 and req_a2._k31_pp_pending is False
+        )
+        assert not getattr(sched2, "_k31_pp_recently_rejected_ids", None)
+
+        # 3. Local vote still pending (`Test() == False`) without piggybacked ID:
+        #    OOM fallback `_try_reclaim_for_follower` settles pending votes and B succeeds on retry.
+        out3, vote3, rel3, req_a3, sched3, tries3 = _run_case(
+            local_test_ready=False, claim_rejected=True, piggyback_settled=False
+        )
+        assert [r.request_id for r in out3.context_requests] == [20]
+        assert (
+            rel3 == [10] and vote3.waited == 1 and tries3 == 2 and req_a3._k31_pp_pending is False
+        )
+        assert not getattr(sched3, "_k31_pp_recently_rejected_ids", None)
+
+        # 4. Accepted-A control: settling pending accepted A preserves A's reservation (0 pages
+        #    released) and B still raises OOM rather than spinning infinitely.
+        with pytest.raises(RuntimeError, match="PP downstream follower failed to allocate"):
+            _run_case(local_test_ready=False, claim_rejected=False, piggyback_settled=False)
+
+        # 5. Stage 0 records rejected IDs when `record_rejected=True`, serializes them onto
+        #    `SerializableSchedulerOutput` (even on an empty schedule), clears the set, and
+        #    `to_scheduler_result` restores `_k31_pp_settled_rejected_ids` on the follower.
+        req_s0 = SimpleNamespace(
+            request_id=30,
+            context_current_position=0,
+            is_context_init_state=True,
+            _k31_pp_pending=True,
+        )
+        s0_sched = SimpleNamespace(
+            _k31_pp_votes=[
+                (_Vote(True), np.array([0, 0, 1], dtype=np.int64), [(req_s0, (0, 64, ()))])
+            ],
+            release_context_admission=lambda _r: None,
+        )
+        assert pp_runtime._finish_pp_admissions(s0_sched, record_rejected=True) == 1
+        assert s0_sched._k31_pp_recently_rejected_ids == {30}
+        tok_sched = pp_runtime._PP_ADMISSION_SCHEDULER.set(s0_sched)
+        try:
+            empty_sched = ScheduledRequests()
+            serialized = SerializableSchedulerOutput.from_scheduler_result(empty_sched, [], 0)
+        finally:
+            pp_runtime._PP_ADMISSION_SCHEDULER.reset(tok_sched)
+        assert serialized._k31_pp_settled_rejected_ids == (30,)
+        assert s0_sched._k31_pp_recently_rejected_ids == set()
+        rebuilt, _, _ = serialized.to_scheduler_result([])
+        assert rebuilt._k31_pp_settled_rejected_ids == (30,)
+    finally:
+        pp_runtime._PP_RUNTIME_CFG.clear()
+        pp_runtime._PP_RUNTIME_CFG.update(saved_cfg)
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v

@@ -274,18 +274,32 @@ def _settle_pp_claim(scheduler, req, plan, common: int, *, refused: bool = False
     return False
 
 
-def _finish_pp_admissions(scheduler, scheduled_ids=()) -> None:
-    """Publish completed, pinned first chunks and roll back refused admissions."""
+def _finish_pp_admissions(
+    scheduler,
+    scheduled_ids=(),
+    *,
+    wait_all: bool = False,
+    record_rejected: bool = False,
+) -> int:
+    """Publish completed, pinned first chunks and roll back refused admissions.
+
+    Returns the number of pending claims that were released (rolled back or exited
+    ``CONTEXT_INIT``) during this call. When ``record_rejected`` is True (Stage 0 only),
+    released claim IDs are recorded on ``scheduler._k31_pp_recently_rejected_ids`` so the
+    next serialized schedule tells followers to settle those already-completed reductions
+    before allocating continuations on their freed pages.
+    """
     pending = getattr(scheduler, "_k31_pp_votes", ())
     if not pending:
-        return
+        return 0
     int64_max = int(np.iinfo(np.int64).max)
     remaining = []
+    released_count = 0
     for vote, positions, claims in pending:
         if not vote.Test():
-            # Stage 0 can re-offer a failed request, or execute an agreed one,
-            # only after its reduction completed. Complete that same local handle.
-            if any(req.request_id in scheduled_ids for req, _ in claims):
+            # Stage 0 can re-offer a failed request, execute an agreed one, or reuse a
+            # page freed by a rejected claim only after that reduction completed.
+            if wait_all or any(req.request_id in scheduled_ids for req, _ in claims):
                 vote.Wait()
             else:
                 remaining.append((vote, positions, claims))
@@ -299,6 +313,12 @@ def _finish_pp_admissions(scheduler, scheduled_ids=()) -> None:
             req._k31_pp_pending = False
             if not req.is_context_init_state:
                 _release_pp_seq_slot(scheduler, req)
+                released_count += 1
+                if record_rejected:
+                    rejected = getattr(scheduler, "_k31_pp_recently_rejected_ids", None)
+                    if rejected is None:
+                        rejected = scheduler._k31_pp_recently_rejected_ids = set()
+                    rejected.add(int(req.request_id))
                 continue
             raw_common = int(positions[idx])
             if has_flags:
@@ -310,8 +330,15 @@ def _finish_pp_admissions(scheduler, scheduled_ids=()) -> None:
             if _settle_pp_claim(scheduler, req, plan, common, refused=any_refused):
                 req._k31_pp_reserved_chunk = plan
                 vote_had_ok = True
-            elif any_refused:
-                vote_had_refused = True
+            else:
+                released_count += 1
+                if record_rejected:
+                    rejected = getattr(scheduler, "_k31_pp_recently_rejected_ids", None)
+                    if rejected is None:
+                        rejected = scheduler._k31_pp_recently_rejected_ids = set()
+                    rejected.add(int(req.request_id))
+                if any_refused:
+                    vote_had_refused = True
         if vote_had_ok or any_deferred:
             if hasattr(scheduler, "_stalled_schedules"):
                 scheduler._stalled_schedules = 0
@@ -319,6 +346,7 @@ def _finish_pp_admissions(scheduler, scheduled_ids=()) -> None:
         elif vote_had_refused:
             scheduler._k31_pp_refusal_stalls = getattr(scheduler, "_k31_pp_refusal_stalls", 0) + 1
     scheduler._k31_pp_votes = remaining
+    return released_count
 
 
 def _queue_pp_admissions(scheduler, batch, dist) -> None:
@@ -2225,6 +2253,10 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             out._k31_ctx_lookup_points = scheduled_requests._k31_ctx_lookup_points = lookup_points
             out._k31_ctx_chunks = scheduled_requests._k31_ctx_chunks = chunks
             scheduler = _PP_ADMISSION_SCHEDULER.get()
+            rejected_ids = getattr(scheduler, "_k31_pp_recently_rejected_ids", None)
+            if rejected_ids:
+                out._k31_pp_settled_rejected_ids = tuple(sorted(rejected_ids))
+                rejected_ids.clear()
             out._k31_async_claims = scheduled_requests._k31_async_claims = (
                 scheduler is not None and not _PP_RUNTIME_CFG["agree_pp_reuse"]
             )
@@ -2327,7 +2359,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             forced = getattr(self, "_k31_pp_forced_batch", None)
             if forced is None:
                 if getattr(self, "_k31_pp_votes", None):
-                    _finish_pp_admissions(self)
+                    _finish_pp_admissions(self, record_rejected=True)
                     active_requests = [
                         r for r in active_requests if not getattr(r, "_k31_pp_pending", False)
                     ]
@@ -2354,7 +2386,13 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             scheduled_batch, fitting_disagg = forced
             forced_chunks = getattr(scheduled_batch, "_k31_ctx_chunks", None) or {}
             if getattr(self, "_k31_pp_votes", None):
-                _finish_pp_admissions(self, forced_chunks)
+                settled_rejected = getattr(scheduled_batch, "_k31_pp_settled_rejected_ids", ())
+                wait_ids = (
+                    set(forced_chunks).union(settled_rejected)
+                    if settled_rejected
+                    else forced_chunks
+                )
+                _finish_pp_admissions(self, wait_ids)
             ctx_reqs = [
                 *scheduled_batch.context_requests,
                 *getattr(scheduled_batch, "_k31_pp_proposals", ()),
@@ -2420,6 +2458,12 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                     return False
                 if _try_suspend_other_active():
                     return True
+                # If a pending first-chunk admission vote already finished on Stage 0 as rejected
+                # (freeing pages Stage 0 reused for this continuation) while the local Iallreduce
+                # handle has not flipped Test() yet, settle pending votes now before polling sends.
+                if getattr(self, "_k31_pp_votes", None):
+                    if _finish_pp_admissions(self, wait_all=True) > 0:
+                        return True
                 # Under PP4, a follower can still hold GPU KV pages pinned by an in-flight NIXL
                 # context-send. Reap locally only when the transceiver poll is provably free of
                 # PP/TP collectives; for committed continuations, poll across multiple bounded
@@ -2793,6 +2837,10 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                 scheduled_requests._k31_async_claims = getattr(self, "_k31_async_claims", False)
                 if hasattr(self, "_k31_reused_ctx"):
                     scheduled_requests._k31_reused_ctx = self._k31_reused_ctx
+                if hasattr(self, "_k31_pp_settled_rejected_ids"):
+                    scheduled_requests._k31_pp_settled_rejected_ids = (
+                        self._k31_pp_settled_rejected_ids
+                    )
             return scheduled_requests, fitting, num_fit
 
         SerializableSchedulerOutput.from_scheduler_result = _k31_from_scheduler_result
