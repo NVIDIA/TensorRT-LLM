@@ -15,7 +15,7 @@
 """DeCo-Attention for VisualGen diffusion attention.
 
 The CuTe DSL kernels take BF16 Q in [B, SQ, H, 128] layout and K/V in [B, SK, Hkv, 128]
-layout. Cross-attention runs on them without a key padding mask or token tags.
+layout. Keys of another length (SK != SQ) run on them without a key padding mask or token tags.
 Self-attention interprets a key padding mask as one valid prefix per sample. A layer with
 grouped K/V heads passes its K/V heads as they are: the kernels read the K/V head of each
 Q head in place.
@@ -192,7 +192,7 @@ class DeCoAttention(AttentionBackend):
         if k.shape != v.shape or q.shape[0] != k.shape[0] or q.shape[2] % k.shape[2]:
             return "q, k and v of mismatched shapes"
         if q.shape[1] != k.shape[1] and not (key_padding_mask is None and token_tags is None):
-            return "cross-attention with a key padding mask or token tags"
+            return "keys of another length (SK != SQ) with a key padding mask or token tags"
         if not q.is_cuda:
             return "inputs that are not on a CUDA device"
         if q.numel() == 0 or k.numel() == 0:
