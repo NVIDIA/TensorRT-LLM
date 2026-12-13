@@ -658,10 +658,13 @@ def modality_k_mean(
     *,
     k_rows: int,
     visual_weight: float = VISUAL_WEIGHT,
+    heads: int | None = None,
 ) -> torch.Tensor:
     """Return the modality-weighted FP32 mean of K in input coordinates, contiguous [B, H, 128].
 
     Uses the same visual draw and visual_weight / (1 - visual_weight) weighting as modality_grams.
+    k is [B,S,Hkv,128]. heads is the Q head count H, a multiple of Hkv (None: Hkv); head h of the result is that of
+    head h // (H / Hkv) of k, as in modality_grams.
     """
     if type(visual_weight) not in (int, float) or not 0.0 <= visual_weight <= 1.0:
         raise ValueError(f"visual_weight must be a number between 0 and 1, got {visual_weight!r}")
@@ -669,7 +672,10 @@ def modality_k_mean(
         raise ValueError(f"k must have shape [B,S,H,{HEAD_DIM}]")
     if not k.is_cuda or k.dtype != torch.bfloat16:
         raise ValueError("k must be a bfloat16 CUDA tensor")
-    batch, seq_len, heads, dim = k.shape
+    batch, seq_len, kv_heads, dim = k.shape
+    heads = kv_heads if heads is None else heads
+    if type(heads) is not int or kv_heads == 0 or heads <= 0 or heads % kv_heads:
+        raise ValueError(f"heads must be a positive multiple of the {kv_heads} heads of k, got {heads!r}")
     if token_tags.numel() != seq_len:
         raise ValueError(f"token_tags must hold {seq_len} tags, got {tuple(token_tags.shape)}")
     if tokens is not None and (tokens.dtype != torch.bool or tokens.shape != (batch, seq_len)):
@@ -682,7 +688,7 @@ def modality_k_mean(
     with torch.cuda.device(k.device):
         rows, non_visual, valid = _ordered_rows(token_tags, tokens, k.device)
         return _launch_modality_k_mean(
-            k, rows, non_visual, valid, tokens is not None, k_rows, float(visual_weight)
+            k, rows, non_visual, valid, tokens is not None, k_rows, float(visual_weight), heads
         )
 
 

@@ -57,7 +57,7 @@ attention(operands, out)                   # BF16 [B, SQ, H, 128] out
 | `sample_count(s, rank=None, rate=None, min_rows=None, *, qk=None)` | Requested row count for a sequence of length `s`, including the sampling floor. It can exceed `s` for short sequences. |
 | `sample_rows(seq_len, device, rank, tokens, *, rate, min_rows, qk)` | Basis row indices for `prepare`. A mask describes each sample's valid prefix by its token count. |
 | `modality_grams(q, k, token_tags, tokens, *, q_rows, k_rows, visual_weight)` | FP32 Q and K mean outer products with the caller's modality weights, ready for `prepare(..., grams=...)`. `k` may hold grouped heads. |
-| `modality_k_mean(k, token_tags, tokens, *, k_rows, visual_weight)` | Modality-weighted FP32 K channel means matching `modality_grams`, required with `prepare(..., grams=..., qk_smoothing=True)`. |
+| `modality_k_mean(k, token_tags, tokens, *, k_rows, visual_weight, heads)` | Modality-weighted FP32 K channel means matching `modality_grams`, required with `prepare(..., grams=..., qk_smoothing=True)`. With grouped `k`, `heads` is the head count of `q`. |
 
 `workspace_size` and `prepare` raise `ValueError` for a PV format, a QK format or a rank that the GPU does not
 offer, for an unknown `bases` and for a sequence shorter than `min_seq_len(pv)`. Caller-supplied `grams` is mutually

@@ -2040,6 +2040,11 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
     torch.testing.assert_close(km_out[0], torch.full_like(km_out[0], 4.4), rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(km_out[1], torch.full_like(km_out[1], 2.0), rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(km_out[2], torch.zeros_like(km_out[2]), rtol=0.0, atol=0.0)
+    # Grouped k: head h of the result is head h // 2 of k.
+    km_grouped = deco_attention.modality_k_mean(km_k, km_tags, km_mask, k_rows=64, heads=4)
+    torch.testing.assert_close(km_grouped, km_out.repeat_interleave(2, dim=1), rtol=0.0, atol=0.0)
+    with pytest.raises(ValueError, match="heads must be a positive multiple"):
+        deco_attention.modality_k_mean(km_k, km_tags, km_mask, k_rows=64, heads=3)
 
     # 2. Host check: k_mean overlapping workspace is rejected.
     num_heads = 2
