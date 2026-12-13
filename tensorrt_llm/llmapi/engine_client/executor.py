@@ -748,13 +748,19 @@ class GenerationExecutor(ABC):
             mpi_session = ProcessPoolExecutorSession(n_workers=1,
                                                      mp_context=ctx)
             # TODO: add rpc worker here
-            executor = GenerationExecutor._create_ipc_executor(
-                worker_kwargs,
-                model_world_size=model_world_size,
-                mpi_session=mpi_session,
-                postproc_worker_config=postproc_worker_config,
-                is_llm_executor=is_llm_executor,
-                use_worker=False)
+            try:
+                executor = GenerationExecutor._create_ipc_executor(
+                    worker_kwargs,
+                    model_world_size=model_world_size,
+                    mpi_session=mpi_session,
+                    postproc_worker_config=postproc_worker_config,
+                    is_llm_executor=is_llm_executor,
+                    use_worker=False)
+            except BaseException:
+                # The proxy only takes ownership once it is built, so a
+                # failed constructor would leave the worker it started.
+                mpi_session.abort()
+                raise
             # The session was created right here with no outer owner, so the
             # proxy must shut it down despite it arriving as "external".
             executor._owns_mpi_session = True
