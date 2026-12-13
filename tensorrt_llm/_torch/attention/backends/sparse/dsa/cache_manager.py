@@ -763,7 +763,7 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
         """The mapping the stock K/V roles declare; pages carrying their own
         scales are packed ``"fp8_ds_mla"``."""
         if role != Role.INDEX_KEY and self.use_fp8_ds_mla:
-            return by_head(total_heads=1, packed_rep="fp8_ds_mla")
+            return by_head(total_heads=1, pack_format="fp8_ds_mla")
         return super()._default_kv_mapping(role)
 
     def _extra_buffers_per_layer(self, *, tokens_per_block: int) -> dict[int, List[BufferConfig]]:

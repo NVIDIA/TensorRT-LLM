@@ -394,7 +394,7 @@ def test_embedded_draft_layers_preserve_target_mapping_and_native_transfer(monke
 
         def shared_role_names():
             return {
-                buf.name for pool in manager.kv_layout().pools for buf in pool.buffers if buf.shared
+                buf.role for pool in manager.kv_layout().pools for buf in pool.buffers if buf.shared
             }
 
         def advertised_draft_buffers():
@@ -402,7 +402,7 @@ def test_embedded_draft_layers_preserve_target_mapping_and_native_transfer(monke
                 1
                 for pool in manager.kv_layout().pools
                 for buf in pool.buffers
-                if buf.shared and buf.name == str(Role.KEY)
+                if buf.shared and buf.role == str(Role.KEY)
             )
 
         assert advertised_draft_buffers() == len(manager.draft_layer_ids)

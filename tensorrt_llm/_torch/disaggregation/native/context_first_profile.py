@@ -50,15 +50,15 @@ def _ordinary_kv_layout(kv_layout: KVLayout) -> dict[int, tuple[int, int | None,
             # The ordinary profile is a full, sharded K/V pair per layer: no
             # replicated, ring, opaque or per-layer-extra roles.
             if (
-                {b.name for b in shared} != _KV_ROLES
-                or len({b.layer for b in shared} - group_layers)
+                {b.role for b in shared} != _KV_ROLES
+                or len({b.layer_id for b in shared} - group_layers)
                 or any(b.opaque or b.ring_slots is not None or b.dup_factor != 1 for b in shared)
             ):
                 raise ValueError("context-first retirement requires full sharded KEY+VALUE views")
-            for layer_id in {b.layer for b in shared}:
+            for layer_id in {b.layer_id for b in shared}:
                 if layer_id in covered:
                     raise ValueError("context-first retirement requires unique global layers")
-                bufs = [b for b in shared if b.layer == layer_id]
+                bufs = [b for b in shared if b.layer_id == layer_id]
                 sizes = sorted(sum(s.count * s.elem_bytes for s in b.spans) for b in bufs)
                 units = {len({unit for unit, _, _, _ in expand_buffer(b) or ()}) for b in bufs}
                 if len(bufs) != 2 or len(units) != 1 or sizes[0] <= 0 or sizes[0] != sizes[1]:

@@ -21,7 +21,7 @@ side, pushes each rank's ``RankInfo`` through ``to_bytes``/``from_bytes`` (the
 moves bytes with ``UniversalSlotMapper.map_slots``/``map_positions`` exactly as
 ``_build_kv_write_meta`` does, restricted to the rank pairs
 ``get_peer_overlap`` elects. Afterwards every destination cell the sources
-held is byte-for-byte the pattern its logical ``(layer, name, unit, cell)``
+held is byte-for-byte the pattern its logical ``(layer, name, channel, pos)``
 key carries, every byte of the destination was written at most once, and every
 cell no source held is untouched.
 """
@@ -134,13 +134,16 @@ from tensorrt_llm._torch.disaggregation.native.universal_mapper import (  # noqa
     validate_unified_peer,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_layout import (  # noqa: E402
-    CellSpan,
+    BufferLayout,
+    ByteSpan,
+    CopySeg,
     KVLayout,
     LayerGroupLayout,
-    MappedBuffer,
     PoolLayout,
     expand_buffer,
+    format_digest,
     intersect_pool_pair,
+    validate_pool,
 )
 
 HEADS = 8
@@ -173,7 +176,7 @@ def _ptr(pool, slot, offset):
 
 
 def _fill(mem, layout):
-    """Write every shared cell's pattern, keyed ``(layer, name, unit, global_cell)`` --
+    """Write every shared cell's pattern, keyed ``(layer, name, channel, global cell)`` --
     the global cell index being the token (or widened-cell) index the slot's cells stand
     for, identical on both ends of a transfer. Returns the key set written."""
     written = set()
@@ -181,12 +184,12 @@ def _fill(mem, layout):
         for buf in pool.buffers:
             if not buf.shared:
                 continue
-            page_cells = pool.page_tokens // buf.cell_tokens
+            page_cells = pool.page_tokens // buf.tokens_per_pos
             cells = expand_buffer(buf)
             assert cells is not None
             for slot in range(pool.num_slots):
                 for unit, cell, off, eb in cells:
-                    key = (buf.layer, buf.name, unit, slot * page_cells + cell)
+                    key = (buf.layer_id, buf.role, unit, slot * page_cells + cell)
                     written.add(key)
                     start = _ptr(pool, slot, off)
                     mem[start : start + eb] = _pat(key, eb)
@@ -204,13 +207,13 @@ def _verify(dst, dst_writes, dst_layout, written_keys):
     for pool in dst_layout.pools:
         for buf in pool.buffers:
             cells = expand_buffer(buf) or []
-            page_cells = pool.page_tokens // buf.cell_tokens
+            page_cells = pool.page_tokens // buf.tokens_per_pos
             for slot in range(pool.num_slots):
                 for unit, cell, off, eb in cells:
                     start = _ptr(pool, slot, off)
                     got = bytes(dst[start : start + eb])
                     writes = int(dst_writes[start : start + eb].sum())
-                    key = (buf.layer, buf.name, unit, slot * page_cells + cell)
+                    key = (buf.layer_id, buf.role, unit, slot * page_cells + cell)
                     if not buf.shared:
                         assert got == bytes([SENTINEL] * eb) and writes == 0, (
                             f"local buffer {key} moved"
@@ -346,12 +349,12 @@ def _wire(ri):
 
 def _hnd_buffer(layer, name, head_begin, head_count, page_tokens, offset, eb=EB, dup=1):
     """Heads-outer spans, as ``by_head(order=HND)`` emits them."""
-    return MappedBuffer(
-        layer=layer,
-        name=name,
+    return BufferLayout(
+        layer_id=layer,
+        role=name,
         dtype="bf16",
         spans=tuple(
-            CellSpan(head_begin + i, 0, offset + i * page_tokens * eb, eb, page_tokens, 0, 1, eb)
+            ByteSpan(head_begin + i, 0, offset + i * page_tokens * eb, eb, page_tokens, 0, 1, eb)
             for i in range(head_count)
         ),
         dup_factor=dup,
@@ -360,12 +363,12 @@ def _hnd_buffer(layer, name, head_begin, head_count, page_tokens, offset, eb=EB,
 
 def _nhd_buffer(layer, name, head_begin, head_count, page_tokens, offset, local, eb=EB, dup=1):
     """Token-outer spans, as ``by_head(order=NHD)`` emits them."""
-    return MappedBuffer(
-        layer=layer,
-        name=name,
+    return BufferLayout(
+        layer_id=layer,
+        role=name,
         dtype="bf16",
         spans=tuple(
-            CellSpan(head_begin + i, 0, offset + i * eb, eb, page_tokens, 0, 1, local * eb)
+            ByteSpan(head_begin + i, 0, offset + i * eb, eb, page_tokens, 0, 1, local * eb)
             for i in range(head_count)
         ),
         dup_factor=dup,
@@ -531,12 +534,12 @@ def test_mamba_sectioned_state_reshards():
         offset = 0
         for index, (units, share) in enumerate(zip(section_units, per)):
             buffers.append(
-                MappedBuffer(
-                    layer=0,
-                    name=f"conv_state:sec{index}",
+                BufferLayout(
+                    layer_id=0,
+                    role=f"conv_state:sec{index}",
                     dtype="bf16",
-                    spans=(CellSpan(rank * share, 0, offset, EB, share, 1, 0, EB),),
-                    cell_tokens=1,
+                    spans=(ByteSpan(rank * share, 0, offset, EB, share, 1, 0, EB),),
+                    tokens_per_pos=1,
                     dup_factor=1,
                 )
             )
@@ -575,25 +578,25 @@ def test_ring_positions_move_exactly_and_derived_buffers_stay_local():
         buffers = []
         for layer in layers:
             buffers.append(
-                MappedBuffer(
-                    layer=layer,
-                    name="mla_hp_tail",
+                BufferLayout(
+                    layer_id=layer,
+                    role="mla_hp_tail",
                     dtype="bf16",
-                    spans=(CellSpan(0, 0, layer * 16 * slots, 16, slots, 0, 1, 16),),
-                    cell_tokens=1,
+                    spans=(ByteSpan(0, 0, layer * 16 * slots, 16, slots, 0, 1, 16),),
+                    tokens_per_pos=1,
                     ring_slots=slots,
                     dup_factor=tp,
                 )
             )
         # a derived buffer beside the ring: this rank's own share, never moved
         buffers.append(
-            MappedBuffer(
-                layer=0,
-                name="mla_v",
+            BufferLayout(
+                layer_id=0,
+                role="mla_v",
                 dtype="bf16",
-                spans=(CellSpan(0, 0, 32 * slots, 128, 1, 0, 0, 0),),
+                spans=(ByteSpan(0, 0, 32 * slots, 128, 1, 0, 0, 0),),
                 shared=False,
-                cell_tokens=1,
+                tokens_per_pos=1,
                 opaque=True,
             )
         )
@@ -621,7 +624,7 @@ def test_ring_positions_move_exactly_and_derived_buffers_stay_local():
             for block in range(pool.num_slots):
                 for unit, cell, off, eb in expand_buffer(buf):
                     start = _ptr(pool, block, off)
-                    src_mem[start : start + eb] = _pat((block, buf.layer, buf.name, cell), eb)
+                    src_mem[start : start + eb] = _pat((block, buf.layer_id, buf.role, cell), eb)
 
     registrar = PeerRegistrar(srcs[0])
     registrar.register(dsts[0].instance_name, dsts[0].instance_rank, dsts[0])
@@ -666,11 +669,11 @@ def test_replicated_roles_move_once_per_destination():
     buf_size = PAGE * EB
 
     def side(tp, rank, adp=False):
-        buf = MappedBuffer(
-            layer=0,
-            name="index_key",
+        buf = BufferLayout(
+            layer_id=0,
+            role="index_key",
             dtype="bf16",
-            spans=(CellSpan(0, 0, 0, buf_size, PAGE, 0, 1, buf_size),),
+            spans=(ByteSpan(0, 0, 0, buf_size, PAGE, 0, 1, buf_size),),
             dup_factor=tp,
         )
         return _kv_layout((buf,), tp=tp, rank=rank, adp=adp)
@@ -722,12 +725,12 @@ def test_a_custom_blocked_layout_meets_dense_heads():
     for name in ("key", "value"):
         off = len(buffers) * 4 * PAGE * EB
         buffers.append(
-            MappedBuffer(
-                layer=0,
-                name=name,
+            BufferLayout(
+                layer_id=0,
+                role=name,
                 dtype="bf16",
                 spans=tuple(
-                    CellSpan(h, j, off + (h + 4 * j) * EB, EB, PAGE // 4, 0, 4, 16 * EB)
+                    ByteSpan(h, j, off + (h + 4 * j) * EB, EB, PAGE // 4, 0, 4, 16 * EB)
                     for h in range(4)
                     for j in range(4)
                 ),
@@ -745,11 +748,11 @@ def test_a_row_padded_layout_meets_dense_token_outer():
     for i, name in enumerate(("key", "value")):
         off = i * 4 * PAGE * row
         buffers.append(
-            MappedBuffer(
-                layer=0,
-                name=name,
+            BufferLayout(
+                layer_id=0,
+                role=name,
                 dtype="bf16",
-                spans=tuple(CellSpan(h, 0, off + h * EB, EB, PAGE, 0, 1, row) for h in range(4)),
+                spans=tuple(ByteSpan(h, 0, off + h * EB, EB, PAGE, 0, 1, row) for h in range(4)),
             )
         )
     srcs = [_wire(_ri("ctx", 0, 1, _kv_layout(buffers, tp=1, rank=0), heads=4))]
@@ -767,12 +770,12 @@ def test_a_round_robin_layout_meets_contiguous_heads():
         for name in ("key", "value"):
             off = len(buffers) * per * PAGE * EB
             buffers.append(
-                MappedBuffer(
-                    layer=0,
-                    name=name,
+                BufferLayout(
+                    layer_id=0,
+                    role=name,
                     dtype="bf16",
                     spans=tuple(
-                        CellSpan(rank * per + i, 0, off + i * EB, EB, PAGE // 4, 0, 1, 4 * EB)
+                        ByteSpan(rank * per + i, 0, off + i * EB, EB, PAGE // 4, 0, 1, 4 * EB)
                         for i in range(per)
                     ),
                 )
@@ -786,7 +789,7 @@ def test_a_round_robin_layout_meets_contiguous_heads():
 
 def test_interleaved_mixed_dtype_records_in_one_pool():
     """Latent 8B (fp8_e4m3) and rope 4B (bf16) cells interleaved inside one record, the
-    two ``MappedBuffer``s of one physical pool, TP4 -> TP2."""
+    two ``BufferLayout``s of one physical pool, TP4 -> TP2."""
     record = 12
 
     def side(tp, rank):
@@ -798,12 +801,12 @@ def test_interleaved_mixed_dtype_records_in_one_pool():
             ("rope", 4, 8, "bf16"),
         ):
             buffers.append(
-                MappedBuffer(
-                    layer=0,
-                    name=name,
+                BufferLayout(
+                    layer_id=0,
+                    role=name,
                     dtype=dtype,
                     spans=tuple(
-                        CellSpan(begin + i, 0, i * PAGE * record + elem_off, eb, PAGE, 0, 1, record)
+                        ByteSpan(begin + i, 0, i * PAGE * record + elem_off, eb, PAGE, 0, 1, record)
                         for i in range(per)
                     ),
                 )
@@ -822,12 +825,12 @@ def test_a_nonlinear_xor_swizzle_meets_dense_heads():
     for i, name in enumerate(("key", "value")):
         off = i * 4 * PAGE * EB
         buffers.append(
-            MappedBuffer(
-                layer=0,
-                name=name,
+            BufferLayout(
+                layer_id=0,
+                role=name,
                 dtype="bf16",
                 spans=tuple(
-                    CellSpan(h, t, off + ((t ^ h) * 4 + h) * EB, EB)
+                    ByteSpan(h, t, off + ((t ^ h) * 4 + h) * EB, EB)
                     for h in range(4)
                     for t in range(PAGE)
                 ),
@@ -879,14 +882,14 @@ def test_a_dtype_mismatch_fails_closed():
 
 def test_validate_unified_peer_rejects_unaligned_state_sizes():
     """The state TP-invariant: ``per-rank bytes * mamba_tp`` must agree on both sides."""
-    small = MappedBuffer(
-        layer=0,
-        name="conv_state:sec0",
+    small = BufferLayout(
+        layer_id=0,
+        role="conv_state:sec0",
         dtype="bf16",
-        spans=(CellSpan(0, 0, 0, EB, 8, 1, 0, EB),),
-        cell_tokens=1,
+        spans=(ByteSpan(0, 0, 0, EB, 8, 1, 0, EB),),
+        tokens_per_pos=1,
     )
-    big = small._replace(spans=(CellSpan(0, 0, 0, EB, 24, 1, 0, EB),))
+    big = small._replace(spans=(ByteSpan(0, 0, 0, EB, 24, 1, 0, EB),))
     src = _kv_layout((small,), tp=2, rank=0, page_tokens=1)
     dst = _kv_layout((big,), tp=1, rank=0, page_tokens=1)
     src = src._replace(pools=tuple(p._replace(is_state=True) for p in src.pools))
@@ -916,12 +919,12 @@ def test_replicated_state_passes_peer_check_and_moves_once():
     buf_size = 64
 
     def side(tp, rank):
-        buf = MappedBuffer(
-            layer=0,
-            name="ple_conv_state",
+        buf = BufferLayout(
+            layer_id=0,
+            role="ple_conv_state",
             dtype="bf16",
-            spans=(CellSpan(0, 0, 0, buf_size, 1, 0, 0, 0),),
-            cell_tokens=1,
+            spans=(ByteSpan(0, 0, 0, buf_size, 1, 0, 0, 0),),
+            tokens_per_pos=1,
             dup_factor=tp,
         )
         layout = _kv_layout((buf,), tp=tp, rank=rank, page_tokens=1, num_slots=4)
@@ -945,12 +948,12 @@ def test_ring_non_owner_sender_ranks_skip_instead_of_raising():
 
     def ring_layout(tp, rank, slots, dtype="bf16", extra=None):
         buffers = [
-            MappedBuffer(
-                layer=0,
-                name="mla_hp_tail",
+            BufferLayout(
+                layer_id=0,
+                role="mla_hp_tail",
                 dtype=dtype,
-                spans=(CellSpan(0, 0, 0, 16, slots, 0, 1, 16),),
-                cell_tokens=1,
+                spans=(ByteSpan(0, 0, 0, 16, slots, 0, 1, 16),),
+                tokens_per_pos=1,
                 ring_slots=slots,
                 dup_factor=tp,
             )
@@ -1028,12 +1031,12 @@ def test_ring_non_owner_sender_ranks_skip_instead_of_raising():
             srcs[0].kv_layout.pools[0],
             bad_dtype.kv_layout.pools[0],
         )
-    extra = MappedBuffer(
-        layer=0,
-        name="extra",
+    extra = BufferLayout(
+        layer_id=0,
+        role="extra",
         dtype="bf16",
-        spans=(CellSpan(0, 0, 16 * src_slots, 8, 1, 0, 0, 8),),
-        cell_tokens=1,
+        spans=(ByteSpan(0, 0, 16 * src_slots, 8, 1, 0, 0, 8),),
+        tokens_per_pos=1,
     )
     mixed_src = _wire(
         _ri(
@@ -1052,3 +1055,108 @@ def test_ring_non_owner_sender_ranks_skip_instead_of_raising():
             mixed_src.kv_layout.pools[0],
             dst.kv_layout.pools[0],
         )
+
+
+# -- intersect & format edge cases --------------------------------------------------------------
+
+
+def test_nhd_to_nhd_coalesces_one_segment_a_page():
+    """Token-outer (NHD) on both ends places a token's heads back to back: the
+    whole page of cells coalesces into one segment, not one per head."""
+    buffers = [_nhd_buffer(0, "key", 0, 4, PAGE, 0, 4)]
+    src = _kv_layout(buffers, tp=1, rank=0)
+    dst = _kv_layout(buffers, tp=1, rank=0)
+    result = intersect_pool_pair(src, dst, src.pools[0], dst.pools[0])
+    assert result == (1, 1, [CopySeg(0, 0, 0, 0, 4 * PAGE * EB)])
+
+
+def test_opaque_buffers_move_between_different_slot_offsets():
+    """An opaque buffer may lie at another offset of the peer's slot: the bytes
+    move whole, start to start -- while a pool of different page tokens or a
+    gapped opaque buffer fails closed."""
+    opaque_src = BufferLayout(
+        layer_id=0,
+        role="plan",
+        dtype="int8",
+        spans=(ByteSpan(0, 0, 0, 64, 1, 0, 0, 0),),
+        opaque=True,
+        tokens_per_pos=PAGE,
+    )
+    opaque_dst = opaque_src._replace(spans=(ByteSpan(0, 0, 128, 64, 1, 0, 0, 0),))
+    src = _kv_layout([opaque_src], tp=1, rank=0, slot_bytes=256)
+    dst = _kv_layout([opaque_dst], tp=1, rank=0, slot_bytes=256)
+    _assert_transfer([_ri("ctx", 0, 1, src)], [_ri("gen", 0, 1, dst)])
+
+    # different page tokens cannot realign an opaque extent
+    dst_wide = _kv_layout([opaque_dst], tp=1, rank=0, page_tokens=2 * PAGE, slot_bytes=256)
+    with pytest.raises(ValueError, match="cannot realign"):
+        intersect_pool_pair(src, dst_wide, src.pools[0], dst_wide.pools[0])
+
+    # a gapped opaque buffer is no buffer at all
+    gapped = opaque_src._replace(
+        spans=(
+            ByteSpan(0, 0, 0, 32, 1, 0, 0, 0),
+            ByteSpan(0, 1, 96, 32, 1, 0, 0, 0),
+        ),
+        tokens_per_pos=1,
+    )
+    with pytest.raises(ValueError, match="contiguous"):
+        validate_pool(_kv_layout([gapped], tp=1, rank=0).pools[0])
+
+
+def test_shared_buffers_split_across_layouts_move_byte_exact():
+    """Two ``BufferLayout``s of the same ``(layer_id, role)`` -- a role's heads
+    split over two span sets -- all move; the later never silently replaces
+    the earlier."""
+    src = _kv_layout(
+        [
+            _hnd_buffer(0, "key", 0, 2, PAGE, 0),
+            _hnd_buffer(0, "key", 2, 2, PAGE, 2 * PAGE * EB),
+        ],
+        tp=1,
+        rank=0,
+    )
+    dst = _kv_layout(
+        [
+            _hnd_buffer(0, "key", 0, 2, PAGE, 64),
+            _hnd_buffer(0, "key", 2, 2, PAGE, 128),
+        ],
+        tp=1,
+        rank=0,
+        slot_bytes=256,
+    )
+    _assert_transfer([_ri("ctx", 0, 1, src)], [_ri("gen", 0, 1, dst)])
+
+    # the same key stating two kinds of metadata is malformed
+    bad = _kv_layout(
+        [
+            _hnd_buffer(0, "key", 0, 2, PAGE, 0),
+            _hnd_buffer(0, "key", 2, 2, PAGE, 2 * PAGE * EB)._replace(tokens_per_pos=8),
+        ],
+        tp=1,
+        rank=0,
+    )
+    with pytest.raises(ValueError, match="different metadata"):
+        validate_pool(bad.pools[0])
+    bad_dtype = _kv_layout(
+        [
+            _hnd_buffer(0, "key", 0, 2, PAGE, 0),
+            _hnd_buffer(0, "key", 2, 2, PAGE, 2 * PAGE * EB)._replace(dtype="fp8"),
+        ],
+        tp=1,
+        rank=0,
+    )
+    with pytest.raises(ValueError, match="different metadata"):
+        validate_pool(bad_dtype.pools[0])
+
+
+def test_format_digest_states_every_transfer_shaping_field():
+    """``page_tokens``, ``slot_bytes`` and a buffer's ``pack_format`` all figure
+    in the digest -- two pools differing in any of them never collide."""
+    buf = _hnd_buffer(0, "key", 0, 2, PAGE, 0)
+    pool = _kv_layout([buf], tp=1, rank=0).pools[0]
+    digest = format_digest(pool)
+    assert digest != format_digest(pool._replace(page_tokens=2 * PAGE))
+    assert digest != format_digest(pool._replace(slot_bytes=pool.slot_bytes + EB))
+    packed = pool._replace(buffers=(buf._replace(pack_format="fp8_ds_mla"),))
+    assert digest != format_digest(packed)

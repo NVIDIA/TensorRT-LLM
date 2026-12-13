@@ -965,7 +965,7 @@ class CSA2CacheManager(KVCacheManagerV2):
                             mapping=local_only()
                             if role.role in ignored
                             else replicated(
-                                packed_rep="csa2_packed",
+                                pack_format="csa2_packed",
                                 request_rebuilt=(replay and role.role == CSA2CacheRole.SWA.role),
                             ),
                         )
@@ -2119,7 +2119,7 @@ class CSA2CacheManager(KVCacheManagerV2):
     # The sliding windows hold draft tokens, reuse backoff and replay captures
     # beyond the window attention reads; every CSA2 cache holds the same bytes
     # on every rank (``replicated``), the persistent caches in fixed packed
-    # FP8/FP4 records (``packed_rep="csa2_packed"``).
+    # FP8/FP4 records (``pack_format="csa2_packed"``).
     kv_retention_margins = True
 
     def _disagg_ignored_roles(self) -> frozenset[DataRole]:
@@ -2147,7 +2147,7 @@ class CSA2CacheManager(KVCacheManagerV2):
                     for buf in pool.buffers
                     if buf.shared
                     for (layer_id, role), identity in self._physical_roles.items()
-                    if int(layer_id) == local_for_global.get(buf.layer) and str(role) == buf.name
+                    if int(layer_id) == local_for_global.get(buf.layer_id) and str(role) == buf.role
                 }
                 if not identities:
                     continue

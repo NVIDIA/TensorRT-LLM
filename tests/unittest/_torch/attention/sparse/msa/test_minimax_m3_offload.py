@@ -132,9 +132,9 @@ def test_m3_resident_and_offloaded_transfer_views_match(
             }
             main_layer_sets = set()
             for local_pool, peer_pool, _mapper in mappers:
-                local_layers = frozenset(buf.layer for buf in local_pool.buffers)
-                assert local_layers == frozenset(buf.layer for buf in peer_pool.buffers)
-                if {buf.name for buf in local_pool.buffers} == {"key", "value"}:
+                local_layers = frozenset(buf.layer_id for buf in local_pool.buffers)
+                assert local_layers == frozenset(buf.layer_id for buf in peer_pool.buffers)
+                if {buf.role for buf in local_pool.buffers} == {"key", "value"}:
                     main_layer_sets.add(local_layers)
             dense_layers = frozenset(range(4)) - frozenset(sparse_layers)
             assert main_layer_sets == {frozenset(sparse_layers)} | (

@@ -237,13 +237,13 @@ def _pool_global_layer_ids(pool: PoolLayout) -> list[int]:
         if not buf.shared:
             continue
         for span in buf.spans:
-            seen[buf.layer] = min(seen.get(buf.layer, span.byte_offset), span.byte_offset)
+            seen[buf.layer_id] = min(seen.get(buf.layer_id, span.byte_offset), span.byte_offset)
     return [layer for layer, _ in sorted(seen.items(), key=lambda kv: kv[1])]
 
 
 def _pool_roles(pool: PoolLayout) -> frozenset:
     """The shared roles of a view's buffers: the ``pool_role`` of old."""
-    return frozenset(b.name for b in pool.buffers if b.shared)
+    return frozenset(b.role for b in pool.buffers if b.shared)
 
 
 def _layer_to_group(layout: KVLayout, is_state: bool) -> dict[int, int]:
@@ -387,7 +387,7 @@ def _state_global_bytes(layout: KVLayout, tp: int) -> dict[tuple[int, str], int]
             per_rank = sum(span.count * span.elem_bytes for span in buf.spans)
             dup = max(1, min(int(buf.dup_factor), tp))
             shards = max(1, tp // dup)
-            out[(buf.layer, buf.name)] = per_rank * shards
+            out[(buf.layer_id, buf.role)] = per_rank * shards
     return out
 
 
@@ -429,7 +429,7 @@ def validate_unified_peer(self_layout: Optional[KVLayout], peer_layout: Optional
                     continue
                 units = {unit for unit, _c, _o, _e in expand_buffer(buf) or ()}
                 if len(units) == 1:
-                    out.add((buf.name, buf.layer))
+                    out.add((buf.role, buf.layer_id))
         return out
 
     hosted = {gid for lg in self_layout.layer_groups for gid in lg.global_layer_ids} & {

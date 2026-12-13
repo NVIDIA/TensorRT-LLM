@@ -314,7 +314,7 @@ def test_v2_manager_selects_the_kda_mtp_replay(manager_cls, kda_mtp_replay):
         assert layer_cache.prev_num_accepted_tokens.shape == (replay_slots,)
         assert layer_cache.candidate_x.shape == (4, num_spec + 1, 3 * 6 * DIM)
         roles = {
-            buf.name for pool in mgr.kv_layout().pools for buf in pool.buffers if not buf.shared
+            buf.role for pool in mgr.kv_layout().pools for buf in pool.buffers if not buf.shared
         }
         assert {"kda_mtp_k", "kda_mtp_u", "kda_mtp_g"} <= roles
     finally:

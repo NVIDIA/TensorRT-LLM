@@ -476,7 +476,7 @@ def _regions(transceiver: KvCacheTransceiverV2, request: LlmRequest) -> list[tor
         for pool in kv_layout.pools_of(group):
             shared = [buf for buf in pool.buffers if buf.shared]
             assert len(valid) > 0 and len(shared) > 0
-            roles.update(buf.name for buf in shared)
+            roles.update(buf.role for buf in shared)
             for block_id in valid:
                 base = int(pool.base_address) + int(block_id) * int(pool.slot_stride_bytes)
                 for buf in shared:

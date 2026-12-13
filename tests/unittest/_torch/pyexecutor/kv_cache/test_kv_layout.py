@@ -15,7 +15,7 @@
 """``kv_layout``: the manager's own account of its pages, mapped.
 
 The value primitives (``canonical_dtype``, ``Order``, ``Refusal``), the transfer
-records (``CellSpan``/``MappedBuffer``/``PoolLayout``/``LayerGroupLayout``/
+records (``ByteSpan``/``BufferLayout``/``PoolLayout``/``LayerGroupLayout``/
 ``KVLayout``), the mapping a buffer declares at registration --
 ``BufferConfig(..., mapping=by_head(...))`` and the other factories
 (``sectioned``, ``replicated``, ``ring``, ``local_only``, ``derived``) or a bare
@@ -76,12 +76,12 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_layout import (  # noqa: E402
     BufferConfig,
     BufferContext,
     BufferInfo,
+    BufferLayout,
     BufferMapping,
-    CellSpan,
+    ByteSpan,
     KVLayout,
     LayerGroupLayout,
     LayoutError,
-    MappedBuffer,
     Order,
     PoolLayout,
     Refusal,
@@ -239,7 +239,7 @@ def test_the_mapping_factories_declare_a_buffer_mapping() -> None:
         assert isinstance(mapping, BufferMapping) and callable(mapping.fn)
     assert derived().derived and local_only().local_only
     assert replicated(request_rebuilt=True).request_rebuilt
-    assert by_head(packed_rep="fp8_ds_mla").packed_rep == "fp8_ds_mla"
+    assert by_head(pack_format="fp8_ds_mla").pack_format == "fp8_ds_mla"
     stated = sectioned((4, 4), dtype="bfloat16", split_dims=("tp", "cp"))
     assert stated.dtype == "bf16" and stated.split_dims == ("tp", "cp")
     # The declared kinds the KV-sharing reader asks of a factory answer.
@@ -251,7 +251,7 @@ def test_the_mapping_factories_declare_a_buffer_mapping() -> None:
 
 
 def test_buffer_config_mapping_wraps_forwards_and_refuses(monkeypatch) -> None:
-    """``BufferConfig(mapping=...)`` returns a ``_MappedBuffer`` that forwards every
+    """``BufferConfig(mapping=...)`` returns a ``_MappedBufferConfig`` that forwards every
     attribute to the native config and is a ``BufferConfig`` to ``isinstance``; without
     ``mapping`` it is the native config itself."""
     stub = _stub_cpp_config_module()
@@ -273,7 +273,7 @@ def test_buffer_config_mapping_wraps_forwards_and_refuses(monkeypatch) -> None:
 
 
 def test_the_layer_configs_collect_their_buffers_mappings(monkeypatch) -> None:
-    """Inside ``collect_buffer_mappings`` the layer configs unwrap a ``_MappedBuffer`` to the
+    """Inside ``collect_buffer_mappings`` the layer configs unwrap a ``_MappedBufferConfig`` to the
     native config and record its mapping keyed ``(internal layer id, role)``."""
     stub = _stub_cpp_config_module()
     monkeypatch.setitem(sys.modules, stub.__name__, stub)
@@ -363,14 +363,14 @@ def test_collect_buffer_mappings_nests_without_leaking(monkeypatch) -> None:
     assert sorted(outer) == [(0, "key")]
 
 
-# -- CellSpan / MappedBuffer expansion and validation ------------------------------
+# -- ByteSpan / BufferLayout expansion and validation ------------------------------
 
 
 def _buf(spans, **kwargs):
-    """A ``MappedBuffer`` of layer 0 named ``key`` of these spans."""
-    fields = dict(layer=0, name="key", dtype="bf16", spans=tuple(spans))
+    """A ``BufferLayout`` of layer 0 named ``key`` of these spans."""
+    fields = dict(layer_id=0, role="key", dtype="bf16", spans=tuple(spans))
     fields.update(kwargs)
-    return MappedBuffer(**fields)
+    return BufferLayout(**fields)
 
 
 def _pool(buffers, *, page_tokens=PAGE, slot_bytes=None, is_state=False, **kwargs):
@@ -424,40 +424,40 @@ def _lg(layer_group_id=0, *, is_state=False, window=None, locals_=(0,), globals_
 
 
 def test_expand_buffer_expands_strided_runs_and_validates_fields() -> None:
-    cells = expand_buffer(_buf((CellSpan(1, 2, 8, 4, 3, 2, 3, 16),)))
+    cells = expand_buffer(_buf((ByteSpan(1, 2, 8, 4, 3, 2, 3, 16),)))
     assert cells == [(1, 2, 8, 4), (3, 5, 24, 4), (5, 8, 40, 4)]
     # a bool or a float where an int belongs is malformed; empty spans expand to none
-    assert expand_buffer(_buf((CellSpan(True, 0, 0, 4),))) is None
-    assert expand_buffer(_buf((CellSpan(0, 0, 0, 4.0),))) is None
-    assert expand_buffer(_buf((CellSpan(0, 0, 0, 4, 0),))) is None  # count < 1
-    assert expand_buffer(_buf((CellSpan(0, 0, -1, 4),))) is None  # negative offset
+    assert expand_buffer(_buf((ByteSpan(True, 0, 0, 4),))) is None
+    assert expand_buffer(_buf((ByteSpan(0, 0, 0, 4.0),))) is None
+    assert expand_buffer(_buf((ByteSpan(0, 0, 0, 4, 0),))) is None  # count < 1
+    assert expand_buffer(_buf((ByteSpan(0, 0, -1, 4),))) is None  # negative offset
     assert expand_buffer(_buf(())) is not None or expand_buffer(_buf(())) is None
 
 
 def test_expand_buffer_refuses_mixed_element_widths() -> None:
-    cells = expand_buffer(_buf((CellSpan(0, 0, 0, 4, 2, 1, 1, 8), CellSpan(0, 0, 64, 8))))
+    cells = expand_buffer(_buf((ByteSpan(0, 0, 0, 4, 2, 1, 1, 8), ByteSpan(0, 0, 64, 8))))
     assert cells is None
 
 
 def test_validate_pool_accepts_a_well_formed_pool() -> None:
-    key = _buf((CellSpan(0, 0, 0, 4, 8, 1, 1, 4),))
+    key = _buf((ByteSpan(0, 0, 0, 4, 8, 1, 1, 4),))
     validate_pool(_pool((key,), slot_bytes=32))
 
 
 def test_validate_pool_rejects_malformed_pools() -> None:
-    good = _buf((CellSpan(0, 0, 0, 4, 8, 0, 1, 4),))
+    good = _buf((ByteSpan(0, 0, 0, 4, 8, 0, 1, 4),))
     # a cell beyond the page's cells
     with pytest.raises(ValueError, match="exceeds the page"):
-        validate_pool(_pool((_buf((CellSpan(0, 8, 0, 4),)),), slot_bytes=32, page_tokens=8))
+        validate_pool(_pool((_buf((ByteSpan(0, 8, 0, 4),)),), slot_bytes=32, page_tokens=8))
     # bytes beyond the slot
     with pytest.raises(ValueError, match="exceed the slot"):
-        validate_pool(_pool((_buf((CellSpan(0, 0, 30, 4),)),), slot_bytes=32))
+        validate_pool(_pool((_buf((ByteSpan(0, 0, 30, 4),)),), slot_bytes=32))
     # a duplicate logical coordinate, across two buffers of the same role
-    dup = _buf((CellSpan(0, 1, 16, 4),))
+    dup = _buf((ByteSpan(0, 1, 16, 4),))
     with pytest.raises(ValueError, match="duplicate logical cell"):
         validate_pool(_pool((good, dup), slot_bytes=32))
     # overlapping slot bytes, distinct logical cells
-    overlap = _buf((CellSpan(2, 0, 0, 8),), name="value")
+    overlap = _buf((ByteSpan(2, 0, 0, 8),), role="value")
     with pytest.raises(ValueError, match="claimed twice"):
         validate_pool(_pool((good, overlap), slot_bytes=64))
     # non-positive counts
@@ -470,11 +470,11 @@ def test_format_digest_is_naturally_unique() -> None:
     """One span of 8 cells, two spans of 4, and reordered buffers hash identically -- the
     digest is over expanded cells, so any two physically equal groupings agree -- and a
     different layout digests differently."""
-    one = _buf((CellSpan(0, 0, 0, 4, 8, 1, 1, 4),))
-    two = _buf((CellSpan(0, 0, 0, 4, 4, 1, 1, 4), CellSpan(4, 4, 16, 4, 4, 1, 1, 4)))
-    other_role = _buf((CellSpan(0, 0, 32, 4, 8, 1, 1, 4),), name="value")
-    dense = _buf((CellSpan(0, 0, 0, 4, 8, 0, 1, 4),))
-    xored = _buf(tuple(CellSpan(0, c, (c ^ 1) * 4, 4) for c in range(8)))
+    one = _buf((ByteSpan(0, 0, 0, 4, 8, 1, 1, 4),))
+    two = _buf((ByteSpan(0, 0, 0, 4, 4, 1, 1, 4), ByteSpan(4, 4, 16, 4, 4, 1, 1, 4)))
+    other_role = _buf((ByteSpan(0, 0, 32, 4, 8, 1, 1, 4),), role="value")
+    dense = _buf((ByteSpan(0, 0, 0, 4, 8, 0, 1, 4),))
+    xored = _buf(tuple(ByteSpan(0, c, (c ^ 1) * 4, 4) for c in range(8)))
     assert format_digest(_pool((one, other_role))) == format_digest(_pool((two, other_role)))
     assert format_digest(_pool((other_role, one))) == format_digest(_pool((one, other_role)))
     assert format_digest(_pool((dense,))) != format_digest(_pool((xored,)))
@@ -485,8 +485,8 @@ def test_format_digest_is_naturally_unique() -> None:
 
 
 def _sample_layout() -> KVLayout:
-    key = _buf((CellSpan(0, 0, 0, EB, PAGE, 0, 1, EB),))
-    value = _buf((CellSpan(0, 0, PAGE * EB, EB, PAGE, 0, 1, EB),), name="value")
+    key = _buf((ByteSpan(0, 0, 0, EB, PAGE, 0, 1, EB),))
+    value = _buf((ByteSpan(0, 0, PAGE * EB, EB, PAGE, 0, 1, EB),), role="value")
     pool = _pool(
         (key, value),
         slot_bytes=2 * PAGE * EB,
@@ -518,15 +518,15 @@ def test_pool_and_layer_group_records_round_trip() -> None:
     assert LayerGroupLayout.from_dict(group.to_dict()) == group
     # a shared buffer's bytes count, a local one's do not
     assert pool.shared_bytes == 2 * PAGE * EB
-    opaque = MappedBuffer(
-        layer=0, name="plan", dtype=None, spans=(CellSpan(0, 0, 0, 8),), shared=False
+    opaque = BufferLayout(
+        layer_id=0, role="plan", dtype=None, spans=(ByteSpan(0, 0, 0, 8),), shared=False
     )
-    assert _pool((_buf((CellSpan(0, 0, 0, 4),)), opaque)).shared_bytes == 4
+    assert _pool((_buf((ByteSpan(0, 0, 0, 4),)), opaque)).shared_bytes == 4
 
 
 def test_unique_pool_memory_descs_deduplicates_and_filters() -> None:
     a = _pool(
-        (_buf((CellSpan(0, 0, 0, 4),)),),
+        (_buf((ByteSpan(0, 0, 0, 4),)),),
         slot_bytes=8,
         base_address=0x1000,
         slot_stride_bytes=8,
@@ -579,8 +579,8 @@ def _ctx(page_tokens=PAGE, ranks=1, rank_index=0, cp_parts=1, attn_group=None, *
         cp_parts=cp_parts,
         attn_group=ranks if attn_group is None else attn_group,
         refusals=refusals,
-        name="key",
-        layer=0,
+        role="key",
+        layer_id=0,
         offset=0,
         dtype="bf16",
     )
@@ -611,9 +611,9 @@ def test_by_head_maps_each_local_head_in_page_order() -> None:
     (mapped,) = by_head(order=HND).fn(buf, ctx)
     assert not refusals
     assert mapped.spans == tuple(
-        CellSpan(i, 0, i * PAGE * EB, EB, PAGE, 0, 1, EB) for i in range(8)
+        ByteSpan(i, 0, i * PAGE * EB, EB, PAGE, 0, 1, EB) for i in range(8)
     )
-    assert mapped.cell_tokens == 1 and mapped.dup_factor == 1 and not mapped.opaque
+    assert mapped.tokens_per_pos == 1 and mapped.dup_factor == 1 and not mapped.opaque
 
 
 def test_by_head_maps_each_local_head_token_outer_for_nhd() -> None:
@@ -621,7 +621,7 @@ def test_by_head_maps_each_local_head_token_outer_for_nhd() -> None:
     ctx, refusals = _ctx()
     (mapped,) = by_head(order=NHD).fn(buf, ctx)
     assert not refusals
-    assert mapped.spans == tuple(CellSpan(i, 0, i * EB, EB, PAGE, 0, 1, 8 * EB) for i in range(8))
+    assert mapped.spans == tuple(ByteSpan(i, 0, i * EB, EB, PAGE, 0, 1, 8 * EB) for i in range(8))
 
 
 def test_by_head_splits_heads_over_the_tp_places() -> None:
@@ -630,7 +630,7 @@ def test_by_head_splits_heads_over_the_tp_places() -> None:
     (mapped,) = by_head(order=HND).fn(buf, ctx)
     assert not refusals
     assert mapped.spans == tuple(
-        CellSpan(4 + i, 0, i * PAGE * EB, EB, PAGE, 0, 1, EB) for i in range(2)
+        ByteSpan(4 + i, 0, i * PAGE * EB, EB, PAGE, 0, 1, EB) for i in range(2)
     )
 
 
@@ -640,7 +640,7 @@ def test_by_head_duplicates_a_head_over_the_ranks_it_cannot_divide() -> None:
     ctx, refusals = _ctx(ranks=4, rank_index=3)
     (mapped,) = by_head(order=HND).fn(buf, ctx)
     assert not refusals
-    assert mapped.spans == (CellSpan(1, 0, 0, EB, PAGE, 0, 1, EB),)
+    assert mapped.spans == (ByteSpan(1, 0, 0, EB, PAGE, 0, 1, EB),)
     assert mapped.dup_factor == 2
 
 
@@ -663,7 +663,7 @@ def test_replicated_holds_the_buffer_whole_on_every_rank() -> None:
     ctx, refusals = _ctx(ranks=4, rank_index=2, attn_group=4)
     (mapped,) = replicated().fn(buf, ctx)
     assert not refusals
-    assert mapped.spans == (CellSpan(0, 0, 0, 4 * EB, PAGE, 0, 1, 4 * EB),)
+    assert mapped.spans == (ByteSpan(0, 0, 0, 4 * EB, PAGE, 0, 1, 4 * EB),)
     assert mapped.dup_factor == 4
 
 
@@ -672,11 +672,11 @@ def test_sectioned_maps_a_share_a_section_of_its_own() -> None:
     ctx, refusals = _ctx(page_tokens=1, ranks=2, rank_index=1)
     out = sectioned((32, 64)).fn(buf, ctx)
     assert not refusals
-    assert [b.name for b in out] == ["conv_state:sec0", "conv_state:sec1"]
+    assert [b.role for b in out] == ["conv_state:sec0", "conv_state:sec1"]
     # bf16 elements: 16 elements of x and 32 of [B|C]; rank 1 holds the second half
-    assert out[0].spans == (CellSpan(16, 0, 0, EB, 16, 1, 0, EB),)
-    assert out[1].spans == (CellSpan(32, 0, 32, EB, 32, 1, 0, EB),)
-    assert all(b.cell_tokens == 1 for b in out)
+    assert out[0].spans == (ByteSpan(16, 0, 0, EB, 16, 1, 0, EB),)
+    assert out[1].spans == (ByteSpan(32, 0, 32, EB, 32, 1, 0, EB),)
+    assert all(b.tokens_per_pos == 1 for b in out)
 
 
 def test_ring_marks_the_context_and_maps_its_slots() -> None:
@@ -684,7 +684,7 @@ def test_ring_marks_the_context_and_maps_its_slots() -> None:
     ctx, refusals = _ctx()
     (mapped,) = ring(4).fn(buf, ctx)
     assert not refusals and ctx.ring_slots == 4
-    assert mapped.spans == (CellSpan(0, 0, 0, 8, 4, 0, 1, 8),)
+    assert mapped.spans == (ByteSpan(0, 0, 0, 8, 4, 0, 1, 8),)
     assert mapped.ring_slots == 4 and mapped.dup_factor == 1
 
 
@@ -702,7 +702,7 @@ def test_local_only_and_derived_map_an_opaque_unshared_share() -> None:
         (mapped,) = factory().fn(buf, ctx)
         assert not refusals
         assert mapped.opaque and not mapped.shared
-        assert mapped.spans == (CellSpan(0, 0, 0, 40, 1, 0, 0, 0),)
+        assert mapped.spans == (ByteSpan(0, 0, 0, 40, 1, 0, 0, 0),)
 
 
 def test_a_custom_mapping_answer_builds_on_the_context() -> None:
@@ -729,7 +729,7 @@ def test_a_custom_mapping_answer_builds_on_the_context() -> None:
 
 
 def test_ctx_refuse_names_the_buffer() -> None:
-    ctx, refusals = _ctx(layer=7, name="scale")
+    ctx, refusals = _ctx(layer_id=7, role="scale")
     ctx.refuse(Refusal.LAYOUT_ERROR, "no fit")
     assert refusals == [Refusal("layout_error", "no fit")]
 
@@ -875,11 +875,11 @@ def test_a_plain_kv_manager_maps_page_by_page() -> None:
     assert pool.pool_idx == 0 and pool.pool_group_idx == 0 and not pool.is_state
     assert pool.page_tokens == PAGE and pool.num_slots == 8
     assert pool.base_address == 0x1000 and pool.slot_bytes == 2 * 8 * PAGE * EB
-    key = next(b for b in pool.buffers if b.name == "key")
-    value = next(b for b in pool.buffers if b.name == "value")
-    assert key.spans == tuple(CellSpan(i, 0, i * PAGE * EB, EB, PAGE, 0, 1, EB) for i in range(8))
+    key = next(b for b in pool.buffers if b.role == "key")
+    value = next(b for b in pool.buffers if b.role == "value")
+    assert key.spans == tuple(ByteSpan(i, 0, i * PAGE * EB, EB, PAGE, 0, 1, EB) for i in range(8))
     assert value.spans == tuple(
-        CellSpan(i, 0, 8 * PAGE * EB + i * PAGE * EB, EB, PAGE, 0, 1, EB) for i in range(8)
+        ByteSpan(i, 0, 8 * PAGE * EB + i * PAGE * EB, EB, PAGE, 0, 1, EB) for i in range(8)
     )
     validate_pool(pool)
     (group,) = layout.layer_groups
@@ -896,11 +896,27 @@ def test_a_managers_buffer_mappings_map_its_buffers() -> None:
     )
     layout = build_manager_kv_layout(manager)
 
-    key = next(b for b in layout.pools[0].buffers if b.name == "key")
-    value = next(b for b in layout.pools[0].buffers if b.name == "value")
-    assert key.spans == (CellSpan(0, 0, 0, 8 * EB, PAGE, 0, 1, 8 * EB),)
+    key = next(b for b in layout.pools[0].buffers if b.role == "key")
+    value = next(b for b in layout.pools[0].buffers if b.role == "value")
+    assert key.spans == (ByteSpan(0, 0, 0, 8 * EB, PAGE, 0, 1, 8 * EB),)
     assert key.dup_factor == 1  # attn_group is 1 at TP1
     assert len(value.spans) == 8  # the default head-split stands
+
+
+def test_a_buffer_mappings_pack_format_stamps_the_emitted_buffer() -> None:
+    """A non-state mapping stamps ``pack_format`` on the emitted ``BufferLayout``;
+    a state buffer does not (state moves by ``dtype`` alone)."""
+    manager = _mgr(
+        [_pool_group(*_kv_buffers())],
+        layer_names=lambda: {0: (0, 0)},
+        buffer_mappings={(0, "key"): by_head(pack_format="fp8_ds_mla")},
+    )
+    layout = build_manager_kv_layout(manager)
+
+    key = next(b for b in layout.pools[0].buffers if b.role == "key")
+    value = next(b for b in layout.pools[0].buffers if b.role == "value")
+    assert key.pack_format == "fp8_ds_mla"
+    assert value.pack_format is None
 
 
 def test_a_stale_buffer_mapping_never_refuses_the_layout() -> None:
@@ -1043,10 +1059,10 @@ def test_the_layout_maps_at_another_tp_place() -> None:
     own = build_manager_kv_layout(manager)
     other = build_manager_kv_layout(manager, place=2)
 
-    own_key = next(b for b in own.pools[0].buffers if b.name == "key")
-    other_key = next(b for b in other.pools[0].buffers if b.name == "key")
-    assert own_key.spans[0].unit_start == 0
-    assert other_key.spans[0].unit_start == 4
+    own_key = next(b for b in own.pools[0].buffers if b.role == "key")
+    other_key = next(b for b in other.pools[0].buffers if b.role == "key")
+    assert own_key.spans[0].channel_start == 0
+    assert other_key.spans[0].channel_start == 4
     with pytest.raises(LayoutError, match=Refusal.PLACE_OUT_OF_RANGE):
         build_manager_kv_layout(manager, place=4)
 
@@ -1069,7 +1085,7 @@ def test_a_state_pool_states_its_layer_group() -> None:
 
     (pool,) = layout.pools
     assert pool.is_state and pool.page_tokens == 1
-    names = {b.name for b in pool.buffers}
+    names = {b.role for b in pool.buffers}
     assert names == {"conv_state:sec0", "conv_state:sec1"}
     assert layout.layer_groups[0].is_state
 
@@ -1095,7 +1111,7 @@ def test_a_pool_partition_names_separate_views() -> None:
 
     pools = layout.pools_of(0)
     assert len(pools) == 2 and {p.pool_idx for p in pools} == {0, 1}
-    layers = {tuple(sorted(b.layer for b in p.buffers)) for p in pools}
+    layers = {tuple(sorted(b.layer_id for b in p.buffers)) for p in pools}
     assert layers == {(0,), (1,)}
 
 
@@ -1104,10 +1120,10 @@ def test_a_pool_partition_names_separate_views() -> None:
 
 def _hnd_pool(heads_begin, heads_count, *, offset=0, name="key", layer=0, page_tokens=PAGE):
     spans = tuple(
-        CellSpan(heads_begin + i, 0, offset + i * page_tokens * EB, EB, page_tokens, 0, 1, EB)
+        ByteSpan(heads_begin + i, 0, offset + i * page_tokens * EB, EB, page_tokens, 0, 1, EB)
         for i in range(heads_count)
     )
-    return _buf(spans, name=name, layer=layer)
+    return _buf(spans, role=name, layer_id=layer)
 
 
 def test_intersect_pairs_the_heads_two_places_share() -> None:
@@ -1135,7 +1151,7 @@ def test_intersect_refuses_a_dtype_mismatch() -> None:
     dst = _layout(())
     src_pool = _pool((_hnd_pool(0, 2),), slot_bytes=2 * PAGE * EB)
     fp8 = _buf(
-        tuple(CellSpan(i, 0, i * PAGE, 1, PAGE, 0, 1, 1) for i in range(4)),
+        tuple(ByteSpan(i, 0, i * PAGE, 1, PAGE, 0, 1, 1) for i in range(4)),
         dtype="fp8_e4m3",
     )
     dst_pool = _pool((fp8,), slot_bytes=4 * PAGE)
@@ -1144,15 +1160,15 @@ def test_intersect_refuses_a_dtype_mismatch() -> None:
 
 
 def test_intersect_answers_a_ring_plan() -> None:
-    ring_src = MappedBuffer(
-        layer=0,
-        name="tail",
+    ring_src = BufferLayout(
+        layer_id=0,
+        role="tail",
         dtype="bf16",
-        spans=(CellSpan(0, 0, 0, 8, 19, 0, 1, 8),),
+        spans=(ByteSpan(0, 0, 0, 8, 19, 0, 1, 8),),
         ring_slots=19,
         dup_factor=1,
     )
-    ring_dst = ring_src._replace(spans=(CellSpan(0, 0, 0, 8, 13, 0, 1, 8),), ring_slots=13)
+    ring_dst = ring_src._replace(spans=(ByteSpan(0, 0, 0, 8, 13, 0, 1, 8),), ring_slots=13)
     src = _layout(())
     dst = _layout(())
     plan = intersect_pool_pair(
@@ -1167,13 +1183,13 @@ def test_intersect_answers_a_ring_plan() -> None:
 
 
 def test_intersect_moves_opaque_buffers_whole() -> None:
-    opaque = MappedBuffer(
-        layer=0,
-        name="plan",
+    opaque = BufferLayout(
+        layer_id=0,
+        role="plan",
         dtype="int8",
-        spans=(CellSpan(0, 0, 0, 64, 1, 0, 0, 0),),
+        spans=(ByteSpan(0, 0, 0, 64, 1, 0, 0, 0),),
         opaque=True,
-        cell_tokens=PAGE,
+        tokens_per_pos=PAGE,
     )
     src = _layout(())
     dst = _layout(())
@@ -1182,12 +1198,12 @@ def test_intersect_moves_opaque_buffers_whole() -> None:
     period_src, period_dst, segs = result
     assert (period_src, period_dst) == (1, 1)
     assert segs and sum(s.nbytes for s in segs) == 64
-    # an opaque buffer laid out differently on the two sides raises
+    # an opaque buffer of a different byte extent on the two sides raises
     moved = _pool(
-        (opaque._replace(spans=(CellSpan(0, 0, 4, 60, 1, 0, 0, 0),)),),
+        (opaque._replace(spans=(ByteSpan(0, 0, 4, 60, 1, 0, 0, 0),)),),
         slot_bytes=64,
     )
-    with pytest.raises(ValueError, match="cell layout differs"):
+    with pytest.raises(ValueError, match="extent differs"):
         intersect_pool_pair(src, dst, pool, moved)
 
 
@@ -1195,8 +1211,8 @@ def test_intersect_pairs_replicated_buffers_once_per_fan_in_group() -> None:
     """Replicated buffers (``dup_factor`` > 1) elect one sender per fan-in group so the
     bytes move exactly once per destination."""
     replicated_buf = _buf(
-        (CellSpan(0, 0, 0, EB, PAGE, 0, 1, EB),),
-        name="index_key",
+        (ByteSpan(0, 0, 0, EB, PAGE, 0, 1, EB),),
+        role="index_key",
         dup_factor=4,
     )
     src_pool = _pool((replicated_buf,), slot_bytes=PAGE * EB)
@@ -1291,3 +1307,129 @@ def test_importing_kv_layout_loads_no_tensorrt_llm_module():
 
     assert result.returncode == 0, result.stderr
     assert "LOADED []" in result.stdout, result.stdout
+
+
+# -- fail-closed mapping and validation ------------------------------------------------------
+
+
+def test_a_declared_pack_format_reaches_the_pools_buffers() -> None:
+    """A mapping's ``pack_format`` stamps every BufferLayout it answers."""
+    manager = _mgr(
+        [_pool_group(*_kv_buffers())],
+        layer_names=lambda: {0: (0, 0)},
+        buffer_mappings={
+            (0, "key"): by_head(order=HND, pack_format="fp8_ds_mla"),
+            (0, "value"): by_head(order=HND, pack_format="fp8_ds_mla"),
+        },
+    )
+    layout = build_manager_kv_layout(manager)
+    buffers = [buf for pool in layout.pools for buf in pool.buffers]
+    assert buffers and all(buf.pack_format == "fp8_ds_mla" for buf in buffers)
+
+
+def test_a_ring_of_more_cells_than_the_page_holds_validates() -> None:
+    """A ring wider than a page of tokens pages by its ring cells: ``ring(64)``
+    under ``tokens_per_block=32`` builds a pool whose ``page_tokens`` is the
+    ring's 64, and validates."""
+    manager = _mgr(
+        [_pool_group(_buffer(0, "tail", 64 * EB))],
+        layer_names=lambda: {0: (0, 0)},
+        buffer_mappings={(0, "tail"): ring(64)},
+        tokens_per_block=32,
+    )
+    layout = build_manager_kv_layout(manager)
+    (pool,) = layout.pools
+    assert pool.page_tokens == 64
+    validate_pool(pool)
+    (mapped,) = pool.buffers
+    assert mapped.ring_slots == 64 and mapped.tokens_per_pos == 1
+
+
+def test_gqa_duplicated_heads_share_one_head_between_ranks() -> None:
+    # 4 KV heads over 8 ranks: each head replicated over a pair of ranks
+    buf = _info(PAGE * EB, kv_heads_local=1, kv_heads_total=4)
+    ctx, refusals = _ctx(ranks=8, rank_index=3)
+    (mapped,) = by_head(order=HND).fn(buf, ctx)
+    assert not refusals
+    assert mapped.spans == (ByteSpan(1, 0, 0, EB, PAGE, 0, 1, EB),)
+    assert mapped.dup_factor == 2
+
+
+def test_a_buffer_holding_more_heads_than_the_rank_owns_is_refused() -> None:
+    # 4 heads over 2 ranks is 2 a rank; a buffer holding 4 is malformed
+    buf = _info(4 * PAGE * EB, kv_heads_local=4, kv_heads_total=4)
+    ctx, refusals = _ctx(ranks=2, rank_index=0)
+    assert by_head(order=HND).fn(buf, ctx) == []
+    assert [r.code for r in refusals] == [Refusal.FORMAT_INVALID]
+    assert "holds 4 heads, expected 2" in refusals[0].detail
+
+
+def test_a_head_bytes_or_total_heads_of_zero_fails_closed() -> None:
+    buf = _info(4 * PAGE * EB, kv_heads_local=4, kv_heads_total=4)
+    ctx, refusals = _ctx()
+    assert by_head(head_bytes=0, total_heads=4).fn(buf, ctx) == []
+    assert by_head(total_heads=0).fn(buf, ctx) == []
+    assert all(r.code == Refusal.LAYOUT_ERROR for r in refusals)
+
+
+def test_sectioned_refuses_empty_or_nonpositive_sections() -> None:
+    buf = _info(64, name="state")
+    ctx, refusals = _ctx()
+    assert sectioned(()).fn(buf, ctx) == []
+    assert sectioned((0, 64)).fn(buf, ctx) == []
+    assert all(r.code == Refusal.FORMAT_INVALID for r in refusals)
+
+
+def test_ring_refuses_a_nonpositive_slot_count() -> None:
+    buf = _info(64)
+    ctx, refusals = _ctx()
+    assert ring(0).fn(buf, ctx) == []
+    assert ring(-1).fn(buf, ctx) == []
+    assert all(r.code == Refusal.FORMAT_INVALID for r in refusals)
+
+
+def test_a_buffer_of_no_bytes_fails_closed() -> None:
+    buf = _info(0, kv_heads_local=0, kv_heads_total=0)
+    ctx, refusals = _ctx()
+    assert replicated().fn(buf, ctx) == []
+    assert local_only().fn(buf, ctx) == []
+    assert all(r.code == Refusal.FORMAT_INVALID for r in refusals)
+
+
+def test_a_bad_or_repeated_split_dim_fails_closed() -> None:
+    with pytest.raises(ValueError, match="no grid dimension"):
+        by_head(split_dims=("bad",))
+    with pytest.raises(ValueError, match="duplicate"):
+        by_head(split_dims=("tp", "tp"))
+    # a manager-stated split_dims the factories never saw fails closed too
+    manager = _mgr(
+        [_pool_group(*_kv_buffers(split_dims=("tp", "tp")))],
+        layer_names=lambda: {0: (0, 0)},
+    )
+    with pytest.raises(LayoutError, match=Refusal.LAYOUT_ERROR):
+        build_manager_kv_layout(manager)
+
+
+def test_a_malformed_registered_mapping_fails_closed() -> None:
+    manager = _mgr(
+        [_pool_group(*_kv_buffers())],
+        layer_names=lambda: {0: (0, 0)},
+        buffer_mappings={(0, "key"): 42},
+    )
+    with pytest.raises(LayoutError, match=Refusal.LAYOUT_ERROR):
+        build_manager_kv_layout(manager)
+
+
+def test_a_span_of_absurd_count_returns_none_before_expanding() -> None:
+    """``CELLS_MOST`` is checked on the count, not on the expanded list: a span
+    claiming a trillion cells returns ``None`` immediately, never allocating."""
+    assert expand_buffer(_buf((ByteSpan(0, 0, 0, 2, 10**12, 0, 1, 2),))) is None
+
+
+def test_a_span_of_unhashable_fields_returns_none_cleanly() -> None:
+    """A malformed span whose fields are unhashable answers ``None`` from
+    ``expand_buffer`` rather than a ``TypeError`` out of the cache."""
+    weird = _buf((ByteSpan([0], 0, 0, EB, PAGE, 0, 1, EB),))
+    assert expand_buffer(weird) is None
+    with pytest.raises(ValueError, match="malformed spans"):
+        validate_pool(_pool((weird,), slot_bytes=64))

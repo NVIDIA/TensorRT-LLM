@@ -213,7 +213,7 @@ from tensorrt_llm.sampling_params import SamplingParams
 
 def _untransferred_buffer_names(mgr) -> set:
     """Buffer names the manager's KV layout holds back from disaggregated transfer."""
-    return {buf.name for pool in mgr.kv_layout().pools for buf in pool.buffers if not buf.shared}
+    return {buf.role for pool in mgr.kv_layout().pools for buf in pool.buffers if not buf.shared}
 
 
 def _transferred_layer_groups(mgr) -> set:
@@ -3330,7 +3330,7 @@ def test_v2_hybrid_fp4_hosts_fp8_draft_layers_in_their_own_lifecycle(
         # FP4 MLA transfer ids: draft layer 2 travels as 2 * 2.
         assert len(draft_groups) == 1
         assert {
-            buf.name
+            buf.role
             for pool in layout.pools_of(draft_groups[0].layer_group_id)
             for buf in pool.buffers
             if buf.shared
@@ -9829,7 +9829,7 @@ def test_v2_kda_asymmetric_context_generation_transfer(monkeypatch):
             (dst_rank.kv_layout, dst_group),
         ):
             assert {
-                buf.name
+                buf.role
                 for pool in layout.pools_of(group.layer_group_id)
                 for buf in pool.buffers
                 if buf.shared

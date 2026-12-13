@@ -164,7 +164,7 @@ def test_nvfp4_data_and_scale_views_share_slot_indices_with_bf16_index():
             0,
             0,
         )
-        roles = {buf.name for pool in manager.kv_layout().pools for buf in pool.buffers}
+        roles = {buf.role for pool in manager.kv_layout().pools for buf in pool.buffers}
         assert {"key", "value", "key_block_scale", "value_block_scale", "index_key"} <= roles
     finally:
         manager.shutdown()
@@ -209,7 +209,7 @@ def test_gdp_and_index_page_views(mtp):
         role_map = {name: mapping for (_lid, name), mapping in manager._buffer_mappings.items()}
         assert kinds["key"] == kinds["value"] == "indexed"
         assert kinds["index_key"] == "replicated"
-        views = {buf.name: buf for pool in manager.kv_layout().pools for buf in pool.buffers}
+        views = {buf.role: buf for pool in manager.kv_layout().pools for buf in pool.buffers}
         assert (
             sum(span.count * span.elem_bytes for span in views["index_key"].spans)
             == 32 * config.index_head_dim * index.element_size()

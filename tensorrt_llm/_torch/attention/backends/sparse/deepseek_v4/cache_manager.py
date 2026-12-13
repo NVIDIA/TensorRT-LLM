@@ -1185,7 +1185,7 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
                 if role in self._disagg_ignored_roles
                 else by_head(
                     total_heads=1,
-                    packed_rep="fp8_ds_mla" if self.use_fp8_ds_mla else None,
+                    pack_format="fp8_ds_mla" if self.use_fp8_ds_mla else None,
                 )
             )
             if not is_sparse:
@@ -1639,7 +1639,7 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
         scales are packed ``"fp8_ds_mla"``."""
         mapping = super()._default_kv_mapping(role)
         if self.use_fp8_ds_mla:
-            return replace(mapping, packed_rep="fp8_ds_mla")
+            return replace(mapping, pack_format="fp8_ds_mla")
         return mapping
 
     def get_indexer_k_cache_buffers(self, layer_idx: int) -> torch.Tensor:

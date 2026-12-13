@@ -12,8 +12,8 @@ consumers — the pools' tokens per block and slot bytes, the layer groups' wind
 this rank's place in its grids, and the roles a receiver rebuilds rather than receives
 (`derived_roles`).
 
-Each buffer of each pool stands as a `MappedBuffer`: a list of `CellSpan`s mapping logical
-`(unit, cell)` coordinates onto page bytes — for example one span per local KV head — so any two
+Each buffer of each pool stands as a `BufferLayout`: a list of `ByteSpan`s mapping logical
+`(channel, pos)` coordinates onto page bytes — for example one span per local KV head — so any two
 layouts intersect byte-for-byte through `intersect_pool_pair` in `kv_layout.py`. Layouts are
 validated fail-closed: anything a manager cannot state refuses the layout with a `LayoutError`
 rather than guessing.
@@ -29,15 +29,15 @@ config class — identical to construct and to `isinstance`, no C++ change — t
 `renumber_buffer_mappings(retained_layer_ids)` beside the region layout's own renumbering, so a
 layer that survives compaction keeps its mapping at its new internal id.
 
-A `BufferMapping` is the `fn(buf, ctx)` answering `MappedBuffer`s (or a `Refusal`) for that
+A `BufferMapping` is the `fn(buf, ctx)` answering `BufferLayout`s (or a `Refusal`) for that
 buffer plus a few fields: `derived` (a receiver rebuilds it rather than receives it),
 `local_only` (local scratch or replay state, never moved), `request_rebuilt` (rebuilt per
-request — refused today), `packed_rep` (a packed layout's own name, e.g. `"fp8_ds_mla"`,
+request — refused today), `pack_format` (a packed layout's own name, e.g. `"fp8_ds_mla"`,
 `"csa2_packed"`, so element-identical but differently packed buffers never pair), `dtype` (the
 element type its bytes hold), `split_dims` (the grid dimensions it shards over) and `is_state`
 (recurrent state — `SsmLayerConfig` stamps it on every mapping it records). One-word factories
 declare the common cases — `by_head(...)`, `sectioned(...)`, `replicated(...)`, `ring(...)`,
-`local_only()`, `derived()` — each taking `dtype=`/`split_dims=`/`packed_rep=` where the
+`local_only()`, `derived()` — each taking `dtype=`/`split_dims=`/`pack_format=` where the
 buffer's own facts do not state them, and a bare `fn(buf, ctx)` is a mapping itself.
 
 A buffer that declares no `mapping=` falls back to `default_map_buffer`, which splits K/V and
@@ -58,16 +58,16 @@ elements in; a buffer layout that contradicts it is refused.
 `Order` is the page's element order (`HND` heads-outer, `NHD` tokens-outer; `Arrangement` is its
 alias, as the attention backends import it). Anything a factory does not state — a blocked,
 stepped or padded layout, fields packed in one record, a swizzled one — a custom
-`mapping=fn(buf, ctx)` emits as `ctx.buffer(ctx.span(...), ...)`: `CellSpan`s of logical
-`(unit, cell)` onto page bytes directly.
+`mapping=fn(buf, ctx)` emits as `ctx.buffer(ctx.span(...), ...)`: `ByteSpan`s of logical
+`(channel, pos)` onto page bytes directly.
 
 ## The mapping
 
 `kv_cache/kv_layout.py`'s `build_manager_kv_layout(manager, place=, part=)` reads a manager once
-into its `KVLayout` — the pools' `MappedBuffer`s and `PoolLayout`s, the layer groups'
+into its `KVLayout` — the pools' `BufferLayout`s and `PoolLayout`s, the layer groups'
 `LayerGroupLayout`s, the derived roles — with no torch and no import of `disaggregation`; every
 buffer's map comes from the `mapping=` it declared at registration, `default_map_buffer` where
 it declared none. `RankInfo.from_kv_cache_manager` serializes it for the native transfer
 handshake (`rank_info.kv_layout`); `validate_unified_peer`/`match_unified_pools`
 (`disaggregation/native/universal_mapper.py`) match two ranks' pools and build the copy
-segments a peer needs by intersecting their `CellSpan`s byte-for-byte.
+segments a peer needs by intersecting their `ByteSpan`s byte-for-byte.

@@ -17,7 +17,7 @@
 Each buffer declares its transfer mapping where it is registered:
 ``BufferConfig(role=..., size=..., mapping=by_head(...))``. The mapping is a
 ``BufferMapping`` -- a ``fn(buf, ctx)`` that lays the buffer's bytes out as
-``MappedBuffer``s of ``CellSpan``s, plus flags declaring a derived or local-only
+``BufferLayout``s of ``ByteSpan``s, plus flags declaring a derived or local-only
 or per-request-rebuilt role, and the buffer's element type, split dimensions and
 recurrent-state kind where they differ from the pool's. The mapping factories --
 ``by_head``, ``sectioned``, ``replicated``, ``ring``, ``local_only`` and
@@ -34,7 +34,7 @@ that registers nothing -- takes ``default_map_buffer``'s answer.
 
 ``build_manager_kv_layout`` reads the manager once and runs the declared
 mappings into a ``KVLayout``: a msgpack-safe self-description of every physical
-pool's slots as ``MappedBuffer`` cells, the layer groups, this rank's place in
+pool's slots as ``BufferLayout`` cells, the layer groups, this rank's place in
 its grids, and the derived roles. Two ``KVLayout``s meet in
 ``intersect_pool_pair``, the single dict-intersection solver that turns a pair
 of pools into copy segments -- any layout any two ranks state, not just the
@@ -57,6 +57,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import lru_cache
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
 __all__ = [
@@ -67,12 +68,12 @@ __all__ = [
     "BufferInfo",
     "BufferMapping",
     "CELLS_MOST",
-    "CellSpan",
+    "ByteSpan",
     "CopySeg",
     "HND",
     "KVLayout",
     "LayerGroupLayout",
-    "MappedBuffer",
+    "BufferLayout",
     "NHD",
     "Order",
     "PoolLayout",
@@ -240,35 +241,35 @@ Arrangement = Order
 # -- the one universal buffer representation -----------------------------------------------------
 
 
-class CellSpan(NamedTuple):
+class ByteSpan(NamedTuple):
     """One strided run of logical-to-physical cells inside a pool slot.
 
     For k in 0 .. count - 1:
-      logical cell (unit_start + k * unit_step, cell_start + k * cell_step)
+      logical cell (channel_start + k * channel_step, pos_start + k * pos_step)
       lies at [byte_offset + k * byte_stride, byte_offset + k * byte_stride + elem_bytes)
       of the slot.
     """
 
-    unit_start: int
-    cell_start: int
+    channel_start: int
+    pos_start: int
     byte_offset: int
     elem_bytes: int
     count: int = 1
-    unit_step: int = 0
-    cell_step: int = 0
+    channel_step: int = 0
+    pos_step: int = 0
     byte_stride: int = 0
 
 
-class MappedBuffer(NamedTuple):
+class BufferLayout(NamedTuple):
     """One logical buffer's mapping inside a pool slot -- the sole buffer representation.
 
-    ``layer`` the global layer id the transfer names the buffer's content by;
-    ``name`` the role's name; ``dtype`` the canonical element type (a
+    ``layer_id`` the global layer id the transfer names the buffer's content by;
+    ``role`` the role's name; ``dtype`` the canonical element type (a
     ``_DTYPE_BITS`` name); ``spans`` the cells this rank holds; ``shared``
     whether a peer may receive these bytes (a local-only or derived share is
-    never moved); ``cell_tokens`` the tokens one cell stands for;
+    never moved); ``tokens_per_pos`` the tokens one position stands for;
     ``ring_slots`` the number of slots the buffer is a token ring of, or None;
-    ``opaque`` the bytes move whole or not at all; ``representation`` a packed
+    ``opaque`` the bytes move whole or not at all; ``pack_format`` a packed
     or otherwise dtype-overloading layout's own name (pages carrying their own
     scales, fixed records) so that two element-identical but differently packed
     buffers never pair; ``dup_factor`` how many
@@ -279,16 +280,16 @@ class MappedBuffer(NamedTuple):
     beyond it and the two ranks' places.
     """
 
-    layer: int
-    name: str
+    layer_id: int
+    role: str
     dtype: str | None
-    spans: tuple[CellSpan, ...]
+    spans: tuple[ByteSpan, ...]
     shared: bool = True
-    cell_tokens: int = 1
+    tokens_per_pos: int = 1
     ring_slots: int | None = None
     opaque: bool = False
     dup_factor: int = 1
-    representation: str | None = None
+    pack_format: str | None = None
 
 
 CELLS_MOST = 262_144
@@ -296,27 +297,29 @@ CELLS_MOST = 262_144
 or malicious payloads, not a layout limit)."""
 
 
-def expand_buffer(buf: MappedBuffer) -> list[tuple[int, int, int, int]] | None:
-    """Every cell of ``buf`` as ``(unit, cell, byte_offset, elem_bytes)`` rows; None
-    where a span is malformed (non-int fields, negative counts or offsets, mixed
-    element widths, or more than ``CELLS_MOST`` cells)."""
+def _expand_points(buf: BufferLayout) -> tuple[tuple[int, int, int, int], ...] | None:
+    """Every cell of ``buf`` as ``(channel, pos, byte_offset, elem_bytes)`` rows,
+    shared across callers; ``None`` where the buffer or a span is malformed --
+    type-checked before the cache so an unhashable shape answers ``None``, never
+    a ``TypeError``."""
+    if (
+        type(buf) is not BufferLayout
+        or type(buf.spans) is not tuple
+        or any(
+            type(span) is not ByteSpan or not all(type(v) is int for v in span)
+            for span in buf.spans
+        )
+    ):
+        return None
+    return _expand_cached(buf)
+
+
+@lru_cache(maxsize=1024)
+def _expand_cached(buf: BufferLayout) -> tuple[tuple[int, int, int, int], ...] | None:
     out: list[tuple[int, int, int, int]] = []
     elem_bytes = buf.spans[0].elem_bytes if buf.spans else 0
+    total = 0
     for span in buf.spans:
-        if any(
-            not isinstance(value, int) or isinstance(value, bool)
-            for value in (
-                span.unit_start,
-                span.cell_start,
-                span.byte_offset,
-                span.elem_bytes,
-                span.count,
-                span.unit_step,
-                span.cell_step,
-                span.byte_stride,
-            )
-        ):
-            return None
         if (
             span.count < 1
             or span.elem_bytes < 1
@@ -324,16 +327,25 @@ def expand_buffer(buf: MappedBuffer) -> list[tuple[int, int, int, int]] | None:
             or span.elem_bytes != elem_bytes
         ):
             return None
+        total += span.count
+        if total > CELLS_MOST:
+            return None
         for k in range(span.count):
-            unit = span.unit_start + k * span.unit_step
-            cell = span.cell_start + k * span.cell_step
+            unit = span.channel_start + k * span.channel_step
+            cell = span.pos_start + k * span.pos_step
             off = span.byte_offset + k * span.byte_stride
             if unit < 0 or cell < 0 or off < 0:
                 return None
             out.append((unit, cell, off, span.elem_bytes))
-        if len(out) > CELLS_MOST:
-            return None
-    return out
+    return tuple(out)
+
+
+def expand_buffer(buf: BufferLayout) -> list[tuple[int, int, int, int]] | None:
+    """Every cell of ``buf`` as ``(channel, pos, byte_offset, elem_bytes)`` rows; None
+    where a span is malformed (non-int fields, negative counts or offsets, mixed
+    element widths, or more than ``CELLS_MOST`` cells)."""
+    points = _expand_points(buf)
+    return None if points is None else list(points)
 
 
 # -- the wire self-description --------------------------------------------------------------------
@@ -397,7 +409,7 @@ class PoolLayout(NamedTuple):
     is_state: bool
     page_tokens: int
     slot_bytes: int
-    buffers: tuple[MappedBuffer, ...]
+    buffers: tuple[BufferLayout, ...]
     base_address: int = 0
     slot_stride_bytes: int = 0
     num_slots: int = 0
@@ -426,16 +438,16 @@ class PoolLayout(NamedTuple):
             "slot_bytes": self.slot_bytes,
             "buffers": [
                 [
-                    b.layer,
-                    b.name,
+                    b.layer_id,
+                    b.role,
                     b.dtype,
                     [list(s) for s in b.spans],
                     b.shared,
-                    b.cell_tokens,
+                    b.tokens_per_pos,
                     b.ring_slots,
                     b.opaque,
                     b.dup_factor,
-                    b.representation,
+                    b.pack_format,
                 ]
                 for b in self.buffers
             ],
@@ -451,17 +463,17 @@ class PoolLayout(NamedTuple):
     @classmethod
     def from_dict(cls, data: dict) -> "PoolLayout":
         buffers = tuple(
-            MappedBuffer(
-                layer=int(b[0]),
-                name=str(b[1]),
+            BufferLayout(
+                layer_id=int(b[0]),
+                role=str(b[1]),
                 dtype=None if b[2] is None else str(b[2]),
-                spans=tuple(CellSpan(*(int(v) for v in span)) for span in b[3]),
+                spans=tuple(ByteSpan(*(int(v) for v in span)) for span in b[3]),
                 shared=bool(b[4]),
-                cell_tokens=int(b[5]),
+                tokens_per_pos=int(b[5]),
                 ring_slots=None if b[6] is None else int(b[6]),
                 opaque=bool(b[7]),
                 dup_factor=int(b[8]),
-                representation=None if len(b) < 10 else b[9],
+                pack_format=None if len(b) < 10 else b[9],
             )
             for b in data["buffers"]
         )
@@ -607,7 +619,7 @@ class KVLayout(NamedTuple):
 def validate_pool(pool: PoolLayout) -> None:
     """Refuse a malformed ``PoolLayout`` -- every check the transfer leans on:
     exact int fields, cells inside the page's cell bound, bytes inside the
-    slot, no duplicate ``(layer, name, unit, cell)``, no overlapping bytes
+    slot, no duplicate ``(layer, name, channel, pos)``, no overlapping bytes
     across all the slot's buffers."""
     if (
         not isinstance(pool.page_tokens, int)
@@ -623,50 +635,80 @@ def validate_pool(pool: PoolLayout) -> None:
         raise ValueError(f"pool {pool.pool_idx}: slot_bytes {pool.slot_bytes!r}")
     seen_coords: set[tuple[int, str, int, int]] = set()
     intervals: list[tuple[int, int]] = []
+    shared_meta: dict[tuple[int, str], tuple] = {}
     for buf in pool.buffers:
         if (
-            not isinstance(buf.layer, int)
-            or isinstance(buf.layer, bool)
-            or buf.layer < 0
-            or not isinstance(buf.name, str)
+            not isinstance(buf.layer_id, int)
+            or isinstance(buf.layer_id, bool)
+            or buf.layer_id < 0
+            or not isinstance(buf.role, str)
             or not isinstance(buf.shared, bool)
             or not isinstance(buf.opaque, bool)
-            or not isinstance(buf.cell_tokens, int)
-            or isinstance(buf.cell_tokens, bool)
-            or buf.cell_tokens < 1
-            or pool.page_tokens % buf.cell_tokens != 0
-            or (buf.ring_slots is not None and buf.ring_slots <= 0)
+            or not isinstance(buf.tokens_per_pos, int)
+            or isinstance(buf.tokens_per_pos, bool)
+            or buf.tokens_per_pos < 1
+            or pool.page_tokens % buf.tokens_per_pos != 0
+            or (
+                buf.ring_slots is not None
+                and (
+                    not isinstance(buf.ring_slots, int)
+                    or isinstance(buf.ring_slots, bool)
+                    or buf.ring_slots <= 0
+                )
+            )
             or not isinstance(buf.dup_factor, int)
+            or isinstance(buf.dup_factor, bool)
             or buf.dup_factor < 1
-            or (buf.representation is not None and not isinstance(buf.representation, str))
+            or (buf.pack_format is not None and not isinstance(buf.pack_format, str))
         ):
-            raise ValueError(f"pool {pool.pool_idx}: malformed buffer ({buf.layer}, {buf.name})")
+            raise ValueError(f"pool {pool.pool_idx}: malformed buffer ({buf.layer_id}, {buf.role})")
         if buf.dtype is not None and not isinstance(buf.dtype, str):
             raise ValueError(
-                f"pool {pool.pool_idx}: buffer ({buf.layer}, {buf.name}) has a non-string dtype"
+                f"pool {pool.pool_idx}: buffer ({buf.layer_id}, {buf.role}) has a non-string dtype"
             )
-        cells = expand_buffer(buf)
+        cells = _expand_points(buf)
         if cells is None:
             raise ValueError(
-                f"pool {pool.pool_idx}: buffer ({buf.layer}, {buf.name}) has malformed spans"
+                f"pool {pool.pool_idx}: buffer ({buf.layer_id}, {buf.role}) has malformed spans"
             )
-        page_cells = pool.page_tokens // buf.cell_tokens
+        if not cells:
+            raise ValueError(
+                f"pool {pool.pool_idx}: buffer ({buf.layer_id}, {buf.role}) declares no cells"
+            )
+        if buf.opaque:
+            # An opaque buffer moves whole by extent: its bytes must form one
+            # contiguous block, or nothing says where the gaps went.
+            ends = [off + elem for _, _, off, elem in cells]
+            if max(ends) - min(off for _, _, off, _ in cells) != len(cells) * cells[0][3]:
+                raise ValueError(
+                    f"pool {pool.pool_idx}: opaque buffer ({buf.layer_id}, {buf.role}) "
+                    "is not one contiguous block"
+                )
+        if buf.shared:
+            meta_key = (buf.layer_id, buf.role)
+            meta = (buf.tokens_per_pos, cells[0][3], buf.dtype, buf.pack_format, buf.opaque)
+            if shared_meta.setdefault(meta_key, meta) != meta:
+                raise ValueError(
+                    f"pool {pool.pool_idx}: shared buffers of ({buf.layer_id}, {buf.role}) "
+                    "state different metadata"
+                )
+        page_cells = pool.page_tokens // buf.tokens_per_pos
         for unit, cell, off, elem in cells:
             if cell >= page_cells:
                 raise ValueError(
-                    f"pool {pool.pool_idx}: buffer ({buf.layer}, {buf.name}) cell "
+                    f"pool {pool.pool_idx}: buffer ({buf.layer_id}, {buf.role}) cell "
                     f"{cell} exceeds the page's {page_cells} cells"
                 )
             if off + elem > pool.slot_bytes:
                 raise ValueError(
-                    f"pool {pool.pool_idx}: buffer ({buf.layer}, {buf.name}) bytes "
+                    f"pool {pool.pool_idx}: buffer ({buf.layer_id}, {buf.role}) bytes "
                     f"[{off}, {off + elem}) exceed the slot's {pool.slot_bytes}"
                 )
-            coord = (buf.layer, buf.name, unit, cell)
+            coord = (buf.layer_id, buf.role, unit, cell)
             if coord in seen_coords:
                 raise ValueError(
                     f"pool {pool.pool_idx}: duplicate logical cell "
-                    f"({buf.layer}, {buf.name}, {unit}, {cell})"
+                    f"({buf.layer_id}, {buf.role}, {unit}, {cell})"
                 )
             seen_coords.add(coord)
             intervals.append((off, off + elem))
@@ -683,20 +725,23 @@ def format_digest(pool: PoolLayout) -> str:
     identically and different layouts hash differently."""
     rows = sorted(
         (
-            b.layer,
-            b.name,
+            b.layer_id,
+            b.role,
             b.dtype or "",
-            b.cell_tokens,
+            b.tokens_per_pos,
             int(b.shared),
             int(b.opaque),
             b.ring_slots or 0,
+            b.pack_format or "",
+            pool.page_tokens,
+            pool.slot_bytes,
             unit,
             cell,
             off,
             elem,
         )
         for b in pool.buffers
-        for (unit, cell, off, elem) in (expand_buffer(b) or ())
+        for (unit, cell, off, elem) in (_expand_points(b) or ())
     )
     return hashlib.sha256(repr(rows).encode()).hexdigest()
 
@@ -738,7 +783,7 @@ class RingCopyPlan(NamedTuple):
 
 
 def _owns_buffer_transfer(
-    src_layout: KVLayout, dst_layout: KVLayout, src_buf: MappedBuffer, dst_buf: MappedBuffer
+    src_layout: KVLayout, dst_layout: KVLayout, src_buf: BufferLayout, dst_buf: BufferLayout
 ) -> bool:
     """Whether this source rank is the elected sender of one buffer pair's cells.
 
@@ -767,8 +812,8 @@ def _ring_copy_plan(
     dst_layout: KVLayout,
     src_pool: PoolLayout,
     dst_pool: PoolLayout,
-    src_bufs: list[MappedBuffer],
-    dst_bufs: list[MappedBuffer],
+    src_bufs: list[BufferLayout],
+    dst_bufs: list[BufferLayout],
 ) -> "RingCopyPlan | None":
     """The ``RingCopyPlan`` of two ring pools, or ``None`` where this sender
     rank owns no overlapping ring buffer's transfer. Pools that pair up on a
@@ -785,23 +830,22 @@ def _ring_copy_plan(
     slot_bytes = 0
     for src_buf in src_bufs:
         for dst_buf in dst_bufs:
-            if src_buf.layer != dst_buf.layer or src_buf.name != dst_buf.name:
+            if src_buf.layer_id != dst_buf.layer_id or src_buf.role != dst_buf.role:
                 continue
             src_cells = expand_buffer(src_buf)
             dst_cells = expand_buffer(dst_buf)
             if not src_cells or not dst_cells:
                 raise ValueError(
-                    f"{where}: ring buffer ({src_buf.layer}, {src_buf.name}) expands to no cells"
+                    f"{where}: ring buffer ({src_buf.layer_id}, {src_buf.role}) expands to no cells"
                 )
             src_elem = src_cells[0][3]
             dst_elem = dst_cells[0][3]
-            name = f"ring buffer ({src_buf.layer}, {src_buf.name})"
+            name = f"ring buffer ({src_buf.layer_id}, {src_buf.role})"
             if src_buf.dtype != dst_buf.dtype:
                 raise ValueError(f"{where}: {name} dtype {src_buf.dtype} != {dst_buf.dtype}")
-            if src_buf.representation != dst_buf.representation:
+            if src_buf.pack_format != dst_buf.pack_format:
                 raise ValueError(
-                    f"{where}: {name} representation "
-                    f"{src_buf.representation} != {dst_buf.representation}"
+                    f"{where}: {name} pack format {src_buf.pack_format} != {dst_buf.pack_format}"
                 )
             if src_elem != dst_elem:
                 raise ValueError(f"{where}: {name} slot_bytes {src_elem} != {dst_elem}")
@@ -859,102 +903,133 @@ def intersect_pool_pair(
                 f"{src_pool.page_tokens} and {dst_pool.page_tokens} tokens a page"
             )
 
-    dst_by_key = {(b.layer, b.name): b for b in dst_bufs}
+    dst_by_key: dict[tuple[int, str], list[BufferLayout]] = {}
+    for dst_buf in dst_bufs:
+        dst_by_key.setdefault((dst_buf.layer_id, dst_buf.role), []).append(dst_buf)
     period_tokens = math.lcm(src_pool.page_tokens, dst_pool.page_tokens)
     period_src = period_tokens // src_pool.page_tokens
     period_dst = period_tokens // dst_pool.page_tokens
 
     src_map: dict[tuple[int, str, int, int], tuple[int, int, int]] = {}
     dst_map: dict[tuple[int, str, int, int], tuple[int, int, int]] = {}
-    for src_buf in src_bufs:
-        dst_buf = dst_by_key.get((src_buf.layer, src_buf.name))
-        if dst_buf is None:
-            continue
-        if src_buf.dtype != dst_buf.dtype:
-            raise ValueError(
-                f"buffer ({src_buf.layer}, {src_buf.name}) dtype differs: "
-                f"{src_buf.dtype} vs {dst_buf.dtype}"
-            )
-        if src_buf.representation != dst_buf.representation:
-            raise ValueError(
-                f"buffer ({src_buf.layer}, {src_buf.name}) representation differs: "
-                f"{src_buf.representation} vs {dst_buf.representation}"
-            )
-        if src_buf.cell_tokens != dst_buf.cell_tokens:
-            raise ValueError(
-                f"buffer ({src_buf.layer}, {src_buf.name}) cell width differs: "
-                f"{src_buf.cell_tokens} vs {dst_buf.cell_tokens} tokens"
-            )
-        if bool(src_buf.opaque) != bool(dst_buf.opaque):
-            raise ValueError(f"buffer ({src_buf.layer}, {src_buf.name}) opaque flag differs")
-        src_cells = expand_buffer(src_buf)
-        dst_cells = expand_buffer(dst_buf)
-        if src_cells is None or dst_cells is None:
-            raise ValueError(f"buffer ({src_buf.layer}, {src_buf.name}) has malformed spans")
-        if src_buf.opaque:
-            # An opaque buffer moves whole or not at all: identical cell
-            # layout on both sides, then one segment per contiguous extent.
-            if not _owns_buffer_transfer(src_layout, dst_layout, src_buf, dst_buf):
-                continue
-            if sorted(src_cells) != sorted(dst_cells):
-                raise ValueError(
-                    f"opaque buffer ({src_buf.layer}, {src_buf.name}) cell "
-                    "layout differs between peers"
-                )
-            continue
-        if not _owns_buffer_transfer(src_layout, dst_layout, src_buf, dst_buf):
-            continue
-        pc_s = src_pool.page_tokens // src_buf.cell_tokens
-        pc_d = dst_pool.page_tokens // dst_buf.cell_tokens
-        for unit, cell, off, elem in src_cells:
-            for p in range(period_src):
-                key = (src_buf.layer, src_buf.name, unit, p * pc_s + cell)
-                src_map[key] = (p, off, elem)
-        for unit, cell, off, elem in dst_cells:
-            for p in range(period_dst):
-                key = (dst_buf.layer, dst_buf.name, unit, p * pc_d + cell)
-                dst_map[key] = (p, off, elem)
-
-    # Opaque matched buffers contribute their own segment rows.
     segs: list[CopySeg] = []
     for src_buf in src_bufs:
-        dst_buf = dst_by_key.get((src_buf.layer, src_buf.name))
-        if (
-            dst_buf is not None
-            and src_buf.opaque
-            and src_buf.dtype == dst_buf.dtype
-            and _owns_buffer_transfer(src_layout, dst_layout, src_buf, dst_buf)
-        ):
-            for unit, cell, off, elem in expand_buffer(src_buf) or ():
-                segs.append(CopySeg(0, off, 0, off, elem))
+        dst_list = dst_by_key.get((src_buf.layer_id, src_buf.role))
+        if not dst_list:
+            continue
+        for dst_buf in dst_list:
+            if src_buf.dtype != dst_buf.dtype:
+                raise ValueError(
+                    f"buffer ({src_buf.layer_id}, {src_buf.role}) dtype differs: "
+                    f"{src_buf.dtype} vs {dst_buf.dtype}"
+                )
+            if src_buf.pack_format != dst_buf.pack_format:
+                raise ValueError(
+                    f"buffer ({src_buf.layer_id}, {src_buf.role}) pack format differs: "
+                    f"{src_buf.pack_format} vs {dst_buf.pack_format}"
+                )
+            if src_buf.tokens_per_pos != dst_buf.tokens_per_pos:
+                raise ValueError(
+                    f"buffer ({src_buf.layer_id}, {src_buf.role}) cell width differs: "
+                    f"{src_buf.tokens_per_pos} vs {dst_buf.tokens_per_pos} tokens"
+                )
+            if bool(src_buf.opaque) != bool(dst_buf.opaque):
+                raise ValueError(f"buffer ({src_buf.layer_id}, {src_buf.role}) opaque flag differs")
+        src_cells = _expand_points(src_buf)
+        if src_cells is None:
+            raise ValueError(f"buffer ({src_buf.layer_id}, {src_buf.role}) has malformed spans")
+        if src_buf.opaque:
+            # An opaque buffer moves whole or not at all: the same logical
+            # cells on both sides, one contiguous extent each of equal
+            # length -- the bytes may lie at different offsets of the slot.
+            if src_pool.page_tokens != dst_pool.page_tokens:
+                raise ValueError(
+                    f"opaque buffer ({src_buf.layer_id}, {src_buf.role}) cannot "
+                    "realign across pools of "
+                    f"{src_pool.page_tokens} and {dst_pool.page_tokens} tokens a page"
+                )
+            for dst_buf in dst_list:
+                if not _owns_buffer_transfer(src_layout, dst_layout, src_buf, dst_buf):
+                    continue
+                dst_cells = _expand_points(dst_buf)
+                if dst_cells is None:
+                    raise ValueError(
+                        f"buffer ({dst_buf.layer_id}, {dst_buf.role}) has malformed spans"
+                    )
+                if {(u, c) for u, c, _, _ in src_cells} != {(u, c) for u, c, _, _ in dst_cells}:
+                    raise ValueError(
+                        f"opaque buffer ({src_buf.layer_id}, {src_buf.role}) cell "
+                        "layout differs between peers"
+                    )
+                s_lo = min(off for _, _, off, _ in src_cells)
+                s_hi = max(off + elem for _, _, off, elem in src_cells)
+                d_lo = min(off for _, _, off, _ in dst_cells)
+                d_hi = max(off + elem for _, _, off, elem in dst_cells)
+                if s_hi - s_lo != d_hi - d_lo:
+                    raise ValueError(
+                        f"opaque buffer ({src_buf.layer_id}, {src_buf.role}) byte "
+                        "extent differs between peers"
+                    )
+                segs.append(CopySeg(0, s_lo, 0, d_lo, s_hi - s_lo))
+            continue
+        owned = False
+        for dst_buf in dst_list:
+            if not _owns_buffer_transfer(src_layout, dst_layout, src_buf, dst_buf):
+                continue
+            owned = True
+            dst_cells = _expand_points(dst_buf)
+            if dst_cells is None:
+                raise ValueError(f"buffer ({dst_buf.layer_id}, {dst_buf.role}) has malformed spans")
+            pc_d = dst_pool.page_tokens // dst_buf.tokens_per_pos
+            for unit, cell, off, elem in dst_cells:
+                for p in range(period_dst):
+                    key = (dst_buf.layer_id, dst_buf.role, unit, p * pc_d + cell)
+                    dst_map[key] = (p, off, elem)
+        if not owned:
+            continue
+        pc_s = src_pool.page_tokens // src_buf.tokens_per_pos
+        for unit, cell, off, elem in src_cells:
+            for p in range(period_src):
+                key = (src_buf.layer_id, src_buf.role, unit, p * pc_s + cell)
+                src_map[key] = (p, off, elem)
 
     if not src_map or not dst_map:
         return (1, 1, segs) if segs else None
 
-    # Intersect the global cell coordinates once per period, then merge
-    # adjacent runs that are contiguous on both sides within one page pair.
-    merged: dict[tuple[int, int], list[CopySeg]] = {}
-    for key in sorted(set(src_map) & set(dst_map)):
+    # Intersect the global cell coordinates once per period, then within
+    # each page pair merge adjacent runs that are contiguous on both ends:
+    # sorted by byte offset, not logical order, so token-outer cells of one
+    # token coalesce into one segment.
+    by_page: dict[tuple[int, int], list[tuple[int, int, int]]] = {}
+    for key in set(src_map) & set(dst_map):
         s_page, s_off, elem = src_map[key]
         d_page, d_off, d_elem = dst_map[key]
         if elem != d_elem:
             raise ValueError(f"cell {key} element width differs: {elem} vs {d_elem}")
-        tag = (s_page, d_page)
-        run = merged.get(tag)
-        if (
-            run
-            and run[-1].src_offset + run[-1].nbytes == s_off
-            and run[-1].dst_offset + run[-1].nbytes == d_off
-        ):
-            run[-1] = CopySeg(
-                s_page, run[-1].src_offset, d_page, run[-1].dst_offset, run[-1].nbytes + elem
-            )
-        else:
-            merged.setdefault(tag, []).append(CopySeg(s_page, s_off, d_page, d_off, elem))
+        by_page.setdefault((s_page, d_page), []).append((s_off, d_off, elem))
+    merged: dict[tuple[int, int], list[CopySeg]] = {}
+    for tag, elems in by_page.items():
+        run = merged[tag] = []
+        for s_off, d_off, elem in sorted(elems):
+            if (
+                run
+                and run[-1].src_offset + run[-1].nbytes == s_off
+                and run[-1].dst_offset + run[-1].nbytes == d_off
+            ):
+                run[-1] = CopySeg(
+                    tag[0],
+                    run[-1].src_offset,
+                    tag[1],
+                    run[-1].dst_offset,
+                    run[-1].nbytes + elem,
+                )
+            else:
+                run.append(CopySeg(tag[0], s_off, tag[1], d_off, elem))
     for tag in sorted(merged):
         segs.extend(merged[tag])
     if not segs:
         return None
+    segs.sort(key=lambda seg: (seg.src_rel_page, seg.src_offset, seg.dst_rel_page, seg.dst_offset))
     return period_src, period_dst, segs
 
 
@@ -1021,7 +1096,11 @@ def _rank_in(
     outer to inner; "tp" the tensor ranks of its attention data-parallel
     group, "cp" the context-parallel parts."""
     size, rank = 1, 0
+    seen: set[str] = set()
     for dim in dims:
+        if dim in seen:
+            raise ValueError(f"duplicate grid dimension {dim!r}")
+        seen.add(dim)
         if dim == "tp":
             n, r = tp_ranks, tp_place
         elif dim == "cp":
@@ -1123,7 +1202,7 @@ _UNSET = object()
 @dataclass
 class BufferContext:
     """The facts around one buffer its mapping's answer may rely on, and the
-    conveniences for answering: a ``CellSpan`` builder, a ``MappedBuffer``
+    conveniences for answering: a ``ByteSpan`` builder, a ``BufferLayout``
     builder that defaults the buffer's layer, name and element type, and
     ``refuse`` for a refusal with the buffer's own words.
 
@@ -1143,8 +1222,8 @@ class BufferContext:
     cp_parts: int
     attn_group: int
     refusals: list
-    name: str = ""
-    layer: int = 0
+    role: str = ""
+    layer_id: int = 0
     offset: int = 0
     dtype: str | None = None
     # Set by a ring mapping: the number of cells of the ring this buffer lies
@@ -1153,60 +1232,60 @@ class BufferContext:
 
     def span(
         self,
-        unit_start: int,
-        cell_start: int,
+        channel_start: int,
+        pos_start: int,
         byte_offset: int,
         elem_bytes: int,
         count: int = 1,
-        unit_step: int = 0,
-        cell_step: int = 0,
+        channel_step: int = 0,
+        pos_step: int = 0,
         byte_stride: int = 0,
-    ) -> CellSpan:
-        """One ``CellSpan`` of a buffer's answer: ``count`` cells, the ``k``-th
-        the logical ``(unit_start + k*unit_step, cell_start + k*cell_step)``
+    ) -> ByteSpan:
+        """One ``ByteSpan`` of a buffer's answer: ``count`` cells, the ``k``-th
+        the logical ``(channel_start + k*channel_step, pos_start + k*pos_step)``
         at bytes ``[byte_offset + k*byte_stride, +elem_bytes)`` of the page
         slot."""
-        return CellSpan(
-            unit_start,
-            cell_start,
+        return ByteSpan(
+            channel_start,
+            pos_start,
             byte_offset,
             elem_bytes,
             count,
-            unit_step,
-            cell_step,
+            channel_step,
+            pos_step,
             byte_stride,
         )
 
     def buffer(
         self,
-        spans: Iterable[CellSpan],
+        spans: Iterable[ByteSpan],
         *,
-        name: str | None = None,
-        layer: int | None = None,
+        role: str | None = None,
+        layer_id: int | None = None,
         dtype: Any = _UNSET,
         shared: bool = True,
-        cell_tokens: int = 1,
+        tokens_per_pos: int = 1,
         ring_slots: int | None = None,
         opaque: bool = False,
         dup_factor: int = 1,
-        representation: str | None = None,
-    ) -> MappedBuffer:
-        """One ``MappedBuffer`` of this buffer: its layer, name and element
+        pack_format: str | None = None,
+    ) -> BufferLayout:
+        """One ``BufferLayout`` of this buffer: its layer, name and element
         type default to the buffer's own (``dtype=None`` states none)."""
         resolved = self.dtype if dtype is _UNSET else dtype
         if resolved is not None:
             resolved = canonical_dtype(resolved)
-        return MappedBuffer(
-            layer=self.layer if layer is None else layer,
-            name=self.name if name is None else name,
+        return BufferLayout(
+            layer_id=self.layer_id if layer_id is None else layer_id,
+            role=self.role if role is None else role,
             dtype=resolved,
             spans=tuple(spans),
             shared=shared,
-            cell_tokens=cell_tokens,
+            tokens_per_pos=tokens_per_pos,
             ring_slots=ring_slots,
             opaque=opaque,
             dup_factor=dup_factor,
-            representation=representation,
+            pack_format=pack_format,
         )
 
     def refuse(self, code: str, detail: str) -> None:
@@ -1217,12 +1296,16 @@ class BufferContext:
 # -- the span builders a mapping's fn answers with -----------------------------------------------------
 
 
-def _cell_tokens_of(buf: BufferInfo, ctx: BufferContext, cell_tokens: int | None) -> int | None:
+def _tokens_per_pos_of(
+    buf: BufferInfo, ctx: BufferContext, tokens_per_pos: int | None
+) -> int | None:
     """The tokens one cell of the buffer stands for: the caller's where
     stated, else one page a cell of a recurrent state and one token a cell
     of attention KV; None -- with a refusal -- where it does not divide the
     page."""
-    resolved = cell_tokens if cell_tokens is not None else (ctx.page_tokens if buf.is_state else 1)
+    resolved = (
+        tokens_per_pos if tokens_per_pos is not None else (ctx.page_tokens if buf.is_state else 1)
+    )
     if (
         not isinstance(resolved, int)
         or isinstance(resolved, bool)
@@ -1231,7 +1314,7 @@ def _cell_tokens_of(buf: BufferInfo, ctx: BufferContext, cell_tokens: int | None
     ):
         ctx.refuse(
             Refusal.LAYOUT_ERROR,
-            f"layer {buf.global_layer_id}: cell_tokens {resolved} of role {buf.name} does not "
+            f"layer {buf.global_layer_id}: tokens_per_pos {resolved} of role {buf.name} does not "
             f"divide the page's {ctx.page_tokens} tokens",
         )
         return None
@@ -1268,20 +1351,29 @@ def _by_head_buffers(
     ctx: BufferContext,
     *,
     order: "Order | None" = None,
-    cell_tokens: int | None = None,
+    tokens_per_pos: int | None = None,
     total_heads: int | None = None,
     head_bytes: int | None = None,
-) -> "list[MappedBuffer]":
+) -> "list[BufferLayout]":
     """The mapped buffer of one split by head over the ranks of its grid: a
     contiguous even run of the layer's heads, in the declared order, else
     the backend's arrangement, else HND. A buffer whose heads are unknown --
     or, of attention KV, whose total is -- is refused ``NOT_TOTAL``. When
     the ranks outnumber the heads, each head is replicated over a contiguous
     group of them and ``dup_factor`` counts the copies."""
-    ct = _cell_tokens_of(buf, ctx, cell_tokens)
+    ct = _tokens_per_pos_of(buf, ctx, tokens_per_pos)
     if ct is None:
         return []
     page_cells = ctx.page_tokens // ct
+    for label, value in (("head_bytes", head_bytes), ("total_heads", total_heads)):
+        if value is not None and (
+            not isinstance(value, int) or isinstance(value, bool) or value <= 0
+        ):
+            ctx.refuse(
+                Refusal.LAYOUT_ERROR,
+                f"layer {buf.global_layer_id}: {label} {value!r} is no positive count",
+            )
+            return []
     resolved_head_bytes, resolved_total = head_bytes, total_heads
     if resolved_head_bytes is None and not buf.is_state:
         kv_local = int(buf.kv_heads_local or 0)
@@ -1331,7 +1423,7 @@ def _by_head_buffers(
     # all of a one-head (latent) cache.
     dup = max(1, ctx.attn_group // resolved_total) if resolved_total else 1
     if resolved_total == 1:
-        begin, count = 0, local
+        begin, count = 0, 1
     elif resolved_total % ctx.ranks == 0:
         begin, count = (
             ctx.rank_index * (resolved_total // ctx.ranks),
@@ -1347,6 +1439,13 @@ def _by_head_buffers(
             Refusal.NOT_TOTAL,
             f"layer {buf.model_layer} has KV heads that the ranks do not divide "
             f"({resolved_total} over {ctx.ranks})",
+        )
+        return []
+    if local != count:
+        ctx.refuse(
+            Refusal.FORMAT_INVALID,
+            f"layer {buf.global_layer_id}: buffer holds {local} heads, expected {count} "
+            f"for {resolved_total} heads over {ctx.ranks} ranks",
         )
         return []
     final_order = _order_of(buf, order, local, ctx.refusals)
@@ -1391,20 +1490,27 @@ def _by_head_buffers(
             f"number of cells of {local} KV heads x {page_cells} cells",
         )
         return []
-    return [ctx.buffer(spans, cell_tokens=ct, dup_factor=dup)]
+    return [ctx.buffer(spans, tokens_per_pos=ct, dup_factor=dup)]
 
 
 def _sectioned_buffers(
     buf: BufferInfo,
     ctx: BufferContext,
     section_bytes: Sequence[int],
-) -> "list[MappedBuffer]":
+) -> "list[BufferLayout]":
     """The mapped buffers of one that is a concatenation of sections, one
-    ``MappedBuffer`` a section of this place's elements of it, named
+    ``BufferLayout`` a section of this place's elements of it, named
     ``<role>:sec<i>``: as Mamba2's conv state ``[x | B | C]`` resharded
     between two tensor-parallel sizes does -- every element a unit, so any
     grid ratio meets byte-exact."""
-    if sum(section_bytes) != buf.size:
+    if (
+        not section_bytes
+        or any(
+            not isinstance(share, int) or isinstance(share, bool) or share <= 0
+            for share in section_bytes
+        )
+        or sum(section_bytes) != buf.size
+    ):
         ctx.refuse(
             Refusal.FORMAT_INVALID,
             f"layer {buf.global_layer_id}: sections of {list(section_bytes)} bytes do not "
@@ -1422,8 +1528,8 @@ def _sectioned_buffers(
         out.append(
             ctx.buffer(
                 (ctx.span(ctx.rank_index * units, 0, base, elem_bytes, units, 1, 0, elem_bytes),),
-                name=f"{buf.name}:sec{index}",
-                cell_tokens=ctx.page_tokens,
+                role=f"{buf.name}:sec{index}",
+                tokens_per_pos=ctx.page_tokens,
                 dup_factor=max(1, ctx.attn_group // ctx.ranks),
             )
         )
@@ -1435,38 +1541,50 @@ def _replicated_buffers(
     buf: BufferInfo,
     ctx: BufferContext,
     *,
-    cell_tokens: int | None = None,
-) -> "list[MappedBuffer]":
+    tokens_per_pos: int | None = None,
+) -> "list[BufferLayout]":
     """The mapped buffer of one every rank holds whole and alike: one unit's
     cells in page order where the cells divide it, one whole opaque cell
     where they do not."""
-    ct = _cell_tokens_of(buf, ctx, cell_tokens)
+    ct = _tokens_per_pos_of(buf, ctx, tokens_per_pos)
     if ct is None:
         return []
+    if buf.size <= 0:
+        ctx.refuse(
+            Refusal.FORMAT_INVALID,
+            f"buffer ({buf.internal_layer_id}, {buf.name}) states {buf.size} bytes",
+        )
+        return []
     page_cells = ctx.page_tokens // ct
-    if buf.size > 0 and buf.size % page_cells == 0:
+    if buf.size % page_cells == 0:
         elem_bytes = buf.size // page_cells
         return [
             ctx.buffer(
                 (ctx.span(0, 0, ctx.offset, elem_bytes, page_cells, 0, 1, elem_bytes),),
-                cell_tokens=ct,
+                tokens_per_pos=ct,
                 dup_factor=max(1, ctx.attn_group),
             )
         ]
     return [
         ctx.buffer(
             (ctx.span(0, 0, ctx.offset, buf.size, 1, 0, 0, 0),),
-            cell_tokens=ctx.page_tokens,
+            tokens_per_pos=ctx.page_tokens,
             opaque=True,
             dup_factor=max(1, ctx.attn_group),
         )
     ]
 
 
-def _ring_buffers(buf: BufferInfo, ctx: BufferContext, slots: int) -> "list[MappedBuffer]":
+def _ring_buffers(buf: BufferInfo, ctx: BufferContext, slots: int) -> "list[BufferLayout]":
     """The mapped buffer of one kept as a ring of ``slots`` cells, one unit:
     of the page's tokens, position ``p`` lies in slot ``p % slots``, as FP4
     MLA's high-precision tail keeps the last so many."""
+    if not isinstance(slots, int) or isinstance(slots, bool) or slots <= 0:
+        ctx.refuse(
+            Refusal.FORMAT_INVALID,
+            f"layer {buf.global_layer_id}: a ring of {slots!r} cells is no positive count",
+        )
+        return []
     ctx.ring_slots = int(slots)
     if ctx.cp_parts != 1:
         ctx.refuse(
@@ -1488,7 +1606,7 @@ def _ring_buffers(buf: BufferInfo, ctx: BufferContext, slots: int) -> "list[Mapp
     return [
         ctx.buffer(
             (ctx.span(0, 0, ctx.offset, elem, int(slots), 0, 1, elem),),
-            cell_tokens=1,
+            tokens_per_pos=1,
             ring_slots=int(slots),
             dup_factor=max(1, ctx.attn_group),
         )
@@ -1496,17 +1614,23 @@ def _ring_buffers(buf: BufferInfo, ctx: BufferContext, slots: int) -> "list[Mapp
 
 
 def _opaque_buffers(
-    buf: BufferInfo, ctx: BufferContext, *, cell_tokens: int | None = None
-) -> "list[MappedBuffer]":
+    buf: BufferInfo, ctx: BufferContext, *, tokens_per_pos: int | None = None
+) -> "list[BufferLayout]":
     """The one opaque mapped buffer of one that is this rank's own share and
     never moves -- an untransferred or derived role's -- covering the
     slot's bytes."""
-    ct = cell_tokens if cell_tokens is not None else ctx.page_tokens
+    if buf.size <= 0:
+        ctx.refuse(
+            Refusal.FORMAT_INVALID,
+            f"buffer ({buf.internal_layer_id}, {buf.name}) states {buf.size} bytes",
+        )
+        return []
+    ct = tokens_per_pos if tokens_per_pos is not None else ctx.page_tokens
     return [
         ctx.buffer(
             (ctx.span(0, 0, ctx.offset, buf.size, 1, 0, 0, 0),),
             shared=False,
-            cell_tokens=ct,
+            tokens_per_pos=ct,
             opaque=True,
         )
     ]
@@ -1549,11 +1673,11 @@ class BufferMapping:
     mapping=...)``.
 
     ``fn`` is the ``(buf, ctx)`` answer that lays the buffer's bytes out as
-    ``MappedBuffer``s -- one factory's builder or any custom function;
+    ``BufferLayout``s -- one factory's builder or any custom function;
     ``derived`` a role a receiver rebuilds rather than receives;
     ``local_only`` local scratch or replay state that never moves;
     ``request_rebuilt`` a role the receiver rebuilds per request, refused
-    fail-closed; ``packed_rep`` the packed representation a non-state buffer's
+    fail-closed; ``pack_format`` the packed representation a non-state buffer's
     bytes hold (pages with their own scales, fixed records): buffers name
     theirs so element-identical but differently packed pairs never match;
     ``is_state`` recurrent state rather than attention KV (an
@@ -1567,7 +1691,7 @@ class BufferMapping:
     derived: bool = False
     local_only: bool = False
     request_rebuilt: bool = False
-    packed_rep: str | None = None
+    pack_format: str | None = None
     is_state: bool = False
     split_dims: tuple[str, ...] | None = None
     dtype: str | None = None
@@ -1595,6 +1719,14 @@ def _as_buffer_mapping(mapping: Any) -> BufferMapping:
 def _mapping_kwargs(*, dtype: Any = None, split_dims: Sequence[str] | None = None, **flags) -> dict:
     """The ``BufferMapping`` fields a factory's ``dtype``/``split_dims``
     kwargs state, normalized; ``flags`` pass through as they are."""
+    if split_dims is not None:
+        seen: set[str] = set()
+        for dim in split_dims:
+            if dim not in GRID_DIMENSIONS:
+                raise ValueError(f"{dim!r} is no grid dimension; one of {GRID_DIMENSIONS}")
+            if dim in seen:
+                raise ValueError(f"duplicate grid dimension {dim!r}")
+            seen.add(dim)
     return {
         **flags,
         "dtype": canonical_dtype(dtype) if dtype is not None else None,
@@ -1605,25 +1737,25 @@ def _mapping_kwargs(*, dtype: Any = None, split_dims: Sequence[str] | None = Non
 def by_head(
     *,
     order: "Order | None" = None,
-    cell_tokens: int | None = None,
+    tokens_per_pos: int | None = None,
     total_heads: int | None = None,
     head_bytes: int | None = None,
     dtype: Any = None,
-    packed_rep: str | None = None,
+    pack_format: str | None = None,
     split_dims: Sequence[str] | None = None,
 ) -> BufferMapping:
     """The buffer splits by head over the ranks (``_by_head_buffers``);
-    ``packed_rep`` names a packed layout its bytes hold."""
+    ``pack_format`` names a packed layout its bytes hold."""
     return BufferMapping(
         fn=lambda buf, ctx: _by_head_buffers(
             buf,
             ctx,
             order=order,
-            cell_tokens=cell_tokens,
+            tokens_per_pos=tokens_per_pos,
             total_heads=total_heads,
             head_bytes=head_bytes,
         ),
-        **_mapping_kwargs(dtype=dtype, packed_rep=packed_rep, split_dims=split_dims),
+        **_mapping_kwargs(dtype=dtype, pack_format=pack_format, split_dims=split_dims),
         declared_kind="nhd" if order is NHD or order == "nhd" else "indexed",
         declared_bytes_per_head=None if head_bytes is None else int(head_bytes),
     )
@@ -1648,18 +1780,18 @@ def sectioned(
 
 def replicated(
     *,
-    cell_tokens: int | None = None,
+    tokens_per_pos: int | None = None,
     request_rebuilt: bool = False,
     dtype: Any = None,
-    packed_rep: str | None = None,
+    pack_format: str | None = None,
     split_dims: Sequence[str] | None = None,
 ) -> BufferMapping:
     """Every rank holds the buffer whole and alike (``_replicated_buffers``);
-    ``packed_rep`` names a packed layout its bytes hold."""
+    ``pack_format`` names a packed layout its bytes hold."""
     return BufferMapping(
-        fn=lambda buf, ctx: _replicated_buffers(buf, ctx, cell_tokens=cell_tokens),
+        fn=lambda buf, ctx: _replicated_buffers(buf, ctx, tokens_per_pos=tokens_per_pos),
         request_rebuilt=request_rebuilt,
-        **_mapping_kwargs(dtype=dtype, packed_rep=packed_rep, split_dims=split_dims),
+        **_mapping_kwargs(dtype=dtype, pack_format=pack_format, split_dims=split_dims),
         declared_kind="replicated",
     )
 
@@ -1679,20 +1811,20 @@ def ring(
     )
 
 
-def local_only(*, cell_tokens: int | None = None) -> BufferMapping:
+def local_only(*, tokens_per_pos: int | None = None) -> BufferMapping:
     """The buffer is local scratch or replay state: each rank's own share,
     never moved."""
     return BufferMapping(
-        fn=lambda buf, ctx: _opaque_buffers(buf, ctx, cell_tokens=cell_tokens),
+        fn=lambda buf, ctx: _opaque_buffers(buf, ctx, tokens_per_pos=tokens_per_pos),
         local_only=True,
     )
 
 
-def derived(*, cell_tokens: int | None = None) -> BufferMapping:
+def derived(*, tokens_per_pos: int | None = None) -> BufferMapping:
     """The buffer's role is rebuilt locally by a receiver: each rank's own
     share."""
     return BufferMapping(
-        fn=lambda buf, ctx: _opaque_buffers(buf, ctx, cell_tokens=cell_tokens),
+        fn=lambda buf, ctx: _opaque_buffers(buf, ctx, tokens_per_pos=tokens_per_pos),
         derived=True,
     )
 
@@ -1737,7 +1869,7 @@ def renumber_buffer_mappings(retained_layer_ids: Sequence[int]) -> None:
     active.update(remapped)
 
 
-class _MappedBuffer:
+class _MappedBufferConfig:
     """A ``BufferConfig`` created with a ``mapping``: the native config it
     wraps, which every attribute reads through to, and the mapping it
     declared."""
@@ -1772,13 +1904,13 @@ def _cpp_config_class(name: str) -> type:
 def _cpp_wrapper(name: str, build: Callable, *, mapped_ok: bool = False) -> type:
     """A stand-in class for the native config ``name``: calling it delegates
     to ``build(native_cls, *args, **kwargs)``, and ``isinstance`` against it
-    answers of the native class (of a ``_MappedBuffer`` too where
+    answers of the native class (of a ``_MappedBufferConfig`` too where
     ``mapped_ok``)."""
 
     class Meta(type):
         def __instancecheck__(cls, instance: Any) -> bool:
             return isinstance(instance, _cpp_config_class(name)) or (
-                mapped_ok and isinstance(instance, _MappedBuffer)
+                mapped_ok and isinstance(instance, _MappedBufferConfig)
             )
 
         def __call__(cls, *args: Any, **kwargs: Any) -> Any:
@@ -1797,12 +1929,12 @@ def _cpp_wrapper(name: str, build: Callable, *, mapped_ok: bool = False) -> type
 def _build_buffer_config(cpp_cls: type, *args: Any, **kwargs: Any) -> Any:
     mapping = kwargs.pop("mapping", None)
     cfg = cpp_cls(*args, **kwargs)
-    return cfg if mapping is None else _MappedBuffer(cfg, _as_buffer_mapping(mapping))
+    return cfg if mapping is None else _MappedBufferConfig(cfg, _as_buffer_mapping(mapping))
 
 
 def _layer_config_args(args: tuple, kwargs: dict) -> tuple[Any, list, tuple, dict]:
     """The ``(layer_id, buffers, args, kwargs)`` of a layer config call, its
-    ``buffers`` replaced by a list the caller may unwrap ``_MappedBuffer``s
+    ``buffers`` replaced by a list the caller may unwrap ``_MappedBufferConfig``s
     in -- positional or by keyword either way."""
     layer_id = kwargs["layer_id"] if "layer_id" in kwargs else args[0]
     if "buffers" in kwargs:
@@ -1816,7 +1948,7 @@ def _layer_config_args(args: tuple, kwargs: dict) -> tuple[Any, list, tuple, dic
 
 
 def _layer_config_builder(*, is_state: bool = False) -> Callable:
-    """The build a layer config wrapper runs: unwrap each ``_MappedBuffer``
+    """The build a layer config wrapper runs: unwrap each ``_MappedBufferConfig``
     in ``buffers`` back to its native config and record its mapping in the
     active collection -- stamped ``is_state`` for a recurrent-state layer
     config. A buffer registered without one records nothing, so a layer
@@ -1826,7 +1958,7 @@ def _layer_config_builder(*, is_state: bool = False) -> Callable:
     def build(cpp_cls: type, *args: Any, **kwargs: Any) -> Any:
         layer_id, buffers, args, kwargs = _layer_config_args(args, kwargs)
         for index, buffer in enumerate(buffers):
-            if isinstance(buffer, _MappedBuffer):
+            if isinstance(buffer, _MappedBufferConfig):
                 mapping = buffer.mapping
                 if is_state and not mapping.is_state:
                     mapping = dataclasses.replace(mapping, is_state=True)
@@ -1839,10 +1971,10 @@ def _layer_config_builder(*, is_state: bool = False) -> Callable:
 
 def _build_region_buffer(cpp_cls: type, *args: Any, **kwargs: Any) -> Any:
     """Build a native ``RegionBuffer``, unwrapping and recording a
-    ``_MappedBuffer``'s mapping as a layer config does."""
+    ``_MappedBufferConfig``'s mapping as a layer config does."""
     layer_id = kwargs["layer_id"] if "layer_id" in kwargs else args[0]
     buffer = kwargs["buffer"] if "buffer" in kwargs else (args[1] if len(args) > 1 else None)
-    if isinstance(buffer, _MappedBuffer):
+    if isinstance(buffer, _MappedBufferConfig):
         _record_buffer_mapping(buffer.mapping, layer_id, buffer.role)
         if "buffer" in kwargs:
             kwargs = dict(kwargs, buffer=buffer._cpp_config)
@@ -2154,9 +2286,9 @@ def _emit_pool_buffers(
     retention_margins: bool,
     map_buffer_fn: Callable,
     refusals: list,
-) -> tuple[tuple[MappedBuffer, ...], set[int]]:
+) -> tuple[tuple[BufferLayout, ...], set[int]]:
     """Every buffer of one pool's view mapped once: ``(emitted, ring_marks)``."""
-    emitted: list[MappedBuffer] = []
+    emitted: list[BufferLayout] = []
     ring_marks: set[int] = set()
     for buf in pool_infos:
         if buf.is_sparse:
@@ -2192,7 +2324,11 @@ def _emit_pool_buffers(
                     f"attention window of {buf.window_size}",
                 )
                 continue
-        ranks, rank_index = _rank_in(buf.split_dims, *grid)
+        try:
+            ranks, rank_index = _rank_in(buf.split_dims, *grid)
+        except ValueError as error:
+            _refuse(refusals, Refusal.LAYOUT_ERROR, f"layer {buf.global_layer_id}: {error}")
+            continue
         ctx = BufferContext(
             page_tokens=page_tokens,
             ranks=ranks,
@@ -2200,8 +2336,8 @@ def _emit_pool_buffers(
             cp_parts=grid[2],
             attn_group=grid[0],
             refusals=refusals,
-            name=buf.name,
-            layer=buf.global_layer_id,
+            role=buf.name,
+            layer_id=buf.global_layer_id,
             offset=buf.offset,
             dtype=buf.dtype,
         )
@@ -2219,14 +2355,14 @@ def _emit_pool_buffers(
         for item in answered if isinstance(answered, (list, tuple)) else (answered,):
             if isinstance(item, Refusal):
                 refusals.append(item)
-            elif isinstance(item, MappedBuffer):
+            elif isinstance(item, BufferLayout):
                 emitted.append(item)
             elif item is not None:
                 _refuse(
                     refusals,
                     Refusal.LAYOUT_ERROR,
                     f"layer {buf.global_layer_id}: map_buffer of role {buf.name} answered "
-                    f"a {type(item).__name__}, not a MappedBuffer or a Refusal",
+                    f"a {type(item).__name__}, not a BufferLayout or a Refusal",
                 )
     return tuple(emitted), ring_marks
 
@@ -2295,10 +2431,16 @@ def build_manager_kv_layout(
     # The mappings the buffers declared at registration, keyed (internal
     # layer id, role); a minimal manager that registers none maps through
     # ``default_map_buffer`` instead.
-    mappings: dict[tuple[int, str], BufferMapping] = {
-        (int(layer_id), str(role)): _as_buffer_mapping(mapping)
-        for (layer_id, role), mapping in (getattr(manager, "_buffer_mappings", None) or {}).items()
-    }
+    mappings: dict[tuple[int, str], BufferMapping] = {}
+    for (layer_id, role), mapping in (getattr(manager, "_buffer_mappings", None) or {}).items():
+        try:
+            mappings[(int(layer_id), str(role))] = _as_buffer_mapping(mapping)
+        except TypeError as error:
+            _refuse(
+                errors,
+                Refusal.LAYOUT_ERROR,
+                f"layer {layer_id} role {role}: {error}",
+            )
     kv_factor = getattr(manager, "kv_factor", 2)
     try:
         factor = int(kv_factor() if callable(kv_factor) else kv_factor)
@@ -2332,10 +2474,10 @@ def build_manager_kv_layout(
         if mapping is None:
             return default_map_buffer(buf, ctx, latent=latent)
         answered = mapping.fn(buf, ctx)
-        if mapping.packed_rep and not buf.is_state:
+        if mapping.pack_format and not buf.is_state:
             answered = [
-                dataclasses.replace(item, representation=mapping.packed_rep)
-                if isinstance(item, MappedBuffer)
+                item._replace(pack_format=mapping.pack_format)
+                if isinstance(item, BufferLayout)
                 else item
                 for item in answered
             ]
@@ -2367,7 +2509,14 @@ def build_manager_kv_layout(
                     key = (int(buffer.layer_id), str(buffer.role))
                     declared = getattr(buffer, "mapping", None)
                     if declared is not None:
-                        mappings.setdefault(key, _as_buffer_mapping(declared))
+                        try:
+                            mappings.setdefault(key, _as_buffer_mapping(declared))
+                        except TypeError as error:
+                            _refuse(
+                                refusals_pre,
+                                Refusal.LAYOUT_ERROR,
+                                f"layer {buffer.layer_id} role {buffer.role}: {error}",
+                            )
                     infos.append(
                         (
                             _buffer_info_of(
@@ -2401,6 +2550,7 @@ def build_manager_kv_layout(
                     view_infos = tuple(buckets[part_key])
                     is_state = any(b.is_state for b in view_infos)
                     page_tokens = 1 if is_state else tokens_per_block
+                    pool_page_tokens = page_tokens
                     emitted, ring_marks = _emit_pool_buffers(
                         view_infos,
                         asked,
@@ -2426,6 +2576,10 @@ def build_manager_kv_layout(
                             f"pool {pool_in_group} of pool group {pg_index} mixes a ring with "
                             "paged buffers in one view",
                         )
+                    if len(ring_marks) == 1 and all(b.ring_slots or not b.shared for b in emitted):
+                        # A whole-ring view pages by ring cell, so a ring
+                        # longer than a token page still validates.
+                        pool_page_tokens = next(iter(ring_marks))
                     phys_obj, num_slots = phys_pool
                     pool_index = view_count.get(lg_id, 0)
                     view_count[lg_id] = pool_index + 1
@@ -2436,10 +2590,10 @@ def build_manager_kv_layout(
                             pool_idx=pool_index,
                             pool_in_group=pool_in_group,
                             is_state=is_state,
-                            page_tokens=page_tokens,
-                            slot_bytes=int(
-                                getattr(phys_obj, "slot_bytes", 0)
-                                or sum(b.size for b in view_infos)
+                            page_tokens=pool_page_tokens,
+                            slot_bytes=max(
+                                int(getattr(phys_obj, "slot_bytes", 0) or 0),
+                                max((b.offset + b.size for b in view_infos), default=0),
                             ),
                             buffers=emitted,
                             base_address=int(getattr(phys_obj, "base_address", 0) or 0),

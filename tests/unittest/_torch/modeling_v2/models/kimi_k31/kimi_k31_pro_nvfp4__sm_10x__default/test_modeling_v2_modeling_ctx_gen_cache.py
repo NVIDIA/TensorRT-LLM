@@ -360,7 +360,7 @@ def _layers(server: _Server, kind: str) -> dict:
 def _moved(server: _Server, layer) -> list:
     """The buffers of a layer the transceiver moves, as (role, bytes per page or slot), in layer order."""
     held_back = {
-        buf.name
+        buf.role
         for pool in server.manager.kv_layout().pools
         for buf in pool.buffers
         if not buf.shared
