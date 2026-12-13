@@ -527,6 +527,16 @@ def _check_groups(cp_mapping: Any, tp_mapping: Any, *mappings: Any) -> None:
         raise RuntimeError(f"{RECIPE.name}: repurposed TP group {list(tp_mapping.tp_group)}")
 
 
+def _prepare_decode_metadata(metadata: Any, plan: dict[str, Any]) -> None:
+    metadata.update_helix_param(
+        helix_position_offsets=[plan["position"]] * plan["batch"],
+        helix_is_inactive_rank=[plan["inactive"]] * plan["batch"],
+    )
+    metadata.prepare()
+    # Mirror the decoder's pre-forward refresh. It selects the key-sharded decode width.
+    metadata.on_update_kv_lens()
+
+
 def build(run: Any, ctx: Any) -> Any:
     import torch
 
@@ -698,13 +708,7 @@ def build(run: Any, ctx: Any) -> Any:
         metadata = metadata.create_cuda_graph_metadata(
             batch, False, 0, Buffers(), forward_scratch_buffers=Buffers()
         )
-    # The engine's helix hand-off (decoder inputs: global position, inactive-rank flag), then
-    # prepare.
-    metadata.update_helix_param(
-        helix_position_offsets=[plan["position"]] * batch,
-        helix_is_inactive_rank=[plan["inactive"]] * batch,
-    )
-    metadata.prepare()
+    _prepare_decode_metadata(metadata, plan)
     torch.cuda.synchronize(device)
 
     # DecodeTarget.forward's step prologue (once per forward, outside the layers).

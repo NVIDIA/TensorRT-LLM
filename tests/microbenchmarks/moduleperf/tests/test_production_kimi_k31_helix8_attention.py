@@ -21,6 +21,7 @@ import inspect
 import sys
 import types
 from pathlib import Path
+from unittest.mock import Mock, call
 
 import pytest
 from moduleperf.adapters.attention_module import AttentionModuleAdapter
@@ -142,6 +143,24 @@ def test_step_plan_states_each_ranks_helix_share():
     assert (plan["pages_per_request"], plan["local_pages_per_request"]) == (128, 16)
     assert plan["max_seq_len"] == 8192
     assert sum(p["local_cached_tokens"] for p in plans) == plan["cached_tokens"]
+
+
+@pytest.mark.parametrize("rank", [0, 7])
+def test_prepare_decode_metadata_refreshes_key_sharding_after_prepare(rank):
+    case = AttentionModuleAdapter().validate_row(_row())
+    plan = prod.step_plan(case, rank)
+    metadata = Mock(spec=["update_helix_param", "prepare", "on_update_kv_lens"])
+
+    prod._prepare_decode_metadata(metadata, plan)
+
+    assert metadata.mock_calls == [
+        call.update_helix_param(
+            helix_position_offsets=[8191] * 8,
+            helix_is_inactive_rank=[rank != 7] * 8,
+        ),
+        call.prepare(),
+        call.on_update_kv_lens(),
+    ]
 
 
 def test_text_config_is_one_mla_layer_of_the_target_constants():
