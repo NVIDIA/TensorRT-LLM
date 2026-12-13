@@ -383,7 +383,7 @@ def test_prims_ts_fp8_attention_matches_native(
         use_attention_sinks=True,
         return_lse=True,
     )
-    assert baseline._state["requested_splits"] == state.split_kv
+    assert baseline.state["requested_splits"] == state.split_kv
 
     q = (torch.randn((rows, 1, heads, 512), device=device) * 0.125).bfloat16()
     swa, main = _pool(swa_cache_format, swa_stride, 13), _pool("main", main_stride, 11)
