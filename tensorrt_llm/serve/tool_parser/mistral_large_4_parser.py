@@ -242,7 +242,7 @@ class MistralLarge4ToolParser(BaseToolParser):
             return False
         index, marker = min(found)
         self._arguments.feed(buffer[:index])
-        if marker == TOOL_CALLS and self._arguments._in_string:
+        if self._arguments._in_string:
             self._arguments.feed(marker)
             self._buffer = buffer[index + len(marker) :]
             return True
