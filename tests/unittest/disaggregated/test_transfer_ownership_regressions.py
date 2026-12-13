@@ -5430,10 +5430,11 @@ def test_registration_raced_by_agent_recovery_publishes_the_new_descriptor(monke
 
     def receive_replies(
         dealers: Iterable[ZMQMessenger], *, deadline: float
-    ) -> Iterator[list[tuple[str, list[bytes]]]]:
-        yield [(dealer.endpoint, dealer.receive()) for dealer in dealers]
+    ) -> Iterator[tuple[str, list[bytes]]]:
+        for dealer in dealers:
+            yield dealer.endpoint, dealer.receive()
 
-    monkeypatch.setattr(transfer_mod, "receive_ready_batches", receive_replies)
+    monkeypatch.setattr(transfer_mod, "receive_ready_replies", receive_replies)
     monkeypatch.setattr(transfer_mod.RankInfo, "from_bytes", Mock(return_value=sender_info))
     monkeypatch.setattr(transfer_mod, "validate_protocol_version", Mock())
     monkeypatch.setattr(transfer_mod.MambaPolicy, "validate_peer_compatible", Mock())

@@ -79,7 +79,7 @@ from tensorrt_llm._torch.disaggregation.native.extent import Chunk
 from tensorrt_llm._torch.disaggregation.native.messenger import (
     ZMQMessenger,
     decode_message,
-    receive_ready_batches,
+    receive_ready_replies,
 )
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import (
     AttentionPolicy,
@@ -5201,33 +5201,34 @@ class Receiver(ReceiverBase):
                         dealer = ZMQMessenger(mode="DEALER", endpoint=endpoint)
                         pending_dealers.append(dealer)
                         dealer.send([MessageType.REGISTER_RANK_INFO, registration])
-                    for replies in receive_ready_batches(pending_dealers, deadline=deadline):
-                        for endpoint, reply in replies:
-                            if reply == [MessageType.REGISTER_RANK_INFO_ACK]:
-                                continue
-                            if reply == [MessageType.REGISTER_RANK_INFO_ERROR]:
-                                raise _record_incompatible(
-                                    f"sender rank at '{endpoint}' rejected registration. "
-                                    "See context worker logs."
-                                )
-                            if registration_error is not None:
-                                continue
-                            if reply == [MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]:
-                                registration_error = (
-                                    f"Peer registration failed transiently on sender endpoint "
-                                    f"'{endpoint}'. Retry the request and see context worker logs."
-                                )
-                            else:
-                                registration_error = (
-                                    f"Unexpected REGISTER_RANK_INFO reply from sender endpoint "
-                                    f"'{endpoint}'"
-                                )
+                    for endpoint, reply in receive_ready_replies(
+                        pending_dealers, deadline=deadline
+                    ):
+                        if reply == [MessageType.REGISTER_RANK_INFO_ACK]:
+                            continue
+                        if reply == [MessageType.REGISTER_RANK_INFO_ERROR]:
+                            raise _record_incompatible(
+                                f"sender rank at '{endpoint}' rejected registration. "
+                                "See context worker logs."
+                            )
+                        if registration_error is not None:
+                            continue
+                        if reply == [MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]:
+                            registration_error = (
+                                f"Peer registration failed transiently on sender endpoint "
+                                f"'{endpoint}'."
+                            )
+                        else:
+                            registration_error = (
+                                f"Unexpected REGISTER_RANK_INFO reply from sender endpoint "
+                                f"'{endpoint}'."
+                            )
                 except TimeoutError as error:
-                    if registration_error is None:
-                        raise PeerRegistrationError(
-                            f"Peer registration timed out. {error}. "
-                            "Retry the request and verify peer availability."
-                        ) from error
+                    prefix = f"{registration_error} " if registration_error else ""
+                    raise PeerRegistrationError(
+                        f"{prefix}Peer registration timed out. {error}. "
+                        "Retry the request and verify peer availability."
+                    ) from error
                 finally:
                     # Handshake dealers are ephemeral: closing them on every exit
                     # keeps the long-lived request/cancel dealers in self._dealers
@@ -5242,7 +5243,9 @@ class Receiver(ReceiverBase):
                                 f"'{dealer.endpoint}': {e}"
                             )
                 if registration_error is not None:
-                    raise PeerRegistrationError(registration_error)
+                    raise PeerRegistrationError(
+                        f"{registration_error} Retry the request and see context worker logs."
+                    )
                 with self._sessions_lock:
                     if self._local_agent_generation() == generation:
                         self._incompatible_peers.pop(info_endpoint, None)

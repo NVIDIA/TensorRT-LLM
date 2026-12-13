@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import socket
 import time
 import unittest
@@ -11,7 +14,7 @@ from tensorrt_llm._torch.disaggregation.native import messenger as messenger_mod
 from tensorrt_llm._torch.disaggregation.native.messenger import (
     ZMQMessenger,
     decode_message,
-    receive_ready_batches,
+    receive_ready_replies,
 )
 from tensorrt_llm._torch.disaggregation.native.utils import get_local_ip
 
@@ -134,7 +137,9 @@ def test_req_rep(create_messenger_pair):
 
 
 @pytest.mark.timeout(5)
-def test_receive_ready_batches_uses_remaining_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_receive_ready_replies_skips_silent_rank_and_uses_remaining_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     with (
         ZMQMessenger("ROUTER", "tcp://127.0.0.1:*") as replying_rank,
         ZMQMessenger("ROUTER", "tcp://127.0.0.1:*") as silent_rank,
@@ -150,11 +155,12 @@ def test_receive_ready_batches_uses_remaining_deadline(monkeypatch: pytest.Monke
         clock = Mock(monotonic=Mock(side_effect=[100.0, 100.875]))
         monkeypatch.setattr(messenger_module, "time", clock)
 
-        batches = receive_ready_batches([ready_dealer, waiting_dealer], deadline=101.0)
-        assert next(batches) == [(replying_rank.endpoint, [b"ack"])]
-        with pytest.raises(TimeoutError, match=silent_rank.endpoint):
-            next(batches)
+        replies = receive_ready_replies([waiting_dealer, ready_dealer], deadline=101.0)
+        assert next(replies) == (replying_rank.endpoint, [b"ack"])
+        with pytest.raises(TimeoutError) as exc:
+            next(replies)
 
+        assert str(exc.value) == f"No reply from {silent_rank.endpoint}"
         assert poller.poll.call_args_list == [call(1000), call(125)]
 
 
