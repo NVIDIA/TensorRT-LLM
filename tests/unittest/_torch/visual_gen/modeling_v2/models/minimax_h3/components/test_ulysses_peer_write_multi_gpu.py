@@ -159,7 +159,7 @@ def _logic_peer_write_wrapper(rank: int, world_size: int) -> None:
                 assert exchange.completed == completed, exchange.facts()
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         assert exchange.reallocations == 3, exchange.facts()
-        del actual
+        del actual  # pyrefly: ignore [unbound-name]
         dist.barrier()
     finally:
         runtime.cleanup()
@@ -493,7 +493,7 @@ def _logic_ce_output(rank: int, world_size: int, push: bool) -> None:
                 # The layer input and the projection weights stand in for Q/K/V; the all-to-all
                 # exchange gets the Q/K/V of the local fused kernel.
                 x, cos, sin = gpu_rows(rank, rows, device)
-                arguments = (x[None], (cos, sin), *projection)
+                arguments = (x[None], (cos, sin), *projection)  # pyrefly: ignore [unbound-name]
                 with torch.inference_mode():
                     q, k, v = (
                         t.view(1, rows, NUM_HEADS, HEAD_DIM)

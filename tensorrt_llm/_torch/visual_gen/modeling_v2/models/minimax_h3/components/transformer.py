@@ -1302,8 +1302,8 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         elif (
             layout_info is not None
             and layout_info.pack_kind == "t2va"
-            and video_embeds.shape[1] == layout_info.n_video
-            and audio_embeds.shape[1] == layout_info.n_audio
+            and video_embeds.shape[1] == layout_info.n_video  # pyrefly: ignore [unbound-name]
+            and audio_embeds.shape[1] == layout_info.n_audio  # pyrefly: ignore [unbound-name]
         ):
             packed_hidden_states = torch.cat(
                 (

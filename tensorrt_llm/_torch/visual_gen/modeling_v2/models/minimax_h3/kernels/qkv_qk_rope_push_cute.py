@@ -440,8 +440,8 @@ if _CUTE_DSL_AVAILABLE:
 
             # Per-head norm weights staged once in SMEM as fp32: [wq | wk]
             if warp_idx < self.mma_warp_id:
-                sW[tidx] = mWq[tidx].to(F32)
-                sW[tidx + HEAD_DIM] = mWk[tidx].to(F32)
+                sW[tidx] = mWq[tidx].to(F32)  # pyrefly: ignore [missing-attribute]
+                sW[tidx + HEAD_DIM] = mWk[tidx].to(F32)  # pyrefly: ignore [missing-attribute]
 
             # TMEM allocation by warp 0; every thread of the CTA syncs at this same barrier
             # (also publishes sW).
@@ -658,6 +658,7 @@ if _CUTE_DSL_AVAILABLE:
                                 v = rOwn.load().to(BF16).to(F32)
                                 ss = ss + (v * v).reduce(cute.ReductionOp.ADD, F32(0.0), 0)
                             rstd.append(
+                                # pyrefly: ignore [missing-attribute]
                                 cute.math.rsqrt(ss * F32(1.0 / HEAD_DIM) + F32(EPS), fastmath=True)
                             )
 

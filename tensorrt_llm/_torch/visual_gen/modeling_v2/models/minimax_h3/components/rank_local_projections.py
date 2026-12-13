@@ -173,6 +173,9 @@ def embed_local_rows(
         _log_full_sequence_half(transformer.sharder, "embed", reason)
         return None
     sequence_length = layout_info.sequence_length
+    # The H3 transformer holds an H3SequenceSharder; the checker takes the attribute's type
+    # from the base model class.
+    # pyrefly: ignore [missing-attribute]
     start, stop = transformer.sharder.local_row_range(sequence_length)
     # The runs tile [0, sequence_length), so every row is written once, in place: the
     # blocks get a tensor of this call, never a view of the request-static embeddings.
