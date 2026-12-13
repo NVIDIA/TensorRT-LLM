@@ -149,12 +149,12 @@ std::pair<kvc::FileDesc, kvc::FileDesc> makePipe()
 }
 
 template <typename Probe>
-bool waitForShutdownRejection(Probe probe, std::future<void> const& shutdown, std::vector<std::future<bool>>& pending)
+bool waitForShutdownRejection(Probe probe, std::future<void> const& shutdown, std::vector<std::future<bool>>& pending,
+    std::chrono::milliseconds budget = std::chrono::seconds(10))
 {
-    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (std::chrono::steady_clock::now() < deadline)
+    auto const deadline = std::chrono::steady_clock::now() + budget;
+    auto const readyRejection = [&pending]
     {
-        pending.emplace_back(std::async(std::launch::async, probe));
         for (auto& result : pending)
         {
             if (result.valid() && result.wait_for(std::chrono::seconds(0)) == std::future_status::ready && result.get())
@@ -162,12 +162,21 @@ bool waitForShutdownRejection(Probe probe, std::future<void> const& shutdown, st
                 return true;
             }
         }
+        return false;
+    };
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        pending.emplace_back(std::async(std::launch::async, probe));
+        if (readyRejection())
+        {
+            return true;
+        }
         if (shutdown.wait_for(std::chrono::milliseconds(100)) == std::future_status::ready)
         {
             break;
         }
     }
-    return false;
+    return readyRejection();
 }
 
 b::BounceConfig cfg(int timeoutMs)
@@ -263,6 +272,17 @@ int countAcks(b::ZmqControlChannel& ch, std::chrono::milliseconds budget, std::u
     return n;
 }
 } // namespace
+
+TEST(BounceTransportFailure, ShutdownRejectionReadyAtDeadline)
+{
+    std::promise<bool> rejection;
+    std::vector<std::future<bool>> pending;
+    pending.emplace_back(rejection.get_future());
+    rejection.set_value(true);
+    std::promise<void> shutdown;
+    auto shutdownResult = shutdown.get_future();
+    EXPECT_TRUE(waitForShutdownRejection([] { return false; }, shutdownResult, pending, std::chrono::milliseconds(0)));
+}
 
 TEST(BounceTransportFailure, ShutdownClosesAdmissionBeforeDraining)
 {
