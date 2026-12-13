@@ -538,7 +538,8 @@ def test_pipelined_transfer_allows_bounce_buffer():
     assert KvCacheTransceiverV2._resolve_pipelined_transfer(transceiver, cache_transceiver_config)
 
 
-def test_pipelined_transfer_rejects_mamba_cache_manager():
+@pytest.mark.parametrize("use_real_class", [True, False], ids=["hybrid_class", "custom_flag"])
+def test_pipelined_transfer_rejects_mamba_cache_manager(use_real_class: bool) -> None:
     """Pipelined transfer does not support recurrent-state cache managers."""
     from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
@@ -547,9 +548,14 @@ def test_pipelined_transfer_rejects_mamba_cache_manager():
 
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._mapping = SimpleNamespace(pp_size=1, cp_size=1)
-    transceiver._kv_cache_manager = MagicMock(
-        spec=MambaHybridCacheManagerV2, enable_block_reuse=False
-    )
+    if use_real_class:
+        manager = object.__new__(MambaHybridCacheManagerV2)
+        manager.enable_block_reuse = False
+        transceiver._kv_cache_manager = manager
+    else:
+        transceiver._kv_cache_manager = SimpleNamespace(
+            keeps_recurrent_state=True, enable_block_reuse=False
+        )
     cache_transceiver_config = CacheTransceiverConfig(
         backend="NIXL",
         enable_pipelined_transfer=True,

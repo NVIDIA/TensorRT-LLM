@@ -388,7 +388,21 @@
     },
     "DeCoQuantAttentionConfig": {
       "additionalProperties": false,
-      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nnvfp4 Q/K are Hadamard-rotated and carry compensation channels for the first-order\nquantization error of the scores. Both terms use one shared basis estimated from sampled\nQ/K rows. V is smoothed over blocks of keys and quantized to fp8, or to nvfp4 on SM120.",
+      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nnvfp4 or mxfp8 Q/K are Hadamard-rotated and carry compensation channels for the first-order\nquantization error of the scores. The two compensation terms use one shared basis or two\nseparate bases estimated from sampled Q/K rows. qk_smoothing centers K and equalizes the\nper-channel RMS of Q and K before the rotation. V is smoothed over blocks of keys and\nquantized to fp8, or to nvfp4 on SM120.",
+      "not": {
+        "properties": {
+          "qk_dtype": {
+            "const": "mxfp8"
+          },
+          "v_dtype": {
+            "const": "nvfp4"
+          }
+        },
+        "required": [
+          "qk_dtype",
+          "v_dtype"
+        ]
+      },
       "properties": {
         "algorithm": {
           "const": "deco_attention",
@@ -396,6 +410,17 @@
           "description": "Quantized attention algorithm discriminator.",
           "status": "prototype",
           "title": "Algorithm",
+          "type": "string"
+        },
+        "basis": {
+          "default": "shared",
+          "description": "Bases of the two compensation terms. shared: one basis for both terms, from one eigensolve on the sum of the trace-normalized Q and K Gram matrices. separate: the Q-residual basis from the K Gram matrix and the K-residual basis from the Q Gram matrix. Two active terms take a second eigensolve.",
+          "enum": [
+            "shared",
+            "separate"
+          ],
+          "status": "prototype",
+          "title": "Basis",
           "type": "string"
         },
         "ignore": {
@@ -429,7 +454,7 @@
             }
           ],
           "default": null,
-          "description": "Compensation channels of the K-residual term, in multiples of 16. Use 0 to drop the term. Defaults to null, which selects the GPU's default channel count.",
+          "description": "Compensation channels of the K-residual term, in multiples of 16. Use 0 to drop the term. Defaults to null, which selects the default channel count of the GPU and qk_dtype.",
           "status": "prototype",
           "title": "K Channels"
         },
@@ -462,7 +487,7 @@
             }
           ],
           "default": null,
-          "description": "Compensation channels of the Q-residual term, in multiples of 16. Use 0 to drop the term. Defaults to null, which selects the GPU's default channel count.",
+          "description": "Compensation channels of the Q-residual term, in multiples of 16. Use 0 to drop the term. Defaults to null, which selects the default channel count of the GPU and qk_dtype.",
           "status": "prototype",
           "title": "Q Channels"
         },
@@ -476,12 +501,22 @@
           "type": "number"
         },
         "qk_dtype": {
-          "const": "nvfp4",
           "default": "nvfp4",
-          "description": "Q/K quantization format. nvfp4 is a block-scaled format.",
+          "description": "Q/K quantization format. nvfp4 is the default block-scaled 4-bit format; mxfp8 uses block-scaled E4M3 with per-32 UE8M0 scales on B200/GB300/Rubin (SM100, SM103, SM107).",
+          "enum": [
+            "nvfp4",
+            "mxfp8"
+          ],
           "status": "prototype",
           "title": "Qk Dtype",
           "type": "string"
+        },
+        "qk_smoothing": {
+          "default": false,
+          "description": "Enable fused K-smoothing (subtracting the sampled K channel mean) followed by per-channel RMS Q/K equalization (clamped to [1/32, 32]) before Hadamard rotation and quantization.",
+          "status": "prototype",
+          "title": "Qk Smoothing",
+          "type": "boolean"
         },
         "v_dtype": {
           "default": "fp8",

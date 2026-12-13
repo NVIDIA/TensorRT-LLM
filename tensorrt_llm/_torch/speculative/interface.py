@@ -15,6 +15,7 @@
 
 import copy
 import functools
+import itertools
 import os
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
@@ -30,6 +31,7 @@ from torch import nn
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.sampling_params import LogprobMode
 
 from ..._utils import get_sm_version, maybe_pin_memory, prefer_pinned
 from ..attention.backends.interface import AttentionMetadata
@@ -70,6 +72,7 @@ from .fused_accept import (MAX_DRAFT_LEN, fused_strict_accept,
                            sample_and_strict_accept)
 from .greedy_argmax import greedy_argmax
 from .spec_tail_kernels import strict_accept
+from .target_logprobs import publish_target_logprobs
 from .vocab_parallel import (VocabParallelHead, VocabShardedLogits,
                              is_vocab_sharded_lm_head, key_exchange_takes,
                              sharded_greedy_argmax, tp_pair_exchange,
@@ -129,6 +132,25 @@ def _set_temperature_only(spec_metadata, all_temperature_only: bool) -> None:
         and not spec_metadata.is_all_greedy_sample)
 
 
+_scan_serials: itertools.count = itertools.count()
+
+
+def _scan_serial(request: "LlmRequest") -> Optional[int]:
+    """A number no other request object of this process ever has, or None when the object cannot carry one.
+
+    ``id(request)`` is not enough: once a request is freed its address, and with it the id, can go to the next
+    request created, which then looks like the old one to a cache that kept only the id.
+    """
+    serial = getattr(request, "_scan_serial", None)
+    if serial is None:
+        serial = next(_scan_serials)
+        try:
+            request._scan_serial = serial
+        except AttributeError:
+            return None
+    return serial
+
+
 def _sampling_scan_cache_key(spec_metadata, requests: list["LlmRequest"]):
     """Key under which ``SpecMetadata._scan_one_model_sampling`` may reuse its
     last result, or None to scan.
@@ -147,7 +169,10 @@ def _sampling_scan_cache_key(spec_metadata, requests: list["LlmRequest"]):
         if (getattr(request, "is_dummy_request", False)
                 and not getattr(request, "is_cuda_graph_dummy", False)):
             return None
-        entries.append((request.py_request_id,
+        serial = _scan_serial(request)
+        if serial is None:
+            return None
+        entries.append((request.py_request_id, serial,
                         request.state == LlmRequestState.GENERATION_IN_PROGRESS,
                         request.py_seq_slot))
     return (tuple(entries), spec_metadata.runtime_draft_len,
@@ -831,8 +856,9 @@ class OneModelSamplingParams:
                                  top_p=sampling_config.top_p,
                                  min_p=sampling_config.min_p)
         is_greedy = row.mode is SamplingMode.GREEDY
-        # Greedy rows get a sentinel below the kernels' greedy threshold
-        # (non-zero, one-hot under softmax); it must not reach a non-greedy row.
+        # Greedy rows get a sentinel below the samplers' greedy threshold
+        # (GREEDY_TEMPERATURE_THRESHOLD; the fused sampler takes the exact
+        # argmax for rows at or below it); it must not reach a non-greedy row.
         disable_temperature = GREEDY_TEMPERATURE_THRESHOLD / 10
         # Very large values disable top-k.
         no_top_k = torch.iinfo(torch.int32).max
@@ -849,16 +875,34 @@ class OneModelSamplingParams:
         )
 
 
+def target_logprob_divisor(request: "LlmRequest",
+                           params: OneModelSamplingParams) -> float:
+    """The divisor of the target-logprob kernel for ``request``.
+
+    0.0 when the request asked for no logprobs (the kernel then skips it), 1.0 for ``LogprobMode.RAW`` and the
+    request's temperature for ``LogprobMode.PROCESSED``.
+    """
+    if not getattr(request, "py_return_log_probs", False):
+        return 0.0
+    if request.py_logprobs_mode == LogprobMode.RAW:
+        return 1.0
+    return params.temperature
+
+
 def one_model_sampling_mode(requests, spec_metadata: "SpecMetadata") -> int:
-    """A batch's sampling mode as attention-DP ranks exchange it: bit 0 when every request is greedy, bit 1
-    when every request is greedy or unseeded temperature-only (the two flags of
+    """A batch's sampling mode as attention-DP ranks exchange it: bit 0 when every request is greedy and none asks
+    for logprobs, bit 1 when every request is greedy or unseeded temperature-only and none asks for logprobs (the two flags of
     ``_scan_one_model_sampling``, with its sampling_variants gates)."""
     greedy = spec_metadata.greedy_graphs
     temperature_only = spec_metadata.shard_temperature_only_graphs
     for request in requests:
         params = OneModelSamplingParams.of_request(request)
-        greedy &= params.is_greedy
-        temperature_only &= params.is_greedy or params.is_shard_sampleable
+        # A request scoring its tokens needs the dense target logits, which the greedy and the vocabulary-sharded
+        # temperature variants do not materialise.
+        wants_logprobs = getattr(request, "py_return_log_probs", False)
+        greedy &= params.is_greedy and not wants_logprobs
+        temperature_only &= ((params.is_greedy or params.is_shard_sampleable)
+                             and not wants_logprobs)
     return int(greedy) | int(temperature_only) << 1
 
 
@@ -985,8 +1029,8 @@ class SpecMetadata:
         return self.verify_lens is not None
 
     # Auto-detected per step from populated sampling params:
-    # True if every request is greedy (no temp/top_k/top_p/min_p) and we can take
-    # the argmax fast-path. False if any request needs sampling.
+    # True if every request is greedy (no temp/top_k/top_p/min_p), none asks for logprobs, and we can take
+    # the argmax fast-path. False if any request needs sampling or scoring.
     # Used as part of the CUDA graph key so we capture two variants
     # (greedy fast-path vs advanced sampling) and dispatch at replay.
     # Defaults to True so non-one-engine paths (where populate is a no-op)
@@ -1100,6 +1144,13 @@ class SpecMetadata:
     request_top_ks: Optional[torch.Tensor] = None
     request_top_ps: Optional[torch.Tensor] = None
     request_min_ps: Optional[torch.Tensor] = None
+    # Per-request divisor of the target-logprob kernel (target_logprob_divisor), in batch order; zero rows are
+    # skipped by the kernel.
+    request_logprob_divisors: Optional[torch.Tensor] = None
+    # [0] the values last uploaded to request_logprob_divisors, [1] the values the last scan found. A list for
+    # the reason _sampling_params_signature is one: the graph views share the tensor.
+    _logprob_state: list = field(default_factory=lambda: [None, None],
+                                 repr=False)
     # Describe what the sampling-parameter buffers currently hold, so a step
     # that reproduces them can skip the refill. Two entries because the two
     # buffer groups depend on different things:
@@ -1452,6 +1503,48 @@ class SpecMetadata:
                 dtype=torch.float32,
                 device='cuda')
 
+    @property
+    def has_logprob_request(self) -> bool:
+        """Whether the last scan found a request that asks for target logprobs."""
+        return self._logprob_state[1] is not None
+
+    @property
+    def can_hold_logprob_request(self) -> bool:
+        """Whether this step's graph variant can serve a logprob request. A batch with one never takes the greedy
+        or the temperature-only variants (``one_model_sampling_mode``), so those publish no scores."""
+        return not (self.is_all_greedy_sample or self.temperature_only
+                    or self.is_all_temperature_only)
+
+    def prepare_logprob_buffers(self) -> None:
+        """Allocate the per-request divisors of the target-logprob kernel. Idempotent; a no-op without a GPU.
+
+        Allocated before any graph is captured, so every captured variant that can score its tokens reads one
+        stable address (see ``populate_sampling_params_for_one_model``).
+        """
+        if (self.request_logprob_divisors is None and self.max_num_requests > 0
+                and torch.cuda.is_available()):
+            self.request_logprob_divisors = torch.zeros(self.max_num_requests,
+                                                        dtype=torch.float32,
+                                                        device='cuda')
+            self._logprob_state[0] = None
+
+    def _populate_logprob_params(self) -> None:
+        """Upload the per-request divisors found by the last scan, only when they changed.
+
+        A step without logprob requests after another step without any compares two Nones and does nothing; a
+        step that follows one with requests zeroes the buffer once, so no stale row is scored.
+        """
+        found = self._logprob_state[1]
+        uploaded = self._logprob_state[0]
+        buffer = self.request_logprob_divisors
+        if buffer is None or found is uploaded or found == uploaded:
+            return
+        values = np.zeros(buffer.numel(), dtype=np.float32)
+        if found is not None:
+            values[:len(found)] = found
+        _upload_host_values(buffer, values, site=CopySite.SPEC_LOGPROB_DIVISORS)
+        self._logprob_state[0] = found
+
     def prepare_penalty_buffers(self):
         """Allocate the occurrence-penalty state. Idempotent; no-op when disabled.
 
@@ -1773,6 +1866,7 @@ class SpecMetadata:
         # different graphs, so every view must share one allocation: allocate it
         # here before the shallow copy rather than lazily in each view.
         self.prepare_rejection_sampling_buffers()
+        self.prepare_logprob_buffers()
         self.prepare_penalty_buffers()
         self.prepare_logit_edit_buffers()
         self.prepare_watermark_buffers()
@@ -1824,7 +1918,8 @@ class SpecMetadata:
             cached = self._sampling_scan_cache
             if cached is not None and cached[0] == scan_key:
                 (_, per_request_normalized, per_request_slot_ids,
-                 self.is_all_greedy_sample, all_temperature_only) = cached
+                 self.is_all_greedy_sample, all_temperature_only,
+                 self._logprob_state[1]) = cached
                 _set_temperature_only(self, all_temperature_only)
                 return per_request_normalized, per_request_slot_ids
 
@@ -1832,6 +1927,7 @@ class SpecMetadata:
         has_non_greedy_requests = False
         all_temperature_only = True
         per_request_slot_ids: list[int] = []
+        logprob_divisors: list[float] = []
         ragged_verify = self.is_ragged_verify
         default_generation_tokens = 1 + self.runtime_draft_len
 
@@ -1849,8 +1945,15 @@ class SpecMetadata:
             else:
                 num_tokens = 1
 
-            has_non_greedy_requests |= not params.is_greedy
-            all_temperature_only &= params.is_greedy or params.is_shard_sampleable
+            logprob_divisor = target_logprob_divisor(request, params)
+            logprob_divisors.append(logprob_divisor)
+            # A request scoring its tokens needs the dense target logits, which the greedy and the
+            # vocabulary-sharded temperature variants do not materialise (see one_model_sampling_mode).
+            wants_logprobs = logprob_divisor != 0.0
+            has_non_greedy_requests |= not params.is_greedy or wants_logprobs
+            all_temperature_only &= ((params.is_greedy
+                                      or params.is_shard_sampleable)
+                                     and not wants_logprobs)
 
             per_request_normalized.append(
                 (params.temperature, params.top_k, params.top_p, params.min_p,
@@ -1865,7 +1968,7 @@ class SpecMetadata:
                 py_seq_slot is not None else self.dummy_slot_row)
 
         # Used in the CUDA graph key to pick the argmax / advanced variant.
-        # All-greedy iff EVERY request is greedy -- note a non-greedy request
+        # All-greedy iff EVERY request is greedy and none asks for logprobs -- note a non-greedy request
         # may still enable no filter (e.g. temperature=1.0 with top_k/top_p
         # unset), so this cannot be derived from which filters are in use.
         # Without greedy graphs, greedy rows take the sampled path and still decode greedily.
@@ -1878,11 +1981,15 @@ class SpecMetadata:
         if self.group_all_greedy_sample is not None:
             self.is_all_greedy_sample = self.group_all_greedy_sample
         _set_temperature_only(self, all_temperature_only)
+        # None when no request asks, so a batch without logprob requests compares equal by identity.
+        self._logprob_state[1] = (tuple(logprob_divisors)
+                                  if any(logprob_divisors) else None)
         if scan_key is not None:
             self._sampling_scan_cache = (scan_key, per_request_normalized,
                                          per_request_slot_ids,
                                          self.is_all_greedy_sample,
-                                         all_temperature_only)
+                                         all_temperature_only,
+                                         self._logprob_state[1])
         return per_request_normalized, per_request_slot_ids
 
     @property
@@ -1945,6 +2052,7 @@ class SpecMetadata:
         # batch_slot_ids below; this runs earlier than prepare() in the
         # model-engine flow. No-op unless use_rejection_sampling is set.
         self.prepare_rejection_sampling_buffers()
+        self.prepare_logprob_buffers()
         # Likewise for the occurrence-penalty workspace. No-op unless enable_penalty.
         self.prepare_penalty_buffers()
         # And the embedding-bias and bad-words tables, under the same flag.
@@ -2024,6 +2132,10 @@ class SpecMetadata:
             self.logit_edit_state.observe(requests)
         # Likewise the watermark: a greedy request is simply not flagged.
         self._populate_watermark_params(requests)
+
+        # Logprob requests never share a batch variant with the all-greedy one, and the divisors are the only
+        # per-request input of the target-logprob kernel.
+        self._populate_logprob_params()
 
         # All-greedy: sampler takes the argmax branch (and rejection sampling
         # is also bypassed for all-greedy), so the per-token buffers are never
@@ -2453,6 +2565,15 @@ class SpecWorkerBase(nn.Module, ABC):
                 f"guarantees spec-dec attn-metadata cleanup when a forward "
                 f"fails (https://nvbugs/6442074).")
 
+    def target_logprobs_unsupported_reason(self) -> Optional[str]:
+        """Why this worker may hand ``forward`` logits the target-logprob scorer cannot read, or None.
+
+        Answered for the whole deploy and conservatively: a worker whose verify path can pass no logits, a
+        vocabulary shard of another kind or a fused result on some steps (the form may change per step) must
+        say so here, because admission cannot know which steps a request will meet.
+        """
+        return None
+
     def forward(self, *args, **kwargs):
         """Run _forward_impl with guaranteed spec-dec metadata cleanup.
 
@@ -2470,6 +2591,9 @@ class SpecWorkerBase(nn.Module, ABC):
                     attn_metadata = a
                 elif spec_metadata is None and isinstance(a, SpecMetadata):
                     spec_metadata = a
+        # Read before the worker's passes, which may leave the field changed.
+        num_contexts = (attn_metadata.num_contexts
+                        if attn_metadata is not None else None)
         try:
             outputs = self._forward_impl(*args, **kwargs)
         finally:
@@ -2479,6 +2603,17 @@ class SpecWorkerBase(nn.Module, ABC):
             # The step returns the shard target_logits produced; the engine
             # gathers it for any logits post-processor.
             outputs['logits_vocab_shard'] = True
+        if isinstance(outputs, dict):
+            logits = kwargs.get("logits")
+            gathered = outputs.get("logits")
+            if (isinstance(gathered, torch.Tensor)
+                    and not isinstance(logits, torch.Tensor)
+                    and not outputs.get("logits_vocab_shard")):
+                # The worker already gathered the shards into dense logits: score those rather than
+                # all-gathering the shards a second time.
+                logits = gathered
+            publish_target_logprobs(outputs, logits, spec_metadata,
+                                    num_contexts)
         return outputs
 
     @abstractmethod
@@ -3478,14 +3613,18 @@ class SpecWorkerBase(nn.Module, ABC):
         offset: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if advanced_sampling_mode.is_fused:
-            return fused_sampling.fused_sample_from_logits(logits,
-                                                           temperatures,
-                                                           top_ks,
-                                                           top_ps,
-                                                           min_ps,
-                                                           seed=seed,
-                                                           offset=offset)
-        # The flashinfer chain computes in its input dtype.
+            return fused_sampling.fused_sample_from_logits(
+                logits,
+                temperatures,
+                top_ks,
+                top_ps,
+                min_ps,
+                seed=seed,
+                offset=offset,
+                greedy_threshold=GREEDY_TEMPERATURE_THRESHOLD)
+        # The flashinfer chain computes in its input dtype. It draws a greedy
+        # row at the sentinel temperature, so exactly tied logits are drawn at
+        # random there; only the fused sampler (FULL) takes the exact argmax.
         logits = logits.float()
         top_ks, top_ps = flashinfer_sampling.resolve_advanced_sampling_filters(
             advanced_sampling_mode, top_ks, top_ps)
@@ -3516,7 +3655,8 @@ class SpecWorkerBase(nn.Module, ABC):
                 top_ps,
                 min_ps,
                 seed=seed,
-                offset=offset)
+                offset=offset,
+                greedy_threshold=GREEDY_TEMPERATURE_THRESHOLD)
         logits = logits.float()
         top_ks, top_ps = flashinfer_sampling.resolve_advanced_sampling_filters(
             advanced_sampling_mode, top_ks, top_ps)
@@ -3534,7 +3674,12 @@ class SpecWorkerBase(nn.Module, ABC):
     ) -> torch.Tensor:
         if advanced_sampling_mode.is_fused:
             return fused_sampling.fused_compute_probs_from_logits(
-                logits, temperatures, top_ks, top_ps, min_ps)
+                logits,
+                temperatures,
+                top_ks,
+                top_ps,
+                min_ps,
+                greedy_threshold=GREEDY_TEMPERATURE_THRESHOLD)
         logits = logits.float()
         top_ks, top_ps = flashinfer_sampling.resolve_advanced_sampling_filters(
             advanced_sampling_mode, top_ks, top_ps)

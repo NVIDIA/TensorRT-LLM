@@ -14,8 +14,8 @@
 # limitations under the License.
 """DeCo-Attention for sm_120a (RTX PRO 6000): the kernel family built on the warp-level MMAs (mma.sync).
 
-    workspace_size(b, s, h, device, pv, rank, bases)      # bytes of the caller's workspace for one call
-    prepare(q, k, v, workspace, pv, valid_seq_lens, comp) # BF16 q, k, v [B, S, H, 128] -> the buffers of the call
+    workspace_size(b, s, h, device, pv, rank, bases, qk, qk_smoothing)  # bytes of the caller's workspace for one call
+    prepare(q, k, v, workspace, pv, valid_seq_lens, comp, qk)  # BF16 q, k, v [B, S, H, 128] -> the buffers of the call
     attention(buffers, o, pv, rank, ...)                  # the buffers -> BF16 o [B, S, H, 128]
     basis(buffers, pv, bases)                             # the compensation basis of the call
 
@@ -39,14 +39,14 @@ Calls:
     * The buffers of a call (the operands and the scratch of its launches) are views into the caller's workspace, laid
       out by the kernel package. A call writes every byte it reads: the workspace may hold anything.
     * Both calls enqueue their launches on the current stream. The rule of a CUDA graph capture is that of
-      deco_attention.api (module docstring), which also checks the arguments of the callers. What a kernel of
-      this family compiles for stands beside its key: prep/chain.py (_compile) for a preparation chain, the
+      deco_attention.api (module docstring), which also checks the arguments of the callers. A kernel of this
+      family compiles once per key: that of prep/chain.py (_compile) for a preparation chain, that of the
       launch.py of a kernel package for its attention.
 """
 
 import torch
 
-from ..constants import COMP_CHANNELS, KEY_TILE
+from ..constants import COMP_CHANNELS, DEFAULT_QK, KEY_TILE
 from ..inputs import Compensation
 from ..runtime import Basis, Layout, carve, check_caller_basis, num_sms, workspace_bytes
 from . import fp8pv, nvfp4pv
@@ -54,12 +54,14 @@ from .prep import chain
 
 __all__ = [
     "DEFAULT_PV",
+    "DEFAULT_QK",
     "attention",
     "basis",
     "max_comp_channels",
     "min_seq_len",
     "prepare",
     "pv_formats",
+    "qk_formats",
     "workspace_size",
 ]
 
@@ -73,31 +75,51 @@ def pv_formats() -> tuple[str, ...]:
     return tuple(_KERNELS)
 
 
+def qk_formats() -> tuple[str, ...]:
+    """Return the QK formats of the kernels of this family."""
+    return (DEFAULT_QK,)
+
+
 def min_seq_len(pv: str) -> int:
     """Return the shortest sequence of the kernel of PV format pv: one key tile for "fp8", one token for "nvfp4"."""
     return {"fp8": KEY_TILE, "nvfp4": 1}[pv]
 
 
-def max_comp_channels() -> int:
+def max_comp_channels(qk: str = DEFAULT_QK) -> int:
     """Return the most compensation channels r_q + r_k of this family: those of its one QK build."""
     return COMP_CHANNELS
 
 
 def _layout(
-    pv: str, b: int, s: int, h: int, nsm: int, rank: tuple[int, int], bases: str
+    pv: str,
+    b: int,
+    s: int,
+    h: int,
+    nsm: int,
+    rank: tuple[int, int],
+    bases: str,
+    qk_smoothing: bool = False,
 ) -> tuple[Layout, int]:
     """Return the buffers of one call in workspace order (the layout of the kernel package of PV format pv) and
     their bytes."""
-    layout = _KERNELS[pv].layout(b, s, h, nsm, rank, bases)
+    layout = _KERNELS[pv].layout(b, s, h, nsm, rank, bases, qk_smoothing)
     return layout, workspace_bytes(layout)
 
 
 def workspace_size(
-    b: int, s: int, h: int, device: torch.device | str, pv: str, rank: tuple[int, int], bases: str
+    b: int,
+    s: int,
+    h: int,
+    device: torch.device | str,
+    pv: str,
+    rank: tuple[int, int],
+    bases: str,
+    qk: str = DEFAULT_QK,
+    qk_smoothing: bool = False,
 ) -> int:
-    """Return the bytes of the workspace of one call of this shape, rank and bases kind with the kernel of PV format
-    pv on `device`."""
-    return _layout(pv, b, s, h, num_sms(device), rank, bases)[1]
+    """Return the bytes of the workspace of one call of this shape, rank, bases kind and qk_smoothing with the kernel
+    of PV format pv on `device`."""
+    return _layout(pv, b, s, h, num_sms(device), rank, bases, qk_smoothing)[1]
 
 
 def prepare(
@@ -108,17 +130,12 @@ def prepare(
     pv: str,
     valid_seq_lens: torch.Tensor | None,
     comp: Compensation,
+    qk: str = DEFAULT_QK,
 ) -> dict[str, torch.Tensor]:
-    """Return the buffers of the call (name -> tensor, views into the workspace), filled from raw BF16 q, k, v.
-
-    * valid_seq_lens: batch element b attends its first valid_seq_lens[b] keys; its later query rows are zero in o.
-    * comp: the compensation of the call (prep.chain.run).
-    * A caller's basis has the directions of the basis of these buffers, and one that overlaps the bytes of the
-      call in the workspace is that basis (runtime.check_caller_basis); the kernels read it in place.
-    """
+    """Return the buffers of the call (name -> tensor, views into the workspace), filled from raw BF16 q, k, v."""
     b, s, h, _ = q.shape
     kernel = _KERNELS[pv]
-    layout, _ = _layout(pv, b, s, h, num_sms(q.device), comp.rank, comp.bases)
+    layout, _ = _layout(pv, b, s, h, num_sms(q.device), comp.rank, comp.bases, comp.qk_smoothing)
     buffers = carve(workspace, layout)
     if comp.basis is not None:
         check_caller_basis(comp.basis, chain.basis(buffers, comp.bases), workspace, layout)
@@ -133,9 +150,9 @@ def attention(
     rank: tuple[int, int],
     valid_seq_lens: torch.Tensor | None,
     rescale_threshold: float,
+    qk: str = DEFAULT_QK,
 ) -> None:
-    """Write BF16 o [B, S, H, 128] from the buffers of prepare, with the lengths prepare took, on the current stream.
-    rescale_threshold: one of constants.RESCALE_THRESHOLDS[pv]."""
+    """Write BF16 o [B, S, H, 128] from the buffers of prepare, with the lengths prepare took, on the current stream."""
     _KERNELS[pv].attention(buffers, o, valid_seq_lens, rescale_threshold)
 
 

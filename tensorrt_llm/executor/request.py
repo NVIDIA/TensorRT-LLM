@@ -281,6 +281,9 @@ class GenerationRequest:
     # ``_prompt_tail_tokens`` on an eligible request so that ``__getstate__``
     # ships only that many trailing ids; the receiving side records the number
     # of ids left out in ``_prompt_trimmed_prefix``.
+    _wire_generated_only: bool = False
+    _decoded_from_proto_wire: bool = False
+    _wire_effective_max_tokens: Optional[int] = None
     _prompt_tail_tokens: int = 0
     _prompt_trimmed_prefix: int = 0
 
@@ -326,9 +329,9 @@ class GenerationRequest:
         """
         ptids = self.__dict__.get("_prompt_token_ids")
         if ptids is not None:
-            return len(ptids)
+            return self._prompt_trimmed_prefix + len(ptids)
         buf = self.__dict__.get("_prompt_token_ids_i32")
-        return 0 if buf is None else len(buf)
+        return self._prompt_trimmed_prefix + (0 if buf is None else len(buf))
 
     @staticmethod
     def _enc_tokens(v):
@@ -338,6 +341,13 @@ class GenerationRequest:
             return (GenerationRequest._I32,
                     np.asarray(v, dtype=np.int32).tobytes())
         return v
+
+    def __copy__(self) -> "GenerationRequest":
+        # Copying locally must retain the full prompt and wire hints. The
+        # serialization hooks deliberately trim and encode the prompt.
+        request = object.__new__(type(self))
+        request.__dict__ = self.__dict__.copy()
+        return request
 
     def __getstate__(self):
         state = self.__dict__.copy()

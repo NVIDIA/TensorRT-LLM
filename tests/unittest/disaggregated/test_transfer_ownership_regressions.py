@@ -4481,11 +4481,12 @@ def test_receiver_setup_rejection_releases_aux_slot() -> None:
 
 
 @pytest.mark.cpu_only
-def test_sender_ignores_remote_agent_registration_after_shutdown_request(
+def test_sender_replies_with_retryable_registration_error_after_shutdown_request(
     monkeypatch,
 ) -> None:
     sender = _make_owned_sender()
     sender._shutdown_requested = True
+    sender._messenger = Mock()
     sender._device_id, sender._registrar, sender._agent = 0, Mock(), Mock()
     set_device, cuda_set_device, cuassert, decode = Mock(), Mock(), Mock(), Mock()
     monkeypatch.setattr(transfer_mod.torch.cuda, "set_device", set_device)
@@ -4493,8 +4494,11 @@ def test_sender_ignores_remote_agent_registration_after_shutdown_request(
     monkeypatch.setattr(transfer_mod, "CUASSERT", cuassert)
     monkeypatch.setattr(transfer_mod.RankInfo, "from_bytes", decode)
 
-    sender._register_peer_rank(b"", [b"", b"rank"])
+    sender._register_peer_rank(b"route-1", [transfer_mod.MessageType.REGISTER_RANK_INFO, b"rank"])
 
+    sender._messenger.send.assert_called_once_with(
+        [b"route-1", transfer_mod.MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]
+    )
     set_device.assert_not_called()
     cuda_set_device.assert_not_called()
     cuassert.assert_not_called()
@@ -5403,18 +5407,24 @@ def test_registration_raced_by_agent_recovery_publishes_the_new_descriptor(monke
             receiver._sender_ep_instance_map.clear()
             sender._agent_generation += 1
 
-    def dealer(endpoint):
+    def make_messenger(*, mode, endpoint=None):
+        if endpoint == "ctx-info":
+            messenger = Mock()
+            messenger.receive.return_value = [b"rank-info"]
+            return messenger
+
         def send(message):
             registrations[endpoint].append(message[1])
             if registrations == {"ctx0": [b"agent-0"], "ctx1": []}:
                 recover()
 
-        return SimpleNamespace(send=send)
+        return SimpleNamespace(
+            send=send,
+            receive=lambda timeout_ms=None: [transfer_mod.MessageType.REGISTER_RANK_INFO_ACK],
+            stop=lambda: None,
+        )
 
-    receiver._get_or_connect_dealer = dealer
-    messenger = Mock()
-    messenger.receive.return_value = [b"rank-info"]
-    monkeypatch.setattr(transfer_mod, "ZMQMessenger", Mock(return_value=messenger))
+    monkeypatch.setattr(transfer_mod, "ZMQMessenger", make_messenger)
     monkeypatch.setattr(transfer_mod.RankInfo, "from_bytes", Mock(return_value=sender_info))
     monkeypatch.setattr(transfer_mod, "validate_protocol_version", Mock())
     monkeypatch.setattr(transfer_mod.MambaPolicy, "validate_peer_compatible", Mock())
@@ -5425,6 +5435,37 @@ def test_registration_raced_by_agent_recovery_publishes_the_new_descriptor(monke
     # Both context ranks hold the recovered descriptor before any write is requested.
     assert registrations == {"ctx0": [b"agent-0", b"agent-1"], "ctx1": [b"agent-0", b"agent-1"]}
     assert not receiver._should_register_peer(params)
+
+
+@pytest.mark.cpu_only
+def test_bounce_registration_fast_path_sends_routed_ack_without_reload(monkeypatch):
+    sender = _make_owned_sender()
+    sender._device_id = 0
+    sender._registrar = Mock()
+    sender._messenger = Mock()
+    sender._agent = Mock(bounce_enabled=True)
+    sender._fabric = Mock()
+    sender._agent.peer_supports_bounce.return_value = True
+    sender._loaded_remote_agents.add("gen2")
+    sender._remote_agent_descriptors = {"gen2": b"descriptor"}
+    peer = SimpleNamespace(
+        instance_name="gen",
+        instance_rank=2,
+        transfer_engine_info=b"descriptor",
+        fabric_export=b"fabric-export",
+    )
+    monkeypatch.setattr(transfer_mod.torch.cuda, "set_device", Mock())
+    monkeypatch.setattr(transfer_mod.cudart, "cudaSetDevice", Mock(return_value=0))
+    monkeypatch.setattr(transfer_mod, "CUASSERT", Mock())
+    monkeypatch.setattr(transfer_mod.RankInfo, "from_bytes", Mock(return_value=peer))
+
+    sender._register_peer_rank(b"route-1", [transfer_mod.MessageType.REGISTER_RANK_INFO, b"rank"])
+
+    sender._fabric.add_peer.assert_called_once_with("gen2", b"fabric-export")
+    sender._agent.load_remote_agent.assert_not_called()
+    sender._messenger.send.assert_called_once_with(
+        [b"route-1", transfer_mod.MessageType.REGISTER_RANK_INFO_ACK]
+    )
 
 
 @pytest.mark.cpu_only

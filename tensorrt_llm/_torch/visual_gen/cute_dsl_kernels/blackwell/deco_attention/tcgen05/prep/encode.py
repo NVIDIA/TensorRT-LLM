@@ -232,3 +232,23 @@ def encode_kernel(
         cute.arch.store(
             gptr(Uint32, Int64(v8_scale.iterator.toint())), f2u(pow2_ceil_448(_gmax(gb, GMAX_V)))
         )
+
+
+@cute.kernel
+def mxfp8_finalize_kernel(
+    gmax: cute.Tensor,
+    score_scale: cute.Tensor,
+    v8_scale: cute.Tensor,
+):
+    """Write the per-call device scalars for MXFP8 QK: score_scale = 1 / 128, the power of two that undoes
+    Hd Hd^T = 128 I (QPRE is folded into Q' and the QK MMA applies the UE8M0 scales), and
+    v8_scale = pow2_ceil_448(gmax[GMAX_V])."""
+    tidx, _, _ = cute.arch.thread_idx()
+    if tidx == 0:
+        gb = Int64(gmax.iterator.toint())
+        cute.arch.store(
+            gptr(Uint32, Int64(score_scale.iterator.toint())), f2u(Float32(1.0 / float(HEAD_DIM)))
+        )
+        cute.arch.store(
+            gptr(Uint32, Int64(v8_scale.iterator.toint())), f2u(pow2_ceil_448(_gmax(gb, GMAX_V)))
+        )
