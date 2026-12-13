@@ -5545,7 +5545,7 @@ class KVCacheManagerV2(BaseResourceManager):
         cold_page_codec_provider: Optional[object] = None,
         remote_donor: Optional["RemoteMemDonor"] = None,
     ) -> bool:
-        """Return whether this estimation-phase manager can transition to serving in place.
+        """Return whether this estimation-phase manager may attempt in-place expansion.
 
         In-place expansion reuses the VMM-backed pools already constructed during
         profiling via ``impl.resize()``, avoiding a second ``KVCacheManagerV2``
@@ -5563,8 +5563,9 @@ class KVCacheManagerV2(BaseResourceManager):
             remote_donor: Optional remote memory donor attached to the final manager.
 
         Returns:
-            ``True`` if this manager can safely expand in place via
-            :meth:`expand_from_estimation`; ``False`` to fall back to rebuild.
+            ``True`` if this manager is compatible with an in-place attempt via
+            :meth:`expand_from_estimation`, which can still decline expansion;
+            ``False`` to fall back to rebuild.
         """
         if type(self) is not KVCacheManagerV2:
             return False
@@ -5630,7 +5631,16 @@ class KVCacheManagerV2(BaseResourceManager):
         every pool's virtual base address. If growth needs more small GPU
         chunks than rebuilding with final-quota-sized chunks, returns ``False``
         before resizing so the caller rebuilds. Already mapped capacity counts
-        toward in-place growth. On GPU or host resize
+        toward in-place growth. This intentionally gives up reuse for substantial
+        growth from smaller-unit profiling pools, including multi-GiB pools;
+        eligibility does not promise that the manager will be preserved. A
+        construction quota of at least 16 GiB already selects the maximum 32 MiB
+        unit. Below that regime, the exact decision compares additional chunks
+        at the construction unit with a fresh serving allocation, not a fixed
+        quota-growth ratio, and keeps in-place expansion on ties. For example,
+        5 GiB already mapped at an 8 MiB unit growing to 50 GiB needs 5760
+        additional chunks versus 1600 fresh 32 MiB chunks, so it rebuilds.
+        On GPU or host resize
         rejection (for example when the requested quota is below the tier's
         ``min_slots`` floor where construction clamps upward), rolls back the
         resized tier(s), leaves ``is_estimating_kv_cache`` True, and returns
@@ -5669,10 +5679,10 @@ class KVCacheManagerV2(BaseResourceManager):
         gpu_quota = self._resolve_gpu_quota_from_config(kv_cache_config)
         previous_gpu_quota = int(self.impl.get_quota(GPU_LEVEL))
         initial_gpu_quota = self.kv_cache_manager_py_config.cache_tiers[0].quota
-        growth_chunks = -(
-            -max(0, gpu_quota - previous_gpu_quota) // _gpu_alloc_granularity(initial_gpu_quota)
+        growth_chunks = ceil_div(
+            max(0, gpu_quota - previous_gpu_quota), _gpu_alloc_granularity(initial_gpu_quota)
         )
-        rebuild_chunks = -(-gpu_quota // _gpu_alloc_granularity(gpu_quota))
+        rebuild_chunks = ceil_div(gpu_quota, _gpu_alloc_granularity(gpu_quota))
         can_resize_gpu = growth_chunks <= rebuild_chunks
         if self.mapping.world_size > 1:
             can_resize_gpu = bool(
