@@ -516,8 +516,10 @@ def chain(handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
     return lambda: core._moe(MOE_LAYER, x, step, md)
 
 
-def stages(handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
-    """``_moe``'s production steps, each on the previous step's prestaged output."""
+def stages(
+    handle: ModuleHandle, inputs: InputPack, *, router_output: tuple[Any, Any] | None = None
+) -> Sequence[ChainStage]:
+    """``_moe``'s production steps, optionally staging fixed router results for the experts."""
     modeling = importlib.import_module(_MODELING)
     core, md, step = handle.module, handle.state["md"], handle.state["step"]
     d, s, w = core.dims, core.shares, core._layers[MOE_LAYER]
@@ -527,7 +529,7 @@ def stages(handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
     def router():
         return modeling.inkling2_router(x, w.router, w.router_bias, d.top_k, d.route_scale)
 
-    ids, topk_weights = router()
+    ids, topk_weights = router() if router_output is None else router_output
 
     def experts():
         return modeling.inkling2_nvfp4_experts(

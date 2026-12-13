@@ -143,8 +143,8 @@ MOE_CSV_COLUMNS: tuple[str, ...] = (
     "notes",
 )
 
-# Optional trailing columns are accepted only as this ordered extension of the old schema.
-ATTENTION_OPTIONAL_CSV_COLUMNS = ("index_pattern",)
+# Each control may be appended to the fixed attention CSV schema.
+ATTENTION_OPTIONAL_CSV_COLUMNS = ("index_pattern", "kv_page_pattern")
 
 ATTENTION_CSV_COLUMNS: tuple[str, ...] = (
     "case_id",
@@ -603,7 +603,12 @@ def schema_for_module(module: str) -> tuple[str, ...]:
 def detect_csv_module(fieldnames: Sequence[str], *, source: str) -> str:
     """Infer which closed schema a case file uses, or fail ambiguous input."""
     header = tuple(fieldnames)
-    if header == (*ATTENTION_CSV_COLUMNS, *ATTENTION_OPTIONAL_CSV_COLUMNS):
+    controls = header[len(ATTENTION_CSV_COLUMNS) :]
+    if (
+        header[: len(ATTENTION_CSV_COLUMNS)] == ATTENTION_CSV_COLUMNS
+        and len(controls) == len(set(controls))
+        and set(controls) <= set(ATTENTION_OPTIONAL_CSV_COLUMNS)
+    ):
         return "attention"
     matches = [module for module in ("moe", "attention") if header == schema_for_module(module)]
     if len(matches) == 1:
@@ -1075,6 +1080,13 @@ def case_spec_from_attention_row(
     )
     if index_pattern is not None and impl != "v2_faked":
         raise ValueError(f"{source}: index_pattern requires impl=v2_faked")
+    kv_page_pattern = _enum_value(
+        row, "kv_page_pattern", {"balanced", "hotspot"}, source=source, default=None
+    )
+    if kv_page_pattern is not None and (
+        impl != "v2_faked" or _text(row, "attention_family") != "gqa"
+    ):
+        raise ValueError(f"{source}: kv_page_pattern requires v2_faked GQA")
     phase = _enum_value(row, "phase", {"context", "generation", "mixed"}, source=source)
     world_size = _positive_int_value(row, "world_size", source=source)
     batch_size = _positive_int_value(row, "batch_size", source=source)
@@ -1136,6 +1148,7 @@ def case_spec_from_attention_row(
             ),
             "index_topk": _positive_int_value(row, "index_topk", source=source, default=None),
             "index_pattern": index_pattern,
+            "kv_page_pattern": kv_page_pattern,
         }
     )
     if phase == "mixed":

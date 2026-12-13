@@ -51,6 +51,7 @@ from moduleperf.adapters.moe_module import (
     _stable_seed,
     _tokens_for_rank,
 )
+from moduleperf.inputs.synthetic import input_seed
 from moduleperf.recipes import production as _composition
 from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, register
 
@@ -120,17 +121,23 @@ RECIPE = register(
 
 
 def specialize(case: CaseSpec) -> CaseSpec:
+    return specialize_context(case, RECIPE_NAME, _TARGET_PATH, chain_provenance())
+
+
+def specialize_context(
+    case: CaseSpec, name: str, target_path: str, chain: Mapping[str, Any]
+) -> CaseSpec:
     config = dict(case.config)
-    if config["backend"] not in {"", RECIPE_NAME}:
-        raise ValueError(f"v2_module backend must be empty or {RECIPE_NAME!r}")
+    if config["backend"] not in {"", name}:
+        raise ValueError(f"v2_module backend must be empty or {name!r}")
     if (config["routing_mode"] or "native") != "native" or config["expert_pattern"]:
         raise ValueError("the production MoE routes natively; use routing_mode=native")
     if case.model != _MODEL:
-        raise ValueError(f"{RECIPE_NAME} measures model {_MODEL!r}; got {case.model!r}")
+        raise ValueError(f"{name} measures model {_MODEL!r}; got {case.model!r}")
     config.update(
         {
-            "backend": RECIPE_NAME,
-            "op_name": RECIPE_NAME,
+            "backend": name,
+            "op_name": name,
             "routing_mode": "native",
             "n_group": GEOMETRY["num_expert_group"],
             "topk_group": GEOMETRY["num_expert_group"],
@@ -143,8 +150,8 @@ def specialize(case: CaseSpec) -> CaseSpec:
     workload = dict(case.workload)
     workload.update({k: GEOMETRY[k] for k in GEOMETRY if k != "num_expert_group"})
     provenance = dict(case.provenance)
-    provenance["geometry_source"] = f"{_TARGET_PATH}/modeling.py (_K31)"
-    provenance["chain"] = chain_provenance()
+    provenance["geometry_source"] = f"{target_path}/modeling.py (_K31)"
+    provenance["chain"] = chain
     return replace(case, config=config, workload=workload, provenance=provenance)
 
 
@@ -180,16 +187,18 @@ def chain_provenance() -> dict[str, Any]:
     }
 
 
-def weight_provenance() -> dict[str, Any]:
+def weight_provenance(
+    recipe: SubgraphRecipe = RECIPE, weights_module: str = _WEIGHTS, layout: str = LAYOUT_VERSION
+) -> dict[str, Any]:
     return {
-        "recipe": RECIPE_NAME,
+        "recipe": recipe.name,
         "weight_source": "synthetic",
         "checkpoint": None,
-        "loader": f"{_WEIGHTS}.fill_table over the moe_* rows of w1_rows and w2_rows",
+        "loader": f"{weights_module}.fill_table over the moe_* rows of w1_rows and w2_rows",
         "weight_layout": "production fill_table: nvfp4 e2m1 / e4m3 swizzled, mxfp8 shared",
-        "layout_version": LAYOUT_VERSION,
-        "weight_semantics": RECIPE.weight_semantics,
-        "weight_layout_source": RECIPE.weight_layout_source,
+        "layout_version": layout,
+        "weight_semantics": recipe.weight_semantics,
+        "weight_layout_source": recipe.weight_layout_source,
         "expert_codes": "uniform uint8 (two E2M1 per byte)",
         "expert_block_scales": "E4M3 bytes uniform in [0x28, 0x48), linear as exported",
         "expert_scalars": "input_scale 1.0, weight_scale_2 1.0",
@@ -316,7 +325,7 @@ def gpus_per_node(env: Mapping[str, str], device_count: int) -> int:
     return int(env.get("LOCAL_WORLD_SIZE") or env.get("OMPI_COMM_WORLD_LOCAL_SIZE") or device_count)
 
 
-def _mapping(ctx: Any) -> Any:
+def _mapping(ctx: Any, ep_size: int = MOE_EP_SIZE, *, attention_dp: bool = False) -> Any:
     import torch
 
     from tensorrt_llm._utils import mpi_disabled
@@ -325,9 +334,10 @@ def _mapping(ctx: Any) -> Any:
     mapping = Mapping(
         world_size=ctx.world_size,
         rank=ctx.rank,
-        tp_size=WORLD_SIZE,
+        tp_size=ctx.world_size,
         moe_tp_size=MOE_TP_SIZE,
-        moe_ep_size=MOE_EP_SIZE,
+        moe_ep_size=ep_size,
+        enable_attention_dp=attention_dp,
         gpus_per_node=gpus_per_node(os.environ, torch.cuda.device_count()),
     )
     if mpi_disabled():
@@ -335,7 +345,9 @@ def _mapping(ctx: Any) -> Any:
     return mapping
 
 
-def _check_geometry(modeling: Any) -> dict[str, Any]:
+def _check_geometry(
+    modeling: Any, world_size: int = WORLD_SIZE, ep_size: int = MOE_EP_SIZE
+) -> dict[str, Any]:
     k31 = dict(modeling._K31)
     want = {
         "hidden_size": GEOMETRY["hidden_size"],
@@ -344,16 +356,22 @@ def _check_geometry(modeling: Any) -> dict[str, Any]:
         "num_experts": GEOMETRY["num_experts"],
         "num_experts_per_token": GEOMETRY["top_k"],
         "num_shared_experts": GEOMETRY["num_shared_experts"],
+        "num_expert_group": GEOMETRY["num_expert_group"],
+        "routed_scaling_factor": GEOMETRY["routed_scaling_factor"],
     }
     got = {k: k31[k] for k in want}
     if got != want:
-        raise ValueError(f"{_TARGET_NAME} _K31 {got} no longer matches the case geometry {want}")
+        raise _composition.ProductionGeometryMismatch(
+            f"{modeling.__name__} _K31 {got} no longer matches the case geometry {want}"
+        )
     if (modeling._WORLD_SIZE, modeling._MOE_TP, modeling._MOE_EP) != (
-        WORLD_SIZE,
+        world_size,
         MOE_TP_SIZE,
-        MOE_EP_SIZE,
+        ep_size,
     ):
-        raise ValueError(f"{_TARGET_NAME} layout changed from TP{WORLD_SIZE} / EP{MOE_EP_SIZE}")
+        raise _composition.ProductionGeometryMismatch(
+            f"{modeling.__name__} layout changed from world size {world_size} / EP{ep_size}"
+        )
     return {**k31, "kda": dict(modeling._K31_KDA), "dsa": dict(modeling._K31_DSA)}
 
 
@@ -364,13 +382,7 @@ def check_composition(latent_moe_source: str, tep_ctx_source: str) -> None:
 
 
 def build(run: RunSpec, ctx: Any) -> ModuleHandle:
-    import torch
-    from torch import nn
-
-    from tensorrt_llm._torch.configs import KimiLinearConfig
-
-    case = run.case
-    config = case.config
+    config = run.case.config
     modeling = importlib.import_module(_MODELING)
     weights = importlib.import_module(_WEIGHTS)
     geometry = _check_geometry(modeling)
@@ -379,56 +391,10 @@ def build(run: RunSpec, ctx: Any) -> ModuleHandle:
     )
     ep_rank, tp_rank = _rank_parallel(config, ctx.rank, ctx.world_size)
     mapping = _mapping(ctx)
-    cfg = KimiLinearConfig(**text_config_kwargs(geometry, NUM_LAYERS))
-    core = _Holder(
-        role=ROLE,
-        vision_config=None,
-        model_config=_Holder(
-            pretrained_config=cfg,
-            mapping=mapping,
-            torch_dtype=torch.bfloat16,
-            allreduce_strategy=None,
-            spec_config=None,
-            disable_mm_encoder=True,
-        ),
-        eps=float(cfg.rms_norm_eps),
-        tp_mapping=mapping,
+    core, layer, seed = load_context_layer(
+        run, ctx, modeling, weights, geometry, mapping, RECIPE_NAME, after_kda=True
     )
-    core.dims = d = weights.dims(core)
-    if MOE_LAYER not in d.moe_layers:
-        raise ValueError(f"layer {MOE_LAYER} is not a MoE layer of the truncated config")
-    rows = _moe_rows(weights, d)
-    with torch.device(ctx.device):
-        w = weights.declare(d, rows)
-    seed = _stable_seed("moduleperf-weight", run.candidate_id, int(ctx.random_seed), RECIPE_NAME)
-    manifest = weights.manifest(core, rows)
-    keys = sorted(
-        {
-            k
-            for sources in manifest.values()
-            for key, _index, _cut, _transform in sources
-            for k in (key if isinstance(key, tuple) else (key,))
-        }
-    )
-    checkpoint = SyntheticCheckpoint(keys, cfg, seed, ctx.device)
-    consumed = weights.fill_table(core, checkpoint, rows, {f"w.{k}": p for k, p in w.items()})
-    torch.cuda.synchronize()
-    unread = set(keys) - consumed
-    if unread:
-        raise RuntimeError(f"the MoE rows left synthetic keys unread: {sorted(unread)[:4]}")
-    del checkpoint
-    # _build_runtime reads only the device of the embedding (the identity RoPE table's).
-    w["embed"] = nn.Parameter(
-        torch.empty(0, dtype=torch.bfloat16, device=ctx.device), requires_grad=False
-    )
-    core.w = w
-    core.streams = modeling._Streams(*(torch.cuda.Stream() for _ in modeling._Streams._fields))
-    core.rope_positions = 1  # no MLA layer: the identity RoPE table is never read
-    layer = modeling._MoeW(
-        **{f: w[f"l{MOE_LAYER}_moe_{f}"] for f in modeling._MOE_PARAMS},
-        expert_offset=d.expert_offset,
-        after_kda=MOE_LAYER in d.kda_layers,
-    )
+    d = core.dims
     rt = modeling._build_runtime(core)
     state = {
         "core": core,
@@ -447,7 +413,7 @@ def build(run: RunSpec, ctx: Any) -> ModuleHandle:
             config=config, world_size=ctx.world_size, ep_rank=ep_rank, tp_rank=tp_rank
         ),
         "chain": chain_provenance(),
-        "weight_shapes": {k: tuple(v.shape) for k, v in w.items() if k != "embed"},
+        "weight_shapes": {k: tuple(v.shape) for k, v in core.w.items() if k != "embed"},
         "actual_config": {
             "backend": RECIPE_NAME,
             "server_role": ROLE,
@@ -464,6 +430,94 @@ def build(run: RunSpec, ctx: Any) -> ModuleHandle:
     return ModuleHandle(module=modeling, state=state, introspection=introspection)
 
 
+def load_context_layer(
+    run: RunSpec,
+    ctx: Any,
+    modeling: Any,
+    weights: Any,
+    geometry: dict[str, Any],
+    mapping: Any,
+    name: str,
+    *,
+    after_kda: bool = False,
+    runtime_config: Mapping[str, Any] | None = None,
+    runtime_levers: Any = None,
+) -> tuple[Any, Any, int]:
+    """Construct one Kimi context MoE from its target's production weight table."""
+    import torch
+    from torch import nn
+
+    from tensorrt_llm._torch.configs import KimiLinearConfig
+
+    cfg = KimiLinearConfig(**text_config_kwargs(geometry, NUM_LAYERS))
+    core = _Holder(
+        role=ROLE,
+        vision_config=None,
+        model_config=_Holder(
+            pretrained_config=cfg,
+            mapping=mapping,
+            torch_dtype=torch.bfloat16,
+            allreduce_strategy=None,
+            spec_config=None,
+            disable_mm_encoder=True,
+            **(runtime_config or {}),
+        ),
+        eps=float(cfg.rms_norm_eps),
+        tp_mapping=mapping,
+        levers=runtime_levers,
+    )
+    core.dims = d = weights.dims(core)
+    if MOE_LAYER not in d.moe_layers:
+        raise _composition.ProductionGeometryMismatch(
+            f"layer {MOE_LAYER} is not a MoE layer of the truncated config"
+        )
+    local = run.case.config["local_num_experts"]
+    if (d.local_experts, d.expert_offset, d.moe_inter) != (
+        local,
+        mapping.moe_ep_rank * local,
+        run.case.config["local_intermediate_size"],
+    ):
+        raise _composition.ProductionGeometryMismatch(
+            f"unexpected production expert window or width: {d.local_experts}, "
+            f"{d.expert_offset}, {d.moe_inter}"
+        )
+    rows = _moe_rows(weights, d)
+    with torch.device(ctx.device):
+        w = weights.declare(d, rows)
+    seed = _stable_seed("moduleperf-weight", run.candidate_id, int(ctx.random_seed), name)
+    manifest = weights.manifest(core, rows)
+    keys = sorted(
+        {
+            k
+            for sources in manifest.values()
+            for key, _index, _cut, _transform in sources
+            for k in (key if isinstance(key, tuple) else (key,))
+        }
+    )
+    checkpoint = SyntheticCheckpoint(keys, cfg, seed, ctx.device)
+    consumed = weights.fill_table(core, checkpoint, rows, {f"w.{k}": p for k, p in w.items()})
+    torch.cuda.synchronize()
+    unread = set(keys) - consumed
+    if unread:
+        raise _composition.ProductionCompositionMismatch(
+            f"the MoE rows left synthetic keys unread: {sorted(unread)[:4]}"
+        )
+    del checkpoint
+    # _build_runtime reads only the device of the embedding (the identity RoPE table's).
+    w["embed"] = nn.Parameter(
+        torch.empty(0, dtype=torch.bfloat16, device=ctx.device), requires_grad=False
+    )
+    core.w = w
+    core.streams = modeling._Streams(*(torch.cuda.Stream() for _ in modeling._Streams._fields))
+    core.rope_positions = 1  # no MLA layer: the identity RoPE table is never read
+    layer = modeling._MoeW(
+        **{f: w[f"l{MOE_LAYER}_moe_{f}"] for f in modeling._MOE_PARAMS},
+        expert_offset=d.expert_offset,
+        **({"after_kda": MOE_LAYER in d.kda_layers} if after_kda else {}),
+    )
+    return core, layer, seed
+
+
 class _Holder:
     """Attribute bag: the core / model config fields the production code reads."""
 
@@ -471,7 +525,7 @@ class _Holder:
         self.__dict__.update(fields)
 
 
-def _step(modeling: Any, rows: int) -> Any:
+def _step(modeling: Any, rows: int, **extra: Any) -> Any:
     """A context step of ``rows`` rows (one request): what ``latent_moe`` reads of ``_Step``."""
     return modeling._Step(
         md=None,
@@ -486,14 +540,25 @@ def _step(modeling: Any, rows: int) -> Any:
         spec_md=None,
         cuda_graph=False,
         dsa=None,
+        **extra,
     )
 
 
 def make_inputs(run: RunSpec, handle: ModuleHandle, ctx: Any) -> InputPack:
+    return context_inputs(run, ctx, _TARGET_PATH)
+
+
+def context_inputs(
+    run: RunSpec, ctx: Any, target_path: str, *, attention_dp: bool = False
+) -> InputPack:
     import torch
 
     num_tokens = _tokens_for_rank(run.case, ctx.rank)
-    seed = _input_seed(run.candidate_id, ctx.random_seed)
+    seed = (
+        input_seed(run.candidate_id, ctx.random_seed, rank=ctx.rank)
+        if attention_dp
+        else _input_seed(run.candidate_id, ctx.random_seed)
+    )
     gen = torch.Generator(device="cpu").manual_seed(seed)
     hidden_states = (torch.randn(num_tokens, GEOMETRY["hidden_size"], generator=gen) * 0.7).to(
         torch.bfloat16
@@ -503,8 +568,12 @@ def make_inputs(run: RunSpec, handle: ModuleHandle, ctx: Any) -> InputPack:
         "run_random_seed": int(ctx.random_seed),
         "num_tokens": num_tokens,
         "activation_layout": {
-            "hidden_states": "bf16_rows (every TP rank holds the step's rows)",
-            "reference": f"{_TARGET_PATH}/modeling.py latent_moe",
+            "hidden_states": (
+                "bf16_rows (disjoint source rows on every attention DP rank)"
+                if attention_dp
+                else "bf16_rows (every TP rank holds the step's rows)"
+            ),
+            "reference": f"{target_path}/modeling.py latent_moe",
         },
         "routing": {"mode": "native_router", "runner_weights": True},
         "step": {"num_contexts": 1, "num_ctx_tokens": num_tokens, "cuda_graph": False},

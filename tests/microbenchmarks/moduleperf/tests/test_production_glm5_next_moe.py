@@ -34,9 +34,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from moduleperf.adapters.base import InputPack, ModuleHandle
+from moduleperf.adapters.base import InputPack, ModuleAdapterSkip, ModuleHandle
+from moduleperf.adapters.moe_faked import MoeV2FakedAdapter
 from moduleperf.adapters.moe_module import MoeV2ModuleAdapter
 from moduleperf.recipes import subgraph
+from moduleperf.recipes.faked import _paired_moe
+from moduleperf.recipes.faked import glm5_next_moe as faked
 from moduleperf.recipes.production import glm5_next_moe as recipe
 
 torch = pytest.importorskip("torch", reason="moduleperf recipe construction requires CPU torch")
@@ -427,3 +430,111 @@ def test_text_config_reads_release_text_config_fields(tmp_path):
     text = recipe.load_text_config(str(config))
     assert text.hidden_size == 4096
     assert text.layer_types == ["linear_attention", "deepseek_sparse_attention"]
+
+
+_FAKED_CSV = _CASES / "faked" / "glm5_next_moe.csv"
+
+
+@pytest.mark.parametrize(("pattern", "distinct"), [("balanced", 32), ("hotspot", 8)])
+def test_faked_moe_csv_matches_the_production_fixture(pattern: str, distinct: int) -> None:
+    adapter = MoeV2FakedAdapter()
+    row = next(row for row in _rows(_FAKED_CSV) if row["expert_pattern"] == pattern)
+    native = _row()
+    varied = {
+        "case_id",
+        "priority_group",
+        "impl",
+        "recipe",
+        "routing_mode",
+        "comm_pattern",
+        "expert_pattern",
+        "notes",
+    }
+    assert {k: v for k, v in row.items() if k not in varied} == {
+        k: v for k, v in native.items() if k not in varied
+    }
+    case = adapter.validate_row(row)
+    (run,) = adapter.expand(case)
+    (anchor,) = MoeV2ModuleAdapter().expand(_case())
+    assert _paired_moe.production_run(run, recipe).candidate_id == anchor.candidate_id
+    assert subgraph.get_recipe("moe", case.recipe) == faked.RECIPE
+    assert faked.RECIPE.stages == recipe.RECIPE.stages
+    ids, routing = faked.materialize_routing(case)
+    assert len(ids) == 4 and all(len(set(row)) == 8 for row in ids)
+    assert sum(routing["expert_histogram"]) == 32
+    assert routing["distinct_experts_per_rank"] == distinct
+
+
+@pytest.mark.parametrize("pattern", ["balanced", "hotspot"])
+def test_forced_logits_reach_production_fused_partial_and_expert_stage(
+    production, pattern: str
+) -> None:
+    adapter = MoeV2FakedAdapter()
+    geometry = production.geometry
+    row = next(row for row in _rows(_FAKED_CSV) if row["expert_pattern"] == pattern)
+    case = adapter.validate_row({**row, "model": geometry.key})
+    (run,) = adapter.expand(case)
+    (anchor,) = MoeV2ModuleAdapter().expand(_case(model=geometry.key))
+    ctx = SimpleNamespace(rank=2, world_size=4, random_seed=79, device="cpu")
+    handle = adapter.build(run, ctx)
+    inputs = adapter.make_inputs(run, handle, ctx)
+    native_inputs = recipe.make_inputs(anchor, handle, ctx)
+    assert handle.introspection["actual_config"]["tp_rank"] == 2
+    assert handle.introspection["actual_config"]["weight_seed"] == recipe._stable_seed(
+        "moduleperf-weight", anchor.candidate_id, ctx.random_seed, "glm5_next"
+    )
+    assert inputs.seed == native_inputs.seed
+    torch.testing.assert_close(inputs.tensors["x"], native_inputs.tensors["x"])
+
+    actual_output = adapter.run(handle, inputs)()
+    assert [call[0] for call in production.calls] == ["router", "decode"]
+    _, x, logits, bias, scale, _limit, w31, _s31, _w2, _s2, *shared = production.calls[-1]
+    weights = handle.module["layer"].w
+    assert x.data_ptr() == inputs.tensors["x"].data_ptr()
+    assert w31 is weights.w31 and bias is weights.bias and shared[0] is weights.shared_decode[0]
+    assert logits is inputs.tensors["forced_logits"]
+    # Use the fused consumer's score rule: the original bias must not change the selected set.
+    score = 0.5 * torch.tanh(0.5 * logits) + 0.5
+    effective = (score + bias).topk(geometry.top_k, dim=1).indices
+    expected, _ = faked.materialize_routing(case)
+    assert [sorted(row) for row in effective.tolist()] == [sorted(row) for row in expected]
+    selected = score.gather(1, effective)
+    torch.testing.assert_close(
+        scale * selected / selected.sum(-1, keepdim=True),
+        torch.full_like(selected, 2.5 / geometry.top_k),
+    )
+
+    router, experts = adapter.stage_callables(handle, inputs)
+    production.calls.clear()
+    router.call()
+    assert [call[0] for call in production.calls] == ["router"]
+    production.calls.clear()
+    torch.testing.assert_close(experts.call(), actual_output)
+    assert [call[0] for call in production.calls] == ["decode"]
+    assert production.calls[0][2] is logits
+    production.calls.clear()
+    recipe.chain(handle, native_inputs)()
+    assert production.calls[-1][2] is not logits
+
+
+def test_faked_moe_rejects_router_drift_but_skips_absent_target(
+    production, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = MoeV2FakedAdapter()
+    (row, _) = _rows(_FAKED_CSV)
+    (run,) = adapter.expand(adapter.validate_row(row))
+    ctx = SimpleNamespace(rank=0, world_size=4)
+    monkeypatch.setattr(production.ffn, "DECODE_MOE_ROWS", 3)
+    with pytest.raises(RuntimeError, match="CompositionMismatch.*fused TP4 decode"):
+        adapter.build(run, ctx)
+
+    import_module = _paired_moe.importlib.import_module
+
+    def absent(path: str) -> types.ModuleType:
+        if path == recipe._FFN_MODULE:
+            raise ModuleNotFoundError(name=path)
+        return import_module(path)
+
+    monkeypatch.setattr(_paired_moe.importlib, "import_module", absent)
+    with pytest.raises(ModuleAdapterSkip, match="version_incompatible:ModuleNotFoundError"):
+        adapter.build(run, ctx)

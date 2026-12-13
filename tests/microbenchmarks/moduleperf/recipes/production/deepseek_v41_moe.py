@@ -74,6 +74,7 @@ from moduleperf.adapters.moe_module import (
     _tokens_for_rank,
     _validate_parallel_geometry,
 )
+from moduleperf.recipes.production import ProductionCompositionMismatch, ProductionGeometryMismatch
 from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, register
 
 RECIPE_NAME = "deepseek_v41_moe_module"
@@ -352,7 +353,7 @@ def production_config(geometry: Any) -> Any:
     cfg = importlib.import_module(_CONFIG_MODULE).DeepseekV41TextConfig()
     for field, attr in _CONFIG_FIELDS.items():
         if getattr(cfg, attr) != getattr(geometry, field):
-            raise ValueError(
+            raise ProductionGeometryMismatch(
                 f"DeepseekV41TextConfig.{attr}={getattr(cfg, attr)!r} differs from the recipe "
                 f"geometry {field}={getattr(geometry, field)!r}"
             )
@@ -455,7 +456,7 @@ def build(run: RunSpec, ctx: Any) -> ModuleHandle:
             cfg.hidden_size, cfg.moe_intermediate_size, cfg.swiglu_limit
         )
     if moe.local != config["local_num_experts"] or moe.offset != ep_rank * moe.local:
-        raise RuntimeError(
+        raise ProductionCompositionMismatch(
             f"production _Moe holds experts [{moe.offset}, {moe.offset + moe.local}); the case "
             f"expects {config['local_num_experts']} from {ep_rank * config['local_num_experts']}"
         )
@@ -476,7 +477,9 @@ def build(run: RunSpec, ctx: Any) -> ModuleHandle:
     core = SimpleNamespace(mapping=mapping, cfg=cfg, _a2a_rows=max(counts), layers=[layer])
     a2a = modeling.ModelingV2Core._build_a2a(core)
     if moe.a2a is not a2a:
-        raise RuntimeError("ModelingV2Core._build_a2a did not install the workspace on the layer")
+        raise ProductionCompositionMismatch(
+            "ModelingV2Core._build_a2a did not install the workspace on the layer"
+        )
     if torch.cuda.is_available():
         torch.cuda.synchronize(device)
 

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""DeepSeek-V4.1-Flash dep2 with controlled physical expert dispatch.
+"""DeepSeek-V4.1-Flash dep2 (deepseek_v4_1_flash_nvfp4__sm_103__dep2) with forced routing.
 
 Each DP rank owns different token rows. Route each row to exactly one EP
 rank to keep the number of live receive rows and expert assignments fixed
@@ -19,14 +19,6 @@ from types import ModuleType
 from typing import Any, Callable, Sequence
 
 from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
-from moduleperf.adapters.moe_module import _tokens_for_rank
-from moduleperf.inputs.moe_routing import (
-    materialize_topk_ids_list,
-    materialize_topk_weights_list,
-    parse_comm_pattern,
-    parse_expert_pattern,
-)
-from moduleperf.inputs.synthetic import stable_seed
 from moduleperf.recipes.faked import _paired_moe
 from moduleperf.recipes.production import deepseek_v41_moe as production
 from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, register
@@ -38,7 +30,7 @@ RECIPE = register(
     SubgraphRecipe(
         name=RECIPE_NAME,
         module="moe",
-        model_core=production.RECIPE.model_core,
+        model_core="deepseek_v41",
         import_path=__name__,
         stages=production.RECIPE.stages,
         weight_layout_source=production.RECIPE.weight_layout_source,
@@ -79,73 +71,13 @@ def specialize(case: CaseSpec) -> CaseSpec:
 
 def validate(case: CaseSpec) -> None:
     production.validate(case)
-    config = case.config
-    if config["routing_mode"] != "forced":
-        raise ValueError(f"{RECIPE_NAME} requires routing_mode=forced")
-    if parse_comm_pattern(config["comm_pattern"]).name not in {"balanced_alltoall", "local_only"}:
-        raise ValueError(f"{RECIPE_NAME} supports comm_pattern=balanced_alltoall or local_only")
-    if parse_expert_pattern(config["expert_pattern"]).name != "balanced":
-        raise ValueError(f"{RECIPE_NAME} requires expert_pattern=balanced to isolate communication")
-    counts = [_tokens_for_rank(case, rank) for rank in range(case.world_size)]
-    if len(set(counts)) != 1 or counts[0] <= 0 or counts[0] % 2:
-        raise ValueError(f"{RECIPE_NAME} requires equal, positive, even token counts per EP rank")
-    if config["cuda_graph"]:
+    _paired_moe.validate_physical_routing(case)
+    if case.config["cuda_graph"]:
         raise ValueError(f"{RECIPE_NAME} requires the native dep2 eager timing boundary")
 
 
 def materialize_routing(case: CaseSpec) -> tuple[list[list[list[int]]], dict[str, Any]]:
-    """Precompute source rows from one invariant list of expert bundles per destination."""
-    config = case.config
-    ep, rows = case.world_size, _tokens_for_rank(case, 0)
-    k, local = case.workload["top_k"], config["local_num_experts"]
-    seed = config["routing_seed"]
-    comm = parse_comm_pattern(config["comm_pattern"]).name
-    dest_rows = []
-    for dst in range(ep):
-        expert_rows = materialize_topk_ids_list(num_tokens=rows, num_experts=local, top_k=k)
-        window_shift = stable_seed(seed, dst) % local
-        dest_rows.append(
-            [
-                [dst * local + (expert + window_shift) % local for expert in row]
-                for row in expert_rows
-            ]
-        )
-
-    # Swap half of the rows between the two source ranks, without changing their
-    # expert bundles at the destination. Both layouts dispatch each row once.
-    swap_parity = stable_seed(seed, "deepseek-dep2-peer-rows") % 2
-    rows_by_src = [
-        [
-            dest_rows[1 - src if comm == "balanced_alltoall" and t % 2 == swap_parity else src][t]
-            for t in range(rows)
-        ]
-        for src in range(ep)
-    ]
-    row_dispatch = [[0] * ep for _ in range(ep)]
-    histogram = [[0] * local for _ in range(ep)]
-    for src, selections in enumerate(rows_by_src):
-        for ids in selections:
-            for dst in {eid // local for eid in ids}:
-                row_dispatch[src][dst] += 1
-            for eid in ids:
-                dst, expert = divmod(eid, local)
-                histogram[dst][expert] += 1
-
-    return rows_by_src, {
-        "mode": "forced",
-        "comm_pattern": comm,
-        "expert_pattern": "balanced",
-        "routing_seed": seed,
-        "transport": "production_nvlink_one_sided_ep_a2a",
-        "id_layout": "global int32 [local_tokens, top_k]; attention DP, disjoint source rows",
-        "dispatch_scope": "live payload rows from prestaged IDs, not measured link bytes",
-        "token_dispatch_matrix": row_dispatch,
-        "inter_rank_payload_rows": sum(
-            row_dispatch[src][dst] for src in range(ep) for dst in range(ep) if src != dst
-        ),
-        "expert_histogram": histogram,
-        "weight_per_expert_slot": config["routed_scaling_factor"] / k,
-    }
+    return _paired_moe.physical_routing(case, "production_nvlink_one_sided_ep_a2a")
 
 
 def check_injection_boundary(modeling: ModuleType) -> None:
@@ -193,13 +125,14 @@ def check_injection_boundary(modeling: ModuleType) -> None:
 
 
 def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
-    import torch
-
     modeling = _paired_moe.import_modeling(production._MODELING_MODULE, RECIPE_NAME)
     check_injection_boundary(modeling)
+
+    import torch
+
     paired = _paired_moe.production_run(run, production)
+    handle = _paired_moe.build_production(production, RECIPE_NAME, paired, ctx)
     try:
-        handle = production.build(paired, ctx)
         a2a, moe = handle.state["a2a"], handle.state["moe"]
         if (
             a2a.ep_size != ctx.world_size
@@ -211,7 +144,7 @@ def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
             raise _paired_moe.composition_mismatch(
                 RECIPE_NAME, "production EP workspace or routing layout changed"
             )
-    except (ImportError, AttributeError, KeyError, TypeError) as exc:
+    except (AttributeError, KeyError, TypeError) as exc:
         raise _paired_moe.composition_mismatch(
             RECIPE_NAME, f"production fixture interface changed: {exc}"
         ) from exc
@@ -224,6 +157,12 @@ def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
             "actual_backend": RECIPE_NAME,
             "op_name": RECIPE_NAME,
             "chain": _chain_provenance(run.case.config["experts_path"]),
+            "parallel_mapping": {
+                **info["parallel_mapping"],
+                "enable_attention_dp": info["parallel_mapping"]["production_mapping"][
+                    "enable_attention_dp"
+                ],
+            },
             "actual_config": {
                 **info["actual_config"],
                 "backend": RECIPE_NAME,
@@ -236,30 +175,11 @@ def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
 
 
 def make_inputs(run: RunSpec, handle: ModuleHandle, ctx: RunContext) -> InputPack:
-    import torch
-
     paired = _paired_moe.production_run(run, production)
     inputs = production.make_inputs(paired, handle, ctx)
     rows_by_src, routing = materialize_routing(run.case)
-    ids = rows_by_src[ctx.rank]
-    scale = run.case.config["routed_scaling_factor"]
-    weights = [[scale * w for w in row] for row in materialize_topk_weights_list(ids)]
-    handle.introspection = {
-        **handle.introspection,
-        "actual_config": {**handle.introspection["actual_config"], "routing": routing},
-    }
-    return replace(
-        inputs,
-        tensors={
-            **inputs.tensors,
-            "expert_ids": torch.tensor(ids, dtype=torch.int32, device=ctx.device),
-            "expert_weights": torch.tensor(weights, dtype=torch.float32, device=ctx.device),
-        },
-        metadata={
-            **inputs.metadata,
-            "routing": routing,
-            "production_candidate_id": paired.candidate_id,
-        },
+    return _paired_moe.stage_routing(
+        inputs, handle, ctx, ids=rows_by_src[ctx.rank], routing=routing, paired=paired
     )
 
 

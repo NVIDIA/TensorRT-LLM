@@ -21,6 +21,7 @@ def index_rows(
     if pattern == "balanced":
         return [
             [(slot * kv_len + phase) // index_topk for slot in range(index_topk)]
-            for phase in (row * kv_len // batch for row in range(batch))
+            # A nonzero first phase reaches beyond the hotspot even at kv_len = index_topk + 1.
+            for phase in (1 + row * (kv_len - 1) // batch for row in range(batch))
         ]
     raise ValueError(f"unknown index_pattern: {pattern!r}")

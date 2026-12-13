@@ -50,11 +50,12 @@ slot plan) a 40-layer step shares are charged to this one layer, in ``chain`` an
 from __future__ import annotations
 
 import collections
+import contextlib
 import dataclasses
 import json
 import os
 import types
-from typing import Any
+from typing import Any, Iterator
 
 from ..subgraph import ChainStage, SubgraphRecipe, case_value, register
 
@@ -504,24 +505,35 @@ def chain(handle: Any, inputs: Any) -> Any:
     return lambda: _forward(handle, inputs)
 
 
+@contextlib.contextmanager
+def _use_indexer(attn: Any, indexer: Any) -> Iterator[None]:
+    """Temporarily replace the indexer, retaining any recipe's instance-local override."""
+    previous = vars(attn).get("_index_topk")
+    attn._index_topk = indexer
+    try:
+        yield
+    finally:
+        if previous is None:
+            del attn._index_topk
+        else:
+            attn._index_topk = previous
+
+
 def stage_inputs(handle: Any, inputs: Any) -> dict[str, Any]:
     """One production forward that keeps its step context, index query and weights, selection."""
     import torch
 
     attn, staged = handle.module, {}
-    method = type(attn)._index_topk
+    method = attn._index_topk
 
     def capture(ctx: Any, x: Any, qr: Any, pos: Any, w: Any = None) -> None:
         staged["plans"] = {"owners": ctx.cache["owners"]}
         staged["swa"] = ctx.swa
-        method(attn, ctx, x, qr, pos, w)
+        method(ctx, x, qr, pos, w)
         staged.update(ctx=ctx, qr=qr, pos=pos, w=w, topk=ctx.topk)
 
-    attn._index_topk = capture
-    try:
+    with _use_indexer(attn, capture):
         staged["out"] = _forward(handle, inputs)
-    finally:
-        del attn._index_topk
     if "topk" not in staged:
         raise RuntimeError(f"{RECIPE.name}: the production forward did not run _index_topk")
     if inputs.tensors["x"].is_cuda:
@@ -533,24 +545,21 @@ def stages(handle: Any, inputs: Any) -> tuple[ChainStage, ...]:
     """``_index_topk`` on the staged query; then ``forward`` reading the staged selection."""
     s, attn, x = handle.state, handle.module, inputs.tensors["x"]
     staged = stage_inputs(handle, inputs)
-    method = type(attn)._index_topk
+    method = attn._index_topk
 
     def indexer() -> Any:
         ctx = dataclasses.replace(
             staged["ctx"], cache=dict(staged["plans"]), swa=staged["swa"], topk=None
         )
         with s["prod"].streams.with_multi_stream(s["multi_stream"]):
-            method(attn, ctx, x, staged["qr"], staged["pos"], staged["w"])
+            method(ctx, x, staged["qr"], staged["pos"], staged["w"])
         return ctx.topk
 
     def staged_topk(ctx: Any, *_: Any) -> None:
         ctx.topk = staged["topk"]
 
     def attention() -> Any:
-        attn._index_topk = staged_topk
-        try:
+        with _use_indexer(attn, staged_topk):
             return _forward(handle, inputs)
-        finally:
-            del attn._index_topk
 
     return (ChainStage("indexer", indexer), ChainStage("attention", attention))

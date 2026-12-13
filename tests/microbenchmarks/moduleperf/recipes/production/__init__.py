@@ -29,6 +29,14 @@ import textwrap
 from typing import Iterable, Sequence
 
 
+class ProductionGeometryMismatch(ValueError):
+    """A present production target no longer matches the recipe geometry."""
+
+
+class ProductionCompositionMismatch(RuntimeError):
+    """A present production target no longer composes the recipe's expected operations."""
+
+
 def production_calls(source: str, names: Iterable[str]) -> tuple[str, ...]:
     """The calls of ``source`` to ``names`` (``f(...)`` or ``obj.f(...)``), in source order (CPU-only)."""
     wanted = set(names)
@@ -48,7 +56,7 @@ def check_composition(
     """Raise when production ``qualname`` no longer makes, in order, the calls ``stages()`` re-composes."""
     found = production_calls(source, expected)
     if found != tuple(expected):
-        raise RuntimeError(
+        raise ProductionCompositionMismatch(
             f"{recipe_name}: production {qualname} calls {found}, "
             f"stages() re-compose {tuple(expected)}"
         )

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Kimi K3.1 TEP8 context MoE with forced top-k in the production forward.
+"""Kimi K3.1 TEP8 (kimi_k31_pro_nvfp4__sm_107__tep8) with forced context top-k.
 
 Every TP rank holds the full batch. Global expert IDs select work in each rank's
 local expert window. The routing matrix describes logical row groups, not network
@@ -222,12 +222,7 @@ def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
     modeling = _paired_moe.import_modeling(production._MODELING, RECIPE_NAME)
     check_injection_boundary(modeling)
     paired = _paired_moe.production_run(run, production)
-    try:
-        handle = production.build(paired, ctx)
-    except (ImportError, AttributeError, TypeError) as exc:
-        raise _paired_moe.composition_mismatch(
-            RECIPE_NAME, f"production fixture interface changed: {exc}"
-        ) from exc
+    handle = _paired_moe.build_production(production, RECIPE_NAME, paired, ctx)
 
     local_experts = run.case.config["local_num_experts"]
     if (
@@ -282,12 +277,6 @@ def make_inputs(run: RunSpec, handle: ModuleHandle, ctx: RunContext) -> InputPac
     )
 
 
-def _rebind(fn: FunctionType, **bindings: Any) -> FunctionType:
-    return FunctionType(
-        fn.__code__, {**fn.__globals__, **bindings}, fn.__name__, fn.__defaults__, fn.__closure__
-    )
-
-
 def _forced_handle(handle: ModuleHandle, inputs: InputPack) -> ModuleHandle:
     modeling = handle.module
     ids = inputs.tensors["expert_ids"]
@@ -298,8 +287,8 @@ def _forced_handle(handle: ModuleHandle, inputs: InputPack) -> ModuleHandle:
 
     # Private globals for this callable only. The original module (and native runs)
     # keep their router. The injection itself does no copies, allocations or patching during timing.
-    tep_ctx = _rebind(modeling._moe_tep_ctx, noaux_tc_op=forced_topk)
-    latent_moe = _rebind(modeling.latent_moe, _moe_tep_ctx=tep_ctx)
+    tep_ctx = _paired_moe.rebind(modeling._moe_tep_ctx, noaux_tc_op=forced_topk)
+    latent_moe = _paired_moe.rebind(modeling.latent_moe, _moe_tep_ctx=tep_ctx)
     return replace(
         handle,
         module=SimpleNamespace(

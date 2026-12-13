@@ -157,6 +157,16 @@ def modeling() -> ModuleType:
         _MOE_AR_NONE="simple",
         _MOE_AR_RMS_NORM="rms",
         _MOE_EPS=1e-6,
+        _K31={
+            "hidden_size": 7168,
+            "routed_expert_hidden_size": 3584,
+            "moe_intermediate_size": 3072,
+            "num_experts": 896,
+            "num_experts_per_token": 16,
+            "num_shared_experts": 2,
+            "num_expert_group": 1,
+            "routed_scaling_factor": 1.0,
+        },
     )
     exec(compile(tree, str(_MODELING), "exec"), module.__dict__)
     return module
@@ -259,3 +269,16 @@ def test_adapter_skips_absent_target_but_fails_on_present_interface_drift(monkey
         match=r"version_incompatible:CompositionMismatch:.*production _moe_cutedsl injection boundary changed",
     ):
         adapter.build(run, ctx)
+
+
+def test_present_kimi_target_geometry_drift_enters_repair(monkeypatch, modeling):
+    _, rows = _cases()
+    adapter = MoeV2FakedAdapter()
+    run = _run(adapter, rows[("local_only", "balanced")])
+    monkeypatch.setitem(sys.modules, production._MODELING, modeling)
+    monkeypatch.setitem(sys.modules, production._WEIGHTS, ModuleType(production._WEIGHTS))
+    monkeypatch.setitem(modeling._K31, "hidden_size", 7169)
+    with pytest.raises(
+        RuntimeError, match=r"version_incompatible:CompositionMismatch:.*_K31.*7169"
+    ):
+        adapter.build(run, SimpleNamespace(world_size=8))

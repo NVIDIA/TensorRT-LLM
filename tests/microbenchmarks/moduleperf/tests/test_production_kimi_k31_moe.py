@@ -384,6 +384,8 @@ def test_build_fills_production_rows_and_builds_the_runtime(monkeypatch):
         "num_experts": 896,
         "num_experts_per_token": 16,
         "num_shared_experts": 2,
+        "num_expert_group": 1,
+        "routed_scaling_factor": 1.0,
         "num_attention_heads": 96,
         "rms_norm_eps": 1e-5,
     }
@@ -430,6 +432,7 @@ def test_build_fills_production_rows_and_builds_the_runtime(monkeypatch):
         "tp_size": 8,
         "moe_tp_size": 1,
         "moe_ep_size": 8,
+        "enable_attention_dp": False,
         "gpus_per_node": 4,
     }
     assert calls["mesh"] is True

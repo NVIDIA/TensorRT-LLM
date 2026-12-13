@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import sys
 from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,7 +19,7 @@ from moduleperf.inputs.dsa_index import index_rows
 from moduleperf.recipes.faked import kimi_k31_attention as faked
 from moduleperf.recipes.production import kimi_k31_attention as production
 from moduleperf.recipes.subgraph import ChainStage, get_recipe
-from moduleperf.runner.worker import run_candidate
+from moduleperf.runner import worker
 from moduleperf.specs import RunContext, TimingConfig, load_case_rows, make_run_spec
 
 pytestmark = pytest.mark.cpu_only
@@ -108,11 +109,18 @@ def test_fixed_topk_frequency_and_page_footprint():
         assert len(frequencies) == positions and set(frequencies.values()) == {count}
 
 
-def test_odd_context_and_short_decode_boundary():
-    rows = index_rows(3, 2049, 2048, "balanced")
-    assert all(len(set(row)) == 2048 and min(row) >= 0 and max(row) < 2049 for row in rows)
-    with pytest.raises(ValueError, match="index_topk < kv_len"):
-        index_rows(1, 2048, 2048, "hotspot")
+def test_one_request_minimum_decode_still_distinguishes_page_footprints():
+    adapter = AttentionFakedAdapter()
+    pages = {}
+    for pattern in ("balanced", "hotspot"):
+        case = adapter.validate_row(
+            {**_row(pattern), "batch_size": "1", "num_cached_tokens": "2048"}
+        )
+        plan = production.step_plan(case)
+        (row,) = index_rows(plan["batch"], plan["kv_len"], case.workload["index_topk"], pattern)
+        assert len(set(row)) == 2048 and 0 <= min(row) <= max(row) < 2049
+        pages[pattern] = {offset // plan["stride_factor"] for offset in row}
+    assert pages == {"balanced": set(range(33)), "hotspot": set(range(32))}
 
 
 class _Indexer:
@@ -122,7 +130,11 @@ class _Indexer:
 
 def transform_local_topk_and_prepare_pool_view(topk, block_table):
     # Tiny CPU spy for the production remap contract, with nonidentity page order.
-    return tuple(block_table[pos // 64] * 64 + pos % 64 for pos in topk[0])
+    return [block_table[pos // 64] * 64 + pos % 64 for pos in topk[0]], None
+
+
+def thop_attention(*, sparse_attn_indices, output):
+    output.append(sparse_attn_indices)
 
 
 class _Backend:
@@ -131,14 +143,19 @@ class _Backend:
 
     def sparse_attn_predict(self, hidden, metadata):
         indexer = self.indexer
-        topk = indexer.forward_from_projected(metadata, hidden, None, is_generation=True)
-        return transform_local_topk_and_prepare_pool_view(topk, metadata)
+        topk_indices = indexer.forward_from_projected(metadata, hidden, None, is_generation=True)
+        topk_indices_global, _ = transform_local_topk_and_prepare_pool_view(topk_indices, metadata)
+        return topk_indices_global
 
     def forward(self, hidden, metadata):
-        return self.sparse_attn_predict(hidden, metadata)
+        sparse_attn_indices = self.sparse_attn_predict(hidden, metadata)
+        output = []
+        thop_attention(sparse_attn_indices=sparse_attn_indices, output=output)
+        return output[0]
 
 
-def test_chain_reuses_one_prestaged_buffer_at_the_logical_topk_boundary(monkeypatch):
+@pytest.fixture
+def dsa_fixture(monkeypatch):
     events = []
     backend = _Backend()
     page_table = tuple(reversed(range(4, 132)))
@@ -189,7 +206,21 @@ def test_chain_reuses_one_prestaged_buffer_at_the_logical_topk_boundary(monkeypa
         production, "make_inputs", lambda *_: InputPack({"hidden_states": "x"}, {}, seed=0)
     )
     monkeypatch.setattr(production, "_with_attrs", lambda _, forward: forward)
-    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(tensor=tensor, int32="int32"))
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        SimpleNamespace(
+            tensor=tensor,
+            int32="int32",
+            cuda=SimpleNamespace(is_available=lambda: False),
+            inference_mode=nullcontext,
+        ),
+    )
+    return backend, page_table, events
+
+
+def test_chain_reuses_one_prestaged_buffer_at_the_logical_topk_boundary(monkeypatch, dsa_fixture):
+    backend, page_table, events = dsa_fixture
     adapter = AttentionFakedAdapter()
     run = make_run_spec(adapter.validate_row(_row("hotspot")))
     ctx = SimpleNamespace(world_size=1)
@@ -219,6 +250,131 @@ def test_chain_reuses_one_prestaged_buffer_at_the_logical_topk_boundary(monkeypa
             measured()
 
 
+@pytest.mark.parametrize(
+    ("drift", "reason"),
+    [
+        ("omits_prediction", "consume the fixed Top-K"),
+        ("paged", "must be remapped from logical positions"),
+        ("runtime_error", "untimed pre-pass failed: unrelated forward failure"),
+    ],
+)
+def test_worker_classifies_callable_drift_during_prepass(
+    monkeypatch, tmp_path, dsa_fixture, drift, reason
+):
+    backend, _, _ = dsa_fixture
+    chain = production.chain
+    original_forward = backend.forward
+
+    def forward(*args):
+        if drift == "runtime_error":
+            raise RuntimeError("unrelated forward failure")
+        if drift == "paged":
+            output = original_forward(*args)
+            backend.indexer._gen_rows_paged = True
+            return output
+        return None
+
+    def chain_after_dispatch(handle, inputs):
+        # Build sees the supported backend; only runtime dispatch changes the behavior.
+        monkeypatch.setattr(backend, "forward", forward)
+        return chain(handle, inputs)
+
+    monkeypatch.setattr(production, "chain", chain_after_dispatch)
+    monkeypatch.setattr(
+        worker, "time_callable", lambda *a, **kw: pytest.fail("prepass did not stop timing")
+    )
+    adapter = AttentionFakedAdapter()
+    run = make_run_spec(adapter.validate_row(_row()))
+    ctx = RunContext(0, 1, None, None, 0, "inproc", str(tmp_path), {})
+    result = worker.run_candidate(run, adapter, ctx, TimingConfig(mode="eager"))
+    assert reason in result.skip_reason
+    if drift == "runtime_error":
+        assert result.status == result.instrumentation["autotune_status"] == "failed"
+    else:
+        assert result.status == result.instrumentation["autotune_status"] == "skipped"
+        assert result.skip_reason.startswith("version_incompatible:CompositionMismatch:")
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "error"),
+    [
+        ("", "", ""),
+        ("topk_indices, metadata,", "unrelated_indices, metadata,", "remaps the predicted Top-K"),
+        (
+            "return topk_indices_global",
+            "topk_indices_global = unrelated_indices\n        return topk_indices_global",
+            "remaps the predicted Top-K",
+        ),
+        (
+            "topk_indices_global, _ =",
+            "topk_indices.zero_()\n        topk_indices_global, _ =",
+            "remaps the predicted Top-K",
+        ),
+        (
+            "return topk_indices_global",
+            "topk_indices_global.copy_(metadata.cached_pool_indices)\n"
+            "        return topk_indices_global",
+            "remaps the predicted Top-K",
+        ),
+        (
+            "sparse_attn_indices=sparse_attn_indices,",
+            "sparse_attn_indices=unrelated_indices,",
+            "consumes the remapped Top-K",
+        ),
+        (
+            "thop_attention(",
+            "alias = sparse_attn_indices\n        alias[:] = unrelated_indices\n"
+            "        thop_attention(",
+            "consumes the remapped Top-K",
+        ),
+        (
+            "thop_attention(",
+            "return unrelated_indices\n        thop_attention(",
+            "consumes the remapped Top-K",
+        ),
+    ],
+)
+def test_wheel_guard_checks_predictor_result_flows_to_sparse_mla(
+    monkeypatch, production_source, old, new, error
+):
+    path = "tensorrt_llm/_torch/modeling_v2/models/kimi_k31/ops/attention/dsa_attention.py"
+    predict = production_source(path, "K31MLAAttention.sparse_attn_predict")
+    forward = production_source(path, "K31MLAAttention.forward")
+    if old:
+        assert old in predict or old in forward
+        predict, forward = predict.replace(old, new), forward.replace(old, new)
+    monkeypatch.setattr(production, "composition_source", lambda fn, _: fn)
+    if error:
+        with pytest.raises(production.CompositionMismatch, match=error):
+            faked._check_topk_flow(predict, forward)
+    else:
+        faked._check_topk_flow(predict, forward)
+
+
+def test_worker_skips_wheel_with_mutated_pool_indices(monkeypatch, tmp_path, dsa_fixture) -> None:
+    backend, _, events = dsa_fixture
+
+    def sparse_attn_predict(hidden, metadata):
+        indexer = backend.indexer
+        topk_indices = indexer.forward_from_projected(metadata, hidden, None, is_generation=True)
+        topk_indices_global, _ = transform_local_topk_and_prepare_pool_view(topk_indices, metadata)
+        topk_indices_global[:] = [7, 8]
+        return topk_indices_global
+
+    monkeypatch.setattr(backend, "sparse_attn_predict", sparse_attn_predict)
+    monkeypatch.setattr(
+        worker, "time_callable", lambda *a, **kw: pytest.fail("mutating wheel entered timing")
+    )
+    adapter = AttentionFakedAdapter()
+    run = make_run_spec(adapter.validate_row(_row()))
+    ctx = RunContext(0, 1, None, None, 0, "inproc", str(tmp_path), {})
+    result = worker.run_candidate(run, adapter, ctx, TimingConfig(mode="eager"))
+    assert result.status == "skipped"
+    assert result.skip_reason.startswith("version_incompatible:CompositionMismatch:")
+    assert "remaps the predicted Top-K" in result.skip_reason
+    assert events == ["production build"]
+
+
 def test_present_model_with_changed_signature_reports_actionable_skip(monkeypatch, tmp_path):
     backend = _Backend()
     backend.indexer.forward_from_projected = lambda metadata: None
@@ -239,7 +395,7 @@ def test_present_model_with_changed_signature_reports_actionable_skip(monkeypatc
     adapter = AttentionFakedAdapter()
     run = make_run_spec(adapter.validate_row(_row()))
     ctx = RunContext(0, 1, None, None, 0, "inproc", str(tmp_path), {})
-    result = run_candidate(run, adapter, ctx, TimingConfig(mode="eager"))
+    result = worker.run_candidate(run, adapter, ctx, TimingConfig(mode="eager"))
     assert result.status == "skipped"
     assert result.skip_reason.startswith("version_incompatible:CompositionMismatch:")
     assert "forward_from_projected signature" in result.skip_reason

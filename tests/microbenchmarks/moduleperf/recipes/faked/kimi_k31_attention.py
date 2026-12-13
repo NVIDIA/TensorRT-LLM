@@ -9,8 +9,10 @@ through the request block table, run sparse MLA, and project the output.
 
 from __future__ import annotations
 
+import ast
 import inspect
 from dataclasses import replace
+from textwrap import dedent
 from typing import Any, Callable
 
 from ...adapters.base import InputPack, ModuleHandle
@@ -54,6 +56,124 @@ def _production_run(run: RunSpec) -> RunSpec:
     return make_run_spec(case)
 
 
+def _method_ast(fn: Any, name: str) -> ast.FunctionDef:
+    source = production.composition_source(fn, name)
+    try:
+        body = ast.parse(dedent(source)).body
+    except SyntaxError as exc:
+        raise production.CompositionMismatch(f"{RECIPE.name}: cannot parse {name}") from exc
+    if len(body) != 1 or not isinstance(body[0], ast.FunctionDef):
+        raise production.CompositionMismatch(f"{RECIPE.name}: expected a Python method for {name}")
+    return body[0]
+
+
+def _assigned_call(
+    method: ast.FunctionDef, name: str, callee: str, *, unpack: bool = False
+) -> ast.Call | None:
+    """Find the call assigning the local, allowing an earlier fallback but no later overwrite."""
+    target = f"({name}, _)" if unpack else name
+    nodes = list(ast.walk(method))
+    for node in nodes:
+        if not (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and ast.unparse(node.targets[0]) == target
+            and isinstance(node.value, ast.Call)
+            and ast.unparse(node.value.func) == callee
+        ):
+            continue
+        if not any(
+            isinstance(other, ast.Name)
+            and other.id == name
+            and isinstance(other.ctx, (ast.Store, ast.Del))
+            and (other.lineno, other.col_offset) > (node.value.lineno, node.value.col_offset)
+            for other in nodes
+        ):
+            return node.value
+    return None
+
+
+def _only_name_loads(method: ast.FunctionDef, name: str, *allowed: ast.AST) -> bool:
+    """Reject buffer references outside the known uses, including aliases and in-place writes."""
+    allowed_nodes = {node for root in allowed for node in ast.walk(root)}
+    return all(
+        node in allowed_nodes
+        for node in ast.walk(method)
+        if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Load)
+    )
+
+
+def _check_topk_flow(predict: Any, forward: Any) -> None:
+    """Require the TP1 wheel's local Top-K -> pool remap -> sparse attention bindings."""
+    prediction = _method_ast(predict, "DSA sparse_attn_predict")
+    logical = _assigned_call(prediction, "topk_indices", "indexer.forward_from_projected")
+    physical = _assigned_call(
+        prediction, "topk_indices_global", "transform_local_topk_and_prepare_pool_view", unpack=True
+    )
+    # The only allowed early exit after prediction is the production paged Top-K path.
+    paged_returns = {
+        node.body[0]
+        for node in ast.walk(prediction)
+        if isinstance(node, ast.If)
+        and ast.unparse(node) == "if indexer._gen_rows_paged:\n    return topk_indices"
+    }
+    # Publishing logical indices to the shared output reads, but does not modify, Top-K.
+    shared_copies = [
+        node
+        for node in ast.walk(prediction)
+        if isinstance(node, ast.Expr)
+        and ast.unparse(node)
+        == "shared_topk_indices[phase_start:phase_start + topk_indices.shape[0], "
+        ":topk_indices.shape[1]].copy_(topk_indices)"
+    ]
+    final_return = prediction.body[-1]
+    if not (
+        logical is not None
+        and physical is not None
+        and logical.lineno < physical.lineno
+        and physical.args
+        and ast.unparse(physical.args[0]) == "topk_indices"
+        and ast.unparse(final_return) == "return topk_indices_global"
+        and _only_name_loads(
+            prediction, "topk_indices", physical.args[0], *paged_returns, *shared_copies
+        )
+        and _only_name_loads(prediction, "topk_indices_global", final_return)
+        and not any(
+            isinstance(node, ast.Return)
+            and logical.lineno < node.lineno < final_return.lineno
+            and node not in paged_returns
+            for node in ast.walk(prediction)
+        )
+    ):
+        raise production.CompositionMismatch(
+            f"{RECIPE.name}: production DSA no longer remaps the predicted Top-K"
+        )
+
+    attention = _method_ast(forward, "DSA forward")
+    indices = _assigned_call(attention, "sparse_attn_indices", "self.sparse_attn_predict")
+    first_return = min(
+        (node.lineno for node in ast.walk(attention) if isinstance(node, ast.Return)),
+        default=float("inf"),
+    )
+    if indices is not None and any(
+        isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Call)
+        and ast.unparse(node.value.func) == "thop_attention"
+        and indices.lineno < node.lineno < first_return
+        and any(
+            kw.arg == "sparse_attn_indices"
+            and ast.unparse(kw.value) == "sparse_attn_indices"
+            and _only_name_loads(attention, "sparse_attn_indices", kw.value)
+            for kw in node.value.keywords
+        )
+        for node in attention.body
+    ):
+        return
+    raise production.CompositionMismatch(
+        f"{RECIPE.name}: production sparse MLA no longer consumes the remapped Top-K"
+    )
+
+
 def _decode_indexer(backend: Any) -> Any:
     """Verify the measured wheel still consumes request-local predictor output."""
     try:
@@ -75,12 +195,7 @@ def _decode_indexer(backend: Any) -> Any:
         raise production.CompositionMismatch(
             f"{RECIPE.name}: incompatible forward_from_projected signature: {exc}"
         ) from exc
-    production.check_calls(forward, "DSA forward", ("self.sparse_attn_predict(",))
-    production.check_calls(
-        predict,
-        "DSA sparse_attn_predict",
-        ("indexer.forward_from_projected(", "transform_local_topk_and_prepare_pool_view("),
-    )
+    _check_topk_flow(predict, forward)
     return indexer
 
 
@@ -131,7 +246,15 @@ def _install_topk(indexer: Any, topk: Any, expected_metadata: Any) -> Callable[[
         raise production.CompositionMismatch(
             f"{RECIPE.name}: cannot install the per-instance Top-K predictor"
         ) from exc
-    return lambda: calls
+
+    def checked_calls() -> int:
+        if getattr(indexer, "_gen_rows_paged", False):
+            raise production.CompositionMismatch(
+                f"{RECIPE.name}: fixed Top-K must be remapped from logical positions"
+            )
+        return calls
+
+    return checked_calls
 
 
 def make_inputs(run: RunSpec, handle: ModuleHandle, ctx: RunContext) -> InputPack:

@@ -217,12 +217,17 @@ class CompositionMismatch(RuntimeError):
     """The measured wheel no longer has the recipe's expected production call chain."""
 
 
-def check_calls(fn: Any, name: str, calls: tuple[str, ...]) -> None:
-    """Check the actual wheel source before timing a caller that depends on this boundary."""
+def composition_source(fn: Any, name: str) -> str:
+    """Read the actual wheel source for an untimed recipe compatibility check."""
     try:
-        source = inspect.getsource(fn)
+        return inspect.getsource(fn)
     except (OSError, TypeError) as exc:
         raise CompositionMismatch(f"{RECIPE.name}: cannot inspect production {name}") from exc
+
+
+def check_calls(fn: Any, name: str, calls: tuple[str, ...]) -> None:
+    """Check the actual wheel source before timing a caller that depends on this boundary."""
+    source = composition_source(fn, name)
     for call in calls:
         if call not in source:
             raise CompositionMismatch(f"{RECIPE.name}: production {name} no longer calls {call}")
@@ -230,17 +235,14 @@ def check_calls(fn: Any, name: str, calls: tuple[str, ...]) -> None:
 
 def check_composition(target: Any, graph_ops: Any) -> None:
     """Raise when the production forward no longer runs the calls ``stages()`` decomposes it into."""
-    try:
-        for qualname, call in _COMPOSITION:
-            cls_name, method = qualname.split(".")
-            check_calls(getattr(getattr(target, cls_name), method), qualname, (call,))
-        check_calls(
-            graph_ops.forward_sparse_attn_custom_op,
-            "forward_sparse_attn_custom_op",
-            _CUSTOM_OP_CALLS,
-        )
-    except AttributeError as exc:
-        raise CompositionMismatch(f"{RECIPE.name}: production attention interface: {exc}") from exc
+    for qualname, call in _COMPOSITION:
+        cls_name, method = qualname.split(".")
+        check_calls(getattr(getattr(target, cls_name), method), qualname, (call,))
+    check_calls(
+        graph_ops.forward_sparse_attn_custom_op,
+        "forward_sparse_attn_custom_op",
+        _CUSTOM_OP_CALLS,
+    )
 
 
 def synthetic_checkpoint(

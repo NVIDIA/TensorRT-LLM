@@ -238,3 +238,54 @@ def test_missing_version_skips_but_present_boundary_drift_fails(monkeypatch, mod
         match=r"version_incompatible:CompositionMismatch:.*production injection boundary changed: _Moe\._route_quant",
     ):
         adapter.build(run, ctx)
+
+
+def test_present_deepseek_target_geometry_drift_enters_repair(monkeypatch, modeling):
+    pytest.importorskip("torch")
+    _, adapter, variants = _runs()
+    run = next(iter(adapter.expand(adapter.validate_row(variants["local_only"]))))
+    monkeypatch.setitem(sys.modules, production._MODELING_MODULE, modeling)
+    for module in (production._WEIGHTS_MODULE, production._SHARED_MODULE):
+        monkeypatch.setitem(sys.modules, module, ModuleType(module))
+    monkeypatch.setitem(
+        sys.modules,
+        production._CONFIG_MODULE,
+        SimpleNamespace(DeepseekV41TextConfig=lambda: SimpleNamespace(hidden_size=5121)),
+    )
+    with pytest.raises(
+        RuntimeError, match=r"version_incompatible:CompositionMismatch:.*hidden_size=5121"
+    ):
+        adapter.build(run, SimpleNamespace(world_size=2, rank=0))
+
+
+def test_faked_reports_actual_attention_dp_and_keeps_csv_identity(monkeypatch, modeling):
+    torch = pytest.importorskip("torch")
+    _, adapter, variants = _runs()
+    run = next(iter(adapter.expand(adapter.validate_row(variants["local_only"]))))
+    monkeypatch.setitem(sys.modules, production._MODELING_MODULE, modeling)
+    native = ModuleHandle(
+        module=None,
+        state={
+            "a2a": SimpleNamespace(ep_size=2, ep_rank=0, top_k=6, max_rows=64),
+            "moe": SimpleNamespace(weights_dtype=torch.float32),
+            "all_rank_num_tokens": [64, 64],
+        },
+        introspection={
+            "actual_config": {},
+            "a2a": {},
+            "parallel_mapping": {
+                "enable_attention_dp": False,
+                "production_mapping": {"enable_attention_dp": True},
+            },
+        },
+    )
+    monkeypatch.setattr(production, "build", lambda *args: native)
+    mapping = adapter.build(run, SimpleNamespace(world_size=2, rank=0)).introspection[
+        "parallel_mapping"
+    ]
+    assert (
+        mapping["enable_attention_dp"]
+        is mapping["production_mapping"]["enable_attention_dp"]
+        is True
+    )
+    assert run.case.config["enable_attention_dp"] is False

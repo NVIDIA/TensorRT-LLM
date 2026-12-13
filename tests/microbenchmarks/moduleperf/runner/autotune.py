@@ -27,6 +27,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
+from ..adapters.base import ModuleAdapterSkip
+
 
 @dataclass(frozen=True)
 class AutotuneResult:
@@ -53,8 +55,7 @@ def run_untimed_prepass(
 ) -> AutotuneResult:
     """Run ``fn`` untimed and report the lifecycle status.
 
-    A failure is returned rather than raised so the worker can persist one
-    well-formed failed row and continue with later candidates.
+    Report adapter skips separately from failures so all ranks agree on the candidate outcome.
     """
     if not enabled:
         return AutotuneResult(status="skipped", calls=0, elapsed_ms=0.0)
@@ -68,7 +69,7 @@ def run_untimed_prepass(
     except Exception as exc:
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         return AutotuneResult(
-            status="failed",
+            status="skipped" if isinstance(exc, ModuleAdapterSkip) else "failed",
             calls=0,
             elapsed_ms=elapsed_ms,
             error_type=type(exc).__name__,

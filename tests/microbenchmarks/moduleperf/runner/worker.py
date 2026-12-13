@@ -438,7 +438,9 @@ def run_candidate(
             if prepass.error:
                 instrumentation["autotune_error"] = f"{prepass.error_type}: {prepass.error}"
             result.instrumentation = instrumentation
-            if prepass.status == "failed":
+            if prepass.status == "skipped" and prepass.error_type:
+                setup_error = _exception_state(ModuleAdapterSkip(prepass.error or ""))
+            elif prepass.status == "failed":
                 setup_error = {
                     "kind": "error",
                     "error_type": prepass.error_type or "RuntimeError",

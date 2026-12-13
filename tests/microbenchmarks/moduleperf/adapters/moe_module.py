@@ -103,7 +103,9 @@ def _check_moe_row_shape(row: Mapping[str, str]) -> None:
         raise ValueError(f"moe CSV row is missing schema columns: {missing}")
 
 
-def _validate_common_row(row: Mapping[str, str], expected_impl: str) -> dict[str, Any]:
+def _validate_common_row(
+    row: Mapping[str, str], expected_impl: str, *, allow_attention_dp: bool = False
+) -> dict[str, Any]:
     """Validate and normalize the fixed MoE CSV row without touching CUDA."""
     _check_moe_row_shape(row)
     case_id = _text(row, "case_id")
@@ -143,15 +145,13 @@ def _validate_common_row(row: Mapping[str, str], expected_impl: str) -> dict[str
                 "per_rank_num_tokens must have exactly world_size entries when provided; "
                 f"got {len(per_rank_num_tokens)} for world_size {world_size}"
             )
-        # Attention DP is outside this P0 contract.  As in bench_moe's TEP/TTP
-        # path, num_tokens is the logical batch replicated on every world rank,
-        # so an explicit per-rank override must sum to num_tokens * world_size
-        # (routing/builders.py:150-166).
+        # num_tokens is the default row count on each rank (replicated for TP,
+        # disjoint for attention DP). Overrides preserve the total row count.
         expected_total = num_tokens * world_size
         if sum(per_rank_num_tokens) != expected_total:
             raise ValueError(
-                "per_rank_num_tokens is inconsistent with the replicated non-attention-DP "
-                f"batch: sum {sum(per_rank_num_tokens)} != num_tokens * world_size "
+                "per_rank_num_tokens is inconsistent with the total row count: "
+                f"sum {sum(per_rank_num_tokens)} != num_tokens * world_size "
                 f"{expected_total}"
             )
 
@@ -205,7 +205,7 @@ def _validate_common_row(row: Mapping[str, str], expected_impl: str) -> dict[str
     enable_attention_dp = _parse_bool(
         _text(row, "enable_attention_dp"), field="enable_attention_dp", default=False
     )
-    if enable_attention_dp:
+    if enable_attention_dp and not allow_attention_dp:
         raise ValueError("enable_attention_dp=true is outside the v2 MoE P0 adapter contract")
 
     comm_method = _text(row, "comm_method")
@@ -385,7 +385,9 @@ def _impl(name: str, expected_impl: str = IMPL) -> Any:
     return recipe_impl
 
 
-def _common_row(row: Mapping[str, str], quant: str, expected_impl: str) -> dict[str, Any]:
+def _common_row(
+    row: Mapping[str, str], quant: str, expected_impl: str, *, allow_attention_dp: bool = False
+) -> dict[str, Any]:
     """Validate the closed MoE row against the recipe's own quantization.
 
     The shared MoE validator certifies NVFP4 rows; a recipe with another
@@ -394,7 +396,9 @@ def _common_row(row: Mapping[str, str], quant: str, expected_impl: str) -> dict[
     row_quant = (row.get("quant") or "").strip() or quant
     if row_quant != quant:
         raise ValueError(f"recipe {row.get('recipe')!r} measures quant={quant}; got {row_quant!r}")
-    common = _validate_common_row({**row, "quant": "NVFP4"}, expected_impl)
+    common = _validate_common_row(
+        {**row, "quant": "NVFP4"}, expected_impl, allow_attention_dp=allow_attention_dp
+    )
     common["config"]["quant"] = quant
     return common
 
@@ -407,7 +411,12 @@ class MoeV2ModuleAdapter:
 
     def validate_row(self, row: Mapping[str, str]) -> CaseSpec:
         impl = _impl((row.get("recipe") or "").strip(), self.impl)
-        common = _common_row(row, impl.QUANT, self.impl)
+        common = _common_row(
+            row,
+            impl.QUANT,
+            self.impl,
+            allow_attention_dp=getattr(impl, "ALLOW_ATTENTION_DP", False),
+        )
         case = CaseSpec(
             case_id=common["case_id"],
             module="moe",
