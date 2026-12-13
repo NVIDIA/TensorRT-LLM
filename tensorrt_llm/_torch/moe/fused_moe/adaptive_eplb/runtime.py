@@ -26,6 +26,7 @@ import mmap
 import os
 import queue
 import socket
+import struct
 import subprocess  # nosec B404 - starts decision_main.py under sys.executable: fixed argv, no shell
 import sys
 import threading
@@ -36,6 +37,7 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from multiprocessing.connection import Connection
+from multiprocessing.reduction import ForkingPickler
 from statistics import NormalDist
 from typing import TYPE_CHECKING
 
@@ -67,34 +69,15 @@ if TYPE_CHECKING:
 
 _DECISION_MAIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "decision_main.py")
 CLOSE_WAIT_S = 30.0
-"""float: Seconds a close waits for the worker thread, again after telling it to leave."""
+"""float: Seconds a close waits for the worker thread and decision process to end."""
 GATHER_SLICE_S = 1.0
-"""float: Seconds of one wait in an all-gather between looks at whether to leave it."""
-PAD_WAIT_S = 2 * CLOSE_WAIT_S + 30.0
-"""float: Seconds a close's zero all-gathers wait for the peers' (each pads after its own worker's
-join): the statistics group's own timeout is longer than any idle period (``ep_gather``)."""
+"""float: Seconds of one poll slice in an all-gather or decision pipe wait."""
+DECISION_TIMEOUT_S = 60.0
+"""float: Seconds ``DecisionProcess.ask`` waits for an answer before closing and raising."""
 
 
-class _Deadline:
-    """Set once ``leave`` is set or ``seconds`` passed: what a close's zero all-gathers leave on.
-    ``seconds`` also bounds the all-gather itself (``balancer.ep_gather``), so none that a peer never
-    joins outlives the close under the group's timeout."""
-
-    def __init__(self, leave: threading.Event, seconds: float) -> None:
-        self.leave, self.seconds, self.until = leave, seconds, time.monotonic() + seconds
-
-    def is_set(self) -> bool:
-        return self.leave.is_set() or time.monotonic() > self.until
-
-
-class LeftAllGather(RuntimeError):
-    """An all-gather that its caller left (``leave`` set) while it was still pending in the group
-    (``balancer.ep_gather``). ``work`` completes once every peer posted it, or fails once its
-    timeout passed or the group's connection closed; until then the group must not be torn down."""
-
-    def __init__(self, work) -> None:
-        super().__init__("left an all-gather that is still pending in its group")
-        self.work = work
+class GatherStopped(RuntimeError):
+    """Raised when a statistics all-gather is cooperatively cancelled during shutdown."""
 
 
 FIELDS = (
@@ -913,6 +896,27 @@ def serve(conn: Connection) -> None:
             return
 
 
+class _DecisionSocket:
+    """Thin wrapper over ``socket.socket`` shutting down both directions on ``close``."""
+
+    def __init__(self, sock: socket.socket) -> None:
+        self._sock = sock
+
+    def settimeout(self, value: float | None) -> None:
+        self._sock.settimeout(value)
+
+    def send(self, data: memoryview) -> int:
+        return self._sock.send(data)
+
+    def recv_into(self, buffer: memoryview) -> int:
+        return self._sock.recv_into(buffer)
+
+    def close(self) -> None:
+        with contextlib.suppress(OSError):
+            self._sock.shutdown(socket.SHUT_RDWR)
+        self._sock.close()
+
+
 class DecisionProcess:
     """The decision process of one rank: a fresh interpreter without MPI or a GPU.
 
@@ -921,7 +925,9 @@ class DecisionProcess:
     ``tensorrt_llm``, and loads the torch op libraries this process loaded.
     """
 
-    def __init__(self, config: DecisionConfig) -> None:
+    def __init__(self, config: DecisionConfig, ask_timeout_s: float = DECISION_TIMEOUT_S) -> None:
+        self._close_lock = threading.Lock()
+        self.ask_timeout_s = float(ask_timeout_s)
         size = window_stats_size(len(config.home_layouts), config.geometry.num_experts)
         nbytes = config.geometry.ep_size * size * 4
         fd = os.memfd_create("adaptive-eplb-windows")
@@ -941,8 +947,9 @@ class DecisionProcess:
             argv = [sys.executable, _DECISION_MAIN, str(child.fileno()), *libraries]
             self.process = subprocess.Popen(argv, pass_fds=(child.fileno(), fd), env=env)
             child.close()
-            self._conn = Connection(parent.detach())
-            self._conn.send(dataclasses.replace(config, stats_fd=fd))
+            self._conn = _DecisionSocket(parent)
+            sockets = ()
+            self._send_frame(self._conn, dataclasses.replace(config, stats_fd=fd), None)
         except BaseException:
             for owner in (self._conn, *sockets):
                 if owner is not None:
@@ -958,26 +965,90 @@ class DecisionProcess:
         finally:
             os.close(fd)
 
-    def ask(self, message: tuple) -> tuple:
-        """Send ``message`` and wait for the answer; ``RuntimeError`` once the process failed or exited."""
-        self._conn.send(message)
-        try:
-            message = self._conn.recv()
-        except EOFError:
-            raise RuntimeError(f"adaptive EPLB decision process exited ({self.process.poll()})")
-        if message[0] == "error":
-            raise RuntimeError(f"adaptive EPLB decision process failed:\n{message[1]}")
-        return message
+    @staticmethod
+    def _send_frame(sock: _DecisionSocket, message: object, deadline: float | None) -> None:
+        payload = ForkingPickler.dumps(message)
+        n = len(payload)
+        header = struct.pack("!iQ", -1, n) if n > 0x7FFFFFFF else struct.pack("!i", n)
+        for chunk in (header, payload):
+            view = memoryview(chunk)
+            sent = 0
+            while sent < len(view):
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        raise TimeoutError
+                    sock.settimeout(min(GATHER_SLICE_S, remaining))
+                try:
+                    sent += sock.send(view[sent:])
+                except TimeoutError:
+                    if deadline is None:
+                        raise
 
-    def close(self) -> None:
-        """Close the pipe and end the process, killing it if it does not exit in time."""
-        self._conn.close()
-        self.process.terminate()
+    @staticmethod
+    def _recv_exact(sock: _DecisionSocket, size: int, deadline: float) -> bytearray:
+        buf = bytearray(size)
+        view = memoryview(buf)
+        got = 0
+        while got < size:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError
+            sock.settimeout(min(GATHER_SLICE_S, remaining))
+            try:
+                n = sock.recv_into(view[got:])
+            except TimeoutError:
+                continue
+            if n == 0:
+                raise EOFError
+            got += n
+        return buf
+
+    def ask(self, message: tuple) -> tuple:
+        """Send ``message`` and wait up to ``ask_timeout_s`` for the complete framed answer."""
+        conn = self._conn
+        if conn is None:
+            raise RuntimeError(f"adaptive EPLB decision process exited ({self.process.poll()})")
+        deadline = time.monotonic() + self.ask_timeout_s
         try:
-            self.process.wait(timeout=CLOSE_WAIT_S)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
+            self._send_frame(conn, message, deadline)
+            (size,) = struct.unpack("!i", self._recv_exact(conn, 4, deadline))
+            if size == -1:
+                (size,) = struct.unpack("!Q", self._recv_exact(conn, 8, deadline))
+            if size < 0:
+                raise EOFError("negative decision frame length")
+            reply = ForkingPickler.loads(self._recv_exact(conn, size, deadline))
+        except TimeoutError:
+            self.close(kill=True)
+            raise RuntimeError(
+                f"adaptive EPLB decision process timed out after {self.ask_timeout_s:g}s"
+            ) from None
+        except (EOFError, OSError):
+            raise RuntimeError(
+                f"adaptive EPLB decision process exited ({self.process.poll()})"
+            ) from None
+        if reply[0] == "error":
+            raise RuntimeError(f"adaptive EPLB decision process failed:\n{reply[1]}")
+        return reply
+
+    def close(self, *, timeout: float = CLOSE_WAIT_S, kill: bool = False) -> bool:
+        """Close the socket and end the process, killing it if ``kill`` or past ``timeout``."""
+        with self._close_lock:
+            conn, self._conn = self._conn, None
+        if conn is not None:
+            conn.close()
+        if self.process is not None and self.process.poll() is None:
+            if kill:
+                self.process.kill()
+                self.process.wait()
+            else:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=max(0.0, timeout))
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait()
+        return self.process is None or self.process.poll() is not None
 
 
 def _caused_by(error: BaseException) -> str:
@@ -1026,6 +1097,10 @@ class _WorkerThread(threading.Thread):
         for job in iter(self.jobs.get, None):
             try:
                 result = job()
+            except GatherStopped:
+                job = None
+                self.jobs.task_done()
+                return
             except BaseException as exc:  # raised on the main thread
                 job = None  # its traceback keeps no job, nor the requests a job reads
                 self.failure = exc
@@ -1087,11 +1162,6 @@ class AdaptiveRuntime:
         self.decision = decision
         self.gather = gather
         self.leave = threading.Event()
-        self.gathers_posted = self._gathers_run = 0  # all-gathers posted to / completed by worker
-        # The all-gathers left pending in the group (LeftAllGather): a close is complete once they end.
-        self._left: list = []
-        # What a close whose worker outlived it still owes its peers (gathers, owed records), or None.
-        self._unpadded: tuple[int, list[tuple[int, str]]] | None = None
         self._closed = False
         self.call = -1
         self.window = 0
@@ -1109,11 +1179,6 @@ class AdaptiveRuntime:
         self.checking = False
         self.checkpoints = 0
         self._previous: tuple[np.ndarray, np.ndarray] | None = None
-        # (index, kind) of the all-gathers the main thread posted that the worker had not completed
-        # at the latest post, kind "stats" or "row" (a ROW or a CHECK); and the statistics
-        # all-gather a checkpoint's worker reserved for its decision: what shutdown pads them by.
-        self._owed: deque[tuple[int, str]] = deque()
-        self._reserved: tuple[int, str] | None = None
         self.applied_window = np.full(len(layers), -1.0)
         self.wants_request_progress = False
         self._progress: tuple[int, GenerationProgress] | None = None
@@ -1157,11 +1222,18 @@ class AdaptiveRuntime:
         # The steps' wall times, which check the layouts' changes, and the requests of this step.
         self.steps = StepTimes()
         self._step_key: int | None = None
-        # This call's launch rows (observe_launch), and the fewest and most of the forwards counted
-        # since the window opened and since its latest checkpoint.
+        # This call's launch rows (observe_launch), collective skip flag, and the launch-row
+        # forward counts and eligible call counts since the window opened and since its latest
+        # checkpoint.
         self._launch: float | None = None
-        self._window_launch = [math.inf, 0.0]
-        self._recent_launch = [math.inf, 0.0]
+        self._skip_launch = False
+        self._last_launch_call = -1
+        self._last_launch_rows: float | None = None
+        self._recent_opened_call = -1
+        self._window_eligible = 0
+        self._recent_eligible = 0
+        self._window_launch: dict[float, int] = {}
+        self._recent_launch: dict[float, int] = {}
         # Last, so a construction that fails leaves no thread or exit hook behind. Closed before
         # the interpreter finalizes even without a shutdown: a daemon worker that returns from a
         # collective while the interpreter finalizes ends inside the C++ call, and that aborts the
@@ -1169,121 +1241,55 @@ class AdaptiveRuntime:
         self.worker = _WorkerThread()
         atexit.register(self.close)
 
-    def close(self, gathers: int = 0, owed: Sequence[tuple[int, str]] = ()) -> bool:
-        """End the worker thread after its jobs, then the decision process, from the balancer's
-        shutdown or at interpreter exit; whether the worker ended. ``gathers`` and ``owed`` are the
-        most all-gathers any EP rank owes and the ``(index, kind)`` records of every rank's
-        (:meth:`owed_gathers`). A worker alive after both joins, or an all-gather it left that is
-        still pending in the group, leaves it incomplete (False): the runtime keeps what it holds, the
-        group included, and a later close (``leave`` set) only joins and waits for them again."""
-        from tensorrt_llm.logger import logger
-
-        if not self._closed and self.leave.is_set():
-            self.worker.join(timeout=CLOSE_WAIT_S)
-            if not self.worker.is_alive() and self._unpadded is not None:
-                count, records = self._unpadded  # the zeros its first close could not send yet
-                self._pad(count, records, logger)
-            if not self.worker.is_alive():
-                self._left_pending(CLOSE_WAIT_S)
-        elif not self._closed:
-            self._close(gathers, owed, logger)
-        if not self._closed and self.worker.is_alive():
-            logger.warning("adaptive EPLB: the worker thread did not end at its close")
-            return False
-        if not self._closed and self._left:
-            logger.warning(
-                "adaptive EPLB: an all-gather of its statistics group is still pending at its close "
-                "(no peer posted it); the group must stay until it ends"
-            )
-            return False
-        if not self._closed:
-            self._closed = True
-            atexit.unregister(self.close)
-        return True
-
-    def _close(self, gathers, owed, logger) -> None:
+    def _close_decision(self, timeout: float) -> None:
         try:
-            self.worker.jobs.put(None)
-            self.worker.join(timeout=CLOSE_WAIT_S)
-            if self.worker.is_alive():
-                self.leave.set()  # an all-gather leaves, and closing the decision process ends
-                self.decision.close()  # a wait for its answer
-                self.worker.join(timeout=CLOSE_WAIT_S)
-            if self.worker.is_alive():  # it may still post: its zeros wait for a later close
-                self._unpadded = (gathers, list(owed))
-                return
-            self._pad(gathers, owed, logger)
-            # A peer's zeros complete what the worker left, after the peer's own join.
-            self._left_pending(PAD_WAIT_S)
-        finally:
+            self.decision.close(timeout=max(0.0, timeout))
+        except TypeError:
             self.decision.close()
 
-    def _pad(self, gathers, owed, logger) -> None:
-        """Zeros of its kind for every all-gather its stopped worker owes, its own and those only
-        peers posted: from the first it never posted (one it left is posted, and pending) to the
-        most any rank owes, whether the worker ended at the first join or once it left (a worker
-        that waited for its decision while a peer waits in the install's all-gather). One that fails
-        (no peer pads it within PAD_WAIT_S, or the group's connection closed) leaves the rest:
-        nothing waits for them on that group any more."""
-        self._unpadded = None
-        kinds = dict(self.owed_gathers()[1])
-        kinds.update(owed)
+    def close(self) -> bool:
+        """Stop the worker thread and the decision process, cooperatively cancelling any waiting
+        statistics gather. Returns ``False`` while the worker thread or an interrupted gloo
+        all-gather is still running, keeping the runtime and its process group alive for a retry."""
+        from tensorrt_llm.logger import logger
+
+        if self._closed:
+            return True
+        deadline = time.monotonic() + CLOSE_WAIT_S
         try:
-            for index in range(self._gathers_run, gathers):
-                if index not in kinds:  # no rank recorded it: no size to send
-                    raise RuntimeError(f"no EP rank recorded the kind of all-gather {index}")
-                send = (
-                    torch.zeros(len(ROW), dtype=torch.float64)
-                    if kinds[index] == "row"
-                    else torch.zeros_like(self._own_stats)
-                )
-                rows = [torch.empty_like(send) for _ in self._gathered]
-                try:
-                    self.gather(send, rows, _Deadline(threading.Event(), PAD_WAIT_S))
-                except LeftAllGather as left:  # its own timeout ends it in the group
-                    self._left.append(left.work)
-                    raise
-                self._gathers_run += 1
-        except Exception as error:  # noqa: BLE001 - shutdown goes on without the peers
-            logger.warning(f"adaptive EPLB: an all-gather of its close failed: {error!r}")
-
-    def _left_pending(self, seconds: float) -> bool:
-        """Wait up to ``seconds`` for the all-gathers left pending in the group to end; whether any
-        is still pending."""
-        until = time.monotonic() + seconds
-        while any(not work.is_completed() for work in self._left) and time.monotonic() < until:
-            time.sleep(0.01)
-        self._left = [work for work in self._left if not work.is_completed()]
-        return bool(self._left)
-
-    def owed_gathers(self) -> tuple[int, tuple[tuple[int, str], ...]]:
-        """What the balancer's shutdown vote carries: how many all-gathers this rank owes its EP
-        group (posted, or reserved by a checkpoint's worker for its decision) and the ``(index,
-        kind)`` of each its worker has not completed."""
-        done = self._gathers_run
-        owed = {index: kind for index, kind in list(self._owed) if index >= done}
-        reserved = self._reserved
-        if reserved is not None and reserved[0] >= done:
-            owed.setdefault(*reserved)
-        count = max([self.gathers_posted, *(index + 1 for index in owed)])
-        return count, tuple(sorted(owed.items()))
-
-    def _owe(self, kind: str) -> None:
-        """Main thread: record the kind of the all-gather just posted (``gathers_posted - 1``),
-        dropping the records of those the worker completed."""
-        owed = self._owed
-        owed.append((self.gathers_posted - 1, kind))
-        while owed and owed[0][0] < self._gathers_run:
-            owed.popleft()
+            self.leave.set()
+            self.worker.jobs.put(None)
+            self._close_decision(deadline - time.monotonic())
+            cancel = getattr(self.gather, "cancel", None)
+            if cancel is not None:
+                cancel()
+            self.worker.join(timeout=max(0.0, deadline - time.monotonic()))
+        finally:
+            self._close_decision(deadline - time.monotonic())
+        if self.worker.is_alive():
+            logger.warning("adaptive EPLB: the worker thread did not end at its close")
+            return False
+        pending = getattr(self.gather, "pending_work", None)
+        if pending is not None and pending():
+            logger.warning(
+                "adaptive EPLB: an all-gather of its statistics group is still pending at its "
+                "close; the group must stay until it ends"
+            )
+            return False
+        self._closed = True
+        atexit.unregister(self.close)
+        return True
 
     def _gather(self, send: torch.Tensor, rows: list[torch.Tensor]) -> None:
+        self.gather(send, rows, self.leave)
+
+    def _ask_decision(self, message: tuple) -> tuple:
         try:
-            self.gather(send, rows, self.leave)
-        except LeftAllGather as left:  # posted and pending: its close waits for it, pads after it
-            self._left.append(left.work)
-            self._gathers_run += 1
+            return self.decision.ask(message)
+        except RuntimeError as exc:
+            if self.leave.is_set():
+                raise GatherStopped("decision cancelled") from exc
             raise
-        self._gathers_run += 1  # completed: a failed all-gather is one its close still owes
 
     def counters(self) -> dict[str, int | float]:
         """The windows closed, the installs applied (updates with new route tables), the layers they
@@ -1418,8 +1424,6 @@ class AdaptiveRuntime:
                 update = message[1]
                 if self.checking:  # a checkpoint's decision: the window closed at it
                     self._end_window()
-                    self.gathers_posted += 1  # the statistics all-gather of its decision
-                    self._owe("stats")
                 self._event(
                     "decision",
                     window=update.window,
@@ -1430,8 +1434,6 @@ class AdaptiveRuntime:
                 )
                 worker.post(lambda update=update: self._install(update))
                 self.steps.paused |= bool(update.moved)  # the copies' steps time nothing
-                self.gathers_posted += 1
-                self._owe("row")
         if self.pending_updates and self.pending_updates[0][0] <= call:
             self._apply_tables(call, self.pending_updates.popleft()[1])
         if self.close_at is None and self.open_at is not None and call >= self.open_at:
@@ -1513,8 +1515,6 @@ class AdaptiveRuntime:
         launch = self._launch_range(self._window_launch)
         job = functools.partial(self._gather_window, totals, window, steps=steps, launch=launch)
         self.worker.post(job)
-        self.gathers_posted += 1
-        self._owe("stats")
 
     def _check_window(self, progress: tuple | None) -> None:
         """A checkpoint: copy the statistics as a close does but count on, and have the worker
@@ -1542,8 +1542,6 @@ class AdaptiveRuntime:
             self._checkpoint, totals, window, calls, first, target, steps, launch
         )
         self.worker.post(job)  # a partial, as a close's
-        self.gathers_posted += 1
-        self._owe("row")
 
     def _end_window(self) -> None:
         """Close the open window at the checkpoint whose decision came in."""
@@ -1576,8 +1574,6 @@ class AdaptiveRuntime:
         gathered = torch.zeros(len(self._gathered), len(CHECK), dtype=torch.float64)
         self._gather(torch.tensor(own, dtype=torch.float64), list(gathered))
         verdict = checkpoint_verdict(gathered.numpy(), target)
-        if verdict is not None:  # every rank decides alike: each owes the statistics all-gather
-            self._reserved = (self._gathers_run, "stats")
         if self.log_decisions:
             from tensorrt_llm.logger import logger
 
@@ -1655,9 +1651,11 @@ class AdaptiveRuntime:
             stats=self.decision.stats.numpy(),
         )
         try:
-            message = self.decision.ask(
+            message = self._ask_decision(
                 ("window", window) if calls is None else ("window", window, calls)
             )
+        except GatherStopped:
+            raise
         except Exception as exc:  # noqa: BLE001 - the peers learn of it in the install's ROW
             return ("update", LayoutUpdate(window, failure=f"{type(exc).__name__}: {exc}"))
         self._decided(message[1])
@@ -1705,7 +1703,7 @@ class AdaptiveRuntime:
             raise RuntimeError("one update is in flight at a time")
         self.pending_updates.append((apply_call, update))
         self._event("copied", window=update.window, apply_call=apply_call, rows=rows)
-        self.worker.post(lambda: self.decision.ask(("copied", update.window, rows)))
+        self.worker.post(lambda: self._ask_decision(("copied", update.window, rows)))
 
     def _install(self, update: LayoutUpdate) -> tuple:
         """Worker thread: copy the update's experts as one batch, then all-gather the completion.
@@ -1767,7 +1765,7 @@ class AdaptiveRuntime:
         apply_call = int(rows[:, ROW.index("copied_call")].max()) + 1
         self._event("copied", window=update.window, apply_call=apply_call, rows=rows)
         # No timing either: the install timings price the publishes that run, which change tables.
-        return self.decision.ask(("copied", update.window, rows))
+        return self._ask_decision(("copied", update.window, rows))
 
     def _apply_tables(self, call: int, update: LayoutUpdate) -> None:
         """Install the update's route tables with one timed copy of the span of layers it changes
