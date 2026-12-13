@@ -2347,6 +2347,58 @@ class TestQwen3CoderStrictAndForcedTools:
             }
         }
 
+    @pytest.mark.parametrize("shared", [True, False])
+    def test_referenced_types_are_read_once_per_subschema(
+            self, shared, monkeypatch):
+        """A ref shared by sibling branches is not expanded once per branch.
+
+        ``D(n)`` refers to ``D(n-1)`` from two branches when ``shared`` is set,
+        so a per-branch expansion of ``D25`` would read about 2**26 schemas.
+        """
+        from tensorrt_llm.serve.tool_parser import qwen3_coder_parser
+
+        depth = 25
+        defs = {"D0": {"type": "integer"}}
+        for i in range(1, depth + 1):
+            branches = 2 if shared else 1
+            defs[f"D{i}"] = {
+                "anyOf": [{
+                    "$ref": f"#/$defs/D{i - 1}"
+                } for _ in range(branches)]
+            }
+        tools = [
+            ChatCompletionToolsParam(type="function",
+                                     function=FunctionDefinition(
+                                         name="count",
+                                         parameters={
+                                             "type": "object",
+                                             "$defs": defs,
+                                             "properties": {
+                                                 "n": {
+                                                     "$ref": f"#/$defs/D{depth}"
+                                                 }
+                                             }
+                                         }))
+        ]
+        reads = []
+        own_schema_types = qwen3_coder_parser._own_schema_types
+        monkeypatch.setattr(
+            qwen3_coder_parser, "_own_schema_types",
+            lambda schema: reads.append(schema) or own_schema_types(schema))
+        output = self._call("count", "<parameter=n>\n3\n</parameter>\n")
+        bound = 2 * (depth + 1)
+
+        calls = Qwen3CoderToolParser().detect_and_parse(output, tools).calls
+        assert json.loads(calls[0].parameters) == {"n": 3}
+        assert len(reads) <= bound
+
+        # Streaming asks for the parameter types on every increment.
+        reads.clear()
+        parser = Qwen3CoderToolParser()
+        for char in output:
+            parser.parse_streaming_increment(char, tools)
+        assert len(reads) <= bound
+
     def test_forced_unknown_function_raises(self):
         with pytest.raises(ValueError, match="not present in `tools`"):
             Qwen3CoderToolParser().build_forced_structural_tag_format(
