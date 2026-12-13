@@ -864,3 +864,91 @@ def test_conv_cache_reordered_tool_run_shorter_prefix_no_wrong_result() -> None:
     assert _safe_prefix_cut(shorter, common) == 3
     assert _safe_prefix_cut(cached, common) == 1
     assert min(_safe_prefix_cut(shorter, common), _safe_prefix_cut(cached, common)) == 1
+
+
+@pytest.mark.cpu_only
+def test_fast_whitespace_splitter_linear_on_structured_and_prose_inputs(monkeypatch) -> None:
+    """Verify the installed whitespace splitter matches reference segmentation across prose,
+    long multiline structured records, boundary runs, mixed Unicode whitespace, empty strings,
+    and nonpositive limits (both with prefix caching enabled and disabled), while keeping the
+    long-run regex anchored to run starts so interior scans stay O(N)."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.input_processor import (
+        KimiPromptEncoder,
+        _install_kimi_chat_segment_cache,
+        _long_run_pattern,
+    )
+
+    def _ref_split(s: str, max_consecutive_slice_len: int):
+        cur_len = 0
+        cur_sp = s[0].isspace() if s else False
+        start = 0
+        for i, ch in enumerate(s):
+            now_sp = ch.isspace()
+            if cur_sp ^ now_sp:
+                cur_len = 1
+                cur_sp = now_sp
+            else:
+                cur_len += 1
+                if cur_len > max_consecutive_slice_len:
+                    yield s[start:i]
+                    start = i
+                    cur_len = 1
+        yield s[start:]
+
+    class TikTokenTokenizer:
+        __module__ = "fake_kimi.tokenization_kimi"
+        _split_whitespaces_or_nonwhitespaces = staticmethod(_ref_split)
+
+        def _encode_chat_segments(self, segments):
+            return []
+
+        def _encode_text_piece(self, text, *, allow_special_tokens=False):
+            return []
+
+        def get_added_vocab(self):
+            return {}
+
+    tok = TikTokenTokenizer()
+    _install_kimi_chat_segment_cache(tok)
+    assert tok._split_whitespaces_or_nonwhitespaces is not _ref_split
+
+    # 96 KiB ordinary word-separated prose and 96 KiB multiline structured records with runs
+    # just below the 25,000-character split limit (previously triggered quadratic regex scanning).
+    prose_96k = ("The quick brown fox jumps over the lazy dog. " * 2200)[:98_304]
+    structured_96k = (("field=value;id=1234567890;" * 920 + "\n") * 5)[:98_304]
+    ws_96k = ((" " * 24_000 + "x") * 4 + " " * 2300)[:98_304]
+    mixed_unicode = "\u00a0" * 15 + "a" * 16 + "\u2003\t\r\n" + "b" * 15 + " " * 16 + "c" * 31
+
+    cases = [
+        (prose_96k, 25_000),
+        (structured_96k, 25_000),
+        (ws_96k, 25_000),
+        ("a" * 15, 15),
+        ("a" * 16, 15),
+        (" " * 15, 15),
+        (" " * 16, 15),
+        ("a" * 15 + " " * 15 + "b" * 15, 15),
+        ("a" * 15 + " " * 16 + "b" * 16, 15),
+        (mixed_unicode, 15),
+        ("", 15),
+        ("abc def", 0),
+        ("abc def", -1),
+    ]
+
+    for cache_flag in ("1", "0"):
+        monkeypatch.setenv("TRTLLM_K31_PREFIX_TOKEN_CACHE", cache_flag)
+        assert KimiPromptEncoder._prefix_cache_enabled() is (cache_flag == "1")
+        for text, limit in cases:
+            got = list(tok._split_whitespaces_or_nonwhitespaces(text, limit))
+            ref = list(_ref_split(text, limit))
+            assert got == ref
+
+    # Deterministic O(N) anchoring check: `_long_run_pattern(limit)` must match ONLY at a run
+    # start and never from an interior position of a homogeneous run.
+    pat = _long_run_pattern(15)
+    assert pat.match("a" * 16, pos=0) is not None
+    assert pat.match("a" * 20, pos=1) is None
+    assert pat.match(" " * 16, pos=0) is not None
+    assert pat.match(" " * 20, pos=1) is None
+    assert pat.search("a" * 15 + "\n" + "b" * 15) is None
+    assert pat.search("a" * 15 + "\n" + "b" * 16) is not None

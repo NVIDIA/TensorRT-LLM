@@ -586,7 +586,7 @@ _I32_ARRAY_TYPECODE: Optional[str] = "i" if array.array("i").itemsize == 4 else 
 @functools.lru_cache(maxsize=16)
 def _long_run_pattern(max_consecutive_slice_len: int) -> re.Pattern:
     limit = max_consecutive_slice_len + 1
-    return re.compile(rf"\S{{{limit}}}|\s{{{limit}}}")
+    return re.compile(rf"(?<!\S)\S{{{limit}}}|(?<!\s)\s{{{limit}}}")
 
 
 def _to_i32_array(token_ids: Union[List[int], np.ndarray]) -> np.ndarray:

@@ -18,6 +18,7 @@ disaggregated context serving with zero outside-``modeling_v2/`` engine modifica
 
 from __future__ import annotations
 
+import datetime
 import os
 import time as _time
 from collections import Counter
@@ -743,18 +744,149 @@ def _install_executed_batch_timers(
     executor_cls._handle_executed_batch = timed_handler
 
 
+def _k31_ctx_reap_bypasses_pp_sync(tx) -> bool:
+    """Whether ``_k31_check_context_transfer_status`` may bypass per-iter ``pp_allgather``.
+
+    Bypassing requires:
+    - pipeline overlap enabled on a real PP>1, CP=1 attention-DP transceiver with ``_ctx_need_pp_sync``;
+    - block reuse enabled (when a KV cache manager is attached), so ``DisaggPPTerminationHandler``
+      holds Stage 0's KV pages until every PP stage finishes its send;
+    - either native NIXL agent recovery is off, or an isolated ``_k31_pp_health_comm`` pipelined
+      ring is installed to keep group-wide ``_ctx_agent_ready`` unanimous across all PP stages.
+    """
+    m = getattr(tx, "_mapping", None)
+    if not (
+        _PP_RUNTIME_CFG["pipeline_overlap"]
+        and m is not None
+        and _has_real_pp(m)
+        and getattr(m, "enable_attention_dp", False)
+        and getattr(m, "cp_size", 1) == 1
+        and getattr(tx, "_ctx_need_pp_sync", False)
+    ):
+        return False
+    kvcm = getattr(tx, "_kv_cache_manager", None)
+    if kvcm is not None and not getattr(kvcm, "enable_block_reuse", False):
+        return False
+    if getattr(tx, "_agent_recovery", False) and getattr(tx, "_k31_pp_health_comm", None) is None:
+        return False
+    return True
+
+
+def _can_reap_context_sends_locally(pp_exec) -> bool:
+    """True when follower-side ``reap_context_sends(1)`` can release KV pages without PP/TP sync."""
+    if getattr(pp_exec, "_disagg_pp_termination_handler", None) is not None:
+        return False
+    tx = getattr(pp_exec, "kv_cache_transceiver", None)
+    if tx is None:
+        return True
+    if getattr(tx, "_ctx_need_tp_sync", False):
+        return False
+    if not getattr(tx, "_ctx_need_pp_sync", False):
+        return True
+    return _k31_ctx_reap_bypasses_pp_sync(tx)
+
+
+def _advance_pp_health_ring(tx, local_failed_rids: set[int]) -> tuple[bool, bool]:
+    """Advance the pipelined non-blocking PP-wide agent-readiness and failure-signal ring.
+
+    Returns ``(agreed_agent_ready, agreed_no_failure)`` unanimously across all PP stages.
+    """
+    from mpi4py import MPI
+
+    comm = tx._k31_pp_health_comm
+    ring = tx._k31_pp_health_ring
+    ring_depth = len(ring)
+    step = tx._k31_pp_health_iter
+    slot = step % ring_depth
+    prev = ring[slot]
+    if prev is not None:
+        prev_req, prev_buf = prev
+        prev_req.Wait()
+        ring[slot] = None
+        agreed_ready = bool(prev_buf[0])
+        agreed_no_fail = bool(prev_buf[1])
+    else:
+        agreed_ready = True
+        agreed_no_fail = True
+
+    recorded = getattr(tx, "_k31_pp_local_failed_rids", None)
+    if recorded is None:
+        recorded = tx._k31_pp_local_failed_rids = {}
+    for rid in local_failed_rids:
+        recorded[rid] = step
+
+    local_ready_fn = getattr(tx, "_local_agent_ready", None)
+    local_ready = 1 if (local_ready_fn() if callable(local_ready_fn) else True) else 0
+    local_no_fail = 0 if (not local_ready or bool(recorded)) else 1
+    buf = np.array([local_ready, local_no_fail], dtype=np.int8)
+    req = comm.Iallreduce(MPI.IN_PLACE, buf, op=MPI.MIN)
+    ring[slot] = (req, buf)
+    tx._k31_pp_health_iter = step + 1
+
+    # On the fault path (unanimous across all PP stages), exchange per-ID failure evidence and
+    # cancel only requests actually reported as failed by some stage (never cancelling unrelated
+    # healthy sends opened after a transient outage recovered).
+    if not agreed_ready or not agreed_no_fail:
+        dist = getattr(tx, "_dist", None)
+        pp_allgather = getattr(dist, "pp_allgather", None)
+        union_failed: set[int] = set(recorded)
+        if callable(pp_allgather):
+            gathered = pp_allgather(sorted(recorded))
+            for peer_rids in gathered:
+                union_failed.update(peer_rids)
+        sessions = getattr(tx, "_send_sessions", None) or {}
+        if union_failed and sessions:
+            active_failed = union_failed.intersection(sessions)
+            if active_failed:
+                intents = tx.__dict__.setdefault("_ctx_failure_intents", set())
+                intents.update(active_failed)
+                cancel_fn = getattr(tx, "_cancel_failed_transfers", None)
+                if callable(cancel_fn):
+                    cancel_fn(sessions, active_failed)
+
+    # Prune failure IDs only after their ring slot has been delivered to all PP stages.
+    if recorded:
+        cutoff = step - ring_depth
+        for rid in [r for r, rec_step in recorded.items() if rec_step < cutoff]:
+            recorded.pop(rid, None)
+    return agreed_ready, agreed_no_fail
+
+
+def _drain_and_free_pp_health_ring(tx) -> None:
+    """Wait all pending health-ring requests in FIFO order before freeing the duplicate comm."""
+    ring = getattr(tx, "_k31_pp_health_ring", None)
+    if ring is not None:
+        ring_depth = len(ring)
+        start = getattr(tx, "_k31_pp_health_iter", 0) % ring_depth if ring_depth else 0
+        for offset in range(ring_depth):
+            idx = (start + offset) % ring_depth
+            entry = ring[idx]
+            if entry is not None:
+                req, _buf = entry
+                req.Wait()
+                ring[idx] = None
+        tx._k31_pp_health_ring = None
+    comm = getattr(tx, "_k31_pp_health_comm", None)
+    if comm is not None:
+        tx._k31_pp_health_comm = None
+        free_fn = getattr(comm, "Free", None)
+        if callable(free_fn):
+            free_fn()
+
+
 def install_pp_disagg_pipeline_overlap_hooks() -> None:
     """Eliminate cross-PP lockstep bubbles in disaggregated context serving (modeling_v2 hook).
 
     1. ``KvCacheTransceiverV2.check_context_transfer_status`` performs two ``pp_allgather``
        collectives per iteration, forcing all PP stages to lockstep on every step and reducing PP4
-       utilization to 25%. Under attention-DP + PP>1, each PP stage reaps its own completed NIXL
-       sends locally while ``DisaggPPTerminationHandler`` maintains exact cross-PP termination
-       consensus.
+       utilization to 25%. Under attention-DP + PP>1 with block reuse enabled, each PP stage reaps
+       its own completed NIXL sends locally while ``DisaggPPTerminationHandler`` maintains exact
+       cross-PP termination consensus, and a pipelined non-blocking ``Iallreduce`` ring preserves
+       PP-wide agent-readiness agreement under direct-UCX recovery.
     2. ``KvCacheTransceiverV2.check_gen_transfer_status`` is polled every iteration even on a pure
        disaggregated context server (``TRTLLM_DISAGG_ROLE=context``) where ``_recv_sessions`` is
        always empty. Short-circuit to an empty ``GenTransferStatus`` while no receive session has
-       ever existed.
+       ever existed and recovery readiness is either inactive or tracked by the health ring.
     3. ``DisaggPPTerminationHandler.terminate_pending_requests`` uses a 1-token ring that
        serializes the pipeline. Pipelining with ``max(8, 2 * pp_size)`` in-flight tokens keeps
        exact cross-PP termination ordering while giving full pipeline slack with zero bubbles.
@@ -765,6 +897,14 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
        matches downstream, align 4-stage ``KVCacheManagerV2`` GPU/Host pool capacities by semantic
        role, enforce fail-fast Stage-0 V2 schedule following with reuse-depth capping, synchronize
        in-flight H2D input copies before host page-table mutations, and fast-path error votes.
+
+    Note:
+        Enabling overlap installs process-wide environment defaults with ``os.environ.setdefault``
+        (including ``TRTLLM_PP_MULTI_STREAM_SAMPLE``, ``TLLM_PP_ASYNC_BROADCAST_SAMPLE_STATE``,
+        ``TLLM_PP_MPI_PROGRESS_INTERVAL_US``, ``TLLM_PP_MPI_PROGRESS_POLL_MS``, and
+        ``TRTLLM_MLA_Q_QUANT_GRID_USE_Q_LEN``). Subsequent executors created in a reused MPI worker
+        process inherit those values while explicit operator environment settings remain
+        authoritative.
     """
     # Single-writer draft KV ownership is a correctness invariant under PP>1
     # unified standalone draft KV: every stage hosts the draft lifecycle for
@@ -854,25 +994,136 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
     except Exception:
         return
 
+    if not getattr(KvCacheTransceiverV2, "_k31_pp_health_comm_patched", False):
+        orig_tx_init = KvCacheTransceiverV2.__init__
+        orig_tx_prepare_shutdown = KvCacheTransceiverV2.prepare_shutdown
+        orig_tx_shutdown_once = KvCacheTransceiverV2._shutdown_once
+
+        def _k31_tx_init(self, *args, **kwargs):
+            orig_tx_init(self, *args, **kwargs)
+            self._k31_pp_health_comm = None
+            self._k31_pp_health_ring = None
+            self._k31_pp_health_iter = 0
+            self._k31_pp_teardown_local = False
+            self._k31_pp_local_failed_rids = {}
+            m = getattr(self, "_mapping", None)
+            dist = getattr(self, "_dist", None)
+            if not (
+                getattr(self, "_agent_recovery", False)
+                and m is not None
+                and _has_real_pp(m)
+                and getattr(m, "enable_attention_dp", False)
+                and getattr(m, "cp_size", 1) == 1
+                and getattr(self, "_ctx_need_pp_sync", False)
+            ):
+                return
+            kvcm = getattr(self, "_kv_cache_manager", None)
+            pp_comm = getattr(dist, "pp_comm", None)
+            dup = getattr(pp_comm, "Dup", None)
+            pp_allgather = getattr(dist, "pp_allgather", None)
+            want_ring = (
+                bool(_PP_RUNTIME_CFG["pipeline_overlap"])
+                and (kvcm is None or bool(getattr(kvcm, "enable_block_reuse", False)))
+                and callable(dup)
+            )
+            if not callable(pp_allgather):
+                return
+            # Agree eligibility across every PP stage before calling `pp_comm.Dup()` so no rank
+            # can enter communicator duplication unilaterally.
+            if not all(pp_allgather(want_ring)):
+                return
+            comm = None
+            ring = None
+            dup_err = None
+            try:
+                comm = dup()
+                ring = [None] * max(8, 2 * int(m.pp_size))
+            except Exception as exc:
+                dup_err = exc
+            all_ok = all(pp_allgather(comm is not None and ring is not None))
+            if all_ok:
+                self._k31_pp_health_ring = ring
+                self._k31_pp_health_comm = comm
+            elif dup_err is not None:
+                # Do not call MPI_Comm_free unilaterally on a surviving rank when a peer's
+                # Dup() failed (MPI_Comm_free is collective over the communicator).
+                logger.warning(
+                    "Kimi K3.1 PP4 recovery health ring fallback to native PP sync: %s",
+                    dup_err,
+                )
+
+        def _k31_tx_prepare_shutdown(self):
+            try:
+                return orig_tx_prepare_shutdown(self)
+            finally:
+                lock_fn = getattr(self, "_get_shutdown_lock", None)
+                if callable(lock_fn):
+                    with lock_fn():
+                        _drain_and_free_pp_health_ring(self)
+                else:
+                    _drain_and_free_pp_health_ring(self)
+
+        def _k31_tx_shutdown_once(self):
+            # Runs inside `KvCacheTransceiverV2.shutdown()` with `_get_shutdown_lock()` held.
+            try:
+                return orig_tx_shutdown_once(self)
+            finally:
+                _drain_and_free_pp_health_ring(self)
+
+        KvCacheTransceiverV2.__init__ = _k31_tx_init
+        KvCacheTransceiverV2.prepare_shutdown = _k31_tx_prepare_shutdown
+        KvCacheTransceiverV2._shutdown_once = _k31_tx_shutdown_once
+        KvCacheTransceiverV2._k31_pp_health_comm_patched = True
+
     if not getattr(KvCacheTransceiverV2, "_k31_pp_async_reap_patched", False):
         orig_check = KvCacheTransceiverV2.check_context_transfer_status
 
         def _k31_check_context_transfer_status(self, at_least_request_num, mark_complete=False):
-            m = getattr(self, "_mapping", None)
-            if (
-                _PP_RUNTIME_CFG["pipeline_overlap"]
-                and m is not None
-                and m.pp_size > 1
-                and m.enable_attention_dp
-                and getattr(self, "_ctx_need_pp_sync", False)
-            ):
-                saved = self._ctx_need_pp_sync
-                self._ctx_need_pp_sync = False
-                try:
-                    return orig_check(self, at_least_request_num, mark_complete=mark_complete)
-                finally:
-                    self._ctx_need_pp_sync = saved
-            return orig_check(self, at_least_request_num, mark_complete=mark_complete)
+            if not _k31_ctx_reap_bypasses_pp_sync(self):
+                return orig_check(self, at_least_request_num, mark_complete=mark_complete)
+            recovery = bool(getattr(self, "_agent_recovery", False))
+            teardown_local = bool(getattr(self, "_k31_pp_teardown_local", False))
+            had_send = bool(getattr(self, "_ever_had_send_session", False))
+            if not had_send:
+                # Preserve the native never-sent stale peer-info sweep that clearing
+                # `_ctx_need_pp_sync` would otherwise suppress under ADP.
+                tw = getattr(self, "_transfer_worker", None)
+                sweep = getattr(tw, "sweep_stale_req_infos", None)
+                if callable(sweep):
+                    sweep()
+            prev_ctx_ready = getattr(self, "_ctx_agent_ready", True)
+            saved = self._ctx_need_pp_sync
+            self._ctx_need_pp_sync = False
+            try:
+                status = orig_check(self, at_least_request_num, mark_complete=mark_complete)
+            finally:
+                self._ctx_need_pp_sync = saved
+                if recovery:
+                    self._ctx_agent_ready = prev_ctx_ready
+            if recovery:
+                local_failed: set[int] = set(getattr(status, "error_request_ids", ()) or ())
+                local_failed.update(getattr(status, "backend_failed_request_ids", ()) or ())
+                local_failed.update(getattr(self, "_ctx_failure_intents", ()) or ())
+                sessions = getattr(self, "_send_sessions", None) or {}
+                if sessions:
+                    from tensorrt_llm._torch.disaggregation.transceiver import SessionStatus
+
+                    for rid, session in sessions.items():
+                        if getattr(session, "status", None) == SessionStatus.ERROR:
+                            local_failed.add(rid)
+                if at_least_request_num == 0 and not teardown_local:
+                    agreed_ready, _ = _advance_pp_health_ring(self, local_failed)
+                    self._ctx_agent_ready = agreed_ready
+                    if _PP_RUNTIME_CFG["context_role"] and not getattr(
+                        self, "_ever_had_recv_session", False
+                    ):
+                        self._gen_agent_ready = agreed_ready
+                elif local_failed:
+                    recorded = self.__dict__.setdefault("_k31_pp_local_failed_rids", {})
+                    step = getattr(self, "_k31_pp_health_iter", 0)
+                    for rid in local_failed:
+                        recorded[rid] = step
+            return status
 
         KvCacheTransceiverV2.check_context_transfer_status = _k31_check_context_transfer_status
         KvCacheTransceiverV2._k31_pp_async_reap_patched = True
@@ -897,6 +1148,10 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                 and not getattr(self, "_gen_deferred_receives", 0)
                 and not getattr(self, "_pending_rank_info_admissions", None)
                 and not getattr(self, "_rank_info_start_failures", None)
+                and (
+                    not getattr(self, "_agent_recovery", False)
+                    or getattr(self, "_k31_pp_health_comm", None) is not None
+                )
             ):
                 return GenTransferStatus([], [], [])
             return orig_gen_check(self, at_least_request_num)
@@ -1819,6 +2074,10 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
         orig_flush = PyExecutor._flush_pending_transfer_responses
 
         def _k31_pp_handle_executed_batch(self, executed_batch):
+            if getattr(self, "_event_loop_completed", False):
+                tx = getattr(self, "kv_cache_transceiver", None)
+                if tx is not None:
+                    tx._k31_pp_teardown_local = True
             if not _PP_RUNTIME_CFG["pipeline_overlap"]:
                 return orig_handle_executed_batch(self, executed_batch)
             # Wait for microbatch t's `record_input_copy()` event (~0.1 ms) before mutating
@@ -1861,6 +2120,53 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
 
         PyExecutor._handle_executed_batch = _k31_pp_handle_executed_batch
         PyExecutor._flush_pending_transfer_responses = _k31_flush_responses
+        orig_fetch_activate = getattr(PyExecutor, "_fetch_and_activate_new_requests", None)
+        if callable(orig_fetch_activate) and not getattr(
+            PyExecutor, "_k31_pp_teardown_boundary_patched", False
+        ):
+
+            def _k31_fetch_and_activate_new_requests(self):
+                res = orig_fetch_activate(self)
+                if getattr(self, "should_stop_processing", False):
+                    tx = getattr(self, "kv_cache_transceiver", None)
+                    if tx is not None:
+                        tx._k31_pp_teardown_local = True
+                return res
+
+            PyExecutor._fetch_and_activate_new_requests = _k31_fetch_and_activate_new_requests
+            PyExecutor._k31_pp_teardown_boundary_patched = True
+        orig_idle_wait = getattr(PyExecutor, "_idle_kv_transfer_poll_timeout", None)
+        if callable(orig_idle_wait) and not getattr(PyExecutor, "_k31_pp_idle_wait_patched", False):
+
+            def _k31_idle_kv_transfer_poll_timeout(self):
+                res = orig_idle_wait(self)
+                if res is not None or not _PP_RUNTIME_CFG["pipeline_overlap"]:
+                    return res
+                transceiver = getattr(self, "kv_cache_transceiver", None)
+                handler = getattr(self, "_disagg_pp_termination_handler", None)
+                if (
+                    transceiver is None
+                    or handler is None
+                    or not _has_real_pp(getattr(self, "dist", None))
+                ):
+                    return None
+                local_pending = bool(getattr(handler, "_pending_termination", None))
+                tp_size = getattr(self.dist, "tp_size", 1)
+                if getattr(self, "enable_attention_dp", False) and tp_size > 1:
+                    from tensorrt_llm._torch.distributed.communicator import ReduceOp
+
+                    any_pending = bool(self.dist.tp_allreduce(int(local_pending), op=ReduceOp.MAX))
+                else:
+                    any_pending = local_pending
+                if not any_pending:
+                    return None
+                poll_interval_ms = (
+                    getattr(transceiver, "kv_transfer_poll_interval_ms", None) or 1000
+                )
+                return datetime.timedelta(milliseconds=poll_interval_ms)
+
+            PyExecutor._idle_kv_transfer_poll_timeout = _k31_idle_kv_transfer_poll_timeout
+            PyExecutor._k31_pp_idle_wait_patched = True
         PyExecutor._k31_pp_handle_batch_input_sync_patched = True
         logger.info(
             "Kimi K3.1 PP4 overlap hook: synchronized in-flight input copies before "
@@ -2104,25 +2410,57 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                 return suspended_any
 
             proposal_ids = {r.request_id for r in getattr(scheduled_batch, "_k31_pp_proposals", ())}
+            raw_retries = (
+                getattr(pp_exec, "pp_scheduler_max_retry_count", None) if pp_exec is not None else 1
+            )
+            reap_retries_left = [10 if raw_retries is None else max(0, int(raw_retries))]
 
             def _try_reclaim_for_follower(rid) -> bool:
                 if rid in proposal_ids:
                     return False
                 if _try_suspend_other_active():
                     return True
-                # Under PP4, Stage 3 can still hold GPU KV pages pinned by an in-flight NIXL
-                # context-send whose termination token Stage 0 already processed.
-                if pp_exec is not None:
+                # Under PP4, a follower can still hold GPU KV pages pinned by an in-flight NIXL
+                # context-send. Reap locally only when the transceiver poll is provably free of
+                # PP/TP collectives; for committed continuations, poll across multiple bounded
+                # cycles up to `pp_scheduler_max_retry_count` so a send completing on a later
+                # poll releases its pages instead of failing the follower.
+                if (
+                    pp_exec is not None
+                    and reap_retries_left[0] > 0
+                    and _can_reap_context_sends_locally(pp_exec)
+                ):
                     atm = getattr(pp_exec, "async_transfer_manager", None)
                     if atm is not None and atm.has_any_inflight_requests():
                         sends = {
-                            rid
-                            for rid, item in atm.requests_in_transfer().items()
+                            tid
+                            for tid, item in atm.requests_in_transfer().items()
                             if item.is_context_only_request
                         }
                         if sends:
-                            pp_exec.disagg.reap_context_sends(1)
-                            return not sends.issubset(atm.requests_in_transfer())
+                            max_polls = (
+                                min(1, reap_retries_left[0])
+                                if rid in admissions
+                                else reap_retries_left[0]
+                            )
+                            check_timeouts = getattr(
+                                pp_exec.disagg, "check_transfer_timeouts", None
+                            )
+                            polls = 0
+                            while polls < max_polls and sends:
+                                polls += 1
+                                reap_retries_left[0] -= 1
+                                if callable(check_timeouts):
+                                    check_timeouts()
+                                pp_exec.disagg.reap_context_sends(1)
+                                cur_sends = {
+                                    tid
+                                    for tid, item in atm.requests_in_transfer().items()
+                                    if item.is_context_only_request
+                                }
+                                if not sends.issubset(cur_sends):
+                                    return True
+                                sends = cur_sends
                 return False
 
             def _prepare_with_points(req, points):
@@ -2154,11 +2492,11 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                         _set_pp_snapshot_points(req, s0_snaps)
                         continue
                     prepared = False
-                    for _attempt in range(16):
+                    for _attempt in range(17):
                         if _prepare_with_points(req, lookup_points):
                             prepared = True
                             break
-                        if not _try_reclaim_for_follower(rid):
+                        if _attempt == 16 or not _try_reclaim_for_follower(rid):
                             break
                     if not prepared:
                         if rid in admissions:
@@ -2182,11 +2520,11 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                         tight_cap = max(int(s0_pos), 0)
                         caps[rid] = tight_cap
                         re_ok = False
-                        for _attempt in range(16):
+                        for _attempt in range(17):
                             if _prepare_with_points(req, lookup_points):
                                 re_ok = True
                                 break
-                            if not _try_reclaim_for_follower(rid):
+                            if _attempt == 16 or not _try_reclaim_for_follower(rid):
                                 break
                         if re_ok and int(req.context_current_position) > int(s0_pos):
                             self._free_kv_caches(req)
@@ -2236,13 +2574,15 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                         if draft_len > 0:
                             resize_tokens += draft_len
                     allocated = False
-                    for _attempt in range(16):
-                        if self._try_allocate_context(req, resize_tokens):
+                    reprepared = True
+                    for _attempt in range(17):
+                        if reprepared and self._try_allocate_context(req, resize_tokens):
                             allocated = True
                             break
-                        if not _try_reclaim_for_follower(rid):
+                        if _attempt == 16 or not _try_reclaim_for_follower(rid):
                             break
-                        if not _prepare_with_points(req, lookup_points):
+                        reprepared = bool(_prepare_with_points(req, lookup_points))
+                        if not reprepared:
                             continue
                         if int(req.context_current_position) != int(s0_pos):
                             if rid in admissions:

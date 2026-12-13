@@ -2103,3 +2103,768 @@ def test_sm103_nvfp4_dflash2_draft_config_preserves_trust_remote_code(
     mxfp4_tep_draft_config(parent_cfg, spec_cfg)
     assert dflash2_draft_pages.dflash2_draft_window(spec_cfg) == 2048
     assert recorded == [("/fake/drafter", trust_remote_code)] * 5
+
+
+@pytest.mark.cpu_only
+def test_pp_follower_continuation_reaps_delayed_send_and_respects_sync_guard(monkeypatch):
+    """Cover committed PP follower continuation chunks while a previous KV send completes:
+    (1) immediate send completion on poll 1 (control), (2) completion on a later poll (poll 2),
+    (3) completion on the final allowed poll (`pp_scheduler_max_retry_count`), (4) live send at
+    budget exhaustion raising cleanly, (5) drained sends with persistent allocation failure, and
+    (6) zero follower-only collectives when block reuse is disabled (native PP sync retained)."""
+    from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        pp_runtime,
+    )
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+
+    overlap_env_keys = (
+        "TRTLLM_PP_MULTI_STREAM_SAMPLE",
+        "TLLM_PP_ASYNC_BROADCAST_SAMPLE_STATE",
+        "TLLM_PP_MPI_PROGRESS_INTERVAL_US",
+        "TLLM_PP_MPI_PROGRESS_POLL_MS",
+        "TRTLLM_MLA_Q_QUANT_GRID_USE_Q_LEN",
+    )
+    saved_env = {k: os.environ.get(k) for k in overlap_env_keys}
+    saved_cfg = dict(pp_runtime._PP_RUNTIME_CFG)
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    monkeypatch.setenv("TRTLLM_K31_PP_PIPELINE_OVERLAP", "1")
+    try:
+        pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+
+        def _run_continuation_case(
+            *,
+            complete_on_poll: int | None,
+            max_retry: int = 4,
+            num_sends: int = 1,
+            fail_alloc_after_drain: bool = False,
+            block_reuse_disabled_tx: bool = False,
+        ):
+            inflight = {
+                99 + i: SimpleNamespace(is_context_only_request=True) for i in range(num_sends)
+            }
+            poll_count = 0
+            timeout_checks = 0
+            collective_calls = 0
+
+            def _reap(at_least):
+                nonlocal poll_count, collective_calls
+                poll_count += 1
+                if block_reuse_disabled_tx:
+                    collective_calls += 1
+                    raise AssertionError("follower must not invoke PP-synced reap_context_sends")
+                if complete_on_poll is not None:
+                    if num_sends > 1:
+                        if inflight:
+                            inflight.pop(next(iter(inflight)))
+                    elif poll_count >= complete_on_poll:
+                        inflight.clear()
+
+            def _check_timeouts():
+                nonlocal timeout_checks
+                timeout_checks += 1
+
+            tx = None
+            if block_reuse_disabled_tx:
+                tx = SimpleNamespace(
+                    _mapping=SimpleNamespace(pp_size=2, enable_attention_dp=True, cp_size=1),
+                    _ctx_need_pp_sync=True,
+                    _ctx_need_tp_sync=False,
+                    _kv_cache_manager=SimpleNamespace(enable_block_reuse=False),
+                    _agent_recovery=False,
+                )
+
+            pp_exec = SimpleNamespace(
+                pp_scheduler_max_retry_count=max_retry,
+                kv_cache_transceiver=tx,
+                async_transfer_manager=SimpleNamespace(
+                    has_any_inflight_requests=lambda: bool(inflight),
+                    requests_in_transfer=lambda: dict(inflight),
+                ),
+                disagg=SimpleNamespace(
+                    reap_context_sends=_reap,
+                    check_transfer_timeouts=_check_timeouts,
+                ),
+            )
+
+            req = SimpleNamespace(
+                request_id=7,
+                py_request_id=7,
+                is_context_init_state=True,
+                context_current_position=128,
+                context_remaining_length=128,
+                context_chunk_size=64,
+                is_last_context_chunk=False,
+                expect_snapshot_points=[],
+            )
+            sb = ScheduledRequests()
+            sb.context_requests_chunking = [req]
+            sb._k31_ctx_chunks = {7: (128, 64, (192,))}
+            sb._k31_ctx_lookup_points = {}
+            sb._k31_reused_ctx = ()  # continuation: absent from admissions
+
+            alloc_calls = 0
+
+            class _FollowerSched:
+                def __init__(self):
+                    self._sched_iter = 0
+                    self._reuse_probes = {}
+                    self._failed_requests = []
+                    self.kv_cache_manager = SimpleNamespace(tokens_per_block=64)
+                    self._k31_pp_forced_batch = (sb, [])
+                    self._k31_pp_executor = pp_exec
+
+                def _prepare_context_pair(self, r):
+                    return True
+
+                def _try_allocate_context(self, r, resize_tokens):
+                    nonlocal alloc_calls
+                    alloc_calls += 1
+                    if inflight or fail_alloc_after_drain:
+                        return False
+                    return resize_tokens == 64
+
+                def _free_kv_caches(self, r):
+                    return None
+
+                def _suspend_request(self, r):
+                    return None
+
+            sched = _FollowerSched()
+            out = KVCacheV2Scheduler.schedule_request(sched, [req], set())
+            return out, req, poll_count, timeout_checks, alloc_calls, collective_calls
+
+        # 1. Control: send completes on poll 1.
+        out1, req1, polls1, tc1, _, _ = _run_continuation_case(complete_on_poll=1)
+        assert out1.context_requests == [req1]
+        assert req1.context_current_position == 128
+        assert req1.context_chunk_size == 64
+        assert req1.expect_snapshot_points == [192]
+        assert polls1 == 1 and tc1 == 1
+
+        # 2. Delayed send completing on poll 2 succeeds cleanly.
+        out2, req2, polls2, tc2, _, _ = _run_continuation_case(complete_on_poll=2)
+        assert out2.context_requests == [req2]
+        assert req2.context_current_position == 128
+        assert req2.context_chunk_size == 64
+        assert req2.expect_snapshot_points == [192]
+        assert polls2 == 2 and tc2 == 2
+
+        # 3. Delayed send completing on the final allowed poll (poll 4 of max_retry=4) succeeds.
+        out3, req3, polls3, _, _, _ = _run_continuation_case(complete_on_poll=4, max_retry=4)
+        assert out3.context_requests == [req3]
+        assert req3.context_chunk_size == 64
+        assert polls3 == 4
+
+        # 4. 16th reclaim boundary: releasing 16 sends one per attempt retries allocation after
+        #    the 16th reclaim and succeeds instead of raising early.
+        out16, req16, polls16, _, _, _ = _run_continuation_case(
+            complete_on_poll=1, max_retry=16, num_sends=16
+        )
+        assert out16.context_requests == [req16]
+        assert polls16 == 16
+
+        # 5. Configured max_retry=0 must perform zero polls (must not default to 10).
+        zero_polls = []
+
+        def _run_zero():
+            inflight_z = {99: SimpleNamespace(is_context_only_request=True)}
+            pp_exec_z = SimpleNamespace(
+                pp_scheduler_max_retry_count=0,
+                kv_cache_transceiver=None,
+                async_transfer_manager=SimpleNamespace(
+                    has_any_inflight_requests=lambda: True,
+                    requests_in_transfer=lambda: dict(inflight_z),
+                ),
+                disagg=SimpleNamespace(
+                    reap_context_sends=lambda n: zero_polls.append(n),
+                    check_transfer_timeouts=lambda: None,
+                ),
+            )
+            req_z = SimpleNamespace(
+                request_id=8,
+                py_request_id=8,
+                is_context_init_state=True,
+                context_current_position=64,
+                context_remaining_length=64,
+                context_chunk_size=64,
+                is_last_context_chunk=False,
+                expect_snapshot_points=[],
+            )
+            sb_z = ScheduledRequests()
+            sb_z.context_requests_chunking = [req_z]
+            sb_z._k31_ctx_chunks = {8: (64, 64, ())}
+            sb_z._k31_ctx_lookup_points = {}
+            sb_z._k31_reused_ctx = ()
+            sched_z = SimpleNamespace(
+                _sched_iter=0,
+                _reuse_probes={},
+                _failed_requests=[],
+                kv_cache_manager=SimpleNamespace(tokens_per_block=64),
+                _k31_pp_forced_batch=(sb_z, []),
+                _k31_pp_executor=pp_exec_z,
+                _prepare_context_pair=lambda r: True,
+                _try_allocate_context=lambda r, t: False,
+                _free_kv_caches=lambda r: None,
+                _suspend_request=lambda r: None,
+            )
+            KVCacheV2Scheduler.schedule_request(sched_z, [req_z], set())
+
+        with pytest.raises(RuntimeError, match="failed to allocate"):
+            _run_zero()
+        assert zero_polls == []
+
+        # 6. Live send still in flight after retry budget exhaustion raises cleanly.
+        with pytest.raises(RuntimeError, match="failed to allocate"):
+            _run_continuation_case(complete_on_poll=None, max_retry=3)
+
+        # 7. Send drains on poll 1, but allocation still fails: raises without endless spin.
+        with pytest.raises(RuntimeError, match="failed to allocate"):
+            _run_continuation_case(complete_on_poll=1, max_retry=3, fail_alloc_after_drain=True)
+
+        # 8. With block reuse disabled, `_k31_ctx_reap_bypasses_pp_sync` retains native PP sync
+        #    and follower reclaim never enters a unilateral PP-synced `reap_context_sends(1)`.
+        #    With `DisaggPPTerminationHandler` installed, follower-local reaping is also suppressed
+        #    because releasing a transfer defers page free to the cross-PP termination ring.
+        tx_no_reuse = SimpleNamespace(
+            _mapping=SimpleNamespace(pp_size=2, enable_attention_dp=True, cp_size=1),
+            _ctx_need_pp_sync=True,
+            _kv_cache_manager=SimpleNamespace(enable_block_reuse=False),
+            _agent_recovery=False,
+        )
+        assert pp_runtime._k31_ctx_reap_bypasses_pp_sync(tx_no_reuse) is False
+        tx_with_reuse = SimpleNamespace(
+            _mapping=SimpleNamespace(pp_size=2, enable_attention_dp=True, cp_size=1),
+            _ctx_need_pp_sync=True,
+            _kv_cache_manager=SimpleNamespace(enable_block_reuse=True),
+            _agent_recovery=False,
+        )
+        assert pp_runtime._k31_ctx_reap_bypasses_pp_sync(tx_with_reuse) is True
+        assert (
+            pp_runtime._can_reap_context_sends_locally(
+                SimpleNamespace(
+                    kv_cache_transceiver=tx_with_reuse,
+                    _disagg_pp_termination_handler=object(),
+                )
+            )
+            is False
+        )
+        with pytest.raises(RuntimeError, match="failed to allocate"):
+            _run_continuation_case(complete_on_poll=1, block_reuse_disabled_tx=True)
+        assert getattr(KvCacheTransceiverV2, "_k31_pp_async_reap_patched", False)
+    finally:
+        pp_runtime._PP_RUNTIME_CFG.clear()
+        pp_runtime._PP_RUNTIME_CFG.update(saved_cfg)
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+@pytest.mark.cpu_only
+def test_pp_agent_recovery_preserves_group_agreement_and_reopens_admission(monkeypatch):
+    """Verify PP direct-UCX agent recovery preserves group-wide `can_admit_ctx_requests`
+    agreement across both:
+    (1) native PP-sync fallback (when no isolated health comm is installed): immediate poll-1
+        group agreement across `_ctx_consensus_outcome` and `prepare_context_schedulable`, then
+        clean transition back to admitting requests on all stages once recovered; and
+    (2) pipelined non-blocking `Iallreduce(MIN)` health ring (production PP4 path with isolated
+        `_k31_pp_health_comm`): zero blocking `pp_allgather` on healthy polls, strictly unanimous
+        readiness on every poll during outage and recovery, and clean promotion + re-admission."""
+    import datetime
+    import threading
+
+    from tensorrt_llm._torch.disaggregation.orchestration.coordinator import (
+        DisaggTransferCoordinator,
+    )
+    from tensorrt_llm._torch.disaggregation.transceiver import (
+        DisaggScheduleStyle,
+        KvCacheTransceiverV2,
+        SessionStatus,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        pp_runtime,
+    )
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    overlap_env_keys = (
+        "TRTLLM_PP_MULTI_STREAM_SAMPLE",
+        "TLLM_PP_ASYNC_BROADCAST_SAMPLE_STATE",
+        "TLLM_PP_MPI_PROGRESS_INTERVAL_US",
+        "TLLM_PP_MPI_PROGRESS_POLL_MS",
+        "TRTLLM_MLA_Q_QUANT_GRID_USE_Q_LEN",
+    )
+    saved_env = {k: os.environ.get(k) for k in overlap_env_keys}
+    saved_cfg = dict(pp_runtime._PP_RUNTIME_CFG)
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    monkeypatch.setenv("TRTLLM_K31_PP_PIPELINE_OVERLAP", "1")
+    try:
+        pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+
+        class _BarrierAllgather:
+            def __init__(self, n_ranks: int):
+                self._n = n_ranks
+                self._barrier = threading.Barrier(n_ranks, timeout=10.0)
+                self._slots = [None] * n_ranks
+                self.participation = [0] * n_ranks
+
+            def gather(self, rank: int, val):
+                self.participation[rank] += 1
+                self._slots[rank] = val
+                self._barrier.wait()
+                out = list(self._slots)
+                self._barrier.wait()
+                return out
+
+        def _make_stage(
+            rank: int,
+            ag: _BarrierAllgather,
+            agent_ready_box: list[bool],
+            health_comm=None,
+            *,
+            ever_had_send: bool = True,
+        ):
+            tx = object.__new__(KvCacheTransceiverV2)
+            sweeps: list[int] = []
+            dist = SimpleNamespace(
+                rank=rank,
+                world_size=2,
+                pp_rank=rank,
+                pp_size=2,
+                tp_size=1,
+                cp_size=1,
+                tp_allgather=lambda x: [x],
+                pp_allgather=lambda x, r=rank: ag.gather(r, x),
+            )
+            tx.__dict__.update(
+                _mapping=SimpleNamespace(pp_size=2, enable_attention_dp=True, cp_size=1, tp_size=1),
+                _dist=dist,
+                _kv_cache_manager=SimpleNamespace(enable_block_reuse=True),
+                _transfer_worker=SimpleNamespace(
+                    agent_available=True,
+                    sweep_stale_req_infos=lambda: sweeps.append(1),
+                    has_all_peer_req_infos_for_send=lambda rid: True,
+                ),
+                _agent_recovery=True,
+                _ctx_need_tp_sync=False,
+                _ctx_need_pp_sync=True,
+                _gen_need_sync=True,
+                _gen_allgather=lambda x, r=rank: ag.gather(r, x),
+                _gen_idle_poll_skip=False,
+                _gen_idle_agreed=False,
+                _gen_idle_probe=False,
+                _ever_had_send_session=ever_had_send,
+                _ever_had_recv_session=False,
+                _send_sessions={},
+                _send_reqs={},
+                _recv_sessions={},
+                _recv_reqs={},
+                _gen_deferred_receives=0,
+                _pending_rank_info_admissions=None,
+                _rank_info_start_failures=None,
+                _cancelled_gen_receives=set(),
+                _wait_reqs={},
+                _sender_future_timeout_ms=10,
+                kv_transfer_timeout_ms=10_000,
+                _ctx_agent_ready=True,
+                _gen_agent_ready=True,
+                _k31_pp_health_comm=health_comm,
+                _k31_pp_health_ring=([None] * 4 if health_comm is not None else None),
+                _k31_pp_health_iter=0,
+                _k31_pp_teardown_local=False,
+                _k31_pp_local_failed_rids={},
+                _local_agent_ready=lambda box=agent_ready_box: box[0],
+                _validate_bridge_req=lambda req: True,
+                _test_sweeps=sweeps,
+            )
+            coord = object.__new__(DisaggTransferCoordinator)
+            coord.__dict__.update(_transceiver=tx)
+            return tx, coord
+
+        def _make_ctx_first_req(rid: int):
+            return SimpleNamespace(
+                py_request_id=rid,
+                request_id=rid,
+                is_context_only_request=True,
+                py_disaggregated_params=SimpleNamespace(
+                    disagg_request_id=rid,
+                    schedule_style=DisaggScheduleStyle.CONTEXT_FIRST,
+                ),
+                state=LlmRequestState.CONTEXT_INIT,
+            )
+
+        def _run_both(fn0, fn1):
+            errors = []
+            results = [None, None]
+
+            def _wrap(idx, fn):
+                try:
+                    results[idx] = fn()
+                except BaseException as exc:
+                    errors.append((idx, exc))
+
+            t0 = threading.Thread(target=_wrap, args=(0, fn0))
+            t1 = threading.Thread(target=_wrap, args=(1, fn1))
+            t0.start()
+            t1.start()
+            t0.join(timeout=12.0)
+            t1.join(timeout=12.0)
+            assert not t0.is_alive() and not t1.is_alive(), "PP collective deadlocked"
+            assert not errors, f"Stage errors: {errors}"
+            return results
+
+        # Part 1: Native PP-sync recovery fallback (no isolated health comm).
+        ag1 = _BarrierAllgather(2)
+        ready0, ready1 = [True], [False]
+        tx0, c0 = _make_stage(0, ag1, ready0, health_comm=None)
+        tx1, c1 = _make_stage(1, ag1, ready1, health_comm=None)
+
+        _run_both(
+            lambda: tx0.check_context_transfer_status(0),
+            lambda: tx1.check_context_transfer_status(0),
+        )
+        assert tx0.can_admit_ctx_requests is False
+        assert tx1.can_admit_ctx_requests is False
+        _run_both(
+            lambda: tx0.check_gen_transfer_status(0),
+            lambda: tx1.check_gen_transfer_status(0),
+        )
+        assert tx0.can_admit_gen_requests is False
+        assert tx1.can_admit_gen_requests is False
+
+        pre_part = list(ag1.participation)
+        r0_a, r1_a = _make_ctx_first_req(501), _make_ctx_first_req(501)
+        _run_both(
+            lambda: c0.prepare_context_schedulable([r0_a]),
+            lambda: c1.prepare_context_schedulable([r1_a]),
+        )
+        assert [ag1.participation[i] - pre_part[i] for i in range(2)] == [1, 1]
+        assert r0_a.state == LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER
+        assert r1_a.state == LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER
+
+        ready1[0] = True
+        _run_both(
+            lambda: tx0.check_context_transfer_status(0),
+            lambda: tx1.check_context_transfer_status(0),
+        )
+        assert tx0.can_admit_ctx_requests is True
+        assert tx1.can_admit_ctx_requests is True
+
+        r0_b, r1_b = _make_ctx_first_req(502), _make_ctx_first_req(502)
+        _run_both(
+            lambda: c0.prepare_context_schedulable([r0_b]),
+            lambda: c1.prepare_context_schedulable([r1_b]),
+        )
+        assert r0_a.state == LlmRequestState.CONTEXT_INIT
+        assert r1_a.state == LlmRequestState.CONTEXT_INIT
+        assert r0_b.state == LlmRequestState.CONTEXT_INIT
+        assert r1_b.state == LlmRequestState.CONTEXT_INIT
+        assert tx0._wait_reqs == {} and tx1._wait_reqs == {}
+
+        # Part 2: Production pipelined 2-bit health-ring path (isolated `_k31_pp_health_comm`).
+        class _FakeIallreduceComm:
+            def __init__(self, n_ranks: int):
+                self._n = n_ranks
+                self._lock = threading.Lock()
+                self._pending: dict[int, list] = {}
+                self._rank_seq = [0] * n_ranks
+                self.waited_seqs: list[list[int]] = [[] for _ in range(n_ranks)]
+                self.freed = [False] * n_ranks
+
+            def make_rank_view(self, rank: int):
+                comm = self
+
+                class _Req:
+                    def __init__(self, seq: int, ev: threading.Event):
+                        self._seq = seq
+                        self._ev = ev
+
+                    def Wait(self):
+                        assert self._ev.wait(timeout=10.0), "health Iallreduce timed out"
+                        comm.waited_seqs[rank].append(self._seq)
+
+                class _View:
+                    def Iallreduce(self, sendbuf, recvbuf, op=None):
+                        with comm._lock:
+                            seq = comm._rank_seq[rank]
+                            comm._rank_seq[rank] = seq + 1
+                            entry = comm._pending.setdefault(seq, [[], threading.Event()])
+                            entry[0].append(recvbuf)
+                            if len(entry[0]) == comm._n:
+                                agreed = np.minimum.reduce(entry[0])
+                                for b in entry[0]:
+                                    b[:] = agreed
+                                entry[1].set()
+                            return _Req(seq, entry[1])
+
+                    def Free(self):
+                        comm.freed[rank] = True
+
+                return _View()
+
+        ag2 = _BarrierAllgather(2)
+        hcomm = _FakeIallreduceComm(2)
+        p_ready0, p_ready1 = [True], [True]
+        ptx0, pc0 = _make_stage(
+            0, ag2, p_ready0, health_comm=hcomm.make_rank_view(0), ever_had_send=False
+        )
+        ptx1, pc1 = _make_stage(
+            1, ag2, p_ready1, health_comm=hcomm.make_rank_view(1), ever_had_send=False
+        )
+
+        # Never-sent poll preserves stale-peer-info sweep with zero blocking pp_allgather calls.
+        _run_both(
+            lambda: ptx0.check_context_transfer_status(0),
+            lambda: ptx1.check_context_transfer_status(0),
+        )
+        assert len(ptx0._test_sweeps) == 1 and len(ptx1._test_sweeps) == 1
+        assert ag2.participation == [0, 0]
+
+        ptx0._ever_had_send_session = True
+        ptx1._ever_had_send_session = True
+        for _ in range(5):
+            _run_both(
+                lambda: ptx0.check_context_transfer_status(0),
+                lambda: ptx1.check_context_transfer_status(0),
+            )
+            _run_both(
+                lambda: ptx0.check_gen_transfer_status(0),
+                lambda: ptx1.check_gen_transfer_status(0),
+            )
+            assert ptx0.can_admit_ctx_requests is True and ptx1.can_admit_ctx_requests is True
+            assert ptx0.can_admit_gen_requests is True and ptx1.can_admit_gen_requests is True
+        assert ag2.participation == [0, 0]
+
+        # Open send 777 on BOTH stages while Stage 1's agent fails: Stage 1 records 777 via
+        # `_failure_intents`, the 4-slot health ring delivers the fault unanimously, Stage 0
+        # cancels 777 too (no stranded session), and both stages agree on `can_admit_ctx_requests == False`.
+        # A brand-new healthy request 888 opened after Stage 1 recovers must NOT be cancelled by
+        # a delayed readiness bit.
+        cancelled_on_s0: list[set[int]] = []
+        ptx0._send_sessions[777] = SimpleNamespace(
+            status=SessionStatus.TRANSFERRING,
+            is_completed=lambda: False,
+            has_failed=lambda: False,
+            has_transferring_tasks=lambda: True,
+            wait_complete=lambda blocking=False: None,
+            close=lambda: True,
+        )
+        ptx1._send_sessions[777] = SimpleNamespace(
+            status=SessionStatus.TRANSFERRING,
+            is_completed=lambda: False,
+            has_failed=lambda: False,
+            has_transferring_tasks=lambda: True,
+            wait_complete=lambda blocking=False: None,
+            close=lambda: True,
+        )
+        ptx0._cancel_failed_transfers = lambda sessions, rids: cancelled_on_s0.append(set(rids))
+        ptx1._cancel_failed_transfers = lambda sessions, rids: None
+        p_ready1[0] = False
+        for _ in range(5):
+            _run_both(
+                lambda: ptx0.check_context_transfer_status(0),
+                lambda: ptx1.check_context_transfer_status(0),
+            )
+            assert ptx0.can_admit_ctx_requests == ptx1.can_admit_ctx_requests
+            assert ptx0.can_admit_gen_requests == ptx1.can_admit_gen_requests
+        assert ptx0.can_admit_ctx_requests is False and ptx1.can_admit_ctx_requests is False
+        assert ptx0.can_admit_gen_requests is False and ptx1.can_admit_gen_requests is False
+        assert any(777 in rids for rids in cancelled_on_s0)
+        ptx0._send_sessions.clear()
+        ptx1._send_sessions.clear()
+
+        pre_part2 = list(ag2.participation)
+        pr0, pr1 = _make_ctx_first_req(601), _make_ctx_first_req(601)
+        _run_both(
+            lambda: pc0.prepare_context_schedulable([pr0]),
+            lambda: pc1.prepare_context_schedulable([pr1]),
+        )
+        assert [ag2.participation[i] - pre_part2[i] for i in range(2)] == [1, 1]
+        assert pr0.state == LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER
+        assert pr1.state == LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER
+
+        # Stage 1 recovers -> ring unanimously transitions both stages back to True and admits.
+        p_ready1[0] = True
+        for _ in range(5):
+            _run_both(
+                lambda: ptx0.check_context_transfer_status(0),
+                lambda: ptx1.check_context_transfer_status(0),
+            )
+            assert ptx0.can_admit_ctx_requests == ptx1.can_admit_ctx_requests
+        assert ptx0.can_admit_ctx_requests is True and ptx1.can_admit_ctx_requests is True
+        assert ptx0.can_admit_gen_requests is True and ptx1.can_admit_gen_requests is True
+
+        # A 1-poll outage with zero open sends followed by a healthy send 888 opened after recovery
+        # must NOT cancel 888 when the delayed outage bit arrives.
+        cancelled_on_s0.clear()
+        p_ready1[0] = False
+        _run_both(
+            lambda: ptx0.check_context_transfer_status(0),
+            lambda: ptx1.check_context_transfer_status(0),
+        )
+        p_ready1[0] = True
+        ptx0._send_sessions[888] = SimpleNamespace(
+            status=SessionStatus.TRANSFERRING,
+            is_completed=lambda: False,
+            has_failed=lambda: False,
+            has_transferring_tasks=lambda: True,
+            wait_complete=lambda blocking=False: None,
+            close=lambda: True,
+        )
+        for _ in range(5):
+            _run_both(
+                lambda: ptx0.check_context_transfer_status(0),
+                lambda: ptx1.check_context_transfer_status(0),
+            )
+        assert not any(888 in rids for rids in cancelled_on_s0)
+        ptx0._send_sessions.clear()
+        # Drain ring back to healthy True before admission check.
+        for _ in range(4):
+            _run_both(
+                lambda: ptx0.check_context_transfer_status(0),
+                lambda: ptx1.check_context_transfer_status(0),
+            )
+        assert ptx0.can_admit_ctx_requests is True and ptx1.can_admit_ctx_requests is True
+
+        pr0_new, pr1_new = _make_ctx_first_req(602), _make_ctx_first_req(602)
+        _run_both(
+            lambda: pc0.prepare_context_schedulable([pr0_new]),
+            lambda: pc1.prepare_context_schedulable([pr1_new]),
+        )
+        assert pr0.state == LlmRequestState.CONTEXT_INIT
+        assert pr1.state == LlmRequestState.CONTEXT_INIT
+        assert pr0_new.state == LlmRequestState.CONTEXT_INIT
+        assert pr1_new.state == LlmRequestState.CONTEXT_INIT
+        assert ptx0._wait_reqs == {} and ptx1._wait_reqs == {}
+
+        # Blocking drain (`at_least_request_num=None`) still drains a session that remains open
+        # on Stage 1 after Stage 0 already retired it locally.
+        from tensorrt_llm._torch.disaggregation.transceiver import WaitResult
+
+        drained_s1 = []
+
+        class _DoneSession:
+            status = SessionStatus.TRANSFERRED
+            disagg_request_id = 909
+            _enforce_physical_ownership = False
+
+            def is_completed(self):
+                return True
+
+            def has_failed(self):
+                return False
+
+            def has_transferring_tasks(self):
+                return False
+
+            def wait_complete(self, blocking=False):
+                return WaitResult.COMPLETED
+
+            def close(self):
+                drained_s1.append(909)
+                return True
+
+        ptx1._send_sessions[909] = _DoneSession()
+        ptx1._send_reqs[909] = SimpleNamespace(py_request_id=909)
+        drain_out = _run_both(
+            lambda: ptx0.check_context_transfer_status(None),
+            lambda: ptx1.check_context_transfer_status(None),
+        )
+        assert drain_out[1].completed_request_ids == [909]
+        assert 909 not in ptx1._send_sessions and drained_s1 == [909]
+
+        # Stage-5 teardown boundary & serialized FIFO drain + communicator Free().
+        ptx0._k31_pp_teardown_local = True
+        ptx1._k31_pp_teardown_local = True
+        pre_iter = (ptx0._k31_pp_health_iter, ptx1._k31_pp_health_iter)
+        ptx1.check_context_transfer_status(0)
+        assert (ptx0._k31_pp_health_iter, ptx1._k31_pp_health_iter) == pre_iter
+        _run_both(
+            lambda: pp_runtime._drain_and_free_pp_health_ring(ptx0),
+            lambda: pp_runtime._drain_and_free_pp_health_ring(ptx1),
+        )
+        assert hcomm.freed == [True, True]
+        assert ptx0._k31_pp_health_comm is None and ptx1._k31_pp_health_comm is None
+        assert hcomm.waited_seqs[0] == list(range(hcomm._rank_seq[0]))
+        assert hcomm.waited_seqs[1] == list(range(hcomm._rank_seq[1]))
+
+        # Part 3: Startup `Dup()` failure on one stage falls back unanimously on ALL stages
+        # without calling collective `Free()` unilaterally on the surviving rank.
+        ag3 = _BarrierAllgather(2)
+        dup_freed: list[int] = []
+
+        class _GoodDupComm:
+            def Free(self):
+                dup_freed.append(1)
+
+        orig_init = KvCacheTransceiverV2.__init__
+        saved_tx_prep = KvCacheTransceiverV2.prepare_shutdown
+        saved_tx_shut = KvCacheTransceiverV2._shutdown_once
+        try:
+
+            def _stub_base_init(self, dist, pp_comm_obj):
+                self._mapping = SimpleNamespace(
+                    pp_size=2, enable_attention_dp=True, cp_size=1, tp_size=1
+                )
+                self._dist = dist
+                self._kv_cache_manager = SimpleNamespace(enable_block_reuse=True)
+                self._agent_recovery = True
+                self._ctx_need_pp_sync = True
+
+            KvCacheTransceiverV2._k31_pp_health_comm_patched = False
+            KvCacheTransceiverV2.__init__ = _stub_base_init
+            pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+            d0 = SimpleNamespace(
+                pp_comm=SimpleNamespace(Dup=lambda: _GoodDupComm()),
+                pp_allgather=lambda x: ag3.gather(0, x),
+            )
+            d1 = SimpleNamespace(
+                pp_comm=SimpleNamespace(
+                    Dup=lambda: (_ for _ in ()).throw(RuntimeError("dup failed"))
+                ),
+                pp_allgather=lambda x: ag3.gather(1, x),
+            )
+            insts = _run_both(
+                lambda: KvCacheTransceiverV2(d0, None),
+                lambda: KvCacheTransceiverV2(d1, None),
+            )
+            assert insts[0]._k31_pp_health_comm is None
+            assert insts[1]._k31_pp_health_comm is None
+            assert dup_freed == []
+        finally:
+            KvCacheTransceiverV2.__init__ = orig_init
+            KvCacheTransceiverV2.prepare_shutdown = saved_tx_prep
+            KvCacheTransceiverV2._shutdown_once = saved_tx_shut
+            KvCacheTransceiverV2._k31_pp_health_comm_patched = True
+
+        # Part 4: Real idle wakeup method `_idle_kv_transfer_poll_timeout` wakes while
+        # `_disagg_pp_termination_handler._pending_termination` is non-empty.
+        assert getattr(PyExecutor, "_k31_pp_idle_wait_patched", False)
+        fake_exec = SimpleNamespace(
+            kv_cache_transceiver=SimpleNamespace(
+                has_pending_agent_recovery=False, kv_transfer_poll_interval_ms=250
+            ),
+            async_transfer_manager=SimpleNamespace(has_any_inflight_requests=lambda: False),
+            _disagg_pp_termination_handler=SimpleNamespace(_pending_termination={42: object()}),
+            dist=SimpleNamespace(pp_size=4, tp_size=1),
+            enable_attention_dp=True,
+        )
+        assert PyExecutor._idle_kv_transfer_poll_timeout(fake_exec) == datetime.timedelta(
+            milliseconds=250
+        )
+        fake_exec._disagg_pp_termination_handler._pending_termination.clear()
+        assert PyExecutor._idle_kv_transfer_poll_timeout(fake_exec) is None
+        fake_exec.kv_cache_transceiver = None
+        fake_exec._disagg_pp_termination_handler._pending_termination[42] = object()
+        assert PyExecutor._idle_kv_transfer_poll_timeout(fake_exec) is None
+    finally:
+        pp_runtime._PP_RUNTIME_CFG.clear()
+        pp_runtime._PP_RUNTIME_CFG.update(saved_cfg)
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
