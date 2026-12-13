@@ -1648,6 +1648,16 @@ def test_dsa_indexer_config_property_derives_sparse_attention_config(tmp_path, m
     assert mc2.sparse_attention_config.index_topk == 2048
     assert mc2.sparse_attention_config.indexer_rope_interleave is False
 
+    # Passing an override that omits indexer_rope_interleave keeps the checkpoint value,
+    # while honoring an explicit index_topk override.
+    mc3 = ModelConfig.from_pretrained(
+        str(tmp_path),
+        moe_backend="CUTLASS",
+        sparse_attention_config=DeepSeekSparseAttentionConfig(index_topk=256),
+    )
+    assert mc3.sparse_attention_config.index_topk == 256
+    assert mc3.sparse_attention_config.indexer_rope_interleave is True
+
 
 @pytest.mark.parametrize(
     "sparse_override, expected_topk",

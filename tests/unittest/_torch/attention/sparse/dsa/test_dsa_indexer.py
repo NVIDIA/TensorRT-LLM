@@ -726,6 +726,104 @@ def test_recompute_slot_mappings_helix_host_gen_slot_rows_hook(mode):
         assert scale_dst.data[5:7].tolist() == [55, 66]
 
 
+@pytest.mark.cpu_only
+def test_sparse_attn_predict_nvfp4_context_uses_local_layer_pool(monkeypatch):
+    """NVFP4 context path in ``sparse_attn_predict`` looks up the local layer's pool
+    and passes its capacity to gather."""
+    import tensorrt_llm.bindings
+
+    slots, nvfp4_pages, tokens_per_block, head_dim = 5, 22, 64, 576
+    nvfp4_pool = torch.zeros(
+        slots, nvfp4_pages, 1, tokens_per_block * head_dim // 2, dtype=torch.int8
+    )
+    asked: list[int] = []
+
+    def get_primary_pool(layer_idx: int) -> torch.Tensor:
+        asked.append(layer_idx)
+        assert layer_idx == 3
+        return nvfp4_pool
+
+    manager = SimpleNamespace(
+        dtype=tensorrt_llm.bindings.DataType.NVFP4,
+        tokens_per_block=tokens_per_block,
+        head_dim=head_dim,
+        mla_kv_cache_residual_dim=64,
+        get_primary_pool=get_primary_pool,
+        get_unique_primary_pool=lambda: (_ for _ in ()).throw(
+            AssertionError("mixed manager must not call get_unique_primary_pool")
+        ),
+        get_primary_pool_page_index_params=lambda layer_idx: (nvfp4_pages, layer_idx + 4),
+    )
+
+    topk_indices = torch.tensor([[0, 1, 2, 3], [1, 2, 3, 4]], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        kv_cache_manager=manager,
+        num_ctx_tokens=2,
+        num_tokens=2,
+        num_contexts=1,
+        num_seqs=1,
+        num_ctx_mla_kv_tokens=8,
+        shared_topk_indices=topk_indices,
+        block_table=torch.arange(4, dtype=torch.int32).view(1, 4),
+        req_idx_per_token=torch.tensor([0, 0], dtype=torch.int32),
+        ctx_kv_indptr=torch.tensor([0, 8], dtype=torch.int32),
+        host_kv_cache_pool_pointers=torch.zeros(1, dtype=torch.int64),
+        host_kv_cache_pool_mapping=torch.zeros(1, dtype=torch.int32),
+        has_mixed_precision_high_rows=False,
+        nvfp4_mla_context_fp8_scratch=None,
+        _pool_cache_valid=False,
+        _cached_pool_key=None,
+        _cached_pool_view=None,
+        _cached_num_pool_tokens=0,
+        _cached_tokens_per_block=0,
+    )
+    metadata._ensure_pool_view_cached = MethodType(
+        DSAtrtllmAttentionMetadata._ensure_pool_view_cached, metadata
+    )
+
+    backend = SimpleNamespace(
+        indexer=None,
+        sparse_params=SimpleNamespace(enable_kv_cache_offload=False),
+        get_local_layer_idx=Mock(return_value=3),
+        _nvfp4_mla_kv_scale_quant_orig=torch.ones(1, dtype=torch.float32),
+    )
+
+    gather_calls: list[tuple] = []
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "nvfp4_mla_context_kv_cache_gather",
+        lambda *args: gather_calls.append(args),
+        raising=False,
+    )
+
+    forward_args = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.context_only,
+        sparse_backend_args=DSABackendForwardArgs(indexer_intermediates=[]),
+    )
+    compact_indices, extra = DSATrtllmAttention.sparse_attn_predict(
+        backend,
+        torch.empty((2, 1)),
+        None,
+        metadata,
+        forward_args,
+    )
+
+    assert extra is None
+    assert compact_indices is not None and compact_indices.shape == topk_indices.shape
+    assert asked == [3]
+    assert len(gather_calls) == 1
+    gather_args = gather_calls[0]
+    assert gather_args[9] == 3
+    assert gather_args[12] == nvfp4_pages * tokens_per_block
+    assert gather_args[13] == 7
+    assert gather_args[15] == slots * nvfp4_pages * tokens_per_block
+    assert metadata.nvfp4_mla_context_fp8_scratch is not None
+    assert (
+        forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr
+        == metadata.nvfp4_mla_context_fp8_scratch.data_ptr()
+    )
+
+
 @pytest.mark.parametrize("kv_layout", ["NHD", "HND"])
 def test_vanilla_inline_scale_latent_round_trip(kv_layout):
     latent = torch.randn(3, 576, dtype=torch.bfloat16)

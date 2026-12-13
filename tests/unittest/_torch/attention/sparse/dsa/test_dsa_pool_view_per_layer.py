@@ -171,3 +171,104 @@ def test_transform_local_topk_uses_per_layer_pool_on_mixed_manager(monkeypatch):
     assert out_fp8 is remapped
     assert view_fp8 is not None and view_fp8.data_ptr() == fp8_pool.data_ptr()
     assert asked == [3, 91]
+
+
+@pytest.mark.parametrize("mode", ["get_local_layer_idx", "layer_offsets"])
+def test_bf16_caller_derives_local_layer_for_pool_view(monkeypatch, mode):
+    """``forward_sparse_mla_kvcache_bf16`` passes the derived local layer index, not the global index,
+    to ``_ensure_pool_view_cached`` and forwards the selected pool view to FlashMLA."""
+    from tensorrt_llm._torch.attention.backends.sparse.dsa import module as dsa_module
+
+    global_layer_idx, local_layer_idx = 5, 91
+    wrong_pool = torch.zeros(
+        _SLOTS, _FP8_PAGES, 1, _TOKENS_PER_BLOCK * _HEAD_DIM, dtype=torch.bfloat16
+    )
+    selected_pool = torch.zeros(
+        _SLOTS, _FP8_PAGES, 1, _TOKENS_PER_BLOCK * _HEAD_DIM, dtype=torch.bfloat16
+    )
+    pools = {global_layer_idx: wrong_pool, local_layer_idx: selected_pool}
+    asked: list[int] = []
+
+    def get_primary_pool(layer: int) -> torch.Tensor:
+        asked.append(layer)
+        return pools[layer]
+
+    manager = SimpleNamespace(
+        get_primary_pool=get_primary_pool,
+        get_unique_primary_pool=lambda: (_ for _ in ()).throw(
+            AssertionError("mixed manager must not call get_unique_primary_pool")
+        ),
+        tokens_per_block=_TOKENS_PER_BLOCK,
+        head_dim=_HEAD_DIM,
+        layer_offsets={global_layer_idx: global_layer_idx}
+        if mode == "get_local_layer_idx"
+        else {global_layer_idx: local_layer_idx},
+    )
+
+    md = object.__new__(DSAtrtllmAttentionMetadata)
+    md.kv_cache_manager = manager
+    md._pool_cache_valid = False
+    md._cached_pool_key = None
+    md._cached_pool_view = None
+    md._cached_num_pool_tokens = 0
+    md._cached_tokens_per_block = 0
+    md.block_table = torch.arange(4, dtype=torch.int32).view(1, 4)
+    md._seq_lens = torch.tensor([2], dtype=torch.int32)
+    md._num_contexts = 1
+    md._num_generations = 0
+    md._num_ctx_tokens = 2
+    md._num_tokens = 2
+    md.req_idx_per_token = torch.tensor([0, 0], dtype=torch.int32)
+
+    num_tokens, num_heads_tp = 2, 1
+    qk_nope_head_dim, qk_rope_head_dim, kv_lora_rank, v_head_dim = 4, 2, 4, 4
+    topk_indices = torch.zeros((num_tokens, 4), dtype=torch.int32)
+    mqa_attrs = {
+        "sparse_attn_predict": lambda *_args, **_kwargs: (topk_indices, None),
+        "mla_rope_append_paged_kv_assign_q": lambda *_args, **_kwargs: None,
+    }
+    if mode == "get_local_layer_idx":
+        mqa_attrs["get_local_layer_idx"] = lambda _md: local_layer_idx
+    mla_stub = SimpleNamespace(
+        layer_idx=global_layer_idx,
+        mqa=SimpleNamespace(**mqa_attrs),
+        num_heads_tp=num_heads_tp,
+        qk_head_dim=qk_nope_head_dim + qk_rope_head_dim,
+        qk_nope_head_dim=qk_nope_head_dim,
+        qk_rope_head_dim=qk_rope_head_dim,
+        kv_lora_rank=kv_lora_rank,
+        v_head_dim=v_head_dim,
+        softmax_scale=1.0,
+        k_b_proj_trans=torch.zeros(
+            (num_heads_tp, kv_lora_rank, qk_nope_head_dim), dtype=torch.bfloat16
+        ),
+        v_b_proj=torch.zeros((num_heads_tp, kv_lora_rank, v_head_dim), dtype=torch.bfloat16),
+        _bmm_bf16_out=lambda *_args, **_kwargs: None,
+    )
+
+    captured_pools: list[torch.Tensor] = []
+
+    def fake_flash_mla_sparse_fwd(q_concat, kv_cache_pool, _topk, _scale):
+        captured_pools.append(kv_cache_pool)
+        return (
+            torch.zeros((q_concat.shape[0], q_concat.shape[1], kv_lora_rank), dtype=q_concat.dtype),
+        )
+
+    monkeypatch.setattr(dsa_module, "get_sm_version", lambda: 100)
+    monkeypatch.setattr(dsa_module, "flash_mla_sparse_fwd", fake_flash_mla_sparse_fwd)
+
+    q = torch.zeros(
+        (num_tokens, num_heads_tp * (qk_nope_head_dim + qk_rope_head_dim)), dtype=torch.bfloat16
+    )
+    latent_cache = torch.zeros((num_tokens, kv_lora_rank + qk_rope_head_dim), dtype=torch.bfloat16)
+    output = torch.zeros((num_tokens, num_heads_tp * v_head_dim), dtype=torch.bfloat16)
+
+    ret = dsa_module.forward_sparse_mla_kvcache_bf16(
+        mla_stub, q, latent_cache, md, output, indexer_intermediates=None, is_generation=False
+    )
+
+    assert ret is output
+    assert asked == [local_layer_idx]
+    assert len(captured_pools) == 1
+    assert captured_pools[0].data_ptr() == selected_pool.data_ptr()
+    assert tuple(captured_pools[0].shape) == (_SLOTS * _FP8_PAGES * _TOKENS_PER_BLOCK, 1, _HEAD_DIM)

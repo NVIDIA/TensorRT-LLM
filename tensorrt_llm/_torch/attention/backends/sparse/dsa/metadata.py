@@ -1491,6 +1491,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         flag is always cleared before the first per-layer call within a step.
         """
         kv_cache_manager = self.kv_cache_manager
+        assert kv_cache_manager is not None
         mgr_id = id(kv_cache_manager)
         if self._pool_cache_valid and self._cached_pool_key == (mgr_id, None):
             return
@@ -1502,7 +1503,12 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         if not callable(get_primary_pool):
             # Single-pool cache manager (or caller passing no layer): use the unique primary pool.
             pool_key = (mgr_id, None)
-            pool = kv_cache_manager.get_unique_primary_pool()
+            get_unique_primary_pool = getattr(kv_cache_manager, "get_unique_primary_pool", None)
+            if not callable(get_unique_primary_pool):
+                raise AttributeError(
+                    f"{type(kv_cache_manager).__name__} has no get_unique_primary_pool"
+                )
+            pool = get_unique_primary_pool()
             packed_fp4 = kv_cache_manager.dtype == tensorrt_llm.bindings.DataType.NVFP4
         else:
             # A manager with a pool per storage dtype: the layer's pool, which carries its own
