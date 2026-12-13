@@ -114,7 +114,9 @@ class CopySite(CopySiteEnum):
     # CUDAGraphRunner.replay: the step's input ids / position ids into the graph's static inputs.
     GRAPH_INPUT_IDS = ("graph.input_ids", Direction.D2D)
     GRAPH_POSITION_IDS = ("graph.position_ids", Direction.D2D)
-    # Decoder inputs: host position ids.
+    # Decoder inputs: host input ids, draft tokens, and position ids.
+    INPUT_IDS = ("inputs.input_ids", Direction.H2D)
+    INPUT_DRAFT_TOKENS = ("inputs.draft_tokens", Direction.H2D)
     INPUT_POSITION_IDS = ("inputs.position_ids", Direction.H2D)
     # Decoder inputs: a context pass's prompt-embedding rows and the input rows they overwrite.
     PROMPT_EMBEDS_DST_ROWS = ("inputs.prompt_embeds_dst_rows", Direction.H2D)
@@ -132,6 +134,16 @@ class CopySite(CopySiteEnum):
     RECURRENT_HAS_INITIAL_STATES = ("recurrent.has_initial_states", Direction.H2D)
     RECURRENT_SLOT_IDS = ("recurrent.slot_ids", Direction.H2D)
     RECURRENT_SLOT_SEEDS = ("recurrent.slot_seeds", Direction.H2D)
+    # DSAtrtllmAttentionMetadata / Indexer.
+    DSA_BLOCK_TABLE = ("dsa.block_table", Direction.H2D)
+    DSA_INDEXER_BLOCK_OFFSETS = ("dsa.indexer_block_offsets", Direction.H2D)
+    DSA_KV_LENS_EXPANDED = ("dsa.kv_lens_expanded", Direction.H2D)
+    DSA_BLOCK_TABLE_EXPANDED = ("dsa.block_table_expanded", Direction.H2D)
+    DSA_GEN_CACHED_TOKEN_INDPTR = ("dsa.gen_cached_token_indptr", Direction.H2D)
+    DSA_GEN_KV_INDPTR = ("dsa.gen_kv_indptr", Direction.H2D)
+    DSA_REQ_IDX_PER_TOKEN = ("dsa.req_idx_per_token", Direction.H2D)
+    DSA_SLOT_MAPPING_FP8 = ("dsa.slot_mapping_fp8", Direction.H2D)
+    DSA_SLOT_MAPPING_SCALE = ("dsa.slot_mapping_scale", Direction.H2D)
     # SpecMetadata: the one-model speculative sampler's per-step Philox seeds and offsets (first read by the forward).
     SPEC_RNG_REQUEST_SEEDS = ("spec.rng_request_seeds", Direction.H2D)
     SPEC_RNG_REQUEST_OFFSETS = ("spec.rng_request_offsets", Direction.H2D)
@@ -603,6 +615,8 @@ class _Pack:
     ) -> bool:
         if not dst.is_cuda or dst.numel() != src.numel():
             return False
+        if dst.numel() == 0:
+            return True
         nbytes = dst.numel() * dst.element_size()
         # Byte ranges are needed only against staged device copies, and in check mode.
         dst_range = _byte_range(dst) if self.d2d_ranges or self.check or src.is_cuda else None
@@ -816,6 +830,10 @@ class DeviceCopier:
     def begin(self) -> None:
         if self._pack is not None:
             self._pack.begin()
+
+    def barrier(self) -> None:
+        if self._pack is not None:
+            self._pack.barrier()
 
     def flush(self, in_graph: bool = False) -> None:
         if self._pack is not None:
@@ -1071,10 +1089,23 @@ def is_open() -> bool:
     return copier is not None and copier.is_open
 
 
+def merges_now(site: CopySiteEnum) -> bool:
+    """Whether a copy through ``site`` would be staged into the active copier's open pack now."""
+    copier = _active.get()
+    return copier is not None and copier.merges_now(site)
+
+
 def stages_changed_span(site: CopySiteEnum) -> bool:
     """Whether a changed-span upload through ``site`` may stage per-row spans now (see ``DeviceCopyBuffer.update``)."""
     copier = _active.get()
     return copier is not None and copier.stages_changed_span(site)
+
+
+def barrier() -> None:
+    """Issue what is staged in the active open pack while keeping the pack open for later copies."""
+    copier = _active.get()
+    if copier is not None:
+        copier.barrier()
 
 
 def flush(in_graph: bool = False) -> None:
@@ -1346,7 +1377,13 @@ class DeviceCopyBuffer:
         if sum(hi - lo for _, lo, hi in spans) > self.CHANGED_SPAN_MAX_FRACTION * dst.numel():
             return False
         for row, lo, hi in spans:
-            copy(site, dst[row, lo:hi], src[row, lo:hi], on_drop=self.invalidate)
+            copy(
+                site,
+                dst[row, lo:hi],
+                src[row, lo:hi],
+                on_drop=self.invalidate,
+                snapshot=self._snapshot,
+            )
         return True
 
     def fill_tail(self, site: CopySiteEnum, start: int, value: int) -> None:

@@ -2827,14 +2827,31 @@ class DecoderInputPreparer:
         )
         # if exist requests that do not have previous batch, copy input_ids and draft_tokens
         if num_tokens > 0 and not staged:
-            input_ids = torch.tensor(input_ids, dtype=torch.int, pin_memory=prefer_pinned())
-            step_inputs.copy_metadata_(self._buffers.input_ids_cuda[:num_tokens], input_ids)
+            dst = self._buffers.input_ids_cuda[:num_tokens]
+            if device_copy.current() is not None:
+                values = torch.tensor(
+                    input_ids,
+                    dtype=torch.int,
+                    pin_memory=prefer_pinned() and not device_copy.merges_now(CopySite.INPUT_IDS),
+                )
+                device_copy.copy(CopySite.INPUT_IDS, dst, values)
+            else:
+                values = torch.tensor(input_ids, dtype=torch.int, pin_memory=prefer_pinned())
+                step_inputs.copy_metadata_(dst, values)
 
         if num_draft_tokens > 0 and not staged:
-            draft_tokens = torch.tensor(draft_tokens, dtype=torch.int, pin_memory=prefer_pinned())
-            step_inputs.copy_metadata_(
-                self._buffers.draft_tokens_cuda[: len(draft_tokens)], draft_tokens
-            )
+            dst = self._buffers.draft_tokens_cuda[:num_draft_tokens]
+            if device_copy.current() is not None:
+                values = torch.tensor(
+                    draft_tokens,
+                    dtype=torch.int,
+                    pin_memory=prefer_pinned()
+                    and not device_copy.merges_now(CopySite.INPUT_DRAFT_TOKENS),
+                )
+                device_copy.copy(CopySite.INPUT_DRAFT_TOKENS, dst, values)
+            else:
+                values = torch.tensor(draft_tokens, dtype=torch.int, pin_memory=prefer_pinned())
+                step_inputs.copy_metadata_(dst, values)
         step_fold = (
             self.runtime_hooks.spec_step_fold
             if self._config.is_spec_decode and not self._dspark_trims_submitted_tokens
@@ -3067,7 +3084,14 @@ class DecoderInputPreparer:
             return
         total_num_tokens = host.total_num_tokens
         position_ids = apply_position_id_offset(host.lists.position_ids, model=self.model)
-        host_position_ids = torch.tensor(position_ids, dtype=torch.int, pin_memory=prefer_pinned())
+        host_position_ids = torch.tensor(
+            position_ids,
+            dtype=torch.int,
+            pin_memory=prefer_pinned()
+            and not (
+                not self._config.use_mrope and device_copy.merges_now(CopySite.INPUT_POSITION_IDS)
+            ),
+        )
         # Use the (3,1,N) MRoPE layout whenever the model declares MRoPE, even
         # for text-only batches: keeping position_ids rank-consistent between
         # warmup and serving keeps torch.compile guards stable, so piecewise
@@ -4352,6 +4376,11 @@ class DecoderInputPreparer:
             return False
         if int(attn_metadata.num_contexts) != 0:
             return False
+
+        # Land any staged input / metadata copies (position_ids, kv_lens, input_ids,
+        # draft_tokens, DSA tables) before reading or overwriting them on device.
+        if device_copy.is_open():
+            device_copy.barrier()
 
         bucket = int(runner.agreed_ragged_bucket)
         padded_bs = int(self._dspark_last_padded_bs)
