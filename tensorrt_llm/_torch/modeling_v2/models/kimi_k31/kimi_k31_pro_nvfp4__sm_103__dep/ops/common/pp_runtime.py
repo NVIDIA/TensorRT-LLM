@@ -177,15 +177,33 @@ def _local_deferred_reclaim(scheduler) -> bool:
     )
 
 
-def _pp_claim_positions(claims, refused, *, deferred_reclaim: bool | None = None) -> np.ndarray:
-    """Pack ``[min_prefix_depth..., refused_flag..., (optional) deferred_flag]`` for ``MPI.MIN``.
+def _local_agent_ready(scheduler) -> bool:
+    """True unless this PP stage's native NIXL recovery agent is currently fenced/unavailable."""
+    pp_exec = getattr(scheduler, "_k31_pp_executor", None)
+    tx = getattr(pp_exec, "kv_cache_transceiver", None) if pp_exec is not None else None
+    if tx is None or not getattr(tx, "_agent_recovery", False):
+        return True
+    local_ready_fn = getattr(tx, "_local_agent_ready", None)
+    return bool(local_ready_fn()) if callable(local_ready_fn) else True
+
+
+def _pp_claim_positions(
+    claims,
+    refused,
+    *,
+    deferred_reclaim: bool | None = None,
+    agent_ready: bool = True,
+) -> np.ndarray:
+    """Pack ``[min_prefix_depth..., refused_flag..., (optional) status_flag]`` for ``MPI.MIN``.
 
     First ``N`` entries hold non-refused prefix depths (``INT64_MAX`` when refused or deeper
     than Stage 0's cap), so a refusal on one stage never erases a shallower feasible prefix on
     another stage. Second ``N`` entries hold ``0`` if refused / over-cap else ``1`` so ``MIN``
     is ``0`` iff any stage refused. When ``deferred_reclaim`` is not None, a trailing entry holds
-    ``0`` if this stage has deferred reclaim (pending preemption / inflight transfer) else ``1``
-    so ``MIN`` is ``0`` iff any stage holds pages due to be released.
+    ``-1`` if this stage's NIXL recovery agent is fenced/unavailable, ``0`` if this stage has
+    deferred reclaim (pending preemption / inflight transfer), else ``1`` so ``MPI.MIN`` is
+    ``-1`` iff any stage is unavailable for recovery and ``0`` iff any stage holds pages due to
+    be released.
     """
     n = len(claims)
     int64_max = np.iinfo(np.int64).max
@@ -195,7 +213,7 @@ def _pp_claim_positions(claims, refused, *, deferred_reclaim: bool | None = None
         buf[i] = int64_max if bad else req.context_current_position
         buf[n + i] = 0 if bad else 1
     if deferred_reclaim is not None:
-        buf[2 * n] = 0 if deferred_reclaim else 1
+        buf[2 * n] = -1 if not agent_ready else (0 if deferred_reclaim else 1)
     return buf
 
 
@@ -306,13 +324,25 @@ def _finish_pp_admissions(
                 continue
         n = len(claims)
         has_flags = len(positions) in (2 * n, 2 * n + 1)
-        any_deferred = len(positions) == 2 * n + 1 and int(positions[2 * n]) == 0
+        tail_flag = int(positions[2 * n]) if len(positions) == 2 * n + 1 else 1
+        any_agent_unready = tail_flag < 0
+        any_deferred = tail_flag <= 0
         vote_had_ok = False
         vote_had_refused = False
         for idx, (req, plan) in enumerate(claims):
             req._k31_pp_pending = False
             if not req.is_context_init_state:
                 _release_pp_seq_slot(scheduler, req)
+                released_count += 1
+                if record_rejected:
+                    rejected = getattr(scheduler, "_k31_pp_recently_rejected_ids", None)
+                    if rejected is None:
+                        rejected = scheduler._k31_pp_recently_rejected_ids = set()
+                    rejected.add(int(req.request_id))
+                continue
+            if any_agent_unready:
+                _release_pp_seq_slot(scheduler, req)
+                scheduler.release_context_admission(req)
                 released_count += 1
                 if record_rejected:
                     rejected = getattr(scheduler, "_k31_pp_recently_rejected_ids", None)
@@ -368,7 +398,10 @@ def _queue_pp_admissions(scheduler, batch, dist) -> None:
             scheduler, compute, claims, refused, batch._k31_pp_claim_slots
         )
     positions = _pp_claim_positions(
-        claims, refused, deferred_reclaim=_local_deferred_reclaim(scheduler)
+        claims,
+        refused,
+        deferred_reclaim=_local_deferred_reclaim(scheduler),
+        agent_ready=_local_agent_ready(scheduler),
     )
     vote = dist.pp_comm.Iallreduce(MPI.IN_PLACE, positions, op=MPI.MIN)
     if not hasattr(scheduler, "_k31_pp_votes"):
@@ -397,13 +430,15 @@ def _agree_pp_context_reuse(scheduler, batch, dist) -> None:
         if req.request_id in reuse_ids
         and (req.request_id in refused or req.context_current_position != chunks[req.request_id][0])
     ]
-    local_deferred = _local_deferred_reclaim(scheduler)
+    local_ready = _local_agent_ready(scheduler)
+    local_deferred = _local_deferred_reclaim(scheduler) or not local_ready
     # One fixed-size reduction per group of fresh admissions. Each position
     # in the buffer is identified by the Stage-0 schedule on every rank; the
     # trailing flag agrees across PP stages on whether any stage has deferred
-    # reclaim so `_k31_pp_sync_refusals` and `batch.failed_requests` stay
-    # strictly identical on every PP stage.
+    # reclaim or a fenced recovery agent so `_k31_pp_sync_refusals`,
+    # `batch.failed_requests`, and context admission stay identical on every PP stage.
     comm = getattr(dist, "pp_comm", None)
+    any_agent_unready = False
     if comm is None:
         all_misses = dist.pp_allgather(misses)
         retry = {rid for ids in all_misses for rid in ids}
@@ -413,16 +448,18 @@ def _agree_pp_context_reuse(scheduler, batch, dist) -> None:
 
         buf = np.empty(len(reuse_ids) + 1, dtype=np.uint8)
         for i, rid in enumerate(reuse_ids):
-            buf[i] = 1 if rid in misses else 0
-        buf[-1] = 1 if local_deferred else 0
+            buf[i] = 1 if (not local_ready or rid in misses) else 0
+        buf[-1] = 2 if not local_ready else (1 if local_deferred else 0)
         comm.Allreduce(MPI.IN_PLACE, buf, op=MPI.MAX)
+        any_agent_unready = int(buf[-1]) >= 2
         retry = {rid for rid, failed in zip(reuse_ids, buf[:-1]) if failed}
-        any_deferred = bool(buf[-1])
+        any_deferred = int(buf[-1]) >= 1
     if retry:
         rejected_reqs = [req for req in requests if req.request_id in retry]
         for req in rejected_reqs:
             scheduler.release_context_admission(req)
-            req._k31_pp_recompute_prefix = chunks[req.request_id][0] > 0
+            if not any_agent_unready:
+                req._k31_pp_recompute_prefix = chunks[req.request_id][0] > 0
         kept_ctx = [req for req in requests if req.request_id not in retry]
         batch.reset_context_requests(kept_ctx)
         logger.warning(
@@ -2307,6 +2344,8 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                     ResourceManagerType.SEQ_SLOT_MANAGER
                 )
                 self.scheduler._k31_pp_seq_slots = sequence.slot_manager
+            if active:
+                self.scheduler._k31_pp_executor = self
             ahead = _PP_LOOKAHEAD.set(
                 []
                 if active and not _PP_RUNTIME_CFG["agree_pp_reuse"] and self.dist.is_first_pp_rank
@@ -2363,6 +2402,14 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                     active_requests = [
                         r for r in active_requests if not getattr(r, "_k31_pp_pending", False)
                     ]
+                pp_exec = getattr(self, "_k31_pp_executor", None)
+                tx = getattr(pp_exec, "kv_cache_transceiver", None) if pp_exec is not None else None
+                held_only = False
+                if tx is not None and getattr(tx, "can_admit_ctx_requests", True) is False:
+                    filtered = [r for r in active_requests if not _is_pp_first_claim(r)]
+                    if len(filtered) != len(active_requests):
+                        held_only = len(filtered) == 0
+                        active_requests = filtered
                 proposals = _PP_LOOKAHEAD.get()
                 if proposals is not None:
                     if (
@@ -2371,17 +2418,24 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                         and self.peft_cache_manager is None
                         and self.cross_kv_cache_manager is None
                     ):
-                        return _schedule_pp_context(
+                        out = _schedule_pp_context(
                             self,
                             active_requests,
                             inflight_request_ids,
                             orig_v2_sched_req,
                             proposals,
                         )
-                    return _schedule_pp_fallback(
-                        self, active_requests, inflight_request_ids, orig_v2_sched_req
-                    )
-                return orig_v2_sched_req(self, active_requests, inflight_request_ids)
+                    else:
+                        out = _schedule_pp_fallback(
+                            self, active_requests, inflight_request_ids, orig_v2_sched_req
+                        )
+                else:
+                    out = orig_v2_sched_req(self, active_requests, inflight_request_ids)
+                if held_only:
+                    if hasattr(self, "_stalled_schedules"):
+                        self._stalled_schedules = 0
+                    self._k31_pp_refusal_stalls = 0
+                return out
             self._k31_pp_forced_batch = None
             scheduled_batch, fitting_disagg = forced
             forced_chunks = getattr(scheduled_batch, "_k31_ctx_chunks", None) or {}

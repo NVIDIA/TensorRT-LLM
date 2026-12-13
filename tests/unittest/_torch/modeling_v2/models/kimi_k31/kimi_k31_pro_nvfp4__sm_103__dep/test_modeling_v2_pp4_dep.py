@@ -3062,3 +3062,348 @@ def test_pp_follower_continuation_reclaims_pending_rejected_claim_both_orders(mo
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+
+@pytest.mark.cpu_only
+def test_pp_post_poll_ctx_first_arrival_defers_across_8slot_outage_and_recovers(monkeypatch):
+    """With the production 8-slot health ring pre-warmed healthy, a new context-first request
+    arriving right after a single poll observes a fenced follower agent (while the ring still
+    publishes ``can_admit_ctx_requests=True``) must be deferred before any forward/send without
+    charging stalls or mutating reuse caps, held quietly once the ring delivers ``False``, and
+    admitted cleanly for service once recovery completes (both async and sync admission paths)."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from mpi4py import MPI
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        pp_runtime,
+    )
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import SchedulerOutput
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+
+    saved_cfg = dict(pp_runtime._PP_RUNTIME_CFG)
+    env_keys = (
+        "TRTLLM_DISAGG_ROLE",
+        "TRTLLM_K31_PP_PIPELINE_OVERLAP",
+        "TRTLLM_K31_PP_AGREE_REUSE",
+        "TRTLLM_PP_MULTI_STREAM_SAMPLE",
+        "TLLM_PP_ASYNC_BROADCAST_SAMPLE_STATE",
+        "TLLM_PP_MPI_PROGRESS_INTERVAL_US",
+        "TLLM_PP_MPI_PROGRESS_POLL_MS",
+        "TRTLLM_MLA_Q_QUANT_GRID_USE_Q_LEN",
+    )
+    saved_env = {k: os.environ.get(k) for k in env_keys}
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    monkeypatch.setenv("TRTLLM_K31_PP_PIPELINE_OVERLAP", "1")
+    monkeypatch.setenv("TRTLLM_K31_PP_AGREE_REUSE", "0")
+    try:
+        pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+
+        class _AsyncMinComm:
+            def __init__(self, n_ranks: int):
+                self._n = n_ranks
+                self._lock = threading.Lock()
+                self._slots: dict[int, list] = {}
+                self._seq = [0] * n_ranks
+
+            def make_view(self, rank: int):
+                parent = self
+
+                class _View:
+                    def Iallreduce(self, _in, buf, op):
+                        assert op == MPI.MIN
+                        done = threading.Event()
+                        with parent._lock:
+                            seq = parent._seq[rank]
+                            parent._seq[rank] += 1
+                            entry = parent._slots.setdefault(seq, [])
+                            entry.append((buf, done))
+                            if len(entry) == parent._n:
+                                reduced = entry[0][0].copy()
+                                for b, _ in entry[1:]:
+                                    np.minimum(reduced, b, out=reduced)
+                                for b, ev in entry:
+                                    b[:] = reduced
+                                    ev.set()
+                                del parent._slots[seq]
+
+                        class _Req:
+                            def Test(self):
+                                return done.is_set()
+
+                            def Wait(self):
+                                assert done.wait(timeout=5.0)
+
+                        return _Req()
+
+                return _View()
+
+        class _SyncMaxComm:
+            def __init__(self, n_ranks: int):
+                self._barrier = threading.Barrier(n_ranks, timeout=5.0)
+                self._bufs: list[np.ndarray | None] = [None] * n_ranks
+
+            def make_view(self, rank: int):
+                parent = self
+
+                class _View:
+                    def Allreduce(self, _in, buf, op):
+                        assert op == MPI.MAX
+                        parent._bufs[rank] = buf
+                        parent._barrier.wait()
+                        reduced = parent._bufs[0].copy()
+                        for b in parent._bufs[1:]:
+                            np.maximum(reduced, b, out=reduced)
+                        parent._barrier.wait()
+                        buf[:] = reduced
+                        parent._barrier.wait()
+
+                return _View()
+
+        def _run_both(fn0, fn1):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f0, f1 = pool.submit(fn0), pool.submit(fn1)
+                return f0.result(timeout=10.0), f1.result(timeout=10.0)
+
+        hcomm = _AsyncMinComm(2)
+        acomm = _AsyncMinComm(2)
+        ready = [True, True]
+        txs = []
+        for r in (0, 1):
+            tx = SimpleNamespace(
+                _agent_recovery=True,
+                _local_agent_ready=(lambda idx=r: ready[idx]),
+                _k31_pp_health_comm=hcomm.make_view(r),
+                _k31_pp_health_ring=[None] * 8,
+                _k31_pp_health_iter=0,
+                _k31_pp_local_failed_rids={},
+                _ctx_agent_ready=True,
+                _dist=SimpleNamespace(pp_allgather=lambda x: [x, x]),
+                _send_sessions={},
+            )
+            txs.append(tx)
+
+        # Pre-warm all 8 health-ring slots healthy (matching production steady state).
+        for _ in range(8):
+            (r0, _), (r1, _) = _run_both(
+                lambda: pp_runtime._advance_pp_health_ring(txs[0], set()),
+                lambda: pp_runtime._advance_pp_health_ring(txs[1], set()),
+            )
+            assert r0 is True and r1 is True
+
+        # Stage 1 fences its NIXL agent and runs ONE normal send-status poll.
+        # Because the 8-slot ring is pre-warmed healthy, published readiness stays True.
+        ready[1] = False
+        (r0, _), (r1, _) = _run_both(
+            lambda: pp_runtime._advance_pp_health_ring(txs[0], set()),
+            lambda: pp_runtime._advance_pp_health_ring(txs[1], set()),
+        )
+        txs[0]._ctx_agent_ready = r0
+        txs[1]._ctx_agent_ready = r1
+        assert txs[0]._ctx_agent_ready is True and txs[1]._ctx_agent_ready is True
+
+        # A new context-first request arrives immediately after that poll.
+        released = [[], []]
+        reqs = []
+        scheds = []
+        for r in (0, 1):
+            req = SimpleNamespace(
+                request_id=701,
+                context_current_position=0,
+                is_context_init_state=True,
+                is_first_context_chunk=True,
+                py_served_prefix_end=0,
+                is_dummy_request=False,
+                _k31_pp_reuse_cap=512,
+                _k31_pp_recompute_prefix=False,
+            )
+            reqs.append(req)
+            scheds.append(
+                SimpleNamespace(
+                    _k31_pp_executor=SimpleNamespace(kv_cache_transceiver=txs[r]),
+                    _stalled_schedules=0,
+                    _k31_pp_refusal_stalls=0,
+                    release_context_admission=lambda q, idx=r: released[idx].append(q.request_id),
+                )
+            )
+
+        dists = [SimpleNamespace(pp_comm=acomm.make_view(r)) for r in (0, 1)]
+        # Across the remaining 7 stale ring polls, the admission vote defers req 701 cleanly
+        # with zero forwards, zero sends, zero stalls, and untouched reuse metadata.
+        for _ in range(7):
+            (r0, _), (r1, _) = _run_both(
+                lambda: pp_runtime._advance_pp_health_ring(txs[0], set()),
+                lambda: pp_runtime._advance_pp_health_ring(txs[1], set()),
+            )
+            txs[0]._ctx_agent_ready = r0
+            txs[1]._ctx_agent_ready = r1
+            assert txs[0]._ctx_agent_ready is True and txs[1]._ctx_agent_ready is True
+            batches = [
+                SimpleNamespace(
+                    context_requests=[reqs[r]],
+                    _k31_reused_ctx=(701,),
+                    _k31_ctx_chunks={701: (0, 64, ())},
+                    _k31_pp_proposals=(),
+                    _k31_admission_refused=(),
+                    reset_context_requests=lambda _keep: None,
+                )
+                for r in (0, 1)
+            ]
+            _run_both(
+                lambda: pp_runtime._queue_pp_admissions(scheds[0], batches[0], dists[0]),
+                lambda: pp_runtime._queue_pp_admissions(scheds[1], batches[1], dists[1]),
+            )
+            assert pp_runtime._finish_pp_admissions(scheds[0], record_rejected=True) == 1
+            assert pp_runtime._finish_pp_admissions(scheds[1]) == 1
+            assert scheds[0]._k31_pp_recently_rejected_ids == {701}
+            assert not getattr(scheds[1], "_k31_pp_recently_rejected_ids", None)
+            for r in (0, 1):
+                assert getattr(reqs[r], "_k31_pp_reserved_chunk", None) is None
+                assert scheds[r]._stalled_schedules == 0
+                assert scheds[r]._k31_pp_refusal_stalls == 0
+                assert reqs[r]._k31_pp_reuse_cap == 512
+                assert reqs[r]._k31_pp_recompute_prefix is False
+            assert released[0][-1] == 701 and released[1][-1] == 701
+
+        # On the 9th poll (after 8 stale slots), the health ring delivers `False` unanimously,
+        # and Stage 0 holds fresh first-claim 701 quietly without allocation or voting.
+        (r0, _), (r1, _) = _run_both(
+            lambda: pp_runtime._advance_pp_health_ring(txs[0], set()),
+            lambda: pp_runtime._advance_pp_health_ring(txs[1], set()),
+        )
+        txs[0]._ctx_agent_ready = r0
+        txs[1]._ctx_agent_ready = r1
+        assert txs[0]._ctx_agent_ready is False and txs[1]._ctx_agent_ready is False
+
+        seen_inner: list[list[int]] = []
+
+        def _fake_schedule_pp_context(sched, active, _inflight, _orig, _proposals):
+            seen_inner.append([q.request_id for q in active])
+            sched._stalled_schedules += 1
+            return SchedulerOutput(
+                encoder_requests=[],
+                context_requests=[],
+                generation_requests=[],
+                paused_requests=[],
+                recompute_paused_requests=[],
+                failed_requests=[],
+                fitting_disagg_gen_init_requests=[],
+                num_fitting_requests=0,
+            )
+
+        monkeypatch.setattr(pp_runtime, "_schedule_pp_context", _fake_schedule_pp_context)
+        s0_hold_tx = SimpleNamespace(can_admit_ctx_requests=False)
+        s0_hold_sched = SimpleNamespace(
+            _k31_pp_forced_batch=None,
+            _k31_pp_votes=[],
+            _k31_pp_executor=SimpleNamespace(kv_cache_transceiver=s0_hold_tx),
+            chunking_enabled=True,
+            max_num_tokens=8192,
+            peft_cache_manager=None,
+            cross_kv_cache_manager=None,
+            _stalled_schedules=0,
+            _k31_pp_refusal_stalls=0,
+        )
+        tok_lookahead = pp_runtime._PP_LOOKAHEAD.set([])
+        try:
+            # (a) Only fresh claim 701 is active: filtered out quietly, stall counter stays 0.
+            out_held = KVCacheV2Scheduler.schedule_request(s0_hold_sched, [reqs[0]], set())
+            assert seen_inner[-1] == []
+            assert out_held.context_requests == []
+            assert s0_hold_sched._stalled_schedules == 0
+            assert s0_hold_sched._k31_pp_refusal_stalls == 0
+
+            # (b) Fresh claim 701 alongside a continuation 702: 701 is held, 702 reaches inner
+            #     scheduling, and a genuine stall on 702 is NOT masked (`_stalled_schedules == 1`).
+            req_cont = SimpleNamespace(
+                request_id=702,
+                is_first_context_chunk=False,
+                py_served_prefix_end=0,
+                is_dummy_request=False,
+            )
+            KVCacheV2Scheduler.schedule_request(s0_hold_sched, [reqs[0], req_cont], set())
+            assert seen_inner[-1] == [702]
+            assert s0_hold_sched._stalled_schedules == 1
+
+            # Stage 1 recovers -> draining the 8-slot health ring reopens `can_admit_ctx_requests`,
+            # after which Stage-0 scheduling admits req 701 and its async vote succeeds unanimously.
+            ready[1] = True
+            for _ in range(9):
+                (r0, _), (r1, _) = _run_both(
+                    lambda: pp_runtime._advance_pp_health_ring(txs[0], set()),
+                    lambda: pp_runtime._advance_pp_health_ring(txs[1], set()),
+                )
+                txs[0]._ctx_agent_ready = r0
+                txs[1]._ctx_agent_ready = r1
+            assert txs[0]._ctx_agent_ready is True and txs[1]._ctx_agent_ready is True
+            s0_hold_tx.can_admit_ctx_requests = True
+            KVCacheV2Scheduler.schedule_request(s0_hold_sched, [reqs[0]], set())
+            assert seen_inner[-1] == [701]
+        finally:
+            pp_runtime._PP_LOOKAHEAD.reset(tok_lookahead)
+
+        batches = [
+            SimpleNamespace(
+                context_requests=[reqs[r]],
+                _k31_reused_ctx=(701,),
+                _k31_ctx_chunks={701: (0, 64, ())},
+                _k31_pp_proposals=(),
+                _k31_admission_refused=(),
+                reset_context_requests=lambda _keep: None,
+            )
+            for r in (0, 1)
+        ]
+        _run_both(
+            lambda: pp_runtime._queue_pp_admissions(scheds[0], batches[0], dists[0]),
+            lambda: pp_runtime._queue_pp_admissions(scheds[1], batches[1], dists[1]),
+        )
+        assert pp_runtime._finish_pp_admissions(scheds[0], record_rejected=True) == 0
+        assert pp_runtime._finish_pp_admissions(scheds[1]) == 0
+        assert reqs[0]._k31_pp_reserved_chunk == (0, 64, ())
+        assert reqs[1]._k31_pp_reserved_chunk == (0, 64, ())
+
+        # Sync `_agree_pp_context_reuse` (`pp_comm` path) also defers on local unavailability
+        # without incrementing `_k31_pp_sync_refusals` or marking `_k31_pp_recompute_prefix`.
+        ready[1] = False
+        scomm = _SyncMaxComm(2)
+        sdists = [SimpleNamespace(pp_comm=scomm.make_view(r)) for r in (0, 1)]
+        sreqs = [
+            SimpleNamespace(
+                request_id=702,
+                context_current_position=64,
+                is_context_init_state=True,
+                _k31_pp_recompute_prefix=False,
+            )
+            for _ in (0, 1)
+        ]
+        sbatches = []
+        for r in (0, 1):
+            b = SimpleNamespace(
+                context_requests=[sreqs[r]],
+                encoder_requests=[],
+                generation_requests=[],
+                failed_requests=[],
+                _k31_reused_ctx=(702,),
+                _k31_ctx_chunks={702: (64, 64, ())},
+                _k31_admission_refused=(),
+            )
+            b.reset_context_requests = lambda keep, bb=b: setattr(bb, "context_requests", keep)
+            sbatches.append(b)
+        _run_both(
+            lambda: pp_runtime._agree_pp_context_reuse(scheds[0], sbatches[0], sdists[0]),
+            lambda: pp_runtime._agree_pp_context_reuse(scheds[1], sbatches[1], sdists[1]),
+        )
+        for r in (0, 1):
+            assert sbatches[r].context_requests == []
+            assert sbatches[r].failed_requests == []
+            assert getattr(scheds[r], "_k31_pp_sync_refusals", 0) == 0
+            assert sreqs[r]._k31_pp_recompute_prefix is False
+    finally:
+        pp_runtime._PP_RUNTIME_CFG.clear()
+        pp_runtime._PP_RUNTIME_CFG.update(saved_cfg)
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
