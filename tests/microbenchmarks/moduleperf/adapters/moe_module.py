@@ -443,6 +443,8 @@ class MoeV2ModuleAdapter:
         return replace(case, provenance=provenance)
 
     def expand(self, case: CaseSpec) -> Iterable[RunSpec]:
+        # The CLI can override timing after validating the CSV row.
+        _impl(case.recipe, self.impl).validate(case)
         yield from _expand_single(case, display_name=case.recipe)
 
     def build(self, run: RunSpec, ctx: Any) -> ModuleHandle:

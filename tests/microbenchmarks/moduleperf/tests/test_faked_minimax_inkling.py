@@ -109,6 +109,15 @@ def test_inkling_dense_rows_reject_index_control(page_pattern: str, reason: str)
         adapter.validate_row({**row, "index_pattern": "hotspot", "kv_page_pattern": page_pattern})
 
 
+def test_inkling_rejects_single_live_page_during_row_validation():
+    row = _rows(_CASES / "faked" / "inkling2_attention.csv")[0]
+    page_size = inkling2_attention.production.GEOMETRY["tokens_per_block"]
+    adapter = create_adapter_for_impl("attention", "v2_faked")
+    with pytest.raises(ValueError, match="at least two live KV pages"):
+        adapter.validate_row({**row, "num_cached_tokens": str(page_size - 1)})
+    adapter.validate_row({**row, "num_cached_tokens": str(page_size)})
+
+
 def test_minimax_selected_blocks_go_through_the_actual_decode_remap(monkeypatch):
     recipe = minimax_m3_attention
     path = f"{recipe.production._TARGET}.modeling"

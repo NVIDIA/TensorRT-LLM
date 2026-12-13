@@ -80,6 +80,35 @@ def test_smoke_cases_validate_and_expand_without_gpu():
     }
 
 
+@pytest.mark.parametrize(
+    ("filename", "recipe", "reason"),
+    [
+        (
+            "faked/deepseek_v41_moe.csv",
+            "deepseek_v41_moe_faked",
+            "requires the native dep2 eager timing boundary",
+        ),
+        ("smoke_moe_module.csv", "kimi_k31_moe_faked", "context steps run eagerly in production"),
+    ],
+)
+def test_cli_rejects_cuda_graph_override_for_eager_moe(filename, recipe, reason):
+    case_file = Path(__file__).resolve().parents[1] / "cases" / filename
+    with case_file.open(newline="") as source:
+        case_id = next(row["case_id"] for row in csv.DictReader(source) if row["recipe"] == recipe)
+    with pytest.raises(ValueError, match=reason):
+        cli.main(
+            [
+                "--case_file",
+                str(case_file),
+                "--case_id",
+                case_id,
+                "--mode",
+                "cuda_graph",
+                "--dry_run",
+            ]
+        )
+
+
 def test_mpi_layout_supports_uniform_multi_node_up_to_ws32():
     assert MpiLayout(world_size=4).validate().ranks_per_node == 4
     layout = MpiLayout(world_size=8, nodes=2, ranks_per_node=4).validate()

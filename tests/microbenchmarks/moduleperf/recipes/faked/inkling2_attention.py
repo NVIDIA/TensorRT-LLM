@@ -45,6 +45,15 @@ def validate(case: CaseSpec) -> None:
         raise ValueError(
             f"{RECIPE.name} requires batch >= 2, single-token GQA and balanced/hotspot"
         )
+    live_start, live_end = _live_page_bounds(production.step_plan(case))
+    if live_end - live_start < 2:
+        raise ValueError(f"{RECIPE.name} requires at least two live KV pages per request")
+
+
+def _live_page_bounds(plan: dict[str, Any]) -> tuple[int, int]:
+    page = production.GEOMETRY["tokens_per_block"]
+    live_start = max(0, plan["kv_len"] - plan["window"]) // page if plan["window"] else 0
+    return live_start, -(-plan["kv_len"] // page)
 
 
 def _check_boundary(core_cls: type, paged_attention: Any) -> None:
@@ -174,11 +183,12 @@ def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
             or table.shape[0] != batch
         ):
             raise ValueError("the step no longer has the anchor's single-token per-request history")
+        live_start, live_end = _live_page_bounds(plan)
         layout = _place_pages(
             pool,
             table,
-            live_start=max(0, plan["kv_len"] - plan["window"]) // page if plan["window"] else 0,
-            live_end=-(-plan["kv_len"] // page),
+            live_start=live_start,
+            live_end=live_end,
             pattern=run.case.workload["kv_page_pattern"],
         )
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
