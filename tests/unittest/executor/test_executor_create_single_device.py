@@ -29,8 +29,8 @@ from types import SimpleNamespace
 import pytest
 
 import tensorrt_llm.llmapi.engine_client.executor as executor_module
-from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
 from tensorrt_llm.executor.utils import ProcessPoolExecutorSession
+from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
 
 
 @pytest.fixture
@@ -49,6 +49,10 @@ def created(monkeypatch: pytest.MonkeyPatch):
     class FakePoolSession:
         def __init__(self, n_workers, mp_context):
             self.n_workers = n_workers
+            self.aborted = False
+
+        def abort(self):
+            self.aborted = True
 
     monkeypatch.setattr(GenerationExecutor, "_create_ipc_executor", staticmethod(fake_ipc))
     monkeypatch.setattr(GenerationExecutor, "_create_rpc_executor", staticmethod(fake_rpc))
@@ -115,6 +119,24 @@ def test_single_device_build_rejects_rpc_without_a_session(monkeypatch, created)
     assert calls == []
 
 
+def test_single_device_build_aborts_the_pool_when_the_proxy_fails(monkeypatch, created):
+    """The proxy does not own the pool until it is built, so create() kills it."""
+    monkeypatch.setattr(executor_module, "ENABLE_MULTI_DEVICE", False)
+    sessions = []
+
+    def failing_ipc(worker_kwargs, *, mpi_session, **kwargs):
+        sessions.append(mpi_session)
+        raise RuntimeError("worker did not get ready")
+
+    monkeypatch.setattr(GenerationExecutor, "_create_ipc_executor", staticmethod(failing_ipc))
+
+    with pytest.raises(RuntimeError, match="worker did not get ready"):
+        GenerationExecutor.create(model_world_size=1, world_size=1)
+
+    [session] = sessions
+    assert session.aborted
+
+
 def test_process_pool_session_runs_and_shuts_down():
     """The session create() falls back to must be constructible (#20647)."""
     session = ProcessPoolExecutorSession(
@@ -162,6 +184,31 @@ def test_process_pool_session_abort_kills_its_workers(tmp_path):
     finally:
         # If the readiness wait or an assertion failed, abort() may not have
         # run: do not leave a worker sleeping for 600 s behind the test.
+        for worker in workers:
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(timeout=30)
+
+
+def test_process_pool_session_abort_after_shutdown_without_wait(tmp_path):
+    """shutdown(wait=False) makes the pool forget its workers; abort() must not."""
+    session = ProcessPoolExecutorSession(
+        n_workers=1, mp_context=multiprocessing.get_context("spawn")
+    )
+    session.submit_sync(abs, -1)
+    workers = list(session.mpi_pool._processes.values())
+    ready = tmp_path / "ready"
+    try:
+        session.submit(exec, _block_after_ready(ready))
+        _wait_for(ready)
+
+        session.shutdown(wait=False)
+        session.abort()
+
+        for worker in workers:
+            worker.join(timeout=30)
+            assert not worker.is_alive()
+    finally:
         for worker in workers:
             if worker.is_alive():
                 worker.terminate()
