@@ -1154,7 +1154,7 @@ def pytest_collection_modifyitems(session, config, items):
 
 def pytest_configure(config):
     _prefetch_hooks.pytest_configure(config)
-    _split_by_model.install_if_enabled(config)
+    _split_by_model.register_if_enabled(config)
     os.environ.setdefault("TRTLLM_NO_USAGE_STATS", "1")
 
     # avoid thread leak of tqdm's TMonitor

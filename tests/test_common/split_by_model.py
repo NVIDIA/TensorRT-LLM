@@ -8,29 +8,31 @@ session find its weights in the page cache, and those of one size hand each othe
 pool of that size (``test_common/session_reuse.py``) with the kernels it built and tuned; spread
 over shards, each of them builds those again.
 
-With ``--split-by-model``, ``least_duration`` balances units instead of tests. The tests that load
-one model (``session_prefetcher.model_ref_of``) form one unit, cut in list order into pieces no
-longer than a shard's even share of the stage; every other test is a unit of its own. Units go to
-the shard with the least recorded time, longest first, as tests do in ``least_duration``, and a
-shard runs its units in the order of their first test in the list. The partition depends only on
-the collected tests, their recorded durations and the number of shards, so every shard of a stage
+With ``--split-by-model-splits`` and ``--split-by-model-group``, a ``trylast``
+``pytest_collection_modifyitems`` hook balances units instead of tests. The tests that load one
+model (``session_prefetcher.model_ref_of``) form one unit, cut in list order into pieces no longer
+than a shard's even share of the stage; every other test is a unit of its own. Units go to the
+shard with the least recorded time, longest first, as tests do in ``least_duration``, and a shard
+runs its units in the order of their first test in the list. The partition depends only on the
+collected tests, their recorded durations and the number of shards, so every shard of a stage
 computes the same one.
 """
 
 from __future__ import annotations
 
 import heapq
+import json
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING
+from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 
 from test_common.session_prefetcher import model_ref_of
 
-if TYPE_CHECKING:
-    from pytest_split.algorithms import TestGroup
-
-OPTION = "--split-by-model"
+SPLITS_OPTION = "--split-by-model-splits"
+GROUP_OPTION = "--split-by-model-group"
+DURATIONS_OPTION = "--split-by-model-durations"
 FACTOR_OPTION = "--split-by-model-follower-factor"
 # Share of its recorded duration that a test takes when it follows a test of its model in a shard,
 # for durations recorded without that order (``.test_durations`` averages each test over every
@@ -39,20 +41,42 @@ FACTOR_OPTION = "--split-by-model-follower-factor"
 FOLLOWER_DURATION_FACTOR = 0.85
 
 
+@dataclass(frozen=True)
+class ShardGroup:
+    """One shard's selected and deselected items and its expected duration."""
+
+    selected: list[pytest.Item]
+    deselected: list[pytest.Item]
+    duration: float
+
+
 def add_option(parser: pytest.Parser) -> None:
-    """Register ``--split-by-model`` with pytest."""
+    """Register the model-grouped sharding options with pytest."""
     parser.addoption(
-        OPTION,
-        action="store_true",
-        default=False,
-        help="With pytest-split's least_duration, keep the tests of one model in one shard.",
+        SPLITS_OPTION,
+        type=int,
+        default=None,
+        help="Number of shards to split tests into while keeping tests of one model together.",
+    )
+    parser.addoption(
+        GROUP_OPTION,
+        type=int,
+        default=None,
+        help="1-based shard index to select when --split-by-model-splits is set.",
+    )
+    parser.addoption(
+        DURATIONS_OPTION,
+        action="store",
+        default=None,
+        help="Path to the JSON test durations file for model-grouped sharding "
+        "(defaults to .test_durations in the current working directory).",
     )
     parser.addoption(
         FACTOR_OPTION,
         type=float,
         default=FOLLOWER_DURATION_FACTOR,
-        help="With --split-by-model, the share of its recorded duration that a test following a "
-        "test of its model in a shard counts when shards are filled.",
+        help="Share of its recorded duration that a test following a test of its model in a shard "
+        "counts when shards are filled.",
     )
 
 
@@ -140,15 +164,13 @@ def split_by_model(
     durations: dict[str, float],
     model_key: Callable[[pytest.Item], str | None] = _model_key,
     follower_factor: float = FOLLOWER_DURATION_FACTOR,
-) -> list[TestGroup]:
-    """``least_duration`` over units of one model's tests; returns pytest-split's ``TestGroup`` list.
+) -> list[ShardGroup]:
+    """``least_duration`` over units of one model's tests; returns one :class:`ShardGroup` per shard.
 
     Tests without a recorded duration count the mean of the recorded ones, and ties go by
-    ``str(item)``, as in pytest-split. A test after the first of its unit counts
-    ``follower_factor`` of its duration.
+    ``str(item)``, matching pytest-split's ``least_duration``. A test after the first of its unit
+    counts ``follower_factor`` of its duration.
     """
-    from pytest_split.algorithms import TestGroup
-
     recorded = {item.nodeid: durations[item.nodeid] for item in items if item.nodeid in durations}
     mean = sum(recorded.values()) / len(recorded) if recorded else 1.0
     item_durations = [recorded.get(item.nodeid, mean) for item in items]
@@ -161,7 +183,7 @@ def split_by_model(
     for indices in assign_units(units, expected, names, splits):
         chosen = set(indices)
         groups.append(
-            TestGroup(
+            ShardGroup(
                 selected=[items[i] for i in indices],
                 deselected=[item for i, item in enumerate(items) if i not in chosen],
                 duration=sum(expected[i] for i in indices),
@@ -191,31 +213,82 @@ def expected_durations(
     return expected
 
 
-def install_if_enabled(config: pytest.Config) -> bool:
-    """Route pytest-split's ``least_duration`` through :func:`split_by_model` under the option.
+def _load_durations(path: Path) -> dict[str, float]:
+    """Load recorded test durations from JSON; return ``{}`` when the file is absent."""
+    try:
+        raw = json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+    if isinstance(raw, list):
+        return dict(raw)
+    return raw
 
-    pytest-split 0.11.0 splits with ``Algorithms["least_duration"].value(splits, items,
-    durations)``, an instance of ``LeastDurationAlgorithm``, so replacing that class's ``__call__``
-    reroutes it. The original ``__call__`` comes back when the session ends.
+
+class _SplitByModelPlugin:
+    """Pytest plugin that selects one model-grouped shard during collection."""
+
+    def __init__(
+        self,
+        splits: int,
+        group: int,
+        durations_path: Path,
+        follower_factor: float,
+    ) -> None:
+        self.splits = splits
+        self.group = group
+        self.durations_path = durations_path
+        self.follower_factor = follower_factor
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_collection_modifyitems(
+        self, config: pytest.Config, items: list[pytest.Item]
+    ) -> None:
+        """Select this shard's items and deselect the rest."""
+        durations = _load_durations(self.durations_path)
+        groups = split_by_model(self.splits, items, durations, follower_factor=self.follower_factor)
+        chosen = groups[self.group - 1]
+        items[:] = chosen.selected
+        if chosen.deselected:
+            config.hook.pytest_deselected(items=chosen.deselected)
+        line = (
+            f"\n[split-by-model] Running {len(chosen.selected)} items in this shard "
+            f"(group {self.group}/{self.splits}, estimated duration: {chosen.duration:.2f}s)\n"
+        )
+        reporter = config.pluginmanager.get_plugin("terminalreporter")
+        if reporter is not None:
+            reporter.write_line(line)
+        else:
+            print(line, flush=True)
+
+
+def register_if_enabled(config: pytest.Config) -> bool:
+    """Register the model-grouped sharding plugin when its CLI options are set.
 
     Returns:
-        Whether the split now keeps the tests of one model together.
+        Whether the plugin was registered for this pytest session.
     """
-    if not config.getoption(OPTION, default=False):
+    splits = config.getoption(SPLITS_OPTION, default=None)
+    group = config.getoption(GROUP_OPTION, default=None)
+    if splits is None and group is None:
         return False
-    from pytest_split import algorithms
-
-    original = algorithms.LeastDurationAlgorithm.__call__
+    if splits is not None and group is None:
+        raise pytest.UsageError(f"argument `{GROUP_OPTION}` is required with `{SPLITS_OPTION}`")
+    if group is not None and splits is None:
+        raise pytest.UsageError(f"argument `{SPLITS_OPTION}` is required with `{GROUP_OPTION}`")
+    if splits < 1:
+        raise pytest.UsageError(f"argument `{SPLITS_OPTION}` must be >= 1")
+    if group < 1 or group > splits:
+        raise pytest.UsageError(f"argument `{GROUP_OPTION}` must be >= 1 and <= {splits}")
+    if (
+        config.getoption("--splits", default=None) is not None
+        or config.getoption("--group", default=None) is not None
+    ):
+        raise pytest.UsageError(
+            f"cannot combine `{SPLITS_OPTION}`/`{GROUP_OPTION}` with `--splits`/`--group`"
+        )
+    durations_opt = config.getoption(DURATIONS_OPTION, default=None)
+    durations_path = Path(durations_opt) if durations_opt else Path.cwd() / ".test_durations"
     follower_factor = config.getoption(FACTOR_OPTION, default=FOLLOWER_DURATION_FACTOR)
-
-    def _call(
-        self: algorithms.LeastDurationAlgorithm,
-        splits: int,
-        items: list[pytest.Item],
-        durations: dict[str, float],
-    ) -> list[TestGroup]:
-        return split_by_model(splits, items, durations, follower_factor=follower_factor)
-
-    algorithms.LeastDurationAlgorithm.__call__ = _call
-    config.add_cleanup(lambda: setattr(algorithms.LeastDurationAlgorithm, "__call__", original))
+    plugin = _SplitByModelPlugin(splits, group, durations_path, follower_factor)
+    config.pluginmanager.register(plugin, name="split_by_model")
     return True

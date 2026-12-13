@@ -1,9 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""``--split-by-model`` keeps one model's tests in one shard and otherwise matches least_duration."""
+"""Model-grouped sharding keeps one model's tests in one shard and otherwise matches least_duration."""
 
+import json
+import os
+import subprocess
+import sys
 import types
-from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 from pytest_split import algorithms
@@ -29,7 +33,9 @@ class _Item:
         return f"<Function {self.nodeid.rsplit('::', 1)[-1]}>"
 
 
-def _shards(groups: list[algorithms.TestGroup]) -> list[list[str]]:
+def _shards(
+    groups: list[split_by_model.ShardGroup] | list[algorithms.TestGroup],
+) -> list[list[str]]:
     return [[item.nodeid for item in group.selected] for group in groups]
 
 
@@ -169,38 +175,85 @@ def test_without_models_it_is_least_duration(splits: int) -> None:
     assert [g.duration for g in actual] == pytest.approx([g.duration for g in expected])
 
 
-def test_least_duration_is_replaced_only_under_the_option(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        algorithms.LeastDurationAlgorithm, "__call__", algorithms.LeastDurationAlgorithm.__call__
-    )
-    original = algorithms.LeastDurationAlgorithm.__call__
-    cleanups: list[Callable[[], None]] = []
-    off = types.SimpleNamespace(
-        getoption=lambda name, default=None: False, add_cleanup=cleanups.append
-    )
-    assert not split_by_model.install_if_enabled(off)
-    assert algorithms.LeastDurationAlgorithm.__call__ is original
-    assert cleanups == []
+def _fake_config(options: dict[str, object]) -> tuple[types.SimpleNamespace, dict[str, object]]:
+    registered: dict[str, object] = {}
+    deselected: list[list[object]] = []
+    lines: list[str] = []
+    reporter = types.SimpleNamespace(write_line=lines.append)
 
-    on = types.SimpleNamespace(
-        getoption=lambda name, default=None: True if name == split_by_model.OPTION else default,
-        add_cleanup=cleanups.append,
-    )
-    assert split_by_model.install_if_enabled(on)
-    items, durations = _stage(
-        [
-            ("a.py::TestGlm::test_tp", "/models/glm", 50),
-            ("b.py::test_x", None, 100),
-            ("a.py::TestGlm::test_dep", "/models/glm", 50),
-        ]
-    )
-    shards = _shards(_least_duration(2, items, durations))
-    assert ["a.py::TestGlm::test_tp", "a.py::TestGlm::test_dep"] in shards
+    def register(plugin: object, name: str | None = None) -> str:
+        key = name or type(plugin).__name__
+        registered[key] = plugin
+        return key
 
-    # The session's end restores pytest-split's own least_duration.
-    for cleanup in cleanups:
-        cleanup()
-    assert algorithms.LeastDurationAlgorithm.__call__ is original
+    pm = types.SimpleNamespace(
+        register=register,
+        get_plugin=lambda name: reporter if name == "terminalreporter" else registered.get(name),
+    )
+    hook = types.SimpleNamespace(pytest_deselected=lambda items: deselected.append(list(items)))
+    config = types.SimpleNamespace(
+        getoption=lambda name, default=None: options.get(name, default),
+        pluginmanager=pm,
+        hook=hook,
+    )
+    return config, {"registered": registered, "deselected": deselected, "lines": lines}
+
+
+def test_plugin_registers_only_when_options_are_set(tmp_path: Path) -> None:
+    off, state = _fake_config({})
+    assert not split_by_model.register_if_enabled(off)
+    assert state["registered"] == {}
+
+    durations_file = tmp_path / "durations.json"
+    durations_file.write_text(
+        json.dumps(
+            {"a.py::TestGlm::test_tp": 50, "b.py::test_x": 100, "a.py::TestGlm::test_dep": 50}
+        )
+    )
+    on, state = _fake_config(
+        {
+            split_by_model.SPLITS_OPTION: 2,
+            split_by_model.GROUP_OPTION: 1,
+            split_by_model.DURATIONS_OPTION: str(durations_file),
+        }
+    )
+    assert split_by_model.register_if_enabled(on)
+    plugin = state["registered"]["split_by_model"]
+    items = [
+        _Item("a.py::TestGlm::test_tp", "/models/glm"),
+        _Item("b.py::test_x"),
+        _Item("a.py::TestGlm::test_dep", "/models/glm"),
+    ]
+    plugin.pytest_collection_modifyitems(on, items)
+    selected_ids = [item.nodeid for item in items]
+    deselected_ids = [item.nodeid for item in state["deselected"][0]]
+    assert selected_ids in (["b.py::test_x"], ["a.py::TestGlm::test_tp", "a.py::TestGlm::test_dep"])
+    assert sorted(selected_ids + deselected_ids) == [
+        "a.py::TestGlm::test_dep",
+        "a.py::TestGlm::test_tp",
+        "b.py::test_x",
+    ]
+    assert any(
+        f"Running {len(selected_ids)} items in this shard" in line for line in state["lines"]
+    )
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {split_by_model.SPLITS_OPTION: 2},
+        {split_by_model.GROUP_OPTION: 1},
+        {split_by_model.SPLITS_OPTION: 0, split_by_model.GROUP_OPTION: 1},
+        {split_by_model.SPLITS_OPTION: 2, split_by_model.GROUP_OPTION: 0},
+        {split_by_model.SPLITS_OPTION: 2, split_by_model.GROUP_OPTION: 3},
+        {split_by_model.SPLITS_OPTION: 2, split_by_model.GROUP_OPTION: 1, "--splits": 2},
+        {split_by_model.SPLITS_OPTION: 2, split_by_model.GROUP_OPTION: 1, "--group": 1},
+    ],
+)
+def test_invalid_option_combinations_raise_usage_error(options: dict[str, object]) -> None:
+    config, _ = _fake_config(options)
+    with pytest.raises(pytest.UsageError):
+        split_by_model.register_if_enabled(config)
 
 
 def test_fewer_units_than_shards_falls_back_to_one_unit_per_test() -> None:
@@ -251,61 +304,113 @@ def test_a_model_is_cut_by_its_expected_duration() -> None:
     assert [0, 1] in units and [2] in units
 
 
-def test_the_follower_factor_option_sets_what_followers_count(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        algorithms.LeastDurationAlgorithm, "__call__", algorithms.LeastDurationAlgorithm.__call__
+def test_the_follower_factor_option_sets_what_followers_count(tmp_path: Path) -> None:
+    durations_file = tmp_path / "durations.json"
+    durations_file.write_text(
+        json.dumps(
+            {
+                "a.py::TestM::test_0": 60,
+                "a.py::TestM::test_1": 40,
+                "b.py::test_x": 100,
+            }
+        )
     )
-    items, durations = _stage(
-        [
-            ("a.py::TestM::test_0", "/models/m", 60),
-            ("a.py::TestM::test_1", "/models/m", 40),
-            ("b.py::test_x", None, 100),
-        ]
-    )
-    for factor, expected in (
-        (None, [60 + 40 * split_by_model.FOLLOWER_DURATION_FACTOR, 100]),
-        (1.0, [100, 100]),
+    for factor, expected_duration in (
+        (None, 60 + 40 * split_by_model.FOLLOWER_DURATION_FACTOR),
+        (1.0, 100.0),
     ):
-        options = {split_by_model.OPTION: True}
+        options: dict[str, object] = {
+            split_by_model.SPLITS_OPTION: 2,
+            split_by_model.GROUP_OPTION: 1,
+            split_by_model.DURATIONS_OPTION: str(durations_file),
+        }
         if factor is not None:
             options[split_by_model.FACTOR_OPTION] = factor
-        cleanups: list[Callable[[], None]] = []
-        config = types.SimpleNamespace(
-            getoption=lambda name, default=None, options=options: options.get(name, default),
-            add_cleanup=cleanups.append,
-        )
-        assert split_by_model.install_if_enabled(config)
-        groups = _least_duration(2, items, durations)
-        for cleanup in cleanups:
-            cleanup()
-        assert sorted(g.duration for g in groups) == pytest.approx(sorted(expected))
+        durations_seen: list[float] = []
+        for grp in (1, 2):
+            opts = {**options, split_by_model.GROUP_OPTION: grp}
+            cfg, st = _fake_config(opts)
+            assert split_by_model.register_if_enabled(cfg)
+            items = [
+                _Item("a.py::TestM::test_0", "/models/m"),
+                _Item("a.py::TestM::test_1", "/models/m"),
+                _Item("b.py::test_x"),
+            ]
+            st["registered"]["split_by_model"].pytest_collection_modifyitems(cfg, items)
+            header = " ".join(st["lines"])
+            est = float(header.split("estimated duration: ")[1].split("s)")[0])
+            durations_seen.append(est)
+        assert sorted(durations_seen) == pytest.approx(sorted([expected_duration, 100.0]))
 
 
-def test_nested_sessions_restore_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        algorithms.LeastDurationAlgorithm, "__call__", algorithms.LeastDurationAlgorithm.__call__
+def test_real_pytest_collect_only_splits_by_model_and_emits_header(tmp_path: Path) -> None:
+    """End-to-end check: pytest --collect-only --quiet runs the trylast hook without pytest-split."""
+    conftest = tmp_path / "conftest.py"
+    conftest.write_text(
+        "from test_common import split_by_model\n"
+        "def pytest_addoption(parser):\n"
+        "    split_by_model.add_option(parser)\n"
+        "def pytest_configure(config):\n"
+        "    split_by_model.register_if_enabled(config)\n"
     )
-    original = algorithms.LeastDurationAlgorithm.__call__
-    outer_cleanups: list[Callable[[], None]] = []
-    inner_cleanups: list[Callable[[], None]] = []
-
-    def config(cleanups: list[Callable[[], None]]) -> types.SimpleNamespace:
-        return types.SimpleNamespace(
-            getoption=lambda name, default=None: True if name == split_by_model.OPTION else default,
-            add_cleanup=cleanups.append,
+    test_file = tmp_path / "test_sample.py"
+    test_file.write_text(
+        "class TestGlm:\n"
+        "    MODEL_PATH = '/models/glm'\n"
+        "    def test_a(self): pass\n"
+        "    def test_b(self): pass\n"
+        "def test_x(): pass\n"
+        "def test_y(): pass\n"
+    )
+    durations_file = tmp_path / "durations.json"
+    durations_file.write_text(
+        json.dumps(
+            {
+                "test_sample.py::TestGlm::test_a": 50,
+                "test_sample.py::TestGlm::test_b": 50,
+                "test_sample.py::test_x": 60,
+                "test_sample.py::test_y": 40,
+            }
         )
-
-    assert split_by_model.install_if_enabled(config(outer_cleanups))
-    outer_patch = algorithms.LeastDurationAlgorithm.__call__
-    # A pytest session nested in the same interpreter installs the option again.
-    assert split_by_model.install_if_enabled(config(inner_cleanups))
-    for cleanup in inner_cleanups:
-        cleanup()
-    # The inner session's end leaves the outer session grouping by model ...
-    assert algorithms.LeastDurationAlgorithm.__call__ is outer_patch
-    for cleanup in outer_cleanups:
-        cleanup()
-    # ... and the outer session's end restores pytest-split's least_duration.
-    assert algorithms.LeastDurationAlgorithm.__call__ is original
+    )
+    repo_tests = str(Path(__file__).resolve().parents[2])
+    shards: list[list[str]] = []
+    for group in (1, 2):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "--collect-only",
+                "--quiet",
+                "--split-by-model-splits=2",
+                f"--split-by-model-group={group}",
+                f"--split-by-model-durations={durations_file}",
+                str(test_file),
+            ],
+            cwd=tmp_path,
+            env={**os.environ, "PYTHONPATH": repo_tests},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert f"(group {group}/2," in proc.stdout
+        in_shard = False
+        collected: list[str] = []
+        for line in proc.stdout.splitlines():
+            if "Running " in line and "items in this shard" in line:
+                in_shard = True
+                continue
+            if in_shard and "======================" in line:
+                in_shard = False
+                continue
+            if in_shard and "::" in line:
+                collected.append(line.strip())
+        shards.append(collected)
+    assert sorted(sum(shards, [])) == [
+        "test_sample.py::TestGlm::test_a",
+        "test_sample.py::TestGlm::test_b",
+        "test_sample.py::test_x",
+        "test_sample.py::test_y",
+    ]
+    assert ["test_sample.py::TestGlm::test_a", "test_sample.py::TestGlm::test_b"] in shards

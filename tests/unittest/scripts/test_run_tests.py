@@ -210,19 +210,24 @@ class RenderTestListTest(unittest.TestCase):
         )
         self.assertEqual(self.collection_lines, [ATTENTION_DIR, GVR_FILE])
         self.assertEqual((regular, isolated), ([], [GVR_FILE]))
-        self.assertIn("--splits=3", self.collect_command)
-        self.assertIn("--group=2", self.collect_command)
-        # The CBTS shard comes from the same model-grouped least_duration split.
-        self.assertIn("--split-by-model", self.collect_command)
+        self.assertIn("--split-by-model-splits=3", self.collect_command)
+        self.assertIn("--split-by-model-group=2", self.collect_command)
+        self.assertNotIn("--splits=3", self.collect_command)
+        self.assertNotIn("--group=2", self.collect_command)
         for option in ("--cbts-test-list=", "--cbts-shard-result="):
             self.assertTrue(any(arg.startswith(option) for arg in self.collect_command))
 
     def test_model_grouping_can_be_turned_off_for_a_list(self) -> None:
         collected = [f"test_unittests.py::test_unittests_v2[{GVR_FILE}]"]
-        self._render([GVR_FILE], collected, splits=2)
-        self.assertIn("--split-by-model", self.collect_command)
-        self._render([GVR_FILE], collected, splits=2, split_by_model=False)
-        self.assertNotIn("--split-by-model", self.collect_command)
+        self._render([GVR_FILE], collected, splits=2, group=1)
+        self.assertIn("--split-by-model-splits=2", self.collect_command)
+        self.assertIn("--split-by-model-group=1", self.collect_command)
+        self.assertNotIn("--splits=2", self.collect_command)
+        self._render([GVR_FILE], collected, splits=2, group=1, split_by_model=False)
+        self.assertNotIn("--split-by-model-splits=2", self.collect_command)
+        self.assertNotIn("--split-by-model-group=1", self.collect_command)
+        self.assertIn("--splits=2", self.collect_command)
+        self.assertIn("--group=1", self.collect_command)
         self.assertIn("--splitting-algorithm=least_duration", self.collect_command)
 
     def test_follower_factor_reaches_the_grouped_collection_only(self) -> None:
@@ -349,7 +354,9 @@ class CollectionProcessTest(unittest.TestCase):
                         "TLLM_DISABLE_MPI": "1",
                     },
                 )
-                self.assertIn("--durations-path=" + str(root / "durations.json"), child["args"])
+                self.assertIn(
+                    "--split-by-model-durations=" + str(root / "durations.json"), child["args"]
+                )
                 self.assertEqual(child["args"][-1], "test_example.py::test_case")
                 self.assertFalse(Path("/proc", str(child["pid"])).exists())
                 logs = stage / "collection"

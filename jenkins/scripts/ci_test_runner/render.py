@@ -85,20 +85,32 @@ def _collect_shard_tests(
         f"--retries={COLLECT_RETRIES}",
         "--",
         "--collect-only",
-        "--splitting-algorithm=least_duration",
         f"--test-list={cleaned_file}",
         "--quiet",
-        f"--splits={splits}",
-        f"--group={group}",
         f"--output-dir={collection_dir}",
     ]
     if split_by_model:
         # Keeps the tests of one model in one shard, back to back (tests/test_common/split_by_model.py).
-        collect_cmd.append("--split-by-model")
+        collect_cmd.extend(
+            [
+                f"--split-by-model-splits={splits}",
+                f"--split-by-model-group={group}",
+            ]
+        )
         if follower_factor is not None:
             collect_cmd.append(f"--split-by-model-follower-factor={follower_factor:g}")
-    if durations_path:
-        collect_cmd.append(f"--durations-path={durations_path}")
+        if durations_path:
+            collect_cmd.append(f"--split-by-model-durations={durations_path}")
+    else:
+        collect_cmd.extend(
+            [
+                "--splitting-algorithm=least_duration",
+                f"--splits={splits}",
+                f"--group={group}",
+            ]
+        )
+        if durations_path:
+            collect_cmd.append(f"--durations-path={durations_path}")
     if cbts_test_list:
         Path(cbts_shard_result).unlink(missing_ok=True)
         collect_cmd.extend(
