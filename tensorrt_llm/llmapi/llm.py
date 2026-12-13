@@ -949,14 +949,19 @@ class BaseLLM:
         raise ValueError(
             "decoder_start_token_id is required for encoder-decoder models.")
 
-    @staticmethod
-    def _brings_no_media(inputs: Any,
-                         params: Optional[MultimodalParams]) -> bool:
+    def _brings_no_media(self, inputs: Any, params: Optional[MultimodalParams],
+                         prompt_token_ids: Any) -> bool:
         """The request brought no media items: a placeholder in it is text.
 
-        A raw prompt says so itself, and prepared inputs keep what
+        A text prompt says so itself, and prepared inputs keep what
         `LLM.preprocess()` saw in the raw request. Media can also arrive in
         the parameters, as the encoder embeddings of another worker.
+
+        Token IDs can be another worker's prompt with its media expanded.
+        They are text only as a list of integers next to a dict without
+        items, when `prompt_token_ids`, which preprocessing returned for
+        them, is the same list and holds no media placeholder: the model
+        then gets the caller's IDs, and none is a slot that media could fill.
         """
         if params is not None and (params.multimodal_input is not None
                                    or BaseLLM._carries_media(params)):
@@ -965,15 +970,49 @@ class BaseLLM:
             return inputs.no_media
         if isinstance(inputs, str):
             return True
-        if (not isinstance(inputs, dict) or "prompt" not in inputs
-                or "prompt_token_ids" in inputs
+        if (not isinstance(inputs, dict)
                 or inputs.get("multi_modal_embeddings") is not None):
+            return False
+        if "prompt_token_ids" in inputs:
+            given = inputs["prompt_token_ids"]
+            # Any other mapping or ID container is not read: not text. Nor
+            # are the IDs of an encoder-decoder model, whose prompt differs.
+            if not (type(inputs.get("multi_modal_data")) is dict
+                    and type(given) is type(prompt_token_ids) is list
+                    and self._is_token_id_list(given)
+                    and not self._is_encoder_decoder_model()
+                    and given == prompt_token_ids
+                    and self._holds_media_placeholder(given) is False):
+                return False
+        elif "prompt" not in inputs:
             return False
         # As for hashing, None and empty containers hold no media items.
         mm_data = inputs.get("multi_modal_data") or {}
         return not any(
             d is not None and not (isinstance(d, (list, tuple)) and not d)
             for d in mm_data.values())
+
+    def _holds_media_placeholder(self, prompt_token_ids: Any) -> Optional[bool]:
+        """Whether token IDs hold a media placeholder of the input processor.
+
+        None when the processor names neither its media token IDs nor a
+        vocabulary size, so it cannot tell.
+        """
+        get_mm_token_ids = getattr(self.input_processor, "get_mm_token_ids",
+                                   None)
+        mm_ids = get_mm_token_ids() if callable(get_mm_token_ids) else None
+        get_vocab_size = getattr(self.input_processor, "get_vocab_size", None)
+        vocab_size = get_vocab_size(
+        ) if mm_ids is None and callable(get_vocab_size) else None
+        if mm_ids is None and vocab_size is None:
+            return None
+        if isinstance(prompt_token_ids, (list, tuple)):
+            return (not set(mm_ids.tolist()).isdisjoint(prompt_token_ids)
+                    if mm_ids is not None else max(prompt_token_ids, default=-1)
+                    >= vocab_size)
+        mask, _, _ = _compute_mm_masks(torch.as_tensor(prompt_token_ids),
+                                       vocab_size, mm_ids, None)
+        return bool(mask.any())
 
     @staticmethod
     def _carries_media(params: MultimodalParams) -> bool:
@@ -1278,7 +1317,8 @@ class BaseLLM:
                      sampling_params,
                      disaggregated_params,
                  )
-            no_media = self._brings_no_media(inputs, multimodal_params)
+            no_media = self._brings_no_media(inputs, multimodal_params,
+                                             prompt_token_ids)
             if (disaggregated_params is not None and is_ctx_only
                     and (multimodal_params is None or no_media)
                     and disaggregated_params.multimodal_positions is None
@@ -1578,24 +1618,7 @@ class BaseLLM:
                     == DisaggScheduleStyle.GENERATION_FIRST):
                 return
             # Older context workers and token-only callers can omit the spans.
-            get_mm_token_ids = getattr(self.input_processor, "get_mm_token_ids",
-                                       None)
-            mm_ids = get_mm_token_ids() if callable(get_mm_token_ids) else None
-            get_vocab_size = getattr(self.input_processor, "get_vocab_size",
-                                     None)
-            vocab_size = get_vocab_size(
-            ) if mm_ids is None and callable(get_vocab_size) else None
-            if mm_ids is None and vocab_size is None:
-                return
-            if isinstance(prompt_token_ids, (list, tuple)):
-                has_media = (
-                    not set(mm_ids.tolist()).isdisjoint(prompt_token_ids)
-                    if mm_ids is not None else max(prompt_token_ids,
-                                                   default=-1) >= vocab_size)
-            else:
-                mask, _, _ = _compute_mm_masks(
-                    torch.as_tensor(prompt_token_ids), vocab_size, mm_ids, None)
-                has_media = bool(mask.any())
+            has_media = self._holds_media_placeholder(prompt_token_ids)
         if not has_media:
             return
         if needs_mrope and not has_mrope:
@@ -1835,7 +1858,7 @@ class BaseLLM:
                             multimodal_params,
                             disaggregated_params,
                             no_media=self._brings_no_media(
-                                inputs, multimodal_params))
+                                inputs, multimodal_params, prompt_token_ids))
                     multimodal_params.to_handle("multimodal_data")
                     owns_exports = True
         else:
@@ -1916,7 +1939,8 @@ class BaseLLM:
             prompt_token_ids=prompt_token_ids,
             multimodal_params=multimodal_params,
             encoder_input_token_ids=encoder_input_token_ids,
-            no_media=self._brings_no_media(inputs, multimodal_params),
+            no_media=self._brings_no_media(inputs, multimodal_params,
+                                           prompt_token_ids),
         )
 
     @set_api_status("prototype")
