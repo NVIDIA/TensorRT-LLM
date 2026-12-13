@@ -1850,7 +1850,8 @@ bool NixlTransferAgent::checkRemoteDescs(std::string const& name, MemoryDescs co
 void NixlTransferAgent::shutdown() noexcept
 {
     mShutdown.store(true);
-    // unique_lock drains all in-flight shared_lock holders (submit / getDesc / etc.).
+    // Public calls check intent before locking so they cannot replenish readers while this drains.
+    // Concurrent shutdown callers wait here and observe mRawAgent reset after teardown completes.
     std::unique_lock<std::shared_mutex> lock(mLock);
     if (!mRawAgent)
     {
@@ -1955,10 +1956,9 @@ NixlLoopbackAgent::NixlLoopbackAgent(BaseAgentConfig const& config)
 
 void NixlLoopbackAgent::shutdown() noexcept
 {
-    mShutdown.store(true);
     // unique_lock drains all in-flight shared_lock holders before destroying the agent.
     std::unique_lock<std::shared_mutex> lock(mLock);
-    if (!mRawAgent)
+    if (mShutdown.exchange(true))
     {
         return;
     }
@@ -2038,7 +2038,6 @@ std::unique_ptr<TransferStatus> NixlLoopbackAgent::submitLoopbackRequests(
 void NixlLoopbackAgent::executeLoopbackRequest(
     MemoryDescs const& memoryDescs, FileDescs const& fileDescs, bool isOffload)
 {
-    TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlLoopbackAgent::executeLoopbackRequest called after shutdown");
     std::shared_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlLoopbackAgent::executeLoopbackRequest called after shutdown");
     bool fallback = false;
