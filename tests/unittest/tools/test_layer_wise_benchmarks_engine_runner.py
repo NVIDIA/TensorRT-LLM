@@ -18,7 +18,6 @@ from tensorrt_llm._torch.pyexecutor import model_loader
 from tensorrt_llm.tools.layer_wise_benchmarks import engine_runner
 from tensorrt_llm.tools.layer_wise_benchmarks.engine_runner import (
     EngineRunner,
-    _apply_layer_window_ctx,
     fill_random_,
     layer_window_range,
     merge_llm_args,
@@ -54,49 +53,6 @@ def test_layer_window_range():
     for bad in ([], [-1, 0], [1, 3], [5, 4]):
         with pytest.raises(ValueError, match="contiguous"):
             layer_window_range(bad)
-
-
-@pytest.mark.cpu_only
-def test_apply_layer_window_ctx(tmp_path, monkeypatch):
-    from tensorrt_llm._torch.pyexecutor.model_loader import ModelLoader
-
-    calls = []
-
-    class SupportedModel:
-        def set_layer_window(self, start: int, stop: int) -> None:
-            calls.append((start, stop))
-
-    class UnsupportedModel:
-        pass
-
-    current_model: list[Any] = [SupportedModel()]
-
-    def fake_load(self, checkpoint_dir: str, checkpoint_loader):
-        return current_model[0], None
-
-    monkeypatch.setattr(ModelLoader, "load", fake_load)
-    loader: Any = ModelLoader.__new__(ModelLoader)
-
-    with _apply_layer_window_ctx(str(tmp_path), 0, 4):
-        loader.load(str(tmp_path), None)
-    assert calls == []
-
-    with _apply_layer_window_ctx(str(tmp_path), 4, 8):
-        loader.load(str(tmp_path / "drafter"), None)
-        assert calls == []
-        loader.load(str(tmp_path), None)
-    assert calls == [(4, 8)]
-    assert ModelLoader.load is fake_load
-
-    current_model[0] = UnsupportedModel()
-    with pytest.raises(NotImplementedError, match="set_layer_window"):
-        with _apply_layer_window_ctx(str(tmp_path), 4, 8):
-            loader.load(str(tmp_path), None)
-    assert ModelLoader.load is fake_load
-
-    with pytest.raises(RuntimeError, match="did not run"):
-        with _apply_layer_window_ctx(str(tmp_path), 4, 8):
-            pass
 
 
 @pytest.mark.cpu_only

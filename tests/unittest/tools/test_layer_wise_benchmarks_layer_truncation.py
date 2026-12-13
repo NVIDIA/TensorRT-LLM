@@ -125,3 +125,68 @@ def test_checkpoint_num_layers(tmp_path):
     assert lt.checkpoint_num_layers(str(tmp_path)) is None
     (tmp_path / "config.json").write_text(json.dumps({"text_config": {"num_hidden_layers": 93}}))
     assert lt.checkpoint_num_layers(str(tmp_path)) == 93
+
+
+def test_middle_window_slices_config_dense_replace_and_restores():
+    cfg = _config(
+        10,
+        layer_types=list("abcdefghij"),
+        first_k_dense_replace=3,
+        full_attn_layers=[1, 4, 7, 9],
+    )
+    changed = lt.truncate_config(cfg, 8, start=4)
+    assert set(changed) == {
+        "num_hidden_layers",
+        "layer_types",
+        "first_k_dense_replace",
+        "full_attn_layers",
+    }
+    assert cfg.num_hidden_layers == 4
+    assert cfg.layer_types == list("efgh")
+    assert cfg.first_k_dense_replace == 0
+    assert cfg.full_attn_layers == [0, 3]
+    with lt.untruncated(cfg):
+        assert cfg.num_hidden_layers == 10
+        assert cfg.layer_types == list("abcdefghij")
+        assert cfg.first_k_dense_replace == 3
+        assert cfg.full_attn_layers == [1, 4, 7, 9]
+    assert cfg.num_hidden_layers == 4
+    assert cfg.first_k_dense_replace == 0
+    assert cfg.full_attn_layers == [0, 3]
+
+
+def test_middle_window_partial_dense_overlap():
+    cfg = _config(10, first_k_dense_replace=3)
+    lt.truncate_config(cfg, 6, start=1)
+    assert cfg.num_hidden_layers == 5
+    assert cfg.first_k_dense_replace == 2
+
+
+def test_filter_and_renumber_middle_window_with_mtp():
+    entries = {
+        "model.layers.0.w": 0,
+        "model.layers.1.w": 1,
+        "model.layers.2.w": 2,
+        "model.layers.3.w": 3,
+        "model.layers.4.w": 4,
+        "model.layers.5.w": 5,
+        "model.layers.6.mtp": "mtp0",
+        "model.embed_tokens.weight": "emb",
+    }
+    dropped, moved = lt.filter_layer_keys(entries, 5, 6, start=2)
+    assert (dropped, moved) == (3, 4)
+    assert entries == {
+        "model.layers.0.w": 2,
+        "model.layers.1.w": 3,
+        "model.layers.2.w": 4,
+        "model.layers.3.mtp": "mtp0",
+        "model.embed_tokens.weight": "emb",
+    }
+    patterns = ["lm_head", "model.layers.6*", "model.layers.3.mlp", "model.layers.0.mlp"]
+    assert lt.renumber_layer_patterns(patterns, 5, 6, start=2) == [
+        "lm_head",
+        "model.layers.3*",
+        "model.layers.1.mlp",
+        "model.layers.0.mlp",
+    ]
+

@@ -145,50 +145,8 @@ def layer_window_range(layer_indices: list[int]) -> tuple[int, int]:
     return layer_indices[0], layer_indices[-1] + 1
 
 
-@contextlib.contextmanager
-def _apply_layer_window_ctx(checkpoint_dir: str, start: int, stop: int):
-    """Apply ``model.set_layer_window(start, stop)`` after weights load and before warmup."""
-    if start == 0:
-        yield
-        return
-    from tensorrt_llm._torch.pyexecutor.model_loader import ModelLoader
-
-    target = os.path.realpath(checkpoint_dir)
-    orig_load = ModelLoader.load
-    applied = [False]
-
-    def load_with_window(self, checkpoint_dir: str, checkpoint_loader):
-        model, moe_load_balancer = orig_load(self, checkpoint_dir, checkpoint_loader)
-        if checkpoint_dir is not None and os.path.realpath(str(checkpoint_dir)) == target:
-            setter = getattr(model, "set_layer_window", None)
-            if not callable(setter):
-                raise NotImplementedError(
-                    f"{type(model).__name__} does not implement set_layer_window(start, stop) "
-                    f"for layer window [{start}, {stop}); measure a window as the difference of "
-                    "two prefix runs [0, M) and [0, N) or implement set_layer_window on the target"
-                )
-            setter(start, stop)
-            applied[0] = True
-            logger.info(
-                f"Layer-wise benchmarks: narrowed {type(model).__name__} to layer window "
-                f"[{start}, {stop})"
-            )
-        return model, moe_load_balancer
-
-    ModelLoader.load = load_with_window
-    try:
-        yield
-    finally:
-        ModelLoader.load = orig_load
-    if not applied[0]:
-        raise RuntimeError(
-            f"Layer-wise benchmarks: ModelLoader.load did not run for {checkpoint_dir}; "
-            f"layer window [{start}, {stop}) was not applied"
-        )
-
-
 class EngineRunner:
-    """Build prefix [0, N) through a real executor and optionally narrow execution to [M, N)."""
+    """Build contiguous layer window [M, N) through a real executor and replay generation steps."""
 
     def __init__(
         self,
@@ -211,17 +169,15 @@ class EngineRunner:
             raise ValueError(
                 f"layer_indices {start}..{stop - 1}: the checkpoint has {total} layers"
             )
-        num_layers = stop if stop < total else None
+        num_layers = stop if (stop < total or start > 0) else None
         load_format = getattr(llm_args.load_format, "name", llm_args.load_format)
         executor = None
         try:
-            with (
-                Runner.truncate_layers_ctx(
-                    pretrained_model_name_or_path,
-                    num_layers,
-                    reads_checkpoint=str(load_format).upper() != "DUMMY",
-                ),
-                _apply_layer_window_ctx(pretrained_model_name_or_path, start, stop),
+            with Runner.truncate_layers_ctx(
+                pretrained_model_name_or_path,
+                num_layers,
+                reads_checkpoint=str(load_format).upper() != "DUMMY",
+                start_layer=start,
             ):
                 executor = create_py_executor(
                     llm_args, checkpoint_dir=pretrained_model_name_or_path, start_worker=False
