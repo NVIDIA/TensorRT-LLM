@@ -165,7 +165,10 @@ requests cannot starve it, whatever the `context_scheduling_policy`; requests
 that arrived before it are not held back. A request that can never fit is
 rejected. Admission leaves the GPU headroom above
 `kv_cache_config.max_util_for_resume` free. Cache tiers below GPU still take
-reusable pages of finished requests.
+reusable pages of finished requests. On a disaggregated generation server the
+policy supersedes the completion reservation enabled by
+`TRTLLM_DISAGG_GEN_COMPLETION_RESERVATION` or the model's opt-in, and logs a
+warning when both apply.
 
 The V2 scheduler logs a warning and runs `MAX_UTILIZATION` instead when the
 deployment has any of the following:

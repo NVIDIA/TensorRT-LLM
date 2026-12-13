@@ -862,3 +862,56 @@ def test_admitted_work_leaves_padding_under_the_resume_watermark() -> None:
             manager.free_resources(request)
     finally:
         manager.shutdown()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("reserves_completion", [False, True])
+def test_committed_receive_cancellation_drops_the_bound_only_under_the_policy(
+    reserves_completion: bool,
+) -> None:
+    manager = object.__new__(KVCacheManagerV2)
+    manager._reserves_completion = reserves_completion
+    manager._completion_limits = {7: 5}
+
+    manager.release_cancelled_completion_bound(_first_chunk())
+
+    assert manager._completion_limits == ({} if reserves_completion else {7: 5})
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("has_cache", [True, False], ids=["matched_prefix", "no_cache"])
+def test_refused_generation_init_frees_its_cache_and_waits(has_cache: bool) -> None:
+    """A gen-init request whose resume is refused frees what it matched and holds newer arrivals."""
+    manager = object.__new__(KVCacheManagerV2)
+    manager._reserves_completion = True
+    manager._disagg_completion_pool_counts = {}
+    manager._completion_waiter = None
+    manager._completion_waiter_seq = None
+    manager.enable_block_reuse = True
+    manager.kv_cache_map = {7: Mock()} if has_cache else {}
+    manager.validate_completion_capacity = Mock()
+    manager.prepare_context_cache = Mock(return_value=None)
+    manager.free_resources = Mock()
+    request = _first_chunk(is_disagg_generation_init_state=True)
+
+    assert not manager._prepare_disagg_gen_init_cache(request)
+
+    assert manager.free_resources.call_count == int(has_cache)
+    assert manager._completion_waiter == 7
+
+
+@pytest.mark.cpu_only
+def test_refused_generation_init_resize_frees_instead_of_suspending() -> None:
+    manager = object.__new__(KVCacheManagerV2)
+    manager._reserves_completion = True
+    manager._completion_waiter = None
+    manager._completion_waiter_seq = None
+    kv_cache = Mock()
+    manager.kv_cache_map = {7: kv_cache}
+    manager.free_resources = Mock()
+
+    assert manager._release_failed_disagg_init(_first_chunk())
+
+    manager.free_resources.assert_called_once()
+    kv_cache.suspend.assert_not_called()
+    assert manager._completion_waiter == 7

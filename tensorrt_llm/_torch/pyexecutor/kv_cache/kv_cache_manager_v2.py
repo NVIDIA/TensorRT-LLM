@@ -192,6 +192,8 @@ def gen_completion_reservation_default(model_opt_in: bool) -> bool:
 
     ``TRTLLM_DISAGG_GEN_COMPLETION_RESERVATION=1`` / ``0`` decides either way; unset,
     ``model_opt_in`` (the model's RuntimeHooks.disagg_gen_completion_reservation) decides.
+    When GUARANTEED_NO_EVICT's completion ledger is in effect, it supersedes this
+    reservation.
     """
     value = env_switch(GEN_COMPLETION_RESERVATION_ENV)
     if value is not None:
@@ -3937,6 +3939,14 @@ class KVCacheManagerV2(BaseResourceManager):
         # no page is allocated early.
         self._disagg_completion_limits = {}
         self._disagg_completion_pool_counts = {}
+        if self._reserves_completion and self._disagg_completion_reservation_qualifies():
+            logger.warning_once(
+                "GUARANTEED_NO_EVICT's completion ledger bounds every request this manager admits, so the "
+                "disaggregated generation completion reservation (TRTLLM_DISAGG_GEN_COMPLETION_RESERVATION or "
+                "the model's opt-in) does not apply: max_seq_len is not lowered to fit a request's completion "
+                "bound, and a request that cannot complete in the idle GPU capacity is rejected instead.",
+                key="kv_cache_manager_v2_gen_completion_reservation_superseded",
+            )
         if self._disagg_completion_reservation_applies():
             # One slot per ledger block per life cycle, as in get_num_free_blocks.
             slots_per_block: dict[int, int] = defaultdict(int)
@@ -8435,8 +8445,8 @@ class KVCacheManagerV2(BaseResourceManager):
         req.py_draft_ctx_pre_resize_cap = pre_cap if target > pre_cap else None
         return True
 
-    def _disagg_completion_reservation_applies(self) -> bool:
-        """Whether admission reserves each request's completion headroom.
+    def _disagg_completion_reservation_qualifies(self) -> bool:
+        """Whether this manager meets the decode completion reservation's conditions, GUARANTEED_NO_EVICT aside.
 
         The decode (generation-init) reservation is on where
         `gen_completion_reservation_default` says so (the model's opt-in this
@@ -8446,16 +8456,13 @@ class KVCacheManagerV2(BaseResourceManager):
         the configuration does not relax these conditions. Windowed and
         recurrent caches keep their existing admission policy. PP is excluded
         because each rank decides alone, and a follower refusing a
-        generation-init request that rank 0 admitted is not reconciled. Under
-        GUARANTEED_NO_EVICT the completion ledger already bounds every request,
-        so this reservation stands down.
+        generation-init request that rank 0 admitted is not reconciled.
 
         Returns:
             True when every condition holds.
         """
         return (
             self.is_disagg
-            and not self._reserves_completion
             and not self.can_evict
             and not self.is_draft
             and self.max_beam_width == 1
@@ -8471,6 +8478,14 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         )
 
+    def _disagg_completion_reservation_applies(self) -> bool:
+        """Whether admission reserves each request's completion headroom.
+
+        Under GUARANTEED_NO_EVICT the completion ledger already bounds every
+        request, so this reservation stands down.
+        """
+        return not self._reserves_completion and self._disagg_completion_reservation_qualifies()
+
     def release_disagg_completion_reservation(self, req: LlmRequest) -> None:
         """Drop the completion bound of a cancelled receive; its pages stay allocated.
 
@@ -8478,6 +8493,15 @@ class KVCacheManagerV2(BaseResourceManager):
         must not keep other requests out while its destination awaits retirement.
         """
         self._disagg_completion_limits.pop(req.py_request_id, None)
+
+    def release_cancelled_completion_bound(self, req: LlmRequest) -> None:
+        """Drop a cancelled receive's GUARANTEED_NO_EVICT bound; its pages stay allocated until retirement.
+
+        Call it only once the cancellation is committed, which every rank sees in
+        the same pass, so the ledger stays in step across ranks.
+        """
+        if self._reserves_completion:
+            self._completion_limits.pop(req.py_request_id, None)
 
     def _disagg_generation_limit(self, req: LlmRequest, prompt_len: int) -> int:
         """Completion bound of a disaggregated decode request, in ledger blocks."""
@@ -8492,11 +8516,19 @@ class KVCacheManagerV2(BaseResourceManager):
         of every completion bound. Admitted generation requests then cannot grow
         and the V2 scheduler declares a deadlock. Freeing them, as the completion
         reservation's own refusal does, lets the next attempt match again. Applies
-        only where the reservation does (see `_disagg_completion_reservation_applies`).
+        where the reservation does (see `_disagg_completion_reservation_applies`)
+        and under GUARANTEED_NO_EVICT, whose ledger counted those pages as free;
+        there the request also holds newer arrivals behind it, as a bound that
+        does not fit does.
 
         Returns:
-            True when the pages were freed.
+            True when the cache was released or the ledger holds the request back.
         """
+        if self._reserves_completion:
+            if req.py_request_id in self.kv_cache_map:
+                self.free_resources(req)
+            self._wait_for_completion_headroom(req)
+            return True
         if not self._disagg_completion_pool_counts:
             return False
         if req.py_request_id not in self.kv_cache_map:

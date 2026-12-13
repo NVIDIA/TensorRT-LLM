@@ -5038,6 +5038,12 @@ class KvCacheCreator:
         """
         if self._skip_est or not self._is_kv_cache_manager_v2:
             return False
+        if _honours_guaranteed_no_evict(
+                getattr(self._llm_args, "scheduler_config", None)):
+            # The completion ledger is set up when the serving manager is
+            # constructed; expanding the estimation build in place would keep it
+            # without one.
+            return False
         if self._llm_args.sleep_config is not None:
             # Under sleep mode, INIT_KV_CACHE runs outside virtual_memory_scope
             # ("_no_capture_init_kv_cache"), so any auxiliary torch tensors
