@@ -27,6 +27,7 @@ import threading
 import trace
 import traceback
 import weakref
+from collections.abc import Mapping
 from contextlib import contextmanager
 from ctypes import byref
 from enum import EnumMeta
@@ -1787,6 +1788,9 @@ class EnergyMonitor:
         return self._total_energy
 
 
+DISAGG_ROLE_ENV = "TRTLLM_DISAGG_ROLE"
+
+
 def normalize_disagg_role(role: Optional[str]) -> Optional[str]:
     """`"context"` or `"generation"` for a `TRTLLM_DISAGG_ROLE` value.
 
@@ -1800,3 +1804,20 @@ def normalize_disagg_role(role: Optional[str]) -> Optional[str]:
     if normalized.startswith("gen"):
         return "generation"
     return None
+
+
+def resolve_disagg_role(llm_args: Any = None) -> str:
+    """``"context"`` on a disaggregated context server, else ``"generation"`` (also a server
+    started without a role, which cannot be told apart from an aggregated one).
+
+    ``trtllm-serve --server_role`` puts the role in the process environment and in
+    ``llm_args.env_overrides``, which reach MPI ranks spawned before it was set; the overrides
+    are read first.
+    """
+    overrides = (llm_args.get("env_overrides") if isinstance(llm_args, Mapping)
+                 else getattr(llm_args, "env_overrides", None))
+    role = (overrides or {}).get(DISAGG_ROLE_ENV)
+    if role is None:
+        role = os.environ.get(DISAGG_ROLE_ENV)
+    return "context" if normalize_disagg_role(
+        role) == "context" else "generation"
