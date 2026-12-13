@@ -571,3 +571,59 @@ def test_accuracy_gates_declare_supported_kv_cache_dtype(monkeypatch):
         )
         resolved = modeling_v2_resolve(cfg, args)
         assert resolved is not None and _qualified(resolved) == _DEFAULT_TARGET, (site, kv_dtype)
+
+
+def test_perf_sanity_recipes_declare_compatible_kv_cache_dtypes(monkeypatch):
+    """DeepSeek-V4.1 perf-sanity YAMLs requesting ``modeling_v2: require`` must declare a KV-cache
+    dtype admitted by the SM103 router, and disaggregated CTX/GEN peers must agree on SWA row format."""
+    import yaml
+
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.formats import resolve_swa_cache_format
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+
+    perf_dir = Path(__file__).resolve().parents[5] / "scripts" / "perf-sanity"
+    checked = 0
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 3))
+    monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: True))
+    cfg = ModelConfig(
+        pretrained_config=_config(),
+        mapping=Mapping(
+            world_size=4, tp_size=4, enable_attention_dp=True, moe_ep_size=4, moe_tp_size=1
+        ),
+        sparse_attention_config=CSA2SparseAttentionConfig(),
+        quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8),
+        quant_config_dict=_experts(),
+    )
+    for path in sorted(perf_dir.rglob("*deepseek*v41*.yaml")):
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        workers = doc.get("worker_config") if isinstance(doc, dict) else None
+        if not isinstance(workers, dict):
+            continue
+        if not any(
+            isinstance(w, dict) and w.get("modeling_v2") == "require" for w in workers.values()
+        ):
+            continue
+        checked += 1
+        swa_formats: dict[str, str] = {}
+        for role, worker in workers.items():
+            if not isinstance(worker, dict):
+                continue
+            kv_cfg = worker.get("kv_cache_config") or {}
+            kv_dtype = str(kv_cfg.get("dtype", "auto"))
+            swa_formats[role] = resolve_swa_cache_format(kv_dtype)
+            if worker.get("modeling_v2") == "require":
+                args = TorchLlmArgs(
+                    model=_DUMMY_MODEL,
+                    modeling_v2="require",
+                    kv_cache_config=KvCacheConfig(dtype=kv_dtype, tokens_per_block=128),
+                )
+                resolved = modeling_v2_resolve(cfg, args)
+                assert resolved is not None and _qualified(resolved) == _DEFAULT_TARGET, (
+                    path.name,
+                    role,
+                    kv_dtype,
+                )
+        assert len(set(swa_formats.values())) == 1, (path.name, swa_formats)
+
+    assert checked >= 3, f"Expected at least 3 DeepSeek-V4.1 Modeling V2 perf recipes in {perf_dir}"

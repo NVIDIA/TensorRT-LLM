@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
-from _torch.moe.halo_r_reference import Plan, plan_halo_r
+from _torch.moe.features.halo_r_reference import Plan, plan_halo_r
 
 from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb import (
     PerLayerDynamicMoeLayerLoadBalancer,
