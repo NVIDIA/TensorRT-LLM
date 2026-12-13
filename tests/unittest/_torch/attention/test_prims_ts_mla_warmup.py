@@ -189,12 +189,12 @@ def planners(
         monkeypatch.setitem(sys.modules, name, module)
     package = sys.modules["tensorrt_llm._torch.attention.backends.prims_ts"]
     package.__path__ = [str(_FMHA.parent / "prims_ts")]
-    context_api = importlib.import_module(f"{package.__name__}.context")
-    decode_api = importlib.import_module(f"{package.__name__}.mla_decode")
-    context = ModuleType(context_api.__name__)
+    context_api = importlib.import_module(f"{package.__name__}.variants.context")
+    decode_api = importlib.import_module(f"{package.__name__}.variants.mla_decode")
+    context = ModuleType(f"{package.__name__}.context")
     context.plan = create_autospec(context_api.BatchPrefillTSWrapper().plan)
     context.BatchPrefillTSWrapper = Mock(side_effect=lambda: SimpleNamespace(plan=context.plan))
-    decode = ModuleType(decode_api.__name__)
+    decode = ModuleType(f"{package.__name__}.mla_decode")
     decode.plan = create_autospec(decode_api.BatchMLADecodePagedTSWrapper().plan)
     decode.BatchMLADecodePagedTSWrapper = Mock(
         side_effect=lambda: SimpleNamespace(plan=decode.plan)

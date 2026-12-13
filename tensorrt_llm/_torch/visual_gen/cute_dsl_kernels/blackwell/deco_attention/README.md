@@ -7,15 +7,16 @@ Attention kernels of DeCo-Attention in CuTe DSL, with their preparation. A call 
 per head for BF16 `q`, `k`, `v` of shape [B, S, H, 128], the queries and keys of one sequence, and returns BF16
 [B, S, H, 128].
 
-Every kernel runs the QK on NVFP4 Q' and K' of 128 head channels and r_q + r_k compensation channels, which
-compensate the quantization error of the scores: r_q channels for the rounding residual of Q and r_k for that of K.
-The kernels of a GPU family differ in the PV, selected by `pv`:
+Every kernel runs the QK on block-scaled NVFP4 (or MXFP8 on `tcgen05`) Q' and K' of 128 head channels and r_q + r_k
+compensation channels, which compensate the quantization error of the scores: r_q channels for the rounding residual of
+Q and r_k for that of K. The kernels of a GPU family differ in the QK and PV formats, selected by `qk` and `pv`:
 
-| GPU family | `pv` | P and V | Row sum | r_q + r_k |
-|---|---|---|---|---|
-| `tcgen05`: B200, GB300, Rubin | `"fp8"` (default) | E4M3, V smoothed over 128 keys | ones column of the PV MMA | up to 64 on Blackwell, 128 on Rubin |
-| `sm120`: RTX PRO 6000 | `"fp8"` (default) | E4M3, V smoothed over 128 keys | in the softmax | up to 64 |
-| `sm120`: RTX PRO 6000 | `"nvfp4"` | NVFP4, V smoothed over 16 keys | in the softmax | up to 64 |
+| GPU family | `qk` | `pv` | P and V | Row sum | r_q + r_k |
+|---|---|---|---|---|---|
+| `tcgen05`: B200, GB300, Rubin | `"nvfp4"` (default) | `"fp8"` (default) | E4M3, V smoothed over 128 keys | ones column of the PV MMA | up to 128 (default 32/32 on Blackwell, 64/64 on Rubin) |
+| `tcgen05`: B200, GB300, Rubin | `"mxfp8"` | `"fp8"` (default) | E4M3, V smoothed over 128 keys | ones column of the PV MMA | up to 64 (default 16/16 on Blackwell, 32/32 on Rubin) |
+| `sm120`: RTX PRO 6000 | `"nvfp4"` (default) | `"fp8"` (default) | E4M3, V smoothed over 128 keys | in the softmax | up to 64 |
+| `sm120`: RTX PRO 6000 | `"nvfp4"` (default) | `"nvfp4"` | NVFP4, V smoothed over 16 keys | in the softmax | up to 64 |
 
 The family is fixed per process: that of CUDA device 0, or of `CUTE_DSL_ARCH` when it is set.
 
@@ -44,20 +45,22 @@ attention(operands, out)                   # BF16 [B, S, H, 128] out
 | Function | Result |
 |---|---|
 | `pv_formats()` | The PV formats of the current GPU; `NotImplementedError` on a GPU without kernels. |
-| `default_rank()` | Compensation channels for each of Q and K when `rank=None` on the current GPU. |
-| `max_comp_channels()` | The most compensation channels r_q + r_k of the current GPU: 64, or 128 with the 256-channel QK. |
+| `qk_formats()` | The QK formats of the current GPU (`("nvfp4", "mxfp8")` on `tcgen05`, `("nvfp4",)` on `sm120`). |
+| `default_rank(qk=None)` | Compensation channels for each of Q and K when `rank=None` on the current GPU and QK format. |
+| `max_comp_channels(qk=None)` | The most compensation channels r_q + r_k of the current GPU for `qk` (NVFP4: 128 on `tcgen05`, 64 on `sm120`; MXFP8: 64 on `tcgen05`). |
 | `rescale_thresholds(pv)` | The rescale thresholds that the attention of a PV format offers on the current GPU, the default first. |
 | `min_seq_len(pv)` | On SM120 the default FP8 kernel requires 128 tokens. Explicit NVFP4 on SM120 and FP8 on the other supported GPUs take as few as one token. |
-| `workspace_size(batch, seq_len, heads, device, pv, rank, *, bases)` | The bytes of workspace of a call, a small multiple of the bytes of `q`. |
-| `prepare(q, k, v, workspace, pv, rank, rows, valid_seq_lens, *, bases, grams, basis)` | The operands of the attention, views into the workspace that hold until it is written again. |
+| `workspace_size(batch, seq_len, heads, device, pv, rank, *, bases, qk, qk_smoothing)` | The bytes of workspace of a call, a small multiple of the bytes of `q`. |
+| `prepare(q, k, v, workspace, pv, rank, rows, valid_seq_lens, *, bases, grams, basis, qk, qk_smoothing, k_mean)` | The operands of the attention, views into the workspace that hold until it is written again. |
 | `attention(operands, out, *, rescale_threshold)` | `out`, written by the attention kernel. |
-| `sample_count(s, rank=None, rate=None, min_rows=None)` | Requested row count for a sequence of length `s`, including the sampling floor. It can exceed `s` for short sequences. |
-| `sample_rows(seq_len, device, rank, tokens, *, rate, min_rows)` | Basis row indices for `prepare`. A mask describes each sample's valid prefix by its token count. |
-| `modality_grams(q, k, token_tags, tokens, *, q_rows, k_rows, visual_weight)` | FP32 Q and K Gram matrices with the caller's modality weights, ready for `prepare(..., grams=...)`. |
+| `sample_count(s, rank=None, rate=None, min_rows=None, *, qk=None)` | Requested row count for a sequence of length `s`, including the sampling floor. It can exceed `s` for short sequences. |
+| `sample_rows(seq_len, device, rank, tokens, *, rate, min_rows, qk)` | Basis row indices for `prepare`. A mask describes each sample's valid prefix by its token count. |
+| `modality_grams(q, k, token_tags, tokens, *, q_rows, k_rows, visual_weight)` | FP32 Q and K mean outer products with the caller's modality weights, ready for `prepare(..., grams=...)`. |
+| `modality_k_mean(k, token_tags, tokens, *, k_rows, visual_weight)` | Modality-weighted FP32 K channel means matching `modality_grams`, required with `prepare(..., grams=..., qk_smoothing=True)`. |
 
-`workspace_size` and `prepare` raise `ValueError` for a PV format or a rank that the GPU does not offer, for an
-unknown `bases` and for a sequence shorter than `min_seq_len(pv)`. Caller-supplied `grams` is mutually exclusive
-with `rows` and `basis`. A pair (`rank`, `rows`, `basis`) is a tuple or a list of two.
+`workspace_size` and `prepare` raise `ValueError` for a PV format, a QK format or a rank that the GPU does not
+offer, for an unknown `bases` and for a sequence shorter than `min_seq_len(pv)`. Caller-supplied `grams` is mutually
+exclusive with `rows` and `basis`. A pair (`rank`, `rows`, `basis`) is a tuple or a list of two.
 
 - **Tensors.** `q`, `k`, `v` and `out` are BF16 tensors of one shape on one device, at 256-byte aligned addresses:
   every allocation is, and a view into one at an offset of a multiple of 128 elements. `out` is contiguous; `q`, `k`
@@ -68,10 +71,11 @@ with `rows` and `basis`. A pair (`rank`, `rows`, `basis`) is a tuple or a list o
   different shapes. Each preparation writes its operands and scratch. A caller-supplied basis can be reused
   across calls as described below.
 - **Compilation.** Kernels compile on first use and are cached per device and key. A key holds what changes the
-  generated code: arguments of the call (the rank, the bases kind, the rescale threshold, valid lengths and the
-  form of their rows, a passed basis) and what a family derives from the shape and the SM count. The visual weight,
-  the row counts and the values of a passed basis are run-time values. CuTe DSL compilations are logged with
-  their key and time (logger `tensorrt_llm.logger`). Triton manages the tagged Gram kernel's compile cache.
+  generated code: arguments of the call (the QK format, the rank, the bases kind, Q/K smoothing, the rescale
+  threshold, valid lengths and the form of their rows, a passed basis) and what a family derives from the shape and
+  the SM count. The visual weight, the row counts and the values of a passed basis are run-time values. CuTe DSL
+  compilations are logged with their key and time (logger `tensorrt_llm.logger`). Triton manages the tagged Gram
+  kernel's compile cache.
 - **Reproducibility.** A call returns the same bits for the same inputs on one GPU, whatever the workspace held.
   On sm_100a and sm_103a the work units of a last partial wave of the attention (a unit is two 128-row query tiles
   of one head; the wave has fewer units than the GPU has SMs) are split into pieces of the key sequence over the
@@ -103,15 +107,18 @@ attention(operands, out, rescale_threshold=2.0)
 ```
 
 - **Rank.** `rank` gives the compensation channels of the two terms: a pair (r_q, r_k), an int r for (r, r), or
-  `None` for the GPU's default (32 / 32 on B200, GB300 and RTX PRO 6000, 64 / 64 on Rubin). Both are multiples of 16 from 0 up,
-  and their sum is at most `max_comp_channels()`. The Q-residual term projects the rounding residual of Q on r_q
-  directions, the K-residual term that of K on r_k directions; 0 drops a term. Up to 64 channels in all the QK has
-  192 channels, above it 256; channels the terms do not fill are zero blocks. The attention kernels do not depend
-  on how the channels are divided between the terms.
-- **Bases.** VisualGen self-attention uses the kernel default, `bases="shared"`. It takes the leading r_q
-  and r_k eigenvectors of Gq / tr(Gq) + Gk / tr(Gk). For kernel experiments, pass `bases="separate"` to
-  both `workspace_size` and `prepare`. This takes the Q-residual directions from Gk and the K-residual
-  directions from Gq. Two active terms need two eigensolves. A single active term uses the other operand's basis.
+  `None` for the default of the GPU and QK format (NVFP4: 32 / 32 on B200, GB300 and RTX PRO 6000, 64 / 64 on Rubin;
+  MXFP8: 16 / 16 on B200 and GB300, 32 / 32 on Rubin). Both are multiples of 16 from 0 up,
+  and their sum is at most `max_comp_channels(qk)`. The Q-residual term projects the rounding residual of Q on r_q
+  directions, the K-residual term that of K on r_k directions; 0 drops a term. Up to 64 channels in all the NVFP4 QK
+  has 192 channels, above it 256. The MXFP8 QK has 128 channels without compensation and 192 with it; on B200 and
+  GB300 it has 160 up to 32 compensation channels. Channels the terms do not fill are zero blocks. The attention
+  kernels do not depend on how the channels are divided between the terms.
+- **Bases.** `bases="shared"` (the default) takes the leading r_q and r_k eigenvectors of
+  Gq / tr(Gq) + Gk / tr(Gk). `bases="separate"` takes the Q-residual directions from Gk and the
+  K-residual directions from Gq. Pass it to both `workspace_size` and `prepare`.
+  `DeCoQuantAttentionConfig` selects it with `basis="separate"`. Two active terms need
+  two eigensolves. A single active term uses the other operand's basis.
   A Gram matrix whose trace is below `MIN_GRAM_TRACE` (2^-100, `constants.py`) counts as
   zero, as that of zero rows does: it leaves the sum, and a term whose sum is zero takes an orthonormal set that
   follows no token. Rows that small give scores too small to move a softmax weight, so the term has nothing to
@@ -186,11 +193,13 @@ attention(prepare(q, k, v, workspace, rows=rows, valid_seq_lens=lens), out)
 
 ## Method
 
-For a score s = q k^T, quantizing q and k to NVFP4 leaves the first-order error dq k^T + q dk^T. The preparation
-rotates the 128 head channels of Q and K with a fixed sign-randomized Hadamard matrix, estimates on the basis rows
-the directions that hold most of the energy of Q and K, and appends r_q + r_k compensation channels: the rounding
-residual of one operand, projected on the directions of its term, against the projection of the other operand.
-The QK is then one block-scaled NVFP4 product over 192 channels (256 above 64 compensation channels).
+For a score s = q k^T, quantizing q and k to NVFP4 or MXFP8 leaves the first-order error dq k^T + q dk^T. The
+preparation rotates the 128 head channels of Q and K with a fixed sign-randomized Hadamard matrix, estimates on the
+basis rows the directions that hold most of the energy of Q and K, and appends r_q + r_k compensation channels: the
+rounding residual of one operand, projected on the directions of its term, against the projection of the other
+operand. The QK is then one block-scaled product over 192 or 256 channels in NVFP4 and over 128, 160 or 192 channels
+in MXFP8. With `qk_smoothing=True` the preparation first subtracts the sampled K channel mean and equalizes the
+per-channel RMS of Q and K with a factor clamped to [1/32, 32].
 
 The attention runs the online softmax over tiles of 128 keys. It forms P without an exponential instruction: a fused
 multiply-add puts the scaled score on the subnormal grid of FP32, and a hardware conversion rounds it to E4M3 or
@@ -215,7 +224,7 @@ tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/blackwell/deco_attention/
                   a kernel body (state.py)
   tcgen05/        B200, GB300, Rubin
     ptx.py, tmem.py   inline PTX of the family, tensor-memory loads and stores
-    qk.py             the NVFP4 QK
+    qk.py             the NVFP4 and MXFP8 QK
     prep/             preparation of Q and K: basis (eigensolver), Q/K pass, encode launch
     fp8pv/            the FP8-PV kernel and its preparation chain
   sm120/          RTX PRO 6000
@@ -225,10 +234,10 @@ tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/blackwell/deco_attention/
     fp8pv/            the FP8-PV kernel and its preparation chain
 ```
 
-- A family package exports `DEFAULT_PV`, `pv_formats`, `max_comp_channels`, `min_seq_len`, `workspace_size`,
-  `prepare`, `attention` and `basis`, takes resolved arguments from `api.py` (the compensation of a call as one
-  record, `inputs.Compensation`) and dispatches on the PV format to a kernel package. Its `layout` lists the
-  buffers of a call in their order in the workspace; `workspace_size` and `prepare` share it.
+- A family package exports `DEFAULT_PV`, `DEFAULT_QK`, `pv_formats`, `qk_formats`, `max_comp_channels`,
+  `min_seq_len`, `workspace_size`, `prepare`, `attention` and `basis`, takes resolved arguments from `api.py` (the
+  compensation of a call as one record, `inputs.Compensation`) and dispatches on the PV format to a kernel package.
+  Its `layout` lists the buffers of a call in their order in the workspace; `workspace_size` and `prepare` share it.
 - The module docstrings describe the schedule of each kernel and the passes of its preparation. A long kernel body
   is a sequence of named steps that share a `State` object (`common/state.py`).
 - Inline PTX is in `common/ptx.py`, `tcgen05/ptx.py` and `sm120/ptx/` only: operations the DSL does not offer in

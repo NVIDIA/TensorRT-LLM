@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The FP8-PV kernel of the tcgen05 family: NVFP4 QK with residual compensation and FP8 PV with V smoothing.
+"""The FP8-PV kernel of the tcgen05 family: NVFP4 or MXFP8 QK with residual compensation and FP8 PV with V smoothing.
 
 Files:
     prep.py      host chain of the preparation (the family's shared passes of ../prep and this kernel's V pass)
@@ -31,31 +31,42 @@ Attention:
 
 import torch
 
-from ...constants import HEAD_DIM, QK_ROW_BYTES, key_tiles, qk_channels, qk_scale_atoms
+from ... import target
+from ...constants import DEFAULT_QK, HEAD_DIM, key_tiles, qk_channels, qk_row_bytes, qk_scale_atoms
 from ...inputs import Compensation
 from ...runtime import Layout
 from . import launch, prep
 
 
-def layout(b: int, s: int, h: int, rank: tuple[int, int], bases: str, nsm: int) -> Layout:
+def _channels(rank: tuple[int, int], qk: str) -> int:
+    return qk_channels(rank, qk, mxfp8_k=target.mxfp8_mma_k())
+
+
+def layout(
+    b: int,
+    s: int,
+    h: int,
+    rank: tuple[int, int],
+    bases: str,
+    nsm: int,
+    qk: str = DEFAULT_QK,
+    qk_smoothing: bool = False,
+) -> Layout:
     """Return the buffers of one call in workspace order, name -> (dtype, shape): the operands, then the scratch."""
     tiles = key_tiles(s)
-    atoms = qk_scale_atoms(qk_channels(rank))
+    ch = _channels(rank, qk)
+    rbytes = qk_row_bytes(ch, qk)
+    atoms = qk_scale_atoms(ch, qk)
     return {
-        # operands, which the preparation writes and the attention reads. q4, k4: rows of packed E2M1, the QK channels
-        # in the first bytes of a token row (the bytes after them are not written and no MMA reads them)
-        "q4": (torch.uint8, (b, s, h, QK_ROW_BYTES)),
-        "k4": (torch.uint8, (b, s, h, QK_ROW_BYTES)),
-        # UE4M3 scale factors: one byte per token and 16 channels, in the QK MMA's scale atoms (one per 64 channels)
+        "q4": (torch.uint8, (b, s, h, rbytes)),
+        "k4": (torch.uint8, (b, s, h, rbytes)),
         "q_sf": (torch.uint8, (b, h, tiles, atoms, 512)),
         "k_sf": (torch.uint8, (b, h, tiles, atoms, 512)),
-        # E4M3 V minus its means of every 128 keys; one row of BF16 means per key tile
         "v8": (torch.float8_e4m3fn, (b, s, h, HEAD_DIM)),
         "v_mean": (torch.bfloat16, (b, h, tiles, HEAD_DIM)),
         "score_scale": (torch.float32, (1,)),
         "v8_scale": (torch.float32, (1,)),
-        # scratch of the preparation and of the split launch
-        **prep.scratch(b, s, h, rank, bases),
+        **prep.scratch(b, s, h, rank, bases, qk, qk_smoothing),
         **launch.scratch(b, s, h, nsm),
     }
 
@@ -67,14 +78,13 @@ def prepare(
     buffers: dict[str, torch.Tensor],
     lens: torch.Tensor | None,
     comp: Compensation,
+    qk: str = DEFAULT_QK,
 ) -> None:
     """Run the preparation of this kernel on the buffers of a call (layout); the arguments as in prep.run."""
-    # every buffer may hold anything on entry; only the arrival counters of a split launch must be zero when the
-    # attention starts: they are zeroed here
     flags = buffers.get("split_flags")
     if flags is not None:
         flags.zero_()
-    prep.run(q, k, v, buffers, lens, comp)
+    prep.run(q, k, v, buffers, lens, comp, qk)
 
 
 def attention(
@@ -83,9 +93,10 @@ def attention(
     rank: tuple[int, int],
     lens: torch.Tensor | None,
     rescale_threshold: float,
+    qk: str = DEFAULT_QK,
 ) -> None:
     """Run the attention of this kernel into BF16 o on the buffers that prepare filled; lens: those prepare took."""
-    launch.run(buffers, o, qk_channels(rank), lens, rescale_threshold)
+    launch.run(buffers, o, _channels(rank, qk), lens, rescale_threshold, qk)
 
 
 basis = prep.basis
