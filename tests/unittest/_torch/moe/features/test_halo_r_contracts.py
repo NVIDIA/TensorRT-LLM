@@ -43,7 +43,7 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.cpu_only
 
-_ROOT = Path(__file__).resolve().parents[4]
+_ROOT = Path(__file__).resolve().parents[5]
 _KERNELS = _ROOT / "cpp/tensorrt_llm/kernels/moe/loadBalance/dynamicEplb"
 _HALO_R_OP = _ROOT / "cpp/tensorrt_llm/thop/moe/loadBalance/moeRebalanceHaloROp.cpp"
 _SCHEDULER_RUNTIME = (
