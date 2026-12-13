@@ -37,6 +37,7 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
 )
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
+from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
 
 from ._worker_pool import run_distributed
 
@@ -183,6 +184,15 @@ ATOL = 1e-2
 )
 def test_cosmos3_cross_attention_backend_resolution(backend, mapping, expected):
     assert _resolve_cosmos3_cross_attention_backend(backend, mapping) == expected
+
+
+@pytest.mark.parametrize(
+    "mapping", [None, SimpleNamespace(ulysses_size=1, attn2d_row_size=1, attn2d_col_size=1)]
+)
+def test_cosmos3_cross_attention_runs_deco_on_vanilla(mapping):
+    recipe = DeCoQuantAttentionConfig()
+    assert _resolve_cosmos3_cross_attention_backend("CUTEDSL", mapping, recipe) == "VANILLA"
+    assert _resolve_cosmos3_cross_attention_backend("FA4", mapping, recipe) == "FA4"
 
 
 @pytest.mark.parametrize("ulysses_size", [1, 2])
