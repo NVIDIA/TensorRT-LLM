@@ -366,7 +366,7 @@ def test_prims_ts_fp8_attention_matches_native(
     )
     assert (state.split_kv > 1) == (query_band != "unsplit")
     assert launch.profile.head_dim_ctas == {"split": 4, "vsplit2": 2, "unsplit": 1}[query_band]
-    assert state.spec.kernel._make_config().sparse_reuse_kv
+    assert state.spec.kernel.make_config().sparse_reuse_kv
 
     # The native wrapper's heuristic otherwise chooses a different schedule.
     # Use exactly the packed profile, including split count and native KV8/Q2
@@ -1580,7 +1580,7 @@ def test_prims_ts_nvfp4_main_needs_unit_swa_storage_scale(
     assert not packed._precompile_specs(device, rows, 64, **options)[1]
 
 
-@pytest.mark.parametrize("route", ["nvfp4", "gather"])
+@pytest.mark.parametrize("route", ["nvfp4", "gather", "packed"])
 @torch.inference_mode()
 def test_prims_ts_dependent_launch_reads_after_preceding_writer(
     route: str, monkeypatch: pytest.MonkeyPatch
@@ -1589,8 +1589,8 @@ def test_prims_ts_dependent_launch_reads_after_preceding_writer(
     before it.
 
     A PDL attention grid may start while that kernel still runs; the persistent WS gather grid
-    runs its prologue then and waits after it, the NVFP4 MAIN grid waits at entry. In a CUDA
-    graph, the kernel directly before the attention releases its dependents
+    runs its prologue then and waits after it, while the NVFP4 MAIN and packed-producer grids
+    wait at entry. In a CUDA graph, the kernel directly before the attention releases its dependents
     at entry and writes the MAIN selections only about a millisecond later; the attention takes
     E4M3 Q, so that no Q rounding runs between the two, and matches the same attention launched
     without PDL bit for bit. A dependent of the same writer that never waits reads the stale
@@ -1602,9 +1602,11 @@ def test_prims_ts_dependent_launch_reads_after_preceding_writer(
 
     device = torch.device("cuda", torch.cuda.current_device())
     rows = torch.cuda.get_device_properties(device).multi_processor_count + 1
-    main_format = "main" if route == "nvfp4" else "main_fp8"
-    main = _pool(main_format, 288 if route == "nvfp4" else 512, 200)
-    case = _gather_case(rows, 64, True, True, _pool("swa_fp8", 512, 300), main)
+    swa_format = "swa" if route == "packed" else "swa_fp8"
+    main_format = "main_fp8" if route == "gather" else "main"
+    swa = _pool(swa_format, 528 if swa_format == "swa" else 512, 300)
+    main = _pool(main_format, 512 if main_format == "main_fp8" else 288, 200)
+    case = _gather_case(rows, 64, True, True, swa, main)
     q8 = case["q"].to(torch.float8_e4m3fn)
     stale = case["extra_sparse_indices"]
     width = stale.shape[1]
@@ -1619,14 +1621,18 @@ def test_prims_ts_dependent_launch_reads_after_preceding_writer(
             64,
             128,
             width,
-            "swa_fp8",
+            swa_format,
             main_cache_format=main_format,
-            valid_prefix=True,
+            valid_prefix=route != "packed",
         )
-        kernel = (launch.nvfp4 if route == "nvfp4" else launch.gather).spec.kernel
-        assert kernel.use_pdl == enabled and kernel.pdl_wait_after_prologue == enabled
+        if route == "packed":
+            kernel = launch.kernel
+            assert kernel.enable_pdl == enabled and not kernel.pdl_wait_after_prologue
+        else:
+            kernel = (launch.nvfp4 if route == "nvfp4" else launch.gather).spec.kernel
+            assert kernel.enable_pdl == enabled and kernel.pdl_wait_after_prologue == enabled
         size = packed.get_packed_sparse_mla_workspace_size(
-            device, rows, 64, max_topk=128, max_extra_topk=width
+            device, rows, 64, max_topk=128, max_extra_topk=width, swa_cache_format=swa_format
         )
         wrapper = packed.PackedSparseMLA(torch.empty(size, device=device, dtype=torch.uint8))
         wrapper.plan(
@@ -1636,11 +1642,14 @@ def test_prims_ts_dependent_launch_reads_after_preceding_writer(
             max_topk=128,
             max_extra_topk=width,
             has_sinks=True,
-            swa_cache_format="swa_fp8",
+            swa_cache_format=swa_format,
             main_cache_format=main_format,
-            valid_prefix=True,
+            valid_prefix=route != "packed",
         )
-        assert getattr(wrapper._state, route) is not None
+        if route == "packed":
+            assert wrapper._state.gather is None and wrapper._state.nvfp4 is None
+        else:
+            assert getattr(wrapper._state, route) is not None
         return wrapper
 
     def run(wrapper, indices, out):

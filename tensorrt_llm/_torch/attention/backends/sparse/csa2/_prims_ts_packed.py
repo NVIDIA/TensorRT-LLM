@@ -411,7 +411,7 @@ def _gather_launch(
     )
     # Sized before the sparse launch flags are set, as the native sparse plan does.
     core_bytes = compute_workspace_size(
-        cfg=kernel._make_config(),
+        cfg=kernel.make_config(),
         partial_o_dtype=cutlass.BFloat16,
         lse_dtype=cutlass.Float32,
     )
@@ -585,7 +585,7 @@ def _nvfp4_launch(
         extra_kv_cache_format="nvfp4",
     )
     core_bytes = compute_workspace_size(
-        cfg=kernel._make_config(),
+        cfg=kernel.make_config(),
         partial_o_dtype=cutlass.BFloat16,
         lse_dtype=cutlass.Float32,
     )
@@ -806,8 +806,9 @@ def _launch_kernels(
     kernel.direct_sparse = True
     kernel.direct_sparse_capacities = (max_topk, max_extra_topk)
     kernel.output_quant = output_quant
+    kernel.enable_pdl = get_env_enable_pdl()
     core_bytes = compute_workspace_size(
-        cfg=kernel._make_config(),
+        cfg=kernel.make_config(),
         partial_o_dtype=cutlass.BFloat16,
         lse_dtype=cutlass.Float32,
     )

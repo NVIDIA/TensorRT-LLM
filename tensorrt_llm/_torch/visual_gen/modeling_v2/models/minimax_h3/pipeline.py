@@ -60,10 +60,11 @@ from .packing import (
     MINIMAX_H3_PIXEL_STD,
     MINIMAX_H3_TEXT_TAG,
     MINIMAX_H3_VIDEO_TAG,
+    MiniMaxH3PackedSequence,
     align_num_frames,
     audio_latent_num_frames,
     build_packed_sequence,
-    build_row_timesteps,
+    build_row_timestep_plan,
     keyframe_condition_noise,
     patchify_video_latents,
     prepare_keyframe_image,
@@ -101,6 +102,46 @@ def _check_denoise_step(velocity: torch.Tensor, name: str, step: int) -> None:
             f"MiniMax-H3 {name} velocity is all zeros at denoising step {step}; "
             "this decodes to a blank output, so the result is rejected."
         )
+
+
+def _build_row_timestep_plans(
+    layout: MiniMaxH3PackedSequence,
+    video_timesteps: torch.Tensor,
+    audio_timesteps: torch.Tensor,
+    device: torch.device,
+) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], list[tuple[torch.Tensor, torch.Tensor]]]:
+    """Build the row-timestep plan of a request on the host and its copy on ``device``.
+
+    Args:
+        layout: Packed sequence of the request.
+        video_timesteps: ``[num_steps]`` video schedule in H3 time (1 is clean).
+        audio_timesteps: ``[num_steps]`` audio schedule in H3 time.
+        device: Device the transformer runs on.
+
+    Returns:
+        ``(host_plan, device_plan)``. Entry ``i`` of each is the ``(values, indices)`` pair
+        ``build_row_timesteps`` yields for step ``i``: float32 ``[num_values]`` and int64
+        ``[sequence_length]``.
+    """
+    # The schedules live on the device: read each back once instead of once per step.
+    video_times = video_timesteps.tolist()
+    audio_times = audio_timesteps.tolist()
+    host_plan = build_row_timestep_plan(
+        layout,
+        video_times,
+        audio_times,
+        [max(video_time, MINIMAX_H3_KEYFRAME_NOISE_AUG) for video_time in video_times],
+        1.0,
+    )
+    # Steps that share a host index tensor share its device copy as well.
+    device_indices: dict[int, torch.Tensor] = {}
+    device_plan = []
+    for values, indices in host_plan:
+        indices_device = device_indices.get(id(indices))
+        if indices_device is None:
+            indices_device = device_indices[id(indices)] = indices.to(device)
+        device_plan.append((values.to(device), indices_device))
+    return host_plan, device_plan
 
 
 class H3PipelineBase(BasePipeline):
@@ -969,23 +1010,12 @@ class H3PipelineBase(BasePipeline):
                 f"{len(self.scheduler.timesteps)} vs "
                 f"{len(self.audio_scheduler.timesteps)} steps."
             )
-        row_timestep_plan_cpu = [
-            build_row_timesteps(
-                layout,
-                float(video_timestep),
-                float(audio_timestep),
-                max(float(video_timestep), MINIMAX_H3_KEYFRAME_NOISE_AUG),
-                1.0,
-            )
-            for video_timestep, audio_timestep in zip(
-                self.scheduler.timesteps,
-                self.audio_scheduler.timesteps,
-            )
-        ]
-        row_timestep_plan = [
-            (unique_ts.to(self.device), ts_idx.to(self.device))
-            for unique_ts, ts_idx in row_timestep_plan_cpu
-        ]
+        row_timestep_plan_cpu, row_timestep_plan = _build_row_timestep_plans(
+            layout,
+            self.scheduler.timesteps,
+            self.audio_scheduler.timesteps,
+            self.device,
+        )
         attach_layout_info = getattr(self.transformer, "attach_layout_info", None)
         adaln_plan = None
         prepare_adaln_plan = getattr(self.transformer, "prepare_adaln_plan", None)

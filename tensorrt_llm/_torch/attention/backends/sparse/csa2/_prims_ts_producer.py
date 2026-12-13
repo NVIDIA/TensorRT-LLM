@@ -148,7 +148,7 @@ class _BoundedSourceTile(SparseSourceTile):
         return _BoundedSourceTile(source_values, rows)
 
     @cute.jit
-    def _bounded_index(self, token: Int32) -> tuple:
+    def bounded_index(self, token: Int32) -> tuple:
         position = token - self.origin
         index = Int32(-1)
         # Inactive entries need not even dereference the index list.
@@ -304,7 +304,7 @@ class _RawSourceTile(SparseSourceTile):
         return self._resolve(low, high)
 
     @cute.jit
-    def _bounded_index(self, token: Int32) -> tuple:
+    def bounded_index(self, token: Int32) -> tuple:
         position = token - self.origin
         # Inactive entries read the list's first entry and are discarded, as the native
         # bounded reader does.
@@ -1022,7 +1022,7 @@ class _PackedSmemKvResource(SmemKvResource):
         future = stage_info.stage_idx + ahead
         slot = future - cfg.kv_stages if future >= cfg.kv_stages else future
         return cutlass.Array(
-            self._smem_kv.subview(self.kv_stage_offset(slot)).data_ptr(),
+            self.smem_kv.subview(self.kv_stage_offset(slot)).data_ptr(),
             dtype=Int32,
             shape=(cfg.kv_smem_tile_bytes // 4,),
             addrspace=3,
@@ -1173,7 +1173,7 @@ class _PackedSmemKvResource(SmemKvResource):
             self._batched_swa_slice(*args, lane)
 
     @cute.jit
-    def _producer_load_kv_stage(
+    def producer_load_kv_stage(
         self,
         stage_info: StageInfo,
         inst_id: int,
@@ -1198,7 +1198,7 @@ class _PackedSmemKvResource(SmemKvResource):
         warp = cute.arch.thread_idx()[0] // 32 - cfg.load_warp_idx
         quads_per_warp = cfg.tile_size_kv // (4 * cfg.load_num_warps)
         base = page_id_slot * cfg.sparse_cache_words
-        stage = self._stage_base(stage_info)
+        stage = self.stage_base(stage_info)
         words = cutlass.Array(
             stage.data_ptr(), dtype=Int32, shape=(cfg.kv_smem_tile_bytes // 4,), addrspace=3
         )
