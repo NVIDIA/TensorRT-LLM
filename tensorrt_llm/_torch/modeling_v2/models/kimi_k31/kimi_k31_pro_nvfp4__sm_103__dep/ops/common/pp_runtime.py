@@ -832,7 +832,9 @@ def _k31_ctx_reap_bypasses_pp_sync(tx) -> bool:
     kvcm = getattr(tx, "_kv_cache_manager", None)
     if kvcm is not None and not getattr(kvcm, "enable_block_reuse", False):
         return False
-    if getattr(tx, "_agent_recovery", False) and getattr(tx, "_k31_pp_health_comm", None) is None:
+    if getattr(tx, "_agent_recovery", False) and (
+        not _PP_RUNTIME_CFG["context_role"] or getattr(tx, "_k31_pp_health_comm", None) is None
+    ):
         return False
     return True
 
@@ -1088,6 +1090,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             pp_allgather = getattr(dist, "pp_allgather", None)
             want_ring = (
                 bool(_PP_RUNTIME_CFG["pipeline_overlap"])
+                and bool(_PP_RUNTIME_CFG["context_role"])
                 and (kvcm is None or bool(getattr(kvcm, "enable_block_reuse", False)))
                 and callable(dup)
             )

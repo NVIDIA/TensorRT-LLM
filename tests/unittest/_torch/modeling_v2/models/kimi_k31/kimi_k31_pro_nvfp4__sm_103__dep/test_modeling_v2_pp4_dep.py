@@ -3399,6 +3399,22 @@ def test_pp_post_poll_ctx_first_arrival_defers_across_8slot_outage_and_recovers(
             assert sbatches[r].failed_requests == []
             assert getattr(scheds[r], "_k31_pp_sync_refusals", 0) == 0
             assert sreqs[r]._k31_pp_recompute_prefix is False
+
+        # Standalone HTTP worker without `TRTLLM_DISAGG_ROLE=context` does not enable the
+        # context-role first-chunk admission vote, so under `_agent_recovery=True`
+        # `_k31_ctx_reap_bypasses_pp_sync` must retain native PP send-poll consensus instead of
+        # bypassing via the 8-slot health ring.
+        monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
+        pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+        tx_standalone = SimpleNamespace(
+            _mapping=SimpleNamespace(pp_size=2, enable_attention_dp=True, cp_size=1),
+            _ctx_need_pp_sync=True,
+            _kv_cache_manager=SimpleNamespace(enable_block_reuse=True),
+            _agent_recovery=True,
+            _k31_pp_health_comm=object(),
+        )
+        assert pp_runtime._PP_RUNTIME_CFG["context_role"] is False
+        assert pp_runtime._k31_ctx_reap_bypasses_pp_sync(tx_standalone) is False
     finally:
         pp_runtime._PP_RUNTIME_CFG.clear()
         pp_runtime._PP_RUNTIME_CFG.update(saved_cfg)
