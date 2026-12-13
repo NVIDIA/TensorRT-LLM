@@ -794,6 +794,100 @@ def test_zero_size_layers_are_removed_before_pool_allocation(
         manager.shutdown()
 
 
+@pytest.mark.parametrize(
+    ("profiling_quota", "final_quota", "expands_in_place"),
+    [
+        pytest.param(16 << 20, 32 << 20, True, id="same-allocation-granularity"),
+        pytest.param(16 << 20, 2 << 30, False, id="larger-allocation-granularity"),
+        pytest.param(2047 << 20, 2048 << 20, True, id="already-mapped-across-boundary"),
+        pytest.param(2047 << 20, 2052 << 20, True, id="small-growth-across-boundary"),
+    ],
+)
+def test_estimation_expansion_respects_gpu_allocation_granularity(
+    profiling_quota: int, final_quota: int, expands_in_place: bool
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    profiling_config = KvCacheConfig(max_gpu_total_bytes=profiling_quota, host_cache_size=0)
+    manager = KVCacheManagerV2(
+        profiling_config,
+        CacheType.SELF,
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=64,
+        tokens_per_block=32,
+        max_seq_len=64,
+        max_batch_size=1,
+        max_num_tokens=32,
+        mapping=Mapping(),
+        dtype=DataType.HALF,
+        is_estimating_kv_cache=True,
+    )
+    try:
+        initial_quota = manager.impl.get_quota(GPU_LEVEL)
+        initial_addresses = manager.kv_cache_pool_pointers.clone()
+        serving_config = profiling_config.model_copy(update={"max_gpu_total_bytes": final_quota})
+
+        assert manager.expand_from_estimation(serving_config, max_seq_len=64) is expands_in_place
+        assert manager.is_estimating_kv_cache is not expands_in_place
+        assert manager.impl.get_quota(GPU_LEVEL) == (
+            final_quota if expands_in_place else initial_quota
+        )
+        assert torch.equal(manager.kv_cache_pool_pointers, initial_addresses)
+    finally:
+        manager.shutdown()
+
+
+def test_estimation_expansion_honors_peer_rebuild() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    distributed = Mock(local_world_size=1)
+    distributed.allreduce.side_effect = lambda value, op: value
+    profiling_config = KvCacheConfig(max_gpu_total_bytes=16 << 20, host_cache_size=0)
+    with patch.object(
+        Distributed,
+        "get",
+        mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")(
+            staticmethod(lambda mapping: distributed)
+        ),
+    ):
+        manager = KVCacheManagerV2(
+            profiling_config,
+            CacheType.SELF,
+            num_layers=2,
+            num_kv_heads=1,
+            head_dim=64,
+            tokens_per_block=32,
+            max_seq_len=64,
+            max_batch_size=1,
+            max_num_tokens=32,
+            mapping=Mapping(world_size=2, rank=0, tp_size=1, pp_size=2),
+            dtype=DataType.HALF,
+            is_estimating_kv_cache=True,
+        )
+        try:
+            initial_quota = manager.impl.get_quota(GPU_LEVEL)
+            initial_addresses = manager.kv_cache_pool_pointers.clone()
+            quotas_at_veto = []
+
+            def peer_veto(value, op):
+                if op == ReduceOp.MIN and value == 1:
+                    quotas_at_veto.append(manager.impl.get_quota(GPU_LEVEL))
+                    return 0
+                return value
+
+            distributed.allreduce.side_effect = peer_veto
+            serving_config = profiling_config.model_copy(update={"max_gpu_total_bytes": 32 << 20})
+
+            assert not manager.expand_from_estimation(serving_config, max_seq_len=64)
+            assert quotas_at_veto == [initial_quota]
+            assert manager.is_estimating_kv_cache
+            assert manager.impl.get_quota(GPU_LEVEL) == initial_quota
+            assert torch.equal(manager.kv_cache_pool_pointers, initial_addresses)
+        finally:
+            manager.shutdown()
+
+
 def _layer_api_snapshot(manager: KVCacheManagerV2) -> dict:
     """A manager's built cache config and layer-based API, with pool addresses as (pool, offset)."""
     impl = manager.impl
