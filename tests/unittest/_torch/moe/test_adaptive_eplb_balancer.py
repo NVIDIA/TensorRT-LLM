@@ -177,10 +177,11 @@ def test_every_rank_leaves_a_step_uncounted_when_any_rank_runs_context_tokens():
     assert balancer.recording
 
 
-def test_a_counted_forward_gives_the_runtime_its_launch_rows():
+def test_a_counted_forward_gives_the_runtime_its_launch_rows(monkeypatch):
     """The decoder runner hands the balancer every rank's tokens of the forward's MoE launch: a
     forward that counts gives the runtime its busiest rank's tokens times top-k, the rows that size
     its launch bucket; a forward that counts nothing, or comes without the tokens, gives none."""
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     balancer, _ = _replica_layer()
     launched = []
     balancer.runtime = SimpleNamespace(
@@ -194,8 +195,33 @@ def test_a_counted_forward_gives_the_runtime_its_launch_rows():
     _observe(balancer, 2)
     balancer.observe_step_contexts([0, 3, 0, 0], tokens=[60, 64, 0, 4])  # a peer's prefill
     _observe(balancer, 2)
-    balancer.observe_step_contexts([0, 0, 0, 0])  # attention TP: no token exchange
+    balancer.observe_step_contexts([0, 0, 0, 0])  # attention TP without ladder: none
     assert launched == [60 * TOP_K]
+
+    class _Ladder:
+        _maxt_buckets = [32, 128]
+        route_staging = lambda self, *args: None  # noqa: E731
+
+    del balancer._cached_full_launch_tokens
+    balancer.layers[0]._route_staging = _Ladder().route_staging
+    _observe(balancer, 2)
+    balancer.observe_step_contexts([0, 0, 0, 0])  # attention TP with [32, 128] ladder
+    assert launched == [60 * TOP_K, 128 * TOP_K]
+
+    splits = []
+    balancer.enable_update_weights = True
+    balancer.runtime.boundary = lambda: None
+    balancer.runtime.note_split_forward = lambda: splits.append(1)
+    ids = torch.zeros((16, TOP_K), dtype=torch.int32)
+    balancer.start_iter()
+    balancer.layers[0].update_local_statistic(ids, True, True)
+    balancer.end_iter()
+    assert splits == []
+    balancer.start_iter()
+    balancer.layers[0].update_local_statistic(ids, True, False)
+    balancer.layers[0].update_local_statistic(ids, False, True)
+    balancer.end_iter()
+    assert splits == [1]
 
 
 def _preparer(promoted: int):
@@ -1452,7 +1478,13 @@ def test_pass_zero_probes_vote_and_timed_passes_run_without_votes_or_route_alloc
     exchange = Barrier(2, timeout=5)
     event = SimpleNamespace(record=lambda: None, elapsed_time=lambda o: 1.0)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(torch.ops.trtllm, "adaptive_eplb_route_into", reference.route_into, False)
+    out_ptrs: dict[int, set[int]] = {0: set(), 1: set()}
+
+    def spy_route_into(experts, c, st, sl, sh, rank, out, *rest):
+        out_ptrs[int(rank)].add(out.data_ptr())
+        return reference.route_into(experts, c, st, sl, sh, rank, out, *rest)
+
+    monkeypatch.setattr(torch.ops.trtllm, "adaptive_eplb_route_into", spy_route_into, False)
     no_new_empty = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("new_empty"))  # noqa: E731
     monkeypatch.setattr(torch.Tensor, "new_empty", no_new_empty)
     fail_sync = False
@@ -1522,6 +1554,8 @@ def test_pass_zero_probes_vote_and_timed_passes_run_without_votes_or_route_alloc
     ok, votes = _two_ranks(run)
     assert not exchange.broken and all(isinstance(r, np.ndarray) for r in ok), ok
     assert len(votes[0]) == len(votes[1]) == probes + 1 + 3
+    if phase == "fixed":
+        assert len(out_ptrs[0]) == 1 and len(out_ptrs[1]) == 1
     before = [b.kernels for b in backends]
     fail_sync = True
     results, votes = _two_ranks(run)
@@ -1737,14 +1771,14 @@ def test_a_rank_that_cannot_find_or_prepare_its_backends_stops_every_rank(monkey
     module.migrate_model_weights.assert_not_called()
 
 
-@pytest.mark.parametrize("fault", [None, "decision", "runtime", "group"])
+@pytest.mark.parametrize("fault", [None, "decision", "runtime", "store", "group"])
 def test_a_runtime_that_cannot_start_on_one_rank_stops_every_rank(monkeypatch, fault):
     """The decision process and the runtime are built before the start-up vote: a failure of either
-    on rank 1 raises on both ranks, which close what they started and make no group. The statistics
-    group is voted on too: a group that rank 1 cannot create closes both ranks' runtimes, and no
-    rank keeps one."""
+    on rank 1 raises on both ranks, which close what they started and make no group. Client
+    TCPStore connections and Gloo group creation are voted separately so neither stalls peers, and
+    multi-host Ray uses the owner rank's cached node IP when short hostnames map to loopback."""
     rank_of = local()
-    closed, groups = [], []
+    closed, groups, destroyed, dialed, listened = [], [], [], [], []
 
     class Decision:
         def __init__(self, config):
@@ -1765,10 +1799,29 @@ def test_a_runtime_that_cannot_start_on_one_rank_stops_every_rank(monkeypatch, f
             closed.append(("runtime", self.decision.rank))
             self.decision.close()
 
+    class FakeStore:
+        def __init__(self, host, port, world, is_master=False, **kwargs):
+            if is_master:
+                listened.append(host)
+                self.port = 29577
+            else:
+                dialed.append((host, port))
+                if fault == "store" and rank_of.rank == 1:
+                    raise RuntimeError("store unreachable")
+                self.port = port
+
     monkeypatch.setattr(module, "DecisionProcess", Decision)
     monkeypatch.setattr(module, "AdaptiveRuntime", Runtime)
+    monkeypatch.setattr(module.dist, "TCPStore", FakeStore)
     monkeypatch.setattr(module.dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(module.dist, "get_rank", lambda: rank_of.rank)
+    monkeypatch.setattr(module.dist, "get_rank", lambda: 4 + rank_of.rank)
+    monkeypatch.setattr(module.socket, "gethostname", lambda: f"node-{rank_of.rank}")
+    monkeypatch.setattr(module.socket, "gethostbyname", lambda host: "127.0.1.1")
+    monkeypatch.setenv("MASTER_ADDR", "10.0.0.1")
+    cluster = [("10.0.0.1", 0)] * 4 + [("10.0.0.2", 0), ("10.0.0.3", 0)]
+    monkeypatch.setattr(
+        module.tensorrt_llm._utils, "_torch_comm", SimpleNamespace(cluster_info=cluster), False
+    )
 
     def new_group(ranks, **kwargs):
         if fault == "group" and rank_of.rank == 1:
@@ -1777,6 +1830,7 @@ def test_a_runtime_that_cannot_start_on_one_rank_stops_every_rank(monkeypatch, f
         return "group"
 
     monkeypatch.setattr(module.dist, "new_group", new_group)
+    monkeypatch.setattr(module.dist, "destroy_process_group", destroyed.append)
     monkeypatch.setattr(module.torch.cuda, "current_device", lambda: 0)
     balancers = []
     for rank in range(2):
@@ -1793,17 +1847,31 @@ def test_a_runtime_that_cannot_start_on_one_rank_stops_every_rank(monkeypatch, f
         return "started"
 
     results, votes = _two_ranks(run)
-    assert [len(v) for v in votes] == [1, 1] if fault in ("decision", "runtime") else [2, 2]
+    want_votes = 1 if fault in ("decision", "runtime") else 2 if fault == "store" else 3
+    assert [len(v) for v in votes] == [want_votes, want_votes]
     if fault is None:
-        assert results == ["started"] * 2 and groups == [(0, 1)] * 2 and not closed
+        assert listened == ["10.0.0.2"] and dialed == [("10.0.0.2", 29577)]
+        assert results == ["started"] * 2 and groups == [(4, 5)] * 2
+        assert not closed and not destroyed
         assert all(callable(b.runtime.gather) for b in balancers)
+        return
+    if fault == "store":
+        expected = (
+            "RuntimeError: adaptive EPLB could not create its statistics group: "
+            "RuntimeError: store unreachable (EP rank 1)"
+        )
+        assert results == [expected] * 2 and groups == [] and destroyed == []
+        assert all(b.runtime is None for b in balancers)
+        assert sorted(closed) == sorted(
+            [("runtime", r) for r in (0, 1)] + [("decision", r) for r in (0, 1)]
+        )
         return
     if fault == "group":
         expected = (
             "RuntimeError: adaptive EPLB could not create its statistics group: "
             "RuntimeError: no gloo group (EP rank 1)"
         )
-        assert results == [expected] * 2 and groups == [(0, 1)]
+        assert results == [expected] * 2 and groups == [(4, 5)] and destroyed == ["group"]
         assert all(b.runtime is None for b in balancers)
         assert sorted(closed) == sorted(
             [("runtime", r) for r in (0, 1)] + [("decision", r) for r in (0, 1)]
@@ -2002,6 +2070,19 @@ if rank == 1:
 try:
     gather(torch.full((4,), float(rank)), rows, threading.Event())
     print("gathered", [float(row[0]) for row in rows], flush=True)
+    deleted_errs = []
+    class _FailDeleteStore:
+        def __init__(self, inner):
+            self._inner = inner
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+        def delete_key(self, key):
+            deleted_errs.append(key)
+            raise RuntimeError("delete_key boom")
+    gather2 = balancer.ep_gather(group, _FailDeleteStore(stats_store), 2)
+    for seq in range(4):
+        gather2(torch.full((4,), float(rank + 10 * seq)), rows, threading.Event())
+    print("delete_safe", [float(row[0]) for row in rows], len(deleted_errs), flush=True)
 except Exception as exc:
     print("failed", type(exc).__name__, exc, flush=True)
 os._exit(0)
@@ -2011,7 +2092,8 @@ os._exit(0)
 def test_the_statistics_group_waits_out_an_idle_server(tmp_path):
     """Ranks register arrival on ``TCPStore`` before posting ``dist.all_gather`` on ``group``, so
     an idle server waits out any pause without starting a gloo collective early or using a 365-day
-    group timeout: here rank 1 posts 5.5 s after rank 0 arrives, past ``STATS_GROUP_TIMEOUT``."""
+    group timeout: here rank 1 posts 5.5 s after rank 0 arrives, past ``STATS_GROUP_TIMEOUT``, and
+    a failing ``delete_key`` at ``s >= 2`` never aborts a committed gather."""
     import contextlib
     import signal
 
@@ -2039,5 +2121,56 @@ def test_the_statistics_group_waits_out_an_idle_server(tmp_path):
                 os.killpg(process.pid, signal.SIGKILL)
             if process.poll() is None:
                 process.communicate()
+    deleted_total = 0
     for rank, (out, err) in enumerate(outputs):
         assert "gathered [0.0, 1.0]" in out, f"rank {rank}: {out[-2000:]} {err[-4000:]}"
+        assert "delete_safe [30.0, 31.0]" in out, f"rank {rank}: {out[-2000:]} {err[-4000:]}"
+        deleted_total += int(out.split("delete_safe [30.0, 31.0]", 1)[1].split()[0])
+    assert deleted_total >= 2
+
+
+def test_attention_tp_calibration_uses_unhinted_full_rung(monkeypatch):
+    from tensorrt_llm._torch.moe.fused_moe.mega_moe import mega_moe_cute_dsl as mm
+
+    impl = mm.TrtllmCutedslMegaMoeNvfp4Impl
+    monkeypatch.setattr(mm, "get_sm_version", lambda: 100)
+    hints = []
+
+    def build_stub(adp: bool):
+        stub = SimpleNamespace(
+            ep_size=4,
+            num_experts=32,
+            compute_slot_count=8,
+            hidden_size=128,
+            intermediate_size_per_partition=256,
+            expand_intermediate_size_per_partition=512,
+            combine_format="bf16",
+            tactic_autotune=False,
+            apply_topk_in_fc1=True,
+            _shared_expert=None,
+            _maxt_buckets=[256, 1024],
+            routing_method=SimpleNamespace(experts_per_token=6),
+            mapping=SimpleNamespace(enable_attention_dp=adp),
+            _use_in_kernel_fc2_reduce=lambda max_t: False,
+            set_adaptive_launch_tokens=lambda h, output_dtype=None: hints.append(h),
+            quantize_input=lambda x: ("fp4", "sf"),
+            run_moe=lambda ctx: None,
+            _drop_launch_preparation=lambda: None,
+        )
+        stub._decode_launch_hint = lambda t: impl._decode_launch_hint(stub, t)
+        stub._select_launch_max_tokens = lambda c: impl._select_launch_max_tokens(stub, c)
+        stub._decode_tactic = lambda t: impl._decode_tactic(stub, t)
+        return stub
+
+    tp_stub, adp_stub = build_stub(False), build_stub(True)
+    tp_id = impl.decode_calibration_identity(tp_stub, [32, 64, 1025])
+    adp_id = impl.decode_calibration_identity(adp_stub, [32, 64, 1025])
+    assert tp_id["launch_buckets"] == {"32": 1024, "64": 1024}
+    assert tp_id["launch_ladder"] == [1024]
+    assert adp_id["launch_buckets"] == {"32": 256, "64": 256}
+    assert adp_id["launch_ladder"] == [256, 1024]
+    assert tp_id != adp_id
+    for n in (32, 64):
+        stage_tp, _ = impl._make_calibration_stage(tp_stub, n, "x", "s", torch.bfloat16)
+        stage_tp(lambda: torch.zeros((n, 6), dtype=torch.int32))()
+    assert hints == [None, None]
