@@ -272,7 +272,10 @@ def _logic_peer_write_transformer(rank: int, world_size: int) -> None:
                 torch.testing.assert_close(
                     actual.audio_sample, expected.audio_sample, rtol=0, atol=0
                 )
-        assert exchange.completed >= 2 * len(wrappers), exchange.facts()
+        # Every attention call of both forwards ran the exchange, the text refiner's too: a
+        # layer that kept the all-to-all exchange returns the same bits.
+        layers = len(wrappers) + len(candidate.token_refiner.refiner_blocks)
+        assert exchange.completed == 2 * layers, exchange.facts()
         assert unprepared.completed == 0
         # With two heads a rank the layers would return their first head by copy engine. At
         # these few rows the last head apart takes one more FA4 round, so every call keeps

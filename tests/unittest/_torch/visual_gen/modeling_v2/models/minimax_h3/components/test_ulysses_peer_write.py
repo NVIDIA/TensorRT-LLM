@@ -505,6 +505,7 @@ def test_prepare_declines_by_rule() -> None:
         archs=((10, 0), (10, 0)),
         peer_access=True,
         atomics="",
+        verdicts=None,
         probe=(True, ""),
     )
 
@@ -523,7 +524,9 @@ def test_prepare_declines_by_rule() -> None:
                 ]
                 out[rank] = mine
             else:
-                out[:] = [mine] * size
+                # Round two: every rank's peer-access verdict. A case names them when
+                # they differ between the ranks.
+                out[:] = facts["verdicts"] or [mine] * size
 
         def properties(device):
             index = device.index if isinstance(device, torch.device) else device
@@ -588,6 +591,8 @@ def test_prepare_declines_by_rule() -> None:
         (dict(archs=((10, 3), (10, 3))), "SM100 is required on every rank, got [(10, 3)]", 1),
         (dict(archs=((10, 0), (9, 0))), "SM100 is required on every rank", 1),
         (dict(peer_access=False), "rank 0: no peer access to the GPU of rank 1", 2),
+        # One rank alone reports the failure: the others read it from the collective.
+        (dict(verdicts=("", "no peer access to the GPU of rank 0")), "rank 1: no peer access", 2),
         (dict(atomics="native peer atomics unavailable to rank 1"), "native peer atomics", 2),
         (dict(probe=(False, "rank 1: symm_mem.empty failed")), "probe declined: rank 1", 2),
     )

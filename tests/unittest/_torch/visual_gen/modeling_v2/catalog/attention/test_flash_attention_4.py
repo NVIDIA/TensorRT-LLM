@@ -213,6 +213,7 @@ def _exact_fwd(calls):
                 keys=None if seqused_k is None else keys,
                 num_splits=num_splits,
                 out_given=out is not None,
+                scale=kwargs["softmax_scale"],
                 q=q,
                 k=k,
                 v=v,
@@ -265,6 +266,8 @@ def test_last_head_apart_assembles_the_single_call(monkeypatch):
         # The tail call of the single call: all heads, explicit key lengths and key ranges.
         (seq - main_rows, heads, seq, 16, False),
     ]
+    # The stand-in's result does not depend on the scale, so each call's scale is checked here.
+    assert [c["scale"] for c in calls] == [0.25] * 3
     # between() ran after the first heads were queued and before the last head.
     assert order == [1] and len(seen) == 1
     first = seen[0]

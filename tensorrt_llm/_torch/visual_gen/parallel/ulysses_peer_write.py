@@ -283,7 +283,13 @@ class UlyssesPeerWrite:
 
     @property
     def available(self) -> bool:
-        """Whether ``prepare`` found the group eligible and the exchange is still usable."""
+        """Whether ``prepare`` found the group eligible, until ``release`` or a failed reservation.
+
+        The same on every rank, as a choice between this exchange and the all-to-all exchange
+        must be. A rank whose exchange raised between two barriers still answers True and
+        raises at its next exchange: declining alone would send it into a collective that its
+        peers, waiting in a barrier, never join.
+        """
         return self._pool is not None
 
     @torch.inference_mode(False)
@@ -738,7 +744,13 @@ class UlyssesPeerWrite:
             copies = self._ce_copies.get(key)
             if copies is None:
                 copies = self._plan_ce_copies(pool, plan, heads, source_rows, row_stride)
-            event = self._queue_ce_copies(copies, first.data_ptr())
+            try:
+                event = self._queue_ce_copies(copies, first.data_ptr())
+            except BaseException:
+                # A copy queued before the failing one still reads the source: the exchange
+                # keeps it until ``release``.
+                self._ce_output = _CeOutput(first, source_rows, heads, None)
+                raise
             self.last_ce_copies = len(copies)
         self._ce_output = _CeOutput(first, source_rows, heads, event)
 
@@ -1185,7 +1197,9 @@ class UlyssesPeerWrite:
 
         Call on every rank at the same point, before the group is destroyed. Cached views go
         first: they alias the peers' mappings. ``prepare`` arms the exchange again; the
-        identifier stays registered, so compiled graphs keep naming this exchange.
+        identifier stays registered, so compiled graphs keep naming this exchange. A rank whose
+        exchange raised between two barriers keeps refusing exchanges after ``prepare`` too:
+        its process group is lost.
         """
         self._drop_views()
         self._active = None

@@ -552,6 +552,8 @@ def test_ce_output_refuses_misuse_and_latches_on_a_failure(ce_exchanges, monkeyp
         monkeypatch.setattr(peer_write_module, "memcpy_2d", refuse)
         with pytest.raises(RuntimeError, match="cudaMemcpy2DAsync"):
             exchange.start_ce_output(first)
+        # A copy queued before the failing one would still read the source: it stays alive.
+        assert exchange._ce_output.source is first
         with pytest.raises(RuntimeError, match="failed while returning the attention output"):
             exchange.finish_ce_output(last, tail)
 
