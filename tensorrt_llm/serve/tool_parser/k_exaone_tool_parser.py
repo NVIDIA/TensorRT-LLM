@@ -72,6 +72,11 @@ class KExaoneToolParser(Qwen3ToolParser):
                     return text.find(self.bot_token, lead + i + 1)
         return -1
 
+    def _has_wrapped_frame(self, text: str) -> bool:
+        # Keep buffering a bare JSON call that quotes the opening tag, instead
+        # of streaming its prefix as content.
+        return self._frame_start(text) != -1
+
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         if self.bot_token not in text:
             return super().detect_and_parse(text, tools)

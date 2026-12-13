@@ -1735,6 +1735,26 @@ class TestKExaoneToolParser(BaseToolParserTestClass):
         assert names == ["get_weather"]
         assert json.loads(arguments) == {"location": "Seoul"}
 
+    @pytest.mark.parametrize("chunk_size", [1, 7])
+    def test_streaming_bare_call_with_opening_tag_in_string_argument(
+            self, sample_tools, chunk_size):
+        text = ('{"name": "search_web", "arguments": '
+                '{"query": "what does <tool_call> mean"}}')
+        parser = KExaoneToolParser()
+        normal_text, names, arguments = "", [], ""
+        for start in range(0, len(text), chunk_size):
+            result = parser.parse_streaming_increment(
+                text[start:start + chunk_size], sample_tools)
+            normal_text += result.normal_text
+            for call in result.calls:
+                if call.name:
+                    names.append(call.name)
+                arguments += call.parameters or ""
+
+        assert normal_text == ""
+        assert names == ["search_web"]
+        assert json.loads(arguments) == {"query": "what does <tool_call> mean"}
+
     def test_streaming_two_calls_without_separator(self, sample_tools):
         text = (
             '<tool_call>{"name": "get_weather", "arguments": {"location": "LA"}}</tool_call>'

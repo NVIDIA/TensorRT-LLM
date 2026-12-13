@@ -144,7 +144,7 @@ class Qwen3ToolParser(BaseToolParser):
         self._bare_json_buffer += new_text
         accumulated = self._bare_json_buffer
 
-        if self.bot_token in accumulated:
+        if self._has_wrapped_frame(accumulated):
             # Wrapped form: replay the accumulated buffer through the base
             # streaming path.
             self._stream_mode = self._STREAM_MODE_WRAPPED
@@ -224,6 +224,10 @@ class Qwen3ToolParser(BaseToolParser):
         replay = accumulated
         self._bare_json_buffer = ""
         return self._wrapped_streaming(replay, tools)
+
+    def _has_wrapped_frame(self, text: str) -> bool:
+        """Whether buffered stream text holds an opening tag of a wrapped call."""
+        return self.bot_token in text
 
     def _wrapped_streaming(self, new_text: str,
                            tools: List[Tool]) -> StreamingParseResult:
