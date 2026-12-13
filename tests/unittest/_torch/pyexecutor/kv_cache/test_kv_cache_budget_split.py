@@ -38,6 +38,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache import remote_donor
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
+from tensorrt_llm.bindings.internal.batch_manager import CacheType
 from tensorrt_llm.llmapi.llm_args import (
     DFlashDecodingConfig,
     DSparkDecodingConfig,
@@ -199,10 +200,7 @@ class TestSplitGpuBudgetForDraft:
         c._max_seq_len = max_seq_len
         c._max_batch_size = max_batch_size
         c._max_num_tokens = 8192
-        c._mapping = Mock(enable_attention_dp=False, tp_size=2)
-        c._mapping.has_cp_helix.return_value = False
-        c._mapping.pp_layers.return_value = list(range(24))
-        c._mapping.is_last_pp_rank.return_value = True
+        c._mapping = Mapping(world_size=2, tp_size=2)
         c._speculative_config = SimpleNamespace(
             spec_dec_mode=SpeculativeDecodingMode.EAGLE3_ONE_MODEL,
             max_draft_len=3,
@@ -298,10 +296,7 @@ class TestSplitGpuBudgetForDraft:
             draft_kv_configs.append(kwargs["kv_cache_config"])
             return original_get_cache_size_per_token(model_config, *args, **kwargs)
 
-        mapping = Mock(cp_config={}, enable_attention_dp=False, tp_size=1)
-        mapping.has_cp_helix.return_value = False
-        mapping.pp_layers.return_value = [0]
-        mapping.is_last_pp_rank.return_value = True
+        mapping = Mapping()
         draft_model_config.mapping = mapping
         creator = _budget_creator(
             target_kv_config,
@@ -414,10 +409,7 @@ class TestSplitGpuBudgetForDraft:
             return original_get_cache_size_per_token(model_config, *args, **kwargs)
 
         max_batch_size = 2
-        mapping = Mock(cp_config={}, enable_attention_dp=False, tp_size=1)
-        mapping.has_cp_helix.return_value = False
-        mapping.pp_layers.return_value = [0, 1, 2, 3]
-        mapping.is_last_pp_rank.return_value = True
+        mapping = Mapping()
         draft_model_config.mapping = mapping
         # Keep generation headroom at one token to isolate the window math.
         creator = _budget_creator(
@@ -523,8 +515,7 @@ class TestSplitGpuBudgetForDraft:
 
         max_batch_size = 2
         # The second of two pipeline ranks holds global layers 2 and 3.
-        mapping = Mock(cp_config={}, enable_attention_dp=False, tp_size=1)
-        mapping.pp_layers.return_value = [2, 3]
+        mapping = Mapping(world_size=2, pp_size=2, rank=1)
         creator = _budget_creator(
             KvCacheConfig(),
             mapping=mapping,
@@ -714,6 +705,39 @@ class TestSplitGpuBudgetForDraft:
 
         with pytest.raises(RuntimeError, match="GPU budget"):
             c._split_kv_cache_budget_for_draft("max_gpu_total_bytes")
+
+
+@pytest.mark.parametrize(
+    "heads,attention_dp,local_heads", [(8, False, 4), (1, False, 1), (8, True, 8)]
+)
+def test_ulysses_kv_budget_matches_allocated_heads(heads, attention_dp, local_heads):
+    mapping = Mapping(
+        world_size=2,
+        cp_size=2,
+        cp_config={"cp_type": CpType.ULYSSES},
+        enable_attention_dp=attention_dp,
+    )
+    model_config = ModelConfig(
+        mapping=mapping,
+        pretrained_config=PretrainedConfig(
+            num_hidden_layers=1,
+            hidden_size=1024,
+            num_attention_heads=8,
+            num_key_value_heads=heads,
+            head_dim=128,
+        ),
+    )
+    manager = make_host_cache_manager(
+        mapping=mapping, num_kv_heads=heads, cache_type=CacheType.SELF
+    )
+    expected = 2 * local_heads * 128 * 2  # K and V in FP16
+    assert manager.num_kv_heads_per_layer == [local_heads]
+    assert manager.get_cache_bytes_per_token() == expected
+    assert KVCacheManager.get_cache_size_per_token(model_config, mapping, num_layers=1) == expected
+    cost, _ = KVCacheManagerV2.get_cache_size_per_token(
+        model_config, mapping, num_layers=1, tokens_per_block=32
+    )
+    assert cost == expected
 
 
 def test_helix_attention_dp_draft_cost_uses_the_drafter_shard(mocker):
@@ -1686,10 +1710,7 @@ class TestExternalDrafterKvDtype:
             seen_draft_model_configs.append(model_config)
             return original_get_cache_size_per_token(model_config, *args, **kwargs)
 
-        mapping = Mock(cp_config={}, enable_attention_dp=True, tp_size=1)
-        mapping.has_cp_helix.return_value = False
-        mapping.pp_layers.return_value = list(range(self.DRAFT_LAYERS))
-        mapping.is_last_pp_rank.return_value = True
+        mapping = Mapping(enable_attention_dp=True)
         draft_model_config.mapping = mapping
         c = _budget_creator(
             KvCacheConfig(dtype="fp8"),
@@ -2018,6 +2039,21 @@ class TestMambaEffectiveTpSize:
             replicated
         ) == 16 * params.get_states_bytes_per_layer(helix)
 
+        layout = dict(
+            world_size=8,
+            tp_size=2,
+            cp_size=4,
+            cp_config={"cp_type": "HELIX"},
+            enable_attention_dp=True,
+        )
+        replicated = Mapping(**layout)
+        local_tp = Mapping(**layout, helix_adp_local_tp=True)
+        assert mamba_effective_tp_size(replicated) == 1
+        assert mamba_effective_tp_size(local_tp) == 4
+        assert params.get_states_bytes_per_layer(
+            replicated
+        ) == 4 * params.get_states_bytes_per_layer(local_tp)
+
 
 class TestInt8RecurrentStatePool:
     """Target-declared recurrent storage reaches validation and memory budgeting."""
@@ -2248,11 +2284,8 @@ def _v2_model_config(num_layers=24, layer_types=None, sliding_window=None):
     )
 
 
-def _v2_mapping(num_layers=24):
-    mapping = Mock(enable_attention_dp=False, tp_size=2)
-    mapping.pp_layers.return_value = list(range(num_layers))
-    mapping.is_last_pp_rank.return_value = True
-    return mapping
+def _v2_mapping():
+    return Mapping(world_size=2, tp_size=2)
 
 
 class TestCacheBytesPerRequest:
@@ -2399,7 +2432,7 @@ class TestCacheBytesPerRequest:
         mapping = _v2_mapping()
         # An explicit pp_partition posture: distributing a layer count that
         # does not sum to the partition raises. The decline must come first.
-        mapping.pp_layers.side_effect = ValueError
+        mapping.pp_layers = Mock(side_effect=ValueError)
         assert (
             KVCacheManagerV2.get_cache_bytes_per_request(
                 model_config,
@@ -2718,7 +2751,6 @@ class TestPerRequestWeightedSplit:
         c._max_num_tokens = 8192
         c._max_beam_width = 1
         c._mapping = _v2_mapping()
-        c._mapping.has_cp_helix.return_value = False
         c._speculative_config = SimpleNamespace(
             spec_dec_mode=SpeculativeDecodingMode.EAGLE3_ONE_MODEL,
             max_draft_len=3,
@@ -2842,7 +2874,6 @@ class TestPerRequestWeightedSplit:
         c._max_num_tokens = 8192
         c._max_beam_width = 1
         c._mapping = _v2_mapping()
-        c._mapping.has_cp_helix.return_value = False
         c._speculative_config = SimpleNamespace(
             spec_dec_mode=SpeculativeDecodingMode.EAGLE3_ONE_MODEL,
             max_draft_len=3,

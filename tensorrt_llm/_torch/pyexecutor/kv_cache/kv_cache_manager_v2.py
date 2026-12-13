@@ -136,7 +136,12 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManager as KVCacheMa
 from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManagerConfig as KVCacheManagerConfigPy
 from tensorrt_llm.sampling_params import SamplingParams
 
-from ..config_utils import get_layer_attention_window, uses_vswa_kv_cache_layout
+from ..config_utils import (
+    get_layer_attention_window,
+    kv_cache_head_width,
+    kv_cache_tp_size,
+    uses_vswa_kv_cache_layout,
+)
 from ..connectors.kv_cache_connector import KvCacheConnectorManager
 from ..conversation_activity import request_conversation_key
 from ..disagg_gen_prefetch import disagg_gen_prefetch_leases
@@ -1413,7 +1418,7 @@ def _get_static_cache_size_layer_components(
         if not layer_indices:
             layer_indices = [0]
 
-        tp_size = 1 if mapping.enable_attention_dp else mapping.tp_size
+        tp_size = kv_cache_tp_size(mapping)
         cache_sizes_per_token = []
         for layer_idx in layer_indices:
             layer_spec = layer_specs[layer_idx % len(layer_specs)]
@@ -1422,21 +1427,12 @@ def _get_static_cache_size_layer_components(
             cache_sizes_per_token.append(2 * layer_spec.head_dim * num_kv_heads)
     else:
         num_key_value_heads = getattr(config, "num_key_value_heads", config.num_attention_heads)
-        if isinstance(num_key_value_heads, Iterable):
-            num_key_value_heads = sum(num_key_value_heads) / len(num_key_value_heads)
-        tp_size = 1 if mapping.enable_attention_dp else mapping.tp_size
         head_dim = getattr(config, "head_dim", None)
         if not isinstance(head_dim, int):
             head_dim = config.hidden_size // config.num_attention_heads
-        if is_external_draft and isinstance(num_key_value_heads, int) and draft_pool_fixes:
-            # A standalone drafter's pool is allocated with ceil(heads / tp) heads per rank (__init__'s
-            # num_kv_heads_per_layer): with fewer KV heads than ranks every rank keeps one whole head. Its
-            # windowed pool is funded in tokens and converted to bytes with this cost, so costing heads / tp
-            # under-funds it ("Draft KV cache context resize failed"). Per-layer head lists (averaged above)
-            # keep the floor formula below; no standalone drafter uses them.
-            head_dim = head_dim * ((num_key_value_heads + tp_size - 1) // tp_size)
-        else:
-            head_dim = head_dim * num_key_value_heads // tp_size
+        head_dim = kv_cache_head_width(
+            mapping, head_dim, num_key_value_heads, round_up=is_external_draft and draft_pool_fixes
+        )
         cache_sizes_per_token = [2 * head_dim]
         layer_indices = None
 
@@ -3004,9 +3000,7 @@ class KVCacheManagerV2(BaseResourceManager):
         )
         assert self.max_copy_beam_width >= self.max_beam_width
 
-        tp_size = mapping.tp_size
-        if mapping.enable_attention_dp:
-            tp_size = 1
+        tp_size = kv_cache_tp_size(mapping)
 
         self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim

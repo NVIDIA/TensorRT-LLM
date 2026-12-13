@@ -175,7 +175,8 @@ class MappingBase:
         if not (dwdp_size
                 > 1) and self.moe_tp_cluster_ep_size != moe_world_size:
             raise ValueError(
-                "moe_tp_size * moe_ep_size * moe_cluster_size must equal to moe_world_size, "
+                "moe_tp_size * moe_ep_size * moe_cluster_size must equal to moe_world_size "
+                "(tp_size * cp_size), "
                 f"but got {self.moe_tp_cluster_ep_size} != {moe_world_size}")
 
         attn_tp_cp_size = attn_tp_size * attn_cp_size

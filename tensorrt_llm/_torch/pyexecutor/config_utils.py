@@ -21,6 +21,7 @@ from tensorrt_llm.logger import logger
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
+    from tensorrt_llm.mapping import Mapping
     from tensorrt_llm.models.modeling_utils import QuantConfig
 
 
@@ -582,6 +583,34 @@ def get_qwen3_hybrid_layer_masks(config):
         layer_type == "linear_attention" for layer_type in layer_types
     ]
     return layer_mask, mamba_layer_mask
+
+
+def kv_cache_tp_size(mapping: "Mapping") -> int:
+    """Number of ranks sharing the KV heads of a single request."""
+    if mapping.enable_attention_dp:
+        return 1
+    if mapping.has_cp_ulysses():
+        return mapping.attn_tp_size
+    return mapping.tp_size
+
+
+def kv_cache_head_width(mapping: "Mapping",
+                        head_dim: int,
+                        num_kv_heads: Union[int, Sequence[int]],
+                        *,
+                        round_up: bool = False) -> int:
+    """Average per-layer width of the keys or values held by one rank."""
+    tp = kv_cache_tp_size(mapping)
+    if isinstance(num_kv_heads, int):
+        # Ulysses and standalone draft pools allocate whole heads even when
+        # there are fewer KV heads than attention ranks.
+        if round_up or mapping.has_cp_ulysses():
+            return head_dim * ((num_kv_heads + tp - 1) // tp)
+        return head_dim * num_kv_heads // tp
+    if mapping.has_cp_ulysses():
+        local_heads = sum((heads + tp - 1) // tp for heads in num_kv_heads)
+        return head_dim * local_heads // len(num_kv_heads)
+    return int(head_dim * (sum(num_kv_heads) / len(num_kv_heads)) // tp)
 
 
 def mamba_effective_tp_size(mapping) -> int:

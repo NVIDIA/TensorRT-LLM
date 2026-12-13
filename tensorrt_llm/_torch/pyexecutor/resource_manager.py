@@ -22,8 +22,8 @@ from abc import ABC, abstractmethod
 from collections import OrderedDict, defaultdict, deque
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import (TYPE_CHECKING, Callable, Dict, Iterable, List, Literal,
-                    NamedTuple, Optional, Sequence, Set, Tuple, Union, overload)
+from typing import (TYPE_CHECKING, Callable, Dict, List, Literal, NamedTuple,
+                    Optional, Sequence, Set, Tuple, Union, overload)
 
 import torch
 
@@ -51,7 +51,8 @@ from tensorrt_llm.sampling_params import SamplingParams
 from ..._utils import binding_to_torch_dtype, mpi_rank, nvtx_range
 from ...logger import logger
 from ...mapping import Mapping
-from .config_utils import uses_vswa_kv_cache_layout
+from .config_utils import (kv_cache_head_width, kv_cache_tp_size,
+                           uses_vswa_kv_cache_layout)
 from .connectors.kv_cache_connector import KvCacheConnectorManager
 from .llm_request import LlmRequest, LlmRequestState, get_draft_token_length
 from .scheduler import ScheduledRequests
@@ -591,9 +592,7 @@ class KVCacheManager(BaseResourceManager):
         # cross-cache manager can still prepare its own copy.
         self._preprepared_dummy_request_ids: set[int] = set()
 
-        tp_size = mapping.tp_size
-        if mapping.enable_attention_dp:
-            tp_size = 1
+        tp_size = kv_cache_tp_size(mapping)
 
         if isinstance(num_kv_heads, int):
             self.num_kv_heads_per_layer = [
@@ -1871,9 +1870,6 @@ class KVCacheManager(BaseResourceManager):
         # assert not is_hybrid_linear(config)
         num_key_value_heads = getattr(config, 'num_key_value_heads',
                                       config.num_attention_heads)
-        if isinstance(num_key_value_heads, Iterable):
-            num_key_value_heads = sum(num_key_value_heads) / len(
-                num_key_value_heads)
 
         # get head dim
         mla = hasattr(config,
@@ -1882,11 +1878,11 @@ class KVCacheManager(BaseResourceManager):
             head_dim = config.kv_lora_rank + config.qk_rope_head_dim
             kv_factor = 1
         else:
-            tp_size = 1 if mapping.enable_attention_dp else mapping.tp_size
             head_dim = getattr(config, "head_dim", None)
             if not isinstance(head_dim, int):
                 head_dim = config.hidden_size // config.num_attention_heads
-            head_dim = head_dim * num_key_value_heads // tp_size
+            head_dim = kv_cache_head_width(mapping, head_dim,
+                                           num_key_value_heads)
             kv_factor = 2
 
         num_attention_layers = KVCacheManager._resolve_num_attention_layers(

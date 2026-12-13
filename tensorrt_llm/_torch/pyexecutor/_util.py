@@ -2285,9 +2285,7 @@ class KvCacheCreator:
         model_config = self._model_engine.model.model_config
         if model_config.attn_backend == "VANILLA":
             # Make build_managers call configure_kv_cache_capacity() for
-            # the V2 memory quota. Non-HELIX CP has no sizing path there;
-            # HELIX never reaches here, since Helix MLA requires the TRTLLM
-            # backend.
+            # the V2 memory quota. Ulysses uses the standard TP sizing path.
             if (self._is_kv_cache_manager_v2
                     and not _cp_splits_kv(self._mapping)):
                 self._skip_est = True
@@ -3421,7 +3419,7 @@ class KvCacheCreator:
                 head_dim = config.hidden_size // config.num_attention_heads
         dtype = self._layer_spec_dtype(model_config, fallback_dtype)
         # Attention DP replicates attention weights, so every rank holds all heads.
-        tp_size = 1 if self._mapping.enable_attention_dp else self._mapping.tp_size
+        tp_size = config_utils.kv_cache_tp_size(self._mapping)
         return ceil_div(heads, tp_size), head_dim, dtype, k_only
 
     @staticmethod

@@ -1225,8 +1225,7 @@ def test_v2_cache_size_per_token_models_generation_swa_cost(preemption):
         def get_num_attention_layers(self):
             return 3
 
-    mapping = Mock(enable_attention_dp=False, tp_size=1)
-    mapping.pp_layers.return_value = [0, 1, 2]
+    mapping = Mapping()
 
     no_scratch_size_per_token = CacheCost.from_raw(
         KVCacheManagerV2.get_cache_size_per_token(
@@ -1277,8 +1276,7 @@ def test_v2_static_cache_size_preserves_window_pattern_phase_across_pp(max_seq_l
         def get_num_attention_layers(self) -> int:
             return 5
 
-    mapping = Mock(enable_attention_dp=False, tp_size=1)
-    mapping.pp_layers.return_value = [3]
+    mapping = Mapping(world_size=5, pp_size=5, rank=3)
 
     cache_cost = CacheCost.from_raw(
         KVCacheManagerV2.get_cache_size_per_token(
@@ -1311,8 +1309,7 @@ def test_v2_cache_size_per_token_charges_reuse_window_lookahead():
     class UnsupportedKVCacheManagerV2(KVCacheManagerV2):
         _supports_reuse_match_backoff = False
 
-    mapping = Mock(enable_attention_dp=False, tp_size=1)
-    mapping.pp_layers.return_value = [0]
+    mapping = Mapping()
     spec_config = MTPDecodingConfig(max_draft_len=1, use_mtp_vanilla=True)
     kwargs = dict(
         tokens_per_block=64,
@@ -2883,8 +2880,12 @@ def test_create_kv_cache_manager_preserves_explicit_storage_specs(
     )
 
 
-@pytest.mark.parametrize("attention_dp", [False, True])
-def test_unified_layout_uses_model_provided_geometry(attention_dp: bool) -> None:
+@pytest.mark.parametrize(
+    "attention_dp,cp_size,local_heads", [(False, 1, 2), (True, 1, 4), (False, 2, 1)]
+)
+def test_unified_layout_uses_model_provided_geometry(
+    attention_dp: bool, cp_size: int, local_heads: int
+) -> None:
     model_config = SimpleNamespace(
         pretrained_config=SimpleNamespace(
             num_attention_heads=16, num_key_value_heads=8, head_dim=128
@@ -2894,10 +2895,12 @@ def test_unified_layout_uses_model_provided_geometry(attention_dp: bool) -> None
         * 3,
     )
     creator = object.__new__(KvCacheCreator)
-    creator._mapping = SimpleNamespace(tp_size=2, enable_attention_dp=attention_dp)
+    creator._mapping = Mapping(
+        world_size=2 * cp_size, tp_size=2, cp_size=cp_size, enable_attention_dp=attention_dp
+    )
 
     assert creator._dflash_kv_layout(model_config, torch.bfloat16) == (
-        4 if attention_dp else 2,
+        local_heads,
         256,
         DataType.BF16,
         False,

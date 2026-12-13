@@ -1355,6 +1355,23 @@ def test_single_cp_rank_mapping_carries_no_cp_config(cp_config):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("backend,skip_estimation,expected", [
+    ("TRTLLM", "0", True),
+    ("TRTLLM", "1", False),
+    ("VANILLA", "0", False),
+])
+def test_ulysses_cache_estimation_policy(monkeypatch, backend, skip_estimation,
+                                         expected):
+    monkeypatch.setenv("TRTLLM_SKIP_KV_CACHE_ESTIMATION", skip_estimation)
+    args = TorchLlmArgs(model="/tmp/dummy_model",
+                        context_parallel_size=2,
+                        cp_config=CpConfig(cp_type="ULYSSES"),
+                        attn_backend=backend)
+    assert args.parallel_config.to_mapping().attn_tp_size == 2
+    assert args._kv_cache_estimation_runs() is expected
+
+
+@pytest.mark.cpu_only
 def test_context_parallelism_mapping_keeps_cp_config():
     args = TorchLlmArgs(model="/tmp/dummy_model",
                         context_parallel_size=2,

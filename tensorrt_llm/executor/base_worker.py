@@ -548,11 +548,15 @@ class BaseWorker(GenerationExecutor):
     def _max_seq_len_counts_whole_sequence(self) -> bool:
         """Whether max_seq_len bounds the whole sequence, not a rank's share.
 
-        Helix on KVCacheManagerV2 sizes the cache in global tokens; the other
-        context-parallel layouts hold up to max_seq_len tokens on each rank.
+        Ulysses keeps the full prompt on each rank. Helix on KVCacheManagerV2
+        also sizes the cache in global tokens.
         """
         mapping = getattr(self, "mapping", None)
-        if mapping is None or not mapping.has_cp_helix():
+        if mapping is None:
+            return False
+        if mapping.has_cp_ulysses():
+            return True
+        if not mapping.has_cp_helix():
             return False
         from .._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
             KVCacheManagerV2

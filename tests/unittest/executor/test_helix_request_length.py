@@ -38,7 +38,8 @@ def worker(monkeypatch):
         (8, "HELIX", True, 1024, 1017, 32, 7),
         (1, "HELIX", True, 1024, 1000, 64, 24),
         (8, "HELIX", False, 128, 1000, 64, 3),
-        (8, "ULYSSES", False, 128, 1000, 64, 3),
+        (8, "ULYSSES", False, 128, 125, 64, 3),
+        (8, "ULYSSES", True, 128, 125, None, 3),
     ],
 )
 def test_submit_respects_sequence_budget(
@@ -59,11 +60,19 @@ def test_submit_respects_sequence_budget(
     assert admitted.num_input_tokens == prompt_len
 
 
-@pytest.mark.parametrize("prompt_len", [1048576, 1048577])
-def test_submit_rejects_helix_prompt_without_generation_room(worker, prompt_len):
-    worker.mapping = Mapping(world_size=8, cp_size=8, cp_config={"cp_type": "HELIX"})
-    worker.engine.kv_cache_manager = Mock(spec=KVCacheManagerV2)
-    worker.max_seq_len = 1048576
+@pytest.mark.parametrize(
+    "cp_type,use_v2,limit,prompt_len",
+    [
+        ("HELIX", True, 1048576, 1048576),
+        ("HELIX", True, 1048576, 1048577),
+        ("ULYSSES", False, 128, 1000),
+        ("ULYSSES", True, 128, 128),
+    ],
+)
+def test_submit_rejects_prompt_without_generation_room(worker, cp_type, use_v2, limit, prompt_len):
+    worker.mapping = Mapping(world_size=8, cp_size=8, cp_config={"cp_type": cp_type})
+    worker.engine.kv_cache_manager = Mock(spec=KVCacheManagerV2) if use_v2 else SimpleNamespace()
+    worker.max_seq_len = limit
     request = GenerationRequest(
         prompt_token_ids=[1] * prompt_len,
         sampling_params=SamplingParams(max_tokens=1),
@@ -72,5 +81,5 @@ def test_submit_rejects_helix_prompt_without_generation_room(worker, prompt_len)
     with pytest.raises(RequestError) as exc:
         worker.submit(request)
 
-    assert str(exc.value) == context_length_exceeded_message(1048576, prompt_len)
+    assert str(exc.value) == context_length_exceeded_message(limit, prompt_len)
     worker.engine.enqueue_request.assert_not_called()

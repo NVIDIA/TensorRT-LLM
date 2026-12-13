@@ -470,38 +470,49 @@ def test_helix_dummy_min_tokens_applies_to_generation_only() -> None:
         manager.shutdown()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "cp_type, use_v2, estimates, skip_est",
+    "cp_type, backend, use_v2, estimates, skip_est",
     [
-        ("HELIX", True, False, True),
-        ("HELIX", False, False, False),
-        ("RING", True, False, False),
-        ("ULYSSES", True, True, False),
+        ("HELIX", "TRTLLM", True, False, True),
+        ("HELIX", "TRTLLM", False, False, False),
+        ("RING", "TRTLLM", True, False, False),
+        ("ULYSSES", "TRTLLM", True, True, False),
+        ("ULYSSES", "VANILLA", True, False, True),
     ],
 )
 def test_estimation_prepare_promotes_skip_est_for_v2(
-    monkeypatch: pytest.MonkeyPatch, cp_type: str, use_v2: bool, estimates: bool, skip_est: bool
+    monkeypatch: pytest.MonkeyPatch,
+    cp_type: str,
+    backend: str,
+    use_v2: bool,
+    estimates: bool,
+    skip_est: bool,
 ) -> None:
-    """Disaggregated helix disables estimation; with a V2 manager it must also
-    promote _skip_est so build_managers() calls configure_kv_cache_capacity().
-    Other CP types must NOT be promoted: configure_kv_cache_capacity has no
-    sizing path for Ring, and Ulysses profiles the TP layout."""
-    from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
+    """Disaggregated Helix and VANILLA Ulysses need a V2 quota without profiling."""
+    from tensorrt_llm._torch.distributed import Distributed
+    from tensorrt_llm._torch.pyexecutor._util import CacheCost, KvCacheCreator
     from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
     from tensorrt_llm.mapping import Mapping
 
     free_bytes = 1 << 30
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (free_bytes, free_bytes))
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda: {"allocated_bytes.all.current": 0})
+    dist = SimpleNamespace(allreduce=lambda value, op: value)
+    monkeypatch.setattr(Distributed, "get", lambda mapping: dist)
+    monkeypatch.setattr(KvCacheCreator, "_get_kv_size_per_token", lambda self: CacheCost(slope=64))
     manager_cls = KVCacheManagerV2 if use_v2 else KVCacheManager
     monkeypatch.setattr(KvCacheCreator, "_get_model_kv_cache_manager_cls", lambda self: manager_cls)
     config = KvCacheConfig(free_gpu_memory_fraction=0.5)
     model_config = SimpleNamespace(
-        attn_backend="TRTLLM", pretrained_config=SimpleNamespace(vocab_size=128)
+        attn_backend=backend, pretrained_config=SimpleNamespace(vocab_size=128)
     )
     creator = KvCacheCreator(
         model_engine=SimpleNamespace(
             model=SimpleNamespace(model_config=model_config),
+            mm_encoder_cache=None,
             batch_size=1,
             max_cuda_graph_batch_size=1,
             max_seq_len=127,
@@ -515,7 +526,12 @@ def test_estimation_prepare_promotes_skip_est_for_v2(
         max_seq_len=127,
         max_batch_size=1,
         kv_cache_config=config,
-        llm_args=SimpleNamespace(cache_transceiver_config=None, disable_overlap_scheduler=True),
+        llm_args=SimpleNamespace(
+            cache_transceiver_config=None,
+            disable_overlap_scheduler=True,
+            enable_chunked_prefill=False,
+            cuda_graph_config=None,
+        ),
         speculative_config=None,
         sparse_attention_config=None,
         profiling_stage_data=None,
