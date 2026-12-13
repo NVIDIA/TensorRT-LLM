@@ -524,8 +524,64 @@ class BaseLLM:
                         f"{self.__class__.__name__} got invalid argument: {key}"
                     )
 
+            resolved_tokenizer_dir: Optional[Path] = None
+            effective_tokenizer = tokenizer
+            if self._is_remote_engine_frontend and not skip_tokenizer_init:
+                tok_raw = (str(tokenizer).strip() if isinstance(
+                    tokenizer, (str, Path)) else "")
+                model_raw = (str(model).strip() if isinstance(
+                    model, (str, Path)) else "")
+                resolved_tokenizer_dir = Path(tok_raw) if tok_raw else None
+                if (resolved_tokenizer_dir is not None
+                        and not resolved_tokenizer_dir.is_dir()
+                        and not tok_raw.startswith((".", "/", "~"))):
+                    same_as_model = bool(model_raw) and tok_raw == model_raw
+                    tok_rev = tokenizer_revision or (revision
+                                                     if same_as_model else None)
+                    tok_spec = tok_raw
+                elif (tokenizer is None and model_raw
+                      and not Path(model_raw).is_dir()
+                      and not model_raw.startswith((".", "/", "~"))
+                      and (tokenizer_revision is not None or
+                           (kwargs.get("custom_tokenizer")
+                            and revision is not None))):
+                    tok_rev = tokenizer_revision or revision
+                    tok_spec = model_raw
+                else:
+                    tok_rev = None
+                    tok_spec = ""
+                if tok_spec:
+                    from .llm_utils import _REMOTE_METADATA_PATTERNS
+                    from .utils import download_hf_partial
+                    tok_patterns = list(_REMOTE_METADATA_PATTERNS)
+                    if trust_remote_code:
+                        tok_patterns.append("*.py")
+                    try:
+                        cached_tok_dir = download_hf_partial(
+                            tok_spec,
+                            allow_patterns=tok_patterns,
+                            revision=tok_rev,
+                        )
+                    except Exception as exc:
+                        if tok_rev is not None:
+                            raise ValueError(
+                                f"Failed to resolve tokenizer snapshot for {tok_spec!r} "
+                                f"at revision {tok_rev!r}: {exc}") from exc
+                        logger.warning(
+                            f"Failed to download tokenizer metadata for {tok_spec!r}: {exc}"
+                        )
+                    else:
+                        if cached_tok_dir.is_dir():
+                            resolved_tokenizer_dir = cached_tok_dir
+                            effective_tokenizer = cached_tok_dir
+                        elif tok_rev is not None:
+                            raise ValueError(
+                                f"Tokenizer snapshot for {tok_spec!r} at revision "
+                                f"{tok_rev!r} did not resolve to a local directory: "
+                                f"{cached_tok_dir}")
+
             self.args = llm_args_cls(model=model,
-                                     tokenizer=tokenizer,
+                                     tokenizer=effective_tokenizer,
                                      tokenizer_mode=tokenizer_mode,
                                      skip_tokenizer_init=skip_tokenizer_init,
                                      trust_remote_code=trust_remote_code,
@@ -614,32 +670,7 @@ class BaseLLM:
             self._encoder_executor = None
 
             self._hf_model_dir: Optional[Path] = None
-            tok_raw = (str(tokenizer).strip() if isinstance(
-                tokenizer, (str, Path)) else "")
-            self._tokenizer_dir: Optional[Path] = (Path(tok_raw)
-                                                   if tok_raw else None)
-            if (self._is_remote_engine_frontend
-                    and self._tokenizer_dir is not None
-                    and not self._tokenizer_dir.is_dir() and "/" in tok_raw
-                    and not tok_raw.startswith((".", "/"))):
-                try:
-                    from .llm_utils import _REMOTE_METADATA_PATTERNS
-                    from .utils import download_hf_partial
-                    tok_patterns = list(_REMOTE_METADATA_PATTERNS)
-                    if self.args.trust_remote_code:
-                        tok_patterns.append("*.py")
-                    tok_rev = self.args.tokenizer_revision or self.args.revision
-                    cached_tok_dir = download_hf_partial(
-                        tok_raw,
-                        allow_patterns=tok_patterns,
-                        revision=tok_rev,
-                    )
-                    if cached_tok_dir.is_dir():
-                        self._tokenizer_dir = cached_tok_dir
-                except Exception as exc:
-                    logger.warning(
-                        f"Failed to download tokenizer metadata for {tok_raw!r}: {exc}"
-                    )
+            self._tokenizer_dir: Optional[Path] = resolved_tokenizer_dir
             self._hf_model_config = None
             # The EOS token id or ids config.json names, for a tokenizer and
             # a generation_config.json that name none.
@@ -1922,7 +1953,9 @@ class BaseLLM:
             sampling_params,
             fused_sampling=bool(mode is not None and mode.is_fused),
             logit_edits_unsupported=spec_sampler_base.
-            logit_edits_unsupported_reason(self.args.speculative_config))
+            logit_edits_unsupported_reason(self.args.speculative_config),
+            target_logprobs_unsupported=spec_sampler_base.
+            target_logprobs_unsupported_reason(self.args.speculative_config))
         if reason is not None:
             raise RequestError(reason)
 

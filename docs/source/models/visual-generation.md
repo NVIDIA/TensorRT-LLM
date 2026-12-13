@@ -51,6 +51,7 @@ TensorRT-LLM **VisualGen** provides a unified inference stack for diffusion mode
 | `nvidia/Cosmos3-Super-Image2Video-4Step` | Image-to-Video (DMD2-distilled, fixed 4-step schedule) |
 | `nvidia/Cosmos3-Edge` | Text-to-Image, Text-to-Video, Image-to-Video (Nemotron-dense backbone, 480p-native) |
 | `nvidia/Cosmos3-Edge-FP8` | Text-to-Image, Text-to-Video, Image-to-Video (static ModelOpt FP8, W8A8/W8A16 step policy) |
+| `nvidia/Cosmos3-Nano-Sim-Bimanual` | Action-conditioned video (forward dynamics from a first frame and an action trajectory, generated chunk by chunk over a K/V cache) |
 | `hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v` | Text-to-Video |
 | `hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-720p_t2v` | Text-to-Video |
 | `MiniMaxAI/MiniMax-H3`\* | Text-to-Video, First/Last-Frame-to-Video, Reference-to-Video (all with Audio) |
@@ -80,7 +81,7 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 | **Qwen-Image** | Yes | Yes | Yes | Yes | No | No | Yes | Yes | No | Yes | Yes | Yes | Yes | Yes | No | No | No |
 | **Qwen-Image-Layered** | Yes | No | No | Yes | No | No | No | No | No | Yes | Yes | Yes | No | No | No | No | No |
 | **Qwen-Image-Edit-2511** | Yes | Yes | No | No | No | No | Yes | Yes | No | Yes | Yes | Yes | No | No | No | No | No |
-| **Cosmos3** | Yes | Yes | No | No | Yes\*\* | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No | No | Yes | No | No |
+| **Cosmos3**\*\*\*\* | Yes | Yes | No | No | Yes\*\* | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No | No | Yes | No | No |
 | **HunyuanVideo 1.5** | Yes | Yes | No | No | No | No | No | No | No | No | No | Yes | No | No | No | No | No |
 | **GlmImage** | Yes | Yes | No | No | No | No | No | No | No | No | No | Yes | No | No | No | No | No |
 
@@ -89,6 +90,8 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 \*\* SeaCache on Cosmos3: single-GPU base (non-distilled) checkpoints, multi-frame video generation without audio, action or transfer controls; see [SeaCache](#seacache).
 
 \*\*\* With CUDA graphs on, Cache-DiT caches blocks only on FLUX.1 and FLUX.2, which capture each block as its own graph. Other models capture the whole transformer forward, so Cache-DiT caches nothing; disable `cuda_graph_config.enable` to use Cache-DiT with them. See [VisualGen CUDA Graphs](../features/visualgen-cuda-graph.md).
+
+\*\*\*\* `nvidia/Cosmos3-Nano-Sim-Bimanual` generates the video chunk by chunk over a K/V cache instead of denoising the whole clip, and needs the `CUDNN` or `TRTLLM` attention backend. For this checkpoint, Ulysses parallelism, CUDA Graph and `trtllm-serve` are supported. Tensor parallelism, CFG parallelism and static FP8 checkpoints are refused at load. SeaCache and torch.compile do not apply: SeaCache rejects few-step checkpoints, and torch.compile covers a forward path the chunked generation does not run. The remaining columns have not been validated on this checkpoint.
 
 † MiniMax-H3 Ulysses supports `VANILLA`, `FA4`, unquantized `FLASHINFER`, `TRTLLM` without a quantized recipe or `skip_softmax`, and `CUTEDSL` with DeCo-Attention (`algorithm: deco_attention`); other recipes fail at load. On `TRTLLM` sparse routes, a per-tensor FP8 recipe runs routed calls unquantized; use a block-scaled Sage recipe to quantize Q/K/V. `TRTLLM` attention on MiniMax-H3 is restricted to SM100 and SM103.
 

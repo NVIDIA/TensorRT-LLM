@@ -1162,6 +1162,7 @@ def _published_receive(
         aux,
         timeout_s=1.0 if watchdog is not None else None,
         retirement_watchdog=watchdog,
+        prompt_embeds_digest=None,
     )
 
     def publish(task: KVRecvTask) -> None:
@@ -4959,8 +4960,10 @@ def test_rank_local_parent_timeout_delivers_failure_to_each_idle_candidate(
             for call in engine.resource_manager.free_resources.call_args_list
         ]
         assert sorted(released) == sorted((parent.py_request_id, child.py_request_id))
-    errors = engines[0]._await_any_response(timeout=0)
-    assert sorted(response.request_id for response in errors if response.error_msg) == [11, 12]
+    # The sequence group's client gets one terminal error, under the parent's id.
+    responses = engines[0]._await_any_response(timeout=0)
+    assert [response.request_id for response in responses] == [11]
+    assert responses[0].error_msg is not None
 
 
 @pytest.mark.parametrize("parent_has_fence", [False, True], ids=["child-fence", "both-fences"])
@@ -5319,5 +5322,6 @@ def test_gen_failure_stops_unpublished_sampling_sibling(
     for _, aux in published.values():
         aux.free_slot.assert_called_once_with(0)
     responses = engines[0].await_responses(timeout=timedelta(0))
-    assert {resp.request_id for resp in responses} == {11, 12}
-    assert len(responses) == 2 and all(resp.error_msg is not None for resp in responses)
+    # The sequence group's client gets one terminal error, under the parent's id.
+    assert [resp.request_id for resp in responses] == [11]
+    assert responses[0].error_msg is not None

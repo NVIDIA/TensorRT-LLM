@@ -206,6 +206,7 @@ class _DummyModelEngine:
             max_seq_len: Effective sequence length reported by the model engine.
         """
         self.warmup_purpose = None
+        self.moe_load_balancer = None
         self.attn_runtime_features = attn_runtime_features
         self.metrics = {}
         self.max_seq_len = max_seq_len
@@ -657,6 +658,7 @@ def test_executor_startup_releases_encoder_profile_after_failure(
             attn_runtime_features=kwargs["attn_runtime_features"],
             mm_encoder_cache=None,
             metrics={},
+            moe_load_balancer=None,
             set_warmup_purpose=lambda purpose: None,
             spec_config=None,
         )
