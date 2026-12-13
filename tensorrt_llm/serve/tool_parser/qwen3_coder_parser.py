@@ -852,7 +852,7 @@ class Qwen3CoderToolParser(BaseToolParser):
         """
         if self.grammar_constrained:
             return {
-                match.group(1).strip(): _trim_wrapping_newlines(match.group(2))
+                match.group(1): _trim_wrapping_newlines(match.group(2))
                 for match in _CLOSED_PARAMETER.finditer(body)
             }
         values = {}
