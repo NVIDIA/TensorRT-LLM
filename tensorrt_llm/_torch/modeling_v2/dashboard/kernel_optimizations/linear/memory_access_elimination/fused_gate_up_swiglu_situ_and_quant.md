@@ -7,6 +7,7 @@ Merges dense MLP or MoE shared-expert `gate_up_proj` GEMM with gated SiLU/SiTU a
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Eliminates `[M, 2I]` intermediate HBM write+read and extra activation launch; bandwidth savings scale linearly with `M * 2I` (e.g., `2I = 34816` in `qwen3_5` vs. Split-K launch reduction at `M <= 64`). (*Tracked dimensions*: `M`, `N (2 x Intermediate Width)`, `Arch`)
 - **Eligibility Condition**: All models with gated MLPs (`SwiGLU` / `SwiGLU-OAI` / `SiTU`) in dense layers or shared experts.
 - **Eligible (Architecture / Config Conditions)**: **13/13** Models (**49/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
@@ -18,8 +19,13 @@ Merges dense MLP or MoE shared-expert `gate_up_proj` GEMM with gated SiLU/SiTU a
 |---|---|---|---|---|
 | 3 (2) | 4 (3) | 4 (3) | 2 (2) | 2 (2) |
 
+**Observed Adoption by `N` (Output Width) Regime** (`Targets (Models)`):
+
+| `Narrow-N (<= 512)` | `Standard-N (513..8192)` | `Wide-N (>= 12288)` |
+|---|---|---|
+| 0 | 3 (2) | 2 (2) |
+
 - **Stratified by Architecture**: `SM100`: **1/12** | `SM103`: **1/22** | `SM107`: **2/26** | `SM120`: **1/1**
-- **Stratified by Topology**: `Attn-TP>1`: **3/33** | `Attn-DP/DEP`: **0/10** | `Helix/Other`: **2/6**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Separate `gate_up` GEMM + `SiLU/SiTU` activation kernel (or folded SwiGLU inside *down_proj* prologue in `k3_ctm_gemv_swiglu` / `m3_mx_gemv`) (**44**)
 - **Observed Hardware Constraints & Measured Caveats**:
   - `qwen3_5`: `_SWIGLU_EPILOGUE_MIN_ROWS = 41` (non-tuning); `M <= 40` stays on W4A16 GEMV/Marlin without activation quantization.

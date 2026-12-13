@@ -9,6 +9,7 @@ Eliminates local intermediate HBM buffers by pushing `o_proj`/shared-down GEMM o
 
 ### Item 1: Fused GEMM + Direct Peer Workspace Push (`AR_PUSH`)
 
+- **Governing Hardware Principle & Dimensions**: Pushes `[M, H]` partial sums directly into peer Lamport buffers (`O(M * TP)` wire traffic) when `Attn-TP > 1` / `Helix` requires downstream AllReduce and `split <= 4`. (*Tracked dimensions*: `M`, `Topology (Attn-TP>1 / Helix)`, `K` (`split <= 4`), `Arch`)
 - **Eligibility Condition**: Multi-rank attention-TP or Helix-CP targets performing all-reduce after row-parallel projections (`o_proj`, `shared_down`, `latent_up`, draft `o_proj`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**37/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (1), `glm5_next` (4), `glm_moe_dsa` (3), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (5), `kimi_k3_vl` (5), `minimax_m3` (9), `mistral_large4` (4), `qwen4_exp` (2)
@@ -20,6 +21,12 @@ Eliminates local intermediate HBM buffers by pushing `o_proj`/shared-down GEMM o
 |---|---|---|---|---|
 | 18 (5) | 10 (3) | 6 (1) | 1 (1) | 0 |
 
+**Observed Adoption by `K` (Reduction Depth) Regime** (`Targets (Models)`):
+
+| `Short-K (<= 768)` | `Mid-K (769..3584)` | `Long-K (>= 4096)` |
+|---|---|---|
+| 12 (3) | 12 (3) | 8 (1) |
+
 - **Stratified by Architecture**: `SM100`: **3/12** | `SM103`: **5/18** | `SM107`: **11/19** | `SM120`: **0/0**
 - **Stratified by Topology**: `Attn-TP>1`: **14/33** | `Attn-DP/DEP`: **0/0** | `Helix/Other`: **4/4**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard GEMM followed by separate One-Shot/Two-Shot Lamport or NCCL AllReduce (`mistral_large4`, `glm_moe_dsa/tep4`, `deepseek_v3`, etc.) (**19**)
@@ -28,6 +35,7 @@ Eliminates local intermediate HBM buffers by pushing `o_proj`/shared-down GEMM o
 
 ### Item 2: Fused Layer-0 Embedding + First RMSNorm (`Embed + FirstNorm`)
 
+- **Governing Hardware Principle & Dimensions**: Eliminates layer-0 `[M, H]` embedding HBM write+read and launch latency at low `M`. (*Tracked dimensions*: `M`, `H (Hidden Width)`, `Arch`)
 - **Eligibility Condition**: All model targets (every transformer starts with embedding lookup followed by layer-0 input RMSNorm).
 - **Eligible (Architecture / Config Conditions)**: **13/13** Models (**49/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
@@ -40,7 +48,6 @@ Eliminates local intermediate HBM buffers by pushing `o_proj`/shared-down GEMM o
 | 9 (2) | 6 (1) | 5 (1) | 0 | 0 |
 
 - **Stratified by Architecture**: `SM100`: **0/12** | `SM103`: **2/22** | `SM107`: **7/26** | `SM120`: **0/1**
-- **Stratified by Topology**: `Attn-TP>1`: **9/33** | `Attn-DP/DEP`: **0/10** | `Helix/Other`: **0/6**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Separate `torch.nn.functional.embedding` + `RMSNorm` / `HC` setup (**40**)
 
 ## Target Adoption & Active Shape Ranges

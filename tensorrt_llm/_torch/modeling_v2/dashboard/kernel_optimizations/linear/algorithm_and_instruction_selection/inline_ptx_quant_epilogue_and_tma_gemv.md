@@ -7,6 +7,7 @@ Applies instruction-level optimizations inside linear kernels: inline PTX NVFP4/
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Inline PTX bit-packing (`E2M1`/`E4M3`), custom C++ TMA/pipelined GEMV at `M <= 8`, and CUDA-core FP32 FMAs when inner/output `N=4` (`mhc_gemm_sqrsum`) is far narrower than tensor-core tiles. (*Tracked dimensions*: `M`, `N`, `Arch`)
 - **Eligibility Condition**: SM100/103/107 Blackwell/Rubin targets with low-M decode linear/quantized projections (`!sm120`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**48/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
@@ -18,8 +19,13 @@ Applies instruction-level optimizations inside linear kernels: inline PTX NVFP4/
 |---|---|---|---|---|
 | 16 (4) | 15 (4) | 2 (2) | 2 (2) | 1 (1) |
 
+**Observed Adoption by `N` (Output Width) Regime** (`Targets (Models)`):
+
+| `Narrow-N (<= 512)` | `Standard-N (513..8192)` | `Wide-N (>= 12288)` |
+|---|---|---|
+| 9 (3) | 15 (4) | 2 (1) |
+
 - **Stratified by Architecture**: `SM100`: **4/12** | `SM103`: **2/22** | `SM107`: **12/26** | `SM120`: **0/0**
-- **Stratified by Topology**: `Attn-TP>1`: **8/33** | `Attn-DP/DEP`: **3/10** | `Helix/Other`: **5/5**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Remaining Blackwell/Rubin targets (32): use Triton/CuTe DSL or `catalog/quantization` instead of hand-written inline PTX / C++ TMA GEMV (**32**)
 - **Observed Hardware Constraints & Measured Caveats**:
   - `glm5_next/nvfp4_tp4`: `gemv_tma` `o_proj` active only `<= 4` (`kOprojTmaMaxTokens=4`), `gemv_pipe` `5..8`, `vc_head <= 7`.

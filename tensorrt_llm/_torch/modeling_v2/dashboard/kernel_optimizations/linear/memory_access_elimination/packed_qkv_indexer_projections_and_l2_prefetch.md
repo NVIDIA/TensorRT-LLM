@@ -7,6 +7,7 @@ Reads input activations once for multiple projections (`qkva + wk + wp`, `q_b + 
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Amortizes `[M, K]` activation read across concatenated `N_packed` projections and streams weights into L2 (`N x K <= L2` footprint) ahead of low-`M` decode reads. (*Tracked dimensions*: `M`, `N` (`N_packed = sum N_i`), `K` (Weight Bytes in L2))
 - **Eligibility Condition**: All models with dense decode weight projections / co-located attention+indexer linears.
 - **Eligible (Architecture / Config Conditions)**: **13/13** Models (**49/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
@@ -18,8 +19,13 @@ Reads input activations once for multiple projections (`qkva + wk + wp`, `q_b + 
 |---|---|---|---|---|
 | 11 (3) | 11 (4) | 4 (3) | 2 (1) | 0 |
 
+**Observed Adoption by `N` (Output Width) Regime** (`Targets (Models)`):
+
+| `Narrow-N (<= 512)` | `Standard-N (513..8192)` | `Wide-N (>= 12288)` |
+|---|---|---|
+| 6 (2) | 12 (4) | 2 (1) |
+
 - **Stratified by Architecture**: `SM100`: **1/12** | `SM103`: **5/22** | `SM107`: **7/26** | `SM120`: **0/1**
-- **Stratified by Topology**: `Attn-TP>1`: **6/33** | `Attn-DP/DEP`: **2/10** | `Helix/Other`: **4/6**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Separate linear launches per projection or relying on `EVICT_FIRST`/PDL weight streaming inside GEMV (`minimax_m3` uses QKV+index packing in `m3_mx_gemv` as well) (**37**)
 - **Observed Hardware Constraints & Measured Caveats**:
   - `glm5_next/nvfp4_tp4` (`csrc/step.cpp`): KDA L2 prefetch enabled specifically inside `13 <= T <= 32` (`kL2pfKdaMinTokens=13..32`).

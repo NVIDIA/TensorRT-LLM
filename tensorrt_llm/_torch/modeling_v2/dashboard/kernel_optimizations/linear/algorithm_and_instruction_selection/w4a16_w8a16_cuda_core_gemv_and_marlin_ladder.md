@@ -7,6 +7,7 @@ Uses custom CUDA-core or Marlin W4A16/W8A16 kernels at tiny `M` where activation
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Avoids activation quantization tax & 64/128-row MMA padding at small `M`; uses CUDA-core/split GEMV when `N` is too narrow to fill SMs (`N=96` or `in_proj`/`sh_dn`), transitioning to Marlin and W4A4 as `M` rises. (*Tracked dimensions*: `M`, `N`, `Arch`)
 - **Eligibility Condition**: Targets with weight-bandwidth-bound FP4/FP8 quantized linear projections (`nvfp4_lin` or `fp8_lin`).
 - **Eligible (Architecture / Config Conditions)**: **8/13** Models (**38/49** Targets)
   - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
@@ -18,11 +19,16 @@ Uses custom CUDA-core or Marlin W4A16/W8A16 kernels at tiny `M` where activation
 |---|---|---|---|---|
 | 10 (3) | 3 (2) | 1 (1) | 0 | 0 |
 
+**Observed Adoption by `N` (Output Width) Regime** (`Targets (Models)`):
+
+| `Narrow-N (<= 512)` | `Standard-N (513..8192)` | `Wide-N (>= 12288)` |
+|---|---|---|
+| 10 (3) | 10 (3) | 3 (2) |
+
 - **Stratified by Architecture**: `SM100`: **4/8** | `SM103`: **2/14** | `SM107`: **7/21** | `SM120`: **1/1**
-- **Stratified by Topology**: `Attn-TP>1`: **4/25** | `Attn-DP/DEP`: **1/8** | `Helix/Other`: **5/5**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: `minimax_m3` (11), `deepseek_v41` (3), `glm_moe_dsa` (4), `mistral_large4` (6), `glm5_next` (4): quantize activations into `tcgen05` MXFP8/FP8/NVFP4 GEMV or run BF16 dense at low `M` (**28**)
 - **Observed Hardware Constraints & Measured Caveats**:
-  - `qwen3_5`: dispatch breakpoints measured on 188-SM SM120 (`nvfp4_w4a16_gemv` `M <= 2..3`, `marlin_nvfp4_w4a16` `<= 32/64` with `fp32_reduce` at `>= 17`, `W4A4` past `32/64` and `LM_HEAD >= 56`).
+  - `qwen3_5`: dispatch breakpoints measured on 188-SM SM120 (`_small_n_gemv` for `N=96, K=5120`, `nvfp4_w4a16_gemv` `M <= 2..3`, `marlin_nvfp4_w4a16` `<= 32/64` with `fp32_reduce` at `>= 17`, `W4A4` past `32/64` and `LM_HEAD >= 56`).
   - `qwen4_exp`: `nvfp4_gemv` up to `M <= 8`, `fp8_gemv` up to `M <= 16` (`sh_dn` `1..8`), transitioning to `mid_rows_mm` (`17..256`).
 
 ## Target Adoption & Active Shape Ranges

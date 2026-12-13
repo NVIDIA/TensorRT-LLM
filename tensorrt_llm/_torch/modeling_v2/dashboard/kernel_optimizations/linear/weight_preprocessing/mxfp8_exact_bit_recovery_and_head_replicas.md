@@ -7,20 +7,15 @@ Recovers lossless E4M3 + UE8M0 MXFP8 tensors from BF16 checkpoint weights that o
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Load-time bit-exact recovery of MXFP8 from dequantized BF16 halves `N x K` HBM weight bytes across all `M` (for GEMV & cuBLASLt) without precision loss. (*Tracked dimensions*: `Weight Precision Origin`, `N x K` Weight Bandwidth, `Arch`)
 - **Eligibility Condition**: Targets with BF16 linear/draft-head weights runnable on faster quantized `tcgen05` MXFP8/NVFP4 kernels.
 - **Eligible (Architecture / Config Conditions)**: **13/13** Models (**49/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **1/13** Models (**6/49** Targets) — **7.7%** of eligible models / **12.2%** of eligible targets
 
-**Observed Adoption by `M` Regime** (`Targets (Models)`):
-
-| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
-|---|---|---|---|---|
-| 6 (1) | 4 (1) | 1 (1) | 1 (1) | 2 (1) |
-
+- **Stratified by Checkpoint Weight Format**: `BF16-dequantized-from-MXFP8`: **6/6** | `Native FP8/NVFP4/BF16`: **0/43**
 - **Stratified by Architecture**: `SM100`: **0/12** | `SM103`: **0/22** | `SM107`: **6/26** | `SM120`: **0/1**
-- **Stratified by Topology**: `Attn-TP>1`: **4/33** | `Attn-DP/DEP`: **2/10** | `Helix/Other`: **0/6**
-- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Targets whose linear weights are natively stored quantized in checkpoint (FP8/NVFP4) or remain BF16 (**43**)
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Targets whose linear weights are natively stored quantized in checkpoint (FP8/NVFP4) or remain true BF16 (**43**)
 - **Observed Hardware Constraints & Measured Caveats**:
   - `mxfp8_recover.py`: recovers MXFP8 only when checkpoint BF16 weights match bit-exact dequantization of E4M3 x UE8M0; otherwise retains BF16.
 

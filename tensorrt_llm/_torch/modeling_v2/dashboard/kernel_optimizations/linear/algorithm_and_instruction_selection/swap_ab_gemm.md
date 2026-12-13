@@ -7,6 +7,7 @@ Swaps MMA operands A and B (`C^T = B @ A^T`) so the tiny runtime activation dime
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Maps small activation `M` onto flexible MMA N-tile (`16..256`) and large weight `N` onto `128`-row M-tile (`!sm120`), slashing tile padding and cold-L2 decode latency. (*Tracked dimensions*: `M`, `N`, `Arch`)
 - **Eligibility Condition**: SM100/SM103/SM107 Blackwell/Rubin targets running `tcgen05` / CuTe DSL / DeepGEMM tensor-core GEMMs or grouped MegaMoE kernels (`!sm120`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**48/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
@@ -18,8 +19,13 @@ Swaps MMA operands A and B (`C^T = B @ A^T`) so the tiny runtime activation dime
 |---|---|---|---|---|
 | 33 (6) | 33 (6) | 28 (6) | 21 (6) | 11 (4) |
 
+**Observed Adoption by `N` (Output Width) Regime** (`Targets (Models)`):
+
+| `Narrow-N (<= 512)` | `Standard-N (513..8192)` | `Wide-N (>= 12288)` |
+|---|---|---|
+| 14 (3) | 33 (6) | 17 (4) |
+
 - **Stratified by Architecture**: `SM100`: **3/12** | `SM103`: **10/22** | `SM107`: **22/26** | `SM120`: **0/0**
-- **Stratified by Topology**: `Attn-TP>1`: **19/33** | `Attn-DP/DEP`: **9/10** | `Helix/Other`: **5/5**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Direct BF16 Split-K / TGV 2-CTA (`kimi_k31/sm_103`, `glm5_next`) (**7**); W4A16/W8A16 GEMV + `mid_rows_mm` (`qwen4_exp` uses Swap-AB internally in `mid_rows_mm` 17..256) / `modules/linear.Linear` (**8**)
 - **Observed Hardware Constraints & Measured Caveats**:
   - `deepseek_v41/csa2_mxfp8_linear.py`: engine autotuner selects non-swap CuTe DSL GEMM in warm L2, whereas under cold-L2 decode streaming `cutedsl_swap_ab` is fastest up to `_SWAP_AB_MAX_ROWS = 256` on GB300.

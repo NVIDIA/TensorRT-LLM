@@ -7,6 +7,7 @@ Explicitly models two 100-SM uGPU domains (+ 12 remainder SMs) on SM107 Rubin GP
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Matches CTA grid across SM107's dual `100`-SM uGPU domains (+`12` remainder SMs) so streamed `N x K` weights hit local die HBM stacks. (*Tracked dimensions*: `Arch (SM107)`, `M`, `N`)
 - **Eligibility Condition**: SM107 Rubin dual-die (`2 x 100`-SM uGPU) targets (`sm107`).
 - **Eligible (Architecture / Config Conditions)**: **6/13** Models (**26/49** Targets)
   - *Eligible breakdown*: `glm_moe_dsa` (2), `kimi_k31` (5), `kimi_k3_vl` (5), `minimax_m3` (9), `mistral_large4` (3), `qwen4_exp` (2)
@@ -18,8 +19,13 @@ Explicitly models two 100-SM uGPU domains (+ 12 remainder SMs) on SM107 Rubin GP
 |---|---|---|---|---|
 | 4 (1) | 4 (1) | 1 (1) | 0 | 0 |
 
+**Observed Adoption by `N` (Output Width) Regime** (`Targets (Models)`):
+
+| `Narrow-N (<= 512)` | `Standard-N (513..8192)` | `Wide-N (>= 12288)` |
+|---|---|---|
+| 0 | 4 (1) | 2 (1) |
+
 - **Stratified by Architecture**: `SM100`: **0/4** | `SM103`: **0/4** | `SM107`: **4/26** | `SM120`: **0/0**
-- **Stratified by Topology**: `Attn-TP>1`: **4/15** | `Attn-DP/DEP`: **0/6** | `Helix/Other`: **0/5**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Other SM107 targets (22): rely on hardware default CTA scheduling without explicit 2x100-SM die-domain tables (though `kimi_k31`/`kimi_k3_vl` apply dual-die locality in MoE) (**22**)
 - **Observed Hardware Constraints & Measured Caveats**:
   - Models physical SM107 geometry (`2 x 100` uGPU domains + `12` remainder SMs); does not apply to monolithic SM100/SM103/SM120 dies.

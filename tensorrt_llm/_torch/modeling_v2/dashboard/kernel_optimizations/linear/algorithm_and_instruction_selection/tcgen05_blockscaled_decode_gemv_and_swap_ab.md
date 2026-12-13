@@ -7,6 +7,7 @@ Executes low-M MXFP8/FP8/NVFP4 linear projections on Blackwell `tcgen05` UMMA te
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Weight-as-A `128`-row tile streaming + narrow `M` (`N=8..48` MMA B-tile) + `K`-split / ring buffer depth (`K <= 768` unsplit vs. `Long-K` split) + weight-byte cache threshold (`<= 16 MiB` low-M). (*Tracked dimensions*: `M`, `K`, `N`, `Arch`)
 - **Eligibility Condition**: SM100/103/107 targets with MXFP8/FP8 block-scaled dense projections (`mxfp8_lin` or `fp8_lin` on SM100/103/107).
 - **Eligible (Architecture / Config Conditions)**: **10/13** Models (**46/49** Targets)
   - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
@@ -18,8 +19,19 @@ Executes low-M MXFP8/FP8/NVFP4 linear projections on Blackwell `tcgen05` UMMA te
 |---|---|---|---|---|
 | 25 (6) | 25 (6) | 21 (6) | 12 (5) | 11 (3) |
 
+**Observed Adoption by `K` (Reduction Depth) Regime** (`Targets (Models)`):
+
+| `Short-K (<= 768)` | `Mid-K (769..3584)` | `Long-K (>= 4096)` |
+|---|---|---|
+| 9 (2) | 25 (6) | 25 (6) |
+
+**Observed Adoption by `N` (Output Width) Regime** (`Targets (Models)`):
+
+| `Narrow-N (<= 512)` | `Standard-N (513..8192)` | `Wide-N (>= 12288)` |
+|---|---|---|
+| 4 (2) | 25 (6) | 15 (4) |
+
 - **Stratified by Architecture**: `SM100`: **1/11** | `SM103`: **10/20** | `SM107`: **16/26** | `SM120`: **0/0**
-- **Stratified by Topology**: `Attn-TP>1`: **17/31** | `Attn-DP/DEP`: **7/10** | `Helix/Other`: **1/5**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: `kimi_k3_vl` (7): uses `k3_fp8w_lowm_gemm` / `_mxfp8_gemm` + `fp8_swap_ab_gemm` custom ops (**7**); `glm5_next` (4), `gpt_oss` (1), `inkling2` (1), `qwen4_exp/fp8` (1), `kimi_k31/sm_103+defaults` (4), `glm_moe_dsa` others (3): run `1x128` DeepGEMM FP8, BF16 dense, or `modules/linear.Linear` (**14**)
 - **Observed Hardware Constraints & Measured Caveats**:
   - `minimax_m3_1/tp2` `mx_gemv/op.py`: `split=8` shared `gate_up` at `17..32` rows improved standalone microbench (`8.76 -> 7.58 us`) but regressed full-step latency by `+228 us` at `M=32` due to SM contention with concurrent routed MoE.

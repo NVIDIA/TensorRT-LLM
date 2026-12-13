@@ -9,6 +9,7 @@ Orients A/B operands in persistent MMA loops for higher tensor-core utilization 
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Column-major epilogue emits row-major `[M, N]` directly under Swap-AB or writes directly to strided slices without staging copies. (*Tracked dimensions*: `M`, `N`, `Arch`)
 - **Eligibility Condition**: All Blackwell/Rubin targets executing low-M dense or block-scaled projections (`!sm120`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**48/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
@@ -20,8 +21,13 @@ Orients A/B operands in persistent MMA loops for higher tensor-core utilization 
 |---|---|---|---|---|
 | 18 (3) | 18 (3) | 12 (3) | 6 (1) | 6 (1) |
 
+**Observed Adoption by `N` (Output Width) Regime** (`Targets (Models)`):
+
+| `Narrow-N (<= 512)` | `Standard-N (513..8192)` | `Wide-N (>= 12288)` |
+|---|---|---|
+| 0 | 18 (3) | 13 (2) |
+
 - **Stratified by Architecture**: `SM100`: **0/12** | `SM103`: **6/22** | `SM107`: **12/26** | `SM120`: **0/0**
-- **Stratified by Topology**: `Attn-TP>1`: **14/33** | `Attn-DP/DEP`: **4/10** | `Helix/Other`: **0/5**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Remaining targets (30): write standard contiguous `[M, N]` outputs or slice/concatenate in Python (**30**)
 
 ## Target Adoption & Active Shape Ranges

@@ -7,17 +7,13 @@ Keeps giant read-only lookup/embedding tables in pinned host memory (`_host_resi
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Oversized lookup tables (`N x K` exceeding GPU VRAM) stay pinned in host memory and share one physical `memfd` across same-node processes via `SCM_RIGHTS` (independent of `M`). (*Tracked dimensions*: `Table N x K Footprint`, `Multi-Rank Topology`)
 - **Eligibility Condition**: Multi-rank models with oversized embedding/lookup tables exceeding practical per-rank GPU/host duplication.
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**47/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **2/13** Models (**5/49** Targets) — **16.7%** of eligible models / **10.6%** of eligible targets
 
-**Observed Adoption by `M` Regime** (`Targets (Models)`):
-
-| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
-|---|---|---|---|---|
-| 5 (2) | 5 (2) | 5 (2) | 5 (2) | 5 (2) |
-
+- **Stratified by Table Footprint**: `Multi-Billion Lookup Table (Engram / PLE)`: **5/5** | `Standard GPU Vocab Table`: **0/42**
 - **Stratified by Architecture**: `SM100`: **2/12** | `SM103`: **5/22** | `SM107`: **2/25** | `SM120`: **0/0**
 - **Stratified by Topology**: `Attn-TP>1`: **3/33** | `Attn-DP/DEP`: **2/10** | `Helix/Other`: **0/4**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: All other multi-rank targets (42): standard transformer models with GPU-resident vocabulary/embedding tables (**42**)

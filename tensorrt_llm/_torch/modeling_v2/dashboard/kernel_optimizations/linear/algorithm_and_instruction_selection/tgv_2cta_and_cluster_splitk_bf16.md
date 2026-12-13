@@ -7,6 +7,7 @@ Replaces cuBLAS at small decode/verify row counts with Blackwell CuTe DSL TGV (p
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Low arithmetic intensity at small `M` + CTA starvation at narrow/standard `N` + cluster `K`-split parallel reduction (`cta_group::2` DSMEM operand sharing). (*Tracked dimensions*: `M`, `N`, `K`, `Arch`)
 - **Eligibility Condition**: Blackwell/Rubin targets with BF16 decode/verify linear projections (`!sm120`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**48/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
@@ -18,8 +19,19 @@ Replaces cuBLAS at small decode/verify row counts with Blackwell CuTe DSL TGV (p
 |---|---|---|---|---|
 | 22 (6) | 16 (6) | 13 (4) | 1 (1) | 0 |
 
+**Observed Adoption by `K` (Reduction Depth) Regime** (`Targets (Models)`):
+
+| `Short-K (<= 768)` | `Mid-K (769..3584)` | `Long-K (>= 4096)` |
+|---|---|---|
+| 8 (2) | 22 (6) | 21 (6) |
+
+**Observed Adoption by `N` (Output Width) Regime** (`Targets (Models)`):
+
+| `Narrow-N (<= 512)` | `Standard-N (513..8192)` | `Wide-N (>= 12288)` |
+|---|---|---|
+| 12 (4) | 22 (6) | 10 (3) |
+
 - **Stratified by Architecture**: `SM100`: **4/12** | `SM103`: **7/22** | `SM107`: **14/26** | `SM120`: **0/0**
-- **Stratified by Topology**: `Attn-TP>1`: **15/33** | `Attn-DP/DEP`: **3/10** | `Helix/Other`: **4/5**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Dense projections quantized to MXFP8 / Block-FP8 / NVFP4 (`tcgen05` GEMV / Swap-AB / `W4A16`) (**18**); Stock `cuBLAS` / `_torch/modules/linear` BF16 path (`beam`, `deepseek_v3`, `gpt_oss`, `glm5_next` defaults, etc.) (**8**)
 - **Observed Hardware Constraints & Measured Caveats**:
   - `kimi_k31/low_m_plans.py`: non-monotonic switching observed on GB300 (`WQ_B` uses TGV 2-CTA at `M<=8`, cuBLAS at `M=16`, TGV 2-CTA again at `M=32`); `7168x384` TEP16 runs faster standalone in TGV but slower behind a PDL producer than cuBLAS.

@@ -7,6 +7,7 @@ Outputs FP8/MXFP8/NVFP4 quantized operands directly from upstream norms, activat
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Avoids `[M, K]` BF16 HBM round-trips and computes per-`K`-block scales once in the producer epilogue rather than repeating quantization across `N/128` downstream GEMM CTAs. (*Tracked dimensions*: `M`, `K`, `N` (Avoids `N/128` Duplicate Prologue Quant), `Precision`)
 - **Eligibility Condition**: Targets with FP8/MXFP8/NVFP4 linear or MoE input quantization (`mxfp8_lin` or `fp8_lin` or `nvfp4_lin` or `nvfp4_moe`).
 - **Eligible (Architecture / Config Conditions)**: **13/13** Models (**49/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
@@ -18,8 +19,13 @@ Outputs FP8/MXFP8/NVFP4 quantized operands directly from upstream norms, activat
 |---|---|---|---|---|
 | 24 (6) | 24 (6) | 19 (7) | 6 (4) | 9 (4) |
 
+**Observed Adoption by `K` (Reduction Depth) Regime** (`Targets (Models)`):
+
+| `Short-K (<= 768)` | `Mid-K (769..3584)` | `Long-K (>= 4096)` |
+|---|---|---|
+| 13 (2) | 26 (6) | 27 (7) |
+
 - **Stratified by Architecture**: `SM100`: **3/12** | `SM103`: **6/22** | `SM107`: **19/26** | `SM120`: **1/1**
-- **Stratified by Topology**: `Attn-TP>1`: **15/33** | `Attn-DP/DEP`: **6/10** | `Helix/Other`: **6/6**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standalone `catalog/quantization` (`fp4_quantize` / `mxfp8_quantize`) after separate norm/activation (`beam`, `deepseek_v3`, `gpt_oss`, `inkling2`, `glm_moe_dsa` dense, `mistral_large4/sm_103`) (**15**); In-kernel prologue quantization inside GEMV or fused MoE route+quant (`kimi_k31/sm_103`, `glm5_next`, `qwen4_exp/fp8`) (**7**)
 - **Observed Hardware Constraints & Measured Caveats**:
   - `qwen3_5`: `gemma_add_rmsnorm_nvfp4` activates only at `M in [33, 112]` or `M >= 129`; below 33 rows `W4A16` Marlin keeps BF16 activations.

@@ -9,6 +9,7 @@ Absorbs upstream and downstream memory-bound stages directly into low-M `tcgen05
 
 ### Item 1: Forward Boundary Eating (Pre-GEMV `RMSNorm` / Dual-Source `x + x2` / `tma_x + tma_x2` / `SLOT`)
 
+- **Governing Hardware Principle & Dimensions**: Holds small-`M` `[M, K]` raw/dual-source activations in SMEM/SLOT across `RMSNorm` + GEMV (`Short-K <= 768` fits resident SMEM; `Long-K` splits across cluster / Lamport slots). (*Tracked dimensions*: `M`, `K`, `Input Precision`, `Arch`)
 - **Eligibility Condition**: SM100/103/107 decode targets with residual+norm or dual-source boundaries feeding narrow projections (`!sm120` & `has_decode`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**44/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (2), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (9), `mistral_large4` (6), `qwen4_exp` (2)
@@ -20,12 +21,18 @@ Absorbs upstream and downstream memory-bound stages directly into low-M `tcgen05
 |---|---|---|---|---|
 | 11 (2) | 8 (1) | 5 (1) | 0 | 0 |
 
+**Observed Adoption by `K` (Reduction Depth) Regime** (`Targets (Models)`):
+
+| `Short-K (<= 768)` | `Mid-K (769..3584)` | `Long-K (>= 4096)` |
+|---|---|---|
+| 9 (2) | 10 (2) | 8 (1) |
+
 - **Stratified by Architecture**: `SM100`: **2/12** | `SM103`: **2/21** | `SM107`: **7/23** | `SM120`: **0/0**
-- **Stratified by Topology**: `Attn-TP>1`: **10/32** | `Attn-DP/DEP`: **0/8** | `Helix/Other`: **1/4**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Separate upstream Norm/Quant kernel + standard GEMV (`glm_moe_dsa/ll` also folds `q_a RMSNorm` in `q_b_fp8_rope.py`) (**33**)
 
 ### Item 2: Backward Boundary Eating (`RoPE+Quant` Producer / `Lamport` / `x_slab` / `AttnRes` Sandwich)
 
+- **Governing Hardware Principle & Dimensions**: Eats downstream `RoPE+Quant+KV` or multicast `AllReduce+AttnRes/RMSNorm` (`O(M * TP)` push + SMEM state) directly in GEMV epilogue at `M <= 8..32`. (*Tracked dimensions*: `M`, `K`, `Topology (Attn-TP>1 / Helix)`, `Arch`)
 - **Eligibility Condition**: Multi-rank decode targets where QKV/o_proj/tail GEMVs feed KV cache writes or collective all-reduce/residual updates (`has_decode` & `multi_rank` & `!sm120`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**44/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (2), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (9), `mistral_large4` (6), `qwen4_exp` (2)
@@ -36,6 +43,12 @@ Absorbs upstream and downstream memory-bound stages directly into low-M `tcgen05
 | `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
 |---|---|---|---|---|
 | 19 (5) | 10 (3) | 5 (1) | 0 | 0 |
+
+**Observed Adoption by `K` (Reduction Depth) Regime** (`Targets (Models)`):
+
+| `Short-K (<= 768)` | `Mid-K (769..3584)` | `Long-K (>= 4096)` |
+|---|---|---|
+| 12 (3) | 13 (4) | 8 (1) |
 
 - **Stratified by Architecture**: `SM100`: **3/12** | `SM103`: **5/21** | `SM107`: **12/23** | `SM120`: **0/0**
 - **Stratified by Topology**: `Attn-TP>1`: **15/32** | `Attn-DP/DEP`: **0/8** | `Helix/Other`: **4/4**
