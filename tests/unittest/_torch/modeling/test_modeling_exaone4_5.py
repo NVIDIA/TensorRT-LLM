@@ -18,7 +18,7 @@ from _torch.modeling.test_modeling_multimodal import (
     tiny_text_config,
 )
 from huggingface_hub.errors import StrictDataclassClassValidationError
-from transformers import AutoProcessor, PreTrainedTokenizerBase
+from transformers import AutoProcessor, AutoTokenizer, PreTrainedTokenizerBase
 from utils.llm_data import llm_models_root
 
 try:
@@ -40,6 +40,8 @@ from tensorrt_llm._torch.models.modeling_exaone4_5 import (
     Exaone4_5InputProcessor,
 )
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.llmapi.llm import BaseLLM
+from tensorrt_llm.sampling_params import SamplingParams
 
 # Reduced-size config for fast unit testing. Layer counts are shrunk so the
 # random-init HF model + TRT-LLM model fit on a single GPU while still
@@ -314,16 +316,40 @@ def test_exaone4_5_processor_rejects_media_it_cannot_read() -> None:
 
 
 @pytest.mark.cpu_only
-def test_exaone4_5_processor_rejects_token_ids_with_media() -> None:
-    """Token IDs that come with multi_modal_data are rejected before any decode, with media and without."""
-    processor = object.__new__(Exaone4_5InputProcessor)
-    decoded = []
-    processor._tokenizer = SimpleNamespace(decode=lambda ids: decoded.append(ids) or "ab")
-    processor._processor = lambda **_: {"input_ids": torch.tensor([[9]])}
+def test_exaone4_5_rejects_token_ids_with_multi_modal_data() -> None:
+    """The public dispatch serves token IDs as sent; with multi_modal_data it rejects them before any decode."""
+    if os.path.exists(_EXAONE_4_5_ASSET_PATH):
+        tokenizer = AutoTokenizer.from_pretrained(_EXAONE_4_5_ASSET_PATH)
+    else:
+        # Without the tokenizer files, a double that merges the same pair.
+        vocab = {"a": [426], "b": [427], "ab": [890]}
+        tokenizer = SimpleNamespace(encode=lambda text, **_: vocab[text], decode=lambda ids: "ab")
 
-    for media in ({"image": [torch.zeros(3, 28, 28)]}, {}):
+    def encode(text):
+        return tokenizer.encode(text, add_special_tokens=False)
+
+    # Two text pieces encoded apart. Their text encodes to other IDs.
+    ids = encode("a") + encode("b")
+    assert encode(tokenizer.decode(ids)) != ids
+
+    decoded = []
+    processor = object.__new__(Exaone4_5InputProcessor)
+    # The hashing wrapper reads the config once a processor has served a request.
+    processor._config = Exaone4_5Config(**copy.deepcopy(EXAONE_4_5_TEST_CONFIG))
+    processor._tokenizer = SimpleNamespace(decode=lambda ids: decoded.append(ids) or "ab")
+    processor._processor = lambda text, **_: {"input_ids": torch.tensor([encode(text[0])])}
+    llm = object.__new__(BaseLLM)
+    llm.shutdown = lambda: None
+    llm.args = SimpleNamespace(disable_mm_encoder=False)
+    llm.input_processor = processor
+    llm._is_encoder_decoder_model = lambda: False
+
+    for omitted in ({}, {"multi_modal_data": None}):
+        assert llm._preprocess({"prompt_token_ids": ids, **omitted}, SamplingParams())[0] == ids
+    empty = ({}, {"image": None}, {"image": []}, {"video": []}, {"image": [], "video": []})
+    for media in (*empty, {"image": [torch.zeros(3, 28, 28)]}):
         with pytest.raises(ValueError, match="Cannot keep the prompt token IDs"):
-            processor({"prompt_token_ids": [7, 8], "multi_modal_data": media}, None)
+            llm._preprocess({"prompt_token_ids": ids, "multi_modal_data": media}, SamplingParams())
     assert not decoded
 
 
