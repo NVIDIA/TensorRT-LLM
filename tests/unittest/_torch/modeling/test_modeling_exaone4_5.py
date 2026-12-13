@@ -318,7 +318,7 @@ def test_exaone4_5_processor_rejects_media_it_cannot_read() -> None:
 @pytest.mark.cpu_only
 def test_exaone4_5_rejects_token_ids_with_multi_modal_data() -> None:
     """The public dispatch serves token IDs as sent; with multi_modal_data it rejects them before any decode."""
-    if os.path.exists(_EXAONE_4_5_ASSET_PATH):
+    if os.path.isfile(os.path.join(_EXAONE_4_5_ASSET_PATH, "tokenizer.json")):
         tokenizer = AutoTokenizer.from_pretrained(_EXAONE_4_5_ASSET_PATH)
     else:
         # Without the tokenizer files, a double that merges the same pair.
