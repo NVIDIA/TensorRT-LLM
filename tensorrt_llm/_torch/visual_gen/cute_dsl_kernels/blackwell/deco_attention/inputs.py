@@ -675,7 +675,9 @@ def modality_k_mean(
     batch, seq_len, kv_heads, dim = k.shape
     heads = kv_heads if heads is None else heads
     if type(heads) is not int or kv_heads == 0 or heads <= 0 or heads % kv_heads:
-        raise ValueError(f"heads must be a positive multiple of the {kv_heads} heads of k, got {heads!r}")
+        raise ValueError(
+            f"heads must be a positive multiple of the {kv_heads} heads of k, got {heads!r}"
+        )
     if token_tags.numel() != seq_len:
         raise ValueError(f"token_tags must hold {seq_len} tags, got {tuple(token_tags.shape)}")
     if tokens is not None and (tokens.dtype != torch.bool or tokens.shape != (batch, seq_len)):

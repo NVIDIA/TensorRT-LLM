@@ -1391,10 +1391,10 @@ def test_deco_delegates_unsupported_calls(
     assert out.shape == q.shape
     ref = deco_reference.sdpa(q, k[:, :128], v[:, :128], attn_mask=key_mask[:, None, None, :])
     assert deco_reference.relative_error(out, ref) < 2e-2
-    # A layer whose first delegated call is cross-attention notes that.
+    # A layer whose first delegated call has keys of another length notes that.
     _backend(num_heads, deco_recipe()).forward(q, k[:, :128], v[:, :128], key_padding_mask=key_mask)
-    assert len(notes) == 2 and "cross-attention" in notes[1]
-    # Token tags describe one sequence, so cross-attention with tags alone is delegated as well.
+    assert len(notes) == 2 and "keys of another length" in notes[1]
+    # Token tags describe one sequence, so keys of another length with tags alone are delegated as well.
     token_tags = (torch.arange(256, device=device) < 56).int()
     out = attn.forward(q, k[:, :128], v[:, :128], token_tags=token_tags)
     assert deco_reference.relative_error(out, deco_reference.sdpa(q, k[:, :128], v[:, :128])) < 2e-2
