@@ -22,6 +22,10 @@ from typing import Literal
 
 import torch
 
+from tensorrt_llm._torch.moe.core.cutlass.unquantized import (
+    CutlassUnquantizedMoEWeights,
+    validate_cutlass_unquantized_packed_layout,
+)
 from tensorrt_llm.math_utils import ceil_div
 
 from .. import transform as wt
@@ -67,6 +71,89 @@ def _cutlass_unquantized(params: _LayoutParams) -> MoEWeightLayout:
     return MoEWeightLayout(
         params.up_gate, MoEAlignments(), weight, weight, fc1_bias=bias, fc2_bias=bias
     )
+
+
+def build_cutlass_unquantized_launch_layout(
+    hidden_size: int,
+    inter_part: int,
+    *,
+    act_dtype: torch.dtype = _BF16,
+    is_gated: bool = True,
+    with_fc1_bias: bool = False,
+    with_fc2_bias: bool = False,
+) -> MoEWeightLayout:
+    """Build the post-TP ``MoEWeightLayout`` contract for CUTLASS unquantized MoE weights."""
+    if hidden_size <= 0 or inter_part <= 0:
+        raise ValueError(
+            f"Expected positive (hidden_size, inter_part), got ({hidden_size}, {inter_part})"
+        )
+    if act_dtype not in (_BF16, _FP16):
+        raise TypeError(f"Cutlass unquantized MoE requires bfloat16 or float16, got {act_dtype}")
+    weight = _transform(act_dtype, ROW_MAJOR_2D)
+    fc1_bias = _transform(act_dtype, wt.DtypeView(act_dtype)) if with_fc1_bias else None
+    fc2_bias = _transform(act_dtype, wt.DtypeView(act_dtype)) if with_fc2_bias else None
+    return MoEWeightLayout(
+        "up_gate" if is_gated else "single",
+        MoEAlignments(),
+        weight,
+        weight,
+        fc1_bias=fc1_bias,
+        fc2_bias=fc2_bias,
+    )
+
+
+def assert_cutlass_unquantized_weights_match_layout(
+    weights: CutlassUnquantizedMoEWeights, layout: MoEWeightLayout
+) -> None:
+    """Assert that a ``CutlassUnquantizedMoEWeights`` bundle matches ``layout``'s contract."""
+    is_gated = layout.fc1_half_order != "single"
+    validate_cutlass_unquantized_packed_layout(weights, is_gated=is_gated)
+    assert isinstance(layout, MoEWeightLayout), (
+        f"layout must be MoEWeightLayout, got {type(layout).__name__}"
+    )
+    if weights.layout is not None:
+        assert isinstance(weights.layout, MoEWeightLayout), (
+            f"weights.layout must be MoEWeightLayout, got {type(weights.layout).__name__}"
+        )
+        if weights.layout.fingerprint() != layout.fingerprint():
+            raise AssertionError(
+                "CUTLASS unquantized MoE weight layout mismatch:\n"
+                f"{weights.layout.diff_summary(layout)}"
+            )
+
+    num_experts = weights.local_num_experts
+    hidden = weights.hidden_size
+    inter = weights.intermediate_size_per_partition
+    fc1_rows = (2 if is_gated else 1) * inter
+    for name, actual, transform, logical_shape in (
+        ("fc1_weight", weights.fc1_weight, layout.fc1_weight, (num_experts, fc1_rows, hidden)),
+        ("fc2_weight", weights.fc2_weight, layout.fc2_weight, (num_experts, hidden, inter)),
+    ):
+        probe = transform.apply(
+            torch.empty(logical_shape, dtype=transform.input_dtype, device="meta")
+        )
+        assert actual.dtype == probe.dtype, (
+            f"{name} dtype {actual.dtype} does not match expected {probe.dtype}"
+        )
+        assert actual.shape == probe.shape, (
+            f"{name} shape {tuple(actual.shape)} does not match expected {tuple(probe.shape)}"
+        )
+
+    for name, bias, transform, rows in (
+        ("fc1_bias", weights.fc1_bias, layout.fc1_bias, fc1_rows),
+        ("fc2_bias", weights.fc2_bias, layout.fc2_bias, hidden),
+    ):
+        assert (bias is not None) == (transform is not None), (
+            f"{name} presence ({bias is not None}) disagrees with layout ({transform is not None})"
+        )
+        if bias is not None and transform is not None:
+            probe = transform.apply(
+                torch.empty((num_experts, rows), dtype=transform.input_dtype, device="meta")
+            )
+            assert bias.dtype == probe.dtype and tuple(bias.shape) == tuple(probe.shape), (
+                f"{name} must be {probe.dtype} with shape {tuple(probe.shape)}, "
+                f"got {bias.dtype} {tuple(bias.shape)}"
+            )
 
 
 def _cutlass_fp8_qdq(params: _LayoutParams) -> MoEWeightLayout:

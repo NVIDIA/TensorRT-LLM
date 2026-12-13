@@ -9,6 +9,8 @@ geometry and reusing them across that geometry's cells, and the hazards, which a
 claims about inputs no cell describes.
 """
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -16,6 +18,10 @@ from tensorrt_llm._torch.autotuner import AutoTuner, autotune
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v3.r1_0528_nvfp4__sm_10x__default.ops.moe.fused_moe import (  # noqa: E501
     fused_moe,
 )
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.cutlass import (
+    build_cutlass_unquantized_launch_layout,
+)
+from tensorrt_llm._torch.moe.core.cutlass.unquantized import CutlassUnquantizedMoEWeights
 
 __extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2"]
 from _precision import true_fp32_matmul  # noqa: E402
@@ -233,6 +239,43 @@ def test_wrapper_rejects_output_dtype_mismatch() -> None:
     y = fused_moe(x, ids, scales, w31, None, w2, None, torch.bfloat16, [])[0]
     with true_fp32_matmul():
         _compare(y, fused_moe.reference(x, ids, scales, w31, None, w2, None, torch.bfloat16, []))
+
+
+def test_wrapper_validates_unquantized_moe_bundle() -> None:
+    num_tokens, hidden, inter, num_experts, top_k = 8, 128, 64, 8, 2
+    x, ids, scales, w31, w2 = _make(num_tokens, hidden, inter, num_experts, top_k, seed=42)
+    layout = build_cutlass_unquantized_launch_layout(hidden, inter, act_dtype=torch.bfloat16)
+    bundle = CutlassUnquantizedMoEWeights(
+        fc1_weight=w31,
+        fc2_weight=w2,
+        hidden_size=hidden,
+        intermediate_size_per_partition=inter,
+        dtype=torch.bfloat16,
+        layout=layout,
+    )
+    with validating(fused_moe):
+        out = fused_moe(x, ids, scales, None, None, None, None, torch.bfloat16, [], weights=bundle)[
+            0
+        ]
+    with true_fp32_matmul():
+        _compare(
+            out,
+            fused_moe.reference(x, ids, scales, w31, None, w2, None, torch.bfloat16, []),
+        )
+
+    bad_layout = replace(bundle, layout=replace(layout, fc1_half_order="gate_up"))
+    with pytest.raises(AssertionError, match="CUTLASS unquantized MoE weight layout mismatch"):
+        with validating(fused_moe):
+            fused_moe(
+                x, ids, scales, None, None, None, None, torch.bfloat16, [], weights=bad_layout
+            )
+
+    non_contig = replace(bundle, fc1_weight=w31.transpose(0, 1).contiguous().transpose(0, 1))
+    with pytest.raises(AssertionError, match="fc1_weight must be contiguous"):
+        with validating(fused_moe):
+            fused_moe(
+                x, ids, scales, None, None, None, None, torch.bfloat16, [], weights=non_contig
+            )
 
 
 def test_op_rejects_unsupported_domains() -> None:

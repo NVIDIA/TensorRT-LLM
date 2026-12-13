@@ -16,6 +16,14 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.cutlass import (
+    assert_cutlass_unquantized_weights_match_layout,
+    build_cutlass_unquantized_launch_layout,
+)
+from tensorrt_llm._torch.moe.core.cutlass.unquantized import (
+    CutlassUnquantizedMoEWeights,
+    validate_cutlass_unquantized_packed_layout,
+)
 
 
 def _r1(experts_local: int, inter: int, ep_size: int, tp_size: int, **rest) -> dict:
@@ -116,9 +124,9 @@ class FusedMoe(OpWrapper):
         input: torch.Tensor,
         token_selected_experts: torch.Tensor,
         token_final_scales: Optional[torch.Tensor],
-        fc1_expert_weights: torch.Tensor,
+        fc1_expert_weights: Optional[torch.Tensor],
         fc1_expert_biases: Optional[torch.Tensor],
-        fc2_expert_weights: torch.Tensor,
+        fc2_expert_weights: Optional[torch.Tensor],
         fc2_expert_biases: Optional[torch.Tensor],
         output_dtype: torch.dtype,
         quant_scales: List[torch.Tensor],
@@ -164,12 +172,21 @@ class FusedMoe(OpWrapper):
         gated_slot_lora_ranks: Optional[torch.Tensor] = None,
         gated_slot_lora_weight_ptrs: Optional[torch.Tensor] = None,
         token_to_slot: Optional[torch.Tensor] = None,
+        weights: Optional[CutlassUnquantizedMoEWeights] = None,
     ) -> List[torch.Tensor]:
         """Run one MoE layer over pre-routed tokens.
 
         Returns `[out]` with `out` a fresh `[num_tokens, hidden_size]` tensor in
         `output_dtype`, or `[]` when `out_tensor` is given (written in place).
         """
+        if weights is not None:
+            fc1_expert_weights = weights.fc1_weight
+            fc1_expert_biases = weights.fc1_bias
+            fc2_expert_weights = weights.fc2_weight
+            fc2_expert_biases = weights.fc2_bias
+        assert fc1_expert_weights is not None and fc2_expert_weights is not None, (
+            "fc1_expert_weights and fc2_expert_weights (or weights bundle) are required"
+        )
         return torch.ops.trtllm.fused_moe(
             input,
             token_selected_experts,
@@ -229,12 +246,14 @@ class FusedMoe(OpWrapper):
         input: torch.Tensor,
         token_selected_experts: torch.Tensor,
         token_final_scales: Optional[torch.Tensor],
-        fc1_expert_weights: torch.Tensor,
+        fc1_expert_weights: Optional[torch.Tensor],
         fc1_expert_biases: Optional[torch.Tensor],
-        fc2_expert_weights: torch.Tensor,
+        fc2_expert_weights: Optional[torch.Tensor],
         fc2_expert_biases: Optional[torch.Tensor],
         output_dtype: torch.dtype,
         *unused_args: object,
+        activation_type: int = 5,
+        weights: Optional[CutlassUnquantizedMoEWeights] = None,
         **unused_kwargs: object,
     ) -> None:
         """The one input the op takes and answers wrongly.
@@ -245,8 +264,29 @@ class FusedMoe(OpWrapper):
         return plausible-looking wrong values, never to raise -- which is why
         this is a guard and not a comment.
         """
+        if weights is not None:
+            is_gated = activation_type == 5
+            validate_cutlass_unquantized_packed_layout(weights, is_gated=is_gated)
+            expected_layout = build_cutlass_unquantized_launch_layout(
+                weights.hidden_size,
+                weights.intermediate_size_per_partition,
+                act_dtype=weights.dtype,
+                is_gated=is_gated,
+                with_fc1_bias=weights.fc1_bias is not None,
+                with_fc2_bias=weights.fc2_bias is not None,
+            )
+            assert_cutlass_unquantized_weights_match_layout(weights, expected_layout)
+            assert weights.dtype == input.dtype, (
+                f"weights.dtype ({weights.dtype}) must equal input.dtype ({input.dtype})"
+            )
+            fc1_expert_weights = weights.fc1_weight
+
         unquantized = input.dtype in (torch.bfloat16, torch.float16)
-        if unquantized and fc1_expert_weights.dtype == input.dtype:
+        if (
+            unquantized
+            and fc1_expert_weights is not None
+            and fc1_expert_weights.dtype == input.dtype
+        ):
             assert output_dtype == input.dtype, (
                 f"output_dtype ({output_dtype}) must equal input.dtype ({input.dtype}) "
                 "on the unquantized path; a mismatch is written as raw activation-dtype "
