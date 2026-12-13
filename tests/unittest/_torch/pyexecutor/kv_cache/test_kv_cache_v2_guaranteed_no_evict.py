@@ -26,6 +26,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     CompletionCapacityError,
     KVCacheManagerV2,
@@ -35,7 +36,9 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequest,
     LlmRequestState,
 )
+from tensorrt_llm._torch.pyexecutor.request_utils import merge_helix_requests
 from tensorrt_llm.bindings import DataType, SamplingConfig
+from tensorrt_llm.bindings import executor as trtllm
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
 from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, KvCacheConfig, SchedulerConfig
 from tensorrt_llm.mapping import Mapping
@@ -44,6 +47,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     BufferConfig,
     SsmLayerConfig,
 )
+from tensorrt_llm.sampling_params import SamplingParams
 
 # --- Which configurations run the policy -------------------------------------------------------
 
@@ -341,6 +345,42 @@ def test_helix_context_reservation_sizes_off_the_full_prompt(
     # Sizing off the 8-token slice would reserve only 2 ledger blocks.
     assert manager._completion_limits == {7: 3}
     assert manager._completion_blocks_required(request) == 3
+
+
+@pytest.mark.cpu_only
+def test_helix_children_reserve_the_full_prompt_on_every_rank() -> None:
+    """Each sequence of a helix n = 2 request holds only its rank's slice of the prompt.
+
+    With CP=2 and 64-token pages, a 193-token prompt gives rank 0 128 tokens and
+    rank 1 65. The 193 + 24 output tokens and one step of lead need two 128-token
+    ledger blocks (one page on each rank) for the parent and the child alike;
+    sizing off rank 1's slice would reserve one.
+    """
+    manager = _context_reservation_manager(available=100)
+    manager._has_cp_helix = True
+    manager._ledger_tokens_per_block = 128
+    manager._engine_max_seq_len = 1024
+    item = RequestQueueItem(
+        id=1,
+        request=trtllm.Request(
+            input_token_ids=list(range(1, 194)),
+            max_tokens=24,
+            sampling_config=SamplingParams(temperature=1.0, top_k=64, n=2)._get_sampling_config(),
+        ),
+        child_req_ids=[2],
+    )
+
+    for cp_rank, local_prompt_len in ((0, 128), (1, 65)):
+        parent, child = merge_helix_requests(
+            [item],
+            cp_rank=cp_rank,
+            cp_size=2,
+            tokens_per_block=64,
+            exclude_last_generation_logits=False,
+        )
+        assert (parent.prompt_len, child.prompt_len) == (local_prompt_len, local_prompt_len)
+        assert manager._completion_blocks_required(parent) == 2
+        assert manager._completion_blocks_required(child) == 2
 
 
 @pytest.mark.cpu_only
