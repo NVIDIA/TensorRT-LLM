@@ -72,6 +72,7 @@ _UNSUPPORTED_PARAM_FIELDS = (
     "mrope_position_ids_handle",
     "mrope_position_deltas_handle",
     "multimodal_input_layout",
+    "prompt_embeds",
 )
 # Engine result fields with no counterpart in the contract.
 _UNSUPPORTED_RESULT_FIELDS = (
@@ -160,12 +161,12 @@ def _signed_handoff_unsupported_reason(signed: object) -> Optional[str]:
 
 def unsupported_request_reason(req: object) -> Optional[str]:
     """Return why a GenerationRequest cannot be encoded, or None if it can."""
-    if getattr(req, "_prompt_tail_tokens", 0):
-        return "it uses the prompt-tail transport (gen_prompt_tail_tokens)"
     dp = getattr(req, "disaggregated_params", None)
+    request_type = getattr(dp, "request_type", None)
+    if getattr(req, "_prompt_tail_tokens", 0) and str(request_type).lower() != "generation_only":
+        return "its prompt-tail transport requires a generation-only request"
     if dp is None:
         return None
-    request_type = getattr(dp, "request_type", None)
     if request_type is not None and str(request_type).lower() not in REQUEST_TYPE_TO_PHASE:
         return f"its disaggregated request_type {request_type!r} is unknown"
     for name in _UNSUPPORTED_PARAM_FIELDS:
@@ -557,16 +558,18 @@ def _set_multimodal(
 # ============================================================================
 
 
-def encode_request_disagg(dp: object) -> tuple[int, Optional[ProtoMessage]]:
+def encode_request_disagg(
+    dp: object, *, prompt_tail_omitted_tokens: int = 0
+) -> tuple[int, Optional[ProtoMessage]]:
     """Encode DisaggregatedParams into (Request.phase, request_pb2.DisaggParams or None)."""
-    if dp is None:
+    if dp is None and not prompt_tail_omitted_tokens:
         return pb.common_pb2.PHASE_AGGREGATED, None
     request_type = str(getattr(dp, "request_type", None) or "context_and_generation").lower()
     phase = REQUEST_TYPE_TO_PHASE.get(request_type)
     if phase is None:
         raise ValueError(f"Unknown disaggregated request_type: {request_type!r}")
 
-    msg = pb.request_pb2.DisaggParams()
+    msg = pb.request_pb2.DisaggParams(prompt_tail_omitted_tokens=prompt_tail_omitted_tokens)
     disagg_request_id = getattr(dp, "disagg_request_id", None)
     ctx_request_id = getattr(dp, "ctx_request_id", None)
     if disagg_request_id is not None:

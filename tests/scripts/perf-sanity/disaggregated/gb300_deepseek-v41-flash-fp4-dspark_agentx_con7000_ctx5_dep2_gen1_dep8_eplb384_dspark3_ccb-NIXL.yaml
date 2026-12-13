@@ -1,0 +1,199 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# DeepSeek-V4.1-Flash NVFP4, AgentX agentic trace replay, disaggregated (GB300).
+# The high-throughput point of the AgentX Pareto:
+#   5 x DEP2 ctx + 1 x DEP8 gen (batch 320, DSpark k=3, MegaMoE CuTe DSL with
+#   384 static EPLB slots placed during warmup), 18 GPUs on 7 nodes,
+#   concurrency 7,000.
+# The generation server requires the Modeling V2 target. The context servers
+# run the built-in model with the same DSpark configuration, which the
+# context and generation servers must agree on to exchange the draft KV cache.
+# Forced acceptance: 1.9 of 3 drafts (acceptance length 2.9).
+metadata:
+  # Cache-transceiver precheck hint, read only when no checkpoint is staged (the
+  # checkpoint's own DeepseekV41ForCausalLM takes precedence). DeepseekV41ForCausalLM
+  # inherits the KV-cache-manager and transceiver preferences of this base class.
+  architecture: DeepseekV4ForCausalLM
+  model_name: deepseek_v41_flash_nvfp4_dspark
+  precision: fp4
+  model_dir_name: DeepSeek-V4.1-Flash-NVFP4
+  supported_gpus:
+  - GB300
+  script_file: disaggr_torch.slurm
+  benchmark_type: agentx
+slurm:
+  script_file: disaggr_torch.slurm
+  partition: <partition>
+  account: <account>
+  job_time: 04:00:00
+  job_name: unified-benchmark
+  extra_args: --gres=gpu:4
+  numa_bind: true
+benchmark:
+  mode: e2e
+  use_nv_sa_benchmark: false
+  benchmark_client: agentx
+  multi_round: 1
+  benchmark_ratio: 0.8
+  streaming: true
+  concurrency_list: '7000'
+  input_length: 990016
+  output_length: 6579
+  dataset_file: semianalysis_cc_traces_weka_062126
+hardware:
+  gpus_per_node: 4
+  num_ctx_servers: 5
+  num_gen_servers: 1
+environment:
+  container_mount: <container_mount>
+  container_image: <container_image>
+  model_path: <model_path>
+  trtllm_repo: ''
+  build_wheel: false
+  work_dir: <full_path_to_work_dir>
+  # AGENTX_AIPERF_REF selects an agentx-harness revision whose client decodes each trace once per worker process and
+  # shares its message text among the sessions replaying it. The client runs on a generation node; the default
+  # revision keeps a full copy per session and, at this concurrency, runs the node out of memory within the hour.
+  # AGENTX_FORCE_REINSTALL=1 installs that revision even where another agentx-harness build is already installed.
+  client_env_var: AGENTX_MAX_CTX=996579 AGENTX_DURATION=3600 AGENTX_WARMUP_PER_LANE=3 AGENTX_TIMEOUT_GRACE=5400 AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true AGENTX_AIPERF_REF=git+https://github.com/SemiAnalysisAI/agentx-harness.git@18015a2d77a6077bee9750c6929a889d52c7df54 AGENTX_FORCE_REINSTALL=1
+  worker_env_var: TLLM_LOG_LEVEL=INFO TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_WORKER_DISABLE_GC=1 ENROOT_ALLOW_DEV=yes NCCL_GRAPH_MIXING_SUPPORT=0 MIMALLOC_ARENA_RESERVE=0 OMP_NUM_THREADS=1 TLLM_NUMA_AWARE_WORKER_AFFINITY=1 TRTLLM_PINNED_WEIGHT_STAGING=1
+  ctx_worker_env_var: TRTLLM_DISAGG_ROLE=context TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS=16384 TLLM_V2_CTX_DEMOTE_MAX_ITERS=16 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True CUDA_SCALE_LAUNCH_QUEUES=4x TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET=1073741824 TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.9
+  gen_worker_env_var: TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.9
+  server_env_var: TRTLLM_SERVER_DISABLE_GC=1
+profiling:
+  nsys_on: false
+ctx_router_config:
+  type: conversation
+server_config_extra:
+  # The AgentX warmup sends a cache primer for every session active at the replay snapshot, several thousand
+  # at this concurrency, within 10 s, and a failed warmup request aborts the run. One disaggregated server
+  # process takes in about 110 new conversations per second and resets connections under that burst, so the
+  # server runs as a fleet of eight workers.
+  num_workers: 8
+  gen_strip_message_history: true
+  gen_tokids_ctxbytes: true
+  server_keep_alive_timeout: 3600
+  conversation_affinity_header_for_subagents: X-Dynamo-Parent-Session-ID
+  subagent_affinity_scope: context
+worker_config:
+  gen:
+    print_iter_log: true
+    max_batch_size: 320
+    max_num_tokens: 1280
+    max_seq_len: 996595
+    tensor_parallel_size: 8
+    moe_expert_parallel_size: 8
+    pipeline_parallel_size: 1
+    enable_attention_dp: true
+    enable_lm_head_tp_in_adp: true
+    cuda_graph_config:
+      enable_padding: true
+      batch_sizes: [
+        1, 2, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76,
+        80, 84, 88, 92, 96, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
+        148, 152, 156, 160, 164, 168, 172, 176, 180, 184, 188, 192, 196, 200, 204, 208,
+        212, 216, 220, 224, 228, 232, 236, 240, 244, 248, 252, 256, 260, 264, 268, 272,
+        276, 280, 284, 288, 292, 296, 300, 304, 308, 312, 316, 320]
+    kv_cache_config:
+      enable_block_reuse: false
+      free_gpu_memory_fraction: 0.6
+      dtype: fp8
+      tokens_per_block: 128
+      event_buffer_max_size: 0
+      avg_seq_len: 160000
+      host_cache_size: 0
+    moe_config:
+      backend: MEGAMOE_CUTEDSL
+      megamoe_fuse_shared_expert: true
+      use_low_precision_moe_combine: true
+      load_balancer:
+        num_slots: 384
+        layer_updates_per_iter: 0
+        warmup_placement:
+          start_step: 0
+          interval_steps: 4000
+          max_migrations: 100000
+          min_rows: 1048576
+          min_pos: 2
+          planner: lpt
+          decay: 0.5
+          max_moved_fraction: 0.1
+          min_gain: 0.01
+          count_every_steps: 4
+    cache_transceiver_config:
+      backend: NIXL
+      kv_transfer_timeout_ms: 600000
+      transceiver_runtime: PYTHON
+    stream_interval: 40
+    num_postprocess_workers: 4
+    speculative_config:
+      decoding_type: DSpark
+      max_draft_len: 3
+      block_size: 3
+      speculative_model: DeepSeek-V4.1-Flash-NVFP4
+      moe_backend: MEGAMOE_CUTEDSL
+    custom_tokenizer: deepseek_v41
+    disable_mm_encoder: true
+    sparse_attention_config:
+      algorithm: csa2
+      enable_heuristic_topk: true
+    num_serve_frontends: 4
+    scheduler_config:
+      max_gen_init_admissions_per_pass: 1
+    enable_client_io_during_gpu_wait: true
+    gen_prompt_tail_tokens: 8192
+    modeling_v2: require
+  ctx:
+    print_iter_log: true
+    max_batch_size: 256
+    max_num_tokens: 32768
+    max_seq_len: 990016
+    tensor_parallel_size: 2
+    moe_expert_parallel_size: 2
+    pipeline_parallel_size: 1
+    enable_attention_dp: true
+    cuda_graph_config: null
+    disable_overlap_scheduler: false
+    kv_cache_config:
+      enable_block_reuse: true
+      free_gpu_memory_fraction: 0.9
+      dtype: fp8
+      tokens_per_block: 128
+      event_buffer_max_size: 0
+      avg_seq_len: 160000
+      block_reuse_config:
+        policy: per_conversation
+        max_num_turns: 5
+      # Both ranks bind their tiers to NUMA node 0, which has about 220 GiB free once they load.
+      host_cache_size: 103079215104
+      host_cache_bind_to_gpu_numa_node: true
+      fp8_context_mla_kv_len_cap: 8000000
+    moe_config:
+      backend: CUTEDSL
+    cache_transceiver_config:
+      backend: NIXL
+      kv_transfer_timeout_ms: 600000
+      transceiver_runtime: PYTHON
+    speculative_config:
+      decoding_type: DSpark
+      max_draft_len: 3
+      block_size: 3
+      speculative_model: DeepSeek-V4.1-Flash-NVFP4
+    custom_tokenizer: deepseek_v41
+    disable_mm_encoder: true
+    prefill_cuda_graph_backend: breakable
+    sparse_attention_config:
+      algorithm: csa2
+    enable_chunked_prefill: true
+    attention_dp_config:
+      kv_cache_routing_new_conv_placement: least_prefill
+      kv_cache_routing_conversation_affinity: true
+      kv_cache_routing_strict_conversation_affinity: true
+      kv_cache_routing_strict_affinity_max_wait_iters: 2000
+    scheduler_config:
+      capacity_scheduler_policy: MAX_UTILIZATION
+    num_serve_frontends: 8
+    prompt_token_cache_config:
+      path: /tmp/trtllm_prompt_token_cache
+      max_bytes: 2147483648

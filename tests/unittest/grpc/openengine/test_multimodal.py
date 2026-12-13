@@ -709,7 +709,7 @@ async def test_audio_capability_follows_loaded_processor(processor_kind, audio_e
         )
     else:
         processor = NemotronHMultimodalInputProcessor.__new__(NemotronHMultimodalInputProcessor)
-        config = SimpleNamespace(model_type="nemotron_h_omni")
+        config = SimpleNamespace(model_type="NemotronH_Nano_Omni_Reasoning_V3")
         processor._audio_extractor = object() if audio_encoder else None
     processor._config = config
     llm = _ImageLlm(processor, config)

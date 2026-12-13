@@ -51,6 +51,164 @@ _PREFILL_BATCH_SIZES, _PREFILL_NUM_TOKENS = _prefill_param_values()
 
 
 # ---------------------------------------------------------------------------
+# Pre-merge selection
+#
+# Pre-merge CI runs these cells of the grids below; tests/unittest/conftest.py
+# marks every other case post_merge, and Post-Merge stages run those.
+# DSA decode reaches cute_dsl_indexer_topk_decode (mode 1, the
+# radix-filter runner for long rows) with fp32 scores and K in {512, 1024,
+# 2048}: its cells cover each K, each N bucket, rows past the SM count and
+# next_n > 1. The other CuTe DSL entry points, 16-bit scores, odd or
+# above-2048 K, and the decode overflow policies other than REREAD keep a
+# smoke cell per path. The CUDA indexer_topk_decode/prefill grids are cheap
+# and run in full.
+# ---------------------------------------------------------------------------
+_F32, _F16, _BF16 = torch.float32, torch.float16, torch.bfloat16
+
+PRE_MERGE_CELLS = {
+    # cute_dsl_topk_decode_blackwell
+    "test_cute_dsl_radix_topk_decode_single_cta": [
+        dict(batch_size=1, next_n=1, index_topk=512, num_tokens=4096, dtype=_F32),
+        dict(batch_size=64, next_n=3, index_topk=2048, num_tokens=8192, dtype=_F32),
+        dict(batch_size=4, next_n=1, index_topk=1024, num_tokens=8192, dtype=_BF16),
+        dict(batch_size=256, next_n=1, index_topk=2048, num_tokens=4096, dtype=_F16),
+    ],
+    # cute_dsl_topk_decode_multi_cta_blackwell
+    "test_cute_dsl_radix_topk_decode_multi_cta": [
+        dict(batch_size=1, next_n=1, index_topk=512, num_tokens=32768, dtype=_F32, dynamic=False),
+        dict(batch_size=64, next_n=3, index_topk=2048, num_tokens=65536, dtype=_F32, dynamic=True),
+        dict(batch_size=4, next_n=3, index_topk=1024, num_tokens=65536, dtype=_BF16, dynamic=False),
+        dict(batch_size=64, next_n=1, index_topk=2048, num_tokens=32768, dtype=_F16, dynamic=True),
+    ],
+    # cute_dsl_indexer_topk_decode: every (N, K); 256 rows (past the SM count) for each K
+    "test_cute_dsl_indexer_radix_topk_decode": [
+        dict(batch_size=1, next_n=1, index_topk=512, num_tokens=4096),
+        dict(batch_size=64, next_n=2, index_topk=1024, num_tokens=4096),
+        dict(batch_size=128, next_n=2, index_topk=2048, num_tokens=4096),
+        dict(batch_size=128, next_n=2, index_topk=512, num_tokens=8192),
+        dict(batch_size=4, next_n=1, index_topk=1024, num_tokens=8192),
+        dict(batch_size=64, next_n=1, index_topk=2048, num_tokens=8192),
+        dict(batch_size=64, next_n=2, index_topk=512, num_tokens=65536),
+        dict(batch_size=128, next_n=2, index_topk=1024, num_tokens=65536),
+        dict(batch_size=1, next_n=1, index_topk=2048, num_tokens=65536),
+        dict(batch_size=4, next_n=2, index_topk=512, num_tokens=131072),
+        dict(batch_size=1, next_n=2, index_topk=1024, num_tokens=131072),
+        dict(batch_size=128, next_n=2, index_topk=2048, num_tokens=131072),
+    ],
+    # Single-pass multi-CTA runners (mode 2)
+    "test_cute_dsl_radix_topk_decode_single_pass_multi_cta": [
+        dict(batch_size=1, next_n=1, index_topk=512, num_tokens=32768, dtype=_F32),
+        dict(batch_size=16, next_n=3, index_topk=2048, num_tokens=131072, dtype=_F32),
+        dict(batch_size=256, next_n=1, index_topk=1024, num_tokens=32768, dtype=_BF16),
+    ],
+    "test_cute_dsl_radix_topk_decode_single_pass_multi_cta_cluster": [
+        dict(batch_size=1, next_n=1, index_topk=512, num_tokens=131072, dtype=_F32),
+        dict(batch_size=16, next_n=3, index_topk=2048, num_tokens=32768, dtype=_F32),
+        dict(batch_size=256, next_n=1, index_topk=1024, num_tokens=131072, dtype=_F16),
+    ],
+    "test_cute_dsl_single_pass_multi_cta_high_and_odd_k": [
+        dict(batch_size=1, index_topk=2047, dtype=_F32, use_cluster=False),
+        dict(batch_size=8, index_topk=8192, dtype=_F32, use_cluster=True),
+    ],
+    # Radix-filter single-pass runner: each (K, N) in fp32 with both cluster
+    # sizes and next_n values, plus one cell per 16-bit dtype
+    "test_cute_dsl_radix_filter_topk_decode_single_pass_multi_cta": [
+        dict(batch_size=1, next_n=1, index_topk=512, num_tokens=32768, dtype=_F32, cluster_size=2),
+        dict(
+            batch_size=16, next_n=3, index_topk=512, num_tokens=131072, dtype=_F32, cluster_size=4
+        ),
+        dict(
+            batch_size=16, next_n=1, index_topk=1024, num_tokens=32768, dtype=_F32, cluster_size=4
+        ),
+        dict(
+            batch_size=1, next_n=3, index_topk=1024, num_tokens=131072, dtype=_F32, cluster_size=2
+        ),
+        dict(
+            batch_size=16, next_n=3, index_topk=2048, num_tokens=32768, dtype=_F32, cluster_size=2
+        ),
+        dict(
+            batch_size=1, next_n=1, index_topk=2048, num_tokens=131072, dtype=_F32, cluster_size=4
+        ),
+        dict(batch_size=1, next_n=3, index_topk=2048, num_tokens=32768, dtype=_F32, cluster_size=4),
+        dict(
+            batch_size=16, next_n=1, index_topk=2048, num_tokens=131072, dtype=_F32, cluster_size=2
+        ),
+        dict(
+            batch_size=16, next_n=3, index_topk=512, num_tokens=32768, dtype=_BF16, cluster_size=2
+        ),
+        dict(
+            batch_size=1, next_n=1, index_topk=2048, num_tokens=131072, dtype=_F16, cluster_size=4
+        ),
+    ],
+    "test_cute_dsl_topk_decode_high_and_odd_k": [
+        dict(batch_size=1, index_topk=2047, num_tokens=131072),
+        dict(batch_size=8, index_topk=4095, num_tokens=32768),
+        dict(batch_size=8, index_topk=4096, num_tokens=131072),
+        dict(batch_size=1, index_topk=8192, num_tokens=32768),
+        # TriAttention's maximum budget exercises the multi-chunk decode fallback.
+        dict(batch_size=1, index_topk=16384, num_tokens=32768),
+    ],
+    "test_filtered_topk_varlen_odd_k": [
+        dict(top_k=2048, dtype_name="float32"),
+        dict(top_k=2047, dtype_name="bfloat16"),
+        dict(top_k=1023, dtype_name="float16"),
+    ],
+    # cute_dsl_indexer_topk_prefill_blackwell: each (K, N) in fp32, plus a 16-bit cell
+    "test_cute_dsl_radix_topk_prefill_zero_row_starts": [
+        dict(batch_size=1, index_topk=512, num_tokens=4096, dtype=_F32),
+        dict(batch_size=4, index_topk=512, num_tokens=8192, dtype=_F32),
+        dict(batch_size=32, index_topk=1024, num_tokens=4096, dtype=_F32),
+        dict(batch_size=1, index_topk=1024, num_tokens=8192, dtype=_F32),
+        dict(batch_size=4, index_topk=2048, num_tokens=4096, dtype=_F32),
+        dict(batch_size=32, index_topk=2048, num_tokens=8192, dtype=_F32),
+        dict(batch_size=4, index_topk=2048, num_tokens=8192, dtype=_BF16),
+    ],
+    "test_cute_dsl_radix_topk_prefill_nonzero_row_starts": [
+        dict(batch_size=4, index_topk=512, num_tokens=4096, dtype=_F32),
+        dict(batch_size=32, index_topk=512, num_tokens=8192, dtype=_F32),
+        dict(batch_size=1, index_topk=1024, num_tokens=4096, dtype=_F32),
+        dict(batch_size=4, index_topk=1024, num_tokens=8192, dtype=_F32),
+        dict(batch_size=32, index_topk=2048, num_tokens=4096, dtype=_F32),
+        dict(batch_size=1, index_topk=2048, num_tokens=8192, dtype=_F32),
+        dict(batch_size=32, index_topk=512, num_tokens=4096, dtype=_F16),
+    ],
+    # Decode overflow policies: REREAD (split_long_rows) in fp32 and bf16, one cell per other policy
+    "test_decode_overflow_policy_overflow": [
+        dict(overflow_policy="REREAD", next_n=1, top_k=512, num_tokens=16384, dtype=_F32),
+        dict(overflow_policy="REREAD", next_n=3, top_k=2048, num_tokens=32768, dtype=_F32),
+        dict(overflow_policy="REREAD", next_n=1, top_k=1024, num_tokens=32768, dtype=_BF16),
+        dict(overflow_policy="GMEM_SPILL", next_n=3, top_k=512, num_tokens=32768, dtype=_F32),
+        dict(overflow_policy="TRUNCATE", next_n=1, top_k=2048, num_tokens=16384, dtype=_F32),
+        dict(overflow_policy="REREAD_ALWAYS", next_n=3, top_k=1024, num_tokens=16384, dtype=_F32),
+    ],
+    "test_decode_reread_no_smem_overflow": [
+        dict(batch_size=1, next_n=1, top_k=512, dtype=_F32),
+        dict(batch_size=64, next_n=3, top_k=2048, dtype=_F32),
+        dict(batch_size=256, next_n=1, top_k=2048, dtype=_F32),
+        dict(batch_size=256, next_n=3, top_k=512, dtype=_F32),
+        dict(batch_size=64, next_n=1, top_k=512, dtype=_BF16),
+    ],
+    "test_decode_overflow_policy_small_batch_overflow": [
+        dict(overflow_policy="GMEM_SPILL", batch_size=1, top_k=512, dtype=_F32),
+        dict(overflow_policy="TRUNCATE", batch_size=4, top_k=2048, dtype=_F32),
+        dict(overflow_policy="REREAD_ALWAYS", batch_size=1, top_k=2048, dtype=_F32),
+        dict(overflow_policy="REREAD", batch_size=4, top_k=512, dtype=_F32),
+    ],
+    # REREAD runs at K=512, 1024 and 2048 in fp32 and at K=512 in bf16.
+    # GMEM_SPILL, TRUNCATE and REREAD_ALWAYS run at K=512, 1024 and 2048, respectively.
+    "test_prefill_overflow_policy_overflow": [
+        dict(overflow_policy="GMEM_SPILL", top_k=512, dtype=_F32),
+        dict(overflow_policy="TRUNCATE", top_k=1024, dtype=_F32),
+        dict(overflow_policy="REREAD_ALWAYS", top_k=2048, dtype=_F32),
+        dict(overflow_policy="REREAD", top_k=512, dtype=_F32),
+        dict(overflow_policy="REREAD", top_k=1024, dtype=_F32),
+        dict(overflow_policy="REREAD", top_k=2048, dtype=_F32),
+        dict(overflow_policy="REREAD", top_k=512, dtype=_BF16),
+    ],
+}
+
+
+# ---------------------------------------------------------------------------
 # Shared helpers (verbatim from test_indexer_topk.py)
 # ---------------------------------------------------------------------------
 

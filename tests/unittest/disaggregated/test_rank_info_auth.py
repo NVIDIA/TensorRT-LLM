@@ -142,7 +142,10 @@ def test_receiver_rejects_pre_recovery_protocol_before_registration() -> None:
     messenger.receive.return_value = [msgpack.packb({"protocol_version": 3})]
 
     with patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=messenger):
-        with pytest.raises(PeerIncompatibleError, match="local=4, peer=3"):
+        with pytest.raises(
+            PeerIncompatibleError,
+            match=f"local={NATIVE_TRANSFER_PROTOCOL_VERSION}, peer=3",
+        ):
             receiver._get_sender_info(Mock())
 
     assert _ENDPOINT in receiver._incompatible_peers

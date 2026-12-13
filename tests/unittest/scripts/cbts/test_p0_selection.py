@@ -529,9 +529,13 @@ def test_visualgen_ops_select_only_importing_families(module):
         catalog_consumers.add(
             "unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_sol_attention.py"
         )
+    if op == "gate_up_swiglu_quack":
+        catalog_consumers.add(
+            "unittest/_torch/visual_gen/modeling_v2/catalog/gemm/test_bf16_gemm_quack.py"
+        )
     assert catalog_consumers <= selected
     assert all(
-        path.startswith((unit + "/", "visual_gen/modeling_v2/minimax_h3/"))
+        path == unit or path.startswith((unit + "/", "visual_gen/modeling_v2/minimax_h3/"))
         for path in selected - catalog_consumers - {contracts}
     )
 
@@ -672,4 +676,72 @@ def test_visualgen_h3_target_change_selects_dependency_check():
     )
     assert (
         "unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_dependencies.py" in selected
+    )
+
+
+def test_visualgen_eval_change_retains_evaluate_directory_batch():
+    selected = _visualgen_selection("scripts/visualgen_eval/visual_gen_lpips_score_eval.py")
+    assert "unittest/evaluate/visual_gen" in selected
+
+
+def test_visualgen_single_file_edit_respects_ignore_and_keeps_one_cpu_split():
+    from cbts.blocks import _kept_entries_for_stage, compute_stage_split_counts, load_durations
+
+    index = YAMLIndex.load(REPO_ROOT / "tests/integration/test_lists/test-db")
+    stages = parse_stages_from_groovy(REPO_ROOT / "jenkins/L0_Test.groovy")
+    durations = load_durations(REPO_ROOT / "tests/integration/defs/.test_durations")
+    block_by_key = {(b.yaml_stem, b.block_index): b for b in index.blocks}
+
+    # Editing one V1 root test selects only its covering directory entry on 1 split,
+    # not the ignored sibling entries (executor_lifecycle, multi_gpu, sparse_attention, etc.).
+    rule = CbtsTestsDefRule(index, stages, REPO_ROOT)
+    res_v1 = rule.apply(PRInputs(["tests/unittest/_torch/visual_gen/test_flux3_pipeline.py"], {}))
+    assert res_v1 is not None
+    x86_entries = _kept_entries_for_stage(
+        block_by_key, stages["CPU-Generic-x86-1"], res_v1.block_filters
+    )
+    assert len(x86_entries) == 1
+    assert x86_entries[0].startswith("unittest/_torch/visual_gen/ ")
+    splits = compute_stage_split_counts(
+        index, stages, res_v1.affected_stages, res_v1.block_filters, durations
+    )
+    assert splits["CPU-Generic-x86-1"] == 1
+    assert splits["CPU-Generic-arm-1"] == 1
+
+    # Editing a B200-only Modeling V2 test must not match the ignored V1 root batch or start ARM CPU stages.
+    res_rope = rule.apply(
+        PRInputs(
+            ["tests/unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_rope.py"], {}
+        )
+    )
+    assert res_rope is not None
+    assert not any(s.startswith("CPU-Generic-arm-") for s in res_rope.affected_stages)
+
+    # Selecting a --ignore directory batch must not pull in its excluded siblings on B200.
+    vg_rule = VisualGenRule(index, stages, REPO_ROOT)
+    res_quack = vg_rule.apply(
+        PRInputs(
+            ["tensorrt_llm/_torch/visual_gen/modeling_v2/catalog/gemm/gate_up_swiglu_quack.py"], {}
+        )
+    )
+    assert res_quack is not None
+    b200_stage = next(
+        s
+        for s in sorted(res_quack.affected_stages)
+        if "B200" in s and "PyTorch-1" in s and "GPUs" not in s
+    )
+    b200_kept = set(
+        _kept_entries_for_stage(block_by_key, stages[b200_stage], res_quack.block_filters)
+    )
+    assert (
+        "unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_trtllm_attention.py"
+        not in b200_kept
+    )
+    assert (
+        "unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_dense_attention.py"
+        not in b200_kept
+    )
+    assert (
+        "unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_cute_bf16_gemm.py"
+        not in b200_kept
     )

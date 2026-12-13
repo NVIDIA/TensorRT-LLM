@@ -55,7 +55,6 @@ from _torch.moe.moe_test_utils import (
     impl_serves_quant,
     impl_test_family,
     iter_base_test_configs,
-    replay_tactics_and_check,
     resolve_deepseek_group_config,
     should_skip_cutedsl,
     should_skip_cutlass,
@@ -67,7 +66,6 @@ from _torch.moe.moe_test_utils import (
     should_skip_to_accelerate_ci,
     should_skip_trtllm,
     skip_if_insufficient_gpu_memory,
-    supports_autotuner_capture,
 )
 from _torch.moe.quantize_utils import get_test_quant_params
 from mpi4py import MPI
@@ -334,47 +332,35 @@ def _run_autotune_test(
     run_forward_fn,
     ref_fused_moe,
     ref_output,
-    backend_type,
-    quant_algo,
-    run_all_tactics=False,
-):
-    """Run autotune phase and tactic replay test.
-
-    Args:
-        run_forward_fn: Forward function to run
-        ref_fused_moe: Reference MoE module for accuracy check
-        ref_output: Reference output for comparison
-        backend_type: MoE backend type
-        quant_algo: Quantization algorithm
-        run_all_tactics: If False, skip full tactic replay and only run simple accuracy check
-    """
-    # Autotune phase
-    cache_path = os.path.join(tempfile.gettempdir(), "moe_module_autotuner_cache.json")
+    expected_tuned_ops: tuple[str, ...] = (),
+) -> None:
+    """Tune the module and check a subsequent inference forward against the reference."""
+    cache_path = None
+    if not expected_tuned_ops:
+        cache_path = os.path.join(tempfile.gettempdir(), "moe_module_autotuner_cache.json")
     with torch.inference_mode(), autotune(cache_path=cache_path):
         _ = run_forward_fn()
 
-    # Check if we should run full tactic replay
-    if not run_all_tactics or not supports_autotuner_capture(backend_type, quant_algo):
-        # Simple accuracy check for unsupported backends or when run_all_tactics is False
-        with torch.inference_mode():
+    if expected_tuned_ops:
+        cache = AutoTuner.get().profiling_cache
+        search_cache = cache.search_cache
+        cache_hits = set()
+
+        def record_cache_hits(custom_op: str, *args, **kwargs):
+            result = search_cache(custom_op, *args, **kwargs)
+            hit, _, tactic, _ = result
+            if hit and tactic != -1:
+                cache_hits.add(custom_op)
+            return result
+
+        with patch.object(cache, "search_cache", side_effect=record_cache_hits):
             output = run_forward_fn()
-            ref_fused_moe.check_accuracy(output, ref_output)
-        return
-
-    # Capture phase: record which tactics are used
-    with AutoTuner.get().capture() as all_tactics, torch.inference_mode():
-        _ = run_forward_fn()
-
-    # Replay phase: test each tactic for correctness
-    replay_tactics_and_check(
-        all_tactics=all_tactics,
-        run_moe_fn=run_forward_fn,
-        check_accuracy_fn=ref_fused_moe.check_accuracy,
-        ref_output=ref_output,
-        backend_type=backend_type,
-        quant_algo=quant_algo,
-        fail_fast=False,
-    )
+        missing = set(expected_tuned_ops) - cache_hits
+        assert not missing, f"Forward did not use a tuned tactic for {sorted(missing)}"
+    else:
+        output = run_forward_fn()
+    with torch.inference_mode():
+        ref_fused_moe.check_accuracy(output, ref_output)
 
 
 def _run_eplb_test(
@@ -502,6 +488,7 @@ def _test_moe_worker(
     omitted_pre_quant_scale_flag: bool = False,
     simulate_sm89_scale_loading: bool = False,
     quant_test_family: Optional[MoeTestFamily] = None,
+    expected_tuned_ops: tuple[str, ...] = (),
 ):
     """
     Test MoE module worker function.
@@ -510,7 +497,6 @@ def _test_moe_worker(
     1. MoE module forward pass produces correct results
     2. EPLB (Expert Load Balancing) works correctly when enabled
     3. Autotune works correctly with the module when enabled
-    4. All tactics are captured and replayed properly when autotune is enabled
 
     Args:
         routing_method_cls: Routing method class to use (default: RenormalizeMoeRoutingMethod)
@@ -522,6 +508,8 @@ def _test_moe_worker(
         bias_dtype: Data type for routing bias (default: same as dtype).
                     Use torch.float32 to test fp32 bias plumbing.
         quant_test_family: Selects the quantized test inputs and numerical reference.
+        expected_tuned_ops: Operations whose tactics the inference forward must read
+                            from the case's in-memory tuning cache.
     """
     env_key = "TRTLLM_NVLINK_ONE_SIDED_A2A_SYNC_PROTOCOL"
     old_sync_protocol = os.environ.get(env_key)
@@ -551,6 +539,7 @@ def _test_moe_worker(
             omitted_pre_quant_scale_flag=omitted_pre_quant_scale_flag,
             simulate_sm89_scale_loading=simulate_sm89_scale_loading,
             quant_test_family=quant_test_family,
+            expected_tuned_ops=expected_tuned_ops,
         )
     except Exception:
         traceback.print_exc()
@@ -586,6 +575,7 @@ def _test_moe_worker_impl(
     omitted_pre_quant_scale_flag: bool = False,
     simulate_sm89_scale_loading: bool = False,
     quant_test_family: Optional[MoeTestFamily] = None,
+    expected_tuned_ops: tuple[str, ...] = (),
 ):
     """Actual implementation of _test_moe_worker."""
     # Default routing logits dtype to model dtype if not specified
@@ -875,8 +865,7 @@ def _test_moe_worker_impl(
                     run_forward,
                     ref_fused_moe,
                     ref_output,
-                    backend_type,
-                    quant_algo,
+                    expected_tuned_ops,
                 )
             else:
                 output = run_forward()
@@ -1011,7 +1000,7 @@ def _test_moe_multi_gpu(
         num_slots: EPLB number of slots
         model_config: MoE model configuration
         seq_len: Sequence length for test input
-        enable_autotune: Enable autotune and tactic capture/replay testing
+        enable_autotune: Tune before checking forward accuracy
         routing_method_cls: Routing method class to use
         dtype_routing_logits: Data type for routing logits (default: same as dtype)
         swiglu_alpha: SwiGLU alpha parameter (default=1, non-gptoss)
@@ -1094,11 +1083,12 @@ DTYPES = [
 #
 # Default runs the CI subset (TRTLLM_TEST_MOE_CI=1).
 # Set TRTLLM_TEST_MOE_CI=0 for the full local config matrix.
+_SINGLE_GPU_TUNING_MODEL = MoeModelConfig(8, 1, 512, 512)
 CI_MOE_MODEL_CONFIGS = [
     MoeModelConfig(60, 4, 2048, 1408),  # retained 60-expert backend shape
     MoeModelConfig(256, 6, 4096, 2048),  # DeepSeek-V4-Flash
     MoeModelConfig(128, 4, 2880, 2880),  # GPT-OSS-120B
-    MoeModelConfig(8, 1, 512, 512),  # boundary: top_k=1, single expert activated
+    _SINGLE_GPU_TUNING_MODEL,  # boundary: top_k=1, single expert activated
 ]
 
 LOCAL_MOE_MODEL_CONFIGS = CI_MOE_MODEL_CONFIGS + [
@@ -1659,6 +1649,19 @@ BASE_TEST_PARAMS = generate_base_test_params(
     routing_methods=ROUTING_METHODS,
 )
 
+# CUTLASS profiles FC1 and FC2 independently. TRTLLM uses a separate
+# MoE runner (and therefore a separate cache key) for each quantization mode.
+_CUTLASS_TUNED_OPS = ("trtllm::fused_moe::gemm1", "trtllm::fused_moe::gemm2")
+_TRTLLM_TUNED_OP = {
+    None: "trtllm::bf16_moe_runner",
+    QuantAlgo.FP8_BLOCK_SCALES: "trtllm::fp8_block_scale_moe_runner",
+    QuantAlgo.NVFP4: "trtllm::fp4_block_scale_moe_runner",
+    QuantAlgo.W4A8_NVFP4_FP8: "trtllm::fp8_fp4_block_scale_moe_runner",
+    QuantAlgo.W4A16_MXFP4: "trtllm::bf16_mxe2m1_block_scale_moe_runner",
+    QuantAlgo.W4A8_MXFP4_FP8: "trtllm::e4m3_mxe2m1_block_scale_moe_runner",
+    QuantAlgo.W4A8_MXFP4_MXFP8: "trtllm::mxe4m3_mxe2m1_block_scale_moe_runner",
+}
+
 
 @pytest.mark.parametrize(
     "dtype,impl_id,quant_algo,seq_len,model_config,routing_method_cls,"
@@ -1682,7 +1685,7 @@ def test_configurable_moe_single_gpu(
     This test verifies:
     1. MoE create_moe -> load_weights -> forward produces correct results
     2. Various backend + quantization combinations work correctly
-    3. Autotune captures and replays all tactics properly
+    3. The tuning representatives populate and use the AutoTuner cache
     4. swiglu_gptoss_style (SwiGLU with custom parameters) works correctly
     """
     swiglu_gptoss_style = swiglu_alpha != 1 or swiglu_beta != 0 or swiglu_limit != float("inf")
@@ -1715,19 +1718,46 @@ def test_configurable_moe_single_gpu(
     ):
         dtype_routing_logits = torch.float32
 
-    _test_moe_worker(
-        impl_id=impl_id,
-        dtype=dtype,
-        quant_algo=quant_algo,
-        model_config=model_config,
-        seq_len=seq_len,
-        enable_autotune=True,
-        routing_method_cls=routing_method_cls,
-        dtype_routing_logits=dtype_routing_logits,
-        swiglu_alpha=swiglu_alpha,
-        swiglu_beta=swiglu_beta,
-        swiglu_limit=swiglu_limit,
+    sm = get_sm_version()
+    sample_autotune = IS_CI_MODE and (
+        (sm in (90, 100) and backend_type is MoeTestFamily.CUTLASS and quant_algo is not None)
+        or (sm == 103 and backend_type is MoeTestFamily.TRTLLM)
     )
+    expected_tuned_ops = ()
+    if (
+        sample_autotune
+        and model_config == _SINGLE_GPU_TUNING_MODEL
+        and seq_len == 8
+        and routing_method_cls is RenormalizeMoeRoutingMethod
+        # Hopper FP8 block scales uses Triton or a fixed DeepGEMM tactic.
+        and not (sm == 90 and quant_algo == QuantAlgo.FP8_BLOCK_SCALES)
+    ):
+        # Use the same small shape for each supported format, dtype and
+        # activation variant. Expert bias and SwiGLU change the tactic inputs.
+        expected_tuned_ops = (
+            _CUTLASS_TUNED_OPS
+            if backend_type is MoeTestFamily.CUTLASS
+            else (_TRTLLM_TUNED_OP[quant_algo],)
+        )
+
+    # Default-tactic forwards start with an empty cache, even when pytest
+    # ran a tuning representative in the same process.
+    tuner_scope = patch.object(AutoTuner, "_instance", None) if sample_autotune else nullcontext()
+    with tuner_scope:
+        _test_moe_worker(
+            impl_id=impl_id,
+            dtype=dtype,
+            quant_algo=quant_algo,
+            model_config=model_config,
+            seq_len=seq_len,
+            enable_autotune=not sample_autotune or bool(expected_tuned_ops),
+            routing_method_cls=routing_method_cls,
+            dtype_routing_logits=dtype_routing_logits,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_beta=swiglu_beta,
+            swiglu_limit=swiglu_limit,
+            expected_tuned_ops=expected_tuned_ops,
+        )
 
 
 @pytest.mark.parametrize("required_pre_quant_scale", [False, True])

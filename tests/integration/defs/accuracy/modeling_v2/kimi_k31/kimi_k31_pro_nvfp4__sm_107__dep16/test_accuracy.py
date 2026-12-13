@@ -21,11 +21,16 @@ import pytest
 
 from tensorrt_llm import LLM
 from tensorrt_llm._torch.modeling_v2 import MODELING_V2_VALIDATE_ENV
+from tensorrt_llm.llmapi import MoeConfig
+from tensorrt_llm.llmapi.llm_args import MoeAdaptiveLoadBalancerConfig
 
 from .....conftest import skip_no_rubin
 from ....accuracy_core import GSM8K, LlmapiAccuracyTestHarness
 from ..._env import scoped_env_overrides
 from .._common import NVFP4_MODEL_NAME, NVFP4_PATH, nvfp4_aggregated
+
+# Experts of Kimi K3.1 Pro (the ModelOpt NVFP4 export's text config).
+NUM_EXPERTS = 896
 
 
 @skip_no_rubin
@@ -47,3 +52,35 @@ class TestModelingV2KimiK31ProNvfp4Sm107Dep16(LlmapiAccuracyTestHarness):
         ):
             task = GSM8K(self.MODEL_NAME)
             task.evaluate(llm)
+
+    @pytest.mark.timeout(7200)
+    @pytest.mark.skip_less_mpi_world_size(16)
+    @pytest.mark.skip_less_device_memory(250000)
+    def test_gsm8k_dep16_adaptive_eplb(self):
+        """GSM8K on DEP16 with adaptive EPLB: ``test_gsm8k_dep16``'s recipe plus the balancer.
+
+        Four slots per rank beyond the 56 experts it homes. At batch 12 (27.4 rows/expert), every
+        rank must still run the balancer with completed windows and decisions. 16 ranks, four nodes.
+        """
+        from ....test_llm_api_pytorch import (
+            _adaptive_eplb_decode_burst,
+            _assert_adaptive_eplb_installed,
+        )
+
+        ranks = 16
+        kwargs = nvfp4_aggregated(ranks, True, "MEGAMOE_CUTEDSL", max_batch_size=12)
+        load_balancer = MoeAdaptiveLoadBalancerConfig(num_slots=NUM_EXPERTS + 4 * ranks)
+        moe = kwargs["moe_config"].model_dump(exclude_unset=True)
+        kwargs["moe_config"] = MoeConfig(**moe, load_balancer=load_balancer)
+        with (
+            scoped_env_overrides({MODELING_V2_VALIDATE_ENV: "1"}) as rank_env,
+            LLM(self.MODEL_PATH, env_overrides=rank_env, max_stats_len=-1, **kwargs) as llm,
+        ):
+            _adaptive_eplb_decode_burst(llm)
+            task = GSM8K(self.MODEL_NAME)
+            task.evaluate(llm)
+            _assert_adaptive_eplb_installed(
+                f"{type(self).__name__}::test_gsm8k_dep16_adaptive_eplb",
+                llm.get_stats(timeout=2),
+                ranks,
+            )

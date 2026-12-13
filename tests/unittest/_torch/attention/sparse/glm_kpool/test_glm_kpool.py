@@ -436,6 +436,110 @@ def test_metadata_prepare_rejects_non_glm_cache_manager():
     manager.get_batch_slot_tables.assert_not_called()
 
 
+def _slot_table_manager(slots):
+    """A cache manager stand-in: the slots of every block of every request."""
+    from tensorrt_llm._torch.attention.backends.sparse.glm_kpool.cache_manager import (
+        Glm5NextCacheManager,
+    )
+
+    manager = Mock(spec=Glm5NextCacheManager)
+    manager.max_blocks_per_seq = 8
+    manager.kv_cache_map = {
+        request_id: SimpleNamespace(num_blocks=len(request_slots))
+        for request_id, request_slots in slots.items()
+    }
+    manager.get_batch_slot_tables = Mock(
+        side_effect=lambda request_ids: [list(slots[request_id]) for request_id in request_ids]
+    )
+    return manager
+
+
+def test_steady_gen_step_restages_slot_rows_of_requests_that_start_a_block():
+    from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import metadata as glm_metadata
+    from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
+
+    slots = {7: [20, 21], 9: [30]}
+    manager = _slot_table_manager(slots)
+    prepared = object.__new__(Glm5NextMamba2Metadata)
+    prepared.max_batch_size = 4
+    prepared.glm_block_tables = None
+    orig_zeros = torch.zeros
+    with (
+        patch.object(glm_metadata, "prefer_pinned", return_value=False),
+        patch.object(
+            torch,
+            "zeros",
+            side_effect=lambda *args, **kwargs: orig_zeros(*args, **{**kwargs, "device": "cpu"}),
+        ),
+    ):
+        prepared._glm_ensure_tables(8)
+    # _glm_block_tables_cpu must stay 2D [max_batch_size, width] for subclasses.
+    assert prepared._glm_block_tables_cpu.shape == (4, 8)
+    assert len(prepared._glm_staging_ring) == 3
+    assert prepared._glm_staging_ring[0] is prepared._glm_block_tables_cpu
+    metadata = SimpleNamespace(
+        kv_cache_manager=manager,
+        kv_cache_params=SimpleNamespace(num_cached_tokens_per_seq=[40, 31]),
+        request_ids=[7, 9],
+        seq_lens=torch.ones(2, dtype=torch.long),
+        num_contexts=0,
+    )
+    with (
+        patch.object(KimiK3MambaMetadata, "prepare"),
+        patch.object(KimiK3MambaMetadata, "prepare_steady_gen_step") as base_step,
+        patch("torch.tensor", side_effect=AssertionError("hot path must not allocate new tensors")),
+        patch.object(
+            glm_metadata,
+            "prefer_pinned",
+            side_effect=AssertionError("hot path must reuse pre-allocated staging buffer"),
+        ),
+    ):
+        prepared.prepare(metadata)
+        assert prepared.glm_block_tables[:2, :3].tolist() == [[20, 21, 0], [30, 0, 0]]
+        assert prepared._glm_staging_slot == 1
+
+        # No request started a block: nothing is staged again and ring slot stays put.
+        manager.get_batch_slot_tables.reset_mock()
+        prepared.prepare_steady_gen_step(metadata)
+        manager.get_batch_slot_tables.assert_not_called()
+        assert prepared._glm_staging_slot == 1
+
+        # Request 9 starts its second block in a steady decode step (rotates ring slot 1 -> 2).
+        slots[9].append(31)
+        manager.kv_cache_map[9].num_blocks = 2
+        metadata.kv_cache_params = SimpleNamespace(num_cached_tokens_per_seq=[42, 33])
+        prepared.prepare_steady_gen_step(metadata)
+        manager.get_batch_slot_tables.assert_called_once_with([9])
+        assert prepared.glm_block_tables[:2, :3].tolist() == [[20, 21, 0], [30, 31, 0]]
+        assert prepared.glm_cached_lens_host == [42, 33]
+        assert prepared._glm_staging_slot == 2
+
+        # The row is current again: the next step leaves it alone.
+        manager.get_batch_slot_tables.reset_mock()
+        prepared.prepare_steady_gen_step(metadata)
+        manager.get_batch_slot_tables.assert_not_called()
+
+        # Shrinking a row zeroes trailing slots and wraps ring slot 2 -> 0.
+        slots[9].pop()
+        manager.kv_cache_map[9].num_blocks = 1
+        prepared.prepare_steady_gen_step(metadata)
+        manager.get_batch_slot_tables.assert_called_once_with([9])
+        assert prepared.glm_block_tables[:2, :3].tolist() == [[20, 21, 0], [30, 0, 0]]
+        assert prepared._glm_staging_slot == 0
+        assert base_step.call_count == 4
+
+
+def test_steady_gen_step_is_a_no_op_before_the_tables_are_staged():
+    from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
+
+    prepared = object.__new__(Glm5NextMamba2Metadata)
+    manager = _slot_table_manager({7: [20]})
+    metadata = SimpleNamespace(kv_cache_manager=manager, request_ids=[7])
+    with patch.object(KimiK3MambaMetadata, "prepare_steady_gen_step"):
+        prepared.prepare_steady_gen_step(metadata)
+    manager.get_batch_slot_tables.assert_not_called()
+
+
 @pytest.mark.parametrize("heads", [16, 64])
 def test_backend_output_keeps_flat_contract_without_copy(heads):
     storage = torch.randn(3, 64, 512)

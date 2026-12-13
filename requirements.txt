@@ -13,12 +13,12 @@ cuda-python>=13
 diffusers>=0.40.0,<0.41
 safetensors>=0.8.0
 ftfy
-lark
 lazy_loader~=0.5
 mpi4py
 numpy>=2.0.0,<2.4 # numba 0.63.1 requires numpy<2.4
 graphviz
-openai
+# tensorrt_llm/serve imports Responses API types at load time; PartReasoningText needs 1.108.1.
+openai>=1.108.1
 polygraphy
 psutil
 nvidia-ml-py>=13
@@ -47,12 +47,10 @@ prometheus_client
 # and can no longer resolve against the starlette floor below.
 prometheus_fastapi_instrumentator>=8.1.0
 pydantic>=2.9.1
-pydantic-settings[yaml]
+pyyaml>=6.0.1
 msgspec
-omegaconf
 pillow
 PyNvVideoCodec>=2.2.0
-optimum
 datasets
 evaluate
 mpmath>=1.3.0
@@ -65,6 +63,8 @@ fastapi>=0.136.3,<0.140.0
 starlette>=1.3.1; python_version < "3.11"
 starlette>=1.10.0; python_version >= "3.11"
 uvicorn
+# Decodes zstd request bodies for /v1/systemone; Python 3.14 provides compression.zstd.
+backports.zstd>=1.0.0; python_version < "3.14"
 setuptools<80
 # FlashInfer source builds (--no-build-isolation) need packaging>=24.2 for setuptools license-expression validation
 packaging>=24.2
@@ -83,7 +83,7 @@ matplotlib # FIXME: this is added to make nvtx happy
 meson
 ninja
 blake3
-soundfile
+soundfile>=0.11
 # Public PyTorch 2.15.0 and NGC PyTorch 26.11 both use Triton 3.9.
 # The pin carries no local version, which keeps the container's own +nv build admissible -- it
 # must not be reinstalled underneath the rest of the stack that was built against it. This is
@@ -109,7 +109,6 @@ mistral-common[opencv]>=1.13.0; python_version >= "3.11"
 mistral-common[opencv]>=1.12.0; python_version < "3.11" # 1.13.0 requires Python 3.11+
 torchao>=0.14.1,<0.16.0
 cuda-core
-llist
 cuda-tile>=1.0.1
 nvidia-cuda-tileiras>=13.1,<13.2
 nvidia-cudnn-frontend>=1.32.0,<1.33

@@ -181,10 +181,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         (see ``_append_layers``)."""
         return False
 
-    # Recurrent (conv/SSM) state summarizes the whole matched prefix, so the
-    # cache manager __init__ coerces a positive spec recompute tail to a full
-    # re-prefill (see _has_recurrent_state on the attention-only base classes).
-    _has_recurrent_state = True
+    describes_own_target_layers = True
+    appended_draft_layers_use_target_kv_factor = True
 
     # The buffer role through which the manager addresses a recurrent layer's
     # state slots: their layer group, page index scale and page count. A
@@ -226,6 +224,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         is_estimating_kv_cache: bool = False,
         is_draft: bool = False,
         conv_state_layout: Literal["x_b_c", "q_k_v"] = "x_b_c",
+        conv_section_widths: Optional[List[int]] = None,
         **kwargs,
     ) -> None:
         """See the class docstring."""
@@ -368,7 +367,15 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 )
             # TP-mismatch disaggregated transfers split the flat convolution
             # state at the semantic boundaries selected by the layout.
-            if conv_state_layout == "x_b_c":
+            if conv_section_widths is not None:
+                if sum(conv_section_widths) != conv_dim * tp_size or any(
+                    width <= 0 or width % tp_size for width in conv_section_widths
+                ):
+                    raise ValueError(
+                        "Convolution sections must cover the global width and divide over TP"
+                    )
+                self.conv_section_dims = [width // tp_size for width in conv_section_widths]
+            elif conv_state_layout == "x_b_c":
                 self.conv_section_dims = [
                     d_inner_local,
                     grouped_state_dim_local,
@@ -661,6 +668,16 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         """
         return 0
 
+    def _recurrent_role_geometry(self) -> tuple[tuple[int, ...], int]:
+        """Return ``(conv_section_bytes, ssm_bytes_per_head)`` for this rank's recurrent layers."""
+        d_conv_m1 = int(self.conv_state_shape[1])
+        _, head_dim, d_state = self.ssm_state_shape
+        section_bytes = tuple(
+            int(dim) * d_conv_m1 * self.conv_state_dtype.itemsize for dim in self.conv_section_dims
+        )
+        bytes_per_head = int(head_dim) * int(d_state) * self.ssm_state_dtype.itemsize
+        return section_bytes, bytes_per_head
+
     @override
     def page_table_spec(self) -> PageTableSpec:
         """Lay out the recurrent roles as well.
@@ -673,21 +690,17 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         """
         spec = super().page_table_spec()
         if self.local_num_mamba_layers > 0:
-            d_conv_m1 = int(self.conv_state_shape[1])
-            _, head_dim, d_state = self.ssm_state_shape
+            section_bytes, bytes_per_head = self._recurrent_role_geometry()
             spec = replace(
                 spec,
                 role_layouts={
                     **spec.role_layouts,
                     MambaRole.CONV_STATE: Sectioned(
-                        tuple(
-                            int(dim) * d_conv_m1 * self.conv_state_dtype.itemsize
-                            for dim in self.conv_section_dims
-                        ),
+                        section_bytes,
                         dtype=self.conv_state_dtype,
                     ),
                     MambaRole.SSM_STATE: ByHead(
-                        head_bytes=int(head_dim) * int(d_state) * self.ssm_state_dtype.itemsize,
+                        head_bytes=bytes_per_head,
                         dtype=self.ssm_state_dtype,
                     ),
                 },
@@ -767,19 +780,11 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             layouts.update(layout_policy.disagg_role_layouts(self))
         if self.local_num_mamba_layers == 0:
             return layouts
-        d_conv_m1 = int(self.conv_state_shape[1])
-        _, head_dim, d_state = self.ssm_state_shape
+        section_bytes, bytes_per_head = self._recurrent_role_geometry()
         layouts.update(
             {
-                MambaRole.CONV_STATE: RoleLayout(
-                    section_bytes=tuple(
-                        int(dim) * d_conv_m1 * self.conv_state_dtype.itemsize
-                        for dim in self.conv_section_dims
-                    )
-                ),
-                MambaRole.SSM_STATE: RoleLayout(
-                    bytes_per_head=int(head_dim) * int(d_state) * self.ssm_state_dtype.itemsize
-                ),
+                MambaRole.CONV_STATE: RoleLayout(section_bytes=section_bytes),
+                MambaRole.SSM_STATE: RoleLayout(bytes_per_head=bytes_per_head),
             }
         )
         return layouts
@@ -1824,6 +1829,13 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 if self.conversation_manager is not None:
                     self.conversation_manager.save_drop_plan(request, kv_cache)
                 kv_cache.enable_swa_scratch_reuse = False
+
+    @property
+    @override
+    def chunks_at_snapshot_points(self) -> bool:
+        """With block reuse, outside a draft pool, the recurrent state is saved at the snapshot
+        points, which FORCE_CHUNK places at chunk ends."""
+        return self.enable_block_reuse and not self.is_draft and any(self._mamba_layer_mask)
 
     @override
     def prepare_expect_snapshot_points(self, requests: List[LlmRequest]) -> None:

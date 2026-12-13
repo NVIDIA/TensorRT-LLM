@@ -29,6 +29,14 @@ as `1500m`: it is also passed directly to the native thread-count variables.
 Apply these startup limits only to `CPU-` test stages. GPU-stage thread policy
 is outside this setting's scope; a shared pod CPU limit is not a per-rank budget.
 
+## Coverage reports
+
+- Keep `cbts_pystart_report.tar.gz` and its `cbts_touchmap.sqlite` and
+  `cbts_report/index.html` members: the selector, web publisher, and history reader consume them.
+- Generate only the summary by default; use `pystart-report --out-dir=<dir> --full-html`
+  when per-file pages are needed. Keep AI analysis parallel with artifact tasks by running
+  its HTTP request on the agent through `sh`, with bounded connection and request times.
+
 ## Stage maintenance
 
 - Edit `jenkins/config/maintenance_stages.txt`. Blank lines and `#` comments
