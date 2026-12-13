@@ -25,6 +25,12 @@ Outputs FP8/MXFP8/NVFP4 quantized operands directly from upstream norms, activat
 |---|---|---|
 | 13 (2) | 26 (6) | 27 (7) |
 
+**Observed Adoption by `N` (Downstream Output Width) Regime** (`Targets (Models)`):
+
+| `Narrow-N (<= 512)` | `Standard-N (513..8192)` | `Wide-N (>= 12288)` |
+|---|---|---|
+| 7 (3) | 27 (7) | 12 (4) |
+
 - **Stratified by Architecture**: `SM100`: **3/12** | `SM103`: **6/22** | `SM107`: **19/26** | `SM120`: **1/1**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standalone `catalog/quantization` (`fp4_quantize` / `mxfp8_quantize`) after separate norm/activation (`beam`, `deepseek_v3`, `gpt_oss`, `inkling2`, `glm_moe_dsa` dense, `mistral_large4/sm_103`) (**15**); In-kernel prologue quantization inside GEMV or fused MoE route+quant (`kimi_k31/sm_103`, `glm5_next`, `qwen4_exp/fp8`) (**7**)
 - **Observed Hardware Constraints & Measured Caveats**:

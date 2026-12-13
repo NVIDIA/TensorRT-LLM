@@ -65,13 +65,13 @@ Tracks **`K` (reduction depth)** and **`N` (output width)** regimes ONLY for opt
 | [Lossless 12-Bit `lm_head` Coding](memory_access_pattern/lossless_12bit_lm_head_packing.md) | `M`, `N` (Vocab Width), `Arch` | — | — | — | 0 | 0 | 6 (1) |
 | [Direct Row-Strided Outputs (Zero Staging)](memory_access_pattern/swapped_ab_and_row_strided_outputs.md) | `M`, `N`, `Arch` | — | — | — | 0 | 18 (3) | 13 (2) |
 | [Host-Resident `memfd` + `SCM_RIGHTS` Tables](memory_access_pattern/host_resident_fd_shared_tables.md) | `Table N x K Footprint`, `Multi-Rank Topology` | — | — | — | — | — | — |
-| [Epilogue Pre-Quant Fusion (`SLOT` / Norm+Quant)](memory_access_elimination/epilogue_prequant_fusion_and_slot_handoff.md) | `M`, `K`, `N` (Avoids `N/128` Duplicate Prologue Quant), `Precision` | 13 (2) | 26 (6) | 27 (7) | — | — | — |
+| [Epilogue Pre-Quant Fusion (`SLOT` / Norm+Quant)](memory_access_elimination/epilogue_prequant_fusion_and_slot_handoff.md) | `M`, `K`, `N` (Avoids `N/128` Duplicate Prologue Quant), `Precision` | 13 (2) | 26 (6) | 27 (7) | 7 (3) | 27 (7) | 12 (4) |
 | [Fused `gate\|up` + SwiGLU/SiTU (+ Quant)](memory_access_elimination/fused_gate_up_swiglu_situ_and_quant.md) | `M`, `N (2 x Intermediate Width)`, `Arch` | — | — | — | 0 | 3 (2) | 2 (2) |
 | [GEMM + Direct Peer `AR_PUSH`](memory_access_elimination/fused_gemm_ar_push_and_embed_firstnorm.md) | `M`, `Topology (Attn-TP>1 / Helix)`, `K` (`split <= 4`), `Arch` | 12 (3) | 12 (3) | 8 (1) | — | — | — |
 | [Layer-0 `Embed + FirstNorm`](memory_access_elimination/fused_gemm_ar_push_and_embed_firstnorm.md) | `M`, `H (Hidden Width)`, `Arch` | — | — | — | — | — | — |
 | [Sandwich Forward (`Norm`/`x+x2`/`SLOT` -> GEMV)](memory_access_elimination/sandwich_gemv_and_dual_source_front_back_fusion.md) | `M`, `K`, `Input Precision`, `Arch` | 9 (2) | 10 (2) | 8 (1) | — | — | — |
 | [Sandwich Backward (GEMV -> `RoPE`/`x_slab`/`AR`)](memory_access_elimination/sandwich_gemv_and_dual_source_front_back_fusion.md) | `M`, `K`, `Topology (Attn-TP>1 / Helix)`, `Arch` | 12 (3) | 13 (4) | 8 (1) | — | — | — |
-| [Multi-Proj Packing & Weight L2 Prefetch](memory_access_elimination/packed_qkv_indexer_projections_and_l2_prefetch.md) | `M`, `N` (`N_packed = sum N_i`), `K` (Weight Bytes in L2) | — | — | — | 6 (2) | 12 (4) | 2 (1) |
+| [Multi-Proj Packing & Weight L2 Prefetch](memory_access_elimination/packed_qkv_indexer_projections_and_l2_prefetch.md) | `M`, `N` (`N_packed = sum N_i`), `K` (Weight Bytes in L2) | 3 (1) | 12 (4) | 9 (3) | 6 (2) | 12 (4) | 2 (1) |
 | [MXFP8 Bit-Recovery & Quant Draft Replicas](weight_preprocessing/mxfp8_exact_bit_recovery_and_head_replicas.md) | `Weight Precision Origin`, `N x K` Weight Bandwidth, `Arch` | — | — | — | — | — | — |
 | [12-Bit `lm_head` Load-Time Coding](weight_preprocessing/lossless_12bit_coding_and_nvfp4_recipes.md) | `M`, `N` (Vocab Width), `Arch` | — | — | — | 0 | 0 | 6 (1) |
 | [Multi-Layout NVFP4 Recipes / Proj Packing](weight_preprocessing/lossless_12bit_coding_and_nvfp4_recipes.md) | `M`-Ladder Weight Format, `N`-Packing, `Arch` | — | — | — | — | — | — |

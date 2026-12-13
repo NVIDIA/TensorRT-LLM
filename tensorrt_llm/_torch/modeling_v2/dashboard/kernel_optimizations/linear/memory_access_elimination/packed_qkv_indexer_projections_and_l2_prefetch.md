@@ -19,6 +19,12 @@ Reads input activations once for multiple projections (`qkva + wk + wp`, `q_b + 
 |---|---|---|---|---|
 | 11 (3) | 11 (4) | 4 (3) | 2 (1) | 0 |
 
+**Observed Adoption by `K` (Weight Bytes in L2) Regime** (`Targets (Models)`):
+
+| `Short-K (<= 768)` | `Mid-K (769..3584)` | `Long-K (>= 4096)` |
+|---|---|---|
+| 3 (1) | 12 (4) | 9 (3) |
+
 **Observed Adoption by `N` (Output Width) Regime** (`Targets (Models)`):
 
 | `Narrow-N (<= 512)` | `Standard-N (513..8192)` | `Wide-N (>= 12288)` |
