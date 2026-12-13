@@ -13,17 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Per-family V2 production-module recipe registry.
+"""Per-family V2 module recipe registry.
 
-A V2 ModelCore has no common module shape, so the ``v2_module`` adapters never
-reflect over model code.  Each family supplies a recipe module in the
-``production`` subpackage implementing :class:`SubgraphRecipeImpl`, which builds
-the production ModelCore module itself and calls its production forward; the
-adapters dispatch on ``case.recipe``.
+The ``production`` package builds and calls production ModelCore modules. The
+``faked`` package reuses those modules with controlled loads. Both implement
+:class:`SubgraphRecipeImpl` and are dispatched by ``case.recipe``.
 
-Every module of the ``production`` subpackage is imported (registering its
-``RECIPE``) on the first lookup.  Recipe modules keep torch/CUDA imports inside
-function bodies, so lookups stay CPU-only.
+Discovery imports the recipe modules to register their ``RECIPE`` descriptors.
+Keep torch/CUDA imports inside function bodies so lookups stay CPU-only.
 """
 
 from __future__ import annotations
@@ -36,8 +33,9 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 from ..adapters.base import InputPack, ModuleHandle
 from ..specs import CaseSpec, RunContext, RunSpec
 
-#: The CSV ``impl`` every registered recipe measures.
+#: The default CSV ``impl`` for a registered recipe.
 RECIPE_IMPL = "v2_module"
+RECIPE_IMPLS = frozenset({RECIPE_IMPL, "v2_faked"})
 
 
 @dataclass(frozen=True)
@@ -51,13 +49,13 @@ class SubgraphRecipe:
     stages: tuple[str, ...]  # ordered measured boundary, e.g. ("router", "experts")
     weight_layout_source: str  # production/test file the synthetic layout is derived from
     weight_semantics: str = "synthetic_random"
-    impl: str = RECIPE_IMPL  # CSV ``impl`` the recipe measures; only ``v2_module``
+    impl: str = RECIPE_IMPL  # CSV ``impl`` the recipe measures
 
     def __post_init__(self) -> None:
-        if self.impl != RECIPE_IMPL:
+        if self.impl not in RECIPE_IMPLS:
             raise ValueError(
-                f"recipe {self.name!r} declares impl={self.impl!r}; recipes measure "
-                f"impl={RECIPE_IMPL} only"
+                f"recipe {self.name!r} declares impl={self.impl!r}; expected one of "
+                f"{sorted(RECIPE_IMPLS)}"
             )
 
 
@@ -93,19 +91,20 @@ class SubgraphRecipeImpl(Protocol):
 
 
 _RECIPES: dict[str, SubgraphRecipe] = {}
-_PRODUCTION_PACKAGE = "production"
-_production_imported = False
+_RECIPE_PACKAGES = ("production", "faked")
+_recipes_imported = False
 
 
-def _import_production() -> None:
-    global _production_imported
-    if _production_imported:
+def _import_recipes() -> None:
+    global _recipes_imported
+    if _recipes_imported:
         return
-    package = importlib.import_module(f"{__package__}.{_PRODUCTION_PACKAGE}")
-    for info in pkgutil.iter_modules(package.__path__):
-        if not info.name.startswith("_"):
-            importlib.import_module(f"{package.__name__}.{info.name}")
-    _production_imported = True
+    for name in _RECIPE_PACKAGES:
+        package = importlib.import_module(f"{__package__}.{name}")
+        for info in pkgutil.iter_modules(package.__path__):
+            if not info.name.startswith("_"):
+                importlib.import_module(f"{package.__name__}.{info.name}")
+    _recipes_imported = True
 
 
 def register(recipe: SubgraphRecipe) -> SubgraphRecipe:
@@ -117,13 +116,13 @@ def register(recipe: SubgraphRecipe) -> SubgraphRecipe:
 
 
 def recipes(module: str | None = None) -> Mapping[str, SubgraphRecipe]:
-    _import_production()
+    _import_recipes()
     return {k: v for k, v in sorted(_RECIPES.items()) if module is None or v.module == module}
 
 
 def get_recipe(module: str, name: str) -> SubgraphRecipe:
     if name not in _RECIPES:
-        _import_production()
+        _import_recipes()
     recipe = _RECIPES.get(name)
     if recipe is None or recipe.module != module:
         known = ", ".join(recipes(module)) or "<none>"
@@ -150,6 +149,7 @@ def load_impl(module: str, name: str) -> Any:
 
 __all__ = [
     "RECIPE_IMPL",
+    "RECIPE_IMPLS",
     "ChainStage",
     "SubgraphRecipe",
     "SubgraphRecipeImpl",

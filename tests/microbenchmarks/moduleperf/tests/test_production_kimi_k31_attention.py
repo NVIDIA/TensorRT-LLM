@@ -27,6 +27,8 @@ from moduleperf.adapters.base import InputPack, ModuleHandle
 from moduleperf.recipes import subgraph
 from moduleperf.recipes.production import kimi_k31_attention as prod
 from moduleperf.runner.report import registered_stages
+from moduleperf.runner.worker import run_candidate
+from moduleperf.specs import RunContext, TimingConfig, make_run_spec
 
 pytestmark = pytest.mark.cpu_only
 
@@ -169,6 +171,29 @@ def test_check_composition_fails_on_renamed_production_call(monkeypatch, old, ne
     monkeypatch.setattr(inspect, "getsource", lambda fn: sources[fn])
     with pytest.raises(RuntimeError, match=match):
         prod.check_composition(target, graph_ops)
+
+
+@pytest.mark.parametrize("missing_symbol", [True, False])
+def test_worker_preserves_production_wheel_skip_and_runtime_failure(
+    monkeypatch, tmp_path, missing_symbol
+):
+    def build(*_):
+        if missing_symbol:
+            prod.check_composition(types.SimpleNamespace(), types.SimpleNamespace())
+        raise RuntimeError("unrelated production runtime error")
+
+    monkeypatch.setattr(prod, "build", build)
+    adapter = AttentionModuleAdapter()
+    run = make_run_spec(adapter.validate_row(_row()))
+    ctx = RunContext(0, 1, None, None, 0, "inproc", str(tmp_path), {})
+    result = run_candidate(run, adapter, ctx, TimingConfig(mode="eager"))
+    if missing_symbol:
+        assert result.status == "skipped"
+        assert result.skip_reason.startswith("version_incompatible:AttributeError:")
+        assert "K31MLARuntime" in result.skip_reason
+    else:
+        assert result.status == "failed"
+        assert "unrelated production runtime error" in result.skip_reason
 
 
 def test_synthetic_checkpoint_uses_checkpoint_shapes():

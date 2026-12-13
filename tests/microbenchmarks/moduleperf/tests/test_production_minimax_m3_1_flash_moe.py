@@ -22,11 +22,13 @@ import types
 from pathlib import Path
 
 import pytest
-from moduleperf.adapters.base import InputPack, ModuleHandle
+from moduleperf.adapters.base import InputPack, ModuleAdapterSkip, ModuleHandle
 from moduleperf.adapters.moe_module import MoeV2ModuleAdapter
+from moduleperf.adapters.registry import create_adapter_for_impl
 from moduleperf.recipes.production import minimax_m3_1_flash_moe as recipe
 from moduleperf.recipes.subgraph import ChainStage, get_recipe
 from moduleperf.runner.report import registered_stages
+from moduleperf.specs import RunContext
 
 torch = pytest.importorskip("torch", reason="moduleperf recipe construction requires CPU torch")
 
@@ -161,8 +163,7 @@ def test_check_composition_fails_when_the_engine_path_changes(production_source,
         recipe.check_composition(source.replace(old, new, 1))
 
 
-def _fake_runtime(monkeypatch, engine):
-    """Fake the CUDA calls, the TRT-LLM Mapping and the production modeling module of ``build``."""
+def _fake_cuda_mapping(monkeypatch: pytest.MonkeyPatch) -> None:
     mapping_mod = types.ModuleType("tensorrt_llm.mapping")
     mapping_mod.Mapping = lambda **kwargs: types.SimpleNamespace(**kwargs)
     monkeypatch.setitem(sys.modules, "tensorrt_llm", types.ModuleType("tensorrt_llm"))
@@ -170,6 +171,10 @@ def _fake_runtime(monkeypatch, engine):
     monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
 
+
+def _fake_runtime(monkeypatch, engine):
+    """Fake the CUDA calls, the TRT-LLM Mapping and the production modeling module of ``build``."""
+    _fake_cuda_mapping(monkeypatch)
     built: list = []
 
     class FakeCore:
@@ -227,6 +232,58 @@ def test_build_agrees_the_production_engine_for_the_row_count(monkeypatch):
     assert handle.module.target == ("target", core)
     assert handle.introspection["engine"] == "m3_moe"
     assert handle.introspection["parallel_mapping"]["tp_rank"] == 1
+
+
+def _adapter_build(impl: str) -> ModuleHandle:
+    row = _row()
+    if impl == "v2_faked":
+        with (_CSV.parent / "faked" / "minimax_m3_1_flash_moe.csv").open(newline="") as handle:
+            row = next(csv.DictReader(handle))
+    adapter = create_adapter_for_impl("moe", impl)
+    (run,) = adapter.expand(adapter.validate_row(row))
+    ctx = RunContext(0, 4, "cpu", torch.bfloat16, 3, "subprocess", "", {})
+    return adapter.build(run, ctx)
+
+
+@pytest.mark.parametrize("missing", [recipe._MODELING, recipe._PKG], ids=["target", "parent"])
+def test_missing_target_in_real_fixture_is_a_skip_for_both_adapters(
+    monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    _fake_cuda_mapping(monkeypatch)
+
+    def import_missing(name: str) -> types.ModuleType:
+        assert name == recipe._MODELING
+        raise ModuleNotFoundError(f"No module named {missing!r}", name=missing)
+
+    monkeypatch.setattr(recipe, "_import", import_missing)
+    for impl in ("v2_module", "v2_faked"):
+        with pytest.raises(ModuleAdapterSkip, match="version_incompatible:ModuleNotFoundError"):
+            _adapter_build(impl)
+
+
+@pytest.mark.parametrize("missing_dependency", [False, True], ids=["seam", "dependency"])
+def test_present_target_fixture_drift_fails_faked_adapter(
+    monkeypatch: pytest.MonkeyPatch, missing_dependency: bool
+) -> None:
+    _fake_cuda_mapping(monkeypatch)
+
+    def import_changed(name: str) -> types.ModuleType:
+        module = types.ModuleType(name)
+        if name == recipe._MODELING and missing_dependency:
+            raise ModuleNotFoundError(
+                "No module named 'native_dependency'", name="native_dependency"
+            )
+        if name == recipe._WEIGHTS:
+            module.MODEL_WEIGHTS = object()
+        return module  # Present modeling module no longer exports MiniMaxM3Tp4ModelingV2.
+
+    monkeypatch.setattr(recipe, "_import", import_changed)
+    detail = "native_dependency" if missing_dependency else "MiniMaxM3Tp4ModelingV2"
+    with pytest.raises(
+        RuntimeError, match=f"version_incompatible:CompositionMismatch:.*{detail}"
+    ) as error:
+        _adapter_build("v2_faked")
+    assert not isinstance(error.value, ModuleAdapterSkip)
 
 
 def test_build_fails_loudly_when_the_engine_is_not_built(monkeypatch):

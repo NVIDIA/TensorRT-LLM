@@ -48,6 +48,7 @@ from ..recipes.v1_attention import (
 )
 from ..specs import (
     ATTENTION_CSV_COLUMNS,
+    ATTENTION_OPTIONAL_CSV_COLUMNS,
     PRIORITY_GROUPS,
     CaseSpec,
     RunContext,
@@ -69,7 +70,7 @@ _MLA_COLUMNS = (
     "qk_nope_head_dim",
     "qk_rope_head_dim",
 )
-#: Sparse-attention indexer columns; only ``v2_module`` recipes measure them.
+#: Sparse-attention indexer columns; only V2 recipes measure them.
 _INDEXER_COLUMNS = ("index_n_heads", "index_head_dim", "index_topk")
 
 
@@ -97,7 +98,7 @@ def _check_closed_row(row: Mapping[str, str]) -> None:
     expected = set(ATTENTION_CSV_COLUMNS)
     actual = {key for key in row if key is not None}
     missing = sorted(expected - actual)
-    unexpected = sorted(str(key) for key in actual - expected)
+    unexpected = sorted(str(key) for key in actual - expected - set(ATTENTION_OPTIONAL_CSV_COLUMNS))
     if None in row:
         unexpected.append("<unnamed extra CSV field>")
     if missing or unexpected:

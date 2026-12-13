@@ -14,6 +14,7 @@ import pytest
 from moduleperf.specs import (
     ATTENTION_CSV_COLUMNS,
     ATTENTION_IMPLS,
+    ATTENTION_OPTIONAL_CSV_COLUMNS,
     MOE_CSV_COLUMNS,
     MOE_IMPLS,
     case_spec_from_attention_row,
@@ -169,9 +170,9 @@ def test_attention_lock_clock_is_normalized_into_timing():
     assert case.timing["lock_clock"] is True
 
 
-def test_impl_closed_sets_are_v1_and_v2_module_only():
+def test_unknown_implementations_are_rejected():
     assert MOE_IMPLS == {"v1_configurable", "v2_module"}
-    assert ATTENTION_IMPLS == {"v1_gqa", "v1_mla", "v2_module"}
+    assert ATTENTION_IMPLS == {"v1_gqa", "v1_mla", "v2_module", "v2_faked"}
     with pytest.raises(ValueError, match="impl"):
         case_spec_from_moe_row(_moe_row(impl="v2_unknown"))
     with pytest.raises(ValueError, match="impl"):
@@ -206,6 +207,23 @@ def test_closed_csv_loading_accepts_smoke_files():
     assert len(rows) == 3
     for row in rows:
         assert row.row["case_id"].endswith("_time")
+
+
+def test_closed_attention_csv_only_accepts_registered_trailing_columns(tmp_path):
+    columns = (*ATTENTION_CSV_COLUMNS, *ATTENTION_OPTIONAL_CSV_COLUMNS)
+    path = tmp_path / "attention.csv"
+    _write_csv(
+        path,
+        columns,
+        [_attention_row(impl="v2_faked", attention_family="dsa", index_pattern="hotspot")],
+    )
+    module, rows = load_case_rows(path)
+    assert module == "attention"
+    assert case_spec_from_attention_row(rows[0].row).workload["index_pattern"] == "hotspot"
+    for bad_columns in ((*columns, "other"), (columns[-1], *columns[:-1])):
+        _write_csv(path, bad_columns, [_attention_row()])
+        with pytest.raises(ValueError, match="matches no closed schema"):
+            load_case_rows(path)
 
 
 def test_closed_csv_loading_rejects_extra_column(tmp_path):

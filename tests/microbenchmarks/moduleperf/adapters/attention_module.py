@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""V2 attention module adapter: a dispatcher over per-family production-module recipes.
+"""V2 attention module adapter: dispatch per-family production and controlled-index recipes.
 
 A CSV ``recipe`` value is resolved through :mod:`moduleperf.recipes.subgraph`,
 which imports the production recipe modules on first lookup; row validation and dry runs
@@ -47,7 +47,9 @@ SEED_POLICY = (
 
 
 def recipe_names() -> tuple[str, ...]:
-    return tuple(recipes("attention"))
+    return tuple(
+        name for name, recipe in recipes("attention").items() if recipe.impl == "v2_module"
+    )
 
 
 def _impl_for(name: str) -> Any:
@@ -126,12 +128,14 @@ class AttentionModuleAdapter(ModuleAdapterBase):
         case = super().validate_row(row)
         if case.impl != self.impl:
             raise ValueError(f"{self.name} requires impl={self.impl}, got {case.impl!r}")
+        recipe = get_recipe(self.module, case.recipe)
+        if recipe.impl != self.impl:
+            raise ValueError(f"{case.recipe} requires impl={recipe.impl}, got {self.impl!r}")
         impl = _impl_for(case.recipe)
         dtype = case.config.get("dtype")
         if dtype not in _DTYPES:
             raise ValueError(f"{case.recipe} measures bfloat16 activations, got dtype={dtype!r}")
         impl.validate(case)
-        recipe = get_recipe("attention", case.recipe)
         provenance = dict(case.provenance)
         provenance.update(
             {

@@ -221,6 +221,11 @@ def chain_provenance() -> dict[str, Any]:
         "chain": f"{_TARGET}/modeling.py:DecodeTarget._moe(i, h, return_parts=False, push=None)",
         "engine": f"{_TARGET}/modeling.py:m3_moe_engine(h, core.engine(i, rows, shared=True))",
         "holder": "MiniMaxM3Tp4ModelingV2 without __init__: MoE attributes + one MoE layer's params",
+        "routing_control": (
+            "TP4 t4 uses the fused m3_moe engine: M3MoeState.run takes hidden states, router "
+            "weights and correction bias; route_dbg is an output, not a Top-K input. The TP4 "
+            "whole-chain hoisted path with external routes is limited to 8 rows."
+        ),
         "excluded": ["tp all_reduce of rank partials (push=None)"],
     }
 

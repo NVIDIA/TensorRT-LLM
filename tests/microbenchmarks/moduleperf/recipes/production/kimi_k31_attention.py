@@ -213,19 +213,36 @@ def step_plan(case: Any) -> dict[str, Any]:
     return plan
 
 
+class CompositionMismatch(RuntimeError):
+    """The measured wheel no longer has the recipe's expected production call chain."""
+
+
+def composition_source(fn: Any, name: str) -> str:
+    """Read the actual wheel source for an untimed recipe compatibility check."""
+    try:
+        return inspect.getsource(fn)
+    except (OSError, TypeError) as exc:
+        raise CompositionMismatch(f"{RECIPE.name}: cannot inspect production {name}") from exc
+
+
+def check_calls(fn: Any, name: str, calls: tuple[str, ...]) -> None:
+    """Check the actual wheel source before timing a caller that depends on this boundary."""
+    source = composition_source(fn, name)
+    for call in calls:
+        if call not in source:
+            raise CompositionMismatch(f"{RECIPE.name}: production {name} no longer calls {call}")
+
+
 def check_composition(target: Any, graph_ops: Any) -> None:
     """Raise when the production forward no longer runs the calls ``stages()`` decomposes it into."""
     for qualname, call in _COMPOSITION:
         cls_name, method = qualname.split(".")
-        source = inspect.getsource(getattr(getattr(target, cls_name), method))
-        if call not in source:
-            raise RuntimeError(f"{RECIPE.name}: production {qualname} no longer calls {call}")
-    source = inspect.getsource(graph_ops.forward_sparse_attn_custom_op)
-    for call in _CUSTOM_OP_CALLS:
-        if call not in source:
-            raise RuntimeError(
-                f"{RECIPE.name}: production forward_sparse_attn_custom_op no longer calls {call}"
-            )
+        check_calls(getattr(getattr(target, cls_name), method), qualname, (call,))
+    check_calls(
+        graph_ops.forward_sparse_attn_custom_op,
+        "forward_sparse_attn_custom_op",
+        _CUSTOM_OP_CALLS,
+    )
 
 
 def synthetic_checkpoint(
@@ -403,6 +420,7 @@ def build(run: Any, ctx: Any) -> Any:
             "runtime": runtime,
             "mixer": mixer,
             "model_config": model_config,
+            "graph_ops": graph_ops,
             "manager": manager,
             "requests": requests,
             "metadata": metadata,

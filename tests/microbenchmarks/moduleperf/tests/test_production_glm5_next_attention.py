@@ -22,14 +22,18 @@ import subprocess
 import sys
 import types
 from pathlib import Path
+from typing import Any, Callable
 
 import pytest
-from moduleperf.adapters.attention_module import AttentionModuleAdapter
-from moduleperf.adapters.base import InputPack, ModuleHandle
+from moduleperf.adapters.attention_faked import AttentionFakedAdapter
+from moduleperf.adapters.attention_module import AttentionModuleAdapter, inputs_seed, weight_seed
+from moduleperf.adapters.base import InputPack, ModuleAdapterSkip, ModuleHandle
 from moduleperf.recipes import subgraph
+from moduleperf.recipes.faked import _paired_moe
+from moduleperf.recipes.faked import glm5_next_attention as faked
 from moduleperf.recipes.production import glm5_next_attention as prod
 from moduleperf.runner.report import registered_stages
-from moduleperf.specs import ATTENTION_CSV_COLUMNS, RunContext, RunSpec
+from moduleperf.specs import ATTENTION_CSV_COLUMNS, RunContext, RunSpec, make_run_spec
 
 pytestmark = pytest.mark.cpu_only
 
@@ -282,8 +286,8 @@ def test_chain_is_the_production_method():
     assert seen == [("x", "step")]
 
 
-def _fake_stage_setup(torch):
-    rows, heads, nope, index_dim, index_heads = 2, 2, 4, 4, 2
+def _fake_stage_setup(torch, rows: int = 2):
+    heads, nope, index_dim, index_heads = 2, 4, 4, 2
     calls = []
 
     def op(name, result=None):
@@ -455,3 +459,198 @@ def test_check_composition_fails_when_the_production_method_changes(old, new):
     assert old in source
     with pytest.raises(RuntimeError, match="generation_partial calls"):
         prod.check_composition(source.replace(old, new, 1))
+
+
+def _faked_attention_row(pattern: str) -> dict[str, str]:
+    with (ROOT / "cases" / "faked" / "glm5_next_attention.csv").open(newline="") as handle:
+        return next(row for row in csv.DictReader(handle) if row["index_pattern"] == pattern)
+
+
+def _source_method(
+    path: Path, class_name: str, method: str, globals_: dict[str, Any]
+) -> Callable[..., Any]:
+    """Exercise production Python methods without importing their CUDA modules."""
+    if not path.is_file():
+        pytest.skip(f"production model source missing: {path.name}")
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == class_name)
+    method_node = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == method)
+    code = compile(ast.Module(body=[method_node], type_ignores=[]), str(path), "exec")
+    exec(code, globals_)  # noqa: S102 - production source under test
+    return globals_[method]
+
+
+@pytest.mark.parametrize(
+    ("pattern", "page_counts"), [("balanced", [256] * 8), ("hotspot", [64, 65, 65, 65] * 2)]
+)
+def test_faked_attention_uses_native_cache_writes_and_physical_remap(
+    pattern: str, page_counts: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch = pytest.importorskip("torch")
+    row = _faked_attention_row(pattern)
+    varied = {"case_id", "priority_group", "impl", "recipe", "index_pattern", "notes"}
+    assert {k: v for k, v in row.items() if k not in varied} == {
+        k: v for k, v in _row().items() if k not in varied
+    }
+    adapter = AttentionFakedAdapter()
+    (run,) = adapter.expand(adapter.validate_row(row))
+    anchor = make_run_spec(_case())
+    ctx = _ctx()
+    plan = prod.step_plan(anchor.case)
+    handle, base_inputs, calls = _fake_stage_setup(torch, rows=plan["batch"])
+    mla = handle.state["mla"]
+    pools = mla._cache_pools(None, None)
+    step = base_inputs.metadata["step"]
+    # Nonlinear, disjoint slot mappings make logical and physical IDs distinguishable.
+    slots = torch.arange(8 * 256).reshape(8, 256).flip(1)
+    step.block_tables = slots
+    step.num_generation_tokens = 8
+    rows = step.generation_rows()
+    rows.visible = torch.tensor(plan["kv_lens"])
+    rows.positions = (rows.visible - 1).view(-1, 1)
+    rows.tables = slots
+
+    ops = MLA_SOURCE.parents[1] / "ops" / "attention"
+    expand = _source_method(ops / "kpool_expand.py", "KpoolExpand", "reference", {"torch": torch})
+    compact = _source_method(
+        ops / "compact_sparse_rows.py",
+        "CompactSparseRows",
+        "reference",
+        {"torch": torch, "triton": types.SimpleNamespace(cdiv=lambda n, d: -(-n // d))},
+    )
+    select = _source_method(
+        ops / "kpool_select.py",
+        "KpoolSelect",
+        "reference",
+        {
+            "torch": torch,
+            "kpool_expand": types.SimpleNamespace(
+                reference=lambda *args, **kw: expand(None, *args, **kw)
+            ),
+            "compact_sparse_rows": types.SimpleNamespace(
+                reference=lambda tensor: compact(None, tensor)
+            ),
+        },
+    )
+    prologue_calls, attention_calls = [], []
+    original_prologue = mla.mla_prologue
+    native_scores = torch.zeros((8, 2048))
+
+    def prologue(*args: Any) -> Any:
+        prologue_calls.append(args)
+        return original_prologue(*args)
+
+    def score(*args: Any, **kwargs: Any) -> Any:
+        calls.append("kpool_score")
+        assert args[0].shape == (8, 2, 4) and args[1].shape == (8, 2)
+        assert args[2] is pools.index and args[3] is slots
+        assert kwargs["num_pools_max"] == native_scores.shape[1]
+        return native_scores
+
+    def selection(scores: Any, *args: Any, **kwargs: Any) -> Any:
+        calls.append("kpool_select")
+        assert scores is not native_scores and args[0] is rows.visible and args[1] is slots
+        return select(None, scores, *args, **kwargs)
+
+    def attend(*args: Any) -> str:
+        calls.append("sparse_mla_decode")
+        attention_calls.append(args)
+        return "latent"
+
+    mla.mla_prologue = prologue
+    mla.kpool_score = score
+    mla.kpool_select = selection
+    mla.sparse_mla_decode = attend
+    mla.MlaLayer = type(
+        "MlaLayer",
+        (),
+        {
+            "generation_partial": _source_method(
+                MLA_SOURCE, "MlaLayer", "generation_partial", {**vars(mla), "torch": torch}
+            )
+        },
+    )
+    layer = mla.MlaLayer()
+    vars(layer).update(vars(handle.module))
+    handle.module = layer
+    monkeypatch.setitem(sys.modules, f"{prod._TARGET}.layers.mla", mla)
+
+    def build_fixture(fixture_run: RunSpec, ctx: RunContext) -> ModuleHandle:
+        assert fixture_run.candidate_id == anchor.candidate_id
+        seed = weight_seed(fixture_run, ctx, prod.RECIPE)
+        handle.state["plan"] = plan
+        handle.introspection.update(weight_seed=seed, step={"batch": plan["batch"]})
+        return handle
+
+    def inputs_fixture(fixture_run: RunSpec, _handle: ModuleHandle, ctx: RunContext) -> InputPack:
+        assert fixture_run.candidate_id == anchor.candidate_id
+        base_inputs.seed = inputs_seed(fixture_run, ctx)
+        return base_inputs
+
+    monkeypatch.setattr(prod, "build", build_fixture)
+    monkeypatch.setattr(prod, "make_inputs", inputs_fixture)
+    handle = adapter.build(run, ctx)
+    inputs = adapter.make_inputs(run, handle, ctx)
+    assert inputs.seed == inputs_seed(anchor, ctx)
+    assert inputs.tensors["x"] is base_inputs.tensors["x"]
+    assert handle.introspection["weight_seed"] == weight_seed(anchor, ctx, prod.RECIPE)
+    assert handle.introspection["step"]["physical_pages_per_row"] == page_counts
+    assert subgraph.get_recipe("attention", run.case.recipe) == faked.RECIPE
+
+    calls.clear()
+    output = adapter.run(handle, inputs)()
+    assert tuple(calls) == prod.PRODUCTION_CALLS
+    write = prologue_calls[-1]
+    assert write[8] is rows.positions and write[10] is pools.latent and write[11] is pools.index
+    assert torch.equal(write[9], slots)
+    _, kv_rows, packed, lengths, *_ = attention_calls[-1]
+    assert kv_rows is pools.kv_rows and packed.shape == (8, 2112)
+    assert lengths.tolist() == [2048 + n % 4 for n in plan["kv_lens"]]
+    selected = faked.pool_rows(plan["kv_lens"], layer.select_k, run.case.workload["index_pattern"])
+    for r, (n, chosen, length) in enumerate(
+        zip(plan["kv_lens"], selected, lengths.tolist(), strict=True)
+    ):
+        positions = [4 * pool + offset for pool in chosen for offset in range(4)]
+        positions.extend(range(n - n % 4, n))
+        assert max(positions) < n and len(positions) == len(set(positions))
+        expected = [32 + int(slots[r, p // 32]) * 96 + p % 32 for p in positions]
+        assert packed[r, :length].tolist() == expected
+        assert packed[r, length:].eq(-1).all()
+        assert len({(row - 32) // 96 for row in expected}) == page_counts[r]
+
+    stages = adapter.stage_callables(handle, inputs)
+    assert tuple(stage.name for stage in stages) == prod.RECIPE.stages
+    torch.testing.assert_close(stages[-1].call(), output)
+    torch.testing.assert_close(attention_calls[-1][2], packed)
+    assert handle.module is layer and mla.kpool_select is selection
+
+
+def test_faked_attention_rejects_remap_drift_but_skips_absent_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = AttentionFakedAdapter()
+    (run,) = adapter.expand(adapter.validate_row(_faked_attention_row("balanced")))
+    source = _generation_partial_source()
+    monkeypatch.setattr(
+        faked.inspect,
+        "getsource",
+        lambda _: source.replace("            packed,", "            rows.tables,"),
+    )
+    mla = types.SimpleNamespace(
+        MlaLayer=types.SimpleNamespace(generation_partial=lambda: None), kpool_select=lambda: None
+    )
+    model_path = f"{prod._TARGET}.layers.mla"
+    monkeypatch.setitem(sys.modules, model_path, mla)
+    with pytest.raises(RuntimeError, match="CompositionMismatch.*native remap"):
+        adapter.build(run, _ctx())
+
+    import_module = _paired_moe.importlib.import_module
+
+    def absent(path: str) -> types.ModuleType:
+        if path == model_path:
+            raise ModuleNotFoundError(name=path)
+        return import_module(path)
+
+    monkeypatch.setattr(_paired_moe.importlib, "import_module", absent)
+    with pytest.raises(ModuleAdapterSkip, match="version_incompatible:ModuleNotFoundError"):
+        adapter.build(run, _ctx())
