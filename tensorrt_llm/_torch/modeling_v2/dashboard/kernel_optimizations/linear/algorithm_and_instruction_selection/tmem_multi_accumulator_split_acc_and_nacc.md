@@ -7,17 +7,43 @@ Allocates multiple independent FP32 accumulator slices in Blackwell/Rubin Tensor
 
 ## Eligibility & Adoption Statistics
 
-### Item 1: `split_acc` (2 Independent TMEM Accumulators for Pre-GEMV RMSNorm / Dual-Source / Exact Split-2)
+### Item 1: `split_acc` (2 TMEM Accumulators for Pre-GEMV RMSNorm / Dual-Source / Exact Split-2)
 
 - **Eligibility Condition**: Blackwell/Rubin `tcgen05` decode GEMV targets with raw+normed dual-source inputs (`[RMSNorm(latent) | act]`, `latent_moe` & `!sm120` & `has_decode`) or split-2 even/odd K-accumulation ordering.
-- **Eligible (Architecture / Config Conditions)**: **2/13** Models (**13/49** Targets) — Latent MoE decode targets (`kimi_k31` [7], `kimi_k3_vl` [6 decode targets])
-- **Adopted (Actually Used)**: **1/13** Models (**3/49** Targets) — **50.0%** of eligible models / **23.1%** of eligible targets (`kimi_k3_vl` `sm_100` x2 + `sm_107__helix16`)
+- **Eligible (Architecture / Config Conditions)**: **2/13** Models (**13/49** Targets)
+  - *Eligible breakdown*: `kimi_k31` (7), `kimi_k3_vl` (6)
+- **Adopted (Actually Used)**: **1/13** Models (**3/49** Targets) — **50.0%** of eligible models / **23.1%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 3 (1) | 0 | 0 | 0 | 0 |
+
+- **Stratified by Architecture**: `SM100`: **2/4** | `SM103`: **0/4** | `SM107`: **1/9** | `SM120`: **0/0**
+- **Stratified by Topology**: `Attn-TP>1`: **2/6** | `Attn-DP/DEP`: **0/3** | `Helix/Other`: **1/4**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: `kimi_k31` (7) & `kimi_k3_vl` remaining decode targets (3): run separate pre-GEMV `RMSNorm` / `AttnRes` kernel + `rubin_latent_ar_norm` / `rubin_ull_cp_tail` (**10**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - Observed only with BF16 linear inputs (norm weight `gamma` folded into `W` at load; scalar `rstd` applied to `acc0` in epilogue); not used after block-scaled activation quantization.
 
 ### Item 2: `nacc` (Multi-Accumulator `j % nacc` Chains Breaking Serial `M128xN8` MMA Dependency)
 
 - **Eligibility Condition**: SM100/103/107 `tcgen05` decode GEMV targets accumulating long-K narrow MMAs in TMEM (`!sm120` & `has_decode`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**44/49** Targets)
-- **Adopted (Actually Used)**: **1/13** Models (**8/49** Targets) — **8.3%** of eligible models / **18.2%** of eligible targets (`minimax_m3` 8 TP decode targets implement `nacc` in `m3_mx_gemv_kernel.py` / `qkvFrontSm107.cu`, with `NACC=4` in split-4 `qkvFrontSm107` reference and `NACC=1` pinned in served `mx_gemv` configs)
+  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (2), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (9), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **1/13** Models (**8/49** Targets) — **8.3%** of eligible models / **18.2%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 8 (1) | 8 (1) | 5 (1) | 0 | 0 |
+
+- **Stratified by Architecture**: `SM100`: **0/12** | `SM103`: **2/21** | `SM107`: **6/23** | `SM120`: **0/0**
+- **Stratified by Topology**: `Attn-TP>1`: **8/32** | `Attn-DP/DEP`: **0/8** | `Helix/Other`: **0/4**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: All other SM100/103/107 decode targets (36): use single TMEM accumulator (`nacc=1`) in `k3_decode_gemv`, `low_m_gemm`, `tgv_gemm`, or `cuBLASLt` (**36**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `minimax_m3/ops/gemm/mxfp8_core.py`: enforces `tmem_cols(ring, nacc, a_tmem, ...) <= 512`; served `mx_gemv/op.py` pins `_NACC = 1` while `qkvFrontSm107.cu` implements `NACC = 4` for split-4 reference.
 
 ## Target Adoption & Active Shape Ranges
 

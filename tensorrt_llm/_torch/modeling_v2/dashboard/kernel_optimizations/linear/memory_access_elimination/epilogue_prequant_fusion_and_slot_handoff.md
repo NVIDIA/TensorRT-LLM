@@ -12,6 +12,19 @@ Outputs FP8/MXFP8/NVFP4 quantized operands directly from upstream norms, activat
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **7/13** Models (**27/49** Targets) — **53.8%** of eligible models / **55.1%** of eligible targets
 
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 24 (6) | 24 (6) | 19 (7) | 6 (4) | 9 (4) |
+
+- **Stratified by Architecture**: `SM100`: **3/12** | `SM103`: **6/22** | `SM107`: **19/26** | `SM120`: **1/1**
+- **Stratified by Topology**: `Attn-TP>1`: **15/33** | `Attn-DP/DEP`: **6/10** | `Helix/Other`: **6/6**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standalone `catalog/quantization` (`fp4_quantize` / `mxfp8_quantize`) after separate norm/activation (`beam`, `deepseek_v3`, `gpt_oss`, `inkling2`, `glm_moe_dsa` dense, `mistral_large4/sm_103`) (**15**); In-kernel prologue quantization inside GEMV or fused MoE route+quant (`kimi_k31/sm_103`, `glm5_next`, `qwen4_exp/fp8`) (**7**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `qwen3_5`: `gemma_add_rmsnorm_nvfp4` activates only at `M in [33, 112]` or `M >= 129`; below 33 rows `W4A16` Marlin keeps BF16 activations.
+  - `minimax_m3_1`: prefill `ctxBoundaryNormQuant` engages from `M >= 1024` (`_NORMQ_MIN_ROWS=1024`) and graphed context `>= 12288` (`_C1_MIN_ROWS`).
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

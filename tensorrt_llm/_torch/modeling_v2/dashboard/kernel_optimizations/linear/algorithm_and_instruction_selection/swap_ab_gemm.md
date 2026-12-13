@@ -12,10 +12,18 @@ Swaps MMA operands A and B (`C^T = B @ A^T`) so the tiny runtime activation dime
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **6/13** Models (**33/49** Targets) — **50.0%** of eligible models / **68.8%** of eligible targets
 
-### Why Remaining Targets / Shapes Do Not Use Swap-AB
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
 
-1. **Tiny `M <= 8/16` switches to CUDA-Core / `tcgen05` GEMV or Split-K**: below ~8–16 rows, `m3_mx_gemv`, `bf16_gemv_pdl`, `low_m_bf16_gemm`, and `k3_fp8w_lowm_gemm` outrun tensor-core swapped-AB GEMMs.
-2. **SM103/SM107 FP4 alignment constraint (`m % 8 == 0`)**: FlashInfer SM103/SM107 FP4 Swap-AB kernels reject unaligned verify rows such as `M = 7` or `14` (`dspark_draft_head_fp4.py`), falling back to `swap_ab=False` or MXFP8 Swap-AB (`tile_n=16` over 7 rows).
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 33 (6) | 33 (6) | 28 (6) | 21 (6) | 11 (4) |
+
+- **Stratified by Architecture**: `SM100`: **3/12** | `SM103`: **10/22** | `SM107`: **22/26** | `SM120`: **0/0**
+- **Stratified by Topology**: `Attn-TP>1`: **19/33** | `Attn-DP/DEP`: **9/10** | `Helix/Other`: **5/5**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Direct BF16 Split-K / TGV 2-CTA (`kimi_k31/sm_103`, `glm5_next`) (**7**); W4A16/W8A16 GEMV + `mid_rows_mm` (`qwen4_exp` uses Swap-AB internally in `mid_rows_mm` 17..256) / `modules/linear.Linear` (**8**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `deepseek_v41/csa2_mxfp8_linear.py`: engine autotuner selects non-swap CuTe DSL GEMM in warm L2, whereas under cold-L2 decode streaming `cutedsl_swap_ab` is fastest up to `_SWAP_AB_MAX_ROWS = 256` on GB300.
+  - `minimax_m3_1/tp2` `dspark_draft_head_fp4.py`: FlashInfer SM103/SM107 FP4 Swap-AB rejects `m % 8 != 0` (`M=7` or `14`), falling back to `swap_ab=False` or MXFP8 Swap-AB (`tile_n=16`).
 
 ## Target Adoption & Active Shape Ranges
 

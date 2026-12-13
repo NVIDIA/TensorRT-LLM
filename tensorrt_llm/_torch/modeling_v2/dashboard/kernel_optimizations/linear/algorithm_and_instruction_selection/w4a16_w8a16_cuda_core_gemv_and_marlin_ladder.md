@@ -12,6 +12,19 @@ Uses custom CUDA-core or Marlin W4A16/W8A16 kernels at tiny `M` where activation
   - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **3/13** Models (**10/49** Targets) — **37.5%** of eligible models / **26.3%** of eligible targets
 
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 10 (3) | 3 (2) | 1 (1) | 0 | 0 |
+
+- **Stratified by Architecture**: `SM100`: **4/8** | `SM103`: **2/14** | `SM107`: **7/21** | `SM120`: **1/1**
+- **Stratified by Topology**: `Attn-TP>1`: **4/25** | `Attn-DP/DEP`: **1/8** | `Helix/Other`: **5/5**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: `minimax_m3` (11), `deepseek_v41` (3), `glm_moe_dsa` (4), `mistral_large4` (6), `glm5_next` (4): quantize activations into `tcgen05` MXFP8/FP8/NVFP4 GEMV or run BF16 dense at low `M` (**28**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `qwen3_5`: dispatch breakpoints measured on 188-SM SM120 (`nvfp4_w4a16_gemv` `M <= 2..3`, `marlin_nvfp4_w4a16` `<= 32/64` with `fp32_reduce` at `>= 17`, `W4A4` past `32/64` and `LM_HEAD >= 56`).
+  - `qwen4_exp`: `nvfp4_gemv` up to `M <= 8`, `fp8_gemv` up to `M <= 16` (`sh_dn` `1..8`), transitioning to `mid_rows_mm` (`17..256`).
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

@@ -9,28 +9,40 @@ Separately tracks **weight load-time scale swizzling** (`128x4` / K-major / `32x
 
 ### Item 1: Weight Load-Time Block-Scale Swizzle (`128x4` / K-major / `32x4x4` atoms)
 
-- **Eligibility Condition**: Targets using block-scaled NVFP4 (`1x16`), MXFP4 (`1x32`), or MXFP8 (`1x32`) weights (excludes the 2 pure `1x128` Block-FP8 targets `glm5_next/fp8_tp4` and `qwen4_exp/fp8`).
+- **Eligibility Condition**: Targets using block-scaled NVFP4 (`1x16`), MXFP4 (`1x32`), or MXFP8 (`1x32`) weights (excludes 2 pure `1x128` Block-FP8 targets `glm5_next/fp8_tp4` and `qwen4_exp/fp8`).
 - **Eligible (Architecture / Config Conditions)**: **13/13** Models (**47/49** Targets)
-  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (3 NVFP4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (1 NVFP4)
-- **Adopted Explicitly in `modeling_v2`**: **11/13** Models (**35/49** Targets) — **84.6%** of eligible models / **74.5%** of eligible targets
-  - *(The remaining 12 eligible targets — `glm5_next/sm_100__default*` [2], `glm_moe_dsa` [4], and `mistral_large4` [6] — rely on shared `_torch/modules/linear.Linear` and `_torch/moe` `post_load_weights` to swizzle weight scales internally, with `glm_moe_dsa/sm_103__tep4` additionally packing `moe_fc1_kblock`.)*
+  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (3), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (1)
+- **Adopted (Actually Used)**: **11/13** Models (**35/49** Targets) — **84.6%** of eligible models / **74.5%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 35 (11) | 35 (11) | 35 (11) | 35 (11) | 35 (11) |
+
+- **Stratified by Architecture**: `SM100`: **8/10** | `SM103`: **15/20** | `SM107`: **20/25** | `SM120`: **1/1**
+- **Stratified by Topology**: `Attn-TP>1`: **22/31** | `Attn-DP/DEP`: **7/10** | `Helix/Other`: **6/6**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Delegated inside `_torch/modules/linear.Linear` / `_torch/moe` `post_load_weights` (`glm5_next` defaults [2], `glm_moe_dsa` [4], `mistral_large4` [6]) (**12**)
 
 ### Item 2: Runtime Activation Block-Scale Swizzle (`R128c4` UE8M0 / `128x4` NVFP4)
 
-- **Eligibility Condition**: Targets whose dense / shared-MLP projections consume quantized MXFP8 (`1x32`) or NVFP4 (`1x16`) activations via tensor-core GEMMs/GEMVs (excludes pure BF16 dense targets, `1x128` DeepGEMM FP8 targets using FP32 scales, and targets whose only quantized activations feed `LINEAR`-scale routed MoE).
+- **Eligibility Condition**: Targets whose dense / shared-MLP projections consume quantized MXFP8 (`1x32`) or NVFP4 (`1x16`) activations via tensor-core GEMMs/GEMVs.
 - **Eligible (Architecture / Config Conditions)**: **10/13** Models (**36/49** Targets)
-  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (3 NVFP4 targets), `glm_moe_dsa` (4), `inkling2` (1), `kimi_k31` (4 NVFP4 targets), `kimi_k3_vl` (7), `minimax_m3` (11), `qwen3_5` (1) *(plus `mistral_large4` `sm_107` 3 targets using replicated `K32` UE8M0 for `FP8 x FP8`)*
+  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (3), `glm_moe_dsa` (4), `inkling2` (1), `kimi_k31` (4), `kimi_k3_vl` (7), `minimax_m3` (11), `qwen3_5` (1)
 - **Adopted (Actually Used)**: **10/13** Models (**30/49** Targets) — **100.0%** of eligible models / **83.3%** of eligible targets
 
-### Why Remaining Targets / Paths Do Not Use Swizzled Activation Scales
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
 
-1. **Routed MoE kernels contractually require `LINEAR` (row-major) activation scales**:
-   - `128x4` swizzle forces 128-row padding (`pad_up(rows, 128)`), inflating scale memory at decode `M=1..32`, and binds scales to 128-row tiles that cannot be directly indexed during MoE token gather/dispatch/NVLink AllToAll.
-   - Consequently, `deepseek_v3` (routed MoE), `gpt_oss` (`mxfp8_quantize(..., False)`), `qwen4_exp/nvfp4` (`fp4_quantize(..., False)`), `mistral_large4` (`_NVFP4_SF_LINEAR`), `glm_moe_dsa` (`cute_dsl_moe_quantize_nvfp4`, `pre_moe_fp4_linear`), `kimi_k31` (`noaux_tc_mxfp8_quant(..., False)` & NVFP4 MoE), and `kimi_k3_vl` (`moe.py` `mxfp8_quantize(..., False)`) deliberately emit `LINEAR` activation scales for MoE.
-2. **Dense linear layers run BF16 or `1x128` DeepGEMM FP8 (not MXFP8/NVFP4)**:
-   - `kimi_k31/sm_103` (`dep`, `tep`, `mxfp4_default`), `mistral_large4/sm_103`, `glm5_next/fp8_tp4`, and `qwen4_exp/fp8` run BF16 or `1x128` Block-FP8 (FP32 scales) on dense projections.
-3. **Low-M weight-streaming GEMVs (`W4A16` / `W8A16` / `BF16 x FP8`) skip activation quantization**:
-   - `qwen3_5` (`M <= 32/64`), `qwen4_exp/nvfp4` (`M <= 8/16`), and `kimi_k3_vl` (`M <= 8`) keep decode activations in BF16.
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 28 (8) | 28 (8) | 25 (8) | 9 (7) | 11 (8) |
+
+- **Stratified by Architecture**: `SM100`: **5/7** | `SM103`: **11/12** | `SM107`: **17/20** | `SM120`: **1/1**
+- **Stratified by Topology**: `Attn-TP>1`: **19/23** | `Attn-DP/DEP`: **6/7** | `Helix/Other`: **5/6**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Delegated to `modules/linear.Linear` (`glm5_next` defaults [2], `glm_moe_dsa` [3]) or context-only BF16 (`kimi_k3_vl/tp1` [1]); routed MoE paths across 48/49 targets, `gpt_oss`, and `qwen4_exp/nvfp4` explicitly pass `swizzled=False` (`LINEAR` scales) (**6**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `128x4` swizzle pads rows to multiples of 128 (`pad_up(rows, 128)`), inflating decode scale bytes and coupling rows across 128-row tiles vs. per-token `LINEAR` indexing in MoE gather/AllToAll.
+  - Dense BF16 / `1x128` DeepGEMM FP8 targets (`kimi_k31/sm_103` [3], `mistral_large4/sm_103` [3], `glm5_next/fp8` [1], `qwen4_exp/fp8` [1]) and low-M `W4A16/W8A16` routes (`qwen3_5 <=32`) do not produce MXFP8/NVFP4 activation scales.
 
 ## Target Adoption & Active Shape Ranges
 

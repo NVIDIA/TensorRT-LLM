@@ -12,6 +12,18 @@ Overlaps asynchronous TMA weight transfers, Tensor Memory (TMEM) weight staging,
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **3/13** Models (**11/49** Targets) — **25.0%** of eligible models / **22.9%** of eligible targets
 
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 11 (3) | 11 (3) | 5 (3) | 3 (2) | 3 (2) |
+
+- **Stratified by Architecture**: `SM100`: **0/12** | `SM103`: **1/22** | `SM107`: **10/26** | `SM120`: **0/0**
+- **Stratified by Topology**: `Attn-TP>1`: **8/33** | `Attn-DP/DEP`: **2/10** | `Helix/Other`: **1/5**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Remaining Blackwell/Rubin targets (37): use non-persistent Split-K / Swap-AB GEMVs or `cuBLASLt` for wide/context projections (`deepseek_v41` switches to dense persistent CuTe DSL at `M >= 1024` or `128` for `N >= 16384`) (**37**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `minimax_m3_1/tp4` `fused_o_proj` router co-scheduling applies specifically at `TP4WC_HOIST_ROWS = 8`; `kimi_k3_vl/splitk_tmem` covers `B <= 32` and `splitk_tmem64` at `B = 64`.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

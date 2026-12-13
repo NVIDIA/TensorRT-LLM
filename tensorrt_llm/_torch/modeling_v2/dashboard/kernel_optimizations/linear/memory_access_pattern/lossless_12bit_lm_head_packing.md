@@ -12,6 +12,18 @@ Compresses BF16 `lm_head` / draft-head shards into lossless 12-bit fragments (`1
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (2), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (9), `mistral_large4` (6), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **1/13** Models (**6/49** Targets) — **8.3%** of eligible models / **13.6%** of eligible targets
 
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 6 (1) | 0 | 0 | 0 | 0 |
+
+- **Stratified by Architecture**: `SM100`: **0/12** | `SM103`: **2/21** | `SM107`: **4/23** | `SM120`: **0/0**
+- **Stratified by Topology**: `Attn-TP>1`: **6/32** | `Attn-DP/DEP`: **0/8** | `Helix/Other`: **0/4**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Remaining decode targets (38): stream uncompressed BF16 `lm_head` via `low_m_gemm` / `cuBLAS` / `k3_decode_gemv`, or quantize draft head to MXFP8/NVFP4 (**38**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `m3_target_head.py`: strictly gated to `M <= 8` (`TARGET_HEAD_MAX_ROWS=8`) and only activates when the load-time round-trip lossless bit check passes.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

@@ -12,6 +12,19 @@ Executes low-M MXFP8/FP8/NVFP4 linear projections on Blackwell `tcgen05` UMMA te
   - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **6/13** Models (**25/49** Targets) — **60.0%** of eligible models / **54.3%** of eligible targets
 
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 25 (6) | 25 (6) | 21 (6) | 12 (5) | 11 (3) |
+
+- **Stratified by Architecture**: `SM100`: **1/11** | `SM103`: **10/20** | `SM107`: **16/26** | `SM120`: **0/0**
+- **Stratified by Topology**: `Attn-TP>1`: **17/31** | `Attn-DP/DEP`: **7/10** | `Helix/Other`: **1/5**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: `kimi_k3_vl` (7): uses `k3_fp8w_lowm_gemm` / `_mxfp8_gemm` + `fp8_swap_ab_gemm` custom ops (**7**); `glm5_next` (4), `gpt_oss` (1), `inkling2` (1), `qwen4_exp/fp8` (1), `kimi_k31/sm_103+defaults` (4), `glm_moe_dsa` others (3): run `1x128` DeepGEMM FP8, BF16 dense, or `modules/linear.Linear` (**14**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `minimax_m3_1/tp2` `mx_gemv/op.py`: `split=8` shared `gate_up` at `17..32` rows improved standalone microbench (`8.76 -> 7.58 us`) but regressed full-step latency by `+228 us` at `M=32` due to SM contention with concurrent routed MoE.
+  - `deepseek_v41/csa2_mxfp8_linear.py`: `M <= 16` (`SMALL_M_ROWS`) uses low-M FP8-weight kernel only under CUDA-graph decode and when `weight_bytes <= 16 MiB`; eager/prefill steps take quantized MXFP8 GEMM.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |
