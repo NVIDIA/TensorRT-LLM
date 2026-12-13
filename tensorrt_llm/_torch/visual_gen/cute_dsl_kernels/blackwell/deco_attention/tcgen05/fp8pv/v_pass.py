@@ -20,9 +20,10 @@
   deviation from them into gmax, the encode reads that maximum and writes the codes and the scaled means. The scan is
   a programmatic dependent of the eigensolver launch and runs beside it; the encode follows both in stream order. No
   CTA waits for another CTA of its grid, so neither launch needs its whole grid resident.
-* A unit of work is a block of one batch element. A CTA of either launch takes every gdim-th unit from its index
-  on, so the encode of a unit runs where its scan ran. A scan that shares its SMs with the eigensolver CTAs takes
-  its work from a counter of the call instead (COUNTED), a unit in pieces of one chunk per thread.
+* A unit of work is a block of one batch element. Each scan CTA takes every gdim-th unit, starting at the CTA index.
+  A scan that shares its SMs with the eigensolver CTAs takes units from a counter of the call instead (COUNTED), in
+  pieces of one chunk per thread. The encode cuts each unit into pieces of V_THREADS chunks and gives every gdim-th
+  piece to a CTA, so several CTAs encode one unit.
 """
 
 import cutlass
@@ -88,15 +89,64 @@ def _take_piece(units: Int32, taken: Int32, gb: Int64, tidx: Int32, pieces: Int3
     return piece
 
 
+def _hot_rows(perm, b, hh, j, s0, SK, H, NBK, HEAD_GROUPS):
+    """Return None without perm, else (address of the perm entry of key s0 of the head of v of hh, the masks of the
+    moved rows of block j, their union): perm is (key order, int32 [B, H / HEAD_GROUPS, SK rounded up to 4]; row
+    masks, int32 [B, H / HEAD_GROUPS, NBK, V_BLOCK / 32]) of hot_tile.py."""
+    if cutlass.const_expr(perm is None):
+        return None
+    bg = Int64(b) * Int64(H // HEAD_GROUPS) + Int64(hh // HEAD_GROUPS)
+    masks = load_invariant(Int32, perm[1] + (bg * Int64(NBK) + Int64(j)) * Int64(V_BLOCK // 8), 4)
+    union = masks[0] | masks[1] | masks[2] | masks[3]
+    pitch = Int64((SK + Int32(3)) // Int32(4) * Int32(4))
+    return (perm[0] + (bg * pitch + Int64(s0)) * Int64(4), masks, union)
+
+
 @cute.jit
-def _v_scan_body(v, v_mean, gmax, SK, H, VP, NBK, nunits, counted, lens, HEAD_GROUPS):
+def _perm8(hot, r0):
+    """Return the entries r0 ... r0 + 7 of the perm row of a block (hot: _hot_rows), by two vector loads."""
+    lo = load_invariant(Int32, hot[0] + Int64(r0) * Int64(4), 4)
+    hi = load_invariant(Int32, hot[0] + Int64(r0 + Int32(4)) * Int64(4), 4)
+    return [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]]
+
+
+@cute.jit
+def _scan_row(w, sums, minw, maxw):
+    """Add the chunk w (4 words of BF16 pairs) of one key to the sums, minima and maxima of the scan."""
+    for e in cutlass.range_constexpr(4):
+        lo = u2f(w[e] << Uint32(16))
+        hi = u2f(w[e] & Uint32(0xFFFF0000))
+        pair = cute.arch.add_packed_f32x2((sums[2 * e], sums[2 * e + 1]), (lo, hi))
+        sums[2 * e] = pair[0]
+        sums[2 * e + 1] = pair[1]
+        minw[e] = min_bf16x2(minw[e], w[e])
+        maxw[e] = max_bf16x2(maxw[e], w[e])
+
+
+@cute.jit
+def _encode_row(w, mu, inv8, dst):
+    """Store the E4M3 codes of (w - mu) * inv8 of one key's chunk w at dst."""
+    f = []
+    for e in cutlass.range_constexpr(4):
+        pr = cute.arch.mul_packed_f32x2(
+            (u2f(w[e] << Uint32(16)) - mu[2 * e], u2f(w[e] & Uint32(0xFFFF0000)) - mu[2 * e + 1]),
+            (inv8, inv8),
+        )
+        f += [pr[0], pr[1]]
+    store_vector(gptr(Uint32, dst, 8), (e4m3x4(*f[0:4]), e4m3x4(*f[4:8])))
+
+
+@cute.jit
+def _v_scan_body(v, v_mean, gmax, SK, H, VP, NBK, nunits, counted, lens, perm, HEAD_GROUPS):
     """The scan: per chunk (8 channels of a head) of every block the sum, minimum and maximum over the block's valid
     keys, the BF16 mean mu into v_mean (row = block) and max(max - mu, mu - min) into the grid's maximum (_grid_max).
     VP: the bytes between consecutive tokens of v. HEAD_GROUPS: the Q heads per head of v (prep._make_host): head h
     reads head h // HEAD_GROUPS of v. lens: None, or the global address of the valid prefix lengths: the valid keys
     of a block are then those below the length of its batch element, and a block without valid keys gets a zero
     mean. A piece of work (_take_piece) is V_THREADS chunks of a unit, one per thread; counted: nonzero when the
-    CTAs take their pieces from the counter of the call."""
+    CTAs take their pieces from the counter of the call. perm: None, or the global addresses of the key order of the
+    hot tile and of the row masks of its moved keys (_hot_rows): position s of a block with moved keys then reads
+    row perm[s] of v."""
     tidx, _, _ = cute.arch.thread_idx()
     lane = tidx & 31
     warp = tidx >> 5
@@ -143,16 +193,46 @@ def _v_scan_body(v, v_mean, gmax, SK, H, VP, NBK, nunits, counted, lens, HEAD_GR
             for e in cutlass.range_constexpr(4):
                 minw[e] = Uint32(0x7F807F80)
                 maxw[e] = Uint32(0xFF80FF80)
-            for r in cutlass.range(nvalid, unroll=8):
-                w = load_invariant(Uint32, vb + base + Int64(r) * row_bytes, 4)
-                for e in cutlass.range_constexpr(4):
-                    lo = u2f(w[e] << Uint32(16))
-                    hi = u2f(w[e] & Uint32(0xFFFF0000))
-                    pair = cute.arch.add_packed_f32x2((sums[2 * e], sums[2 * e + 1]), (lo, hi))
-                    sums[2 * e] = pair[0]
-                    sums[2 * e + 1] = pair[1]
-                    minw[e] = min_bf16x2(minw[e], w[e])
-                    maxw[e] = max_bf16x2(maxw[e], w[e])
+            hot = _hot_rows(perm, b, hh, j, s0, SK, H, NBK, HEAD_GROUPS)
+            if cutlass.const_expr(hot is None):
+                for r in cutlass.range(nvalid, unroll=8):
+                    _scan_row(
+                        load_invariant(Uint32, vb + base + Int64(r) * row_bytes, 4),
+                        sums,
+                        minw,
+                        maxw,
+                    )
+            else:
+                if hot[2] == 0:
+                    for r in cutlass.range(nvalid, unroll=8):
+                        _scan_row(
+                            load_invariant(Uint32, vb + base + Int64(r) * row_bytes, 4),
+                            sums,
+                            minw,
+                            maxw,
+                        )
+                elif nvalid == Int32(V_BLOCK):
+                    # a full block with moved keys reads its rows through perm, the entries of the next 8 rows
+                    # in flight with the rows of these
+                    nxt = _perm8(hot, Int32(0))
+                    for r0 in cutlass.range(0, V_BLOCK, 8, unroll=1):
+                        cur = nxt
+                        nxt = _perm8(hot, cutlass.min(r0 + Int32(8), Int32(V_BLOCK - 8)))
+                        ws = [
+                            load_invariant(Uint32, vb + base + Int64(cur[i] - s0) * row_bytes, 4)
+                            for i in range(8)
+                        ]
+                        for i in cutlass.range_constexpr(8):
+                            _scan_row(ws[i], sums, minw, maxw)
+                else:
+                    for r in cutlass.range(nvalid, unroll=1):
+                        src = load_invariant(Int32, hot[0] + Int64(r) * Int64(4)) - s0
+                        _scan_row(
+                            load_invariant(Uint32, vb + base + Int64(src) * row_bytes, 4),
+                            sums,
+                            minw,
+                            maxw,
+                        )
             words = []
             for e in cutlass.range_constexpr(4):
                 wbits = bf16x2(sums[2 * e] * rcp_n, sums[2 * e + 1] * rcp_n)
@@ -181,10 +261,10 @@ def _v_scan_body(v, v_mean, gmax, SK, H, VP, NBK, nunits, counted, lens, HEAD_GR
 
 
 @cute.jit
-def _v_encode_body(v, v8, v_mean, gmax, SK, H, VP, NBK, nunits, lens, HEAD_GROUPS):
+def _v_encode_body(v, v8, v_mean, gmax, SK, H, VP, NBK, nunits, lens, perm, HEAD_GROUPS):
     """The encode: v8 = E4M3((V - mu) / s), s the power-of-two scale of the maximum of the scan (the encode launch's
     v8_scale), and v_mean = mu / s (exact). HEAD_GROUPS, lens: as for _v_scan_body; the keys from the length on get
-    zero codes."""
+    zero codes. perm: as for _v_scan_body."""
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
@@ -197,8 +277,12 @@ def _v_encode_body(v, v8, v_mean, gmax, SK, H, VP, NBK, nunits, lens, HEAD_GROUP
     row_bytes = Int64(VP)
     inv8 = Float32(1.0) / pow2_ceil_448(load_invariant(Float32, gb + Int64(4 * GMAX_V)))
 
-    u = bidx
-    while u < nunits:
+    # a work item is V_THREADS chunks of a unit, one per thread: the items of a unit go to different CTAs, so a unit
+    # of many moved keys (the hot tile) does not hold one CTA for the length of the launch
+    pieces = (nchunk + Int32(V_THREADS - 1)) // Int32(V_THREADS)
+    item = bidx
+    while item < nunits * pieces:
+        u = item // pieces
         b = u // nblk
         j = u - b * nblk
         s0 = j * Int32(V_BLOCK)
@@ -206,7 +290,7 @@ def _v_encode_body(v, v8, v_mean, gmax, SK, H, VP, NBK, nunits, lens, HEAD_GROUP
         nvalid = nrows
         if cutlass.const_expr(lens is not None):
             nvalid = cutlass.max(cutlass.min(nrows, valid_len(lens, b, SK) - s0), Int32(0))
-        q = tidx
+        q = (item - u * pieces) * Int32(V_THREADS) + tidx
         while q < nchunk:
             hh = q >> 4
             cg = q & 15
@@ -224,29 +308,42 @@ def _v_encode_body(v, v8, v_mean, gmax, SK, H, VP, NBK, nunits, lens, HEAD_GROUP
             obase = ((Int64(b) * Int64(SK) + Int64(s0)) * Int64(H) + Int64(hh)) * Int64(
                 128
             ) + Int64(cg) * Int64(8)
-            for r in cutlass.range(nvalid, unroll=8):
-                w = load_invariant(Uint32, vb + base + Int64(r) * row_bytes, 4)
-                f = []
-                for e in cutlass.range_constexpr(4):
-                    pr = cute.arch.mul_packed_f32x2(
-                        (
-                            u2f(w[e] << Uint32(16)) - mu[2 * e],
-                            u2f(w[e] & Uint32(0xFFFF0000)) - mu[2 * e + 1],
-                        ),
-                        (inv8, inv8),
-                    )
-                    f += [pr[0], pr[1]]
-                dst = ob + obase + Int64(r) * Int64(H) * Int64(128)
-                codes = (e4m3x4(*f[0:4]), e4m3x4(*f[4:8]))
-                store_vector(gptr(Uint32, dst, 8), codes)
+            orow = Int64(H) * Int64(128)
+            hot = _hot_rows(perm, b, hh, j, s0, SK, H, NBK, HEAD_GROUPS)
+            if cutlass.const_expr(hot is None):
+                for r in cutlass.range(nvalid, unroll=8):
+                    w = load_invariant(Uint32, vb + base + Int64(r) * row_bytes, 4)
+                    _encode_row(w, mu, inv8, ob + obase + Int64(r) * orow)
+            else:
+                if hot[2] == 0:
+                    for r in cutlass.range(nvalid, unroll=8):
+                        w = load_invariant(Uint32, vb + base + Int64(r) * row_bytes, 4)
+                        _encode_row(w, mu, inv8, ob + obase + Int64(r) * orow)
+                elif nvalid == Int32(V_BLOCK):
+                    # as in the scan
+                    nxt = _perm8(hot, Int32(0))
+                    for r0 in cutlass.range(0, V_BLOCK, 8, unroll=1):
+                        cur = nxt
+                        nxt = _perm8(hot, cutlass.min(r0 + Int32(8), Int32(V_BLOCK - 8)))
+                        ws = [
+                            load_invariant(Uint32, vb + base + Int64(cur[i] - s0) * row_bytes, 4)
+                            for i in range(8)
+                        ]
+                        for i in cutlass.range_constexpr(8):
+                            _encode_row(ws[i], mu, inv8, ob + obase + Int64(r0 + Int32(i)) * orow)
+                else:
+                    for r in cutlass.range(nvalid, unroll=1):
+                        src = load_invariant(Int32, hot[0] + Int64(r) * Int64(4)) - s0
+                        w = load_invariant(Uint32, vb + base + Int64(src) * row_bytes, 4)
+                        _encode_row(w, mu, inv8, ob + obase + Int64(r) * orow)
             if cutlass.const_expr(lens is not None):
                 for r in cutlass.range(nvalid, nrows, unroll=1):
                     dst = ob + obase + Int64(r) * Int64(H) * Int64(128)
                     store_vector(gptr(Uint32, dst, 8), (Uint32(0), Uint32(0)))
             means = tuple(bf16x2(mu[2 * e] * inv8, mu[2 * e + 1] * inv8) for e in range(4))
             store_vector(gptr(Uint32, maddr, 16), means)
-            q = q + Int32(V_THREADS)
-        u = u + gdim
+            q = q + Int32(V_THREADS) * pieces
+        item = item + gdim
 
 
 @cute.kernel
@@ -261,13 +358,28 @@ def v_scan_kernel(
     nunits: Int32,
     counted: Int32,
     lens: Int64,
+    perm: Int64,
+    moved: Int64,
     LENS: cutlass.Constexpr,
+    HOT: cutlass.Constexpr,
     HEAD_GROUPS: cutlass.Constexpr,
 ):
     """The scan (_v_scan_body); counted: nonzero when its CTAs take their work from the counter of the call; with
-    LENS the call has valid prefix lengths, int32 [B] at the address lens; HEAD_GROUPS: as for _v_scan_body."""
+    LENS the call has valid prefix lengths, int32 [B] at the address lens; with HOT the call has a hot tile, the key
+    order and the row masks at the addresses perm and moved; HEAD_GROUPS: as for _v_scan_body."""
     _v_scan_body(
-        v, v_mean, gmax, SK, H, VP, NBK, nunits, counted, lens if LENS else None, HEAD_GROUPS
+        v,
+        v_mean,
+        gmax,
+        SK,
+        H,
+        VP,
+        NBK,
+        nunits,
+        counted,
+        lens if LENS else None,
+        (perm, moved) if HOT else None,
+        HEAD_GROUPS,
     )
 
 
@@ -283,9 +395,24 @@ def v_encode_kernel(
     NBK: Int32,
     nunits: Int32,
     lens: Int64,
+    perm: Int64,
+    moved: Int64,
     LENS: cutlass.Constexpr,
+    HOT: cutlass.Constexpr,
     HEAD_GROUPS: cutlass.Constexpr,
 ):
-    """The encode (_v_encode_body); with LENS the call has valid prefix lengths, int32 [B] at the address lens;
-    HEAD_GROUPS: as for _v_scan_body."""
-    _v_encode_body(v, v8, v_mean, gmax, SK, H, VP, NBK, nunits, lens if LENS else None, HEAD_GROUPS)
+    """The encode (_v_encode_body); LENS, HOT: as for v_scan_kernel; HEAD_GROUPS: as for _v_scan_body."""
+    _v_encode_body(
+        v,
+        v8,
+        v_mean,
+        gmax,
+        SK,
+        H,
+        VP,
+        NBK,
+        nunits,
+        lens if LENS else None,
+        (perm, moved) if HOT else None,
+        HEAD_GROUPS,
+    )
