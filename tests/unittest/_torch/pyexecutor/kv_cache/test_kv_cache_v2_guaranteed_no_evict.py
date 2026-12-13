@@ -26,7 +26,6 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from tensorrt_llm._torch.pyexecutor._util import _honours_guaranteed_no_evict
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     CompletionCapacityError,
     KVCacheManagerV2,
@@ -51,47 +50,25 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "scheduler_config, honoured",
+    "explicit, separate_draft, encoder_decoder, expected",
     [
         # The default policy is GUARANTEED_NO_EVICT, but only an explicit setting counts.
-        (SchedulerConfig(), False),
-        (
-            SchedulerConfig(capacity_scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT),
-            True,
-        ),
+        (False, False, False, False),
+        (True, False, False, True),
+        (True, True, False, False),
+        (True, False, True, False),
     ],
-    ids=["default", "explicit"],
-)
-def test_only_an_explicit_policy_is_honoured(
-    scheduler_config: SchedulerConfig | None, honoured: bool
-) -> None:
-    assert _honours_guaranteed_no_evict(scheduler_config) is honoured
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "explicit, separate_draft, encoder_decoder, hybrid, expected",
-    [
-        (False, False, False, False, False),
-        (True, False, False, False, True),
-        (True, True, False, False, False),
-        (True, False, True, False, False),
-        (True, False, False, True, False),
-    ],
-    ids=["default", "explicit", "separate_draft", "encoder_decoder", "recurrent"],
+    ids=["default", "explicit", "separate_draft", "encoder_decoder"],
 )
 def test_the_target_manager_gets_the_policy_only_where_it_holds(
-    monkeypatch: pytest.MonkeyPatch,
     explicit: bool,
     separate_draft: bool,
     encoder_decoder: bool,
-    hybrid: bool,
     expected: bool,
 ) -> None:
-    """Pools the ledger does not reserve, and recurrent state, keep MAX_UTILIZATION."""
+    """Pools the ledger does not reserve keep MAX_UTILIZATION."""
     from tensorrt_llm._torch.pyexecutor import _util
 
-    monkeypatch.setattr(_util, "is_hybrid_linear", lambda config: hybrid)
     creator = object.__new__(_util.KvCacheCreator)
     creator._llm_args = SimpleNamespace(
         scheduler_config=SchedulerConfig(
@@ -102,9 +79,6 @@ def test_the_target_manager_gets_the_policy_only_where_it_holds(
     )
     creator._should_create_separate_draft_kv_cache = lambda: separate_draft
     creator._is_encoder_decoder = lambda: encoder_decoder
-    creator._model_engine = SimpleNamespace(
-        model=SimpleNamespace(model_config=SimpleNamespace(pretrained_config=None))
-    )
 
     assert creator._target_guarantees_no_evict() is expected
 
@@ -124,12 +98,9 @@ def _layers(*layers: object) -> SimpleNamespace:
 def _blocker_manager(**overrides: object) -> KVCacheManagerV2:
     manager = object.__new__(KVCacheManagerV2)
     fields = dict(
-        _guaranteed_no_evict=True,
         _can_evict=False,
         _only_remote_below_gpu=False,
         _kv_pool_rebalance=False,
-        is_draft=False,
-        is_estimating_kv_cache=False,
         max_beam_width=1,
         mapping=SimpleNamespace(pp_size=1),
         max_seq_len=64,
@@ -618,6 +589,8 @@ def _real_manager(
     kv_cache_config: KvCacheConfig | None = None, **overrides: object
 ) -> KVCacheManagerV2:
     """A one-layer manager whose tiny GPU pool makes page pressure reachable."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
     if kv_cache_config is None:
         kv_cache_config = KvCacheConfig(**_SMALL_POOL)
     kwargs = dict(
@@ -670,8 +643,6 @@ def test_policy_keeps_the_host_tier(
     reserves: bool,
     has_lower_tier: bool,
 ) -> None:
-    if not torch.cuda.is_available():
-        pytest.skip("requires CUDA")
     manager = _real_manager(
         KvCacheConfig(
             **_SMALL_POOL,
@@ -690,8 +661,6 @@ def test_policy_keeps_the_host_tier(
 
 def test_aggregated_admission_waits_instead_of_evicting() -> None:
     """A second long request waits while the first holds what it needs to finish."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires CUDA")
     manager = _real_manager()
     try:
         total_blocks = manager.get_kv_cache_stats().max_num_blocks
@@ -730,8 +699,6 @@ def test_generation_server_progress_under_real_gpu_page_pressure(
     enable_block_reuse: bool,
 ) -> None:
     """Prompt-only admission could fill the pool before either request finishes."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires CUDA")
     manager = _real_manager(
         KvCacheConfig(**{**_SMALL_POOL, "enable_block_reuse": enable_block_reuse}),
         is_disagg=True,
@@ -766,8 +733,6 @@ def test_generation_server_progress_under_real_gpu_page_pressure(
 
 def test_padding_request_cannot_take_an_admitted_requests_growth() -> None:
     """A CUDA graph padding cache is charged its own pages, and refused when they need a block a bound holds."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires CUDA")
     manager = _real_manager()
     try:
         tokens_per_block = manager.tokens_per_block
@@ -807,8 +772,6 @@ def test_graph_padding_leaves_the_attention_dp_dummy_its_room(
     leftover: int, admitted: bool
 ) -> None:
     """Graph padding fits only beside the room kept for the attention DP pad dummy."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires CUDA")
     manager = _real_manager()
     try:
         tokens_per_block = manager.tokens_per_block
@@ -838,8 +801,6 @@ def test_graph_padding_leaves_the_attention_dp_dummy_its_room(
 
 def test_admitted_work_leaves_padding_under_the_resume_watermark() -> None:
     """A padding cache the ledger admits is not refused by max_util_for_resume."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires CUDA")
     manager = _real_manager(
         KvCacheConfig(**{**_SMALL_POOL, "max_util_for_resume": 0.5}), is_disagg=True
     )

@@ -100,7 +100,7 @@ EVICTION_PROMPTS_SHORT = [
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-# V2 scheduler requires MAX_UTILIZATION policy
+# Compared V2 runs pin MAX_UTILIZATION, the policy V2 runs unless GUARANTEED_NO_EVICT is set explicitly.
 _V2_SCHEDULER_CONFIG = SchedulerConfig(capacity_scheduler_policy="MAX_UTILIZATION")
 
 # These functional tests construct V1 and V2 LLMs back-to-back. Cap each KV pool

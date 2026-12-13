@@ -470,11 +470,11 @@ class ReportUtility:
 
         kv_cache_mem_percent = kv_cache_mem_percent \
             if kv_cache_mem_percent is not None else None
-        use_kv_cache_manager_v2 = (kv_cache_config.use_kv_cache_manager_v2
-                                   if isinstance(kv_cache_config, KvCacheConfig)
-                                   else kv_cache_config.get(
-                                       "use_kv_cache_manager_v2",
-                                       KvCacheConfig().use_kv_cache_manager_v2))
+        use_kv_cache_manager_v2 = (
+            kv_cache_config.use_kv_cache_manager_v2 if
+            isinstance(kv_cache_config, KvCacheConfig) else kv_cache_config.get(
+                "use_kv_cache_manager_v2",
+                KvCacheConfig.model_fields["use_kv_cache_manager_v2"].default))
         # The merged scheduler config is what the LLM ran with: a YAML
         # scheduler_config block replaces the one built from the command line.
         # An explicitly set policy runs as given; an unset one runs as
@@ -497,10 +497,11 @@ class ReportUtility:
                 except ValueError:
                     scheduling_policy = scheduler_config[
                         "capacity_scheduler_policy"]
-        if scheduling_policy is None:
-            scheduling_policy = (CapacitySchedulerPolicy.MAX_UTILIZATION
-                                 if use_kv_cache_manager_v2 is True else
-                                 SchedulerConfig().capacity_scheduler_policy)
+        if scheduling_policy is None and use_kv_cache_manager_v2 is True:
+            scheduling_policy = CapacitySchedulerPolicy.MAX_UTILIZATION
+        elif scheduling_policy is None:
+            scheduling_policy = SchedulerConfig.model_fields[
+                "capacity_scheduler_policy"].default
 
         # Engine/Backend details
         engine_config = self.engine_config or {}

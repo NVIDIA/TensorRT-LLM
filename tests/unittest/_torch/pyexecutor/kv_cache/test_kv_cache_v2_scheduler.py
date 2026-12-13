@@ -828,7 +828,7 @@ class TestGuaranteedNoEvict:
         out = sched.schedule_request([doomed, fits], set())
 
         assert ids(out.context_requests) == [1]
-        assert [(req, msg) for req, msg in sched.take_lost_kv_requests()] == [(doomed, "too long")]
+        assert sched.take_lost_kv_requests() == [(doomed, "too long")]
 
     def test_a_generation_init_request_that_can_never_fit_fails_alone(self):
         from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
@@ -857,7 +857,7 @@ class TestGuaranteedNoEvict:
         out = sched.schedule_request([doomed, fits], set())
 
         assert ids(out.fitting_disagg_gen_init_requests) == [1]
-        assert [(req, msg) for req, msg in sched.take_lost_kv_requests()] == [(doomed, "too long")]
+        assert sched.take_lost_kv_requests() == [(doomed, "too long")]
 
     @pytest.mark.parametrize(
         "policy",

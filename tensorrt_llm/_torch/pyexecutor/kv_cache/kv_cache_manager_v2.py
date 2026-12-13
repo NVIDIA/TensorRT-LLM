@@ -2589,8 +2589,6 @@ class KVCacheManagerV2(BaseResourceManager):
     _completion_adp_dummy_blocks: int = 0
     # Slots per GPU pool the ledger keeps free so a resume stays under max_util_for_resume.
     _completion_resume_slots: dict[int, int] | None = None
-    _disable_overlap_scheduler: bool = False
-    max_total_draft_tokens: int = 0
     # Staging rows per batch for recurrent-state snapshots taken inside the
     # forward (the GDN cache manager's in-forward snapshots); 0 = none.
     inforward_snapshot_rows: int = 0
@@ -3103,7 +3101,7 @@ class KVCacheManagerV2(BaseResourceManager):
                         "rank. Unset kv_connector_config."
                     )
         self.max_seq_len = max_seq_len
-        # The sampler's limit; `max_seq_len` can later be lowered to fit the pool.
+        # The engine's sequence limit, speculative padding included; `max_seq_len` can later be lowered to fit the pool.
         self._engine_max_seq_len = max_seq_len
         self.max_batch_size = max_batch_size
         self.max_cuda_graph_batch_size = max_cuda_graph_batch_size
@@ -3815,15 +3813,18 @@ class KVCacheManagerV2(BaseResourceManager):
         # Ledger blocks a padding cache reaches in the forward it pads.
         self._completion_dummy_limits: dict[int, int] = {}
         self._kv_pool_rebalance = bool(kv_cache_config.enable_kv_pool_rebalance)
-        blocker = self._completion_reservation_blocker()
-        self._reserves_completion = blocker is None
-        if self._reserves_completion:
-            self._completion_pool_counts = self._gpu_slots_per_block()
-        elif self._guaranteed_no_evict and not self.is_draft and not self.is_estimating_kv_cache:
-            logger.warning(
-                f"GUARANTEED_NO_EVICT is not supported here ({blocker}); "
-                "KV cache manager v2 schedules with MAX_UTILIZATION instead."
-            )
+        # Only the serving target cache keeps the ledger; the estimation pass admits no requests.
+        self._reserves_completion = False
+        if self._guaranteed_no_evict and not self.is_draft and not self.is_estimating_kv_cache:
+            blocker = self._completion_reservation_blocker()
+            if blocker is None:
+                self._reserves_completion = True
+                self._completion_pool_counts = self._gpu_slots_per_block()
+            else:
+                logger.warning(
+                    f"GUARANTEED_NO_EVICT is not supported here ({blocker}); "
+                    "KV cache manager v2 schedules with MAX_UTILIZATION instead."
+                )
         if self._sparse_kv_offload is not None and (
             not self._can_evict or self._only_remote_below_gpu
         ):
@@ -3949,10 +3950,7 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         if self._disagg_completion_reservation_applies():
             # One slot per ledger block per life cycle, as in get_num_free_blocks.
-            slots_per_block: dict[int, int] = defaultdict(int)
-            for pool_id in self.impl.get_life_cycle_pool_group_indices(GPU_LEVEL):
-                slots_per_block[int(pool_id)] += 1
-            self._disagg_completion_pool_counts = dict(slots_per_block)
+            self._disagg_completion_pool_counts = self._gpu_slots_per_block()
             if not self.is_estimating_kv_cache:
                 self._clamp_max_seq_len_to_completion_pool()
         self.disk_prefetch_num_reqs = kv_cache_config.disk_prefetch_num_reqs
@@ -4033,14 +4031,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 - math.floor(resume_util * int(stats[pool_id].total))
                 for pool_id in self._completion_pool_counts
             }
-            self._completion_capacity = min(
-                (
-                    max(0, int(stats[pool_id].available) - self._completion_resume_slots[pool_id])
-                    // count
-                    for pool_id, count in self._completion_pool_counts.items()
-                ),
-                default=0,
-            )
+            self._completion_capacity = max(0, self._completion_free_blocks())
             if self.mapping.enable_attention_dp:
                 self._completion_adp_dummy_blocks = self._adp_dummy_completion_blocks()
 
@@ -8675,13 +8666,7 @@ class KVCacheManagerV2(BaseResourceManager):
         return dict(counts)
 
     def _completion_reservation_blocker(self) -> str | None:
-        """Why this cache cannot reserve completion capacity, or None when it can."""
-        if not self._guaranteed_no_evict:
-            return "the scheduler does not run GUARANTEED_NO_EVICT"
-        if self.is_draft:
-            return "only the target cache reserves completion capacity"
-        if self.is_estimating_kv_cache:
-            return "the KV cache size estimation pass admits no requests"
+        """Why this layout cannot reserve completion capacity, or None when it can."""
         if self.max_beam_width != 1:
             return "requires max_beam_width=1"
         if self.mapping.pp_size != 1:
@@ -8881,19 +8866,11 @@ class KVCacheManagerV2(BaseResourceManager):
     def completion_shortfall(self, req: LlmRequest) -> str:
         """Describe the ledger for an allocation that failed inside its bound."""
         kv_cache = self.kv_cache_map.get(req.py_request_id)
-        stats = self._get_storage_statistics(GPU_LEVEL)
-        resume_slots = self._completion_resume_slots or {}
-        free = min(
-            (
-                max(0, int(stats[pool_id].available) - resume_slots.get(pool_id, 0)) // count
-                for pool_id, count in self._completion_pool_counts.items()
-            ),
-            default=0,
-        )
         return (
             f"bound={self._completion_limits.get(req.py_request_id)} blocks, "
             f"allocated={kv_cache.num_blocks if kv_cache is not None else 0} blocks, "
-            f"free={free} blocks, unallocated bounds={self._unallocated_completion_blocks()} blocks"
+            f"free={max(0, self._completion_free_blocks())} blocks, "
+            f"unallocated bounds={self._unallocated_completion_blocks()} blocks"
         )
 
     def _unallocated_completion_blocks(self, exclude_request_id: int | None = None) -> int:
@@ -8910,14 +8887,24 @@ class KVCacheManagerV2(BaseResourceManager):
                 needed += max(0, req_limit - kv_cache.num_blocks)
         return needed
 
-    def _completion_blocks_fit(self, blocks: int) -> bool:
-        """Whether every GPU pool can still allocate `blocks` ledger blocks below the resume watermark."""
+    def _completion_free_blocks(self) -> int:
+        """Ledger blocks every GPU pool can still allocate below the resume watermark.
+
+        Negative when a pool is already above the watermark.
+        """
         stats = self._get_storage_statistics(GPU_LEVEL)
         resume_slots = self._completion_resume_slots or {}
-        return all(
-            blocks * count + resume_slots.get(pool_id, 0) <= stats[pool_id].available
-            for pool_id, count in self._completion_pool_counts.items()
+        return min(
+            (
+                (int(stats[pool_id].available) - resume_slots.get(pool_id, 0)) // count
+                for pool_id, count in self._completion_pool_counts.items()
+            ),
+            default=0,
         )
+
+    def _completion_blocks_fit(self, blocks: int) -> bool:
+        """Whether every GPU pool can still allocate `blocks` ledger blocks below the resume watermark."""
+        return blocks <= self._completion_free_blocks()
 
     def _reserve_padding_forward(self, req: LlmRequest, kv_cache: _KVCache, is_gen: bool) -> bool:
         """Bound a padding cache's forward so it leaves admitted bounds whole.
@@ -9028,7 +9015,7 @@ class KVCacheManagerV2(BaseResourceManager):
             if remote_tail_start is not None
             else (req.total_input_len_cp if self._has_cp_helix else req.prompt_len)
         )
-        prompt_len = self._completion_prompt_len(req)
+        prompt_len = req.total_input_len_cp if self._has_cp_helix else req.prompt_len
         limit = None
         if self._reserves_completion:
             limit = self._completion_limit(req)

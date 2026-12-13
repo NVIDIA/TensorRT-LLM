@@ -2938,8 +2938,9 @@ class KvCacheCreator:
         """Whether the target KV cache manager reserves completion capacity.
 
         GUARANTEED_NO_EVICT reserves only the target pool, so a deployment with
-        another pool that grows per request, or with recurrent state, keeps
-        MAX_UTILIZATION.
+        another pool that grows per request keeps MAX_UTILIZATION. Layouts the
+        target manager itself cannot reserve (recurrent or windowed layers,
+        among others) fall back in the manager.
         """
         if not _honours_guaranteed_no_evict(
                 getattr(self._llm_args, "scheduler_config", None)):
@@ -2948,9 +2949,6 @@ class KvCacheCreator:
             unsupported = "a separate draft KV cache pool"
         elif self._is_encoder_decoder():
             unsupported = "a cross-attention KV cache pool"
-        elif is_hybrid_linear(
-                self._model_engine.model.model_config.pretrained_config):
-            unsupported = "recurrent layers"
         else:
             return True
         logger.warning(
@@ -6286,9 +6284,6 @@ def create_py_executor_resources(
         scheduler_policy = (scheduler_config.capacity_scheduler_policy
                             if scheduler_config is not None else
                             CapacitySchedulerPolicy.MAX_UTILIZATION)
-        if (scheduler_policy == CapacitySchedulerPolicy.GUARANTEED_NO_EVICT
-                and not _honours_guaranteed_no_evict(scheduler_config)):
-            scheduler_policy = CapacitySchedulerPolicy.MAX_UTILIZATION
         enable_prefix_aware_scheduling = (
             scheduler_config.enable_prefix_aware_scheduling
             if scheduler_config is not None else True)

@@ -418,7 +418,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             else None
         )
         if scheduler_policy == CapacitySchedulerPolicy.GUARANTEED_NO_EVICT:
-            # The manager already logged why it cannot reserve completion capacity.
+            # The manager reserves completion capacity only for an explicit setting it supports, and
+            # logs why when it cannot; the field's default, also GUARANTEED_NO_EVICT, runs MAX_UTILIZATION.
             if not kv_cache_manager.reserves_completion:
                 scheduler_policy = CapacitySchedulerPolicy.MAX_UTILIZATION
         elif scheduler_policy != CapacitySchedulerPolicy.MAX_UTILIZATION:
