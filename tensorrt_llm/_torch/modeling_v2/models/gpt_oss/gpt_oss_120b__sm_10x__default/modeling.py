@@ -367,6 +367,20 @@ class GptOssDefaultModelingV2(DecoderModel):
             yarn_attn_factor=yarn_attn_factor,
         )
 
+    def set_layer_window(self, start: int, stop: int) -> None:
+        if self._prefill is None or self._decode is None:
+            raise RuntimeError("post_load_weights must run before set_layer_window")
+        num_layers = len(self.sliding)
+        if not (0 <= start < stop <= num_layers):
+            raise ValueError(
+                f"layer window [{start}, {stop}) is out of bounds for {num_layers} layers"
+            )
+        norm_key = f"l{start}_norm1"
+        for target in (self._prefill, self._decode):
+            target._layers = target._layers[start:stop]
+            target._layer_start = start
+            target._norm0 = self.w[norm_key]
+
     def _select_target(self, attn_metadata) -> "PrefillTarget | DecodeTarget":
         """Which target runs this step.
 
@@ -441,6 +455,7 @@ class PrefillTarget:
         self._yarn_attn_factor = yarn_attn_factor
 
         self._norm0 = w["l0_norm1"]
+        self._layer_start = 0
         self._layers = _layer_views(w, cfg.num_hidden_layers, d.attn_tp_rank)
         # fused_qk_norm_rope requires valid q/k norm weight tensors even when is_qk_norm=False, where
         # the values are unused.
@@ -600,7 +615,7 @@ class PrefillTarget:
 
         x = flashinfer_rmsnorm(h, self._norm0, eps)
         residual = h
-        for i, L in enumerate(self._layers):
+        for i, L in enumerate(self._layers, start=self._layer_start):
             qkv = cublas_mm(x, L.qkv, L.qkv_bias)
             qkv = fused_qk_norm_rope(
                 qkv,
@@ -676,6 +691,7 @@ class DecodeTarget:
         self._yarn_attn_factor = yarn_attn_factor
 
         self._norm0 = w["l0_norm1"]
+        self._layer_start = 0
         self._layers = _layer_views(w, cfg.num_hidden_layers, d.attn_tp_rank)
         # fused_qk_norm_rope requires valid q/k norm weight tensors even when is_qk_norm=False, where
         # the values are unused.
@@ -837,7 +853,7 @@ class DecodeTarget:
 
         x = flashinfer_rmsnorm(h, self._norm0, eps)
         residual = h
-        for i, L in enumerate(self._layers):
+        for i, L in enumerate(self._layers, start=self._layer_start):
             qkv = cublas_mm(x, L.qkv, L.qkv_bias)
             qkv = fused_qk_norm_rope(
                 qkv,
@@ -901,3 +917,6 @@ class ModelingV2GptOss120bSm10xDefault(
     def post_load_weights(self):
         super().post_load_weights()
         self.model.post_load_weights()
+
+    def set_layer_window(self, start: int, stop: int) -> None:
+        self.model.set_layer_window(start, stop)

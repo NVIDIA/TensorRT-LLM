@@ -461,6 +461,20 @@ class DeepseekV3DefaultModelingV2(DecoderModel):
         self._prefill = PrefillTarget(self, layer_weights)
         self._decode = DecodeTarget(self, layer_weights)
 
+    def set_layer_window(self, start: int, stop: int) -> None:
+        if self._prefill is None or self._decode is None:
+            raise RuntimeError("post_load_weights must run before set_layer_window")
+        num_layers = self.dims.num_layers
+        if not (0 <= start < stop <= num_layers):
+            raise ValueError(
+                f"layer window [{start}, {stop}) is out of bounds for {num_layers} layers"
+            )
+        norm_key = f"l{start}_norm1"
+        for target in (self._prefill, self._decode):
+            target._layer_weights = target._layer_weights[start:stop]
+            target._layer_start = start
+            target._norm0 = self.w[norm_key]
+
     def _select_target(self, attn_metadata) -> "PrefillTarget | DecodeTarget":
         """Which target runs this step.
 
@@ -960,6 +974,7 @@ class PrefillTarget:
         # so probing one does not prove the other's fields exist.
         self._contract_pending = step_contract_enabled()
         self._norm0 = core.w["l0_norm1"]
+        self._layer_start = 0
         self._layer_weights = layer_weights
         self._residual_norm = core._residual_norm
         self._routed = _routed_block(core)
@@ -1070,7 +1085,7 @@ class PrefillTarget:
 
         x = flashinfer_rmsnorm(h, self._norm0, eps)
         residual = h
-        for i, L in enumerate(self._layer_weights):
+        for i, L in enumerate(self._layer_weights, start=self._layer_start):
             q = cublas_mm(flashinfer_rmsnorm(cublas_mm(x, L.qa), L.q_norm, eps), L.qb)
             kva = cublas_mm(x, L.kva)
             ckv_raw, k_pe = torch.split(kva, [kv_lora, rope_dim], -1)
@@ -1538,6 +1553,7 @@ class DecodeTarget:
         # so probing one does not prove the other's fields exist.
         self._contract_pending = step_contract_enabled()
         self._norm0 = core.w["l0_norm1"]
+        self._layer_start = 0
         self._layer_weights = layer_weights
         self._residual_norm = core._residual_norm
         self._routed = _routed_block(core)
@@ -1645,7 +1661,7 @@ class DecodeTarget:
 
         x = flashinfer_rmsnorm(h, self._norm0, eps)
         residual = h
-        for i, L in enumerate(self._layer_weights):
+        for i, L in enumerate(self._layer_weights, start=self._layer_start):
             q = cublas_mm(flashinfer_rmsnorm(cublas_mm(x, L.qa), L.q_norm, eps), L.qb)
             kva = cublas_mm(x, L.kva)
             ckv_raw, k_pe = torch.split(kva, [kv_lora, rope_dim], -1)
@@ -2093,3 +2109,6 @@ class ModelingV2DeepseekR10528Nvfp4Sm10xDefault(
     def post_load_weights(self):
         super().post_load_weights()
         self.model.post_load_weights()
+
+    def set_layer_window(self, start: int, stop: int) -> None:
+        self.model.set_layer_window(start, stop)
