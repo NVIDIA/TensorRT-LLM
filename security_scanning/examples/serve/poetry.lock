@@ -1231,14 +1231,14 @@ dev = ["Sphinx (==2.1.0)", "future (==0.17.1)", "numpy (==1.16.4)", "pytest (==4
 
 [[package]]
 name = "filelock"
-version = "4.5.1"
+version = "4.5.2"
 description = "A platform independent file lock."
 optional = false
 python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "filelock-4.5.1-py3-none-any.whl", hash = "sha256:45cc800b5371a30a688357e39462584ea36dfacc1409aa6e9fc384de395922aa"},
-    {file = "filelock-4.5.1.tar.gz", hash = "sha256:12898bdcbcf55f9e8aaca891edb9d8005cec14e6526e5f8e76d35046e168d405"},
+    {file = "filelock-4.5.2-py3-none-any.whl", hash = "sha256:bd250d511fb69a67f480ede4ba2a92a88cfbf880157d4dd581bb116e5d79ff70"},
+    {file = "filelock-4.5.2.tar.gz", hash = "sha256:746171db62cdb82528ce0e20ba18bbc50b221cd46b65b124c78acca04fdae391"},
 ]
 
 [[package]]
@@ -5050,14 +5050,14 @@ full = ["httpx (>=0.27.0,<0.29.0)", "httpx2 (>=2.0.0)", "itsdangerous", "jinja2"
 
 [[package]]
 name = "starlette-compress"
-version = "3.0.2"
+version = "3.0.4"
 description = "Compression middleware for Starlette - supporting ZStd, Brotli, and GZip"
 optional = false
 python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "starlette_compress-3.0.2-py3-none-any.whl", hash = "sha256:258eacc6a7115bf03a58f15f8c16f09b65485f2c00e6eaee2aa84c45fbca2653"},
-    {file = "starlette_compress-3.0.2.tar.gz", hash = "sha256:0925610e71f48c8f77a3f8417df2bcc682a366153f223aa7cbeea655966e09c2"},
+    {file = "starlette_compress-3.0.4-py3-none-any.whl", hash = "sha256:223e449ff43520f670ebf94990f266a23f25996cd56b851dbeb52d006cb58477"},
+    {file = "starlette_compress-3.0.4.tar.gz", hash = "sha256:bf8ef7d5349be331705658b12ede5c5538bfe9f3729fab03084c4b27d5c97da3"},
 ]
 
 [package.dependencies]
