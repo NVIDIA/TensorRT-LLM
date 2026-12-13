@@ -76,7 +76,7 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import (
     NoFreeSlotsError,
     ResourceManagerType,
 )
-from tensorrt_llm._torch.pyexecutor.sampler.sampler import SampleState
+from tensorrt_llm._torch.pyexecutor.sampler.sampler import NONFINITE_LOGITS_ERROR, SampleState
 from tensorrt_llm._torch.pyexecutor.scheduler import (
     FCFSWaitingQueue,
     KVCacheV2Scheduler,
@@ -1486,6 +1486,169 @@ def test_encoder_input_above_max_num_tokens_fails_only_that_request() -> None:
     (error_msg,), kwargs = executor._handle_errors.call_args
     assert "The number of encoder tokens (17) exceeds the limit value (16)" in error_msg
     assert kwargs == {"requests": [requests[1]], "charge_budget": False}
+
+
+def _nonfinite_logits_executor(requests: list) -> PyExecutor:
+    responses = []
+    return make_partial_executor(
+        active_requests=list(requests),
+        _error_budget=Mock(),
+        _fatal_error=None,
+        _pending_transfer_responses=[],
+        _pending_response_terminations=[],
+        _enqueue_responses=Mock(side_effect=responses.extend),
+        _terminate_request=Mock(),
+        _wait_for_model_engine_input_copy=Mock(),
+        _transfer_owns_request_blocks=Mock(return_value=False),
+        responses=responses,
+    )
+
+
+def _sequence(request_id: int, parent_request_id: int | None = None) -> types.SimpleNamespace:
+    return make_llm_request_stub(
+        py_request_id=request_id,
+        is_child=parent_request_id is not None,
+        parent_request_id=parent_request_id,
+        py_client_id=None,
+    )
+
+
+def test_nonfinite_logits_fail_only_the_flagged_request() -> None:
+    requests = [_sequence(i) for i in range(3)]
+    state = SampleState(requests=requests, nonfinite_requests=[requests[1]])
+    executor = _nonfinite_logits_executor(requests)
+
+    executor._handle_nonfinite_logits(state)
+
+    assert [(rid, r.error_msg) for rid, r in executor.responses] == [(1, NONFINITE_LOGITS_ERROR)]
+    assert executor.active_requests == [requests[0], requests[2]]
+    executor._terminate_request.assert_called_once_with(requests[1])
+    executor._error_budget.consume.assert_not_called()
+
+
+def test_nonfinite_logits_fail_the_sequence_group_sampled_with_it() -> None:
+    parent, other = _sequence(0), _sequence(2)
+    child = _sequence(1, parent_request_id=0)
+    # Not in the sampled batch, e.g. still loading its prefix through a connector.
+    loading_child = _sequence(3, parent_request_id=0)
+    state = SampleState(requests=[parent, child, other], nonfinite_requests=[child])
+    executor = _nonfinite_logits_executor([parent, child, other, loading_child])
+    executor._handle_errors = Mock()
+
+    executor._handle_nonfinite_logits(state)
+
+    executor._handle_errors.assert_called_once_with(
+        NONFINITE_LOGITS_ERROR, requests=[parent, child], charge_budget=False
+    )
+
+
+def test_nonfinite_logits_group_is_not_handed_off_or_saved_before_it_fails() -> None:
+    # The healthy parent finishes in the step its child is flagged, and fails with it.
+    parent, child, other = _sequence(0), _sequence(1, parent_request_id=0), _sequence(2)
+    requests = [parent, child, other]
+    for request in requests:
+        request.is_finished = True
+    state = SampleState(requests=requests)
+
+    def update_requests(sample_state: SampleState, resource_manager: object) -> None:
+        sample_state.nonfinite_requests.append(child)
+
+    executor = _nonfinite_logits_executor(requests)
+    executor.sampler = Mock(update_requests=Mock(side_effect=update_requests))
+    executor._accumulate_spec_dec_stats = Mock()
+    disagg = Mock()
+    executor._disagg_coordinator = disagg
+    executor.kv_connector_manager = Mock(capacity_only=False)
+    executor.disable_overlap_scheduler = True
+    executor._start_connector_async_save = Mock()
+
+    executor._update_requests(state)
+    executor._send_kv_async(requests)
+    assert disagg.send_completed_context.call_args.args[0] == [other]
+    executor._start_connector_async_save.assert_called_once_with(other)
+
+    executor._handle_nonfinite_logits(state)
+    # The group's error is published once, under the parent's id.
+    assert [(rid, r.error_msg) for rid, r in executor.responses] == [(0, NONFINITE_LOGITS_ERROR)]
+    # The overlap batch scheduled before the failure still holds the group.
+    executor._start_connector_async_save.reset_mock()
+    executor._send_kv_async(requests)
+    assert disagg.send_completed_context.call_args.args[0] == [other]
+    executor._start_connector_async_save.assert_called_once_with(other)
+
+
+def test_nonfinite_logits_groups_get_no_first_token() -> None:
+    parent, child, other = _sequence(0), _sequence(1, parent_request_id=0), _sequence(2)
+    batch = BatchState(
+        scheduled_requests=ScheduledRequests(),
+        sample_state=SampleState(requests=[parent, child, other], nonfinite_requests=[child]),
+    )
+    executor = _nonfinite_logits_executor([parent, child, other])
+    executor.capturable_guided_decoder = None
+
+    assert executor._failed_request_ids(batch) == {0, 1}
+
+
+def test_a_batch_whose_sampling_failed_has_no_nonfinite_logits() -> None:
+    # _sample_async returns None after a sampling error it already handled.
+    executor = _nonfinite_logits_executor([_sequence(0)])
+    executor.capturable_guided_decoder = None
+
+    executor._handle_nonfinite_logits(None)
+
+    assert executor.responses == []
+    batch = BatchState(scheduled_requests=ScheduledRequests(), sample_state=None)
+    assert executor._failed_request_ids(batch) == set()
+
+
+# Memory profiling gathers every response; serving does not.
+@pytest.mark.parametrize("gather_all_responses", [False, True])
+def test_attention_dp_nonfinite_errors_ride_on_the_batch_response_gather(
+    gather_all_responses: bool,
+) -> None:
+    requests = [_sequence(i) for i in range(2)]
+    batch = ScheduledRequests()
+    batch.generation_requests = list(requests)
+    executor = _nonfinite_logits_executor(requests)
+    executor.enable_attention_dp = True
+    executor.dist = types.SimpleNamespace(rank=0, tp_size=2, pp_size=1, world_size=2)
+    executor._merged_transfer_flush = None
+    executor.gather_all_responses = gather_all_responses
+    executor.capturable_guided_decoder = None
+    executor.previous_batch = BatchState(
+        scheduled_requests=batch,
+        sample_state=SampleState(requests=requests, nonfinite_requests=list(requests)),
+    )
+    executor._update_v2_generation_resources = Mock()
+    executor._handle_canceled_requests = Mock()
+    executor.model_engine = types.SimpleNamespace(attn_metadata=None, kv_cache_dtype_byte_size=2.0)
+    executor.enable_iter_perf_stats = False
+    executor.enable_early_first_token_response = False
+    executor.perf_manager = types.SimpleNamespace(get_timestamp=lambda: 0, enabled=False)
+    executor._has_pending_preemption = Mock(return_value=False)
+    executor._disagg_coordinator = Mock()
+    # The real batch response path runs; only the transport and the release are stubbed.
+    del executor._enqueue_responses
+    events = []
+    executor._gather_and_publish_responses = Mock(
+        side_effect=lambda responses: events.append(("publish", list(responses)))
+    )
+    executor._terminate_request = Mock(
+        side_effect=lambda request: events.append(("terminate", request))
+    )
+
+    # Every remaining request fails, so no later iteration would flush them.
+    executor._process_previous_batch()
+
+    (publish, published), *terminations = events
+    assert publish == "publish"
+    assert [(rid, r.error_msg) for rid, r in published] == [
+        (0, NONFINITE_LOGITS_ERROR),
+        (1, NONFINITE_LOGITS_ERROR),
+    ]
+    assert terminations == [("terminate", request) for request in requests]
+    assert executor._merged_transfer_flush is None
+    assert executor.active_requests == []
 
 
 def test_model_validation_runs_after_the_sampler_and_before_the_budget() -> None:
@@ -6748,6 +6911,7 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
             scheduled_requests=batch, sample_state=SampleState(requests=[])
         )
         executor.enable_early_first_token_response = False
+        executor._merge_pending_transfer_responses = Mock()
         executor._process_previous_batch()
     else:
         executor._update_requests = Mock()
@@ -6755,6 +6919,7 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
         executor._update_v2_context_resources = Mock()
         executor.kv_cache_transceiver = None
         executor._flush_pending_transfer_responses = Mock()
+        executor._merge_pending_transfer_responses = Mock()
         executor._disagg_coordinator = Mock()
         executor._remove_inflight_ids = Mock()
         executor._commit_kv_cache_stats = Mock()
@@ -6764,7 +6929,7 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
             verify_instance(
                 types.SimpleNamespace(
                     scheduled_requests=batch,
-                    sample_state=None,
+                    sample_state=SampleState(requests=[]),
                     iter_start_time=0,
                     iter_stats=None,
                     iter_id=None,
