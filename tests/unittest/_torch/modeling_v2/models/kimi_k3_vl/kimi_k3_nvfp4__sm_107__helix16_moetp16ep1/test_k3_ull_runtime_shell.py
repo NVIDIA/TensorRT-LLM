@@ -9,6 +9,7 @@ The engine hook points are tested in ``tests/unittest/_torch/pyexecutor/``
 
 import ast
 import hashlib
+import importlib.util
 import json
 import pathlib
 import sys
@@ -77,17 +78,28 @@ def test_make_runtime_hooks_and_copy_plan_declare_the_served_shell():
     ):
         assert getattr(hooks, name) == getattr(DEFAULT_RUNTIME_HOOKS, name), name
     assert runtime.GIL_SWITCH_US == 200
-    # copy_plan_prologue must stay importable on CPU-only hosts without CuTe DSL installed.
-    prologue_tree = ast.parse((_FAM_DIR / "kernels/k3r_step/copy_plan_prologue.py").read_text())
-    top_imports = {
-        alias.name
-        for node in prologue_tree.body
-        if isinstance(node, (ast.Import, ast.ImportFrom))
-        for alias in (
-            node.names if isinstance(node, ast.Import) else [ast.alias(name=node.module or "")]
-        )
-    }
-    assert not any(m.startswith(("cutlass", "cuda.")) for m in top_imports), top_imports
+
+
+def test_copy_plan_prologue_imports_without_cutlass_or_cuda_bindings(monkeypatch):
+    """Importing copy_plan_prologue must succeed on CPU-only hosts without CuTe DSL installed."""
+    for name in list(sys.modules):
+        if (
+            name == "cutlass"
+            or name.startswith("cutlass.")
+            or name == "cuda"
+            or name.startswith("cuda.")
+        ):
+            monkeypatch.setitem(sys.modules, name, None)
+    for root in ("cutlass", "cuda", "cuda.bindings", "cuda.bindings.driver"):
+        monkeypatch.setitem(sys.modules, root, None)
+    spec = importlib.util.spec_from_file_location(
+        "_test_copy_plan_prologue_cpu_only",
+        _FAM_DIR / "kernels/k3r_step/copy_plan_prologue.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert callable(mod.copy_plan_prologue)
 
 
 def _topology(siblings_of):
