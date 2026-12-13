@@ -219,6 +219,7 @@ def test_prompt_logprobs_survive_batch_dependent_projection_switch(
         item.py_use_chunked_generation_logits = False
         item.prepopulated_prompt_len = 0
         item.state = None
+    peer.py_draft_tokens = []
     batch = SimpleNamespace(context_requests=[request], all_requests=lambda: [request, peer])
     hidden = torch.randn(92, 32, device="cuda")
     reference = hidden[:91] @ model.lm_head.weight.t()
