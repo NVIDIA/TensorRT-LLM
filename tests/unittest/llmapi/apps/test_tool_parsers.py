@@ -6790,6 +6790,31 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
             "count": "not-a-number"
         }
 
+    def test_json_block_quoted_in_string_argument_is_preserved(
+            self, sample_tools, parser):
+        """Keep a json block quoted inside a string argument as that string.
+
+        Only a call body whose first element is the json block uses the JSON
+        form; a quoted one must not replace the call's arguments.
+        """
+        quoted = ('example: <|open|>json<|sep|>{"hijack":1}'
+                  '<|close|>json<|sep|>')
+        text = self._section(
+            self._call("get_weather", 1,
+                       self._argument("location", "string", quoted)))
+
+        result = parser.detect_and_parse(text, sample_tools)
+
+        assert json.loads(result.calls[0].parameters) == {"location": quoted}
+
+        # Nor when the model leaves the argument's close tag out.
+        unclosed = self._section(
+            '<|open|>call tool="get_weather" index="1"<|sep|>'
+            f'<|open|>argument key="location" type="string"<|sep|>{quoted}'
+            '<|close|>call<|sep|>')
+        result = KimiK3ToolParser().detect_and_parse(unclosed, sample_tools)
+        assert "hijack" not in json.loads(result.calls[0].parameters)
+
     def test_attribute_unescaping(self, sample_tools, parser):
         """Unescape encoded XTML attribute values.
 

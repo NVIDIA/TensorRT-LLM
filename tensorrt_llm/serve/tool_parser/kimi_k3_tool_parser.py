@@ -264,7 +264,15 @@ class KimiK3ToolParser(BaseToolParser):
 
     def _parse_call_arguments(self, body: str) -> str:
         """Reconstruct the OpenAI ``function.arguments`` JSON string from a call body."""
-        json_match = self._json_regex.search(body)
+        # The JSON form is a call body whose first element is the json block; a
+        # json block quoted inside an argument value, closed or not, is part of
+        # that value.
+        first = self._open_element_regex.search(body)
+        json_match = (
+            self._json_regex.match(body, first.start("kind") - len("<|open|>"))
+            if first is not None and first.group("kind") == "json"
+            else None
+        )
         if json_match is not None:
             raw = json_match.group("value").strip()
             try:
