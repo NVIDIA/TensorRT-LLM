@@ -2347,6 +2347,35 @@ class TestQwen3CoderStrictAndForcedTools:
             }
         }
 
+    @pytest.mark.parametrize("name", ["x ", "x"])
+    def test_constrained_parameter_name_is_kept_as_written(
+            self, compiler, name):
+        tools = [
+            ChatCompletionToolsParam(type="function",
+                                     function=FunctionDefinition(
+                                         name="count",
+                                         parameters={
+                                             "type": "object",
+                                             "properties": {
+                                                 name: {
+                                                     "type": "integer"
+                                                 }
+                                             },
+                                             "required": [name],
+                                             "additionalProperties": False
+                                         },
+                                         strict=True))
+        ]
+        parser = Qwen3CoderToolParser()
+        output = self._call("count", f"<parameter={name}>\n3\n</parameter>\n")
+        assert self._accepts(
+            self._compile(compiler,
+                          parser.build_strict_structural_tag_format(tools)),
+            output)
+        parser.grammar_constrained = True
+        calls = parser.detect_and_parse(output, tools).calls
+        assert json.loads(calls[0].parameters) == {name: 3}
+
     @pytest.mark.parametrize("shared", [True, False])
     def test_referenced_types_are_read_once_per_subschema(
             self, shared, monkeypatch):
