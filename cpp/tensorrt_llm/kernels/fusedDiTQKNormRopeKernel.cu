@@ -443,7 +443,7 @@ void launchFusedDiTQKNormRopeQuantFp8(void const* qkv, void* q_out, void* k_out,
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // Fused full-dim RMSNorm + RoPE on packed QKV; Q and K share a single cos/sin pair.
 // Strategy:
-//   - 2 rows per CTA (256 threads = 2 rows x 128 threads x 4 warps).
+//   - 128 threads (4 warps) per token row; 2 rows per CTA, or 1 where 2 do not fit in shared memory.
 //   - Phase 0a: cp.async Q + K + cos + sin (HBM -> SMEM) in one commit group.
 //   - Phase 0b: sync load q_weight + k_weight -> regs (overlaps the cp.async transfers).
 //   - Phase 1: sum^2_Q and sum^2_K together from SMEM, per-row reduce with packed (Q, K) warp slots.
@@ -451,20 +451,18 @@ void launchFusedDiTQKNormRopeQuantFp8(void const* qkv, void* q_out, void* k_out,
 //
 // When PER_HEAD_COS is false and CosT is float, each head consumes the same HEAD_DIM-wide cos/sin row. Stage that
 // row once per token instead of replicating it for every head in SMEM. Keep the existing bf16 staging unchanged.
-template <int HEAD_DIM, bool INTERLEAVE, bool PER_HEAD_COS, typename CosT>
+template <int HEAD_DIM, bool INTERLEAVE, bool PER_HEAD_COS, typename CosT, int ROWS_PER_BLOCK>
 __global__ void fusedDiTQKNormFullDimRopeKernel(__nv_bfloat16* qkv, int const num_heads_q, int const num_heads_k,
     int const num_heads_v, float const eps, __nv_bfloat16 const* q_weight, __nv_bfloat16 const* k_weight,
     CosT const* cos_emb, CosT const* sin_emb, int const num_tokens, int const cos_seq_per_batch)
 {
-    constexpr int BLOCK_SIZE = 256;
-    constexpr int ROWS_PER_BLOCK = 2;
-    constexpr int THREADS_PER_ROW = BLOCK_SIZE / ROWS_PER_BLOCK; // 128
-    constexpr int WARPS_PER_ROW = THREADS_PER_ROW / 32;          // 4
-    constexpr int CHUNK_ELEMS = 8;                               // uint4 = 8 bf16
+    constexpr int THREADS_PER_ROW = 128;
+    constexpr int WARPS_PER_ROW = THREADS_PER_ROW / 32; // 4
+    constexpr int CHUNK_ELEMS = 8;                      // uint4 = 8 bf16
     static_assert(HEAD_DIM % CHUNK_ELEMS == 0, "HEAD_DIM must be divisible by the vector width");
     // MAX_N = max(num_heads_q) * HEAD_DIM. 64 covers WAN-14B (40 heads) and
-    // future ≤64-head models. SMEM budget at 64h × 128 = 128 KB (bf16 cos) / 192 KB
-    // (fp32 cos), both within B200's 227 KB dynamic SMEM cap.
+    // future ≤64-head models. One token row at 64h × 128 fits every SM90+ shared memory cap; the launcher stages
+    // two rows per CTA only where both fit.
     constexpr int MAX_N = 64 * HEAD_DIM;
     constexpr int MAX_CHUNKS = (MAX_N + THREADS_PER_ROW * CHUNK_ELEMS - 1) / (THREADS_PER_ROW * CHUNK_ELEMS);
 
@@ -759,35 +757,46 @@ void launchFusedDiTQKNormRopeFullDim(void* qkv, int num_tokens, int num_heads_q,
     TLLM_CHECK_WITH_INFO(num_heads_q <= 64, "fusedDiTQKNormRopeFullDim: num_heads must be <= 64, got %d", num_heads_q);
 
     int const N = num_heads_q * head_dim;
-    constexpr int ROWS_PER_BLOCK = 2;
 
     cudaLaunchAttribute attrs[1] = {};
     attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attrs[0].val.programmaticStreamSerializationAllowed = 1;
 
     cudaLaunchConfig_t cfg = {};
-    cfg.gridDim = dim3((num_tokens + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK);
-    cfg.blockDim = dim3(256);
     // SMEM = Q+K stage (bf16) + cos+sin stage (CosT) + warp_sums.
     size_t const cos_elem_size = cos_is_bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
     bool const deduplicateSharedCos = !per_head_cos && !cos_is_bf16;
     int const cosStride = deduplicateSharedCos ? head_dim : N;
-    cfg.dynamicSmemBytes = 2 * ROWS_PER_BLOCK * N * sizeof(__nv_bfloat16)
-        + 2 * ROWS_PER_BLOCK * cosStride * cos_elem_size + ROWS_PER_BLOCK * 2 * 4 /*WARPS_PER_ROW*/ * sizeof(float);
+    size_t const smemPerRow
+        = 2 * N * sizeof(__nv_bfloat16) + 2 * cosStride * cos_elem_size + 2 * 4 /*WARPS_PER_ROW*/ * sizeof(float);
+    // Two token rows per CTA, or one where the device's shared memory cannot hold two (e.g. SM120).
+    int const rowsPerBlock
+        = 2 * smemPerRow <= static_cast<size_t>(tensorrt_llm::common::getMaxSharedMemoryPerBlockOptin()) ? 2 : 1;
+    cfg.gridDim = dim3((num_tokens + rowsPerBlock - 1) / rowsPerBlock);
+    cfg.blockDim = dim3(128 * rowsPerBlock);
+    cfg.dynamicSmemBytes = rowsPerBlock * smemPerRow;
     cfg.stream = stream;
     cfg.attrs = attrs;
     cfg.numAttrs = 1;
     // Default per-CTA dynamic SMEM cap is 48 KB; raise it per kernel specialization.
+#define LAUNCH_ROWS(HEAD_DIM, INTERLEAVE, PER_HEAD, COS_T, ROWS)                                                       \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        auto* kptr = fusedDiTQKNormFullDimRopeKernel<HEAD_DIM, INTERLEAVE, PER_HEAD, COS_T, ROWS>;                     \
+        TLLM_CUDA_CHECK(cudaFuncSetAttribute(                                                                          \
+            reinterpret_cast<void const*>(kptr), cudaFuncAttributeMaxDynamicSharedMemorySize, cfg.dynamicSmemBytes));  \
+        TLLM_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kptr, reinterpret_cast<__nv_bfloat16*>(qkv), num_heads_q,             \
+            num_heads_k, num_heads_v, eps, reinterpret_cast<__nv_bfloat16 const*>(q_weight),                           \
+            reinterpret_cast<__nv_bfloat16 const*>(k_weight), reinterpret_cast<COS_T const*>(cos_emb),                 \
+            reinterpret_cast<COS_T const*>(sin_emb), num_tokens, cos_seq_per_batch));                                  \
+    } while (0)
 #define LAUNCH(HEAD_DIM, INTERLEAVE, PER_HEAD, COS_T)                                                                  \
     do                                                                                                                 \
     {                                                                                                                  \
-        auto* kptr = fusedDiTQKNormFullDimRopeKernel<HEAD_DIM, INTERLEAVE, PER_HEAD, COS_T>;                           \
-        cudaFuncSetAttribute(                                                                                          \
-            reinterpret_cast<void const*>(kptr), cudaFuncAttributeMaxDynamicSharedMemorySize, cfg.dynamicSmemBytes);   \
-        cudaLaunchKernelEx(&cfg, kptr, reinterpret_cast<__nv_bfloat16*>(qkv), num_heads_q, num_heads_k, num_heads_v,   \
-            eps, reinterpret_cast<__nv_bfloat16 const*>(q_weight), reinterpret_cast<__nv_bfloat16 const*>(k_weight),   \
-            reinterpret_cast<COS_T const*>(cos_emb), reinterpret_cast<COS_T const*>(sin_emb), num_tokens,              \
-            cos_seq_per_batch);                                                                                        \
+        if (rowsPerBlock == 2)                                                                                         \
+            LAUNCH_ROWS(HEAD_DIM, INTERLEAVE, PER_HEAD, COS_T, 2);                                                     \
+        else                                                                                                           \
+            LAUNCH_ROWS(HEAD_DIM, INTERLEAVE, PER_HEAD, COS_T, 1);                                                     \
     } while (0)
 #define DISPATCH(INTERLEAVE, PER_HEAD, COS_T)                                                                          \
     do                                                                                                                 \
@@ -824,6 +833,7 @@ void launchFusedDiTQKNormRopeFullDim(void* qkv, int num_tokens, int num_heads_q,
 #undef DISPATCH_DTYPE
 #undef DISPATCH
 #undef LAUNCH
+#undef LAUNCH_ROWS
 }
 
 } // namespace kernels

@@ -31,24 +31,22 @@ namespace kernels
 
 // Fused full-dim RMSNorm + RoPE on a SINGLE Q or K tensor (LTX-2 SEPARATE_QKV cross-attn).
 // Strategy:
-//   - 2 rows per CTA (256 threads = 2 rows x 128 threads x 4 warps).
+//   - 128 threads (4 warps) per token row; 2 rows per CTA, or 1 where 2 do not fit in shared memory.
 //   - Phase 0a: cp.async X + cos + sin (HBM -> SMEM) in one commit group.
 //   - Phase 0b: sync load weight -> regs (overlaps the cp.async transfers).
 //   - Phase 1: sum^2 reads X from SMEM (no HBM re-read).
 //   - Phase 2: reads X + cos + sin from SMEM, multiplies by cached weight regs, writes HBM.
-template <int HEAD_DIM, bool INTERLEAVE, bool PER_HEAD_COS, typename CosT>
+template <int HEAD_DIM, bool INTERLEAVE, bool PER_HEAD_COS, typename CosT, int ROWS_PER_BLOCK>
 __global__ void fusedDiTSplitNormFullDimRopeKernel(__nv_bfloat16* __restrict__ tensor, int const num_tokens,
     int const num_heads, float const eps, __nv_bfloat16 const* __restrict__ weight, CosT const* __restrict__ cos_emb,
     CosT const* __restrict__ sin_emb, int const cos_seq_per_batch)
 {
-    constexpr int BLOCK_SIZE = 256;
-    constexpr int ROWS_PER_BLOCK = 2;
-    constexpr int THREADS_PER_ROW = BLOCK_SIZE / ROWS_PER_BLOCK; // 128
-    constexpr int WARPS_PER_ROW = THREADS_PER_ROW / 32;          // 4
-    constexpr int CHUNK_ELEMS = 8;                               // uint4 = 8 bf16
+    constexpr int THREADS_PER_ROW = 128;
+    constexpr int WARPS_PER_ROW = THREADS_PER_ROW / 32; // 4
+    constexpr int CHUNK_ELEMS = 8;                      // uint4 = 8 bf16
     // MAX_N = max(num_heads) * HEAD_DIM. 64 covers WAN-14B (40 heads) and any
     // future ≤64-head model; matches the cap of the packed fused_dit_qk_norm_rope
-    // full-dim template. SMEM budget at 64h × 128 stays well within B200's 227 KB.
+    // full-dim template. One token row at 64h × 128 fits every SM90+ shared memory cap.
     constexpr int MAX_N = 64 * HEAD_DIM;
     constexpr int MAX_CHUNKS = (MAX_N + THREADS_PER_ROW * CHUNK_ELEMS - 1) / (THREADS_PER_ROW * CHUNK_ELEMS);
 
@@ -292,37 +290,47 @@ void launchFusedDiTSplitNormFullDimRope(void* tensor, int num_tokens, int num_he
     int cos_seq_per_batch, cudaStream_t stream)
 {
     // num_heads cap is SMEM/register driven (MAX_N = 64 * HEAD_DIM in the kernel template),
-    // NOT block_size — the launcher uses a fixed blockDim=256 with 2 rows/CTA.
+    // NOT block_size — the launcher picks the number of token rows per CTA.
     TLLM_CHECK_WITH_INFO(num_heads <= 64, "fusedDiTSplitNormFullDimRope: num_heads (%d) must be <= 64", num_heads);
     TLLM_CHECK_WITH_INFO(num_heads >= 1, "fusedDiTSplitNormFullDimRope: num_heads must be >= 1, got %d", num_heads);
 
     int const N = num_heads * head_dim;
-    constexpr int ROWS_PER_BLOCK = 2;
 
     cudaLaunchAttribute attrs[1] = {};
     attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attrs[0].val.programmaticStreamSerializationAllowed = 1;
 
     cudaLaunchConfig_t cfg = {};
-    cfg.gridDim = dim3((num_tokens + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK);
-    cfg.blockDim = dim3(256);
     // SMEM = X stage (bf16) + cos stage (CosT) + sin stage (CosT) + warp_sums.
     size_t const cos_elem_size = cos_is_bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
-    cfg.dynamicSmemBytes = ROWS_PER_BLOCK * N * sizeof(__nv_bfloat16) + 2 * ROWS_PER_BLOCK * N * cos_elem_size
-        + ROWS_PER_BLOCK * 4 /*WARPS_PER_ROW*/ * sizeof(float);
+    size_t const smemPerRow = N * sizeof(__nv_bfloat16) + 2 * N * cos_elem_size + 4 /*WARPS_PER_ROW*/ * sizeof(float);
+    // Two token rows per CTA, or one where the device's shared memory cannot hold two (e.g. SM120).
+    int const rowsPerBlock
+        = 2 * smemPerRow <= static_cast<size_t>(tensorrt_llm::common::getMaxSharedMemoryPerBlockOptin()) ? 2 : 1;
+    cfg.gridDim = dim3((num_tokens + rowsPerBlock - 1) / rowsPerBlock);
+    cfg.blockDim = dim3(128 * rowsPerBlock);
+    cfg.dynamicSmemBytes = rowsPerBlock * smemPerRow;
     cfg.stream = stream;
     cfg.attrs = attrs;
     cfg.numAttrs = 1;
     // Default per-CTA dynamic SMEM cap is 48 KB; raise it per kernel specialization.
+#define LAUNCH_ROWS(HEAD_DIM, INTERLEAVE, PER_HEAD, COS_T, ROWS)                                                       \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        auto* kptr = fusedDiTSplitNormFullDimRopeKernel<HEAD_DIM, INTERLEAVE, PER_HEAD, COS_T, ROWS>;                  \
+        TLLM_CUDA_CHECK(cudaFuncSetAttribute(                                                                          \
+            reinterpret_cast<void const*>(kptr), cudaFuncAttributeMaxDynamicSharedMemorySize, cfg.dynamicSmemBytes));  \
+        TLLM_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kptr, reinterpret_cast<__nv_bfloat16*>(tensor), num_tokens,           \
+            num_heads, eps, reinterpret_cast<__nv_bfloat16 const*>(weight), reinterpret_cast<COS_T const*>(cos_emb),   \
+            reinterpret_cast<COS_T const*>(sin_emb), cos_seq_per_batch));                                              \
+    } while (0)
 #define LAUNCH(HEAD_DIM, INTERLEAVE, PER_HEAD, COS_T)                                                                  \
     do                                                                                                                 \
     {                                                                                                                  \
-        auto* kptr = fusedDiTSplitNormFullDimRopeKernel<HEAD_DIM, INTERLEAVE, PER_HEAD, COS_T>;                        \
-        cudaFuncSetAttribute(                                                                                          \
-            reinterpret_cast<void const*>(kptr), cudaFuncAttributeMaxDynamicSharedMemorySize, cfg.dynamicSmemBytes);   \
-        cudaLaunchKernelEx(&cfg, kptr, reinterpret_cast<__nv_bfloat16*>(tensor), num_tokens, num_heads, eps,           \
-            reinterpret_cast<__nv_bfloat16 const*>(weight), reinterpret_cast<COS_T const*>(cos_emb),                   \
-            reinterpret_cast<COS_T const*>(sin_emb), cos_seq_per_batch);                                               \
+        if (rowsPerBlock == 2)                                                                                         \
+            LAUNCH_ROWS(HEAD_DIM, INTERLEAVE, PER_HEAD, COS_T, 2);                                                     \
+        else                                                                                                           \
+            LAUNCH_ROWS(HEAD_DIM, INTERLEAVE, PER_HEAD, COS_T, 1);                                                     \
     } while (0)
 #define DISPATCH(INTERLEAVE, PER_HEAD, COS_T)                                                                          \
     do                                                                                                                 \
@@ -359,6 +367,7 @@ void launchFusedDiTSplitNormFullDimRope(void* tensor, int num_tokens, int num_he
 #undef DISPATCH_DTYPE
 #undef DISPATCH
 #undef LAUNCH
+#undef LAUNCH_ROWS
 }
 
 } // namespace kernels

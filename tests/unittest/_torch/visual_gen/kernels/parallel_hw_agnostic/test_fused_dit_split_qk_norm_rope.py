@@ -138,6 +138,26 @@ def test_full_dim_norm_ltx2_audio_shape():
     torch.testing.assert_close(x, ref, rtol=1e-2, atol=5e-3)
 
 
+def test_full_dim_norm_wan14b_shape():
+    """Wan 14B self-attn shape (H=40, D=128): two fp32 token rows exceed SM120 shared memory."""
+    device = "cuda"
+    torch.random.manual_seed(0)
+
+    num_tokens = 65  # odd, so the last CTA is partly empty when it holds two rows
+    num_heads = 40
+    head_dim = 128
+    hidden = num_heads * head_dim
+
+    x = torch.randn(num_tokens, hidden, dtype=torch.bfloat16, device=device)
+    x_copy = x.clone()
+    weight = torch.randn(hidden, dtype=torch.bfloat16, device=device) * 5.0
+    cos, sin = _generate_cos_sin(num_tokens, head_dim, device)
+
+    _call_split_op(x, weight, cos, sin, num_heads, head_dim, 1e-6, interleave=True)
+    ref = torch_ref(x_copy, weight, cos, sin, num_heads, head_dim, 1e-6, interleave=True)
+    torch.testing.assert_close(x, ref, rtol=1e-2, atol=5e-3)
+
+
 def test_full_dim_norm_rejects_non_contiguous():
     """Split kernel only supports contiguous SEPARATE_QKV input.
     For FUSE_QKV packed-view, callers must use fused_dit_qk_norm_rope instead."""
