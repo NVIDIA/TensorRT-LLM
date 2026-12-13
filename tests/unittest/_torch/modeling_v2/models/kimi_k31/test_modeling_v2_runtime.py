@@ -255,17 +255,29 @@ def test_request_broadcaster_prompt_delta_cache_exact_and_shrinks_wire_payload(
 
 
 def test_k31_runtime_hooks_registers_delta_broadcaster() -> None:
-    assert K31_RUNTIME_HOOKS.request_broadcaster_cls is K31DeltaRequestBroadcaster
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import K31_SM103_PERF_RUNTIME_HOOKS
+
+    assert K31_RUNTIME_HOOKS.request_broadcaster_cls is None
+    assert K31_SM103_PERF_RUNTIME_HOOKS.request_broadcaster_cls is K31DeltaRequestBroadcaster
 
 
 def test_k31_runtime_hooks_registers_conversation_adp_router() -> None:
-    assert K31_RUNTIME_HOOKS.conversation_adp_router_cls is K31ConversationPrefixADPRouter
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import K31_SM103_PERF_RUNTIME_HOOKS
+
+    assert K31_RUNTIME_HOOKS.conversation_adp_router_cls is None
+    assert (
+        K31_SM103_PERF_RUNTIME_HOOKS.conversation_adp_router_cls is K31ConversationPrefixADPRouter
+    )
 
 
 def test_k31_runtime_hooks_registers_executor_events() -> None:
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import K31ExecutorEvents
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import (
+        K31_SM103_PERF_RUNTIME_HOOKS,
+        K31ExecutorEvents,
+    )
 
-    events = K31_RUNTIME_HOOKS.executor_events
+    assert K31_RUNTIME_HOOKS.executor_events is None
+    events = K31_SM103_PERF_RUNTIME_HOOKS.executor_events
     assert isinstance(events, K31ExecutorEvents)
     assert callable(events.after_warmup)
     assert callable(events.before_overlap_loop)

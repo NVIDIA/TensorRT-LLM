@@ -3407,3 +3407,156 @@ def test_pp_post_poll_ctx_first_arrival_defers_across_8slot_outage_and_recovers(
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+
+@pytest.mark.cpu_only
+def test_pp_broadcaster_dup_consensus_and_shutdown_cleanup(monkeypatch):
+    """`_k31_rb_init` must unanimously fall back if any rank's `Dup()` fails (preventing mixed
+    comm deadlock) and `_k31_pp_close_comms` must drain pending sends and free duplicated comms."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        pp_runtime,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import (
+        K31ConversationPrefixADPRouter,
+        K31DeltaRequestBroadcaster,
+    )
+
+    saved_cfg = dict(pp_runtime._PP_RUNTIME_CFG)
+    env_keys = (
+        "TRTLLM_DISAGG_ROLE",
+        "TRTLLM_K31_PP_PIPELINE_OVERLAP",
+        "TRTLLM_PP_MULTI_STREAM_SAMPLE",
+        "TLLM_PP_ASYNC_BROADCAST_SAMPLE_STATE",
+        "TLLM_PP_MPI_PROGRESS_INTERVAL_US",
+        "TLLM_PP_MPI_PROGRESS_POLL_MS",
+        "TRTLLM_MLA_Q_QUANT_GRID_USE_Q_LEN",
+    )
+    saved_env = {k: os.environ.get(k) for k in env_keys}
+    monkeypatch.setenv("TRTLLM_K31_PP_PIPELINE_OVERLAP", "1")
+    try:
+        pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+        prefix_router = K31ConversationPrefixADPRouter.__new__(K31ConversationPrefixADPRouter)
+        prefix_router.reads_prompt_tokens = True
+        adp_exec = SimpleNamespace(
+            enable_attention_dp=True,
+            _disable_mpi=False,
+            adp_router=prefix_router,
+        )
+
+        # 1. Partial Dup() failure across ranks -> unanimous fallback (`_k31_pp_comms is None`)
+        #    and surviving rank does NOT call collective `Free()` unilaterally.
+        freed_partial: list[int] = []
+        ag_calls_partial = [0]
+
+        class _DupComm:
+            def __init__(self, log: list[int]):
+                self._log = log
+
+            def Free(self):
+                self._log.append(1)
+
+        monkeypatch.setattr(
+            "tensorrt_llm._utils.mpi_comm",
+            lambda: SimpleNamespace(Dup=lambda: _DupComm(freed_partial)),
+        )
+
+        def _ag_partial(local_val):
+            ag_calls_partial[0] += 1
+            # 1st allgather agrees (local_splice_ok=True, local_dup_ok=True);
+            # 2nd allgather reports peer failure on comm_even.
+            if ag_calls_partial[0] == 1:
+                return [local_val, (True, True)]
+            return [local_val, False]
+
+        dist_partial = SimpleNamespace(
+            rank=0,
+            world_size=4,
+            tp_size=2,
+            pp_size=2,
+            cp_size=1,
+            pp_rank=0,
+            has_pp=True,
+            mapping=SimpleNamespace(enable_attention_dp=True),
+            allgather=_ag_partial,
+        )
+        tok = pp_runtime._CURRENT_PY_EXECUTOR.set(adp_exec)
+        try:
+            rb_partial = K31DeltaRequestBroadcaster(
+                dist_partial, None, sync_clock=False, prompts_to_owners=False
+            )
+        finally:
+            pp_runtime._CURRENT_PY_EXECUTOR.reset(tok)
+        assert rb_partial._k31_pp_comms is None
+        assert rb_partial._k31_pp_recv_comm is None and rb_partial._k31_pp_send_comm is None
+        assert freed_partial == []
+
+        # 2. All ranks succeed -> `_k31_pp_close_comms()` drains pending sends and frees both comms,
+        #    and `_k31_release_execution_resources` skips closing on hang-detector early return
+        #    (`released=False`) while closing cleanly when `released=True`.
+        freed_ok: list[int] = []
+        waited: list[int] = []
+        monkeypatch.setattr(
+            "tensorrt_llm._utils.mpi_comm",
+            lambda: SimpleNamespace(Dup=lambda: _DupComm(freed_ok)),
+        )
+        dist_ok = SimpleNamespace(
+            rank=0,
+            world_size=4,
+            tp_size=2,
+            pp_size=2,
+            cp_size=1,
+            pp_rank=0,
+            has_pp=True,
+            mapping=SimpleNamespace(enable_attention_dp=True),
+            allgather=lambda local_val: [
+                local_val,
+                (True, True) if isinstance(local_val, tuple) else True,
+            ],
+        )
+        tok = pp_runtime._CURRENT_PY_EXECUTOR.set(adp_exec)
+        try:
+            rb_ok = K31DeltaRequestBroadcaster(
+                dist_ok, None, sync_clock=False, prompts_to_owners=False
+            )
+        finally:
+            pp_runtime._CURRENT_PY_EXECUTOR.reset(tok)
+        assert rb_ok._k31_pp_comms is not None
+        rb_ok._k31_pp_pending_sends.append(
+            (SimpleNamespace(Wait=lambda: waited.append(1)), b"payload")
+        )
+        # Simulate hang-detector early return (`released=False`): comms must NOT be closed/waited.
+        from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+        release_fn = PyExecutor._release_execution_resources
+        orig_cells = [c.cell_contents for c in (release_fn.__closure__ or ())]
+        assert any(callable(c) for c in orig_cells)
+        hung_exec = SimpleNamespace(
+            _shutdown_runtime_complete=False,
+            _openengine_node_server=None,
+            worker_started=False,
+            enable_attention_dp=False,
+            kv_connector_manager=None,
+            _kv_connector_failed=False,
+            _profile_manager=SimpleNamespace(cleanup=lambda: None),
+            hang_detector=SimpleNamespace(detected=lambda: True),
+            _pp_mpi_progress_stop=SimpleNamespace(set=lambda: None),
+            _stop_mpi_progress_thread=lambda: None,
+            _release_memory_monitor=lambda: None,
+            request_broadcaster=rb_ok,
+        )
+        assert PyExecutor._release_execution_resources(hung_exec) is False
+        assert waited == [] and freed_ok == [] and rb_ok._k31_pp_comms is not None
+
+        # Clean teardown drains pending sends and frees both comms.
+        rb_ok._k31_pp_close_comms()
+        assert waited == [1]
+        assert len(freed_ok) == 2
+        assert rb_ok._k31_pp_comms is None and rb_ok._k31_pp_pending_sends == []
+    finally:
+        pp_runtime._PP_RUNTIME_CFG.clear()
+        pp_runtime._PP_RUNTIME_CFG.update(saved_cfg)
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v

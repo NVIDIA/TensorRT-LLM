@@ -1303,6 +1303,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
         if not getattr(PyExecutor, "_k31_current_exec_init_patched", False):
             orig_exec_init = PyExecutor.__init__
             orig_exec_init_exec = getattr(PyExecutor, "_initialize_execution", None)
+            orig_release_exec = getattr(PyExecutor, "_release_execution_resources", None)
 
             def _k31_exec_init(self, *args, **kwargs):
                 tok = _CURRENT_PY_EXECUTOR.set(self)
@@ -1322,6 +1323,18 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                         _CURRENT_PY_EXECUTOR.reset(tok)
 
                 PyExecutor._initialize_execution = _k31_exec_init_execution
+            if orig_release_exec is not None:
+
+                def _k31_release_execution_resources(self, *args, **kwargs):
+                    rb = getattr(self, "request_broadcaster", None)
+                    released = orig_release_exec(self, *args, **kwargs)
+                    if released:
+                        close_fn = getattr(rb, "_k31_pp_close_comms", None)
+                        if callable(close_fn):
+                            close_fn()
+                    return released
+
+                PyExecutor._release_execution_resources = _k31_release_execution_resources
             PyExecutor._k31_current_exec_init_patched = True
 
         orig_rb_init = RequestBroadcaster.__init__
@@ -1358,7 +1371,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                 )
             else:
                 adp_ok = bool(getattr(getattr(dist, "mapping", None), "enable_attention_dp", False))
-            enable_pp_owners = (
+            pp_owners_eligible = (
                 _PP_RUNTIME_CFG["pipeline_overlap"]
                 and isinstance(self, K31DeltaRequestBroadcaster)
                 and adp_ok
@@ -1367,8 +1380,30 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                 and isinstance(getattr(dist, "tp_size", 1), int)
                 and dist.tp_size > 1
                 and getattr(dist, "cp_size", 1) == 1
-                and _is_prompt_splice_available()
             )
+            allgather = getattr(dist, "allgather", None)
+            dup = None
+            dup_err = None
+            enable_pp_owners = False
+            want_dup = False
+            if pp_owners_eligible:
+                local_splice_ok = _is_prompt_splice_available()
+                try:
+                    from tensorrt_llm._utils import mpi_comm
+
+                    base_comm = mpi_comm()
+                    dup = getattr(base_comm, "Dup", None)
+                except Exception as exc:
+                    dup = None
+                    dup_err = exc
+                local_dup_ok = callable(dup)
+                if callable(allgather):
+                    votes = allgather((local_splice_ok, local_dup_ok))
+                    enable_pp_owners = all(bool(v[0]) for v in votes)
+                    want_dup = enable_pp_owners and all(bool(v[1]) for v in votes)
+                else:
+                    enable_pp_owners = local_splice_ok
+                    want_dup = enable_pp_owners and local_dup_ok
             orig_rb_init(
                 self,
                 dist,
@@ -1377,30 +1412,82 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                 prompts_to_owners=(prompts_to_owners or enable_pp_owners),
             )
             self._k31_pp_prompts_to_owners = enable_pp_owners
+            self._k31_pp_comms = None
             self._k31_pp_recv_comm = None
             self._k31_pp_send_comm = None
             self._k31_pp_send_q = None
             self._k31_pp_pending_sends = []
-            if enable_pp_owners:
+            if enable_pp_owners and want_dup:
+                comm_even = None
+                comm_odd = None
+                # Duplicate two disjoint communicators (even hops 0->1, 2->3 and
+                # odd hops 1->2, 3->4) so upstream Isend/isend and downstream
+                # Recv/recv never collide on pkl5.Intracomm's lock, while keeping
+                # ALL MPI calls on the main executor thread.
                 try:
-                    from tensorrt_llm._utils import mpi_comm
-
-                    # Duplicate two disjoint communicators (even hops 0->1, 2->3 and
-                    # odd hops 1->2, 3->4) so upstream Isend/isend and downstream
-                    # Recv/recv never collide on pkl5.Intracomm's lock, while keeping
-                    # ALL MPI calls on the main executor thread.
-                    comm_even = mpi_comm().Dup()
-                    comm_odd = mpi_comm().Dup()
+                    comm_even = dup()
+                except Exception as exc:
+                    dup_err = exc
+                even_ok = comm_even is not None
+                if callable(allgather):
+                    even_ok = all(bool(v) for v in allgather(even_ok))
+                odd_ok = False
+                if even_ok:
+                    try:
+                        comm_odd = dup()
+                    except Exception as exc:
+                        dup_err = exc
+                    odd_ok = comm_odd is not None
+                    if callable(allgather):
+                        odd_ok = all(bool(v) for v in allgather(odd_ok))
+                if even_ok and odd_ok:
                     self._k31_pp_comms = (comm_even, comm_odd)
                     pp_rank = int(dist.pp_rank)
                     recv_comm = comm_even if (pp_rank % 2 == 1) else comm_odd
                     send_comm = comm_even if (pp_rank % 2 == 0) else comm_odd
                     self._k31_pp_recv_comm = recv_comm
                     self._k31_pp_send_comm = send_comm
-                except Exception as exc:
-                    logger.warning(
-                        "Kimi K3.1 PP4 non-blocking prompt relay fallback to sync send: %s", exc
-                    )
+                else:
+                    if even_ok and comm_even is not None:
+                        # Every rank succeeded on `comm_even`, so collective `Free()` is safe.
+                        free_fn = getattr(comm_even, "Free", None)
+                        if callable(free_fn):
+                            try:
+                                free_fn()
+                            except Exception:
+                                pass
+                    if dup_err is not None:
+                        logger.warning(
+                            "Kimi K3.1 PP4 non-blocking prompt relay fallback to sync send: %s",
+                            dup_err,
+                        )
+
+        def _k31_pp_close_comms(self) -> None:
+            pending = getattr(self, "_k31_pp_pending_sends", None)
+            if pending:
+                for req, _buf in pending:
+                    try:
+                        if hasattr(req, "wait"):
+                            req.wait()
+                        else:
+                            req.Wait()
+                    except Exception:
+                        pass
+                pending.clear()
+            comms = getattr(self, "_k31_pp_comms", None)
+            self._k31_pp_comms = None
+            self._k31_pp_recv_comm = None
+            self._k31_pp_send_comm = None
+            if comms:
+                for comm in comms:
+                    free_fn = getattr(comm, "Free", None)
+                    if callable(free_fn):
+                        try:
+                            free_fn()
+                        except Exception:
+                            pass
+
+        RequestBroadcaster._k31_pp_close_comms = _k31_pp_close_comms
 
         def _k31_pump_pending_sends(self, max_keep: int = 256) -> None:
             pending = getattr(self, "_k31_pp_pending_sends", None)

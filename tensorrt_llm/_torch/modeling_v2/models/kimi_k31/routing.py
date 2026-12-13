@@ -1645,6 +1645,9 @@ def route(
             raise NoTarget(f"Kimi K3.1 requires {name}={required}, got {value!r}")
 
     spec = model_config.spec_config or llm_args.speculative_config
+    model_config.extra_attrs["trust_remote_code"] = bool(llm_args.trust_remote_code)
+    if spec is not None:
+        object.__setattr__(spec, "_k31_trust_remote_code", bool(llm_args.trust_remote_code))
     if (
         llm_args.watermark_config is not None
         and spec is not None
@@ -1942,9 +1945,6 @@ def route(
     # fmt: off
     # isort: off
     if sm103_nvfp4:
-        model_config.extra_attrs["trust_remote_code"] = bool(llm_args.trust_remote_code)
-        if spec_config is not None:
-            object.__setattr__(spec_config, "_k31_trust_remote_code", bool(llm_args.trust_remote_code))
         if sm103_nvfp4_kv_ok and layout in _SM103_TEP_LAYOUTS:
             from .kimi_k31_pro_nvfp4__sm_103__tep.modeling import ModelingV2KimiK31ProNvfp4Sm103Tep
             return ModelingV2KimiK31ProNvfp4Sm103Tep
@@ -1956,9 +1956,6 @@ def route(
             f"or TEP8/TEP16/TEP32 layouts (got layout={layout}, bf16_latents={bf16_latents})"
         )
     if compute_capability == _PERF_COMPUTE_CAPABILITY and not bf16_latents:
-        model_config.extra_attrs["trust_remote_code"] = bool(llm_args.trust_remote_code)
-        if spec_config is not None:
-            object.__setattr__(spec_config, "_k31_trust_remote_code", bool(llm_args.trust_remote_code))
         if layout in _SM103_TEP_LAYOUTS:
             from .kimi_k31_pro_mxfp4__sm_103__tep.modeling import ModelingV2KimiK31ProMxfp4Sm103Tep
             return ModelingV2KimiK31ProMxfp4Sm103Tep

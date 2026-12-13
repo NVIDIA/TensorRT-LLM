@@ -129,6 +129,10 @@ def test_certified_cells(cell) -> None:
         assert got.codes is None and got.scales is None
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="attn_res_add_rmsnorm_persistent_fwd reference targets SM103 only",
+)
 @pytest.mark.parametrize(("rows", "candidates"), [(160, 7), (192, 2), (192, 9)])
 def test_sm103_dep24_three_operand_moe_residual_fold_bitwise(rows: int, candidates: int) -> None:
     """Verify SM103 DEP24 persistent-X MoE residual fold matches k31_moe_residual_add +

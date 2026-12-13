@@ -490,11 +490,11 @@ def run_pp_backbone(
 
     if isinstance(hidden_states, pending_moe_cls):
         hidden_states = settle_moe_parts(hidden_states)
-        if not is_last:
-            packet[0].copy_(hidden_states)
-            hidden_states = packet[0]
 
     if not is_last:
+        if hidden_states.data_ptr() != packet[0].data_ptr():
+            packet[0].copy_(hidden_states)
+            hidden_states = packet[0]
         text_model._pp_send(packet[: 1 + num_snapshots + text_model._pp_spill_out], buf)
         return hidden_states
 
