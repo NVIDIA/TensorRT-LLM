@@ -73,7 +73,13 @@ class KimiK31Config(KimiK3Config):
 
     model_type = "kimi_k31"
 
-    def __init__(self, text_config=None, **kwargs):
+    def __init__(self, text_config: dict | KimiLinearConfig | None = None, **kwargs) -> None:
+        if (
+            isinstance(text_config, KimiLinearConfig)
+            and not isinstance(text_config, KimiK31TextConfig)
+            and getattr(text_config, "dsa_config", None) is not None
+        ):
+            text_config = text_config.to_dict()
         if isinstance(text_config, dict):
             text_config = KimiK31TextConfig(**text_config)
         super().__init__(text_config=text_config, **kwargs)

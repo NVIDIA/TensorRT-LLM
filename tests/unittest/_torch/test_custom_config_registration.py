@@ -35,6 +35,7 @@ from tensorrt_llm._torch.configs import (
     Inkling2Config,
     Inkling2TextConfig,
     Inkling2VisionConfig,
+    KimiLinearConfig,
     MistralLarge4Config,
 )
 
@@ -167,7 +168,8 @@ _INKLING2_MIN_CONFIG = {
 }
 
 
-def test_kimi_k31_dsa_indexer_config():
+@pytest.mark.parametrize("config_type", [dict, KimiLinearConfig])
+def test_kimi_k31_dsa_indexer_config(config_type: type[dict] | type[KimiLinearConfig]) -> None:
     dsa = {
         "dsa_layers": [2],
         "index_k_norm_type": "layernorm",
@@ -178,7 +180,8 @@ def test_kimi_k31_dsa_indexer_config():
         "index_topk_freq": 3,
         "index_skip_topk_offset": 4,
     }
-    config = AutoConfig.for_model("kimi_k31", text_config={"dsa_config": dsa, "rms_norm_eps": 1e-5})
+    text_config = config_type(dsa_config=dsa, rms_norm_eps=1e-5)
+    config = AutoConfig.for_model("kimi_k31", text_config=text_config)
     indexer = config.dsa_indexer_config
     assert indexer is config.text_config
     assert not indexer.is_dsa_layer(0)
