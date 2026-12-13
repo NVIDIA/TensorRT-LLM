@@ -70,7 +70,9 @@ exclusive with `rows` and `basis`. A pair (`rank`, `rows`, `basis`) is a tuple o
 - **Grouped K/V heads.** `k` and `v` may hold Hkv heads, `[B, SK, Hkv, 128]`, where H is a multiple of Hkv. Head h
   of `q` attends head `h // (H / Hkv)` of `k` and `v`: the preparation reads that head in place, so the caller does
   not repeat heads. `workspace_size` takes the head count of `q`, and the output equals that of a call with each
-  K/V head repeated H / Hkv times. A kernel of the preparation compiles per H / Hkv.
+  K/V head repeated H / Hkv times. With a hot tile (Method) the two outputs can differ. The grouped call ranks the
+  keys of a K/V head by the highest score over the Q heads of the group, and the repeated call ranks them for each
+  Q head. A kernel of the preparation compiles per H / Hkv.
 - **Cross-attention.** `k` and `v` may have a sequence length SK of their own, with the batch of `q`.
   `workspace_size` then takes `seq_len_kv=SK`. The default draw samples the rows of K over SK, and a caller's
   rows index each tensor in its own sequence. Such a call takes no `valid_seq_lens`.
@@ -183,8 +185,10 @@ attention(prepare(q, k, v, workspace, valid_seq_lens=lens), out)
 tokens on its first n = clamp(valid_seq_lens[b], 0, SQ) positions and padding after them.
 
 - **Output.** The rows below n are the attention of the first n queries over the first n keys, and the rows from n
-  on are zero, whatever `q`, `k` and `v` hold from n on. `None` (the default) is a call without padding; a call with
-  every length equal to SQ returns the same bits. The kernels compute only the tiles that hold a valid token.
+  on are zero, whatever `q`, `k` and `v` hold from n on. `None` (the default) is a call without padding. The kernels
+  compute only the tiles that hold a valid token.
+- **Hot tile.** On `tcgen05` a call with lengths keeps the caller's key order (Method). A call with every length
+  equal to SQ therefore returns other bits than a call without lengths.
 - **Lifetime.** The kernels read the tensor in place, in `prepare` and in `attention`, so it must hold until
   `attention` has run. A CUDA graph captured with a lengths tensor holds its address: the caller writes other
   lengths into the same tensor before a replay. A graph captured without lengths takes none later.
@@ -216,6 +220,24 @@ binades (4 by default). The E4M3 codes of P hold weights down to 2^-(18 - T) of 
 default T; a smaller weight rounds to zero and leaves the row sum with it, so a row whose mass lies in thousands of
 keys that far below its maximum loses that mass. V smoothing subtracts from V its means over blocks of keys before
 the cast and adds them back weighted by the block sums of P.
+
+A softmax that a few keys dominate sets its running maximum at these keys. The keys that the attention reads after
+them get weights far below the maximum, which round below the E4M3 grid of P. On `tcgen05` the preparation of a call
+without valid lengths, with at most 65535 batch elements, at least 256 keys and at most 64 Q heads per K/V head
+therefore moves the 128 keys of highest score of every K/V head to the last full key tile, so that the online softmax
+meets them after the other full tiles. A partial last tile is still read after them.
+
+- **Score of a key.** The dot product of its row of K with the mean of the sampled rows of Q of a Q head, over
+  sqrt(128), and for grouped K/V heads the maximum over the Q heads of the group. The rows are the default draw of
+  `sample_rows` over SQ, whatever `rows`, `grams` or `basis` the call takes. Of equal scores the lower index is hot
+  first.
+- **Order.** A hot key outside the last full tile and a key of that tile that is not hot swap places, in index order.
+  The other keys keep their places, a partial last tile included. The attention reads keys and values in the order
+  of the operands, so the exact result is unchanged.
+- **Device only.** Launches before the clear launch sum the sampled rows of Q, score the keys and select the hot
+  keys per K/V head by radix selects, first per span of keys and then over the candidates of the spans. The V scan
+  and encode read V in the new order, and a launch after the encode launch swaps the K' rows and their scale
+  factors. Nothing is read back to the host.
 
 ## Layout
 
