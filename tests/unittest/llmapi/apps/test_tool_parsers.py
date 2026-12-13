@@ -1701,6 +1701,23 @@ class TestKExaoneToolParser(BaseToolParserTestClass):
             "query": "what does <tool_call> mean"
         }
 
+    @pytest.mark.parametrize("query", ["draft", "what does <tool_call> mean"])
+    def test_json_preamble_does_not_replace_tagged_call(self, sample_tools,
+                                                        query):
+        preamble = json.dumps({
+            "name": "search_web",
+            "arguments": {
+                "query": query
+            }
+        })
+        text = (preamble + '\n<tool_call>{"name": "get_weather", '
+                '"arguments": {"location": "Seoul"}}</tool_call>')
+        result = KExaoneToolParser().detect_and_parse(text, sample_tools)
+
+        assert result.normal_text == preamble
+        assert [call.name for call in result.calls] == ["get_weather"]
+        assert json.loads(result.calls[0].parameters) == {"location": "Seoul"}
+
     def test_streaming_matches_whole_text_parse(self, sample_tools):
         text = ('Checking.<tool_call>{"name": "get_weather", "arguments": '
                 '{"location": "Seoul"}}</tool_call>')
