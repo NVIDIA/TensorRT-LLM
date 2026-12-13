@@ -2192,3 +2192,119 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         preparer._mm_item_scheduler.build_multimodal_data_for_llm.assert_called_once()
         self.assertIs(context.py_multimodal_data, multimodal_data)
         self.assertNotIn("multimodal_embedding", multimodal_data)
+
+    def test_device_window_prologue_flushes_open_copy_plan_pack(self) -> None:
+        """``_apply_device_window_prologue`` must barrier any open ``device_copy`` pack before
+        reading or overwriting staged input / KV-length buffers so ``CHECK_MODE`` passes and a
+        later ``device_copy.flush()`` cannot overwrite the device-selected windows."""
+        from unittest.mock import patch
+
+        from tensorrt_llm._torch.pyexecutor import device_copy
+        from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan, CopySite, DeviceCopier
+        from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
+            DecoderInputPreparer,
+        )
+        from tensorrt_llm._torch.speculative import dspark_select
+
+        if not torch.cuda.is_available():
+            self.skipTest("needs CUDA")
+
+        dev = torch.device("cuda")
+        preparer = object.__new__(DecoderInputPreparer)
+        preparer._dspark_device_budget = 2
+        preparer._dspark_prev_covers_batch = True
+        preparer._dspark_last_padded_bs = 2
+        preparer._dspark_last_num_real = 2
+        preparer._config = SimpleNamespace(use_mrope=False, enable_attention_dp=False)
+        preparer.mapping = SimpleNamespace(tp_size=1)
+        preparer.cuda_graph_runner = SimpleNamespace(
+            agreed_ragged_bucket=4, ragged_pad_verify_len=1
+        )
+        worker = SimpleNamespace(
+            verify_planner=SimpleNamespace(
+                cfg=SimpleNamespace(min_verify_len=0), apply_calibration=False
+            ),
+            staged_confidence_buffer=lambda: torch.zeros((2, 2), device=dev),
+            batch_slot_view=lambda n: torch.arange(n, dtype=torch.int32, device=dev),
+            verified_draft_seq_cuda=lambda: None,
+            confidence_stamp_buffer=lambda: None,
+        )
+        preparer._get_spec_worker = lambda: worker
+        preparer._buffers = SimpleNamespace(
+            ragged_verify_lens_cuda=torch.tensor([2, 2], dtype=torch.int32, device=dev),
+            ragged_qo_indptr_cuda=torch.tensor([0, 2, 4], dtype=torch.int32, device=dev),
+            position_ids_cuda=torch.full((4,), -1, dtype=torch.int32, device=dev),
+            input_ids_cuda=torch.full((4,), -1, dtype=torch.int32, device=dev),
+            draft_tokens_cuda=torch.full((4,), -1, dtype=torch.int32, device=dev),
+            previous_batch_indices_cuda=torch.tensor([0, 1], dtype=torch.int32, device=dev),
+            previous_pos_indices_cuda=torch.zeros((4,), dtype=torch.int32, device=dev),
+            previous_pos_id_offsets_cuda=torch.zeros((4,), dtype=torch.int32, device=dev),
+            previous_kv_lens_offsets_cuda=torch.zeros((2,), dtype=torch.int32, device=dev),
+        )
+
+        applied_layout = []
+        attn_metadata = SimpleNamespace(
+            num_contexts=0,
+            kv_lens_cuda=torch.full((2,), -1, dtype=torch.int32, device=dev),
+            apply_device_ragged_layout=lambda v, r, k: applied_layout.append(v.tolist()),
+        )
+        spec_metadata = SimpleNamespace(remap_expanded_sampling_params=lambda req_idx, bucket: None)
+        new_tensors = SimpleNamespace(
+            new_tokens=torch.tensor([[11, 22], [12, 23], [13, 24]], dtype=torch.int32, device=dev),
+            new_tokens_lens=torch.tensor([1, 2], dtype=torch.int32, device=dev),
+            next_draft_tokens=torch.tensor([[101, 102], [201, 202]], dtype=torch.int32, device=dev),
+        )
+        fake_result = SimpleNamespace(
+            verify_lens=torch.tensor([3, 1], dtype=torch.int32, device=dev),
+            qo_indptr=torch.tensor([0, 3, 4], dtype=torch.int32, device=dev),
+            req_idx=torch.tensor([0, 0, 0, 1], dtype=torch.long, device=dev),
+            kv_correction=torch.zeros((4,), dtype=torch.int32, device=dev),
+        )
+
+        plan = CopyPlan(
+            merge={
+                CopySite.INPUT_IDS,
+                CopySite.INPUT_DRAFT_TOKENS,
+                CopySite.INPUT_POSITION_IDS,
+                CopySite.ATTN_KV_LENS,
+            },
+            parallel_scatter=True,
+        )
+        with (
+            patch.object(device_copy, "CHECK_MODE", True),
+            patch.object(dspark_select, "select_windows_device", return_value=fake_result),
+            patch.object(
+                dspark_select,
+                "gather_packed_draft_tokens",
+                return_value=torch.tensor([101, 102], dtype=torch.int32, device=dev),
+            ),
+        ):
+            copier = DeviceCopier(plan, dev)
+            with device_copy.active(copier):
+                copier.begin()
+                device_copy.copy(
+                    CopySite.INPUT_POSITION_IDS,
+                    preparer._buffers.position_ids_cuda[:4],
+                    torch.tensor([10, 11, 20, 21], dtype=torch.int32),
+                )
+                device_copy.copy(
+                    CopySite.ATTN_KV_LENS,
+                    attn_metadata.kv_lens_cuda[:2],
+                    torch.tensor([14, 24], dtype=torch.int32),
+                )
+                self.assertEqual(len(copier._pack.h2d), 2)
+                ok = preparer._apply_device_window_prologue(
+                    {"spec_metadata": spec_metadata, "attn_metadata": attn_metadata},
+                    new_tensors,
+                )
+                self.assertTrue(ok)
+                self.assertEqual(len(copier._pack.h2d), 0)
+                self.assertTrue(device_copy.is_open())
+                copier.flush()
+                torch.cuda.synchronize()
+
+        self.assertEqual(applied_layout, [[3, 1]])
+        # past_seen=[10, 20] + offsets [0, 1, 2, 0] -> [10, 11, 12, 20]; flush did not overwrite.
+        self.assertEqual(preparer._buffers.position_ids_cuda[:4].tolist(), [10, 11, 12, 20])
+        # kv_lens=[14, 24] + 2 * ([3, 1] - [2, 2]) = [16, 22].
+        self.assertEqual(attn_metadata.kv_lens_cuda[:2].tolist(), [16, 22])

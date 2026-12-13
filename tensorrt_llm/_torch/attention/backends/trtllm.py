@@ -2070,9 +2070,11 @@ class TrtllmAttentionMetadata(AttentionMetadata):
 
     def _upload_kv_lens_h2d(self, kv_lens: torch.Tensor) -> None:
         if device_copy.current() is not None:
+            kv_src = (kv_lens[:self.num_seqs]
+                      if device_copy.merges_now(CopySite.ATTN_KV_LENS) else
+                      maybe_pin_memory(kv_lens[:self.num_seqs]))
             device_copy.copy(CopySite.ATTN_KV_LENS,
-                             self.kv_lens_cuda[:self.num_seqs],
-                             maybe_pin_memory(kv_lens[:self.num_seqs]))
+                             self.kv_lens_cuda[:self.num_seqs], kv_src)
         elif not self._upload_to_device(
                 "kv_lens", self.kv_lens_cuda[:self.num_seqs],
                 kv_lens[:self.num_seqs], step_inputs.is_open()):
