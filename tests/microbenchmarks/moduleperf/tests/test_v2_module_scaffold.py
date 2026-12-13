@@ -78,8 +78,8 @@ def test_v2_module_row_validates_and_reports_stages(fake_production_moe):
     assert registered_stages(case) == ["router", "experts"]
 
 
-def test_recipes_measure_only_v2_module():
-    with pytest.raises(ValueError, match="impl=v2_module only"):
+def test_recipes_measure_only_supported_v2_impls():
+    with pytest.raises(ValueError, match="expected one of"):
         subgraph.SubgraphRecipe(
             name="fake_v1_recipe",
             module="moe",
@@ -89,7 +89,7 @@ def test_recipes_measure_only_v2_module():
             weight_layout_source="fake/weights.py",
             impl="v1_configurable",
         )
-    assert {recipe.impl for recipe in subgraph.recipes().values()} == {"v2_module"}
+    assert {recipe.impl for recipe in subgraph.recipes().values()} == {"v2_module", "v2_faked"}
 
 
 def test_v2_module_adapters_reject_other_impls():
@@ -101,9 +101,15 @@ def test_v2_module_adapters_reject_other_impls():
         AttentionModuleAdapter().validate_row(attention_row)
 
 
-def test_production_package_is_discovered():
-    subgraph.recipes()
-    assert subgraph._production_imported
+def test_both_recipe_packages_are_discovered_without_gpu_stacks():
+    code = (
+        "import sys\n"
+        "from moduleperf.recipes.subgraph import load_impl, recipes\n"
+        "assert {recipe.impl for recipe in recipes().values()} == {'v2_module', 'v2_faked'}\n"
+        "assert load_impl('moe', 'kimi_k31_moe_faked').RECIPE.impl == 'v2_faked'\n"
+        "assert 'torch' not in sys.modules and 'tensorrt_llm' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", code], cwd=_CASES.parents[1], check=True)
 
 
 @pytest.mark.parametrize(

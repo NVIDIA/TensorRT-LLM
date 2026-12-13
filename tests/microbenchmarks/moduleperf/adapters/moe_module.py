@@ -103,7 +103,7 @@ def _check_moe_row_shape(row: Mapping[str, str]) -> None:
         raise ValueError(f"moe CSV row is missing schema columns: {missing}")
 
 
-def _validate_common_row(row: Mapping[str, str]) -> dict[str, Any]:
+def _validate_common_row(row: Mapping[str, str], expected_impl: str) -> dict[str, Any]:
     """Validate and normalize the fixed MoE CSV row without touching CUDA."""
     _check_moe_row_shape(row)
     case_id = _text(row, "case_id")
@@ -115,8 +115,10 @@ def _validate_common_row(row: Mapping[str, str]) -> dict[str, Any]:
         raise ValueError(f"module must be 'moe'; got {_text(row, 'module')!r}")
     if _text(row, "phase") != "moe":
         raise ValueError(f"phase must be 'moe'; got {_text(row, 'phase')!r}")
-    if _text(row, "impl") != IMPL:
-        raise ValueError(f"impl must be {IMPL!r} for this adapter; got {_text(row, 'impl')!r}")
+    if _text(row, "impl") != expected_impl:
+        raise ValueError(
+            f"impl must be {expected_impl!r} for this adapter; got {_text(row, 'impl')!r}"
+        )
 
     model = _text(row, "model")
     recipe = _text(row, "recipe")
@@ -212,7 +214,7 @@ def _validate_common_row(row: Mapping[str, str]) -> dict[str, Any]:
             "the v2 MoE P0 routes do not select communication; "
             f"comm_method must be empty or AUTO, got {comm_method!r}"
         )
-    if _text(row, "comm_pattern"):
+    if expected_impl == IMPL and _text(row, "comm_pattern"):
         raise ValueError(
             "comm_pattern is not applicable to the v2 MoE P0 routes because "
             "communication is outside the timed callable"
@@ -376,11 +378,14 @@ def _reset_module_handle(handle: ModuleHandle) -> None:
     AutoTuner.get().clear_cache()
 
 
-def _impl(name: str) -> Any:
-    return load_impl("moe", name)
+def _impl(name: str, expected_impl: str = IMPL) -> Any:
+    recipe_impl = load_impl("moe", name)
+    if recipe_impl.RECIPE.impl != expected_impl:
+        raise ValueError(f"MoE recipe {name!r} does not measure impl={expected_impl!r}")
+    return recipe_impl
 
 
-def _common_row(row: Mapping[str, str], quant: str) -> dict[str, Any]:
+def _common_row(row: Mapping[str, str], quant: str, expected_impl: str) -> dict[str, Any]:
     """Validate the closed MoE row against the recipe's own quantization.
 
     The shared MoE validator certifies NVFP4 rows; a recipe with another
@@ -389,7 +394,7 @@ def _common_row(row: Mapping[str, str], quant: str) -> dict[str, Any]:
     row_quant = (row.get("quant") or "").strip() or quant
     if row_quant != quant:
         raise ValueError(f"recipe {row.get('recipe')!r} measures quant={quant}; got {row_quant!r}")
-    common = _validate_common_row({**row, "quant": "NVFP4"})
+    common = _validate_common_row({**row, "quant": "NVFP4"}, expected_impl)
     common["config"]["quant"] = quant
     return common
 
@@ -401,8 +406,8 @@ class MoeV2ModuleAdapter:
     impl = IMPL
 
     def validate_row(self, row: Mapping[str, str]) -> CaseSpec:
-        impl = _impl((row.get("recipe") or "").strip())
-        common = _common_row(row, impl.QUANT)
+        impl = _impl((row.get("recipe") or "").strip(), self.impl)
+        common = _common_row(row, impl.QUANT, self.impl)
         case = CaseSpec(
             case_id=common["case_id"],
             module="moe",
@@ -438,18 +443,18 @@ class MoeV2ModuleAdapter:
                 f"case world_size {case.world_size} does not match runner "
                 f"world_size {ctx.world_size}"
             )
-        return version_incompatible_errors_as_skip(_impl(case.recipe).build)(run, ctx)
+        return version_incompatible_errors_as_skip(_impl(case.recipe, self.impl).build)(run, ctx)
 
     def make_inputs(self, run: RunSpec, handle: ModuleHandle, ctx: Any) -> InputPack:
-        impl = _impl(run.case.recipe)
+        impl = _impl(run.case.recipe, self.impl)
         return version_incompatible_errors_as_skip(impl.make_inputs)(run, handle, ctx)
 
     def run(self, handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
-        return _impl(handle.introspection["op_name"]).chain(handle, inputs)
+        return _impl(handle.introspection["op_name"], self.impl).chain(handle, inputs)
 
     def stage_callables(self, handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
         """Per-stage callables in ``RECIPE.stages`` order for slice timing."""
-        return _impl(handle.introspection["op_name"]).stages(handle, inputs)
+        return _impl(handle.introspection["op_name"], self.impl).stages(handle, inputs)
 
     def reset(self, handle: ModuleHandle) -> None:
         _reset_module_handle(handle)

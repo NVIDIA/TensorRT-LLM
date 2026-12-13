@@ -28,16 +28,20 @@ from typing import Any, Mapping
 _ADAPTER_PATHS: Mapping[str, str] = {
     "moe_v1": "moduleperf.adapters.moe_v1:MoeV1Adapter",
     "moe_module": "moduleperf.adapters.moe_module:MoeV2ModuleAdapter",
+    "moe_faked": "moduleperf.adapters.moe_faked:MoeV2FakedAdapter",
     "attention_v1": "moduleperf.adapters.attention_v1:AttentionV1Adapter",
     "attention_module": "moduleperf.adapters.attention_module:AttentionModuleAdapter",
+    "attention_faked": "moduleperf.adapters.attention_faked:AttentionFakedAdapter",
 }
 
 _IMPL_TO_ADAPTER: Mapping[tuple[str, str], str] = {
     ("moe", "v1_configurable"): "moe_v1",
     ("moe", "v2_module"): "moe_module",
+    ("moe", "v2_faked"): "moe_faked",
     ("attention", "v1_gqa"): "attention_v1",
     ("attention", "v1_mla"): "attention_v1",
     ("attention", "v2_module"): "attention_module",
+    ("attention", "v2_faked"): "attention_faked",
 }
 
 

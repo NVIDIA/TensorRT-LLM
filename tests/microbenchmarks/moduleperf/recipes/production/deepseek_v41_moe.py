@@ -574,8 +574,8 @@ def stages(handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
 
     routed_rows = moe._route_quant(x, pre)
 
-    def staged_route_quant(rows: Any, rows_pre: Any = None) -> Any:
-        if rows is not x or rows_pre is not pre:
+    def staged_route_quant(rows: Any, rows_pre: Any = None, image: Any = None) -> Any:
+        if rows is not x or rows_pre is not pre or image is not None:
             raise RuntimeError(
                 f"{RECIPE_NAME}: _Moe.forward routed rows other than the staged ones (the "
                 "all-gather fallback); the routed stage cannot reuse the staged routing"
@@ -583,11 +583,15 @@ def stages(handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
         return routed_rows
 
     def routed() -> Any:
+        previous = vars(moe).get("_route_quant")
         moe._route_quant = staged_route_quant
         try:
             return moe(x, counts, pre=pre)
         finally:
-            del moe._route_quant
+            if previous is None:
+                del moe._route_quant
+            else:
+                moe._route_quant = previous
 
     return (
         ChainStage("router", lambda: moe._route_quant(x, pre)),

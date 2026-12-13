@@ -31,21 +31,28 @@ from moduleperf.specs import MOE_CSV_COLUMNS
 pytestmark = pytest.mark.cpu_only
 
 
-def test_registry_imports_all_adapter_stubs_cleanly():
+def test_registry_routes_all_adapters():
     assert adapter_names() == (
+        "attention_faked",
         "attention_module",
         "attention_v1",
+        "moe_faked",
         "moe_module",
         "moe_v1",
     )
-    for name in adapter_names():
-        cls = get_adapter_class(name)
-        assert cls.__name__.lower().startswith(("moe", "attention"))
     assert adapter_name_for_impl("moe", "v1_configurable") == "moe_v1"
     assert adapter_name_for_impl("moe", "v2_module") == "moe_module"
+    assert adapter_name_for_impl("moe", "v2_faked") == "moe_faked"
     assert adapter_name_for_impl("attention", "v1_gqa") == "attention_v1"
     assert adapter_name_for_impl("attention", "v1_mla") == "attention_v1"
     assert adapter_name_for_impl("attention", "v2_module") == "attention_module"
+    assert adapter_name_for_impl("attention", "v2_faked") == "attention_faked"
+
+
+@pytest.mark.parametrize("name", adapter_names())
+def test_registry_imports_adapter_cleanly(name):
+    cls = get_adapter_class(name)
+    assert cls.__name__.lower().startswith(("moe", "attention"))
 
 
 def test_smoke_cases_validate_and_expand_without_gpu():
@@ -64,7 +71,8 @@ def test_smoke_cases_validate_and_expand_without_gpu():
     assert payload["candidate_count"] == len(loaded)
     assert {entry["status"] for entry in payload["candidates"]} == {"planned"}
     assert all(entry["candidate_id"].endswith("__time") for entry in payload["candidates"])
-    assert {entry["adapter"] for entry in payload["candidates"]} == {
+    assert {entry["adapter"] for entry in payload["candidates"]} >= {
+        "moe_faked",
         "moe_module",
         "moe_v1",
         "attention_module",
@@ -178,8 +186,7 @@ def test_case_id_ci_invocation_selects_one_row_before_world_size_validation(tmp_
     with open(smoke, newline="", encoding="utf-8") as handle:
         rows = list(csv.DictReader(handle))
     selected = dict(rows[0])
-    multi_rank = dict(rows[1])
-    assert selected["world_size"] != multi_rank["world_size"]
+    multi_rank = next(row for row in rows if row["world_size"] != selected["world_size"])
     case_file = tmp_path / "mixed_world_size.csv"
     with open(case_file, "w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(MOE_CSV_COLUMNS))

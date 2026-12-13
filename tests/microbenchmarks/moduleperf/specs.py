@@ -42,7 +42,7 @@ STATUS_PRUNED = "pruned"
 STATUSES = frozenset({STATUS_SUCCESS, STATUS_FAILED, STATUS_SKIPPED, STATUS_PRUNED})
 
 MOE_IMPLS = frozenset({"v1_configurable", "v2_module"})
-ATTENTION_IMPLS = frozenset({"v1_gqa", "v1_mla", "v2_module"})
+ATTENTION_IMPLS = frozenset({"v1_gqa", "v1_mla", "v2_module", "v2_faked"})
 ISOLATION_MODES = frozenset({"inproc", "subprocess"})
 TIMING_MODES = frozenset({"eager", "cuda_graph"})
 COMM_METHODS = frozenset(
@@ -142,6 +142,9 @@ MOE_CSV_COLUMNS: tuple[str, ...] = (
     "owner",
     "notes",
 )
+
+# Optional trailing columns are accepted only as this ordered extension of the old schema.
+ATTENTION_OPTIONAL_CSV_COLUMNS = ("index_pattern",)
 
 ATTENTION_CSV_COLUMNS: tuple[str, ...] = (
     "case_id",
@@ -599,11 +602,10 @@ def schema_for_module(module: str) -> tuple[str, ...]:
 
 def detect_csv_module(fieldnames: Sequence[str], *, source: str) -> str:
     """Infer which closed schema a case file uses, or fail ambiguous input."""
-    matches = [
-        module
-        for module in ("moe", "attention")
-        if list(fieldnames) == list(schema_for_module(module))
-    ]
+    header = tuple(fieldnames)
+    if header == (*ATTENTION_CSV_COLUMNS, *ATTENTION_OPTIONAL_CSV_COLUMNS):
+        return "attention"
+    matches = [module for module in ("moe", "attention") if header == schema_for_module(module)]
     if len(matches) == 1:
         return matches[0]
     # Both schemas are disjoint enough that normally neither matches.  Report
@@ -611,8 +613,9 @@ def detect_csv_module(fieldnames: Sequence[str], *, source: str) -> str:
     errors = []
     for module in ("moe", "attention"):
         expected = schema_for_module(module)
+        optional = ATTENTION_OPTIONAL_CSV_COLUMNS if module == "attention" else ()
         missing = [c for c in expected if c not in fieldnames]
-        extra = [c for c in fieldnames if c not in expected]
+        extra = [c for c in fieldnames if c not in expected and c not in optional]
         errors.append(f"{module}: missing={missing or 'none'} extra={extra or 'none'}")
     raise ValueError(f"{source}: CSV header matches no closed schema ({'; '.join(errors)})")
 
@@ -629,7 +632,6 @@ def load_case_rows(path: str | Path) -> tuple[str, list[CsvRow]]:
         if reader.fieldnames is None:
             raise ValueError(f"{source}: empty CSV file")
         module = detect_csv_module(reader.fieldnames, source=source)
-        validate_closed_header(reader.fieldnames, schema_for_module(module), source=source)
         rows: list[CsvRow] = []
         seen_case_ids: dict[str, int] = {}
         for line_number, row in enumerate(reader, start=2):
@@ -1068,6 +1070,11 @@ def case_spec_from_attention_row(
         raise ValueError(f"{source}: enabled continuous case_id must end with '_time'")
     module = _enum_value(row, "module", {"attention"}, source=source)
     impl = _enum_value(row, "impl", ATTENTION_IMPLS, source=source)
+    index_pattern = _enum_value(
+        row, "index_pattern", {"balanced", "hotspot"}, source=source, default=None
+    )
+    if index_pattern is not None and impl != "v2_faked":
+        raise ValueError(f"{source}: index_pattern requires impl=v2_faked")
     phase = _enum_value(row, "phase", {"context", "generation", "mixed"}, source=source)
     world_size = _positive_int_value(row, "world_size", source=source)
     batch_size = _positive_int_value(row, "batch_size", source=source)
@@ -1128,6 +1135,7 @@ def case_spec_from_attention_row(
                 row, "index_head_dim", source=source, default=None
             ),
             "index_topk": _positive_int_value(row, "index_topk", source=source, default=None),
+            "index_pattern": index_pattern,
         }
     )
     if phase == "mixed":
@@ -1214,6 +1222,7 @@ def case_spec_from_row(
 __all__ = [
     "ATTENTION_CSV_COLUMNS",
     "ATTENTION_IMPLS",
+    "ATTENTION_OPTIONAL_CSV_COLUMNS",
     "COMM_METHODS",
     "ISOLATION_MODES",
     "MOE_CSV_COLUMNS",

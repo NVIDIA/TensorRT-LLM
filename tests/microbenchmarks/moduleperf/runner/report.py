@@ -27,10 +27,8 @@ from types import SimpleNamespace
 from typing import Any, Mapping, Optional, Sequence
 
 from ..recipes import v1_attention
+from ..recipes.subgraph import RECIPE_IMPLS
 from ..specs import STATUSES, jsonable
-
-#: Impls whose ``recipe`` names a registered production-module recipe.
-RECIPE_IMPLS = frozenset({"v2_module"})
 
 _VERSION_RE = re.compile(r"^\d{8}-[0-9a-f]{10}$")
 _MANDATORY_ROW_KEYS = frozenset(
@@ -145,14 +143,15 @@ def probe_environment(
 
 
 def registered_stages(case: Any) -> Optional[list[str]]:
-    """Stage names of the registered recipe of a v2_module case, else None."""
+    """Stage names of the case's registered V2 recipe, else None."""
     recipe = getattr(case, "recipe", "") or ""
-    if getattr(case, "impl", "") not in RECIPE_IMPLS or not recipe:
+    impl = getattr(case, "impl", "")
+    if impl not in RECIPE_IMPLS or not recipe:
         return None
     from ..recipes.subgraph import recipes as subgraph_recipes
 
     registered = subgraph_recipes(getattr(case, "module", None)).get(recipe)
-    return list(registered.stages) if registered is not None else None
+    return list(registered.stages) if registered is not None and registered.impl == impl else None
 
 
 def default_measured_boundary(case: Any) -> list[str]:
