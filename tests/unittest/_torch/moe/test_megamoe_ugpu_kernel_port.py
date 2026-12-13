@@ -41,6 +41,10 @@ _OP = _ROOT / "tensorrt_llm/_torch/moe/custom_ops/cute_dsl_megamoe_custom_op.py"
 _MEGA = _ROOT / ("tensorrt_llm/_torch/moe/kernels/cutedsl_megamoe/kernel_src/rubin/inference/mega")
 _GEN = _MEGA / "block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py"
 _EPI = _MEGA / "block_scaled_swap_ab_fc12_epilogue.py"
+_MXFP8_FC12 = _ROOT / (
+    "tensorrt_llm/_torch/moe/kernels/cutedsl_megamoe/kernel_src/rubin/inference/"
+    "mxfp8_fc12/fwd_glu/glu_mxfp8_fc12_kernel.py"
+)
 
 
 class _KernelMetadata:
@@ -251,6 +255,47 @@ def _calls(node: ast.AST, function: str) -> list[ast.Call]:
         for child in ast.walk(node)
         if isinstance(child, ast.Call) and ast.unparse(child.func) == function
     ]
+
+
+def test_mxfp8_fc12_kernel_binds_megamoe_workspaces() -> None:
+    """Execute the production kernel entry branch without tracing device operations."""
+    tree = ast.parse(_MXFP8_FC12.read_text())
+    kernel_class = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "Sm107Mxfp8GluFc12Kernel"
+    )
+    kernel = next(
+        node
+        for node in kernel_class.body
+        if isinstance(node, ast.FunctionDef) and node.name == "kernel"
+    )
+    kernel.decorator_list = []
+    kernel.args.defaults = [ast.Constant(None)] * (len(kernel.args.args) - 1)
+    kernel.body = kernel.body[:2]
+    kernel_class.body = [kernel]
+    isolated = ast.Module(
+        body=[ast.parse("from __future__ import annotations").body[0], kernel_class],
+        type_ignores=[],
+    )
+    ast.fix_missing_locations(isolated)
+    namespace = {"cutlass": SimpleNamespace(const_expr=bool)}
+    exec(compile(isolated, str(_MXFP8_FC12), "exec"), namespace)
+
+    bindings = []
+    kernel_instance = namespace["Sm107Mxfp8GluFc12Kernel"]()
+    kernel_instance.enable_token_comm = True
+    kernel_instance._mega_device_workspace = SimpleNamespace(
+        assign_device_members=lambda local, shared: bindings.append((local, shared))
+    )
+    local_workspace, shared_workspace = object(), object()
+
+    kernel_instance.kernel(
+        mega_local_workspace=local_workspace,
+        mega_shared_workspace=shared_workspace,
+    )
+
+    assert bindings == [(local_workspace, shared_workspace)]
 
 
 def test_role_join_precedes_tail_reset() -> None:
