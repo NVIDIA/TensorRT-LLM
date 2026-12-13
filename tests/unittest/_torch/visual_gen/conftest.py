@@ -60,45 +60,6 @@ def deco_recipe() -> Callable[..., "DeCoQuantAttentionConfig"]:
     return recipe
 
 
-class DeCoReference:
-    """The FP32 reference of the DeCo-Attention tests and their acceptance bar, on [B, S, H, D]
-    tensors whose K and V may hold one head per group of Q heads."""
-
-    @staticmethod
-    def sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs) -> torch.Tensor:
-        """FP32 SDPA; K and V with fewer heads than Q are repeated for the Q heads of their group."""
-        groups = q.shape[2] // k.shape[2]
-        k, v = (x.float().repeat_interleave(groups, dim=2) for x in (k, v))
-        out = torch.nn.functional.scaled_dot_product_attention(
-            q.float().transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), **kwargs
-        )
-        return out.transpose(1, 2)
-
-    @staticmethod
-    def relative_error(out: torch.Tensor, ref: torch.Tensor) -> float:
-        return float((out.float() - ref).norm() / ref.norm())
-
-    @classmethod
-    def assert_follows_the_scores(
-        cls, out: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
-    ) -> None:
-        """The error of ``out`` against FP32 SDPA stays below half the error of an attention that
-        ignores Q and K (uniform weights) on rows that a few keys dominate."""
-        assert torch.isfinite(out).all()
-        ref = cls.sdpa(q, k, v)
-        groups = q.shape[2] // k.shape[2]
-        uniform_weights = v.float().repeat_interleave(groups, dim=2).mean(dim=1, keepdim=True)
-        error = cls.relative_error(out, ref)
-        uniform = cls.relative_error(uniform_weights.expand_as(ref), ref)
-        assert error < max(0.5 * uniform, 0.02), (error, uniform)
-
-
-@pytest.fixture
-def deco_reference() -> type[DeCoReference]:
-    """Return the FP32 reference and the acceptance bar of the DeCo-Attention tests."""
-    return DeCoReference
-
-
 @pytest.fixture
 def require_deco_kernels() -> Callable[..., torch.device]:
     """Return a function that skips the test unless the GPU has a DeCo-Attention kernel for a

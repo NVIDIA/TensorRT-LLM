@@ -184,15 +184,11 @@ ATOL = 1e-2
 )
 def test_cosmos3_cross_attention_backend_resolution(backend, mapping, expected):
     assert _resolve_cosmos3_cross_attention_backend(backend, mapping) == expected
-
-
-@pytest.mark.parametrize(
-    "mapping", [None, SimpleNamespace(ulysses_size=1, attn2d_row_size=1, attn2d_col_size=1)]
-)
-def test_cosmos3_cross_attention_runs_deco_on_vanilla(mapping):
+    # Under DeCo-Attention, CUTEDSL resolves to VANILLA.
     recipe = DeCoQuantAttentionConfig()
-    assert _resolve_cosmos3_cross_attention_backend("CUTEDSL", mapping, recipe) == "VANILLA"
-    assert _resolve_cosmos3_cross_attention_backend("FA4", mapping, recipe) == "FA4"
+    assert _resolve_cosmos3_cross_attention_backend(backend, mapping, recipe) == (
+        "VANILLA" if expected == "CUTEDSL" else expected
+    )
 
 
 @pytest.mark.parametrize("ulysses_size", [1, 2])
