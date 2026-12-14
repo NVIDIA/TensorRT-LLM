@@ -5625,12 +5625,14 @@ class KVCacheManagerV2(BaseResourceManager):
 
         Collective across ``self.mapping`` when ``world_size > 1``. Flushes
         deferred closes, releases any temporary guard page, verifies all
-        non-reserved profiling KV caches are closed across every rank, resets
-        reuse state, and resizes the existing GPU (and optional host) VMM pools
+        non-reserved profiling KV caches are closed across every rank. Accepted
+        attempts reset reuse state, scrub profiling caches, and resize the
+        existing GPU (and optional host) VMM pools
         to the final capacity without rebuilding the native manager, preserving
         every pool's virtual base address. If growth needs more small GPU
         chunks than rebuilding with final-quota-sized chunks, returns ``False``
-        before resizing so the caller rebuilds. Already mapped capacity counts
+        before resetting reuse state or scrubbing profiling caches so the caller
+        rebuilds. Already mapped capacity counts
         toward in-place growth. This intentionally gives up reuse for substantial
         growth from smaller-unit profiling pools, including multi-GiB pools;
         eligibility does not promise that the manager will be preserved. A
@@ -5671,11 +5673,6 @@ class KVCacheManagerV2(BaseResourceManager):
             "Expanding the KV cache in place",
         )
 
-        # Discard any blocks cached during profiling and scrub any NaNs/Infs
-        # written to the small estimation pages before expanding the pool.
-        self.reset_reuse_state()
-        self.check_invalid_values_in_kv_cache(fill_with_zero=True)
-
         gpu_quota = self._resolve_gpu_quota_from_config(kv_cache_config)
         previous_gpu_quota = int(self.impl.get_quota(GPU_LEVEL))
         initial_gpu_quota = self.kv_cache_manager_py_config.cache_tiers[0].quota
@@ -5694,6 +5691,11 @@ class KVCacheManagerV2(BaseResourceManager):
                 "rebuilding instead of expanding the estimation pools."
             )
             return False
+
+        # Discard any blocks cached during profiling and scrub any NaNs/Infs
+        # written to the small estimation pages before expanding the pool.
+        self.reset_reuse_state()
+        self.check_invalid_values_in_kv_cache(fill_with_zero=True)
 
         logger.info(
             f"KVCacheManagerV2: expanding in place from estimation to a device quota of "

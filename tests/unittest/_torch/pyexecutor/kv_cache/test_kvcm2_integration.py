@@ -829,7 +829,25 @@ def test_estimation_expansion_respects_gpu_allocation_granularity(
         initial_addresses = manager.kv_cache_pool_pointers.clone()
         serving_config = profiling_config.model_copy(update={"max_gpu_total_bytes": final_quota})
 
-        assert manager.expand_from_estimation(serving_config, max_seq_len=64) is expands_in_place
+        with (
+            patch.object(
+                manager, "reset_reuse_state", wraps=manager.reset_reuse_state
+            ) as reset_reuse,
+            patch.object(
+                manager,
+                "check_invalid_values_in_kv_cache",
+                wraps=manager.check_invalid_values_in_kv_cache,
+            ) as scrub_cache,
+        ):
+            assert (
+                manager.expand_from_estimation(serving_config, max_seq_len=64) is expands_in_place
+            )
+            if expands_in_place:
+                reset_reuse.assert_called_once_with()
+                scrub_cache.assert_called_once_with(fill_with_zero=True)
+            else:
+                reset_reuse.assert_not_called()
+                scrub_cache.assert_not_called()
         assert manager.is_estimating_kv_cache is not expands_in_place
         assert manager.impl.get_quota(GPU_LEVEL) == (
             final_quota if expands_in_place else initial_quota
@@ -880,7 +898,19 @@ def test_estimation_expansion_honors_peer_rebuild() -> None:
             distributed.allreduce.side_effect = peer_veto
             serving_config = profiling_config.model_copy(update={"max_gpu_total_bytes": 32 << 20})
 
-            assert not manager.expand_from_estimation(serving_config, max_seq_len=64)
+            with (
+                patch.object(
+                    manager, "reset_reuse_state", wraps=manager.reset_reuse_state
+                ) as reset_reuse,
+                patch.object(
+                    manager,
+                    "check_invalid_values_in_kv_cache",
+                    wraps=manager.check_invalid_values_in_kv_cache,
+                ) as scrub_cache,
+            ):
+                assert not manager.expand_from_estimation(serving_config, max_seq_len=64)
+                reset_reuse.assert_not_called()
+                scrub_cache.assert_not_called()
             assert quotas_at_veto == [initial_quota]
             assert manager.is_estimating_kv_cache
             assert manager.impl.get_quota(GPU_LEVEL) == initial_quota
