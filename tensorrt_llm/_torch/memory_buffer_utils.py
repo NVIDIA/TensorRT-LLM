@@ -187,9 +187,9 @@ class Buffers:
         if not is_capturing:
             with release_guard():
                 for block in list(candidate_blocks):
-                    if (not block.is_reserved
-                            and (target_device is None
-                                 or block.buffer.get_device() == target_device)):
+                    if (not block.is_reserved and
+                        (target_device is None
+                         or block.buffer.get_device() == target_device)):
                         # Need to call del BufferBlock.buffer, otherwise memory isn't
                         # released and OOM may happen.
                         buffer_size = block.buffer.numel()

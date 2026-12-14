@@ -2353,7 +2353,8 @@ class CUDAGraphRunner:
             self.graphs[key].reset()
             del self.graphs[key]
             self.graph_outputs.pop(key, None)
-            self.graph_metadata.pop(key, None)
+            with release_guard():
+                self.graph_metadata.pop(key, None)
             self._step_input_prologue_keys.pop(key, None)
             self._prologue_copiers.pop(key, None)
             self._hostfunc_graph_keys.discard(key)
