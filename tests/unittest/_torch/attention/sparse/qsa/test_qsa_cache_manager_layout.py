@@ -313,7 +313,11 @@ def test_transfer_views_do_not_depend_on_the_kv_head_split(dtype: DataType) -> N
             views = {layer: cm.get_index_k_buffer(layer) for layer in _QSA_LAYERS}
             views["position"] = cm.get_qsa_position_buffer()
             logical = {key: _logical_page(view) for key, view in views.items()}
-            seen[name] = (roles, logical, cm.get_disagg_role_mapper_kinds())
+            seen[name] = (
+                roles,
+                logical,
+                {k: m.declared_kind for k, m in cm._buffer_mappings.items()},
+            )
         finally:
             cm.shutdown()
     first, *rest = seen.values()

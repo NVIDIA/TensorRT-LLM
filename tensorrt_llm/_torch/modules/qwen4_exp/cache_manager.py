@@ -25,7 +25,6 @@ from tensorrt_llm._torch.attention.backends.sparse.qsa.constants import (
     QSA_SPARSE_KV_CACHE_DTYPES,
 )
 from tensorrt_llm._torch.attention.backends.sparse.qsa.params import QSASparseParams
-from tensorrt_llm._torch.disaggregation.resource.page import MapperKind
 from tensorrt_llm._torch.modules.fla.cache_manager import (
     GDNIntermediateState,
     GDNMtpReplayState,
@@ -47,13 +46,13 @@ from tensorrt_llm._torch.modules.fla.replay_region import REPLAY_STATE_REGION, G
 from tensorrt_llm._torch.modules.qwen4_exp.ple import PLESpeculativeRecord
 from tensorrt_llm._torch.pyexecutor.config_utils import is_qwen4_exp, resolve_hf_torch_dtype
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_layout import BufferConfig, replicated
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     MambaAcceptanceBatch,
     _get_local_mamba_cache_layout,
     _is_disagg_context_server,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import PageTableSpec, Replicated
 from tensorrt_llm._torch.pyexecutor.kv_cache.regions import RegionProvider
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     KVCacheManager,
@@ -65,7 +64,7 @@ from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeCpp
 from tensorrt_llm.logger import logger
 from tensorrt_llm.math_utils import ceil_div
-from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig, DataRole, PageIndexMode
+from tensorrt_llm.runtime.kv_cache_manager_v2 import DataRole, PageIndexMode
 
 if TYPE_CHECKING:
     import transformers
@@ -227,32 +226,6 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
     _supports_draft_reuse_match_backoff = False
 
     @override
-    def page_table_spec(self) -> PageTableSpec:
-        """PLE state is computed from replicated inputs and index positions are request-wide
-        coordinates, so every rank holds the same bytes; so do the packed side planes. They carry
-        no head axis, which splitting them by the rank's KV heads would assume."""
-        spec = super().page_table_spec()
-        if self._replay_region is not None:
-            spec = replace(
-                spec, untransferred_roles=spec.untransferred_roles | self._replay_region.roles
-            )
-        roles = (PLE_CONV_STATE, PLE_NGRAM_CONTEXT, QSA_INDEX_POSITION, QSA_SIDE_PLANES)
-        return replace(
-            spec, role_layouts={**spec.role_layouts, **{role: Replicated() for role in roles}}
-        )
-
-    @override
-    def get_disagg_role_mapper_kinds(self) -> dict[DataRole, MapperKind]:
-        """PLE state and request-wide QSA positions are replicated across TP."""
-        return {
-            **super().get_disagg_role_mapper_kinds(),
-            PLE_CONV_STATE: MapperKind.REPLICATED,
-            PLE_NGRAM_CONTEXT: MapperKind.REPLICATED,
-            QSA_INDEX_POSITION: MapperKind.REPLICATED,
-            QSA_SIDE_PLANES: MapperKind.REPLICATED,
-        }
-
-    @override
     def __init__(
         self,
         *,
@@ -378,12 +351,20 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
             while packed_size in main_page_sizes:
                 packed_size += _SIDE_PLANES_SIZE_STEP
             self.qsa_side_planes_size = packed_size
-            return {position_local_idx: [BufferConfig(role=QSA_SIDE_PLANES, size=packed_size)]}
+            return {
+                position_local_idx: [
+                    BufferConfig(role=QSA_SIDE_PLANES, size=packed_size, mapping=replicated())
+                ]
+            }
         result = {
-            self.layer_offsets[layer_id]: [BufferConfig(role=Role.INDEX_KEY, size=index_size)]
+            self.layer_offsets[layer_id]: [
+                BufferConfig(role=Role.INDEX_KEY, size=index_size, mapping=replicated())
+            ]
             for layer_id in local_sparse_layers
         }
-        result[position_local_idx].append(BufferConfig(role=QSA_INDEX_POSITION, size=position_size))
+        result[position_local_idx].append(
+            BufferConfig(role=QSA_INDEX_POSITION, size=position_size, mapping=replicated())
+        )
         return result
 
     @override
@@ -904,10 +885,12 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
             BufferConfig(
                 role=PLE_NGRAM_CONTEXT,
                 size=(math.prod(self._ple_ngram_context_shape) * torch.int64.itemsize),
+                mapping=replicated(),
             ),
             BufferConfig(
                 role=PLE_CONV_STATE,
                 size=(math.prod(self._ple_conv_state_shape) * self._ple_conv_state_dtype.itemsize),
+                mapping=replicated(),
             ),
         ]
 
@@ -970,14 +953,6 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         if global_layer_id in self._ple_layer_ids:
             buffers.extend(self._ple_buffer_configs())
         return buffers
-
-    @override
-    def get_disagg_ignored_roles(self) -> frozenset[DataRole]:
-        """The generation worker starts the replay history afresh."""
-        roles = super().get_disagg_ignored_roles()
-        if self._replay_region is not None:
-            roles |= self._replay_region.roles
-        return roles
 
     @classmethod
     @override

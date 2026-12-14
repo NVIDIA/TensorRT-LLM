@@ -50,14 +50,9 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
     mamba_effective_tp_size,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_layout import BufferMapping, canonical_dtype
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import MambaRole
-from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import (
-    ByHead,
-    Replicated,
-    RoleLayoutV2,
-    Sectioned,
-)
 from tensorrt_llm._torch.recurrent_state_spec import (
     LayerKind,
     LayerStateSpec,
@@ -722,28 +717,45 @@ def test_construction_rejects_a_manager_class_that_holds_no_recurrent_state():
         _create_manager(model_config, KVCacheManagerV2)
 
 
-def _expected_role_layout_from_state_plane(plane: StatePlaneSpec, num_shards: int) -> RoleLayoutV2:
-    """Derive the expected ``RoleLayoutV2`` of a declared ``StatePlaneSpec`` on one rank."""
+def _expected_buffer_mapping_from_state_plane(
+    plane: StatePlaneSpec, num_shards: int
+) -> tuple[str, tuple[int, ...] | None, int | None, str | None]:
+    """Derive the ``BufferMapping`` declaration a ``StatePlaneSpec`` implies for one rank:
+    ``(declared_kind, declared_section_bytes, declared_bytes_per_head, dtype)``."""
     axis = plane.shard.axis
     if axis is None:
-        return Replicated()
+        return "replicated", None, None, None
     if axis != 0:
         raise ValueError(
-            f"Plane {plane.role!r} shards on axis {axis}; only axis 0 maps to a RoleLayoutV2"
+            f"Plane {plane.role!r} shards on axis {axis}; only axis 0 maps to a BufferMapping"
         )
     local_shape = plane.local_shape(num_shards)
     trailing_bytes = math.prod(local_shape[1:]) * plane.dtype.itemsize
+    dtype = canonical_dtype(plane.dtype)
     if plane.shard.sections:
         if any(section % num_shards != 0 for section in plane.shard.sections):
             raise ValueError(
                 f"Sections {plane.shard.sections} of plane {plane.role!r} are not evenly "
                 f"divisible by {num_shards} shards"
             )
-        return Sectioned(
+        return (
+            "sectioned",
             tuple(section * trailing_bytes for section in plane.local_sections(num_shards)),
-            dtype=plane.dtype,
+            None,
+            dtype,
         )
-    return ByHead(head_bytes=trailing_bytes, dtype=plane.dtype)
+    return "indexed", None, trailing_bytes, dtype
+
+
+def _declared_buffer_mapping(manager, role: str) -> BufferMapping:
+    """The ``BufferMapping`` the manager collected for ``role`` at registration."""
+    matches = [
+        mapping
+        for (_layer_id, buffer_role), mapping in manager._buffer_mappings.items()
+        if buffer_role == role
+    ]
+    assert matches, f"manager declared no BufferMapping for role {role!r}"
+    return matches[0]
 
 
 @skip_no_cuda
@@ -787,7 +799,6 @@ def test_manager_state_buffers_match_declaration(monkeypatch, family, mapping_kw
                 ssm.dtype,
             )
             assert tuple(manager.conv_section_dims) == conv.local_sections(num_shards)
-        page_spec = manager.page_table_spec()
         checked_planes = set()
         for layer_idx in recurrent_layers:
             for plane in spec.layers[layer_idx].planes:
@@ -795,9 +806,13 @@ def test_manager_state_buffers_match_declaration(monkeypatch, family, mapping_kw
                 if key in checked_planes:
                     continue
                 checked_planes.add(key)
-                assert page_spec.layout_of(
-                    str(plane.role)
-                ) == _expected_role_layout_from_state_plane(plane, num_shards)
+                declared = _declared_buffer_mapping(manager, str(plane.role))
+                assert (
+                    declared.declared_kind,
+                    declared.declared_section_bytes,
+                    declared.declared_bytes_per_head,
+                    declared.dtype,
+                ) == _expected_buffer_mapping_from_state_plane(plane, num_shards)
         if family == "qwen4":
             assert isinstance(manager, Qwen4ExpHybridCacheManager)
             ple = {plane.role: plane for plane in spec.layers[0].planes[2:]}

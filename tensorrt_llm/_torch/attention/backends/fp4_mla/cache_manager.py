@@ -4,19 +4,17 @@
 
 import math
 import os
-from dataclasses import replace
 from typing import TYPE_CHECKING, Callable, Iterable, Optional
 
 import torch
 
-from tensorrt_llm._torch.disaggregation.resource.page import MapperKind, RoleLayout
 from tensorrt_llm._torch.kimi_k3_cache_policy import get_kimi_k3_fp8_kv_layer_ids
 from tensorrt_llm._torch.pyexecutor.kv_cache.fp4_mla_layout_hooks import Fp4MlaLayoutHooks
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
-from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import (
-    ByHead,
-    PageTableSpec,
-    RingSlots,
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_layout import (
+    NHD,
+    BufferMapping,
+    by_head,
     layer_groups,
 )
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType, KVCacheManager
@@ -103,16 +101,11 @@ class Fp4MlaV2CacheLayoutPolicy(Fp4MlaLayoutHooks):
     ``Fp4MlaLayoutHooks`` in its bases, and ``MambaHybridCacheManagerV2``
     forwards the remaining attention-layout operations here, calling the
     generic methods below with itself. Such a manager keeps its own
-    disaggregation declarations and merges the policy's attention roles into
-    them (``DISAGG_ROLE_MAPPER_KINDS``, ``DISAGG_IGNORED_ROLES``,
-    ``disagg_global_layer_id``, ``disagg_role_layouts``), so the
-    recurrent-state roles keep their own transfer mappings.
+    disaggregation declarations through the policy's ``extend_default_kv_mapping``
+    and ``extend_kv_layer_names``, so the recurrent-state roles keep their own
+    transfer mappings.
     """
 
-    DISAGG_ROLE_MAPPER_KINDS: dict[DataRole, MapperKind] = (
-        Fp4MlaCacheLayout.DISAGG_ROLE_MAPPER_KINDS
-    )
-    DISAGG_IGNORED_ROLES: frozenset[DataRole] = Fp4MlaCacheLayout.DISAGG_IGNORED_ROLES
     # A one-model draft layer at position i reads prompt token i + 1, and the
     # generic reuse-match backoff recomputes that many tokens past a matched
     # block boundary. The resulting context start is not tile aligned, which
@@ -260,18 +253,6 @@ class Fp4MlaV2CacheLayoutPolicy(Fp4MlaLayoutHooks):
         """Pool roles of a virtual layer this layout appended (an HP ring), else ``None``."""
         return self.fp4_mla_layout.virtual_layer_pool_roles(layer_id)
 
-    def disagg_global_layer_id(self, internal_layer: int) -> Optional[int]:
-        """Transfer ID of an MLA cache or HP-ring layer.
-
-        Model layer ``L`` takes ``2 * L`` and ``2 * L + 1``, so a lifecycle
-        manager gives its other layers ``2 * L`` to keep the IDs collision-free.
-        """
-        return self.fp4_mla_layout._fp4_mla_disagg_global_layer_id(internal_layer)
-
-    def disagg_role_layouts(self) -> dict[DataRole, RoleLayout]:
-        """Transfer geometry of the HP ring."""
-        return self.fp4_mla_layout._fp4_mla_disagg_role_layouts()
-
     def iter_physical_pool_views(self) -> Iterable[torch.Tensor]:
         """Page-major views of each physical MLA pool."""
         return self.fp4_mla_layout._iter_fp4_mla_physical_pool_views()
@@ -296,78 +277,48 @@ class Fp4MlaV2CacheLayoutPolicy(Fp4MlaLayoutHooks):
     def blocks_in_primary_pool(self) -> int:
         return self.fp4_mla_layout.blocks_in_primary_pool
 
-    def page_table_spec(self) -> PageTableSpec:
-        """Latents token-major by head, as the FP4 MLA kernels write them, and the policy's other
-        roles and layer names (``_fp4_mla_page_table_spec``). The cache is K-only: any other role
-        it registers is a latent cache too."""
-        spec = KVCacheManagerV2.page_table_spec(self)
-        return self._fp4_mla_page_table_spec(
-            replace(spec, role_layouts={}, default_layout=ByHead(token_major=True, total=1)),
-            recurrent=lambda layer: False,
+    def _default_kv_mapping(self, role: DataRole) -> BufferMapping:
+        """The policy's own K mapping: token-major (NHD) by the one latent head."""
+        return Fp4MlaV2CacheLayoutPolicy.extend_default_kv_mapping(self, role)
+
+    @staticmethod
+    def extend_default_kv_mapping(manager, role: DataRole) -> BufferMapping:
+        """The mapping the stock K roles of ``manager`` declare when this class is
+        its layout policy: the one latent head, token-major (NHD), held whole by
+        every rank; the block scales are FP8 E4M3 elements."""
+        return by_head(
+            order=NHD,
+            total_heads=1,
+            dtype="fp8_e4m3" if role in (Role.KEY_BLOCK_SCALE, Role.VALUE_BLOCK_SCALE) else None,
         )
 
-    def _fp4_mla_page_table_spec(
-        self, spec: PageTableSpec, recurrent: Callable[[int], bool]
-    ) -> PageTableSpec:
-        """``spec`` with the MLA roles and layer names laid over it.
+    # The tail's window keeps the rewind beyond the tokens attention reads.
+    kv_retention_margins = True
 
-        K and K block scales are token-major by their one latent head, which every rank holds
-        whole. The high-precision tail is a ring of BF16 latent tokens alike on every rank,
-        sized by this worker's speculative rewind, so a context and a generation worker may size
-        it differently. V scales and packed V derive from K and K scales; the generation worker
-        rebuilds them locally in rebuild_disagg_imported_cache. A model layer's cache and its
-        high-precision tail are two internal layers, global layers ``2 * m`` and ``2 * m + 1``
-        of model layer ``m``; an appended draft layer and a layer ``recurrent`` names take
-        ``2 * m``, so every name stays distinct and alike under any pipeline split. The tail's
-        window keeps the rewind beyond the tokens attention reads, and the lifecycles of the FP8
-        fallback and appended draft layers a window past ``max_seq_len``
-        (``retention_margins``)."""
-        layout = self.fp4_mla_layout
+    def kv_layer_names(self) -> dict:
+        """Internal layer id -> (global layer id, model layer): no layer is
+        recurrent here (``Fp4MlaKVCacheManagerV2``)."""
+        return Fp4MlaV2CacheLayoutPolicy.extend_kv_layer_names(self, recurrent=lambda layer: False)
+
+    @staticmethod
+    def extend_kv_layer_names(manager, recurrent: Callable[[int], bool]) -> dict:
+        """Internal layer id -> (global layer id, model layer) of ``manager``, as
+        a model layer's cache and its high-precision tail are two internal
+        layers, global layers ``2 * m`` and ``2 * m + 1`` of model layer ``m``;
+        a layer ``recurrent`` names takes ``2 * m``, so every name stays
+        distinct and alike under any pipeline split."""
+        layout = manager.fp4_mla_layout
         layer_ids = {}
-        for layers in layer_groups(self):
+        for layers in layer_groups(manager):
             for internal in layers:
                 if recurrent(internal):
-                    global_layer = 2 * int(self.pp_layers[internal])
+                    global_layer = 2 * int(manager.pp_layers[internal])
                 else:
                     global_layer = layout._fp4_mla_disagg_global_layer_id(internal)
                     if global_layer is None:
                         raise ValueError(f"Unknown FP4 MLA V2 internal layer {internal}.")
                 layer_ids[internal] = (global_layer, global_layer // 2)
-        return replace(
-            spec,
-            role_layouts={
-                **spec.role_layouts,
-                Role.KEY: ByHead(token_major=True, total=1),
-                Role.KEY_BLOCK_SCALE: ByHead(token_major=True, total=1),
-                Role.MLA_HP_TAIL: RingSlots(layout._fp4_mla_hp_pool_size, dtype="bfloat16"),
-            },
-            derived_roles=spec.derived_roles | {Role.MLA_V_SCALE, Role.MLA_V_PACKED},
-            retention_margins=True,
-            layer_ids=layer_ids,
-        )
-
-    extend_page_table_spec = _fp4_mla_page_table_spec
-
-    def get_disagg_role_mapper_kinds(self) -> dict[DataRole, MapperKind]:
-        return {Role.ALL: MapperKind.NHD, **self.DISAGG_ROLE_MAPPER_KINDS}
-
-    def get_disagg_role_layouts(self) -> dict[DataRole, RoleLayout]:
-        return {
-            **super().get_disagg_role_layouts(),
-            **self.fp4_mla_layout._fp4_mla_disagg_role_layouts(),
-        }
-
-    def get_disagg_ignored_roles(self) -> frozenset[DataRole]:
-        return self.DISAGG_IGNORED_ROLES
-
-    def get_disagg_global_layer_ids(self, layer_group_id: int) -> list[int]:
-        result = []
-        for layer_id in self.impl.layer_grouping[layer_group_id]:
-            global_layer_id = self.fp4_mla_layout._fp4_mla_disagg_global_layer_id(int(layer_id))
-            if global_layer_id is None:
-                raise ValueError(f"Unknown FP4 MLA V2 internal layer {int(layer_id)}.")
-            result.append(global_layer_id)
-        return result
+        return layer_ids
 
     def _get_typical_seq_len(self, kv_cache_config: "KvCacheConfig") -> int:
         """Size the pools from a whole typical batch, also without ``avg_seq_len``.

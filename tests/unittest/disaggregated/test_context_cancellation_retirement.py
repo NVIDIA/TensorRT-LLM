@@ -2,19 +2,25 @@
 # SPDX-License-Identifier: Apache-2.0
 """Context cancellation leaves native transfer retirement independently owned."""
 
+import threading
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 __extra_import_path__ = ["../_torch/disaggregation"]
 
 from fake_dist import FakeDistGroup, FakeDistRank
-from test_context_first_ownership import _KV_RESULT_REPORT_TOKEN, _native_pair, _request, _worker
-from test_transfer_ownership_regressions import _sole_piece
+from test_transfer_ownership_regressions import (
+    _make_owned_receiver,
+    _make_owned_sender,
+    _sole_piece,
+)
 
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
+from tensorrt_llm._torch.disaggregation.lifecycle.retirement import RetirementWatchdog
 from tensorrt_llm._torch.disaggregation.native import transfer as transfer_mod
 from tensorrt_llm._torch.disaggregation.native.extent import Cancelled, Failed
 from tensorrt_llm._torch.disaggregation.native.handle import TaskHandle
@@ -30,9 +36,113 @@ from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler import FCFSWaitingQueue
 from tensorrt_llm.bindings import LlmRequestState
-from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
+from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 
 pytestmark = pytest.mark.cpu_only
+
+
+def _worker(
+    *, legacy_ownership: bool = False, context_first_ownership: bool = True
+) -> transfer_mod.TransferWorker:
+    """Use native session factories without creating CUDA agents or network threads."""
+    sender = _make_owned_sender()
+    receiver = _make_owned_receiver()
+    receiver._context_first_incompatible_peers = {}
+    for endpoint in (sender, receiver):
+        endpoint._enforce_physical_ownership = legacy_ownership
+        endpoint._context_first_ownership = context_first_ownership
+        endpoint._registrar = SimpleNamespace(
+            self_rank_info=SimpleNamespace(instance_name="worker", instance_rank=0),
+            get_peer_rank_info=Mock(return_value=SimpleNamespace(self_endpoint="receiver")),
+        )
+    sender._peer_requests_lock = threading.Lock()
+    sender._peer_requests = {}
+    sender._peer_requests_timestamps = {}
+    sender._device_id = 0
+    worker = object.__new__(transfer_mod.TransferWorker)
+    worker._config = SimpleNamespace(
+        tx_timeout_s=1,
+        tx_overall_timeout_s=10,
+        rx_timeout_s=10,
+        enforce_physical_ownership=legacy_ownership,
+        context_first_ownership=context_first_ownership,
+    )
+    worker._sender, worker._receiver = sender, receiver
+    worker._aux_buffer = None
+    worker._retirement_watchdog = RetirementWatchdog(
+        lambda event: pytest.fail(f"unexpected fatal event: {event}"), clock=lambda: 1.0
+    )
+    return worker
+
+
+def _request(
+    style: DisaggScheduleStyle = DisaggScheduleStyle.CONTEXT_FIRST,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        py_request_id=401,
+        prompt_len=16,
+        py_disaggregated_params=DisaggregatedParams(
+            disagg_request_id=401, schedule_style=style, ctx_info_endpoint="ctx-info"
+        ),
+    )
+
+
+_KV_RESULT_REPORT_TOKEN = b"report-token-123"
+
+
+def _native_pair(
+    monkeypatch: pytest.MonkeyPatch, *, completes: bool
+) -> tuple[
+    transfer_mod.TransferWorker,
+    transfer_mod.TxSession,
+    transfer_mod.RxSession,
+    transfer_mod.WriteMeta,
+    SimpleNamespace,
+    Mock,
+    Mock,
+]:
+    worker = _worker()
+    tx = worker.create_tx_session(_request())
+    rx = worker.create_rx_session(_request())
+    tx.send(_sole_piece(tokens=16))
+    send_task = tx.kv_tasks[0]
+    recv_task = rx.prepare_receive(_sole_piece(tokens=16), expected_write_bytes=256)
+    assert recv_task is not None
+    recv_task.expected_transfers = 1
+    assert rx.try_begin_transfer(recv_task.slice_id, {"ctx"}, writer_cohort={0})
+    recv_task._kv_result_report_tokens[0] = _KV_RESULT_REPORT_TOKEN
+    assert worker._sender._begin_task_operation(send_task, 0)
+    status = Mock(wait=Mock(return_value=completes), is_completed=Mock(return_value=completes))
+    status.last_status_str.return_value = "ERROR"
+    worker._sender._agent = SimpleNamespace(
+        name="nixl",
+        check_remote_descs=Mock(return_value=True),
+        submit_transfer_requests=Mock(return_value=status),
+    )
+    request = SimpleNamespace(op="WRITE", remote_name="gen")
+    monkeypatch.setattr(transfer_mod.Sender, "_make_agent_request", Mock(return_value=request))
+    dealer = Mock()
+    dealer.send.side_effect = lambda message: worker._receiver._process_kv_agent_result(
+        b"ctx", message
+    )
+    worker._sender._get_result_dealer = Mock(return_value=dealer)
+    meta = transfer_mod.WriteMeta(
+        task=send_task,
+        expected_transfers=1,
+        peer_name="gen",
+        peer_rank=0,
+        peer_endpoint="receiver",
+        unique_rid=401,
+        src_ptrs=np.array([0x1000], dtype=np.int64),
+        dst_ptrs=np.array([0x2000], dtype=np.int64),
+        sizes=np.array([256], dtype=np.int64),
+        slice_id=0,
+        receiver_slice_id=0,
+        is_last_slice=True,
+        meta_type=transfer_mod.WriteMetaType.KV,
+        kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
+    )
+    return worker, tx, rx, meta, request, status, dealer
 
 
 def _context_request() -> SimpleNamespace:

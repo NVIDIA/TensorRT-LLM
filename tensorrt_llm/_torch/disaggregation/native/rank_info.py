@@ -14,16 +14,18 @@
 # limitations under the License.
 
 from dataclasses import asdict, dataclass, fields
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional, Union
 
 import msgpack
 
 from tensorrt_llm._torch.disaggregation.native.auxiliary import AuxBufferMeta
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.spec import AttentionInfo
-from tensorrt_llm._torch.disaggregation.resource.kv_extractor import build_page_table_from_manager
-from tensorrt_llm._torch.disaggregation.resource.page import KVCachePageTable
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_layout import KVLayout
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._utils import get_size_in_bytes
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 # Native transfer wire-protocol version. Bumped whenever the control-plane
 # frames change so a mismatched peer is rejected at registration instead of
@@ -31,8 +33,9 @@ from tensorrt_llm._utils import get_size_in_bytes
 # to REGISTER_RANK_INFO with a single status frame: ACK, ERROR, or RETRYABLE_ERROR.
 # Version 6 adds the optional prompt_embeds_digest key to REQUEST_DATA, the
 # report-token frame to every AUX_AGENT_RESULT, and the optional first-token
-# logprobs frame to an auxiliary SUCCESS.
-NATIVE_TRANSFER_PROTOCOL_VERSION = 6
+# logprobs frame to an auxiliary SUCCESS. Version 7 replaces the per-mapper-kind
+# page table with the unified ``KVLayout`` self-description.
+NATIVE_TRANSFER_PROTOCOL_VERSION = 7
 # A peer whose RankInfo carries no version field predates the versioned frames.
 _LEGACY_PROTOCOL_VERSION = 1
 
@@ -77,7 +80,7 @@ class RankInfo:
 
     attention: Optional[AttentionInfo] = None
     aux_meta: Optional[AuxBufferMeta] = None
-    page_table: Optional[KVCachePageTable] = None
+    kv_layout: Optional[KVLayout] = None
     bounded_replay_on_generation: bool = False
     protocol_version: int = NATIVE_TRANSFER_PROTOCOL_VERSION
     context_first_ownership: bool = False
@@ -113,7 +116,7 @@ class RankInfo:
             data.pop("draft_layers_reshard_across_tp")
         data["attention"] = self.attention.to_dict() if self.attention is not None else None
         data["aux_meta"] = self.aux_meta.to_dict() if self.aux_meta is not None else None
-        data["page_table"] = self.page_table.to_dict() if self.page_table is not None else None
+        data["kv_layout"] = self.kv_layout.to_dict() if self.kv_layout is not None else None
         if self.fabric_export is None:
             data.pop("fabric_export", None)
         return msgpack.packb(data)
@@ -122,7 +125,7 @@ class RankInfo:
     def from_kv_cache_manager(
         cls,
         instance_name: str,
-        kv_cache_manager: KVCacheManager,
+        kv_cache_manager: "Union[KVCacheManager, KVCacheManagerV2]",
         device_id: int,
         aux_buffer_meta: Optional[AuxBufferMeta] = None,
     ) -> "RankInfo":
@@ -147,7 +150,13 @@ class RankInfo:
         get_draft_view = getattr(kvm, "get_draft_kv_cache_view", None)
         shares_draft_layers = get_draft_view is not None and get_draft_view() is kvm
         draft_layer_ids = kvm.draft_layer_ids if shares_draft_layers else ()
-        ignored_roles = frozenset(getattr(kvm, "get_disagg_ignored_roles", lambda: ())())
+        # Roles whose buffers never move -- the local-only and derived mappings
+        # the manager's buffers declared at registration.
+        ignored_roles = frozenset(
+            role
+            for (_layer_id, role), mapping in (getattr(kvm, "_buffer_mappings", None) or {}).items()
+            if getattr(mapping, "local_only", False) or getattr(mapping, "derived", False)
+        )
         if ignored_roles:
             draft_layer_ids = tuple(
                 layer
@@ -158,6 +167,8 @@ class RankInfo:
         if draft_layer_ids:
             dtype = kvm.get_layer_dtype(draft_layer_ids[0])
             draft_kv_dtype = getattr(dtype, "name", str(dtype))
+        kv_layout_fn = getattr(kvm, "kv_layout", None)
+        kv_layout = kv_layout_fn() if callable(kv_layout_fn) else None
         return cls(
             instance_name=instance_name,
             instance_rank=m.rank,
@@ -183,7 +194,7 @@ class RankInfo:
                 is_mla=kvm.kv_factor == 1,
             ),
             aux_meta=aux_buffer_meta,
-            page_table=build_page_table_from_manager(kvm),
+            kv_layout=kv_layout,
             bounded_replay_on_generation=getattr(kvm, "bounded_replay_on_generation", False),
             num_draft_layers=len(draft_layer_ids),
             draft_kv_dtype=draft_kv_dtype,
@@ -200,8 +211,8 @@ class RankInfo:
         _check_protocol_version(unpacked.get("protocol_version", _LEGACY_PROTOCOL_VERSION))
         if unpacked.get("attention") is not None:
             unpacked["attention"] = AttentionInfo.from_dict(unpacked["attention"])
-        if unpacked.get("page_table") is not None:
-            unpacked["page_table"] = KVCachePageTable.from_dict(unpacked["page_table"])
+        if unpacked.get("kv_layout") is not None:
+            unpacked["kv_layout"] = KVLayout.from_dict(unpacked["kv_layout"])
         if unpacked.get("aux_meta") is not None:
             unpacked["aux_meta"] = AuxBufferMeta.from_dict(unpacked["aux_meta"])
         # A peer built with a newer RankInfo on the same protocol version can

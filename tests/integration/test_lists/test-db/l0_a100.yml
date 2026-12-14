@@ -123,8 +123,6 @@ l0_a100:
     - unittest/grpc/openengine/test_multimodal_conformance.py
     - unittest/grpc/openengine/test_image_routing_conformance.py
     - unittest/disaggregated/test_agent_multi_backends.py
-    - unittest/disaggregated/test_extractor.py
-    - unittest/disaggregated/test_mamba_transfer.py
     # unittest/tools is listed per file rather than as a directory. The directory
     # form swept test_layer_wise_benchmarks.py onto Ampere, whose DeepSeek FP4 cases
     # pin SM100+ checkpoints -- that is https://nvbugs/6337228.

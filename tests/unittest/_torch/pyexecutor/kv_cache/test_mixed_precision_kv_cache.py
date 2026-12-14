@@ -541,20 +541,23 @@ def test_disagg_exports_both_pools_and_pairs_sink_tail(make_manager):
     from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
     from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
     from tensorrt_llm._torch.disaggregation.native.transfer import Sender
-    from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
     from tensorrt_llm._torch.pyexecutor.kv_cache.sharing._layout import global_layer_ids
 
     manager = make_manager()
     rank = RankInfo.from_kv_cache_manager("mixed", manager, device_id=0)
-    table = rank.page_table
-    assert [group.local_layers[0].global_layer_id for group in table.layer_groups] == [0, 1]
+    layout = rank.kv_layout
+    assert [group.global_layer_ids[0] for group in layout.layer_groups] == [0, 1]
     # KV cache sharing names the layers the same way.
     assert global_layer_ids(manager, [0, 1]) == [0, 1]
-    assert [len(group.pool_views) for group in table.layer_groups] == [1, 1]
-    registrar = PeerRegistrar(rank, KVRegionExtractorV1(table))
+    assert [len(group.pool_indices) for group in layout.layer_groups] == [1, 1]
+    registrar = PeerRegistrar(rank)
     peer = RankInfo.from_bytes(rank.to_bytes())
     peer.instance_name = "decode"
-    assert registrar.get_pool_mapping(peer) == {(0, 0): (0, 0), (1, 0): (1, 0)}
+    registrar.register(peer.instance_name, peer.instance_rank, peer)
+    assert {
+        (sp.layer_group_id, sp.pool_in_group): (dp.layer_group_id, dp.pool_in_group)
+        for sp, dp, _ in registrar.get_unified_pool_mappers(peer)
+    } == {(0, 0): (0, 0), (1, 0): (1, 0)}
     source, destination = Sender._pair_ordinals(
         np.array([4, -1, -1, -1, 7]), np.array([2, -1, -1, -1, 6])
     )
@@ -882,7 +885,6 @@ def test_deepseek_v4_mixed_disagg_names_every_layer():
     )
     from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
     from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
-    from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
     from tensorrt_llm.llmapi import MTPDecodingConfig
     from tensorrt_llm.llmapi.llm_args import DeepSeekV4SparseAttentionConfig
 
@@ -913,20 +915,20 @@ def test_deepseek_v4_mixed_disagg_names_every_layer():
         assert manager.pp_layers == [0, 1, 2, 3, 4]
         assert sorted(manager.mixed_precision_high_layers) == [1, 2, 3]
         rank = RankInfo.from_kv_cache_manager("dsv4_mixed", manager, device_id=0)
-        ids = [
-            layer.global_layer_id
-            for group in rank.page_table.layer_groups
-            for layer in group.local_layers
-        ]
+        ids = [gid for group in rank.kv_layout.layer_groups for gid in group.global_layer_ids]
         assert len(ids) == len(set(ids))
         # The high layer of model layer L is 2L + 1; every other id is doubled, so even.
         high_ids = {2 * layer + 1 for layer in (1, 2, 3)}
         assert high_ids <= set(ids) and all(i % 2 == 0 for i in set(ids) - high_ids)
         # A peer with the same layout pairs every pool, mixed-precision high pools included.
-        registrar = PeerRegistrar(rank, KVRegionExtractorV1(rank.page_table))
+        registrar = PeerRegistrar(rank)
         peer = RankInfo.from_bytes(rank.to_bytes())
         peer.instance_name = "decode"
-        mapping = registrar.get_pool_mapping(peer)
+        registrar.register(peer.instance_name, peer.instance_rank, peer)
+        mapping = {
+            (sp.layer_group_id, sp.pool_in_group): (dp.layer_group_id, dp.pool_in_group)
+            for sp, dp, _ in registrar.get_unified_pool_mappers(peer)
+        }
         assert all(source == destination for source, destination in mapping.items())
         high_layer_groups = {
             int(manager.impl.get_layer_group_id(t))
@@ -946,8 +948,8 @@ def test_disagg_ids_do_not_depend_on_mixed_layers_of_a_rank(make_manager):
         config=mixed_config(pool_ratio=None, max_attention_window=[64]), num_layers=2
     )
     assert manager.mixed_precision_high_layers == {}
-    table = RankInfo.from_kv_cache_manager("mixed", manager, device_id=0).page_table
-    ids = [layer.global_layer_id for group in table.layer_groups for layer in group.local_layers]
+    layout = RankInfo.from_kv_cache_manager("mixed", manager, device_id=0).kv_layout
+    ids = [gid for group in layout.layer_groups for gid in group.global_layer_ids]
     assert sorted(ids) == [0, 2]
 
 

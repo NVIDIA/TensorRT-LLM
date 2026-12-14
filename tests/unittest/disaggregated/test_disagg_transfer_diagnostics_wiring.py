@@ -78,7 +78,7 @@ def _diagnostic_transceiver() -> KvCacheTransceiverV2:
     transceiver._mapping = SimpleNamespace(rank=4, tp_rank=1, pp_rank=0, cp_rank=0, cp_size=1)
     transceiver._instance_name = "diagnostic-test"
     transceiver._dp_rank = 2
-    transceiver._page_table = None
+    transceiver._kv_layout = None
     return transceiver
 
 

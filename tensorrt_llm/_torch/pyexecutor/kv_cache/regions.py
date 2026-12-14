@@ -48,16 +48,14 @@ from typing import (
 from strenum import StrEnum
 
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
-    AttentionLayerConfig,
-    BufferConfig,
     DataRole,
     LayerId,
     RegionAllocationUnit,
-    RegionBuffer,
     RegionConfig,
     ReusePolicy,
-    SsmLayerConfig,
 )
+
+from .kv_layout import AttentionLayerConfig, BufferConfig, RegionBuffer, SsmLayerConfig, local_only
 
 if TYPE_CHECKING:
     from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManager
@@ -360,6 +358,7 @@ def lay_out_regions(
                             role=plane.role,
                             size=plane.page_bytes,
                             coalescing_group=plane.coalescing_group,
+                            mapping=local_only(),
                         ),
                     )
                 )
