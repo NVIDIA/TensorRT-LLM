@@ -1325,8 +1325,6 @@ class AdaptiveRuntime:
         # checkpoint.
         self._launch: float | None = None
         self._skip_launch = False
-        self._last_launch_call = -1
-        self._last_launch_rows: float | None = None
         self._recent_opened_call = -1
         self._window_eligible = 0
         self._recent_eligible = 0
@@ -1482,19 +1480,6 @@ class AdaptiveRuntime:
         """Mark the forward about to run as collectively skipped across all EP ranks."""
         self._skip_launch = True
 
-    def note_split_forward(self) -> None:
-        """Mark the current call's counted forward as split into multiple MoE launches."""
-        if self.close_at is None or self._last_launch_call != self.call:
-            return
-        prev, self._last_launch_rows = self._last_launch_rows, math.inf
-        for seen in (self._window_launch, self._recent_launch):
-            if prev is not None and seen.get(prev, 0) > 0:
-                if seen[prev] == 1:
-                    seen.pop(prev, None)
-                else:
-                    seen[prev] -= 1
-            seen[math.inf] = seen.get(math.inf, 0) + 1
-
     def observe_step(self, requests: int | None) -> None:
         """The generation requests of the step about to run, ``None`` for a step that is not a
         steady generation step (warmup, context requests, or none counted): the steps of the same
@@ -1576,13 +1561,10 @@ class AdaptiveRuntime:
         if self.checking or call + 1 in (self.close_at, self.next_checkpoint):
             self.wants_request_progress = True
         if self.close_at is not None:  # this call's forward runs inside the open window
-            self._last_launch_call = call
-            self._last_launch_rows = None
             if not skip:
                 self._window_eligible += 1
                 self._recent_eligible += 1
                 if launch is not None:
-                    self._last_launch_rows = launch
                     for seen in (self._window_launch, self._recent_launch):
                         seen[launch] = seen.get(launch, 0) + 1
 
@@ -1612,8 +1594,6 @@ class AdaptiveRuntime:
         self._recent_launch.clear()
         self._window_eligible = 0
         self._recent_eligible = 0
-        self._last_launch_call = -1
-        self._last_launch_rows = None
         if self.on_window is not None:
             self.on_window(True)
 

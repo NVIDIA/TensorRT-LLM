@@ -117,6 +117,7 @@ def test_a_calibration_prices_any_gpu_and_its_identity_resolves_tactics_without_
         num_experts=6,
         _shared_expert=None,
     )
+    backend._decode_launch_hint = lambda tokens: IMPL._decode_launch_hint(backend, tokens)
     backend._decode_tactic = lambda tokens: IMPL._decode_tactic(backend, tokens)
     monkeypatch.setattr(mm, "get_sm_version", lambda: 103)
     from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op

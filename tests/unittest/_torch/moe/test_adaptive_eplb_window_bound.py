@@ -712,12 +712,6 @@ def test_attention_tp_records_full_launch_bucket_and_reason_codes():
     )
     assert rt.REASONS[9] == "no_kernel_calibration"
 
-    class _Backend:
-        _maxt_buckets = [256, 1024]
-
-        def route_staging(self, *args):
-            return None
-
     cfg = MoeAdaptiveLoadBalancerConfig(num_slots=R * LOCAL)
     cfg.setup(ep_rank=0, ep_size=R)
     bal = AdaptiveMoeLoadBalancer(
@@ -727,7 +721,8 @@ def test_attention_tp_records_full_launch_bucket_and_reason_codes():
         mapping=SimpleNamespace(enable_attention_dp=False),
     )
     layer = bal.add_layer(E, 6, LOCAL)
-    layer.prepare_device_state(torch.int32, "cpu", route_staging=_Backend().route_staging)
+    layer.prepare_device_state(torch.int32, "cpu")
+    bal._full_launch_tokens = 1024
     launched: list[float] = []
     bal.runtime = SimpleNamespace(
         observe_step=lambda reqs: None,
@@ -767,6 +762,16 @@ def test_attention_tp_records_full_launch_bucket_and_reason_codes():
     decider.stats[:, at : at + len(packed)] = packed
     upd = decider.decide(0)
     assert upd.reason == "install" and decider.evaluations.model.scale == 4.0
+
+    bal.observe_scheduled_batch(8, True, False, lambda a, b: (0, 0, 0))
+    bal.observe_step_contexts(None, execution_tokens=1025)
+    split = make_decider(tm)
+    split.next_forwards = 8
+    split.stats[:] = decider.stats
+    split.stats[:, at:] = 0.0
+    packed = rt.AdaptiveRuntime._launch_range({launched[0]: 7, launched[-1]: 1})
+    split.stats[:, at : at + len(packed)] = packed
+    assert split.decide(0).reason == "beyond_calibration"
 
     # C4: launch in an uncalibrated kernel gap returns no_kernel_calibration, not untrusted_calibration.
     gap_tm = dataclasses.replace(tm, launch_rows=((0.0, 1536.0), (3072.0, 6144.0)))

@@ -198,30 +198,15 @@ def test_a_counted_forward_gives_the_runtime_its_launch_rows(monkeypatch):
     balancer.observe_step_contexts([0, 0, 0, 0])  # attention TP without ladder: none
     assert launched == [60 * TOP_K]
 
-    class _Ladder:
-        _maxt_buckets = [32, 128]
-        route_staging = lambda self, *args: None  # noqa: E731
-
-    del balancer._cached_full_launch_tokens
-    balancer.layers[0]._route_staging = _Ladder().route_staging
+    balancer._full_launch_tokens = 128
     _observe(balancer, 2)
-    balancer.observe_step_contexts([0, 0, 0, 0])  # attention TP with [32, 128] ladder
+    balancer.observe_step_contexts(None, execution_tokens=128)
+    _observe(balancer, 2, context=1)
+    balancer.observe_step_contexts(None, execution_tokens=256)  # skipped prefill
     assert launched == [60 * TOP_K, 128 * TOP_K]
-
-    splits = []
-    balancer.enable_update_weights = True
-    balancer.runtime.boundary = lambda: None
-    balancer.runtime.note_split_forward = lambda: splits.append(1)
-    ids = torch.zeros((16, TOP_K), dtype=torch.int32)
-    balancer.start_iter()
-    balancer.layers[0].update_local_statistic(ids, True, True)
-    balancer.end_iter()
-    assert splits == []
-    balancer.start_iter()
-    balancer.layers[0].update_local_statistic(ids, True, False)
-    balancer.layers[0].update_local_statistic(ids, False, True)
-    balancer.end_iter()
-    assert splits == [1]
+    _observe(balancer, 2)
+    balancer.observe_step_contexts(None, execution_tokens=129)  # replay, no layer hooks
+    assert launched == [60 * TOP_K, 128 * TOP_K, math.inf]
 
 
 def _preparer(promoted: int):
@@ -717,7 +702,10 @@ def test_a_cached_calibration_prices_every_decode_bucket_at_its_own_scale(monkey
 def test_a_time_model_knows_the_launches_that_run_each_buckets_kernel(monkeypatch):
     launches = dict(launch_ladder=[8, 32, 4096], launch_buckets={"8": 8, "16": 32})
     cached = _calibration(**launches)
-    _, _, seen, warnings = _prepare(monkeypatch, cached=cached, capture=True, launches=launches)
+    balancer, _, seen, warnings = _prepare(
+        monkeypatch, cached=cached, capture=True, launches=launches
+    )
+    assert balancer._full_launch_tokens == 4096
     model = seen["start"][0]
     assert not warnings and model.launch_rows == ((0.0, 16.0), (16.0, 64.0))
     assert [model.launch_bucket(rows) for rows in (10, 16, 18, 30, 64, 70)] == [0, 0, 1, 1, 1, None]
@@ -1801,6 +1789,7 @@ def test_a_runtime_that_cannot_start_on_one_rank_stops_every_rank(monkeypatch, f
 
     class FakeStore:
         def __init__(self, host, port, world, is_master=False, **kwargs):
+            self.host = host
             if is_master:
                 listened.append(host)
                 self.port = 29577
@@ -2087,6 +2076,22 @@ except Exception as exc:
     print("failed", type(exc).__name__, exc, flush=True)
 os._exit(0)
 """
+
+
+def test_a_cleanup_timeout_keeps_the_committed_gather_but_retires_the_connection(monkeypatch):
+    store = Mock(wraps=module.dist.HashStore())
+    store.delete_key.side_effect = module.dist.DistNetworkError("late reply")
+    gather = module.ep_gather(None, store, 1)
+    collective = Mock()
+    monkeypatch.setattr(module.dist, "all_gather", collective)
+    send = torch.zeros(1)
+    for _ in range(3):
+        gather(send, [send], Event())
+    store.set.assert_called_once_with("closed", "1")
+    store.reset_mock()
+    with pytest.raises(module.dist.DistNetworkError, match="late reply"):
+        gather(send, [send], Event())
+    assert not store.mock_calls and collective.call_count == 3
 
 
 def test_the_statistics_group_waits_out_an_idle_server(tmp_path):

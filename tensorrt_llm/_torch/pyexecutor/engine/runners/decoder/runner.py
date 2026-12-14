@@ -1013,6 +1013,7 @@ class DecoderRunner(ScheduledModelRunner):
                     self._inputs.step_contexts,
                     promoted=len(execution_promoted_context_ids),
                     tokens=getattr(attn_metadata, "all_rank_num_tokens", None),
+                    execution_tokens=prepared.kwargs["input_ids"].shape[0],
                 )
             if self._step_pack is not None and self._step_pack.issue_after_prepare:
                 # The model's pack is issued here, before the input-copy event below (no-op when it is not open).
