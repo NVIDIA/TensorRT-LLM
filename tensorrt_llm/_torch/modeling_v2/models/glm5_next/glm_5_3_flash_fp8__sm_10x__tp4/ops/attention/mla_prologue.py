@@ -93,17 +93,18 @@ class MlaPrologue(OpWrapper):
     >= 2 * head_dim]``. ``scale`` is the FP32 ``[1]`` quantization scale of the latent cache."""
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
-    # The target's generation rows: T = 1 (plain decode and the MTP draft steps) or 4 (MTP-3
-    # verify) rows per request, read through the int64 GLM block tables.
+    # Generation has one row per request for decode and drafting, and four or
+    # five rows for MTP verification, read through the int64 GLM block tables.
     CELLS: tuple[Cell, ...] = (
         Cell(why="one row: an MTP draft step of one request", spec=dict(n=1, t=1)),
         Cell(why="single-token decode of eight requests: one row per table", spec=dict(n=8, t=1)),
         Cell(why="MTP-3 verify of one request", spec=dict(n=1, t=4)),
         Cell(why="MTP-3 verify of eight requests", spec=dict(n=8, t=4)),
+        Cell(why="MTP-4 verify across two request tables", spec=dict(n=2, t=5)),
     )
 
     note = """
-    `T` (`positions.shape[1]`) is a compile-time constant of the kernel: T = 1 and T = 4 compile
+    `T` (`positions.shape[1]`) is a compile-time constant of the kernel: T = 1, 4 and 5 compile
     once each.
     """
 

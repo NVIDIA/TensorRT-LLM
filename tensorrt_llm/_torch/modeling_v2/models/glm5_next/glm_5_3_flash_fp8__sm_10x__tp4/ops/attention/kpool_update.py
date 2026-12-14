@@ -125,6 +125,10 @@ class KpoolUpdate(OpWrapper):
             spec=dict(requests=64, tokens=4, kv=13312),
         ),
         Cell(
+            why="MTP-4 verify crossing a 32-token page with multiple writes to one pool",
+            spec=dict(requests=2, tokens=5, kv=67),
+        ),
+        Cell(
             why="single-token decode of eight 13K-token requests: 1-D positions",
             spec=dict(requests=8, tokens=1, kv=13312),
         ),

@@ -273,7 +273,7 @@ def test_flash_on_sm103_does_not_match(monkeypatch):
 
 
 # The block-FP8 target: the FP8_BLOCK_SCALES checkpoint on sm_100, tp4, FP8 KV cache, text only,
-# with no speculation or one-model MTP-Eagle at three linear drafts.
+# with no speculation or one-model MTP-Eagle at three or four linear drafts.
 
 _FP8 = "models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.modeling.ModelingV2Glm53FlashFp8Sm10xTp4"
 _TP4 = dict(world_size=4, tp_size=4, moe_tp_size=4, moe_ep_size=1, gpus_per_node=8)
@@ -324,6 +324,48 @@ def test_fp8_tp4_routes_to_the_fp8_target(allreduce_strategy, moe_backend, spec_
     assert _qualified(modeling_v2_resolve(_fp8_config(spec_config), llm_args)) == _FP8
 
 
+@pytest.mark.parametrize("draft_len", [3, 4])
+def test_fp8_rejection_sampling_routes_to_the_fp8_target(draft_len: int) -> None:
+    spec = MTPDecodingConfig(max_draft_len=draft_len, use_rejection_sampling=True)
+    assert _qualified(modeling_v2_resolve(_fp8_config(spec), _fp8_llm_args("require"))) == _FP8
+
+
+def test_fp8_draft_projection_uses_its_local_half_and_preserves_padding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4 import (
+        modeling,
+    )
+
+    ids = torch.tensor([1, -1, 2, -1])
+    hidden = torch.arange(32).view(4, 8).float()
+    embed = hidden + 32
+    norms = SimpleNamespace(enorm=torch.arange(1, 9), hnorm=torch.arange(9, 17))
+    core = SimpleNamespace(
+        w=SimpleNamespace(embed=embed),
+        mtp=SimpleNamespace(w=norms),
+        dims=SimpleNamespace(rms_eps=1e-6),
+        comm=SimpleNamespace(tp_size=4),
+        use_rejection_sampling=True,
+    )
+
+    def norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+        return torch.nn.functional.rms_norm(x, (8,), weight.float(), eps)
+
+    monkeypatch.setattr(modeling, "flashinfer_rmsnorm", norm)
+    expected = torch.cat(
+        [norm(embed[ids.clamp_min(0)], norms.enorm, 1e-6), norm(hidden, norms.hnorm, 1e-6)], dim=-1
+    )
+    for rank, ref in enumerate(expected.chunk(4, -1)):
+        core.comm.tp_rank = rank
+        shard = modeling._mtp_own_columns(core, ids, hidden)
+        assert shard.is_contiguous()
+        torch.testing.assert_close(shard, ref, rtol=0, atol=0)
+    assert ids.tolist() == [1, -1, 2, -1]
+
+
 def test_fp8_kv_cache_dtype_override_routes_to_the_fp8_target():
     """Deployments ask for the FP8 latent cache with kv_cache_config.dtype; the checkpoint declares none."""
     llm_args = _fp8_llm_args("require", kv_cache_config={"dtype": "fp8"})
@@ -358,7 +400,7 @@ def test_fp8_target_is_built_only_when_modeling_v2_is_set():
             _mtp3(acceptance_rate_window_size=8, acceptance_rate_threshold=0.3),
             "the acceptance-rate gate",
         ),
-        (_mtp3(use_rejection_sampling=True), "rejection sampling"),
+        (_mtp3(draft_moe_dtype="nvfp4"), "draft_moe_dtype=nvfp4"),
         (_mtp3(use_relaxed_acceptance_for_thinking=True), "relaxed acceptance"),
         (
             Eagle3DecodingConfig(max_draft_len=3, speculative_model="unused"),
@@ -378,7 +420,7 @@ def test_fp8_target_is_built_only_when_modeling_v2_is_set():
         "draft-length-schedule",
         "max-concurrency",
         "acceptance-rate-gate",
-        "rejection-sampling",
+        "draft-moe-dtype",
         "relaxed-acceptance",
         "eagle3",
         "ngram",
@@ -543,7 +585,11 @@ def test_fp8_engine_settings_it_does_not_run_are_declined(llm_kwargs, missed):
             {},
             "an LM head tied to the embedding",
         ),
-        (dict(spec_config=MTPDecodingConfig(max_draft_len=2)), {}, r"max_draft_len=2 \(only 3\)"),
+        (
+            dict(spec_config=MTPDecodingConfig(max_draft_len=2)),
+            {},
+            r"max_draft_len=2 \(only 3 or 4\)",
+        ),
         (
             dict(spec_config=MTPDecodingConfig(max_draft_len=3, use_mtp_vanilla=True)),
             {},
@@ -628,8 +674,8 @@ def test_fp8_constructor_refuses_what_route_declines():
     config.disable_mm_encoder = True
     with pytest.raises(ValueError, match="world_size=8 tp=8"):
         ModelingV2Glm53FlashFp8Sm10xTp4(config)
-    config = _fp8_config(_mtp3(use_rejection_sampling=True))
-    with pytest.raises(ValueError, match="rejection sampling; the vision encoder"):
+    config = _fp8_config(_mtp3(use_relaxed_acceptance_for_thinking=True))
+    with pytest.raises(ValueError, match="relaxed acceptance; the vision encoder"):
         ModelingV2Glm53FlashFp8Sm10xTp4(config)
 
 

@@ -20,7 +20,7 @@ head parallel) and all 64 (sequence-parallel context rows). Products of at most 
 BF16 copy of the weight, without quantizing the activation; larger ones, and the all-head
 products, quantize the rows 1 x 128 and run the blockwise FP8 GEMM.
 
-Generation rows (``generation_partial``; decode is ``T = 1``, an MTP verify ``T = 4``): the two
+Generation rows (``generation_partial``; decode is ``T = 1``, MTP verify ``T = 4`` or ``T = 5``): the two
 input GEMMs, then ``mla_prologue`` (the norms and both cache writes in one launch), then two
 branches: the selection (``kpool_update`` of the rows' pools, the indexer query, ``kpool_score``
 and ``kpool_select``: top-k, expansion to latent rows and packing in one launch) and the query

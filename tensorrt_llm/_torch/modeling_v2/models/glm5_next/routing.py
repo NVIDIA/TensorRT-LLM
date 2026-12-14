@@ -438,11 +438,9 @@ def _fp8_speculation_refused(spec_config: Optional[DecodingBaseConfig]) -> list[
     """The speculative features the block-FP8 target does not run; empty when it runs this config.
 
     It drafts with the checkpoint's own MTP layer, driven by the engine's one-model MTP-Eagle
-    worker at three linear drafts with strict acceptance. Its KDA layers verify exactly 1 + 3
-    tokens per request, so a draft length that changes between steps is declined, and its
-    draft embedding reads token ids only, never the -1 padding rejection sampling leaves in
-    the accepted tokens. A separate draft checkpoint, a draft tree, an MXFP8 draft head and a
-    draft MoE backend, none of which it builds, are declined rather than ignored.
+    worker with a fixed linear chain of three or four drafts. Both strict acceptance and
+    rejection sampling score the emitted tokens from the target distribution. A separate
+    checkpoint, a draft tree and alternate draft weight formats require different operands.
     """
     if spec_config is None:
         return []
@@ -452,7 +450,8 @@ def _fp8_speculation_refused(spec_config: Optional[DecodingBaseConfig]) -> list[
         f"{spec_config.spec_dec_mode.name} (only one-model MTP-Eagle)": (
             not spec_config.spec_dec_mode.is_mtp_eagle_one_model()
         ),
-        f"max_draft_len={spec_config.max_draft_len} (only 3)": spec_config.max_draft_len != 3,
+        f"max_draft_len={spec_config.max_draft_len} (only 3 or 4)": spec_config.max_draft_len
+        not in (3, 4),
         "draft trees": spec_config.max_total_draft_tokens != spec_config.max_draft_len,
         "a dynamic draft tree": spec_config.use_dynamic_tree,
         # max_concurrency is translated into a draft-length schedule.
@@ -461,12 +460,13 @@ def _fp8_speculation_refused(spec_config: Optional[DecodingBaseConfig]) -> list[
         # step runs with no drafts.
         "the acceptance-rate gate": bool(spec_config.acceptance_rate_window_size)
         and spec_config.acceptance_rate_threshold is not None,
-        "rejection sampling": spec_config.use_rejection_sampling,
         "relaxed acceptance": spec_config.use_relaxed_acceptance_for_thinking,
         "a separate speculative checkpoint": spec_config.speculative_model is not None,
         f"draft_lm_head_dtype={spec_config.draft_lm_head_dtype} (only auto)": (
             spec_config.draft_lm_head_dtype != "auto"
         ),
+        f"draft_moe_dtype={spec_config.draft_moe_dtype} (only auto)": spec_config.draft_moe_dtype
+        != "auto",
         f"draft MoE backend {spec_config.moe_backend}": spec_config.moe_backend is not None,
     }
     return [name for name, present in refused.items() if present]

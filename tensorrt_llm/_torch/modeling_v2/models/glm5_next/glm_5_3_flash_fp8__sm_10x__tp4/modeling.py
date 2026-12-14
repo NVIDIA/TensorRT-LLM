@@ -4,7 +4,7 @@
 
 The checkpoint is the composite ``Glm5NextForConditionalGeneration`` release, served text
 only (``disable_mm_encoder``). The engine builds ``ModelingV2Glm53FlashFp8Sm10xTp4``, a
-``DecoderModelForCausalLM`` shell around ``Glm53FlashFp8Sm10xTp4Core``; one-model MTP-3
+``DecoderModelForCausalLM`` shell around ``Glm53FlashFp8Sm10xTp4Core``; one-model MTP
 drafts with the checkpoint's MTP layer through the engine's speculative worker.
 
 Each step runs one of two targets:
@@ -441,11 +441,19 @@ def _mtp_own_columns(
     ``cat(enorm(embed(input_ids)), hnorm(hidden_states))[:, rank's quarter]``."""
     mtp = core.mtp
     eps = core.dims.rms_eps
-    e = flashinfer_rmsnorm(torch.nn.functional.embedding(input_ids, core.w.embed), mtp.w.enorm, eps)
-    h = flashinfer_rmsnorm(hidden_states, mtp.w.hnorm, eps)
-    joined = torch.cat([e, h], dim=-1)
-    tp, rank = core.comm.tp_size, core.comm.tp_rank
-    return torch.chunk(joined, tp, dim=-1)[rank].contiguous()
+    # The first two TP ranks own the embedding columns, the last two the hidden
+    # columns. RMSNorm still reduces over all 4096 features of the selected half.
+    half, shard = divmod(core.comm.tp_rank, core.comm.tp_size // 2)
+    if half == 0:
+        if core.use_rejection_sampling:
+            # The worker leaves -1 in the unused tail of each verification window.
+            # Keep the original accepted-token buffer intact for the sampler.
+            input_ids = input_ids.masked_fill(input_ids == -1, 0)
+        inputs = torch.nn.functional.embedding(input_ids, core.w.embed)
+        normalized = flashinfer_rmsnorm(inputs, mtp.w.enorm, eps)
+    else:
+        normalized = flashinfer_rmsnorm(hidden_states, mtp.w.hnorm, eps)
+    return normalized.chunk(core.comm.tp_size // 2, dim=-1)[shard].contiguous()
 
 
 class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
@@ -457,6 +465,7 @@ class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
         spec = model_config.spec_config
         mtp = spec is not None and spec.spec_dec_mode.is_mtp_one_model()
         self.text_config = text_config
+        self.use_rejection_sampling = mtp and spec.use_rejection_sampling
         self.dims = Dims.from_config(
             text_config,
             model_config.mapping,
@@ -615,7 +624,8 @@ class MTPLayer:
     """The checkpoint's MTP layer as the speculative worker drives it: ``__call__`` runs the
     layer (whose output is already ``shared_head.norm``-ed, unlike DeepSeek's) and
     ``shared_head`` projects it, without another norm, to this rank's vocabulary shard of
-    the draft logits; the worker's greedy draft sampler gathers the argmax across ranks."""
+    the draft logits. The worker gathers the vocabulary for rejection sampling and only
+    the local maxima for greedy drafts."""
 
     def __init__(self, core: Glm53FlashFp8Sm10xTp4Core) -> None:
         self.core = core
@@ -790,6 +800,8 @@ class ModelingV2Glm53FlashFp8Sm10xTp4(
         self.model.post_load_weights()
         if self._head is None:
             self._head = _VocabParallelHead(self.lm_head, self.model.comm)
+            if self.model.use_rejection_sampling:
+                self.spec_worker.enable_draft_logits_gather_op(self.model.comm.gather_vocab)
 
     # -- forward -------------------------------------------------------------------------
 

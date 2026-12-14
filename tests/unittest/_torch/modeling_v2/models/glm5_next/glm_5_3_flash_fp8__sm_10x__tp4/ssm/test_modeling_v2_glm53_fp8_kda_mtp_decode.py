@@ -49,10 +49,13 @@ STATE_ROW = HEADS * HEAD_DIM * HEAD_DIM
 #: The committed fp32 state's band, as a fraction of the used rows' largest entry (see the cells test).
 STATE_BAND = 1e-4
 
-# The MTP-3 verify steps the shipped target runs, by target directory under `models/`: GLM-5.3-Flash's KDA at
-# TP4, 1 + 3 tokens per request, CUDA-graph batches up to 64 requests, previous rounds accepting 0..3 drafts;
-# the pool bf16 (the default recurrent-state dtype) or fp32.
+# The TP4 target verifies one committed token followed by three or four drafts.
+# Exercise both the committed state and the pending prefix carried across rounds.
 CELLS: tuple[Cell, ...] = op.CELLS + (
+    Cell(
+        why="MTP-4 verify with no, partial and full acceptance on an fp32 pool",
+        spec=dict(batch=3, num_spec=4, pending=(0, 2, 4), state_dtype=torch.float32, pool=8),
+    ),
     Cell(
         why="MTP-3 verify of 1 request, 2 drafts pending, bf16 pool: the cluster-pair kernel",
         spec=dict(batch=1, num_spec=3, pending=(2,), state_dtype=torch.bfloat16, pool=8),

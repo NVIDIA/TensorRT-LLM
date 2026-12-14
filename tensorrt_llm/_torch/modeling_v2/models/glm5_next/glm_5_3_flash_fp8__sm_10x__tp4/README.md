@@ -4,7 +4,7 @@
 # GLM-5.3-Flash FP8 on 4x B200 / B300: deployment
 
 This target (`glm_5_3_flash_fp8__sm_10x__tp4`) serves the GLM-5.3-Flash FP8 checkpoint on four Blackwell GPUs of one
-node, B200 / GB200 (sm_100) or B300 / GB300 (sm_103), with tensor parallelism 4 and MTP-3 speculative decoding.
+node, B200 / GB200 (sm_100) or B300 / GB300 (sm_103), with tensor parallelism 4 and optional MTP speculative decoding at a fixed draft length of 3 or 4.
 Compared with a standard
 GLM-5.3-Flash deployment, it needs `modeling_v2: require` in the server config and a larger `--max_num_tokens`; its
 CUDA kernels are in the glm5_next family library the build compiles.
@@ -89,6 +89,28 @@ temperature 0), the median of two runs of 32 requests at C1 and 64 or 128 at C8 
 
 The accuracy-harness rows are `test_accuracy.py` (5-shot, no chat template, the CI protocol); the last row asks
 the server above zero-shot through its OpenAI chat endpoint (greedy, chat template), a different protocol.
+
+## Sampling for RL rollouts
+
+For stochastic rollouts, the one-model MTP worker can sample draft tokens and verify
+them with rejection sampling. Start with three drafts. Four drafts increase the number
+of tokens each request verifies per step from four to five. Measure the time to finish
+all trajectories at the intended concurrency before choosing the longer chain.
+
+```yaml
+speculative_config:
+  decoding_type: MTP
+  max_draft_len: 3
+  use_rejection_sampling: true
+  use_relaxed_acceptance_for_thinking: false
+```
+
+Leave both draft weight formats on `auto`. For each generated token, request the
+target model's log probability with `logprobs=0` and `logprobs_simple_format=True`.
+At temperature 1 without filters, the raw log probability matches the sampling
+distribution. If only temperature changes, use `logprobs_mode="processed"` and apply
+the same temperature when scoring on the trainer. One-model speculative decoding
+does not support processed log probabilities with top-k or top-p filtering.
 
 ## Updating the rollout policy
 
