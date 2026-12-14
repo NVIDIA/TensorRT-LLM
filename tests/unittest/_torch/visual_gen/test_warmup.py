@@ -6,6 +6,7 @@
 import contextlib
 import inspect
 import weakref
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -56,7 +57,7 @@ def _mock_cuda_capture(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     state = SimpleNamespace(capturing=False)
 
     @contextlib.contextmanager
-    def capture(*_args: object):
+    def capture(*_args: object) -> Iterator[None]:
         state.capturing = True
         try:
             yield
@@ -964,7 +965,7 @@ class TestWarmupPhasing:
         seen = []
 
         @contextlib.contextmanager
-        def fake_autotune(**kwargs):
+        def fake_autotune(**kwargs: object) -> Iterator[None]:
             nonlocal autotune_active
             autotune_active = True
             try:

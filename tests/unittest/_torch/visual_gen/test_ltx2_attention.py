@@ -119,7 +119,7 @@ def test_ulysses_head_plan_skips_ltx2_cross_attention(monkeypatch: pytest.Monkey
 
     plans = []
 
-    def record_plan(inner, **kwargs):
+    def record_plan(inner: object, **kwargs: object) -> object:
         plans.append(kwargs["ulysses_head_plan"])
         return inner
 

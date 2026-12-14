@@ -1,16 +1,25 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from __future__ import annotations
+
 from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
 
+if TYPE_CHECKING:
+    from tensorrt_llm.visual_gen.args import VisualGenArgs
+    from tensorrt_llm.visual_gen.visual_gen import VisualGen
 
-def _record_worker_pipeline(directory: Path, ce_marker_dir: Path | None = None, **worker_args):
+
+def _record_worker_pipeline(
+    directory: Path, ce_marker_dir: Path | None = None, **worker_args: Any
+) -> None:
     import torch.distributed as dist
 
     from tensorrt_llm._torch.visual_gen import executor
@@ -50,7 +59,9 @@ def _record_worker_pipeline(directory: Path, ce_marker_dir: Path | None = None, 
         run_diffusion_worker(**worker_args)
 
 
-def load_default_h3_visual_gen(args, *, ce_marker_dir: Path | None = None):
+def load_default_h3_visual_gen(
+    args: VisualGenArgs, *, ce_marker_dir: Path | None = None
+) -> VisualGen:
     """Start the public executor and check the pipeline instance loaded by every rank."""
     from tensorrt_llm import VisualGen
     from tensorrt_llm._torch.visual_gen import executor

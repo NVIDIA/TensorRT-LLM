@@ -19,6 +19,7 @@ import queue
 import threading
 from datetime import timedelta
 from types import SimpleNamespace
+from typing import NoReturn
 
 import pytest
 import torch
@@ -46,7 +47,7 @@ def test_request_waits_for_peer_completion_before_publishing(
     group_creations = []
     set_timeouts = []
 
-    def new_group(**kwargs):
+    def new_group(**kwargs: object) -> object:
         group_creations.append(kwargs)
         return status_group
 
@@ -71,7 +72,7 @@ def test_request_waits_for_peer_completion_before_publishing(
     )
     monkeypatch.setattr(executor_module, "_cuda_memory_logging_enabled", lambda: False)
 
-    def make_executor(rank: int):
+    def make_executor(rank: int) -> executor_module.DiffusionExecutor:
         executor = object.__new__(executor_module.DiffusionExecutor)
         executor.rank = rank
         executor.world_size = 2
@@ -91,7 +92,7 @@ def test_request_waits_for_peer_completion_before_publishing(
             classify_request_failure=lambda _: "server",
         )
 
-        def run_inference(_):
+        def run_inference(_: object) -> SimpleNamespace:
             if rank == 1:
                 assert rank_one_may_finish.wait(timeout=10)
             if failure_stage not in ("before_ce", "before_ce_fatal"):
@@ -202,7 +203,7 @@ def test_ce_request_group_creation_failure_is_terminal(monkeypatch: pytest.Monke
     )
     monkeypatch.setattr(executor_module, "_cuda_memory_logging_enabled", lambda: False)
 
-    def fail_group_creation(**_):
+    def fail_group_creation(**_: object) -> NoReturn:
         raise RuntimeError("Gloo rendezvous failed")
 
     monkeypatch.setattr(executor_module.dist, "new_group", fail_group_creation)

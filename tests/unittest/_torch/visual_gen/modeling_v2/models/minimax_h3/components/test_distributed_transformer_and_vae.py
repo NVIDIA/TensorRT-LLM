@@ -7,6 +7,7 @@ import os
 from collections.abc import Callable
 from datetime import timedelta
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -277,7 +278,7 @@ def _logic_h3_ulysses_and_parallel_vae(
                 prepare, calls = deco_attention.prepare, []
                 local_heads = 4 // ulysses_size
 
-                def recording(q, *args, **kwargs):
+                def recording(q: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
                     assert q.shape == (1, 8194, local_heads, 128) and kwargs["rows"] is None
                     assert args[4] == (16, deco_attention.default_rank())
                     grams = kwargs["grams"]
