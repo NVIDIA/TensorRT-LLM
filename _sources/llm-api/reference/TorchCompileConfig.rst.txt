@@ -8,4 +8,4 @@ TorchCompileConfig
     :special-members: __init__
     :member-order: groupwise
     :inherited-members:
-    :exclude-members: parse_file,model_rebuild,schema_json,parse_obj,model_post_init,model_dump,construct,model_validate_json,update_forward_refs,model_config,copy,json,model_validate_strings,model_dump_json,validate,model_extra,model_fields_set,Config,model_json_schema,model_parametrized_name,parse_raw,dict,model_computed_fields,model_fields,schema,model_copy,model_construct,model_validate,from_orm
+    :exclude-members: dict,model_fields,model_validate_strings,parse_obj,schema,model_rebuild,model_parametrized_name,model_fields_set,validate,model_dump,model_post_init,model_computed_fields,model_json_schema,model_construct,update_forward_refs,from_orm,parse_file,construct,model_validate_json,schema_json,model_config,parse_raw,json,Config,copy,model_copy,model_extra,model_validate,model_dump_json
