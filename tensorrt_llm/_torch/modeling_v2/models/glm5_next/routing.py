@@ -546,8 +546,8 @@ def _fp8_refused(
     (:func:`fp8_model_refused`). Its sparse attention reads an FP8 latent cache. Its MoE kernels
     read the routed experts in the checkpoint's layout, which only the TRTLLM backend keeps (AUTO
     resolves to it here), run every row of a step in one call, and do no load balancing or DWDP.
-    Its forward builds the step's schedule on the host, so it runs no prefill CUDA graphs and is
-    not compiled. It loads the checkpoint's weights, computes the logits in BF16 and runs its
+    The host schedules the live rows outside the breakable prefill graph. The decoder body
+    is not torch.compile compatible. It loads the checkpoint's weights, computes the logits in BF16 and runs its
     collectives on the one-shot all-reduce (NCCL above the one-shot row limit). Each of these is
     declined rather than ignored.
     """
@@ -569,7 +569,8 @@ def _fp8_refused(
         ),
         f"DWDP ({llm_args.dwdp_config})": llm_args.dwdp_config is not None,
         f"prefill CUDA graphs ({llm_args.prefill_cuda_graph_backend})": (
-            llm_args.prefill_cuda_graph_backend != PrefillCudaGraphBackend.DISABLED
+            llm_args.prefill_cuda_graph_backend
+            not in (PrefillCudaGraphBackend.DISABLED, PrefillCudaGraphBackend.BREAKABLE)
         ),
         "torch.compile": llm_args.torch_compile_config is not None,
         f"load_format {load_format} (only AUTO)": llm_args.load_format != LoadFormat.AUTO,

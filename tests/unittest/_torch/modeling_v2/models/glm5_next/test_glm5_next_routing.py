@@ -366,6 +366,12 @@ def test_fp8_draft_projection_uses_its_local_half_and_preserves_padding(
     assert ids.tolist() == [1, -1, 2, -1]
 
 
+def test_fp8_breakable_prefill_with_rejection_sampling():
+    spec = MTPDecodingConfig(max_draft_len=3, use_rejection_sampling=True)
+    args = _fp8_llm_args("require", prefill_cuda_graph_backend="breakable")
+    assert _qualified(modeling_v2_resolve(_fp8_config(spec), args)) == _FP8
+
+
 def test_fp8_kv_cache_dtype_override_routes_to_the_fp8_target():
     """Deployments ask for the FP8 latent cache with kv_cache_config.dtype; the checkpoint declares none."""
     llm_args = _fp8_llm_args("require", kv_cache_config={"dtype": "fp8"})
@@ -470,7 +476,6 @@ def test_fp8_target_ignores_the_built_in_shared_expert_fusion_flag(monkeypatch):
 @pytest.mark.parametrize(
     "llm_kwargs, missed",
     [
-        (dict(prefill_cuda_graph_backend="breakable"), r"prefill CUDA graphs \(breakable\)"),
         (dict(prefill_cuda_graph_backend="piecewise"), r"prefill CUDA graphs \(piecewise\)"),
         (dict(torch_compile_config={}), "torch.compile"),
         (dict(load_format="dummy"), r"load_format DUMMY \(only AUTO\)"),
@@ -488,7 +493,6 @@ def test_fp8_target_ignores_the_built_in_shared_expert_fusion_flag(monkeypatch):
         ),
     ],
     ids=[
-        "breakable-prefill-graphs",
         "piecewise-prefill-graphs",
         "torch-compile",
         "dummy-weights",

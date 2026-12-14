@@ -112,6 +112,23 @@ distribution. If only temperature changes, use `logprobs_mode="processed"` and a
 the same temperature when scoring on the trainer. One-model speculative decoding
 does not support processed log probabilities with top-k or top-p filtering.
 
+## Breakable prefill CUDA graphs
+
+The decoder can capture row-local work and TP collectives at fixed token counts.
+KDA and sparse attention read the current step's cache slots and live token ranges
+between graph segments. The output head and the MTP worker receive only live rows.
+The following optional settings cover prefill steps of up to 16,384 tokens.
+
+```yaml
+prefill_cuda_graph_backend: breakable
+prefill_capture_num_tokens: [128, 256, 512, 1024, 2048, 4096, 8192, 12288, 16384]
+```
+
+Prefill and generation select sparse pools with the same tie rule and visit them in
+ascending order. A different padded size can still select different GEMM or mHC
+tactics. Check rollout log probabilities against the trainer at the batch sizes
+and capture buckets used for training.
+
 ## Updating the rollout policy
 
 Start with the block-FP8 checkpoint and `load_format: auto`. Set `modeling_v2: require`,

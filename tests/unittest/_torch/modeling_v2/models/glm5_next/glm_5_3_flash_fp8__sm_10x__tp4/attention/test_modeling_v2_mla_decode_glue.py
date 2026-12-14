@@ -138,3 +138,63 @@ def test_kpool_select_matches_reference(cell, certifying):  # noqa: F811
     ref = kpool_select.reference(*args, **kwargs)
     for got, want in zip(out, ref):
         assert torch.equal(got, want)
+
+
+def test_prefill_graph_uses_live_attention_rows():
+    """Two different attention layouts replay one bucket without writing cache padding."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.modeling_v2.catalog.graph.eager_on_graph import eager_on_graph
+    from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.modeling import (
+        PrefillTarget,
+    )
+    from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
+        BreakableCUDAGraph,
+        BreakableCUDAGraphCapture,
+    )
+
+    def partial(x, step, metadata):
+        assert metadata is step.metadata
+        assert x.shape[0] == metadata.length
+        metadata.cache[: metadata.length].copy_(x + metadata.offset)
+        return metadata.cache[: metadata.length]
+
+    def schedule(n, verify, offset):
+        return SimpleNamespace(
+            num_ctx_tokens=n - verify,
+            num_generation_tokens=verify,
+            metadata=SimpleNamespace(
+                length=n, offset=offset, cache=torch.full((16, 4), -1.0, device="cuda")
+            ),
+        )
+
+    attention = SimpleNamespace(partial=partial)
+    core = SimpleNamespace(
+        layers=[SimpleNamespace(is_kda=True, attention=attention)],
+        comm=SimpleNamespace(tp_size=4),
+        _graph_step=None,
+    )
+    target = PrefillTarget(core)
+    with torch.cuda.stream(torch.cuda.Stream()):
+        core._graph_step = schedule(16, 0, 0)
+        x = torch.arange(64, dtype=torch.float32, device="cuda").view(16, 4)
+
+        def forward():
+            out = torch.empty_like(x)
+            eager_on_graph(x + 1, out, 0, inner=target._live_attention)
+            return out * 2
+
+        forward()
+        graph = BreakableCUDAGraph()
+        with BreakableCUDAGraphCapture(
+            graph, pool=torch.cuda.graph_pool_handle(), stream=torch.cuda.current_stream()
+        ):
+            result = forward()
+        for n, verify, offset in ((7, 4, 2), (16, 0, 7), (1, 0, 3)):
+            core._graph_step = schedule(n, verify, offset)
+            x.add_(1)
+            graph.replay()
+            torch.testing.assert_close(result[:n], (x[:n] + 1 + offset) * 2, atol=0, rtol=0)
+            assert not result[n:].count_nonzero()
+            assert torch.all(core._graph_step.metadata.cache[n:] == -1)
+        graph.reset()

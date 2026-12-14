@@ -40,6 +40,7 @@ from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.sparse.glm_kpool.metadata import Glm5NextMamba2Metadata
 from tensorrt_llm._torch.distributed.ops import get_allreduce_workspace
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import (
     disable_v2_by_default,
     step_contract_enabled,
@@ -47,12 +48,15 @@ from tensorrt_llm._torch.modeling_v2._router_index import (
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allreduce import allreduce, allreduce_group_args
 from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducescatter
+from tensorrt_llm._torch.modeling_v2.catalog.graph.eager_on_graph import eager_on_graph
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.speculative import get_spec_worker, should_use_separate_draft_kv_cache
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
 from tensorrt_llm.inputs.multimodal_data import has_multimodal_input
+from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping as ParallelMapping
 
@@ -245,7 +249,10 @@ class PrefillTarget:
         x = flashinfer_rmsnorm(x, layers[0].input_norm, eps)
         for i, layer in enumerate(layers):
             full = comm.gather(x, num_tokens)
-            if layer.is_kda:
+            if core._graph_step is not None:
+                partial = torch.empty_like(full)
+                eager_on_graph(full, partial, i, inner=self._live_attention)
+            elif layer.is_kda:
                 partial = layer.attention.partial(full, step, attn_metadata)
             else:
                 partial = self._mla_partial(layer.attention, full, step, rows)
@@ -264,6 +271,21 @@ class PrefillTarget:
                 residual = layer.hc_ffn.post_mapping(mlp_out, residual, post, comb)
             del mlp_out
         return comm.gather(_collapse_streams(residual, core.w.final_norm, eps), num_tokens)
+
+    def _live_attention(self, full: torch.Tensor, out: torch.Tensor, index: int) -> None:
+        """Use only real tokens for KDA, MLA and cache writes, then initialize every graph row."""
+        step = self.core._graph_step
+        assert step is not None, "prefill attention needs the current batch's schedule"
+        n = step.num_ctx_tokens + step.num_generation_tokens
+        layer = self.core.layers[index]
+        live = full[:n]
+        if layer.is_kda:
+            value = layer.attention.partial(live, step, step.metadata)
+        else:
+            rows = -(-n // self.comm.tp_size)
+            value = self._mla_partial(layer.attention, live, step, rows)
+        out[:n].copy_(value)
+        out[n:].zero_()
 
     def mtp_forward(
         self, step: StepSchedule, input_ids: torch.Tensor, hidden_states: torch.Tensor
@@ -476,6 +498,9 @@ class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
         self.layers: list[_Layer] = []
         self.mtp: Optional[_Mtp] = None
         self.comm: Optional[_Comm] = None
+        # The engine replays the decoder body without re-entering its forward.
+        # Only the outer shell and the attention breaks read the live schedule.
+        self._graph_step: Optional[StepSchedule] = None
         self._prefill: Optional[PrefillTarget] = None
         self._decode: Optional[DecodeTarget] = None
         # Read once: TRTLLM_MODELING_V2_VALIDATE asks the first forward to check the metadata
@@ -554,7 +579,8 @@ class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
         target = self.select_target(attn_metadata)
         if self._contract_pending:
             self._check_step_contract(attn_metadata)
-        return target.forward(StepSchedule.build(attn_metadata), input_ids, attn_metadata)
+        step = self._graph_step or StepSchedule.build(attn_metadata)
+        return target.forward(step, input_ids, attn_metadata)
 
     def _check_step_contract(self, attn_metadata: AttentionMetadata) -> None:
         """Opt-in first-forward fail-fast (``TRTLLM_MODELING_V2_VALIDATE``): every field of the
@@ -695,6 +721,9 @@ def _normalize_top_config(config: PretrainedConfig, text: PretrainedConfig) -> N
 
 
 @disable_v2_by_default
+@PrefillCudaGraph.supported(
+    when=lambda f: f.backend == PrefillCudaGraphBackend.BREAKABLE and not f.attention_dp
+)
 class ModelingV2Glm53FlashFp8Sm10xTp4(
     DecoderModelForCausalLM[Glm53FlashFp8Sm10xTp4Core, PretrainedConfig]
 ):
@@ -823,6 +852,7 @@ class ModelingV2Glm53FlashFp8Sm10xTp4(
         """One engine step. ``resource_manager`` stays inside ``**kwargs``, and ``position_ids``
         reaches the worker in the engine's ``[1, T]`` shape (the worker squeezes it itself).
 
+<<<<<<< HEAD
         A step padded for a prefill CUDA graph or attention-DP peers (``padded_num_tokens``,
         neither of which this deployment runs) is cut back to its ``num_tokens`` rows before
         the decoder, as the built-in model cuts its output. Context logits go through the
@@ -834,14 +864,35 @@ class ModelingV2Glm53FlashFp8Sm10xTp4(
         if attn_metadata.padded_num_tokens is not None:
             num_tokens = attn_metadata.num_tokens
             input_ids = input_ids[:num_tokens]
+=======
+        The breakable prefill graph runs row-local work and collectives at the bucket
+        size. Its attention breaks use only live rows. The logits processor and MTP worker
+        always see the unpadded step."""
+        multimodal = kwargs.get("multimodal_params")
+        assert not multimodal, "this target serves text only"
+        graph = attn_metadata.num_contexts > 0 and is_in_breakable_cuda_graph()
+        if graph:
+            self.model._graph_step = StepSchedule.build(attn_metadata)
+        elif attn_metadata.padded_num_tokens is not None:
+            input_ids = input_ids[: attn_metadata.num_tokens]
+>>>>>>> d85a3f342a ([None][perf] Capture breakable prefill graphs for GLM-5.3-Flash FP8 TP4)
             if position_ids is not None:
-                position_ids = position_ids[..., :num_tokens]
-        hidden = self.model(
-            attn_metadata=attn_metadata,
-            input_ids=input_ids,
-            position_ids=position_ids,
-            inputs_embeds=inputs_embeds,
-        )
+                position_ids = position_ids[..., : attn_metadata.num_tokens]
+        try:
+            hidden = self.model(
+                attn_metadata=attn_metadata,
+                input_ids=input_ids,
+                position_ids=position_ids,
+                inputs_embeds=inputs_embeds,
+            )
+        finally:
+            if graph:
+                self.model._graph_step = None
+        if graph and attn_metadata.padded_num_tokens is not None:
+            n = attn_metadata.num_tokens
+            input_ids, hidden = input_ids[:n], hidden[:n]
+            if position_ids is not None:
+                position_ids = position_ids[..., :n]
         head = self._head
         if self.spec_worker is None:
             if return_context_logits:
