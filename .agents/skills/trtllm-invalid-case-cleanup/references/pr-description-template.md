@@ -35,7 +35,7 @@ GH_CONFIG_DIR="${GH_CONFIG_DIR:-$HOME/.config/gh}" gh pr create \
 
 | # | Entry or test | Criterion | Type | Owner | Why it is invalid (evidence) | Change | Coverage afterwards |
 |---|---|---|---|---|---|---|---|
-| 1 | `<node id or list entry>` | C1 / C2 | `<Type from the skill report>` | `<list entry or test>: <name> (<sha>)`; or `@NVIDIA/trt-llm-...` when that author is missing or inactive | `<what the test claims or schedule expects> vs <what happens>`, `path/to/file.py:<line>`. History: `<link or unavailable>`. Skipped since: `<date or no tracked start>` | removed from `l0_x.yml` / moved to `l0_y.yml` / fixed / unlisted / obsolete waive removed | still runs on `<stage>` via `<test>`; or **lost** |
+| 1 | `<node id or list entry>` | C1 / C2 | `<Type from the skill report>` | `<list entry or test>: <name> (<sha>)`; or `@NVIDIA/trt-llm-...` when that author is missing or inactive | `<what the test claims or schedule expects> vs <what happens>`, `path/to/file.py:<line>`. History: `<link or unavailable>`. Skipped since: `<date or no tracked start>` | removed from `l0_x.yml` / fixed / unlisted / obsolete waive removed | still runs on `<stage>` via `<test>`; or **lost** |
 
 ## Manual Review
 
@@ -59,7 +59,7 @@ Use the step 6 report format. Include one row per distinct entry and name every 
 
 ## Test placement
 
-<One sentence per moved or retained entry explaining which live stage runs it now and why frequency/cost match `tests/AGENTS.md`, or `none`.>
+<For each retained entry, name the live stage or QA lane that already runs it and explain why frequency/cost match `tests/AGENTS.md`, or write `none`. Put proposed moves and fixes that enable execution in Cleanup Deferred, naming the destination and the explicit stage or QA run needed for the owner to proceed under step 7.>
 
 ## Validation
 
@@ -69,7 +69,7 @@ Use the step 6 report format. Include one row per distinct entry and name every 
 - [ ] Targeted CPU list-contract tests with a matching build, when applicable
 - [ ] Rendered entry counts checked against affected live L0 split counts, including the exact count for multi-node PerfSanity
 - [ ] Edited QA lists validated with their consumer and live group contents checked, when applicable
-- For removals or moves: request explicit CPU L0 coverage (for example, `/bot run --disable-cbts --stage-list "CPU-Generic-*"` after the normal run).
+- For removals: request explicit CPU L0 coverage (for example, `/bot run --disable-cbts --stage-list "CPU-Generic-*"` after the normal run).
 - Report each result against the assembled publication tree. Record missing checks below.
 - Not run locally: <check and reason, or "none">
 
