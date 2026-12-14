@@ -3,10 +3,9 @@
 
 # MoE Developer Guide
 
-The same routed-expert kernel can serve a configurable Modeling V1 layer and a
-deployment-specific Modeling V2 model. They agree on what the kernel reads and
-computes. They need not agree on how to load weights, which rows to send to a
-peer or how long a tensor stays valid.
+**Share weight packing and kernel launches, not the MoE schedule.**
+In Modeling V1, `ConfigurableMoE` delegates scheduling to `MoEScheduler`.
+In Modeling V2, the model schedules the layer and calls stateless ops.
 
 Use [Architecture](#architecture) to follow a token, [Design Principles & Ownership](#design-principles--ownership)
 to place a change and [Lifecycle & Correctness](#lifecycle--correctness) to check when it is safe.
@@ -46,27 +45,41 @@ Input Hidden States
 
 ### Modeling V1 vs Modeling V2 Execution Boundaries
 
-For example, TRTLLM-Gen NVFP4 has two ways to produce the same packed FC1 layout.
-V1's [quantization method](quantization.py) transforms registered parameters in place.
-V2's [DeepSeek R1 loader](../../modeling_v2/models/deepseek_v3/r1_0528_nvfp4__sm_10x__default/weights.py)
-packs one expert at a time. Both use [the same packing rules](../core/trtllm_gen/nvfp4.py).
-At inference, V1's [runner](moe_op_backend.py) and V2's
-[`trtllm_gen_nvfp4_moe`](../../modeling_v2/catalog/moe/trtllm_gen_nvfp4_moe.py)
-can call the [same launcher](../core/trtllm_gen/launcher.py) without constructing
-each other's layers.
+For TRTLLM-Gen NVFP4, V1's [quantization method](quantization.py) packs FC1
+parameters in place. V2's [DeepSeek R1 loader](../../modeling_v2/models/deepseek_v3/r1_0528_nvfp4__sm_10x__default/weights.py)
+packs one expert at a time using the [same packing rules](../core/trtllm_gen/nvfp4.py).
+At inference, both paths use the [regular launcher](../core/trtllm_gen/launcher.py)
+in `moe/core/`. V1's [runner](moe_op_backend.py) also has a separate decode path.
 
-| Location under `tensorrt_llm/_torch/` | Responsibility | Lifetime |
+| When | Modeling V1 (`moe/fused_moe/`) | Modeling V2 (`modeling_v2/`) |
 |---|---|---|
-| `moe/fused_moe/` (V1) | Select and build a layer, manage module weights, schedule its work | The layer can be refit or rebound |
-| `modeling_v2/` (V2) | Route to a `ModelCore`, prepare operands and call ops from `Target.forward` | The deployment fixes the available paths at load |
-| `moe/core/` | Define the physical operand layout, packing operations and kernel launch functions | Callers supply operands and own their storage |
+| At load | The selected implementation registers parameters it can later refit or rebind | The `ModelCore` binds packed weights and scales and fixes the available paths and thresholds |
+| Each step | `MoEScheduler` coordinates the layer's components | The `ModelCore` picks a `Target`. Prefill and decode schedule their own ops over the same weights |
+| Each expert call | `run_moe` reads the implementation's current parameters | A stateless [`OpWrapper`](../../modeling_v2/catalog/_op.py) takes step inputs, weights, configuration and any workspace explicitly. `__call__` reads nothing from `self` |
 
-`moe/fused_moe/` must not import `modeling_v2`. New V2 models must not import,
-subclass or call V1 MoE layers or their private quantization helpers. A shared
-engine service such as the expert load balancer is not a V1 model layer.
-See [Modeling V1 code](../../modeling_v2/README.md#modeling-v1-code) and the
-[V2 merge rules](../../modeling_v2/CODE_RULES.md). Trace existing adapters when
-changing them; their dependencies are not a template for new models.
+Neither `moe/core/` nor `moe/fused_moe/` may import `modeling_v2`. New V2 code
+must not import, subclass or call [V1 model code](../../modeling_v2/README.md#modeling-v1-code),
+including private quantization helpers, even at load or for shapes outside
+the fast path. Wrapping `create_moe` or a `MoEImplBase` instance in an op
+still couples the model to V1.
+
+### Scheduling in `Target.forward` (Modeling V2)
+
+In the [DeepSeek R1 NVFP4 trunk](../../modeling_v2/models/deepseek_v3/r1_0528_nvfp4__sm_10x__default/modeling.py),
+both Targets launch the shared expert on a side stream. On the main stream,
+`_experts` routes and quantizes each chunk and passes the slot IDs and bound
+weights to [`trtllm_gen_nvfp4_moe`](../../modeling_v2/catalog/moe/trtllm_gen_nvfp4_moe.py).
+The Target joins the streams before adding the outputs. The op sees one chunk.
+
+A shared pure function can compute chunk sizes. Keep the loop, communication
+and stream dependencies visible in `Target.forward` and its helpers, in
+execution order. The model or runtime owns reusable buffers and expert
+load-balancer state.
+
+If token count changes **which ops run**, for example to fuse the top-k
+reduction with the next normalization, the Target chooses the sequence.
+If input shape only changes **which kernel implements the same op**, the
+[op makes that choice](../../modeling_v2/CODE_RULES.md#what-is-decided-where-and-when).
 
 ### ConfigurableMoE: The Orchestrator (Modeling V1)
 
@@ -92,7 +105,7 @@ for compatibility and reference use, not new features.
 
 ### Scheduler Selection (`MoESchedulerKind`)
 
-[`MoEImplBase`](impl_base.py) copies `scheduler_kind` from the leaf's descriptor.
+In V1, [`MoEImplBase`](impl_base.py) copies `scheduler_kind` from the leaf's descriptor.
 [`create_moe_scheduler`](moe_scheduler.py) uses that value to decide **who
 exchanges tokens across expert-parallel (EP) ranks**. The GEMM library alone
 does not tell you: DeepGEMM has both kinds of implementation.
@@ -162,9 +175,9 @@ join it via `MoERunContext.before_launch`. Weight migration waits until after
 |---|---|---|
 | Routing semantics, activation, layer format and optional model features | Model | It knows the checkpoint, layer and other consumers of the same inputs |
 | Eligibility and rejection reasons | Concrete V1 leaf, its capabilities and `activation_support` | Kernel restrictions differ even within a family |
-| Candidate order, pinning and fallback | `moe_resolution.resolve_moe_impl` | Loaders and layers need a consistent interpretation of a request |
+| V1 candidate order, pinning and fallback | `moe_resolution.resolve_moe_impl` | Loaders and layers need a consistent interpretation of a request |
 | Registered parameters, packing and derived scales | V1 backend with its `FusedMoEMethodBase` quantization method | The weight owner must also handle reload and placement changes |
-| Chunking, stream order, EPLB hooks and host exchange | `MoEScheduler` with `communication/` | It sees the sequence of calls and the distributed layout |
+| Chunking, stream order, EPLB hooks and host exchange | V1 `MoEScheduler` with `communication/` or V2 `Target.forward` and its helpers | The caller sees the whole sequence and the distributed layout |
 | Executing one routed workload | V1 `run_moe` or a V2 op | The caller supplies the effective inputs; exchange belongs here only for a fused kernel |
 
 Move a decision only if the new owner has the necessary information **before
@@ -196,7 +209,7 @@ family to [`moe_impl_request`](moe_resolution.py).
   unpinned target's backend. If a tactic pins the target, the draft instead
   resolves `AUTO` for its own weights. Use the same selection to parse and
   build the experts, including the MXFP4 activation format (`mxfp4_quant_algo`).
-- **Special layers:** pass the effective quantization to `create_moe` via
+- **V1 special layers:** pass the effective quantization to `create_moe` via
   `override_quant_config` and verify it at weight creation. An excluded layer
   is not implicit permission to ignore a pin. If the model explicitly redirects
   one, set both `moe_backend` and `moe_tactic` via `ModelConfig.copy_with` and warn.
@@ -217,19 +230,16 @@ stage may never call it.
 ### Computation, state and a V2 op are separate choices
 
 Extract a packing rule or launcher when it has a precise tensor contract.
-A weight bundle describes operands; it need not own them. Keep routing,
-scheduling and specialized decode policy with the callers. Two callers that
-compute identical bytes need not share a weight lifecycle.
+A weight bundle describes operands; it need not own them. Load-only helpers
+need no op. A kernel the V2 model calls in forward goes through an `OpWrapper`.
+Trace that call: a layout entry, custom-op registration or test does not
+establish model use. Keep private ops with the model or family; use
+`catalog/moe/` for shared contracts.
 
-A load-only helper needs no op. A kernel that a V2 model calls in forward
-needs a stateless [`OpWrapper`](../../modeling_v2/CODE_RULES.md#op). Pass
-weights and configuration as arguments. Reject inputs that would silently
-compute wrong results in `is_valid`. Follow the forward call: a layout entry,
-a custom-op registration or a test does not establish that use. Keep private
-ops with the model or family; use `catalog/moe/` for shared contracts.
-One op can wrap a fixed sequence whose intermediates nothing else reads.
-Keep independently consumed routing tables, shared input quantization and
-downstream reductions outside that sequence.
+Prefer one kernel per op. A fixed sequence such as FC1 and FC2 can share an
+op if nothing else reads the intermediate. If the shared expert also needs
+the quantized input, keep that quantization outside the routed-experts op.
+Use `is_valid` to reject inputs that would silently produce wrong results.
 
 ## Lifecycle & Correctness
 
@@ -483,8 +493,10 @@ for configuration.
 | Change | Start here | Check |
 |---|---|---|
 | V1 leaf | [Identity](impl_identity.py), [CUTLASS NVFP4](cutlass/nvfp4.py) or [DeepGEMM FP8](fused_moe_deepgemm.py) | Registration on import, `IMPL_PRIORITY`, `BACKEND_FAMILY`, `create_moe_backend`, eligibility and activation |
-| New format | [Quantization](quantization.py), [weight ownership](weight_owner.py), the leaf's `_get_quant_method` | Checkpoint order, scale meanings, refit and EPLB staging |
-| Exchange | [Communication factory](communication/communication_factory.py) and [scheduler](moe_scheduler.py) | Host dispatch and combine, or `FUSED_COMM` with `validate_configurable_moe` |
+| V1 format | [Quantization](quantization.py), [weight ownership](weight_owner.py), the leaf's `_get_quant_method` | Checkpoint order, scale meanings, refit and EPLB staging |
+| V1 exchange | [Communication factory](communication/communication_factory.py) and [scheduler](moe_scheduler.py) | Host dispatch and combine, or `FUSED_COMM` with `validate_configurable_moe` |
+| V2 weights | `weights.py`, e.g. [R1's `MoEWeightsSpec.bind_layer`](../../modeling_v2/models/deepseek_v3/r1_0528_nvfp4__sm_10x__default/weights.py) | Validate the packed layout at load and bind views of the final storage |
+| V2 schedule | [`Target.forward` and its helpers](#scheduling-in-targetforward-modeling-v2) | Chunk order, stream dependencies, communication and who consumes each intermediate |
 | V2 op | [TRTLLM-Gen NVFP4 op](../../modeling_v2/catalog/moe/trtllm_gen_nvfp4_moe.py) and [model caller](../../modeling_v2/models/deepseek_v3/r1_0528_nvfp4__sm_10x__default/modeling.py) | Explicit operands, physical validation, independent numerical reference and actual model use |
 | Kernel | [Python kernels](../kernels/), [custom ops](../custom_ops/), [C++ bindings](../../../../cpp/tensorrt_llm/thop/moe/) and [kernels](../../../../cpp/tensorrt_llm/kernels/moe/) | Follow the registration to the launch and the operand reads |
 
