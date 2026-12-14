@@ -38,6 +38,26 @@ out = llm.generate(
 
 On Qwen2-VL, Qwen2.5-VL and Qwen3-VL the same keys combine with `multi_modal_data`. The mask then indexes the ids before the image or video placeholder expands, and must not select a placeholder.
 
+## HTTP serving
+
+Start an aggregated server for a [supported model](#supported-models) with `trtllm-serve MODEL --enable_prompt_embeds`. The server rejects embedding payloads by default. The HTTP endpoints below require aggregated serving. The disaggregated workflow in [Limitations](#limitations) applies to the Python LLM API.
+
+Encode each tensor as a base64 string containing a `torch.save` archive. Each tensor must have shape `[num_tokens, hidden_size]` and dtype `float16`, `bfloat16`, or `float32`.
+
+```python
+import base64
+import io
+
+buffer = io.BytesIO()
+torch.save(rows, buffer)  # rows from the Python example above
+payload = base64.b64encode(buffer.getvalue()).decode("ascii")
+```
+
+- **`POST /v1/completions`** takes a top-level `prompt_embeds` string or list of strings. Each string represents one complete prompt, so the `prompt` field can be omitted. If you also supply text prompts, the server processes them as separate prompts after the embedding prompts.
+- **`POST /v1/chat/completions`** takes embedding rows in a message's `content` list. Use `{"type": "prompt_embeds", "prompt_embeds": {"data": payload}}` at the desired position alongside `text` parts. This requires the default text input processor and a chat template that preserves the position of each part. For models with a custom input processor, send whole-prompt embeddings to `/v1/completions`.
+
+The server caps the total decoded archive size per request at 16 MiB by default. Set `TRTLLM_PROMPT_EMBEDS_MAX_BYTES` before startup to change that limit. `/v1/responses` rejects `prompt_embeds`.
+
 ## Supported models
 
 A model accepts prompt embeddings when its class sets `supports_prompt_embeds = True`; the request is rejected on any other model, and the error names the reason. Opted-in models include the Llama, Mistral and Mixtral, Qwen2 to Qwen3.5 (dense, MoE and VL), Gemma3 and Gemma4, DeepSeek-V3, GLM, GPT-OSS, Nemotron and Phi-3 families. `modeling_v2` implementations do not accept them yet.
