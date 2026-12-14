@@ -15,6 +15,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.fused_compute_prob
     SAMPLING_CELLS,
     filtered_probs,
 )
+from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 
 
 class FusedSampleFromLogits(OpWrapper):
@@ -58,7 +59,7 @@ class FusedSampleFromLogits(OpWrapper):
         offset: Optional[torch.Tensor],
     ) -> torch.Tensor:
         return torch.ops.trtllm.fused_sample_from_logits(
-            logits, temperatures, top_ks, top_ps, min_ps, seed, offset
+            logits, temperatures, top_ks, top_ps, min_ps, seed, offset, GREEDY_TEMPERATURE_THRESHOLD
         )
 
     def reference(

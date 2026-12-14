@@ -789,8 +789,9 @@ def launch_server(
                 _diagnose_port_in_use) as
               (affinity_socket, attached_affinity_sockets),
               _provision_kv_cache_pool(
-                  llm_args, owns_engine=not multi_frontend.is_attached_frontend)
-              as llm_args):
+                  llm_args,
+                  owns_engine=not multi_frontend.is_attached_frontend
+                  and os.getenv("TLLM_ENGINE_ENDPOINT") is None) as llm_args):
             if backend == 'pytorch':
                 llm_args.pop("build_config", None)
                 llm = PyTorchLLM(**llm_args)
@@ -800,9 +801,9 @@ def launch_server(
                     param_hint="backend")
 
             # The finally below is the cleanup boundary for the attached
-            # frontends: it must cover everything from their spawn through
-            # server construction, middleware registration, and runtime, or a
-            # failure in between leaks the child processes.
+            # frontends and for llm (whose shutdown() is idempotent if
+            # uvicorn lifespan already closed it, and otherwise closes it
+            # when server setup or uvloop.run fails before lifespan).
             frontend_children = []
             stop_watching_frontends = None
             sockets = [s]
@@ -856,16 +857,51 @@ def launch_server(
                 if os.getenv("TRTLLM_SERVER_DISABLE_GC", "0") == "1":
                     gc.disable()
 
+                executor = getattr(llm, "_executor", None)
+                set_on_engine_lost = getattr(executor, "set_on_engine_lost",
+                                             None)
+                if callable(set_on_engine_lost):
+
+                    def _stop_on_engine_lost(proxy: object) -> None:
+                        if getattr(proxy, "doing_shutdown", False):
+                            return
+                        endpoint = getattr(proxy, "endpoint", "<engine>")
+                        reason = (
+                            f"External trtllm.engine.v1 engine {endpoint} was lost; "
+                            "initiating frontend shutdown")
+                        signal_once = getattr(server, "_signal_shutdown_once",
+                                              None)
+                        if callable(signal_once):
+                            signal_once(reason)
+                        else:
+                            logger.error(reason)
+                            signal.raise_signal(signal.SIGINT)
+
+                    set_on_engine_lost(_stop_on_engine_lost)
+
                 _signal_frontend_ready(multi_frontend)
                 uvloop.run(server(host, port, sockets=sockets))
             finally:
-                if stop_watching_frontends is not None:
-                    stop_watching_frontends.set()
-                if frontend_children:
-                    _terminate_attached_frontends(frontend_children)
-                if launcher_uds_sock is not None:
-                    # Its file goes with the ipc dir (see _listen_on_launcher_uds).
-                    launcher_uds_sock.close()
+                try:
+                    if stop_watching_frontends is not None:
+                        stop_watching_frontends.set()
+                    if frontend_children:
+                        _terminate_attached_frontends(frontend_children)
+                    if launcher_uds_sock is not None:
+                        # Its file goes with the ipc dir (see _listen_on_launcher_uds).
+                        launcher_uds_sock.close()
+                finally:
+                    shutdown = getattr(llm, "shutdown", None)
+                    if callable(shutdown):
+                        if sys.exc_info()[0] is not None:
+                            try:
+                                shutdown()
+                            except Exception as shutdown_exc:
+                                logger.error(
+                                    f"Failed to shut down LLM during launch_server cleanup: {shutdown_exc}"
+                                )
+                        else:
+                            shutdown()
 
 
 def launch_mm_encoder_server(
@@ -1744,10 +1780,10 @@ def serve(
                 f"{env_name} must be a finite number greater than 0")
         return value
 
-    engine_ready_timeout = _parse_engine_timeout_env(
-        "TLLM_ENGINE_READY_TIMEOUT")
-    engine_control_timeout = _parse_engine_timeout_env(
-        "TLLM_ENGINE_CONTROL_TIMEOUT")
+    engine_timeouts = {
+        name: _parse_engine_timeout_env(name)
+        for name in ("TLLM_ENGINE_READY_TIMEOUT", "TLLM_ENGINE_CONTROL_TIMEOUT")
+    }
     if engine_endpoint is not None:
         conflicting = {
             "--grpc (--grpc-protocol smg)": grpc
@@ -1992,7 +2028,8 @@ def serve(
                                  param_hint="--media_io_kwargs") from error
 
     def _serve_llm():
-        # Remote engine paths never build an LLM, so they are not an LLM startup.
+        # Remote frontends construct an LLM client but start no local
+        # inference engine to count in startup telemetry.
         if engine_endpoint is None:
             try:
                 from tensorrt_llm.usage.usage_lib import _mark_llm_startup
@@ -2012,14 +2049,28 @@ def serve(
         llm_args_extra_dict = _apply_config_overrides(llm_args_extra_dict,
                                                       parsed_config_overrides)
         env_overrides = llm_args_extra_dict.get("env_overrides")
-        if (grpc and grpc_protocol == "openengine"
-                and isinstance(env_overrides, dict)
-                and "TLLM_ENGINE_ENDPOINT" in env_overrides
-                and str(env_overrides["TLLM_ENGINE_ENDPOINT"]).strip()
-                != engine_endpoint):
-            raise click.UsageError(
-                "OpenEngine requires TLLM_ENGINE_ENDPOINT in the process "
-                "environment and does not allow env_overrides to change it.")
+        if isinstance(env_overrides, dict):
+            if ("TLLM_ENGINE_ENDPOINT" in env_overrides
+                    and str(env_overrides["TLLM_ENGINE_ENDPOINT"]).strip()
+                    != engine_endpoint):
+                prefix = ("OpenEngine requires TLLM_ENGINE_ENDPOINT"
+                          if grpc and grpc_protocol == "openengine" else
+                          "TLLM_ENGINE_ENDPOINT must be set")
+                raise click.UsageError(
+                    f"{prefix} in the process environment and does not allow "
+                    "env_overrides to change it.")
+            for timeout_env, timeout in engine_timeouts.items():
+                if timeout_env not in env_overrides:
+                    continue
+                override = str(env_overrides[timeout_env]).strip()
+                try:
+                    same_timeout = float(override) == timeout
+                except ValueError:
+                    same_timeout = False
+                if not same_timeout:
+                    raise click.UsageError(
+                        f"{timeout_env} must be set in the process environment "
+                        "and does not allow env_overrides to change it.")
 
         llm_args, _ = get_llm_args(
             model=model,
@@ -2147,6 +2198,15 @@ def serve(
             if llm_args.get("sleep_config") is not None:
                 raise click.UsageError(
                     "TLLM_ENGINE_ENDPOINT does not support sleep_config")
+            if llm_args.get("enable_lora") or llm_args.get(
+                    "lora_config") is not None:
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT does not support LoRA (enable_lora / lora_config)"
+                )
+            if llm_args.get("skip_tokenizer_init"):
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT requires tokenizer; do not set "
+                    "skip_tokenizer_init")
             if explicit_frontends_requested:
                 coerced_frontends = _coerce_external_engine_int(
                     "num_serve_frontends",
@@ -2315,40 +2375,18 @@ def serve(
                         metrics_port=8001 if openengine_metrics_port is None
                         else openengine_metrics_port,
                         subagent_affinity_auth_key=internal_disagg_auth_key)
-        elif engine_endpoint is not None:
-            if disagg_cluster_config is not None or server_role is not None:
-                raise click.UsageError(
-                    "TLLM_ENGINE_ENDPOINT serves aggregated requests only; "
-                    "do not set disagg_cluster or --server_role")
-            try:
-                from tensorrt_llm.serve.grpc_frontend.launch import \
-                    launch_engine_frontend
-            except ImportError as error:
-                raise click.ClickException(
-                    f"Failed to import the trtllm.engine.v1 gRPC client: {error}. "
-                    "Restore its runtime with `python -m pip install "
-                    "\"grpcio>=1.73.1,<2\" "
-                    "\"grpcio-health-checking>=1.73.1,<1.82\" "
-                    "\"protobuf>=6.30.2,<7\" \"uvloop>=0.19.0,<0.23.0\"`."
-                ) from error
-            launch_engine_frontend(
-                host=host,
-                port=port,
-                llm_args=llm_args,
-                endpoint=engine_endpoint,
-                tool_parser=tool_parser,
-                middleware=middleware,
-                chat_template=chat_template,
-                served_model_name=served_model_name,
-                allow_request_chat_template=allow_request_chat_template,
-                multimodal_server_config=multimodal_server_config,
-                num_input_processor_workers=num_input_processor_workers,
-                num_media_load_workers=num_media_load_workers,
-                ready_timeout=engine_ready_timeout,
-                control_timeout=engine_control_timeout,
-                report_addr=report_addr,
-            )
         else:
+            if engine_endpoint is not None:
+                try:
+                    import tensorrt_llm.llmapi.engine_client.grpc_proxy  # noqa: F401
+                except ImportError as error:
+                    raise click.ClickException(
+                        f"Failed to import the trtllm.engine.v1 gRPC client: {error}. "
+                        "Restore its runtime with `python -m pip install "
+                        "\"grpcio>=1.73.1,<2\" "
+                        "\"grpcio-health-checking>=1.73.1,<1.82\" "
+                        "\"protobuf>=6.33.6,<7\" \"uvloop>=0.19.0,<0.23.0\"`."
+                    ) from error
             # Default: launch OpenAI HTTP server
             launch_server(
                 host=host,

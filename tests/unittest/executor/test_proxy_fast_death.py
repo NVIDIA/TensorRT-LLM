@@ -17,6 +17,7 @@
 import asyncio
 import queue as _queue
 import threading
+import threading as _threading
 import time as _time
 from concurrent.futures import Future as _Future
 from unittest.mock import Mock
@@ -41,13 +42,20 @@ from tensorrt_llm.llmapi.engine_client.result import GenerationResult
 pytestmark = pytest.mark.cpu_only
 
 
+class _NoOpCudaStream:
+    """Real class so ``torch.cuda.Stream | None`` annotations stay valid under stubbing."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        pass
+
+
 @pytest.fixture(autouse=True)
 def _stub_cuda_stream_on_cpu_host(monkeypatch: pytest.MonkeyPatch) -> None:
     """Avoid real CUDA stream init in _start_executor_workers on GPU-less CPU stages."""
     import torch
 
     if not torch.cuda.is_available():
-        monkeypatch.setattr(torch.cuda, "Stream", lambda *args, **kwargs: None)
+        monkeypatch.setattr(torch.cuda, "Stream", _NoOpCudaStream)
 
 
 def test_engine_dead_error_is_importable_and_carries_root_cause():
@@ -548,6 +556,7 @@ def _bare_remote_client(messages):
     client = object.__new__(RemoteMpiCommSessionClient)  # bypass singleton
     client._is_shutdown = False
     client._pending_responses = []
+    client._io_lock = _threading.Lock()
     client.queue = _FakeZmqQueue(messages)
     return client
 
@@ -1038,7 +1047,7 @@ def test_abandon_mpi_pool_threads_unblocks_interpreter_exit():
             assert wedged not in fake_mod.THREADS_QUEUES
             shutdown_locks = getattr(_threading, "_shutdown_locks", None)
             if shutdown_locks is not None:  # CPython 3.9-3.12
-                assert wedged._tstate_lock not in shutdown_locks
+                assert vars(wedged)["_tstate_lock"] not in shutdown_locks
         finally:
             if prev is None:
                 del _sys.modules["mpi4py.futures._lib"]
