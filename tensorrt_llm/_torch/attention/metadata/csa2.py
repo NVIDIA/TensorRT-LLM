@@ -45,7 +45,7 @@ class CSA2StepInputs:
 
 
 # What CSA2TrtllmMetadata defines that the request state does not take over:
-# the hooks of the old metadata, what the core holds, and the dataclass plumbing.
+# the v1 hooks, the fields owned by the core, and the dataclass plumbing.
 _NOT_TAKEN = frozenset(
     {
         "prepare",
@@ -94,8 +94,7 @@ class CSA2Metadata(Metadata):
         self.decoder_context_ends = None
         self.csa2_decoder_capture_lens = None
         self.csa2_replay_mode = None
-        # Set per step by the engine of disaggregated serving, which the
-        # feature-split metadata do not cover.
+        # Disaggregated serving sets these per step and is unsupported in v2.
         self.csa2_remote_tail_mode = None
         self.csa2_remote_tail_starts: List[int] = []
         self._csa2_steady_snapshot = None
@@ -205,6 +204,10 @@ class CSA2Metadata(Metadata):
             self.csa2_precomputed_kv_layers = precomputed
             self.csa2_replay_query_rows = plan.rows
             return None
+        # Candidate events belong to the encoder forward. Wait before replay
+        # preparation advances the forward serial and reuses the buffers.
+        for source in set().union(*saved_candidates.values()):
+            self.wait_candidates(source)
         if first_layer is not None:
             self.set_decoder_query_boundary(first_layer)
         padding = step.padding
@@ -234,13 +237,9 @@ class CSA2Metadata(Metadata):
         self.csa2_replay_query_rows = plan.rows
         for layer, indices in saved_indices.items():
             self.csa2_indices[layer] = indices.index_select(0, plan.rows)
-        waited_sources: set[int] = set()
         for name, published in saved_candidates.items():
             target = getattr(self, name)
             for layer, value in published.items():
-                if layer not in waited_sources:
-                    self.wait_candidates(layer)
-                    waited_sources.add(layer)
                 target[layer] = value.index_select(0, plan.rows)
         self._csa2_last_layer = saved_last_layer
         # Only the sliding window of the context rows is truncated. Generation
@@ -284,8 +283,8 @@ class CSA2Metadata(Metadata):
 
 def _take_over_request_state() -> None:
     """Give CSA2Metadata the request-state logic and defaults of CSA2TrtllmMetadata."""
-    # FIXME: move these functions from CSA2TrtllmMetadata into CSA2Metadata once the
-    # feature-split metadata is the only path, and build the query tiles from them.
+    # FIXME: move these functions from CSA2TrtllmMetadata into CSA2Metadata once
+    # v1 is retired, and build the query tiles from them.
     for name, value in vars(CSA2TrtllmMetadata).items():
         if name.startswith("__") or name in _NOT_TAKEN or name in vars(CSA2Metadata):
             continue

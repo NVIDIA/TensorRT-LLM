@@ -1395,11 +1395,11 @@ def test_llama_eagle3_dynamic_tree(
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("shared_kv_cache", [False, True],
                          ids=["separate_kv_cache", "shared_kv_cache"])
-def test_feature_metadata_draft_loop_restores_binding_and_transitions(
+def test_metadata_v2_draft_loop_restores_binding_and_transitions(
     monkeypatch: pytest.MonkeyPatch,
     shared_kv_cache: bool,
 ) -> None:
-    """Feature-split draft loop hooks, step transitions, and weakref restore."""
+    """Metadata v2 draft loop hooks, step transitions, and weakref restore."""
     import weakref
 
     from tensorrt_llm._torch.attention.backends import \

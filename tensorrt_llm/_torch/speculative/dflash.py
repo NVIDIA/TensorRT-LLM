@@ -2869,8 +2869,8 @@ class DFlashWorker(SpecWorkerBase):
             )
         )
 
-        # The feature-split metadata are not rewritten for the draft: the
-        # drafter takes its positions and lengths from this worker's own state.
+        # With metadata v2 the drafter reads positions and lengths from this
+        # worker's state and leaves the target metadata unchanged.
         rewrites_attn_metadata = not isinstance(attn_metadata, TrtllmCoreMetadata)
         if rewrites_attn_metadata:
             self._prepare_attn_metadata_for_dflash(attn_metadata, spec_metadata)

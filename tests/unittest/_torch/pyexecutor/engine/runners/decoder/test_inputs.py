@@ -497,7 +497,7 @@ def test_recurrent_chunk_size_reaches_graph_metadata_on_attention_only_rank() ->
 
 
 @pytest.mark.cpu_only
-def test_feature_metadata_prepare_and_preprocess_overlap_offsets(
+def test_metadata_v2_prepare_and_preprocess_overlap_offsets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from tensorrt_llm._torch.attention.backends import interface as interface_module
@@ -571,7 +571,7 @@ def test_feature_metadata_prepare_and_preprocess_overlap_offsets(
     host.lists.num_cached_tokens_per_seq.extend([10, 20])
     scheduled = ScheduledRequests()
 
-    preparer._prepare_feature_metadata(
+    preparer._prepare_metadata_v2(
         host, scheduled, attn_metadata, spec_config=None, enable_spec_decode=False
     )
     assert attn_metadata.kv_lens_cuda_runtime.tolist() == [11, 21]
@@ -581,7 +581,7 @@ def test_feature_metadata_prepare_and_preprocess_overlap_offsets(
             "input_ids": torch.zeros(2, dtype=torch.int32),
             "position_ids": torch.tensor([[10, 20]], dtype=torch.int32),
         }
-        preparer._preprocess_feature_metadata(
+        preparer._preprocess_metadata_v2(
             step_inputs_dict, attn_metadata, has_kv_lens_correction=True
         )
         assert step_inputs_dict["position_ids"][0].tolist() == [8, 19]

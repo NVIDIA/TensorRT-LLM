@@ -26,6 +26,7 @@ from .....pyexecutor.ced_replay import (
 
 if TYPE_CHECKING:
     from .....pyexecutor.llm_request import LlmRequest
+    from ....metadata.csa2 import CSA2Metadata
     from .metadata import CSA2TrtllmMetadata
 
 __all__ = [
@@ -34,6 +35,7 @@ __all__ = [
     "enter_remote_tail_decoder",
     "exit_decoder_replay",
     "gather_replayed_rows",
+    "get_csa2_metadata_v2",
     "plan_decoder_replay",
     "scatter_replayed_rows",
 ]
@@ -221,9 +223,9 @@ def _swa_is_reused(metadata: "CSA2TrtllmMetadata") -> bool:
     return bool(getattr(manager, "enable_block_reuse", True))
 
 
-def _feature_split_request_state(metadata):
-    """The CSA2 request state of the feature-split metadata, or None on the old metadata."""
-    # Imported here: the feature-split metadata import this module.
+def get_csa2_metadata_v2(metadata: object) -> Optional[CSA2Metadata]:
+    """Return the CSA2 request state for replay and attention-DP counts, if attached."""
+    # CSA2Metadata imports the replay helpers in this module.
     from ....metadata.base import Metadata
     from ....metadata.csa2 import CSA2Metadata
 
@@ -236,7 +238,7 @@ def enter_decoder_replay(
     first_layer: Optional[int] = None,
 ) -> None:
     """Rebuild query views and carry encoder publications across the boundary."""
-    request_state = _feature_split_request_state(metadata)
+    request_state = get_csa2_metadata_v2(metadata)
     if request_state is not None:
         replay_step = request_state.begin_decoder_replay(plan, first_layer)
         if replay_step is not None:
@@ -346,7 +348,7 @@ def exit_decoder_replay(
     values: every forward rebuilds them from these inputs in ``prepare()``, and
     copying them back would cost a second rebuild to no observable end.
     """
-    request_state = _feature_split_request_state(metadata)
+    request_state = get_csa2_metadata_v2(metadata)
     if request_state is not None:
         request_state.exit_decoder_replay(plan)
         return

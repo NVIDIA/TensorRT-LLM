@@ -2529,8 +2529,8 @@ def test_nvfp4_scatter_writes_physical_p32_data_and_scale_layouts():
 
 
 @pytest.mark.cpu_only
-def test_feature_msa_two_phase_prepare_refreshes_shrinking_spec_batch() -> None:
-    """Two-phase MiniMaxM3MsaMetadata.prepare defers _update_kv_lens to stage_host=False."""
+def test_metadata_v2_msa_two_phase_prepare_refreshes_shrinking_spec_batch() -> None:
+    """Two-phase MiniMaxM3MsaMetadata.prepare defers _update_msa_kv_lens to stage_host=False."""
     from tensorrt_llm._torch.attention.metadata.base import Metadata, _Registry
     from tensorrt_llm._torch.attention.metadata.minimax_m3 import MiniMaxM3MsaMetadata
 
@@ -2568,16 +2568,16 @@ def test_feature_msa_two_phase_prepare_refreshes_shrinking_spec_batch() -> None:
     meta._fill_tail_in_forward = lambda: stage_calls.append("tail")
 
     update_calls = 0
-    real_update = MiniMaxM3MsaMetadata._update_kv_lens
+    real_update = MiniMaxM3MsaMetadata._update_msa_kv_lens
 
     def _spy_update() -> None:
         nonlocal update_calls
         update_calls += 1
         real_update(meta)
 
-    meta._update_kv_lens = _spy_update  # type: ignore[method-assign]
+    meta._update_msa_kv_lens = _spy_update  # type: ignore[method-assign]
 
-    # Phase 1: stage_host=True stages host fields and does not call _update_kv_lens().
+    # Phase 1: stage_host=True stages host fields and does not call _update_msa_kv_lens().
     meta.prepare(SimpleNamespace(stage_host=True))
     assert stage_calls == ["beam", "lengths", "span", "fields", "capture", "plans"]
     assert update_calls == 0

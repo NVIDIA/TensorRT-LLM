@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Base class, registry and switch of the feature-split attention metadata."""
+"""Attention metadata version selection and the v2 registry and base class."""
 
 from __future__ import annotations
 
@@ -35,26 +35,26 @@ import torch
 if TYPE_CHECKING:
     from .batch_inputs import BatchInputs
 
-ATTENTION_METADATA_ENV = "TRTLLM_ATTENTION_METADATA"
+ATTENTION_METADATA_VERSION_ENV = "TRTLLM_ATTENTION_METADATA_VERSION"
 
 TMetadata = TypeVar("TMetadata", bound="Metadata")
 
 
-def attention_metadata_mode() -> Literal["old", "new"]:
-    """The attention metadata path selected by ``TRTLLM_ATTENTION_METADATA``."""
-    mode = os.environ.get(ATTENTION_METADATA_ENV, "").strip().lower() or "old"
-    if mode not in ("old", "new"):
-        raise ValueError(f"{ATTENTION_METADATA_ENV} must be 'old' or 'new', got {mode!r}")
-    return mode
+def attention_metadata_version() -> Literal["v1", "v2"]:
+    """Read TRTLLM_ATTENTION_METADATA_VERSION, defaulting to v1 when unset or blank."""
+    version = os.environ.get(ATTENTION_METADATA_VERSION_ENV, "").strip().lower() or "v1"
+    if version not in ("v1", "v2"):
+        raise ValueError(f"{ATTENTION_METADATA_VERSION_ENV} must be 'v1' or 'v2', got {version!r}")
+    return version
 
 
 class UnsupportedMetadataConfiguration(NotImplementedError):
-    """A configuration the feature-split attention metadata does not cover."""
+    """A configuration unsupported by attention metadata v2."""
 
     def __init__(self, what: str):
         super().__init__(
-            f"{ATTENTION_METADATA_ENV}=new does not support {what}; "
-            f"unset {ATTENTION_METADATA_ENV} to run it on the old metadata path"
+            f"{ATTENTION_METADATA_VERSION_ENV}=v2 does not support {what}. "
+            f"Unset {ATTENTION_METADATA_VERSION_ENV} to use v1."
         )
 
 

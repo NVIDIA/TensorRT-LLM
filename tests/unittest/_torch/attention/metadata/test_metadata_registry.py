@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU-only unit tests for the feature-split attention metadata framework."""
+"""CPU-only tests for attention metadata v2."""
 
 from __future__ import annotations
 
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -15,10 +16,10 @@ from tensorrt_llm._torch.attention.metadata import chunked_prefill as chunked_pr
 from tensorrt_llm._torch.attention.metadata import core as core_module
 from tensorrt_llm._torch.attention.metadata import mla_context as mla_context_module
 from tensorrt_llm._torch.attention.metadata.base import (
-    ATTENTION_METADATA_ENV,
+    ATTENTION_METADATA_VERSION_ENV,
     Metadata,
     _Registry,
-    attention_metadata_mode,
+    attention_metadata_version,
     build_metadata,
 )
 from tensorrt_llm._torch.attention.metadata.batch_inputs import BatchInputs
@@ -60,29 +61,32 @@ def _dummy_inputs(**overrides) -> BatchInputs:
 @pytest.mark.parametrize(
     ("env_val", "expected"),
     [
-        (None, "old"),
-        ("", "old"),
-        ("   ", "old"),
-        ("old", "old"),
-        ("OLD", "old"),
-        ("new", "new"),
-        (" New ", "new"),
+        (None, "v1"),
+        ("", "v1"),
+        ("   ", "v1"),
+        ("v1", "v1"),
+        ("V1", "v1"),
+        ("v2", "v2"),
+        (" V2 ", "v2"),
     ],
 )
-def test_attention_metadata_mode(
+def test_attention_metadata_version(
     monkeypatch: pytest.MonkeyPatch, env_val: str | None, expected: str
 ) -> None:
     if env_val is None:
-        monkeypatch.delenv(ATTENTION_METADATA_ENV, raising=False)
+        monkeypatch.delenv(ATTENTION_METADATA_VERSION_ENV, raising=False)
     else:
-        monkeypatch.setenv(ATTENTION_METADATA_ENV, env_val)
-    assert attention_metadata_mode() == expected
+        monkeypatch.setenv(ATTENTION_METADATA_VERSION_ENV, env_val)
+    assert attention_metadata_version() == expected
 
 
-def test_attention_metadata_mode_rejects_invalid(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv(ATTENTION_METADATA_ENV, "legacy")
-    with pytest.raises(ValueError, match=ATTENTION_METADATA_ENV):
-        attention_metadata_mode()
+@pytest.mark.parametrize("value", ["old", "new", "v3"])
+def test_attention_metadata_version_rejects_invalid(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv(ATTENTION_METADATA_VERSION_ENV, value)
+    with pytest.raises(ValueError, match="TRTLLM_ATTENTION_METADATA_VERSION must be 'v1' or 'v2'"):
+        attention_metadata_version()
 
 
 def test_registry_duplicate_public_field_raises_type_error() -> None:
@@ -165,6 +169,40 @@ def test_registry_attribute_routing_and_unknown_name() -> None:
         _ = owner.nonexistent_field
     with pytest.raises(AttributeError):
         _ = getattr(owner, "__nonexistent_dunder__")
+
+
+def test_metadata_v2_custom_ops_resolve_registered_layers() -> None:
+    """Custom ops retrieve the same live core, layer and speculative state."""
+    from tensorrt_llm._torch.attention.attention import extract_extra_attrs
+    from tensorrt_llm._torch.models import modeling_minimaxm3
+    from tensorrt_llm._torch.modules.kimi_kda import kimi_kda_mixer
+    from tensorrt_llm._torch.modules.mamba import gdn_mixer, mamba2_mixer
+    from tensorrt_llm._torch.utils import model_extra_attrs
+
+    core = object.__new__(TrtllmCoreMetadata)
+    attention = object.__new__(modeling_minimaxm3.MiniMaxM3Attention)
+    kda = object.__new__(kimi_kda_mixer.KimiKDALinearAttention)
+    gdn = object.__new__(gdn_mixer.Qwen3NextGatedDeltaNet)
+    mamba2 = object.__new__(mamba2_mixer.Mamba2Mixer)
+    spec = object()
+    with model_extra_attrs(
+        {
+            "attention_metadata": weakref.ref(core),
+            "spec_metadata": spec,
+            "attn_layers": {"0": weakref.ref(attention)},
+            "kda_layers": {"1": weakref.ref(kda)},
+            "gdn_layers": {"2": weakref.ref(gdn)},
+            "mamba2_layers": {"3": weakref.ref(mamba2)},
+        }
+    ):
+        assert extract_extra_attrs("0", "attn") == (core, attention)
+        assert modeling_minimaxm3._extract_minimax_m3_attention_extra_attrs("0") == (
+            core,
+            attention,
+        )
+        assert kimi_kda_mixer._extract_kda_extra_attrs("1") == (core, kda)
+        assert gdn_mixer._extract_gdn_extra_attrs("2") == (core, gdn, spec)
+        assert mamba2_mixer._extract_mamba2_extra_attrs("3") == (core, mamba2, spec)
 
 
 def test_chunked_prefill_prepare_partitions_and_merge_ops(

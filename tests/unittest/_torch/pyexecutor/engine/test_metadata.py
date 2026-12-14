@@ -17,9 +17,9 @@ from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.model_config import KVCacheLayerSpec, ModelConfig
 from tensorrt_llm._torch.pyexecutor.engine.metadata import (
     _get_max_num_heads_per_kv,
-    _validate_feature_swa_scratch_reuse,
+    _validate_metadata_v2_swa_scratch_reuse,
     build_attention_metadata,
-    build_feature_attention_metadata,
+    build_attention_metadata_v2,
 )
 from tensorrt_llm.mapping import CpType, Mapping
 
@@ -422,7 +422,7 @@ def test_metadata_gqa_ratio_preserves_flat_config_fallback(
         (120, True, False),
     ],
 )
-def test_validate_feature_swa_scratch_reuse_sm_gate(
+def test_validate_metadata_v2_swa_scratch_reuse_sm_gate(
     monkeypatch: pytest.MonkeyPatch, sm_version: int, is_csa2: bool, expect_error: bool
 ) -> None:
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -432,12 +432,12 @@ def test_validate_feature_swa_scratch_reuse_sm_gate(
     manager.enable_swa_scratch_reuse = True
     if expect_error:
         with pytest.raises(ValueError, match="SWA scratch reuse"):
-            _validate_feature_swa_scratch_reuse(manager, None, is_csa2=is_csa2)
+            _validate_metadata_v2_swa_scratch_reuse(manager, None, is_csa2=is_csa2)
     else:
-        _validate_feature_swa_scratch_reuse(manager, None, is_csa2=is_csa2)
+        _validate_metadata_v2_swa_scratch_reuse(manager, None, is_csa2=is_csa2)
 
 
-def test_build_feature_attention_metadata_rejections(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_build_attention_metadata_v2_rejections(monkeypatch: pytest.MonkeyPatch) -> None:
     from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2TrtllmAttention
     from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import MiniMaxM3MsaSparseAttention
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
@@ -464,7 +464,7 @@ def test_build_feature_attention_metadata_rejections(monkeypatch: pytest.MonkeyP
         )
         base.update(overrides)
         model_config = base.pop("model_config")
-        return build_feature_attention_metadata(model_config, **base)
+        return build_attention_metadata_v2(model_config, **base)
 
     class _OtherBackend:
         Metadata = _AttentionMetadata
@@ -551,7 +551,7 @@ def test_build_feature_attention_metadata_rejections(monkeypatch: pytest.MonkeyP
         )
 
 
-def test_build_feature_attention_metadata_attaches_recurrent_state_via_keeps_recurrent_state(
+def test_build_attention_metadata_v2_attaches_recurrent_state_via_keeps_recurrent_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
@@ -584,7 +584,7 @@ def test_build_feature_attention_metadata_attaches_recurrent_state_via_keeps_rec
         enable_flash_mla=False,
         is_generation=True,
     )
-    result = build_feature_attention_metadata(
+    result = build_attention_metadata_v2(
         model_config,
         max_batch_size=2,
         max_num_tokens=16,

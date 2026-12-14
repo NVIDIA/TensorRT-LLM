@@ -732,11 +732,10 @@ class Eagle3OneModelWorker(SpecWorkerBase):
             else:
                 # The step-0 sequence lengths, before the draft loop rewrites them.
                 pre_draft_seq_lens = attn_metadata._seq_lens_cuda
-                # The feature-split metadata run the draft loop on metadata of
-                # its own; only the old metadata are rewritten and restored.
-                feature_metadata = isinstance(attn_metadata, TrtllmCoreMetadata)
-                # Save the old attn_metadata and spec_metadata
-                if not feature_metadata:
+                # Metadata v2 gives the draft loop its own metadata.
+                uses_metadata_v2 = isinstance(attn_metadata, TrtllmCoreMetadata)
+                # Save the target metadata for restoration after the draft loop.
+                if not uses_metadata_v2:
                     self._prepare_attn_metadata_for_spec_dec(attn_metadata)
 
                 # Prepare inputs for the 1st draft model forward
@@ -765,7 +764,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                     num_accepted_tokens, original_all_rank_num_tokens,
                     resource_manager, accepted_tokens, pre_draft_seq_lens)
                 # restore attn_metadata to support cuda graph
-                if not feature_metadata:
+                if not uses_metadata_v2:
                     self._restore_attn_metadata_from_spec_dec(attn_metadata)
                 # restore all_rank_num_tokens for attention DP
                 if original_all_rank_num_tokens is not None:
@@ -942,8 +941,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
         # MTP Eagle: step 0's gather ids, hidden rows, later positions and
         # step-0 -> 1 metadata update in one launch (the step-0 epilogue). It
         # reads the pre-loop sequence lengths, since it writes the live ones.
-        # The draft steps' metadata of the feature-split path; None on the old
-        # path, which rewrites the target's metadata in place instead.
+        # V1 updates the target metadata in place. V2 uses separate draft metadata.
         draft_metadata = (attn_metadata.get_metadata(DraftMetadata)
                           if isinstance(attn_metadata, TrtllmCoreMetadata) else
                           None)

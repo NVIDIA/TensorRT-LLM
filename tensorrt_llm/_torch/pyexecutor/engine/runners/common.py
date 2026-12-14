@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+from tensorrt_llm._torch.attention.backends.sparse.csa2.decoder_replay import get_csa2_metadata_v2
 from tensorrt_llm._torch.distributed import Distributed
 from tensorrt_llm._torch.models.modeling_multimodal_utils import filter_mm_token_from_input_ids
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
@@ -27,7 +28,7 @@ if TYPE_CHECKING:
 
 def get_adp_token_counts(attn_metadata: AttentionMetadata) -> list[int]:
     """This rank's token counts of the attention-DP count exchange."""
-    request_state = _csa2_request_state(attn_metadata)
+    request_state = get_csa2_metadata_v2(attn_metadata)
     if request_state is not None:
         return request_state.get_replay_adp_token_counts()
     return attn_metadata.get_adp_token_counts()
@@ -35,21 +36,10 @@ def get_adp_token_counts(attn_metadata: AttentionMetadata) -> list[int]:
 
 def set_adp_token_counts(attn_metadata: AttentionMetadata, counts: list[list[int]]) -> list[int]:
     """Save the exchanged counts of every rank and return the input-stage counts."""
-    request_state = _csa2_request_state(attn_metadata)
+    request_state = get_csa2_metadata_v2(attn_metadata)
     if request_state is not None:
         return request_state.set_replay_adp_token_counts(counts)
     return attn_metadata.set_adp_token_counts(counts)
-
-
-def _csa2_request_state(attn_metadata: AttentionMetadata) -> Any:
-    """The CSA2 request state of the feature-split metadata, whose decoder replay
-    takes part in the count exchange; None for any other metadata."""
-    from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
-    from tensorrt_llm._torch.attention.metadata.csa2 import CSA2Metadata
-
-    if isinstance(attn_metadata, TrtllmCoreMetadata):
-        return attn_metadata.get_metadata(CSA2Metadata)
-    return None
 
 
 def get_all_rank_num_tokens(

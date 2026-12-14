@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
 
-__all__ = ["build_attention_metadata", "build_feature_attention_metadata"]
+__all__ = ["build_attention_metadata", "build_attention_metadata_v2"]
 
 
 def _get_max_num_heads_per_kv(model_config: ModelConfig) -> int:
@@ -140,13 +140,13 @@ def build_attention_metadata(
     return metadata
 
 
-def _validate_feature_swa_scratch_reuse(
+def _validate_metadata_v2_swa_scratch_reuse(
     kv_cache_manager: KVCacheManager | KVCacheManagerV2 | None,
     draft_kv_cache_manager: KVCacheManager | KVCacheManagerV2 | None,
     *,
     is_csa2: bool,
 ) -> None:
-    """Validate SWA scratch reuse SM support for non-CSA2 feature metadata."""
+    """Check GPU support for SWA scratch reuse in v2 outside CSA2."""
     if is_csa2:
         return
     from tensorrt_llm._torch.attention.backends.trtllm import trtllm_supports_swa_scratch_reuse
@@ -166,7 +166,7 @@ def _validate_feature_swa_scratch_reuse(
         )
 
 
-def build_feature_attention_metadata(
+def build_attention_metadata_v2(
     model_config: ModelConfig,
     *,
     max_batch_size: int,
@@ -182,14 +182,13 @@ def build_feature_attention_metadata(
     is_disagg: bool = False,
     draft_is_mla: bool = False,
 ) -> TrtllmCoreMetadata:
-    """Construct the feature-split attention metadata (TRTLLM_ATTENTION_METADATA=new).
+    """Construct attention metadata v2 (TRTLLM_ATTENTION_METADATA_VERSION=v2).
 
     Returns:
         The core metadata; the other features are reached from it with ``get_metadata``.
 
     Raises:
-        UnsupportedMetadataConfiguration: The configuration is outside what the
-            feature-split metadata cover.
+        UnsupportedMetadataConfiguration: Attention metadata v2 does not support the configuration.
     """
     from tensorrt_llm._torch.attention.backends.fp4_mla import has_fp4_mla_cache_layout
     from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2TrtllmAttention
@@ -254,7 +253,7 @@ def build_feature_attention_metadata(
     is_csa2 = issubclass(attention_backend, CSA2TrtllmAttention)
     is_minimax_m3_triton = issubclass(attention_backend, MiniMaxM3SparseRuntimeBackend)
     is_minimax_m3_msa = issubclass(attention_backend, MiniMaxM3MsaSparseAttention)
-    # A backend with metadata of its own keeps state the feature metadata do not carry.
+    # Backends with their own metadata can require state that v2 does not provide.
     if (
         not is_deepseek_v4
         and not is_csa2
@@ -288,7 +287,9 @@ def build_feature_attention_metadata(
         for manager in (kv_cache_manager, draft_kv_cache_manager)
     ):
         raise UnsupportedMetadataConfiguration("mixed-precision KV cache")
-    _validate_feature_swa_scratch_reuse(kv_cache_manager, draft_kv_cache_manager, is_csa2=is_csa2)
+    _validate_metadata_v2_swa_scratch_reuse(
+        kv_cache_manager, draft_kv_cache_manager, is_csa2=is_csa2
+    )
     if is_csa2 and is_disagg and getattr(kv_cache_manager, "bounded_replay_on_generation", False):
         raise UnsupportedMetadataConfiguration(
             "CSA2 remote-tail replay (bounded_replay_on_generation)"

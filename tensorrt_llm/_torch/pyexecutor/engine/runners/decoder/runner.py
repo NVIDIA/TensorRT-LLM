@@ -828,7 +828,7 @@ class DecoderRunner(ScheduledModelRunner):
         if isinstance(attn_metadata, TrtllmAttentionMetadata):
             attn_metadata.trtllm_gen_jit_warmup = self._trtllm_gen_jit_warmup
         elif isinstance(attn_metadata, Metadata):
-            # The feature-split metadata read the flag from the step's BatchInputs.
+            # Metadata v2 reads the flag from the step's BatchInputs.
             self._inputs.trtllm_gen_jit_warmup = self._trtllm_gen_jit_warmup
         if enable_spec_decode:
             spec_resource_manager, spec_tree_manager = get_spec_managers(resource_manager)

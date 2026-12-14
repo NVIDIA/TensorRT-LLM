@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
-from tensorrt_llm._torch.attention.metadata.base import attention_metadata_mode
+from tensorrt_llm._torch.attention.metadata.base import attention_metadata_version
 from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
 from tensorrt_llm._torch.pyexecutor.config_utils import is_mla
@@ -31,7 +31,7 @@ from tensorrt_llm._torch.speculative.interface import supports_sharded_target_sa
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
-from ...metadata import build_attention_metadata, build_feature_attention_metadata
+from ...metadata import build_attention_metadata, build_attention_metadata_v2
 from ..common import get_speculative_model
 from .config import DecoderRunnerConfig
 
@@ -111,13 +111,13 @@ class DecoderMetadata:
             assert self.attn_metadata.kv_cache_manager is kv_cache_manager
             return self.attn_metadata
 
-        if attention_metadata_mode() == "new":
+        if attention_metadata_version() == "v2":
             spec_config = self._config.spec_config
             draft_is_mla = False
             if spec_config is not None and spec_config.spec_dec_mode.is_eagle3_one_model():
                 draft_config = getattr(get_speculative_model(self.model), "draft_config", None)
                 draft_is_mla = draft_config is not None and is_mla(draft_config.pretrained_config)
-            self.attn_metadata = build_feature_attention_metadata(
+            self.attn_metadata = build_attention_metadata_v2(
                 self.model.model_config,
                 max_batch_size=self._config.max_batch_size,
                 max_num_tokens=self._config.max_num_tokens,
@@ -133,7 +133,7 @@ class DecoderMetadata:
                 draft_is_mla=draft_is_mla,
             )
             logger.info(
-                "Attention metadata: feature-split ("
+                "Attention metadata v2 ("
                 + ", ".join(t.__name__ for t in self.attn_metadata.attached_types())
                 + ")"
             )
@@ -509,7 +509,7 @@ def update_spec_metadata(
         max_total_draft_tokens = config.spec_dec_max_total_draft_tokens
 
     if isinstance(attn_metadata, TrtllmCoreMetadata):
-        # The feature-split metadata take the speculative state from the step's inputs.
+        # Metadata v2 reads the speculative state from the step inputs.
         return
 
     if spec_tree_manager is not None:

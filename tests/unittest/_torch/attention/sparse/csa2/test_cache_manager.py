@@ -857,7 +857,7 @@ def test_swa_publication_is_scoped_transaction_with_exact_request_and_destinatio
             raise RuntimeError("later preparation failed")
     assert manager._swa_publication_token is manager._swa_publication is None
 
-    # Feature-metadata prepare consumes the open publication and rotates to a fresh token,
+    # Metadata v2 preparation consumes the open publication and rotates to a fresh token,
     # both on success and when prepare_csa2 raises, so stale publications are never reused.
     from tensorrt_llm._torch.attention.metadata.base import _Registry
     from tensorrt_llm._torch.attention.metadata.csa2 import CSA2Metadata

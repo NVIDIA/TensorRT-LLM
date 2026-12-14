@@ -1450,14 +1450,14 @@ class DecoderInputPreparer:
 
         steady_mtp = self._steady_mtp if enable_spec_decode else None
         # The fast paths below advance the previous step's metadata in place.
-        # The feature-split metadata take every step through prepare().
-        feature_metadata = isinstance(attn_metadata, TrtllmCoreMetadata)
-        if feature_metadata:
+        # Metadata v2 runs prepare() on every step.
+        uses_metadata_v2 = isinstance(attn_metadata, TrtllmCoreMetadata)
+        if uses_metadata_v2:
             steady_mtp = None
 
         fast_inputs = (
             None
-            if feature_metadata
+            if uses_metadata_v2
             else self._prepare_inputs_fast_path(
                 scheduled_requests,
                 kv_cache_manager,
@@ -1475,7 +1475,7 @@ class DecoderInputPreparer:
             )
 
         if (
-            not feature_metadata
+            not uses_metadata_v2
             and not promoted_context_request_ids
             and self._can_use_steady_gen_fast_prepare(
                 scheduled_requests,
@@ -1653,7 +1653,7 @@ class DecoderInputPreparer:
                     for request in scheduled_requests.generation_requests
                 ]
             self.has_previous_device_draft = next_draft_tokens_device is not None
-        if not is_dummy and not feature_metadata:
+        if not is_dummy and not uses_metadata_v2:
             self._record_steady_gen_cache(
                 host,
                 scheduled_requests,
@@ -3157,7 +3157,7 @@ class DecoderInputPreparer:
         is_dummy: bool,
     ) -> None:
         if isinstance(attn_metadata, TrtllmCoreMetadata):
-            self._prepare_feature_metadata(
+            self._prepare_metadata_v2(
                 host,
                 scheduled_requests,
                 attn_metadata,
@@ -3377,13 +3377,13 @@ class DecoderInputPreparer:
         assert not any(
             getattr(request, "py_csa2_remote_tail_mode", None) is not None
             for request in scheduled_requests.context_requests
-        ), "CSA2 remote-tail replay is not supported with TRTLLM_ATTENTION_METADATA=new"
+        ), "CSA2 remote-tail replay is not supported with TRTLLM_ATTENTION_METADATA_VERSION=v2"
         return CSA2StepInputs(
             context_requests=tuple(scheduled_requests.context_requests),
             allow_final_window=self.replays_final_windows_only(),
         )
 
-    def _prepare_feature_metadata(
+    def _prepare_metadata_v2(
         self,
         host: HostInputs,
         scheduled_requests: ScheduledRequests,
@@ -3392,7 +3392,7 @@ class DecoderInputPreparer:
         *,
         enable_spec_decode: bool,
     ) -> None:
-        """Describe the step as a ``BatchInputs`` and prepare the feature-split metadata."""
+        """Prepare attention metadata v2 from the step inputs."""
         num_contexts = scheduled_requests.num_context_requests
         spec = None
         if enable_spec_decode:
@@ -4013,7 +4013,7 @@ class DecoderInputPreparer:
         # accepted-token counts and calls on_update_kv_lens() again after it.
         has_kv_lens_correction = self._kv_lens_corrected_in_preprocess(inputs, enable_spec_decode)
         if isinstance(attn_meta, TrtllmCoreMetadata):
-            self._preprocess_feature_metadata(inputs, attn_meta, has_kv_lens_correction)
+            self._preprocess_metadata_v2(inputs, attn_meta, has_kv_lens_correction)
             if self.guided_decoder is not None:
                 self.guided_decoder.token_event.record()
             if mark_prologue_start is not None:
@@ -4131,7 +4131,7 @@ class DecoderInputPreparer:
 
         return inputs
 
-    def _preprocess_feature_metadata(
+    def _preprocess_metadata_v2(
         self,
         inputs: dict[str, Any],
         attn_metadata: TrtllmCoreMetadata,

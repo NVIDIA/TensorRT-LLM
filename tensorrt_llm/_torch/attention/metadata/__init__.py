@@ -12,7 +12,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Attention metadata split by feature.
+"""Attention metadata v2.
+
+Set ``TRTLLM_ATTENTION_METADATA_VERSION=v2`` to enable it in the decoder.
+The default is ``v1``, which uses the backend's metadata class.
 
 Each feature is one ``Metadata`` class that owns its fields and fills them in
 ``prepare(inputs)``. Import the classes from their defining submodules; this

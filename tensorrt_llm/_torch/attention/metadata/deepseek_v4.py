@@ -257,8 +257,7 @@ class DeepseekV4Metadata(Metadata):
 
     def derive(self) -> None:
         """Derive the device state from the core's current lengths."""
-        # The compiled helpers live with the old metadata class, so both
-        # metadata paths share one compiled graph each.
+        # Both versions share the compiled helpers defined on the v1 metadata class.
         from ..backends.sparse.deepseek_v4.metadata import (
             DeepseekV4TrtllmAttentionMetadata as helpers,
         )

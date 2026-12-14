@@ -258,7 +258,7 @@ class MiniMaxM3MsaMetadata(Metadata):
             # A new forward: the first dense layer that reads the sub-page table expands it again (msa_subpage_rows).
             self._msa_subpage_expanded = False
             self._fill_tail_in_forward()
-            self._update_kv_lens()
+            self._update_msa_kv_lens()
 
     def _generation_block_offsets_need_capacity(self) -> bool:
         """Whether generation block-offset rows need their configured capacity."""
@@ -272,7 +272,7 @@ class MiniMaxM3MsaMetadata(Metadata):
             )
         )
 
-    def _update_kv_lens(self) -> None:
+    def _update_msa_kv_lens(self) -> None:
         """Patch lengths, slots and valid-block counts to kv_lens_cuda.
 
         A speculative step under the overlap scheduler stages full-acceptance
@@ -371,15 +371,14 @@ class MiniMaxM3MsaMetadata(Metadata):
 
 def _take_over(metadata_type: Type[Metadata], source: type, not_taken: frozenset) -> None:
     """Give metadata_type the methods, properties and class defaults of source."""
-    # FIXME: move these functions from the old metadata classes into the classes above
-    # once the feature-split metadata is the only path.
+    # FIXME: move these functions into the classes above once v1 is retired.
     for name, value in vars(source).items():
         if name.startswith("__") or name in not_taken or name in vars(metadata_type):
             continue
         setattr(metadata_type, name, value)
 
 
-# Not taken: the hooks of the old metadata, whose work the classes above do in prepare.
+# The v2 classes implement the v1 hooks in prepare.
 _take_over(
     MiniMaxM3TritonMetadata,
     MiniMaxM3AttentionMetadata,
