@@ -62,16 +62,11 @@ def _metadata(*, project_captures=True, max_num_tokens=32):
 
 
 class _Container:
-    """A context-KV-only drafter container: fc, hidden_norm and the latent path.
+    """A context-KV-only provider of full capture projection blocks and the latent path."""
 
-    ``tp_size`` models a TEP context server: a history-only container keeps the
-    full fc there (the capture projection needs whole blocks), whatever the TP size.
-    """
-
-    def __init__(self, *, context_kv_only=True, tp_size=1, seed=0):
+    def __init__(self, *, context_kv_only=True, seed=0):
         generator = torch.Generator().manual_seed(seed)
         self.context_kv_only = context_kv_only
-        self.mapping = Mapping(world_size=tp_size, tp_size=tp_size)
         self.fc = SimpleNamespace(
             weight=torch.randn(OUT, HIDDEN * len(LAYERS), generator=generator) / math.sqrt(HIDDEN)
         )

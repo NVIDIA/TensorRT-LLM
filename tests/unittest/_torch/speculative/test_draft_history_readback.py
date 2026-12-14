@@ -153,7 +153,7 @@ def test_deferred_readback_matches_the_reference(hold_side):
                 m.kv_cache_map.pop(102, None)
                 if step == 7:
                     m.kv_cache_map[103] = SimpleNamespace(is_active=True)
-                    m.set_draft_history(103, 2, 123456789)
+                    m.set_draft_history(103, 1, 1)
         for m in (engine, reference):
             for rid in rids:
                 m.kv_cache_map.setdefault(rid, SimpleNamespace(is_active=True))
@@ -166,6 +166,10 @@ def test_deferred_readback_matches_the_reference(hold_side):
         slots_static.copy_(worker._managed_snapshot_slots, non_blocking=True)
         torch.cuda._sleep(SLEEP)
         graph.replay()
+        if step == 6:
+            slot = (103 - 100) % (NUM_SLOTS - 1)
+            worker._ctx_len[slot] = 100
+            worker._ctx_position_offset[slot] = 0
 
         want = _reference(worker, reference) if rids else None
         worker._ctx_kv_manager = engine
@@ -196,8 +200,8 @@ def test_deferred_readback_matches_the_reference(hold_side):
             assert torch.equal(a.values_host, b.values_host)
             assert engine.history == reference.history
             if step == 7:
-                assert engine.history[103].position == 123456789
-                assert engine.history[103].valid_length == 2
+                assert engine.history[103].position == 1
+                assert engine.history[103].valid_length == 1
             checked += 1
     for a, b in pending:
         a.publish()

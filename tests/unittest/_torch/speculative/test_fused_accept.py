@@ -51,13 +51,15 @@ def _inputs(num_contexts, num_gens, k, match_len, seed):
     return logits, draft
 
 
-def _run(worker, logits, draft, num_contexts, batch_size, fused, monkeypatch):
+def _run(worker, logits, draft, num_contexts, batch_size, fused, monkeypatch, real_rows=None):
     from tensorrt_llm._torch.speculative import interface
 
     # MAX_DRAFT_LEN 0 sends every batch down the stock (unfused) path.
     monkeypatch.setattr(interface, "MAX_DRAFT_LEN", 31 if fused else 0)
+    metadata = _Meta()
+    metadata.real_draft_rows = real_rows
     acc, n = worker._sample_and_accept_draft_tokens_base(
-        logits, draft, num_contexts, batch_size, _Meta()
+        logits, draft, num_contexts, batch_size, metadata
     )
     torch.cuda.synchronize()
     return acc, n
@@ -330,3 +332,16 @@ def test_accept_kernels_compile_once_across_batch_splits():
         for mrope_rows in (0, 3):
             run(num_contexts, num_gens, mrope_rows)
     assert [len(kernel.device_caches[device][0]) for kernel in kernels] == compiled
+
+
+@pytest.mark.parametrize("force", [0.0, 3.0, 3.8])
+def test_fused_accept_preserves_placeholder_rows(monkeypatch, force):
+    logits, draft = _inputs(1, 2, 6, [0], 71)
+    real_rows = torch.tensor([False, True], device="cuda")
+    ref_worker, fused_worker = _worker(force), _worker(force)
+    _, expected = _run(ref_worker, logits, draft, 1, 3, False, monkeypatch, real_rows)
+    _, got = _run(fused_worker, logits, draft, 1, 3, True, monkeypatch, real_rows)
+    assert torch.equal(got, expected)
+    assert got[1].item() == 1
+    if force:
+        assert got[2].item() in (4, 5)

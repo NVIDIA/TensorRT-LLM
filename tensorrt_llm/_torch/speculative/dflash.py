@@ -1422,7 +1422,9 @@ class DFlashWorker(SpecWorkerBase):
         return super().get_draft_kv_cache_manager(resource_manager)
 
     def _has_unified_draft_cache(self) -> bool:
-        return bool(getattr(self._ctx_kv_manager, "has_standalone_draft_cache", False))
+        return bool(
+            getattr(getattr(self, "_ctx_kv_manager", None), "has_standalone_draft_cache", False)
+        )
 
     def _prepare_managed_history(self, request_ids: list[int]) -> list[int]:
         """Restore newly resident histories without rewinding overlapping iterations."""
@@ -2982,7 +2984,10 @@ class DFlashWorker(SpecWorkerBase):
         The store is to a fixed slot, so a captured step replays it.
         """
         self._ctx_len[slots] += num_accepted
-        if self._has_unified_draft_cache():
+        if (
+            getattr(getattr(self, "_ctx_kv_manager", None), "_shared_draft_cache_enabled", False)
+            is True
+        ):
             self._ctx_position_offset[slots] += (self._ctx_len[slots] - self._max_ctx).clamp_min(0)
             self._ctx_position_offset[self._dummy_slot].zero_()
         self._ctx_len.clamp_(max=self._max_ctx)

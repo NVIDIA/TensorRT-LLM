@@ -205,3 +205,36 @@ def test_rows_follow_the_batch_order():
 def test_context_requests_draft_only_outside_the_parallel_draft_modes():
     for mode in SpeculativeDecodingMode:
         assert mode.drafts_context_requests() == (not mode.is_parallel_draft())
+
+
+@pytest.mark.parametrize("value", ["2", "2.68"])
+def test_one_launch_sampling_masks_forced_placeholder_rows(monkeypatch, value):
+    from tensorrt_llm._torch.speculative import interface
+
+    worker = _worker(monkeypatch, value)
+    worker.fused_sample_accept = True
+    worker.key_exchange = object()
+    worker._gumbel_seed = torch.zeros(1, dtype=torch.int64, device=_DEVICE)
+    worker._target_head_mapping = SimpleNamespace(tp_rank=0)
+    metadata = _spec([False, True])
+    metadata.is_ragged_verify = False
+    metadata.is_all_greedy_sample = False
+    metadata.sharded_target_logits = True
+
+    def sample(
+        exchange, logits, offset, temperatures, seed, threshold, draft, nc, bs, force, channel
+    ):
+        assert force is None
+        return torch.zeros((2, _K + 1), dtype=torch.int32, device=_DEVICE), _counts([1, 1])
+
+    monkeypatch.setattr(interface, "sample_and_strict_accept", sample)
+    metadata.temperatures = torch.ones((2 * (_K + 1), 1), device=_DEVICE)
+    _, counts = worker._sample_and_accept_draft_tokens_base(
+        torch.zeros((2 * (_K + 1), 4), device=_DEVICE),
+        torch.zeros((2, _K), dtype=torch.int32, device=_DEVICE),
+        0,
+        2,
+        metadata,
+    )
+    assert counts[0].item() == 1
+    assert counts[1].item() in (3, 4)

@@ -3335,7 +3335,9 @@ class SpecWorkerBase(nn.Module, ABC):
             return None
         from ..pyexecutor.sampler.ops.vanilla import \
             GREEDY_TEMPERATURE_THRESHOLD
-        return sample_and_strict_accept(
+        masked_force = force is not None and self._real_draft_rows(
+            spec_metadata, batch_size - num_contexts) is not None
+        result = sample_and_strict_accept(
             self.key_exchange,
             logits,
             self._target_head_mapping.tp_rank * logits.shape[-1],
@@ -3345,8 +3347,15 @@ class SpecWorkerBase(nn.Module, ABC):
             draft_tokens,
             num_contexts,
             batch_size,
-            force,
+            None if masked_force else force,
             channel=1)
+        if result is not None and masked_force:
+            accepted, counts = result
+            counts = self._apply_force_accepted_tokens(counts, num_contexts,
+                                                       draft_tokens.shape[-1],
+                                                       spec_metadata)
+            return accepted, counts
+        return result
 
     def _sample_and_accept_draft_tokens_base(
         self,
@@ -3402,11 +3411,16 @@ class SpecWorkerBase(nn.Module, ABC):
             force = self._fused_force_params(runtime_draft_len, spec_metadata,
                                              target_tokens.device)
             if force is not None and runtime_draft_len <= MAX_DRAFT_LEN:
-                # Forced acceptance in the acceptance launch (same draws as
-                # _apply_force_accepted_tokens).
+                # Keep natural counts available when only some rows may be forced.
+                masked_force = self._real_draft_rows(spec_metadata, batch_size -
+                                                     num_contexts) is not None
                 accepted_tokens, num_accepted_tokens = fused_strict_accept(
                     target_tokens, draft_tokens, num_contexts, batch_size,
-                    force)
+                    None if masked_force else force)
+                if masked_force:
+                    num_accepted_tokens = self._apply_force_accepted_tokens(
+                        num_accepted_tokens, num_contexts, runtime_draft_len,
+                        spec_metadata)
                 if watermark_plans is not None:
                     self._commit_watermark(spec_metadata,
                                            watermark_plans,

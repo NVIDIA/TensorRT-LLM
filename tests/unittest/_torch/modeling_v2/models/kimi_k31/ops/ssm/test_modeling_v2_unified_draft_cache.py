@@ -927,3 +927,25 @@ def test_draft_cache_kwargs_of_an_mla_drafter(helix_mapping, draft_cp_size, cont
     # The manager and its static estimator take the same kwargs.
     latent_bytes = MLA_LATENT if context_kv_fp8 else 2 * MLA_LATENT
     assert draft_layer_sizes(**kwargs) == (latent_bytes,) * MLA_LAYERS
+
+
+@pytest.mark.parametrize("family_owned", [False, True])
+def test_capped_draft_positions_advance_once(family_owned):
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
+    class FamilyWorker(UnifiedDraftCacheWorkerMixin, DFlashWorker):
+        pass
+
+    worker = object.__new__(FamilyWorker if family_owned else DFlashWorker)
+    worker._ctx_kv_manager = SimpleNamespace(
+        has_standalone_draft_cache=True, _shared_draft_cache_enabled=not family_owned
+    )
+    worker._ctx_len = torch.tensor([7, 8, 0])
+    worker._ctx_position_offset = torch.zeros(3, dtype=torch.long)
+    worker._max_ctx, worker._dummy_slot = 8, 2
+    slots = torch.tensor([0, 1])
+    worker._advance_ctx_len(slots, torch.tensor([3, 2]))
+    assert worker._ctx_len.tolist() == [8, 8, 0]
+    assert worker._ctx_position_offset.tolist() == [2, 2, 0]
+    worker._advance_ctx_len(slots, torch.tensor([1, 1]))
+    assert (worker._ctx_len + worker._ctx_position_offset).tolist() == [11, 11, 0]

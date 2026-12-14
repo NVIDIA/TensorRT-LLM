@@ -13938,11 +13938,13 @@ class PyExecutor:
                                        cache_trans_complete_requests)
 
         ctx_drafts_are_real = False
-        if self.enable_spec_decode:
+        spec_config = getattr(getattr(self, "model_engine", None),
+                              "spec_config", None)
+        if self.enable_spec_decode and spec_config is not None:
             # The drafts a context server sends are real only in modes whose
             # context step drafts; the parallel-draft modes send placeholders.
-            spec_dec_mode = self.model_engine.spec_config.spec_dec_mode
-            ctx_drafts_are_real = spec_dec_mode.drafts_context_requests()
+            ctx_drafts_are_real = spec_config.spec_dec_mode.drafts_context_requests(
+            )
         for req in completed_receives:
             if getattr(req, "py_csa2_remote_tail_mode", None) == "destination":
                 raise RuntimeError(
