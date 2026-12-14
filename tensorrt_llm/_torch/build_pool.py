@@ -18,10 +18,11 @@ separate processes, so every op's builds run there.
   build starts only while the GPU has room for it; the others build in this process.
 * :meth:`BuildPool.submit` queues builds and returns at once; its :class:`BuildBatch` waits for
   them.
-* In a pass beside other work of the rank (``pass_scope(overlapped=True)``: a rehearsal beside the
-  checkpoint load), a build waits for GPU memory rather than being left to the caller. The pass's
-  in-process threads (:attr:`BuildPool.threads`) take the builds of ops whose compilers run
-  outside the GIL, each on a CUDA stream of its own.
+* While a pass overlaps other work of the rank (:meth:`BuildPool.overlap_scope`, or
+  ``pass_scope(overlapped=True)``: a rehearsal beside the checkpoint load), a build waits for GPU
+  memory rather than being left to the caller. The pass's in-process threads
+  (:attr:`BuildPool.threads`) take the builds of ops whose compilers run outside the GIL, each on
+  a CUDA stream of its own.
 * With shared JIT builds (``tensorrt_llm._jit_share``) the ranks split the builds that have a
   :class:`Claim`, and share the store.
 
@@ -499,6 +500,14 @@ def _default_workers() -> int:
     return min(_MAX_DEFAULT_WORKERS, _default_parallel_jit_warmup_threads())
 
 
+def _by_family(counts: Dict[Optional[str], int]) -> str:
+    """``" (family n, ...)"`` for a log line, the largest count first; empty for no family."""
+    if not counts:
+        return ""
+    ordered = sorted(counts.items(), key=lambda item: -item[1])
+    return " (" + ", ".join(f"{family or 'unnamed'} {n}" for family, n in ordered) + ")"
+
+
 class BuildPool:
     """This rank's worker processes, and the store they build CuTe DSL kernels into.
 
@@ -538,6 +547,8 @@ class BuildPool:
         self._admission: Optional[_Admission] = None
         self._lane: Optional[_ThreadLane] = None
         self._counts: collections.Counter = collections.Counter()
+        # family -> the builds submitted that have not ended
+        self._unsettled: collections.Counter = collections.Counter()
         self._build_s = 0.0
         self._workers_started = 0
         # family -> the most GPU memory a build of it allocated at once in a worker
@@ -683,6 +694,8 @@ class BuildPool:
             elsewhere = _built_or_claimed(build.claim) if pool is not None else None
             message = self._message(build) if pool is not None and elsewhere is None else None
             task = _Task(message, build.family, batch, index, claim=build.claim)
+            with self._lock:
+                self._unsettled[build.family] += 1
             if elsewhere is not None:
                 self._settle(task, BuildResult(elsewhere))
             elif message is None:
@@ -841,11 +854,33 @@ class BuildPool:
             f"ranks, {counts.get(FAILED, 0)} failed, {counts.get(REFUSED, 0)} left to the caller"
         )
 
+    def pending(self) -> Dict[Optional[str], int]:
+        """The builds submitted that have not ended (queued, or on a worker), by family."""
+        with self._lock:
+            return {family: n for family, n in self._unsettled.items() if n > 0}
+
+    def progress(self) -> str:
+        """For a log line while a caller waits for the pass's builds: how many ended, and those
+        that have not, by family, on the workers and on the threads."""
+        pending = self.pending()
+        with self._lock:
+            ended, lane = sum(self._counts.values()), self._lane
+        unended = sum(pending.values())
+        text = f"worker processes: {ended} builds ended, {unended} pending{_by_family(pending)}"
+        if lane is not None:
+            lane_text, lane_unended = lane.progress()
+            text += f"; {lane_text}"
+            unended += lane_unended
+        if not unended:
+            text += "; no build of this rank is pending: it waits for those other ranks claimed"
+        return text
+
     def _settle(self, task: _Task, result: BuildResult) -> None:
         with self._lock:
             if task.settled:
                 return
             task.settled = True
+            self._unsettled[task.family] -= 1
             self._counts[result.status] += 1
             if result.status == BUILT:
                 self._build_s += result.seconds
@@ -1224,6 +1259,10 @@ class _ThreadLane:
         self._cond = threading.Condition()
         self._threads: List[threading.Thread] = []
         self._pending = 0
+        # family -> the builds queued that no thread has taken
+        self._queued: collections.Counter = collections.Counter()
+        # The builds the threads have taken, and when each was taken.
+        self._running: Dict[ThreadBuild, float] = {}
         self._stopping = False
         self._counts: collections.Counter = collections.Counter()
         self._seconds = 0.0
@@ -1262,6 +1301,7 @@ class _ThreadLane:
             # Queued under the lock, so that a stop() refuses it or a thread serves it.
             build = ThreadBuild(function, family, need_bytes, claim)
             self._pending += 1
+            self._queued[family] += 1
             self._queue.put(build)
         return build
 
@@ -1275,6 +1315,29 @@ class _ThreadLane:
     def counts(self) -> Dict[str, int]:
         with self._cond:
             return dict(self._counts)
+
+    def progress(self) -> Tuple[str, int]:
+        """For :meth:`BuildPool.progress`: the builds that ended, those queued and those running
+        by family (with how long the longest of each has run), and how many have not ended."""
+        now = time.monotonic()
+        with self._cond:
+            ended, pending = sum(self._counts.values()), self._pending
+            queued = {family: n for family, n in self._queued.items() if n > 0}
+            running: Dict[Optional[str], List[float]] = collections.defaultdict(list)
+            for item, taken in self._running.items():
+                running[item.family].append(now - taken)
+        text = (
+            f"build threads: {ended} builds ended, {sum(queued.values())} queued"
+            f"{_by_family(queued)}, {sum(map(len, running.values()))} running"
+        )
+        if running:
+            ordered = sorted(running.items(), key=lambda item: -max(item[1]))
+            families = ", ".join(
+                f"{family or 'unnamed'} {len(ages)} for up to {max(ages):.0f}s"
+                for family, ages in ordered
+            )
+            text += f" ({families})"
+        return text, pending
 
     def report(self) -> str:
         with self._cond:
@@ -1299,6 +1362,7 @@ class _ThreadLane:
                     break
                 if item is not None:
                     stranded += 1
+                    self._queued[item.family] -= 1
             self._counts[REFUSED] += stranded
             self._pending -= stranded
             for _ in self._threads:
@@ -1323,6 +1387,9 @@ class _ThreadLane:
             item = self._queue.get()
             if item is None:
                 return
+            with self._cond:
+                self._queued[item.family] -= 1
+                self._running[item] = time.monotonic()
             status, seconds = REFUSED, 0.0
             try:
                 if ready:
@@ -1337,6 +1404,7 @@ class _ThreadLane:
                 # Every build a thread takes ends here, so that join() returns.
                 item.status = status
                 with self._cond:
+                    self._running.pop(item, None)
                     self._counts[status] += 1
                     self._seconds += seconds
                     self._pending -= 1

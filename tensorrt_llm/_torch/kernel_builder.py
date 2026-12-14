@@ -257,8 +257,9 @@ class KernelBuilder:
     @contextlib.contextmanager
     def rehearsal(self) -> Iterator[None]:
         """Rehearsal mode (see the module): inside, ops queue the builds of the shapes they sweep
-        and go on. The caller holds ``BuildPool.pass_scope(overlapped=True)`` open from before the
-        rehearsal until after :meth:`join`, so that the builds outlive the rehearsal's forwards."""
+        and go on. The caller holds a BuildPool pass (``BuildPool.pass_scope``) open from before
+        the rehearsal until after :meth:`join`, so that the builds outlive the rehearsal's
+        forwards."""
         if not self.rehearse:
             yield
             return
