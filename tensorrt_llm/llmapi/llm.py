@@ -2183,10 +2183,10 @@ class BaseLLM:
             bool: True if the LLM is healthy, False otherwise.
         """
         if self._encode_only:
-            return (hasattr(self, "_encoder_executor")
-                    and self._encoder_executor is not None)
-        if hasattr(self, "_executor") and self._executor is not None:
-            return self._executor.check_health()
+            return getattr(self, "_encoder_executor", None) is not None
+        executor = getattr(self, "_executor", None)
+        if executor is not None:
+            return executor.check_health()
 
         return False
 

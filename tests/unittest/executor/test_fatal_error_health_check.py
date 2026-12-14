@@ -23,7 +23,7 @@ Tests cover:
 
 Frontend health is tested against production code in
 tests/unittest/llmapi/test_llm_public_runtime_api.py,
-tests/unittest/serve/test_serve_health.py and
+tests/unittest/serve/api/ops/system/test_system_endpoints.py and
 tests/unittest/grpc/smg/test_smg_health.py.
 """
 

@@ -43,6 +43,8 @@ async def stream_generation_handler(worker,
             return TaskStatus.SUCCESS
 
         for _ in range(task.streaming_step):
+            if task.request_handle.finished:
+                break
             await anext(task.request_handle)
             if task.request_handle.finished:
                 break
