@@ -379,6 +379,8 @@ def glm_processor():
     native = pytest.importorskip("transformers.models.glm5_next.processing_glm5_next")
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
+
+    # pyrefly: ignore [missing-module-attribute]
     from transformers import Glm5NextImageProcessor, Glm5NextVideoProcessor, PreTrainedTokenizerFast
 
     from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
@@ -1189,6 +1191,7 @@ def test_explicit_kv_cache_manager_v1_is_rejected_at_load(model_cls):
 )
 def test_kv_cache_dtype_reaches_manager_construction(fp8_kv_cache, verify_kernel):
     from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import Glm5NextCacheManager
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAReplayState
     from tensorrt_llm._torch.pyexecutor._util import _create_kv_cache_manager
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
         MambaHybridCacheManagerV2,
@@ -1260,6 +1263,7 @@ def test_kv_cache_dtype_reaches_manager_construction(fp8_kv_cache, verify_kernel
         state = manager._initialize_spec_state()
     assert manager.use_kda_replay_update is (verify_kernel is True)
     if verify_kernel is True:
+        assert isinstance(state, KDAReplayState)
         assert state.num_speculative_tokens == 3
 
 

@@ -1458,8 +1458,11 @@ def _mx_e2e_cases() -> dict[str, dict[str, object]]:
         and [ast.unparse(target) for target in statement.targets] == ["_MX_CASES"]
     )
     rows: dict[str, dict[str, object]] = {}
+    assert isinstance(cases, ast.Tuple)
     for param in cases.elts:
+        assert isinstance(param, ast.Call)
         (case,) = param.args
+        assert isinstance(case, ast.Call)
         options = {keyword.arg: keyword.value for keyword in param.keywords}
         row = {keyword.arg: ast.literal_eval(keyword.value) for keyword in case.keywords}
         marks = options["marks"]

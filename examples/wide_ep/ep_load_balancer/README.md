@@ -399,24 +399,25 @@ rows per expert  =  EP * b * (1 + draft) * topk / E
    Kimi K3.1:   E = 896, topk = 16, draft = 4 (DFlash2 k4; the Kimi NVFP4 targets always run DFlash2)
 ```
 
-For any other deployment, `b = rows * E / (EP * (1 + draft) * topk)`. The entries below are measured points, not switches or fitted boundaries: "off" is where adaptive EPLB cost step time or did not pay, "on" is the range where it paid at every measured point, and nothing was measured between them. Each point is one run or a few (on Rubin, two runs at 146 rows per expert and one at the others), so read an entry as a direction, not a guarantee. The Rubin points ran with the routing launch's slot map (`route_slot_map`, above 256 rows per launch), the GB300 and VR200 points on earlier revisions.
+For any other deployment, `b = rows * E / (EP * (1 + draft) * topk)`. The entries below are measured points, not switches or fitted boundaries: "off" is where adaptive EPLB cost step time or did not pay, "on" is the range where it paid at every measured point, and nothing was measured between them. Each point is one run or a few (on Rubin, two runs at 91 and 146 rows per expert and one at the others), so read an entry as a direction, not a guarantee. The Rubin points (`b = 22` to `102` per rank) ran with the routing launch's slot map (`route_slot_map`), the GB300 and VR200 points on earlier revisions.
 
 | Platform, model, speculative decoding | Off (rows per expert) | On (rows per expert) | Setting |
 |---|---|---|---|
 | GB300 (SM103) DeepSeek-V4, EP16 or EP32, MTP 3 | 16 (+0.3 % at EP16); 32 (-2.0 % to -3.5 %, not consistent across rounds) | 64 to 256 (-7.9 % to -25.4 % step time) | off at 32 or below; on from 64 |
 | VR200 DeepSeek-V4, EP16 or EP32, MTP 3 | 16 (+0.3 % at EP16); 32 (-0.6 % at EP16, -2.7 % at EP32) | 64 to 256 (-6.4 % to -17.1 %) | off at 32 or below; on from 64 |
-| Rubin (SM107) Kimi K3.1, EP16, DFlash2 k4, overlap scheduler on | 31 (b = 22 per rank; +0.1 %) | 46 to 146 (b = 32 to 102; -2.5 % to -4.2 %) | gains measured from 46 rows per expert. With the overlap scheduler off, 46 to 146 stayed within the run-to-run variation of about ±2 % |
+| Rubin (SM107) Kimi K3.1, EP16, DFlash2 k4, overlap scheduler on | none measured (smallest: 31) | 31 to 146 (b = 22 to 102; -1.0 % mean / -1.9 % median at 31; -2.7 % to -3.9 % across 46 to 146, with one 91-row run at +0.1 % untrimmed mean and -1.1 % median) | gains measured from 31 rows per expert (-1.0 % at 31; -2.7 % to -3.9 % from 46). With the overlap scheduler off, 46 to 146 stayed within the run-to-run variation of about ±2 % |
 
 ## Modeling V2 targets
 
-A [Modeling V2](../../../tensorrt_llm/_torch/modeling_v2/README.md) target runs only the EPLB modes it implements. When a deployment sets `modeling_v2` (`auto` or `require`) together with `moe_config.load_balancer`, the engine builds a target only if the target implements the deployment's EPLB mode. Otherwise `auto` builds the built-in model, which implements every mode above, and `require` fails with the reason. Kimi K3.1 Pro has no built-in model to fall back to, so `auto` fails with the reason too and `off` is not available: run it with `modeling_v2: auto` or `require`.
+A [Modeling V2](../../../tensorrt_llm/_torch/modeling_v2/README.md) target runs only the EPLB modes it implements. When a deployment sets `modeling_v2` (`auto` or `require`) together with `moe_config.load_balancer`, the engine builds a target only if the target implements the deployment's EPLB mode. Otherwise `auto` builds the built-in model, which implements every mode above, and `require` fails with the reason. Targets without a built-in model (Kimi K3.1 Pro and Nemotron Shortcut) have no fallback, so `auto` fails with the reason too and `off` is not available: run them with `modeling_v2: auto` or `require`.
 
 | Target | EPLB modes | Layouts |
 |---|---|---|
 | DeepSeek-R1-0528 NVFP4 (`deepseek_v3/r1_0528_nvfp4__sm_10x__default`, SM100 and SM103) | static, online | attention DP with pure expert parallelism over 4 or 8 GPUs (dep4, dep8) |
 | Kimi K3.1 Pro NVFP4 (`kimi_k31/kimi_k31_pro_nvfp4__sm_107__dep16`, SM107) | adaptive | the dep16 generation (or aggregated) server; a context server refuses `mode: adaptive` |
+| Nemotron Shortcut (`nemotron_shortcut`, SM100 and SM103) | static (BF16/MXFP8/NVFP4), online (MXFP8/NVFP4) | static: single-node layouts with EP > 1; online (`moe_tensor_parallel_size: 1` only): NVFP4 at `tp4_ep4`, `dep4`, `tp2_ep2`, `dep2`; MXFP8 at `tp4_ep4` (SM100/SM103) and `tp2_ep2` (SM103) |
 
-Every other target declines EPLB, so those deployments run the built-in model. A Kimi K3.1 deployment with `mode: adaptive` off the SM107 dep16 target fails: on SM100 and SM103 routing refuses `mode: adaptive`, and `moe_config.backend: MEGAMOE_CUTEDSL` for the NVFP4 export, with "adaptive EPLB for Kimi K3.1 is available on SM107 (dep16) only".
+Every other target declines EPLB, so those deployments run the built-in model. For Nemotron Shortcut, online EPLB needs about 213 GiB of `/dev/shm` per node for NVFP4 (234 GiB with MTP) and 390 GiB for MXFP8 (see [Host OOM](../README.md#host-oom)), and with one-model MTP any explicit `initial_global_assignments` must include the MTP layer at index `num_hidden_layers`. A Kimi K3.1 deployment with `mode: adaptive` off the SM107 dep16 target fails: on SM100 and SM103 routing refuses `mode: adaptive`, and `moe_config.backend: MEGAMOE_CUTEDSL` for the NVFP4 export, with "adaptive EPLB for Kimi K3.1 is available on SM107 (dep16) only".
 
 ### Run EPLB on the Modeling V2 target
 
