@@ -129,6 +129,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
     MambaCacheManager,
     MambaHybridCacheManagerV2,
     MambaRole,
+    MambaStateLayout,
     MixedMambaHybridCacheManager,
     PythonMambaCacheManager,
     _estimate_mamba_hybrid_cache_cost,
@@ -497,18 +498,18 @@ def test_kimi_explicit_v2_manager_geometry(monkeypatch: pytest.MonkeyPatch) -> N
     manager, args, kwargs = _capture_kimi_v2_manager_ctor(monkeypatch)
     assert args == ()
     assert isinstance(kwargs, dict)
-    mamba_params = kwargs["mamba_params"]
-    assert isinstance(mamba_params, MambaKVCacheParams)
-    assert mamba_params.state_size == 8
-    assert mamba_params.conv_kernel == 4
-    assert mamba_params.num_heads == 4
-    assert mamba_params.n_groups == 4
-    assert mamba_params.head_dim == 8
-    assert mamba_params.num_mamba_layers == 2
-    assert mamba_params.mamba_layer_mask == [True, False, True, False]
-    assert mamba_params.dtype == torch.bfloat16
-    assert mamba_params.mamba_ssm_cache_dtype == torch.float32
-    assert kwargs["mamba_layer_mask"] == [True, False, True, False]
+    state_layout = kwargs["state_layout"]
+    assert isinstance(state_layout, MambaStateLayout)
+    assert state_layout.layer_mask == (True, False, True, False)
+    assert state_layout.mamba_pp_layers == (0, 2)
+    assert state_layout.conv_state_shape == (96, 3)
+    assert state_layout.ssm_state_shape == (4, 8, 8)
+    assert state_layout.conv_section_dims == (32, 32, 32)
+    assert state_layout.conv_state_dtype == torch.bfloat16
+    assert state_layout.ssm_state_dtype == torch.float32
+    assert state_layout.global_n_groups == 4
+    assert state_layout.n_groups_per_rank == 4
+    assert kwargs["conv_state_layout"] == "q_k_v"
     assert kwargs["kv_cache_type"] == CacheTypeCpp.SELFKONLY
     assert kwargs["layer_mask"] == [False, True, False, True]
     assert kwargs["num_kv_heads"] == 1
@@ -1250,23 +1251,24 @@ def _capture_nemotron_manager_kwargs(
     if nested_vocab_size:
         config.llm_config = SimpleNamespace(vocab_size=config.vocab_size)
         config.vocab_size = None
-    mamba_params = MambaKVCacheParams(
-        state_size=8,
-        conv_kernel=4,
-        num_heads=4,
-        n_groups=1,
-        head_dim=8,
-        mamba_layer_mask=[True, False],
-        target_full_attention_layer_mask=[False, True],
-        num_mamba_layers=1,
-        num_draft_layers=0,
-        dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=ssm_cache_dtype,
-    )
-    monkeypatch.setattr(
-        "tensorrt_llm._torch.pyexecutor._util.extract_mamba_kv_cache_params",
-        lambda *args, **kwargs: mamba_params,
-    )
+    if not issubclass(manager_cls, MambaHybridCacheManagerV2):
+        mamba_params = MambaKVCacheParams(
+            state_size=8,
+            conv_kernel=4,
+            num_heads=4,
+            n_groups=1,
+            head_dim=8,
+            mamba_layer_mask=[True, False],
+            target_full_attention_layer_mask=[False, True],
+            num_mamba_layers=1,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=ssm_cache_dtype,
+        )
+        monkeypatch.setattr(
+            "tensorrt_llm._torch.pyexecutor._util.extract_mamba_kv_cache_params",
+            lambda *args, **kwargs: mamba_params,
+        )
     manager = _create_kv_cache_manager(
         model_engine=None,
         kv_cache_manager_cls=target_cls,
@@ -1304,6 +1306,7 @@ def test_nemotron_factory_passes_vocab_size_only_to_v2(monkeypatch, manager_cls,
     if manager_cls is NemotronHybridCacheManager:
         assert isinstance(manager, NemotronHybridCacheManager)
         assert manager._mamba_ssm_stochastic_rounding is False
+        assert captured["state_layout"].ssm_state_dtype == torch.bfloat16
         assert captured["vocab_size"] == 131072
         # The manager tells its draft layers apart by the model's layer count.
         assert captured["pretrained_config"] is config
@@ -1327,6 +1330,7 @@ def test_nemotron_factory_keeps_rounding_seeds_on_an_fp16_ssm_cache(monkeypatch,
     if manager_cls is NemotronHybridCacheManager:
         assert isinstance(manager, NemotronHybridCacheManager)
         assert manager._mamba_ssm_stochastic_rounding is True
+        assert captured["state_layout"].ssm_state_dtype == torch.float16
     else:
         assert captured["mamba_ssm_stochastic_rounding"] is True
 
@@ -3789,6 +3793,7 @@ def _live_quota_floor_stub(
     pp_size: int = 1,
     gen_preemption_headroom: int = 0,
     spec_config: MTPDecodingConfig | None = None,
+    min_reserved_dummy_slots: int = 0,
 ) -> MambaHybridCacheManagerV2:
     """A V2 hybrid manager stub for live GPU-quota checks. No CUDA."""
     mgr = object.__new__(MambaHybridCacheManagerV2)
@@ -3805,8 +3810,10 @@ def _live_quota_floor_stub(
     mgr.ssm_bytes = 64
     mgr.conv_bytes = 32
     mgr.spec_config = spec_config
-    mgr._num_reserved_dummy_slots = _get_num_cuda_graph_padding_dummy_slots(
-        spec_config, max_batch_size
+    mgr._min_reserved_dummy_slots = min_reserved_dummy_slots
+    mgr._num_reserved_dummy_slots = max(
+        _get_num_cuda_graph_padding_dummy_slots(spec_config, max_batch_size),
+        min_reserved_dummy_slots,
     )
     mgr.tokens_per_block = 32
     mgr.num_local_layers = 2
@@ -3919,6 +3926,16 @@ def test_v2_hybrid_quota_search_recomputes_dummy_slots_per_batch_size():
     # The search must not leave the configured state mutated.
     assert mgr.max_batch_size == 2
     assert mgr._num_reserved_dummy_slots == 2
+
+    # Explicit reservation above the default padding count stays as a floor during search.
+    reserved_mgr = _live_quota_floor_stub(max_batch_size=4, min_reserved_dummy_slots=3)
+    reserved_one = _live_quota_floor_stub(max_batch_size=1, min_reserved_dummy_slots=3)
+    assert reserved_mgr._num_reserved_dummy_slots == 3
+    assert reserved_one._num_reserved_dummy_slots == 3
+    reserved_quota = reserved_one._minimum_live_gpu_quota()
+    assert reserved_mgr._largest_max_batch_size_for_gpu_quota(reserved_quota) == 1
+    assert reserved_mgr.max_batch_size == 4
+    assert reserved_mgr._num_reserved_dummy_slots == 3
 
 
 @skip_no_cuda
@@ -6636,6 +6653,7 @@ def _v2_kda_draft_record_manager(kda_draft_records, enable_block_reuse):
     mgr.num_local_layers = 2
     mgr.local_num_mamba_layers = 1
     mgr._num_reserved_dummy_slots = 1
+    mgr._min_reserved_dummy_slots = 0
     # No speculative config: one CUDA-graph padding dummy slot, as set above. The
     # quota error's max_batch_size search recomputes the slots from it.
     mgr.spec_config = None
