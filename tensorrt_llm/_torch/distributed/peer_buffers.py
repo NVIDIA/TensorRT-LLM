@@ -32,6 +32,8 @@ import torch
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
+_RETAINED_FAILED_IPC: list[object] = []
+
 
 def peer_host_info() -> tuple[str, str]:
     """Return the hostname and the kernel boot ID shared by containers on the host."""
@@ -205,6 +207,36 @@ class PeerBuffers:
             ok = False
         # Opening a peer handle can fail on one rank only: every rank falls back together.
         if not all(dist.tp_allgather(ok)):
+            close_ok = True
+            for r, ptr in enumerate(ipc.peer_ptrs):
+                if r != mapping.tp_rank and ptr != 0:
+                    err = cudart.cudaIpcCloseMemHandle(ptr)[0]
+                    if err == cudart.cudaError_t.cudaSuccess:
+                        ipc.peer_ptrs[r] = 0
+                    else:
+                        close_ok = False
+            try:
+                all_closed = all(dist.tp_allgather(close_ok))
+            except BaseException:
+                ipc.open_ipc = False
+                _RETAINED_FAILED_IPC.append(ipc)
+                raise
+            if not all_closed:
+                ipc.open_ipc = False
+                _RETAINED_FAILED_IPC.append(ipc)
+                return None
+            local_ptr = ipc.peer_ptrs[mapping.tp_rank]
+            if local_ptr != 0:
+                err = cudart.cudaFree(local_ptr)[0]
+                if err != cudart.cudaError_t.cudaSuccess:
+                    ipc.open_ipc = False
+                    _RETAINED_FAILED_IPC.append(ipc)
+                    return None
+                ipc.peer_ptrs[mapping.tp_rank] = 0
+            ipc.local_ptr = 0
+            ipc.open_ipc = False
+            with IpcMemory._live_lock:
+                IpcMemory._live.pop(id(ipc), None)
             return None
         # No rank writes before every rank's allocation is zeroed.
         torch.cuda.synchronize()

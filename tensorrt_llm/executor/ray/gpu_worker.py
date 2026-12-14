@@ -327,6 +327,14 @@ class RayGPUWorker(RpcWorkerMixin, BaseWorker):
         ) and torch.distributed.get_world_size() > 1:
             torch.distributed.barrier()
         super().setup_engine()
+        collective = self._engine_uses_collective_shutdown()
+        if torch.distributed.is_initialized(
+        ) and torch.distributed.get_world_size() > 1:
+            gathered = [False] * torch.distributed.get_world_size()
+            torch.distributed.all_gather_object(gathered, collective)
+            collective = any(gathered)
+        self._collective_shutdown = collective
+        return collective
 
     def enqueue_request(self,
                         request: GenerationRequest,
@@ -468,7 +476,9 @@ class RayGPUWorker(RpcWorkerMixin, BaseWorker):
 
         if self.doing_shutdown:
             return
-        if not uses_collective_shutdown(getattr(self, "llm_args", None)):
+        agreed = getattr(self, "_collective_shutdown", None)
+        if not (bool(agreed) if agreed is not None else
+                uses_collective_shutdown(getattr(self, "llm_args", None))):
             self._shutdown_rank_local()
             return
         self.doing_shutdown = True

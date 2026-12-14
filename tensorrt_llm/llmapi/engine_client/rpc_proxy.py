@@ -314,9 +314,15 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         return self.rpc_client.get_data_transceiver_state().remote()
 
     def setup_engine_remote(self):
-        return self.rpc_client.setup_engine().remote(need_response=True)
+        res = self.rpc_client.setup_engine().remote(need_response=True)
+        if isinstance(res, bool):
+            self._collective_shutdown = res
+        return res
 
     def _uses_collective_shutdown(self) -> bool:
+        agreed = getattr(self, "_collective_shutdown", None)
+        if agreed is not None:
+            return bool(agreed)
         return uses_collective_shutdown(
             getattr(self, "worker_kwargs", {}).get("llm_args"))
 

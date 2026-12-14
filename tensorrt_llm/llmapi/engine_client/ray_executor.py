@@ -733,8 +733,15 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
     def start(self):
         pass
 
+    def _record_collective_shutdown(self, result: Any) -> None:
+        if isinstance(result, list) and result and all(
+                isinstance(item, bool) for item in result):
+            self._collective_shutdown = any(result)
+
     def setup_engine_remote(self):
-        return self.collective_rpc("setup_engine", non_block=False)
+        result = self.collective_rpc("setup_engine", non_block=False)
+        self._record_collective_shutdown(result)
+        return result
 
     async def setup_engine_remote_async(self):
         """Async version of setup_engine_remote for use after async worker initialization."""
@@ -745,6 +752,7 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
 
         # Setup engine on all workers
         result = await self.collective_rpc_async("setup_engine")
+        self._record_collective_shutdown(result)
         logger.info("setup_engine_remote_async finished")
 
         # Now that engine is set up, start the mainloop for fetching responses
@@ -796,8 +804,12 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
 
         # Then, shutdown the workers
         if hasattr(self, 'workers') and self.workers is not None:
-            if uses_collective_shutdown(
-                    getattr(self, "worker_kwargs", {}).get("llm_args")):
+            agreed = getattr(self, "_collective_shutdown", None)
+            use_collective = (bool(agreed) if agreed is not None else
+                              uses_collective_shutdown(
+                                  getattr(self, "worker_kwargs",
+                                          {}).get("llm_args")))
+            if use_collective:
                 self._shutdown_workers_collectively()
             else:
                 try:

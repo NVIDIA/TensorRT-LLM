@@ -46,9 +46,24 @@ pytestmark = pytest.mark.threadleak(enabled=False)
 def _sm100_two_gpus_available() -> bool:
     if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
         return False
-    return min(
-        (p.major, p.minor) for p in (torch.cuda.get_device_properties(i) for i in range(2))
-    ) >= (10, 0)
+    if min((p.major, p.minor) for p in (torch.cuda.get_device_properties(i) for i in range(2))) < (
+        10,
+        0,
+    ):
+        return False
+    try:
+        from cuda.bindings import runtime as cudart
+
+        err01, p01 = cudart.cudaDeviceCanAccessPeer(0, 1)
+        err10, p10 = cudart.cudaDeviceCanAccessPeer(1, 0)
+        return (
+            err01 == cudart.cudaError_t.cudaSuccess
+            and err10 == cudart.cudaError_t.cudaSuccess
+            and bool(p01)
+            and bool(p10)
+        )
+    except Exception:  # noqa: BLE001 - capability probe should skip cleanly if bindings fail
+        return False
 
 
 def _assert_both_ranks(dist: Distributed, local_err: str | None) -> None:
@@ -181,6 +196,7 @@ def _verify_asymmetric_dep2_dummy_indexer(
             for layer_i in range(6):
                 prep_calls: list[str] = []
                 paged_calls.clear()
+                n_rows = rows
                 if rank == sender:
                     meta = _make_real_metadata(
                         m,
@@ -265,6 +281,11 @@ def _verify_asymmetric_dep2_dummy_indexer(
                     else:
                         if prep_calls:
                             local_err = f"{name}: short/dummy receiver invoked prepare_indexer"
+                        elif out.shape != (n_rows, layout.index_topk):
+                            local_err = (
+                                f"{name}: receiver output shape {tuple(out.shape)} != "
+                                f"{(n_rows, layout.index_topk)}"
+                            )
                         elif light_kind in ("dummy_ctx", "dummy_gen"):
                             if not bool((out == -1).all()):
                                 local_err = f"{name}: dummy receiver output must be -1"
@@ -328,6 +349,10 @@ def _run_2gpu_roundtrip_and_timeout(rank: int) -> bool:
         assert po.peer_offload_v2_reserved_bytes(
             m, sparse_attention_config=cfg_ctx, max_num_tokens=4096, layout=layout
         ) == ((66 + 34) << 20)
+        from tensorrt_llm._ipc_utils import IpcMemory
+        from tensorrt_llm._torch.distributed.peer_buffers import PeerTransport
+
+        ipc_before = IpcMemory.live_allocations(rank).get("TP peer buffers", (0, 0))
         session = po.PeerOffloadV2Session.create_collective(
             m, sparse_attention_config=cfg_ctx, max_num_tokens=4096, layout=layout
         )
@@ -339,6 +364,18 @@ def _run_2gpu_roundtrip_and_timeout(rank: int) -> bool:
         )
         assert session is not None
         ch_pay, ch_res = session.pay, session.res
+        uses_ipc = (
+            getattr(ch_pay._keepalive, "transport", None) == PeerTransport.IPC
+            and getattr(ch_res._keepalive, "transport", None) == PeerTransport.IPC
+        )
+        if uses_ipc:
+            ipc_live = IpcMemory.live_allocations(rank).get("TP peer buffers", (0, 0))
+            _assert_both_ranks(
+                dist,
+                None
+                if ipc_live[0] == ipc_before[0] + 2 and ipc_live[1] > ipc_before[1]
+                else f"expected 2 live IPC buffers, got before={ipc_before} live={ipc_live}",
+            )
 
         # 3. 24-round changing-data bidirectional IPC wraparound.
         heads, rows, keys, topk, split, koff = 32, 32, 128, 64, 8, 16
@@ -361,37 +398,56 @@ def _run_2gpu_roundtrip_and_timeout(rank: int) -> bool:
             bnd = torch.arange(5 * (rows + split), dtype=torch.int32, device=dev).view(5, -1) + step
             sel = torch.arange(rows * topk, dtype=torch.int32, device=dev).view(rows, topk) + step
             step_err: str | None = None
-            if rank == (step & 1):
-                ch_pay.pack_push_part(
-                    segs, 0, po.FLAG_SINGLE_PART, q_sl, k_sl, bnd, split, rows, koff
-                )
-                got_s = ch_res.wait_results(rows, topk, dev).clone()
-                ch_res.ack_results()
-                if not torch.equal(got_s, sel):
-                    step_err = f"step {step}: result mismatch"
-            else:
-                got_p = ch_pay.wait_payload(pb, dev).clone()
-                eb = bnd[:, split:].clone()
-                eb[:2] -= koff
-                for (o, s), ref in zip(segs, (*q_sl, eb, *k_sl)):
-                    if not torch.equal(
-                        got_p[o : o + s], ref.contiguous().view(torch.uint8).view(-1)
-                    ):
-                        step_err = f"step {step}: payload mismatch"
-                        break
-                ch_res.push_results_and_ack(sel, ack_channel=ch_pay)
+            try:
+                if rank == (step & 1):
+                    ch_pay.pack_push_part(
+                        segs, 0, po.FLAG_SINGLE_PART, q_sl, k_sl, bnd, split, rows, koff
+                    )
+                    got_s = ch_res.wait_results(rows, topk, dev).clone()
+                    ch_res.ack_results()
+                    if not torch.equal(got_s, sel):
+                        step_err = f"step {step}: result mismatch"
+                else:
+                    got_p = ch_pay.wait_payload(pb, dev).clone()
+                    eb = bnd[:, split:].clone()
+                    eb[:2] -= koff
+                    for (o, s), ref in zip(segs, (*q_sl, eb, *k_sl)):
+                        if not torch.equal(
+                            got_p[o : o + s], ref.contiguous().view(torch.uint8).view(-1)
+                        ):
+                            step_err = f"step {step}: payload mismatch"
+                            break
+                    ch_res.push_results_and_ack(sel, ack_channel=ch_pay)
+            except Exception as exc:  # noqa: BLE001 - report rank error before collective exchange
+                step_err = f"step {step}: {exc!r}"
             _assert_both_ranks(dist, step_err)
-        session.check_fault(sync=True)
+        fault_err: str | None = None
+        try:
+            session.check_fault(sync=True)
+        except Exception as exc:  # noqa: BLE001 - report rank fault before barrier
+            fault_err = repr(exc)
+        _assert_both_ranks(dist, fault_err)
         dist.tp_barrier()
 
         # 4. Real CSA2TrtllmMetadata + CSA2Indexer end-to-end 5-scenario DEP2 test + cutoff ties.
         _verify_asymmetric_dep2_dummy_indexer(dist, m, session, layout, rank, dev)
-        session.check_fault(sync=True)
+        fault_err = None
+        try:
+            session.check_fault(sync=True)
+        except Exception as exc:  # noqa: BLE001 - report rank fault before barrier
+            fault_err = repr(exc)
+        _assert_both_ranks(dist, fault_err)
         dist.tp_barrier()
 
         # 5. Two-phase collective IPC teardown (close peer imports -> vote -> free exports).
         session.close_collective(collective_safe=True)
-        assert not session.is_allocated and not session.is_ready
+        ipc_after = IpcMemory.live_allocations(rank).get("TP peer buffers", (0, 0))
+        _assert_both_ranks(
+            dist,
+            None
+            if (not session.is_allocated and not session.is_ready and ipc_after == ipc_before)
+            else f"post-close state mismatch: ipc_before={ipc_before} ipc_after={ipc_after}",
+        )
         session = None
 
         # 6. Bounded 30 ms timeout + slot sanitization (-1 / 0) + collective teardown.
@@ -405,18 +461,21 @@ def _run_2gpu_roundtrip_and_timeout(rank: int) -> bool:
         t_sess = po.PeerOffloadV2Session(m, t_pay, t_res, min_gap_us=500, num_sms=132)
         tmo_err: str | None = None
         if rank == 0:
-            p_view = t_pay.wait_payload(256, dev)
-            r_view = t_res.wait_results(4, 4, dev)
-            torch.cuda.synchronize()
-            if not (bool(torch.all(p_view == 0)) and bool(torch.all(r_view == -1))):
-                tmo_err = "timeout slot sanitization failed"
-            else:
-                try:
-                    t_sess.check_fault(sync=True)
-                    tmo_err = "expected PeerOffloadTimeoutError"
-                except po.PeerOffloadTimeoutError:
-                    if not (t_pay.faulted and t_res.faulted):
-                        tmo_err = "channels not marked faulted"
+            try:
+                p_view = t_pay.wait_payload(256, dev)
+                r_view = t_res.wait_results(4, 4, dev)
+                torch.cuda.synchronize()
+                if not (bool(torch.all(p_view == 0)) and bool(torch.all(r_view == -1))):
+                    tmo_err = "timeout slot sanitization failed"
+                else:
+                    try:
+                        t_sess.check_fault(sync=True)
+                        tmo_err = "expected PeerOffloadTimeoutError"
+                    except po.PeerOffloadTimeoutError:
+                        if not (t_pay.faulted and t_res.faulted):
+                            tmo_err = "channels not marked faulted"
+            except Exception as exc:  # noqa: BLE001 - report rank-0 error before collective exchange
+                tmo_err = f"timeout probe raised: {exc!r}"
         _assert_both_ranks(dist, tmo_err)
         t_sess.close_collective(collective_safe=True)
         t_sess = None
