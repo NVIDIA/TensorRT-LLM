@@ -517,8 +517,8 @@ precedence.
 
 `trtllm-bench` sets it to `1` through `env_overrides`, so that a later drop of
 the checkpoint's pages does not land in its measurement. A value in the
-environment or in the `env_overrides` of `--extra_llm_api_options` takes
-precedence; `0` keeps the page cache.
+environment or in the `--config` file's `env_overrides` takes precedence; `0`
+keeps the page cache.
 
 ## Startup Telemetry
 

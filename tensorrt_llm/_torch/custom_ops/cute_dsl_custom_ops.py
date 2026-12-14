@@ -10201,29 +10201,33 @@ if IS_CUTLASS_DSL_AVAILABLE:
         num_next_n_atoms: int = 1,
         atom: Optional[int] = None,
     ) -> torch.Tensor:
-        """Run the SM100 CuTe DSL FP8 paged MQA logits kernel directly in eager mode.
+        """Run the SM100-family CuTe DSL FP8 paged MQA logits kernel.
 
         Args:
-            q: Query tensor ``[B, next_n, H, D]`` in FP8.
-            kv_fused: Paged FP8 KV cache buffer.
-            weights: Per-head weights tensor ``[B * next_n, H]``.
-            context_lens: Per-sequence context lengths tensor ``[B]``.
-            block_table: Paged KV block table tensor.
-            schedule_meta: Persistent-scheduler metadata tensor.
+            q: Query tensor ``[B, next_n, H, D]`` in FP8 (``float8_e4m3fn``).
+            kv_fused: Paged FP8 KV cache ``[num_blocks, phys_block_kv, 1, D + 4]`` ``uint8``.
+            weights: Per-head weights ``[B * next_n, H]`` ``float32``.
+            context_lens: Per-sequence context lengths ``[B]`` ``int32``.
+            block_table: Paged KV block table ``[B, max_blocks]`` ``int32``.
+            schedule_meta: Persistent-scheduler metadata ``[num_sms + 1, 2]`` ``int32``.
             max_context_len: Maximum context length in tokens.
-            num_epi_subtiles: Epilogue sub-tile count.
+            num_epi_subtiles: Epilogue sub-tile count (1, 2, or 4).
             epi_dtype: Epilogue compute dtype.
-            acc_dtype: Accumulator dtype.
+            acc_dtype: MMA accumulator dtype.
             output_dtype: Output logits dtype.
-            num_next_n_atoms: Number of in-kernel next_n split atoms.
-            atom: Optional fixed tile width for uneven splits.
+            num_next_n_atoms: Number of in-kernel ``next_n`` split atoms.
+            atom: Fixed tile width, required when ``num_next_n_atoms`` does not divide ``next_n``.
+
+        Returns:
+            Logits view ``[B * next_n, max_context_len]`` of ``output_dtype`` backed by the
+            shared ``cute_dsl_mqa_logits`` arena buffer (overwritten by the next call).
         """
         global _logged_fp8_paged_mqa_logits_inputs
         if not is_sm_100f():
             raise ValueError(
                 f"CuteDSL: SM version {get_sm_version()} is not supported. "
                 f"CuteDSL FP8 Paged MQA Logits only supports SM 100 family.")
-        # Callers (sparse/dsa/indexer.py, sparse/csa2/indexer.py) prepare all tensors
+        # Caller (sparse/dsa/indexer.py) prepares all tensors
         # with metadata-guaranteed dtype/shape; skip per-call validation to keep
         # decode-hot-path latency low.
         # Manually log once so the heavy f-string expression is not evaluated every time.
@@ -14022,33 +14026,38 @@ if IS_CUTLASS_DSL_AVAILABLE:
         block_max32_out: Optional[torch.Tensor] = None,
         row_visible: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Run the SM100 CuTe DSL FP4 paged MQA logits kernel directly in eager mode.
+        """Run the SM100-family CuTe DSL FP4 paged MQA logits kernel.
 
         Args:
-            q: Packed FP4 query tensor ``[B, next_n, H, D // 2]``.
-            sf_q: Query scale-factor tensor.
-            kv_fused: Paged FP4 KV cache buffer.
-            weights: Per-head weights tensor ``[B * next_n, H]``.
-            context_lens: Per-sequence context lengths tensor ``[B]``.
-            block_table: Paged KV block table tensor.
-            schedule_meta: Persistent-scheduler metadata tensor.
+            q: Packed FP4 query tensor ``[B, next_n, H, D // 2]`` ``uint8``.
+            sf_q: Query scale factors ``[B, next_n, H]`` ``int32`` (4 UE8M0 packed per token).
+            kv_fused: Paged FP4 KV cache ``[num_blocks, phys_block_kv, 1, D // 2 + 4]`` ``uint8``.
+            weights: Per-head weights ``[B * next_n, H]`` ``float32``.
+            context_lens: Per-sequence context lengths ``[B]`` ``int32``.
+            block_table: Paged KV block table ``[B, max_blocks]`` ``int32``.
+            schedule_meta: Persistent-scheduler metadata ``[num_sms + 1, 2]`` ``int32``.
             max_context_len: Maximum context length in tokens.
             num_epi_subtiles: Epilogue sub-tile count (1, 2, or 4).
             epi_dtype: Epilogue compute dtype.
             output_dtype: Output logits dtype.
             remove_online_sf_transpose: Whether scale factors are pre-transposed.
-            block_max_out: Optional caller-owned per-block max output buffer.
-            seed_thr: Optional seed threshold tensor.
-            cand_out: Optional caller-owned candidate logits output buffer.
-            cand_idx_out: Optional caller-owned candidate indices output buffer.
-            cand_ctl_out: Optional caller-owned candidate control buffer.
-            cand_cur_out: Optional caller-owned candidate cursor buffer.
+            block_max_out: Optional caller-owned ``[num_rows, nb_pad * 4]`` ``float32`` block-max output.
+            seed_thr: Optional ``[num_rows, 3]`` ``float32`` seed thresholds.
+            cand_out: Optional caller-owned ``[num_rows, accept_cap * 2]`` ``int32`` candidate output.
+            cand_idx_out: Optional caller-owned bucketed ``int32`` candidate index output.
+            cand_ctl_out: Optional caller-owned ``[num_rows, 2]`` ``int32`` candidate control buffer.
+            cand_cur_out: Optional caller-owned ``[num_rows, 4]`` ``int32`` candidate cursor buffer.
             accept_cap: Candidate acceptance capacity.
-            num_next_n_atoms: Number of in-kernel next_n split atoms.
-            atom: Optional fixed tile width for uneven splits.
+            num_next_n_atoms: Number of in-kernel ``next_n`` split atoms.
+            atom: Fixed tile width, required when ``num_next_n_atoms`` does not divide ``next_n``.
             row_heads: Split-head row width (0 for unsplit).
-            block_max32_out: Optional caller-owned 32-token block max buffer.
-            row_visible: Optional caller-owned row visibility mask.
+            block_max32_out: Optional caller-owned ``[num_rows, >= aligned_ctx // 32]`` ``float32`` buffer.
+            row_visible: Optional ``[num_rows]`` ``int32`` per-row visible lengths.
+
+        Returns:
+            Logits view ``[B * next_n * (H // row_heads if row_heads else 1), max_context_len]``
+            of ``output_dtype`` backed by the shared ``cute_dsl_mqa_logits`` arena buffer
+            (overwritten by the next call).
         """
         global _logged_fp4_paged_mqa_logits_inputs
         if not is_sm_100f():

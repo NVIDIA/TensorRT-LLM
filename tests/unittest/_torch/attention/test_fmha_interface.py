@@ -22,9 +22,14 @@ import pytest
 import torch
 from fmha_test_utils import FakeAttention, FakePhasedFmha, native_batch, native_forward_args
 
+from tensorrt_llm._torch.attention.backends.fmha import phased as phased_module
 from tensorrt_llm._torch.attention.backends.fmha.fallback import NATIVE_FMHA_LIBS, FallbackFmha
 from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha, FmhaPhase
-from tensorrt_llm._torch.attention.backends.fmha.phased import FmhaParams, PhasedFmha
+from tensorrt_llm._torch.attention.backends.fmha.phased import (
+    HOST_MAX_CACHE_KEY,
+    FmhaParams,
+    PhasedFmha,
+)
 from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
@@ -442,9 +447,16 @@ def test_phased_fmha_host_max_tracks_step_updates() -> None:
     with native_batch(torch.bfloat16, num_contexts=1, num_generations=1) as (attn, metadata, qkv):
         fmha = _RecordingPhasedFmha(attn, {FmhaPhase.CONTEXT, FmhaPhase.GENERATION}, "rec", [])
         forward_args = native_forward_args(attn, metadata, qkv)
-        with torch.inference_mode():
+        with (
+            torch.inference_mode(),
+            patch.object(phased_module, "_host_max", wraps=phased_module._host_max) as host_max_spy,
+        ):
             fmha.forward(qkv, None, None, metadata, forward_args)
+            assert HOST_MAX_CACHE_KEY in metadata.fmha_step_caches
+            calls_after_first = host_max_spy.call_count
+            assert calls_after_first > 0
             fmha.forward(qkv, None, None, metadata, forward_args)
+            assert host_max_spy.call_count == calls_after_first
             assert recorded == [
                 ("context", 8, 8),
                 ("generation", 9, None),

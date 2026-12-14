@@ -269,6 +269,16 @@ while the submitting thread keeps running Python, as a busy `trtllm-serve` event
 loop does, a lone request can wait up to the interpreter's switch interval (5 ms
 by default) before it is sent.
 
+`trtllm-bench throughput` and `trtllm-bench latency` also default
+`TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE=1` through `env_overrides`, releasing the
+checkpoint's page cache after loading (a 5–120 s wait when its files total
+1 GiB or more) so later eviction does not stall the measured run, at the cost
+of reading the checkpoint from storage again on the next start. Set
+`TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE=0` in the environment or in the `--config`
+file's `env_overrides` to keep it cached; see
+[Releasing the Page Cache After Loading](../features/checkpoint-loading.md#releasing-the-page-cache-after-loading)
+for conditions and details.
+
 #### Benchmarking with LoRA Adapters in PyTorch workflow
 
 The PyTorch workflow supports benchmarking with LoRA (Low-Rank Adaptation) adapters. This requires preparing a dataset with LoRA metadata and configuring the LoRA settings.
