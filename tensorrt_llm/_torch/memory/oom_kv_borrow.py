@@ -33,10 +33,11 @@ registered buffer sites call :func:`alloc_with_oom_kv_borrow` (or
 
 from __future__ import annotations
 
+import contextlib
 import math
 import threading
 import weakref
-from typing import Callable, Protocol, TypeVar
+from typing import Callable, Iterator, Protocol, TypeVar
 
 import torch
 
@@ -53,6 +54,7 @@ __all__ = [
     "resize_tensor_with_oom_kv_borrow",
     "restore_borrowed_kv_cache",
     "unregister_kv_cache_borrower",
+    "use_kv_cache_borrower",
 ]
 
 T = TypeVar("T")
@@ -240,8 +242,25 @@ class OomKvCacheBorrower:
 
 
 _registry_lock = threading.Lock()
-_active_borrower: OomKvCacheBorrower | None = None
+_registered_borrowers: list[OomKvCacheBorrower] = []
+_scoped_borrower = threading.local()
 _in_borrow = threading.local()
+
+
+@contextlib.contextmanager
+def use_kv_cache_borrower(borrower: OomKvCacheBorrower | None) -> Iterator[None]:
+    """Bind ``borrower`` to the current thread's serving execution scope.
+
+    Scoped binding takes precedence over the process-wide fallback registry so
+    coexisting executors in the same process always borrow from and restore
+    their own ``KVCacheManagerV2`` without cross-executor interference.
+    """
+    prev = getattr(_scoped_borrower, "current", None)
+    _scoped_borrower.current = borrower
+    try:
+        yield
+    finally:
+        _scoped_borrower.current = prev
 
 
 def register_kv_cache_borrower(
@@ -250,30 +269,36 @@ def register_kv_cache_borrower(
     device: int | None = None,
     monitor_owner: object | None = None,
 ) -> OomKvCacheBorrower:
-    """Register ``kv_cache_manager`` as the active runtime OOM borrower."""
-    global _active_borrower
+    """Register ``kv_cache_manager`` in the fallback borrower stack."""
     borrower = OomKvCacheBorrower(
         kv_cache_manager,
         device=device,
         monitor_owner=monitor_owner,
     )
     with _registry_lock:
-        _active_borrower = borrower
+        _registered_borrowers.append(borrower)
     return borrower
 
 
 def unregister_kv_cache_borrower(borrower: OomKvCacheBorrower | None = None) -> None:
-    """Unregister the active borrower (only if matching when ``borrower`` is given)."""
-    global _active_borrower
+    """Unregister ``borrower`` (or clear all fallback entries when ``borrower`` is None)."""
     with _registry_lock:
-        if borrower is None or _active_borrower is borrower:
-            _active_borrower = None
+        if borrower is None:
+            _registered_borrowers.clear()
+            return
+        for idx in range(len(_registered_borrowers) - 1, -1, -1):
+            if _registered_borrowers[idx] is borrower:
+                _registered_borrowers.pop(idx)
+                break
 
 
 def get_active_kv_borrower() -> OomKvCacheBorrower | None:
-    """Return the currently registered borrower, or ``None``."""
+    """Return the thread-scoped borrower if bound, else the latest registered fallback."""
+    scoped = getattr(_scoped_borrower, "current", None)
+    if scoped is not None:
+        return scoped
     with _registry_lock:
-        return _active_borrower
+        return _registered_borrowers[-1] if _registered_borrowers else None
 
 
 def borrow_kv_cache_on_oom(
