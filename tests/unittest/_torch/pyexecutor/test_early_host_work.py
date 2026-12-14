@@ -31,12 +31,14 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.py_executor import (
     EARLY_HOST_WORK_ENV,
     PyExecutor,
     _early_host_work_enabled,
 )
 from tensorrt_llm._utils import DISAGG_ROLE_ENV, resolve_disagg_role
+from tensorrt_llm.bindings.executor import FinishReason
 
 pytestmark = pytest.mark.cpu_only
 
@@ -131,16 +133,24 @@ def test_early_host_work_skips_ingress_with_prefix_reservations_or_batch_wait(mo
 def test_early_host_work_votes_and_aligns_peer_failure_and_fatal(monkeypatch):
     """In multi-rank mode:
     - a rank whose local should_stop_processing flipped True still participates in the vote;
-    - when a peer failed forward/sampling, healthy ranks run non-budget _handle_errors and
-      propagate any peer _fatal_error decision before returning False."""
+    - on a recoverable peer failure, healthy ranks synchronize sample_state.sampler_event before
+      _handle_errors releases sampler state / sequence slots; on a fatal peer failure, the event
+      wait is skipped so a wedged device cannot block teardown;
+    - an immediate_fatal error during sampler_event.synchronize escalates _fatal_error before
+      teardown."""
     for peer_fatal in (False, True):
         executor = _executor()
         executor.dist = SimpleNamespace(rank=0, world_size=2, tp_size=2, cp_size=1)
         executor._fatal_error = None
         monkeypatch.setattr(PyExecutor, "should_stop_processing", property(lambda self: False))
+        order = []
         handled = []
+        sample_state = SimpleNamespace(
+            sampler_event=SimpleNamespace(synchronize=lambda: order.append("sampler_sync"))
+        )
 
         def _handle(msg, *, charge_budget=True):
+            order.append("handle_errors")
             handled.append((msg, charge_budget, executor._fatal_error is not None))
             if executor._fatal_error is not None:
                 executor.is_shutdown = True
@@ -155,8 +165,12 @@ def test_early_host_work_votes_and_aligns_peer_failure_and_fatal(monkeypatch):
             return [payload, (False, peer_fatal, False)]
 
         executor._allgather_model_parallel_status = _vote
-        assert executor._early_host_work_before_wait(forward_ok=True) is False
+        assert (
+            executor._early_host_work_before_wait(forward_ok=True, sample_state=sample_state)
+            is False
+        )
         assert votes == [(True, False, True)]
+        assert order == (["handle_errors"] if peer_fatal else ["sampler_sync", "handle_errors"])
         assert len(handled) == 1 and handled[0][1] is False
         assert handled[0][2] is peer_fatal
         assert (executor._fatal_error is not None) is peer_fatal
@@ -164,6 +178,34 @@ def test_early_host_work_votes_and_aligns_peer_failure_and_fatal(monkeypatch):
         assert executor.active_requests == []
         executor._fetch_and_enqueue_requests.assert_not_called()
         executor.disagg.reap_context_sends.assert_not_called()
+
+    # An immediate_fatal error raised by sampler_event.synchronize escalates _fatal_error so
+    # teardown exits instead of continuing on a corrupted CUDA context.
+    ex_sync_fatal = _executor()
+    ex_sync_fatal.dist = SimpleNamespace(rank=0, world_size=2, tp_size=2, cp_size=1)
+    ex_sync_fatal._fatal_error = None
+    monkeypatch.setattr(PyExecutor, "should_stop_processing", property(lambda self: False))
+    sync_fatal_handled = []
+    ex_sync_fatal._handle_errors = lambda msg, *, charge_budget=True: sync_fatal_handled.append(
+        (msg, charge_budget, ex_sync_fatal._fatal_error is not None)
+    )
+    ex_sync_fatal._allgather_model_parallel_status = lambda payload: [
+        payload,
+        (False, False, False),
+    ]
+    bad_sample = SimpleNamespace(
+        sampler_event=SimpleNamespace(
+            synchronize=lambda: (_ for _ in ()).throw(
+                RuntimeError("CUDA error: an illegal memory access was encountered")
+            )
+        )
+    )
+    assert (
+        ex_sync_fatal._early_host_work_before_wait(forward_ok=True, sample_state=bad_sample)
+        is False
+    )
+    assert ex_sync_fatal._fatal_error is not None
+    assert len(sync_fatal_handled) == 1 and sync_fatal_handled[0][2] is True
 
     # Shutdown / control pending on one rank votes (True, False, False): skips early work without failing batch.
     executor2 = _executor()
@@ -175,6 +217,40 @@ def test_early_host_work_votes_and_aligns_peer_failure_and_fatal(monkeypatch):
     assert executor2._early_host_work_before_wait(forward_ok=True) is True
     executor2._fetch_and_enqueue_requests.assert_not_called()
     executor2.disagg.reap_context_sends.assert_not_called()
+
+
+def test_detached_transfer_retains_cancellation_when_active_sibling_shares_logical_id():
+    """Cancelling a logical request ID with both an active sibling and a detached retained
+    context transfer must keep the logical ID in canceled_req_ids for the detached transfer."""
+    sibling = SimpleNamespace(
+        py_request_id=770,
+        is_child=True,
+        parent_request_id=77,
+        is_attention_dp_dummy=False,
+        state=LlmRequestState.GENERATION_IN_PROGRESS,
+        py_kv_transfer_timed_out=False,
+        py_kv_transfer_committed_cause=None,
+        py_decoding_iter=1,
+        finish_by_reason=MagicMock(),
+        is_finished=False,
+    )
+    detached_transfer = SimpleNamespace(
+        py_request_id=771,
+        is_child=True,
+        parent_request_id=77,
+        is_attention_dp_dummy=False,
+    )
+    ex = _executor()
+    ex.active_requests = [sibling]
+    ex.canceled_req_ids = [77]
+    ex.kv_connector_manager = None
+    ex._try_cancel_request = lambda req: True
+    ex.async_transfer_manager = SimpleNamespace(
+        requests_in_transfer=lambda: {detached_transfer.py_request_id: detached_transfer}
+    )
+    PyExecutor._handle_canceled_requests(ex)
+    sibling.finish_by_reason.assert_called_once_with(FinishReason.CANCELLED)
+    assert ex.canceled_req_ids == [77]
 
 
 def test_early_intake_defers_shutdown_and_control_signals_and_fatal_drains_accumulated():
@@ -287,7 +363,13 @@ def test_non_overlap_harvest_vote_aligns_peers_and_failstops_on_immediate_fatal(
     ex.active_requests = [object()]
     ex.sampler = SimpleNamespace(update_requests=lambda *a, **k: None)
     ex._accumulate_spec_dec_stats = lambda *a, **k: None
-    ex._allgather_model_parallel_status = lambda payload: [payload, (False, False)]
+    local_votes = []
+
+    def _vote_harvest(payload):
+        local_votes.append(payload)
+        return [payload, (False, False)]
+
+    ex._allgather_model_parallel_status = _vote_harvest
     handled = []
 
     def _handle(msg, *, charge_budget=True):
@@ -295,7 +377,10 @@ def test_non_overlap_harvest_vote_aligns_peers_and_failstops_on_immediate_fatal(
         ex.active_requests.clear()
 
     ex._handle_errors = _handle
-    assert PyExecutor._finish_non_overlap_sample_update(ex, object()) is False
+    sample_state = SimpleNamespace(nonfinite_requests=[], requests=[])
+    assert PyExecutor._finish_non_overlap_sample_update(ex, sample_state) is False
+    assert local_votes == [(True, False)]
+    assert ex._error_budget.budget == 1.0
     assert len(handled) == 1 and handled[0][1] is False
     assert ex.active_requests == []
 
@@ -355,12 +440,19 @@ def test_allow_batch_wait_false_disables_idle_prefer_cpu_and_clock_side_effects(
     pause_cm.__enter__ = MagicMock(return_value=None)
     pause_cm.__exit__ = MagicMock(return_value=False)
     executor.hang_detector = SimpleNamespace(pause=lambda: pause_cm)
+    from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
+        CONTROL_REQUEST_ID,
+        RequestQueueItem,
+    )
+
+    ctrl_item = RequestQueueItem(CONTROL_REQUEST_ID, control_requires_drain=False)
+    normal_item = RequestQueueItem(42, request=SimpleNamespace(client_id=142))
     recorded = {}
 
     def _get(timeout, **kwargs):
         recorded["timeout"] = timeout
         recorded["kwargs"] = kwargs
-        return []
+        return [ctrl_item, normal_item]
 
     def _bcast(reqs, **kwargs):
         recorded["bcast_kwargs"] = kwargs
@@ -369,7 +461,6 @@ def test_allow_batch_wait_false_disables_idle_prefer_cpu_and_clock_side_effects(
     executor.executor_request_queue = SimpleNamespace(get_from_request_queue=_get)
     executor.request_broadcaster = SimpleNamespace(broadcast=_bcast, rank0_now=12.0, rank0_aux=1.0)
     executor._waiting_queue_needs_clock = True
-    executor._handle_special_queue_items = lambda reqs: reqs
 
     class _ClockedQueue(_WaitingQueue):
         def __init__(self):
@@ -381,6 +472,9 @@ def test_allow_batch_wait_false_disables_idle_prefer_cpu_and_clock_side_effects(
     assert recorded["timeout"] == datetime.timedelta(0)
     assert recorded["kwargs"]["wait_for_batch"] is False
     assert recorded["bcast_kwargs"]["prefer_cpu"] is False
+    assert executor.control_requests == []
+    assert executor.request_accumulated == [ctrl_item, normal_item]
+    assert list(waiting) == []
     executor._flush_staged_responses.assert_not_called()
     executor._publish_rank_observations.assert_not_called()
     executor._first_token_timer.observe.assert_not_called()
