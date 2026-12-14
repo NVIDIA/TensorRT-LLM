@@ -825,6 +825,7 @@ def _assert_handles_are_different(x: dict | None, y: dict | None) -> None:
     # the tensor's contents), while others should actually differ (those pertaining to the underlying
     # storage).
     matching_keys = [
+        "device_uuid",
         "dtype",
         "event_sync_required",
         "method_key",
