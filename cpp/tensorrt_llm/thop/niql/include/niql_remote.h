@@ -139,7 +139,16 @@ enum {
     NIQL_REMOTE_R_NO_CPU = 15, /* receiver CPU unknown (not pinned to one CPU) */
     NIQL_REMOTE_R_SIZE = 16, /* max_msg above the device's inline limit */
     NIQL_REMOTE_R_NO_ADDRESS = 17, /* TCP receiver without a bind address */
-    NIQL_REMOTE_R_NOT_FABRIC = 18, /* NIQL_REMOTE_F_FABRIC: no fabric card for this caller */
+    /* NIQL_REMOTE_F_FABRIC: no fabric card for this caller. rc8.34's re-review (entries 85 and
+     * 91): where its storage check could not finish (fabric_why storage-unchecked) and out of
+     * memory was the only cause, RESOURCES (verbs_errno ENOMEM) instead, as the endpoint
+     * description's card says */
+    NIQL_REMOTE_R_NOT_FABRIC = 18,
+    /* rc8.34 (ABI 2.9): a sysfs read the pick needed failed (verbs_errno says why): the listing of
+     * the RDMA devices, a device's ports or a port's state, and for NIQL_REMOTE_F_FABRIC every
+     * listing of the topology's (the GPUs' too). ENOMEM is RESOURCES instead. NO_DEVICE and
+     * NO_PORT keep meaning absent */
+    NIQL_REMOTE_R_SCAN = 19,
 };
 
 typedef struct niql_remote_domain niql_remote_domain;
@@ -159,12 +168,22 @@ typedef struct niql_remote_domain_opts {
     const char *device; /* RDMA device name; NULL: auto (NUMA-local first) */
     int32_t port; /* 0: first ACTIVE port */
     int32_t gid_index; /* -1: auto (RoCE v2 GID of local_ip; IB: 0) */
-    const char *local_ip; /* this host's peer-reachable IPv4/IPv6: TCP bind
-                             address and RoCE GID selector; NULL: TCP cannot
-                             receive, and RoCE takes the first RoCE v2 IPv4 GID.
-                             An address local only in a VRF (a plain bind fails
-                             with EADDRNOTAVAIL and its interface has a master)
-                             is bound inside that VRF (Linux) */
+    /* This host's peer-reachable IPv4/IPv6: TCP bind address and RoCE GID selector; NULL: TCP
+     * cannot receive, and RoCE takes the first RoCE v2 IPv4 GID. An address that only interfaces
+     * in a VRF (an L3 master) hold is bound inside that VRF (Linux), first: rc8.34, whatever a
+     * plain bind would do. A VRF is a netdev whose IFLA_INFO_KIND is "vrf" (a bond, bridge, team
+     * or Open vSwitch master is none); an interface is in one when its master is one, and the VRF
+     * device itself, holding the address, is its own VRF. A labelled address ("eth0:1") is its
+     * netdev's (eth0). With holders in two VRFs, the first holder by name gives the VRF. Where a
+     * holder's VRF cannot be read (its master link or sysfs directory, the kernel's answer for a
+     * kind, or the address list), the socket binds plainly only where ip_nonlocal_bind (net.ipv4,
+     * or net.ipv6 for IPv6) reads 0 and that bind succeeds; where that bind fails with
+     * EADDRNOTAVAIL, it binds inside the first holder's VRF or master NIQL could read. Otherwise
+     * it fails closed, with a warning. So with ip_nonlocal_bind 1 or unreadable, a holder lookup
+     * that fails fails every bind of the address that no bind_device pins, a way to lose the TCP
+     * tier: a receiver's plain listener, without which it does not receive over TCP (nor opens a
+     * pinned listener), and the dials of an end without a bind_device. */
+    const char *local_ip;
     uint32_t max_msg; /* largest message, bytes; 0 = 256 */
     uint32_t recv_depth; /* receives kept posted per RECV endpoint; 0 = 16 */
     uint32_t send_depth; /* send queue depth; 0 = 64 */
@@ -295,8 +314,12 @@ niql_remote_open(niql_remote_domain *d, uint32_t role, niql_remote **out);
 #define NIQL_REMOTE_EP_PIN 0x1u /* the pair's tcp_pin is 1 */
 /* rc8.26.3: this end, when it dials, never takes the plain listener: a pinned dial that fails, or
  * a peer that offers no pinned listener, fails the connect (the pinned dial's error, or
- * -ECONNREFUSED), so nothing goes out by a route the caller refused. For a pair whose plain route
- * a screen refused. Needs a pin to hold to: a bind_device, or NIQL_REMOTE_EP_PIN (-EINVAL else).
+ * -ECONNREFUSED), so nothing goes out by a route the caller refused. Its pinned dial has the whole
+ * connect deadline (rc8.34; the 500 ms share is for a dial the plain one follows): with
+ * NIQL_FOREVER, a dial to a peer that never answers waits out the kernel's SYN retries (about
+ * 127 s at net.ipv4.tcp_syn_retries 6), where rc8.33 gave up at 500 ms. For a pair whose
+ * plain route a screen refused. Needs a pin to hold to: a bind_device, or NIQL_REMOTE_EP_PIN
+ * (-EINVAL else).
  * The ABI minor stays: a library without the flag refuses it (-EINVAL), as any flag. */
 #define NIQL_REMOTE_EP_PIN_STRICT 0x2u
 
@@ -513,25 +536,45 @@ niql_remote_reason_name(int32_t reason);
  * The rule. A card (an RDMA port) takes part only if its port is ACTIVE with an address (IB: GID 0;
  * Ethernet: a RoCE v2 GID on a netdev). It is never chosen when one of its netdevs carries a
  * default route, reaches a mounted network file system's server (the main table's route to each
- * Lustre NID and each NFS or CIFS addr=), or is one LNet's networks name: those are front-end,
- * management and storage paths, whatever any list says. A host list that is not whole leaves each
- * card it didn't mark unchecked (NIQL_REMOTE_CF_UNCHECKED, NIQL_REMOTE_X_STORAGE_UNCHECKED), never
+ * Lustre NID, NFS, CIFS or SMB3 addr= and Ceph monitor, in its source or, from Linux 5.17's syntax
+ * on, its mon_addr= option (rc8.34); rc8.34: an IPv6 server's route as the kernel gives it
+ * (RTM_GETROUTE, its rules applied; every next hop of a multipath route, from Linux 4.13 on, or of
+ * a nexthop group, from 5.3 on; where a nexthop object cannot be read, the plain route query's one
+ * next hop, and the reasons of the cards and paths it marks say so), none when it is local, or a
+ * link-local server's scope, its interface by index), or is one LNet's networks name (rc8.34: in
+ * LNet's syntax, CPT lists included, and of ip2nets the entries this host's IPv4 addresses select;
+ * an o2ib network that names none runs on ko2iblnd's ipif_name): those are front-end, management
+ * and storage paths, whatever any list says. A host list that is not whole leaves each card it
+ * didn't mark unchecked (NIQL_REMOTE_CF_UNCHECKED, NIQL_REMOTE_X_STORAGE_UNCHECKED), never
  * clean, each list judged by its own mark: the storage scan's, when it can't hold every server
- * (more than 256 of them, or a mount table past 8 MiB or unreadable) or, under the storage rule,
- * list a storage class whole;
+ * (more than 256 of them, a mount table past 8 MiB or unreadable, or rc8.34: an IPv6 server's
+ * netdev it cannot find or whose route the kernel could not be asked for (/proc/net/ipv6_route's
+ * longest match then stands in), a Ceph mount whose monitors it cannot read, or memory it could not
+ * allocate) or, under the storage rule, list a storage class whole;
  * the default routes', when the main route table or the IPv6 one is past 1 MiB or unreadable;
- * LNet's, when a networks parameter is past 64 KiB or unreadable; and each, when more than 64
- * netdevs reach the servers, carry default routes, or are named by LNet (rc8.32: a card one list
- * marked is still unchecked by another list that is not whole). The main table not read whole
- * leaves both the storage scan and the default routes incomplete. A
+ * LNet's, when a networks parameter is past 64 KiB or unreadable, or names a network without an
+ * interface NIQL can resolve (rc8.34: tcp, say, whose interface LNet picks); and each, when more
+ * than 64 netdevs reach the servers, carry default routes, or are named by LNet: that list is not
+ * whole, so the cards it didn't mark read unchecked (rc8.32: a card one list marked is still
+ * unchecked by another list that is not whole). The main table not read whole leaves both the
+ * storage scan and the default routes incomplete. ip2nets: an entry counts whatever its patterns
+ * on a host with more than 256 IPv4 addresses, and so does one with a pattern NIQL does not read,
+ * a number with a leading zero or in hex among them, whose value LNet's versions read differently
+ * (rc8.34). Documented limits: a host that sets LNet up with lnetctl alone, or that sets neither
+ * parameter (LNet then runs its default network, tcp, on an interface it picks), shows no LNet;
+ * and LNet matched ip2nets against the IPv4 addresses of its own network namespace when it
+ * started, while NIQL matches the addresses of its caller's namespace as they are now. A
  * card is a fabric card when it also has fabric evidence: InfiniBand; a netdev enslaved to an L3
  * master (a VRF: a rail's plane); the job's own list names it (NCCL_IB_HCA, NCCL's syntax with ^
  * and =; else UCX_NET_DEVICES when it names an RDMA device); or it is some GPU's nearest card
  * behind a shared PCIe switch (PIX or PXB). A job list, when set, also narrows: a card it does not
  * name is not chosen. For the caller: tier 1 is its GPU's card behind a shared switch; tier 2 every
  * other fabric card on its NUMA node. The choice is the first of tier 1, else of tier 2, by name
- * and port. Nothing is chosen by host name or by a device or netdev name pattern. opts.devices, an
- * operator's ordered list, replaces the evidence and the tiers, but not the never rules.
+ * and port. rc8.34: a card whose port state, or whose device's ports, cannot be read is kept but
+ * never chosen (NIQL_REMOTE_X_SCAN, unchecked); it fails the caller's choice only where it could
+ * have been that choice. Nothing is chosen by host name or by a device or netdev name pattern.
+ * opts.devices, an operator's ordered list, replaces the evidence and the tiers, but not the never
+ * rules.
  *
  * A second rule, NIQL_REMOTE_RULE_STORAGE, chosen per call (opts.rule), replaces the
  * evidence by the storage use found on each card, so that a plain RoCE port with no storage use
@@ -539,9 +582,10 @@ niql_remote_reason_name(int32_t reason);
  * function's (IPoIB on InfiniBand) and its GIDs' (RoCE, VLANs too). Storage use found on a card
  * excludes it, whatever any list says:
  *   - the evidence rule's never rules (a default route, a file server's route, LNet);
- *   - an NFS mount over RDMA (proto=rdma) through it; an NVMe over Fabrics controller on RDMA
- *     (its src_addr's netdev, else the route to its traddr); an iSER connection (the route to its
- *     target); an SRP host naming it; GPUDirect Storage (cufile.json, $CUFILE_ENV_PATH_JSON else
+ *   - an NFS mount over RDMA (proto=rdma, or rdma6) through it; an NVMe over Fabrics controller on
+ *     RDMA (its src_addr's netdev, else the route to its traddr); an iSER connection (the route to
+ *     its target); IPv4 or IPv6 (rc8.34), an IPv6 target by the kernel's route to it; an SRP
+ *     host naming it; GPUDirect Storage (cufile.json, $CUFILE_ENV_PATH_JSON else
  *     /etc/cufile.json: an address of rdma_dev_addr_list on it); GPFS's verbsPorts naming it when
  *     mmfs.cfg can be read;
  *   - a storage client's RDMA resources on it, from the kernel's resource table (RDMA netlink,
@@ -560,10 +604,11 @@ niql_remote_reason_name(int32_t reason);
  * its port is ACTIVE with InfiniBand, or with a RoCE v2 GID of an IPv4 address (or with the
  * evidence rule's evidence); tiers, lists and the choice are the evidence rule's. Names are never
  * evidence: no device or netdev name pattern counts either way. Each card's reason (and owners)
- * says what was found. Limits: the route lookup reads the main table only, so a storage target
- * reached through a VRF table is missed; an idle storage port that has an address, on a network
- * where no port shows storage use, looks clean; kernel-owned table entries show only from the
- * host's PID namespace. */
+ * says what was found. Limits: an IPv4 route lookup (a file server's, an NVMe-oF or iSER
+ * target's) reads the main table only, so a storage target reached through a VRF table is missed
+ * (an IPv6 server's or target's is the kernel's own, its rules applied); an idle storage port that
+ * has an address, on a network where no port shows storage use, looks clean; kernel-owned table
+ * entries show only from the host's PID namespace. */
 #define NIQL_REMOTE_RULE_DEFAULT 0u /* the library's default: NIQL_REMOTE_RULE_EVIDENCE */
 #define NIQL_REMOTE_RULE_EVIDENCE 1u /* Fabric evidence and the never rules */
 #define NIQL_REMOTE_RULE_STORAGE 2u /* Storage use per card */
@@ -604,6 +649,39 @@ enum {
                                        that would qualify carries storage (why_text lists them) */
     NIQL_REMOTE_X_NAMES_FULL = 16, /* its netdevs (its function's and every GID's) are more than
                                       the rules' list holds (64), so they cannot clear it */
+    /* rc8.34: its port's state, or its device's ports (port 0), could not be read, or (rc8.34's
+     * re-review, entries 93, 98 and 100) its link layer or its own facts ran out of memory (its PCI
+     * path, NUMA node, GIDs, netdevs, or a GID's VRF); it is never chosen, and is unchecked with
+     * its reason saying what could not be read and why. What it read stands; what it lacks is
+     * judged in its favour (an unknown link layer InfiniBand; a node unknown the caller's; a VRF; a
+     * PCI path unknown its GPU's card, behind the GPU's switch). niql_remote_topo.why: such a card
+     * could have been the caller's choice, the choice reaching it first as if it could be read (a
+     * better tier, its GPU's card nearer than the GPU's nearest readable card among them; the same
+     * tier earlier in the cards' order; with an operator's list, named before the choice; or, the
+     * choice's only fabric evidence a pairing, nearer to every GPU that pairs it, entry 68), so
+     * there is none; why_text names the card and the errno: the first such card whose read did not
+     * fail for want of memory, else the first (entry 91: ENOMEM then only where every such card
+     * failed so). A later card of the choice's tier changes the topology nothing, but fails
+     * niql_endpoint_describe's affinity tie-break when it could have been the tie-break's pick, and
+     * so does a readable card of that tier whose only fabric evidence is a pairing such a card
+     * would take (entry 71). Also (entry 102) where a readable card lacking evidence of its own
+     * could have been the choice had another GPU, whose PCI path could not be read for want of
+     * memory, paired it (why_text names both). Under NIQL_REMOTE_RULE_STORAGE, such a card whose
+     * netdevs cannot all be read leaves the storage-network guard incomplete where storage use may
+     * be its (a storage mark on its device or known netdevs, or on a netdev no card lists): the
+     * cards it didn't mark are unchecked (rc8.34's re-review, entries 59, 62 and 65). */
+    NIQL_REMOTE_X_SCAN = 17,
+    /* rc8.34's re-review (entries 69, 70, 73, 74, 84, 88, 91, 93, 94 and 98-102):
+     * niql_endpoint_describe's card only, the topology never gives it: memory ran out where it
+     * alone left the answer. That is the topology itself (the caller's GPU's own facts among it),
+     * or its answer without a choice for a storage check its scan could not finish with out of
+     * memory the only cause (storage-unchecked), or for a card that could not be read and could
+     * have been the choice where every such card failed for want of memory (scan; a card whose
+     * link layer or own facts ran out of memory is such a card, and so is another GPU's PCI path's
+     * case); or the completion vectors of the choice or of any card of the affinity tie-break. Any
+     * other reason without a choice (no card, a never rule, not-fabric) stands, whatever else ran
+     * out of memory. */
+    NIQL_REMOTE_X_RESOURCES = 18,
 };
 
 /* niql_remote_card.flags: the signals the rule read for a card. */
@@ -626,7 +704,9 @@ enum {
 #define NIQL_REMOTE_CF_RES_STORAGE 0x2000u /* a storage client owns RDMA resources on it */
 #define NIQL_REMOTE_CF_GPFS_PORT 0x4000u /* GPFS's verbsPorts names it */
 #define NIQL_REMOTE_CF_STORAGE_NET 0x8000u /* an address of it on a storage card's IPv4 network */
-#define NIQL_REMOTE_CF_UNCHECKED 0x10000u /* a storage check that concerns it could not run */
+/* a storage check that concerns it could not run; or (rc8.34, why NIQL_REMOTE_X_SCAN) the card
+ * itself could not be read */
+#define NIQL_REMOTE_CF_UNCHECKED 0x10000u
 #define NIQL_REMOTE_CF_NOT_RULED_OUT 0x20000u /* the narrow rule */
 #define NIQL_REMOTE_CF_UNCLASSIFIED 0x40000u /* shown only: an RDMA owner no class names */
 #define NIQL_REMOTE_CF_STORAGE_USE                                                                \
@@ -651,7 +731,7 @@ typedef struct niql_remote_gid {
 typedef struct niql_remote_card {
     char device[64];
     char pci[32]; /* the PCI function, "" unknown */
-    int32_t port;
+    int32_t port; /* 0: its device's ports could not be listed (NIQL_REMOTE_X_SCAN) */
     int32_t active; /* 1: ACTIVE */
     int32_t link_layer; /* 1 InfiniBand, 2 Ethernet, 0 unknown */
     int32_t rate_gbps; /* -1 unknown */
@@ -668,7 +748,11 @@ typedef struct niql_remote_card {
     uint32_t flags; /* NIQL_REMOTE_CF_* */
     char netdevs[64]; /* its netdevs, comma-separated: its function's and every GID's, the whole
                          names that fit (the rules read them all: NIQL_REMOTE_X_NAMES_FULL) */
-    /* NIQL_REMOTE_RULE_STORAGE only, "" otherwise. */
+    /* NIQL_REMOTE_RULE_STORAGE only, "" otherwise; under either rule (rc8.34) a card that could not
+     * be read (NIQL_REMOTE_X_SCAN), what and why: "scan: port 1's state could not be read (EIO)";
+     * and under the evidence rule (rc8.34's re-review) a card one of whose netdevs the plain route
+     * query marked, its nexthop object unread or naming no device: "storage (by the plain query:
+     * nexthop 7: ENOENT)", after any scan text. Read it for words only: no choice depends on it. */
     char reason[160]; /* what was found, e.g. "storage (nvmeof nvme1 traddr=10.1.1.5)" or
                          "fabric (RoCE, no storage use)" */
     char owners[96]; /* its unclassified RDMA owners, "a, b, c (+N)" */
@@ -720,7 +804,9 @@ typedef struct niql_remote_topo {
     int32_t gpu; /* the caller's GPU in gpus[], -1 unknown or absent */
     int32_t choice; /* the chosen card in cards[], -1 none */
     int32_t why; /* choice -1: NIQL_REMOTE_X_* of the nearest miss; with a device list (the
-                    operator's, else the job's) naming any card, among the cards it names */
+                    operator's, else the job's) naming any card, among the cards it names;
+                    rc8.34: NIQL_REMOTE_X_SCAN when a card that could not be read could have
+                    been the choice */
     int32_t ngpus;
     int32_t ncards;
     int32_t truncated; /* 1: the host had more GPUs or cards than the arrays hold */
@@ -735,12 +821,15 @@ typedef struct niql_remote_topo {
     /* why every card keeps TCP, "" none: under the storage rule a check that could not run;
      * under either rule, a scan of the never rules that could not run whole (see the rule) */
     char inconclusive[160];
-    char why_text[192]; /* ... choice -1: the reason in words, "" none */
+    char why_text[192]; /* ... choice -1: the reason in words, "" none (rc8.34: also for
+                           NIQL_REMOTE_X_SCAN under either rule) */
 } niql_remote_topo;
 
-/* Fill *out (out->size: sizeof(niql_remote_topo)). 0, or -EINVAL
- * for bad arguments. A host without sysfs (or RDMA) gives ncards 0 and why NIQL_REMOTE_X_NO_CARD.
- */
+/* Fill *out (out->size: sizeof(niql_remote_topo)). 0; -EINVAL for bad arguments; -ENOMEM; or
+ * (rc8.32) the -errno of a listing of the GPUs or the RDMA devices that failed. A device's ports or
+ * a port's state that cannot be read fails nothing (rc8.34): that card is kept, never chosen
+ * (NIQL_REMOTE_X_SCAN). A host without sysfs (or RDMA) gives ncards 0 and why
+ * NIQL_REMOTE_X_NO_CARD. */
 NIQL_API int32_t
 niql_remote_topology(const niql_remote_topo_opts *opts, niql_remote_topo *out);
 /* One line for logs: the choice and why, then every card with its tier or reason, distance,
@@ -771,15 +860,18 @@ niql_remote_why_name(int32_t why);
  * not run whole and the path isn't among those it found: the mounts name more file-system servers
  * than the scan holds, the mount table is unreadable or longer than 8 MiB, the main table is
  * unreadable or longer than 1 MiB, so a server's route or a default route may be in the part not
- * read, the IPv6 route table is unreadable or longer than 1 MiB (a default route), an LNet
- * networks parameter is unreadable or cut (past 64 KiB or at the sysfs page), or more than 64
- * netdevs reach the servers, carry default routes, or are named by LNet; each list judged by its
- * own mark).
- * sys_root as niql_remote_topo_opts (NULL: ""). 0; -ENODEV when no device holds or routes the
- * address; -EAFNOSUPPORT (IPv6); -EINVAL; -ENOSPC when cap is too small; -ENOMEM; the address
- * list's -errno (getifaddrs, when no <sys_root>/niql-ifaddrs is read); -ENOTSUP off Linux. It
- * applies the library's default
- * rule (NIQL_REMOTE_RULE_DEFAULT): with the storage rule, *flags also holds the storage checks of
+ * read, the IPv6 route table is unreadable or longer than 1 MiB (a default route), an IPv6
+ * file-system server's netdev cannot be found (rc8.34), a Ceph mount's monitors cannot be read
+ * (rc8.34), an NVMe-oF or iSER target's IPv6 netdev cannot be found (rc8.34, under the storage
+ * rule), the storage scan could not allocate its lists (rc8.34), an LNet networks parameter is
+ * unreadable or cut (past 64 KiB or at the sysfs page), an LNet network names no interface NIQL can
+ * resolve (rc8.34), or more than 64 netdevs reach the servers, carry default routes, or are named
+ * by LNet; each list judged by its own mark). The holder is looked for among every address the
+ * host holds (rc8.34's re-review: the first 256 alone before). sys_root as niql_remote_topo_opts
+ * (NULL: ""). 0; -ENODEV when no device holds or routes the address; -EAFNOSUPPORT (IPv6);
+ * -EINVAL; -ENOSPC when cap is too small; -ENOMEM; the address list's -errno (getifaddrs, when no
+ * <sys_root>/niql-ifaddrs is read); -ENOTSUP off Linux. It applies the library's default rule
+ * (NIQL_REMOTE_RULE_DEFAULT): with the storage rule, *flags also holds the storage checks of
  * niql_remote_path_check. */
 NIQL_API int32_t
 niql_remote_path_rules(const char *sys_root,
@@ -1002,8 +1094,10 @@ typedef struct niql_remote_measure {
 } niql_remote_measure;
 
 /* The timing side: n pairs (eps[i] connected with the SEND role, fds[i] its peer's socket), all at
- * once. out[i].size must be sizeof(niql_remote_measure). 0 when every pair has its verdict, else
- * the number of pairs without one (each pair's status says why); -EINVAL for bad arguments. When
+ * once: a pair whose leg has no room for a frame waits without holding the others (rc8.34), and
+ * fails alone at the deadline. out[i].size must be sizeof(niql_remote_measure). 0 when every pair
+ * has its verdict, else the number of pairs without one (each pair's status says why); -EINVAL for
+ * bad arguments. When
  * the pair's tcp_pin is 1, fds[i] was pinned with niql_remote_pin_socket before it connected (a
  * listener's, before bind). */
 NIQL_API int32_t
@@ -1304,16 +1398,21 @@ typedef struct niql_pair_card {
     char vrf[32]; /* that netdev's L3 master, "" none */
     int32_t port;
     int32_t tier; /* for the endpoint: 1 its GPU's card, 2 a card on its NUMA node, 0 none */
-    int32_t why; /* tier 0: NIQL_REMOTE_X_* (the topology's) */
+    /* tier 0: NIQL_REMOTE_X_*, the topology's or (rc8.34) describe's own: NIQL_REMOTE_X_SCAN from
+     * its affinity tie-break, NIQL_REMOTE_X_RESOURCES when memory ran out */
+    int32_t why;
     int32_t link_layer; /* 1 InfiniBand, 2 Ethernet, 0 unknown */
     uint32_t rule; /* the card rule applied: NIQL_REMOTE_RULE_EVIDENCE or _STORAGE */
     uint32_t screen; /* NIQL_REMOTE_CF_* that ipv4's path meets under the rule, 0 clean */
     int32_t nvectors; /* completion vectors found; -errno when they could not be read */
     int32_t affine; /* 1: a vector's CPU is in the endpoint's allowed CPUs, 0 none, -1 unknown */
     int32_t tie_break; /* 1: chosen over an earlier card of its tier, for its affine vectors */
-    /* The CPU an unpinned receiver of this endpoint
-     * parks on (PARK_ON_IRQ_CPU), plus 1, by the domain's own rule with the described thread's
-     * allowed CPUs and its process's pid; 0 none or unknown. */
+    /* The CPU an unpinned receiver of this endpoint parks on (PARK_ON_IRQ_CPU), plus 1, by the
+     * domain's own rule with the described thread's allowed CPUs and its process's pid; -1 when
+     * that rule found no vector it parks on (rc8.34), 0 unknown (rc8.34's re-review, entry 74:
+     * also when memory ran out there). An rc8.17 descriptor leaves 0, and so does one from rc8.18
+     * to rc8.33 where the rule found none: a selector then falls back to the lowest vector CPU in
+     * the mask, so a pair with such a peer still gets that CPU for it. */
     int32_t park_cpu_plus1;
     uint64_t vector_cpus[NIQL_PAIR_CPU_WORDS]; /* CPUs its completion vectors' IRQs target */
 } niql_pair_card;
@@ -1325,19 +1424,33 @@ typedef struct niql_pair_pin {
     int32_t bind_ok; /* 1: SO_BINDTODEVICE on the card's netdev succeeded (a probe socket); 0 it
                         was refused (privilege, seccomp, no such device); -1 not tried */
     int32_t holders; /* interfaces holding the card's IPv4: 1 its netdev alone; 0 not its netdev;
-                        2 or more ambiguous; -1 unknown */
+                        2 or more ambiguous; -1 unknown (the addresses could not be read). Counted
+                        over all the host's addresses, past the 256 gate d lists too (rc8.34's
+                        re-review; it gave -1 on a host with more at first) */
     int32_t prefix_len; /* the address's prefix length on its netdev, -1 unknown */
     int32_t route_first; /* 1: the main table's first route for that subnet (lowest metric, then
                             the first listed, as the kernel takes it) leaves by the card's netdev;
                             0: another netdev's (route_dev); -1 no such route, or unknown */
     int32_t rp_filter; /* the netdev's effective reverse-path filter (the larger of conf/all and
                           its own): 0 off, 1 strict, 2 loose; -1 unknown */
-    int32_t arp_ok; /* gate d. 1 holds: each other local port that holds an address in the
-                       subnet sits on another L2 (InfiniBand: another subnet prefix) or has
-                       effective arp_ignore 1 or more. 0 fails: one on the card's InfiniBand subnet
-                       without it can answer ARP for the card's address (arp_dev). -1 unknown: one
-                       whose L2 cannot be read (Ethernet, RoCE) has arp_ignore 0 or unreadable
-                       (arp_dev), or the subnet is unknown. 0 wins over -1. */
+    int32_t arp_ok; /* gate d. 1 holds: each other local port that can hear the card's ARP
+                       sits on another L2 or will not answer for the card's address. Heard: an
+                       IPoIB port on the card's InfiniBand subnet prefix and partition (pkey),
+                       whatever its IP subnet and whether or not it holds an IPv4 address
+                       (rc8.34); a port whose L2 cannot be read (Ethernet, RoCE) when it holds an
+                       address in the card's IP subnet (the subnet stands in for its L2). Both
+                       are documented limits: separate fabrics sharing a prefix (fe80:: by
+                       default) count as one L2. Will not answer: an effective arp_ignore of 1,
+                       2 or 8; and, when the subnet's first route leaves by another port
+                       (route_first), arp_filter on or a strict rp_filter, or any rp_filter on a
+                       port holding no IPv4 address. A bond's or a bridge's port is judged by its
+                       master, which takes its frames and answers in its place (rc8.34's
+                       re-review). Another VRF counts (Linux's default rule order looks up local
+                       addresses first). 0 fails: an IPoIB port that can answer (arp_dev). -1
+                       unknown: a port whose L2 cannot be read that can (arp_dev), a port whose
+                       answer hangs on addresses past the 256 NIQL lists (a host with more; rc8.34's
+                       re-review), the netdevs cannot be listed, or the subnet is unknown. 0 wins
+                       over -1. */
     uint32_t reserved;
     char route_dev[32]; /* route_first 0: the netdev the subnet's first route leaves by */
     char arp_dev[32]; /* arp_ok 0: the port that can answer; -1: the first that may ("" none) */
@@ -1418,7 +1531,8 @@ typedef struct niql_pair_choice {
     int32_t settled; /* 0 the static order, 1 a measure, -1 a measure without a verdict */
     int32_t park_cpu; /* RDMA: the destination's park CPU (a vector CPU in its mask), -1 none;
                          its descriptor's card.park_cpu_plus1 when set (the domain's own
-                         pick), else the lowest vector CPU in its mask */
+                         pick; -1 there, none: rc8.34), else (0) the lowest vector CPU in its
+                         mask */
     int32_t mem_node; /* T2-T4: the node for a shared ring and its words, -1 first touch */
     int32_t same_rack; /* remote: 1 the same rack id, 0 another, -1 unknown */
     niql_slice_policy slices; /* the destination's bounds */
@@ -1646,7 +1760,9 @@ enum {
     NIQL_TEAM_R_REMOTE = 2,
     NIQL_TEAM_R_SEGMENT = 3, /* shared memory: create, map or bind failed */
     NIQL_TEAM_R_PEER = 4, /* a member declined, or sent an inconsistent blob */
-    NIQL_TEAM_R_NO_CARD = 5, /* LB: no active InfiniBand card on the far socket */
+    /* LB: no active InfiniBand card on the far socket; rc8.34: or one could not be read, lb_errno
+     * set (the listing of the devices, a far device's ports, or a port's state failed) */
+    NIQL_TEAM_R_NO_CARD = 5,
     /* LB: the card's domain or loopback failed (open, register, connect or hello), or its port's
      * largest message is smaller than a slot (lb_errno EMSGSIZE) */
     NIQL_TEAM_R_LOOPBACK = 6,
@@ -1680,8 +1796,8 @@ typedef struct niql_remote_team_info {
     uint32_t bound;
     int32_t reason; /* NIQL_TEAM_R_*: why declined (NIQL_TEAM_R_OK when bound) */
     int32_t lb_reason; /* NIQL_TEAM_R_*: why LB is off (NIQL_TEAM_R_OK when on) */
-    int32_t lb_errno; /* the failure behind NIQL_TEAM_R_LOOPBACK or NIQL_TEAM_R_SEGMENT, positive; 0
-                         none */
+    int32_t lb_errno; /* the failure behind NIQL_TEAM_R_LOOPBACK, NIQL_TEAM_R_SEGMENT or (rc8.34)
+                         NIQL_TEAM_R_NO_CARD, positive; 0 none */
     uint32_t n, near_readers, far_readers, remote_readers, remote_nodes;
     uint32_t slots, rounds;
     int32_t writer_cpu, lb_irq_cpu; /* the CPU LB's completion interrupt goes to; -1: no LB */
@@ -1724,6 +1840,14 @@ typedef struct niql_remote_team_info {
      * probe may raise it, never lower it under tcp_from: its steps come back to back, so it can't
      * see the progress thread's wake after a gap */
     uint64_t tcp_from;
+    /* ABI 2.8, a TCP team's writer: its frames from tcp_zc_from go by MSG_ZEROCOPY on each link
+     * whose kernel took it (the card reads the slot; no copy into the socket). A link whose
+     * completions come back copied (no scatter-gather path) copies from its next frame on. */
+    uint64_t tcp_zc_from;
+    uint32_t src_tcp_zc_from; /* NIQL_TEAM_SRC_* */
+    /* the links whose socket took zero-copy, and of those the ones still sending it */
+    uint32_t tcp_zc_links, tcp_zc_links_on;
+    uint32_t reserved2;
 } niql_remote_team_info;
 
 /* The remote half's links (info.remote_link) */
@@ -1774,6 +1898,12 @@ typedef struct niql_remote_team_stats {
     /* ABI 2.4, the process's stats only (NULL team): links whose close ran out its second with
      * bytes unacked, which a reader's later credit can reset away */
     uint64_t tcp_close_overruns;
+    /* ABI 2.8, a TCP team's writer: frames and their bytes sent by MSG_ZEROCOPY, completions the
+     * kernel copied after all, links that turned to copying for that, zero-copy sends refused for
+     * the socket's option memory (ENOBUFS), and publishes that waited for a slot's last frame to
+     * come back from the kernel, with their ns */
+    uint64_t tcp_zc_frames, tcp_zc_bytes, tcp_zc_copied, tcp_zc_fallbacks, tcp_zc_enobufs;
+    uint64_t tcp_zc_waits, tcp_zc_wait_ns;
 } niql_remote_team_stats;
 
 /* t NULL: this process's totals over every team. */

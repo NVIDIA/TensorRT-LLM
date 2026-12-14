@@ -41,6 +41,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 /* ------------------------------------------------------------ the slice policy */
@@ -253,9 +254,39 @@ tstate_free(void *p) {
     free(t);
 }
 
+/* rc8.34 (#23525 round 5's item 15): a child forked by a thread with timers starts with none. Its
+ * copy of the forking thread kept that thread's state, and on Linux the same timerfds, whose timers
+ * are the parent's (a timerfd's timer belongs to its open file, which fork shares): the child's arm
+ * reprogrammed them, its disarm cancelled them, and a fork taken while armed left the child at
+ * -EBUSY. The child forgets the descriptor numbers, never touching them, and clears the state,
+ * keeping its stats' size; its next arm opens its own. It never closes them (rc8.31's rule;
+ * rc8.34's review): a cached number may no longer be the timerfd (the process closed it, and
+ * another file took the number), and closing it would close that file in the child. The child's
+ * copies of the timerfds stay open until exec (TFD_CLOEXEC) or exit, as do the parent's other
+ * threads', whose states the child cannot reach; the parent's timers are untouched either way.
+ * Darwin's kqueue is not inherited, so its number is only forgotten too. Nothing is allocated or
+ * freed. */
+static void
+timer_child(void) {
+    tstate *t = t_state;
+    if (!t) {
+        return;
+    }
+    for (unsigned i = 0; i < NIQL_TIMER_MAX; ++i) {
+        t->t.fd[i] = -1;
+    }
+    t->armed = 0;
+    const uint32_t size = t->st.size;
+    memset(&t->st, 0, sizeof t->st);
+    t->st.size = size;
+}
+
 static void
 key_init(void) {
     g_key_ok = pthread_key_create(&g_key, tstate_free) == 0;
+    if (g_key_ok) {
+        (void)pthread_atfork(NULL, NULL, timer_child); /* only a process that uses the timers */
+    }
 }
 
 static tstate *

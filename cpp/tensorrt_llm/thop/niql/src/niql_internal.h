@@ -263,6 +263,9 @@ niql_test_team_tcp_bufs(int bytes);
 /* rc8.28: a TCP team's floor under T (0: the measured default, 128 KiB). */
 NIQL_API void
 niql_test_team_tcp_from(uint64_t bytes);
+/* rc8.33: a TCP team's zero-copy floor for the next teams (0: its measured 1 MiB) (tests). */
+NIQL_API void
+niql_test_team_tcp_zc_from(uint64_t bytes);
 /* rc8.28: the next data frame of a team's TCP link says len in its head (and sends at most that
  * much of its message): past a slot, a broken stream; under the message, a short one. Once; 0:
  * none. */
@@ -281,6 +284,32 @@ niql_test_team_tcp_frame_fail(int times);
  * loopback acks it inside shutdown), so a test holds each healthy link's end past the second. */
 NIQL_API void
 niql_test_team_tcp_fin_held(int on);
+/* rc8.33, zero-copy: mode 1 keeps a link's zero-copy on when its completions come back copied, 2
+ * refuses SO_ZEROCOPY (0: as the kernel says); the next n zero-copy sends fail with ENOBUFS; while
+ * held, the progress thread reads no completions (tests, Linux). */
+NIQL_API void
+niql_test_team_tcp_zc(int mode);
+NIQL_API void
+niql_test_team_tcp_zc_enobufs(int n);
+NIQL_API void
+niql_test_team_tcp_zc_hold(int on);
+/* rc8.33 (review, tests, Linux): the gate's next wait sleeps ms, then its deadline has passed;
+ * zc_done on a stand-in link (sent calls ids from start; ranges lo[i]..hi[i] back in order; next[i]
+ * its zc_next after each, *held the ranges held after the last). */
+NIQL_API void
+niql_test_team_tcp_zc_gate_late(int ms);
+/* rc8.34 (tests, Linux): the next zero-copy frame's bytes are counted ms after the frame itself
+ * (rc8.34's re-review, entry 86). */
+NIQL_API void
+niql_test_team_tcp_zc_count_late(int ms);
+NIQL_API void
+niql_test_team_tcp_zc_ranges(uint32_t start,
+                             uint32_t calls,
+                             const uint32_t *lo,
+                             const uint32_t *hi,
+                             unsigned n,
+                             uint32_t *next,
+                             uint32_t *held);
 /* rc8.28: until until_ns (0: none), a TCP accept (the remote tier's, and a team link reader's)
  * takes a new connection on every call, a stream that never drains: after its first real_first
  * accepts from the listener's queue, each a socket with no peer (a team reader's, from its
@@ -296,6 +325,9 @@ niql_test_team_tcp_listener(const struct niql_remote_team *t, uint32_t *ip, uint
  * -ENOENT. */
 NIQL_API int
 niql_test_team_tcp_thread(const struct niql_remote_team *t);
+/* rc8.33 (review): a TCP writer's link's head ring (its own mapping), or NULL. */
+NIQL_API const void *
+niql_test_team_tcp_zc_ring(const struct niql_remote_team *t, uint32_t link);
 /* The TCP tier's binds (attempt 0 plain, 1 inside a VRF; a negative return fails that bind)
  * and its SO_BINDTODEVICE (the return replaces setsockopt's: 0 or -errno). */
 NIQL_API void
@@ -308,6 +340,12 @@ niql_test_set_pin_fallback(int on);
 /* niql_remote_measure_answer's pause before each reply, per side (tests). */
 NIQL_API void
 niql_test_set_measure_delay(uint64_t ep_ns, uint64_t fd_ns);
+/* rc8.34: the timing side's frames of kind (MQ_START 1, MQ_PROBE 2, MQ_VERDICT 4; 0 none) at step
+ * (any when < 0) find no room for ns after their first try (UINT64_MAX: never) (tests). rc8.34's
+ * re-review (entry 49): their leg is not polled meanwhile, for any hold; before, only for one that
+ * never ended. */
+NIQL_API void
+niql_test_set_measure_hold(int kind, int step, uint64_t ns);
 /* The measured choice's rule on two medians (tests). */
 NIQL_API int
 niql_test_measure_choose(uint64_t ep_ns, uint64_t fd_ns, int *why);
@@ -329,16 +367,46 @@ NIQL_API void
 niql_test_det_add(char *buf, size_t cap, const char *what);
 /* niql_remote_egress_tcp's rtnetlink exchange: fn answers each request in the kernel's place (the
  * reply's length, or -errno), NULL the kernel; attrs: -1 the kernel's own support for the TCP route
- * attributes, 0 a kernel without it, 1 one with it (tests, Linux). */
+ * attributes, 0 a kernel without it, 1 one with it (tests, Linux). The route queries only
+ * (RTM_GETROUTE): rc8.34's re-review (entry 50) gave the link queries their own. */
 NIQL_API void
 niql_test_set_rtnl(int (*fn)(const void *req, size_t len, void *reply, size_t cap, void *arg),
                    void *arg,
                    int attrs);
+/* rc8.34's re-review (entry 50): the link queries' rtnetlink exchange (RTM_GETLINK, a netdev's
+ * kind: the TCP bind's VRF lookup and the topology's VRF evidence): fn answers each request in the
+ * kernel's place (the reply's length, or -errno), NULL the kernel (tests, Linux). */
+NIQL_API void
+niql_test_set_rtnl_link(int (*fn)(const void *req, size_t len, void *reply, size_t cap, void *arg),
+                        void *arg);
 /* rc8.32 (#21362 O4): the first listing this thread opens whose path contains path_has fails, after
  * `after` entries that do not begin with '.', with errno err; after -1: its open fails instead
  * (once; NULL, after < -1 or err <= 0: none) (tests, Linux). */
 NIQL_API void
 niql_test_set_readdir_fail(const char *path_has, int after, int err);
+/* rc8.34's re-review (entries 84 and 91): the first file read this thread opens (the host signals'
+ * and sysfs readers) whose path contains path_has fails at its open with errno err (once; NULL or
+ * err <= 0: none) (tests, Linux). */
+NIQL_API void
+niql_test_set_read_fail(const char *path_has, int err);
+/* rc8.34's re-review (entry 98): as niql_test_set_read_fail, for the next n such reads (-1: every
+ * one, until disarmed; 0 disarms) (tests, Linux). */
+NIQL_API void
+niql_test_set_read_fail_n(const char *path_has, int err, int n);
+/* rc8.34's re-review (entry 98): the opens of the next n listings whose path contains path_has
+ * fail with errno err (-1: every one, until disarmed; 0 disarms) (tests, Linux). */
+NIQL_API void
+niql_test_set_readdir_fail_n(const char *path_has, int err, int n);
+/* rc8.34's re-review (entries 99, 103 and 104): the next n realpath or readlink calls (a PCI path,
+ * a netdev's master link) whose path contains path_has fail with errno err (-1: every one, until
+ * disarmed; 0 disarms) (tests, Linux). */
+NIQL_API void
+niql_test_set_link_fail(const char *path_has, int err, int n);
+/* rc8.34: the host's address lookups (getifaddrs: the TCP bind's holders, and the
+ * IPv4 addresses the topology and ip2nets read) fail with errno err on this thread, until called
+ * with 0 (tests, Linux). */
+NIQL_API void
+niql_test_set_addr_lookup_fail(int err);
 /* rc8.32: the PCI listing's first capacity in the topology's GPU scan (0: its own, 1024), so a
  * test's few functions make the listing grow (tests, Linux). */
 NIQL_API void

@@ -138,10 +138,16 @@ GPU's nearest port behind a shared PCIe switch. A port is never used when one of
 route, reaches the server of a mounted network file system, or is LNet's. A job's list only narrows the choice; an
 operator's device list replaces the evidence, but not these rules. Its entries name a device, or one port as
 `mlx5_0:2`. The choice is the GPU's switch card (tier 1), else
-the first fabric card on its NUMA node by name; with no card, the reason is the nearest miss. On a fleet whose RoCE
-ports show none of this evidence (no VRF, no job list, no switch-paired GPU), the line reads "chose none (not-fabric: no
-fabric evidence found)" and wakes go over TCP. To use those ports, list them in `NCCL_IB_HCA` or `UCX_NET_DEVICES`,
-which NCCL and UCX jobs usually set already; the never rules still apply to them.
+the first fabric card on its NUMA node by name; with no card, the reason is the nearest miss. A port whose state, or a
+device whose ports, cannot be read stays as a card that is never chosen ("scan"); it fails a caller's choice, with
+"scan", only where it could have been that choice: a better tier, or the same tier earlier in the order above (as if it
+could be read), a pairing it would have taken from the choice when that pairing is the choice's only evidence, and for
+an endpoint's description, a card its affinity tie-break could have taken, or a readable card there whose only evidence
+is a pairing such a card would take. Other callers keep their cards; under the storage rule, such a card whose network
+devices cannot all be read, where storage use may be its, leaves the storage check incomplete, and every card it didn't
+mark unchecked. On a fleet whose RoCE ports show none of this evidence (no VRF, no job list, no switch-paired GPU), the
+line reads "chose none (not-fabric: no fabric evidence found)" and wakes go over TCP. To use those ports, list them in
+`NCCL_IB_HCA` or `UCX_NET_DEVICES`, which NCCL and UCX jobs usually set already; the never rules still apply to them.
 `niql_remote_topology_describe` prints a caller's line with each card's evidence and exclusions. A receiving domain
 opened with `NIQL_REMOTE_F_FABRIC` and `gpu_pci`, and no device, takes this choice and reports its tier in
 `niql_remote_info`. Without the flag the pick is unchanged.
@@ -304,9 +310,15 @@ That bind filters what the socket receives too, so both ends of a pair pin or ne
     - the address is on its netdev alone;
     - the two addresses share a subnet;
     - the reverse-path filter keeps what arrives on the card's port;
-    - no other local port in the subnet can answer ARP for the card's address: each is on another L2 (for
-    InfiniBand, another subnet prefix) or answers only for its own addresses (`arp_ignore` 1 or more). Where a
-    port's L2 cannot be read (Ethernet, RoCE) and it may answer, the gate is unknown, and the pair does not pin.
+    - no other local port that hears the card's ARP can answer for the card's address. For InfiniBand NIQL reads
+    the L2, the subnet prefix and partition key: a port on the card's L2 counts whatever its IP subnet, with or
+    without an IPv4 address. Separate fabrics that share a subnet prefix (`fe80::` by default) count as one L2. A
+    port whose L2 cannot be read (Ethernet, RoCE) counts when it holds an address in the card's subnet. A port does
+    not answer under `arp_ignore` 1, 2 or 8, or, when the subnet's first route leaves by another port, under
+    `arp_filter` or a strict reverse-path filter; a port with no IPv4 address then refuses under any nonzero
+    reverse-path filter. A bond's or a bridge's port is judged by its master, which takes its frames and answers
+    in its place. Where a port whose L2 cannot be read may answer, or a port's answer hangs on addresses past the
+    256 that NIQL lists (on a host with more), the gate is unknown, and the pair does not pin.
 - **Opening:** the engine opens both ends with `niql_remote_open_ep`, the choice's `bind_device` and
   `NIQL_REMOTE_EP_PIN`. A VRF card's bind is `""`, and the flag is what makes that end take part: as receiver, its
   listener in the VRF is its pinned one; as dialer, it tries the peer's pinned listener first.
@@ -319,13 +331,33 @@ That bind filters what the socket receives too, so both ends of a pair pin or ne
   A pinned pair pins the stream socket of its measure too (`src_bind`, `dst_bind`), so the measure times the
   pinned path. A VRF card's bind is `""`: its VRF pins it, but only if the socket really bound in that VRF. An
   engine counts that end as pinned only when its own socket's bind went into the VRF, never from the choice alone.
-  A VRF address can still bind plainly (`ip_nonlocal_bind=1`, say), and that socket is not pinned.
+  From rc8.34 NIQL binds an address that only VRF ports hold inside its VRF first, whatever a plain bind would do
+  (`ip_nonlocal_bind=1` lets that succeed), and a failed VRF bind fails the socket rather than leaving it on the main
+  table. A VRF is a network device whose `IFLA_INFO_KIND` is `vrf` (a bond, bridge, team or Open vSwitch master is
+  none): a port is in one when its master is one, and the VRF device itself, holding the address, is its own VRF. A
+  labelled address (`eth0:1`) is its device's (`eth0`). With holders in two VRFs, the first holder by name gives the
+  VRF. Where a holder's VRF cannot be read (its master link or sysfs directory, the kernel's answer for a kind, or the
+  address list), the socket binds plainly only where `ip_nonlocal_bind` reads 0 and that bind succeeds, and inside
+  the first holder's VRF or master NIQL could read where it fails with `EADDRNOTAVAIL`; otherwise it fails closed,
+  with a warning. So with `ip_nonlocal_bind` 1 or unreadable, a holder lookup that fails fails every bind of the
+  address that no `bind_device` pins, a way to lose the TCP tier: a receiver's plain listener, without which it does
+  not receive over TCP (nor opens a pinned listener), and the dials of an end without a `bind_device`. The topology
+  and `niql_endpoint_describe` read a card's VRF by the same kind; there a kind the kernel cannot give still counts as
+  a VRF, as it did before.
 
 ## Known limits
 
 - Park slices were checked against the `menu` governor's source; other governors are unverified. The timer covers
   the waiting thread's CPU only. The no-extra-power argument rests on the firmware's minimum residency being the true
   break-even.
-- The storage rule's route lookups read the main routing table only, so a storage target reached through a VRF
-  table is missed. An idle storage port with an address, on a network where no port shows storage use, looks
-  clean. Kernel-owned resource-table entries show only from the host's PID namespace.
+- The storage rule's IPv4 route lookups read the main routing table only, so a storage target reached through a VRF
+  table is missed (IPv6 lookups ask the kernel, whose rules pick the table; a multipath route marks each next hop's
+  netdev from Linux 4.13 on, and before it the one the kernel names, and a nexthop group each member's from 5.3 on; a
+  route on a nexthop object that cannot be read marks the one next hop the plain route query names, and the reasons of
+  the cards and paths it marks say so, under either rule, as `niql_remote_topology_describe` prints them). An idle
+  storage port with an address, on a network where no port shows storage use, looks clean. Kernel-owned resource-table
+  entries show only from the host's PID namespace.
+- LNet matched its `ip2nets` entries against the IPv4 addresses of its own network namespace when it started; NIQL
+  matches them against those of its caller's namespace as they are now. An entry counts whatever its patterns on a
+  host with more than 256 IPv4 addresses, and so does one with a pattern NIQL does not read (a number with a leading
+  zero or in hex, which LNet's versions read differently).
