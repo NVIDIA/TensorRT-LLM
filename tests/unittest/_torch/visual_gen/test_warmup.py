@@ -12,14 +12,21 @@ from pydantic import ValidationError
 
 import tensorrt_llm._torch.visual_gen.cuda_graph_runner as graph_runner_module
 import tensorrt_llm._torch.visual_gen.pipeline as pipeline_module
-from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunner, CUDAGraphRunnerConfig
+from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+    CUDAGraphRunner,
+    CUDAGraphRunnerConfig,
+    SharedGraphPool,
+)
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
 from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.visual_gen.args import CompilationConfig, VisualGenArgs
 
 
+@pytest.mark.parametrize("shared_pool", [False, True])
 @pytest.mark.parametrize("fail_warmup", [False, True])
-def test_graph_capture_warmups_discard_outputs(monkeypatch, fail_warmup: bool) -> None:
+def test_graph_capture_warmups_discard_outputs(
+    monkeypatch, fail_warmup: bool, shared_pool: bool
+) -> None:
     discarded = []
     events = []
     caller_stream = MagicMock()
@@ -60,7 +67,8 @@ def test_graph_capture_warmups_discard_outputs(monkeypatch, fail_warmup: bool) -
     monkeypatch.setattr(graph_runner_module, "discard_nccl_window_tensor_outputs", discard)
     monkeypatch.setattr(graph_runner_module.torch.cuda, "CUDAGraph", MagicMock)
     monkeypatch.setattr(graph_runner_module.torch.cuda, "current_stream", lambda: current_stream)
-    monkeypatch.setattr(graph_runner_module.torch.cuda, "Stream", lambda: capture_stream)
+    create_stream = MagicMock(return_value=capture_stream)
+    monkeypatch.setattr(graph_runner_module.torch.cuda, "Stream", create_stream)
     monkeypatch.setattr(graph_runner_module.torch.cuda, "stream", stream_scope)
     monkeypatch.setattr(graph_runner_module.torch.cuda, "synchronize", lambda: None)
     monkeypatch.setattr(graph_runner_module.torch.cuda, "empty_cache", lambda: None)
@@ -68,7 +76,9 @@ def test_graph_capture_warmups_discard_outputs(monkeypatch, fail_warmup: bool) -
     monkeypatch.setattr(graph_runner_module, "nccl_window_graph_capture", capture)
     monkeypatch.setattr(graph_runner_module.gc, "collect", lambda: None)
 
-    runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+    pool = SharedGraphPool() if shared_pool else None
+    config = CUDAGraphRunnerConfig(use_cuda_graph=True)
+    runner = CUDAGraphRunner(config, shared_pool=pool)
     if fail_warmup:
         with pytest.raises(ValueError, match="warmup failed"):
             runner.capture((), forward, (1,), {})
@@ -84,6 +94,14 @@ def test_graph_capture_warmups_discard_outputs(monkeypatch, fail_warmup: bool) -
     assert events == expected
     assert current_stream is caller_stream
     assert len(discarded) == warmup_count
+
+    if not fail_warmup:
+        # Another block in the same pool must reuse the warmed stream, rather
+        # than allocate another stream-keyed native communication workspace.
+        next_runner = CUDAGraphRunner(config, shared_pool=pool) if shared_pool else runner
+        next_runner.capture((), forward, (1,), {})
+        assert events == expected * 2
+    create_stream.assert_called_once_with()
 
 
 def test_cleanup_releases_distinct_nccl_window_graph_owners_after_graph_reset(monkeypatch):

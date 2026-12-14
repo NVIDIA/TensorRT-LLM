@@ -107,6 +107,8 @@ class SharedGraphPool:
 
     def __init__(self):
         self.handle = None
+        # Serialized runners also share stream-keyed communication workspaces.
+        self._capture_stream: Optional[torch.cuda.Stream] = None
 
 
 class CUDAGraphRunner:
@@ -253,9 +255,10 @@ class CUDAGraphRunner:
         # of syncing a CUDA tensor -- which capture would reject.
         with resolved_extra_keys_scope(getattr(self, "_last_resolved_extra_keys", {})):
             caller_stream = torch.cuda.current_stream()
-            if self._capture_stream is None:
-                self._capture_stream = torch.cuda.Stream()
-            capture_stream = self._capture_stream
+            stream_owner = self._shared_pool if self._shared_pool is not None else self
+            if stream_owner._capture_stream is None:
+                stream_owner._capture_stream = torch.cuda.Stream()
+            capture_stream = stream_owner._capture_stream
             capture_stream.wait_stream(caller_stream)
             try:
                 with torch.cuda.stream(capture_stream):
