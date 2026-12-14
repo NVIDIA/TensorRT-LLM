@@ -13576,6 +13576,7 @@ class PyExecutor:
                 )
             is_fatal = any_fatal or local_was_fatal
             need_teardown = (forward_ok or (any_fatal and not local_was_fatal))
+            sync_fatal_error: Optional[RuntimeError] = None
             if need_teardown and forward_ok and not is_fatal:
                 # This rank already launched sampling before seeing the peer's
                 # recoverable failure. Wait for the launched sample and its D2H
@@ -13592,9 +13593,10 @@ class PyExecutor:
                             "Sampler-event wait before peer-failure cleanup "
                             f"failed: {sync_msg}")
                         if classify_error(sync_msg) == "immediate_fatal":
-                            self._fatal_error = RuntimeError(
+                            sync_fatal_error = RuntimeError(
                                 f"Fatal error waiting for sampler event: "
                                 f"{sync_msg}")
+                            self._fatal_error = sync_fatal_error
             if need_teardown and hasattr(self, "_handle_errors"):
                 err_text = (
                     "Peer rank failed during forward/sampling in non-overlap loop"
@@ -13606,6 +13608,11 @@ class PyExecutor:
                     handle_fn(err_text, charge_budget=False)
                 else:
                     handle_fn(err_text)
+            if sync_fatal_error is not None:
+                world_size = getattr(getattr(self, "dist", None), "world_size",
+                                     1)
+                if isinstance(world_size, int) and world_size > 1:
+                    raise sync_fatal_error
             return False
         if not all_can_early:
             return True

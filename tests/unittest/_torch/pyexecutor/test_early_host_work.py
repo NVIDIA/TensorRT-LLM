@@ -137,7 +137,8 @@ def test_early_host_work_votes_and_aligns_peer_failure_and_fatal(monkeypatch):
       _handle_errors releases sampler state / sequence slots; on a fatal peer failure, the event
       wait is skipped so a wedged device cannot block teardown;
     - an immediate_fatal error during sampler_event.synchronize escalates _fatal_error before
-      teardown."""
+      teardown and raises after cleanup on multi-rank jobs so peers do not hang in the next
+      collective."""
     for peer_fatal in (False, True):
         executor = _executor()
         executor.dist = SimpleNamespace(rank=0, world_size=2, tp_size=2, cp_size=1)
@@ -179,8 +180,9 @@ def test_early_host_work_votes_and_aligns_peer_failure_and_fatal(monkeypatch):
         executor._fetch_and_enqueue_requests.assert_not_called()
         executor.disagg.reap_context_sends.assert_not_called()
 
-    # An immediate_fatal error raised by sampler_event.synchronize escalates _fatal_error so
-    # teardown exits instead of continuing on a corrupted CUDA context.
+    # An immediate_fatal error raised by sampler_event.synchronize after the peer vote escalates
+    # _fatal_error, runs cleanup, and raises on multi-rank jobs so the rank-crash watchdog fires
+    # instead of leaving peers blocked in the next collective.
     ex_sync_fatal = _executor()
     ex_sync_fatal.dist = SimpleNamespace(rank=0, world_size=2, tp_size=2, cp_size=1)
     ex_sync_fatal._fatal_error = None
@@ -200,12 +202,36 @@ def test_early_host_work_votes_and_aligns_peer_failure_and_fatal(monkeypatch):
             )
         )
     )
-    assert (
+    with pytest.raises(RuntimeError, match="Fatal error waiting for sampler event") as exc_info:
         ex_sync_fatal._early_host_work_before_wait(forward_ok=True, sample_state=bad_sample)
-        is False
+    assert ex_sync_fatal._fatal_error is exc_info.value
+    assert len(sync_fatal_handled) == 1
+    assert sync_fatal_handled[0][1] is False and sync_fatal_handled[0][2] is True
+
+    # A non-fatal sync error cleans up and returns False without escalating _fatal_error.
+    ex_sync_rec = _executor()
+    ex_sync_rec.dist = SimpleNamespace(rank=0, world_size=2, tp_size=2, cp_size=1)
+    ex_sync_rec._fatal_error = None
+    monkeypatch.setattr(PyExecutor, "should_stop_processing", property(lambda self: False))
+    sync_rec_handled = []
+    ex_sync_rec._handle_errors = lambda msg, *, charge_budget=True: sync_rec_handled.append(
+        (msg, charge_budget, ex_sync_rec._fatal_error is not None)
     )
-    assert ex_sync_fatal._fatal_error is not None
-    assert len(sync_fatal_handled) == 1 and sync_fatal_handled[0][2] is True
+    ex_sync_rec._allgather_model_parallel_status = lambda payload: [
+        payload,
+        (False, False, False),
+    ]
+    rec_sample = SimpleNamespace(
+        sampler_event=SimpleNamespace(
+            synchronize=lambda: (_ for _ in ()).throw(RuntimeError("transient sync hiccup"))
+        )
+    )
+    assert (
+        ex_sync_rec._early_host_work_before_wait(forward_ok=True, sample_state=rec_sample) is False
+    )
+    assert ex_sync_rec._fatal_error is None
+    assert len(sync_rec_handled) == 1
+    assert sync_rec_handled[0][1] is False and sync_rec_handled[0][2] is False
 
     # Shutdown / control pending on one rank votes (True, False, False): skips early work without failing batch.
     executor2 = _executor()
