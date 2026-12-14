@@ -313,23 +313,25 @@ def test_last_head_apart_declines_where_the_bits_would_differ(b200, monkeypatch)
 
 
 @pytest.mark.cpu_only
-def test_apart_adds_a_round_counts_both_calls():
-    """For every block count up to three times the SMs: the two head groups never take fewer
-    rounds than the single call, one more at most, and as many when a head's blocks are a
-    multiple of the SMs."""
-    heads = 7
-
-    def rounds(blocks):
-        return -(-blocks // _SMS)
-
-    for blocks in range(1, 3 * _SMS + 1):
-        apart = rounds((heads - 1) * blocks) + rounds(blocks)
-        single = rounds(heads * blocks)
-        assert apart - single in (0, 1), blocks
-        for rows in (256 * blocks, 256 * blocks - 255):
-            assert fa4._apart_adds_a_round(heads, rows, _SMS) == (apart > single), rows
-        if blocks % _SMS == 0:
-            assert not fa4._apart_adds_a_round(heads, 256 * blocks, _SMS)
+@pytest.mark.parametrize(
+    "heads, blocks, adds",
+    [
+        (7, 21, True),  # 147 blocks fit one round; apart, 126 and 21 blocks take a round each
+        (7, 22, False),  # 154 blocks take two rounds; apart, 132 and 22 blocks take one each
+        (7, 74, False),  # 518 blocks take 4 rounds; apart, 444 take exactly 3 and 74 take 1
+        (7, 148, False),  # one block per SM for every head: 6 + 1 rounds against 7
+        (7, 149, True),  # 1043 blocks take 8 rounds; apart, 894 take 7 and 149 take 2
+        (28, 6, True),  # 168 blocks take 2 rounds; apart, 162 take 2 and 6 take 1
+        (28, 16, False),  # 448 blocks take 4 rounds; apart, 432 take 3 and 16 take 1
+        (2, 74, True),  # 148 blocks fill one round; apart, 74 and 74 take a round each
+        (2, 75, False),  # 150 blocks take 2 rounds; apart, 75 and 75 take one each
+    ],
+)
+def test_apart_adds_a_round_counts_both_calls(heads: int, blocks: int, adds: bool) -> None:
+    """The rounds of the two head groups against those of the single call, on 148 SMs. A
+    partial last block of query rows counts as a block."""
+    for rows in (256 * blocks, 256 * blocks - 255):
+        assert fa4._apart_adds_a_round(heads, rows, _SMS) == adds, rows
 
 
 @pytest.mark.cpu_only
@@ -358,3 +360,52 @@ def test_last_head_apart_declines_where_it_would_add_a_round(b200, seq, heads, d
             "at this length the last head attended apart would take one more FA4 round than "
             "the call over all heads"
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FA4 needs CUDA")
+@pytest.mark.parametrize("heads", [7, 14, 28], ids=lambda heads: f"{heads}heads")
+def test_last_head_apart_matches_the_single_call_on_fa4(heads: int) -> None:
+    """FA4 itself: the two head groups and the query tail, put together, are the bits of the
+    call over all heads, for the heads a rank attends when 8, 4 or 2 ranks share 56."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    capability = torch.cuda.get_device_capability(device)
+    if os.environ.get("FA_DISABLE_2CTA") != "1" or capability != (10, 0):
+        pytest.skip("the last head apart keeps the bits with FA4's one-CTA forward on SM100")
+    op = fa4.flash_attention_4
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    block = fa4._FA4_SM100_QUERY_ROWS_PER_CTA
+
+    def accepted(rows: int) -> bool:
+        # The shape the rule reads, without its memory.
+        shape = torch.empty(1, 1, 1, 128, dtype=torch.bfloat16, device=device)
+        shape = shape.expand(1, rows, heads, 128)
+        return op.last_head_apart_decline(shape, shape) is None
+
+    # The shortest accepted length: the last head alone leaves SMs idle there, so FA4 would
+    # split its keys if the call did not forbid it. Then one query block per SM for every
+    # head, just below the boundary (no tail split) and just above it (tail split).
+    short = next(rows for rows in range(block, sms * block, block) if accepted(rows))
+    assert fa4._splits_keys(1, short, short, sms)
+    generator = torch.Generator(device=device).manual_seed(43)
+    for seq in (short, sms * block - 16, sms * block + 8):
+        q, k, v = (
+            torch.randn(
+                1, seq, heads, 128, dtype=torch.bfloat16, device=device, generator=generator
+            )
+            for _ in range(3)
+        )
+        assert op.last_head_apart_decline(q, k) is None
+        main = fa4._tail_split_rows(q, k, v, False) or seq
+        padded = torch.tensor([seq - 3], dtype=torch.int32, device=device)
+        for lengths in (None, padded):
+            single, _ = op(q, k, v, softmax_scale=0.09375, seqused_k=lengths)
+            groups: list[torch.Tensor] = []
+            last, tail = op.last_head_apart(
+                q, k, v, softmax_scale=0.09375, between=groups.append, seqused_k=lengths
+            )
+            (first,) = groups
+            assert (tail is None) == (main == seq)
+            apart = torch.cat((first, last[:, :main]), dim=2)
+            if tail is not None:
+                apart = torch.cat((apart, tail), dim=1)
+            torch.testing.assert_close(apart, single, rtol=0, atol=0)

@@ -66,6 +66,7 @@ from .._peer_write_fixtures import (
     prepared_exchange,
     rank_inputs,
     rank_launcher,
+    released_on_success,
 )
 
 
@@ -87,7 +88,7 @@ def _logic_peer_write_wrapper(rank: int, world_size: int) -> None:
     heads = world_size * local_heads
     runtime = H3AttentionRuntime()
     exchange = prepared_exchange(runtime, group)
-    try:
+    with released_on_success(runtime.cleanup):
         # Transport alone, around a stand-in for the attention: bitwise.
         stub = SumAttention(local_heads, dim)
         stock = H3UlyssesAttention(stub, group)
@@ -161,8 +162,6 @@ def _logic_peer_write_wrapper(rank: int, world_size: int) -> None:
         assert exchange.reallocations == 3, exchange.facts()
         del actual  # pyrefly: ignore [unbound-name]
         dist.barrier()
-    finally:
-        runtime.cleanup()
 
 
 @pytest.mark.no_xdist
@@ -258,7 +257,7 @@ def _logic_peer_write_transformer(rank: int, world_size: int) -> None:
     assert all(type(wrapper) is H3UlyssesPeerWriteAttention for wrapper in wrappers)
     unprepared = reference.transformer_blocks[0].attn.attn.peer_write
     exchange = prepared_exchange(candidate.attention_runtime, vgm.ulysses_group)
-    try:
+    with released_on_success(candidate.cleanup):
         # Every layer of the model holds the one exchange of its group and runtime.
         assert all(wrapper.peer_write is exchange for wrapper in wrappers)
         assert unprepared is not exchange and not unprepared.available
@@ -283,8 +282,6 @@ def _logic_peer_write_transformer(rank: int, world_size: int) -> None:
         assert all(wrapper.ce_output for wrapper in wrappers)
         assert exchange.ce_outputs == 0, exchange.facts()
         dist.barrier()
-    finally:
-        candidate.cleanup()
 
 
 @pytest.mark.no_xdist
@@ -304,7 +301,7 @@ def _logic_qkv_push(rank: int, world_size: int, rows: int) -> None:
     device = torch.device("cuda", rank)
     runtime = H3AttentionRuntime()
     exchange = prepared_exchange(runtime, dist.group.WORLD)
-    try:
+    with released_on_success(runtime.cleanup):
         # As a layer does when it is built: the kernel is compiled before the first exchange.
         assert h3_qkv_qk_norm_rope_push.warm(group_size=world_size)
         # Every rank computes every rank's Q/K/V with the local kernel (the same binary and
@@ -325,6 +322,8 @@ def _logic_qkv_push(rank: int, world_size: int, rows: int) -> None:
                 for inputs in per_rank_inputs
             ]
             expected = ulysses_peer_write_qkv.reference(per_rank_qkv, rank)
+            # The entry's own reference: every rank's rows through the plain-torch projection.
+            reference = h3_qkv_qk_norm_rope_push.reference(per_rank_inputs, rank)
             x, weight, weight_q, weight_k, cos, sin = per_rank_inputs[rank]
             assert (
                 h3_qkv_qk_norm_rope_push.decline_reason(
@@ -345,14 +344,14 @@ def _logic_qkv_push(rank: int, world_size: int, rows: int) -> None:
                 # A borrowed view: compare before the output exchange.
                 assert planes.shape == expected.shape
                 assert torch.equal(bits(planes), bits(expected)), (rank, call)
+                # Within the band that test_qkv_qk_rope.py gates the local fused kernel with.
+                torch.testing.assert_close(planes, reference, rtol=2e-2, atol=2e-2)
                 assert exchange.pushed == call + 1, exchange.facts()
                 exchange.exchange_output(
                     torch.zeros(output_shape, dtype=torch.bfloat16, device=device)
                 )
         assert exchange.completed == 3, exchange.facts()
         dist.barrier()
-    finally:
-        runtime.cleanup()
 
 
 @pytest.mark.no_xdist
@@ -410,7 +409,7 @@ def _logic_attention_layer_push(rank: int, world_size: int) -> None:
     assert candidate._peer_push and reference._peer_push
     unprepared = reference.attn.peer_write
     exchange = prepared_exchange(runtime, vgm.ulysses_group)
-    try:
+    with released_on_success(runtime.cleanup):
         assert candidate.attn.peer_write is exchange
         assert unprepared is not exchange and not unprepared.available
         for rows in (130, 67):
@@ -430,8 +429,6 @@ def _logic_attention_layer_push(rank: int, world_size: int) -> None:
         assert exchange.completed == exchange.pushed == 4, exchange.facts()
         assert unprepared.completed == 0 and unprepared.pushed == 0
         dist.barrier()
-    finally:
-        runtime.cleanup()
 
 
 @pytest.mark.no_xdist
@@ -468,7 +465,7 @@ def _logic_ce_output(rank: int, world_size: int, push: bool) -> None:
     local_heads = NUM_HEADS // world_size
     runtime = H3AttentionRuntime()
     exchange = prepared_exchange(runtime, group)
-    try:
+    with released_on_success(runtime.cleanup):
         inner = H3FA4Attention(num_heads=local_heads, head_dim=HEAD_DIM)
         stock = H3UlyssesAttention(inner, group)
         plain = H3UlyssesPeerWriteAttention(inner, group, exchange, peer_push=push)
@@ -568,8 +565,6 @@ def _logic_ce_output(rank: int, world_size: int, push: bool) -> None:
         assert exchange.ce_outputs == by_copy_engine, exchange.facts()
         del actual
         dist.barrier()
-    finally:
-        runtime.cleanup()
 
 
 @pytest.mark.no_xdist

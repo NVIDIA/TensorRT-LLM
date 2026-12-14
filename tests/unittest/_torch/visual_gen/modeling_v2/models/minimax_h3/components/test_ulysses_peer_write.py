@@ -9,7 +9,6 @@ The kernel tests run the Triton kernels' own program text against a pure-torch s
 on real ranks are in ``test_ulysses_peer_write_multi_gpu.py``.
 """
 
-import itertools
 import shlex
 from pathlib import Path
 from types import SimpleNamespace
@@ -50,6 +49,7 @@ from tensorrt_llm._torch.visual_gen.parallel.ulysses_peer_write import UlyssesPe
 from tensorrt_llm.logger import logger
 
 from .._peer_write_fixtures import (
+    Group,
     Memory,
     Pointer,
     Pool,
@@ -116,14 +116,14 @@ _TILES = (
 
 
 @pytest.mark.parametrize(("size", "word_bytes"), [(8, 8), (4, 2)])
+@pytest.mark.parametrize("geometry", _GEOMETRIES, ids=lambda geometry: "x".join(map(str, geometry)))
 def test_peer_write_programs_store_where_the_all_to_all_exchange_does(
-    size: int, word_bytes: int
+    size: int, word_bytes: int, geometry: tuple[int, int, int, int]
 ) -> None:
+    rows, local_heads, dim, padding = geometry
     generator = torch.Generator().manual_seed(1000 * size + word_bytes)
-    for (rows, local_heads, dim, padding), tile in itertools.product(_GEOMETRIES, _TILES):
-        # Explicit tiles on the smallest geometry: one head vector per program is many programs.
-        if tile is not None and rows != 5:
-            continue
+    # Explicit tiles on the smallest geometry: one head vector per program is many programs.
+    for tile in _TILES if rows == 5 else (None,):
         heads, sequence = size * local_heads, size * rows
         plane = rows * heads * dim
         # Q, K and V of every rank as views of wider rows; V is wider still, as when it is a
@@ -299,6 +299,15 @@ def test_peer_write_exchange_host_logic(size: int, monkeypatch) -> None:
         assert "power of two" in first.decline_reason(*(t[..., :12] for t in (q, k, v)))
         assert "do not split" in first.decline_reason(*(t[:, :, :-1] for t in (q, k, v)))
         assert "BF16" in first.decline_reason(q.float(), k.float(), v.float())
+        # A declined input raises before any store or barrier and leaves the exchange as it
+        # was: the exchange after it is this rank's next one.
+        queued, store = len(events), Mock()
+        with pytest.raises(RuntimeError, match=r"ineligible input \(batch size 2"):
+            first.exchange_qkv(*(t.expand(2, -1, -1, -1) for t in (q, k, v)))
+        with pytest.raises(RuntimeError, match=r"push_qkv was called on an ineligible input"):
+            first.push_qkv(q.shape[1], q.shape[2], 12, store)
+        store.assert_not_called()
+        assert len(events) == queued
         first.exchange_qkv(q, k, v)
         with pytest.raises(
             RuntimeError,
@@ -742,19 +751,10 @@ def test_peer_write_operator_fakes_give_the_exchanged_shapes() -> None:
 # ---------------------------------------------------------------------------------------------
 
 
-class _Group:
-    """What the selection reads of a process group; hashable, as a process group is."""
-
-    group_name = "ulysses"
-
-    def boxed(self) -> None:
-        return None
-
-
 def test_wrap_selects_the_peer_write_exchange_by_rule() -> None:
     """A sync-Ulysses FA4 layer with a runtime gets the one exchange of its group; async
     Ulysses, a layer without a runtime and another adapter keep the stock wrapper."""
-    group = _Group()
+    group = Group()
     mapping = SimpleNamespace(ulysses_size=2, ulysses_group=group)
     runtime, other = H3AttentionRuntime(), H3AttentionRuntime()
 
@@ -860,7 +860,7 @@ def test_prepare_declines_by_rule() -> None:
             ),
             patch.object(logger, "log", wraps=logger.log) as emitted,
         ):
-            exchange = UlyssesPeerWrite(_Group(), facts["device"])
+            exchange = UlyssesPeerWrite(Group(), facts["device"])
             exchange.prepare()
             result = SimpleNamespace(
                 available=exchange.available,

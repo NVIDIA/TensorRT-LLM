@@ -59,6 +59,7 @@ from tensorrt_llm._torch.visual_gen.parallel.ulysses_peer_write import UlyssesPe
 from tensorrt_llm.logger import logger
 
 from .._peer_write_fixtures import (
+    Group,
     SumAttention,
     bits,
     build_cpu_exchanges,
@@ -509,12 +510,6 @@ def test_push_wrapper_declines_alike_on_every_rank_and_says_why(monkeypatch) -> 
         assert not launches
 
 
-class _Group:
-    """What the selection reads of a process group; hashable, as a process group is."""
-
-    group_name = "ulysses"
-
-
 def _adapter(num_heads: int, head_dim: int) -> H3FA4Attention:
     return H3FA4Attention(num_heads=num_heads, head_dim=head_dim)
 
@@ -531,7 +526,7 @@ def test_wrap_selects_the_qkv_push_by_rule(monkeypatch) -> None:
     )
 
     def wrap(inner, *, size=2, world=None, fused=True, rank=0, group=None):
-        mapping = SimpleNamespace(ulysses_size=size, ulysses_group=group or _Group())
+        mapping = SimpleNamespace(ulysses_size=size, ulysses_group=group or Group())
 
         def world_size(group=None):
             return (world or size) if group is None else size
@@ -556,7 +551,7 @@ def test_wrap_selects_the_qkv_push_by_rule(monkeypatch) -> None:
     ):
         # A layer that pushes compiles its kernel when it is built, once per layer, for its
         # group size.
-        group = _Group()
+        group = Group()
         assert wrap(_adapter(28, HEAD_DIM), group=group)
         assert wrap(_adapter(28, HEAD_DIM), group=group)
         assert wrap(_adapter(14, HEAD_DIM), size=4) and wrap(_adapter(7, HEAD_DIM), size=8)

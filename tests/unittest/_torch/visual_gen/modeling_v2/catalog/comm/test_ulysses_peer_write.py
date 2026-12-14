@@ -95,8 +95,10 @@ def _run_cell(rank, world_size, rendezvous, spec):
                 exchange, *(t.expand(2, -1, -1, -1) for t in (q, k, v))
             )
         dist.barrier()
-    finally:
+        # Collective, so only after this rank's last check: a rank that failed one would wait
+        # here for peers that are still exchanging, and its message would be lost.
         exchange.release()
+    finally:
         dist.destroy_process_group()
 
 

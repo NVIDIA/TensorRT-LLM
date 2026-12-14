@@ -58,6 +58,7 @@ from tensorrt_llm._torch.visual_gen.parallel.ulysses_peer_write import UlyssesPe
 from tensorrt_llm.logger import logger
 
 from .._peer_write_fixtures import (
+    Group,
     Memory,
     Pointer,
     Pool,
@@ -808,12 +809,6 @@ def test_ce_output_wrapper_keeps_the_single_call_where_the_adapter_declines(
 # ---------------------------------------------------------------------------------------------
 
 
-class _Group:
-    """What the selection reads of a process group; hashable, as a process group is."""
-
-    group_name = "ulysses"
-
-
 def test_wrap_selects_the_copy_engine_output_by_rule(monkeypatch) -> None:
     """A peer-write layer returns the output of its first heads by copy engine when its adapter
     is FA4 with at least two heads a rank, whether or not its QKV GEMM pushes. A rank with one
@@ -822,7 +817,7 @@ def test_wrap_selects_the_copy_engine_output_by_rule(monkeypatch) -> None:
     monkeypatch.setattr(push_op_module, "warm_push_kernel", lambda size: True)
 
     def wrap(inner, size, fused):
-        mapping = SimpleNamespace(ulysses_size=size, ulysses_group=_Group())
+        mapping = SimpleNamespace(ulysses_size=size, ulysses_group=Group())
         with (
             patch.object(dist, "get_world_size", return_value=size),
             patch.object(dist, "get_rank", return_value=0),

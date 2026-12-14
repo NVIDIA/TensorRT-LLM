@@ -11,9 +11,10 @@ ranks hand to it.
 
 The reference is the forward of the same model on one rank, which runs the full-sequence
 statements. One row of a GEMM result does not depend, mathematically, on the other rows of the
-call, but a BLAS may round it differently in a smaller call. The rows a rank hands to the first
-block are compared bit for bit with that rank's shard of the one-rank rows, which holds for the
-row counts used here, and the outputs are compared within that rounding.
+call, but a BLAS may round it differently in a smaller call. Of the rows a rank hands to the
+first block, the ones it copies or zeroes are compared bit for bit with that rank's shard of the
+one-rank rows, and so is every row of a rank that repeats the full-sequence call. The rows a
+rank projects in a call of its own, and the outputs, are compared within that rounding.
 """
 
 import contextlib
@@ -87,6 +88,10 @@ _PROJECTIONS = ("proj_in", "audio_proj_in", "proj_out", "audio_proj_out")
 
 # The FP32 rounding of one output value of a 12-term GEMM.
 _OUTPUT_ROUNDING = {"rtol": 1e-5, "atol": 1e-5}
+# An embedded media row is an FP32 GEMM row cast to BF16. Two FP32 roundings of one value cast
+# to the same BF16 value or to neighbours, which are at most 2**-7 of the value apart; the
+# absolute part is the FP32 rounding itself, for a value near zero.
+_EMBED_ROUNDING = {"rtol": 2.0**-7, "atol": 1e-5}
 
 
 def _model_config(**overrides: object) -> DiffusionModelConfig:
@@ -395,6 +400,11 @@ def _assert_ranks_match_one_rank(
     pad = block_rows.shape[1] - case.sequence_length
     padded_rows = F.pad(reference.block_input, (0, 0, 0, pad))
     cached_text = case.text_embeds.untyped_storage().data_ptr()
+    # The rows a rank projects in a call of its own: the media rows, when it embeds locally.
+    own_call = torch.zeros(block_rows.shape[1], dtype=torch.bool, device=block_rows.device)
+    if embed_local:
+        own_call[: case.sequence_length] = case.inputs["token_tags"] != _TAGS["text"]
+    differing = values = 0
     for rank, run in enumerate(runs):
         # The partition comes from shard, so that the rows a rank built are not checked
         # against the range it built them from.
@@ -402,14 +412,25 @@ def _assert_ranks_match_one_rank(
         expected = sharder.shard(padded_rows, dim=1)
         positions = torch.arange(block_rows.shape[1], device=block_rows.device)
         appended = sharder.shard(positions, dim=0) >= case.sequence_length
+        projected = sharder.shard(own_call, dim=0)
         assert run.block_input.dtype == expected.dtype and run.block_input.is_contiguous()
-        assert torch.equal(run.block_input, expected)
+        assert torch.equal(run.block_input[:, ~projected], expected[:, ~projected])
+        torch.testing.assert_close(
+            run.block_input[:, projected].float(),
+            expected[:, projected].float(),
+            **_EMBED_ROUNDING,
+        )
+        differing += int((run.block_input[:, projected] != expected[:, projected]).sum())
+        values += run.block_input[:, projected].numel()
         assert not run.block_input[:, appended].any()
         # The blocks own their input: it is never a view of the request-static text embeddings.
         assert run.block_input.untyped_storage().data_ptr() != cached_text
         for actual, wanted in ((run.video, reference.video), (run.audio, reference.audio)):
             assert actual.dtype == torch.float32 and actual.is_contiguous()
             torch.testing.assert_close(actual, wanted, **outputs)
+    # Another rounding changes only a value that lies next to a BF16 rounding boundary, so a
+    # few of them. An error in every projected value shows here even within one BF16 step.
+    assert 10 * differing <= values, (differing, values)
 
 
 def _raised(
@@ -648,8 +669,9 @@ def test_released_projection_widths_on_cuda() -> None:
     """The projections of the released checkpoint, 96 / 32 -> 5376 -> 96 / 32, on a long
     sequence: cuBLAS may take another kernel for a rank's row count, which no CPU case shows.
 
-    The embedded rows have to be bit-identical all the same. The outputs are bounded by the
-    rounding of an FP32 GEMM of 5376 terms, also when the build runs it as a TF32 product.
+    The embedded media rows stay within one BF16 step of the one-rank rows. The outputs are
+    bounded by the rounding of an FP32 GEMM of 5376 terms, also when the build runs it as a
+    TF32 product.
     """
     model = _build_model("cuda", **_RELEASED_WIDTHS)
     # One 256-row block of video rows for each of the 148 SMs of the GPU; with the text and

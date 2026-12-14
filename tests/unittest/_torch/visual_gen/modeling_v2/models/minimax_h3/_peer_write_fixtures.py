@@ -429,6 +429,15 @@ def projection_inputs(rows: int, generator: torch.Generator) -> tuple[torch.Tens
     return x, weight, norm_weight, norm_weight, cos, cos
 
 
+class Group:
+    """What the selection reads of a process group; hashable, as a process group is."""
+
+    group_name = "ulysses"
+
+    def boxed(self) -> None:
+        return None
+
+
 def push_wrapper(
     exchange: UlyssesPeerWrite, inner, group=None, **options
 ) -> H3UlyssesPeerWriteAttention:
@@ -518,6 +527,19 @@ def poison(exchange: UlyssesPeerWrite) -> None:
         pool.peer_slot(exchange.rank, 0).view(torch.bfloat16).fill_(float("nan"))
     torch.cuda.synchronize()
     dist.barrier()
+
+
+@contextmanager
+def released_on_success(release: Callable[[], None]) -> Iterator[None]:
+    """Call the collective ``release`` once the block has passed, and not when it raised.
+
+    Releasing an exchange is collective. A rank that failed a check and released in a
+    ``finally`` would wait there for peers that are still exchanging, until the process-group
+    timeout, and its message would be lost. A failed rank exits as it is and the launcher ends
+    the others.
+    """
+    yield
+    release()
 
 
 def gpu_weights(device: torch.device) -> dict[str, torch.Tensor]:
