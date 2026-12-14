@@ -9171,7 +9171,9 @@ class PyExecutor:
                             self._commit_ctx_kv_before_sync(
                                 scheduled_batch, wait_input_copy=False)
                     step_ok_all = self._early_host_work_before_wait(
-                        forward_ok=step_ok, pre_voted=early_vote)
+                        forward_ok=step_ok,
+                        pre_voted=early_vote,
+                        sample_state=sample_state)
                     if batch_outputs is not None and (
                             step_ok_all
                             or not getattr(self, "_early_host_work", False)
@@ -12928,10 +12930,12 @@ class PyExecutor:
         return all_step_ok, any_fatal, all_can_early
 
     def _early_host_work_before_wait(
-            self,
-            *,
-            forward_ok: bool = True,
-            pre_voted: Optional[Tuple[bool, bool, bool]] = None) -> bool:
+        self,
+        *,
+        forward_ok: bool = True,
+        pre_voted: Optional[Tuple[bool, bool, bool]] = None,
+        sample_state: Optional[SampleState] = None,
+    ) -> bool:
         """Host work of the next iteration that does not need this forward pass.
 
         Called by the non-overlap loop after the forward pass and its sampling
@@ -12972,7 +12976,27 @@ class PyExecutor:
                 self._fatal_error = RuntimeError(
                     "Peer rank fatal error during forward/sampling in non-overlap loop"
                 )
+            is_fatal = any_fatal or local_was_fatal
             need_teardown = (forward_ok or (any_fatal and not local_was_fatal))
+            if need_teardown and forward_ok and not is_fatal:
+                # This rank already launched sampling before seeing the peer's
+                # recoverable failure. Wait for the launched sample and its D2H
+                # copy before _handle_errors releases sampler state or sequence
+                # slots; skipped on the fatal path so a wedged device cannot
+                # block exit teardown.
+                sampler_event = getattr(sample_state, "sampler_event", None)
+                if sampler_event is not None:
+                    try:
+                        sampler_event.synchronize()
+                    except Exception as sync_error:
+                        sync_msg = str(sync_error)
+                        logger.warning(
+                            "Sampler-event wait before peer-failure cleanup "
+                            f"failed: {sync_msg}")
+                        if classify_error(sync_msg) == "immediate_fatal":
+                            self._fatal_error = RuntimeError(
+                                f"Fatal error waiting for sampler event: "
+                                f"{sync_msg}")
             if need_teardown and hasattr(self, "_handle_errors"):
                 err_text = (
                     "Peer rank failed during forward/sampling in non-overlap loop"
@@ -16783,14 +16807,12 @@ class PyExecutor:
         # even when _early_host_work_before_wait resolved the client-ID abort early.
         if (self.kv_cache_transceiver is not None
                 and getattr(self, "async_transfer_manager", None) is not None):
-            active_cancel_ids = {
-                _logical_request_id(r)
-                for r in self.active_requests
-            }
+            active_object_ids = {id(r) for r in self.active_requests}
             for transfer_req in self.async_transfer_manager.requests_in_transfer(
             ).values():
                 t_id = _logical_request_id(transfer_req)
-                if t_id in canceled_req_ids_set and t_id not in active_cancel_ids:
+                if (t_id in canceled_req_ids_set
+                        and id(transfer_req) not in active_object_ids):
                     still_pending_canceled_ids.append(t_id)
 
         # Clear list of requests marked for cancellation and add back unselected

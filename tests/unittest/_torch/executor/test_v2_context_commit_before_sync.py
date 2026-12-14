@@ -28,12 +28,11 @@ _RECORDED = (
 
 @pytest.fixture
 def engine():
-    """The modules the loop tests import; skipped where tensorrt_llm cannot be imported."""
-    py_executor = pytest.importorskip("tensorrt_llm._torch.pyexecutor.py_executor")
-    coordinator = pytest.importorskip(
-        "tensorrt_llm._torch.disaggregation.orchestration.coordinator"
-    )
-    scheduler = pytest.importorskip("tensorrt_llm._torch.pyexecutor.scheduler.scheduler")
+    """The modules the loop tests import."""
+    from tensorrt_llm._torch.disaggregation.orchestration import coordinator
+    from tensorrt_llm._torch.pyexecutor import py_executor
+    from tensorrt_llm._torch.pyexecutor.scheduler import scheduler
+
     return py_executor, coordinator, scheduler
 
 
@@ -182,11 +181,12 @@ def test_loop_without_context_requests_skips_the_commit_and_the_input_wait(
         monkeypatch,
         engine,
         calls,
-        _batch(engine, 0),
+        _batch(engine, 0, num_gen=1),
         v2=True,
         forward_outputs={"logits": None},
         sample_state=object(),
     )
+    executor._can_queue.return_value = (True, True)
 
     engine[0].PyExecutor._executor_loop(executor)
 
@@ -336,3 +336,38 @@ def test_commit_before_sync_logs_its_witness_once_and_updates_all_v2_managers(
     kv_mgr.update_context_resources.assert_called_once_with(batch)
     draft_mgr.update_context_resources.assert_called_once_with(batch)
     cross_mgr.update_context_resources.assert_called_once_with(batch)
+
+
+def test_loop_peer_failure_syncs_sampler_event_before_teardown(monkeypatch, engine) -> None:
+    """When a peer fails forward/sampling under _early_host_work, _executor_loop forwards
+    sample_state to _early_host_work_before_wait so sampler_event.synchronize() completes
+    before _handle_errors releases sampler state or sequence slots."""
+    calls = []
+    order = []
+    sample_state = SimpleNamespace(
+        sampler_event=SimpleNamespace(synchronize=lambda: order.append("sampler_sync"))
+    )
+    executor = _executor(
+        monkeypatch,
+        engine,
+        calls,
+        _batch(engine, 1),
+        v2=True,
+        forward_outputs={"logits": None},
+        sample_state=sample_state,
+    )
+    executor._early_host_work = True
+    executor.dist = SimpleNamespace(rank=0, world_size=2, tp_size=2, cp_size=1)
+    executor._fatal_error = None
+    executor.control_requests = []
+    executor._allgather_model_parallel_status = lambda payload: [payload, (False, False, False)]
+    executor._handle_errors = lambda msg, *, charge_budget=True: order.append(
+        ("handle_errors", charge_budget)
+    )
+    monkeypatch.setattr(engine[0].PyExecutor, "should_stop_processing", property(lambda _s: False))
+
+    engine[0].PyExecutor._executor_loop(executor)
+
+    assert order == ["sampler_sync", ("handle_errors", False)]
+    assert "_update_requests" not in calls
+    assert "_send_kv_async" not in calls

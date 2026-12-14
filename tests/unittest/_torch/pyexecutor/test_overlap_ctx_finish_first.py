@@ -38,6 +38,7 @@ from tensorrt_llm._torch.pyexecutor.py_executor import (
 )
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
 from tensorrt_llm._utils import DISAGG_ROLE_ENV
+from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
@@ -320,21 +321,37 @@ def test_finish_first_delivers_staged_responses_before_launch(monkeypatch, has_p
     prev_req = _request(1)
     prev_req.py_batch_idx = 5
     prev_req.py_decoding_iter = 1
+    prev_req.py_draft_tokens = []
     prev_req.is_cuda_graph_dummy = False
     prev_req.is_finished = False
+    prev_req.py_kv_transfer_timed_out = False
+    prev_req.is_generation_only_request = False
+    prev_req.streaming = False
+    prev_req.return_perf_metrics = False
     curr_req = _request(2)
     curr_req.py_batch_idx = 5
     curr_req.py_decoding_iter = 1
+    curr_req.py_draft_tokens = []
     curr_req.is_cuda_graph_dummy = False
     curr_req.is_finished = False
+    curr_req.py_kv_transfer_timed_out = False
+    curr_req.is_generation_only_request = False
+    curr_req.streaming = False
+    curr_req.return_perf_metrics = False
     previous = _pending(prev_req) if has_previous else None
     batch = _batch(curr_req)
     executor = _executor(
         monkeypatch, [], finish_first=True, previous=previous, batch=batch, attention_dp=True
     )
+    if has_previous:
+        executor.active_requests.insert(0, prev_req)
     executor.client_io_during_gpu_wait = True
     executor.enable_early_first_token_response = True
     executor.should_exclude_last_generation_logits = False
+    executor.force_terminate_ctx_for_partial_reuse = False
+    executor.first_content_emit_iters = 1
+    executor.stream_interval = 1
+    executor.kv_cache_manager = SimpleNamespace(has_pending_preemption=lambda: False)
     executor._staged_responses = []
     executor._merged_transfer_flush = None
     executor.dist.rank = 0
@@ -344,7 +361,11 @@ def test_finish_first_delivers_staged_responses_before_launch(monkeypatch, has_p
     first_token = (prev_req.py_request_id, "first token")
     executor._pending_transfer_responses = [before]
     executor._pending_response_terminations = [10]
-    del executor._flush_pending_transfer_responses, executor._enqueue_responses
+    del (
+        executor._handle_responses,
+        executor._flush_pending_transfer_responses,
+        executor._enqueue_responses,
+    )
     monkeypatch.setattr(
         "tensorrt_llm._torch.pyexecutor.py_executor.prepare_response",
         lambda *a, **kw: first_token[1],
@@ -384,33 +405,72 @@ def test_finish_first_delivers_staged_responses_before_launch(monkeypatch, has_p
 
 @pytest.mark.parametrize("finish_first", [False, True], ids=["default", "finish-first"])
 def test_attention_dp_ranks_issue_the_same_response_collectives(monkeypatch, finish_first):
-    """A rank with a previous batch and a rank without one enter every collective (status votes,
-    response flush, response gather) the exact same number of times, in the exact same order."""
+    """A rank with a previous batch (with no ready responses) and a rank without one enter every
+    transport-level collective (status votes and dist.tp_gather) in the exact same order."""
     transcripts = []
-    for previous in (_pending(_request(1)), None):
+    for has_previous in (True, False):
         calls = []
+        prev_req = _request(1)
+        prev_req.py_decoding_iter = 2
+        prev_req.py_draft_tokens = []
+        prev_req.is_finished = False
+        prev_req.py_kv_transfer_timed_out = False
+        prev_req.is_generation_only_request = False
+        prev_req.streaming = False
+        prev_req.return_perf_metrics = False
+        curr_req = _request(2)
+        curr_req.py_decoding_iter = 1
+        curr_req.py_draft_tokens = []
+        curr_req.is_finished = False
+        curr_req.py_kv_transfer_timed_out = False
+        curr_req.is_generation_only_request = False
+        curr_req.streaming = False
+        curr_req.return_perf_metrics = False
+        previous = _pending(prev_req) if has_previous else None
         executor = _executor(
             monkeypatch,
             calls,
             finish_first=finish_first,
             previous=previous,
-            batch=_batch(_request(2)),
+            batch=_batch(curr_req),
             attention_dp=True,
+        )
+        if has_previous:
+            executor.active_requests.insert(0, prev_req)
+        executor.dist.rank = 0
+        executor.dist.mapping = Mapping(world_size=2, tp_size=2)
+        executor.force_terminate_ctx_for_partial_reuse = False
+        executor.first_content_emit_iters = 1
+        executor.stream_interval = 1
+        executor.kv_cache_manager = SimpleNamespace(has_pending_preemption=lambda: False)
+        executor._stage_responses = False
+        executor._staged_responses = []
+        executor._response_channel = SimpleNamespace(route=list, deliver=lambda _r: None)
+        del (
+            executor._handle_responses,
+            executor._flush_pending_transfer_responses,
+            executor._enqueue_responses,
         )
 
         def _track_vote(payload, _calls=calls):
             _calls.append("mp_vote")
             return [payload, payload]
 
+        def _track_gather(responses, _calls=calls):
+            _calls.append(("tp_gather", list(responses)))
+            return [list(responses), []]
+
         executor._allgather_model_parallel_status = _track_vote
+        executor.dist.tp_gather = _track_gather
         PyExecutor._executor_loop_overlap(executor)
         transcripts.append(
             [
                 c
                 for c in _first_pass(calls)
-                if c in ("mp_vote", "flush", "enqueue_responses", "forward")
+                if c in ("mp_vote", "forward") or (isinstance(c, tuple) and c[0] == "tp_gather")
             ]
         )
+    assert any(isinstance(c, tuple) and c[0] == "tp_gather" for c in transcripts[0])
     assert transcripts[0] == transcripts[1]
 
 
@@ -693,7 +753,7 @@ def test_scoped_handle_canceled_and_responses_preserve_active_fcfs_and_unselecte
     executor._try_cancel_request = lambda req: True
     PyExecutor._handle_canceled_requests(executor, only_request_ids={1})
     assert removed_waiting == [{1}]
-    r_prev.finish_by_reason.assert_called_once()
+    r_prev.finish_by_reason.assert_called_once_with(FinishReason.CANCELLED)
     # Unselected IDs [2, 3] remain intact for the post-forward cancellation pass.
     assert executor.canceled_req_ids == [2, 3]
     # Active list order was never mutated (r_curr stays ahead of r_other).
@@ -1106,7 +1166,7 @@ def test_finish_first_post_process_peer_fatal_and_non_fatal_abort_cleanup(monkey
         assert errors[0] is None and results[0] is False
         assert r1._fatal_error is not None and r1.is_shutdown is True and r1.active_requests == []
         if attention_dp:
-            assert isinstance(errors[1], RuntimeError)
+            assert errors[1] is r1._fatal_error
             # Rank 1 must NOT issue an unpaired ADP gather inside _handle_errors.
             assert r1.enqueued_batches == []
         else:
