@@ -519,8 +519,10 @@ def test_streamed_responses_request_guards_first_pull_failure(
                 async for chunk in response.body_iterator:
                     frames.append(chunk)
             assert len(frames) == 1
-            assert frames[0].startswith(b"event: error\n")
-            assert json.loads(frames[0].decode().split("data: ", 1)[1])["sequence_number"] == 0
+            first = frames[0]
+            first_bytes = first.encode() if isinstance(first, str) else bytes(first)
+            assert first_bytes.startswith(b"event: error\n")
+            assert json.loads(first_bytes.decode().split("data: ", 1)[1])["sequence_number"] == 0
 
         asyncio.run(run())
         _assert_counts(

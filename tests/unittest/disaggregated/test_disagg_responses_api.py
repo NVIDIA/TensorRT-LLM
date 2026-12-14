@@ -868,9 +868,12 @@ def _responses_server(
 
 def _responses_route(server: OpenAIDisaggServer):
     """The handler ``server`` routes /v1/responses to."""
+    from starlette.routing import Route
+
     (route,) = [
         route for route in server.app.routes if getattr(route, "path", "") == "/v1/responses"
     ]
+    assert isinstance(route, Route)
     return route.endpoint
 
 

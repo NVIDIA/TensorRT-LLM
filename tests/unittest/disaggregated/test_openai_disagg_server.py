@@ -657,7 +657,7 @@ async def test_responses_stream_failing_before_first_frame_ends_with_error_event
         async for frame in response.body_iterator:
             frames.append(frame)
     assert len(frames) == 2
-    decoded = [frame.decode() if isinstance(frame, bytes) else frame for frame in frames]
+    decoded = [frame if isinstance(frame, str) else bytes(frame).decode() for frame in frames]
     assert decoded[0].startswith("event: error")
     assert decoded[1].startswith("event: response.failed")
     assert [json.loads(text.split("data: ", 1)[1])["sequence_number"] for text in decoded] == [

@@ -786,6 +786,7 @@ class OpenAIDisaggServer:
         abandoned before the pipeline answers, as when the client disconnects,
         cancels the pipeline.
         """
+        answer: Optional[Response] = None
         try:
             for frame in opening:
                 yield frame
@@ -804,6 +805,7 @@ class OpenAIDisaggServer:
                     cause, detail, len(opening)):
                 yield frame
             return
+        assert isinstance(answer, StreamingResponse)
         # Relay first so a mid-frame worker disconnect discards the truncated
         # payload instead of closing it with a delimiter; the outer guard then
         # appends error and response.failed numbered after the last valid event.
