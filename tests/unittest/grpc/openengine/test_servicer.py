@@ -104,6 +104,7 @@ if TYPE_CHECKING:
 
 class _FakeLlm:
     _executor: SimpleNamespace
+    input_processor: SimpleNamespace
     llm_id: str
     _check_health: Callable[[], bool]
     get_stats: "_GetStats"

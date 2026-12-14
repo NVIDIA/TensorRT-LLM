@@ -197,6 +197,7 @@ class _ResultHandle:
 
 class _ImageLlm:
     _executor: SimpleNamespace
+    _is_remote_engine_frontend: bool
 
     def __init__(self, input_processor, config) -> None:
         self.input_processor = input_processor
