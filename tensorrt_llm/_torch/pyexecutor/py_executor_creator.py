@@ -2397,7 +2397,8 @@ def create_py_executor(
     # Register KVCacheManagerV2 for runtime OOM tail-memory borrowing only once
     # startup/warmup is complete, matching the OOM reporter lifecycle.
     kv_mgr = getattr(py_executor, "kv_cache_manager", None)
-    if (isinstance(kv_mgr, KVCacheManagerV2)
+    if (isinstance(py_executor, PyExecutor)
+            and isinstance(kv_mgr, KVCacheManagerV2)
             and kv_mgr.can_borrow_gpu_memory_for_oom()):
         py_executor._oom_kv_borrower = register_kv_cache_borrower(
             kv_mgr,

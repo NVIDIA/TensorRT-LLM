@@ -2258,6 +2258,9 @@ class PyExecutor:
         # the executor's creator.
         self._memory_monitor_token: Optional[
             monitor_providers.ExecutorToken] = None
+        # Runtime OOM KV-cache borrower, registered by the creator after
+        # startup/warmup when KVCacheManagerV2 is eligible for live borrowing.
+        self._oom_kv_borrower = None
         # Serialize the group protocol independently of the local scheduler
         # boundary, which a checkpoint can retain across multiple RPC calls.
         self._sleep_wakeup_lock = threading.Lock()
@@ -15225,7 +15228,11 @@ class PyExecutor:
                     wait_for_input_copy=self._wait_for_model_engine_input_copy)
                 oom_borrower = getattr(self, "_oom_kv_borrower", None)
                 if oom_borrower is not None and not self.is_warmup:
+                    had_borrow = self.kv_cache_manager.has_borrowed_gpu_memory()
+                    gen_before = self.kv_cache_manager.pool_generation
                     oom_borrower.restore()
+                    if had_borrow or self.kv_cache_manager.pool_generation != gen_before:
+                        self._kv_cache_capacity = self._read_kv_cache_capacity()
 
             self._kv_connector_wait_for_save()
             if route_capture is not None:

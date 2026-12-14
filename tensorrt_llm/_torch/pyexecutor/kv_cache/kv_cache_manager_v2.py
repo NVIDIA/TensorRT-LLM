@@ -6552,9 +6552,11 @@ class KVCacheManagerV2(BaseResourceManager):
         """Whether this manager may temporarily shrink its GPU VMM tier during serving OOM recovery.
 
         Managers whose GPU pool backing is externally registered (disaggregated
-        transceiver, KV connector, or cross-process KV sharing) or in estimation
-        mode are excluded because unmapping tail VMM chunks could invalidate
-        registered RDMA/NIXL regions.
+        transceiver, KV connector, or cross-process KV sharing), in estimation
+        mode, or part of a lockstep parallel group (TP/PP/CP without attention
+        DP) are excluded: unmapping tail VMM chunks could invalidate registered
+        RDMA/NIXL regions, and rank-local quota reduction in a lockstep group
+        would cause admission decisions and model collectives to diverge.
         """
         if self.is_estimating_kv_cache or self.is_draft or self.is_disagg:
             return False
@@ -6564,6 +6566,24 @@ class KVCacheManagerV2(BaseResourceManager):
             return False
         if self._sharing is not None:
             return False
+        # Require independent per-rank scheduling (matches V2Scheduler._ranks_schedule_independently):
+        # rank-local OOM borrowing on a lockstep TP/PP/CP peer would shrink only this rank's
+        # GPU quota and cause peers to make divergent batch admission decisions.
+        mapping = getattr(self, "mapping", None)
+        if mapping is not None:
+            pp_size = getattr(mapping, "pp_size", 1)
+            cp_size = getattr(mapping, "cp_size", 1)
+            tp_size = getattr(mapping, "tp_size", 1)
+            if (isinstance(pp_size, int) and pp_size > 1) or (
+                isinstance(cp_size, int) and cp_size > 1
+            ):
+                return False
+            if (
+                isinstance(tp_size, int)
+                and tp_size > 1
+                and getattr(mapping, "enable_attention_dp", False) is not True
+            ):
+                return False
         return True
 
     def _sync_gpu_quota_metadata(self, final_gpu_quota: int) -> None:
