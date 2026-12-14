@@ -79,6 +79,7 @@ def test_only_the_planner_dispatches_workers(tmp_path, task_file, monkeypatch, s
     survey_task = {"id": "survey", "kind": "survey", "goal": "Check which entries can be reused"}
 
     def planner(turn, prompt):
+        assert "Contract keys for satisfies: core:e2e@tp1" in prompt
         if turn == 1 and survey:
             write_graph(prompt, [survey_task])
         elif turn == 2 and survey:
@@ -95,10 +96,25 @@ def test_only_the_planner_dispatches_workers(tmp_path, task_file, monkeypatch, s
                     },
                 ],
             )
-        elif turn == 1 + 2 * int(survey):
+        elif turn == 3 and survey:
+            assert "kernel ref 'core'" in prompt
+            write_graph(
+                prompt,
+                [
+                    survey_task,
+                    {
+                        "id": "certify-norm",
+                        "kind": "kernel",
+                        "ref": "onboard:ops/norm/chosen",
+                        "goal": "Implement norm",
+                        "touches": [f"{TARGET_REL}/ops_norm_chosen.py"],
+                    },
+                ],
+            )
+        elif turn == 1 + 3 * int(survey):
             tasks = unit_tasks(ws)
             if survey:
-                assert "kernel ref 'core'" in prompt
+                assert f"writes {TARGET_REL}/ops/norm/chosen.py" in prompt
                 tasks[0]["depends_on"] = ["certify-norm"]
                 tasks += [
                     survey_task,

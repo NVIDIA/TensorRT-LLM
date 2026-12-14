@@ -17,7 +17,7 @@ tasks:
     goal: <outcome and evidence>
     ref: <unit, variant or operator reference>  # omit when not applicable
     touches: ["<repo-relative file this task edits>"]  # [] for no edits
-    satisfies: ["<contract key ready at landing>"]  # [] if none
+    satisfies: []  # fill only with keys copied from this dispatch
 ```
 
 Then write the separate decision file with `decision: GRAPH_UPDATED` and a
@@ -36,7 +36,7 @@ Do not edit the current graph. Choose kinds according to the work needed:
   serialize; directory scopes do not. Workspace outputs never go in `touches`.
   A survey edits no source; only one can own `plan.md` and `vocabulary.yaml`.
   Use it for unresolved operator questions, not to schedule known work.
-- `satisfies`: list of exact contract keys (`unit:test@member`). The worker's
+- `satisfies`: copy exact strings from the contract key list. The worker's
   landing runs these checks. Only name checks that can run on that tree;
   a component that cannot yet run a whole model can leave `satisfies` empty.
   A passing check on the same tree is reused. Do not duplicate landing checks.

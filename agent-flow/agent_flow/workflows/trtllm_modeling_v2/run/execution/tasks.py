@@ -478,6 +478,9 @@ class ExecutionStage:
         # Each turn writes its own proposal: a stale one would read as this turn's.
         proposed.unlink(missing_ok=True)
         attempts = getattr(self.workflow, "max_attempts", graph_mod.MAX_ATTEMPTS)
+        units = assembly_units(self.workflow.task_data) + list(
+            variants_mod.variants(self.workflow.task_data)
+        )
         lines = [
             f"Task: `{self.workflow.task_path}`",
             f"Contract: `{self.workflow.workspace / contract_mod.CONTRACT_FILENAME}`",
@@ -485,11 +488,8 @@ class ExecutionStage:
             f"Current graph: `{current}`" if current.exists() else "There is no graph yet.",
             f"Write the next graph to `{proposed}`.",
             f"Worker runs per task: {attempts}.",
-            "Unit and variant refs: "
-            + ", ".join(
-                assembly_units(self.workflow.task_data)
-                + list(variants_mod.variants(self.workflow.task_data))
-            ),
+            "Unit and variant refs: " + ", ".join(units),
+            "Contract keys for satisfies: " + ", ".join(c.key for c in contract.checks),
             "",
             "## Contract standing",
             "",
@@ -539,12 +539,24 @@ class ExecutionStage:
             return PlannerAnswer(decision, summary, None)
         try:
             graph = graph_mod.Graph.load(proposed, strict=True)
-            units = set(assembly_units(self.workflow.task_data)) | set(
-                variants_mod.variants(self.workflow.task_data)
-            )
+            problems = []
             for task in graph.tasks:
+                if task.status != "pending":
+                    continue
                 if task.kind in ("assemble", "feature") and (task.ref or task.id) not in units:
-                    raise ValueError(f"{task.id}: ref must name a unit or variant: {sorted(units)}")
+                    problems.append(f"{task.id}: ref must name a unit or variant: {units}")
+                if task.kind == "kernel" and task.ref.startswith("onboard:"):
+                    item = self._queue_item(task)
+                    if item is not None:
+                        _, paths = kernel_writer._landing(self, item, task)
+                        if paths and (
+                            not task.touches or not graph_mod.inside(paths[0], task.touches)
+                        ):
+                            problems.append(
+                                f"{task.id}: {task.ref} writes {paths[0]}; correct ref or touches"
+                            )
+            if problems:
+                return PlannerAnswer(decision, summary, None, problem="; ".join(problems))
         except (yaml.YAMLError, TypeError, ValueError, KeyError, AttributeError) as exc:
             # The planner's own mistake: refused and sent back, like an inadmissible graph.
             problem = f"{proposed.name} could not be read: {type(exc).__name__}: {exc}"
