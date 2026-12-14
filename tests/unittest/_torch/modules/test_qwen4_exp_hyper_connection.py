@@ -431,6 +431,7 @@ def test_deferred_moe_finalize_matches_staged_combine_norm_and_graph(
         )
 
 
+@pytest.mark.no_xdist
 def test_qwen4_exp_hc_kernels_int64_row_offsets():
     """Verify all five Qwen4-Exp HC Triton kernels avoid int32 row-offset wrap at >= 2^31."""
     if not torch.cuda.is_available():
