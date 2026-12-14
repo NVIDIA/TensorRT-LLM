@@ -1516,9 +1516,6 @@ def test_init_from_model_overlap_headroom_reads_target_recurrent_declaration(
     )
     engine.model = SimpleNamespace(model_config=model_config)
     monkeypatch.setattr(
-        model_engine_module, "resolve_mrope_position_deltas_cache", lambda model: None
-    )
-    monkeypatch.setattr(
         model_engine_module,
         "prepare_loaded_model",
         Mock(side_effect=RuntimeError("headroom checked")),
