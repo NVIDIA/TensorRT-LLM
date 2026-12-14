@@ -1962,16 +1962,12 @@ def _media_items(modality: str, payload: Any) -> Any:
 def create_input_processor_with_hash(
     input_processor: Union[BaseMultimodalInputProcessor, InputProcessor],
     hash_lib: Callable[[], ContentHasher] = blake3,
-    *,
-    encoder_cache_enabled: bool = False,
 ) -> _InputProcessorCallable:
     """Wrap an input processor to identify media items and their prompt token runs.
 
     Args:
         input_processor: The input processor to wrap.
         hash_lib: hasher to use (default: blake3)
-        encoder_cache_enabled: Ignored: items are identified with the encoder
-            cache on or off. Kept so that a caller that passes it still works.
 
     Returns:
         A wrapped processor that modifies prompts before processing.

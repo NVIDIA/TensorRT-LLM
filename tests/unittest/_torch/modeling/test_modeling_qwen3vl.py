@@ -4871,7 +4871,7 @@ def test_qwen3_video_cache_uses_each_clips_source_time_and_options() -> None:
     from tensorrt_llm.inputs.registry import create_input_processor_with_hash
 
     processor = _make_qwen_media_processor("qwen3")
-    process = create_input_processor_with_hash(processor, encoder_cache_enabled=True)
+    process = create_input_processor_with_hash(processor)
 
     def request(clips: list[tuple[int, float]], do_rescale: bool = True) -> MultimodalParams:
         videos = [VideoData(np.full((4, 64, 64, 3), value, np.uint8), {}) for value, _ in clips]
