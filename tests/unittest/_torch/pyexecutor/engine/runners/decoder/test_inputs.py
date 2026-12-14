@@ -445,18 +445,34 @@ def test_recurrent_chunk_size_reaches_graph_metadata_on_attention_only_rank() ->
     model.config.chunk_size = 64
     manager = object.__new__(MambaHybridCacheManagerV2)
     manager.local_num_mamba_layers = 0
+    manager.get_batch_cache_indices = Mock(return_value=[[0]])
+    mapping = Mapping(world_size=2, tp_size=1, pp_size=2, rank=1)
+    buffers = DecoderInputBuffers.for_config(config, False)
     decoder = DecoderMetadata(
         config=config,
-        mapping=Mapping(world_size=2, tp_size=1, pp_size=2, rank=1),
+        mapping=mapping,
         model=model,
-        buffers=DecoderInputBuffers.for_config(config, False),
+        buffers=buffers,
         attention_runtime_features=AttentionRuntimeFeatures(),
     )
 
     metadata = decoder.setup_attention(manager)
     graph = metadata.create_cuda_graph_metadata(max_batch_size=1)
     assert graph.is_cuda_graph and graph is not metadata
-    graph._prepare_mamba_metadata()
+    request = _create_request_with_tokens([1, 2], 1)
+    request.py_seq_slot = 0
+    batch = ScheduledRequests()
+    batch.generation_requests = [request]
+    preparer = input_preparer(config, model=model, mapping=mapping, buffers=buffers)
+    preparer.prepare_inputs(
+        batch,
+        manager,
+        graph,
+        maybe_graph=True,
+        enable_spec_decode=False,
+        runtime_draft_len=0,
+        is_dummy=False,
+    )
     metadata.seq_lens = torch.ones(1, dtype=torch.int)
     metadata._prepare_mamba_metadata()
 
