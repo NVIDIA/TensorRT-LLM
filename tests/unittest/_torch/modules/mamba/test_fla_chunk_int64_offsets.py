@@ -257,8 +257,17 @@ def test_solve_tril_32_late_batch_element():
         ("vector", "batch", (513, 512, NUM_V_HEADS, HEAD_DIM), 9),
         # [1, H, T, S]: the last head starts at element 63 * 266,368 * 128 > 2**31.
         ("vector", "head_first", (1, NUM_V_HEADS, 266_368, HEAD_DIM), 9),
+        # [1, H, T, S]: the last head starts at element 2048 * 1,048,576 = 2**31; with S = 1
+        # only the head offset passes 2**31.
+        ("vector", "head_first", (1, 2049, 1_048_576, 1), 9),
     ],
-    ids=["scalar-batch", "scalar-head_first", "vector-batch", "vector-head_first"],
+    ids=[
+        "scalar-batch",
+        "scalar-head_first",
+        "vector-batch",
+        "vector-head_first",
+        "vector-head_first-2049_heads",
+    ],
 )
 @torch.inference_mode()
 def test_chunk_local_cumsum_past_int32_offsets(kernel: str, layout: str, shape, gib: int):

@@ -49,7 +49,7 @@ def chunk_local_cumsum_scalar_kernel(
             tl.int32), tl.load(cu_seqlens + i_n + 1).to(tl.int32)
         T = eos - bos
     else:
-        bos, eos = i_b * T, i_b * T + T
+        bos, eos = i_b.to(tl.int64) * T, i_b.to(tl.int64) * T + T
     # The offsets below can pass 2**31 elements in long batches.
     bos, i_h = bos.to(tl.int64), i_h.to(tl.int64)
 
@@ -116,9 +116,9 @@ def chunk_local_cumsum_vector_kernel(
             tl.int32), tl.load(cu_seqlens + i_n + 1).to(tl.int32)
         T = eos - bos
     else:
-        bos, eos = i_b * T, i_b * T + T
+        bos, eos = i_b.to(tl.int64) * T, i_b.to(tl.int64) * T + T
     # The offsets below can pass 2**31 elements in long batches.
-    bos = bos.to(tl.int64)
+    bos, i_h = bos.to(tl.int64), i_h.to(tl.int64)
 
     o_i = tl.arange(0, BT)
     if REVERSE:

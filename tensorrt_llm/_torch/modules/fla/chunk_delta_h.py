@@ -99,7 +99,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         NT = tl.cdiv(T, BT)
         boh = tl.load(chunk_offsets + i_n).to(tl.int32)
     else:
-        bos, eos = i_n * T, i_n * T + T
+        bos, eos = i_n.to(tl.int64) * T, i_n.to(tl.int64) * T + T
         NT = tl.cdiv(T, BT)
         boh = i_n * NT
     # The offsets below can pass 2**31 elements in long batches.
@@ -294,7 +294,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 
         if USE_G:
             last_idx = min((i_t + 1) * BT, T) - 1
-            b_g_last = tl.load(g + bos * H + last_idx * H + i_h)
+            b_g_last = tl.load(g + (bos + last_idx) * H + i_h)
             p_g_offsets_0 = (i_t * BT) + tl.arange(0, BT)
             p_g = (g + bos * H + i_h) + p_g_offsets_0.to(tl.int64) * (H)
             p_g_mask_0 = (p_g_offsets_0 >= 0) & (p_g_offsets_0 < (T))
