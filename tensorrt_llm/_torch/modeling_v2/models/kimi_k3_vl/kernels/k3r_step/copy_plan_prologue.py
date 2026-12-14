@@ -205,11 +205,12 @@ def copy_plan_prologue(window: torch.Tensor, epoch: Optional[torch.Tensor], max_
         or not window.is_contiguous()
         or window.dtype != torch.uint8
         or window.numel() < min_bytes
+        or window.data_ptr() % 8 != 0
     ):
         raise ValueError(
-            f"window must be contiguous CUDA uint8 with at least {min_bytes} bytes, "
+            f"window must be 8-byte aligned contiguous CUDA uint8 with at least {min_bytes} bytes, "
             f"got device={window.device} dtype={window.dtype} numel={window.numel()} "
-            f"contiguous={window.is_contiguous()}"
+            f"contiguous={window.is_contiguous()} ptr=0x{window.data_ptr():x}"
         )
     if epoch is not None and (
         not epoch.is_cuda
