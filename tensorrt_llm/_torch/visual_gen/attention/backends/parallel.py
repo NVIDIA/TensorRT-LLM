@@ -460,6 +460,10 @@ class UlyssesAttention(AttentionBackend):
                     process_group,
                     f"{type(inner_backend).__name__} has no CE head-group adapter",
                 )
+            elif ulysses_head_plan == "auto" and self.sharded_num_heads < 2 * self._min_group_heads:
+                log_ulysses_ce_fallback(
+                    ulysses_head_plan, process_group, "fewer than two legal head groups"
+                )
             elif head_group_fullgraph:
                 if ulysses_head_plan != "auto":
                     raise RuntimeError(

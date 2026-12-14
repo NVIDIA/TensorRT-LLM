@@ -911,6 +911,13 @@ def _logic_fullgraph_plan_validation(rank: int, world_size: int) -> None:
 
     inner = VanillaAttention(num_heads=8, head_dim=16)
     unsupported = FlashAttn4Attention(num_heads=2, head_dim=16)
+    too_few_heads = UlyssesAttention(
+        VanillaAttention(num_heads=5, head_dim=16),
+        dist.group.WORLD,
+        ulysses_head_plan="auto",
+        ulysses_ce_context=_NoCEContext(),
+    )
+    assert too_few_heads._ce_exchange is None
     for plan, severity in (
         ("per_head", logger.WARNING),
         ("2,1", logger.WARNING),

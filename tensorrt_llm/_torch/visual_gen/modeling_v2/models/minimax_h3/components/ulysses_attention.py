@@ -369,6 +369,8 @@ def wrap_parallel_attention(
             )
         if reason is not None:
             log_ulysses_ce_fallback(plan, group, reason)
+        elif plan == "auto" and inner.num_heads < 2 * _min_group_heads(inner):
+            log_ulysses_ce_fallback(plan, group, "fewer than two legal head groups")
         elif config.torch_compile.enable and config.torch_compile.enable_fullgraph:
             if plan != "auto":
                 raise RuntimeError(

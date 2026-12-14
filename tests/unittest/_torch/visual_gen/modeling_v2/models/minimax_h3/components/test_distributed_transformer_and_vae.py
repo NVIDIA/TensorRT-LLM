@@ -612,6 +612,34 @@ def test_h3_unsupported_ce_plan_logs_native_fallback_once(plan: str, severity: s
     assert "CUTEDSL" in str(logged[0])
 
 
+@pytest.mark.cpu_only
+def test_h3_auto_with_too_few_heads_skips_ce_setup() -> None:
+    config = SimpleNamespace(
+        attention=SimpleNamespace(
+            backend="VANILLA", quant_attention_config=None, sparse_attention_config=None
+        ),
+        parallel=SimpleNamespace(ulysses_head_plan="auto"),
+    )
+    mapping = SimpleNamespace(ulysses_size=2, ulysses_group=object())
+    runtime = H3AttentionRuntime()
+    runtime.ulysses_ce_context = SimpleNamespace(
+        get_exchange=lambda *_: pytest.fail("CE exchange created for an unsplittable plan")
+    )
+    with (
+        patch.object(dist, "get_world_size", return_value=2),
+        patch.object(dist, "get_rank", return_value=0),
+    ):
+        wrapped = wrap_parallel_attention(
+            H3VanillaAttention(num_heads=2, head_dim=16),
+            visual_gen_mapping=mapping,
+            async_ulysses=False,
+            config=config,
+            runtime=runtime,
+        )
+    assert isinstance(wrapped, H3UlyssesAttention)
+    assert wrapped.ce_exchange is None
+
+
 @pytest.mark.parametrize("backend", ["VANILLA", "FA4"])
 @pytest.mark.cpu_only
 def test_h3_explicit_head_plan_validated_during_construction(backend: str) -> None:

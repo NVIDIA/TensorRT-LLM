@@ -193,6 +193,7 @@ l0_cpu:
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_dependencies.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_minimax_h3_transformer.py::test_pipeline_passes_runtime_to_h3_attention_without_changing_metadata
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_unsupported_ce_plan_logs_native_fallback_once
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_auto_with_too_few_heads_skips_ce_setup
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_explicit_head_plan_validated_during_construction
   - unittest/_torch/visual_gen/test_warmup.py::test_post_load_weights_prepares_ce_after_transformer
   - unittest/_torch/visual_gen/test_warmup.py::test_cleanup_releases_distinct_nccl_window_graph_owners_after_graph_reset
