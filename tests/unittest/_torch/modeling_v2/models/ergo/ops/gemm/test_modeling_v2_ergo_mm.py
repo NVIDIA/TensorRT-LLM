@@ -7,6 +7,7 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.gemm.ergo_mm import SMALL_ROWS
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.gemm.ergo_mm import ergo_mm as op
 
@@ -20,6 +21,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 BF16 = torch.bfloat16
+# The engine's switch, as a ModelCore reads it at load: `TRTLLM_ENABLE_PDL=0` runs every cell
+# without programmatic dependent launch.
+PDL = get_env_enable_pdl()
 # The ModelCore's bound: the largest step its small-batch kernel takes.
 
 # A bf16 output against an fp32-accumulated product rounded to bf16. Two fp32 accumulations of
@@ -59,11 +63,11 @@ def _call(x: torch.Tensor, weight: torch.Tensor, captured: bool) -> torch.Tensor
     the small-batch kernel compiles, then the capture and a replay.
     """
     if not captured:
-        return op(x, weight, SMALL_ROWS, False)
-    op(x, weight, SMALL_ROWS, True)
+        return op(x, weight, SMALL_ROWS, False, PDL)
+    op(x, weight, SMALL_ROWS, True, PDL)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out = op(x, weight, SMALL_ROWS, True)
+        out = op(x, weight, SMALL_ROWS, True, PDL)
     graph.replay()
     torch.cuda.synchronize()
     return out
@@ -75,7 +79,7 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     spec = cell.spec
     x, weight = _operands(spec["m"], spec["k"], spec["n"], _seed(cell.why))
     out = _call(x, weight, spec["captured"])
-    ref = op.reference(x, weight, SMALL_ROWS, spec["captured"])
+    ref = op.reference(x, weight, SMALL_ROWS, spec["captured"], PDL)
     assert out.shape == (spec["m"], spec["n"]) and out.dtype == BF16
     _report(cell.why[:40], out, ref)
     assert_within_ulp(out, ref, element_ulp=ELEMENT_ULP, rms_ulp=RMS_ULP)
@@ -84,10 +88,10 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
 @pytest.mark.parametrize("case", ["row_major_weight", "fp32_x"])
 def test_guard(case) -> None:
     x, weight = _operands(3, 64, 32, 3)
-    op.is_valid(x, weight, SMALL_ROWS, False)
+    op.is_valid(x, weight, SMALL_ROWS, False, PDL)
     if case == "row_major_weight":
         weight, match = weight.contiguous(), "column-major"
     else:
         x, match = x.float(), "bf16"
     with pytest.raises(AssertionError, match=match):
-        op.is_valid(x, weight, SMALL_ROWS, False)
+        op.is_valid(x, weight, SMALL_ROWS, False, PDL)

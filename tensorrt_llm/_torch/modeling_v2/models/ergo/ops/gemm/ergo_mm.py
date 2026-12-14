@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import torch
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 
@@ -31,7 +30,9 @@ class ErgoMm(OpWrapper):
 
     `small_rows` is the largest step the small-batch kernel takes, fixed by the ModelCore at
     load. `captured` is whether the step runs for a CUDA graph: its warm-up forwards and its
-    capture, `attn_metadata.is_cuda_graph` in a ModelCore.
+    capture, `attn_metadata.is_cuda_graph` in a ModelCore. `enable_pdl` is whether the
+    small-batch kernel launches with programmatic dependent launch: the `TRTLLM_ENABLE_PDL`
+    switch, which a ModelCore reads once at load.
     """
 
     ARCHS = frozenset({Arch.SM_103})
@@ -70,33 +71,48 @@ class ErgoMm(OpWrapper):
     )
 
     note = """
-    The small-batch kernel launches with programmatic dependent launch on, which its
-    neighbours in a captured graph are written for; `TRTLLM_ENABLE_PDL=0` turns it off, as
-    for every op that uses it. An eager call of it pays the kernel's
+    The small-batch kernel launches with programmatic dependent launch, which its
+    neighbours in a captured graph are written for, unless `enable_pdl` is false. An eager
+    call of it pays the kernel's
     Python dispatch on every step, more than the kernel saves, so a step outside a CUDA graph
     runs cuBLAS whatever its size. The kernel compiles on its first call at a shape: the
     engine's warm-up forward before a capture makes that call, outside the capture.
     """
 
     def __call__(
-        self, x: torch.Tensor, weight: torch.Tensor, small_rows: int, captured: bool
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        small_rows: int,
+        captured: bool,
+        enable_pdl: bool,
     ) -> torch.Tensor:
         if captured and x.shape[0] <= small_rows:
             from flashinfer.gemm import mm_bf16
 
-            return mm_bf16(x, weight, pdl=get_env_enable_pdl(), backend="cute-dsl")
+            return mm_bf16(x, weight, pdl=enable_pdl, backend="cute-dsl")
         return cublas_mm(x, weight)
 
     def reference(
-        self, x: torch.Tensor, weight: torch.Tensor, small_rows: int, captured: bool
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        small_rows: int,
+        captured: bool,
+        enable_pdl: bool,
     ) -> torch.Tensor:
-        """fp32-accumulated, TF32 off -- see `true_fp32_matmul`. `small_rows` and `captured`
-        do not change the value."""
+        """fp32-accumulated, TF32 off -- see `true_fp32_matmul`. `small_rows`, `captured` and
+        `enable_pdl` do not change the value."""
         with true_fp32_matmul():
             return (x.float() @ weight.float()).to(x.dtype)
 
     def is_valid(
-        self, x: torch.Tensor, weight: torch.Tensor, small_rows: int, captured: bool
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        small_rows: int,
+        captured: bool,
+        enable_pdl: bool,
     ) -> None:
         assert x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16, (
             "both operands are bf16"

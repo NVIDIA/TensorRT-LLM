@@ -180,6 +180,9 @@ def route(
         pretrained_config.hidden_size,
         getattr(pretrained_config, "num_experts", None),
     )
+    # The q/k norm kernel loads one head without a mask, which takes a power-of-two width.
+    head_dim = getattr(pretrained_config, "head_dim", None)
+    head_dim_served = isinstance(head_dim, int) and head_dim > 0 and head_dim & (head_dim - 1) == 0
     expert_quant = _expert_quant_method(pretrained_config)
     # The architecture options the ModelCore implements, at the values the checkpoint leaves
     # unset: no scale on the global-attention layers, experts routed the DeepSeek way, each
@@ -268,6 +271,7 @@ def route(
                 "64 layers, hidden 8192, 256 experts",
                 shape == (64, 8192, 256),
             ),
+            (f"head_dim {head_dim}", "a power of two", head_dim_served),
             (
                 f"routed experts {expert_quant or 'unquantized'}",
                 "mxfp4 only",

@@ -455,7 +455,7 @@ def test_load_refuses_a_checkpoint_key_the_table_does_not_name():
     tensors = _random_checkpoint(cfg, seed=0)
     extra = "layers.0.attention.extra.weight"
     tensors[extra] = torch.zeros(2, 2)
-    with pytest.raises(AssertionError, match="unconsumed checkpoint keys.*" + re.escape(extra)):
+    with pytest.raises(ValueError, match="unconsumed checkpoint keys.*" + re.escape(extra)):
         _load(cfg, _TP4, 0, tensors)
 
 
@@ -464,7 +464,7 @@ def test_load_refuses_a_checkpoint_without_a_named_key():
     tensors = _random_checkpoint(cfg, seed=0)
     missing = "layers.1.feed_forward.router_bias"
     del tensors[missing]
-    with pytest.raises(AssertionError, match="checkpoint key missing: " + re.escape(missing)):
+    with pytest.raises(ValueError, match="checkpoint key missing: " + re.escape(missing)):
         _load(cfg, _TP4, 0, tensors)
 
 

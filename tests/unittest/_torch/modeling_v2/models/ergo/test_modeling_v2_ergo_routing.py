@@ -471,8 +471,10 @@ def test_an_engine_setting_the_modelcore_does_not_read_does_not_match(settings, 
         (dict(hidden_size=4096), r"config shape \(64, 4096, 256\)"),
         (dict(num_experts=128), r"config shape \(64, 8192, 128\)"),
         (dict(num_experts=None), r"config shape \(64, 8192, None\)"),
+        # The q/k norm kernel takes a power-of-two head width.
+        (dict(head_dim=96), r"head_dim 96 \(a power of two\)"),
     ],
-    ids=["other-depth", "other-width", "other-expert-count", "no-experts"],
+    ids=["other-depth", "other-width", "other-expert-count", "no-experts", "other-head-width"],
 )
 def test_another_shape_does_not_match(config_kwargs, missed):
     _assert_declined(_model_config(_ergo_config(**config_kwargs)), missed)

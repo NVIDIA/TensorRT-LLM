@@ -35,8 +35,8 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import mxfp8_quantize
 
 # Warps per program. One program holds one output row of the model's width.
 _COMBINE_WARPS = 16
@@ -101,6 +101,7 @@ def routed_rows(
     intermediate_size: int,
     local_expert_offset: int,
     local_num_experts: int,
+    enable_pdl: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The MoE kernel without its finalize: `(rows, expanded_to_permuted)`.
 
@@ -112,8 +113,7 @@ def routed_rows(
     from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
     from flashinfer.tllm_enums import ActivationType, SfLayout
 
-    # `TRTLLM_ENABLE_PDL=0` turns programmatic dependent launch off in both kernels.
-    enable_pdl = get_env_enable_pdl()
+    # `enable_pdl` false turns programmatic dependent launch off in both kernels.
     x_q, x_sf = flashinfer.mxfp8_quantize(x, False, enable_pdl=enable_pdl)
     rows, _, expanded_to_permuted = trtllm_fp4_block_scale_routed_moe(
         topk_ids=(topk_ids, topk_weights),
@@ -330,6 +330,9 @@ class ErgoMxfp4Experts(OpWrapper):
 
     `scale_ones` is `[local_num_experts]` fp32 ones: the kernel's three output-scale operands,
     which MXFP4 weights with MXFP8 activations leave at 1.
+
+    `enable_pdl` is whether the quantize and the MoE kernel launch with programmatic dependent
+    launch: the `TRTLLM_ENABLE_PDL` switch, which a ModelCore reads once at load.
     """
 
     def __call__(
@@ -351,6 +354,7 @@ class ErgoMxfp4Experts(OpWrapper):
         eps: float,
         out_dtype: torch.dtype,
         append: torch.Tensor | None,
+        enable_pdl: bool,
     ) -> torch.Tensor:
         num_tokens, hidden = x.shape
         rows, expanded_to_permuted = routed_rows(
@@ -367,6 +371,7 @@ class ErgoMxfp4Experts(OpWrapper):
             intermediate_size=intermediate_size,
             local_expert_offset=local_expert_offset,
             local_num_experts=local_num_experts,
+            enable_pdl=enable_pdl,
         )
         # `expanded_to_permuted[t * top_k + j]` is the row of `rows` that holds token t's j-th
         # route, or -1 when that expert is not this rank's.
@@ -403,23 +408,24 @@ class ErgoMxfp4Experts(OpWrapper):
         eps: float,
         out_dtype: torch.dtype,
         append: torch.Tensor | None,
+        enable_pdl: bool,
     ) -> torch.Tensor:
         """fp32 products of the dequantized weights on the MXFP8-rounded input, rounded to
         `out_dtype`, with `append`'s rows behind them.
 
         Takes `fc1_w`, `fc1_s`, `fc2_w`, `fc2_s` in the **checkpoint** layout (before
         `kernel_weights` / `kernel_scales`), which is what the dequantization reads; the test
-        passes the kernel-layout copies to `__call__`. `scale_ones`, `num_experts` and
-        `intermediate_size` are not read.
+        passes the kernel-layout copies to `__call__`. `scale_ones`, `num_experts`,
+        `intermediate_size` and `enable_pdl` are not read.
         """
-        import flashinfer
-
         num_tokens, hidden = x.shape
-        x_q, x_sf = flashinfer.mxfp8_quantize(x, False)
-        sf = x_sf.reshape(num_tokens, -1)[:, : hidden // 32].view(torch.uint8).float()
-        x_dq = (
-            x_q.float().reshape(num_tokens, hidden // 32, 32) * torch.exp2(sf - 127.0).unsqueeze(-1)
-        ).reshape(num_tokens, hidden)
+        # The input as the kernel reads it: MXFP8, e4m3 values with one power-of-two scale a
+        # block of 32. Plain PyTorch, the catalog entry's reference.
+        x_q, x_sf = mxfp8_quantize.reference(x, False, 32)
+        scale = torch.exp2(x_sf.reshape(num_tokens, hidden // 32).float() - 127.0)
+        x_dq = (x_q.float().reshape(num_tokens, hidden // 32, 32) * scale.unsqueeze(-1)).reshape(
+            num_tokens, hidden
+        )
         out = torch.zeros(num_tokens, hidden, dtype=torch.float32, device=x.device)
         ids = topk_ids.long()
         with true_fp32_matmul():
@@ -456,6 +462,7 @@ class ErgoMxfp4Experts(OpWrapper):
         eps: float,
         out_dtype: torch.dtype,
         append: torch.Tensor | None,
+        enable_pdl: bool,
     ) -> None:
         hidden = x.shape[1]
         assert x.dtype == torch.bfloat16, "x is bf16; the op quantizes it to MXFP8 itself"

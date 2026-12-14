@@ -7,6 +7,7 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_mxfp4_experts import (
     dequantize_mxfp4,
     kernel_scales,
@@ -28,6 +29,9 @@ pytestmark = pytest.mark.skipif(
 # Ergo's rms_norm_eps.
 EPS = 1e-12
 BF16 = torch.bfloat16
+# The engine's switch, as a ModelCore reads it at load: `TRTLLM_ENABLE_PDL=0` runs every cell
+# without programmatic dependent launch.
+PDL = get_env_enable_pdl()
 # The model's routed_scaling_factor, 2 * sqrt(2): what a token's weights sum to.
 ROUTED_SCALE = 2.8284271247461903
 
@@ -153,7 +157,19 @@ def _args(spec, seed, weights, rank=1, local_routes=LOCAL_ROUTES, out_dtype=BF16
     behind = (
         torch.randn(tokens, hidden, generator=g, device="cuda").to(out_dtype) if append else None
     )
-    tail = [scale_ones, norm_scale, experts, top_k, inter, offset, local, EPS, out_dtype, behind]
+    tail = [
+        scale_ones,
+        norm_scale,
+        experts,
+        top_k,
+        inter,
+        offset,
+        local,
+        EPS,
+        out_dtype,
+        behind,
+        PDL,
+    ]
     return [x, ids, route_weights, *kernel, *tail], [x, ids, route_weights, *checkpoint, *tail]
 
 
@@ -209,7 +225,7 @@ def test_certified_cells(cell, certifying, expert_weights) -> None:  # noqa: F81
     assert out.shape[0] == (2 * tokens if spec["append"] else tokens)
     if spec["append"]:
         # One message: the sums, and the shared expert's rows copied behind them bit for bit.
-        behind = call_args[-1]
+        behind = call_args[16]
         assert torch.equal(out[tokens:], behind), "the appended rows are copied as they are"
         assert torch.equal(ref[tokens:], behind)
     _check(out[:tokens], ref[:tokens], call_args, cell.why[:48])
@@ -313,6 +329,7 @@ def _tiny_args():
         EPS,
         torch.float32,
         None,
+        PDL,
     ]
 
 
@@ -322,7 +339,6 @@ def _tiny_args():
         "fp32_x",
         "int64_ids",
         "gated_fc1_rows",
-        "float_scales",
         "norm_scale_all_experts",
         "append_in_another_dtype",
     ],
@@ -340,8 +356,6 @@ def test_guard(case) -> None:
     elif case == "gated_fc1_rows":
         # A gated expert's FC1 has 2 I rows; these experts have I.
         args[3], match = torch.cat([args[3], args[3]], dim=1), "I rows"
-    elif case == "float_scales":
-        args[4], match = args[4].view(torch.float8_e4m3fn), "uint8"
     elif case == "norm_scale_all_experts":
         # The scales of all 8 experts instead of this rank's window of 2.
         args[8], match = torch.ones(8, 64, device="cuda"), "window"

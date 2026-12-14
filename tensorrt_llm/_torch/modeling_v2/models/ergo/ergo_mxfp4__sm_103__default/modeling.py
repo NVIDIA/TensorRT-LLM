@@ -84,6 +84,7 @@ from transformers import PretrainedConfig
 from tensorrt_llm._torch.attention.backends.fmha.phased import get_spec_decoding_position_offsets
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import step_contract_enabled
 from tensorrt_llm._torch.modeling_v2.catalog.attention.fused_qk_norm_rope import fused_qk_norm_rope
@@ -504,6 +505,9 @@ class _Target:
         # Off unless TRTLLM_MODELING_V2_VALIDATE asks for it; read once here rather than per
         # forward.
         self._contract_pending = step_contract_enabled()
+        # `TRTLLM_ENABLE_PDL`, the engine's switch for programmatic dependent launch, read once
+        # here: a step reads no environment variable.
+        self._enable_pdl = get_env_enable_pdl()
         cfg = core.model_config.pretrained_config
         d = core.dims
         w = core.w
@@ -630,12 +634,13 @@ class _Target:
         gen_rows = _rows_per_generation(attn_metadata, spec_metadata)
         # A step the engine runs for a CUDA graph: the warm-up forwards and the capture.
         captured = attn_metadata.is_cuda_graph
+        pdl = self._enable_pdl
 
         x = ergo_prenorm(h, self._layers[0].norm1, eps, dtype)
         for i, L in enumerate(self._layers):
             # --- attention
             qkv = ergo_qk_norm(
-                ergo_mm(x, L.qkv, _SMALL_GEMM_ROWS, captured),
+                ergo_mm(x, L.qkv, _SMALL_GEMM_ROWS, captured, pdl),
                 self._qk_weight[i],
                 eps,
                 d.heads_q,
@@ -674,15 +679,15 @@ class _Target:
                 **step,
                 **_CALL_CONSTANTS,
             )
-            o = self._tp_sum(ergo_mm(attn_out, L.o, _SMALL_GEMM_ROWS, captured))
+            o = self._tp_sum(ergo_mm(attn_out, L.o, _SMALL_GEMM_ROWS, captured, pdl))
             h, x = ergo_gated_residual(
                 o, h, L.post_attn_norm, L.attn_branch, L.attn_residual, L.norm2, eps, dtype
             )
             # --- feed-forward
             next_norm = self._next_norm[i]
             if L.dense_up is not None:
-                up = ergo_relu2(ergo_mm(x, L.dense_up, _SMALL_GEMM_ROWS, captured))
-                f = self._tp_sum(ergo_mm(up, L.dense_down, _SMALL_GEMM_ROWS, captured))
+                up = ergo_relu2(ergo_mm(x, L.dense_up, _SMALL_GEMM_ROWS, captured, pdl))
+                f = self._tp_sum(ergo_mm(up, L.dense_down, _SMALL_GEMM_ROWS, captured, pdl))
                 h, x = ergo_gated_residual(
                     f, h, L.post_ffn_norm, L.ffn_branch, L.ffn_residual, next_norm, eps, dtype
                 )
@@ -714,8 +719,9 @@ class _Target:
         eps = cfg.rms_norm_eps
         dtype = d.dtype
 
-        up = ergo_relu2(ergo_mm(x, L.shared_up, _SMALL_GEMM_ROWS, captured))
-        shared = ergo_mm(up, L.shared_down, _SMALL_GEMM_ROWS, captured)
+        pdl = self._enable_pdl
+        up = ergo_relu2(ergo_mm(x, L.shared_up, _SMALL_GEMM_ROWS, captured, pdl))
+        shared = ergo_mm(up, L.shared_down, _SMALL_GEMM_ROWS, captured, pdl)
         # The rows the routed experts run over: this rank's, or under attention DP every
         # rank's, gathered so that the routing is the same on every rank. A padding row is
         # zero on every rank and its routes sum to zero.
@@ -753,6 +759,7 @@ class _Target:
                     eps,
                     dtype,
                     append,
+                    pdl,
                 )
             )
         if core.attention_dp:

@@ -79,7 +79,11 @@ def _qkv_rows(t: torch.Tensor, core) -> torch.Tensor:
     """`wqkv` `[(Hq + 2 Hkv) * hd, H]` -> this rank's `[q_local; k_local; v_local]` rows."""
     d = core.dims
     q_all, kv_all = d.heads_q_total * d.head_dim, d.heads_kv_total * d.head_dim
-    assert t.shape[0] == q_all + 2 * kv_all, (tuple(t.shape), q_all, kv_all)
+    if t.shape[0] != q_all + 2 * kv_all:
+        raise ValueError(
+            f"the qkv projection has {t.shape[0]} rows; the config's heads need "
+            f"{q_all} + 2 x {kv_all}"
+        )
     q = t[d.attn_tp_rank * d.q_width : (d.attn_tp_rank + 1) * d.q_width]
     k = t[q_all + d.attn_tp_rank * d.kv_width : q_all + (d.attn_tp_rank + 1) * d.kv_width]
     v = t[
@@ -365,15 +369,24 @@ class ErgoMxfp4DefaultWeights:
         consumed: set[str] = set()
 
         def fill(param: nn.Parameter, ckpt_key: str, window, transform) -> None:
-            assert ckpt_key in weights, f"checkpoint key missing: {ckpt_key}"
+            if ckpt_key not in weights:
+                raise ValueError(f"checkpoint key missing: {ckpt_key}")
             dst = param.data
             # Indexing materializes the lazy slice.
             src = weights[ckpt_key][window if window is not None else slice(None)]
             src = src.to(dst.device, non_blocking=True)
             if transform is not None:
                 src = transform(src, core)
-            assert dst.shape == src.shape, (ckpt_key, tuple(dst.shape), tuple(src.shape))
-            assert src.dtype == dst.dtype, (ckpt_key, src.dtype, dst.dtype)
+            if dst.shape != src.shape:
+                raise ValueError(
+                    f"checkpoint tensor {ckpt_key} has shape {tuple(src.shape)}; this rank's "
+                    f"share is {tuple(dst.shape)}"
+                )
+            if src.dtype != dst.dtype:
+                raise ValueError(
+                    f"checkpoint tensor {ckpt_key} has dtype {src.dtype}; the ModelCore "
+                    f"holds it as {dst.dtype}"
+                )
             dst.copy_(src, non_blocking=True)
             consumed.add(ckpt_key)
 
@@ -395,7 +408,11 @@ class ErgoMxfp4DefaultWeights:
         vocab = d.vocab
         tp_rank = 0 if rows == vocab else core.model_config.mapping.tp_rank
         start = tp_rank * rows
-        assert rows == vocab or rows * core.model_config.mapping.tp_size >= vocab, (rows, vocab)
+        if rows != vocab and rows * core.model_config.mapping.tp_size < vocab:
+            raise ValueError(
+                f"the LM head holds {rows} rows a rank over TP "
+                f"{core.model_config.mapping.tp_size}, fewer than the vocabulary's {vocab}"
+            )
 
         def _lm_head_rows(t: torch.Tensor, core) -> torch.Tensor:
             t = t.to(lm_head.dtype)
@@ -411,7 +428,8 @@ class ErgoMxfp4DefaultWeights:
         # Every key in this checkpoint is one the table names; nothing is meant to be left
         # untouched, on any rank.
         leftover = set(weights.keys()) - consumed
-        assert not leftover, f"unconsumed checkpoint keys: {sorted(leftover)[:8]}"
+        if leftover:
+            raise ValueError(f"unconsumed checkpoint keys: {sorted(leftover)[:8]}")
 
 
 MODEL_WEIGHTS = ErgoMxfp4DefaultWeights()

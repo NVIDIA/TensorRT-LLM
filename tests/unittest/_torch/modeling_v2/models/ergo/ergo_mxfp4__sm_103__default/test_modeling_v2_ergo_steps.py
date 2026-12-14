@@ -201,7 +201,9 @@ class _MoeStandIns:
         self.calls: list[torch.Tensor] = []
         self.gathered: torch.Tensor | None = None
         # The projections keep their rows; the activation marks the shared expert's path.
-        monkeypatch.setattr(modeling, "ergo_mm", lambda x, weight, small_rows, captured: x)
+        monkeypatch.setattr(
+            modeling, "ergo_mm", lambda x, weight, small_rows, captured, enable_pdl: x
+        )
         monkeypatch.setattr(modeling, "ergo_relu2", lambda x: _as(_SHARED, x))
         # The router's logits, ids and weights are the rows themselves.
         monkeypatch.setattr(modeling, "ergo_router_logits", lambda x, weight, dot_rows: x)
@@ -220,7 +222,7 @@ class _MoeStandIns:
         assert torch.equal(weights, x), "a call's weights are not those of its rows"
         self.calls.append(x)
         out = _as(_ROUTED, x)
-        append = operands[-1]
+        append, _enable_pdl = operands[-2:]
         if append is None:
             return out
         # The entry writes `append` behind its sums, a row for each of its tokens.
