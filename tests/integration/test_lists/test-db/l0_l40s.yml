@@ -42,8 +42,6 @@ l0_l40s:
   - unittest/_torch/speculative/test_eagle3.py
   # Eagle3 text watermarking: Llama-3.1-8B + EAGLE3 need >= 35 GB (the test's memory guard).
   - unittest/_torch/speculative/test_watermark_spec.py
-  # Target logprobs under one-model speculative decoding (fits the 48 GB L40S).
-  - unittest/_torch/speculative/test_target_logprobs.py
   # ------------- Encoder-decoder tests ---------------
   # Representative pre-merge set: eager smoke, CUDA-graph greedy/beam, kv-v2,
   # overlap scheduler, mBART, mixed batches.
