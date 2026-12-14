@@ -3552,7 +3552,7 @@ def record_stream(tensor: torch.Tensor, stream_id: int) -> None:
 
 
 class GemmAllreduceRunner:
-    """Bound TorchDist runner for dense or FP8 GEMM + all-reduce.
+    """Bound TorchDist runner for FP16 or BF16 GEMM + all-reduce.
 
     The C++ custom class owns the ProcessGroup, so callers need not pass a
     non-Tensor distributed object through every compiled forward.
@@ -3564,7 +3564,7 @@ class GemmAllreduceRunner:
                  output_dtype: torch.dtype,
                  process_group: torch.distributed.ProcessGroup,
                  device: torch.device,
-                 input_dtype: Optional[torch.dtype] = None):
+                 input_dtype: Optional[torch.dtype] = None) -> None:
         device = torch.device(device)
         input_dtype = input_dtype or output_dtype
         instance_key = (input_dtype, output_dtype, device.index, process_group)
@@ -3589,7 +3589,7 @@ class Fp8BlockScaleGemmAllreduceRunner:
 
     def __init__(self, output_dtype: torch.dtype,
                  process_group: torch.distributed.ProcessGroup,
-                 device: torch.device):
+                 device: torch.device) -> None:
         device = torch.device(device)
         instance_key = (output_dtype, device.index, process_group)
         if instance_key not in self.runner_dict:

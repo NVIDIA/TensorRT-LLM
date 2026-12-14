@@ -9,6 +9,7 @@ NCCL.
 """
 
 import os
+from collections.abc import Iterator
 
 os.environ["TLLM_DISABLE_MPI"] = "1"
 os.environ["TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED"] = "1"
@@ -31,7 +32,7 @@ from tensorrt_llm.quantization.utils.fp4_utils import FP4GemmType
 
 
 @pytest.fixture(autouse=True, scope="module")
-def _cleanup_env():
+def _cleanup_env() -> Iterator[None]:
     yield
     os.environ.pop("TLLM_DISABLE_MPI", None)
     os.environ.pop("TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED", None)
@@ -114,17 +115,11 @@ def _run_raw_runner(rank: int, world_size: int) -> None:
             graph.replay()
             _assert_close(captured_output, expected)
 
-    torch.manual_seed(2468 + rank)
-    input_fp8 = torch.randn(16, 128, device="cuda").to(torch.float8_e4m3fn)
-    weight_fp8 = torch.randn(64, 128, device="cuda").to(torch.float8_e4m3fn)
     for output_dtype in (torch.float16, torch.bfloat16):
-        expected = (input_fp8.float() @ weight_fp8.float().t()).to(output_dtype)
-        dist.all_reduce(expected, group=process_group)
-        runner = torch.classes.trtllm.GemmAllreduceRunner(
-            torch.float8_e4m3fn, output_dtype, process_group.boxed()
-        )
-        output = runner.run_gemm(input_fp8, weight_fp8, -1)
-        torch.testing.assert_close(output, expected, rtol=3e-2, atol=1.25e-1)
+        with pytest.raises(RuntimeError, match="Per-tensor FP8.*requires scales"):
+            torch.classes.trtllm.GemmAllreduceRunner(
+                torch.float8_e4m3fn, output_dtype, process_group.boxed()
+            )
 
 
 def _quantize_weight_128x128(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -242,11 +237,19 @@ def _run_visual_gen_linear(rank: int, world_size: int) -> None:
     # UnquantizedLinearMethod.apply_linear_allreduce. Its transition proves the
     # forward did not take the ordinary GEMM + AllReduce fallback.
     assert not hasattr(linear, "_torch_dist_gemm_allreduce_runner")
-    output = linear(input)
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+        CUDAGraphRunner,
+        CUDAGraphRunnerConfig,
+    )
 
-    assert output.shape == (2, 4, 64)
+    # No eager fused forward or manual stream warmup before the first capture.
+    graph_runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+    key = graph_runner.get_graph_key(input)
+    graph_runner.capture(key, linear, (input,), {})
     assert linear._torch_dist_gemm_allreduce_runner is not None
-    _assert_close(output, expected)
+    for factor in (1, -1, 2):
+        output = graph_runner.replay(key, (input * factor,), {})
+        _assert_close(output, expected * factor)
 
 
 def _run_linear_fallbacks(rank: int, world_size: int) -> None:

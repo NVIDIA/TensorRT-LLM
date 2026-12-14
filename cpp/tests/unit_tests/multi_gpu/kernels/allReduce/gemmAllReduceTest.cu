@@ -1009,6 +1009,26 @@ TEST(GemmAllReduceValidation, BlockScaleCommunicationPointers)
     problem.argD(d.device_data(), d.device_data());
     expectError("Persistent workspace must not be null");
 
+    // Empty input must return without data pointers, workspace access, or launch.
+    auto emptyProblem = problem;
+    emptyProblem.argProblemShape(0, 128, 128, 1).argA(nullptr).argB(nullptr).argD(nullptr);
+    EXPECT_EQ(runner.run(emptyProblem, nullptr), 0);
+    problem.argProblemShape(32, 127, 128, 1);
+    expectError("N to be a multiple of 8");
+
+    // Metadata-only workspaces: never allocate NVLS memory. Both failures must
+    // be detected before any pointer access or launch; the tensors remain small.
+    problem.argRanks(0, {0, 1}).argD(d.device_data(), nullptr, peerOutputs);
+    problem.argProblemShape(32, 128, 128, 1);
+    auto tileWorkspace = runner.getPersistentWorkspace(problem);
+    problem.argWorkspace(tileWorkspace.get()).argProblemShape(65, 128, 128, 1);
+    expectError("exceeds workspace barrier capacity");
+    problem.argProblemShape(1, 128, 128, 1);
+    auto elementWorkspace = runner.getPersistentWorkspace(problem);
+    problem.argWorkspace(elementWorkspace.get()).argProblemShape(2, 128, 128, 1);
+    expectError("exceeds workspace element capacity");
+    problem.argWorkspace(nullptr).argProblemShape(32, 128, 128, 1);
+
     // One rank is an ordinary GEMM: no NVLS allocation or workspace is needed.
     cutlass::reference::host::TensorFill(a.host_view(), cutlass::float_e4m3_t(1.0F));
     cutlass::reference::host::TensorFill(b.host_view(), cutlass::float_e4m3_t(1.0F));

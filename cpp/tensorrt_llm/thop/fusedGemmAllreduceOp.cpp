@@ -498,19 +498,9 @@ public:
                 cutlass::layout::RowMajor>;
             mRunner = std::make_shared<GemmAllReduceImplRunner<Traits>>(mRendezvous);
         }
-        else if (inputDtype == at::ScalarType::Float8_e4m3fn && outputDtype == at::ScalarType::Half)
+        else if (inputDtype == at::ScalarType::Float8_e4m3fn)
         {
-            using Traits = GemmTypes<cutlass::float_e4m3_t, cutlass::float_e4m3_t, cutlass::half_t, cutlass::half_t,
-                void, void, cutlass::layout::RowMajor, cutlass::layout::ColumnMajor, cutlass::layout::RowMajor,
-                cutlass::layout::RowMajor>;
-            mRunner = std::make_shared<GemmAllReduceImplRunner<Traits>>(mRendezvous);
-        }
-        else if (inputDtype == at::ScalarType::Float8_e4m3fn && outputDtype == at::ScalarType::BFloat16)
-        {
-            using Traits = GemmTypes<cutlass::float_e4m3_t, cutlass::float_e4m3_t, cutlass::bfloat16_t,
-                cutlass::bfloat16_t, void, void, cutlass::layout::RowMajor, cutlass::layout::ColumnMajor,
-                cutlass::layout::RowMajor, cutlass::layout::RowMajor>;
-            mRunner = std::make_shared<GemmAllReduceImplRunner<Traits>>(mRendezvous);
+            TLLM_THROW("Per-tensor FP8 GEMM+allreduce requires scales and is not supported by this runner");
         }
         else
         {

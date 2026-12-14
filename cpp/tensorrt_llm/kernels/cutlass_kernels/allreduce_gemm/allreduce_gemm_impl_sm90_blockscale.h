@@ -194,6 +194,12 @@ public:
         TLLM_CHECK_WITH_INFO(worldSize >= 1 && worldSize <= CollectiveAllReduce::MaxRanksPerCollective,
             "SM90 FP8 block-scaled GEMM+allreduce supports between 1 and %d ranks",
             CollectiveAllReduce::MaxRanksPerCollective);
+        TLLM_CHECK_WITH_INFO(m >= 0 && n > 0 && k > 0, "Invalid GEMM dimensions");
+        if (m == 0)
+        {
+            return 0;
+        }
+        TLLM_CHECK_WITH_INFO(n % 8 == 0, "SM90 FP8 block-scaled GEMM requires N to be a multiple of 8");
         TLLM_CHECK_WITH_INFO(problem.A != nullptr && problem.B != nullptr && problem.D != nullptr,
             "SM90 FP8 block-scaled GEMM requires A, B, and D");
         TLLM_CHECK_WITH_INFO(problem.A_scale != nullptr && problem.B_scale != nullptr,
@@ -211,6 +217,17 @@ public:
 
         auto* workspace = static_cast<PersistentWorkspace*>(problem.workspace);
         TLLM_CHECK_WITH_INFO(worldSize == 1 || workspace != nullptr, "Persistent workspace must not be null");
+
+        if (worldSize > 1)
+        {
+            size_t const numTiles
+                = static_cast<size_t>(cute::ceil_div(m, kTileM)) * static_cast<size_t>(cute::ceil_div(n, kTileN));
+            TLLM_CHECK_WITH_INFO(
+                numTiles <= workspace->mNumTileBarriers && numTiles <= workspace->mNumCompletionBarriers,
+                "SM90 FP8 block-scaled GEMM exceeds workspace barrier capacity");
+            TLLM_CHECK_WITH_INFO(static_cast<size_t>(m) * static_cast<size_t>(n) <= workspace->mNumElements,
+                "SM90 FP8 block-scaled GEMM exceeds workspace element capacity");
+        }
 
         ElementD* gemmOutput = reinterpret_cast<ElementD*>(problem.D);
         ElementD* multicastGemmOutput = reinterpret_cast<ElementD*>(problem.D_mc);

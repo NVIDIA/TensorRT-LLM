@@ -909,7 +909,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
 
     def apply_linear_allreduce(self, module: Linear, input: torch.Tensor,
                                bias: Optional[torch.Tensor], tp_rank: int,
-                               tp_group: List[int], *args, **kwargs):
+                               tp_group: List[int], *args,
+                               **kwargs) -> torch.Tensor:
         process_group = module._gemm_allreduce_process_group
         if process_group is None:
             raise RuntimeError(
@@ -1825,7 +1826,8 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
 
     def apply_linear_allreduce(self, module: Linear, input: torch.Tensor,
                                bias: Optional[torch.Tensor], tp_rank: int,
-                               tp_group: List[int], *args, **kwargs):
+                               tp_group: List[int], *args,
+                               **kwargs) -> torch.Tensor:
         process_group = module._gemm_allreduce_process_group
         if process_group is None:
             raise RuntimeError(
