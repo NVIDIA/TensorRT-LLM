@@ -14,41 +14,61 @@ import torch
 from torch import nn
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
+from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
+from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
+from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducescatter
+from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.catalog.graph.eager_on_graph import eager_on_graph
+from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm import (  # noqa: E501
+    flashinfer_fused_add_rmsnorm,
+)
+from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
+from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.gemm.cublas_scaled_mm import (  # noqa: E501
+    cublas_scaled_mm,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.norm.rms_norm_gated_grouped import (  # noqa: E501
+    MAX_FP8_NORM_ROWS,
+    rms_norm_gated_grouped,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.quantization.relu2_static_fp8 import (  # noqa: E501
+    relu2_static_fp8,
+    supports_relu2_fp8,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.quantization.static_quantize_e4m3_per_tensor import (  # noqa: E501
+    static_quantize_e4m3_per_tensor,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.causal_conv1d_fwd import (  # noqa: E501
+    causal_conv1d_fwd,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.causal_conv1d_update import (  # noqa: E501
+    causal_conv1d_update,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.gather_initial_state_fp32 import (  # noqa: E501
+    gather_initial_state_fp32,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.mamba_chunk_scan_combined import (  # noqa: E501
+    store_final_state,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.selective_state_update import (  # noqa: E501
+    selective_state_update,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.stochastic_state_store import (  # noqa: E501
+    stochastic_state_store,
+)
 from tensorrt_llm.logger import logger
 
+from ..attention import ATTENTION_CONSTANTS, attention_step_args
 from ..breakable_step import BreakableStepLayout, make_breakable_step_layout
-from .attention import ATTENTION_CONSTANTS, attention_step_args
-from .modeling import (
-    _DT_LIMIT,
-    _FUSED_CONTEXT_MAX_TOKENS,
+from ..ops.ssm.prefill import prefill_scan
+from ..ops.ssm.verify_mamba import rounding_seeds, verify_mamba
+from .layers import (
     _PAD_SLOT_ID,
     _Attention,
     _compact_routed_experts,
     _layer_views,
     _Mamba,
-    _rounding_args,
-    _rounding_seeds,
     _routed_experts,
-    _verify_mamba,
-    allgather,
-    cake_ssd_fp32,
-    causal_conv1d_fwd,
-    causal_conv1d_update,
-    cublas_mm,
-    cublas_scaled_mm,
-    flashinfer_fused_add_rmsnorm,
-    flashinfer_rmsnorm,
-    flashinfer_ssu,
-    gather_initial_state_fp32,
-    mamba_chunk_scan_combined,
-    reducescatter,
-    relu2_static_fp8,
-    rms_norm_gated_grouped,
-    selective_state_update,
-    static_quantize_e4m3_per_tensor,
-    stochastic_state_store,
-    thop_attention,
 )
 
 
@@ -59,6 +79,11 @@ class _Step:
     verify: bool
 
 
+def _breakable_adp_prefill(feature: PrefillCudaGraph) -> bool:
+    return feature.backend.value == "breakable" and feature.attention_dp
+
+
+@PrefillCudaGraph.supported(when=_breakable_adp_prefill)
 class BreakablePrefillTarget:
     """Bucket-shaped arithmetic with metadata refreshed before every body replay."""
 
@@ -71,11 +96,21 @@ class BreakablePrefillTarget:
 
     def begin_step(self, md: AttentionMetadata, spec_metadata) -> None:
         """Run in the causal-LM shell, outside the captured decoder body."""
-        verify = spec_metadata is not None and spec_metadata.runtime_draft_len > 0
-        layout = make_breakable_step_layout(
-            md.num_contexts, md.num_ctx_tokens, md.num_seqs, md.num_tokens, verify=verify
+        draft_len = spec_metadata.runtime_draft_len if spec_metadata is not None else 0
+        generation_lengths = (
+            md.seq_lens[md.num_contexts : md.num_seqs].tolist()
+            if md.num_seqs > md.num_contexts
+            else ()
         )
-        self._step = _Step(md, layout, verify)
+        layout = make_breakable_step_layout(
+            md.num_contexts,
+            md.num_ctx_tokens,
+            md.num_seqs,
+            md.num_tokens,
+            runtime_draft_len=draft_len,
+            generation_lengths=generation_lengths,
+        )
+        self._step = _Step(md, layout, draft_len > 0)
 
     def _current_step(self) -> _Step:
         if self._step is None:
@@ -161,56 +196,30 @@ class BreakablePrefillTarget:
                 else:
                     initial = ssm_state[si_ctx].to(torch.float32)
                     initial.masked_fill_(~hi.view(nc, 1, 1, 1), 0)
-            if core.cake_ssd and nct <= _FUSED_CONTEXT_MAX_TOKENS and mm.chunk_size == 128:
-                _, final = cake_ssd_fp32(
-                    xs,
-                    dt[:nct].unsqueeze(0),
-                    layer.A,
-                    bm,
-                    cm,
-                    layer.D_cake,
-                    layer.dt_bias,
-                    initial,
-                    qsl,
-                    out[:nct].view(1, nct, heads, hd),
-                )
-                logger.info_once(
-                    "Ultra Modeling V2 ADP4 breakable Cake SSD prefill executed: "
-                    "BF16 D, FP32 initial/final state",
-                    key="ultra_breakable_cake_ssd_prefill_executed",
-                )
-            else:
-                final = mamba_chunk_scan_combined(
-                    xs,
-                    dt[:nct].unsqueeze(0),
-                    layer.A,
-                    bm,
-                    cm,
-                    mm.chunk_size,
-                    layer.D,
-                    None,
-                    layer.dt_bias,
-                    initial,
-                    mm.seq_idx,
-                    mm.chunk_indices,
-                    mm.chunk_offsets,
-                    qsl,
-                    True,
-                    _DT_LIMIT,
-                    out[:nct].view(1, nct, heads, hd),
-                    False,
-                    True,
-                    torch.float32,
-                )
+            final = prefill_scan(
+                xs,
+                dt[:nct].unsqueeze(0),
+                layer.A,
+                bm,
+                cm,
+                layer.D,
+                layer.dt_bias,
+                initial,
+                qsl,
+                out[:nct].view(1, nct, heads, hd),
+                mm,
+                cake_d=layer.D_cake,
+                runners=core.cake_runners,
+            )
             if seeds is None:
-                ssm_state[si_ctx] = final.to(ssm_state.dtype)
+                store_final_state(ssm_state, si_ctx, final)
             else:
                 stochastic_state_store(ssm_state, si_ctx, final, seeds[:1], bound.philox_rounds)
         if layout.generation_requests:
             si_gen = si[nc : nc + layout.generation_requests]
             seed = None if seeds is None else seeds[1:]
             if step.verify:
-                _verify_mamba(
+                verify_mamba(
                     xbc[nct:nt],
                     dt[nct:nt],
                     layer,
@@ -237,8 +246,7 @@ class BreakablePrefillTarget:
                 dt_gen = dt[nct:nt]
                 if seed is not None:
                     dt_gen = dt_gen.to(layer.D.dtype)
-                update = selective_state_update if seed is None else flashinfer_ssu
-                update(
+                selective_state_update(
                     ssm_state,
                     xbc_gen[:, :din].reshape(ng, heads, hd),
                     dt_gen[:, :, None].expand(ng, heads, hd),
@@ -252,7 +260,9 @@ class BreakablePrefillTarget:
                     state_batch_indices=si_gen,
                     pad_slot_id=_PAD_SLOT_ID,
                     out=out[nct:nt],
-                    **_rounding_args(seed, bound.philox_rounds),
+                    attn_metadata=md,
+                    rand_seed=seed,
+                    philox_rounds=bound.philox_rounds,
                 )
 
     def forward(
@@ -275,15 +285,13 @@ class BreakablePrefillTarget:
             raise ValueError("Ultra breakable bucket is smaller than the active token rows")
         if any(int(count) != num_tokens for count in attn_metadata.all_rank_num_tokens):
             raise ValueError("Ultra breakable prefill requires one common padded ADP token bucket")
-        if core.unpad_prefill_moe:
-            raise ValueError("Ultra breakable prefill does not support unpadded MoE exchange")
         logger.info_once(
             "Ultra Modeling V2 ADP4 breakable prefill body executed",
             key="ultra_breakable_prefill_body_executed",
         )
-        norm_fp8 = core.mamba_norm_fp8 and num_tokens <= _FUSED_CONTEXT_MAX_TOKENS
-        shared_fp8 = core.shared_relu2_fp8 and num_tokens <= _FUSED_CONTEXT_MAX_TOKENS
-        seeds = _rounding_seeds(core._bound, len(self._layers), 2, h.device)
+        norm_fp8 = core.mamba_norm_fp8 and 0 < num_tokens <= MAX_FP8_NORM_ROWS
+        shared_fp8 = core.shared_relu2_fp8 and supports_relu2_fp8(num_tokens)
+        seeds = rounding_seeds(core._bound, len(self._layers), 2, h.device)
         attention_out = torch.empty([num_tokens, d.q_width_r], dtype=h.dtype, device=h.device)
         x = flashinfer_rmsnorm(h, self._norm0, self._eps)
         residual = h
@@ -344,11 +352,13 @@ class BreakablePrefillTarget:
                     )
                 if core.compact_moe:
                     partial = _compact_routed_experts(
-                        layer, x, d, core.model_config.mapping, layout=None
+                        layer, x, d, core.model_config.mapping, token_cap=core.moe_token_cap
                     )
                 else:
                     gathered = allgather(x.contiguous(), None, core.dp_group, core.dp_process_group)
-                    partial = _routed_experts(layer, gathered, d, core.moe_backend)
+                    partial = _routed_experts(
+                        layer, gathered, d, core.moe_backend, token_cap=core.moe_token_cap
+                    )
                 latent = reducescatter(partial, None, core.dp_group, core.dp_process_group)
                 out = cublas_mm(latent[:num_tokens], layer.fc2_lat)
                 main.wait_stream(side)

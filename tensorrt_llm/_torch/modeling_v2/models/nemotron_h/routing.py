@@ -5,15 +5,15 @@
 from __future__ import annotations
 
 import os
+from copy import copy
 from typing import TYPE_CHECKING
 
 import torch
 
-from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
-from .adp_moe_config import compact_moe_enabled
+from .adp_moe_config import compact_moe_forced, moe_token_cap, selected_moe_backend
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -24,6 +24,8 @@ _ULTRA_GEOMETRY = {
     "mamba_num_heads": 256,
     "mamba_head_dim": 64,
     "n_groups": 8,
+    "n_shared_experts": 1,
+    "conv_kernel": 4,
     "ssm_state_size": 128,
     "num_attention_heads": 64,
     "num_key_value_heads": 2,
@@ -35,6 +37,195 @@ _ULTRA_GEOMETRY = {
     "moe_shared_expert_intermediate_size": 10240,
 }
 _ULTRA_BLOCK_KINDS = frozenset({"mamba", "attention", "moe"})
+
+
+def _check_quantization(model_config: ModelConfig) -> None:
+    """Check each projection in the checkpoint layout the rank-local loaders consume."""
+    from tensorrt_llm._torch.models.checkpoints.hf.nemotron_h_weight_mapper import (
+        NemotronHHfWeightMapper,
+    )
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+
+    cfg = model_config.pretrained_config
+    if getattr(cfg, "tie_word_embeddings", False):
+        raise NoTarget("Ultra requires an independent lm_head.weight")
+    recipe = model_config.quant_config
+    if recipe.kv_cache_quant_algo != QuantAlgo.FP8:
+        raise NoTarget("Ultra requires FP8 KV calibration in the source checkpoint")
+
+    quants = model_config.quant_config_dict or {}
+    depth = len(cfg.layers_block_type)
+    # Most exports list hundreds of literal exclusions. Index those and
+    # subtree roots once, and use the engine matcher for globs and regexes.
+    roots = set()
+    patterns = []
+    for pattern in recipe.exclude_modules or ():
+        root = pattern.removesuffix(".*")
+        if pattern == "mtp*":
+            roots.add("mtp")
+        elif root.startswith("re:") or any(ch in root for ch in "*?["):
+            patterns.append(pattern)
+        else:
+            roots.add(root)
+    matcher = QuantConfig(exclude_modules=patterns) if patterns else None
+
+    def excluded(name: str) -> bool:
+        if matcher is not None and matcher.is_module_excluded_from_quantization(name):
+            return True
+        while name:
+            if name in roots:
+                return True
+            name = name.rpartition(".")[0]
+        return False
+
+    def check(name: str, expected: QuantAlgo | None, *, required: bool = True) -> bool:
+        mapped = NemotronHHfWeightMapper.map_mtp_module_name(name, depth)
+        if expected is not None and (excluded(f"{name}.weight") or excluded(f"{mapped}.weight")):
+            raise NoTarget(f"Ultra requires {expected} for excluded projection {name}")
+
+        # Match physical checkpoint keys as well as module names. An expert
+        # can inherit an explicit group default, never another expert's format.
+        found = False
+        for key in (name, mapped):
+            for candidate in (key, f"{key}.weight"):
+                if candidate not in quants:
+                    continue
+                found = True
+                algo = quants[candidate].quant_algo
+                if algo == QuantAlgo.NO_QUANT:
+                    algo = None
+                if algo != expected:
+                    raise NoTarget(
+                        f"Ultra requires {expected or 'BF16'} for {name}, got {algo} at {candidate}"
+                    )
+        if required and expected is not None and not found:
+            raise NoTarget(f"Ultra requires {expected} for {name}, missing quantization")
+        return found
+
+    def block(prefix: str, kind: str, draft: bool = False) -> None:
+        if kind == "mamba":
+            check(f"{prefix}.in_proj", QuantAlgo.FP8)
+            check(f"{prefix}.out_proj", QuantAlgo.FP8)
+            for dense in ("conv1d", "norm", "A_log", "D", "dt_bias"):
+                check(f"{prefix}.{dense}", None)
+        elif kind == "attention":
+            for proj in ("q_proj", "k_proj", "v_proj", "o_proj", "qkv_proj"):
+                check(f"{prefix}.{proj}", None)
+        else:
+            for proj in ("gate", "fc1_latent_proj", "fc2_latent_proj"):
+                check(f"{prefix}.{proj}", None)
+            for proj in ("up_proj", "down_proj"):
+                check(f"{prefix}.shared_experts.{proj}", None if draft else QuantAlgo.FP8)
+            experts = f"{prefix}.experts"
+            expected = None if draft else QuantAlgo.NVFP4
+            has_default = check(experts, expected, required=False)
+            for expert in range(cfg.n_routed_experts):
+                for proj in ("up_proj", "down_proj"):
+                    check(f"{experts}.{expert}.{proj}", expected, required=not has_default)
+
+    check("lm_head", None)
+    check("backbone.embeddings", None)
+    check("backbone.norm_f", None)
+    for layer, kind in enumerate(cfg.layers_block_type):
+        check(f"backbone.layers.{layer}.norm", None)
+        block(f"backbone.layers.{layer}.mixer", kind)
+    if model_config.spec_config is not None:
+        for proj in ("eh_proj", "enorm", "hnorm"):
+            check(f"mtp.layers.0.{proj}", None)
+        check("mtp.layers.1.final_layernorm", None)
+        for layer, kind in enumerate(cfg.mtp_layers_block_type):
+            check(f"mtp.layers.{layer}.norm", None)
+            block(f"mtp.layers.{layer}.mixer", kind, draft=True)
+
+
+def _check_moe_groups(model_config: ModelConfig) -> None:
+    """The Mamba group count is independent of the MoE router's group selection."""
+    cfg = model_config.pretrained_config
+    groups, selected = cfg.n_group, cfg.topk_group
+    experts = cfg.n_routed_experts
+    if (
+        type(groups) is not int
+        or type(selected) is not int
+        or groups <= 0
+        or experts % groups
+        or experts // groups < 2
+        or not 1 <= selected <= groups
+        or selected * (experts // groups) < cfg.num_experts_per_tok
+    ):
+        raise ValueError(f"Invalid Ultra MoE n_group={groups}, topk_group={selected}")
+    if groups != selected:
+        # TRTLLM-Gen's grouped routing does not support Ultra's top-22 either.
+        if model_config.moe_backend == "TRTLLM":
+            raise ValueError("Ultra MoE group pruning is incompatible with TRTLLM-Gen top-22")
+        raise NoTarget("Ultra Modeling V2 does not implement MoE group pruning")
+
+
+def _check_attention(model_config: ModelConfig, llm_args: TorchLlmArgs) -> None:
+    """The attention kernels always read full history and use dense softmax."""
+    cfg = model_config.pretrained_config
+    spec = model_config.spec_config
+    layers = [i for i, kind in enumerate(cfg.layers_block_type) if kind == "attention"]
+    draft_layer = len(cfg.layers_block_type)
+    sparse = model_config.sparse_attention_config
+    if sparse is not None:
+        if sparse.algorithm != "skip_softmax":
+            raise NoTarget("Ultra requires dense attention")
+
+        # Resolve calibration just as Attention does, including the unindexed
+        # backend lookup and any per-layer checkpoint exclusions.
+        def resolve(layer: int | None = None):
+            try:
+                return sparse.to_sparse_params(pretrained_config=cfg, layer_idx=layer)
+            except ValueError as exc:
+                raise NoTarget(f"Ultra cannot resolve skip_softmax calibration: {exc}") from exc
+
+        resolve()
+        for layer in layers + ([draft_layer] if spec is not None else []):
+            params = resolve(layer)
+            if params is not None and (
+                params.scheduler.threshold_scale_factor_prefill
+                or params.scheduler.threshold_scale_factor_decode
+            ):
+                raise NoTarget(f"Ultra does not support skip_softmax on attention layer {layer}")
+
+    cache = llm_args.kv_cache_config
+    windows = cache.max_attention_window
+    if not windows and spec is None:
+        return
+    length = model_config.max_seq_len or llm_args.max_seq_len or cfg.max_position_embeddings
+    reserve = padding = 0
+    separate = False
+    if spec is not None:
+        from tensorrt_llm._torch.speculative import (
+            get_num_extra_kv_tokens,
+            should_use_separate_draft_kv_cache,
+        )
+
+        reserve = get_num_extra_kv_tokens(spec)
+        padding = reserve + (1 if llm_args.disable_overlap_scheduler else 2) * (
+            spec.tokens_per_gen_step - 1
+        )
+        separate = should_use_separate_draft_kv_cache(spec)
+        if not separate:
+            layers.append(draft_layer)
+
+    # The creator promotes full windows before constructing either cache.
+    # An explicit GPU token limit can further reduce the reachable history.
+    padded = length + padding
+    required = padded if cache.max_tokens is None else min(padded, cache.max_tokens - reserve)
+    if windows and any(windows[i % len(windows)] < min(length, required) for i in layers):
+        raise NoTarget("Ultra requires full-history max_attention_window on each attention layer")
+    if separate:
+        from tensorrt_llm._torch.pyexecutor._util import _derive_draft_max_attention_window
+
+        draft_cache = copy(cache)
+        if windows:
+            draft_cache.max_attention_window = [padded if w >= length else w for w in windows]
+        draft_windows = _derive_draft_max_attention_window(draft_cache, cfg, padded, 1)
+        if draft_windows and draft_windows[0] < required:
+            raise NoTarget(
+                "Ultra MTP requires full-history max_attention_window on the draft layer"
+            )
 
 
 @routes("NemotronHForCausalLM")
@@ -59,18 +250,6 @@ def route(
     quant_algo = model_config.quant_config.quant_algo
     if quant_algo != QuantAlgo.MIXED_PRECISION:
         raise NoTarget(f"Ultra NVFP4 requires MIXED_PRECISION weights, got {quant_algo}")
-    layer_quants = model_config.quant_config_dict or {}
-    for layer, kind in enumerate(config.layers_block_type):
-        if kind != "moe":
-            continue
-        prefix = f"backbone.layers.{layer}.mixer.experts"
-        group_quant = layer_quants.get(prefix)
-        for expert in range(config.n_routed_experts):
-            for projection in ("up_proj", "down_proj"):
-                name = f"{prefix}.{expert}.{projection}"
-                quant = layer_quants.get(name, group_quant)
-                if quant is None or quant.quant_algo != QuantAlgo.NVFP4:
-                    raise NoTarget(f"Ultra requires NVFP4 main-layer routed experts: {name}")
     if engine_kv_cache_quant_algo(model_config, llm_args) != QuantAlgo.FP8:
         raise NoTarget("Ultra NVFP4 requires an FP8 KV cache")
     if model_config.torch_dtype != torch.bfloat16:
@@ -96,6 +275,11 @@ def route(
     if mapping.enable_attention_dp and mapping.enable_lm_head_tp_in_adp:
         raise NoTarget("Ultra ADP4 requires a full-vocabulary LM head on each rank")
 
+    if not mapping.enable_attention_dp and config.vocab_size % mapping.tp_size:
+        raise NoTarget("Ultra TEP4 requires vocab_size divisible by TP size")
+    if model_config.max_num_tokens > 65536:
+        raise NoTarget("Ultra Mamba prefill requires max_num_tokens <= 65536 for SSD offsets")
+
     if llm_args.lora_config is not None:
         raise NoTarget("Ultra NVFP4 TP4/EP4 does not implement LoRA")
     spec = model_config.spec_config
@@ -115,6 +299,22 @@ def route(
             raise NoTarget(
                 "Ultra MTP supports 1–5 draft tokens and the checkpoint's BF16 draft MoE"
             )
+        from tensorrt_llm._torch.modules.mamba.cache_manager import mamba2_has_variable_draft_width
+
+        if mamba2_has_variable_draft_width(spec, llm_args.max_batch_size):
+            raise ValueError(
+                "Ultra MTP requires a fixed draft width for draft KV, verifier and rank agreement"
+            )
+        # Unpinned drafts inherit the requested trunk family unless a tactic
+        # pins the trunk. An explicit draft AUTO resolves for its own weights.
+        draft_backend = spec.moe_backend
+        if draft_backend is None and spec.moe_tactic is None and model_config.moe_tactic is None:
+            draft_backend = model_config.moe_backend_requested
+        if draft_backend not in (None, "AUTO", "CUTLASS"):
+            raise NoTarget("Ultra BF16 MTP requires the CUTLASS draft MoE backend")
+    _check_moe_groups(model_config)
+    _check_quantization(model_config)
+    _check_attention(model_config, llm_args)
     if (llm_args.max_beam_width or 1) != 1 or llm_args.ray_worker_extension_cls is not None:
         raise NoTarget("Ultra NVFP4 TP4/EP4 requires beam width 1 and immutable weights")
     if llm_args.prefill_cuda_graph_backend.value == "piecewise":
@@ -123,24 +323,30 @@ def route(
         raise NoTarget("Ultra TEP4 does not implement breakable prefill graphs")
     if llm_args.attn_backend != "TRTLLM":
         raise NoTarget("Ultra NVFP4 TP4/EP4 requires the TRTLLM attention backend")
-    moe_backend = str(model_config.moe_backend_requested).upper()
-    if os.environ.get("TRTLLM_ULTRA_ADP4_UNPAD_MOE", "0") == "1" and (
-        not mapping.enable_attention_dp
-        or moe_backend != "CUTEDSL"
-        or not compact_moe_enabled(moe_backend)
-        or llm_args.prefill_cuda_graph_backend.value != "disabled"
-        or mpi_disabled()
-    ):
-        raise NoTarget(
-            "Ultra unpadded prefill MoE requires MPI ADP4, CUTEDSL, compact MoE exchange and eager prefill"
-        )
+    # The two removed experiments are rejected explicitly so a stale override
+    # cannot silently select a different execution path.
+    if os.environ.get("TRTLLM_ULTRA_ADP4_UNPAD_MOE") == "1":
+        raise NoTarget("Ultra does not support TRTLLM_ULTRA_ADP4_UNPAD_MOE")
+    if os.environ.get("TRTLLM_ULTRA_MTP_LAST_QUERY") == "1":
+        raise NoTarget("Ultra does not support TRTLLM_ULTRA_MTP_LAST_QUERY")
+
+    moe_backend = selected_moe_backend(model_config)
     allowed_backends = {"AUTO", "TRTLLM"}
     if mapping.enable_attention_dp:
         allowed_backends.add("CUTEDSL")
-    if moe_backend not in allowed_backends or llm_args.moe_config.load_balancer is not None:
+    if (
+        model_config.moe_backend_requested.upper() not in allowed_backends
+        or moe_backend not in {"TRTLLM", "CUTEDSL"}.intersection(allowed_backends)
+        or llm_args.moe_config.load_balancer is not None
+    ):
         raise NoTarget(
             "Ultra NVFP4 uses TRTLLM-Gen, or CuteDSL with ADP4, and fixed contiguous expert windows"
         )
+    if mapping.enable_attention_dp and compact_moe_forced() and moe_backend != "CUTEDSL":
+        raise NoTarget("Ultra ADP4 compact MoE exchange requires the CUTEDSL backend")
+    if moe_backend == "CUTEDSL" and model_config.moe_disable_finalize_fusion:
+        raise NoTarget("Ultra ADP4 CUTEDSL requires fused MoE finalization")
+    moe_token_cap(model_config)
 
     cache = llm_args.kv_cache_config
     if cache.use_kv_cache_manager_v2 is not True:

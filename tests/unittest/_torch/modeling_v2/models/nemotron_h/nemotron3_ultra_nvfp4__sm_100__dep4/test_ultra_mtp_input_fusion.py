@@ -16,6 +16,9 @@ from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flas
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_nvfp4__sm_100__dep4 import (  # noqa: E501
     mtp,
 )
+from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.norm import (
+    dual_rmsnorm_concat as dual_norm,
+)
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.norm.dual_rmsnorm_concat import (
     EPS,
     HIDDEN,
@@ -25,10 +28,13 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.norm.dual_rmsnorm_con
     dual_rmsnorm_concat as op,
 )
 
-__extra_import_path__ = ["../.."]
+__extra_import_path__ = ["../../.."]
 from _validating import certifying  # noqa: E402,F401 — fixture by name
 
-requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+requires_cuda = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0),
+    reason="requires an SM100 GPU",
+)
 
 
 def _inputs(rows: int, near_eps: bool = False) -> dict:
@@ -163,6 +169,8 @@ def test_graph_replay_reads_both_inputs_and_weights(certifying) -> None:  # noqa
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = op(**args)
+    graph.replay()
+    _compare(captured, op.reference(**args))
     old = captured.clone()
     args["embedding"].mul_(-0.5).add_(0.125)
     args["hidden_states"].add_(0.5)
@@ -246,19 +254,21 @@ def test_real_mtp_front_preserves_bound_callable_clamp_and_position_zero(
         prepared.append(values)
         raise _InputBoundaryReached
 
-    def tracked_op(*args):
-        fused_calls.append(True)
-        return op(*args)
+    launch = dual_norm._launch_dual_rmsnorm_concat
+
+    def tracked_launch(embedding, hidden_states, ew, hw, eps, use_pdl):
+        fused_calls.append(use_pdl)
+        return launch(embedding, hidden_states, ew, hw, eps, use_pdl)
 
     monkeypatch.setattr(mtp, "cublas_mm", stop_at_eh)
-    monkeypatch.setattr(mtp, "dual_rmsnorm_concat", tracked_op)
+    monkeypatch.setattr(dual_norm, "_launch_dual_rmsnorm_concat", tracked_launch)
     weights = dict(
         enorm=embedding_weight,
         hnorm=hidden_weight,
         eh_proj=torch.empty(width, 2 * width, device="meta", dtype=torch.bfloat16),
     )
-    for enabled in (False, True):
-        layer = SimpleNamespace(w=weights, eps=EPS, input_fusion=enabled)
+    for enabled, use_pdl in ((False, False), (True, False), (True, True)):
+        layer = SimpleNamespace(w=weights, eps=EPS, input_fusion=enabled, use_pdl=use_pdl)
         with pytest.raises(_InputBoundaryReached):
             mtp.UltraMtpLayer.forward(
                 layer,
@@ -269,8 +279,9 @@ def test_real_mtp_front_preserves_bound_callable_clamp_and_position_zero(
                 attn_metadata=None,
                 spec_metadata=SimpleNamespace(wants_advanced_draft_sampling=True),
             )
-    assert len(fused_calls) == int(width == HIDDEN)
-    assert len(seen_ids) == 2
+    assert fused_calls == ([False, True] if width == HIDDEN else [])
+    assert len(seen_ids) == 3
+    _assert_native_codes(prepared[1], prepared[2])
     expected_ids = token_ids.clamp_min(0)
     assert all(torch.equal(ids, expected_ids) for ids in seen_ids)
     assert token_ids[0].item() == -1
@@ -307,13 +318,21 @@ def test_mtp_input_fusion_flag_defaults_off_and_is_read_once(monkeypatch) -> Non
     )
     mapping = SimpleNamespace(moe_ep_size=4, moe_ep_rank=3)
     config = SimpleNamespace(
-        pretrained_config=cfg, mapping=mapping, moe_backend_requested="CUTLASS"
+        pretrained_config=cfg,
+        mapping=mapping,
+        moe_backend_requested="CUTEDSL",
+        moe_tactic=None,
+        moe_max_num_tokens=None,
+        moe_disable_finalize_fusion=False,
     )
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "0")
     with torch.device("meta"):
         off = mtp.UltraMtpLayer(config, layer_idx=3)
     assert off.input_fusion is False
     monkeypatch.setenv("TRTLLM_ULTRA_MTP_INPUT_FUSION", "1")
     assert off.input_fusion is False
+    monkeypatch.delenv("TRTLLM_ENABLE_PDL")
     with torch.device("meta"):
         on = mtp.UltraMtpLayer(config, layer_idx=3)
     assert on.input_fusion is True
+    assert not off.use_pdl and on.use_pdl

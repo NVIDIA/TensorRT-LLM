@@ -25,7 +25,10 @@ from _validating import (  # noqa: E402,F401 — path above; fixture by name
     validating,
 )
 
-assert torch.cuda.is_available(), "cublas_scaled_mm requires a CUDA device"
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0),
+    reason="requires SM100",
+)
 
 DEV = "cuda"
 E4M3 = torch.float8_e4m3fn

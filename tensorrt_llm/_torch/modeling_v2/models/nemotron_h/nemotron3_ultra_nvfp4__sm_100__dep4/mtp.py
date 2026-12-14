@@ -10,6 +10,7 @@ from torch import nn
 
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.distributed import allgather as allgather_payloads
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
@@ -21,19 +22,16 @@ from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm i
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.norm.dual_rmsnorm_concat import (
-    can_fuse_dual_rmsnorm_concat,
     dual_rmsnorm_concat,
 )
 from tensorrt_llm._torch.speculative.interface import SpecMetadata
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.logger import logger
 
-from ..adp_moe_config import compact_moe_enabled
-from .attention import ATTENTION_CONSTANTS, attention_step_args
-from .mtp_last_query import can_use_last_query, last_query_attention
-
-_RELU2 = 8  # CUTLASS ActivationType.Relu2.
-_MAX_MOE_TOKENS = 8192
+from ..adp_moe_config import moe_token_cap
+from ..attention import ATTENTION_CONSTANTS, attention_step_args
+from ..ops.moe.bf16_moe_relu2 import bf16_moe_relu2
+from .exchange import exchange_policy
 
 
 class SharedHead(nn.Module):
@@ -55,7 +53,10 @@ class SharedHead(nn.Module):
 
 
 class UltraMtpLayer(nn.Module):
-    """Run one prediction step; the runtime repeats this layer for a linear draft."""
+    """Run one prediction step of the runtime's linear draft."""
+
+    # The rank agreement includes both the layer's opt-in and the worker override.
+    row_pick_resolved_at_load = True
 
     def __init__(
         self, model_config: ModelConfig, layer_idx: int, aux_stream_dict: dict | None = None
@@ -74,13 +75,18 @@ class UltraMtpLayer(nn.Module):
         self.shared_width = cfg.moe_shared_expert_intermediate_size
         self.ep_size = mapping.moe_ep_size
         self.ep_rank = mapping.moe_ep_rank
+        self.moe_token_cap = moe_token_cap(model_config)
+        self.use_fused_finalize = not model_config.moe_disable_finalize_fusion
         self.num_local_experts = cfg.n_routed_experts // self.ep_size
         self.top_k = cfg.num_experts_per_tok
         self.routed_scale = float(cfg.routed_scaling_factor)
         self.mapping = mapping
-        self.compact_moe = compact_moe_enabled(str(model_config.moe_backend_requested).upper())
-        self.supports_pick_rows = os.environ.get("TRTLLM_ULTRA_MTP_ROW_PICK", "0") == "1"
-        self.use_last_query = os.environ.get("TRTLLM_ULTRA_MTP_LAST_QUERY", "0") == "1"
+        policy = exchange_policy(model_config)
+        self.compact_moe = policy.compact
+        self.supports_pick_rows = policy.pick_rows
+        self.use_pdl = get_env_enable_pdl()
+        # Off by default. Enable before loading to combine the two input norms
+        # for aligned BF16 batches on SM100.
         self.input_fusion = os.environ.get("TRTLLM_ULTRA_MTP_INPUT_FUSION", "0") == "1"
         logger.info(f"Ultra Modeling V2 MTP input_fusion={self.input_fusion}")
         latent, intermediate = cfg.moe_latent_size, cfg.moe_intermediate_size
@@ -120,6 +126,9 @@ class UltraMtpLayer(nn.Module):
         self.dp_group = list(self.mapping.tp_group)
         self.dp_process_group = self.mapping.tp_group_pg.boxed() if mpi_disabled() else None
         self.kv_scale = torch.ones(1, device=self.w["qkv"].device, dtype=torch.float32)
+
+    # Cached post-transform loads still need the process group and KV scale.
+    cache_derived_state = post_load_weights
 
     def load_checkpoint(self, weights: Mapping) -> set[str]:
         """Load replicated attention and shared weights plus this rank's BF16 experts."""
@@ -190,75 +199,47 @@ class UltraMtpLayer(nn.Module):
             # The runtime only keeps states through the last accepted position.
             input_ids = input_ids.clamp_min(0)
         emb = embed_tokens(input_ids)
-        if self.input_fusion and can_fuse_dual_rmsnorm_concat(
-            emb, hidden_states, w["enorm"], w["hnorm"], eps
-        ):
-            eh_input = dual_rmsnorm_concat(emb, hidden_states, w["enorm"], w["hnorm"], eps)
-            logger.info_once(
-                "Ultra Modeling V2 MTP dual norm fusion executed",
-                key="ultra_mtp_input_fusion_executed",
-            )
-        else:
-            emb = flashinfer_rmsnorm(emb, w["enorm"], eps)
-            hidden = flashinfer_rmsnorm(hidden_states, w["hnorm"], eps)
-            eh_input = torch.cat((emb, hidden), dim=-1)
+        eh_input = dual_rmsnorm_concat(
+            emb,
+            hidden_states,
+            w["enorm"],
+            w["hnorm"],
+            eps,
+            use_pdl=self.use_pdl,
+            enable_fusion=self.input_fusion,
+            allow_fallback=True,
+        )
         residual = cublas_mm(eh_input, w["eh_proj"].t())
 
         attn_input = flashinfer_rmsnorm(residual, w["attn_norm"], eps)
-        attn_out = None
-        if (
-            self.use_last_query
-            and pick_rows is not None
-            and can_use_last_query(attn_metadata, attn_input.shape[0], pick_rows)
-        ):
-            query = cublas_mm(attn_input.index_select(0, pick_rows), w["qkv"][: self.q_rows].t())
-            kv = cublas_mm(attn_input, w["qkv"][self.q_rows :].t())
-            attn_out = last_query_attention(
-                query,
-                kv,
-                pick_rows,
-                attn_metadata,
-                self.layer_idx,
-                self.kv_heads,
-                self.head_dim,
-            )
-            if attn_out is not None:
-                logger.info_once(
-                    "Ultra MTP last-query context attention executed", key="ultra_mtp_last_query"
-                )
-        if attn_out is None:
-            qkv = cublas_mm(attn_input, w["qkv"].t())
-            attn_out = torch.empty_like(
-                qkv[:, : self.q_rows], memory_format=torch.contiguous_format
-            )
-            attn_out = thop_attention(
-                q=qkv,
-                output=attn_out,
-                local_layer_idx=attn_metadata.kv_cache_manager.layer_offsets[self.layer_idx],
-                num_heads=self.q_heads,
-                num_kv_heads=self.kv_heads,
-                head_size=self.head_dim,
-                attention_window_size=attn_metadata.max_seq_len,
-                kv_scale_orig_quant=self.kv_scale,
-                kv_scale_quant_orig=self.kv_scale,
-                **attention_step_args(attn_metadata),
-                **ATTENTION_CONSTANTS,
-            )
-            if pick_rows is not None:
-                attn_out = attn_out[pick_rows]
+        qkv = cublas_mm(attn_input, w["qkv"].t())
+        attn_out = torch.empty_like(qkv[:, : self.q_rows], memory_format=torch.contiguous_format)
+        attn_out = thop_attention(
+            q=qkv,
+            output=attn_out,
+            local_layer_idx=attn_metadata.kv_cache_manager.layer_offsets[self.layer_idx],
+            num_heads=self.q_heads,
+            num_kv_heads=self.kv_heads,
+            head_size=self.head_dim,
+            attention_window_size=attn_metadata.max_seq_len,
+            kv_scale_orig_quant=self.kv_scale,
+            kv_scale_quant_orig=self.kv_scale,
+            **attention_step_args(attn_metadata),
+            **ATTENTION_CONSTANTS,
+        )
         if pick_rows is not None:
+            attn_out = attn_out[pick_rows]
             residual = residual[pick_rows]
         attn_out = cublas_mm(attn_out, w["o_proj"].t())
         x, residual = flashinfer_fused_add_rmsnorm(attn_out, residual, w["moe_norm"], eps)
 
         rows = x.shape[0]
-        assert all_rank_num_tokens is not None, (
-            "MTP attention DP needs this draft step's token counts"
-        )
+        if all_rank_num_tokens is None or len(all_rank_num_tokens) != self.mapping.world_size:
+            raise ValueError("MTP attention DP requires one draft row count per rank")
         counts = [int(n) for n in all_rank_num_tokens]
-        assert len(counts) == self.mapping.world_size, counts
         padding = max(counts) - rows
-        assert padding >= 0, (counts, rows)
+        if padding < 0:
+            raise ValueError(f"MTP draft rows {rows} exceed the rank counts {counts}")
         padded = nn.functional.pad(x, (0, 0, 0, padding)) if padding else x
         if self.compact_moe:
             logits = cublas_mm(padded, w["gate"].t(), out_dtype=torch.float32)
@@ -270,9 +251,9 @@ class UltraMtpLayer(nn.Module):
         else:
             gathered = allgather(padded.contiguous(), None, self.dp_group, self.dp_process_group)
         parts = []
-        for index, chunk in enumerate(gathered.split(_MAX_MOE_TOKENS, dim=0)):
+        for index, chunk in enumerate(gathered.split(self.moe_token_cap, dim=0)):
             if self.compact_moe:
-                start = index * _MAX_MOE_TOKENS
+                start = index * self.moe_token_cap
                 latent = chunk
                 topk_ids = gathered_ids[start : start + chunk.shape[0]]
                 topk_weights = gathered_weights[start : start + chunk.shape[0]]
@@ -283,20 +264,16 @@ class UltraMtpLayer(nn.Module):
                 )
                 latent = cublas_mm(chunk, w["fc1_latent"].t())
             parts.append(
-                torch.ops.trtllm.fused_moe(
+                bf16_moe_relu2(
                     latent,
                     topk_ids,
                     topk_weights,
                     w["expert_up"],
-                    None,
                     w["expert_down"],
-                    None,
-                    torch.bfloat16,
-                    [],
                     ep_size=self.ep_size,
                     ep_rank=self.ep_rank,
-                    activation_type=_RELU2,
-                )[0]
+                    use_fused_finalize=self.use_fused_finalize,
+                )
             )
         contributions = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
         experts = reducescatter(contributions, None, self.dp_group, self.dp_process_group)[:rows]

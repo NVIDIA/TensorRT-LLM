@@ -123,6 +123,7 @@ def _resolve_legacy_replay_options(
     stochastic_rounding: bool,
     use_replay: bool | None,
     kda_num_spec: int | None = None,
+    max_batch_size: int | None = None,
 ) -> tuple[str, bool, int | None]:
     """Resolve legacy replay policy before allocating model state.
 
@@ -137,10 +138,10 @@ def _resolve_legacy_replay_options(
             if state is not None:
                 kda_num_spec = state.num_speculative_tokens
         model_type = "qwen3_next"
-    elif model_type == "nemotron_hybrid" and use_replay is True:
+    elif model_type == "nemotron_hybrid" and use_replay is not None:
         from tensorrt_llm._torch.modules.mamba.cache_manager import mamba2_has_variable_draft_width
 
-        if mamba2_has_variable_draft_width(spec_config):
+        if mamba2_has_variable_draft_width(spec_config, max_batch_size) and use_replay:
             raise ValueError("Mamba2 replay requires a fixed draft width")
     elif model_type == "nemotron_hybrid" and use_replay is None:
         from tensorrt_llm._torch.modules.mamba.cache_manager import select_mamba2_state
@@ -149,6 +150,7 @@ def _resolve_legacy_replay_options(
             spec_config=spec_config,
             ssm_cache_dtype=ssm_cache_dtype,
             stochastic_rounding=stochastic_rounding,
+            max_batch_size=max_batch_size,
         ).uses_replay
     elif model_type == "qwen3_next" and use_replay is None:
         from tensorrt_llm._torch.modules.fla.cache_manager import select_gdn_replay_state
@@ -1468,6 +1470,7 @@ class MixedMambaHybridCacheManager(KVCacheManager, MambaCacheManager, MambaHybri
             mamba_ssm_stochastic_rounding,
             use_replay_state_update,
             kda_replay_num_spec,
+            max_batch_size=max_batch_size,
         )
         assert not kv_cache_config.enable_block_reuse, (
             "mamba hybrid cache requires block reuse to be disabled in KV cache config"
@@ -1674,6 +1677,7 @@ class CppMambaHybridCacheManager(KVCacheManager, _LegacyMambaHybridCacheManager)
             mamba_ssm_cache_dtype,
             mamba_ssm_stochastic_rounding,
             use_replay_state_update,
+            max_batch_size=max_batch_size,
         )
         total_layers = len(mamba_layer_mask)
         if layer_mask is None:

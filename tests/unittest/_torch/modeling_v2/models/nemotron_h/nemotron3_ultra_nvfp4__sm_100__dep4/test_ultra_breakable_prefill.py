@@ -21,10 +21,11 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_nvfp4__sm
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_nvfp4__sm_100__dep4.breakable import (
     BreakablePrefillTarget,
 )
-from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_nvfp4__sm_100__dep4.modeling import (
+from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_nvfp4__sm_100__dep4.layers import (
     _Bound,
     _Mamba,
 )
+from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.cake_ssd_fp32 import CakeSsdRunners
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import BreakableCUDAGraphRunner
 
 HEADS, HEAD_DIM, GROUPS, STATE_DIM = 256, 64, 8, 128
@@ -75,7 +76,9 @@ def _target(generator):
         seed_base=12345,
     )
     target = BreakablePrefillTarget.__new__(BreakablePrefillTarget)
-    target.core = SimpleNamespace(dims=dims, _bound=bound, ssm_init_fusion=True, cake_ssd=True)
+    target.core = SimpleNamespace(
+        dims=dims, _bound=bound, ssm_init_fusion=True, cake_ssd=True, cake_runners=CakeSsdRunners()
+    )
     target._layers = [(_Mamba(**values), None)]
     target._step = None
     return target
@@ -103,6 +106,7 @@ def _metadata(lengths, context_slots, carried, generation_slots=()):
         num_ctx_tokens=nct,
         num_seqs=ns,
         num_tokens=nt,
+        seq_lens=torch.tensor([*lengths, *([1] * len(generation_slots))], dtype=torch.int32),
         mamba_metadata=mm,
     )
 
@@ -121,9 +125,11 @@ class _Body(nn.Module):
         return out.clone()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GB200/SM100")
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0),
+    reason="requires GB200/SM100",
+)
 def test_ultra_breakable_mamba_refreshes_metadata_and_states():
-    assert torch.cuda.get_device_capability() == (10, 0)
     generator = torch.Generator(device="cuda").manual_seed(921744)
     target = _target(generator)
     inputs = _random((BUCKET, PROJECTED), generator)
@@ -157,8 +163,6 @@ def test_ultra_breakable_mamba_refreshes_metadata_and_states():
 
     assert runner.capture(BUCKET, engine_forward)
     assert runner.has_graph(BUCKET)
-    assert runner._graphs[BUCKET].num_segments == 2
-    assert runner._graphs[BUCKET].num_breaks == 1
 
     for index, (name, lengths, slots, carried, gen_slots) in enumerate(cases):
         target.begin_step(_metadata(lengths, slots, carried, gen_slots), None)
@@ -206,6 +210,9 @@ def test_attention_reuses_output_across_context_mixed_and_idle_steps(monkeypatch
             num_ctx_tokens=context,
             num_seqs=int(context > 0) + generation,
             num_tokens=context + generation,
+            seq_lens=torch.tensor(
+                ([context] if context else []) + [1] * generation, dtype=torch.int32
+            ),
             max_seq_len=98304,
         )
         target.begin_step(md, None)

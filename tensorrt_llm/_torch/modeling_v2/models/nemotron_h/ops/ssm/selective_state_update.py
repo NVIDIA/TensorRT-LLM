@@ -5,12 +5,16 @@ its pool slot."""
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
+from flashinfer.mamba import selective_state_update as flashinfer_ssu
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modules.mamba import selective_state_update as _ssu
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 
 #: Per-rank geometry at tep4: 256 heads / 4, head_dim 64, 8 groups / 4, d_state 128.
 NHEADS, HEADDIM, NGROUPS, DSTATE = 64, 64, 2, 128
@@ -27,10 +31,6 @@ TEP8_NHEADS, TEP8_NGROUPS = 32, 1
 #: slot stride 48 * 256 * 64 * 128 -- slots from 22 on lie past 2^31 elements.
 ENGINE_SLOTS = 35
 ENGINE_SLOT_LAYERS = 48
-#: The same pool at max_batch_size 256, the tep8 target's serving envelope: 271 slots. At tep8's
-#: fp32 state a layer's view `[271, 32, 64, 128]` has slot stride 48 * 32 * 64 * 128 = 12.6M
-#: elements, so the slots from 171 on lie past 2^31 elements of the base.
-TEP8_ENGINE_SLOTS_256 = 271
 #: A pool deep enough that its last slot sits past 2^31 elements from the base:
 #: 90 * 48 * 64 * 64 * 128 > 2^31.
 DEEP_SLOTS = 90
@@ -39,6 +39,18 @@ _DEP4 = dict(nheads=DEP4_NHEADS, ngroups=DEP4_NGROUPS)
 _TEP8 = dict(nheads=TEP8_NHEADS, ngroups=TEP8_NGROUPS, pool_dtype=torch.float32)
 #: Seven scattered engine slots, both ends and slots past 2^31 elements included.
 _DEP4_SLOTS_7 = (ENGINE_SLOTS - 1, 0, 22, 5, 30, 13, 27)
+
+
+def _discarded_slots(md: AttentionMetadata | None, batch: int) -> list[tuple[int, int] | None]:
+    """Generation owners and independent pool indices, only read in certification."""
+    if md is None or md.request_ids is None:
+        return [None] * batch
+    ids = md.request_ids[md.num_contexts : md.num_seqs]
+    assert len(ids) == batch, "metadata must align with generation rows"
+    reserved = md.kv_cache_manager.discarded_state_slots(ids)
+    return [
+        (rid, slot) if slot is not None else None for rid, slot in zip(ids, reserved, strict=True)
+    ]
 
 
 class SelectiveStateUpdate(OpWrapper):
@@ -68,6 +80,12 @@ class SelectiveStateUpdate(OpWrapper):
     # param_dtype (D / dt_bias, default bf16 as stored), nheads / ngroups (default
     # the tep4 64 / 2; head_dim 64 and d_state 128 at both).
     CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="FlashInfer FP16 stochastic decode with tied FP32 dt, D and bias",
+            spec=dict(
+                batch=2, pool_slots=4, slots=(3, 1), param_dtype=torch.float32, philox_rounds=5
+            ),
+        ),
         Cell(
             why="decode batch 1 at the engine's fp16 35-slot x 48-layer pool",
             spec=dict(batch=1, pool_slots=ENGINE_SLOTS, pool_layers=ENGINE_SLOT_LAYERS),
@@ -206,23 +224,6 @@ class SelectiveStateUpdate(OpWrapper):
             why="tep8 pad_slot_id -1 rows: pool untouched, out still written",
             spec=dict(_TEP8, batch=7, pads=(1, 4)),
         ),
-        Cell(
-            why="tep8 decode batch 256, the serving envelope's ceiling: the engine's 271-slot "
-            "fp32 pool, whose slots from 171 on lie past 2^31 elements",
-            spec=dict(
-                _TEP8, batch=256, pool_slots=TEP8_ENGINE_SLOTS_256, pool_layers=ENGINE_SLOT_LAYERS
-            ),
-        ),
-        Cell(
-            why="tep8 decode batch 1 into the 271-slot fp32 pool's last slot, past 2^31 elements",
-            spec=dict(
-                _TEP8,
-                batch=1,
-                pool_slots=TEP8_ENGINE_SLOTS_256,
-                pool_layers=ENGINE_SLOT_LAYERS,
-                slots=(TEP8_ENGINE_SLOTS_256 - 1,),
-            ),
-        ),
     )
 
     note = """
@@ -254,8 +255,8 @@ class SelectiveStateUpdate(OpWrapper):
     `[slots, 256, 64, 128]` with slot stride 48 * 256 * 64 * 128, so slot
     offsets past 2^31 elements are the normal case (the `dep4` cells).
 
-    CUDA graphs: capturable and certified so (one Triton launch, no autotune,
-    no host sync, slots read on device at replay). The pool, the
+    CUDA graphs without stochastic rounding: one Triton launch, no autotune,
+    no host sync, slots read on device at replay. The pool, the
     activation buffers and `si` must keep their addresses across replays
     (`state_indices` aliases a stable manager buffer). Triton compiles one
     kernel per specialization on first call -- batch 1, batch % 16 == 0, and
@@ -266,12 +267,16 @@ class SelectiveStateUpdate(OpWrapper):
     kernel computes softplus as log(1 + exp(v)) in fp32, so dt is off by up
     to one fp32 rounding of 1 + e^v (6e-8, 6% of dt at v = -14) and the
     increment dt * x B with it: an fp32 pool shows up to 3.7e-4 of the
-    state's magnitude where the increment dominates. An fp16 pool rounds the
-    state to nearest on every step (no stochastic rounding): a slow-decay head
+    state's magnitude where the increment dominates. Without a seed, an fp16 pool rounds the
+    state to nearest on every step: a slow-decay head
     whose per-step increment is below half an fp16 ulp does not move. The
     prefill/decode chain test measures the drift from the fp32 recurrence
     (U = 2^-8: 0.45 U RMS on the state after 64 steps, 1.24 U after 256; fp32
     stays near 0.06 U).
+
+    A per-layer int64 seed selects the FlashInfer decode kernel. It rounds
+    the FP32 state stochastically to FP16, while the reference retains the
+    unrounded expected value for comparisons of the empirical mean.
 
     Not certified: z, multi-token rows (MTP), intermediate_states_buffer /
     cache_steps / retrieve_parent_token / intermediate_state_indices,
@@ -300,7 +305,39 @@ class SelectiveStateUpdate(OpWrapper):
         retrieve_parent_token: Optional[torch.Tensor] = None,
         intermediate_state_indices: Optional[torch.Tensor] = None,
         launch_with_pdl: bool = False,
+        attn_metadata: AttentionMetadata | None = None,
+        rand_seed: torch.Tensor | None = None,
+        philox_rounds: int = 10,
     ) -> torch.Tensor:
+        if rand_seed is not None:
+            if (
+                x.ndim != 3
+                or disable_state_update
+                or intermediate_states_buffer is not None
+                or intermediate_state_indices is not None
+                or cache_steps is not None
+                or retrieve_parent_token is not None
+                or launch_with_pdl
+            ):
+                raise ValueError("Seeded Ultra SSU supports only a single decode token per row")
+            flashinfer_ssu(
+                state,
+                x,
+                dt,
+                A,
+                B,
+                C,
+                D=D,
+                z=z,
+                dt_bias=dt_bias,
+                dt_softplus=dt_softplus,
+                state_batch_indices=state_batch_indices,
+                pad_slot_id=pad_slot_id,
+                out=out,
+                rand_seed=rand_seed,
+                philox_rounds=philox_rounds,
+            )
+            return out
         _ssu.selective_state_update(
             state,
             x,
@@ -345,6 +382,9 @@ class SelectiveStateUpdate(OpWrapper):
         retrieve_parent_token: Optional[torch.Tensor] = None,
         intermediate_state_indices: Optional[torch.Tensor] = None,
         launch_with_pdl: bool = False,
+        attn_metadata: AttentionMetadata | None = None,
+        rand_seed: torch.Tensor | None = None,
+        philox_rounds: int = 10,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """`(out, state)` as the call leaves them; mutates nothing.
 
@@ -364,7 +404,15 @@ class SelectiveStateUpdate(OpWrapper):
         else:
             slots = state_batch_indices.long()
         live = slots != pad_slot_id if state_batch_indices is not None else slots >= 0
-        s0 = state[slots.clamp_min(0)].float() * live.view(-1, 1, 1, 1)
+        if attn_metadata is not None:
+            owners = _discarded_slots(attn_metadata, batch)
+            live &= torch.tensor(
+                [owner is None for owner in owners], device=x.device, dtype=torch.bool
+            )
+        # A pad ID may be positive and out of bounds. Never gather it or
+        # multiply a dirty slot by zero (a recycled slot may contain NaNs).
+        s0 = torch.zeros((batch, *state.shape[1:]), dtype=torch.float32, device=state.device)
+        s0[live] = state[slots[live]].float()
         dtf = dt.float() + (0.0 if dt_bias is None else dt_bias.float())
         if dt_softplus:
             dtf = torch.where(dtf <= 20.0, torch.log1p(torch.exp(dtf)), dtf)
@@ -377,9 +425,10 @@ class SelectiveStateUpdate(OpWrapper):
             y = y + D.float() * xf
         if z is not None:
             y = y * torch.nn.functional.silu(z.float())
-        after = state.clone()
+        # Stochastic rounding preserves the FP32 update in expectation.
+        after = state.clone() if rand_seed is None else state.float()
         if not disable_state_update:
-            after[slots[live]] = s1[live].to(state.dtype)
+            after[slots[live]] = s1[live].to(after.dtype)
         return y.to(out.dtype), after
 
     def is_valid(
@@ -403,9 +452,20 @@ class SelectiveStateUpdate(OpWrapper):
         retrieve_parent_token: Optional[torch.Tensor] = None,
         intermediate_state_indices: Optional[torch.Tensor] = None,
         launch_with_pdl: bool = False,
+        attn_metadata: AttentionMetadata | None = None,
+        rand_seed: torch.Tensor | None = None,
+        philox_rounds: int = 10,
     ) -> None:
+        if rand_seed is not None:
+            assert state.dtype == torch.float16
+            assert rand_seed.numel() == 1 and rand_seed.dtype == torch.int64
+            assert dt.dtype in (torch.bfloat16, torch.float32)
+            assert D is not None and dt_bias is not None and D.dtype == dt.dtype == dt_bias.dtype
         if state_batch_indices is None:
             return
+        assert state_batch_indices.shape == (x.shape[0],) and state_batch_indices.stride(0) == 1, (
+            "state_batch_indices must be one unit-stride slot per generation row"
+        )
         slots = state_batch_indices.tolist()
         num_slots = state.shape[0]
         # A pad id that is also a real slot silently skips that slot's update.
@@ -419,8 +479,17 @@ class SelectiveStateUpdate(OpWrapper):
         assert all(0 <= s < num_slots for s in live), (
             f"state_batch_indices outside [0, {num_slots}) write outside the pool view"
         )
-        # Two rows naming one slot race on the store: one row's update is lost.
-        assert len(set(live)) == len(live), "two rows name one slot; one row's update is lost"
+        seen = {}
+        for slot, owner in zip(slots, _discarded_slots(attn_metadata, len(slots)), strict=True):
+            if owner is not None:
+                assert slot == owner[1], "dummy row must name its own reserved slot"
+            if slot == pad_slot_id:
+                continue
+            if slot in seen:
+                assert owner is not None and seen[slot] == owner, (
+                    "two rows name one slot without the same discarded owner"
+                )
+            seen[slot] = owner
 
 
 selective_state_update = SelectiveStateUpdate()

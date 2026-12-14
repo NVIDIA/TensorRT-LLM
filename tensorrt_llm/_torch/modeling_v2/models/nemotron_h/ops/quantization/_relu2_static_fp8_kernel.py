@@ -8,7 +8,7 @@ import triton.language as tl
 import triton.language.extra.cuda.libdevice as libdevice
 
 _WIDTH = 10240
-_MAX_ROWS = 16384
+MAX_ROWS = 16384
 
 
 @triton.jit
@@ -27,8 +27,8 @@ def launch_relu2_static_fp8(input: torch.Tensor, scales: torch.Tensor) -> torch.
     """Quantize contiguous CUDA BF16 ``input [M, 10240]``, at one FP32 scale."""
     if input.dtype != torch.bfloat16 or not input.is_cuda or not input.is_contiguous():
         raise ValueError("input must be a contiguous CUDA BF16 tensor")
-    if input.ndim != 2 or input.shape[1] != _WIDTH or not 1 <= input.shape[0] <= _MAX_ROWS:
-        raise ValueError(f"input must have shape [M, {_WIDTH}] with 1 <= M <= {_MAX_ROWS}")
+    if input.ndim != 2 or input.shape[1] != _WIDTH or not 1 <= input.shape[0] <= MAX_ROWS:
+        raise ValueError(f"input must have shape [M, {_WIDTH}] with 1 <= M <= {MAX_ROWS}")
     if (
         scales.dtype != torch.float32
         or scales.device != input.device

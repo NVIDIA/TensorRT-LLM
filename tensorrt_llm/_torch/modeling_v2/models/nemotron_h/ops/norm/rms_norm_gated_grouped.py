@@ -10,6 +10,9 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modules.mamba.layernorm_gated import _layer_norm_fwd
 
+# Largest FP8 output certified by the DEP4 norm cells.
+MAX_FP8_NORM_ROWS = 16384
+
 #: Per rank at tep4: d_inner 16384 / 4 = 4096 channels, n_groups 8 / 4 = two
 #: whole groups of 2048.
 WIDTH = 4096

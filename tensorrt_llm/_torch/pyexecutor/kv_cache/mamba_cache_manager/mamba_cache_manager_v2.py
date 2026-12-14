@@ -124,7 +124,7 @@ def format_insufficient_mamba_gpu_quota_error(
     minimum_live_quota: int,
     max_batch_size: int,
     pp_size: int,
-    feasible_max_batch_size: int,
+    feasible_max_batch_size: int | None,
 ) -> str:
     """Explain a too-small V2 Mamba GPU quota and how to shrink max_batch_size."""
     message = (
@@ -136,7 +136,11 @@ def format_insufficient_mamba_gpu_quota_error(
         f"pp_size={pp_size}), plus GEN preemption headroom and CUDA graph "
         "padding dummy slots."
     )
-    if feasible_max_batch_size > 0:
+    if feasible_max_batch_size is None:
+        message += (
+            " Increase the GPU KV-cache budget or re-evaluate replay with a smaller max_batch_size."
+        )
+    elif feasible_max_batch_size > 0:
         message += (
             " Reduce max_batch_size in the configuration (a value of "
             f"{feasible_max_batch_size} would fit this quota) or increase "
@@ -1142,7 +1146,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 high = mid
         return low
 
-    def _largest_max_batch_size_for_gpu_quota(self, gpu_quota: int) -> int:
+    def _largest_max_batch_size_for_gpu_quota(self, gpu_quota: int) -> int | None:
         """Largest max_batch_size whose live-state floor fits in gpu_quota.
 
         The live floor grows with max_batch_size (resident sequences scale
@@ -1724,6 +1728,19 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         both with ``DeviceCopyBuffer.update``.
         """
         return False
+
+    def discarded_state_slots(self, request_ids: list[int]) -> list[int | None]:
+        """Look up reserved slots for certification without updating the batch mask."""
+        from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDA_GRAPH_DUMMY_REQUEST_ID
+
+        last = CUDA_GRAPH_DUMMY_REQUEST_ID
+        first = last - (getattr(self, "speculative_num_draft_tokens", 0) or 0)
+        return [
+            self._request_id_to_state_index[rid]
+            if self._request_id_to_is_dummy.get(rid, False) or first <= rid <= last
+            else None
+            for rid in request_ids
+        ]
 
     @override
     def get_state_indices(

@@ -145,7 +145,7 @@ class GatherInitialStateFp32(OpWrapper):
     Carried indices must be valid; checking device values on the host would
     synchronize serving. Negative strides and zero-stride broadcast views are
     outside this contract. A zero-row metadata view returns empty FP32 output
-    without launching a zero-sized grid. No CI registration is added.
+    without launching a zero-sized grid.
     """
 
     def __call__(
@@ -167,8 +167,12 @@ class GatherInitialStateFp32(OpWrapper):
     def is_valid(
         self, pool: torch.Tensor, indices: torch.Tensor, has_initial_state: torch.Tensor
     ) -> None:
-        """No measured silent failure; unsupported metadata is rejected loudly."""
-        return None
+        """Fresh rows never dereference their recycled or sentinel indices."""
+        assert indices.shape == has_initial_state.shape
+        carried = indices[has_initial_state != 0]
+        assert bool(((carried >= 0) & (carried < pool.shape[0])).all()), (
+            "carried state index outside the pool"
+        )
 
 
 gather_initial_state_fp32 = GatherInitialStateFp32()

@@ -1,7 +1,7 @@
 # Adapted from https://github.com/state-spaces/mamba/blob/v2.2.4/mamba_ssm/ops/triton/ssd_chunk_scan.py
 # Copyright (c) 2024, Tri Dao, Albert Gu.
 #
-# SPDX-FileCopyrightText: Copyright (c) 2022-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -336,7 +336,8 @@ def _chunk_scan_fwd_kernel(
         c_idx = pid_c
         c_off = 0
     else:
-        c_idx = tl.load(chunk_indices_ptr + pid_c, mask=pid_c > -1, other=0)
+        c_idx = tl.load(chunk_indices_ptr + pid_c, mask=pid_c > -1,
+                        other=0).to(tl.int64)
         c_off = tl.load(chunk_offsets_ptr + pid_c, mask=pid_c > -1, other=0)
 
     pid_h = tl.program_id(axis=2)
@@ -391,9 +392,10 @@ def _chunk_scan_fwd_kernel(
                     ):
 
                     # - replace prev_states_ptr with init_states
-                    prev_states_ptr = (initstates_ptr +
-                                       seq_idx_m * stride_init_states_batch +
-                                       pid_h * stride_init_states_head)
+                    prev_states_ptr = (
+                        initstates_ptr +
+                        seq_idx_m.to(tl.int64) * stride_init_states_batch +
+                        pid_h * stride_init_states_head)
                     prev_states_hdim = stride_init_states_hdim  # override strides
                     prev_states_dstate = stride_init_states_dstate
 

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import unittest
 from unittest.mock import patch
 
@@ -9,6 +12,16 @@ from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm._torch.speculative.speculation_gate import SpeculationGate
 from tensorrt_llm.llmapi import CudaGraphConfig, Eagle3DecodingConfig, KvCacheConfig
 from tensorrt_llm.logger import logger
+
+
+@pytest.mark.cpu_only
+def test_zero_threshold_never_latches_after_roundoff():
+    gate = SpeculationGate(window=2, threshold=0.0)
+    for rate in (0.2, 0.5, 0.0, 0.0):
+        disabled, average = gate.record_acceptance_rate(rate)
+        assert not disabled
+    assert average == 0.0
+    assert not gate.disabled
 
 
 @pytest.fixture(scope="function")

@@ -108,15 +108,29 @@ EXTRA_LLM_API_FILE=${TRTLLM_DIR}/examples/configs/curated/nemotron-3-super-throu
 For long cached prompts on four GB200 GPUs, use the Ultra Modeling V2 profile:
 
 ```shell
-trtllm-serve nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4 \
-  --config "${TRTLLM_DIR}/examples/configs/curated/nemotron-3-ultra-gb200-cached-prefill.yaml"
+EXTRA_LLM_API_FILE="${TRTLLM_DIR}/examples/configs/curated/nemotron-3-ultra-gb200-cached-prefill.yaml"
 ```
 
-This profile uses attention DP4, expert parallelism across four GPUs, five MTP draft tokens, and breakable prefill CUDA graphs with a 4,096-token budget per rank. The cache settings target 88,400-token inputs with an 80,384-token shared prefix and 795 output tokens. Set the extra Mamba snapshot offset to match your reusable prefix and cache block alignment when changing that workload. For workloads with a wide range of uncached prompt lengths, try `scheduler_config.context_scheduling_policy: shortest_uncached_first` and compare P95 TTFT for both short and long prefills.
+This profile uses attention DP4, expert parallelism across four GPUs, five MTP draft tokens, and breakable prefill CUDA graphs with a 4,096-token budget per rank. The cache settings target 88,400-token inputs with an 80,384-token shared prefix and 795 output tokens. The Mamba snapshot is at 80,352 tokens. This leaves one 32-token block of the shared prefix to recompute when the snapshot is reused, including when the final shared block cannot be reused in full. Choose a block-aligned offset within the common prefix for your traffic. For workloads with a wide range of uncached prompt lengths, compare P95 TTFT for both short and long prefills with the optional scheduler override below.
 
 Note: if you don't have access to the source code locally, you can manually create the YAML config file using the code in the dropdowns below.
 
-````{admonition} Show Nemotron v3 Ultra config
+````{admonition} Show Nemotron v3 Ultra cached prefill config for four GB200 GPUs
+:class: dropdown
+
+```{literalinclude} ../../../examples/configs/curated/nemotron-3-ultra-gb200-cached-prefill.yaml
+---
+language: shell
+prepend: |
+  EXTRA_LLM_API_FILE=/tmp/config.yml
+
+  cat << EOF > ${EXTRA_LLM_API_FILE}
+append: EOF
+---
+```
+````
+
+````{admonition} Show Nemotron v3 Ultra throughput config
 :class: dropdown
 
 ```{literalinclude} ../../../examples/configs/curated/nemotron-3-ultra-throughput.yaml
@@ -146,7 +160,7 @@ append: EOF
 ```
 ````
 
-The Ultra config is a starting point tuned for max throughput on 4x B200; adjust the parallelism, batch sizes, and KV cache fraction to match your hardware and traffic pattern.
+The Ultra throughput profile targets four B200 GPUs. The cached-prefill profile targets four GB200 GPUs and uses a fixed MTP width. Choose one profile and point `EXTRA_LLM_API_FILE` to its YAML file.
 
 ### Launch the TensorRT LLM Server
 
@@ -156,6 +170,15 @@ Below are example commands to launch the TensorRT LLM server from within the con
 
 ```shell
 trtllm-serve nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4 --host 0.0.0.0 --port 8000 --reasoning_parser nemotron-v3 --tool_parser qwen3_coder --config ${EXTRA_LLM_API_FILE}
+```
+
+For an optional scheduler comparison, launch the cached-prefill profile again with the following override. Compare both latency and throughput at the same request rate.
+
+```shell
+trtllm-serve nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4 \
+  --host 0.0.0.0 --port 8000 --reasoning_parser nemotron-v3 --tool_parser qwen3_coder \
+  --config "${EXTRA_LLM_API_FILE}" \
+  --set scheduler_config.context_scheduling_policy=shortest_uncached_first
 ```
 
 **Nemotron v3 Super — NVFP4 model (recommended, lowest memory footprint):**
@@ -187,14 +210,7 @@ These options provide control over TensorRT LLM's behavior and are set within th
 #### `kv_cache_config.free_gpu_memory_fraction`
 
 * **Description:** A value between `0.0` and `1.0` that specifies the fraction of free GPU memory to reserve for the KV cache after the model is loaded. **Default:** `0.9`.
-* **Recommendation:** Start with the curated configuration's value. If you experience out-of-memory (OOM) errors, try reducing this value to `0.7` or lower.
-
-Update `free_gpu_memory_fraction` in the existing `kv_cache_config` mapping, preserving all other settings. Add the mapping only if it is absent. The following example shows an OOM mitigation setting of `0.7`:
-
-```yaml
-kv_cache_config:
-  free_gpu_memory_fraction: 0.7
-```
+* **Recommendation:** The Ultra cached-prefill profile starts at `0.6`. Lower this fraction if other allocations need more space. If the live KV cache itself does not fit, reduce concurrency or sequence lengths, or free GPU memory for the cache. Preserve the other entries in `kv_cache_config` when tuning this setting.
 
 `trtllm-serve --kv_cache_free_gpu_memory_fraction` (alias `--free_gpu_memory_fraction`) sets the same field. When explicitly provided, the CLI flag overrides the YAML value without a warning. If also specified, `--set kv_cache_config.free_gpu_memory_fraction=...` takes precedence over the flag.
 
@@ -208,7 +224,7 @@ kv_cache_config:
 
 #### `max_seq_len`
 
-* **Description:** The maximum possible sequence length for a single request, including both input and generated output tokens. We won't specifically set it. It will be inferred from model config.
+* **Description:** The maximum possible sequence length for a single request, including both input and generated output tokens. The Ultra cached-prefill profile caps the combined prompt and generated output at 98,304 tokens. Profiles that omit this field use the model configuration.
 
 #### `trust_remote_code`
 * **Description:** Allows loading and executing custom Python code provided by the model repository, such as custom configuration or tokenizer implementations. This option is passed to the Hugging Face loading APIs.

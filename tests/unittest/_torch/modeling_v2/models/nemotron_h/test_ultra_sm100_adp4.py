@@ -27,6 +27,9 @@ _GEOMETRY = dict(
     mamba_num_heads=256,
     mamba_head_dim=64,
     n_groups=8,
+    n_group=1,
+    topk_group=1,
+    n_shared_experts=1,
     ssm_state_size=128,
     conv_kernel=4,
     num_attention_heads=64,
@@ -83,22 +86,46 @@ def test_target_recurrent_state_and_moe_tactics(layout, suffix, main_tactic):
 
 
 def _model_config(mapping: Mapping) -> SimpleNamespace:
+    fp8 = SimpleNamespace(quant_algo=QuantAlgo.FP8)
     return SimpleNamespace(
-        pretrained_config=SimpleNamespace(**_GEOMETRY),
+        pretrained_config=SimpleNamespace(**_GEOMETRY, architectures=["NemotronHForCausalLM"]),
+        mm_encoder_only=False,
+        modeling_v2_target=None,
+        extra_attrs={},
         mapping=mapping,
         torch_dtype=torch.bfloat16,
-        quant_config=SimpleNamespace(quant_algo=QuantAlgo.MIXED_PRECISION),
+        quant_config=SimpleNamespace(
+            quant_algo=QuantAlgo.MIXED_PRECISION,
+            kv_cache_quant_algo=QuantAlgo.FP8,
+            exclude_modules=[],
+        ),
         quant_config_dict={
+            "backbone.layers.0.mixer.in_proj": fp8,
+            "backbone.layers.0.mixer.out_proj": fp8,
+            "backbone.layers.2.mixer.shared_experts.up_proj": fp8,
+            "backbone.layers.2.mixer.shared_experts.down_proj": fp8,
             "backbone.layers.2.mixer.experts": SimpleNamespace(quant_algo=QuantAlgo.NVFP4),
         },
         spec_config=None,
+        sparse_attention_config=None,
+        max_num_tokens=4096,
+        max_seq_len=8192,
+        max_batch_size=16,
         moe_backend_requested="TRTLLM",
+        moe_backend="TRTLLM",
+        moe_tactic=None,
+        moe_max_num_tokens=None,
+        moe_disable_finalize_fusion=False,
+        moe_load_balancer=None,
     )
 
 
 def _llm_args() -> SimpleNamespace:
     return SimpleNamespace(
         lora_config=None,
+        max_batch_size=16,
+        max_seq_len=8192,
+        disable_overlap_scheduler=False,
         max_beam_width=1,
         ray_worker_extension_cls=None,
         prefill_cuda_graph_backend=SimpleNamespace(value="disabled"),
@@ -106,6 +133,8 @@ def _llm_args() -> SimpleNamespace:
         moe_config=SimpleNamespace(load_balancer=None),
         kv_cache_config=SimpleNamespace(
             dtype="fp8",
+            max_tokens=None,
+            max_attention_window=None,
             use_kv_cache_manager_v2=True,
             mamba_ssm_cache_dtype="float16",
             mamba_ssm_stochastic_rounding=True,
@@ -154,26 +183,27 @@ def test_real_mapping_selects_attention_layout(
     assert routing.route(config, _llm_args(), (10, 0)) is targets[layout]
 
 
+def _enable_mtp(config: SimpleNamespace, **options) -> None:
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
+
+    config.pretrained_config.num_nextn_predict_layers = 1
+    config.pretrained_config.mtp_layers_block_type = ["attention", "moe"]
+    config.spec_config = MTPDecodingConfig(max_draft_len=5, moe_backend="CUTLASS", **options)
+
+
 def test_routed_expert_quantization(targets) -> None:
     config = _model_config(_mapping())
     experts = "backbone.layers.2.mixer.experts"
     nvfp4 = config.quant_config_dict.pop(experts)
-    config.quant_config_dict = {
-        f"{experts}.{expert}.{projection}": nvfp4
-        for expert in range(config.pretrained_config.n_routed_experts)
-        for projection in ("up_proj", "down_proj")
-    }
-    bf16 = SimpleNamespace(quant_algo=None)
-    config.pretrained_config.num_nextn_predict_layers = 1
-    config.pretrained_config.mtp_layers_block_type = ["attention", "moe"]
-    config.spec_config = SimpleNamespace(
-        spec_dec_mode=SimpleNamespace(is_mtp_eagle_one_model=lambda: True),
-        use_dynamic_tree=False,
-        uses_replacement_heads=False,
-        sa_config=None,
-        max_draft_len=5,
-        draft_moe_dtype="auto",
+    config.quant_config_dict.update(
+        {
+            f"{experts}.{expert}.{projection}": nvfp4
+            for expert in range(config.pretrained_config.n_routed_experts)
+            for projection in ("up_proj", "down_proj")
+        }
     )
+    bf16 = SimpleNamespace(quant_algo=None)
+    _enable_mtp(config)
     config.quant_config_dict["mtp.layers.1.mixer.experts.0.up_proj"] = bf16
     assert routing.route(config, _llm_args(), (10, 0)) is targets["dep4"]
 
@@ -207,9 +237,7 @@ def test_breakable_prefill_requires_attention_dp(
         ),
     )
     config = _model_config(_mapping(enable_attention_dp=attention_dp))
-    config.pretrained_config.architectures = ["NemotronHForCausalLM"]
     config.moe_backend_requested = backend
-    config.moe_tactic = config.moe_load_balancer = None
     if expected_target is None:
         with pytest.raises(ValueError, match="TEP4.*breakable"):
             _router_index.modeling_v2_resolve(config, args)
@@ -217,6 +245,49 @@ def test_breakable_prefill_requires_attention_dp(
         target = _router_index.modeling_v2_resolve(config, args)
         assert target is not None
         assert target.__name__ == f"ModelingV2Nemotron3UltraNvfp4Sm100{expected_target}"
+
+
+@pytest.mark.parametrize("mode", ["auto", "require"])
+def test_resolver_dispatches_pinned_trunk_and_rejects_incompatible_options(mode, monkeypatch):
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2 import _router_index
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, SkipSoftmaxAttentionConfig, TorchLlmArgs
+
+    monkeypatch.setattr(_router_index, "_device_compute_capability", lambda: (10, 0))
+    config = _model_config(_mapping())
+    _enable_mtp(config)
+    config.moe_backend_requested = "AUTO"
+    config.moe_tactic = "trtllm.cutedsl.grouped_gemm.nvfp4"
+    config.moe_backend = ModelConfig.pinned_moe_backend(
+        config.moe_tactic,
+        config.quant_config,
+        config.quant_config_dict,
+        architecture=config.pretrained_config.architectures[0],
+    )
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        modeling_v2=mode,
+        max_seq_len=8192,
+        max_batch_size=16,
+        prefill_cuda_graph_backend="disabled",
+        kv_cache_config=KvCacheConfig(
+            dtype="fp8", use_kv_cache_manager_v2=True, mamba_ssm_cache_dtype="float16"
+        ),
+    )
+    target = _router_index.modeling_v2_resolve(config, args)
+    assert target.__name__ == "ModelingV2Nemotron3UltraNvfp4Sm100Dep4CuteDsl"
+
+    config.sparse_attention_config = SkipSoftmaxAttentionConfig(threshold_scale_factor=0.5)
+    if mode == "auto":
+        assert _router_index.modeling_v2_resolve(config, args) is None
+    else:
+        with pytest.raises(ValueError, match="skip_softmax"):
+            _router_index.modeling_v2_resolve(config, args)
+
+    config.sparse_attention_config = None
+    _enable_mtp(config, draft_len_schedule={1: 5, 2: 1})
+    with pytest.raises(ValueError, match="fixed draft width"):
+        _router_index.modeling_v2_resolve(config, args)
 
 
 def test_cutedsl_refuses_unvalidated_tep4() -> None:
@@ -227,52 +298,253 @@ def test_cutedsl_refuses_unvalidated_tep4() -> None:
 
 
 @pytest.mark.parametrize(
-    "attention_dp, backend, compact",
+    "projection",
     [
-        (True, "TRTLLM", "1"),
-        (True, "CUTEDSL", "0"),
-        (False, "TRTLLM", "1"),
+        "backbone.layers.0.mixer.in_proj",
+        "backbone.layers.0.mixer.out_proj",
+        "backbone.layers.0.mixer.norm",
+        "backbone.layers.1.mixer.q_proj",
+        "backbone.layers.1.mixer.o_proj",
+        "backbone.layers.2.mixer.shared_experts.up_proj",
+        "backbone.layers.2.mixer.fc1_latent_proj",
+        "mtp.layers.0.eh_proj",
+        "mtp.layers.0.mixer.v_proj",
+        "mtp.layers.1.final_layernorm",
+        "mtp.layers.1.mixer.shared_experts.down_proj",
+        "mtp.layers.1.mixer.experts.511.up_proj",
     ],
 )
-def test_unpadded_prefill_requires_compact_cutedsl_adp4(
-    monkeypatch, attention_dp: bool, backend: str, compact: str
-) -> None:
-    monkeypatch.setenv("TRTLLM_ULTRA_ADP4_UNPAD_MOE", "1")
-    monkeypatch.setenv("TRTLLM_ULTRA_ADP4_COMPACT_MOE", compact)
-    config = _model_config(_mapping(enable_attention_dp=attention_dp))
-    config.moe_backend_requested = backend
-    with pytest.raises(NoTarget, match="unpadded prefill MoE requires"):
+def test_projection_quantization(targets, projection):
+    config = _model_config(_mapping())
+    config.quant_config_dict[projection] = SimpleNamespace(quant_algo=QuantAlgo.NVFP4)
+    if projection.startswith("mtp."):
+        assert routing.route(config, _llm_args(), (10, 0)) is targets["dep4"]
+        _enable_mtp(config)
+    with pytest.raises(NoTarget, match=projection):
         routing.route(config, _llm_args(), (10, 0))
 
 
-def test_unpadded_prefill_selects_cutedsl_adp4(targets, monkeypatch) -> None:
-    monkeypatch.setattr(routing, "mpi_disabled", lambda: False)
-    monkeypatch.setenv("TRTLLM_ULTRA_ADP4_UNPAD_MOE", "1")
-    monkeypatch.setenv("TRTLLM_ULTRA_ADP4_COMPACT_MOE", "1")
+def test_source_kv_and_untied_head_required(targets):
     config = _model_config(_mapping())
-    config.moe_backend_requested = "CUTEDSL"
-    assert routing.route(config, _llm_args(), (10, 0)) is targets["cutedsl"]
-
-
-def test_unpadded_prefill_refuses_breakable_prefill_graphs(monkeypatch) -> None:
-    monkeypatch.setattr(routing, "mpi_disabled", lambda: False)
-    monkeypatch.setenv("TRTLLM_ULTRA_ADP4_UNPAD_MOE", "1")
-    monkeypatch.setenv("TRTLLM_ULTRA_ADP4_COMPACT_MOE", "1")
-    config = _model_config(_mapping())
-    config.moe_backend_requested = "CUTEDSL"
     args = _llm_args()
-    args.prefill_cuda_graph_backend.value = "breakable"
-    with pytest.raises(NoTarget, match="eager prefill"):
+    assert args.kv_cache_config.dtype == "fp8"
+    config.quant_config.kv_cache_quant_algo = None
+    with pytest.raises(NoTarget, match="source checkpoint"):
+        routing.route(config, args, (10, 0))
+    config.quant_config.kv_cache_quant_algo = QuantAlgo.FP8
+    config.pretrained_config.tie_word_embeddings = True
+    with pytest.raises(NoTarget, match="lm_head"):
         routing.route(config, args, (10, 0))
 
 
-def test_unpadded_prefill_refuses_unvalidated_pg_mode(monkeypatch) -> None:
-    monkeypatch.setattr(routing, "mpi_disabled", lambda: True)
-    monkeypatch.setenv("TRTLLM_ULTRA_ADP4_UNPAD_MOE", "1")
+@pytest.mark.parametrize(
+    "excluded",
+    [
+        "backbone.layers.2.mixer.experts",
+        "model.layers.2.mixer.experts.511.*",
+        "*.experts.511.down_proj",
+        r"re:model[.]layers[.]2[.]mixer[.]experts[.]511",
+    ],
+)
+def test_excluded_remote_expert_refused(targets, excluded):
+    config = _model_config(_mapping())
+    config.quant_config.exclude_modules = [excluded]
+    with pytest.raises(NoTarget, match="excluded projection"):
+        routing.route(config, _llm_args(), (10, 0))
+
+
+def test_dense_no_quant_and_mapped_aliases(targets):
+    config = _model_config(_mapping())
+    dense = SimpleNamespace(quant_algo=QuantAlgo.NO_QUANT)
+    quants = config.quant_config_dict
+    quants["lm_head"] = dense
+    quants["backbone.layers.0.mixer.conv1d"] = dense
+    quants["model.layers.0.mixer.in_proj"] = quants.pop("backbone.layers.0.mixer.in_proj")
+    quants["model.layers.3.layers.1.mixer.experts.511.down_proj"] = SimpleNamespace(
+        quant_algo=QuantAlgo.NVFP4
+    )
+    config.quant_config.exclude_modules = ["lm_head", "mtp*", "*.mixer.conv1d"]
+    assert routing.route(config, _llm_args(), (10, 0)) is targets["dep4"]
+    _enable_mtp(config)
+    with pytest.raises(NoTarget, match="mtp.layers.1.mixer.experts.511"):
+        routing.route(config, _llm_args(), (10, 0))
+    quants["model.layers.3.layers.1.mixer.experts.511.down_proj"] = dense
+    assert routing.route(config, _llm_args(), (10, 0)) is targets["dep4"]
+    quants["backbone.layers.0.mixer.in_proj.weight"] = dense
+    with pytest.raises(NoTarget, match="in_proj.weight"):
+        routing.route(config, _llm_args(), (10, 0))
+
+
+def test_cutedsl_tactic_and_finalize(targets, monkeypatch):
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_h.adp_moe_config import compact_moe_enabled
+
+    monkeypatch.delenv("TRTLLM_ULTRA_ADP4_COMPACT_MOE", raising=False)
+    config = _model_config(_mapping())
+    config.moe_backend_requested = "AUTO"
+    config.moe_backend = "CUTEDSL"
+    assert routing.route(config, _llm_args(), (10, 0)) is targets["dep4"]
+    config.moe_tactic = "trtllm.cutedsl.grouped_gemm.nvfp4"
+    assert routing.route(config, _llm_args(), (10, 0)) is targets["cutedsl"]
+    assert compact_moe_enabled("CUTEDSL")
+    assert not compact_moe_enabled("TRTLLM")
+    config.moe_disable_finalize_fusion = True
+    with pytest.raises(NoTarget, match="fused MoE"):
+        routing.route(config, _llm_args(), (10, 0))
+
+
+def test_force_compact_trtllm_refused_before_construction(targets, monkeypatch):
     monkeypatch.setenv("TRTLLM_ULTRA_ADP4_COMPACT_MOE", "1")
     config = _model_config(_mapping())
-    config.moe_backend_requested = "CUTEDSL"
-    with pytest.raises(NoTarget, match="MPI ADP4"):
+    with pytest.raises(NoTarget, match="compact MoE"):
+        routing.route(config, _llm_args(), (10, 0))
+    config.mapping = _mapping(enable_attention_dp=False)
+    assert routing.route(config, _llm_args(), (10, 0)) is targets["tep4"]
+
+
+@pytest.mark.parametrize("flag", ["TRTLLM_ULTRA_ADP4_UNPAD_MOE", "TRTLLM_ULTRA_MTP_LAST_QUERY"])
+def test_retired_experiments_refused(monkeypatch, flag):
+    monkeypatch.setenv(flag, "1")
+    with pytest.raises(NoTarget, match=flag):
+        routing.route(_model_config(_mapping()), _llm_args(), (10, 0))
+
+
+def test_expert_and_step_token_limits(targets):
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_h.adp_moe_config import moe_token_cap
+
+    config = _model_config(_mapping())
+    for cap, expected in ((None, 8192), (512, 512), (16384, 8192)):
+        config.moe_max_num_tokens = cap
+        assert moe_token_cap(config) == expected
+        assert routing.route(config, _llm_args(), (10, 0)) is targets["dep4"]
+    config.moe_max_num_tokens = 0
+    with pytest.raises(ValueError, match="moe_config.max_num_tokens"):
+        routing.route(config, _llm_args(), (10, 0))
+    config.moe_max_num_tokens = None
+    config.max_num_tokens = 65537
+    with pytest.raises(NoTarget, match="max_num_tokens"):
+        routing.route(config, _llm_args(), (10, 0))
+
+
+def test_vocab_partition_required_only_for_tep4(targets):
+    config = _model_config(_mapping())
+    config.pretrained_config.vocab_size += 1
+    assert routing.route(config, _llm_args(), (10, 0)) is targets["dep4"]
+    config.mapping = _mapping(enable_attention_dp=False)
+    with pytest.raises(NoTarget, match="vocab_size"):
+        routing.route(config, _llm_args(), (10, 0))
+
+
+@pytest.mark.parametrize("groups, selected", [(3, 3), (0, 0), (8, 9), (256, 1)])
+def test_invalid_group_geometry(groups, selected):
+    config = _model_config(_mapping())
+    config.pretrained_config.n_group = groups
+    config.pretrained_config.topk_group = selected
+    with pytest.raises(ValueError, match="n_group"):
+        routing.route(config, _llm_args(), (10, 0))
+
+
+@pytest.mark.parametrize("selected", [1, 2])
+def test_moe_pruning_is_distinct_from_mamba_groups(targets, selected):
+    config = _model_config(_mapping())
+    config.pretrained_config.n_group = config.pretrained_config.topk_group = 2
+    assert routing.route(config, _llm_args(), (10, 0)) is targets["dep4"]
+    config.pretrained_config.n_group = 8
+    config.pretrained_config.topk_group = selected
+    with pytest.raises(ValueError, match="top-22"):
+        routing.route(config, _llm_args(), (10, 0))
+    config.moe_backend_requested = config.moe_backend = "CUTEDSL"
+    with pytest.raises(NoTarget, match="group pruning"):
+        routing.route(config, _llm_args(), (10, 0))
+
+
+@pytest.mark.parametrize("attention_dp", [True, False])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"draft_len_schedule": {1: 5}},
+        {"draft_len_schedule": {1: 5, 2: 1}},
+        {"max_concurrency": 1},
+        {"acceptance_rate_window_size": 16, "acceptance_rate_threshold": 0.5},
+    ],
+)
+def test_variable_mtp_width_refused(attention_dp, options):
+    config = _model_config(_mapping(enable_attention_dp=attention_dp))
+    _enable_mtp(config, **options)
+    with pytest.raises(ValueError, match="fixed draft width"):
+        routing.route(config, _llm_args(), (10, 0))
+
+
+@pytest.mark.parametrize("backend", [None, "TRTLLM", "CUTEDSL"])
+def test_incompatible_draft_backend(backend):
+    config = _model_config(_mapping())
+    _enable_mtp(config)
+    config.spec_config.moe_backend = backend
+    with pytest.raises(NoTarget, match="CUTLASS draft"):
+        routing.route(config, _llm_args(), (10, 0))
+
+
+@pytest.mark.parametrize("separate", [True, False])
+def test_fixed_mtp_width_full_history_and_token_clamp(targets, separate):
+    config = _model_config(_mapping())
+    _enable_mtp(config, draft_len_schedule={16: 5})
+    config.spec_config._allow_separate_draft_kv_cache = separate
+    args = _llm_args()
+    cache = args.kv_cache_config
+    cache.max_attention_window = [8192]
+    assert routing.route(config, args, (10, 0)) is targets["dep4"]
+    assert cache.max_attention_window == [8192]
+    cache.max_tokens = 2048
+    cache.max_attention_window = [2044]  # Four extra slots for a five-token draft.
+    assert routing.route(config, args, (10, 0)) is targets["dep4"]
+    cache.max_attention_window = [2043]
+    with pytest.raises(NoTarget, match="max_attention_window"):
+        routing.route(config, args, (10, 0))
+
+
+def test_window_restriction_only_affects_attention_layers(targets):
+    config = _model_config(_mapping())
+    args = _llm_args()
+    args.kv_cache_config.max_attention_window = [4096]
+    with pytest.raises(NoTarget, match="max_attention_window"):
+        routing.route(config, args, (10, 0))
+    args.kv_cache_config.max_tokens = 2048
+    assert routing.route(config, args, (10, 0)) is targets["dep4"]
+    args.kv_cache_config.max_tokens = None
+    args.kv_cache_config.max_attention_window = [512, 8192, 256]
+    assert routing.route(config, args, (10, 0)) is targets["dep4"]
+    _enable_mtp(config)
+    config.spec_config._allow_separate_draft_kv_cache = False
+    with pytest.raises(NoTarget, match="max_attention_window"):
+        routing.route(config, args, (10, 0))
+
+
+def test_effective_skip_softmax_thresholds(targets):
+    from tensorrt_llm.llmapi.llm_args import SkipSoftmaxAttentionConfig
+
+    config = _model_config(_mapping())
+    config.sparse_attention_config = SkipSoftmaxAttentionConfig(
+        threshold_scale_factor=0.0, uses_spcompress=True
+    )
+    assert routing.route(config, _llm_args(), (10, 0)) is targets["dep4"]
+    config.sparse_attention_config = SkipSoftmaxAttentionConfig(
+        threshold_scale_factor={"prefill": 1000.0, "decode": 500.0}
+    )
+    with pytest.raises(NoTarget, match="skip_softmax"):
+        routing.route(config, _llm_args(), (10, 0))
+    config.pretrained_config.sparse_attention_config = {"ignore": ["model.layers.1.self_attn"]}
+    assert routing.route(config, _llm_args(), (10, 0)) is targets["dep4"]
+    _enable_mtp(config)
+    with pytest.raises(NoTarget, match="skip_softmax"):
+        routing.route(config, _llm_args(), (10, 0))
+
+
+def test_skip_softmax_exclusion_cannot_hide_missing_calibration():
+    from tensorrt_llm.llmapi.llm_args import SkipSoftmaxAttentionConfig
+
+    config = _model_config(_mapping())
+    config.sparse_attention_config = SkipSoftmaxAttentionConfig(target_sparsity=0.5)
+    config.pretrained_config.sparse_attention_config = {"ignore": ["*"]}
+    with pytest.raises(NoTarget, match="calibration"):
         routing.route(config, _llm_args(), (10, 0))
 
 

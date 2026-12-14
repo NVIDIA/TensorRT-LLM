@@ -2942,3 +2942,98 @@ def test_mistral_large4_nvfp4_with_another_vision_encoder_does_not_match():
     config = _model_config(_mistral_large4_nvfp4_config(vision_config=vision), **_TEP4)
     with pytest.raises(ValueError, match="vision encoder or projector geometry"):
         modeling_v2_resolve(config, _llm_args("require"))
+
+
+@pytest.mark.parametrize("failure", ["config", "allocation"])
+def test_rank_local_failure_before_collective_load(monkeypatch, failure):
+    """Failed ranks must still join peers in route or pre-read agreement."""
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.pyexecutor import model_loader
+
+    class Target:
+        def finalize_collective_load(self):
+            pytest.fail("a failed load cannot enter calibration")
+
+    config = _model_config(_gpt_oss_config(), world_size=4, tp_size=4)
+    loader = model_loader.ModelLoader(_llm_args("require"), config.mapping, None, None, 128, 128)
+    checkpoint = Mock(load_config=Mock(return_value=config))
+    reports = []
+
+    def gather(report):
+        reports.append(report)
+        return [report] * 4
+
+    monkeypatch.setattr(Distributed, "get", lambda _: Mock(allgather=gather))
+    monkeypatch.setattr(_router_index, "modeling_v2_resolve", lambda *_: Target)
+    error = RuntimeError(f"rank-local {failure} failed")
+    if failure == "config":
+        checkpoint.load_config.side_effect = error
+    else:
+        monkeypatch.setattr(
+            model_loader.memory_init, "create_model_with_meta_tensors", Mock(side_effect=error)
+        )
+    with pytest.raises(RuntimeError, match=f"rank-local {failure} failed"):
+        loader.load(_DUMMY_MODEL, checkpoint)
+    if failure == "config":
+        assert reports == [(None, "RuntimeError: rank-local config failed")]
+    else:
+        assert len(reports) == 2
+        assert reports[0][0].endswith(".Target") and reports[0][1] is None
+        assert reports[1] == "RuntimeError: rank-local allocation failed"
+
+
+@pytest.mark.parametrize("mode", ["off", "auto", "require"])
+@pytest.mark.parametrize(
+    "adp,blocks,schedule,rejection,reason",
+    [
+        (True, ["moe"], {1: 2, 4: 1}, False, "collectives"),
+        (True, ["moe"], {1: 2}, False, "collectives"),
+        (False, ["attention"], {1: 2}, False, "KV history"),
+        (False, ["attention"], {1: 2, 4: 1}, True, "probability rows"),
+        (False, ["mlp"], {1: 2}, True, "probability rows"),
+        (False, ["mlp"], {1: 2}, False, None),
+        (True, ["attention", "moe"], {4: 2}, True, None),
+    ],
+)
+def test_loader_checks_ultra_mtp_after_route_selection(
+    monkeypatch, mode, adp, blocks, schedule, rejection, reason
+):
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.pyexecutor import model_loader
+    from tensorrt_llm._torch.speculative.utils import update_spec_config_from_model_config
+
+    cfg = PretrainedConfig(
+        architectures=["NemotronHForCausalLM"],
+        hidden_size=8192,
+        n_routed_experts=512,
+        num_experts_per_tok=22,
+        num_nextn_predict_layers=1,
+        mtp_layers_block_type=blocks,
+    )
+    spec = MTPDecodingConfig(
+        max_draft_len=2, draft_len_schedule=schedule, use_rejection_sampling=rejection
+    )
+    update_spec_config_from_model_config(spec, cfg)
+    config = _model_config(
+        cfg,
+        spec_config=spec,
+        world_size=4,
+        tp_size=4,
+        moe_tp_size=1,
+        moe_ep_size=4,
+        enable_attention_dp=adp,
+    )
+    args = _llm_args(mode, max_batch_size=4, disable_overlap_scheduler=False)
+    loader = model_loader.ModelLoader(args, config.mapping, spec, None, 128, 128)
+    checkpoint = Mock(load_config=Mock(return_value=config))
+    # Exercise the shared guard even on a V1 fallback or a replacement-head
+    # implementation that bypasses the original V2 family's narrower checks.
+    target = type("Target", (), {}) if mode == "require" else None
+    monkeypatch.setattr(_router_index, "modeling_v2_resolve", lambda *_: target)
+    monkeypatch.setattr(Distributed, "get", lambda _: Mock(allgather=lambda status: [status] * 4))
+    if reason is None:
+        resolved = loader._load_and_validate_config(_DUMMY_MODEL, checkpoint)
+        assert resolved.modeling_v2_target is target
+    else:
+        with pytest.raises(ValueError, match=reason):
+            loader._load_and_validate_config(_DUMMY_MODEL, checkpoint)

@@ -13,6 +13,10 @@ from flashinfer.norm.kernels.rmsnorm import RMSNormKernel
 from flashinfer.norm.utils import row_reduce_sum_multirow
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm import (
+    flashinfer_fused_add_rmsnorm,
+)
+from tensorrt_llm.logger import logger
 
 HIDDEN = 8192
 
@@ -195,3 +199,20 @@ class MoeAddRmsnorm(OpWrapper):
 
 
 moe_add_rmsnorm = MoeAddRmsnorm()
+
+
+def separate_moe_output_norm(routed, shared, residual, weight, eps, phase):
+    """Preserve BF16 intermediate rounding on the general path."""
+    return flashinfer_fused_add_rmsnorm(routed + shared, residual, weight, eps)
+
+
+def fused_moe_output_norm(routed, shared, residual, weight, eps, phase):
+    """Dispatch only eligible layouts to the fixed-width SM100 op."""
+    if not can_fuse_moe_add_rmsnorm(routed, shared, residual, weight, eps):
+        return separate_moe_output_norm(routed, shared, residual, weight, eps, phase)
+    result = moe_add_rmsnorm(routed, shared, residual, weight, eps)
+    logger.info_once(
+        f"Ultra Modeling V2 MoE output fusion executed ({phase})",
+        key=f"ultra_moe_output_fusion_{phase}",
+    )
+    return result

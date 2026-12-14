@@ -30,7 +30,7 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.selective_state_u
 __extra_import_path__ = ["../../../.."]
 from _validating import ULP, certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
-assert torch.cuda.is_available(), "selective_state_update requires a CUDA device"
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 DEV = "cuda"
 PAD_SLOT_ID = -1
@@ -97,8 +97,9 @@ def _dt_exposure(args: list) -> tuple:
     with `d S / d dt = A S0 e^(A dt) + x B` and `d y / d dt = C . d S / d dt`."""
     state, x, dt, A, B, C, _, _, dt_bias, _, slots = args[:11]
     rep = x.shape[1] // B.shape[1]
-    live = (slots != PAD_SLOT_ID).view(-1, 1, 1, 1)
-    s0 = torch.where(live, state[slots.long().clamp_min(0)].float().abs(), 0.0)
+    live = slots != args[11]
+    s0 = torch.zeros((slots.numel(), *state.shape[1:]), device=state.device)
+    s0[live] = state[slots[live].long()].float().abs()
     v = dt.float() + dt_bias.float()
     dtf = torch.where(v <= 20.0, torch.log1p(torch.exp(v)), v)[..., None]
     a = A.float()
@@ -186,33 +187,76 @@ def _magnitude(args: list) -> tuple:
     return op.reference(*mags)
 
 
-def _check(case: SimpleNamespace, before: torch.Tensor) -> None:
+def _check(case: SimpleNamespace, before: torch.Tensor, *, metadata=None, discarded=()) -> None:
     """`out` and the named slots against `reference`, every other byte bitwise."""
     args = case.args
     pool, slots, out = args[0], args[10], args[12]
     ref_args = list(args)
     layer = case.base.shape[1] // 2
     ref_args[0] = before[:, layer]
-    ref_y, ref_pool = op.reference(*ref_args)
+    named = slots[slots != args[11]].long().unique()
+    expect = before.clone()
+    expect[named, layer] = case.base[named, layer]
+    assert torch.equal(case.base.view(torch.uint8), expect.view(torch.uint8)), (
+        "the op wrote outside the named slots' sub-pages"
+    )
+    ref_y, ref_pool = op.reference(*ref_args, attn_metadata=metadata)
+    if len(discarded) == slots.numel():
+        return
+    keep = torch.ones_like(slots, dtype=torch.bool)
+    if discarded:
+        keep[list(discarded)] = False
+        # Dummy outputs and the contents of their private pages are discarded.
+        ref_args[10] = slots.masked_fill(~keep, args[11])
     mag_y, mag_pool = _magnitude(ref_args)
     exposure_y, exposure_state = _dt_exposure(ref_args)
-    _gate(out, ref_y, mag_y, Y_BAND, ULP[torch.bfloat16], exposure_y)
-    rows = slots != PAD_SLOT_ID
+    _gate(out[keep], ref_y[keep], mag_y[keep], Y_BAND, ULP[torch.bfloat16], exposure_y[keep])
+    rows = keep & (slots != args[11])
     live = slots[rows].long()
+    if live.numel() == 0:
+        return
     if pool.dtype == torch.float16:
         band, unit, floor = FP16_STATE_BAND, ULP[torch.float16], 2.0**-24
     else:
         band, unit, floor = FP32_STATE_BAND, ULP[torch.float32], 0.0
     _gate(pool[live], ref_pool[live], mag_pool[live], band, unit, exposure_state[rows], floor)
-    expect = before.clone()
-    expect[live, layer] = case.base[live, layer]
-    assert torch.equal(case.base, expect), "the op wrote outside the named slots' sub-pages"
+
+
+def _check_stochastic_update(case, rounds):
+    # Starting at 1, add softplus(0) * 2**-11. A deterministic nearest
+    # conversion would drop every update. An unbiased conversion advances
+    # about 35% of the elements by one FP16 step.
+    pool, x, dt, a, b, c, d, _, bias = case.args[:9]
+    pool.fill_(1)
+    x.fill_(1)
+    a.zero_()
+    b.fill_(2**-11)
+    c.fill_(1 / DSTATE)
+    d.zero_()
+    bias.zero_()
+    case.args[2] = torch.zeros_like(case.dt_raw, dtype=d.dtype)[:, :, None].expand_as(dt)
+    kwargs = dict(rand_seed=torch.tensor([37], device=DEV), philox_rounds=rounds)
+    before = case.base.clone()
+    expected_out, expected_pool = op.reference(*case.args, **kwargs)
+    actual = op(*case.args, **kwargs)
+    torch.testing.assert_close(actual, expected_out, rtol=0, atol=0)
+    slots = case.args[10].long()
+    updated = pool[slots].float()
+    assert updated.unique().tolist() == [1.0, 1.0 + 2**-10]
+    # Six standard errors of a Bernoulli step, using variance <= 1/4.
+    tolerance = 3 * 2**-10 / updated.numel() ** 0.5
+    torch.testing.assert_close(updated.mean(), expected_pool[slots].mean(), rtol=0, atol=tolerance)
+    before[slots, before.shape[1] // 2] = pool[slots]
+    assert torch.equal(case.base, before)
 
 
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest resolves the fixture by this name
     certifying(op)
     case = _case(cell.spec, _seed(cell.why))
+    if "philox_rounds" in cell.spec:
+        _check_stochastic_update(case, cell.spec["philox_rounds"])
+        return
     before = case.base.clone()
     returned = op(*case.args)
     assert returned is case.args[12], "returns the out it wrote"
@@ -386,3 +430,52 @@ def test_guard_refuses_what_the_op_answers_silently_wrong(hazard: str) -> None:
     with pytest.raises(AssertionError):
         with validating(op):
             op(*_guard_case(hazard).args)
+
+
+def _metadata(ids):
+    # Deliberately include a context and trailing spare ID outside the generation slice.
+    reserved = {80: 4, 81: 4, 82: 5}
+    manager = SimpleNamespace(
+        discarded_state_slots=lambda requests: [reserved.get(r) for r in requests]
+    )
+    return SimpleNamespace(
+        num_contexts=1, num_seqs=1 + len(ids), request_ids=[82, *ids, 99], kv_cache_manager=manager
+    )
+
+
+@pytest.mark.parametrize("pad", [-7, 99])
+@pytest.mark.parametrize("all_dummy", [False, True])
+def test_padded_graph_slots_and_dirty_zero(pad, all_dummy, certifying):  # noqa: F811
+    certifying(op)
+    ids = (80,) * 8 if all_dummy else (1, 2, 3, 4, 5, 80, 80, 80)
+    slots = (4,) * 8 if all_dummy else (1, 2, 3, pad, 6, 4, 4, 4)
+    case = _case(dict(batch=8, pool_slots=7, slots=slots), seed=423)
+    case.args[11] = pad
+    case.args[0][0].fill_(torch.nan)
+    before = case.base.clone()
+    md = _metadata(ids)
+    op(*case.args, attn_metadata=md)
+    _check(case, before, metadata=md, discarded=tuple(i for i, r in enumerate(ids) if r == 80))
+
+
+@pytest.mark.parametrize(
+    "ids, slots",
+    [
+        ((80,), (3,)),
+        ((80, 1), (4, 4)),
+        ((1, 80), (4, 4)),
+        ((80, 81), (4, 4)),
+        ((82,), (5,)),
+    ],
+)
+def test_discarded_rows_still_require_correct_private_ownership(ids, slots):
+    case = _case(dict(batch=len(ids), pool_slots=5, slots=slots), seed=27)
+    with pytest.raises(AssertionError):
+        op.is_valid(*case.args, attn_metadata=_metadata(ids))
+
+
+def test_strided_slots_are_unsafe_for_decode():
+    case = _case(dict(batch=2, pool_slots=4, slots=(1, 2)), seed=27)
+    case.args[10] = case.args[10].repeat_interleave(2)[::2]
+    with pytest.raises(AssertionError, match="unit-stride"):
+        op.is_valid(*case.args)

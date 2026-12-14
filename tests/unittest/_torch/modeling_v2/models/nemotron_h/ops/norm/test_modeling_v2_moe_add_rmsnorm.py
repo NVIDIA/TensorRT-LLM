@@ -93,5 +93,6 @@ def test_metadata_guard():
     routed, shared, residual, weight = _operands(4, 3)
     assert not can_fuse_moe_add_rmsnorm(routed, shared, routed, weight, 1e-5)
     assert not can_fuse_moe_add_rmsnorm(routed[:0], shared[:0], residual[:0], weight, 1e-5)
-    assert not can_fuse_moe_add_rmsnorm(routed[:, ::2], shared, residual, weight, 1e-5)
+    backing = routed.new_empty((4, HIDDEN * 2))
+    assert not can_fuse_moe_add_rmsnorm(backing[:, ::2], shared, residual, weight, 1e-5)
     assert not can_fuse_moe_add_rmsnorm(routed, shared, residual, weight, 0)

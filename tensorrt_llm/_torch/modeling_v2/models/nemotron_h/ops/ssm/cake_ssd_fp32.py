@@ -6,7 +6,14 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-from ._cake_ssd_fp32_adapter import GROUPS, HEAD_DIM, HEADS, STATE_DIM, launch_cake_ssd_fp32
+from ._cake_ssd_fp32_adapter import (
+    GROUPS,
+    HEAD_DIM,
+    HEADS,
+    STATE_DIM,
+    CakeSsdRunners,
+    launch_cake_ssd_fp32,
+)
 
 
 class CakeSsdFp32(OpWrapper):
@@ -68,8 +75,8 @@ class CakeSsdFp32(OpWrapper):
     note = """
     Explicit public FlashInfer SSDCombined(..., backend='cake',
     io_dtype=BF16, state_dtype=FP32); no generic env-controlled SSD route.
-    The adapter caches separate runners per device, current stream and initial
-    state presence, matching Cake's constructor constraint. It forwards only
+    Each engine owns separate runners per device, stream and initial state
+    presence, matching Cake's constructor constraint. It forwards only
     cu_seqlens, not the incompatible chunk-index/offset triple. Inputs and
     states are passed explicitly; no request contents are cached by the entry.
 
@@ -136,8 +143,11 @@ class CakeSsdFp32(OpWrapper):
         initial_states: torch.Tensor | None,
         cu_seqlens: torch.Tensor,
         out: torch.Tensor,
+        runners: CakeSsdRunners,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return launch_cake_ssd_fp32(x, dt, A, B, C, D, dt_bias, initial_states, cu_seqlens, out)
+        return launch_cake_ssd_fp32(
+            x, dt, A, B, C, D, dt_bias, initial_states, cu_seqlens, out, runners
+        )
 
     def reference(
         self,
@@ -151,6 +161,7 @@ class CakeSsdFp32(OpWrapper):
         initial_states: torch.Tensor | None,
         cu_seqlens: torch.Tensor,
         out: torch.Tensor,
+        runners: CakeSsdRunners,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Sequential FP32 recurrence, independent of either SSD implementation.
 
@@ -194,9 +205,16 @@ class CakeSsdFp32(OpWrapper):
         initial_states: torch.Tensor | None,
         cu_seqlens: torch.Tensor,
         out: torch.Tensor,
+        runners: CakeSsdRunners,
     ) -> None:
-        """The adapter/native API reject unsupported metadata loudly."""
-        return None
+        """Require exactly one packed sequence range per initial state."""
+        offsets = cu_seqlens.tolist()
+        assert len(offsets) >= 2 and offsets[0] == 0 and offsets[-1] == x.shape[1], (
+            "cu_seqlens must cover the packed input"
+        )
+        assert all(a < b for a, b in zip(offsets, offsets[1:])), "invalid sequence lengths"
+        if initial_states is not None:
+            assert initial_states.shape[0] == len(offsets) - 1
 
 
 cake_ssd_fp32 = CakeSsdFp32()

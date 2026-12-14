@@ -13,17 +13,15 @@ arbitrary checkpoint projections is a separate GSM8K measurement.
 import json
 import math
 import os
-import statistics
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import torch
 
 __extra_import_path__ = ["."]
-from _moe_lockstep import lockstep  # noqa: E402
+from _moe_lockstep import launch_four, lockstep  # noqa: E402
 
 DEADLINE_S = 600
 HIDDEN, LATENT, INTERMEDIATE, EXPERTS, LOCAL_EXPERTS, TOP_K = 8192, 2048, 5120, 512, 128, 22
@@ -36,7 +34,9 @@ CASES = (
 
 def _layer(rank):
     from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_nvfp4__sm_100__dep4 import (
-        modeling,
+        layers as modeling,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_nvfp4__sm_100__dep4 import (
         weights,
     )
 
@@ -165,16 +165,19 @@ def _distribution(actual, expected):
 
 
 def _calls(rank, modeling, layer, dims, value, counts):
+    from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
+    from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducescatter
+
     pad = max(counts) - value.shape[0]
 
     def padded():
         return torch.nn.functional.pad(value, (0, 0, 0, pad)) if pad else value
 
     def reduce(partial):
-        return modeling.reducescatter(partial, None, list(range(rank.world)))[: value.shape[0]]
+        return reducescatter(partial, None, list(range(rank.world)))[: value.shape[0]]
 
     def baseline():
-        gathered = modeling.allgather(padded().contiguous(), None, list(range(rank.world)))
+        gathered = allgather(padded().contiguous(), None, list(range(rank.world)))
         return reduce(modeling._routed_experts(layer, gathered, dims, "CUTEDSL"))
 
     def compact():
@@ -183,29 +186,16 @@ def _calls(rank, modeling, layer, dims, value, counts):
     return padded, baseline, compact
 
 
-def _timings(rank, call):
-    samples = []
-    for _ in range(5):
-        rank.barrier()
-        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        start.record()
-        output = call()
-        end.record()
-        end.synchronize()
-        samples.append(start.elapsed_time(end))
-        assert output.shape[-1] == LATENT
-    medians = rank.comm.allgather(statistics.median(samples))
-    return dict(per_rank_median_ms=medians, max_rank_median_ms=max(medians))
-
-
 def _check_cases(rank, modeling, layer, dims, records):
+    from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
+
     for name, counts, dummy in CASES:
         value = _input(rank.rank, counts[rank.rank], 97001, dummy)
         padded, baseline, compact = _calls(rank, modeling, layer, dims, value, counts)
         rank.barrier()
         # Transport has a zero-error contract. The independent full-hidden
         # path computes the reference before the real grouped payload exchange.
-        hidden = modeling.allgather(padded().contiguous(), None, list(range(rank.world)))
+        hidden = allgather(padded().contiguous(), None, list(range(rank.world)))
         expected_payloads = _payloads(modeling, layer, dims, hidden)
         gathered_payloads = modeling.allgather_payloads(
             _payloads(modeling, layer, dims, padded()), rank.mapping, dim=0, sizes=None
@@ -231,12 +221,10 @@ def _check_cases(rank, modeling, layer, dims, records):
         else:
             assert torch.count_nonzero(actual).item() > 0, "nonempty test returned no signal"
         error_per_rank = rank.comm.allgather(metrics)
-        timing = {"full_hidden": _timings(rank, baseline), "compact": _timings(rank, compact)}
         record = dict(
             counts=counts,
             dummy_rank=dummy,
             errors=error_per_rank,
-            timing=timing,
             bf16_mtp_transport_exact=True,
         )
         records[name] = record
@@ -244,53 +232,6 @@ def _check_cases(rank, modeling, layer, dims, records):
             print("ULTRA_COMPACT_CASE", name, json.dumps(record), flush=True)
         del hidden, expected_payloads, gathered_payloads, expected, actual
         rank.barrier()
-
-
-def _check_decode_timings(rank, modeling, layer, dims, records):
-    timings = {}
-    for rows in (10, 60):
-        counts = (rows,) * rank.world
-        value = _input(rank.rank, rows, 97451, None)
-        _, baseline, compact = _calls(rank, modeling, layer, dims, value, counts)
-        for call in (baseline, compact):
-            for _ in range(2):
-                call()
-            rank.barrier()
-        timings[str(rows)] = {
-            "full_hidden": _timings(rank, baseline),
-            "compact": _timings(rank, compact),
-        }
-        # Keep the nonzero random inputs unchanged for both captures. The
-        # zero-input replay control below intentionally routes differently.
-        captures = []
-        for label, call in (("full_hidden", baseline), ("compact", compact)):
-            side = torch.cuda.Stream()
-            side.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(side):
-                for _ in range(2):
-                    call()
-            torch.cuda.current_stream().wait_stream(side)
-            rank.barrier()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                output = call()
-            captures.append((label, graph, output))
-            rank.barrier()
-        graph_timings = {}
-        for label, graph, output in captures:
-            for _ in range(2):
-                graph.replay()
-            rank.barrier()
-
-            def replay():
-                graph.replay()
-                return output
-
-            graph_timings[label] = _timings(rank, replay)
-        timings[str(rows)]["graph"] = graph_timings
-        if rank.rank == 0:
-            print("ULTRA_COMPACT_DECODE_TIMING", rows, json.dumps(timings[str(rows)]), flush=True)
-    records["decode_timings"] = timings
 
 
 def _check_graph(rank, modeling, layer, dims, records):
@@ -339,7 +280,6 @@ def _check_calibration_guard(rank, records):
     from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_nvfp4__sm_100__dep4 import (
         weights,
     )
-    from tensorrt_llm._torch.models.checkpoints.hf.rank_striped_read_ahead import coordinate_error
 
     core = SimpleNamespace(
         dims=SimpleNamespace(attn_layers=[], moe_layers=[0]),
@@ -347,34 +287,22 @@ def _check_calibration_guard(rank, records):
             "l0_ex_fc1_is": torch.ones(LOCAL_EXPERTS, device="cuda"),
             "l0_ex_fc2_is": torch.ones(LOCAL_EXPERTS, device="cuda"),
         },
-        unpad_prefill_moe=False,
+        compact_moe=True,
+        compact_required=False,
         model_config=SimpleNamespace(mapping=rank.mapping),
     )
     if rank.rank == 1:
         core.w["l0_ex_fc1_is"][0] = 2
-    local_error = None
-    try:
-        weights.MODEL_WEIGHTS._check_loaded(core, core.dims)
-    except AssertionError as exc:
-        local_error = exc
-    error = coordinate_error(rank.comm, "materialization", local_error)
-    assert error is not None and "Rank 1" in str(error) and "differs across experts" in str(error)
-
+    with pytest.raises(ValueError, match="Rank 1.*differs across experts"):
+        weights.MODEL_WEIGHTS.can_exchange_quantized_inputs(core)
     core.w["l0_ex_fc1_is"].fill_(1)
-    weights.MODEL_WEIGHTS._check_loaded(core, core.dims)
     assert weights.MODEL_WEIGHTS.can_exchange_quantized_inputs(core)
     if rank.rank == 1:
         core.w["l0_ex_fc1_is"].fill_(2)
-    with patch.dict(os.environ):
-        os.environ.pop("TRTLLM_ULTRA_ADP4_COMPACT_MOE", None)
-        assert not weights.MODEL_WEIGHTS.can_exchange_quantized_inputs(core)
-        core.unpad_prefill_moe = True
-        with pytest.raises(ValueError, match="across all expert-parallel ranks"):
-            weights.MODEL_WEIGHTS.can_exchange_quantized_inputs(core)
-        core.unpad_prefill_moe = False
-        os.environ["TRTLLM_ULTRA_ADP4_COMPACT_MOE"] = "1"
-        with pytest.raises(ValueError, match="across all expert-parallel ranks"):
-            weights.MODEL_WEIGHTS.can_exchange_quantized_inputs(core)
+    assert not weights.MODEL_WEIGHTS.can_exchange_quantized_inputs(core)
+    forced = SimpleNamespace(**(vars(core) | {"compact_required": True}))
+    with pytest.raises(ValueError, match="across all expert-parallel ranks"):
+        weights.MODEL_WEIGHTS.can_exchange_quantized_inputs(forced)
     records["calibration_guard"] = rank.comm.allgather(True)
     assert records["calibration_guard"] == [True] * rank.world
     rank.barrier()
@@ -402,7 +330,6 @@ def _rank_main(args):
             [
                 lambda: _check_calibration_guard(rank, records),
                 lambda: _check_cases(rank, modeling, layer, dims, records),
-                lambda: _check_decode_timings(rank, modeling, layer, dims, records),
                 lambda: _check_graph(rank, modeling, layer, dims, records),
             ],
         )
@@ -425,12 +352,20 @@ def _rank_main(args):
 
 @pytest.mark.large
 def test_ultra_compact_moe_four_ranks():
-    lockstep.spawn(__file__, lockstep.parse_args(["--world-size", "4"]), DEADLINE_S)
+    if torch.cuda.device_count() < 4 or any(
+        torch.cuda.get_device_capability(i) != (10, 0) for i in range(4)
+    ):
+        pytest.skip("requires four visible SM100 GPUs")
+    launch_four(__file__, lockstep.parse_args([]))
 
 
 if __name__ == "__main__":
     options = lockstep.parse_args(sys.argv[1:])
+    if options.world_size not in (None, 4):
+        raise ValueError("Ultra needs exactly four MPI ranks")
     if options.rank_worker:
         _rank_main(options)
-    else:
+    elif "--launch-child" in sys.argv:
         lockstep.spawn(__file__, options, DEADLINE_S)
+    else:
+        launch_four(__file__, options)

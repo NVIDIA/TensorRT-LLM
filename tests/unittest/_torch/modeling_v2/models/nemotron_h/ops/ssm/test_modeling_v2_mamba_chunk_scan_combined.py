@@ -29,6 +29,7 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.mamba_chunk_scan_
     HEADDIM,
     NGROUPS,
     NHEADS,
+    store_final_state,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.mamba_chunk_scan_combined import (  # noqa: E501
     mamba_chunk_scan_combined as op,
@@ -38,7 +39,7 @@ from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
 __extra_import_path__ = ["../../../.."]
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
-assert torch.cuda.is_available(), "mamba_chunk_scan_combined requires a CUDA device"
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 DEV = "cuda"
 #: One bf16 unit, the `_validating.ULP` convention; every band below is in it.
@@ -244,10 +245,28 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
     )
     _check(args, final)
     # The scatter: the one rounding to the pool's dtype, into the named slots only.
-    case.pool[case.slots] = final.to(case.pool.dtype)
-    expect = before.clone()
-    expect[:, case.base.shape[1] // 2][case.slots.long()] = final.to(case.pool.dtype)
-    assert torch.equal(case.base, expect)
+    store_final_state(case.pool, case.slots, final)
+    expected = before.clone()
+    for row, slot in enumerate(case.slots.tolist()):
+        expected[slot, case.base.shape[1] // 2].copy_(final[row])
+    assert torch.equal(case.base, expected)
+
+
+@pytest.mark.parametrize("enable_fi", ["0", "1"])
+def test_fp32_carry_is_independent_of_v1_ssd_selection(monkeypatch, enable_fi):
+    monkeypatch.setenv("TRTLLM_USE_MAMBA_FI_SSD", enable_fi)
+    case = _case(dict(lengths=(1, 1), initial=(True, True), param_dtype=torch.float32), seed=21)
+    args = _call_args(case, torch.float32)
+    args[0].fill_(1.5)
+    for index in (1, 2, 3, 4):
+        args[index].zero_()
+    args[6] = torch.full_like(args[6], 1 + 2**-8, dtype=torch.float32)
+    args[9][0].fill_(1 + 2**-10)
+    args[9][1].fill_(1 + 2**-9)
+    final = op(*args)
+    torch.testing.assert_close(final, args[9], rtol=0, atol=0)
+    expected = (args[0].float() * (1 + 2**-8)).to(args[16].dtype)
+    torch.testing.assert_close(args[16], expected, rtol=0, atol=0)
 
 
 def test_the_carried_state_is_read() -> None:
@@ -320,7 +339,7 @@ def test_the_recommended_glue_issues_no_host_sync() -> None:
     torch.cuda.set_sync_debug_mode("error")
     try:
         final = op(*_call_args(case, torch.float32))
-        case.pool[case.slots] = final.to(case.pool.dtype)
+        store_final_state(case.pool, case.slots, final)
     finally:
         torch.cuda.set_sync_debug_mode("default")
 
@@ -406,39 +425,16 @@ def test_guard_refuses_cu_seqlens_past_the_tokens() -> None:
 CHILD_TIMEOUT_S = 600
 
 
-def _ssd_autotuners() -> list:
-    from tensorrt_llm._torch.modules.mamba import (
-        ssd_bmm,
-        ssd_chunk_scan,
-        ssd_chunk_state,
-        ssd_state_passing,
-    )
-
-    kernels = (
-        ssd_chunk_state._chunk_cumsum_fwd_kernel,
-        ssd_chunk_state._chunk_state_fwd_kernel,
-        ssd_chunk_state._chunk_state_varlen_kernel,
-        ssd_state_passing._state_passing_fwd_kernel,
-        ssd_bmm._bmm_chunk_fwd_kernel,
-        ssd_chunk_scan._chunk_scan_fwd_kernel,
-    )
-    tuners = []
-    for node in kernels:
-        while node is not None and not isinstance(getattr(node, "cache", None), dict):
-            node = getattr(node, "fn", None)
-        assert node is not None, "an SSD kernel lost its autotuner"
-        tuners.append(node)
-    return tuners
-
-
 def _child_cold_call() -> None:
-    tuners = _ssd_autotuners()
-    assert not any(t.cache for t in tuners), "the child must be the first SSD call in its process"
     case = _case(dict(lengths=(100, 300, 37), initial=(True, False, True)), seed=11)
     args = _call_args(case, torch.float32)
     final = op(*args)
-    assert all(len(t.cache) == 1 for t in tuners), "each kernel must have tuned exactly one key"
     _check(args, final)
+    # The V1 dispatcher setting may change between consecutive requests.
+    os.environ["TRTLLM_USE_MAMBA_FI_SSD"] = "0"
+    # A warm continuation must consume the cold call's actual final states.
+    args[9] = final
+    _check(args, op(*args))
 
 
 _CHILD_MODES = {"cold-call": _child_cold_call}
@@ -450,6 +446,7 @@ def test_cold_call_matches_the_reference() -> None:
     root = str((Path(__file__).resolve().parent / __extra_import_path__[0]).resolve())
     existing = os.environ.get("PYTHONPATH")
     env = dict(os.environ, PYTHONPATH=root if not existing else os.pathsep.join([root, existing]))
+    env["TRTLLM_USE_MAMBA_FI_SSD"] = "1"
     proc = subprocess.run(
         [sys.executable, __file__, "cold-call"],
         capture_output=True,

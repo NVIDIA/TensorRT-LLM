@@ -40,36 +40,6 @@ G1 = 137.0  # activation global scale, as the shared runner's test draws it
 _ROUTING_ARGS = dict(routing_method_type=2, n_group=1, topk_group=1, routed_scaling_factor=5.0)
 
 
-def blk32_row_perm(rows: int, device=None) -> torch.Tensor:
-    """Gather index of trtllm-gen's 32-row block shuffle (epilogue tile M 128).
-
-    Within each block of 32 rows, source row `4u + v` lands at destination row `8v + u`.
-    """
-    assert rows % 32 == 0, f"{rows} rows is not a whole number of 32-row blocks"
-    j = torch.arange(32, device=device)
-    src = torch.empty_like(j)
-    src[(j % 4) * 8 + j // 4] = j
-    block_base = torch.arange(rows // 32, device=device).repeat_interleave(32) * 32
-    return src.repeat(rows // 32) + block_base
-
-
-def swizzle_128x4(sf: torch.Tensor) -> torch.Tensor:
-    """trtllm-gen's 128x4 block-scale swizzle per expert, viewed back as `[E, M, C]`."""
-    e, m, c = sf.shape
-    assert m % 128 == 0 and c % 4 == 0, f"[{m}, {c}] block scales would need padding"
-    v = sf.reshape(e, m // 128, 4, 32, c // 4, 4).permute(0, 1, 4, 3, 2, 5)
-    return v.reshape(e, m, c).contiguous()
-
-
-def single_layout(packed: torch.Tensor, block_scales: torch.Tensor):
-    """An NVFP4 stack the kernel reads as one matrix (Relu2's FC1, every FC2): rows
-    block-shuffled, the scales then 128x4-swizzled. No gate half to interleave."""
-    perm = blk32_row_perm(packed.shape[1], packed.device)
-    weights = packed.index_select(1, perm).contiguous()
-    scales = block_scales.view(torch.uint8).index_select(1, perm)
-    return weights, swizzle_128x4(scales).view(torch.float8_e4m3fn)
-
-
 def relu2_scalars(up_input_scale, up_weight_scale_2, down_input_scale, down_weight_scale_2):
     """`(output1_scale_scalar, output1_scale_gate_scalar, output2_scale_scalar)`, each `[E]`
     fp32, from a ModelOpt checkpoint's layer-shared input scales and per-expert weight
@@ -117,8 +87,9 @@ def ultra_layer():
             dn_p, dn_s, dn_c = H._rand_nvfp4(num_experts, hidden, inter, gen)
             up_ws2 = _rand_weight_scale_2(num_experts, gen)
             dn_ws2 = _rand_weight_scale_2(num_experts, gen)
-            w1, s1 = single_layout(up_p, up_s)
-            w2, s2 = single_layout(dn_p, dn_s)
+            # Neither projection has a gate half to interleave.
+            w1, s1 = H._prep_fc2(up_p, up_s)
+            w2, s2 = H._prep_fc2(dn_p, dn_s)
             cache["args"] = dict(
                 gemm1_weights=w1,
                 gemm1_weights_scale=s1,

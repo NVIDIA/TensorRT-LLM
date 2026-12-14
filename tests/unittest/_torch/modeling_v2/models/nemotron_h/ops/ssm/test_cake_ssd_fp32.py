@@ -7,27 +7,33 @@ FP32 state-retention negative control and warmed side-stream CUDA graph.
 The full prefill envelope uses the large test marker.
 """
 
+import gc
 import math
+import weakref
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm import prefill
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm._cake_ssd_fp32_adapter import (
     GROUPS,
     HEAD_DIM,
     HEADS,
     MAX_TOKENS,
     STATE_DIM,
-    _runner,
+    CakeSsdRunners,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.cake_ssd_fp32 import (
     cake_ssd_fp32 as op,
 )
 
-__extra_import_path__ = ["../.."]
+__extra_import_path__ = ["../../../.."]
 from _validating import certifying  # noqa: E402,F401 — fixture by name
 
-assert torch.cuda.is_available(), "Cake SSD certification requires a CUDA device"
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0),
+    reason="requires SM100",
+)
 
 
 def _inputs(lengths, carried=False, strided=False, dt_fp32=False, dt_strided=False):
@@ -67,6 +73,7 @@ def _inputs(lengths, carried=False, strided=False, dt_fp32=False, dt_strided=Fal
     else:
         dt = random((1, tokens, HEADS), dt_dtype)
     return dict(
+        runners=CakeSsdRunners(),
         x=x,
         dt=dt,
         A=-torch.linspace(0.25, 1.25, HEADS, device="cuda", dtype=torch.float32),
@@ -153,7 +160,7 @@ def test_fp32_state_identity_and_bf16_downgrade_control(certifying):  # noqa: F8
     assert torch.count_nonzero(actual[0]).item() == 0
 
 
-def test_split_continuation_uses_fp32_final_and_separate_runners(certifying):  # noqa: F811
+def test_split_continuation_uses_fp32_final(certifying):  # noqa: F811
     certifying(op)
     args = _inputs((49,), strided=True)
     full = op(**args)
@@ -171,9 +178,21 @@ def test_split_continuation_uses_fp32_final_and_separate_runners(certifying):  #
     first = op(**part(0, 17, None))
     second = op(**part(17, 49, first[1]))
     _compare((torch.cat([first[0], second[0]], dim=1), second[1]), full)
+
+
+def test_engine_release_does_not_retain_or_invalidate_another_engine():
+    first, second = _inputs((7,)), _inputs((7,))
     device = torch.cuda.current_device()
     stream = int(torch.cuda.current_stream().cuda_stream)
-    assert _runner(device, stream, False) is not _runner(device, stream, True)
+    op(**first)
+    op(**second)
+    torch.cuda.synchronize()
+    release = weakref.ref(first["runners"].get(device, stream, False))
+    del first
+    gc.collect()
+    assert release() is None
+    second["x"].mul_(0.5)
+    _compare(op(**second), op.reference(**second))
 
 
 def test_cached_calls_keep_prior_final_states_and_read_new_values(certifying):  # noqa: F811
@@ -183,6 +202,7 @@ def test_cached_calls_keep_prior_final_states_and_read_new_values(certifying):  
     _compare(first, op.reference(**args))
     saved_final = first[1].clone()
     changed = _inputs((17,), carried=True, strided=True)
+    changed["runners"] = args["runners"]
     changed["x"].mul_(-0.5)
     changed["initial_states"].mul_(0.25)
     second = op(**changed)
@@ -261,3 +281,37 @@ def test_context_above_envelope_raises_without_large_storage():
     args["x"] = args["x"].expand(1, MAX_TOKENS + 1, HEADS, HEAD_DIM)
     with pytest.raises(ValueError, match=f"1 <= T <= {MAX_TOKENS}"):
         op(**args)
+
+
+@pytest.mark.parametrize("offsets", [(0, 3, 7), (1, 4, 8), (0, 8, 8), (0, 2, 9)])
+def test_cumulative_lengths_cover_every_token(offsets):
+    args = _inputs((4, 4), carried=True)
+    args["cu_seqlens"] = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+    with pytest.raises(AssertionError):
+        op.is_valid(**args)
+
+
+def test_prefill_falls_back_above_cake_limit(monkeypatch):
+    from types import SimpleNamespace
+
+    metadata = SimpleNamespace(chunk_size=128, seq_idx=None, chunk_indices=None, chunk_offsets=None)
+    monkeypatch.setattr(prefill, "mamba_chunk_scan_combined", lambda *args: "triton")
+    monkeypatch.setattr(prefill, "cake_ssd_fp32", lambda *args, **kw: (None, "cake"))
+    for tokens, backend in [(16384, "cake"), (16385, "triton")]:
+        x = torch.empty((1, tokens, 256, 64), device="meta")
+        result = prefill.prefill_scan(
+            x,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            metadata,
+            cake_d=torch.empty(256, device="meta"),
+            runners=CakeSsdRunners(),
+        )
+        assert result == backend

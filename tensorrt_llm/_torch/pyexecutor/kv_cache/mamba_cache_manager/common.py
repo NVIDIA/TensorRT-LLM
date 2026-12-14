@@ -311,21 +311,15 @@ def _is_disagg_context_server(is_disagg: bool) -> bool:
     return is_disagg and os.getenv("TRTLLM_DISAGG_ROLE") == "context"
 
 
-def _get_num_cuda_graph_padding_dummy_slots(
+def _reachable_draft_lengths(
     spec_config: Optional["DecodingBaseConfig"],
     max_batch_size: int,
-) -> int:
-    """Return the number of persistent CUDA-graph padding dummy IDs.
-
-    This is computed before ``ModelEngine`` exists and covers draft lengths
-    reachable at every batch size, including the zero-length acceptance-rate
-    fallback. ``compute_dynamic_draft_len_mapping`` is created
-    later and covers only configured CUDA-graph batch sizes, so it cannot size
-    this persistent ID set. DSpark confidence scheduling doubles the count: a
-    ragged graph is padded with a second dummy per draft length.
-    """
+    *,
+    include_acceptance_gate: bool = True,
+) -> set[int]:
+    """All serving, warmup and graph widths up to the inclusive batch cap."""
     if spec_config is None:
-        return 1
+        return {0}
 
     draft_len_schedule = getattr(spec_config, "draft_len_schedule", None)
     spec_dec_mode = getattr(spec_config, "spec_dec_mode", None)
@@ -334,6 +328,16 @@ def _get_num_cuda_graph_padding_dummy_slots(
         and hasattr(spec_dec_mode, "support_dynamic_draft_len")
         and spec_dec_mode.support_dynamic_draft_len()
     )
+    if (
+        draft_len_schedule is None
+        and supports_dynamic_draft_len
+        and getattr(spec_config, "max_concurrency", None) is not None
+        and getattr(spec_config, "max_draft_len", None) is not None
+    ):
+        # The first config validation may precede checkpoint width resolution.
+        # Translate the alias on the serving config too, so the scheduler agrees.
+        spec_config.validate_max_concurrency_and_draft_len_schedule_mutually_exclusive()
+        draft_len_schedule = spec_config.draft_len_schedule
     if draft_len_schedule and supports_dynamic_draft_len:
         runtime_draft_lengths = set()
         first_uncovered_batch_size = 1
@@ -356,10 +360,29 @@ def _get_num_cuda_graph_padding_dummy_slots(
         static_draft_len = max_draft_len if is_linear_tree else max_total_draft_tokens
         runtime_draft_lengths = {static_draft_len or 0}
 
-    if (getattr(spec_config, "acceptance_rate_window_size", 0) or 0) > 0 and (
-        getattr(spec_config, "acceptance_rate_threshold", 0) or 0
-    ) > 0:
+    if (
+        include_acceptance_gate
+        and (getattr(spec_config, "acceptance_rate_window_size", 0) or 0) > 0
+        and (getattr(spec_config, "acceptance_rate_threshold", 0) or 0) > 0
+    ):
         runtime_draft_lengths.add(0)
+    return runtime_draft_lengths
+
+
+def _get_num_cuda_graph_padding_dummy_slots(
+    spec_config: Optional["DecodingBaseConfig"],
+    max_batch_size: int,
+) -> int:
+    """Return the number of persistent CUDA-graph padding dummy IDs.
+
+    This is computed before ``ModelEngine`` exists and covers draft lengths
+    reachable at every batch size, including the zero-length acceptance-rate
+    fallback. ``compute_dynamic_draft_len_mapping`` is created
+    later and covers only configured CUDA-graph batch sizes, so it cannot size
+    this persistent ID set. DSpark confidence scheduling doubles the count: a
+    ragged graph is padded with a second dummy per draft length.
+    """
+    runtime_draft_lengths = _reachable_draft_lengths(spec_config, max_batch_size)
     # The second dummy of a ragged graph verifies a window one token longer.
     variants = 2 if getattr(spec_config, "enable_confidence_scheduling", False) else 1
     return variants * len(runtime_draft_lengths)

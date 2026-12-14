@@ -12,6 +12,7 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.quantization.relu2_static_fp8 import (
     SHARED_WIDTH,
+    supports_relu2_fp8,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.quantization.relu2_static_fp8 import (
     relu2_static_fp8 as op,
@@ -20,10 +21,13 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.quantization.static_q
     static_quantize_e4m3_per_tensor,
 )
 
-__extra_import_path__ = ["../.."]
+__extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2"]
 from _validating import certifying  # noqa: E402,F401 — fixture by name
 
-assert torch.cuda.is_available(), "Ultra Relu2 FP8 certification requires a CUDA device"
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0),
+    reason="requires SM100",
+)
 
 
 def _all_bf16() -> torch.Tensor:
@@ -143,3 +147,8 @@ def test_unsupported_metadata_raises(invalid):
         scales = scales.expand(2).contiguous()
     with pytest.raises(ValueError):
         op(values, scales)
+
+
+def test_extended_prefill_falls_back_above_launch_limit():
+    assert supports_relu2_fp8(16384)
+    assert not supports_relu2_fp8(16385)

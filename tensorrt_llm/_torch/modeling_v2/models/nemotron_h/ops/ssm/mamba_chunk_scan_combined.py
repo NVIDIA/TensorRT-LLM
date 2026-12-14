@@ -10,7 +10,7 @@ from typing import Optional
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
-from tensorrt_llm._torch.modules.mamba import ssd_combined as _ssd_combined
+from tensorrt_llm._torch.modules.mamba.ssd_combined import _mamba_chunk_scan_combined_fwd
 
 #: Per-rank geometry at tep4: 256 heads / 4, head_dim 64, 8 groups / 4, d_state 128.
 NHEADS, HEADDIM, NGROUPS, DSTATE = 64, 64, 2, 128
@@ -274,8 +274,8 @@ class MambaChunkScanCombined(OpWrapper):
     states within 1.3 U. Where the D skip cancels `C @ S` (D runs negative in
     this checkpoint) that is a large multiple of the output itself.
 
-    `TRTLLM_USE_MAMBA_FI_SSD=1` reroutes to FlashInfer's SSD, which raises on
-    sm_107 ("requires ... SM100/SM103/SM110"); leave it unset.
+    The Triton implementation preserves FP32 carried state and D, independent
+    of the engine-wide FlashInfer prefill setting.
 
     Not certified: z (gating inside), `return_final_states`, D `[H, P]`,
     fp32 / fp16 activations (tl.dot then runs TF32 / fp16), batch > 1
@@ -309,7 +309,7 @@ class MambaChunkScanCombined(OpWrapper):
         return_varlen_states: bool,
         state_dtype: Optional[torch.dtype],
     ):
-        return _ssd_combined.mamba_chunk_scan_combined(
+        _, _, _, _, final, *varlen = _mamba_chunk_scan_combined_fwd(
             x,
             dt,
             A,
@@ -327,10 +327,11 @@ class MambaChunkScanCombined(OpWrapper):
             dt_softplus=dt_softplus,
             dt_limit=dt_limit,
             out=out,
-            return_final_states=return_final_states,
-            return_varlen_states=return_varlen_states,
             state_dtype=state_dtype,
         )
+        if return_varlen_states:
+            return (final, varlen[0]) if return_final_states else varlen[0]
+        return final if return_final_states else None
 
     def reference(
         self,
@@ -470,3 +471,8 @@ class MambaChunkScanCombined(OpWrapper):
 
 
 mamba_chunk_scan_combined = MambaChunkScanCombined()
+
+
+def store_final_state(pool: torch.Tensor, slots: torch.Tensor, final: torch.Tensor) -> None:
+    """Commit the packed prefill states once at the pool's storage precision."""
+    pool[slots] = final.to(pool.dtype)

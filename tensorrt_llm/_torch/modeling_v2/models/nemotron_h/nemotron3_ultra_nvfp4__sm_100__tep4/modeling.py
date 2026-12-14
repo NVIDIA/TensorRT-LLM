@@ -27,7 +27,6 @@ other targets.
 from typing import NamedTuple
 
 import torch
-from flashinfer.mamba import selective_state_update as flashinfer_ssu
 from torch import nn
 from transformers import PretrainedConfig
 
@@ -67,6 +66,7 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.causal_conv1d_upd
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.mamba_chunk_scan_combined import (  # noqa: E501
     mamba_chunk_scan_combined,
+    store_final_state,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.selective_state_update import (  # noqa: E501
     selective_state_update,
@@ -77,20 +77,13 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.stochastic_state_
 from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel
 from tensorrt_llm._torch.modules.mamba.cache_manager import Mamba2LayerCache
-from tensorrt_llm._torch.modules.mamba.causal_conv1d_triton import (
-    causal_conv1d_update as verify_conv1d,
-)
-from tensorrt_llm._torch.modules.mamba.replay_selective_state_update import (
-    replay_selective_state_update,
-)
-from tensorrt_llm._torch.modules.mamba.selective_state_update import (
-    selective_state_update as verify_ssm,
-)
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
 from tensorrt_llm.logger import logger
 
+from ..adp_moe_config import moe_token_cap
+from ..attention import ATTENTION_CONSTANTS, attention_step_args
+from ..ops.ssm.verify_mamba import rounding_seeds, verify_mamba
 from . import weights as _weights
-from .attention import ATTENTION_CONSTANTS, attention_step_args
 
 # GB200 and B200 expose this compute capability.
 _SM = (10, 0)
@@ -173,122 +166,50 @@ class _Bound(NamedTuple):
     seed_base: int
 
 
-def _rounding_seeds(
-    bound: _Bound, num_layers: int, phases: int, device: torch.device
-) -> torch.Tensor | None:
-    if not bound.stochastic_rounding:
-        return None
-    # CUDA Graph replays advance PyTorch's CUDA generator. Each rank has a
-    # separate seed range, and each layer and writeback phase gets its own draw.
-    return torch.randint(
-        bound.seed_base,
-        bound.seed_base + (1 << 60),
-        (num_layers, phases),
-        dtype=torch.int64,
-        device=device,
-    )
+def _expert_chunk(layer: _Moe, x: torch.Tensor, d) -> torch.Tensor:
+    """Quantize each chunk independently to keep the packed scale buffer flat."""
+    logits = cublas_mm(x, layer.gate, out_dtype=torch.float32)
+    topk_w, topk_ids = noaux_tc_op(logits, layer.gate_bias, 1, 1, d.top_k, d.routed_scale)
+    # Routed experts in the latent space, this rank's EP window only.
+    xl = cublas_mm(x, layer.fc1_lat)
+    xl_q, xl_sf = fp4_quantize(xl, layer.x_global_scale, _weights.SF_BLOCK, False, _SF_LINEAR)
+    return fp4_block_scale_moe_relu2(
+        routing_logits=None,
+        routing_bias=None,
+        hidden_states=xl_q,
+        hidden_states_scale=xl_sf.view(torch.float8_e4m3fn),
+        gemm1_weights=layer.fc1_w,
+        gemm1_weights_scale=layer.fc1_s,
+        gemm1_bias=None,
+        gemm1_alpha=None,
+        gemm1_beta=None,
+        gemm1_clamp_limit=None,
+        gemm2_weights=layer.fc2_w,
+        gemm2_weights_scale=layer.fc2_s,
+        gemm2_bias=None,
+        output1_scale_scalar=layer.out1_scale,
+        output1_scale_gate_scalar=layer.out1_gate_scale,
+        output2_scale_scalar=layer.out2_scale,
+        num_experts=d.num_experts,
+        top_k=d.top_k,
+        n_group=1,
+        topk_group=1,
+        intermediate_size=d.moe_inter,
+        local_expert_offset=d.expert_offset,
+        local_num_experts=d.local_experts,
+        routed_scaling_factor=d.routed_scale,
+        routing_method_type=_ROUTING_DEEPSEEK_V3,
+        do_finalize=True,
+        act_type=ACT_TYPE_RELU2,
+        topk_weights=topk_w.to(torch.bfloat16),
+        topk_ids=topk_ids.to(torch.int32),
+    )[0]
 
 
-def _rounding_args(rand_seed: torch.Tensor | None, philox_rounds: int) -> dict:
-    if rand_seed is None:
-        return {}
-    return {"rand_seed": rand_seed, "philox_rounds": philox_rounds}
-
-
-def _verify_mamba(
-    xbc: torch.Tensor,
-    dt: torch.Tensor,
-    layer: _Mamba,
-    bound: _Bound,
-    layer_idx: int,
-    state_indices: torch.Tensor,
-    attn_metadata: AttentionMetadata,
-    out: torch.Tensor,
-    dims,
-    rand_seed: torch.Tensor | None,
-) -> None:
-    """Verify the candidate tokens and record state for the next accepted prefix."""
-    batch = state_indices.numel()
-    width = xbc.shape[0] // batch
-    cache = bound.verify_states[layer_idx]
-    intermediate_slots = bound.cm.intermediate_state_indices[:batch]
-    xbc = verify_conv1d(
-        xbc.reshape(batch, width, dims.conv_r).transpose(1, 2),
-        bound.conv[layer_idx],
-        layer.conv_w,
-        layer.conv_b,
-        activation="silu",
-        conv_state_indices=state_indices,
-        intermediate_conv_window=cache.intermediate_conv_window,
-        intermediate_state_indices=intermediate_slots,
-        pad_slot_id=_PAD_SLOT_ID,
-    ).transpose(1, 2)
-    intermediate_ssm = cache.intermediate_ssm
-    if rand_seed is not None and intermediate_ssm is not None:
-        # FlashInfer's verify kernels require dense channel dimensions.
-        xbc = xbc.contiguous()
-        # FlashInfer requires dt, D and dt_bias to share a dtype.
-        dt = dt.to(layer.D.dtype)
-    inner, group_width = dims.d_inner_r, dims.gn_r
-    heads, head_dim = dims.heads_r, dims.head_dim_ssm
-    groups, state_size = dims.groups_r, dims.ssm_state
-    x = xbc[..., :inner].reshape(batch, width, heads, head_dim)
-    dt = dt.reshape(batch, width, heads, 1).expand(batch, width, heads, head_dim)
-    b = xbc[..., inner : inner + group_width].reshape(batch, width, groups, state_size)
-    c = xbc[..., inner + group_width :].reshape(batch, width, groups, state_size)
-    out = out.view(batch, width, heads, head_dim)
-    state = bound.ssm[layer_idx]
-    if intermediate_ssm is None:
-        # Replay work items are already packed by generation row. The replay slots
-        # can come from a separate pool, even when the recurrent state is shared.
-        mm = attn_metadata.mamba_metadata
-        nc = attn_metadata.num_contexts
-        replay_selective_state_update(
-            state,
-            cache.old_x,
-            cache.old_B,
-            cache.old_dt,
-            cache.old_dA_cumsum,
-            cache.cache_buf_idx,
-            cache.prev_num_accepted_tokens,
-            x,
-            dt,
-            layer.A_hd,
-            b,
-            c,
-            out,
-            n_writes=mm.replay_n_writes,
-            replay_work_items=mm.replay_work_items[:batch],
-            state_batch_indices=state_indices,
-            replay_batch_indices=mm.replay_state_indices[nc : nc + batch],
-            D=layer.D_hd,
-            dt_bias=layer.dt_bias_hd,
-            dt_softplus=True,
-            rand_seed=rand_seed,
-            philox_rounds=bound.philox_rounds,
-        )
-        return
-
-    update = verify_ssm if rand_seed is None else flashinfer_ssu
-    update(
-        state,
-        x,
-        dt,
-        layer.A_hd,
-        b,
-        c,
-        D=layer.D_hd,
-        dt_bias=layer.dt_bias_hd,
-        dt_softplus=True,
-        state_batch_indices=state_indices,
-        pad_slot_id=_PAD_SLOT_ID,
-        out=out,
-        disable_state_update=True,
-        intermediate_states_buffer=intermediate_ssm,
-        intermediate_state_indices=intermediate_slots,
-        cache_steps=intermediate_ssm.shape[1],
-        **_rounding_args(rand_seed, bound.philox_rounds),
-    )
+def _routed_experts(layer: _Moe, x: torch.Tensor, dims, token_cap: int) -> torch.Tensor:
+    if x.shape[0] <= token_cap:
+        return _expert_chunk(layer, x, dims)
+    return torch.cat([_expert_chunk(layer, chunk, dims) for chunk in x.split(token_cap)], dim=0)
 
 
 def _layer_views(core) -> list:
@@ -368,6 +289,7 @@ class NemotronUltraTep4ModelingV2(DecoderModel):
         self.w = _weights.MODEL_WEIGHTS.declare(self.dims)
         mapping = model_config.mapping
         self.tp_group = list(mapping.tp_group)
+        self.moe_token_cap = moe_token_cap(model_config)
         self.aux_stream_dict = {}
         self._bound: "_Bound | None" = None
         self._binds = 0
@@ -570,8 +492,7 @@ class PrefillTarget:
         else:
             h = inputs_embeds
         num_tokens = h.shape[0]
-        seeds = _rounding_seeds(bound, len(self._layers), 2, h.device)
-        decode_ssm = selective_state_update if seeds is None else flashinfer_ssu
+        seeds = rounding_seeds(bound, len(self._layers), 2, h.device)
         attn_out = torch.empty([num_tokens, d.q_width_r], dtype=h.dtype, device=h.device)
 
         din, conv_c = d.d_inner_r, d.conv_r
@@ -641,7 +562,7 @@ class PrefillTarget:
                     torch.float32,
                 )
                 if seeds is None:
-                    ssm_state[si_ctx] = final.to(ssm_state.dtype)
+                    store_final_state(ssm_state, si_ctx, final)
                 else:
                     stochastic_state_store(
                         ssm_state, si_ctx, final, seeds[i, :1], bound.philox_rounds
@@ -651,7 +572,7 @@ class PrefillTarget:
                 if has_gen:
                     rand_seed = None if seeds is None else seeds[i, 1:]
                     if verify:
-                        _verify_mamba(
+                        verify_mamba(
                             xbc[nct:], dt[nct:], L, bound, i, si_gen, md, y[nct:], d, rand_seed
                         )
                     else:
@@ -670,7 +591,7 @@ class PrefillTarget:
                         dt_gen = dt[nct:]
                         if rand_seed is not None:
                             dt_gen = dt_gen.to(L.D.dtype)
-                        decode_ssm(
+                        selective_state_update(
                             ssm_state,
                             xbc_gen[:, :din].reshape(ng, heads, hd),
                             dt_gen[:, :, None].expand(ng, heads, hd),
@@ -684,7 +605,9 @@ class PrefillTarget:
                             state_batch_indices=si_gen,
                             pad_slot_id=_PAD_SLOT_ID,
                             out=y[nct:],
-                            **_rounding_args(rand_seed, bound.philox_rounds),
+                            attn_metadata=md,
+                            rand_seed=rand_seed,
+                            philox_rounds=bound.philox_rounds,
                         )
 
                 yn = rms_norm_gated_grouped(
@@ -727,44 +650,7 @@ class PrefillTarget:
                 # Router: fp32 logits over the full hidden state (the bf16 router weight
                 # is the fp32 one exactly), selection on sigmoid + correction bias,
                 # weights from the unbiased sigmoid, renormalized and scaled.
-                logits = cublas_mm(x, L.gate, out_dtype=torch.float32)
-                topk_w, topk_ids = noaux_tc_op(logits, L.gate_bias, 1, 1, d.top_k, d.routed_scale)
-                # Routed experts in the latent space, this rank's EP window only.
-                xl = cublas_mm(x, L.fc1_lat)
-                xl_q, xl_sf = fp4_quantize(
-                    xl, L.x_global_scale, _weights.SF_BLOCK, False, _SF_LINEAR
-                )
-                routed = fp4_block_scale_moe_relu2(
-                    routing_logits=None,
-                    routing_bias=None,
-                    hidden_states=xl_q,
-                    hidden_states_scale=xl_sf.view(torch.float8_e4m3fn),
-                    gemm1_weights=L.fc1_w,
-                    gemm1_weights_scale=L.fc1_s,
-                    gemm1_bias=None,
-                    gemm1_alpha=None,
-                    gemm1_beta=None,
-                    gemm1_clamp_limit=None,
-                    gemm2_weights=L.fc2_w,
-                    gemm2_weights_scale=L.fc2_s,
-                    gemm2_bias=None,
-                    output1_scale_scalar=L.out1_scale,
-                    output1_scale_gate_scalar=L.out1_gate_scale,
-                    output2_scale_scalar=L.out2_scale,
-                    num_experts=d.num_experts,
-                    top_k=d.top_k,
-                    n_group=1,
-                    topk_group=1,
-                    intermediate_size=d.moe_inter,
-                    local_expert_offset=d.expert_offset,
-                    local_num_experts=d.local_experts,
-                    routed_scaling_factor=d.routed_scale,
-                    routing_method_type=_ROUTING_DEEPSEEK_V3,
-                    do_finalize=True,
-                    act_type=ACT_TYPE_RELU2,
-                    topk_weights=topk_w.to(torch.bfloat16),
-                    topk_ids=topk_ids.to(torch.int32),
-                )[0]
+                routed = _routed_experts(L, x, d, core.moe_token_cap)
                 out = cublas_mm(routed, L.fc2_lat)
                 main.wait_stream(side)
                 out = out + shared
@@ -837,8 +723,7 @@ class DecodeTarget:
         else:
             h = inputs_embeds
         num_tokens = h.shape[0]
-        seeds = _rounding_seeds(bound, len(self._layers), 1, h.device)
-        decode_ssm = selective_state_update if seeds is None else flashinfer_ssu
+        seeds = rounding_seeds(bound, len(self._layers), 1, h.device)
         attn_out = torch.empty([num_tokens, d.q_width_r], dtype=h.dtype, device=h.device)
 
         din, conv_c = d.d_inner_r, d.conv_r
@@ -859,7 +744,7 @@ class DecodeTarget:
                 y = torch.empty([num_tokens, heads, hd], dtype=h.dtype, device=h.device)
                 rand_seed = None if seeds is None else seeds[i]
                 if verify:
-                    _verify_mamba(xbc, dt, L, bound, i, si, md, y, d, rand_seed)
+                    verify_mamba(xbc, dt, L, bound, i, si, md, y, d, rand_seed)
                 else:
                     # Activates xBC in place inside zxbcdt.
                     xbc = causal_conv1d_update(
@@ -867,7 +752,7 @@ class DecodeTarget:
                     )
                     if rand_seed is not None:
                         dt = dt.to(L.D.dtype)
-                    decode_ssm(
+                    selective_state_update(
                         ssm_state,
                         xbc[:, :din].reshape(num_tokens, heads, hd),
                         dt[:, :, None].expand(num_tokens, heads, hd),
@@ -881,7 +766,9 @@ class DecodeTarget:
                         state_batch_indices=si,
                         pad_slot_id=_PAD_SLOT_ID,
                         out=y,
-                        **_rounding_args(rand_seed, bound.philox_rounds),
+                        attn_metadata=md,
+                        rand_seed=rand_seed,
+                        philox_rounds=bound.philox_rounds,
                     )
                 yn = rms_norm_gated_grouped(
                     y.reshape(num_tokens, din), z, L.gnorm, eps, d.norm_group
@@ -920,43 +807,7 @@ class DecodeTarget:
                     shared = cublas_scaled_mm(
                         aq, L.sh_down, L.sh_down_is, L.sh_down_ws, out_dtype=torch.bfloat16
                     )
-                logits = cublas_mm(x, L.gate, out_dtype=torch.float32)
-                topk_w, topk_ids = noaux_tc_op(logits, L.gate_bias, 1, 1, d.top_k, d.routed_scale)
-                xl = cublas_mm(x, L.fc1_lat)
-                xl_q, xl_sf = fp4_quantize(
-                    xl, L.x_global_scale, _weights.SF_BLOCK, False, _SF_LINEAR
-                )
-                routed = fp4_block_scale_moe_relu2(
-                    routing_logits=None,
-                    routing_bias=None,
-                    hidden_states=xl_q,
-                    hidden_states_scale=xl_sf.view(torch.float8_e4m3fn),
-                    gemm1_weights=L.fc1_w,
-                    gemm1_weights_scale=L.fc1_s,
-                    gemm1_bias=None,
-                    gemm1_alpha=None,
-                    gemm1_beta=None,
-                    gemm1_clamp_limit=None,
-                    gemm2_weights=L.fc2_w,
-                    gemm2_weights_scale=L.fc2_s,
-                    gemm2_bias=None,
-                    output1_scale_scalar=L.out1_scale,
-                    output1_scale_gate_scalar=L.out1_gate_scale,
-                    output2_scale_scalar=L.out2_scale,
-                    num_experts=d.num_experts,
-                    top_k=d.top_k,
-                    n_group=1,
-                    topk_group=1,
-                    intermediate_size=d.moe_inter,
-                    local_expert_offset=d.expert_offset,
-                    local_num_experts=d.local_experts,
-                    routed_scaling_factor=d.routed_scale,
-                    routing_method_type=_ROUTING_DEEPSEEK_V3,
-                    do_finalize=True,
-                    act_type=ACT_TYPE_RELU2,
-                    topk_weights=topk_w.to(torch.bfloat16),
-                    topk_ids=topk_ids.to(torch.int32),
-                )[0]
+                routed = _routed_experts(L, x, d, core.moe_token_cap)
                 out = cublas_mm(routed, L.fc2_lat)
                 main.wait_stream(side)
                 out = out + shared
@@ -986,9 +837,8 @@ class ModelingV2Nemotron3UltraNvfp4Sm100Tep4(
 
     def __init__(self, model_config: ModelConfig):
         cap = torch.cuda.get_device_capability()
-        assert cap == _SM, (
-            f"this target requires sm_{_SM[0]}{_SM[1]} only; the device is sm_{cap[0]}{cap[1]}"
-        )
+        if cap != _SM:
+            raise ValueError(f"Ultra requires sm_{_SM[0]}{_SM[1]}, got sm_{cap[0]}{cap[1]}")
         cfg = model_config.pretrained_config
         super().__init__(
             NemotronUltraTep4ModelingV2(model_config),

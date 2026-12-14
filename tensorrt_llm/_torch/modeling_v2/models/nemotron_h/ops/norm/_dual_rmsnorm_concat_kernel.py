@@ -25,7 +25,8 @@ EPS = 1e-5
 
 
 class _DualRmsnormConcatKernel:
-    def __init__(self) -> None:
+    def __init__(self, use_pdl: bool) -> None:
+        self.use_pdl = use_pdl
         reference = RMSNormKernel(cutlass.BFloat16, HIDDEN, weight_bias=0.0)
         if reference.cluster_n != 1:
             raise ValueError("dual RMSNorm requires a single-CTA FlashInfer row")
@@ -67,7 +68,7 @@ class _DualRmsnormConcatKernel:
             block=[self.num_threads, 1, 1],
             smem=self._smem_size_in_bytes(),
             stream=stream,
-            use_pdl=True,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
@@ -84,8 +85,9 @@ class _DualRmsnormConcatKernel:
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
-        cute.arch.griddepcontrol_wait()
-        cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
 
         threads_per_row = self.threads_per_row
         lane_in_row = tidx % threads_per_row
@@ -198,8 +200,11 @@ class _DualRmsnormConcatKernel:
 
 
 @functools.cache
-def _compiled_kernel():
-    kernel = _DualRmsnormConcatKernel()
+def _compiled_kernel(use_pdl: bool):
+    kernel = _DualRmsnormConcatKernel(use_pdl)
+    kernel.kernel.set_name_prefix(
+        _DualRmsnormConcatKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
     rows = cute.sym_int(64)
 
     def matrix(width: int):
@@ -253,23 +258,17 @@ def can_fuse_dual_rmsnorm_concat(
     return embedding_weight.shape == hidden_weight.shape == (HIDDEN,)
 
 
-def launch_dual_rmsnorm_concat(
+def _launch_dual_rmsnorm_concat(
     embedding: torch.Tensor,
     hidden_states: torch.Tensor,
     embedding_weight: torch.Tensor,
     hidden_weight: torch.Tensor,
     eps: float,
+    use_pdl: bool,
 ) -> torch.Tensor:
-    """Launch exactly one kernel; reject metadata outside the fixed Ultra contract."""
-    if not can_fuse_dual_rmsnorm_concat(
-        embedding, hidden_states, embedding_weight, hidden_weight, eps
-    ):
-        raise ValueError(
-            "dual RMSNorm requires aligned contiguous CUDA BF16 [M, 8192] inputs, "
-            "1 <= M <= 8192, BF16 [8192] weights, and eps=1e-5"
-        )
+    """Launch after the op has validated layout and alignment."""
     output = embedding.new_empty((embedding.shape[0], 2 * HIDDEN))
-    _compiled_kernel()(
+    _compiled_kernel(use_pdl)(
         embedding, hidden_states, embedding_weight, hidden_weight, output, embedding.shape[0], eps
     )
     return output

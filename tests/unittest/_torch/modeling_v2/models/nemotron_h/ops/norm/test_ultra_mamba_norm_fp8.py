@@ -24,10 +24,13 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.norm.rms_norm_gated_g
     rms_norm_gated_grouped as op,
 )
 
-__extra_import_path__ = ["../.."]
+__extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2"]
 from _validating import certifying  # noqa: E402,F401 — fixture by name
 
-assert torch.cuda.is_available(), "Ultra norm certification requires a CUDA device"
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0),
+    reason="requires SM100",
+)
 
 
 def _inputs(spec):

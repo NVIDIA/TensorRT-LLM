@@ -34,7 +34,11 @@ class TestUltraBreakableStep(unittest.TestCase):
         )
         for counts, verify, expected in cases:
             with self.subTest(counts=counts, verify=verify):
-                layout = make_layout(*counts, verify=verify)
+                layout = make_layout(
+                    *counts,
+                    runtime_draft_len=5 if verify else 0,
+                    generation_lengths=[expected[-1]] * expected[2],
+                )
                 self.assertEqual(tuple(vars(layout).values()), expected)
 
     def test_invalid_metadata_fails_before_device_execution(self):
@@ -52,11 +56,19 @@ class TestUltraBreakableStep(unittest.TestCase):
             (0, 0, 2, 0),
         ):
             with self.subTest(counts=counts), self.assertRaises(ValueError):
-                make_layout(*counts, verify=True)
+                make_layout(*counts, runtime_draft_len=5, generation_lengths=())
 
     def test_generation_width_requires_verification(self):
         with self.assertRaisesRegex(ValueError, "verify width"):
-            make_layout(1, 17, 3, 29, verify=False)
+            make_layout(1, 17, 3, 29, runtime_draft_len=0, generation_lengths=[6, 6])
+
+    def test_each_request_must_match_the_current_draft_width(self):
+        for draft_len, lengths in [(2, [1, 5]), (5, [3, 3]), (2, [3]), (2, [3, 3, 3])]:
+            with (
+                self.subTest(draft_len=draft_len, lengths=lengths),
+                self.assertRaisesRegex(ValueError, "verify width"),
+            ):
+                make_layout(1, 17, 3, 23, runtime_draft_len=draft_len, generation_lengths=lengths)
 
     def test_host_validation_never_converts_tensor_like_counts(self):
         class DeviceValue:
@@ -64,7 +76,7 @@ class TestUltraBreakableStep(unittest.TestCase):
                 raise AssertionError("A tensor-like count was converted to a host integer")
 
         with self.assertRaisesRegex(ValueError, "host integers"):
-            make_layout(0, 0, 1, DeviceValue(), verify=True)
+            make_layout(0, 0, 1, DeviceValue(), runtime_draft_len=5, generation_lengths=[6])
 
 
 if __name__ == "__main__":

@@ -7,9 +7,7 @@ deterministic attention, EP and collective boundary doubles. They establish the
 row-selection contract, not attention-kernel or distributed-collective accuracy.
 """
 
-import ast
 import inspect
-import textwrap
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 
@@ -44,7 +42,14 @@ def _config(*, full_size: bool = False) -> SimpleNamespace:
         enable_attention_dp=True,
         cp_size=1,
     )
-    return SimpleNamespace(pretrained_config=cfg, mapping=mapping, moe_backend_requested="CUTLASS")
+    return SimpleNamespace(
+        pretrained_config=cfg,
+        mapping=mapping,
+        moe_backend_requested="CUTEDSL",
+        moe_tactic=None,
+        moe_max_num_tokens=None,
+        moe_disable_finalize_fusion=False,
+    )
 
 
 @pytest.mark.cpu_only
@@ -62,20 +67,21 @@ def test_capability_is_default_off_and_fixed_at_construction(monkeypatch, enable
     assert layer.w["qkv"].shape == (8704, 8192)
     assert layer.w["expert_up"].shape == (128, 5120, 2048)
     monkeypatch.setenv("TRTLLM_ULTRA_MTP_ROW_PICK", "0" if enabled else "1")
+    monkeypatch.setenv("TLLM_SPEC_DISABLE_DRAFT_ROW_PICK", "1")
     assert draft_layer_picks_rows(layer, config.mapping) is enabled
+
+    # A newly constructed deployment must still honor the global disable switch.
+    monkeypatch.setenv("TRTLLM_ULTRA_MTP_ROW_PICK", "1")
+    with torch.device("meta"):
+        disabled = mtp.UltraMtpLayer(config, layer_idx=3)
+    monkeypatch.delenv("TLLM_SPEC_DISABLE_DRAFT_ROW_PICK")
+    assert not draft_layer_picks_rows(disabled, config.mapping)
 
 
 @pytest.mark.cpu_only
-def test_row_pick_is_an_explicit_forward_argument_without_runtime_env_reads() -> None:
+def test_row_pick_is_an_explicit_forward_argument() -> None:
     signature = inspect.signature(mtp.UltraMtpLayer.forward)
     assert signature.parameters["pick_rows"].default is None
-    tree = ast.parse(textwrap.dedent(inspect.getsource(mtp.UltraMtpLayer.forward)))
-    assert not any(
-        isinstance(node, ast.Attribute)
-        and isinstance(node.value, ast.Name)
-        and node.value.id == "os"
-        for node in ast.walk(tree)
-    )
 
 
 @dataclass
@@ -107,7 +113,12 @@ class _Boundaries:
         return x.chunk(4, dim=0)[3] * 4
 
     def moe(self, latent, ids, weights, up, bias1, down, bias2, dtype, tactics, **kwargs):
-        assert kwargs == dict(ep_size=4, ep_rank=3, activation_type=mtp._RELU2)
+        assert kwargs == dict(
+            ep_size=4,
+            ep_rank=3,
+            activation_type=8,  # CUTLASS Relu2
+            use_fused_finalize=self.layer.use_fused_finalize,
+        )
         self.moe_rows.append(latent.shape[0])
         output = torch.zeros_like(latent)
         offset = 3 * up.shape[0]
@@ -126,11 +137,14 @@ def _route(logits, bias, n_group, topk_group, top_k, scale):
     return weights, ids.to(torch.int32)
 
 
-def _setup(monkeypatch, rows: int, compact: bool):
+def _setup(monkeypatch, rows: int, compact: bool, *, device="cuda", token_cap=None):
     monkeypatch.setenv("TRTLLM_ULTRA_MTP_ROW_PICK", "1")
     monkeypatch.setenv("TRTLLM_ULTRA_ADP4_COMPACT_MOE", "1" if compact else "0")
-    layer = mtp.UltraMtpLayer(_config(), layer_idx=3).cuda()
-    generator = torch.Generator(device="cuda").manual_seed(1337)
+    config = _config()
+    config.moe_max_num_tokens = token_cap
+    config.moe_disable_finalize_fusion = token_cap is not None
+    layer = mtp.UltraMtpLayer(config, layer_idx=3).to(device)
+    generator = torch.Generator(device=device).manual_seed(1337)
     with torch.no_grad():
         for name, weight in layer.w.items():
             weight.normal_(0, 0.08, generator=generator)
@@ -140,10 +154,10 @@ def _setup(monkeypatch, rows: int, compact: bool):
         layer.w["gate_bias"][-2:].add_(4)
     layer.dp_group = [0, 1, 2, 3]
     layer.dp_process_group = None
-    layer.kv_scale = torch.ones(1, device="cuda")
+    layer.kv_scale = torch.ones(1, device=device)
     qkv_width = layer.q_rows + 2 * layer.kv_rows
     boundaries = _Boundaries(
-        layer, torch.empty(rows, qkv_width, device="cuda", dtype=torch.bfloat16)
+        layer, torch.empty(rows, qkv_width, device=device, dtype=torch.bfloat16)
     )
     monkeypatch.setattr(mtp, "thop_attention", boundaries.attention)
     monkeypatch.setattr(mtp, "attention_step_args", lambda metadata: {})
@@ -151,13 +165,13 @@ def _setup(monkeypatch, rows: int, compact: bool):
     monkeypatch.setattr(mtp, "allgather_payloads", boundaries.gather_payloads)
     monkeypatch.setattr(mtp, "reducescatter", boundaries.scatter)
     monkeypatch.setattr(mtp, "noaux_tc_op", _route)
-    monkeypatch.setattr(torch.ops.trtllm, "fused_moe", boundaries.moe)
-    embedding = torch.randn(23, 32, dtype=torch.bfloat16, device="cuda", generator=generator)
+    monkeypatch.setattr(torch.ops.trtllm, "fused_moe", boundaries.moe, raising=False)
+    embedding = torch.randn(23, 32, dtype=torch.bfloat16, device=device, generator=generator)
     inputs = dict(
-        input_ids=torch.arange(rows, device="cuda", dtype=torch.int32) % embedding.shape[0],
-        position_ids=torch.arange(rows, device="cuda", dtype=torch.int32),
+        input_ids=torch.arange(rows, device=device, dtype=torch.int32) % embedding.shape[0],
+        position_ids=torch.arange(rows, device=device, dtype=torch.int32),
         hidden_states=torch.randn(
-            rows, 32, dtype=torch.bfloat16, device="cuda", generator=generator
+            rows, 32, dtype=torch.bfloat16, device=device, generator=generator
         ),
         embed_tokens=lambda ids: F.embedding(ids, embedding),
         attn_metadata=SimpleNamespace(
@@ -200,6 +214,7 @@ def test_picked_forward_matches_full_with_ragged_counts(
     full_counts, picked_counts = [rows + 2, rows - 1, rows + 1, rows], [4, 1, 2, 3]
     full = layer(**inputs, all_rank_num_tokens=full_counts)
     full_kv = boundaries.kv.clone()
+    boundaries.kv.fill_(float("nan"))
     picked = layer(**inputs, all_rank_num_tokens=picked_counts, pick_rows=pick)
     _assert_picked_close(picked, full[pick])
     torch.testing.assert_close(boundaries.kv, full_kv, rtol=0, atol=0)
@@ -224,12 +239,19 @@ def test_graph_uses_changed_pick_indices_inputs_and_full_kv(monkeypatch) -> None
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = layer(**inputs, all_rank_num_tokens=picked_counts, pick_rows=pick)
+    full = layer(**inputs, all_rank_num_tokens=full_counts)
+    expected_kv = boundaries.kv.clone()
+    boundaries.kv.fill_(float("nan"))
+    graph.replay()
+    _assert_picked_close(captured, full[pick])
+    torch.testing.assert_close(boundaries.kv, expected_kv, rtol=0, atol=0)
     original = captured.clone()
     inputs["hidden_states"].mul_(0.25).add_(0.125)
     inputs["input_ids"].add_(1)
     pick.copy_(torch.tensor([4, 8, 13], dtype=torch.long, device="cuda"))
     full = layer(**inputs, all_rank_num_tokens=full_counts)
     expected_kv = boundaries.kv.clone()
+    boundaries.kv.fill_(float("nan"))
     graph.replay()
     torch.cuda.synchronize()
     _assert_picked_close(captured, full[pick])
@@ -240,46 +262,47 @@ def test_graph_uses_changed_pick_indices_inputs_and_full_kv(monkeypatch) -> None
 
 
 @pytest.mark.cpu_only
-def test_last_query_requires_unpadded_local_context_and_worker_row_pick() -> None:
-    from unittest.mock import Mock
+@pytest.mark.parametrize("compact", [False, True])
+@torch.inference_mode()
+def test_moe_chunking_keeps_routes_aligned(monkeypatch, compact):
+    """Cross a rank boundary mid-chunk and compare all EP inputs to an unchunked pass."""
 
-    from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_nvfp4__sm_100__dep4 import (
-        mtp_last_query,
+    def mm(x, w, out_dtype=None):
+        return (x.float() @ w.float()).to(out_dtype or x.dtype)
+
+    def norm(x, w, eps):
+        return F.rms_norm(x, (x.shape[-1],), w, eps)
+
+    def dual_norm(emb, hidden, ew, hw, eps, **kwargs):
+        return torch.cat((norm(emb, ew, eps), norm(hidden, hw, eps)), dim=-1)
+
+    monkeypatch.setattr(mtp, "dual_rmsnorm_concat", dual_norm)
+    monkeypatch.setattr(mtp, "cublas_mm", mm)
+    monkeypatch.setattr(mtp, "flashinfer_rmsnorm", norm)
+    monkeypatch.setattr(
+        mtp,
+        "flashinfer_fused_add_rmsnorm",
+        lambda x, residual, w, eps: (norm(x + residual, w, eps), x + residual),
     )
 
-    md = SimpleNamespace(
-        num_contexts=2,
-        num_generations=0,
-        num_ctx_tokens=1024,
-        kv_lens_runtime=torch.tensor([81_344, 80_320]),
-        tokens_per_block=32,
-        use_paged_context_fmha=True,
-        kv_cache_manager=Mock(spec=mtp_last_query.KVCacheManagerV2),
-        is_cuda_graph=False,
-        is_cross=False,
-    )
-    pick = torch.tensor([959, 1023])
-    assert mtp_last_query.can_use_last_query(md, 1024, pick)
-    assert not mtp_last_query.can_use_last_query(md, 1024, None)
-    assert not mtp_last_query.can_use_last_query(md, 1025, pick)
-    for name, value in (
-        ("num_contexts", 1),
-        ("num_generations", 1),
-        ("kv_lens_runtime", torch.tensor([81_344, 79_999])),
-        ("tokens_per_block", 64),
-        ("use_paged_context_fmha", False),
-        ("is_cuda_graph", True),
-        ("is_cross", True),
-        ("kv_cache_manager", None),
-    ):
-        altered = SimpleNamespace(**(vars(md) | {name: value}))
-        assert not mtp_last_query.can_use_last_query(altered, 1024, pick)
+    def run(cap):
+        layer, boundaries, inputs = _setup(monkeypatch, 5, compact, device="cpu", token_cap=cap)
+        calls = []
 
-    short = SimpleNamespace(**(vars(md) | {"num_ctx_tokens": 512}))
-    assert not mtp_last_query.can_use_last_query(short, 512, torch.tensor([479, 511]))
-    oversized = SimpleNamespace(**(vars(md) | {"num_ctx_tokens": 4097}))
-    assert not mtp_last_query.can_use_last_query(oversized, 4097, torch.tensor([3999, 4096]))
-    wide = SimpleNamespace(
-        **(vars(md) | {"num_contexts": 3, "kv_lens_runtime": torch.full((3,), 81_408)})
-    )
-    assert not mtp_last_query.can_use_last_query(wide, 1024, torch.tensor([799, 959, 1023]))
+        def record(latent, ids, weights, *args, **kwargs):
+            assert kwargs["use_fused_finalize"] is (cap is None)
+            assert cap is None or latent.shape[0] <= cap
+            calls.append((latent, ids, weights))
+            return boundaries.moe(latent, ids, weights, *args, **kwargs)
+
+        monkeypatch.setattr(torch.ops.trtllm, "fused_moe", record)
+        output = layer(**inputs, all_rank_num_tokens=[5, 4, 3, 5])
+        return output, boundaries.moe_rows, [torch.cat(group) for group in zip(*calls, strict=True)]
+
+    expected, full_rows, reference = run(None)
+    actual, chunk_rows, chunks = run(3)
+    assert full_rows == [20] and chunk_rows == [3] * 6 + [2]
+    assert not torch.equal(reference[2][:3], reference[2][3:6])
+    for got, want in zip(chunks, reference, strict=True):
+        torch.testing.assert_close(got, want)
+    torch.testing.assert_close(actual, expected)

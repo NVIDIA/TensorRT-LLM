@@ -6,10 +6,14 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-from ._relu2_static_fp8_kernel import launch_relu2_static_fp8
+from ._relu2_static_fp8_kernel import MAX_ROWS, launch_relu2_static_fp8
 
 SHARED_WIDTH = 10240
 SHARED_DOWN_SCALES = (0.004359654150903225, 6.035714149475098)
+
+
+def supports_relu2_fp8(rows: int) -> bool:
+    return 0 < rows <= MAX_ROWS
 
 
 class Relu2StaticFp8(OpWrapper):

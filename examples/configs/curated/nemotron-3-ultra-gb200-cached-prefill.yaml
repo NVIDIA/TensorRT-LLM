@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Four GB200 GPUs; long prefix reuse with up to 40 outstanding requests.
-# The snapshot offset is in input tokens and should match the reusable prefix.
+# The 80,384-token prefix leaves a final 32-token block after the SSM snapshot at 80,352.
 modeling_v2: require
 trust_remote_code: true
 tensor_parallel_size: 4
@@ -65,6 +65,7 @@ kv_cache_config:
   dtype: fp8
 speculative_config:
   decoding_type: MTP
+  moe_backend: CUTLASS
   max_draft_len: 5
   use_rejection_sampling: true
   rejection_sample_method: standard
@@ -80,7 +81,6 @@ prefill_capture_num_tokens:
 - 4096
 env_overrides:
   TRTLLM_USE_MAMBA_REPLAY: "1"
-  TRTLLM_USE_MAMBA_FI_SSD: "0"
   TRTLLM_ULTRA_CAKE_SSD: "1"
   FLASHINFER_CAKE_SSD_CHUNK_PARALLEL: auto
   TRTLLM_ULTRA_MTP_ROW_PICK: "1"

@@ -17,10 +17,13 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.gather_initial_st
     gather_initial_state_fp32 as op,
 )
 
-__extra_import_path__ = ["../.."]
+__extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2"]
 from _validating import certifying  # noqa: E402,F401 — fixture by name
 
-assert torch.cuda.is_available(), "Ultra initial-state certification requires CUDA"
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0),
+    reason="requires SM100",
+)
 
 
 def _pool(shape, slots, dtype, layout):

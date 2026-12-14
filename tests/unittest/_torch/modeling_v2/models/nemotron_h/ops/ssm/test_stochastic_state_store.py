@@ -9,28 +9,46 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.stochastic_state_
     stochastic_state_store,
 )
 
+__extra_import_path__ = ["../../../.."]
+from _validating import certifying  # noqa: E402,F401
+
 pytestmark = [
     skip_pre_blackwell,
     pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
 ]
 
 
-def test_stochastic_rounding_at_fp16_midpoint() -> None:
+@pytest.mark.parametrize("cell", stochastic_state_store.CELLS, ids=lambda c: c.why)
+def test_stochastic_rounding(cell, certifying):  # noqa: F811
+    certifying(stochastic_state_store)
+    size = cell.spec["size"]
     lower, upper = 1.0, 1.0 + 2**-10
-    final = torch.full((1, 1024), (lower + upper) / 2, dtype=torch.float32, device="cuda")
-    slots = torch.tensor([0], dtype=torch.int32, device="cuda")
+    slots = torch.tensor([3, -1, 1], dtype=torch.int32, device="cuda")
+    final = torch.arange(3, dtype=torch.float32, device="cuda")[:, None].expand(-1, size)
+    if cell.spec.get("midpoint"):
+        final = torch.full_like(final, (lower + upper) / 2)
+    storage = torch.full((4, 2, size), -1, dtype=torch.float16, device="cuda")
+    seed = torch.tensor([23], device="cuda")
+    expected = stochastic_state_store.reference(storage[:, 1], slots, final, seed, 5)
 
-    def rounded(seed: int) -> torch.Tensor:
-        pool = torch.empty_like(final, dtype=torch.float16)
-        stochastic_state_store(
-            pool, slots, final, torch.tensor([seed], device="cuda"), philox_rounds=5
-        )
-        return pool
+    def rounded(key):
+        copied = storage.clone()
+        stochastic_state_store(copied[:, 1], slots, final, key, philox_rounds=5)
+        assert torch.equal(copied[:, 0], storage[:, 0])
+        assert torch.equal(copied[::2], storage[::2])
+        return copied[:, 1]
 
-    first = rounded(23)
-    assert first.unique().tolist() == [lower, upper]
-    assert torch.equal(first, rounded(23))
-    assert not torch.equal(first, rounded(41))
+    first = rounded(seed)
+    if not cell.spec.get("midpoint"):
+        assert torch.equal(first.float(), expected)
+        return
+    live = first[1::2]
+    assert live.unique().tolist() == [lower, upper]
+    # Six standard errors of a Bernoulli half-step over both active rows.
+    tolerance = 3 * (upper - lower) / live.numel() ** 0.5
+    torch.testing.assert_close(live.float().mean(), expected[1::2].mean(), atol=tolerance, rtol=0)
+    assert torch.equal(first, rounded(seed))
+    assert not torch.equal(first, rounded(torch.tensor([41], device="cuda")))
 
 
 def test_store_prefill_state_beyond_int32_index():

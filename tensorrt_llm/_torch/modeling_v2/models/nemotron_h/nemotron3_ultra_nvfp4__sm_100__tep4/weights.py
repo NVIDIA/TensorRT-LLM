@@ -205,7 +205,8 @@ def _router_bf16(t: torch.Tensor, core) -> torch.Tensor:
     """The router weight is stored fp32 but every value is bf16-exact, so the
     bf16 operand with an fp32-output GEMM computes the fp32 product exactly."""
     b = t.to(torch.bfloat16)
-    assert torch.equal(b.float(), t.float()), "router weight is not bf16-representable"
+    if not torch.equal(b.float(), t.float()):
+        raise ValueError("router weight is not bf16-representable")
     return b
 
 
@@ -213,7 +214,8 @@ def _block32_perm(rows: int, device) -> torch.Tensor:
     """Gather index of the 32-row block shuffle the trtllm-gen MoE operands
     take: inside each aligned block of 32 rows, source row `4u + v` (0<=u<8,
     0<=v<4) lands at destination row `8v + u`."""
-    assert rows % 32 == 0, rows
+    if rows % 32 != 0:
+        raise ValueError(f"Expected a multiple of 32 rows, got {rows}")
     src = torch.arange(32)
     dst = (src % 4) * 8 + src // 4
     idx = torch.empty(32, dtype=torch.long)
@@ -564,9 +566,11 @@ class NemotronUltraTep4Weights:
         heads, hd = cfg.mamba_num_heads, cfg.mamba_head_dim
         groups, state = cfg.n_groups, cfg.ssm_state_size
         d_inner = heads * hd
-        assert heads % tp == 0 and groups % tp == 0, (heads, groups, tp)
+        if not (heads % tp == 0 and groups % tp == 0):
+            raise ValueError(f"Cannot shard {heads} Mamba heads and {groups} groups over TP{tp}")
         heads_r, d_inner_r, gn_r = heads // tp, d_inner // tp, groups // tp * state
-        assert cfg.num_attention_heads % tp == 0 and tp % cfg.num_key_value_heads == 0
+        if not (cfg.num_attention_heads % tp == 0 and tp % cfg.num_key_value_heads == 0):
+            raise ValueError("TEP4 requires even attention head sharding and KV head replication")
         q_heads_r = cfg.num_attention_heads // tp
         local_experts = cfg.n_routed_experts // mapping.moe_ep_size
         return SimpleNamespace(
@@ -651,25 +655,28 @@ class NemotronUltraTep4Weights:
         d = self.dims(core)
         manifest = self.manifest(core)
         consumed: set[str] = set()
-        assert set(manifest) == set(core.w.keys()), (
-            "manifest/parameter drift",
-            set(manifest) ^ set(core.w.keys()),
-        )
+        if set(manifest) != set(core.w.keys()):
+            raise ValueError(("manifest/parameter drift", set(manifest) ^ set(core.w.keys())))
 
         def fill(param: torch.Tensor, row: Source, transform) -> None:
             key, src_index, dst_index = row
             if key not in weights and key.endswith((".mixer.k_scale", ".mixer.v_scale")):
                 mixer, scale = key.rsplit(".", 1)
                 key = f"{mixer}.{scale[0]}_proj.{scale}"
-            assert key in weights, f"checkpoint key missing: {key}"
+            if key not in weights:
+                raise ValueError(f"checkpoint key missing: {key}")
             dst = param.data if dst_index is None else param.data[dst_index]
             src = self._take(weights[key], src_index).to(dst.device, non_blocking=True)
             if transform is not None:
                 src = transform(src, core)
             if dst.dim() == 0 or (dst_index is not None and src.dim() == 1 and src.numel() == 1):
                 src = src.reshape(dst.shape)
-            assert dst.shape == src.shape, (key, tuple(dst.shape), tuple(src.shape))
-            assert src.dtype == dst.dtype, (key, src.dtype, dst.dtype)
+            if dst.shape != src.shape:
+                raise ValueError(
+                    f"{key}: expected shape {tuple(dst.shape)}, got {tuple(src.shape)}"
+                )
+            if src.dtype != dst.dtype:
+                raise ValueError(f"{key}: expected dtype {dst.dtype}, got {src.dtype}")
             dst.copy_(src, non_blocking=True)
             consumed.add(key)
 
@@ -682,10 +689,11 @@ class NemotronUltraTep4Weights:
         # Shell-registered exception: the base class owns lm_head (untied), and under
         # tensor parallelism without attention DP it builds a vocab-parallel shard.
         vocab_r = d.vocab // d.tp
-        assert tuple(model.lm_head.weight.shape) == (vocab_r, d.hidden), (
-            f"tep4 expects the shell's vocab-parallel lm_head [{vocab_r}, {d.hidden}], "
-            f"got {tuple(model.lm_head.weight.shape)}"
-        )
+        if tuple(model.lm_head.weight.shape) != (vocab_r, d.hidden):
+            raise ValueError(
+                f"tep4 expects the shell's vocab-parallel lm_head [{vocab_r}, {d.hidden}], "
+                f"got {tuple(model.lm_head.weight.shape)}"
+            )
         fill(
             model.lm_head.weight,
             ("lm_head.weight", (slice(d.tp_rank * vocab_r, (d.tp_rank + 1) * vocab_r),), None),
@@ -699,18 +707,19 @@ class NemotronUltraTep4Weights:
             for n, _ in model.named_parameters()
             if not n.startswith(("model.w.", "draft_model.mtp_layers.0.w."))
         }
-        assert shell == {"lm_head.weight"}, f"unfed shell parameters: {sorted(shell)}"
+        if shell != {"lm_head.weight"}:
+            raise ValueError(f"unfed shell parameters: {sorted(shell)}")
 
         torch.cuda.synchronize()
         self._check_loaded(core, d)
 
         leftover = set(weights.keys()) - consumed
         expected = self.expected_unconsumed(d, weights, load_mtp=mtp is not None)
-        assert leftover == expected, (
-            "checkpoint coverage: leftover keys are not exactly the MTP module plus this "
-            f"rank's off-window experts; unexpected {sorted(leftover - expected)[:8]}, "
-            f"missed {sorted(expected - leftover)[:8]}"
-        )
+        if leftover != expected:
+            raise ValueError(
+                f"checkpoint coverage: unexpected {sorted(leftover - expected)[:8]}, "
+                f"missed {sorted(expected - leftover)[:8]}"
+            )
 
     @staticmethod
     def _check_loaded(core, d) -> None:
@@ -719,12 +728,14 @@ class NemotronUltraTep4Weights:
         for i in d.attn_layers:
             # The FP8 KV cache is run with no scale tensors, which reads as 1.0.
             for s in ("k_scale", "v_scale"):
-                assert float(w[f"l{i}_{s}"][0]) == 1.0, (i, s, float(w[f"l{i}_{s}"][0]))
+                if float(w[f"l{i}_{s}"][0]) != 1.0:
+                    raise ValueError(f"layer {i}: {s} must be 1.0 for the unscaled FP8 KV cache")
         for i in d.moe_layers:
             # One activation scale per layer and projection, shared by every expert.
             for s in ("ex_fc1_is", "ex_fc2_is"):
                 v = w[f"l{i}_{s}"]
-                assert bool((v == v[0]).all()), f"layer {i}: {s} differs across experts"
+                if not bool((v == v[0]).all()):
+                    raise ValueError(f"layer {i}: {s} differs across experts")
 
     @staticmethod
     def expected_unconsumed(d, weights, *, load_mtp: bool = False) -> set[str]:

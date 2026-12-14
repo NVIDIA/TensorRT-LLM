@@ -20,9 +20,10 @@ from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flas
 from tensorrt_llm._torch.speculative.interface import SpecMetadata
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
 
-from .attention import ATTENTION_CONSTANTS, attention_step_args
+from ..adp_moe_config import moe_token_cap
+from ..attention import ATTENTION_CONSTANTS, attention_step_args
+from ..ops.moe.bf16_moe_relu2 import bf16_moe_relu2
 
-_RELU2 = 8  # CUTLASS ActivationType.Relu2.
 _ALLREDUCE = int(AllReduceStrategy.AUTO)
 _SUM = int(AllReduceFusionOp.NONE)
 
@@ -65,6 +66,8 @@ class UltraMtpLayer(nn.Module):
         self.shared_width = cfg.moe_shared_expert_intermediate_size // mapping.tp_size
         self.ep_size = mapping.moe_ep_size
         self.ep_rank = mapping.moe_ep_rank
+        self.moe_token_cap = moe_token_cap(model_config)
+        self.use_fused_finalize = not model_config.moe_disable_finalize_fusion
         self.num_local_experts = cfg.n_routed_experts // self.ep_size
         self.top_k = cfg.num_experts_per_tok
         self.routed_scale = float(cfg.routed_scaling_factor)
@@ -209,20 +212,23 @@ class UltraMtpLayer(nn.Module):
             logits, w["gate_bias"], 1, 1, self.top_k, self.routed_scale
         )
         latent = cublas_mm(x, w["fc1_latent"].t())
-        experts = torch.ops.trtllm.fused_moe(
-            latent,
-            topk_ids,
-            topk_weights,
-            w["expert_up"],
-            None,
-            w["expert_down"],
-            None,
-            torch.bfloat16,
-            [],
-            ep_size=self.ep_size,
-            ep_rank=self.ep_rank,
-            activation_type=_RELU2,
-        )[0]
+        parts = []
+        for index, chunk in enumerate(latent.split(self.moe_token_cap, dim=0)):
+            start = index * self.moe_token_cap
+            end = start + chunk.shape[0]
+            parts.append(
+                bf16_moe_relu2(
+                    chunk,
+                    topk_ids[start:end],
+                    topk_weights[start:end],
+                    w["expert_up"],
+                    w["expert_down"],
+                    ep_size=self.ep_size,
+                    ep_rank=self.ep_rank,
+                    use_fused_finalize=self.use_fused_finalize,
+                )
+            )
+        experts = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
         routed = cublas_mm(experts, w["fc2_latent"].t())
         shared = cublas_mm(x, w["shared_up"].t()).relu().square()
         output = routed + cublas_mm(shared, w["shared_down"].t())

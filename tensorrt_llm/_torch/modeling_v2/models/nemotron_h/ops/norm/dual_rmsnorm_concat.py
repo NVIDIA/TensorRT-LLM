@@ -5,13 +5,14 @@
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 
 from ._dual_rmsnorm_concat_kernel import (
     EPS,
     HIDDEN,
     MAX_ROWS,
+    _launch_dual_rmsnorm_concat,
     can_fuse_dual_rmsnorm_concat,
-    launch_dual_rmsnorm_concat,
 )
 
 __all__ = ["EPS", "HIDDEN", "MAX_ROWS", "can_fuse_dual_rmsnorm_concat", "dual_rmsnorm_concat"]
@@ -60,17 +61,19 @@ class DualRmsnormConcat(OpWrapper):
     changes the operation. GLM5.3 mtp_eh_norm also owns table/ID/position-zero
     semantics. GLM5.2 draft_glue_rmsnorm_cat uses the same normalization
     geometry with table lookup and TP windows; its kernel was adapted here
-    with those interfaces removed. The entry is not a macro or a fallback.
+    with those interfaces removed. The fused path computes both halves in one launch.
 
     Both FP32 reductions and normalization/weight products follow FlashInfer
     CuTe RMSNorm's arithmetic, including its final BF16 rounding. Input and
     weight device pointers are read on each graph execution. The compiled
     function is cached by code, with dynamic row count and current stream;
-    no per-request value is cached. PDL is enabled on the SM100 target.
+    the cache key includes the PDL setting bound at layer construction.
+    PDL defaults on. Set TRTLLM_ENABLE_PDL=0 to disable it for a new layer.
 
-    Metadata outside the envelope is rejected by the launcher. The target's
-    bounded dispatch uses the existing unfused path for those calls. There
-    is no measured silent wrong-answer metadata case for is_valid to guard.
+    Direct fused calls reject metadata outside the envelope. The MTP layer
+    opts into the unfused path for those calls or when input fusion is off.
+    There is no measured silent
+    wrong-answer metadata case for is_valid to guard.
     Certified on SM100 at all six cells, including M=8192. The native
     FlashInfer CuTe norm-plus-concat outputs match exactly (rtol=atol=0).
     Against the independent FP32 reference, maximum relative L2 was
@@ -97,10 +100,24 @@ class DualRmsnormConcat(OpWrapper):
         embedding_weight: torch.Tensor,
         hidden_weight: torch.Tensor,
         eps: float,
+        use_pdl: bool = True,
+        enable_fusion: bool = True,
+        allow_fallback: bool = False,
     ) -> torch.Tensor:
-        return launch_dual_rmsnorm_concat(
+        if enable_fusion and can_fuse_dual_rmsnorm_concat(
             embedding, hidden_states, embedding_weight, hidden_weight, eps
-        )
+        ):
+            return _launch_dual_rmsnorm_concat(
+                embedding, hidden_states, embedding_weight, hidden_weight, eps, use_pdl
+            )
+        if enable_fusion and not allow_fallback:
+            raise ValueError(
+                "dual RMSNorm requires aligned contiguous CUDA BF16 [M, 8192] inputs, "
+                "1 <= M <= 8192, BF16 [8192] weights, and eps=1e-5"
+            )
+        embedding = flashinfer_rmsnorm(embedding, embedding_weight, eps)
+        hidden_states = flashinfer_rmsnorm(hidden_states, hidden_weight, eps)
+        return torch.cat((embedding, hidden_states), dim=-1)
 
     def reference(
         self,
@@ -109,6 +126,9 @@ class DualRmsnormConcat(OpWrapper):
         embedding_weight: torch.Tensor,
         hidden_weight: torch.Tensor,
         eps: float,
+        use_pdl: bool = True,
+        enable_fusion: bool = True,
+        allow_fallback: bool = False,
     ) -> torch.Tensor:
         """Independent FP32 row reductions, each rounded to BF16 after its weight."""
 
@@ -128,8 +148,11 @@ class DualRmsnormConcat(OpWrapper):
         embedding_weight: torch.Tensor,
         hidden_weight: torch.Tensor,
         eps: float,
+        use_pdl: bool = True,
+        enable_fusion: bool = True,
+        allow_fallback: bool = False,
     ) -> None:
-        """Unsupported metadata is rejected loudly by the launcher."""
+        """The op checks the kernel envelope before launching."""
         return None
 
 

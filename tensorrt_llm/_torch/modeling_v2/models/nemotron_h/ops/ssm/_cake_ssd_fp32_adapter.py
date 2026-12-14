@@ -2,8 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Explicit Cake SSD runners for Ultra BF16 I/O and FP32 carried/final state."""
 
-import functools
-
 import torch
 from flashinfer.mamba import SSDCombined
 
@@ -11,9 +9,20 @@ HEADS, HEAD_DIM, GROUPS, STATE_DIM = 256, 64, 8, 128
 CHUNK_SIZE, MAX_TOKENS = 128, 16384
 
 
-@functools.cache
-def _runner(device_index: int, stream: int, has_initial_states: bool) -> SSDCombined:
-    """Keep independently warmed plans for each device, stream and state presence."""
+class CakeSsdRunners:
+    """Own one engine's FlashInfer workspaces until that engine releases its graphs."""
+
+    def __init__(self) -> None:
+        self._plans: dict[tuple[int, int, bool], SSDCombined] = {}
+
+    def get(self, device_index: int, stream: int, has_initial_states: bool) -> SSDCombined:
+        key = (device_index, stream, has_initial_states)
+        if key not in self._plans:
+            self._plans[key] = _make_runner(device_index, has_initial_states)
+        return self._plans[key]
+
+
+def _make_runner(device_index: int, has_initial_states: bool) -> SSDCombined:
     with torch.cuda.device(device_index):
         return SSDCombined(
             chunk_size=CHUNK_SIZE,
@@ -44,6 +53,7 @@ def launch_cake_ssd_fp32(
     initial_states: torch.Tensor | None,
     cu_seqlens: torch.Tensor,
     out: torch.Tensor,
+    runners: CakeSsdRunners,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the public SSDCombined Cake backend with no state or D conversion."""
     tokens = x.shape[1] if x.ndim == 4 else 0
@@ -87,7 +97,7 @@ def launch_cake_ssd_fp32(
     if device_index is None:
         device_index = torch.cuda.current_device()
     stream = int(torch.cuda.current_stream(x.device).cuda_stream)
-    runner = _runner(device_index, stream, initial_states is not None)
+    runner = runners.get(device_index, stream, initial_states is not None)
     output, final = runner.run(
         x,
         dt,

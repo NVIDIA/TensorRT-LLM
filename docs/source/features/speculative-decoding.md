@@ -376,6 +376,10 @@ Dynamic draft lengths are supported for the following linear drafting modes:
 
 Here, one-model execution runs the target and drafter in one engine; it can still load a separate draft checkpoint. These controls do not provide support for legacy two-model execution paths. For EAGLE 3 and MTP, leave `use_dynamic_tree=False`.
 
+For Nemotron 3 Ultra NVFP4 on Modeling V2, use one fixed MTP-Eagle draft width of 1–5 tokens for every batch. The embedded attention layer needs a complete draft KV history, and all attention-DP ranks must participate in the same number of draft collectives. The cached-prefill profile uses five draft tokens.
+
+The built-in one-model `DraftTarget` path has a separate limitation on recurrent models. Avoid a transition from one draft token to zero because that path can enter ordinary decode before committing the accepted recurrent state.
+
 Schedule keys are **inclusive upper bounds** on the scheduled batch size, including context and generation requests. The runtime uses the first key greater than or equal to the batch size. Above the largest key, the draft length is zero and speculation is disabled. For example:
 
 ```yaml

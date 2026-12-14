@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host-side row layout of one padded Ultra breakable-prefill step."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 
@@ -23,10 +24,11 @@ def make_breakable_step_layout(
     num_seqs: int,
     num_tokens: int,
     *,
-    verify: bool,
+    runtime_draft_len: int,
+    generation_lengths: Sequence[int],
 ) -> BreakableStepLayout:
     """Validate the unpadded metadata without reading any device tensor."""
-    counts = (num_contexts, num_ctx_tokens, num_seqs, num_tokens)
+    counts = (num_contexts, num_ctx_tokens, num_seqs, num_tokens, runtime_draft_len)
     if any(type(count) is not int or count < 0 for count in counts):
         raise ValueError("Ultra breakable step counts must be nonnegative host integers")
     if num_contexts > num_seqs or num_ctx_tokens > num_tokens:
@@ -35,14 +37,15 @@ def make_breakable_step_layout(
         raise ValueError("Ultra breakable context requests must each have a positive token count")
     generation_requests = num_seqs - num_contexts
     generation_tokens = num_tokens - num_ctx_tokens
-    if generation_requests == 0:
-        if generation_tokens:
-            raise ValueError("Ultra breakable step has generation tokens without requests")
-        width = 0
-    else:
-        width, remainder = divmod(generation_tokens, generation_requests)
-        if remainder or width < 1 or (not verify and width != 1):
-            raise ValueError("Ultra breakable generation rows do not match the verify width")
+    width = runtime_draft_len + 1 if generation_requests else 0
+    # Verification reshapes the flat input by request. Even a divisible total
+    # can span request boundaries when the individual draft lengths differ.
+    if (
+        len(generation_lengths) != generation_requests
+        or generation_tokens != generation_requests * width
+        or any(type(length) is not int or length != width for length in generation_lengths)
+    ):
+        raise ValueError("Ultra breakable generation rows do not match the verify width")
     return BreakableStepLayout(
         num_contexts,
         num_ctx_tokens,
