@@ -19,6 +19,7 @@ Run with:
     pytest tests/unittest/_torch/visual_gen/multi_gpu/test_attn2d_attention.py -v
 """
 
+import contextlib
 import math
 import os
 
@@ -34,6 +35,7 @@ import torch.nn.functional as F
 
 from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
 from tensorrt_llm._torch.visual_gen.attention.backends import Attention2DAttention
+from tensorrt_llm._torch.visual_gen.attention.backends.cudnn import CuDNNAttention
 from tensorrt_llm._torch.visual_gen.attention.backends.flash_attn4 import FlashAttn4Attention
 from tensorrt_llm._torch.visual_gen.attention.backends.flash_attn4 import (
     _flash_attn_fwd as _fa4_fwd,
@@ -55,6 +57,16 @@ def _cleanup_mpi_env():
 # =============================================================================
 # Test-only inner backend: VanillaAttention with LSE output
 # =============================================================================
+
+
+@contextlib.contextmanager
+def _ieee_fp32_matmul():
+    saved = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = saved
 
 
 class _LSEVanillaAttention(nn.Module):
@@ -122,14 +134,17 @@ class _LSEVanillaAttention(nn.Module):
         k_t = k.transpose(1, 2).float()  # [B, H_kv, S_k, D]
         v_t = v.transpose(1, 2).float()  # [B, H_kv, S_k, D]
         k_t, v_t = self._expand_kv_heads(k_t, v_t)
-        scores = torch.matmul(q_t, k_t.transpose(-2, -1)) * self.scale  # [B, H, S_q, S_k]
         key_padding_mask = kwargs.get("key_padding_mask")
         self.saw_key_padding_mask = self.saw_key_padding_mask or key_padding_mask is not None
-        if key_padding_mask is not None:
-            scores = scores.masked_fill(~key_padding_mask[:, None, None, :], float("-inf"))
-        lse = torch.logsumexp(scores, dim=-1)  # [B, H, S_q]
-        attn = torch.softmax(scores, dim=-1)
-        out = torch.matmul(attn, v_t)  # [B, H, S_q, D]
+        # NGC PyTorch images set TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1. This stub must be exact
+        # fp32 attention so the comparison isolates the gather/all_to_all/combine path.
+        with _ieee_fp32_matmul():
+            scores = torch.matmul(q_t, k_t.transpose(-2, -1)) * self.scale  # [B, H, S_q, S_k]
+            if key_padding_mask is not None:
+                scores = scores.masked_fill(~key_padding_mask[:, None, None, :], float("-inf"))
+            lse = torch.logsumexp(scores, dim=-1)  # [B, H, S_q]
+            attn = torch.softmax(scores, dim=-1)
+            out = torch.matmul(attn, v_t)  # [B, H, S_q, D]
         return out.to(q.dtype).transpose(1, 2).contiguous(), lse
 
 
@@ -890,6 +905,70 @@ class TestFlashAttn4Forward:
         out = inner.forward(q=q, k=k, v=v)
         assert out.shape == q.shape, f"Expected {q.shape}, got {out.shape}"
         assert torch.isfinite(out).all(), "Output contains non-finite values"
+
+
+def _logic_attn2d_cudnn_vs_standard(rank, world_size, *, row_size, col_size):
+    """Attention2D with the BF16 cuDNN inner backend matches SDPA.
+
+    The row merge reads cuDNN's LSE as [B, H, S]; peaked logits make each partial output
+    differ, so a mis-laid-out LSE gives a visibly wrong merge.
+    """
+    batch, num_heads, head_dim = 2, 8, 128
+    seq_per_rank = 128
+    seq_full = seq_per_rank * world_size
+    device = torch.device(f"cuda:{rank}")
+    row_pg, col_pg = _make_process_groups(rank, world_size, row_size, col_size)
+    attn = Attention2DAttention(
+        CuDNNAttention(num_heads=num_heads, head_dim=head_dim), row_pg, col_pg
+    )
+
+    g = torch.Generator(device=device).manual_seed(42)
+
+    def randn(scale=1.0):
+        """Seeded [B, S, H, D] BF16 tensor, equal on every rank."""
+        shape = (batch, seq_full, num_heads, head_dim)
+        return (torch.randn(shape, device=device, generator=g) * scale).bfloat16()
+
+    q_full, k_full, v_full = randn(3.0), randn(), randn()
+    rows = slice(rank * seq_per_rank, (rank + 1) * seq_per_rank)
+    output = attn(
+        q_full[:, rows].contiguous(),
+        k_full[:, rows].contiguous(),
+        v_full[:, rows].contiguous(),
+        batch_size=batch,
+    )
+    ref = F.scaled_dot_product_attention(
+        q_full.transpose(1, 2).float(),
+        k_full.transpose(1, 2).float(),
+        v_full.transpose(1, 2).float(),
+    ).transpose(1, 2)
+    torch.testing.assert_close(
+        output.float(),
+        ref[:, rows],
+        rtol=2e-2,
+        atol=2e-2,
+        msg=f"Rank {rank}: cuDNN Attention2D output differs from standard attention",
+    )
+
+
+def _logic_attn2d_cudnn_2x2(rank, world_size):
+    _logic_attn2d_cudnn_vs_standard(rank, world_size, row_size=2, col_size=2)
+
+
+def _logic_attn2d_cudnn_4x1(rank, world_size):
+    _logic_attn2d_cudnn_vs_standard(rank, world_size, row_size=4, col_size=1)
+
+
+class TestAttn2DAttentionCuDNN:
+    """Attention2DAttention with the BF16 cuDNN inner backend."""
+
+    def test_attn2d_cudnn_2x2_mesh(self):
+        """cuDNN inner backend, 2x2 mesh: the LSE row merge of 2 partials matches SDPA."""
+        run_test_in_distributed(world_size=4, test_fn=_logic_attn2d_cudnn_2x2, use_cuda=True)
+
+    def test_attn2d_cudnn_4x1_mesh(self):
+        """cuDNN inner backend, 4x1 mesh: the LSE row merge of 4 partials matches SDPA."""
+        run_test_in_distributed(world_size=4, test_fn=_logic_attn2d_cudnn_4x1, use_cuda=True)
 
 
 class TestAttn2DAttentionFlashAttn4:

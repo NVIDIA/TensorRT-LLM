@@ -51,8 +51,9 @@ def test_qwen2_for_causal_lm_forward():
 
     with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
         torch.manual_seed(42)
-        reference = HFQwen2ForCausalLM(config).to(device="cuda",
-                                                  dtype=torch.float16).eval()
+        reference = HFQwen2ForCausalLM(config)
+        # pyrefly: ignore [missing-argument]
+        reference = reference.to(device="cuda", dtype=torch.float16).eval()
         model = (model_class(
             ModelConfig(
                 pretrained_config=config,

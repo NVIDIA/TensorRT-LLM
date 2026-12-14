@@ -23,12 +23,19 @@ from unittest.mock import Mock as _Mock
 
 import pytest
 
+from tensorrt_llm._startup_errors import (
+    StartupErrorInfo,
+    classify_startup_error,
+    is_worker_startup_error,
+    log_startup_error,
+    wrap_worker_startup_error,
+)
 from tensorrt_llm.executor import EngineDeadError
-from tensorrt_llm.executor import proxy as proxy_module
 from tensorrt_llm.executor import worker as worker_module
-from tensorrt_llm.executor.proxy import GenerationExecutorProxy
-from tensorrt_llm.executor.result import GenerationResult
 from tensorrt_llm.executor.worker_process_monitor import WorkerProcessIdentity
+from tensorrt_llm.llmapi.engine_client import proxy as proxy_module
+from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
+from tensorrt_llm.llmapi.engine_client.result import GenerationResult
 
 
 def test_engine_dead_error_is_importable_and_carries_root_cause():
@@ -318,6 +325,59 @@ def test_worker_publishes_identities_before_backend_construction(monkeypatch):
     assert events == [("notify", GenerationExecutorProxy.WORKER_PROCESS_IDENTITIES_SIGNAL)]
 
 
+def test_non_leader_worker_raises_its_classified_error(monkeypatch):
+    """A non-leader has no status queue, so it reports through its MPI future."""
+
+    class _FakeComm:
+        def barrier(self):
+            pass
+
+        def allgather(self, captured_identity):
+            return [captured_identity]
+
+    class _OomWorker:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("CUDA Runtime API error: cudaErrorMemoryAllocation")
+
+    monkeypatch.setattr(worker_module, "mpi_comm", lambda: _FakeComm())
+    monkeypatch.setattr(worker_module, "mpi_rank", lambda: 1)
+    monkeypatch.setattr(worker_module, "capture_worker_process_identity", lambda rank: None)
+    monkeypatch.setattr(worker_module, "set_mpi_session_cpp", lambda comm: None)
+
+    with pytest.raises(RuntimeError, match="^Executor worker returned error on rank 1: ") as e:
+        worker_module.worker_main(
+            worker_queues=_Mock(frontend_result_queue_addrs=None),
+            log_level=worker_module.logger.level,
+            worker_cls=_OomWorker,
+            ready_signal=GenerationExecutorProxy.READY_SIGNAL,
+        )
+
+    assert is_worker_startup_error(e.value)
+    assert classify_startup_error(e.value).category == "resource"
+
+
+def test_non_leader_classified_error_during_init_is_raised_as_is():
+    info = StartupErrorInfo(
+        "resource",
+        "RuntimeError: cudaErrorMemoryAllocation",
+        "Lower it.",
+        "executor_creation/model",
+        1,
+    )
+    error = wrap_worker_startup_error("Executor worker returned error", info)
+    proxy = _proxy_awaiting_worker_init(owns_session=True, future_exception=error)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        proxy._start_executor_workers({})
+
+    assert excinfo.value is error
+    assert str(error).startswith(
+        "Executor worker returned error on rank 1 during executor_creation/model"
+    )
+    proxy.mpi_session.shutdown_abort.assert_called_once()
+    assert proxy._engine_dead is True
+
+
 def test_result_step_raises_on_engine_dead():
     res = GenerationResult.__new__(GenerationResult)
     res.queue = _queue.Queue()
@@ -430,7 +490,9 @@ def test_submit_rechecks_engine_death_after_registration(monkeypatch):
         proxy._engine_dead = True
         return fake_result
 
-    monkeypatch.setattr("tensorrt_llm.executor.proxy.GenerationResult", fake_generation_result)
+    monkeypatch.setattr(
+        "tensorrt_llm.llmapi.engine_client.proxy.GenerationResult", fake_generation_result
+    )
 
     with pytest.raises(EngineDeadError):
         proxy.submit(_FakeRequest())
@@ -446,7 +508,7 @@ def test_submit_rechecks_engine_death_after_registration(monkeypatch):
 
 
 def test_remote_worker_death_roundtrip():
-    from tensorrt_llm.llmapi.mpi_session import RemoteWorkerDeath
+    from tensorrt_llm.executor.mpi_session import RemoteWorkerDeath
 
     death = RemoteWorkerDeath.from_exception(ValueError("rank 3 exploded"))
     exc = death.to_exception()
@@ -469,7 +531,7 @@ class _FakeZmqQueue:
 
 
 def _bare_remote_client(messages):
-    from tensorrt_llm.llmapi.mpi_session import RemoteMpiCommSessionClient
+    from tensorrt_llm.executor.mpi_session import RemoteMpiCommSessionClient
 
     client = object.__new__(RemoteMpiCommSessionClient)  # bypass singleton
     client._is_shutdown = False
@@ -479,7 +541,7 @@ def _bare_remote_client(messages):
 
 
 def test_client_check_worker_error_returns_death_and_buffers_others():
-    from tensorrt_llm.llmapi.mpi_session import RemoteWorkerDeath
+    from tensorrt_llm.executor.mpi_session import RemoteWorkerDeath
 
     death = RemoteWorkerDeath.from_exception(RuntimeError("boom"))
     client = _bare_remote_client([[1, 2, 3], death])
@@ -575,19 +637,22 @@ def test_shutdown_does_not_block_on_dead_engine():
 
 
 def test_shutdown_keeps_blocking_semantics_when_engine_alive():
-    """Orderly shutdown is unchanged: futures reaped, session joined."""
+    """Orderly shutdown reaps futures, joins the dispatcher with a bounded timeout, and joins the session."""
     proxy = _teardown_proxy(engine_dead=False)
     done = _Future()
     done.set_result(None)
     proxy.mpi_futures = [done]
 
     dispatcher = _Mock()
-    dispatcher.is_alive.return_value = True
+    dispatcher.is_alive.side_effect = [True, False]
     proxy.dispatch_result_thread = dispatcher
 
     proxy.shutdown()
 
-    dispatcher.join.assert_called_once_with(timeout=None)
+    dispatcher.join.assert_called_once_with(
+        timeout=GenerationExecutorProxy._DISPATCH_SHUTDOWN_TIMEOUT_S
+    )
+    proxy.result_queue.close.assert_called_once_with()
     proxy.mpi_session.shutdown.assert_called_once_with()
     proxy.mpi_session.abandon.assert_not_called()
     assert proxy.workers_started is False
@@ -650,7 +715,7 @@ def test_abandon_mpi_pool_threads_unblocks_interpreter_exit():
     import threading as _threading
     import types as _types
 
-    from tensorrt_llm.llmapi.mpi_session import _abandon_mpi_pool_threads
+    from tensorrt_llm.executor.mpi_session import _abandon_mpi_pool_threads
 
     release = _threading.Event()
     wedged = _threading.Thread(target=release.wait, name="fake_manager")
@@ -683,10 +748,20 @@ def test_abandon_mpi_pool_threads_unblocks_interpreter_exit():
 
 
 def test_abandon_mpi_pool_threads_tolerates_missing_pool():
-    from tensorrt_llm.llmapi.mpi_session import _abandon_mpi_pool_threads
+    from tensorrt_llm.executor.mpi_session import _abandon_mpi_pool_threads
 
     _abandon_mpi_pool_threads(None)
     _abandon_mpi_pool_threads(object())  # no _pool attribute
+
+
+def test_pool_session_reports_dead_manager_thread():
+    from tensorrt_llm.executor.mpi_session import MpiPoolSession
+
+    session = object.__new__(MpiPoolSession)
+    session.mpi_pool = _Mock(_shutdown=False)
+    session.mpi_pool._pool.thread.is_alive.return_value = False
+    assert isinstance(session.check_worker_error(), RuntimeError)
+    session.mpi_pool = None  # keep __del__ from shutting down the fake pool
 
 
 def test_mark_engine_dead_releases_exit_joins_immediately():
@@ -731,7 +806,7 @@ def test_pool_session_shutdown_never_blocks_after_release():
     After release_exit_joins(), a blocking shutdown() from the session
     owner must not join the dead pool.
     """
-    from tensorrt_llm.llmapi.mpi_session import MpiPoolSession
+    from tensorrt_llm.executor.mpi_session import MpiPoolSession
 
     session = MpiPoolSession.__new__(MpiPoolSession)
     pool = _Mock()
@@ -972,6 +1047,35 @@ def test_non_ready_status_during_init_aborts_then_marks_dead():
     assert called.index("shutdown_abort") < called.index("release_exit_joins")
     # Pending work fails fast on this path too.
     assert isinstance(r.queue.get_nowait(), EngineDeadError)
+
+
+def test_non_ready_status_reports_worker_rank_stage_and_root_cause():
+    """The raised error names the rank, stage and root cause the worker classified.
+
+    Pickling drops the worker exception's cause chain and traceback, so the
+    worker sends its classification along and the proxy error carries it.
+    """
+    err = KeyError("lm_head.weight")
+    info = StartupErrorInfo(
+        "model_load",
+        "KeyError: 'lm_head.weight'",
+        "Check the checkpoint.",
+        "executor_creation/model",
+        0,
+    )
+    proxy = _proxy_awaiting_worker_init(owns_session=True, ready_status=(err, "trace", info))
+
+    with pytest.raises(RuntimeError) as excinfo:
+        proxy._start_executor_workers({})
+
+    assert str(excinfo.value) == (
+        "Executor worker returned error on rank 0 during executor_creation/model: "
+        "[model_load] KeyError: 'lm_head.weight'"
+    )
+    assert excinfo.value.__cause__ is err
+    assert classify_startup_error(excinfo.value) == info
+    # The hint was logged before the abort, which can end the process.
+    assert log_startup_error(excinfo.value, "LLM initialization failed") is None
 
 
 def test_non_ready_status_during_init_does_not_abort_borrowed_session():

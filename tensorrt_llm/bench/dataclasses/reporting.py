@@ -25,8 +25,6 @@ try:
 except ImportError:
     pynvml = None
 
-from tensorrt_llm._torch.pyexecutor.model_loader import \
-    validate_and_set_kv_cache_quant
 from tensorrt_llm.bench.dataclasses.configuration import RuntimeConfig
 from tensorrt_llm.bench.dataclasses.general import DatasetMetadata
 from tensorrt_llm.bench.dataclasses.statistics import (BenchmarkStatistics,
@@ -212,6 +210,10 @@ class StatsKeeper:
         global_acceptance_length = sum(
             output_tokens) / total_decoding_iterations
         queue_time_total = last_queue_time - start_time
+        # Requests issued per nanosecond: N requests issued between the first
+        # and the last start timestamp span N - 1 inter-issue intervals.
+        issue_rate_ns = ((num_requests - 1) /
+                         queue_time_total if queue_time_total > 0 else 0.0)
 
         num_draft_tokens_percentiles = PercentileStats.from_iterable(
             num_draft_tokens) if num_draft_tokens else None
@@ -255,7 +257,7 @@ class StatsKeeper:
             generation_latency_percentiles=PercentileStats.from_iterable(
                 generation_latencies),
             token_percentiles=PercentileStats.from_iterable(output_tokens),
-            issue_rate_ns=queue_time_total / num_requests,
+            issue_rate_ns=issue_rate_ns,
             acceptance_length=global_acceptance_length,
             num_draft_tokens_percentiles=num_draft_tokens_percentiles,
             num_accepted_draft_tokens_percentiles=
@@ -303,7 +305,8 @@ class ReportUtility:
                  logger: Logger,
                  kwargs: Dict[str, Any],
                  streaming: bool = False,
-                 startup_metrics: Optional[Dict[str, Any]] = None) -> None:
+                 startup_metrics: Optional[Dict[str, Any]] = None,
+                 engine_config: Optional[Dict[str, Any]] = None) -> None:
         """Initialize the ReportingController.
 
         Args:
@@ -314,6 +317,8 @@ class ReportUtility:
             streaming (bool, optional): Streaming benchmark used. Defaults to False.
             startup_metrics (Dict[str, Any], optional): Metrics captured while
                 initializing the model.
+            engine_config (Dict[str, Any], optional): Resolved model and
+                KV-cache dtype metadata from the runtime.
         """
         self.dataset_metadata = dataset_metadata
         self.rt_cfg = rt_cfg
@@ -325,6 +330,7 @@ class ReportUtility:
             self.rt_cfg.settings_config.max_batch_size)
         self.streaming = streaming
         self.startup_metrics = startup_metrics
+        self.engine_config = engine_config
 
     def _query_gpu_info(self) -> Dict[str, Any]:
         """Query first GPU info (all GPUs must be identical for TRT-LLM)."""
@@ -453,10 +459,8 @@ class ReportUtility:
         # Retrieve KV cache information.
         kv_cache_config = self.kwargs.get("kv_cache_config", KvCacheConfig())
         if isinstance(kv_cache_config, KvCacheConfig):
-            kv_cache_dtype = kv_cache_config.dtype
             kv_cache_mem_percent = kv_cache_config.free_gpu_memory_fraction
         elif isinstance(kv_cache_config, dict):
-            kv_cache_dtype = kv_cache_config.get("dtype", "auto")
             kv_cache_mem_percent = kv_cache_config.get(
                 "free_gpu_memory_fraction")
         else:
@@ -467,26 +471,12 @@ class ReportUtility:
             if kv_cache_mem_percent is not None else None
 
         # Engine/Backend details
-        from tensorrt_llm._torch.model_config import ModelConfig
-        from tensorrt_llm._utils import torch_dtype_to_str
-
-        model = self.rt_cfg.model_path or self.rt_cfg.model
-        model_config = ModelConfig.from_pretrained(model,
-                                                   trust_remote_code=True)
-
-        validate_and_set_kv_cache_quant(model_config, kv_cache_dtype)
-
+        engine_config = self.engine_config or {}
         stats_dict["engine"] |= {
-            "backend":
-            "Pytorch",
-            "dtype":
-            torch_dtype_to_str(
-                model_config.torch_dtype or
-                model_config.pretrained_config.get_text_config().torch_dtype),
-            "kv_cache_dtype":
-            model_config.quant_config.kv_cache_quant_algo,
-            "quantization":
-            model_config.quant_config.quant_algo
+            "backend": "Pytorch",
+            "dtype": engine_config.get("dtype"),
+            "kv_cache_dtype": engine_config.get("kv_cache_dtype"),
+            "quantization": engine_config.get("quantization"),
         }
 
         # World and runtime info
@@ -703,7 +693,7 @@ class ReportUtility:
             f"Max Runtime Tokens:     {world_info['max_num_tokens']}\n"
             f"Scheduling Policy:      {world_info['scheduling_policy']}\n"
             f"KV Memory Percentage:   {kv_cache_percentage}\n"
-            f"Issue Rate (req/sec):   {world_info['issue_rate']:.4E}\n"
+            f"Issue Rate (req/sec):   {world_info['issue_rate']:.4f}\n"
             f"\n")
 
         req_lat_info = "\n".join(

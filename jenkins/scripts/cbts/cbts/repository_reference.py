@@ -267,6 +267,35 @@ class RepositoryReferenceIndex:
         self._module_cache[text] = modules
         return modules
 
+    def static_importer_paths(self, defining_path: str) -> set[str]:
+        """Find explicit imports of a test module for additive test selection."""
+        target_module, _ = _module_name(defining_path)
+        target_parent, _, target_leaf = target_module.rpartition(".")
+        targets = {target_module}
+        for prefix in self._module_prefixes:
+            if target_module.startswith(f"{prefix}."):
+                targets.add(target_module.removeprefix(f"{prefix}."))
+
+        importers: set[str] = set()
+        for module in self._modules_containing(target_leaf):
+            if module.path == defining_path:
+                continue
+            try:
+                tree = ast.parse(module.source)
+            except SyntaxError:
+                continue
+            if module.module.rpartition(".")[0] == target_parent:
+                module_targets = targets | {target_leaf}
+            else:
+                module_targets = targets
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Import, ast.ImportFrom)) and (
+                    self._imported_modules(node, module) & module_targets
+                ):
+                    importers.add(module.path)
+                    break
+        return importers
+
     def external_references(self, defining_path: str, names: set[str]) -> set[str]:
         """Return bindings referenced from another repository Python file."""
         return set(self.external_reference_paths(defining_path, names))
@@ -298,9 +327,22 @@ class RepositoryReferenceIndex:
                 # Without an AST, no binding can be excluded soundly.
                 module_references = names
             else:
-                module_references = self._references_from_module(
-                    parsed, target_module, names, star_imported_names
-                )
+                targets = {target_module}
+                # These source roots are placed on sys.path by the test harness.
+                for root in (
+                    "jenkins/scripts/cbts/",
+                    "tests/",
+                    "tests/unittest/",
+                    "tests/integration/",
+                    "tests/integration/defs/",
+                ):
+                    if defining_path.startswith(root):
+                        targets.add(target_module.removeprefix(root.replace("/", ".")))
+                module_references = set()
+                for target in targets:
+                    module_references.update(
+                        self._references_from_module(parsed, target, names, star_imported_names)
+                    )
             for name in module_references:
                 referenced.setdefault(name, set()).add(module.path)
         return referenced

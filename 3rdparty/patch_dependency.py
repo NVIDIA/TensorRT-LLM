@@ -52,7 +52,8 @@ def run(*cmd, check=True):
 
 
 def patch(patch_file, *args):
-    return run("patch", "-p1", "--batch", "--quiet", *args, "-i", str(patch_file), check=False)
+    return run("patch", "-p1", "--batch", "--quiet", "--no-backup-if-mismatch", *args, "-i",
+               str(patch_file), check=False)
 
 
 def is_applied(patch_file):
