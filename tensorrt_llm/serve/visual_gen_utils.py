@@ -16,7 +16,7 @@ from PIL import Image, UnidentifiedImageError
 
 from tensorrt_llm.inputs.media_io import read_allowed_local_media, sniff_media_kind
 from tensorrt_llm.logger import logger
-from tensorrt_llm.serve.openai_protocol import (
+from tensorrt_llm.serve.api.visual_gen.protocol import (
     ImageEditRequest,
     ImageGenerationRequest,
     VideoGenerationRequest,

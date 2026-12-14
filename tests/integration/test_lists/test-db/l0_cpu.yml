@@ -180,6 +180,7 @@ l0_cpu:
   - unittest/evaluate/visual_gen/
   - unittest/_torch/weight_sharing
   - unittest/api_stability
+  - unittest/api_stability/visual_gen/test_visual_gen_serve_api.py
   - unittest/bindings
   - unittest/contracts/test_engine_v1_contract.py
   - unittest/executor/test_zmq_wire.py

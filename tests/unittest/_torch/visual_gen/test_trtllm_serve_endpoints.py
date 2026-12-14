@@ -42,7 +42,7 @@ from pydantic import ValidationError
 from test_common.interface_checks import mock_target
 
 from tensorrt_llm._utils import AdjustedSteadyClock
-from tensorrt_llm.serve.openai_protocol import ImageGenerationRequest, VideoJob
+from tensorrt_llm.serve.api.visual_gen.protocol import ImageGenerationRequest, VideoJob
 from tensorrt_llm.serve.openai_server import OpenAIServer, _normalize_image_output
 from tensorrt_llm.serve.visual_gen_metrics import SERVER_TIMING_HEADER
 from tensorrt_llm.serve.visual_gen_utils import VIDEO_STORE
@@ -54,7 +54,7 @@ from tensorrt_llm.visual_gen.params import (
 )
 
 if TYPE_CHECKING:
-    from tensorrt_llm.serve.openai_protocol import ImageEditRequest, VideoGenerationRequest
+    from tensorrt_llm.serve.api.visual_gen.protocol import ImageEditRequest, VideoGenerationRequest
 
 pytestmark = pytest.mark.cpu_only
 
