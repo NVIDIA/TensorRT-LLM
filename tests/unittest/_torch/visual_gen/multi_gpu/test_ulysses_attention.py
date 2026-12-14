@@ -876,12 +876,12 @@ def _logic_explicit_head_plan_subgroup_rejected(rank: int, world_size: int) -> N
             side_effect=AssertionError("CE transport setup"),
         ),
     ):
-        explicit = HeadChunkedUlysses(group, torch.device("cuda"), "per_head")
+        explicit = HeadChunkedUlysses(group, torch.device("cuda", rank), "per_head")
         with pytest.raises(RuntimeError, match="subgroup"):
             explicit.prepare()
         assert "subgroup" in explicit.unavailable_reason
         assert explicit.sm_count == 0
-        automatic = HeadChunkedUlysses(group, torch.device("cuda"), "auto")
+        automatic = HeadChunkedUlysses(group, torch.device("cuda", rank), "auto")
         automatic.prepare()
         assert "subgroup" in automatic.unavailable_reason
         assert automatic.sm_count == 0
@@ -894,7 +894,7 @@ def _logic_explicit_head_plan_subgroup_rejected(rank: int, world_size: int) -> N
             side_effect=AssertionError("CE transport setup before rank agreement"),
         ),
     ):
-        mismatched = HeadChunkedUlysses(dist.group.WORLD, torch.device("cuda"), "auto")
+        mismatched = HeadChunkedUlysses(dist.group.WORLD, torch.device("cuda", rank), "auto")
         mismatched.prepare()
     assert "matching GPUs" in mismatched.unavailable_reason
     assert mismatched.transport is None
