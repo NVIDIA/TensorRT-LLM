@@ -1037,7 +1037,8 @@ def _create_py_executor_impl(
     return py_executor
 
 
-def _load_deferred_weights(model_engine, enable_sleep: bool) -> None:
+def _load_deferred_weights(model_engine: ModelEngine,
+                           enable_sleep: bool) -> None:
     model = model_engine.model
     if not hasattr(model, "parameters") or not has_deferred_tensors(model):
         return
@@ -1841,11 +1842,8 @@ def _create_py_executor(
 
     # Without the estimation, build_managers sizes the final KV cache from
     # the device memory free now, so expert/attached DWDP runs first.
-    if not dwdp_set_up and not estimating_kv_cache and (
-            dwdp_manager is not None or dense_dwdp_manager is not None):
-        manager = (dwdp_manager
-                   if dwdp_manager is not None else dense_dwdp_manager)
-        manager.setup(model_engine.model)
+    if not dwdp_set_up and not estimating_kv_cache and dwdp_manager is not None:
+        dwdp_manager.setup(model_engine.model)
         dwdp_set_up = True
 
     with allocation_scope(ExecutorMemoryType.INIT_KV_CACHE if
@@ -1855,11 +1853,8 @@ def _create_py_executor(
     # DWDP setup: MNNVL handle exchange + composite VA weight buffer +
     # weight manager + MoE backend fixup (single entry point). Dense DWDP is set
     # up there with expert DWDP; standalone dense DWDP was set up above.
-    if not dwdp_set_up:
-        if dwdp_manager is not None:
-            dwdp_manager.setup(model_engine.model)
-        elif dense_dwdp_manager is not None:
-            dense_dwdp_manager.setup(model_engine.model)
+    if not dwdp_set_up and dwdp_manager is not None:
+        dwdp_manager.setup(model_engine.model)
 
     # Resource managers for speculative decoding
     # For user-specified drafters, use extra_resource_managers in PyTorchBackend config

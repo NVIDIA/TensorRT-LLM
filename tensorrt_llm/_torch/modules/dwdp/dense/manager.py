@@ -36,10 +36,10 @@ does not depend on ``DwdpManager``.
   :meth:`DenseDwdpManager.setup` once the weights are loaded.  Setup runs over an MPI
   sub-communicator of the dense group (:func:`standalone_group`), which it frees when it ends,
   with a :class:`StandaloneTransfer`: the manager's own copy stream and ``DwdpConfig.copy_mode``
-  (when unset, the SM gather, or batched if the build lacks it).  Priming enqueues
-  ``L(first), L(second)`` before every forward.  With the SM gather the manager keeps the
-  gather's resident SMs out of the persistent compute grids from registration to exit.  The
-  executor holds the manager in its serving phase only and exits it at shutdown.
+  (batched when unset).  Priming enqueues ``L(first), L(second)`` before every forward.  With the
+  SM gather (``copy_mode`` gather) the manager keeps the gather's resident SMs out of the
+  persistent compute grids from registration to exit.  The executor holds the manager in its
+  serving phase only and exits it at shutdown.
 
 The module imports no executor or model code.
 """
@@ -442,7 +442,7 @@ class DenseDwdpManager:
         7. One INFO line, so that ranks waiting for a peer in the next step show where they wait.
         8. The group: ``comm``, which the caller owns, or a new :func:`standalone_group`, the
            first collective of setup.
-        9. ``setup_dense_dwdp`` as rank ``mapping.tp_rank`` of ``mapping.tp_size``, without an
+        9. ``setup_dense_dwdp`` as this rank of the dense group (:func:`dense_group`), without an
            expert layer list.  A committed runtime is stored at once; with a gather transfer,
            ``fabric_gather.apply_compute_side_defaults()`` follows, still before any GEMM is
            tuned.

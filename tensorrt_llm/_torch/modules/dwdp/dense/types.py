@@ -167,7 +167,7 @@ class CopyMode(str, enum.Enum):
     """Transfer used to gather a layer into its slots.
 
     With expert DWDP it follows the expert DWDP transfer; standalone, ``DwdpConfig.copy_mode`` picks
-    it; unset, the SM gather, or batched when the build lacks it.
+    it, batched when unset.
     """
 
     GATHER = "gather"

@@ -416,7 +416,7 @@ class Rank:
         store: object,
         size: int,
         board: BarrierBoard | None,
-        collective_timeout_s: float,
+        wait_warning_s: float,
         store_timeout_s: int,
     ) -> None:
         group = StoreDwdpGroup(
@@ -445,7 +445,7 @@ class Rank:
                 device=torch.device("cpu"),
                 launcher_factory=self.launcher_factory,
                 mem_get_info=self.mem_get_info,
-                collective_timeout_s=collective_timeout_s,
+                wait_warning_s=wait_warning_s,
             )
         except Exception as exc:  # the test inspects every rank's outcome
             self.error = (type(exc), str(exc))
@@ -463,7 +463,7 @@ class Group:
         store: object,
         *,
         barrier: bool = False,
-        collective_timeout_s: float = dense_setup.COLLECTIVE_TIMEOUT_S,
+        wait_warning_s: float = dense_setup.COLLECTIVE_WAIT_WARNING_S,
         store_timeout_s: int = COLLECTIVE_TIMEOUT_S,
     ) -> None:
         self.ranks = [Rank(index, spec, memory) for index, spec in enumerate(specs)]
@@ -471,7 +471,7 @@ class Group:
         self.capture = capture
         self.store = store
         self.board = BarrierBoard(len(specs)) if barrier else None
-        self.collective_timeout_s = collective_timeout_s
+        self.wait_warning_s = wait_warning_s
         self.store_timeout_s = store_timeout_s
 
     def start(self) -> Group:
@@ -479,7 +479,7 @@ class Group:
             self.store,
             len(self.ranks),
             self.board,
-            self.collective_timeout_s,
+            self.wait_warning_s,
             self.store_timeout_s,
         )
         for rank in self.ranks:
@@ -765,9 +765,10 @@ def test_an_mpi_group_enters_a_barrier_before_each_collective(make_group: Callab
         )
 
 
-def test_a_rank_stuck_before_collective_one_fails_the_others_in_bounded_time(
+def test_a_slow_rank_warns_peers_and_completes_together(
     make_group: Callable, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Peers waiting on a slow rank log periodic warnings at Ibarrier and still commit together."""
     stalled = 1
     release = threading.Event()
     compute_checksums = dense_setup.compute_checksums
@@ -778,45 +779,62 @@ def test_a_rank_stuck_before_collective_one_fails_the_others_in_bounded_time(
         compute_checksums(layout)
 
     monkeypatch.setattr(dense_setup, "compute_checksums", stalling_compute_checksums)
-    group = make_group(
-        [RankSpec(attached=False)] * 3, barrier=True, collective_timeout_s=0.5, store_timeout_s=3
-    )
+    group = make_group([RankSpec(attached=False)] * 3, barrier=True, wait_warning_s=0.1)
     others = [rank for rank in group.ranks if rank.index != stalled]
-    started = time.monotonic()
-    group.start().join(others)
-    assert time.monotonic() - started < COLLECTIVE_TIMEOUT_S / 2
-    for rank in others:
-        assert rank.error is not None and rank.error[0] is DenseSetupError, rank.trace
-        assert re.search(
-            r"rank \d waited 0\.5s at collective #1 \(P1 collection\), but not every rank of the "
-            r"3-rank group reached it",
-            rank.error[1],
-        ), rank.error[1]
-        assert rank.comm.sent == []
-        rank.snapshot.assert_restored(rank.decoder)
-        assert any("P1 layout and checksums done" in m for m in group.messages(rank, "info"))
+    group.start()
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if all(
+                any(
+                    "waiting" in m and "collective #1 (P1 collection)" in m
+                    for m in group.messages(rank, "warning")
+                )
+                for rank in others
+            ):
+                break
+            time.sleep(0.02)
+        for rank in others:
+            assert rank.thread.is_alive() and rank.error is None
+            assert any(
+                re.search(
+                    r"rank \d+: waiting [0-9.]+s for the 3-rank group at collective #1 \(P1 collection\)",
+                    m,
+                )
+                for m in group.messages(rank, "warning")
+            ), group.messages(rank, "warning")
+        assert group.ranks[stalled].thread.is_alive()
+    finally:
+        release.set()
+        group.join()
 
-    stuck = group.ranks[stalled]
-    assert stuck.thread.is_alive()
-    assert not any("P1 layout" in m for m in group.messages(stuck, "info"))
-    release.set()
-    group.join([stuck])
-    assert stuck.error is not None and stuck.result is None
-    stuck.snapshot.assert_restored(stuck.decoder)
+    group.assert_collectives(6)
+    for rank in group.ranks:
+        assert isinstance(rank.result, DenseDWDP), rank.trace
+        assert rank.comm.barriers == 6
 
 
-def test_flat_decoder_provider_and_rebind(make_group: Callable) -> None:
-    """A decoder using dense_dwdp_layers(), dense_dwdp_rebind(), and dense_dwdp_detach()."""
-    group = make_group([RankSpec(attached=False)] * 2)
-    rebinds = [0, 0]
-    detaches = [0, 0]
-    for idx, rank in enumerate(group.ranks):
+def test_flat_decoder_provider_rebind_rollback_and_detach(make_group: Callable) -> None:
+    """A decoder without .layers uses dense_dwdp_layers(), rebinds on repoint/rollback, and detaches."""
+
+    def _strip_layers_attr(rank: Rank):
         dec = rank.decoder
-        dec.dense_dwdp_layers = lambda d=dec: list(d.layers)
+        layer_list = list(dec.layers)
+        del dec.layers
+        dec._private_layers = layer_list
+        dec.dense_dwdp_layers = lambda ls=layer_list: list(ls)
+        return dec, layer_list
 
-        def _rebind(d=dec, i=idx):
+    # 1. Commit + release path: dense_dwdp_layers() without .layers, rebind, and detach freeing slots.
+    group = make_group([RankSpec(attached=False)] * 2)
+    rebinds, detaches = [0, 0], [0, 0]
+    for idx, rank in enumerate(group.ranks):
+        dec, layer_list = _strip_layers_attr(rank)
+        assert not hasattr(dec, "layers")
+
+        def _rebind(d=dec, ls=layer_list, i=idx):
             rebinds[i] += 1
-            d._derived_view = d.layers[COVERED[0]].linear_attn.o_proj.weight.view(-1)
+            d._derived_view = ls[COVERED[0]].linear_attn.o_proj.weight.view(-1)
 
         def _detach(d=dec, i=idx):
             detaches[i] += 1
@@ -831,7 +849,6 @@ def test_flat_decoder_provider_and_rebind(make_group: Callable) -> None:
     assert dense_setup.dense_dwdp_active(group.ranks[0].model)
     assert group.ranks[0].decoder._derived_view is not None
 
-    # Release detaches bindings and invokes dense_dwdp_detach so derived views drop slot storage.
     slot_refs = [
         weakref.ref(slot.storage) for ring in group.ranks[0].result._slots.values() for slot in ring
     ]
@@ -842,3 +859,24 @@ def test_flat_decoder_provider_and_rebind(make_group: Callable) -> None:
     assert detaches == [1, 1]
     assert group.ranks[0].decoder._derived_view is None
     assert all(ref() is None for ref in slot_refs)
+
+    # 2. P5 failure rollback: dense_dwdp_rebind restores derived views to original storage and values.
+    rb_group = make_group([RankSpec(attached=False), RankSpec(attached=False, corrupt=5)])
+    orig_ptrs, orig_vals = [], []
+    for rank in rb_group.ranks:
+        dec, layer_list = _strip_layers_attr(rank)
+        w = layer_list[COVERED[0]].linear_attn.o_proj.weight
+        orig_ptrs.append(w.untyped_storage().data_ptr())
+        orig_vals.append(w.detach().clone().view(-1))
+        dec.dense_dwdp_rebind = lambda d=dec, ls=layer_list: setattr(
+            d, "_derived_view", ls[COVERED[0]].linear_attn.o_proj.weight.view(-1)
+        )
+    rb_group.run()
+    rb_group.assert_collectives(5)
+    for rank, ptr, vals in zip(rb_group.ranks, orig_ptrs, orig_vals):
+        assert rank.error is not None and rank.error[0] is DenseSetupError, rank.trace
+        assert "abandoned at collective #5" in rank.error[1]
+        assert rank.result is None
+        view = rank.decoder._derived_view
+        assert view.untyped_storage().data_ptr() == ptr
+        assert torch.equal(view, vals)

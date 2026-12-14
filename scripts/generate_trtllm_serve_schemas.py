@@ -140,11 +140,17 @@ def _dwdp_launch_rules() -> list[dict]:
     to runtime validation, so no rule requires a field.
     """
 
-    def when(dwdp: dict, **then: dict) -> dict:
+    def when(
+        dwdp: dict,
+        *,
+        if_props: dict[str, dict] | None = None,
+        if_required: tuple[str, ...] = (),
+        **then: dict,
+    ) -> dict:
         return {
             "if": {
-                "properties": {"dwdp_config": {"type": "object", **dwdp}},
-                "required": ["dwdp_config"],
+                "properties": {"dwdp_config": {"type": "object", **dwdp}, **(if_props or {})},
+                "required": ["dwdp_config", *if_required],
             },
             "then": {"properties": then},
         }
@@ -156,6 +162,7 @@ def _dwdp_launch_rules() -> list[dict]:
         }
 
     unset = {"type": "null"}
+    standalone_dwdp = dwdp_fields(("enable_experts",), enable_experts=False)
     return [
         # Expert DWDP (enable_experts, True by default): a DWDP group of complete model replicas,
         # no CUDA graphs.
@@ -185,44 +192,25 @@ def _dwdp_launch_rules() -> list[dict]:
             disable_overlap_scheduler={"const": True},
         ),
         # Standalone on a Ulysses context-parallel instance (context_parallel_size > 1).
-        {
-            "if": {
-                "properties": {
-                    "dwdp_config": {
-                        "type": "object",
-                        **dwdp_fields(("enable_experts",), enable_experts=False),
-                    },
-                    "context_parallel_size": {"minimum": 2},
-                },
-                "required": ["dwdp_config", "context_parallel_size"],
+        when(
+            standalone_dwdp,
+            if_props={"context_parallel_size": {"minimum": 2}},
+            if_required=("context_parallel_size",),
+            cp_config={
+                "type": "object",
+                "properties": {"cp_type": {"const": "ULYSSES"}},
+                "required": ["cp_type"],
             },
-            "then": {
-                "properties": {
-                    "cp_config": _nullable({"properties": {"cp_type": {"const": "ULYSSES"}}}),
-                    "enable_attention_dp": {"const": False},
-                    "tensor_parallel_size": {"const": 1},
-                }
-            },
-        },
+            enable_attention_dp={"const": False},
+            tensor_parallel_size={"const": 1},
+        ),
         # Standalone on an attention-DP instance (context_parallel_size unset or 1).
-        {
-            "if": {
-                "properties": {
-                    "dwdp_config": {
-                        "type": "object",
-                        **dwdp_fields(("enable_experts",), enable_experts=False),
-                    },
-                    "context_parallel_size": {"const": 1},
-                },
-                "required": ["dwdp_config"],
-            },
-            "then": {
-                "properties": {
-                    "tensor_parallel_size": {"minimum": 2},
-                    "enable_attention_dp": {"const": True},
-                }
-            },
-        },
+        when(
+            standalone_dwdp,
+            if_props={"context_parallel_size": {"const": 1}},
+            tensor_parallel_size={"minimum": 2},
+            enable_attention_dp={"const": True},
+        ),
     ]
 
 

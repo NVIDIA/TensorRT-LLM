@@ -174,6 +174,8 @@ class DenseDWDP:
         strict: Strict mode (``DenseConfig.strict``): demand fetches and fence fallbacks raise.
         store: Row store the launcher reads from; owned and released by the runtime once the
             constructor returns.
+        on_detach: Optional callback invoked after ``bindings.detach()`` during :meth:`release`,
+            so a flat-table decoder can drop derived views of freed staging slots.
 
     Raises:
         ValueError: Empty, unsorted, duplicate or negative ``layers``; non-canonical

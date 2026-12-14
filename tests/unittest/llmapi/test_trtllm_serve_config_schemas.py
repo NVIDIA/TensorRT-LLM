@@ -3320,6 +3320,10 @@ def test_dwdp_launch_rules_match_runtime(
             {**_ULYSSES_STANDALONE_LAUNCH, "cp_config": {"cp_type": "HELIX"}},
             "cp_config.cp_type=ULYSSES",
         ),
+        (
+            {**_ULYSSES_STANDALONE_LAUNCH, "cp_config": None},
+            "cp_config.cp_type=ULYSSES",
+        ),
     ],
 )
 def test_dwdp_ulysses_standalone_schema_rules_match_validator(
@@ -3329,10 +3333,11 @@ def test_dwdp_ulysses_standalone_schema_rules_match_validator(
     from tensorrt_llm.llmapi.llm_args import CpConfig, DwdpConfig, TorchLlmArgs
 
     base = TorchLlmArgs(model="/tmp/dummy_model", skip_tokenizer_init=True, cuda_graph_config=None)
+    cp_cfg = launch["cp_config"]
     updates = {
         **launch,
         "dwdp_config": DwdpConfig(**launch["dwdp_config"]),
-        "cp_config": CpConfig(**launch["cp_config"]),
+        "cp_config": None if cp_cfg is None else CpConfig(**cp_cfg),
     }
     candidate = base.model_copy(update=updates)
     if error is None:

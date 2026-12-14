@@ -466,8 +466,13 @@ def _checked_roots(layer: int, kind: SegmentKind, roots: Sequence[object]) -> _R
         names = None
         try:
             if isinstance(entry, tuple) and len(entry) == 3:
-                path, module, names = entry
-                names = frozenset(names)
+                path, module, raw_names = entry
+                if isinstance(raw_names, (str, bytes)):
+                    raise DenseLayoutError(
+                        f"decoder layer {layer} returned a string {raw_names!r} as root names "
+                        f"for {kind.value}; pass an iterable of parameter/buffer names"
+                    )
+                names = frozenset(raw_names)
             else:
                 path, module = entry
         except (TypeError, ValueError):
@@ -485,6 +490,19 @@ def _checked_roots(layer: int, kind: SegmentKind, roots: Sequence[object]) -> _R
                 f"{kind.value} root; expected a (path, nn.Module) pair or a (path, nn.Module, "
                 f"names) triple with string names"
             )
+        if names is not None:
+            known = {
+                name
+                for table in (module._parameters, module._buffers)
+                for name, tensor in table.items()
+                if tensor is not None
+            }
+            missing = sorted(names - known)
+            if missing:
+                raise DenseLayoutError(
+                    f"decoder layer {layer} named unknown {kind.value} root tensor(s) "
+                    f"{missing[:_MAX_LISTED]} on {path!r} ({type(module).__name__})"
+                )
         checked.append((path, module, names))
     return checked
 

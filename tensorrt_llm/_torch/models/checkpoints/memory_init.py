@@ -15,7 +15,8 @@
 """Model creation on meta tensors and the later allocation of real CUDA memory.
 
 `ModelLoader.load()` first builds the model with meta tensors, then calls
-this file to give every tensor CUDA memory before checkpoint weights arrive.
+this file to give ordinary model tensors CUDA memory before checkpoint weights arrive
+(while optionally keeping deferred tensors on meta for a later load stage).
 """
 
 import copy
@@ -55,6 +56,7 @@ def is_deferred_tensor(tensor: torch.Tensor) -> bool:
 
 
 def has_deferred_tensors(model: torch.nn.Module) -> bool:
+    """Whether ``model`` has any parameter or buffer still deferred on the meta device."""
     return any(is_deferred_tensor(t) for t in itertools.chain(model.parameters(), model.buffers()))
 
 

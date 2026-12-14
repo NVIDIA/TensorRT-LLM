@@ -458,3 +458,32 @@ def test_named_root_triple_selects_only_named_parameters_and_buffers() -> None:
         exclude=frozenset(),
     )
     assert anchor_paths(layout, 0, ATTN) == [["table.l0_attn"], ["table.l0_scale"]]
+
+    # A bare string or unknown tensor name must fail loudly instead of silently skipping weights.
+    class _BadStrLayer:
+        def dense_dwdp_roots(self, segment: str) -> list[tuple]:
+            return [("table", table, "l0_attn")] if segment == "attn" else []
+
+    with pytest.raises(DenseLayoutError, match="returned a string"):
+        collect_dense_layout(
+            [(0, _BadStrLayer())],
+            make_config(segments=("attn",)),
+            num_ranks=2,
+            device=torch.device("cpu"),
+            attr_allow=frozenset(),
+            exclude=frozenset(),
+        )
+
+    class _UnknownNameLayer:
+        def dense_dwdp_roots(self, segment: str) -> list[tuple]:
+            return [("table", table, ("l0_attn", "l0_typo"))] if segment == "attn" else []
+
+    with pytest.raises(DenseLayoutError, match="unknown attn root tensor.*l0_typo"):
+        collect_dense_layout(
+            [(0, _UnknownNameLayer())],
+            make_config(segments=("attn",)),
+            num_ranks=2,
+            device=torch.device("cpu"),
+            attr_allow=frozenset(),
+            exclude=frozenset(),
+        )

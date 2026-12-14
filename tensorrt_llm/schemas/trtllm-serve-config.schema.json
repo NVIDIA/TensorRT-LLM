@@ -2677,7 +2677,7 @@
             }
           ],
           "default": null,
-          "description": "The transfer of every DWDP copy, the expert prefetch and the dense gathers alike: per_slice (one copy-engine copy per slice), batched (one batched copy-engine copy per layer) or gather (the SM fabric gather kernel, which keeps SMs from the compute kernels while it runs). None keeps the default selection: the expert prefetch uses per_slice, batched with contention_opt, or gather when the TRTLLM_DWDP_PREFETCH_GATHER environment variable is set (deprecated: set copy_mode instead); dense copies follow the expert transfer, and dense DWDP without expert DWDP uses gather when available and batched otherwise. contention_opt requires batched or None.",
+          "description": "The transfer of every DWDP copy, the expert prefetch and the dense gathers alike: per_slice (one copy-engine copy per slice), batched (one batched copy-engine copy per layer) or gather (the SM fabric gather kernel, which keeps SMs from the compute kernels while it runs). None keeps the default selection: the expert prefetch uses per_slice, batched with contention_opt, or gather when the TRTLLM_DWDP_PREFETCH_GATHER environment variable is set (deprecated: set copy_mode instead); dense copies follow the expert transfer, and dense DWDP without expert DWDP uses batched. contention_opt requires batched or None.",
           "status": "prototype",
           "title": "Copy Mode"
         },
@@ -2689,7 +2689,7 @@
         },
         "enable_dense": {
           "default": false,
-          "description": "Dense DWDP: row-shard the replicated dense weights of the MoE decoder layers (attention, shared expert, router and the other dense weights of the MoE block) over the DWDP group, or without expert DWDP over the attention-DP or Ulysses context-parallel ranks of the instance, and gather each layer into small staging slots two layers ahead of its use, which frees most of them for the KV cache. Intended for context servers (--server_role CONTEXT or TRTLLM_DISAGG_ROLE=context) with eager execution and FABRIC peer handles.",
+          "description": "Dense DWDP: row-shard the replicated dense weights of the MoE decoder layers (attention, shared expert, router and the other dense weights of the MoE block) over the DWDP group, or without expert DWDP over the attention-DP or Ulysses context-parallel ranks of the instance, and gather each layer into small staging slots two layers ahead of its use, which frees most of them for the KV cache. Only for models whose decoder provides dense DWDP roots (Kimi-K3), on context servers (trtllm-serve refuses it on generation servers and warns without --server_role CONTEXT / TRTLLM_DISAGG_ROLE=context). Every server of the group must set the same value. Requires eager execution (no CUDA graphs, torch.compile or prefill CUDA graphs), no sleep, LoRA or speculative config, locality domains off, pipeline_parallel_size=1 and FABRIC peer handles.",
           "status": "prototype",
           "title": "Enable Dense",
           "type": "boolean"
@@ -9471,18 +9471,15 @@
       "then": {
         "properties": {
           "cp_config": {
-            "anyOf": [
-              {
-                "properties": {
-                  "cp_type": {
-                    "const": "ULYSSES"
-                  }
-                }
-              },
-              {
-                "type": "null"
+            "properties": {
+              "cp_type": {
+                "const": "ULYSSES"
               }
-            ]
+            },
+            "required": [
+              "cp_type"
+            ],
+            "type": "object"
           },
           "enable_attention_dp": {
             "const": false

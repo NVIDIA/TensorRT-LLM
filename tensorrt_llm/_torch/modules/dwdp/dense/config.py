@@ -27,7 +27,6 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .. import fabric_gather
 from .types import DEFAULT_MIN_BYTES, SEGMENT_ORDER, CopyMode, DigestSwitches, SegmentKind
 
 if TYPE_CHECKING:
@@ -80,19 +79,18 @@ class DenseConfig:
     def from_dwdp_config(cls, config: DwdpConfig | None) -> DenseConfig:
         """The settings of a launch: ``enabled``, ``copy`` and ``gather_kernel`` from ``config``.
 
-        The rest keep their defaults. An unset ``copy_mode`` on standalone dense DWDP selects the
-        SM gather (hides behind layer compute where batched copy-engine gather does not), or
-        batched when this build does not register ``trtllm::dwdp_fabric_gather``.
+        The rest keep their defaults.
 
         Args:
             config: The launch's ``DwdpConfig``; None turns dense DWDP off.
         """
         if config is None:
             return cls()
-        copy = config.copy_mode
-        if copy is None and config.enable_dense and not config.enable_experts:
-            copy = CopyMode.GATHER if fabric_gather.gather_op() is not None else CopyMode.BATCHED
-        return cls(enabled=config.enable_dense, copy=copy, gather_kernel=config.gather_kernel)
+        return cls(
+            enabled=config.enable_dense,
+            copy=config.copy_mode,
+            gather_kernel=config.gather_kernel,
+        )
 
     def standalone_copy_mode(self) -> CopyMode:
         """The transfer of standalone dense DWDP: ``copy``, or ``BATCHED`` when it is None.

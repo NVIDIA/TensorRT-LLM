@@ -190,6 +190,7 @@ def _create(
     copy_mode: str | None = None,
     moe_backend: str = "CUTEDSL",
     moe_tactic: str | None = None,
+    deferred_weights: bool = False,
 ) -> tuple[list, object]:
     """Run ``create_py_executor`` with DWDP in ``mode``, start a forward of the executor it returns.
 
@@ -266,6 +267,24 @@ def _create(
         engine = _DummyModelEngine(
             attn_runtime_features=attn_runtime_features, kv_cache_quant_algo=QuantAlgo.NO_QUANT
         )
+        if deferred_weights:
+            import torch
+            from torch import nn
+
+            from tensorrt_llm._torch.models.checkpoints import memory_init
+
+            mod = nn.Module()
+            p = nn.Parameter(torch.empty((2, 2), device="meta"))
+            setattr(p, memory_init.DEFER_MATERIALIZATION_ATTR, True)
+            mod.register_parameter("w", p)
+
+            def _load() -> None:
+                log.append("load_deferred_weights")
+                mod.register_parameter("w", nn.Parameter(torch.zeros((2, 2))))
+
+            mod.load_deferred_weights = _load
+            mod.model_config = engine.model.model_config
+            engine.model = mod
         return engine
 
     dense_mode = {"attached": DenseMode.ATTACHED, "standalone": DenseMode.STANDALONE}.get(mode)
@@ -295,6 +314,7 @@ def _create(
         reset_peak_memory_stats=lambda: None,
         current_device=lambda: 0,
         memory_stats=lambda: {"allocated_bytes.all.current": 0},
+        synchronize=lambda: None,
         Stream=lambda: SimpleNamespace(cuda_stream=123),
     )
     for name, fake in cuda.items():
@@ -414,3 +434,23 @@ def test_a_standalone_gather_reserves_its_sms_before_the_model_is_built(
         finally:
             manager.__exit__(None, None, None)
     assert sm_reserve() == 0
+
+
+@pytest.mark.parametrize("kv_cache", ["estimated", "not_estimated"])
+@pytest.mark.parametrize("mode", ["expert", "attached", "standalone"])
+def test_deferred_weights_load_before_kv_cache_and_after_standalone_setup(
+    monkeypatch: pytest.MonkeyPatch, mode: str, kv_cache: str
+) -> None:
+    """Deferred weights materialize once: after standalone dense setup, before KV build and expert DWDP."""
+    log, _ = _create(monkeypatch, mode, kv_cache, deferred_weights=True)
+    assert log.count("load_deferred_weights") == 1
+    load_idx = log.index("load_deferred_weights")
+    first_kv_idx = next(
+        i for i, e in enumerate(log) if isinstance(e, tuple) and e[0] == "build_managers"
+    )
+    setup_idx = log.index("setup")
+    assert load_idx < first_kv_idx
+    if mode == "standalone":
+        assert setup_idx < load_idx
+    else:
+        assert load_idx < setup_idx

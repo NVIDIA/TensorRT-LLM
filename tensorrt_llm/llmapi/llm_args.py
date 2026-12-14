@@ -8029,9 +8029,14 @@ class DwdpConfig(StrictBaseModel):
         "of the MoE block) over the DWDP group, or without expert DWDP over the "
         "attention-DP or Ulysses context-parallel ranks of the instance, and "
         "gather each layer into small staging slots two layers ahead of its "
-        "use, which frees most of them for the KV cache. Intended for context "
-        "servers (--server_role CONTEXT or TRTLLM_DISAGG_ROLE=context) with "
-        "eager execution and FABRIC peer handles.",
+        "use, which frees most of them for the KV cache. Only for models whose "
+        "decoder provides dense DWDP roots (Kimi-K3), on context servers "
+        "(trtllm-serve refuses it on generation servers and warns without "
+        "--server_role CONTEXT / TRTLLM_DISAGG_ROLE=context). Every server of "
+        "the group must set the same value. Requires eager execution (no CUDA "
+        "graphs, torch.compile or prefill CUDA graphs), no sleep, LoRA or "
+        "speculative config, locality domains off, pipeline_parallel_size=1 "
+        "and FABRIC peer handles.",
         status="prototype")
     copy_mode: Optional[Literal["per_slice", "batched", "gather"]] = Field(
         default=None,
@@ -8044,8 +8049,8 @@ class DwdpConfig(StrictBaseModel):
         "per_slice, batched with contention_opt, or gather when the "
         "TRTLLM_DWDP_PREFETCH_GATHER environment variable is set (deprecated: "
         "set copy_mode instead); dense copies follow the expert transfer, and "
-        "dense DWDP without expert DWDP uses gather when available and batched "
-        "otherwise. contention_opt requires batched or None.",
+        "dense DWDP without expert DWDP uses batched. contention_opt requires "
+        "batched or None.",
         status="prototype")
     gather_kernel: Optional[Literal["register", "tma"]] = Field(
         default=None,
@@ -8203,8 +8208,9 @@ def _validate_dense_dwdp_launch(args: 'TorchLlmArgs') -> None:
     With expert DWDP the dense rows are sharded over the DWDP group, with
     tensor parallel size 1 and the overlap scheduler off, as expert DWDP runs.
     Without it every rank of an attention-DP instance (tensor parallel size
-    > 1) or Ulysses CP instance (tensor parallel size 1) holds the same dense
-    weights:
+    > 1) or Ulysses CP instance (cp_config.cp_type=ULYSSES, tensor parallel
+    size 1) holds the same dense weights, so the rows are sharded over that
+    group and the overlap scheduler may stay on. In both modes:
 
     * no ``cuda_graph_config`` or ``torch_compile_config``, and prefill CUDA
       graphs disabled: the per-layer hooks need eager single-stream execution,
@@ -8241,7 +8247,7 @@ def _validate_dense_dwdp_launch(args: 'TorchLlmArgs') -> None:
             reject_mode("expert DWDP with disable_overlap_scheduler=False")
     elif cp_size > 1:
         cp_type = (args.cp_config.cp_type
-                   if args.cp_config is not None else CpType.ULYSSES)
+                   if args.cp_config is not None else None)
         if cp_type != CpType.ULYSSES:
             reject("cp_config.cp_type=ULYSSES with context_parallel_size > 1",
                    f"cp_config.cp_type={cp_type}")

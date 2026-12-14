@@ -7865,16 +7865,24 @@ class TestDwdpLaunch:
          "enable_locality_domains=True"),
         (_DWDP_STANDALONE, dict(**_ATTENTION_DP, pipeline_parallel_size=2),
          "requires pipeline_parallel_size=1, but pipeline_parallel_size=2"),
-        (_DWDP_STANDALONE, dict(**_ATTENTION_DP, context_parallel_size=2),
+        (_DWDP_STANDALONE,
+         dict(**_ATTENTION_DP,
+              context_parallel_size=2,
+              cp_config=CpConfig(cp_type=CpType.ULYSSES)),
          "requires enable_attention_dp=False with Ulysses context parallelism "
          "(the dense group is the context-parallel group), but "
          "enable_attention_dp=True"),
+        (_DWDP_STANDALONE, dict(context_parallel_size=2),
+         "requires cp_config.cp_type=ULYSSES with context_parallel_size > 1, "
+         "but cp_config.cp_type=None"),
         (_DWDP_STANDALONE,
          dict(context_parallel_size=2,
               cp_config=CpConfig(cp_type=CpType.HELIX)),
          "requires cp_config.cp_type=ULYSSES with context_parallel_size > 1"),
-        (_DWDP_STANDALONE, dict(context_parallel_size=2,
-                                tensor_parallel_size=2),
+        (_DWDP_STANDALONE,
+         dict(context_parallel_size=2,
+              tensor_parallel_size=2,
+              cp_config=CpConfig(cp_type=CpType.ULYSSES)),
          "requires tensor_parallel_size=1 with Ulysses context parallelism"),
     ],
                              ids=[
@@ -7886,7 +7894,8 @@ class TestDwdpLaunch:
                                  "prefill_cuda_graph_backend", "sleep_config",
                                  "lora_config", "speculative_config",
                                  "enable_locality_domains", "pipeline_parallel",
-                                 "ulysses-with-attention_dp", "non-ulysses-cp",
+                                 "ulysses-with-attention_dp",
+                                 "cp-without-cp_config", "non-ulysses-cp",
                                  "ulysses-with-tp"
                              ])
     def test_dense_dwdp_requirements(self, dwdp: dict, fields: dict,
