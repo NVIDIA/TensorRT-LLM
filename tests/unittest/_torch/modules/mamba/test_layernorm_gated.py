@@ -842,6 +842,7 @@ class TestRMSNormCUDAvsTriton:
 
 
 @skip_no_cuda
+@pytest.mark.no_xdist
 def test_layer_norm_row_offset_past_int32():
     """(M - 1) * stride_row = 131087 * 16384 passes INT32_MAX: the last rows of
     X and Y are read and written at int64 offsets."""

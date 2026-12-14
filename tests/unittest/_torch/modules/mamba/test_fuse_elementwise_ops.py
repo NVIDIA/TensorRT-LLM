@@ -166,6 +166,7 @@ def _skip_without(gigabytes: float) -> None:
 
 
 @skip_no_cuda
+@pytest.mark.no_xdist
 def test_extract_transpose_dst_offset_past_int32():
     """The transposed output's offset, conv_dim * num_prefill_tokens, passes
     INT32_MAX in its last rows."""
@@ -179,6 +180,7 @@ def test_extract_transpose_dst_offset_past_int32():
 
 
 @skip_no_cuda
+@pytest.mark.no_xdist
 def test_split_rearrange_offsets_past_int32():
     """xbc[conv_dim, T] is read at (conv_dim - 1) * T and x[T, d_inner] is
     written at (T - 1) * d_inner, both past INT32_MAX."""
