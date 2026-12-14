@@ -2080,8 +2080,15 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                     "resources remain active"
                 )
 
+    def _drain_rank_info_replies(self) -> None:
+        # CTX can still reply after the last receive has left the coordinator.
+        worker = getattr(self, "_transfer_worker", None)
+        if worker is not None:
+            worker.drain_rank_info_replies()
+
     def reap_sync_receives(self) -> bool:
         """Retry close for synchronous receives left open by the blocking call."""
+        self._drain_rank_info_replies()
         retired = False
         for rid, session in list(self._recv_sessions.items()):
             if self._retirement_blocked(session) or session.close() is False:
@@ -2457,6 +2464,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         return CtxTransferStatus(completed, failed, tuple(cancelled), tuple(sorted(backend_failed)))
 
     def check_gen_transfer_status(self, at_least_request_num: Optional[int]) -> GenTransferStatus:
+        self._drain_rank_info_replies()
         if not self._ever_had_recv_session and not self._gen_need_sync:
             return GenTransferStatus([], [], [])
         if self._gen_idle_agreed:

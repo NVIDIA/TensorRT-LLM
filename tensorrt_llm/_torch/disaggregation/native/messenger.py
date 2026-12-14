@@ -251,14 +251,17 @@ class ZMQMessenger(MessengerInterface):
 
 
 def receive_ready_replies(
-    messengers: Iterable[ZMQMessenger], *, deadline: float, blocking: bool = True
+    messengers: Iterable[ZMQMessenger],
+    *,
+    deadline: float,
+    blocking: Callable[[], bool] = lambda: True,
 ) -> Iterator[tuple[str, list[bytes]] | None]:
     """Read one reply per socket as the sockets become ready.
 
     Args:
         messengers: Messengers whose sockets the caller reads exclusively during iteration.
         deadline: Absolute deadline in seconds on the `time.monotonic()` clock.
-        blocking: Wait for the next readable socket or yield control to the caller.
+        blocking: Decide before each poll whether the caller still wants to wait.
 
     Yields:
         The endpoint and reply frames for each ready socket. In nonblocking mode,
@@ -274,10 +277,11 @@ def receive_ready_replies(
 
     while pending:
         remaining = deadline - time.monotonic()
-        timeout_ms = max(0, int(remaining * 1000)) if blocking else 0
+        wait = blocking()
+        timeout_ms = max(0, int(remaining * 1000)) if wait else 0
         readable = [socket for socket, events in poller.poll(timeout_ms) if events & zmq.POLLIN]
         if not readable:
-            if not blocking and remaining > 0:
+            if not wait and remaining > 0:
                 yield None
                 continue
             endpoints = ", ".join(messenger.endpoint for messenger in pending.values())

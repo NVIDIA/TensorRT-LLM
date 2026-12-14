@@ -15,7 +15,7 @@
 
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock
@@ -657,7 +657,7 @@ def _make_receiver_for_view_validation(
     monkeypatch.setattr(transfer_module, "ZMQMessenger", messenger_factory)
 
     def receive_replies(
-        dealers: Iterable[ZMQMessenger], *, deadline: float, blocking: bool = True
+        dealers: Iterable[ZMQMessenger], *, deadline: float, blocking: Callable[[], bool]
     ) -> Iterator[tuple[str, list[bytes]]]:
         for dealer in dealers:
             yield dealer.endpoint, dealer.receive()
@@ -1352,18 +1352,20 @@ def test_receiver_prefers_incompatible_reply_over_retryable_error(
 
 
 @pytest.mark.timeout(20)
+@pytest.mark.parametrize("path", ["keyed-multi-rank", "direct", "sync"])
 @pytest.mark.parametrize(
     "late_reply",
     [b"REGISTER_RANK_INFO_ERROR", b"REGISTER_RANK_INFO_ACK", None],
     ids=["rejected", "slow-ack", "silent"],
 )
-def test_keyed_gen_admits_healthy_peer_while_another_registration_waits(
-    monkeypatch: pytest.MonkeyPatch, late_reply: bytes | None
+def test_gen_admits_healthy_peer_while_another_registration_waits(
+    monkeypatch: pytest.MonkeyPatch, late_reply: bytes | None, path: str
 ) -> None:
     from tensorrt_llm._torch.disaggregation.native import messenger as messenger_module
     from tensorrt_llm._torch.disaggregation.native.transfer import (
         MessageType,
         PeerIncompatibleError,
+        PeerRegistrationError,
         RankInfoServer,
         Receiver,
         TransferWorker,
@@ -1371,10 +1373,12 @@ def test_keyed_gen_admits_healthy_peer_while_another_registration_waits(
     from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
 
-    key = b"k" * 32
+    direct = path != "keyed-multi-rank"
+    key = None if direct else b"k" * 32
+    ranks = 1 if direct else 2
     barrier = threading.Barrier(2, timeout=5)
     votes = [None, None]
-    healthy_started = [threading.Event(), threading.Event()]
+    healthy_started = [threading.Event() for _ in range(ranks)]
     transient_seen = threading.Event()
     expired = threading.Event()
     clock = SimpleNamespace(monotonic=lambda: time.monotonic() + (20 if expired.is_set() else 0))
@@ -1420,7 +1424,7 @@ def test_keyed_gen_admits_healthy_peer_while_another_registration_waits(
         worker._receiver = receiver
         tc = object.__new__(KvCacheTransceiverV2)
         tc._init_receive_cancellation_state()
-        tc._pending_rank_info_admissions = {}
+        tc._pending_rank_info_admissions = None if direct else {}
         tc._recv_sessions = {}
         tc._transfer_worker = worker
         tc._gen_allgather = gather
@@ -1432,19 +1436,34 @@ def test_keyed_gen_admits_healthy_peer_while_another_registration_waits(
 
         tc._start_async_receive = Mock(side_effect=start)
         try:
-            tc.request_and_receive_async(registration)
-            tc.request_and_receive_async(healthy)
             deadline = time.monotonic() + 8
-            failed = []
-            while tc._pending_rank_info_admissions:
-                assert time.monotonic() < deadline
-                _, errors = tc._poll_rank_info_admissions([])
-                failed.extend(errors)
-                pending = receiver._registrations.get(server.endpoint)
-                if pending is not None and pending.error is not None:
-                    transient_seen.set()
-            assert failed == [1]
-            tc._start_async_receive.assert_called_once_with(healthy)
+            if direct:
+                with pytest.raises(PeerRegistrationError, match="failed transiently"):
+                    worker.prepare_rank_info(registration)
+                transient_seen.set()
+                worker.prepare_rank_info(healthy)
+                healthy_started[rank].set()
+                tc._gen_idle_agreed = True
+                tc._ever_had_recv_session = True
+                while receiver._registrations:
+                    assert time.monotonic() < deadline
+                    if path == "sync":
+                        assert not tc.reap_sync_receives()
+                    else:
+                        tc.check_gen_transfer_status(0)
+            else:
+                tc.request_and_receive_async(registration)
+                tc.request_and_receive_async(healthy)
+                failed = []
+                while tc._pending_rank_info_admissions:
+                    assert time.monotonic() < deadline
+                    _, errors = tc._poll_rank_info_admissions([])
+                    failed.extend(errors)
+                    pending = receiver._registrations.get(server.endpoint)
+                    if pending is not None and pending.error is not None:
+                        transient_seen.set()
+                assert failed == [1]
+                tc._start_async_receive.assert_called_once_with(healthy)
             assert not receiver._registrations
             if late_reply == MessageType.REGISTER_RANK_INFO_ERROR:
                 with pytest.raises(PeerIncompatibleError, match=slow.endpoint):
@@ -1465,9 +1484,9 @@ def test_keyed_gen_admits_healthy_peer_while_another_registration_waits(
         ctx.sender_endpoints = [fast.endpoint, slow.endpoint]
         server = RankInfoServer(ctx, rank_info_auth_key=key)
         try:
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                futures = [pool.submit(run_gen, rank) for rank in range(2)]
-                for _ in range(2):
+            with ThreadPoolExecutor(max_workers=ranks) as pool:
+                futures = [pool.submit(run_gen, rank) for rank in range(ranks)]
+                for _ in range(ranks):
                     route, _, descriptor = fast.receive(timeout_ms=5000)
                     reply = (
                         MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR
@@ -1475,7 +1494,7 @@ def test_keyed_gen_admits_healthy_peer_while_another_registration_waits(
                         else MessageType.REGISTER_RANK_INFO_ACK
                     )
                     fast.send([reply], recipient=route)
-                routes = [slow.receive(timeout_ms=5000)[0] for _ in range(2)]
+                routes = [slow.receive(timeout_ms=5000)[0] for _ in range(ranks)]
                 assert transient_seen.wait(timeout=5)
                 assert all(started.wait(timeout=5) for started in healthy_started)
                 if late_reply is None:

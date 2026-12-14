@@ -5388,7 +5388,9 @@ def test_peer_load_failures_wait_for_receives_before_rebuilding_the_agent(monkey
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("recovery_at", ["send", "poll", "last_reply", "deadline"])
+@pytest.mark.parametrize(
+    "recovery_at", ["send", "poll", "cancel", "idle", "last_reply", "deadline"]
+)
 def test_registration_raced_by_agent_recovery(monkeypatch, recovery_at: str) -> None:
     sender = SimpleNamespace(_agent_generation=0)
     rank_info = SimpleNamespace(transfer_engine_info=b"agent-0")
@@ -5431,11 +5433,11 @@ def test_registration_raced_by_agent_recovery(monkeypatch, recovery_at: str) -> 
     monkeypatch.setattr(transfer_mod, "ZMQMessenger", make_messenger)
 
     def receive_replies(
-        dealers: Iterable[ZMQMessenger], *, deadline: float, blocking: bool = True
+        dealers: Iterable[ZMQMessenger], *, deadline: float, blocking: Callable[[], bool]
     ) -> Iterator[tuple[str, list[bytes]] | None]:
         if sender._agent_generation == 0:
             yield "ctx0", [MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]
-            if recovery_at == "poll":
+            if recovery_at in ("poll", "cancel", "idle"):
                 yield None
                 yield None
                 yield "ctx1", [MessageType.REGISTER_RANK_INFO_ERROR]
@@ -5455,22 +5457,35 @@ def test_registration_raced_by_agent_recovery(monkeypatch, recovery_at: str) -> 
     monkeypatch.setattr(transfer_mod.AttentionPolicy, "validate_peer_compatible", Mock())
     params = DisaggregatedParams(ctx_info_endpoint="ctx-info")
 
-    if recovery_at == "poll":
+    if recovery_at in ("poll", "cancel", "idle"):
         registration = receiver.begin_rank_info(params)
         assert registration is not None
-        try:
-            assert not registration.poll()
-            assert registration.error is not None
-            recover()
-            # CTX still owes one old reply. The replacement must not overtake it.
-            assert not registration.poll()
-            assert registration.error is None
-            assert registrations == {"ctx0": [b"agent-0"], "ctx1": [b"agent-0"]}
-            assert not receiver._sender_ep_instance_map
-            assert registration.poll()
-            assert registration.error is None
-        finally:
+        assert not registration.poll()
+        assert registration.error is not None
+        if recovery_at != "poll":
             registration.release()
+        recover()
+        if recovery_at == "idle":
+            receiver.drain_rank_info_replies()
+            receiver.drain_rank_info_replies()
+            assert not receiver._registrations
+            assert not receiver._sender_ep_instance_map
+            assert registrations == {"ctx0": [b"agent-0"], "ctx1": [b"agent-0"]}
+            assert receiver._get_sender_info(params) is sender_info
+        else:
+            if recovery_at == "cancel":
+                registration = receiver.begin_rank_info(params)
+                assert registration is not None
+            try:
+                # CTX still owes one old reply. The replacement must not overtake it.
+                assert not registration.poll()
+                assert registration.error is None
+                assert registrations == {"ctx0": [b"agent-0"], "ctx1": [b"agent-0"]}
+                assert not receiver._sender_ep_instance_map
+                assert registration.poll()
+                assert registration.error is None
+            finally:
+                registration.release()
     elif recovery_at == "deadline":
         with pytest.raises(transfer_mod.PeerRegistrationError, match="timed out"):
             receiver._get_sender_info(params)

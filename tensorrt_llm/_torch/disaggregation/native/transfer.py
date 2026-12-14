@@ -4656,34 +4656,66 @@ class RankInfoRegistration:
         self._receiver = receiver
         self._endpoint = endpoint
         self._steps = receiver._register_sender(
-            endpoint, time.monotonic() + receiver._rank_info_timeout_s, blocking=False
+            endpoint, time.monotonic() + receiver._rank_info_timeout_s, self
         )
         self._users = 0
+        self.blocking = False
+        self.collecting = False
         self.error: str | None = None
+        self._outcome: RankInfo | Exception | None = None
+
+    @property
+    def detached(self) -> bool:
+        return self._users == 0
 
     def acquire(self) -> None:
         self._users += 1
 
     def release(self) -> None:
-        """Close temporary dealers when the final admission leaves."""
+        """Discovery can be cancelled, but CTX may still apply a sent registration."""
         self._users -= 1
-        if self._users == 0:
+        if self.detached and not self.collecting:
             self.close()
 
     def close(self) -> None:
         self._receiver._registrations.pop(self._endpoint, None)
         self._steps.close()
+        self._outcome = None
+
+    def drain(self) -> None:
+        if self.detached and self.poll():
+            self.close()
+
+    def wait(self) -> RankInfo:
+        """Wait for success or a known failure, leaving late replies for the executor."""
+        self.blocking = True
+        try:
+            while not self.poll():
+                if self.error is not None:
+                    raise PeerRegistrationError(
+                        f"{self.error} Retry the request and see context worker logs."
+                    )
+            if isinstance(self._outcome, Exception):
+                raise self._outcome
+            assert self._outcome is not None
+            return self._outcome
+        finally:
+            self.blocking = False
 
     def poll(self) -> bool:
-        """Advance without waiting. Only a finished registration can vote on admission."""
+        """Only a finished registration can vote, even if another caller drove it to completion."""
+        if self._outcome is not None:
+            return True
         try:
             self.error = next(self._steps)
-        except StopIteration:
+        except StopIteration as done:
             self.error = None
+            self._outcome = done.value
             return True
         except Exception as exc:
             # Even a transport or decoding failure must reach the symmetric vote.
             self.error = str(exc)
+            self._outcome = exc
             return True
         return False
 
@@ -5142,6 +5174,9 @@ class Receiver(ReceiverBase):
         endpoint = self._extract_info_endpoint(params)
         if self._cached_sender_info(endpoint) is not None:
             return None
+        return self._acquire_registration(endpoint)
+
+    def _acquire_registration(self, endpoint: str) -> RankInfoRegistration:
         registration = self._registrations.get(endpoint)
         if registration is None:
             registration = RankInfoRegistration(self, endpoint)
@@ -5149,22 +5184,27 @@ class Receiver(ReceiverBase):
         registration.acquire()
         return registration
 
+    def drain_rank_info_replies(self) -> None:
+        """Progress abandoned registrations on the executor thread, without admission votes."""
+        if self._registrations:
+            for registration in list(self._registrations.values()):
+                registration.drain()
+
     def _get_sender_info(self, params: DisaggregatedParams) -> RankInfo:
         endpoint = self._extract_info_endpoint(params)
+        if previous := self._registrations.get(endpoint):
+            previous.drain()
         cached = self._cached_sender_info(endpoint)
         if cached is not None:
             return cached
-        steps = self._register_sender(
-            endpoint, time.monotonic() + self._rank_info_timeout_s, blocking=True
-        )
+        registration = self._acquire_registration(endpoint)
         try:
-            next(steps)
-        except StopIteration as done:
-            return done.value
-        raise RuntimeError("Blocking RankInfo registration yielded without a result")
+            return registration.wait()
+        finally:
+            registration.release()
 
     def _register_sender(
-        self, info_endpoint: str, deadline: float, *, blocking: bool
+        self, info_endpoint: str, deadline: float, attempt: RankInfoRegistration
     ) -> Generator[str | None, None, RankInfo]:
         """Yield the failure observed so far while awaiting I/O, or block for direct callers."""
 
@@ -5173,10 +5213,10 @@ class Receiver(ReceiverBase):
                 remaining = deadline - time.monotonic()
                 try:
                     return messenger.receive(
-                        timeout_ms=max(0, int(remaining * 1000)) if blocking else 0
+                        timeout_ms=max(0, int(remaining * 1000)) if attempt.blocking else 0
                     )
                 except TimeoutError:
-                    if blocking or remaining <= 0:
+                    if attempt.blocking or remaining <= 0:
                         raise
                 yield
 
@@ -5271,13 +5311,20 @@ class Receiver(ReceiverBase):
                 registration = self._registrar.self_rank_info.to_bytes()
             pending_dealers: list[ZMQMessenger] = []
             registration_error: str | None = None
+
+            def should_wait() -> bool:
+                return attempt.blocking and (
+                    registration_error is None or self._local_agent_generation() != generation
+                )
+
             try:
                 for endpoint in sender_info.sender_endpoints:
                     dealer = ZMQMessenger(mode="DEALER", endpoint=endpoint)
                     pending_dealers.append(dealer)
                     dealer.send([MessageType.REGISTER_RANK_INFO, registration])
+                attempt.collecting = True
                 for response in receive_ready_replies(
-                    pending_dealers, deadline=deadline, blocking=blocking
+                    pending_dealers, deadline=deadline, blocking=should_wait
                 ):
                     if response is None:
                         yield (
@@ -5315,6 +5362,7 @@ class Receiver(ReceiverBase):
                     "Retry the request and verify peer availability."
                 ) from error
             finally:
+                attempt.collecting = False
                 # Handshake dealers are ephemeral: closing them on every exit
                 # keeps the long-lived request/cancel dealers in self._dealers
                 # untouched on agent-recovery re-registration and prevents any
@@ -5329,6 +5377,8 @@ class Receiver(ReceiverBase):
                         )
             with self._sessions_lock:
                 if self._local_agent_generation() != generation:
+                    if attempt.detached:
+                        raise PeerRegistrationError("Registration superseded by agent recovery.")
                     if time.monotonic() >= deadline:
                         raise PeerRegistrationError(
                             "Peer registration timed out during agent recovery. Retry the request."
@@ -6941,6 +6991,9 @@ class TransferWorker:
     def begin_rank_info(self, request: LlmRequest) -> RankInfoRegistration | None:
         """Acquire the registration to poll and release before receive publication."""
         return self._receiver.begin_rank_info(request.py_disaggregated_params)
+
+    def drain_rank_info_replies(self) -> None:
+        self._receiver.drain_rank_info_replies()
 
     def fail_receive_retirement(self, request_id: int, reason: str) -> None:
         """Contain a retained receive that cannot enroll in physical ownership.
