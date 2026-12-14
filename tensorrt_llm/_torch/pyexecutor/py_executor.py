@@ -9167,7 +9167,7 @@ class PyExecutor:
             return
         batch = self.previous_batch
         if batch is not None:
-            self._update_requests(batch.sample_state)
+            self._commit_overlap_samples(batch)
             if self.speculation_gate is not None:
                 self._update_batch_acceptance_rate(
                     batch.scheduled_requests,
@@ -9975,6 +9975,8 @@ class PyExecutor:
         # The events' optional per-iteration call (ExecutorEvents).
         on_iteration = (getattr(self._executor_events, "on_iteration", None)
                         if self._executor_events is not None else None)
+        multistep_enabled = self._enable_multistep_decode_graph and self._supports_multistep_decode(
+        )
         with self._overlap_loop_stream_scope(), self._profiler() as profile_step, \
                 self.hang_detector, self._postlaunch_admission_scope():
             iter_start_time = time.time()
@@ -10080,6 +10082,14 @@ class PyExecutor:
 
                 can_queue, can_queue_this_rank = self._can_queue(
                     scheduled_batch)
+                if multistep_enabled:
+                    if can_queue:
+                        self._handle_dynamic_draft_len(scheduled_batch)
+                    can_queue, multistep_reservation = self._prepare_multistep_decode(
+                        scheduled_batch, can_queue)
+                    # Under pure TP, all ranks must also harvest together when
+                    # a peer could not schedule the next ordinary step.
+                    can_queue_this_rank = can_queue
                 self._release_unused_connector_reservations(
                     scheduled_batch if can_queue else None)
 
@@ -10087,7 +10097,8 @@ class PyExecutor:
                     self._prepare_disagg_gen_transmission_complete(
                         scheduled_batch)
 
-                    self._handle_dynamic_draft_len(scheduled_batch)
+                    if not multistep_enabled:
+                        self._handle_dynamic_draft_len(scheduled_batch)
 
                     # The generation requests that do not have batch_idx
                     # need to be in front of the batch due to the assumptions
@@ -10098,10 +10109,6 @@ class PyExecutor:
                     # the requests in the order the forward runs them.
                     scheduled_batch.generation_requests = _without_batch_idx_first(
                         scheduled_batch.generation_requests)
-
-                    if self._enable_multistep_decode_graph:
-                        multistep_reservation = self._reserve_multistep_decode(
-                            scheduled_batch)
 
                     self._maybe_record_hang_diagnostic_phase(
                         "preparing_resources", scheduled_batch)
@@ -10227,9 +10234,7 @@ class PyExecutor:
                     self._intake_window_started = time.monotonic()
                     self._intake_window.set()
                     try:
-                        if self.previous_batch.multistep_prefix:
-                            self._harvest_multistep_prefix(self.previous_batch)
-                        self._update_requests(self.previous_batch.sample_state)
+                        self._commit_overlap_samples(self.previous_batch)
                     finally:
                         if not self.is_shutdown:
                             self._intake_window.clear()
@@ -10448,27 +10453,69 @@ class PyExecutor:
                 self._stage_end(can_queue)
                 self.iter_counter += 1
 
+    def _supports_multistep_decode(self) -> bool:
+        return (isinstance(self.scheduler, KVCacheV2Scheduler)
+                and not self.enable_attention_dp
+                and self.dist.tp_size == self.dist.world_size
+                and self.max_batch_size == 1
+                and self.kv_cache_transceiver is None
+                and self.kv_connector_manager is None
+                and self.guided_decoder is None
+                and not self.enable_kv_cache_events
+                and self.speculation_gate is None
+                and not getattr(self.model_engine.spec_config,
+                                "enable_confidence_scheduling", False)
+                and isinstance(self.sampler, SpecSampler)
+                and self.sampler.spec_step_fold is None)
+
+    def _prepare_multistep_decode(self, batch: ScheduledRequests,
+                                  can_queue: bool) -> tuple[bool, int]:
+        """Align the batch and KV admission before any rank starts the forward."""
+        request = next(iter(batch.all_requests())) if can_queue else None
+        reserved = 0
+        if request is not None:
+            try:
+                reserved = self._reserve_multistep_decode(batch)
+            except RuntimeError as error:
+                logger.warning(
+                    f"Could not reserve DSpark multi-step KV space: {error}")
+        context_tokens = batch.context_requests[
+            0].context_chunk_size if batch.context_requests else 0
+        rows = self.dist.tp_allgather_int64([
+            int(can_queue),
+            request.py_request_id if request is not None else -1,
+            context_tokens,
+            reserved,
+            int(self.previous_batch is not None),
+        ],
+                                            prefer_cpu=True)
+        aligned = bool((rows[:, :3] == rows[0, :3]).all())
+        if aligned and reserved and bool((rows[:, 3] == reserved).all()):
+            logger.info_once(
+                "DSpark multi-step graph reserved the full KV window",
+                key="dspark_multistep_kv_window_reserved")
+            return True, reserved
+        if request is not None and reserved:
+            self.kv_cache_manager.release_generation_graph(request, reserved)
+            logger.info_once(
+                "DSpark multi-step graph could not reserve the full KV window",
+                key="dspark_multistep_kv_window_unavailable")
+        if not aligned and not bool(rows[:, 4].all()):
+            raise RuntimeError(
+                "TP ranks scheduled different DSpark batches without pending samples"
+            )
+        return can_queue and aligned, 0
+
     def _reserve_multistep_decode(self, batch: ScheduledRequests) -> int:
         """Reserve seven follow-up steps after the scheduler has reserved the first one."""
         from ..speculative.interface import OneModelSamplingParams
         from .sampler.sampler_features import max_token_room
 
-        if (not self._is_kv_manager_v2 or self.enable_attention_dp
-                or self.dist.tp_size != self.dist.world_size
-                or self.max_batch_size != 1
-                or self.kv_cache_transceiver is not None
-                or self.kv_connector_manager is not None
-                or self.guided_decoder is not None
-                or self.enable_kv_cache_events
-                or self.speculation_gate is not None
-                or self.previous_batch is None or batch.context_requests
+        if (self.previous_batch is None or batch.context_requests
                 # Let the normal overlap path publish the prefill's first token.
                 or self.previous_batch.scheduled_requests.context_requests or
-                len(batch.generation_requests) != 1 or
-                not isinstance(self.sampler, SpecSampler) or
-                self.sampler.spec_step_fold is not None or
-                self.runtime_draft_len == 0 or self.runtime_draft_len
-                != self.max_draft_len):
+                len(batch.generation_requests) != 1 or self.runtime_draft_len
+                == 0 or self.runtime_draft_len != self.max_draft_len):
             return 0
         request = batch.generation_requests[0]
         width = self.runtime_draft_len + 1
@@ -10476,6 +10523,7 @@ class PyExecutor:
         lookahead = (9 + len(self.previous_batch.multistep_prefix)) * width
         room = max_token_room(request, self.max_seq_len)
         if (request.state != LlmRequestState.GENERATION_IN_PROGRESS
+                or self._multistep_request_cancelled(request)
                 or request.is_dummy or request.streaming
                 or request.py_end_id not in (None, -1)
                 or request.py_stop_words_list or request.py_seq_slot != 0
@@ -10495,24 +10543,15 @@ class PyExecutor:
             return 0
 
         extra = 7 * width
-        reserved = self.kv_cache_manager.reserve_generation_graph(
-            request, extra)
-        if bool(
-                self.dist.tp_allgather_int64([int(reserved)],
-                                             prefer_cpu=True)[:, 0].all()):
-            logger.info_once(
-                "DSpark multi-step graph reserved the full KV window",
-                key="dspark_multistep_kv_window_reserved")
-            return extra
-        if reserved:
-            self.kv_cache_manager.release_generation_graph(request, extra)
-        logger.info_once(
-            "DSpark multi-step graph could not reserve the full KV window",
-            key="dspark_multistep_kv_window_unavailable")
-        return 0
+        return extra if self.kv_cache_manager.reserve_generation_graph(
+            request, extra) else 0
+
+    def _multistep_request_cancelled(self, request: LlmRequest) -> bool:
+        request_id = request.parent_request_id if request.is_child else request.py_request_id
+        return request_id in self.canceled_req_ids
 
     def _run_multistep_decode(self, request: LlmRequest, batch_outputs,
-                              sample_state: SampleStateSpec,
+                              sample_state: SampleState | None,
                               reservation: int) -> list[SampleStateSpec]:
         """Only enqueue extra TP work after every rank prepared its child graph."""
         from .engine.runners.decoder.runner import DecoderRunner
@@ -10520,7 +10559,9 @@ class PyExecutor:
         chain = None
         runner = self.model_engine._runner
         if (isinstance(runner, DecoderRunner)
+                and isinstance(sample_state, SampleStateSpec)
                 and request.state == LlmRequestState.GENERATION_IN_PROGRESS
+                and not self._multistep_request_cancelled(request)
                 and sample_state.runtime_draft_len == self.max_draft_len
                 and sample_state.host.verify_lens is None):
             try:
@@ -10541,6 +10582,7 @@ class PyExecutor:
             self.kv_cache_manager.release_generation_graph(request, reservation)
             return []
         assert chain is not None
+        assert isinstance(sample_state, SampleStateSpec)
         if sample_state.device.stores_ready is not None:
             # The sampler's side-stream scatter may still read the first replay's outputs.
             torch.cuda.current_stream().wait_event(
@@ -10567,6 +10609,11 @@ class PyExecutor:
         self.kv_cache_manager.release_generation_graph(request, unused)
         batch.multistep_prefix = ()
         batch.multistep_reservation = 0
+
+    def _commit_overlap_samples(self, batch: BatchState) -> None:
+        if batch.multistep_prefix:
+            self._harvest_multistep_prefix(batch)
+        self._update_requests(batch.sample_state)
 
     def _update_v2_generation_resources(
             self, scheduled_requests: ScheduledRequests) -> None:
@@ -13034,8 +13081,18 @@ class PyExecutor:
         if batcher is not None:
             batcher.before_schedule(scheduling_requests, self.inflight_req_ids)
         try:
-            scheduler_output = self.scheduler.schedule_request(
-                scheduling_requests, self.inflight_req_ids)
+            if (getattr(self, "_enable_multistep_decode_graph", False)
+                    and self.previous_batch is not None
+                    and self.previous_batch.multistep_prefix):
+                assert isinstance(self.scheduler, KVCacheV2Scheduler)
+                request = self.previous_batch.multistep_prefix[0].requests[0]
+                scheduler_output = self.scheduler.schedule_request(
+                    scheduling_requests,
+                    self.inflight_req_ids,
+                    pending_multistep_request_id=request.py_request_id)
+            else:
+                scheduler_output = self.scheduler.schedule_request(
+                    scheduling_requests, self.inflight_req_ids)
         finally:
             if batcher is not None:
                 batcher.after_schedule()
