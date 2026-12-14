@@ -115,6 +115,7 @@ class QsaPagedKvStoreBf16(OpWrapper):
         assert k_cache.shape[3] == k.shape[2]
         assert block_table.ndim == 2 and block_table.dtype == torch.int32
         assert request_indices.shape == (k.shape[0],) and logical_positions.shape == (k.shape[0],)
+        assert request_indices.is_contiguous() and logical_positions.is_contiguous()
 
 
 qsa_paged_kv_store_bf16 = QsaPagedKvStoreBf16()

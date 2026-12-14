@@ -5,12 +5,14 @@
 from __future__ import annotations
 
 import zlib
+from collections.abc import Callable, Mapping
+from typing import Any
 
 import pytest
 import torch
 
 from tensorrt_llm._torch.attention.backends.sparse.qsa.kernels import _qsa_splitk_launch_config
-from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_paged_sparse_gqa_bf16 import (
     qsa_paged_sparse_gqa_bf16,
@@ -25,7 +27,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _make_inputs(spec: dict, seed: int):
+def _make_inputs(spec: Mapping[str, Any], seed: int) -> dict[str, Any]:
     gen = torch.Generator(device="cuda").manual_seed(seed)
     rows, heads_q, hkv, head_dim = spec["rows"], spec["heads_q"], spec["hkv"], spec["head_dim"]
     tpb, pages, topk = spec["tokens_per_block"], spec["pages"], spec["topk"]
@@ -73,7 +75,7 @@ def _make_inputs(spec: dict, seed: int):
 
 
 @pytest.mark.parametrize("cell", qsa_paged_sparse_gqa_bf16.CELLS, ids=lambda c: c.why)
-def test_certified_cells(cell, certifying):  # noqa: F811
+def test_certified_cells(cell: Cell, certifying: Callable[..., None]) -> None:  # noqa: F811
     certifying(qsa_paged_sparse_gqa_bf16)
     args = _make_inputs(cell.spec, zlib.crc32(cell.why.encode()))
     with true_fp32_matmul():
@@ -82,7 +84,7 @@ def test_certified_cells(cell, certifying):  # noqa: F811
     torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
 
 
-def test_batch_invariant_matches_single_row_bitwise():
+def test_batch_invariant_matches_single_row_bitwise() -> None:
     args = _make_inputs(qsa_paged_sparse_gqa_bf16.CELLS[1].spec, seed=42)
     batched = qsa_paged_sparse_gqa_bf16(**args)
     for r in range(args["q"].shape[0]):
@@ -95,11 +97,16 @@ def test_batch_invariant_matches_single_row_bitwise():
             }
         )
         assert torch.equal(batched[r : r + 1], single)
+    strided_req = torch.stack([args["request_indices"]] * 2, dim=1)[:, 0]
+    bad_args = dict(args)
+    bad_args["request_indices"] = strided_req
+    with pytest.raises(ValueError, match="must be contiguous"):
+        qsa_paged_sparse_gqa_bf16(**bad_args)
 
 
 # MV2-EXCEPTION(unit-test): regression test; leading all-padded (-1) tiles produced NaN in #23484
 @pytest.mark.parametrize("batch_invariant", [True, False], ids=["batch_invariant", "splitk"])
-def test_leading_padded_tile_matches_reference(batch_invariant: bool):
+def test_leading_padded_tile_matches_reference(batch_invariant: bool) -> None:
     topk = 128 if batch_invariant else 2048
     spec = {**qsa_paged_sparse_gqa_bf16.CELLS[1].spec, "rows": 3, "topk": topk}
     spec["batch_invariant"] = batch_invariant

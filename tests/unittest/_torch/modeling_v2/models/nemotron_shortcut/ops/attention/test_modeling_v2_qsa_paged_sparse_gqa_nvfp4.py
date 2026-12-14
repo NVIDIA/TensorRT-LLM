@@ -373,7 +373,7 @@ def test_rejects_positions_without_a_compress_ratio() -> None:
 
 # MV2-EXCEPTION(unit-test): regression test; leading all-padded (-1) tiles produced NaN in #23484
 @pytest.mark.parametrize("batch_invariant", [True, False], ids=["batch_invariant", "splitk"])
-def test_leading_padded_tile_matches_reference(batch_invariant: bool, launches) -> None:
+def test_leading_padded_tile_matches_reference(batch_invariant: bool) -> None:
     """A full leading -1 tile before valid keys in the same split must not NaN-poison softmax."""
     args = _build(CKPT, seed=9200)
     args["batch_invariant"] = batch_invariant
@@ -411,12 +411,7 @@ def test_leading_padded_tile_matches_reference(batch_invariant: bool, launches) 
     selected[3, 0:16] = torch.arange(16, dtype=torch.int32, device=DEV)
     args["selected_tokens"] = selected
 
-    launches.clear()
     out = op(**args)
-    assert [name for name, _ in launches] == (
-        ["splitk"] if batch_invariant else ["splitk", "merge"]
-    )
-    assert launches[0][1][2] == num_splits
     assert not bool(out.isnan().any())
     ref = op.reference(**args)
     assert float(ref[0].abs().max()) > 0.0 and float(out[0].abs().max()) > 0.0

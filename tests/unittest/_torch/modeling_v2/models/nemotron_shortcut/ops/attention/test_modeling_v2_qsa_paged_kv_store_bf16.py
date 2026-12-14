@@ -5,10 +5,12 @@
 from __future__ import annotations
 
 import zlib
+from collections.abc import Callable
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_paged_kv_store_bf16 import (
     qsa_paged_kv_store_bf16,
@@ -24,7 +26,7 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.parametrize("cell", qsa_paged_kv_store_bf16.CELLS, ids=lambda c: c.why)
-def test_certified_cells(cell, certifying):  # noqa: F811
+def test_certified_cells(cell: Cell, certifying: Callable[..., None]) -> None:  # noqa: F811
     certifying(qsa_paged_kv_store_bf16)
     spec = cell.spec
     gen = torch.Generator(device="cuda").manual_seed(zlib.crc32(cell.why.encode()))
@@ -67,3 +69,18 @@ def test_certified_cells(cell, certifying):  # noqa: F811
         k, v, ref_k, ref_v, request_indices, logical_positions, block_table, tpb
     )
     assert torch.equal(pool, ref_pool)
+
+
+def test_rejects_strided_metadata() -> None:
+    """Non-contiguous request_indices or logical_positions must fail loudly instead of scattering wrong slots."""
+    k = torch.zeros((4, 1, 256), dtype=torch.bfloat16, device="cuda")
+    v = torch.zeros_like(k)
+    cache = torch.zeros((8, 1, 32, 256), dtype=torch.bfloat16, device="cuda")
+    table = torch.zeros((4, 4), dtype=torch.int32, device="cuda")
+    req = torch.arange(8, dtype=torch.int32, device="cuda")[::2]
+    pos = torch.arange(4, dtype=torch.int64, device="cuda")
+    strided_pos = torch.arange(8, dtype=torch.int64, device="cuda")[::2]
+    with pytest.raises(ValueError, match="must be contiguous"):
+        qsa_paged_kv_store_bf16(k, v, cache, cache, req, pos, table, 32)
+    with pytest.raises(ValueError, match="must be contiguous"):
+        qsa_paged_kv_store_bf16(k, v, cache, cache, pos.int(), strided_pos, table, 32)

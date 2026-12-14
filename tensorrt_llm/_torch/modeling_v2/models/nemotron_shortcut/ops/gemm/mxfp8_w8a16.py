@@ -7,11 +7,13 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from torch.nn import functional as F
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 
-from ...moe import grouped_chunked_experts, grouped_experts
+from ...moe import grouped_chunked_experts, grouped_experts_reference
+from .grouped_mm_sm90 import grouped_mm_sm90
 
 
 @triton.jit
@@ -35,10 +37,10 @@ def _dequant_mxfp8_2d_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    pid_n = tl.program_id(0)
-    pid_k = tl.program_id(1)
-    n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    k_offs = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    pid_n = tl.program_id(0).to(tl.int64)
+    pid_k = tl.program_id(1).to(tl.int64)
+    n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+    k_offs = pid_k * BLOCK_K + tl.arange(0, BLOCK_K).to(tl.int64)
     mask = (n_offs[:, None] < N) & (k_offs[None, :] < K)
     w = tl.load(
         weight_ptr + n_offs[:, None] * w_stride_n + k_offs[None, :], mask=mask, other=0.0
@@ -67,13 +69,13 @@ def _dequant_mxfp8_active_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    pid_e = tl.program_id(0)
+    pid_e = tl.program_id(0).to(tl.int64)
     if tl.load(active_mask_ptr + pid_e) == 0:
         return
-    pid_n = tl.program_id(1)
-    pid_k = tl.program_id(2)
-    n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    k_offs = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    pid_n = tl.program_id(1).to(tl.int64)
+    pid_k = tl.program_id(2).to(tl.int64)
+    n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+    k_offs = pid_k * BLOCK_K + tl.arange(0, BLOCK_K).to(tl.int64)
     mask = (n_offs[:, None] < N) & (k_offs[None, :] < K)
     w = tl.load(
         weight_ptr + pid_e * w_stride_e + n_offs[:, None] * w_stride_n + k_offs[None, :],
@@ -164,7 +166,7 @@ def _dequant_mxfp8_linear_reference(
 class Mxfp8W8A16Projection(OpWrapper):
     """Dequantize linear MXFP8 weights to BF16 and project BF16 activations via cuBLAS."""
 
-    ARCHS = frozenset({Arch.SM_90, Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_90})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="single-token decode projection with non-128-aligned N",
@@ -193,9 +195,13 @@ class Mxfp8W8A16Projection(OpWrapper):
         return (x.float() @ w_bf16.float().T).to(x.dtype)
 
     def is_valid(self, x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor) -> None:
-        assert x.ndim == 2 and x.dtype == torch.bfloat16
-        assert weight.ndim == 2 and weight.dtype == torch.float8_e4m3fn
-        assert weight_scale.ndim == 2 and weight_scale.dtype == torch.uint8
+        assert x.ndim == 2 and x.dtype == torch.bfloat16 and x.is_contiguous()
+        assert weight.ndim == 2 and weight.dtype == torch.float8_e4m3fn and weight.stride(-1) == 1
+        assert (
+            weight_scale.ndim == 2
+            and weight_scale.dtype == torch.uint8
+            and weight_scale.stride(-1) == 1
+        )
         assert x.shape[1] == weight.shape[1] and weight.shape[1] % 32 == 0
         assert weight_scale.shape == (weight.shape[0], weight.shape[1] // 32)
 
@@ -206,7 +212,7 @@ _EXPERT_CHUNK = 64
 class Mxfp8W8A16Experts(OpWrapper):
     """Dequantize only active local MXFP8 experts to BF16 and run ungated grouped experts."""
 
-    ARCHS = frozenset({Arch.SM_90, Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_90})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="EP>1 rank with mixed local/remote routing and inactive local experts",
@@ -229,6 +235,18 @@ class Mxfp8W8A16Experts(OpWrapper):
                 scores=((0.35, 0.75), (0.65, 0.25)),
             ),
         ),
+        Cell(
+            why="batch_invariant mode uses fixed-tile SM90 grouped GEMM with deterministic accumulation",
+            spec=dict(
+                tokens=16,
+                num_local=4,
+                ep_rank=0,
+                topk=2,
+                inter=128,
+                latent=128,
+                batch_invariant=True,
+            ),
+        ),
     )
 
     def __call__(
@@ -242,6 +260,8 @@ class Mxfp8W8A16Experts(OpWrapper):
         down_scale: torch.Tensor,
         ep_rank: int,
         clamp: float,
+        *,
+        batch_invariant: bool = False,
     ) -> torch.Tensor:
         return grouped_chunked_experts(
             x,
@@ -257,6 +277,7 @@ class Mxfp8W8A16Experts(OpWrapper):
             ep_rank,
             clamp,
             chunk_size=_EXPERT_CHUNK,
+            mm_fn=grouped_mm_sm90 if batch_invariant else F.grouped_mm,
         )
 
     def reference(
@@ -270,12 +291,15 @@ class Mxfp8W8A16Experts(OpWrapper):
         down_scale: torch.Tensor,
         ep_rank: int,
         clamp: float,
+        *,
+        batch_invariant: bool = False,
     ) -> torch.Tensor:
+        del batch_invariant
         if x.shape[0] == 0:
             return x.float()
         up_bf16 = _dequant_mxfp8_linear_reference(up_weight, up_scale).to(x.dtype)
         down_bf16 = _dequant_mxfp8_linear_reference(down_weight, down_scale).to(x.dtype)
-        return grouped_experts(x, expert_ids, scores, up_bf16, down_bf16, ep_rank, clamp)
+        return grouped_experts_reference(x, expert_ids, scores, up_bf16, down_bf16, ep_rank, clamp)
 
     def is_valid(
         self,
@@ -288,17 +312,31 @@ class Mxfp8W8A16Experts(OpWrapper):
         down_scale: torch.Tensor,
         ep_rank: int,
         clamp: float,
+        *,
+        batch_invariant: bool = False,
     ) -> None:
-        del ep_rank, clamp
-        assert x.ndim == 2 and x.dtype == torch.bfloat16
-        assert expert_ids.shape == scores.shape and expert_ids.shape[0] == x.shape[0]
-        assert up_weight.ndim == 3 and down_weight.ndim == 3
+        del ep_rank, clamp, batch_invariant
+        assert x.ndim == 2 and x.dtype == torch.bfloat16 and x.is_contiguous()
+        assert (
+            expert_ids.ndim == 2
+            and expert_ids.shape == scores.shape
+            and expert_ids.shape[0] == x.shape[0]
+        )
+        assert up_weight.ndim == 3 and down_weight.ndim == 3 and up_weight.shape[0] > 0
         assert up_weight.dtype == down_weight.dtype == torch.float8_e4m3fn
+        assert up_weight.stride(-1) == 1 and down_weight.stride(-1) == 1
         assert up_scale.dtype == down_scale.dtype == torch.uint8
+        assert up_scale.stride(-1) == 1 and down_scale.stride(-1) == 1
         assert up_weight.shape[0] == down_weight.shape[0]
         assert x.shape[1] == up_weight.shape[2] == down_weight.shape[1]
         assert up_weight.shape[1] == down_weight.shape[2]
         assert up_weight.shape[2] % 32 == 0 and down_weight.shape[2] % 32 == 0
+        assert up_scale.shape == (up_weight.shape[0], up_weight.shape[1], up_weight.shape[2] // 32)
+        assert down_scale.shape == (
+            down_weight.shape[0],
+            down_weight.shape[1],
+            down_weight.shape[2] // 32,
+        )
 
 
 mxfp8_w8a16_mm = Mxfp8W8A16Projection()

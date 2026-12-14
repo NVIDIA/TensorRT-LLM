@@ -228,9 +228,7 @@ def test_gdp_and_index_page_views(mtp):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA-backed cache pages")
-def test_bf16_hnd_views_share_slot_indices_with_bf16_index():
-    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
-
+def test_bf16_hnd_views_share_slot_indices_with_bf16_index() -> None:
     config = _config(["linear_attention", "shortcut_moe_attn", "shortcut_moe_attn"])
     model = ModelConfig(pretrained_config=config, mapping=Mapping())
     cache = KvCacheConfig(max_tokens=128, enable_block_reuse=False, use_kv_cache_manager_v2=True)
@@ -238,22 +236,13 @@ def test_bf16_hnd_views_share_slot_indices_with_bf16_index():
     try:
         planes = []
         for layer in (1, 2):
-            local = manager.layer_offsets[layer]
-            kv = manager._get_view_by_role_and_layer(
-                layer,
-                (Role.KEY, Role.VALUE),
-                dtype=torch.bfloat16,
-                page_shape=[
-                    manager.num_kv_heads_per_layer[local],
-                    manager.tokens_per_block,
-                    manager.head_dim_per_layer[local],
-                ],
-            )
+            k_view, v_view = manager.get_bf16_kv_buffers(layer)
             index = manager.get_index_k_buffer(layer, head_dim=config.index_head_dim)
-            assert kv.shape[1:] == (2, 1, 32, config.head_dim)
-            assert kv.dtype == torch.bfloat16
-            assert index.shape == (kv.shape[0], 32, 1, config.index_head_dim)
-            planes.extend((kv[:, 0], kv[:, 1], index))
+            assert k_view.shape[1:] == (1, 32, config.head_dim)
+            assert v_view.shape == k_view.shape
+            assert k_view.dtype == v_view.dtype == torch.bfloat16
+            assert index.shape == (k_view.shape[0], 32, 1, config.index_head_dim)
+            planes.extend((k_view, v_view, index))
 
         for plane_id, plane in enumerate(planes):
             for slot in range(2):

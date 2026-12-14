@@ -27,7 +27,17 @@ def load(model: Any, weights: Mapping[str, Any]) -> None:
         manifest["lm_head"] = output_head_entry(core, head)
 
     needed = {key for entries in manifest.values() for key, _, _, _ in entries}
-    check_checkpoint_keys(weights, needed, mtp_enabled=core.mtp_enabled, partial=core.pp_size > 1)
+    all_expected = (
+        {
+            key
+            for entries in build_manifest(core, full_model=True).values()
+            for key, _, _, _ in entries
+        }
+        | {"lm_head.weight"}
+        if core.pp_size > 1
+        else None
+    )
+    check_checkpoint_keys(weights, needed, mtp_enabled=core.mtp_enabled, all_expected=all_expected)
 
     for name, entries in manifest.items():
         load_unquantized(parameters[name], entries, weights)

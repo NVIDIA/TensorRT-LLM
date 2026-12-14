@@ -5,12 +5,8 @@
 from __future__ import annotations
 
 import torch
-import triton
 
-from tensorrt_llm._torch.attention.backends.sparse.qsa.kernels import (
-    _qsa_paged_sparse_gqa_splitk_kernel,
-    triton_qsa_paged_sparse_gqa,
-)
+from tensorrt_llm._torch.attention.backends.sparse.qsa.kernels import triton_qsa_paged_sparse_gqa
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.archs import SERVED_ARCHS
 
@@ -64,74 +60,20 @@ class QsaPagedSparseGqaBf16(OpWrapper):
         softmax_scale: float,
         *,
         batch_invariant: bool = False,
+        enable_pdl: bool = True,
     ) -> torch.Tensor:
-        if not batch_invariant:
-            return triton_qsa_paged_sparse_gqa(
-                q=q,
-                k_cache=k_cache,
-                v_cache=v_cache,
-                block_table=block_table,
-                selected_tokens=selected_tokens,
-                request_indices=request_indices,
-                tokens_per_block=tokens_per_block,
-                softmax_scale=softmax_scale,
-            )
-        rows, num_q_heads, head_dim = q.shape
-        output = torch.empty_like(q)
-        if rows == 0:
-            return output
-        num_kv_heads = k_cache.shape[1]
-        group_size = num_q_heads // num_kv_heads
-        block_m = max(16, triton.next_power_of_2(group_size))
-        block_n = 64
-        num_tiles = triton.cdiv(selected_tokens.shape[1], block_n)
-        _qsa_paged_sparse_gqa_splitk_kernel[(rows, num_kv_heads, 1)](
-            q,
-            k_cache,
-            v_cache,
-            block_table,
-            selected_tokens,
-            request_indices,
-            output,
-            output,
-            output,
-            softmax_scale,
-            rows,
-            q.stride(0),
-            q.stride(1),
-            q.stride(2),
-            k_cache.stride(0),
-            k_cache.stride(1),
-            k_cache.stride(2),
-            k_cache.stride(3),
-            v_cache.stride(0),
-            v_cache.stride(1),
-            v_cache.stride(2),
-            v_cache.stride(3),
-            block_table.stride(0),
-            block_table.stride(1),
-            selected_tokens.stride(0),
-            selected_tokens.stride(1),
-            output.stride(0),
-            output.stride(1),
-            output.stride(2),
-            NUM_CACHE_PAGES=k_cache.shape[0],
-            NUM_REQUESTS=block_table.shape[0],
-            PAGE_TABLE_WIDTH=block_table.shape[1],
-            GROUP_SIZE=group_size,
-            NUM_QUERY_HEADS=num_q_heads,
-            TOKENS_PER_BLOCK=tokens_per_block,
-            TOPK=selected_tokens.shape[1],
-            NUM_SPLITS=1,
-            NUM_TILES=num_tiles,
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-            HEAD_DIM=head_dim,
-            USE_PDL=False,
-            num_warps=2,
-            num_stages=2,
+        return triton_qsa_paged_sparse_gqa(
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            block_table=block_table,
+            selected_tokens=selected_tokens,
+            request_indices=request_indices,
+            tokens_per_block=tokens_per_block,
+            softmax_scale=softmax_scale,
+            batch_invariant=batch_invariant,
+            enable_pdl=enable_pdl,
         )
-        return output
 
     def reference(
         self,
@@ -145,8 +87,9 @@ class QsaPagedSparseGqaBf16(OpWrapper):
         softmax_scale: float,
         *,
         batch_invariant: bool = False,
+        enable_pdl: bool = True,
     ) -> torch.Tensor:
-        del batch_invariant
+        del batch_invariant, enable_pdl
         rows, num_q_heads, head_dim = q.shape
         num_kv_heads = k_cache.shape[1]
         group_size = num_q_heads // num_kv_heads
@@ -196,8 +139,9 @@ class QsaPagedSparseGqaBf16(OpWrapper):
         softmax_scale: float,
         *,
         batch_invariant: bool = False,
+        enable_pdl: bool = True,
     ) -> None:
-        del batch_invariant
+        del batch_invariant, enable_pdl
         assert q.ndim == 3 and q.dtype in (torch.bfloat16, torch.float16)
         assert k_cache.ndim == 4 and v_cache.shape == k_cache.shape
         assert k_cache.dtype == v_cache.dtype == q.dtype

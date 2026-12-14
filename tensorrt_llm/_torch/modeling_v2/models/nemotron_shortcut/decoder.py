@@ -47,6 +47,7 @@ from .ops.attention.qsa_paged_sparse_gqa_nvfp4 import (
     qsa_paged_sparse_gqa_nvfp4,
     qsa_paged_sparse_gqa_nvfp4_sm90,
 )
+from .ops.gemm.grouped_mm_sm90 import grouped_mm_sm90
 
 _FIXED_LAUNCH_ROWS = 128
 
@@ -312,7 +313,6 @@ class ShortcutDecoder(DecoderModel):
         self.process_group = self.allreduce_args.get("process_group")
         self.dp_rank = mapping.tp_rank
         self.pp_size = mapping.pp_size
-        self.pp_rank = mapping.pp_rank
         self.is_first_pp = mapping.is_first_pp_rank()
         self.is_last_pp = mapping.is_last_pp_rank()
         self.dtype = dt
@@ -386,6 +386,7 @@ class ShortcutDecoder(DecoderModel):
             )
 
         attention_layers = [i for i in self.local_layer_ids if self.kinds[i] == _ATTN_MOE]
+        self.has_local_attention = bool(attention_layers)
         if self.mtp_enabled and self.is_last_pp:
             attention_layers.append(self.num_layers)
         self.index = (
@@ -931,6 +932,16 @@ class Sm90ShortcutDecoder(ShortcutDecoder):
     nvfp4_kv_store = qsa_paged_kv_store_nvfp4_sm90
     nvfp4_sparse_gqa = qsa_paged_sparse_gqa_nvfp4_sm90
 
+    def _moe_views(self, prefix: str) -> dict:
+        views = super()._moe_views(prefix)
+        if self.batch_invariant:
+            views["expert_op"] = (
+                partial(grouped_experts, mm_fn=grouped_mm_sm90)
+                if isinstance(views["experts_up"], torch.Tensor)
+                else partial(views["expert_op"], batch_invariant=True)
+            )
+        return views
+
     def _read_streams(
         self, streams: torch.Tensor, factors: torch.Tensor, weight: torch.Tensor
     ) -> torch.Tensor:
@@ -968,7 +979,11 @@ class _DecoderTarget:
         """Read host step geometry and prepare sparse state before the forward."""
         core = self.core
         step = attention_step_args(metadata, n_rows=rows, decode=self.decode) if rows else None
-        plan = core.index.plan(metadata, rows) if rows and core.index is not None else None
+        plan = (
+            core.index.plan(metadata, rows)
+            if rows and core.index is not None and core.has_local_attention
+            else None
+        )
         read_streams, tp_reduce = core._read_streams, core.tp_reduce
         if step is not None and core.nvfp4_kv and step["predicted_tokens_per_seq"] > 1:
             # Match ordinary decode rounding before the verified candidates enter FP4 KV.
@@ -1016,12 +1031,7 @@ class _DecoderTarget:
             rows = inputs_embeds.shape[0] if inputs_embeds is not None else input_ids.numel()
             device = next(iter(core.w.values())).device
             if rows == 0:
-                empty = torch.empty((0, core.hidden), dtype=core.dtype, device=device)
-                if core.attn_dp and prepared.peer_active:
-                    for p in core._layers:
-                        if p["kind"] in (_ATTN_MOE, _GDP_MOE):
-                            core.moe(p, empty, empty, prepared.dp_sizes, core.tp_reduce)
-                return empty
+                return torch.empty((0, core.hidden), dtype=core.dtype, device=device)
             streams = torch.empty(
                 (rows, core.streams, core.hidden), dtype=torch.float32, device=device
             )
@@ -1209,7 +1219,8 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
         if self.model.batch_invariant:
             self.logits_processor = FixedRowsLogitsProcessor()
             if (
-                not self.model.mtp_enabled
+                self.model.is_last_pp
+                and not self.model.mtp_enabled
                 and not model_config.mapping.enable_attention_dp
                 and not self.lm_head.has_any_quant
             ):
@@ -1243,6 +1254,29 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
                 use_separate_draft_kv_cache=should_use_separate_draft_kv_cache(spec),
             )
 
+    def _bind_lm_head_linear(
+        self,
+        project_2d: Callable[[torch.Tensor], torch.Tensor],
+    ) -> None:
+        """Route LMHead's local projection through the core's fixed-row policy at load."""
+        apply_rows = self.model._apply_rows
+
+        def _apply_linear(
+            input: torch.Tensor,
+            bias: torch.Tensor | None,
+            lora_params: dict[str, Any] | None = None,
+            layer_idx: int | None = None,
+        ) -> torch.Tensor:
+            del lora_params, layer_idx
+            if bias is not None:
+                raise ValueError("Nemotron Shortcut LMHead does not support bias.")
+            orig_shape = input.shape
+            x_2d = input.reshape(-1, orig_shape[-1])
+            out_2d = apply_rows(project_2d, x_2d)
+            return out_2d.reshape(*orig_shape[:-1], out_2d.shape[-1])
+
+        self.lm_head.apply_linear = _apply_linear
+
     def set_guided_decoder(self, guided_decoder: Any) -> bool:
         return self.spec_worker is not None and self.spec_worker.set_guided_decoder(guided_decoder)
 
@@ -1259,6 +1293,23 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
         **kwargs: Any,
     ) -> Any:
         with self.model.eplb.forward_scope():
+            if (self.model.mtp_enabled or self.spec_worker is not None) and spec_metadata is None:
+                raise ValueError("MTP requires speculative decoding metadata.")
+            if (
+                not self.model.mtp_enabled
+                and self.spec_worker is None
+                and spec_metadata is not None
+            ):
+                raise ValueError("ShortcutForCausalLM handles speculative decoding metadata.")
+            if not self.model.is_last_pp:
+                self.model(
+                    attn_metadata=attn_metadata,
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    inputs_embeds=inputs_embeds,
+                    lora_params=lora_params,
+                )
+                return {}
             if self.spec_worker is None:
                 return super().forward(
                     attn_metadata,
@@ -1266,12 +1317,10 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
                     position_ids,
                     inputs_embeds,
                     return_context_logits,
-                    None if not self.model.is_last_pp else spec_metadata,
+                    spec_metadata,
                     lora_params,
                     **kwargs,
                 )
-            if spec_metadata is None:
-                raise ValueError("MTP requires speculative decoding metadata.")
             hidden = self.model(
                 attn_metadata=attn_metadata,
                 input_ids=input_ids,
@@ -1303,3 +1352,13 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
     def cache_derived_state(self) -> None:
         super().cache_derived_state()
         self.model.build_layer_views()
+
+
+class ShortcutSm90ForCausalLM(ShortcutForCausalLM):
+    """Shared Hopper (SM90) CausalLM base reserving HBM headroom for scratch and CUDA graphs."""
+
+    @classmethod
+    def get_model_defaults(cls, llm_args: Any) -> dict[str, Any]:
+        del llm_args
+        # Leave extra HBM headroom on SM90 for activations, dequantization scratch, and graphs.
+        return {"kv_cache_config": {"free_gpu_memory_fraction": 0.6}}

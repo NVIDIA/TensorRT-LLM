@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 import weakref
 from dataclasses import dataclass
 from typing import Any
@@ -68,18 +69,7 @@ class _Layout:
                 data, scales = manager.get_nvfp4_kv_buffers(layer)
                 self.nvfp4_planes[layer] = (data[:, 0], data[:, 1], scales[:, 0], scales[:, 1])
             elif bf16_triton_kv:
-                from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
-
-                local = manager.layer_offsets[layer]
-                heads = manager.num_kv_heads_per_layer[local]
-                dim = manager.head_dim_per_layer[local]
-                buf = manager._get_view_by_role_and_layer(
-                    layer,
-                    (Role.KEY, Role.VALUE),
-                    dtype=torch.bfloat16,
-                    page_shape=[heads, manager.tokens_per_block, dim],
-                )
-                self.bf16_planes[layer] = (buf[:, 0], buf[:, 1])
+                self.bf16_planes[layer] = manager.get_bf16_kv_buffers(layer)
             row = manager.layer_offsets[layer]
             pool, offset = md.host_kv_cache_pool_mapping[row].tolist()
             pools.add(pool)
@@ -124,6 +114,7 @@ class IndexPlan:
         *,
         verify_width: int = 1,
         batch_invariant: bool = False,
+        enable_pdl: bool = True,
         nvfp4_kv_store: Any = qsa_paged_kv_store_nvfp4,
         nvfp4_sparse_gqa: Any = qsa_paged_sparse_gqa_nvfp4,
     ) -> None:
@@ -137,6 +128,7 @@ class IndexPlan:
         self.passes = passes
         self.buffers = buffers
         self.batch_invariant = batch_invariant
+        self.enable_pdl = enable_pdl
         self.nvfp4_kv_store = nvfp4_kv_store
         self.nvfp4_sparse_gqa = nvfp4_sparse_gqa
         self.causal_indices = None
@@ -291,6 +283,7 @@ class IndexPlan:
             page_size,
             head_dim**-0.5,
             batch_invariant=self.batch_invariant,
+            enable_pdl=self.enable_pdl,
         ).flatten(1)
 
     def attend(self, qkv: torch.Tensor, out: torch.Tensor, rows: torch.Tensor, args: dict) -> None:
@@ -340,6 +333,8 @@ class IndexState:
         self.index_dim = index_dim
         self.num_sms = num_sms
         self.batch_invariant = batch_invariant
+        # TRTLLM_ENABLE_PDL defaults on ("1"); resolve once at load so per-step QSA never reads os.environ.
+        self.enable_pdl = os.environ.get("TRTLLM_ENABLE_PDL", "1") == "1"
         self.nvfp4_kv = nvfp4_kv
         self.bf16_triton_kv = bf16_triton_kv and not nvfp4_kv
         self.nvfp4_kv_store = nvfp4_kv_store
@@ -451,6 +446,7 @@ class IndexState:
                 n_rows - md.num_ctx_tokens, md.num_seqs - md.num_contexts
             ),
             batch_invariant=self.batch_invariant,
+            enable_pdl=self.enable_pdl,
             nvfp4_kv_store=self.nvfp4_kv_store,
             nvfp4_sparse_gqa=self.nvfp4_sparse_gqa,
         )
@@ -514,6 +510,7 @@ class IndexState:
             buffers,
             verify_width=width_per_request,
             batch_invariant=self.batch_invariant,
+            enable_pdl=self.enable_pdl,
             nvfp4_kv_store=self.nvfp4_kv_store,
             nvfp4_sparse_gqa=self.nvfp4_sparse_gqa,
         )

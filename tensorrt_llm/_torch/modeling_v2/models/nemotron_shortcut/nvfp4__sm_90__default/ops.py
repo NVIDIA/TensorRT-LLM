@@ -21,8 +21,6 @@ class Fp8Projection:
     weight_scale: torch.Tensor
 
     def apply(self, x: torch.Tensor) -> torch.Tensor:
-        if x.shape[0] == 0:
-            return x.new_empty((0, self.weight.shape[0]))
         return fp8_projection_sm90(x, self.weight, self.input_scale, self.weight_scale)
 
 
@@ -33,11 +31,8 @@ class Nvfp4W4A16Projection:
     weight: torch.Tensor
     block_scales: torch.Tensor
     weight_scale_2: torch.Tensor
-    out_features: int
 
     def apply(self, x: torch.Tensor) -> torch.Tensor:
-        if x.shape[0] == 0:
-            return x.new_empty((0, self.out_features))
         return nvfp4_w4a16_mm(x, self.weight, self.block_scales, self.weight_scale_2)
 
 
@@ -49,6 +44,8 @@ def grouped_nvfp4_w4a16_experts(
     down: Nvfp4W4A16Projection,
     ep_rank: int,
     clamp: float,
+    *,
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
     """Run active-only W4A16 NVFP4 dequantization followed by ungated grouped experts."""
     return nvfp4_w4a16_experts(
@@ -63,4 +60,5 @@ def grouped_nvfp4_w4a16_experts(
         down.weight_scale_2,
         ep_rank,
         clamp,
+        batch_invariant=batch_invariant,
     )

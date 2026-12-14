@@ -48,6 +48,12 @@ def plan_weights(model_config: Any) -> tuple[dict, dict, dict]:
         if cols % 32:
             raise ValueError(f"{name}: the local K dimension must contain complete MXFP8 blocks")
         quantized_shapes[name] = rows, cols
+    for name in shapes:
+        if not name.endswith("experts_up"):
+            continue
+        down_name = name.removesuffix("up") + "down"
+        if (name in quantized_shapes) != (down_name in quantized_shapes):
+            raise ValueError(f"{name} and {down_name} must use the same format")
     return manifest, shapes, quantized_shapes
 
 

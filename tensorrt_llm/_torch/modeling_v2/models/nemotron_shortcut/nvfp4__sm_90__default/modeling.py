@@ -9,7 +9,8 @@ from typing import Any
 
 import torch
 
-from ..decoder import ShortcutForCausalLM, Sm90ShortcutDecoder, bind_projection
+from ..decoder import ShortcutSm90ForCausalLM, Sm90ShortcutDecoder, bind_projection
+from ..ops.gemm.fp8 import fp8_projection_sm90
 from .ops import grouped_nvfp4_w4a16_experts
 from .weights import load, plan_weights
 
@@ -65,6 +66,17 @@ class Nvfp4Sm90Decoder(Sm90ShortcutDecoder):
     _grouped_experts = staticmethod(grouped_nvfp4_w4a16_experts)
 
 
-class ShortcutNvfp4Sm90ForCausalLM(ShortcutForCausalLM):
+class ShortcutNvfp4Sm90ForCausalLM(ShortcutSm90ForCausalLM):
     decoder_cls = Nvfp4Sm90Decoder
     weight_loader = staticmethod(load)
+
+    def __init__(self, model_config: Any) -> None:
+        super().__init__(model_config)
+        if getattr(self, "lm_head", None) is not None:
+            head = self.lm_head
+            # Route calibrated FP8 lm_head through Hopper full-FP32 accumulation
+            # (use_fast_accum=False) and fixed-row bucketing when batch_invariant=True,
+            # reading weight/scales off head dynamically for MetaInitMode compatibility.
+            self._bind_lm_head_linear(
+                lambda x: fp8_projection_sm90(x, head.weight, head.input_scale, head.weight_scale)
+            )

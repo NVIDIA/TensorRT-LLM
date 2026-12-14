@@ -19,11 +19,8 @@ class Mxfp8W8A16Projection:
 
     weight: torch.Tensor
     block_scales: torch.Tensor
-    out_features: int
 
     def apply(self, x: torch.Tensor) -> torch.Tensor:
-        if x.shape[0] == 0:
-            return x.new_empty((0, self.out_features))
         return mxfp8_w8a16_mm(x, self.weight, self.block_scales)
 
 
@@ -35,6 +32,8 @@ def grouped_mxfp8_w8a16_experts(
     down: Mxfp8W8A16Projection,
     ep_rank: int,
     clamp: float,
+    *,
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
     """Run active-only W8A16 MXFP8 dequantization followed by ungated grouped experts."""
     return mxfp8_w8a16_experts(
@@ -47,4 +46,5 @@ def grouped_mxfp8_w8a16_experts(
         down.block_scales,
         ep_rank,
         clamp,
+        batch_invariant=batch_invariant,
     )
