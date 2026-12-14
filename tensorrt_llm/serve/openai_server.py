@@ -475,7 +475,8 @@ def _build_tool_strict_guided_decoding_params(
     parser = tool_parser_cls()
     # Parsers whose wire format can't be expressed through structure_info
     # triples (kimi_k3 XTML) provide a complete format themselves.
-    custom_format = parser.build_strict_structural_tag_format(tools)
+    custom_format = parser.build_strict_structural_tag_format(
+        tools, allow_strict_default=(guided_decoding_backend == "xgrammar"))
     if custom_format is not None:
         resp_format = ResponseFormat(type="structural_tag",
                                      format=custom_format)

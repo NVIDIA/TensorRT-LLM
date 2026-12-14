@@ -484,7 +484,10 @@ class BaseToolParser(ABC):
         return False
 
     def build_strict_structural_tag_format(
-            self, tools: List[Tool]) -> Optional[Dict[str, Any]]:
+            self,
+            tools: List[Tool],
+            *,
+            allow_strict_default: bool = True) -> Optional[Dict[str, Any]]:
         """Build a complete structural-tag format for strict-tool decoding.
 
         Override on parsers whose wire format cannot be expressed through

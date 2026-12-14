@@ -783,6 +783,41 @@ class TestKimiK3StrictGrammar:
         assert tag["content"] == {"type": "any_text"}
         xgrammar.Grammar.from_structural_tag(json.dumps({"type": "structural_tag", "format": fmt}))
 
+    @pytest.mark.parametrize("backend", ["llguidance", None])
+    def test_mixed_strict_and_omitted_skips_default_schema_check_off_xgrammar(
+        self, monkeypatch: pytest.MonkeyPatch, backend: str | None
+    ) -> None:
+        from unittest.mock import patch
+
+        from tensorrt_llm.serve.openai_server import _build_tool_strict_guided_decoding_params
+        from tensorrt_llm.serve.tool_parser import kimi_k3_tool_parser
+
+        monkeypatch.setenv("TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR", "1")
+        strict_tool = ChatCompletionToolsParam.model_validate(
+            {
+                "type": "function",
+                "function": {**WEATHER_TOOL["function"], "strict": True},
+            }
+        )
+        omitted_tool = ChatCompletionToolsParam.model_validate(
+            {
+                "type": "function",
+                "function": {"name": "lookup", "parameters": {"type": "object"}},
+            }
+        )
+        with patch.object(
+            kimi_k3_tool_parser,
+            "_json_schema_compiles",
+            side_effect=AssertionError("must not compile omitted-strict schema off xgrammar"),
+        ):
+            guided = _build_tool_strict_guided_decoding_params(
+                [strict_tool, omitted_tool], "kimi_k3", guided_decoding_backend=backend
+            )
+        assert guided is not None and guided.structural_tag is not None
+        tags = json.loads(guided.structural_tag)["format"]["tags"][0]["content"]["tags"]
+        assert tags[0]["content"]["elements"][2]["type"] == "json_schema"
+        assert tags[1]["content"]["type"] == "any_text"
+
     def test_tool_name_attribute_escaping_round_trip(self, monkeypatch: pytest.MonkeyPatch) -> None:
         name = 'we"ird&name'
         tool = {

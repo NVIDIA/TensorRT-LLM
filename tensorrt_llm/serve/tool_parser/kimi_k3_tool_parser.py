@@ -220,18 +220,21 @@ class KimiK3ToolParser(BaseToolParser):
             "kimi_k3 XTML tool calls do not support structural-tag constrained decoding"
         )
 
-    def build_strict_structural_tag_format(self, tools: List[Tool]) -> Dict[str, Any] | None:
+    def build_strict_structural_tag_format(
+        self, tools: List[Tool], *, allow_strict_default: bool = True
+    ) -> Dict[str, Any] | None:
         """Xgrammar structural-tag format enforcing well-formed K3 tool calls.
 
         When ``TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR=1``, any generated tools section
         is constrained to calls of the declared tools. Tools with ``strict=True``
-        or omitted ``strict`` (server-side default) and a ``parameters`` schema
-        get their arguments constrained via the K3 json-block body form; tools
-        getting the server default whose schema xgrammar cannot compile fall back
-        to free-form bodies, and tools with explicit ``strict=False`` always keep
-        free-form bodies. The outer ``triggered_tags`` must keep
-        ``at_least_one``/``stop_after_first`` False: True would forbid the
-        think/response text before the section and the message close after it.
+        or (when ``allow_strict_default`` is True) omitted ``strict`` and a
+        ``parameters`` schema get their arguments constrained via the K3
+        json-block body form; tools getting the server default whose schema
+        xgrammar cannot compile fall back to free-form bodies, and tools with
+        explicit ``strict=False`` always keep free-form bodies. The outer
+        ``triggered_tags`` must keep ``at_least_one``/``stop_after_first`` False:
+        True would forbid the think/response text before the section and the
+        message close after it.
         """
         if not self.applies_strict_tool_default():
             # Experimental, opt-in: under concurrent guided load with
@@ -242,6 +245,8 @@ class KimiK3ToolParser(BaseToolParser):
             # the warn-and-continue path meanwhile.
             return None
         if not tools or all(tool.function.strict is False for tool in tools):
+            return None
+        if not allow_strict_default and not any(tool.function.strict for tool in tools):
             return None
         for tool in tools:
             if "<" in tool.function.name:
@@ -256,7 +261,9 @@ class KimiK3ToolParser(BaseToolParser):
                     "skipping the kimi_k3 strict-tool grammar for this request."
                 )
                 return None
-        if any(tool.function.strict is None and tool.function.parameters for tool in tools):
+        if allow_strict_default and any(
+            tool.function.strict is None and tool.function.parameters for tool in tools
+        ):
             logger.warning_once(
                 "TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR=1 now defaults omitted tool 'strict' "
                 "fields to true on xgrammar (pass strict=false per tool to opt out).",
@@ -268,7 +275,7 @@ class KimiK3ToolParser(BaseToolParser):
             schema = None
             if tool.function.strict is True and tool.function.parameters:
                 schema = tool.function.parameters
-            elif tool.function.strict is None and tool.function.parameters:
+            elif allow_strict_default and tool.function.strict is None and tool.function.parameters:
                 sanitized = _without_negative_lower_bounds(tool.function.parameters)
                 if _json_schema_compiles(json.dumps(sanitized)):
                     schema = sanitized
