@@ -1154,7 +1154,7 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
         keep = calibrate.CACHE_MAX_ENTRIES
         if self.ep_rank == 0:
             failed, evicted = calibrate.publish_cache(
-                path, None if why is not None else text, times, keep
+                path, None if why is not None else text, times, keep, expected=(identity, tokens)
             )
             if why is None and failed:
                 logger.warning(f"adaptive EPLB keeps its calibration in memory only: {failed}")

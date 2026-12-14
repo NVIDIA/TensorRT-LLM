@@ -195,7 +195,9 @@ def write_cache(path: Path | str, text: str) -> str | None:
     return None
 
 
-def _fit_state(path: Path) -> tuple[str, str | None]:
+def _fit_state(
+    path: Path, expected: tuple[dict, list[int]] | None = None
+) -> tuple[str, str | None]:
     """``("absent" | "valid" | "corrupt" | "unreadable", reason)`` of a calibration file path."""
     from .balancer import _calibration_buckets
 
@@ -207,11 +209,13 @@ def _fit_state(path: Path) -> tuple[str, str | None]:
         if not path.is_file():
             return "unreadable", f"{path} is not a regular file"
         text = path.read_text()
-        doc = json.loads(text)
-        keys = {"schema", "version", "identity", "measurement", "rates", "buckets"}
-        if not isinstance(doc, dict) or set(doc) != keys or type(doc["version"]) is not int:
-            return "corrupt", None
-        _calibration_buckets(text, path, doc["identity"], [b["tokens"] for b in doc["buckets"]])
+        if expected is None:  # Eviction and replay-only writes have no replacement fit.
+            doc = json.loads(text)
+            keys = {"schema", "version", "identity", "measurement", "rates", "buckets"}
+            if not isinstance(doc, dict) or set(doc) != keys or type(doc["version"]) is not int:
+                return "corrupt", None
+            expected = doc["identity"], [b["tokens"] for b in doc["buckets"]]
+        _calibration_buckets(text, path, *expected)
     except FileNotFoundError:
         return "absent", None
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
@@ -226,9 +230,12 @@ def publish_cache(
     text: str | None,
     times: dict,
     keep: int = CACHE_MAX_ENTRIES,
+    *,
+    expected: tuple[dict, list[int]] | None = None,
 ) -> tuple[str | None, list[str]]:
-    """Publish the replay before the optional fit under :func:`cache_lock`, preserving
-    an existing valid or unreadable fit. Return ``(warning_reason, eviction_failures)``."""
+    """Publish the replay before the optional fit under :func:`cache_lock`. Preserve an
+    unreadable fit or one matching the expected identity and decode buckets for this run.
+    Return ``(warning_reason, eviction_failures)``."""
     if isinstance(path, str):
         return (path if text is not None else None), []
     replay = path.with_suffix(".times.json")
@@ -244,7 +251,7 @@ def publish_cache(
     with cache_lock(path) as locked:
         if locked is not None:
             return (locked if text is not None else None), []
-        state, why = _fit_state(path)
+        state, why = _fit_state(path, expected if text is not None else None)
         if state == "valid":
             return None, []
         if state == "unreadable":

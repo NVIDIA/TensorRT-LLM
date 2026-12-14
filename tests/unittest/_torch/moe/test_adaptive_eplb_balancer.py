@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Barrier, Event, local
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -1041,6 +1042,26 @@ def test_a_miss_calibrates_in_the_warmup_and_caches_it_for_the_next_start(monkey
     assert (
         "start" in seen and len(timer.made) == 2 and len(list(tmp_path.glob("*[0-9a-f].json"))) == 2
     )
+
+
+@pytest.mark.parametrize("stale", ["missing_bucket", "wrong_device"])
+def test_recalibration_repairs_the_cache_for_the_next_start(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stale: str
+) -> None:
+    timer = _timer()
+    _warmup(monkeypatch, tmp_path, timer=timer)
+    (cached,) = tmp_path.glob("*[0-9a-f].json")
+    doc = json.loads(cached.read_text())
+    if stale == "missing_bucket":
+        doc["buckets"].pop()
+    else:
+        doc["identity"]["device"] = "another GPU"
+    cached.write_text(json.dumps(doc))
+
+    for _ in range(2):
+        balancer, _, seen, _ = _warmup(monkeypatch, tmp_path, timer=timer)
+        assert balancer.off_reason is None and "start" in seen
+        assert len(timer.made) == 2  # Refit once, then reuse the repaired cache.
 
 
 def test_a_new_calibration_evicts_the_oldest_beyond_the_cache_entries(monkeypatch, tmp_path):
