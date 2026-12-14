@@ -52,6 +52,7 @@ from tensorrt_llm._torch.disaggregation.base.agent import (
     TransferStatus,
     use_pure_python_transfer_agent,
 )
+from tensorrt_llm._torch.disaggregation.base.region import MemRegionGroup
 from tensorrt_llm._torch.disaggregation.base.transfer import (
     ReceiverBase,
     RxSessionBase,
@@ -3004,13 +3005,16 @@ class Sender(SenderBase):
                     region_pairs = mapper.map_slots(src_ptrs, dst_ptrs)
             memory_types = (src_pool.memory_type, dst_pool.memory_type)
             for rp in region_pairs:
-                if rp.src.memory.ptrs.size == 0:
+                src_mem, dst_mem = rp.src.memory, rp.dst.memory
+                if not isinstance(src_mem, MemRegionGroup) or not isinstance(
+                    dst_mem, MemRegionGroup
+                ):
+                    raise TypeError("region pairs must carry MemRegionGroup memory")
+                if src_mem.ptrs.size == 0:
                     continue
-                src_frag_parts[memory_types].append(rp.src.memory.ptrs)
-                dst_frag_parts[memory_types].append(rp.dst.memory.ptrs)
-                size_specs[memory_types].append(
-                    (rp.src.memory.ptrs.size, rp.src.memory.bytes_per_region)
-                )
+                src_frag_parts[memory_types].append(src_mem.ptrs)
+                dst_frag_parts[memory_types].append(dst_mem.ptrs)
+                size_specs[memory_types].append((src_mem.ptrs.size, src_mem.bytes_per_region))
 
         transfer_groups = []
         if src_frag_parts:
