@@ -438,6 +438,16 @@ def test_modelopt_nvfp4_linear_attention(quant_algo: QuantAlgo, tp_size: int) ->
         atol=0,
     )
 
+    for suffix in ("input_scale", "weight_scale_2"):
+        z_key = f"{prefix}.in_proj_z.{suffix}"
+        for bad_weights, match in (
+            ({k: v for k, v in weights.items() if k != z_key}, "missing scales"),
+            ({**weights, z_key: torch.tensor([0.125, 0.25])}, f"Invalid NVFP4 {suffix}"),
+            ({**weights, z_key: weights[z_key] + 1.0}, "must be identical"),
+        ):
+            with pytest.raises(ValueError, match=match):
+                mapper.preprocess_weights(bad_weights)
+
 
 def test_modelopt_fp8_per_tensor_linear_attention() -> None:
     # ModelOpt stores QKV and Z as separate per-tensor FP8 projections with independent scales.
