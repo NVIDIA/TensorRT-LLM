@@ -25,6 +25,7 @@ import threading
 import time
 import weakref
 from collections import OrderedDict, defaultdict
+from collections.abc import Generator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
@@ -4648,6 +4649,45 @@ class KVRecvTask(_LogicalTask):
         )
 
 
+class RankInfoRegistration:
+    """One executor-owned registration shared by requests for the same CTX endpoint."""
+
+    def __init__(self, receiver: Receiver, endpoint: str):
+        self._receiver = receiver
+        self._endpoint = endpoint
+        self._steps = receiver._register_sender(
+            endpoint, time.monotonic() + receiver._rank_info_timeout_s, blocking=False
+        )
+        self._users = 0
+        self.error: str | None = None
+
+    def acquire(self) -> None:
+        self._users += 1
+
+    def release(self) -> None:
+        """Close temporary dealers when the final admission leaves."""
+        self._users -= 1
+        if self._users == 0:
+            self.close()
+
+    def close(self) -> None:
+        self._receiver._registrations.pop(self._endpoint, None)
+        self._steps.close()
+
+    def poll(self) -> bool:
+        """Advance without waiting. Only a finished registration can vote on admission."""
+        try:
+            self.error = next(self._steps)
+        except StopIteration:
+            self.error = None
+            return True
+        except Exception as exc:
+            # Even a transport or decoding failure must reach the symmetric vote.
+            self.error = str(exc)
+            return True
+        return False
+
+
 class Receiver(ReceiverBase):
     # Set once this rank's KV pool fabric export is attached to its RankInfo (or not wanted).
     _fabric_export_done = True
@@ -4671,6 +4711,7 @@ class Receiver(ReceiverBase):
         self._rank_info_timeout_s = rank_info_timeout_s
         self._dealers = {}
         self._sender_ep_instance_map = {}
+        self._registrations: dict[str, RankInfoRegistration] = {}
         # info_endpoint -> diagnostic message for peers that failed the
         # compatibility check. Requests targeting such a peer fail fast
         # without re-validating. Executor-thread-only access, no lock (same
@@ -4740,6 +4781,8 @@ class Receiver(ReceiverBase):
             ):
                 raise RuntimeError("Receiver refuses shutdown while transfer ownership is active")
             self._shutdown = True
+        for registration in list(self._registrations.values()):
+            registration.close()
         for dealer in self._dealers.values():
             try:
                 dealer.stop()
@@ -5079,10 +5122,6 @@ class Receiver(ReceiverBase):
         sender = self._live_recovery_sender()
         return 0 if sender is None else sender._agent_generation
 
-    def _should_register_peer(self, params: DisaggregatedParams) -> bool:
-        endpoint = self._extract_info_endpoint(params)
-        return endpoint not in self._sender_ep_instance_map
-
     def _get_or_connect_dealer(self, endpoint: Optional[str]):
         if endpoint is None:
             raise ValueError("Receiver: peer endpoint is None; peer may not have registered yet")
@@ -5090,170 +5129,209 @@ class Receiver(ReceiverBase):
             self._dealers[endpoint] = ZMQMessenger(mode="DEALER", endpoint=endpoint)
         return self._dealers[endpoint]
 
-    def _get_sender_info(self, params: DisaggregatedParams) -> RankInfo:
-        info_endpoint = self._extract_info_endpoint(params)
+    def _cached_sender_info(self, info_endpoint: str) -> RankInfo | None:
         cached_rejection = self._incompatible_peers.get(info_endpoint)
         if cached_rejection is not None:
             recheck_at, message = cached_rejection
             if time.monotonic() < recheck_at:
                 raise PeerIncompatibleError(message)
-        if self._should_register_peer(params):
-            logger.info(f"Registering peer in first request to endpoint '{info_endpoint}'")
-            messenger = ZMQMessenger(mode="DEALER", endpoint=info_endpoint)
-            deadline = time.monotonic() + self._rank_info_timeout_s
-            try:
-                messenger.send([MessageType.REQUEST_INSTANCE_INFO])
-                message = messenger.receive(
-                    timeout_ms=max(0, int((deadline - time.monotonic()) * 1000))
+        return self._sender_ep_instance_map.get(info_endpoint)
+
+    def begin_rank_info(self, params: DisaggregatedParams) -> RankInfoRegistration | None:
+        """Join a cold handshake, or return immediately for an already registered peer."""
+        endpoint = self._extract_info_endpoint(params)
+        if self._cached_sender_info(endpoint) is not None:
+            return None
+        registration = self._registrations.get(endpoint)
+        if registration is None:
+            registration = RankInfoRegistration(self, endpoint)
+            self._registrations[endpoint] = registration
+        registration.acquire()
+        return registration
+
+    def _get_sender_info(self, params: DisaggregatedParams) -> RankInfo:
+        endpoint = self._extract_info_endpoint(params)
+        cached = self._cached_sender_info(endpoint)
+        if cached is not None:
+            return cached
+        steps = self._register_sender(
+            endpoint, time.monotonic() + self._rank_info_timeout_s, blocking=True
+        )
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
+        raise RuntimeError("Blocking RankInfo registration yielded without a result")
+
+    def _register_sender(
+        self, info_endpoint: str, deadline: float, *, blocking: bool
+    ) -> Generator[str | None, None, RankInfo]:
+        """Yield the failure observed so far while awaiting I/O, or block for direct callers."""
+
+        def receive_info() -> Generator[None, None, list[bytes]]:
+            while True:
+                remaining = deadline - time.monotonic()
+                try:
+                    return messenger.receive(
+                        timeout_ms=max(0, int(remaining * 1000)) if blocking else 0
+                    )
+                except TimeoutError:
+                    if blocking or remaining <= 0:
+                        raise
+                yield
+
+        logger.info(f"Registering peer in first request to endpoint '{info_endpoint}'")
+        messenger = ZMQMessenger(mode="DEALER", endpoint=info_endpoint)
+        try:
+            messenger.send([MessageType.REQUEST_INSTANCE_INFO])
+            message = yield from receive_info()
+            if message == [MessageType.AUTHENTICATION_ERROR]:
+                raise RankInfoAuthenticationError(
+                    "RankInfo authentication challenge unavailable: server is busy; retry the request"
                 )
+            if self._rank_info_auth_key is None:
+                if message and message[0] == MessageType.AUTHENTICATION_CHALLENGE:
+                    raise RankInfoAuthenticationError(
+                        "Context peer requires RankInfo authentication: configure the same "
+                        "internal_request_auth_key on communicating peers"
+                    )
+                if len(message) != 1:
+                    raise RankInfoAuthenticationError("Invalid unauthenticated RankInfo response")
+            else:
+                if (
+                    len(message) != 2
+                    or message[0] != MessageType.AUTHENTICATION_CHALLENGE
+                    or len(message[1]) != _RANK_INFO_NONCE_BYTES
+                ):
+                    raise RankInfoAuthenticationError(
+                        "Invalid RankInfo authentication challenge: both peers must enable "
+                        "authentication with matching internal_request_auth_key values and "
+                        "use compatible versions"
+                    )
+                nonce = message[1]
+                messenger.send(
+                    [
+                        MessageType.REQUEST_INSTANCE_INFO,
+                        nonce,
+                        _rank_info_auth_tag(self._rank_info_auth_key, info_endpoint, nonce),
+                    ]
+                )
+                message = yield from receive_info()
                 if message == [MessageType.AUTHENTICATION_ERROR]:
                     raise RankInfoAuthenticationError(
-                        "RankInfo authentication challenge unavailable: server is busy; retry the request"
+                        "RankInfo authentication failed: challenge expired or proof rejected; "
+                        "retry the request and verify matching internal_request_auth_key values"
                     )
-                if self._rank_info_auth_key is None:
-                    if message and message[0] == MessageType.AUTHENTICATION_CHALLENGE:
-                        raise RankInfoAuthenticationError(
-                            "Context peer requires RankInfo authentication: configure the same "
-                            "internal_request_auth_key on communicating peers"
+        except TimeoutError as error:
+            raise RankInfoAuthenticationError(
+                "RankInfo exchange timed out; retry the request and verify peer availability"
+            ) from error
+        finally:
+            messenger.stop()
+
+        # Peer compatibility gates: preflight CTX rank 0's RankInfo before
+        # opening dealers, then verify every CTX rank accepts
+        # REGISTER_RANK_INFO so an incompatible non-zero stage cannot slip
+        # into _sender_ep_instance_map.
+        def _record_incompatible(reason: object) -> PeerIncompatibleError:
+            msg = (
+                f"context peer at '{info_endpoint}' is incompatible: {reason} "
+                f"(rechecked on a request after {_PEER_INCOMPATIBILITY_RECHECK_S:g}s)"
+            )
+            recheck_at = time.monotonic() + _PEER_INCOMPATIBILITY_RECHECK_S
+            self._incompatible_peers[info_endpoint] = (recheck_at, msg)
+            return PeerIncompatibleError(msg)
+
+        try:
+            # from_bytes rejects a peer on another protocol version.
+            sender_info = RankInfo.from_bytes(message[0])
+            validate_protocol_version(sender_info)
+            self._registrar.validate_bounded_replay_compatible(sender_info)
+            MambaPolicy.validate_peer_compatible(
+                self._registrar.self_rank_info,
+                sender_info,
+                self._registrar.self_extractor.page_table,
+                sender_info.page_table,
+            )
+            AttentionPolicy.validate_peer_compatible(
+                self._registrar.self_extractor.page_table,
+                sender_info.page_table,
+            )
+            self._registrar.validate_draft_layers_compatible(sender_info)
+            self._registrar.validate_view_head_geometry(sender_info)
+        except ValueError as e:
+            raise _record_incompatible(e) from e
+
+        self._ensure_fabric_export()
+        while True:
+            # Agent recovery replaces the local descriptor and clears this cache under
+            # _sessions_lock; a registration that raced it is sent again.
+            with self._sessions_lock:
+                generation = self._local_agent_generation()
+                registration = self._registrar.self_rank_info.to_bytes()
+            pending_dealers: list[ZMQMessenger] = []
+            registration_error: str | None = None
+            try:
+                for endpoint in sender_info.sender_endpoints:
+                    dealer = ZMQMessenger(mode="DEALER", endpoint=endpoint)
+                    pending_dealers.append(dealer)
+                    dealer.send([MessageType.REGISTER_RANK_INFO, registration])
+                for response in receive_ready_replies(
+                    pending_dealers, deadline=deadline, blocking=blocking
+                ):
+                    if response is None:
+                        yield registration_error
+                        if self._local_agent_generation() != generation:
+                            registration_error = None
+                            break
+                        continue
+                    endpoint, reply = response
+                    if reply == [MessageType.REGISTER_RANK_INFO_ACK]:
+                        continue
+                    if reply == [MessageType.REGISTER_RANK_INFO_ERROR]:
+                        raise _record_incompatible(
+                            f"sender rank at '{endpoint}' rejected registration. "
+                            "See context worker logs."
                         )
-                    if len(message) != 1:
-                        raise RankInfoAuthenticationError(
-                            "Invalid unauthenticated RankInfo response"
+                    if registration_error is not None:
+                        continue
+                    if reply == [MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]:
+                        registration_error = (
+                            f"Peer registration failed transiently on sender endpoint '{endpoint}'."
                         )
-                else:
-                    if (
-                        len(message) != 2
-                        or message[0] != MessageType.AUTHENTICATION_CHALLENGE
-                        or len(message[1]) != _RANK_INFO_NONCE_BYTES
-                    ):
-                        raise RankInfoAuthenticationError(
-                            "Invalid RankInfo authentication challenge: both peers must enable "
-                            "authentication with matching internal_request_auth_key values and "
-                            "use compatible versions"
-                        )
-                    nonce = message[1]
-                    messenger.send(
-                        [
-                            MessageType.REQUEST_INSTANCE_INFO,
-                            nonce,
-                            _rank_info_auth_tag(self._rank_info_auth_key, info_endpoint, nonce),
-                        ]
-                    )
-                    message = messenger.receive(
-                        timeout_ms=max(0, int((deadline - time.monotonic()) * 1000))
-                    )
-                    if message == [MessageType.AUTHENTICATION_ERROR]:
-                        raise RankInfoAuthenticationError(
-                            "RankInfo authentication failed: challenge expired or proof rejected; "
-                            "retry the request and verify matching internal_request_auth_key values"
+                    else:
+                        registration_error = (
+                            f"Unexpected REGISTER_RANK_INFO reply from sender endpoint "
+                            f"'{endpoint}'."
                         )
             except TimeoutError as error:
-                raise RankInfoAuthenticationError(
-                    "RankInfo exchange timed out; retry the request and verify peer availability"
+                prefix = f"{registration_error} " if registration_error else ""
+                raise PeerRegistrationError(
+                    f"{prefix}Peer registration timed out. {error}. "
+                    "Retry the request and verify peer availability."
                 ) from error
             finally:
-                messenger.stop()
-
-            # Peer compatibility gates: preflight CTX rank 0's RankInfo before
-            # opening dealers, then verify every CTX rank accepts
-            # REGISTER_RANK_INFO so an incompatible non-zero stage cannot slip
-            # into _sender_ep_instance_map.
-            def _record_incompatible(reason: object) -> PeerIncompatibleError:
-                msg = (
-                    f"context peer at '{info_endpoint}' is incompatible: {reason} "
-                    f"(rechecked on a request after {_PEER_INCOMPATIBILITY_RECHECK_S:g}s)"
+                # Handshake dealers are ephemeral: closing them on every exit
+                # keeps the long-lived request/cancel dealers in self._dealers
+                # untouched on agent-recovery re-registration and prevents any
+                # late reply from a failed attempt from poisoning retries.
+                for dealer in pending_dealers:
+                    try:
+                        dealer.stop()
+                    except Exception as e:
+                        logger.warning(
+                            f"Failed to stop registration dealer for endpoint "
+                            f"'{dealer.endpoint}': {e}"
+                        )
+            if registration_error is not None:
+                raise PeerRegistrationError(
+                    f"{registration_error} Retry the request and see context worker logs."
                 )
-                recheck_at = time.monotonic() + _PEER_INCOMPATIBILITY_RECHECK_S
-                self._incompatible_peers[info_endpoint] = (recheck_at, msg)
-                return PeerIncompatibleError(msg)
-
-            try:
-                # from_bytes rejects a peer on another protocol version.
-                sender_info = RankInfo.from_bytes(message[0])
-                validate_protocol_version(sender_info)
-                self._registrar.validate_bounded_replay_compatible(sender_info)
-                MambaPolicy.validate_peer_compatible(
-                    self._registrar.self_rank_info,
-                    sender_info,
-                    self._registrar.self_extractor.page_table,
-                    sender_info.page_table,
-                )
-                AttentionPolicy.validate_peer_compatible(
-                    self._registrar.self_extractor.page_table,
-                    sender_info.page_table,
-                )
-                self._registrar.validate_draft_layers_compatible(sender_info)
-                self._registrar.validate_view_head_geometry(sender_info)
-            except ValueError as e:
-                raise _record_incompatible(e) from e
-
-            self._ensure_fabric_export()
-            while True:
-                # Agent recovery replaces the local descriptor and clears this cache under
-                # _sessions_lock; a registration that raced it is sent again.
-                with self._sessions_lock:
-                    generation = self._local_agent_generation()
-                    registration = self._registrar.self_rank_info.to_bytes()
-                pending_dealers: list[ZMQMessenger] = []
-                registration_error: str | None = None
-                try:
-                    for endpoint in sender_info.sender_endpoints:
-                        dealer = ZMQMessenger(mode="DEALER", endpoint=endpoint)
-                        pending_dealers.append(dealer)
-                        dealer.send([MessageType.REGISTER_RANK_INFO, registration])
-                    for endpoint, reply in receive_ready_replies(
-                        pending_dealers, deadline=deadline
-                    ):
-                        if reply == [MessageType.REGISTER_RANK_INFO_ACK]:
-                            continue
-                        if reply == [MessageType.REGISTER_RANK_INFO_ERROR]:
-                            raise _record_incompatible(
-                                f"sender rank at '{endpoint}' rejected registration. "
-                                "See context worker logs."
-                            )
-                        if registration_error is not None:
-                            continue
-                        if reply == [MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]:
-                            registration_error = (
-                                f"Peer registration failed transiently on sender endpoint "
-                                f"'{endpoint}'."
-                            )
-                        else:
-                            registration_error = (
-                                f"Unexpected REGISTER_RANK_INFO reply from sender endpoint "
-                                f"'{endpoint}'."
-                            )
-                except TimeoutError as error:
-                    prefix = f"{registration_error} " if registration_error else ""
-                    raise PeerRegistrationError(
-                        f"{prefix}Peer registration timed out. {error}. "
-                        "Retry the request and verify peer availability."
-                    ) from error
-                finally:
-                    # Handshake dealers are ephemeral: closing them on every exit
-                    # keeps the long-lived request/cancel dealers in self._dealers
-                    # untouched on agent-recovery re-registration and prevents any
-                    # late reply from a failed attempt from poisoning retries.
-                    for dealer in pending_dealers:
-                        try:
-                            dealer.stop()
-                        except Exception as e:
-                            logger.warning(
-                                f"Failed to stop registration dealer for endpoint "
-                                f"'{dealer.endpoint}': {e}"
-                            )
-                if registration_error is not None:
-                    raise PeerRegistrationError(
-                        f"{registration_error} Retry the request and see context worker logs."
-                    )
-                with self._sessions_lock:
-                    if self._local_agent_generation() == generation:
-                        self._incompatible_peers.pop(info_endpoint, None)
-                        self._sender_ep_instance_map[info_endpoint] = sender_info
-                        return sender_info
-
-        else:
-            return self._sender_ep_instance_map[info_endpoint]
+            with self._sessions_lock:
+                if self._local_agent_generation() == generation:
+                    self._incompatible_peers.pop(info_endpoint, None)
+                    self._sender_ep_instance_map[info_endpoint] = sender_info
+                    return sender_info
 
     def send_cancel_to_senders(
         self, unique_rid: int, sender_endpoints: set[str], *, nonblocking: bool = False
@@ -6850,6 +6928,10 @@ class TransferWorker:
     def prepare_rank_info(self, request: LlmRequest) -> None:
         """Authenticate and cache the context peer without publishing receive buffers."""
         self._receiver._get_sender_info(request.py_disaggregated_params)
+
+    def begin_rank_info(self, request: LlmRequest) -> RankInfoRegistration | None:
+        """Acquire the registration to poll and release before receive publication."""
+        return self._receiver.begin_rank_info(request.py_disaggregated_params)
 
     def fail_receive_retirement(self, request_id: int, reason: str) -> None:
         """Contain a retained receive that cannot enroll in physical ownership.

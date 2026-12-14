@@ -13,7 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import threading
+import time
 from collections.abc import Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock
 
@@ -654,7 +657,7 @@ def _make_receiver_for_view_validation(
     monkeypatch.setattr(transfer_module, "ZMQMessenger", messenger_factory)
 
     def receive_replies(
-        dealers: Iterable[ZMQMessenger], *, deadline: float
+        dealers: Iterable[ZMQMessenger], *, deadline: float, blocking: bool = True
     ) -> Iterator[tuple[str, list[bytes]]]:
         for dealer in dealers:
             yield dealer.endpoint, dealer.receive()
@@ -1346,6 +1349,144 @@ def test_receiver_prefers_incompatible_reply_over_retryable_error(
             messengers[endpoint].stop.assert_called_once_with()
     finally:
         receiver.shutdown()
+
+
+@pytest.mark.timeout(20)
+@pytest.mark.parametrize(
+    "late_reply",
+    [b"REGISTER_RANK_INFO_ERROR", b"REGISTER_RANK_INFO_ACK", None],
+    ids=["rejected", "slow-ack", "silent"],
+)
+def test_keyed_gen_admits_healthy_peer_while_another_registration_waits(
+    monkeypatch: pytest.MonkeyPatch, late_reply: bytes | None
+) -> None:
+    from tensorrt_llm._torch.disaggregation.native import messenger as messenger_module
+    from tensorrt_llm._torch.disaggregation.native.transfer import (
+        MessageType,
+        PeerIncompatibleError,
+        RankInfoServer,
+        Receiver,
+        TransferWorker,
+    )
+    from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    key = b"k" * 32
+    barrier = threading.Barrier(2, timeout=5)
+    votes = [None, None]
+    healthy_started = [threading.Event(), threading.Event()]
+    transient_seen = threading.Event()
+    expired = threading.Event()
+    clock = SimpleNamespace(monotonic=lambda: time.monotonic() + (20 if expired.is_set() else 0))
+    monkeypatch.setattr(messenger_module, "time", clock)
+
+    def rank_info(name: str, rank: int = 0) -> RankInfo:
+        return make_rankinfo(
+            instance_name=name,
+            instance_rank=rank,
+            tp_size=2,
+            tp_rank=rank,
+            tokens_per_block=2,
+            dims_per_head=2,
+            page_table=_make_per_view_page_table([2, 1], MapperKind.INDEXED),
+        )
+
+    def request(rid: int, endpoint: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            request_id=rid,
+            py_request_id=rid,
+            py_disaggregated_params=DisaggregatedParams(ctx_info_endpoint=endpoint),
+            set_kv_cache_transfer_start=Mock(),
+        )
+
+    def run_gen(rank: int) -> None:
+        def gather(payload):
+            votes[rank] = payload
+            barrier.wait()
+            result = list(votes)
+            barrier.wait()
+            return result
+
+        registration = request(1, server.endpoint)
+        healthy = request(2, "tcp://healthy")
+        receiver = Receiver(
+            _make_peer_registrar(rank_info("gen", rank)),
+            Mock(),
+            rank_info_auth_key=key,
+            rank_info_timeout_s=10.0,
+        )
+        receiver._sender_ep_instance_map["tcp://healthy"] = rank_info("healthy")
+        worker = object.__new__(TransferWorker)
+        worker._receiver = receiver
+        tc = object.__new__(KvCacheTransceiverV2)
+        tc._init_receive_cancellation_state()
+        tc._pending_rank_info_admissions = {}
+        tc._recv_sessions = {}
+        tc._transfer_worker = worker
+        tc._gen_allgather = gather
+        tc._validate_bridge_req = Mock(return_value=True)
+
+        def start(req):
+            assert req is healthy
+            healthy_started[rank].set()
+
+        tc._start_async_receive = Mock(side_effect=start)
+        try:
+            tc.request_and_receive_async(registration)
+            tc.request_and_receive_async(healthy)
+            deadline = time.monotonic() + 8
+            failed = []
+            while tc._pending_rank_info_admissions:
+                assert time.monotonic() < deadline
+                _, errors = tc._poll_rank_info_admissions([])
+                failed.extend(errors)
+                pending = receiver._registrations.get(server.endpoint)
+                if pending is not None and pending.error is not None:
+                    transient_seen.set()
+            assert failed == [1]
+            tc._start_async_receive.assert_called_once_with(healthy)
+            assert not receiver._registrations
+            if late_reply == MessageType.REGISTER_RANK_INFO_ERROR:
+                with pytest.raises(PeerIncompatibleError, match=slow.endpoint):
+                    receiver.begin_rank_info(registration.py_disaggregated_params)
+            else:
+                assert server.endpoint not in receiver._incompatible_peers
+                assert (server.endpoint in receiver._sender_ep_instance_map) == (
+                    rank == 1 and late_reply == MessageType.REGISTER_RANK_INFO_ACK
+                )
+        finally:
+            worker.shutdown()
+
+    with (
+        ZMQMessenger("ROUTER", "tcp://127.0.0.1:*") as fast,
+        ZMQMessenger("ROUTER", "tcp://127.0.0.1:*") as slow,
+    ):
+        ctx = rank_info("ctx")
+        ctx.sender_endpoints = [fast.endpoint, slow.endpoint]
+        server = RankInfoServer(ctx, rank_info_auth_key=key)
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(run_gen, rank) for rank in range(2)]
+                for _ in range(2):
+                    route, _, descriptor = fast.receive(timeout_ms=5000)
+                    reply = (
+                        MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR
+                        if RankInfo.from_bytes(descriptor).instance_rank == 0
+                        else MessageType.REGISTER_RANK_INFO_ACK
+                    )
+                    fast.send([reply], recipient=route)
+                routes = [slow.receive(timeout_ms=5000)[0] for _ in range(2)]
+                assert transient_seen.wait(timeout=5)
+                assert all(started.wait(timeout=5) for started in healthy_started)
+                if late_reply is None:
+                    expired.set()
+                else:
+                    for route in routes:
+                        slow.send([late_reply], recipient=route)
+                for future in futures:
+                    future.result(timeout=10)
+        finally:
+            server.shutdown()
 
 
 def test_receiver_registers_with_sender_lacking_layers(monkeypatch: pytest.MonkeyPatch) -> None:
