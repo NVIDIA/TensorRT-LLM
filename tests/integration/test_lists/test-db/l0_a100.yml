@@ -93,13 +93,6 @@ l0_a100:
     - unittest/_torch/sampler/test_watermark.py
     - unittest/_torch/sampler/test_logits_logprobs.py
     - unittest/_torch/sampler/test_nonfinite_logits.py
-    - unittest/_torch/disaggregation/test_disagg_index_mapper_early_release.py
-    - unittest/_torch/pyexecutor/kv_cache/sharing
-    - unittest/_torch/pyexecutor/kv_cache/test_kv_cache_v2_branch_snapshot.py
-    - unittest/_torch/pyexecutor/kv_cache/test_helix_agg_preemption.py
-    - unittest/_torch/pyexecutor/kv_cache/test_kv_cache_v2_adp_dummy_draft_rollback.py
-    - unittest/_torch/pyexecutor/connectors/test_kv_cache_layout.py
-    - unittest/_torch/pyexecutor/kv_cache/test_kv_connector_v2_prefix_real_manager.py
     - unittest/_torch/speculative/test_dspark_recompute_tail_claim.py
     - unittest/_torch/speculative/test_capture_buffer_cuda.py
     - unittest/_torch/speculative/test_capture_sampling_params.py
@@ -120,8 +113,6 @@ l0_a100:
     - unittest/_torch/speculative/test_suffix_automaton.py
     - unittest/_torch/speculative/test_verify_logits_dtype.py
     - unittest/_torch/speculative/test_vocab_parallel.py
-    - unittest/_torch/pyexecutor/test_resource_manager.py
-    - unittest/_torch/pyexecutor/test_profile_endpoints.py
     # NOTE: this is a CPU-only test, but we do not have a dedicated job for this (and therefore no
     # test list either).
     - unittest/_torch/models/checkpoints
@@ -129,8 +120,6 @@ l0_a100:
     - unittest/_torch/models/test_qwen3_next_eager_fusion.py
     - unittest/_torch/weight_sharing
     - unittest/others/test_cuda_architecture_check.py
-    - unittest/others/test_import_cuda_context.py
-    - unittest/others/test_lora_manager.py
     - unittest/others/test_tracing.py
     - unittest/grpc/test_grpc_optional.py
     - unittest/grpc/smg/test_smg.py
@@ -140,8 +129,6 @@ l0_a100:
     - unittest/grpc/openengine/test_capability_conformance.py
     - unittest/grpc/openengine/test_multimodal_conformance.py
     - unittest/grpc/openengine/test_image_routing_conformance.py
-    - unittest/disaggregated/test_agent_multi_backends.py
-    - unittest/disaggregated/test_extractor.py
     - unittest/disaggregated/test_mamba_transfer.py
     # unittest/tools is listed per file rather than as a directory. The directory
     # form swept test_layer_wise_benchmarks.py onto Ampere, whose DeepSeek FP4 cases
@@ -155,7 +142,6 @@ l0_a100:
     - unittest/tools/test_host_profiler.py
     - unittest/tools/test_infra_dry_run_pytest.py
     - unittest/tools/test_layer_wise_benchmarks_engine_runner.py
-    - unittest/usage/test_e2e_capture.py
     - disaggregated/test_disaggregated.py::test_disaggregated_single_gpu
     - disaggregated/test_disaggregated.py::test_disaggregated_cuda_graph
     - disaggregated/test_disaggregated.py::test_disaggregated_mixed
