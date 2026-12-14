@@ -11,7 +11,7 @@ on every successful output and is ``None`` on error outputs.
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import ClassVar, List, Optional, Union
 
 import torch
 
@@ -100,6 +100,9 @@ class VisualGenOutput:
     audio_sample_rate: Optional[int] = None
     error: Optional[str] = None
     metrics: Optional[VisualGenMetrics] = None
+    # Internal hand-off to the serving route: an MP4 the pipeline already encoded, set on the
+    # instance for a consumer that takes one. Not a dataclass field: not public output.
+    _encoded_video_path: ClassVar[Optional[str]] = None
 
     def save(
         self,

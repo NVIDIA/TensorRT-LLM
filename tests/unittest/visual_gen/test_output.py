@@ -895,8 +895,8 @@ def test_encoding_not_top_level_reexport():
 # ---------------------------------------------------------------------------
 
 
-def test_pipeline_output_has_nine_fields():
-    """PipelineOutput has the nine expected fields."""
+def test_pipeline_output_has_ten_fields():
+    """PipelineOutput has the ten expected fields."""
     field_names = {f.name for f in fields(PipelineOutput)}
     assert field_names == {
         "image",
@@ -908,6 +908,7 @@ def test_pipeline_output_has_nine_fields():
         "pre_denoise",
         "denoise",
         "post_denoise",
+        "encoded_video_path",
     }
 
 

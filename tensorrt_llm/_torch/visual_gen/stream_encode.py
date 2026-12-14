@@ -1,0 +1,187 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""MP4 encoding on the decoding rank, fed frame chunk by frame chunk while the VAE decodes.
+
+The encoder is the one the frontend runs (:class:`tensorrt_llm.media.encoding._FfmpegCliEncoder`):
+the same ffmpeg command line, the same padded WAV and the same ``rgb24`` frame bytes in the same
+order, so the MP4 is the one the frontend would have written from the whole clip. ffmpeg starts
+once the audio is decoded, since the WAV is one of its inputs; frame chunks pushed before then
+wait in host memory.
+"""
+
+import os
+import queue
+import resource
+import shutil
+import subprocess  # nosec B404
+import tempfile
+import threading
+import time
+from typing import Optional
+
+import torch
+
+from tensorrt_llm.logger import logger
+from tensorrt_llm.media.encoding import _FfmpegCliEncoder, batch_item_audio
+
+STREAM_ENCODE_ENV = "TRTLLM_VISUAL_GEN_STREAM_ENCODE"
+
+
+def stream_encode_requested() -> bool:
+    return os.environ.get(STREAM_ENCODE_ENV, "0") == "1"
+
+
+class StreamingMp4Encoder:
+    """One ffmpeg process per video, fed from a writer thread.
+
+    ``push`` takes ``(T, H, W, 3)`` uint8 frames on the GPU in display order and returns once their
+    device-to-host copy is queued. ``set_audio`` hands over the pipeline's audio output with the
+    event that marks it complete. ``finish`` waits for ffmpeg and returns the MP4 path, which the
+    caller owns (its directory is removed with :meth:`discard`).
+    """
+
+    def __init__(self, num_frames: int, frame_rate: float, audio_sample_rate: int) -> None:
+        self.num_frames = num_frames
+        self.frame_rate = frame_rate
+        self.audio_sample_rate = audio_sample_rate
+        self.directory = tempfile.mkdtemp(prefix="trtllm-stream-encode-")
+        self.output_path = os.path.join(self.directory, "video.mp4")
+        self.frames_written = 0
+        self._encoder = _FfmpegCliEncoder()
+        self._chunks: "queue.Queue[Optional[tuple[torch.Tensor, torch.cuda.Event]]]" = queue.Queue()
+        self._audio: Optional[torch.Tensor] = None
+        self._audio_ready_event: Optional[torch.cuda.Event] = None
+        self._audio_set = threading.Event()
+        self._frame_shape: Optional[tuple[int, int]] = None
+        self._error: Optional[BaseException] = None
+        self._process: Optional[subprocess.Popen] = None
+        self._thread: Optional[threading.Thread] = None
+        self._created = time.monotonic()
+        self._first_push: Optional[float] = None
+
+    def set_audio(self, audio: Optional[torch.Tensor]) -> None:
+        """Hand over the audio output (``None``: no audio track).
+
+        A CUDA tensor's completion is recorded on the current stream.
+        """
+        self._audio = audio
+        if audio is not None and audio.is_cuda:
+            self._audio_ready_event = torch.cuda.Event()
+            self._audio_ready_event.record(torch.cuda.current_stream(audio.device))
+        self._audio_set.set()
+
+    def push(self, frames: torch.Tensor) -> None:
+        if frames.dim() != 4 or frames.shape[-1] != 3 or frames.dtype != torch.uint8:
+            raise ValueError(f"Expected (T, H, W, 3) uint8 frames, got {tuple(frames.shape)}")
+        frames = frames.contiguous()
+        host = torch.empty(frames.shape, dtype=torch.uint8, pin_memory=frames.is_cuda)
+        host.copy_(frames, non_blocking=frames.is_cuda)
+        ready = torch.cuda.Event() if frames.is_cuda else None
+        if ready is not None:
+            ready.record(torch.cuda.current_stream(frames.device))
+        if self._thread is None:
+            self._first_push = time.monotonic()
+            self._frame_shape = (frames.shape[1], frames.shape[2])
+            self._thread = threading.Thread(target=self._run, name="stream-encode", daemon=True)
+            self._thread.start()
+        self._chunks.put((host, ready))
+
+    def finish(self) -> str:
+        if self._thread is None:
+            raise RuntimeError("No frames were pushed to the streaming encoder.")
+        self._chunks.put(None)
+        self._thread.join()
+        if self._error is not None:
+            raise RuntimeError(f"Streaming MP4 encode failed: {self._error}") from self._error
+        if self.frames_written != self.num_frames:
+            raise RuntimeError(
+                f"Streaming MP4 encode wrote {self.frames_written} frames, expected {self.num_frames}."
+            )
+        return self.output_path
+
+    def discard(self) -> None:
+        """Stop ffmpeg if it still runs and remove the encoder's directory."""
+        if self._thread is not None and self._thread.is_alive():
+            self._audio_set.set()
+            self._chunks.put(None)
+            if self._process is not None and self._process.poll() is None:
+                self._process.kill()
+            self._thread.join()
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+    def _run(self) -> None:
+        stderr_path = os.path.join(self.directory, "ffmpeg.log")
+        end_seen = False
+        try:
+            self._audio_set.wait()
+            audio_path = None
+            if self._audio is not None:
+                if self._audio_ready_event is not None:
+                    self._audio_ready_event.synchronize()
+                audio = batch_item_audio(self._audio, 0, 1)
+                audio_path = self._encoder.write_padded_wav(
+                    audio, self.num_frames, self.frame_rate, self.audio_sample_rate, self.directory
+                )
+            height, width = self._frame_shape
+            cmd = self._encoder.command(
+                width, height, self.frame_rate, audio_path, self.output_path
+            )
+            usage_before = resource.getrusage(resource.RUSAGE_CHILDREN)
+            with open(stderr_path, "wb") as stderr:
+                started = time.monotonic()
+                self._process = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=stderr,
+                )
+                spawned = time.monotonic()
+                while (item := self._chunks.get()) is not None:
+                    host, ready = item
+                    if ready is not None:
+                        ready.synchronize()
+                    self._process.stdin.write(memoryview(host.numpy().reshape(-1)))
+                    self.frames_written += host.shape[0]
+                end_seen = True
+                last_write = time.monotonic()
+                self._process.stdin.close()
+                returncode = self._process.wait()
+                ended = time.monotonic()
+            usage_after = resource.getrusage(resource.RUSAGE_CHILDREN)
+            if returncode != 0:
+                with open(stderr_path, "rb") as log:
+                    raise RuntimeError(f"ffmpeg exited {returncode}: {log.read().decode()}")
+            since = lambda t: f"{t - self._created:.3f}"  # noqa: E731
+            logger.info(
+                f"Stream-encoded {self.frames_written} frames"
+                f"{' with audio' if audio_path is not None else ''} to {self.output_path} "
+                f"in {since(ended)} s"
+            )
+            logger.debug(
+                f"Stream encode timeline after the encoder was made: first chunk "
+                f"{since(self._first_push)} s, ffmpeg start {since(started)} s (spawn "
+                f"{spawned - started:.3f} s), last write {since(last_write)} s, end {since(ended)} s; "
+                f"ffmpeg cpu user {usage_after.ru_utime - usage_before.ru_utime:.3f} s "
+                f"sys {usage_after.ru_stime - usage_before.ru_stime:.3f} s "
+                f"on the worker's {len(os.sched_getaffinity(0))} cpus"
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            self._error = error
+            if self._process is not None and self._process.poll() is None:
+                self._process.kill()
+                self._process.wait()
+            # The producer stops at the end marker; consume the chunks still queued before it.
+            while not end_seen and self._chunks.get() is not None:
+                pass

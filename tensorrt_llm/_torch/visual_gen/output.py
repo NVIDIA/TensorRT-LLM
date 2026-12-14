@@ -73,6 +73,9 @@ class PipelineOutput:
         post_denoise: Wall-clock GPU-stream time (seconds) after the
             denoising loop (VAE decode, format conversion, audio decode),
             measured by CUDA events. ``0.0`` if not measured.
+        encoded_video_path: MP4 the pipeline encoded on its decoding rank, in
+            place of ``video``. Set only by a pipeline that streams frames into
+            the encoder while it decodes; the consumer takes ownership of the file.
     """
 
     image: Optional[torch.Tensor] = None
@@ -84,6 +87,7 @@ class PipelineOutput:
     pre_denoise: float = 0.0
     denoise: float = 0.0
     post_denoise: float = 0.0
+    encoded_video_path: Optional[str] = None
 
     def to_handle(self, local: bool = False) -> None:
         """Replace media tensors with handle dicts in place (avoids pickling the full blob over IPC).
@@ -203,7 +207,7 @@ def to_visual_gen_output(resp: "DiffusionResponse") -> "VisualGenOutput":
         denoise=out.denoise,
         post_denoise=out.post_denoise,
     )
-    return VisualGenOutput(
+    result = VisualGenOutput(
         request_id=resp.request_id,
         image=out.image,
         video=out.video,
@@ -213,6 +217,8 @@ def to_visual_gen_output(resp: "DiffusionResponse") -> "VisualGenOutput":
         audio_sample_rate=out.audio_sample_rate,
         metrics=metrics,
     )
+    result._encoded_video_path = out.encoded_video_path
+    return result
 
 
 def split_visual_gen_output(resp: "DiffusionResponse", batch_size: int) -> List["VisualGenOutput"]:

@@ -391,47 +391,12 @@ class _FfmpegCliEncoder(_VideoEncoder):
             raise ValueError(f"Expected 3-channel RGB video, got {channels} channels")
 
         with tempfile.TemporaryDirectory() as tmp_dir:
-            audio_input_args: list = []
-            audio_output_args: list = []
+            audio_path = None
             if audio is not None:
-                audio_tensor = self._validate_audio_tensor(audio)
-                # Pad only the encoding copy so -shortest preserves every video frame.
-                required_samples = math.ceil(num_frames * audio_sample_rate / frame_rate)
-                missing_samples = required_samples - audio_tensor.shape[0]
-                if missing_samples > 0:
-                    audio_tensor = torch.nn.functional.pad(audio_tensor, (0, 0, 0, missing_samples))
-                audio_np = audio_tensor.cpu().numpy()
-                tmp_audio_path = os.path.join(tmp_dir, "audio.wav")
-                self._write_wav(tmp_audio_path, audio_np, sample_rate=audio_sample_rate)
-                audio_input_args = ["-i", tmp_audio_path]
-                audio_output_args = ["-c:a", "aac", "-shortest"]
-
-            ffmpeg_path = _get_ffmpeg_path()
-            cmd = [
-                ffmpeg_path,
-                "-y",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgb24",
-                "-s",
-                f"{width}x{height}",
-                "-r",
-                str(frame_rate),
-                "-i",
-                "-",
-                *audio_input_args,
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-                "-preset",
-                _x264_preset(),
-                "-crf",
-                "23",
-                *audio_output_args,
-                output_path,
-            ]
+                audio_path = self.write_padded_wav(
+                    audio, num_frames, frame_rate, audio_sample_rate, tmp_dir
+                )
+            cmd = self.command(width, height, frame_rate, audio_path, output_path)
 
             # Chunked mode can fail after ffmpeg has started; it then needs to tell what ffmpeg
             # wrote from a file that was at the output path before.
@@ -464,6 +429,62 @@ class _FfmpegCliEncoder(_VideoEncoder):
 
         logger.info(f"Saved video{' with audio' if audio is not None else ''} to {output_path}")
         return output_path
+
+    def write_padded_wav(
+        self,
+        audio: torch.Tensor,
+        num_frames: int,
+        frame_rate: float,
+        audio_sample_rate: int,
+        directory: str,
+    ) -> str:
+        """Write the WAV that ``command`` muxes, padded to cover ``num_frames`` video frames."""
+        audio_tensor = self._validate_audio_tensor(audio)
+        # Pad only the encoding copy so -shortest preserves every video frame.
+        required_samples = math.ceil(num_frames * audio_sample_rate / frame_rate)
+        missing_samples = required_samples - audio_tensor.shape[0]
+        if missing_samples > 0:
+            audio_tensor = torch.nn.functional.pad(audio_tensor, (0, 0, 0, missing_samples))
+        audio_path = os.path.join(directory, "audio.wav")
+        self._write_wav(audio_path, audio_tensor.cpu().numpy(), sample_rate=audio_sample_rate)
+        return audio_path
+
+    @staticmethod
+    def command(
+        width: int,
+        height: int,
+        frame_rate: float,
+        audio_path: Optional[str],
+        output_path: str,
+    ) -> List[str]:
+        """The ffmpeg command line that reads ``rgb24`` frames on stdin and writes the MP4."""
+        audio_input_args = [] if audio_path is None else ["-i", audio_path]
+        audio_output_args = [] if audio_path is None else ["-c:a", "aac", "-shortest"]
+        return [
+            _get_ffmpeg_path(),
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            f"{width}x{height}",
+            "-r",
+            str(frame_rate),
+            "-i",
+            "-",
+            *audio_input_args,
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            _x264_preset(),
+            "-crf",
+            "23",
+            *audio_output_args,
+            output_path,
+        ]
 
     def _write_wav(self, path: str, audio: Any, sample_rate: int) -> None:
         import numpy as np
@@ -975,6 +996,21 @@ def save_images(
     return paths
 
 
+def batch_item_audio(
+    audios: Optional[torch.Tensor], index: int, batch_size: int
+) -> Optional[torch.Tensor]:
+    """The audio :func:`save_videos` muxes into batch item ``index``.
+
+    A batched tensor with a matching leading dimension gives one slice per item; an
+    unbatched tensor goes to the first item only.
+    """
+    if audios is None:
+        return None
+    if hasattr(audios, "dim") and audios.dim() >= 2 and audios.shape[0] == batch_size:
+        return audios[index]
+    return audios if index == 0 else None
+
+
 def save_videos(
     videos: torch.Tensor,
     output_paths: Union[str, List[str]],
@@ -1010,16 +1046,10 @@ def save_videos(
 
     paths: List[str] = []
     for i in range(batch_size):
-        audio_i = None
-        if audios is not None:
-            if hasattr(audios, "dim") and audios.dim() >= 2 and audios.shape[0] == batch_size:
-                audio_i = audios[i]
-            elif i == 0:
-                audio_i = audios
         actual_path = save_video(
             videos[i],
             resolved[i],
-            audio_i,
+            batch_item_audio(audios, i, batch_size),
             frame_rate,
             format,
             audio_sample_rate,

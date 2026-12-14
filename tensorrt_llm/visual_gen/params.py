@@ -16,7 +16,7 @@ import ast
 import base64
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, PrivateAttr, field_validator, model_validator
 from typing_extensions import Literal
 
 from tensorrt_llm.inputs.media_io import (
@@ -210,6 +210,10 @@ class VisualGenParams(StrictBaseModel):
         description="Model-specific parameters. Use VisualGen.extra_param_specs "
         "to discover valid keys for the loaded pipeline.",
     )
+
+    # Internal: set by a serving route that writes the result as one MP4 file and takes it as
+    # ``encoded_video_path`` in place of the frames. Not a field: not validated or serialized.
+    _accepts_encoded_mp4: bool = PrivateAttr(default=False)
 
 
 # Python type name → accepted Python types for ``ExtraParamSchema`` validation.

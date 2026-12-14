@@ -1,0 +1,301 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""A cancelled video request leaves no file of an MP4 the pipeline encoded."""
+
+import asyncio
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from tensorrt_llm.serve import openai_video_routes as routes
+
+pytestmark = pytest.mark.cpu_only
+
+_TIMEOUT = 30
+
+
+def _encoded_output(tmp_path: Path) -> tuple[SimpleNamespace, Path]:
+    directory = tmp_path / "trtllm-stream-encode-x"
+    directory.mkdir()
+    (directory / "video.mp4").write_bytes(b"mp4")
+    (directory / "ffmpeg.log").write_bytes(b"")
+    return SimpleNamespace(_encoded_video_path=str(directory / "video.mp4")), directory
+
+
+def test_cancel_during_the_move_removes_the_moved_file(tmp_path, monkeypatch) -> None:
+    output, directory = _encoded_output(tmp_path)
+    storage = tmp_path / "media"
+    storage.mkdir()
+    entered, release = threading.Event(), threading.Event()
+    move = routes.shutil.move
+
+    def paused_move(source, target):
+        entered.set()
+        assert release.wait(_TIMEOUT)
+        return move(source, target)
+
+    monkeypatch.setattr(routes.shutil, "move", paused_move)
+
+    async def scenario() -> None:
+        task = asyncio.create_task(
+            routes._move_stream_encoded_video(output, storage, "video_x", "mp4")
+        )
+        assert await asyncio.to_thread(entered.wait, _TIMEOUT)
+        task.cancel()
+        await asyncio.sleep(0)
+        # What delete_video does after the cancel: remove the file by path.
+        (storage / "video_x_0.mp4").unlink(missing_ok=True)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+
+    assert not (storage / "video_x_0.mp4").exists()
+    assert not directory.exists()
+
+
+def test_a_second_cancel_during_the_move_still_removes_the_moved_file(
+    tmp_path, monkeypatch
+) -> None:
+    output, directory = _encoded_output(tmp_path)
+    storage = tmp_path / "media"
+    storage.mkdir()
+    entered, release = threading.Event(), threading.Event()
+    move = routes.shutil.move
+
+    def paused_move(source, target):
+        entered.set()
+        assert release.wait(_TIMEOUT)
+        return move(source, target)
+
+    monkeypatch.setattr(routes.shutil, "move", paused_move)
+
+    async def scenario() -> None:
+        task = asyncio.create_task(
+            routes._move_stream_encoded_video(output, storage, "video_x", "mp4")
+        )
+        assert await asyncio.to_thread(entered.wait, _TIMEOUT)
+        task.cancel()
+        # Let the first cancel land; the move thread stays paused, so the caller is still waiting.
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not task.done()
+        # The second cancel ends the caller's wait while the thread still moves the file.
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*routes._OWNED_RESULTS), timeout=_TIMEOUT)
+        await asyncio.sleep(0)
+
+    asyncio.run(scenario())
+
+    assert not (storage / "video_x_0.mp4").exists()
+    assert not directory.exists()
+
+
+def test_a_move_that_fails_midway_removes_the_partial_file(tmp_path, monkeypatch) -> None:
+    output, directory = _encoded_output(tmp_path)
+    storage = tmp_path / "media"
+    storage.mkdir()
+
+    def failing_copy(source, target):
+        # A move across filesystems: the copy writes part of the target, then the disk fills.
+        Path(target).write_bytes(b"mp")
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(routes.shutil, "move", failing_copy)
+
+    with pytest.raises(OSError, match="No space left"):
+        asyncio.run(routes._move_stream_encoded_video(output, storage, "video_x", "mp4"))
+
+    assert not (storage / "video_x_0.mp4").exists()
+    assert not directory.exists()
+
+
+class _FailingStore:
+    """A video store whose write of the completed job fails."""
+
+    def __init__(self) -> None:
+        self.job = SimpleNamespace(status="queued", request_started=None)
+
+    async def get(self, video_id):
+        return self.job
+
+    async def upsert(self, video_id, job) -> None:
+        if job.status == "completed":
+            job.status = "storing"
+            raise RuntimeError("store unavailable")
+
+
+def test_a_store_failure_after_the_move_removes_the_file(tmp_path, monkeypatch) -> None:
+    output, directory = _encoded_output(tmp_path)
+    output.video, output.metrics = None, None
+    storage = tmp_path / "media"
+    storage.mkdir()
+    store = _FailingStore()
+    monkeypatch.setattr(routes, "VIDEO_STORE", store)
+    server = SimpleNamespace(media_storage_path=storage)
+
+    async def scenario() -> None:
+        handle = _OneShotHandle(output)
+        handle.delivered.set()
+        await routes._VideoRoutesMixin._generate_video_background(
+            server, "video_x", None, None, "mp4", routes._VideoResult(handle, owns_file=False)
+        )
+
+    asyncio.run(scenario())
+
+    assert store.job.status == "failed" and "store unavailable" in store.job.error
+    assert not (storage / "video_x_0.mp4").exists()
+    assert not directory.exists()
+
+
+def test_cancel_while_the_move_is_queued_removes_both(tmp_path) -> None:
+    output, directory = _encoded_output(tmp_path)
+    storage = tmp_path / "media"
+    storage.mkdir()
+    release = threading.Event()
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        # Occupy the only worker so the move waits in the executor's queue.
+        blocker = loop.run_in_executor(None, release.wait, _TIMEOUT)
+        task = asyncio.create_task(
+            routes._move_stream_encoded_video(output, storage, "video_x", "mp4")
+        )
+        await asyncio.sleep(0)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await blocker
+
+    asyncio.run(scenario())
+
+    assert not (storage / "video_x_0.mp4").exists()
+    assert not directory.exists()
+
+
+class _OneShotHandle:
+    """A result the executor hands out once: a second wait never returns, as for a consumed response."""
+
+    def __init__(self, output) -> None:
+        self.output = output
+        self.delivered = asyncio.Event()
+        self.waits = 0
+
+    async def aresult(self, timeout=None):
+        self.waits += 1
+        if self.waits > 1:
+            await asyncio.Event().wait()
+        await self.delivered.wait()
+        return self.output
+
+
+@pytest.mark.parametrize("cancel", ["before_delivery", "with_delivery"])
+def test_a_cancelled_consumer_leaves_no_mp4(tmp_path, cancel: str) -> None:
+    output, directory = _encoded_output(tmp_path)
+
+    async def scenario() -> _OneShotHandle:
+        handle = _OneShotHandle(output)
+        result = routes._VideoResult(handle, owns_file=True)
+        consumer = asyncio.create_task(result.get())
+        await asyncio.sleep(0)
+        if cancel == "with_delivery":
+            # The result lands in the same step as the cancellation, before the consumer resumes.
+            handle.delivered.set()
+        consumer.cancel()
+        result.release()
+        handle.delivered.set()
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+        await asyncio.wait_for(asyncio.gather(*routes._OWNED_RESULTS), timeout=_TIMEOUT)
+        await asyncio.sleep(0)
+        return handle
+
+    handle = asyncio.run(scenario())
+
+    assert handle.waits == 1
+    assert not directory.exists()
+
+
+def test_a_consumer_cancelled_during_submission_leaves_no_mp4(tmp_path) -> None:
+    output, directory = _encoded_output(tmp_path)
+    submitted, release = threading.Event(), threading.Event()
+    handle = _OneShotHandle(output)
+
+    def generate_async(prompt, params):
+        submitted.set()
+        assert release.wait(_TIMEOUT)
+        return handle
+
+    generator = SimpleNamespace(generate_async=generate_async)
+    params = SimpleNamespace(_accepts_encoded_mp4=True)
+
+    async def scenario() -> None:
+        caller = asyncio.create_task(routes._submit_video(generator, "a", params))
+        assert await asyncio.to_thread(submitted.wait, _TIMEOUT)
+        caller.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        while not routes._OWNED_RESULTS:
+            await asyncio.sleep(0.01)
+        handle.delivered.set()
+        await asyncio.wait_for(asyncio.gather(*routes._OWNED_RESULTS), timeout=_TIMEOUT)
+        await asyncio.sleep(0)
+
+    asyncio.run(scenario())
+
+    assert handle.waits == 1
+    assert not directory.exists()
+
+
+def test_a_consumer_that_takes_the_mp4_keeps_it(tmp_path) -> None:
+    output, directory = _encoded_output(tmp_path)
+    storage = tmp_path / "media"
+    storage.mkdir()
+
+    async def scenario() -> list:
+        handle = _OneShotHandle(output)
+        handle.delivered.set()
+        result = routes._VideoResult(handle, owns_file=True)
+        try:
+            got = await result.get()
+            return await routes._move_stream_encoded_video(got, storage, "video_x", "mp4")
+        finally:
+            result.release()
+            await asyncio.sleep(0)
+
+    paths = asyncio.run(scenario())
+
+    assert paths == [storage / "video_x_0.mp4"] and paths[0].read_bytes() == b"mp4"
+    assert not directory.exists()
+
+
+def test_a_format_other_than_mp4_is_refused_and_removed(tmp_path) -> None:
+    output, directory = _encoded_output(tmp_path)
+
+    with pytest.raises(RuntimeError, match="encoded the video as MP4"):
+        asyncio.run(routes._move_stream_encoded_video(output, tmp_path, "video_x", "safetensors"))
+
+    assert not directory.exists()

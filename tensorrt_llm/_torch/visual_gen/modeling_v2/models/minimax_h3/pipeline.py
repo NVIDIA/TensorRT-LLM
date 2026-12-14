@@ -34,6 +34,10 @@ from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, RefSlotSpec, RoleSpec
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
+from tensorrt_llm._torch.visual_gen.stream_encode import (
+    StreamingMp4Encoder,
+    stream_encode_requested,
+)
 from tensorrt_llm.inputs.utils import load_image
 from tensorrt_llm.logger import logger
 
@@ -341,7 +345,16 @@ class H3PipelineBase(BasePipeline):
             num_frames=num_frames,
             frame_rate=float(MINIMAX_H3_FPS),
             num_inference_steps=steps,
+            stream_encode=stream_encode_requested(),
         )
+
+    def _finish_stream_encode(self, encoder: StreamingMp4Encoder) -> Optional[str]:
+        """Wait for the MP4 and return its path; a warmup's MP4 is removed, as nothing takes it."""
+        path = encoder.finish()
+        if self._is_warmup:
+            encoder.discard()
+            return None
+        return path
 
     def load_weights(self, weights: dict) -> None:
         transformer_weights = weights.get(PipelineComponent.TRANSFORMER, weights)
@@ -541,6 +554,7 @@ class H3PipelineBase(BasePipeline):
             num_frames=req.params.num_frames,
             frame_rate=req.params.frame_rate,
             num_inference_steps=req.params.num_inference_steps,
+            stream_encode=stream_encode_requested() and req.params._accepts_encoded_mp4,
             **self._request_conditions(req),
         )
 
@@ -775,7 +789,8 @@ class H3PipelineBase(BasePipeline):
         num_latent_frames: int,
         latent_height: int,
         latent_width: int,
-    ) -> torch.Tensor:
+        frame_sink=None,
+    ) -> torch.Tensor | None:
         return decode_video(
             self.vae,
             self.offloader,
@@ -786,6 +801,7 @@ class H3PipelineBase(BasePipeline):
             num_latent_frames,
             latent_height,
             latent_width,
+            frame_sink=frame_sink,
         )
 
     def _decode_audio(
@@ -844,8 +860,13 @@ class H3PipelineBase(BasePipeline):
         latents: torch.Tensor,
         decode_fn,
         extra_latents=None,
+        audio_first: bool = False,
     ):
-        """Overlap Audio VAE decoding on a secondary CUDA stream behind Video VAE decoding."""
+        """Overlap Audio VAE decoding on a secondary CUDA stream behind Video VAE decoding.
+
+        Where the decodes cannot overlap, ``audio_first`` decodes the audio before the video
+        rather than after it; the results are the same.
+        """
         if self._parallel_vae_enabled:
             vgm = self.pipeline_config.visual_gen_mapping
             decode_ranks = set(vgm.vae_ranks)
@@ -870,6 +891,10 @@ class H3PipelineBase(BasePipeline):
             and "audio_vae" not in offloaded
         )
         if not can_overlap:
+            if audio_first and extra_latents is not None and list(extra_latents) == ["audio"]:
+                audio_latents, audio_fn = extra_latents["audio"]
+                audio_result = audio_fn(audio_latents)
+                return decode_fn(latents), audio_result
             return super().decode_latents(latents, decode_fn, extra_latents)
 
         audio_latents, audio_fn = extra_latents["audio"]
@@ -906,7 +931,10 @@ class H3PipelineBase(BasePipeline):
         keyframes: Optional[list[Image.Image]] = None,
         keyframe_anchors: Optional[tuple[str, ...]] = None,
         references: Optional[list] = None,
+        stream_encode: bool = False,
     ) -> PipelineOutput:
+        """``stream_encode``: encode the MP4 on rank 0 while the VAE decodes and return its path
+        as ``encoded_video_path`` in place of the frames. Only for a consumer that takes the file."""
         # Collective: every rank starts a request here, also after a request that failed. An
         # attention call that the last request abandoned on every rank is closed now, so that
         # request does not cost this one; ranks that cannot be realigned raise here alike.
@@ -927,6 +955,7 @@ class H3PipelineBase(BasePipeline):
                 keyframes=keyframes,
                 keyframe_anchors=keyframe_anchors,
                 references=references,
+                stream_encode=stream_encode,
             )
 
     def _forward(
@@ -942,6 +971,7 @@ class H3PipelineBase(BasePipeline):
         keyframes: Optional[list[Image.Image]] = None,
         keyframe_anchors: Optional[tuple[str, ...]] = None,
         references: Optional[list] = None,
+        stream_encode: bool = False,
     ) -> PipelineOutput:
         pipeline_start = time.time()
         timer = CudaPhaseTimer()
@@ -1203,20 +1233,41 @@ class H3PipelineBase(BasePipeline):
         )
         audio_latents = extra_latents["audio"][0]
         timer.mark_post_start()
-        video, audio = self.decode_latents(
-            latents,
-            decode_fn=lambda rows: self._decode_video(
-                rows,
-                layout.num_condition_video_rows,
-                num_latent_frames,
-                latent_height,
-                latent_width,
-            ),
-            extra_latents={
-                "audio": (audio_latents, lambda rows: self._decode_audio(rows, num_audio_latents))
-            },
-        )
-        timer.mark_end()
+        streamed = stream_encode
+        encoder = None
+        if streamed and self.rank == 0:
+            encoder = StreamingMp4Encoder(
+                num_frames, float(MINIMAX_H3_FPS), int(self.audio_vae.config.sampling_rate)
+            )
+
+        def decode_audio_rows(rows: torch.Tensor) -> torch.Tensor:
+            audio = self._decode_audio(rows, num_audio_latents)
+            if encoder is not None:
+                encoder.set_audio(audio)
+            return audio
+
+        encoded_video_path = None
+        try:
+            video, audio = self.decode_latents(
+                latents,
+                decode_fn=lambda rows: self._decode_video(
+                    rows,
+                    layout.num_condition_video_rows,
+                    num_latent_frames,
+                    latent_height,
+                    latent_width,
+                    frame_sink=None if encoder is None else encoder.push,
+                ),
+                extra_latents={"audio": (audio_latents, decode_audio_rows)},
+                audio_first=streamed,
+            )
+            timer.mark_end()
+            if encoder is not None:
+                encoded_video_path = self._finish_stream_encode(encoder)
+        except BaseException:
+            if encoder is not None:
+                encoder.discard()
+            raise
         logger.info(f"MiniMax-H3 inference completed in {time.time() - pipeline_start:.2f}s")
         return timer.fill(
             PipelineOutput(
@@ -1224,5 +1275,6 @@ class H3PipelineBase(BasePipeline):
                 audio=audio,
                 frame_rate=float(MINIMAX_H3_FPS),
                 audio_sample_rate=int(self.audio_vae.config.sampling_rate),
+                encoded_video_path=encoded_video_path,
             )
         )
