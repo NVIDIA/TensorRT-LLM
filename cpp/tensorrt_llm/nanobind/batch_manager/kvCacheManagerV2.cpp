@@ -4254,7 +4254,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "eviction_successor",
             [](kv::KvCacheManager& self, int level) -> std::optional<int>
             {
-                auto const next = self.storage().evictionSuccessor(kv::CacheLevel{level});
+                auto const next
+                    = self.storage().evictionSuccessor(checkedCacheLevel(self, level, "eviction_successor"));
                 return next ? std::optional<int>{next->value()} : std::nullopt;
             },
             nb::arg("level"), "The level the pages evicted from this level fall into, or None when they are dropped.")
@@ -4265,14 +4266,16 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 static constexpr std::pair<char const*, kv::LevelConversion> kOps[]
                     = {{"RAW_COPY", kv::LevelConversion::kRawCopy}, {"ENCODE", kv::LevelConversion::kEncode},
                         {"DECODE", kv::LevelConversion::kDecode}};
-                // Plain counters read without the manager lock: taking it here, with the GIL held, could wait
-                // for a migration that is itself waiting for the GIL (a Python cold-page codec).
+                // Relaxed atomic counters read without the manager lock: taking it here, with the GIL held, could
+                // wait for a migration that is itself waiting for the GIL (a Python cold-page codec).
+                std::optional<kv::LayerGroupId> const checkedGroup = layerGroupId.has_value()
+                    ? std::optional<kv::LayerGroupId>{checkedLayerGroup(self, *layerGroupId, "conversion_pages")}
+                    : std::nullopt;
                 nb::dict result;
                 for (auto const& [name, op] : kOps)
                 {
-                    result[name] = layerGroupId.has_value()
-                        ? self.storage().conversionPages(op, kv::LayerGroupId{*layerGroupId})
-                        : self.storage().conversionPages(op);
+                    result[name] = checkedGroup.has_value() ? self.storage().conversionPages(op, *checkedGroup)
+                                                            : self.storage().conversionPages(op);
                 }
                 return result;
             },
@@ -4861,7 +4864,10 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def(
             "is_read_in_place_layer_group",
             [](kv::KvCacheManager& self, int layerGroupId)
-            { return self.storage().isReadInPlaceLifeCycle(kv::LayerGroupId{layerGroupId}); },
+            {
+                return self.storage().isReadInPlaceLifeCycle(
+                    checkedLayerGroup(self, layerGroupId, "is_read_in_place_layer_group"));
+            },
             nb::arg("layer_group_id"),
             "Whether committed full pages of this layer group are read at the read-in-place level.")
         .def_prop_ro("allow_seq_rebasing", &kv::KvCacheManager::allowSeqRebasing)

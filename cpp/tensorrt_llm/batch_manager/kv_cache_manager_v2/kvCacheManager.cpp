@@ -2118,6 +2118,16 @@ TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> KvCacheManager::_gatherPe
                 }
             }
         }
+        for (auto const& beamSsm : kvc->mSsmBlocks)
+        {
+            for (LifeCycleId lc{0}; lc < beamSsm.size(); ++lc)
+            {
+                if (auto const& pg = blockPageGetPage(beamSsm[lc]))
+                {
+                    recordIfPersistent(lc, pg);
+                }
+            }
+        }
         auto const& candidates = kvc->optionalCandidates();
         for (LifeCycleId lc{0}; lc < candidates.size(); ++lc)
         {
