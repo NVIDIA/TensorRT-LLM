@@ -31,6 +31,7 @@ from tensorrt_llm._torch.pyexecutor.profiling import ProfileController
 from tensorrt_llm.executor import worker as worker_module
 from tensorrt_llm.executor.request import (
     PROFILE_EXPORT_FAILED,
+    PROFILE_START_TIMEOUT,
     PROFILE_STOP_TIMEOUT,
     StartProfileRequest,
     StopProfileRequest,
@@ -256,6 +257,33 @@ def test_profile_control_during_pre_shutdown_raises_runtime_error(bare_proxy, ki
     proxy.profile_ack_queue.get.assert_not_called()
 
 
+def test_start_profile_timeout_raises_without_hanging(bare_proxy):
+    """Start timeout raises PROFILE_START_TIMEOUT rather than returning silent success."""
+    proxy = bare_proxy
+
+    def never_ack(timeout=None):
+        raise queue.Empty()
+
+    proxy.profile_ack_queue.get.side_effect = never_ack
+
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError, match=PROFILE_START_TIMEOUT):
+        proxy.start_profile()
+    assert time.monotonic() - t0 < 1.0
+
+
+def test_proto_admin_profile_timeouts_raise_profile_timeout_errors(bare_proxy):
+    """Negotiated ZMQ Admin timeouts translate to the same RuntimeError contract as IPC acks."""
+    proxy = bare_proxy
+    proxy._proto_admin_client = MagicMock()
+    proxy._proto_admin_client.call.side_effect = TimeoutError("rpc timed out")
+
+    with pytest.raises(RuntimeError, match=PROFILE_START_TIMEOUT):
+        proxy.start_profile()
+    with pytest.raises(RuntimeError, match=PROFILE_STOP_TIMEOUT):
+        proxy.stop_profile()
+
+
 def test_stop_profile_timeout_raises_without_hanging(bare_proxy):
     """Stop timeout raises PROFILE_STOP_TIMEOUT promptly rather than returning false success."""
     proxy = bare_proxy
@@ -323,7 +351,8 @@ def test_stop_profile_discards_delayed_ack_from_previous_stop(bare_proxy, scenar
         delayed_acks = [("stop", export_error, second_stop_id)]
     elif scenario == "late-successful-start":
         get_ack.side_effect = queue.Empty
-        bare_proxy.start_profile()
+        with pytest.raises(RuntimeError, match=PROFILE_START_TIMEOUT):
+            bare_proxy.start_profile()
         start_id = put_request.call_args.args[0].request_id
         delayed_acks.append(("start", None, start_id))
     elif scenario == "matching-stop-error":

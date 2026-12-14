@@ -1074,13 +1074,6 @@ def encode_profile_control_payload(request: object) -> tuple[int, bytes]:
             cmd.activities.extend(request.activities)
         admin_req = pb.control_pb2.AdminRequest(start_profile=cmd)
         sub_tag = _PROFILE_SUB_TAG_START
-        extra_fields = {
-            "with_stack": request.with_stack,
-            "record_shapes": request.record_shapes,
-            "profile_memory": request.profile_memory,
-            "profile_prefix": request.profile_prefix,
-            "request_id": getattr(request, "request_id", None),
-        }
 
         def _json_safe_invalid(value: object, sentinel: object) -> object:
             try:
@@ -1088,6 +1081,22 @@ def encode_profile_control_payload(request: object) -> tuple[int, bytes]:
                 return value
             except (TypeError, ValueError):
                 return sentinel
+
+        extra_fields = {
+            "with_stack": request.with_stack
+            if isinstance(request.with_stack, bool)
+            else _json_safe_invalid(request.with_stack, 0),
+            "record_shapes": request.record_shapes
+            if isinstance(request.record_shapes, bool)
+            else _json_safe_invalid(request.record_shapes, 0),
+            "profile_memory": request.profile_memory
+            if isinstance(request.profile_memory, bool)
+            else _json_safe_invalid(request.profile_memory, 0),
+            "profile_prefix": request.profile_prefix
+            if request.profile_prefix is None or isinstance(request.profile_prefix, str)
+            else _json_safe_invalid(request.profile_prefix, 0),
+            "request_id": getattr(request, "request_id", None),
+        }
 
         if not valid_output_dir:
             extra_fields["raw_output_dir"] = _json_safe_invalid(request.output_dir, 0)

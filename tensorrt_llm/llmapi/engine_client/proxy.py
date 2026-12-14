@@ -47,10 +47,10 @@ from ...executor.ipc import FusedIpcQueue, IpcQueue, RawServeEngineFrame
 from ...executor.mpi_session import (MpiCommSession, MpiPoolSession, MpiSession,
                                      RemoteMpiCommSessionClient,
                                      validate_session_world_size)
-from ...executor.request import (PROFILE_EXPORT_FAILED, PROFILE_STOP_TIMEOUT,
-                                 PROFILE_STOP_TIMEOUT_S, CancellingRequest,
-                                 GenerationRequest, StartProfileRequest,
-                                 StopProfileRequest)
+from ...executor.request import (PROFILE_EXPORT_FAILED, PROFILE_START_TIMEOUT,
+                                 PROFILE_STOP_TIMEOUT, PROFILE_STOP_TIMEOUT_S,
+                                 CancellingRequest, GenerationRequest,
+                                 StartProfileRequest, StopProfileRequest)
 from ...executor.rpc import RPCClient
 from ...executor.rpc.rpc_common import RPCError, get_unique_ipc_addr
 # yapf: disable
@@ -1083,7 +1083,10 @@ class GenerationExecutorProxy(GenerationExecutor):
         Validation errors retain their type across IPC. Other rejections
         raise ``RuntimeError``. On ``stop`` timeout we raise ``RuntimeError``
         carrying ``PROFILE_STOP_TIMEOUT`` so callers (and HTTP ``/stop_profile``
-        via 504) never mistake a slow flush for a completed trace on disk.
+        via 504) never mistake a slow flush for a completed trace on disk; on
+        ``start`` timeout we raise ``RuntimeError`` carrying
+        ``PROFILE_START_TIMEOUT`` so callers (and HTTP ``/start_profile`` via
+        504) never observe a silent success.
         """
         timed_out_stop_ids: set[str] = getattr(self, "_timed_out_stop_ids",
                                                set())
@@ -1138,6 +1141,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         if expected_kind == "stop":
             timed_out_stop_ids.add(request_id)
             raise RuntimeError(PROFILE_STOP_TIMEOUT)
+        raise RuntimeError(PROFILE_START_TIMEOUT)
 
     def _ensure_profile_ack_queue(self):
         """Bind the ack channel, once, on first profile control request.
@@ -1284,6 +1288,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                     ControlMethod.ADMIN,
                     control_pb2.AdminRequest(start_profile=command),
                     timeout=self._START_PROFILE_ACK_TIMEOUT_S)
+            except TimeoutError as exc:
+                raise RuntimeError(PROFILE_START_TIMEOUT) from exc
             except ZmqControlError as exc:
                 if exc.error.code == common_pb2.ERROR_CODE_INVALID_ARGUMENT:
                     raise ValueError(exc.error.message) from exc
@@ -1317,11 +1323,14 @@ class GenerationExecutorProxy(GenerationExecutor):
             from ...contracts.engine.v1.bindings import control_pb2
             from ...executor.zmq_wire.control import ControlMethod
 
-            self._proto_admin_client.call(
-                ControlMethod.ADMIN,
-                control_pb2.AdminRequest(
-                    stop_profile=control_pb2.StopProfileCommand()),
-                timeout=self._STOP_PROFILE_ACK_TIMEOUT_S)
+            try:
+                self._proto_admin_client.call(
+                    ControlMethod.ADMIN,
+                    control_pb2.AdminRequest(
+                        stop_profile=control_pb2.StopProfileCommand()),
+                    timeout=self._STOP_PROFILE_ACK_TIMEOUT_S)
+            except TimeoutError as exc:
+                raise RuntimeError(PROFILE_STOP_TIMEOUT) from exc
             return
         self._submit_profile_control("stop", StopProfileRequest(),
                                      self._STOP_PROFILE_ACK_TIMEOUT_S)

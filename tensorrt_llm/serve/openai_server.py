@@ -46,6 +46,7 @@ from tensorrt_llm.checkpoint_format import CheckpointFormat
 # yapf: disable
 from tensorrt_llm.executor import CppExecutorError
 from tensorrt_llm.executor.request import (PROFILE_ALREADY_IN_PROGRESS,
+                                           PROFILE_START_TIMEOUT,
                                            PROFILE_STOP_TIMEOUT, PostprocArgs,
                                            PostprocParams)
 from tensorrt_llm.executor.rpc import RPCError
@@ -4733,7 +4734,7 @@ class OpenAIServer(_VideoRoutesMixin):
             await asyncio.to_thread(_start_profile, request)
         except NotImplementedError as e:
             return self._create_not_supported_error(str(e))
-        except (RuntimeError, OSError, ValueError, RPCError) as e:
+        except (RuntimeError, OSError, ValueError, RPCError, TimeoutError) as e:
             error = e.cause if isinstance(
                 e, RPCError) and e.cause is not None else e
             msg = str(error)
@@ -4743,10 +4744,15 @@ class OpenAIServer(_VideoRoutesMixin):
                     msg == PROFILE_ALREADY_IN_PROGRESS
                     or msg.startswith(f"{PROFILE_ALREADY_IN_PROGRESS} (")):
                 status = HTTPStatus.CONFLICT
+            elif isinstance(
+                    error,
+                    RuntimeError) and msg.startswith(PROFILE_START_TIMEOUT):
+                status = HTTPStatus.GATEWAY_TIMEOUT
             else:
                 status = HTTPStatus.INTERNAL_SERVER_ERROR
 
-            if status == HTTPStatus.INTERNAL_SERVER_ERROR:
+            if status in (HTTPStatus.INTERNAL_SERVER_ERROR,
+                          HTTPStatus.GATEWAY_TIMEOUT):
                 logger.error(f"/start_profile failed: {e}")
             else:
                 logger.info(f"/start_profile rejected: {e}")

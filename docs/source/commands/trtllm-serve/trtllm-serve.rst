@@ -689,14 +689,28 @@ Start a profile window. All fields in the JSON body are optional.
      - Iterations to skip after the call before profiling starts. Use to exclude warmup-like transients from the capture.
    * - ``activities``
      - list of string
-     - Subset of ``["CPU", "GPU", "CUDA_PROFILER"]`` (default ``["CPU", "GPU"]``). When ``["CUDA_PROFILER"]`` is specified, ``torch.profiler`` is not started and only ``cudaProfilerStart`` / ``cudaProfilerStop`` are called — this composes cleanly with ``nsys profile -c cudaProfilerApi``.
+     - Non-empty subset of ``["CPU", "GPU", "CUDA", "MEM", "CUDA_PROFILER"]`` (case-insensitive, default ``["CPU", "GPU"]``). ``MEM`` enables memory profiling and defaults to ``CPU`` and ``GPU`` when no torch activity is selected. When ``["CUDA_PROFILER"]`` is specified by itself, ``torch.profiler`` is not started and only ``cudaProfilerStart`` / ``cudaProfilerStop`` are called — this composes cleanly with ``nsys profile -c cudaProfilerApi``.
+   * - ``with_stack``
+     - bool (default ``false``)
+     - Record source stack traces.
+   * - ``record_shapes``
+     - bool (default ``true``)
+     - Record operator input shapes.
+   * - ``profile_memory``
+     - bool (default ``false``)
+     - Track tensor memory allocations.
+   * - ``profile_prefix``
+     - string (optional)
+     - Prefix prepended to each trace filename (``<profile_prefix>-trtllm-trace-<profile_id>-rank-<N>.json``). Must be non-empty without path separators (``/``, ``\``), ``..``, or NUL bytes, and the trace basename must fit within 240 UTF-8 bytes.
 
-Response: ``200`` with ``{"message": "Profiling started"}`` on success. An unsigned request with an explicit ``output_dir`` outside the configured root or without a configured root returns ``400``. ``409`` with ``{"success": false, "message": ...}`` if a profile window is already active or pending (the backend does not silently queue a second window).
+Response: ``200`` with ``{"message": "Profiling started"}`` on success. Invalid parameters or an unsigned request with an explicit ``output_dir`` outside the configured root (or without a configured root) return ``400``. ``409`` with ``{"success": false, "message": ...}`` if a profile window is already active or pending (the backend does not silently queue a second window). ``501`` when the frontend or executor explicitly rejects profiling as unsupported (for example, an external ``trtllm.engine.v1`` gRPC frontend), ``504`` if waiting for the worker acknowledgment times out, and ``500`` on other backend failures.
 
 POST /stop_profile
 ~~~~~~~~~~~~~~~~~~
 
-Stop an in-progress profile window and flush the chrome trace to disk. Takes no body. The call blocks until ``export_chrome_trace()`` has run on the backend thread, so by the time the handler returns the file is on disk. Call this only if ``/start_profile`` was invoked without ``num_steps``; otherwise the window self-terminates.
+Stop an in-progress or pending profile window. Takes no body. When stopping an active ``torch.profiler`` window, the call blocks until ``export_chrome_trace()`` finishes on the backend thread so the chrome trace is on disk when ``200`` returns (cancelling a pending window before ``start_step`` or stopping a ``CUDA_PROFILER``-only window also returns ``200`` without writing a chrome trace). Call this only if ``/start_profile`` was invoked without ``num_steps``; otherwise the window self-terminates.
+
+Response: ``200`` with ``{"message": "Profiling stopped"}`` on success. Returns ``400`` with ``{"error": ...}`` on invalid request, ``501`` when the frontend or executor explicitly rejects profiling as unsupported (for example, an external ``trtllm.engine.v1`` gRPC frontend), ``504`` with ``{"error": ...}`` if the profile window does not finish before the stop timeout (the trace may still be written), and ``500`` with ``{"error": ...}`` on backend or trace export failures.
 
 Example
 ~~~~~~~

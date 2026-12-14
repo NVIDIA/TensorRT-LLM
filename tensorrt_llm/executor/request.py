@@ -56,6 +56,7 @@ __all__ = [
 DEFAULT_REQUEST_PRIORITY: float = 0.5
 
 PROFILE_ALREADY_IN_PROGRESS = "Profiling is already in progress"
+PROFILE_START_TIMEOUT = ("start_profile: timed out waiting for worker ack")
 PROFILE_STOP_TIMEOUT_S = 30.0
 PROFILE_STOP_TIMEOUT = (
     "stop_profile: the profile window did not finish in time; "

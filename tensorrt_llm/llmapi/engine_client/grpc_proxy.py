@@ -2706,8 +2706,9 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         num_steps: int | None = None,
         start_step: int = 0,
         activities: list[str] | None = None,
+        *,
         with_stack: bool = False,
-        record_shapes: bool = False,
+        record_shapes: bool = True,
         profile_memory: bool = False,
         profile_prefix: str | None = None,
     ) -> None:

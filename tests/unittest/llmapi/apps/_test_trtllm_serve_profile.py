@@ -18,7 +18,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from tensorrt_llm.executor.request import PROFILE_STOP_TIMEOUT
+from tensorrt_llm.executor.request import PROFILE_START_TIMEOUT, PROFILE_STOP_TIMEOUT
 from tensorrt_llm.executor.rpc import RPCError
 from tensorrt_llm.serve.openai_protocol import StartProfileRequest
 
@@ -370,6 +370,24 @@ def test_http_normalizes_all_profile_activities(profile_client):
         "MEM",
         "CUDA_PROFILER",
     ]
+
+
+@pytest.mark.parametrize(
+    ("exc", "status"),
+    [
+        (RuntimeError(PROFILE_START_TIMEOUT), 504),
+        (RPCError("remote start timeout", cause=RuntimeError(PROFILE_START_TIMEOUT)), 504),
+        (TimeoutError("start ack timed out"), 500),
+    ],
+)
+def test_start_profile_maps_timeout_errors(server_with_mock_generator, exc, status):
+    server = server_with_mock_generator
+    server.generator.start_profile.side_effect = exc
+    response = asyncio.run(server.start_profile(StartProfileRequest()))
+
+    assert response.status_code == status
+    cause = exc.cause if isinstance(exc, RPCError) else exc
+    assert _extract_json(response) == {"success": False, "message": str(cause)}
 
 
 def test_start_profile_unexpected_error_propagates(server_with_mock_generator):
