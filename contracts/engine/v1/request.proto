@@ -82,6 +82,7 @@ message Request {
   // W3C trace context; unset = none.
   TraceContext trace = 69;
   // Disaggregated serving fields; must not be set when phase = AGGREGATED.
+  // Prompt-tail trimming applies to GENERATION_ONLY.
   DisaggParams disagg = 70;
 
   // 74-79 are reserved for disaggregated n > 1 and encoder disaggregation.
@@ -300,6 +301,10 @@ message SamplingParams {
   // Explicitly select beam search even when beam_width == 1 and beam_width_array is empty.
   // Unset or false: beam mode is inferred from beam_width > 1 or non-empty beam_width_array.
   optional bool use_beam_search = 23;
+  // Unset = engine default; true requests watermarking and false opts out.
+  optional bool watermarking = 24;
+  // Decoder output tokens already present in the decoder input prefix.
+  repeated sfixed32 decoder_output_token_prefix = 25;
 }
 
 // ============================================================================
@@ -557,6 +562,9 @@ message DisaggParams {
   // On GENERATION_ONLY, copied by the frontend from the context result (FinalInfo.prefill_usage of the
   // context leg); the engine may ignore it (used for echo and consistency checks).
   PrefillUsage prefill_usage = 4;
+  // Number of leading prompt tokens omitted on the wire. The worker restores
+  // them as zeros. Zero means Request.prompt_tokens contains the full prompt.
+  uint32 prompt_tail_omitted_tokens = 5;
 
   // 10-19 are reserved for disaggregated n > 1 (an independent disagg_request_id per sequence); 20-29
   // for encoder disaggregation.

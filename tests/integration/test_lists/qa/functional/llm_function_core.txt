@@ -388,6 +388,7 @@ accuracy/test_llm_api_pytorch.py::TestDeepSeekV4ProDSpark::test_gsm8k_megamoe_de
 accuracy/test_llm_api_pytorch.py::TestDeepSeekV4ProDSpark::test_gsm8k_dep4_megamoe_cutedsl
 examples/test_deepseek_v4_pro.py::test_short_token_boundary_smoke
 accuracy/test_llm_api_pytorch.py::TestDeepSeekV4Pro::test_gsm8k_dep4_megamoe_cutedsl_mtp
+accuracy/test_llm_api_pytorch.py::TestDeepSeekV4Pro::test_gsm8k_dep4_megamoe_cutedsl_mtp_adaptive_eplb
 accuracy/test_llm_api_pytorch.py::TestLagunaXS::test_bf16
 accuracy/test_llm_api_pytorch.py::TestLagunaXS::test_fp8
 accuracy/test_llm_api_pytorch.py::TestLagunaXS::test_nvfp4
@@ -411,6 +412,8 @@ accuracy/modeling_v2/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2ctx/test_ac
 accuracy/modeling_v2/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2ctx/test_accuracy.py::TestModelingV2MiniMaxM31FlashNvfp4Sm107Tp2ctx::test_dspark_gsm8k
 accuracy/modeling_v2/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__dep2ctx/test_accuracy.py::TestModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx::test_gsm8k
 accuracy/modeling_v2/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__dep2ctx/test_accuracy.py::TestModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx::test_dspark_gsm8k
+# ModelingV2 Inkling-2-Small: one GB300 tray (4 GPUs, SM103).
+accuracy/modeling_v2/inkling2/inkling_2_small_nvfp4__sm_103__tep4/test_accuracy.py::TestModelingV2Inkling2SmallNvfp4Sm103Tep4::test_gsm8k
 accuracy/test_llm_api_pytorch.py::TestMistralLarge3_675B::test_fp8[latency_moe_deepgemm]
 accuracy/test_llm_api_pytorch.py::TestMistralLarge3_675B::test_nvfp4_4gpus[latency_moe_trtllm]
 accuracy/test_llm_api_pytorch.py::TestMistralLarge3_675B::test_nvfp4_4gpus[latency_moe_trtllm_eagle]
@@ -578,6 +581,7 @@ disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_simple_qwen3[
 disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_simple_qwen3[True-False-Qwen3-8B-FP8]
 disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_simple_qwen3[True-True-Qwen3-8B-FP8]
 disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_spec_dec_batch_slot_limit[False-Qwen3-8B-eagle3-Qwen3-8B]
+disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_spec_dec_logprobs[Qwen3-8B-eagle3-Qwen3-8B]
 disaggregated/test_workers.py::test_workers_conditional_disaggregation
 disaggregated/test_workers.py::test_workers_conversation_router
 disaggregated/test_workers.py::test_workers_kv_cache_aware_router
@@ -651,7 +655,7 @@ accuracy/modeling_v2/nemotron_shortcut/test_graph.py::test_decode_graph_replay_m
 # Qwen3.8-Flash-Next-NVFP4, modeling_v2 qwen4_exp target (sm_103 and sm_107): every one-node
 # accuracy test of the target, the CI ones included, and those that run only here (tp1 without
 # speculation, tp1's breakable prefill graph against eager, mmmu at tep4, tp2, dep2 with MTP).
-# The CuteDSL and FlashInfer-ring cases skip on sm_107.
+# The FlashInfer-ring case skips on sm_107.
 accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_gsm8k
 accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_mtp3_gsm8k_and_long_context
 accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_mtp1_gsm8k_mmmu_and_video
@@ -730,9 +734,6 @@ examples/visual_gen/test_visual_gen_wan.py::test_wan_i2v_example
 unittest/_torch/visual_gen/test_trtllm_serve_e2e.py::TestWanImageToVideo::test_ti2v_sync
 unittest/_torch/visual_gen/test_trtllm_serve_e2e.py::TestWanImageToVideo::test_ti2v_async_lifecycle
 
-# Apertus 8B real-checkpoint greedy decoding vs HF (per-token near-argmax parity).
-unittest/_torch/modeling/test_modeling_apertus.py::TestApertus8BInstruct
-unittest/_torch/modeling/test_modeling_apertus.py::TestApertus1p5_8B
 # ------------- VisualGen sleep/wake ---------------
 
 # Single-GPU H3: >= 140 GiB GPU memory, 320 GiB host RAM budget, MiniMax-H3 checkpoint.

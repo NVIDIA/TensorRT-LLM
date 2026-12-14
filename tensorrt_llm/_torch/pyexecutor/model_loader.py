@@ -27,6 +27,7 @@ from tensorrt_llm._utils import (ENABLE_MULTI_DEVICE, get_sm_version,
                                  str_dtype_to_torch)
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
+                                          DSparkDecodingConfig,
                                           ExecutorMemoryType,
                                           ModelExpressConfig, MultimodalConfig,
                                           PrefillCudaGraphBackend,
@@ -40,6 +41,7 @@ from tensorrt_llm.models.modeling_utils import QuantAlgo
 from tensorrt_llm.quantization.utils.fp4_utils import float4_e2m1x2
 
 from ...llmapi.llm_args import CheckpointIOPolicy, LoadFormat
+from ..attention.mla_rope_hadamard import reject_mla_rope_hadamard
 from ..locality_domain.policy import LocalityDomainPolicy
 from ..memory.monitor import claims as monitor_claims
 from ..memory.monitor import names as monitor_names
@@ -67,6 +69,7 @@ from .config_utils import (SSMStatePoolGeometry, is_hybrid_linear,
                            is_minimax_m3, is_mla, resolve_auto_ssm_cache_dtype,
                            supports_fp4_mla_attention, uses_fp4_mla_attention,
                            validate_kimi_kda_state_dtype)
+from .runtime_hooks import RuntimeHooks
 
 _KV_CACHE_MAP = {
     "fp8": QuantAlgo.FP8.value,
@@ -261,6 +264,10 @@ def validate_and_set_kv_cache_quant(model_config: ModelConfig,
         # format; a drafter inherits this KV dtype from the model, as for every KV dtype.
         # TODO: keep drafters that are not MTP in the mixed-precision high dtype on every backend.
         mapped_pyt_quant = _KV_CACHE_MAP[pyt_kv_cache_dtype.split("_")[1]]
+        # Their high pool takes the generation tokens' k_pe rotated without the RoPE mixing.
+        reject_mla_rope_hadamard(
+            f"the high pool of a {pyt_kv_cache_dtype} KV cache with "
+            f"{sparse_attention_config.algorithm} sparse attention")
 
     effective_kv_cache_quant = (kv_cache_quant if pyt_kv_cache_dtype == "auto"
                                 else mapped_pyt_quant)
@@ -376,6 +383,23 @@ def validate_fp4_mla_config(model_config: ModelConfig,
             # HP/V-scale side pools are not switched by draft_kv_cache_context.
             # Set this before models and workers consult the shared predicate.
             spec_config._allow_separate_draft_kv_cache = False
+
+
+def disable_unused_separate_draft_kv_cache(model_config: ModelConfig) -> None:
+    """Build no separate draft KV cache manager for a standalone DSpark drafter
+    whose resolved target keeps the drafter's context itself."""
+    spec_config = model_config.spec_config
+    if (not isinstance(spec_config, DSparkDecodingConfig)
+            or spec_config.draft_is_embedded_in_target):
+        return
+    # The routed target is a class here. Hooks a target declares as a property
+    # of its instances read as the property object, so only a RuntimeHooks the
+    # class itself holds counts.
+    hooks = getattr(model_config.modeling_v2_target, "runtime_hooks", None)
+    if (isinstance(hooks, RuntimeHooks)
+            and hooks.dflash_policy.standalone_dspark_owns_context):
+        # Set before the model and the KV cache creator consult the shared predicate.
+        spec_config._allow_separate_draft_kv_cache = False
 
 
 def validate_encoder_decoder_kv_cache_config(model_config: ModelConfig,
@@ -2018,6 +2042,7 @@ class ModelLoader:
         config = resolved_config
 
         self.llm_args._validate_dflash_target(config)
+        disable_unused_separate_draft_kv_cache(config)
 
         if uses_mtp_head_checkpoint(self.spec_config):
             # `load_config_and_apply_defaults` already ran this, but against a
@@ -2037,6 +2062,10 @@ class ModelLoader:
         config.extra_attrs["breakable_prefill_cuda_graph"] = (
             self.llm_args.prefill_cuda_graph_backend ==
             PrefillCudaGraphBackend.BREAKABLE)
+        # The model engine applies torch.compile only after the model is built,
+        # so a model that must know at build time reads it here.
+        config.extra_attrs["torch_compile_enabled"] = (
+            self.llm_args.torch_compile_config is not None)
         # Store allreduce pre-allocation config for AllReduce module access.
         # Use get_text_config() so VLM wrapper configs (e.g. KimiK2VLConfig,
         # KimiK25Config) that store the text config under .text_config are

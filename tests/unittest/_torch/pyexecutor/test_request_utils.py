@@ -425,6 +425,8 @@ def test_child_factory_copies_processor_list_and_preserves_callables(processor_c
     parent.create_child_request(43)
     parent.create_child_request(44)
     child, sibling = parent.child_requests
+    assert parent.py_sequence_group is not None
+    assert child.py_sequence_group is sibling.py_sequence_group is parent.py_sequence_group
     if processors is None:
         assert child.py_logits_post_processors is None
         assert sibling.py_logits_post_processors is None
@@ -484,6 +486,9 @@ def test_child_factory_shares_only_sequence_group_completion(streaming) -> None:
     parent.create_child_request(43)
     parent.create_child_request(44)
     child, sibling = parent.child_requests
+    group = parent.py_sequence_group
+    assert child.py_sequence_group is group and sibling.py_sequence_group is group
+    assert group.size == 3
     assert not parent.is_finished
     for request, expected_final in ((child, False), (parent, False), (sibling, True)):
         request.finish_by_reason(trtllm.FinishReason.CANCELLED)
@@ -494,6 +499,8 @@ def test_child_factory_shares_only_sequence_group_completion(streaming) -> None:
         assert response.result.is_final is expected_final
     assert child.is_finished
     assert sibling.is_finished
+    # Only the third distinct sequence completes the group; a repeat does not count.
+    assert [group.retire(i) for i in (43, 43, 42, 44)] == [False, False, False, True]
 
 
 @pytest.mark.parametrize(
