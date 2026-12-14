@@ -451,6 +451,10 @@ startup neither replaces already-captured CUDA graph nodes nor recomputes the
 startup workspace reserve; switching kernels changes summation order / up to 1
 BF16 ULP; restart the worker when toggling it).
 
+The same switch also disables incremental page-table updates across batch sizes,
+packed uploads of changed rows, and the attention-DP unchanged-page check.
+The cache manager reads this switch when it creates the page tables.
+
 ## Cache lifecycle and speculation
 
 `CSA2CacheManager` specializes `KVCacheManagerV2` and reuses allocation,
