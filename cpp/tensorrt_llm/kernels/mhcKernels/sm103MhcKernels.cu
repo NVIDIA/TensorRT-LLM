@@ -805,6 +805,7 @@ __global__ void __launch_bounds__(kBlockT, kTma ? 1 : 2)
             uint32_t const barrier = cvtaShared(&sResidualReady);
             uint32_t const dst = cvtaShared(sResidual);
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" : : "r"(barrier) : "memory");
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                          :
                          : "r"(barrier), "r"(kResidualBytes)
@@ -1703,8 +1704,8 @@ void launchMhcPostCollapseNormSm103(MhcPostCollapseNormSm103Params const& params
     bool const isBf16OrSharedFold = (params.foldMode == PostCollapseFoldMode::kBf16
         || params.foldMode == PostCollapseFoldMode::kBf16Two || params.foldMode == PostCollapseFoldMode::kSharedAdd);
 
-    bool const tmaRows = (params.M > 24 && params.M <= 48)
-        || (params.M == 128 && !outSq && params.quantMode <= 1 && params.normEps >= 0x1p-126F);
+    bool const tmaRows
+        = params.M == 32 || (params.M == 128 && !outSq && params.quantMode <= 1 && params.normEps >= 0x1p-126F);
     bool const tmaFold = params.clusterSize == 0 && params.hiddenSize == 5120 && params.postUpdate && tmaRows
         && params.quantMode <= 2 && isBf16OrSharedFold
         && (params.foldTopk == 6 || params.foldMode == PostCollapseFoldMode::kSharedAdd);

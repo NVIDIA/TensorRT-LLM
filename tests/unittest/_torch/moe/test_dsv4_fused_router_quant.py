@@ -325,6 +325,7 @@ def test_fused_router_quant_shared_sf_replicas_and_unrouted() -> None:
     torch.testing.assert_close(hist, expected_hist, atol=0, rtol=0)
 
 
+@pytest.mark.timeout(120, method="thread")
 @torch.inference_mode()
 def test_fused_router_quant_cuda_graph_replay_pdl_no_deadlock(
     monkeypatch: pytest.MonkeyPatch,
@@ -343,7 +344,7 @@ def test_fused_router_quant_cuda_graph_replay_pdl_no_deadlock(
     )
 
     monkeypatch.setattr(rq, "TRTLLM_ENABLE_PDL", True)
-    assert not frq.DSv4FusedRouterGemmQuantRouteV4Kernel(use_pdl=False).use_pdl
+    assert not frq.DSv4FusedRouterGemmQuantRouteV4Kernel(use_pdl=True).use_pdl
     num_tokens = 20480  # 80 clusters > 74 SM103 single-wave cap (persistent loop).
     x, weight, bias, global_scale = _make_inputs(num_tokens, seed=42)
     x_next, _, bias_next, _ = _make_inputs(num_tokens, seed=99)

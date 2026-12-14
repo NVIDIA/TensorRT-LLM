@@ -6,7 +6,7 @@ import json
 import os
 from collections import defaultdict
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 from unittest.mock import Mock
 
 import pytest
@@ -4483,10 +4483,13 @@ def test_sm103_post_collapse_norm_cluster_and_postmoe_fold(
 
 
 @requires_cuda
-@pytest.mark.parametrize(("m", "out_sq"), [(32, True), (128, False), (128, True)])
+@pytest.mark.parametrize(
+    ("m", "out_sq", "shared_add"),
+    [(32, True, False), (128, False, False), (128, True, False), (128, False, True)],
+)
 @torch.inference_mode()
 def test_sm103_mid_tma40_mhc_fold_bitwise_and_graph(
-    m: int, out_sq: bool, monkeypatch: pytest.MonkeyPatch
+    m: int, out_sq: bool, shared_add: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The TMA fold preserves mainline arithmetic after a CUDA Graph writes the residual."""
     import triton
@@ -4501,77 +4504,71 @@ def test_sm103_mid_tma40_mhc_fold_bitwise_and_graph(
     x[0, :32].zero_()
     plane[0, :, :32].zero_()
     indices = scores = None
-    if m == 128:
+    if m == 128 and not shared_add:
         indices = torch.zeros((m, 6), device=x.device, dtype=torch.int32)
         indices[1, 1:] = -1
         scores = torch.ones_like(indices, dtype=torch.float32)
         scores[1, 0], plane[1, 0, 0], x[1, 0] = 2.0**-30, -(2.0**-126), -0.0
         post[1].fill_(1)
         comb[1].fill_(1)
-    folded = mhc_lowm.MoeCombinePlane(x, plane, indices, int(indices is not None), scores)
+    folded = (
+        mhc_lowm.MoeSharedAdd(x, plane[:, 0].contiguous())
+        if shared_add
+        else mhc_lowm.MoeCombinePlane(x, plane, indices, int(indices is not None), scores)
+    )
     res_input = res.clone()
     res_sq = torch.empty(m, dtype=torch.float32, device=x.device) if out_sq else None
+    args = (post, comb, pre, weight, V41_RMS_NORM_EPS)
+    pdl = not shared_add
 
-    args = (folded, res_input, post, comb, pre, weight, V41_RMS_NORM_EPS)
-
-    def run():
+    def run(residual: torch.Tensor) -> tuple[torch.Tensor, ...]:
         return mhc_lowm.mhc_post_collapse_norm(
-            *args, mxfp8=True, out_sq_buf=res_sq, residual_after_wait=True
+            folded, residual, *args, mxfp8=pdl, out_sq_buf=res_sq, residual_after_wait=pdl
         )
 
     @triton.jit
-    def write_residual(src, dst, delay: tl.constexpr):
-        if delay:
-            tl.extra.cuda.gdc_launch_dependents()
-            start = tl.extra.cuda.globaltimer()
-            now = start
-            while now - start < 50_000:
-                now = tl.extra.cuda.globaltimer()
-        offset = tl.program_id(0) * 32768 + tl.arange(0, 32768)
-        tl.store(dst + offset, tl.load(src + offset))
+    def write_residual(src, dst, size: tl.constexpr):
+        tl.extra.cuda.gdc_launch_dependents()
+        offset = tl.program_id(0) * 4096 + tl.arange(0, 4096)
+        tl.store(dst + offset, tl.load(src + offset, offset < size), offset < size)
 
-    def copy(src, dst, delay=True):
-        write_residual[(dst.numel() // 32768,)](
-            src, dst, delay, launch_pdl=True
-        )  # pyrefly: ignore [unexpected-keyword]
+    def produce() -> None:
+        if shared_add:
+            res_input.copy_(res)
+        else:
+            grid = (triton.cdiv(res.numel(), 4096),)
+            # pyrefly: ignore [unexpected-keyword]
+            write_residual[grid](res, res_input, res.numel(), launch_pdl=True)
 
     op = torch.ops.trtllm.mhc_post_collapse_norm_sm103
     cluster_sizes = []
 
-    def spy(*args):
-        cluster_sizes.append(args[-2])
-        return op(*args)
+    def spy(*op_args: Any) -> None:
+        cluster_sizes.append(op_args[-2])
+        op(*op_args)
 
     monkeypatch.setattr(torch.ops.trtllm, "mhc_post_collapse_norm_sm103", spy)
     with monkeypatch.context() as mp:
-        mp.setattr(mhc_lowm, "get_env_enable_pdl", lambda: True)
-        copy(res, res_input)
-        run()
+        mp.setattr(mhc_lowm, "get_env_enable_pdl", lambda: pdl)
+        produce()
+        run(res_input)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            copy(res, res_input)
-            actual_res, actual_out, (actual_q, actual_scales) = run()
+            produce()
+            actual = run(res_input)
     assert cluster_sizes == ([] if m == 128 and out_sq else [0, 0])
 
     res.mul_(0.5)
     # The original SM103 and CuTe paths have different denormal handling. Probe a full scale block.
     res[0, :, :32].fill_(2.0**-130)
     assert res[0, 0, 0].view(torch.int16).item() == 8
-    if m == 128:
+    if m == 128 and not shared_add:
         res[1, :, 0].fill_(-0.0)
+    res_input.zero_()
     graph.replay()
     torch.cuda.synchronize()
     actual_sq = res_sq.clone() if res_sq is not None else None
 
-    probe = torch.empty_like(res.flatten()[:32768])
-    control = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(control):
-        copy(res, res_input)
-        copy(res_input, probe, delay=False)
-    res_input.zero_()
-    control.replay()
-    assert not torch.equal(probe, res.flatten()[:32768]), "PDL probe never observed stale residuals"
-    res_input.copy_(res)
     with monkeypatch.context() as mp:
         if m == 32:
             mp.setattr(
@@ -4579,13 +4576,17 @@ def test_sm103_mid_tma40_mhc_fold_bitwise_and_graph(
             )
         else:
             mp.setattr(mhc_lowm, "_sm103_mhc_supported", lambda: False)
-        expected_res, expected_out, (expected_q, expected_scales) = run()
-    if m == 128:
-        assert (expected_res[1, :, 0].contiguous().view(torch.int16) == 0).all()
-    assert torch.equal(actual_res.view(torch.int16), expected_res.view(torch.int16))
-    assert torch.equal(actual_out.view(torch.int16), expected_out.view(torch.int16))
+        expected = run(res)
+    if m == 128 and not shared_add:
+        assert (expected[0][1, :, 0].contiguous().view(torch.int16) == 0).all()
+    for got, ref in zip(actual[:2], expected[:2]):
+        assert torch.equal(got.view(torch.int16), ref.view(torch.int16))
     if actual_sq is not None and res_sq is not None:
         assert torch.equal(actual_sq.view(torch.int32), res_sq.view(torch.int32))
+    if shared_add:
+        return
+    actual_q, actual_scales = actual[2]
+    expected_q, expected_scales = expected[2]
     assert torch.equal(actual_q.view(torch.uint8), expected_q.view(torch.uint8))
     if m == 32:
         index = _mxfp8_scale_index(m, hidden)

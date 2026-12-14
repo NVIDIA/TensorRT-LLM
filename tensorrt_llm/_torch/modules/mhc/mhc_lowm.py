@@ -966,10 +966,8 @@ def mhc_post_collapse_norm(
 
     quant, quantized, scale_addr = _quantized_outputs(m, hidden, out.device, mxfp8, nvfp4_scale)
 
-    # SM103 Hardware-Cluster (C=5/3/2, bit-exact with CuTe for H=5120, M<=48, post_update=True,
-    # including skip_bf16 quant mode 2 and lossless BF16 MoE folds without shared live-row bounds).
-    # M=128 BF16 folds can use TMA with a full MXFP8 scale atom and a materialized BF16 output.
-    # The CuTe path retains its optional FP32 sum-of-squares reduction at M=128.
+    # SM103 post-update uses hardware clusters at H=5120 and M<=48 or TMA for eligible M=32 folds.
+    # M=128 TMA folds materialize BF16. CuTe provides the optional FP32 sum of squares.
     mid_tma_fold = (
         m == 128
         and norm_eps >= 2.0**-126
