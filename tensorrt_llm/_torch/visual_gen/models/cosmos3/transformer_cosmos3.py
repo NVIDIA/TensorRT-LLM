@@ -2048,7 +2048,8 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         self.lidar_stream: Optional[Cosmos3LidarStreamConfig] = None
         self._multiview_config = None
         if self.recipe.multiview:
-            self._multiview_config = getattr(pretrained_config, "multiview", None)
+            # A causal checkpoint declares its rig and LiDAR stream under its causal block.
+            self._multiview_config = rig_block
             lidar_token_dim = multiview_lidar_token_dim(self._multiview_config)
             if lidar_token_dim is not None:
                 self.lidar_proj_in = nn.Linear(lidar_token_dim, self.hidden_size)
@@ -2630,6 +2631,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         timestep: torch.Tensor,
         dtype: torch.dtype,
         offload_context: Callable[[str], ContextManager] = _noop_offload_context,
+        lidar_sweeps_per_chunk: int = 0,
     ) -> Cosmos3RollingKVCache:
         """Run the text tower once and allocate the memory of a causal multiview rollout.
 
@@ -2637,11 +2639,14 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         query of camera ``v`` reads that camera's first ``sim_auto.text_sink_tokens`` caption
         keys twice (the caption's sink, then the whole caption), as the checkpoint was trained.
         ``timestep`` is the normalized timestep of the rollout's first denoising step and
-        ``dtype`` the generation dtype.
+        ``dtype`` the generation dtype. A joint camera + LiDAR rollout passes the most LiDAR
+        sweeps a chunk after the first holds (``lidar_sweeps_per_chunk``); its memory also holds
+        the LiDAR tokens.
 
         Raises:
             ValueError: for a checkpoint without causal settings, inconsistent inputs or a
-                caption shorter than the sink.
+                caption shorter than the sink, or LiDAR sweeps on a checkpoint without the
+                LiDAR stream.
         """
         if self.sim_auto is None:
             raise ValueError("Cosmos3 causal rollouts need a checkpoint with causal settings.")
@@ -2682,6 +2687,9 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             heads = caption_kv[0][0].shape[2] // torch.distributed.get_world_size(group=group)
             block = slice(rank * heads, (rank + 1) * heads)
             caption_kv = [(k[:, :, block], v[:, :, block]) for k, v in caption_kv]
+        lidar_tokens_per_frame = 0
+        if lidar_sweeps_per_chunk:
+            lidar_tokens_per_frame = self.require_lidar_stream().tokens_per_frame
         cache = Cosmos3RollingKVCache(
             caption_kv,
             sink_lens,
@@ -2690,6 +2698,8 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             frames_per_chunk=self.sim_auto.frames_per_chunk,
             # Media positions start after the longest caption (its sink not counted).
             media_temporal_offset=max_len + self.unified_3d_mrope_temporal_modality_margin,
+            lidar_tokens_per_frame=lidar_tokens_per_frame,
+            lidar_sweeps_per_chunk=lidar_sweeps_per_chunk,
         )
         return cache
 
@@ -2704,11 +2714,15 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         write_memory: bool,
         device: torch.device,
         dtype: torch.dtype,
+        lidar_condition: bool = False,
     ) -> Cosmos3RollingForward:
         """Prefix keys, attention plan and rotary table of ``chunk``'s forwards.
 
         With ``write_memory`` the forward also writes the chunk into the memory; the caller
-        commits it (``cache.commit(chunk)``) after that forward.
+        commits it (``cache.commit(chunk)``) after that forward. In a joint camera + LiDAR
+        rollout (a cache with the LiDAR stream) the chunk's LiDAR items follow the camera items;
+        ``lidar_condition`` marks the first chunk's sweep as a measured condition sweep, which,
+        like the conditioning camera frames, reads no other view.
         """
         if self.multiview_attention is None:
             raise RuntimeError(
@@ -2735,6 +2749,37 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         )
         # Controls share the target's positions.
         positions = torch.cat([positions, positions], dim=1)
+        lidar_slot = None
+        if cache.has_lidar:
+            stream = self.require_lidar_stream()
+            if stream.tokens_per_frame != cache.lidar_tokens_per_frame:
+                raise ValueError(
+                    f"Cosmos3 causal rollout: {stream.tokens_per_frame} tokens per LiDAR sweep, "
+                    f"the memory holds {cache.lidar_tokens_per_frame}."
+                )
+            # Sweeps on the LiDAR clock at their absolute index, mapped onto the camera clock.
+            lidar_positions, _ = compute_mrope_position_ids_vision(
+                chunk.lidar_sweeps,
+                stream.latent_height,
+                stream.latent_width,
+                temporal_offset=cache.media_temporal_offset,
+                fps=stream.fps,
+                base_fps=self.base_fps,
+                temporal_compression_factor=stream.temporal_compression_factor,
+                enable_fps_modulation=self.enable_fps_modulation,
+                start_frame_offset=chunk.lidar_start,
+                base_temporal_compression_factor=self.temporal_compression_factor,
+            )
+            positions = torch.cat([positions, lidar_positions, lidar_positions], dim=1)
+            lidar_slot = stream.attention_slot(
+                chunk.lidar_sweeps,
+                num_control_items=1,
+                attends_captions=self.multiview_attention.lidar_attends_captions,
+            )
+        elif chunk.lidar_sweeps:
+            raise ValueError(
+                f"Cosmos3 causal rollout: chunk {chunk} holds LiDAR sweeps, the memory none."
+            )
         plan = build_rolling_attention_plan(
             num_views=num_views,
             tokens_per_frame=cache.tokens_per_frame,
@@ -2746,6 +2791,8 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             # The conditioning frame of the first chunk reads only its own camera.
             cross_view=chunk.start > 0,
             device=device,
+            lidar=lidar_slot,
+            lidar_cross_view=not (lidar_condition and chunk.lidar_start == 0),
         )
         return Cosmos3RollingForward(
             chunk=chunk,
@@ -2906,6 +2953,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         has_control: bool,
         has_extra_modality: bool,
         fps: Optional[float],
+        lidar_items: Optional[Tuple[int, int, int, int]] = None,
     ) -> None:
         """Make one causal rollout chunk's caption/memory keys, plan and rotary table the
         forward's text cache."""
@@ -2928,6 +2976,19 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                 f"Cosmos3 rolling forward: the plan covers {plan.num_views} cameras x "
                 f"{plan.frames_per_view} frames x {plan.tokens_per_frame} tokens, the inputs "
                 f"{num_views} cameras, {T} camera-major frames, {tokens_per_frame} tokens."
+            )
+        if plan.lidar is None and lidar_items is not None:
+            raise ValueError(
+                "Cosmos3 rolling forward: LiDAR latents for a chunk planned without LiDAR."
+            )
+        if plan.lidar is not None and (
+            lidar_items is None
+            or tuple(lidar_items[:2]) != (plan.lidar.num_items, plan.lidar.frames)
+        ):
+            raise ValueError(
+                f"Cosmos3 rolling forward: the plan covers {plan.lidar.num_items} LiDAR items of "
+                f"{plan.lidar.frames} sweeps, the inputs "
+                f"{None if lidar_items is None else tuple(lidar_items[:2])}."
             )
         if len(rolling.prefix_kv) != len(self.gen_layers):
             raise ValueError(
@@ -2976,9 +3037,17 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         return self.lidar_stream
 
     def _check_lidar_forward(
-        self, lidar_latents: torch.Tensor, num_condition_sweeps: int
+        self,
+        lidar_latents: torch.Tensor,
+        num_condition_sweeps: int,
+        *,
+        allow_all_clean: bool = False,
     ) -> Tuple[int, int, int, int]:
-        """Validate the LiDAR items of a joint forward; ``(num_items, sweeps, rows, cols)``."""
+        """Validate the LiDAR items of a joint forward; ``(num_items, sweeps, rows, cols)``.
+
+        ``allow_all_clean`` (a causal rollout's clean forward) accepts a target whose every sweep
+        is clean.
+        """
         stream = self.require_lidar_stream()
         if not isinstance(lidar_latents, torch.Tensor) or lidar_latents.ndim != 6:
             raise ValueError(
@@ -2999,7 +3068,8 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         if (
             isinstance(num_condition_sweeps, bool)
             or not isinstance(num_condition_sweeps, int)
-            or not 0 <= num_condition_sweeps < num_sweeps
+            or not 0 <= num_condition_sweeps <= num_sweeps
+            or (num_condition_sweeps == num_sweeps and not allow_all_clean)
         ):
             raise ValueError(
                 f"Cosmos3 LiDAR: {num_condition_sweeps!r} condition sweeps must leave at least one "
@@ -3504,7 +3574,9 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                 raise ValueError(
                     "Cosmos3 LiDAR latents cannot be combined with audio or action latents."
                 )
-            lidar_items = self._check_lidar_forward(lidar_latents, lidar_num_condition_sweeps)
+            lidar_items = self._check_lidar_forward(
+                lidar_latents, lidar_num_condition_sweeps, allow_all_clean=rolling is not None
+            )
         if timestep is None:
             raise ValueError("Cosmos3VFMTransformer.forward requires normalized timestep.")
         if raw_timestep is None:
@@ -3585,6 +3657,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                 has_control=bool(control_lantent_list),
                 has_extra_modality=audio_latents is not None or action_latents is not None,
                 fps=fps,
+                lidar_items=lidar_items,
             )
         if self.cached_kv is None and (num_views > 1 or lidar_items is not None):
             if audio_latents is not None or action_latents is not None:

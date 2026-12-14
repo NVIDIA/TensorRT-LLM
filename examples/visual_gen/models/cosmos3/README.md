@@ -561,3 +561,8 @@ The Cosmos3-Nano-Sim-Auto pipeline runs eager, on 1 GPU or with Ulysses parallel
 memory). It rejects CFG parallelism (there is no unconditional branch), `ulysses_size` above 2,
 CUDA graphs, `quant_config.ignore_steps` / `quant_attention_config.ignore_steps`, and
 `pipeline_config` `enable_torch_compile: true` when `torch_compile_config.enable` is on (its default).
+
+It also generates the LiDAR range view: add `extra_params["lidar"]` and `extra_params["wsm"] = {}`
+as in [Joint camera + LiDAR transfer](#joint-camera--lidar-transfer). Every chunk then also holds
+the LiDAR sweeps up to its last camera frame. The model reads at most one measured sweep, so
+`lidar.num_conditional_sweeps` above 1 is rejected.

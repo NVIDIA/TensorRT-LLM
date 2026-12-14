@@ -435,14 +435,19 @@ def build_multiview_attention_plan(
 
 @dataclass(frozen=True)
 class Cosmos3RollingSegment:
-    """Latent frames ``[start, start + num_frames)`` of every camera in a causal rollout.
+    """Latent frames ``[start, start + num_frames)`` of every camera in a causal rollout and, in a
+    joint camera + LiDAR rollout, LiDAR latent sweeps ``[lidar_start, lidar_start +
+    lidar_sweeps)``.
 
-    A segment's tokens are ``[control item | target item]``, each camera-major (camera, then
-    frame, then the patches of a frame).
+    A segment's tokens are ``[camera control | camera target | LiDAR control | LiDAR target]``;
+    the camera items are camera-major (camera, then frame, then the patches of a frame), the
+    LiDAR items sweep-major.
     """
 
     start: int
     num_frames: int
+    lidar_start: int = 0
+    lidar_sweeps: int = 0
 
 
 def build_rolling_attention_plan(
@@ -457,23 +462,28 @@ def build_rolling_attention_plan(
     cross_view: bool,
     device: torch.device,
     max_keys_per_call: Optional[int] = None,
+    lidar: Optional[Cosmos3LidarAttentionSlot] = None,
+    lidar_cross_view: bool = True,
 ) -> Cosmos3MultiviewAttentionPlan:
     """Build the gathers of one chunk of a causal rollout with a control item.
 
     The key stream is ``[captions | memory segments | current chunk]`` and the generation
-    stream is the current chunk. Every query reads within its camera:
+    stream is the current chunk. Every query reads within its own view (a camera, or the LiDAR):
 
-    * a control query: the camera's caption, its control and target tokens of the memory and
+    * a control query: the view's captions, its control and target tokens of the memory and
       its control tokens of the current chunk (never the current target);
-    * a target query: the same plus the camera's current target tokens (all frames of the
-      chunk);
+    * a target query: the same plus the view's current target tokens (all frames of the chunk);
 
-    and, with ``cross_view``, a target query of frame ``f`` also reads the target tokens of
-    every OTHER camera, memory and current chunk, whose frame capture time lies in the
-    cross-view window relative to ``f`` (frames after ``f`` never: the window ends at 0).
+    where a camera reads its own caption and the LiDAR every camera's caption (none without
+    ``lidar.attends_captions``). Across views, with ``cross_view``, a camera target query of
+    frame ``f`` also reads the target tokens of every OTHER camera and of the LiDAR, memory and
+    current chunk, whose capture time lies in the cross-view window relative to ``f`` (later
+    keys never: the window ends at 0); with ``lidar_cross_view``, a LiDAR target query reads
+    the camera target tokens in its window the same way.
 
-    ``cross_view`` is off for the first chunk, whose conditioning frame reads only its own
-    camera.
+    ``cross_view`` is off for the first chunk, whose conditioning frames read only their own
+    camera; ``lidar_cross_view`` is off when the first chunk's LiDAR sweep is a measured
+    condition sweep.
 
     Args:
         caption_lens: key tokens of each camera's caption, in camera order.
@@ -481,6 +491,8 @@ def build_rolling_attention_plan(
         memory: the memory segments in key-stream order.
         max_keys_per_call: cap on the key rows one stacked cross-view call gathers (a single
             block is never split). ``None``: the number of key tokens.
+        lidar: the LiDAR slot of a joint rollout, ``frames`` being the chunk's sweeps and one
+            control item; ``None`` for a camera-only rollout (no segment holds sweeps).
 
     Raises:
         ValueError: on an empty or inconsistent layout, or a camera without a caption.
@@ -498,20 +510,42 @@ def build_rolling_attention_plan(
         )
     views, patches = num_views, tokens_per_frame
     segments = list(memory) + [chunk]
-    frames_seen = [
-        frame
-        for segment in segments
-        for frame in range(segment.start, segment.start + segment.num_frames)
-    ]
-    if any(segment.num_frames < 1 for segment in segments) or len(set(frames_seen)) != len(
-        frames_seen
-    ):
-        raise ValueError(
-            "Cosmos3 rolling attention: memory and chunk segments must be non-empty and hold "
-            f"distinct frames, got {segments}."
+
+    def distinct_and_ordered(spans: List[Tuple[int, int]], what: str) -> None:
+        seen = [index for start, count in spans for index in range(start, start + count)]
+        if any(count < 1 for _, count in spans) or len(set(seen)) != len(seen):
+            raise ValueError(
+                f"Cosmos3 rolling attention: memory and chunk segments must hold non-empty, "
+                f"distinct {what}, got {segments}."
+            )
+        if any(index >= spans[-1][0] for index in seen[: -spans[-1][1]]):
+            raise ValueError(f"Cosmos3 rolling attention: memory {what} must precede the chunk.")
+
+    distinct_and_ordered([(segment.start, segment.num_frames) for segment in segments], "frames")
+    if lidar is None:
+        if any(segment.lidar_sweeps for segment in segments):
+            raise ValueError(
+                "Cosmos3 rolling attention: segments hold LiDAR sweeps but no LiDAR slot is given."
+            )
+        lidar_patches = 0
+    else:
+        if (
+            lidar.num_control_items != 1
+            or lidar.frames != chunk.lidar_sweeps
+            or lidar.tokens_per_frame < 1
+        ):
+            raise ValueError(
+                f"Cosmos3 rolling attention: the LiDAR slot {lidar} must hold the chunk's "
+                f"{chunk.lidar_sweeps} sweeps with one control item."
+            )
+        distinct_and_ordered(
+            [(segment.lidar_start, segment.lidar_sweeps) for segment in segments], "sweeps"
         )
-    if any(frame >= chunk.start for frame in frames_seen[: -chunk.num_frames]):
-        raise ValueError("Cosmos3 rolling attention: memory frames must precede the chunk.")
+        lidar_patches = lidar.tokens_per_frame
+
+    def item_sizes(segment: Cosmos3RollingSegment) -> Tuple[int, int]:
+        """Tokens of one camera item and of one LiDAR item of ``segment``."""
+        return views * segment.num_frames * patches, segment.lidar_sweeps * lidar_patches
 
     num_captions = sum(caption_lens)
     caption_starts = [sum(caption_lens[:view]) for view in range(views)]
@@ -520,7 +554,7 @@ def build_rolling_attention_plan(
     offset = num_captions
     for segment in segments:
         offsets.append(offset)
-        offset += 2 * views * segment.num_frames * patches
+        offset += 2 * sum(item_sizes(segment))
     num_keys = offset
     num_memory = offsets[-1] - num_captions
     current_offset = offsets[-1]
@@ -538,12 +572,21 @@ def build_rolling_attention_plan(
         first: int = 0,
         last: Optional[int] = None,
     ) -> torch.Tensor:
-        """Positions of ``item`` (0 control, 1 target) frames ``[first, last)`` of ``view``,
-        relative to the segment."""
+        """Positions of camera ``item`` (0 control, 1 target) frames ``[first, last)`` of
+        ``view``, relative to the segment."""
         frames = segment.num_frames
         last = frames if last is None else last
         start = item * views * frames * patches + (view * frames + first) * patches
         return torch.arange(start, start + (last - first) * patches, dtype=torch.long)
+
+    def lidar_span(
+        segment: Cosmos3RollingSegment, item: int, first: int = 0, last: Optional[int] = None
+    ) -> torch.Tensor:
+        """Positions of LiDAR ``item`` sweeps ``[first, last)``, relative to the segment."""
+        camera_item, lidar_item = item_sizes(segment)
+        last = segment.lidar_sweeps if last is None else last
+        start = 2 * camera_item + item * lidar_item + first * lidar_patches
+        return torch.arange(start, start + (last - first) * lidar_patches, dtype=torch.long)
 
     def upload(
         groups: List[Tuple[torch.Tensor, torch.Tensor]],
@@ -557,81 +600,125 @@ def build_rolling_attention_plan(
 
     control, target = 0, 1
     same_view: List[Tuple[torch.Tensor, torch.Tensor]] = []
-    for view in range(views):
-        caption = torch.arange(
-            caption_starts[view], caption_starts[view] + caption_lens[view], dtype=torch.long
-        )
+
+    def add_same_view(captions: torch.Tensor, items) -> None:
+        # ``items(segment, item)``: the view's tokens of an item of a segment.
         history = [
-            span(segment, item, view) + segment_offset
+            items(segment, item) + segment_offset
             for segment, segment_offset in zip(memory, offsets)
             for item in (control, target)
         ]
-        current_control = span(chunk, control, view)
-        current_target = span(chunk, target, view)
-        control_keys = torch.cat([caption, *history, current_control + current_offset])
+        current_control = items(chunk, control)
+        current_target = items(chunk, target)
+        control_keys = torch.cat([captions, *history, current_control + current_offset])
         same_view.append((current_control[None], control_keys[None]))
         target_keys = torch.cat([control_keys, current_target + current_offset])
         same_view.append((current_target[None], target_keys[None]))
 
-    cross: List[Tuple[torch.Tensor, torch.Tensor]] = []
-    if cross_view and views > 1:
-        start, end = cross_view_window_bounds
-        if start > end:
-            raise ValueError(
-                f"Cosmos3 rolling attention: window needs start <= end, got {cross_view_window_bounds}."
-            )
-        lower, upper = torch.tensor(
-            (start - CROSS_VIEW_WINDOW_EPS, end + CROSS_VIEW_WINDOW_EPS), dtype=torch.float32
-        ).unbind()
-        key_frames = (
-            torch.tensor(frames_seen, dtype=torch.float32) * seconds_per_frame
-        )  # [N_frames]
-        blocks: Dict[int, Tuple[List[torch.Tensor], List[torch.Tensor]]] = {}
-        for view in range(views):
-            for local in range(chunk.num_frames):
-                query_time = (
-                    torch.tensor(float(chunk.start + local), dtype=torch.float32)
-                    * seconds_per_frame
-                )
-                offsets_in_time = key_frames - query_time  # key time minus query time
-                in_window = ((offsets_in_time >= lower) & (offsets_in_time <= upper)).tolist()
-                spans = []
-                index = 0
-                for segment, segment_offset in zip(segments, offsets):
-                    for frame in range(segment.num_frames):
-                        if in_window[index]:
-                            spans.extend(
-                                span(segment, target, other, frame, frame + 1) + segment_offset
-                                for other in range(views)
-                                if other != view
-                            )
-                        index += 1
-                if not spans:
-                    continue
-                keys = torch.cat(spans)
-                query_list, key_list = blocks.setdefault(keys.numel(), ([], []))
-                query_list.append(span(chunk, target, view, local, local + 1))
-                key_list.append(keys)
-        for count, (query_list, key_list) in blocks.items():
-            per_call = max(1, max_keys_per_call // count)
-            for first in range(0, len(query_list), per_call):
-                cross.append(
-                    (
-                        torch.stack(query_list[first : first + per_call]),
-                        torch.stack(key_list[first : first + per_call]),
-                    )
-                )
+    for view in range(views):
+        caption = torch.arange(
+            caption_starts[view], caption_starts[view] + caption_lens[view], dtype=torch.long
+        )
+        add_same_view(caption, lambda segment, item, view=view: span(segment, item, view))
+    if lidar is not None:
+        captions = torch.arange(num_captions if lidar.attends_captions else 0, dtype=torch.long)
+        add_same_view(captions, lidar_span)
 
-    num_gen = 2 * views * chunk.num_frames * patches
+    start, end = cross_view_window_bounds
+    if start > end:
+        raise ValueError(
+            f"Cosmos3 rolling attention: window needs start <= end, got {cross_view_window_bounds}."
+        )
+    lower, upper = torch.tensor(
+        (start - CROSS_VIEW_WINDOW_EPS, end + CROSS_VIEW_WINDOW_EPS), dtype=torch.float32
+    ).unbind()
+
+    def capture_times(first: int, count: int, period: float) -> List[float]:
+        # float32 capture times of latent frames (sweeps) ``[first, first + count)``.
+        return (torch.arange(first, first + count, dtype=torch.float32) * period).tolist()
+
+    camera_times = [capture_times(s.start, s.num_frames, seconds_per_frame) for s in segments]
+    lidar_times = [
+        capture_times(s.lidar_start, s.lidar_sweeps, lidar.seconds_per_frame) if lidar else []
+        for s in segments
+    ]
+
+    def in_window(query_time: float, key_time: float) -> bool:
+        # float32 key time minus query time.
+        offset = torch.tensor(key_time, dtype=torch.float32) - torch.tensor(
+            query_time, dtype=torch.float32
+        )
+        return bool(lower <= offset) and bool(offset <= upper)
+
+    blocks: Dict[Tuple[int, int], Tuple[List[torch.Tensor], List[torch.Tensor]]] = {}
+
+    def add_cross_view(
+        queries: torch.Tensor, query_time: float, cameras: List[int], with_lidar: bool
+    ) -> None:
+        # Target keys of ``cameras`` (and of the LiDAR) in the window, in key-stream order.
+        spans = []
+        for segment, segment_offset, frame_times, sweep_times in zip(
+            segments, offsets, camera_times, lidar_times
+        ):
+            for frame, key_time in enumerate(frame_times):
+                if in_window(query_time, key_time):
+                    spans.extend(
+                        span(segment, target, other, frame, frame + 1) + segment_offset
+                        for other in cameras
+                    )
+            if with_lidar:
+                spans.extend(
+                    lidar_span(segment, target, sweep, sweep + 1) + segment_offset
+                    for sweep, key_time in enumerate(sweep_times)
+                    if in_window(query_time, key_time)
+                )
+        if not spans:
+            return
+        keys = torch.cat(spans)
+        query_list, key_list = blocks.setdefault((queries.numel(), keys.numel()), ([], []))
+        query_list.append(queries)
+        key_list.append(keys)
+
+    if cross_view and (views > 1 or lidar is not None):
+        for view in range(views):
+            others = [other for other in range(views) if other != view]
+            for local, query_time in enumerate(camera_times[-1]):
+                add_cross_view(
+                    span(chunk, target, view, local, local + 1),
+                    query_time,
+                    others,
+                    lidar is not None,
+                )
+    if lidar is not None and lidar_cross_view:
+        for local, query_time in enumerate(lidar_times[-1]):
+            add_cross_view(
+                lidar_span(chunk, target, local, local + 1), query_time, list(range(views)), False
+            )
+    cross: List[Tuple[torch.Tensor, torch.Tensor]] = []
+    for (_, count), (query_list, key_list) in blocks.items():
+        per_call = max(1, max_keys_per_call // count)
+        for first in range(0, len(query_list), per_call):
+            cross.append(
+                (
+                    torch.stack(query_list[first : first + per_call]),
+                    torch.stack(key_list[first : first + per_call]),
+                )
+            )
+
+    camera_item, lidar_item = item_sizes(chunk)
+    num_gen = 2 * camera_item + 2 * lidar_item
     same_queries = torch.cat([queries.flatten() for queries, _ in same_view]).sort().values
     if not torch.equal(same_queries, torch.arange(num_gen, dtype=torch.long)):
         raise RuntimeError(
             "Cosmos3 rolling attention: the same-view pass does not cover every query once."
         )
     if cross:
+        is_target = torch.zeros(num_gen, dtype=torch.bool)
+        is_target[camera_item : 2 * camera_item] = True
+        is_target[2 * camera_item + lidar_item :] = True
         cross_queries = torch.cat([queries.flatten() for queries, _ in cross])
-        if cross_queries.unique().numel() != cross_queries.numel() or bool(
-            (cross_queries < views * chunk.num_frames * patches).any()
+        if cross_queries.unique().numel() != cross_queries.numel() or not bool(
+            is_target[cross_queries].all()
         ):
             raise RuntimeError(
                 "Cosmos3 rolling attention: the cross-view pass reads a query twice."
@@ -646,6 +733,7 @@ def build_rolling_attention_plan(
         same_view_groups=upload(same_view),
         cross_view_groups=upload(cross),
         num_memory_tokens=num_memory,
+        lidar=lidar,
     )
 
 

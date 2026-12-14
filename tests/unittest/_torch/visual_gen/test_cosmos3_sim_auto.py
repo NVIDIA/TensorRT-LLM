@@ -212,12 +212,12 @@ def test_sde_sampler_steps():
     assert sampler.num_steps == 2 and sampler.timestep(1) == 500.0
     x = torch.randn(1, 4, 2, 2, 2)
     velocity = torch.randn_like(x).to(torch.bfloat16)
-    stepped = sampler.step(x, velocity, 0, seed=3, chunk_start=1)
+    stepped = sampler.step(x, velocity, 0, seed=3, seed_index=1)
     x0 = x - 1.0 * velocity.float()
     eps = sde_step_noise(3, 1, 0, x0)
     torch.testing.assert_close(stepped, 0.5 * x0 + 0.5 * eps, rtol=0, atol=0)
     # The last step returns the prediction itself.
-    final = sampler.step(stepped, velocity, 1, seed=3, chunk_start=1)
+    final = sampler.step(stepped, velocity, 1, seed=3, seed_index=1)
     torch.testing.assert_close(final, stepped - 0.5 * velocity.float(), rtol=0, atol=0)
 
 
@@ -791,7 +791,7 @@ def test_rollout_denoises_each_chunk_then_writes_it_into_the_memory():
     pipeline.transformer = transformer
     num_views, frames = 2, 7
     target = torch.randn(1, 4, num_views * frames, 2, 2)
-    latent = pipeline._rollout(
+    latent, lidar_latent = pipeline._rollout(
         SimpleNamespace(seed=0, fps=30.0),
         torch.zeros_like(target),
         target,
@@ -815,6 +815,7 @@ def test_rollout_denoises_each_chunk_then_writes_it_into_the_memory():
     expected += [((4, 3), *call) for call in denoise]
     assert transformer.calls == expected
     assert transformer.commits == [Cosmos3RollingSegment(0, 1), Cosmos3RollingSegment(1, 3)]
+    assert lidar_latent is None
     latent = latent.view(1, 4, num_views, frames, 2, 2)
     target = target.view(1, 4, num_views, frames, 2, 2)
     assert torch.equal(latent[:, :, :, 0], target[:, :, :, 0])

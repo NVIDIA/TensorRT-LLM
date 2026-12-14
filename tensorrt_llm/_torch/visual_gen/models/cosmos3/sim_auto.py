@@ -24,7 +24,9 @@ causal setting live under ``cosmos3_nano_sim_auto``:
   only the conditioning latent frame;
 * ``fixed_step_sampler_config`` is the few-step stochastic sampler run on every chunk;
 * ``ring`` is the rolling key/value memory: the first chunk (sink) and the previous chunk;
-* ``prompt`` and ``replay`` fix the caption layout and which keys every query reads.
+* ``prompt`` and ``replay`` fix the caption layout and which keys every query reads;
+* ``lidar`` and ``lidar_latent_patch_size_hw`` declare the LiDAR stream of joint camera + LiDAR
+  generation, in the layout of a bidirectional checkpoint's ``multiview`` block.
 
 Only the values this implementation runs are accepted; any other raises.
 """
@@ -40,8 +42,10 @@ from .multiview_inputs import SYSTEM_PROMPTS
 SIM_AUTO_CONFIG_KEY = "cosmos3_nano_sim_auto"
 
 # Seed offsets of the per-step stochastic re-noising, as the reference sampler draws them:
-# step ``i`` of the chunk starting at latent frame ``start`` uses
-# ``seed + start * SDE_FRAME_SEED_STRIDE + (i + 1) * SDE_STEP_SEED_STRIDE``.
+# step ``i`` of a chunk with seed index ``k`` uses
+# ``seed + k * SDE_FRAME_SEED_STRIDE + (i + 1) * SDE_STEP_SEED_STRIDE``. The seed index is the
+# chunk's first latent frame for a camera-only rollout and the chunk index for a joint camera +
+# LiDAR rollout.
 SDE_FRAME_SEED_STRIDE = 1_000_003
 SDE_STEP_SEED_STRIDE = 9_176
 
@@ -60,6 +64,8 @@ class Cosmos3SimAutoConfig:
     text_sink_tokens: int
     # System prompt key of camera-only captions (``multiview_inputs.SYSTEM_PROMPTS``).
     system_prompt_rgb: str
+    # System prompt key of joint camera + LiDAR captions; None when the checkpoint names none.
+    system_prompt_joint: Optional[str]
     # Whether captions end with the control emphasis sentence.
     emphasize_control_in_prompt: bool
     # Defaults of a request: guidance scales, frame rate and resolution label.
@@ -111,6 +117,7 @@ def sim_auto_multiview_block(block: Mapping[str, Any]) -> Mapping[str, Any]:
         "rig_view_embedding": block.get("rig_view_embedding"),
         "cross_view_past_window_seconds": replay.get("cross_view_past_window_seconds"),
         "lidar": block.get("lidar"),
+        "lidar_latent_patch_size_hw": block.get("lidar_latent_patch_size_hw"),
     }
 
 
@@ -189,6 +196,14 @@ def parse_sim_auto_config(block: Any, pretrained_config: Any) -> Cosmos3SimAutoC
             f"{prefix}.prompt.system_prompt_rgb={system_prompt_rgb!r} is not a known system "
             f"prompt ({sorted(SYSTEM_PROMPTS)})."
         )
+    system_prompt_joint = prompt.get("system_prompt_joint")
+    if system_prompt_joint is not None and (
+        not isinstance(system_prompt_joint, str) or system_prompt_joint not in SYSTEM_PROMPTS
+    ):
+        _fail(
+            f"{prefix}.prompt.system_prompt_joint={system_prompt_joint!r} is not a known system "
+            f"prompt ({sorted(SYSTEM_PROMPTS)})."
+        )
     _expect(f"{prefix}.prompt.fractional_duration", prompt.get("fractional_duration", False), False)
     emphasize = prompt.get("emphasize_control_in_prompt", False)
     if not isinstance(emphasize, bool):
@@ -251,6 +266,7 @@ def parse_sim_auto_config(block: Any, pretrained_config: Any) -> Cosmos3SimAutoC
         num_train_timesteps=num_train_timesteps,
         text_sink_tokens=sink_tokens,
         system_prompt_rgb=system_prompt_rgb,
+        system_prompt_joint=system_prompt_joint,
         emphasize_control_in_prompt=emphasize,
         default_guidance=default_number("guidance", 1.0),
         default_control_guidance=default_number("control_guidance", 1.0),
@@ -261,11 +277,15 @@ def parse_sim_auto_config(block: Any, pretrained_config: Any) -> Cosmos3SimAutoC
 
 @dataclass(frozen=True)
 class CausalChunk:
-    """One chunk of a causal rollout: latent frames ``[start, start + num_frames)``."""
+    """One chunk of a causal rollout: latent frames ``[start, start + num_frames)`` and, in a
+    joint camera + LiDAR rollout, LiDAR latent sweeps ``[lidar_start, lidar_start +
+    lidar_num_sweeps)``."""
 
     index: int
     start: int
     num_frames: int
+    lidar_start: int = 0
+    lidar_num_sweeps: int = 0
 
     @property
     def stop(self) -> int:
@@ -274,6 +294,10 @@ class CausalChunk:
     @property
     def frames(self) -> range:
         return range(self.start, self.stop)
+
+    @property
+    def sweeps(self) -> range:
+        return range(self.lidar_start, self.lidar_start + self.lidar_num_sweeps)
 
 
 def causal_chunks(num_latent_frames: int, frames_per_chunk: int) -> List[CausalChunk]:
@@ -295,23 +319,82 @@ def causal_chunks(num_latent_frames: int, frames_per_chunk: int) -> List[CausalC
     return chunks
 
 
+def joint_causal_chunks(
+    num_latent_frames: int,
+    num_sweeps: int,
+    frames_per_chunk: int,
+    *,
+    camera_seconds_per_frame: float,
+    lidar_seconds_per_frame: float,
+) -> List[CausalChunk]:
+    """Chunks of a joint camera + LiDAR rollout on the shared capture clock.
+
+    The camera frames are split as by :func:`causal_chunks`. LiDAR sweep ``s`` belongs to chunk
+    ``ceil(s * lidar_seconds_per_frame / (frames_per_chunk * camera_seconds_per_frame) - 1e-5)``
+    (the reference's boundaries: sweep 0 with frame 0, then each chunk's sweeps up to its last
+    camera frame's capture time).
+
+    Raises:
+        ValueError: on non-positive counts or periods, or when a chunk would hold frames of only
+            one sensor (the horizons of the two sensors do not align).
+    """
+    chunks = causal_chunks(num_latent_frames, frames_per_chunk)
+    if num_sweeps < 1:
+        raise ValueError(f"Cosmos3 joint rollout needs >= 1 LiDAR sweep, got {num_sweeps}.")
+    if not all(
+        math.isfinite(period) and period > 0
+        for period in (camera_seconds_per_frame, lidar_seconds_per_frame)
+    ):
+        raise ValueError(
+            "Cosmos3 joint rollout needs finite positive sensor periods, got "
+            f"{camera_seconds_per_frame} and {lidar_seconds_per_frame}."
+        )
+    chunk_seconds = frames_per_chunk * camera_seconds_per_frame
+    sweeps_per_chunk = [0] * len(chunks)
+    for sweep in range(num_sweeps):
+        index = math.ceil(sweep * lidar_seconds_per_frame / chunk_seconds - 1e-5)
+        if index >= len(chunks):
+            raise ValueError(
+                f"Cosmos3 joint rollout: LiDAR sweep {sweep} falls after the last camera chunk; "
+                f"{num_sweeps} sweeps do not align with {num_latent_frames} latent frames."
+            )
+        sweeps_per_chunk[index] += 1
+    if 0 in sweeps_per_chunk:
+        raise ValueError(
+            f"Cosmos3 joint rollout: chunk {sweeps_per_chunk.index(0)} holds no LiDAR sweep; "
+            f"{num_sweeps} sweeps do not align with {num_latent_frames} latent frames."
+        )
+    starts = [sum(sweeps_per_chunk[:index]) for index in range(len(chunks))]
+    return [
+        CausalChunk(
+            index=chunk.index,
+            start=chunk.start,
+            num_frames=chunk.num_frames,
+            lidar_start=start,
+            lidar_num_sweeps=count,
+        )
+        for chunk, start, count in zip(chunks, starts, sweeps_per_chunk)
+    ]
+
+
 def chunk_initial_noise(
-    seed: int, chunk_start: int, shape: Tuple[int, ...], device: torch.device
+    seed: int, seed_index: int, shape: Tuple[int, ...], device: torch.device
 ) -> torch.Tensor:
-    """float32 noise a chunk starts from: one flat draw of a generator seeded ``seed + start``."""
-    generator = torch.Generator(device=device).manual_seed(int(seed) + int(chunk_start))
+    """float32 noise a chunk starts from: one flat draw of a generator seeded ``seed + seed_index``.
+
+    A joint camera + LiDAR chunk draws its camera and LiDAR noise as one flat state.
+    """
+    generator = torch.Generator(device=device).manual_seed(int(seed) + int(seed_index))
     numel = math.prod(shape)
     noise = torch.randn((1, numel), dtype=torch.float32, device=device, generator=generator)
     return noise.view(shape)
 
 
-def sde_step_noise(
-    seed: int, chunk_start: int, step_index: int, like: torch.Tensor
-) -> torch.Tensor:
-    """Noise re-injected after denoising step ``step_index`` of the chunk starting at ``chunk_start``."""
+def sde_step_noise(seed: int, seed_index: int, step_index: int, like: torch.Tensor) -> torch.Tensor:
+    """Noise re-injected after denoising step ``step_index`` of the chunk with ``seed_index``."""
     step_seed = (
         int(seed)
-        + int(chunk_start) * SDE_FRAME_SEED_STRIDE
+        + int(seed_index) * SDE_FRAME_SEED_STRIDE
         + (int(step_index) + 1) * SDE_STEP_SEED_STRIDE
     )
     generator = torch.Generator(device=like.device).manual_seed(step_seed)
@@ -350,11 +433,11 @@ class FixedStepSDESampler:
         step_index: int,
         *,
         seed: int,
-        chunk_start: int,
+        seed_index: int,
     ) -> torch.Tensor:
         x0 = x - self._sigmas_device[step_index] * velocity.float()
         if self.sigmas[step_index + 1] == 0.0:
             return x0
         sigma_next = self._sigmas_device[step_index + 1]
-        noise = sde_step_noise(seed, chunk_start, step_index, x0)
+        noise = sde_step_noise(seed, seed_index, step_index, x0)
         return (1.0 - sigma_next) * x0 + sigma_next * noise

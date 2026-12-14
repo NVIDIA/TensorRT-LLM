@@ -3161,6 +3161,7 @@ class TestJointForward:
                 real_text_lens=None,
                 global_generated_seq_len=None,
                 multiview_plan=None,
+                kv_destination=None,
             ):
                 cos, sin = freqs
                 seen.append(

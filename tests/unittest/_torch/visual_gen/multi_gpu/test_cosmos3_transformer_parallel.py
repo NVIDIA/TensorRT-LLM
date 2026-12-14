@@ -12,6 +12,7 @@ Run with:
 """
 
 import contextlib
+import functools
 import os
 from types import SimpleNamespace
 from typing import Callable, Tuple
@@ -39,6 +40,7 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3_multiview im
 )
 from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3_sim_auto import (
     Cosmos3SimAutoPipeline,
+    SimAutoLidarItems,
 )
 from tensorrt_llm._torch.visual_gen.models.cosmos3.sim_auto import (
     SIM_AUTO_CONFIG_KEY,
@@ -1441,13 +1443,32 @@ _COSMOS3_SIM_AUTO_CONFIG = {
     SIM_AUTO_CONFIG_KEY: sim_auto_block(),
 }
 _SIM_AUTO_FRAMES_PER_VIEW = 10
+# The Sim-Auto block with the LiDAR stream declared: a 32 x 32 range view -> 2 x 2 latent cells
+# per sweep, one token per cell. 10 latent frames (37 video frames) hold 12 sweeps: chunks of
+# 1, 4, 4 and 3 sweeps.
+_COSMOS3_SIM_AUTO_JOINT_CONFIG = {
+    **_COSMOS3_SIM_AUTO_CONFIG,
+    SIM_AUTO_CONFIG_KEY: {
+        **sim_auto_block(),
+        "lidar": {
+            "fps": 10.0,
+            "temporal_compression_factor": 1,
+            "latent_channels": 128,
+            "spatial_compression": [16, 16],
+            "range_projection": {"native_height": 32, "model_width": 32},
+        },
+        "lidar_latent_patch_size_hw": [1, 1],
+    },
+}
+_SIM_AUTO_LIDAR_SWEEPS = 12
 
 
 def _sim_auto_rollout(
-    model: Cosmos3VFMTransformer, device: torch.device
+    model: Cosmos3VFMTransformer, device: torch.device, joint: bool = False
 ) -> Tuple[torch.Tensor, list]:
     """``Cosmos3SimAutoPipeline._rollout`` of a three-camera sample on ``model``: the final
-    latent and the velocity of every forward, in call order."""
+    latent and the velocity of every forward, in call order. With ``joint`` the sample also holds
+    a LiDAR stream; the final latent is then the camera latent and the LiDAR latent, flattened."""
     pipeline = object.__new__(Cosmos3SimAutoPipeline)
     # BasePipeline is an nn.Module: set up its registries before assigning the transformer.
     torch.nn.Module.__init__(pipeline)
@@ -1458,9 +1479,11 @@ def _sim_auto_rollout(
     velocities = []
 
     def chunk_velocity(*args, **kwargs):
-        velocity = Cosmos3SimAutoPipeline._chunk_velocity(pipeline, *args, **kwargs)
-        velocities.append(velocity.clone())
-        return velocity
+        result = Cosmos3SimAutoPipeline._chunk_velocity(pipeline, *args, **kwargs)
+        velocities.append(result.video.clone())
+        if result.lidar is not None:
+            velocities.append(result.lidar.clone())
+        return result
 
     pipeline._chunk_velocity = chunk_velocity
     num_views, frames = len(_MV_VIEW_IDS), _SIM_AUTO_FRAMES_PER_VIEW
@@ -1472,9 +1495,18 @@ def _sim_auto_rollout(
     text_mask = torch.zeros_like(text_ids)
     for row, length in enumerate(_MV_CAPTION_LENS):
         text_mask[row, :length] = 1
+    lidar = None
+    if joint:
+        torch.manual_seed(SEED_INPUT + 1)
+        shape = (1, 128, _SIM_AUTO_LIDAR_SWEEPS, 2, 2)
+        lidar = SimAutoLidarItems(
+            control=torch.randn(shape, device=device),
+            target=torch.zeros(shape, device=device),
+            num_condition_sweeps=0,
+        )
     model.reset_cache()
     with torch.inference_mode():
-        latent = pipeline._rollout(
+        latent, lidar_latent = pipeline._rollout(
             SimpleNamespace(seed=SEED_INPUT, fps=30.0),
             control,
             target,
@@ -1483,14 +1515,20 @@ def _sim_auto_rollout(
             num_views=num_views,
             frames_per_view=frames,
             latent_hw=(2, 2),
+            lidar=lidar,
         )
     model.reset_cache()
+    if joint:
+        latent = torch.cat([latent.flatten(), lidar_latent.flatten()])
     return latent, velocities
 
 
-def _logic_cosmos3_sim_auto_ulysses_vs_single_gpu(rank: int, world_size: int) -> None:
+def _logic_cosmos3_sim_auto_ulysses_vs_single_gpu(
+    rank: int, world_size: int, joint: bool = False
+) -> None:
     ref_model, parallel_model, device = _build_multiview_ref_and_parallel(
-        ulysses_size=world_size, pretrained_dict=_COSMOS3_SIM_AUTO_CONFIG
+        ulysses_size=world_size,
+        pretrained_dict=_COSMOS3_SIM_AUTO_JOINT_CONFIG if joint else _COSMOS3_SIM_AUTO_CONFIG,
     )
     assert parallel_model.sim_auto is not None
     _assert_multiview_ulysses_active(parallel_model, world_size)
@@ -1505,8 +1543,8 @@ def _logic_cosmos3_sim_auto_ulysses_vs_single_gpu(rank: int, world_size: int) ->
 
     ref_model.begin_rolling = recording(ref_model.begin_rolling)
     parallel_model.begin_rolling = recording(parallel_model.begin_rolling)
-    ref_latent, ref_velocities = _sim_auto_rollout(ref_model, device)
-    latent, velocities = _sim_auto_rollout(parallel_model, device)
+    ref_latent, ref_velocities = _sim_auto_rollout(ref_model, device, joint)
+    latent, velocities = _sim_auto_rollout(parallel_model, device, joint)
     del ref_model.begin_rolling, parallel_model.begin_rolling
     # Each rank's memory holds only its block of key/value heads.
     ref_cache, cache = caches
@@ -1515,8 +1553,10 @@ def _logic_cosmos3_sim_auto_ulysses_vs_single_gpu(rank: int, world_size: int) ->
         assert ref_k.shape[2] == ref_v.shape[2] == kv_heads
         assert k.shape[2] == v.shape[2] == kv_heads // world_size
         assert k.shape[:2] == ref_k.shape[:2] and k.shape[3] == ref_k.shape[3]
-    # 4 chunks: a refresh, then three times 4 steps and (except after the last) a refresh.
-    assert len(velocities) == len(ref_velocities) == 15
+    # 4 chunks: a refresh, then three times 4 steps and (except after the last) a refresh. A
+    # joint rollout also denoises the first chunk's LiDAR sweep (4 steps), and every forward
+    # also returns a LiDAR velocity.
+    assert len(velocities) == len(ref_velocities) == (2 * 19 if joint else 15)
 
     # Negative control: without the memory write, every chunk after the first must lose parity,
     # so the tolerance can tell a missing or misplaced memory write from bf16 noise.
@@ -1527,7 +1567,7 @@ def _logic_cosmos3_sim_auto_ulysses_vs_single_gpu(rank: int, world_size: int) ->
 
     Cosmos3CrossAttention._multiview_ulysses_attention = without_memory
     try:
-        wrong_latent, _ = _sim_auto_rollout(parallel_model, device)
+        wrong_latent, _ = _sim_auto_rollout(parallel_model, device, joint)
     finally:
         Cosmos3CrossAttention._multiview_ulysses_attention = ulysses_attention
 
@@ -2129,6 +2169,13 @@ class TestCosmos3TransformerParallel:
     def test_sim_auto_ulysses2_vs_single_gpu(self) -> None:
         """Causal rollout over four chunks: the memory each rank writes is its block of heads."""
         run_test_in_distributed(world_size=2, test_fn=_logic_cosmos3_sim_auto_ulysses_vs_single_gpu)
+
+    def test_sim_auto_joint_lidar_ulysses2_vs_single_gpu(self) -> None:
+        """Joint camera + LiDAR rollout: the LiDAR rows of the memory follow the camera rows."""
+        run_test_in_distributed(
+            world_size=2,
+            test_fn=functools.partial(_logic_cosmos3_sim_auto_ulysses_vs_single_gpu, joint=True),
+        )
 
     @pytest.mark.gpu4
     def test_multiview_ulysses4_vs_single_gpu(self) -> None:

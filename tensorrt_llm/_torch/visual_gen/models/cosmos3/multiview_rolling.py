@@ -22,6 +22,9 @@ tokens of two chunks:
 * the sink: the first chunk (the conditioning frame), kept for the whole rollout;
 * the rolling slot: the chunk before the current one, overwritten by every new chunk.
 
+In a joint camera + LiDAR rollout a chunk also holds LiDAR sweeps; its memory rows are
+``[camera control | camera target | LiDAR control | LiDAR target]``, as its generation stream.
+
 Per generation layer the captions and both slots share one key and one value buffer
 ``[1, N_captions + N_sink + N_rolling, H_kv, D]``, so the keys a layer reads before the current
 chunk are a prefix view of it. A chunk enters the memory through a clean forward that writes
@@ -72,6 +75,9 @@ class Cosmos3RollingKVCache:
         tokens_per_frame: generation tokens of one latent frame of one camera.
         frames_per_chunk: latent frames of every chunk after the first.
         media_temporal_offset: mRoPE temporal position of latent frame 0.
+        lidar_tokens_per_frame: generation tokens of one LiDAR latent sweep; 0 for a
+            camera-only rollout.
+        lidar_sweeps_per_chunk: the most LiDAR sweeps a committed chunk after the first holds.
     """
 
     def __init__(
@@ -83,6 +89,8 @@ class Cosmos3RollingKVCache:
         tokens_per_frame: int,
         frames_per_chunk: int,
         media_temporal_offset: int,
+        lidar_tokens_per_frame: int = 0,
+        lidar_sweeps_per_chunk: int = 0,
     ) -> None:
         if not caption_kv:
             raise ValueError("Cosmos3 rolling KV cache needs at least one layer.")
@@ -92,9 +100,19 @@ class Cosmos3RollingKVCache:
         self.tokens_per_frame = tokens_per_frame
         self.frames_per_chunk = frames_per_chunk
         self.media_temporal_offset = media_temporal_offset
-        # [control | target] of every camera: the sink holds one frame, the rolling slot a chunk.
-        self.sink_tokens = 2 * num_views * tokens_per_frame
-        self.rolling_tokens = 2 * num_views * frames_per_chunk * tokens_per_frame
+        if (lidar_tokens_per_frame > 0) != (lidar_sweeps_per_chunk > 0):
+            raise ValueError(
+                "Cosmos3 rolling KV cache: a LiDAR stream needs both tokens per sweep and sweeps "
+                f"per chunk, got {lidar_tokens_per_frame} and {lidar_sweeps_per_chunk}."
+            )
+        self.lidar_tokens_per_frame = lidar_tokens_per_frame
+        self.lidar_sweeps_per_chunk = lidar_sweeps_per_chunk
+        # [control | target] of every camera (and of the LiDAR): the sink holds one frame (and
+        # one sweep), the rolling slot a chunk.
+        self.sink_tokens = 2 * num_views * tokens_per_frame + 2 * lidar_tokens_per_frame
+        self.rolling_tokens = 2 * num_views * frames_per_chunk * tokens_per_frame + (
+            2 * lidar_sweeps_per_chunk * lidar_tokens_per_frame
+        )
         capacity = self.num_caption_tokens + self.sink_tokens + self.rolling_tokens
         self.layers: List[KeyValue] = []
         for k_captions, v_captions in caption_kv:
@@ -122,11 +140,19 @@ class Cosmos3RollingKVCache:
         return [segment for segment in (self.sink, self.rolling) if segment is not None]
 
     @property
-    def num_memory_tokens(self) -> int:
-        return sum(
-            2 * self.num_views * segment.num_frames * self.tokens_per_frame
-            for segment in self.memory
+    def has_lidar(self) -> bool:
+        return self.lidar_tokens_per_frame > 0
+
+    def segment_tokens(self, segment: Cosmos3RollingSegment) -> int:
+        """Memory rows of ``segment``: control and target of every camera and of the LiDAR."""
+        return 2 * (
+            self.num_views * segment.num_frames * self.tokens_per_frame
+            + segment.lidar_sweeps * self.lidar_tokens_per_frame
         )
+
+    @property
+    def num_memory_tokens(self) -> int:
+        return sum(self.segment_tokens(segment) for segment in self.memory)
 
     def prefix(self) -> Tuple[KeyValue, ...]:
         """Per layer, the caption and committed memory keys and values."""
@@ -136,10 +162,15 @@ class Cosmos3RollingKVCache:
     def _slot(self, segment: Cosmos3RollingSegment) -> Tuple[int, int]:
         """``(start, end)`` of the buffer rows ``segment`` is written to."""
         if self.sink is None:
-            if segment.start != 0 or segment.num_frames != 1:
+            if (
+                segment.start != 0
+                or segment.num_frames != 1
+                or segment.lidar_start != 0
+                or segment.lidar_sweeps != int(self.has_lidar)
+            ):
                 raise ValueError(
                     "Cosmos3 rolling KV cache: the first committed chunk must be the single "
-                    f"conditioning frame 0, got {segment}."
+                    f"conditioning frame 0{' and sweep 0' if self.has_lidar else ''}, got {segment}."
                 )
             start = self.num_caption_tokens
             return start, start + self.sink_tokens
@@ -148,13 +179,24 @@ class Cosmos3RollingKVCache:
                 f"Cosmos3 rolling KV cache: a committed chunk after the first holds "
                 f"{self.frames_per_chunk} frames, got {segment}."
             )
+        if self.has_lidar and not 1 <= segment.lidar_sweeps <= self.lidar_sweeps_per_chunk:
+            raise ValueError(
+                f"Cosmos3 rolling KV cache: a committed chunk after the first holds 1 to "
+                f"{self.lidar_sweeps_per_chunk} LiDAR sweeps, got {segment}."
+            )
+        if not self.has_lidar and segment.lidar_sweeps:
+            raise ValueError(f"Cosmos3 rolling KV cache: no LiDAR stream for {segment}.")
         last = self.rolling if self.rolling is not None else self.sink
-        if segment.start != last.start + last.num_frames:
+        if segment.start != last.start + last.num_frames or segment.lidar_start != (
+            last.lidar_start + last.lidar_sweeps
+        ):
             raise ValueError(
                 f"Cosmos3 rolling KV cache: chunk {segment} does not follow the memory {self.memory}."
             )
+        # The slot's leading rows; a chunk with fewer sweeps than the slot holds leaves the rest
+        # unused (the prefix ends at the memory's real rows).
         start = self.num_caption_tokens + self.sink_tokens
-        return start, start + self.rolling_tokens
+        return start, start + self.segment_tokens(segment)
 
     def destinations(self, segment: Cosmos3RollingSegment) -> Tuple[KeyValue, ...]:
         """Per layer, the buffer rows the clean forward of ``segment`` writes."""
