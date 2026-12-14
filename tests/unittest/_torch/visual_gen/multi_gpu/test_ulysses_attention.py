@@ -554,10 +554,15 @@ def _logic_stream_handoff_and_terminal_failure(rank: int, world_size: int) -> No
                 *single_head_qkv, attention_mask=None
             )
             exchange = single_head_attention._ce_exchange
-            assert exchange is not None
-            with patch.object(exchange, "acquire", wraps=exchange.acquire) as acquire:
+            if plan == "auto":
+                assert exchange is None
+                assert not single_head_context._exchanges
                 actual = single_head_attention(*single_head_qkv, attention_mask=None)
-            assert acquire.call_count == (0 if plan == "auto" else 1)
+            else:
+                assert exchange is not None
+                with patch.object(exchange, "acquire", wraps=exchange.acquire) as acquire:
+                    actual = single_head_attention(*single_head_qkv, attention_mask=None)
+                acquire.assert_called_once()
             torch.testing.assert_close(actual, reference)
         finally:
             single_head_context.close()
@@ -640,42 +645,31 @@ def _logic_graph_replay_stream_handoff(rank: int, world_size: int) -> None:
         SimpleNamespace(_ulysses_ce_context=context), (runner,)
     )
     wrapped = runner.wrap(attention.forward)
-    stream_a, stream_b, release_stream = (torch.cuda.Stream() for _ in range(3))
+    stream_a, stream_b = torch.cuda.Stream(), torch.cuda.Stream()
     stream_a.wait_stream(torch.cuda.current_stream())
     stream_b.wait_stream(torch.cuda.current_stream())
     try:
         # The first call warms and captures the VisualGen graph.
         torch.testing.assert_close(wrapped(*inputs[0]), references[0])
         assert runner.graphs
-        gate_a, gate_b = torch.cuda.Event(), torch.cuda.Event()
-        released_a, done_b, released_b, done_a = (
-            torch.cuda.Event(enable_timing=True) for _ in range(4)
-        )
-        with torch.cuda.stream(stream_a):
-            replay_a = wrapped(*inputs[0]).clone()
-        with torch.cuda.stream(release_stream):
-            torch.cuda._sleep(100_000_000)
-            gate_a.record()
-        with torch.cuda.stream(stream_a):
-            stream_a.wait_event(gate_a)
-            released_a.record()
-        with torch.cuda.stream(stream_b):
-            eager_b = attention(*inputs[1]).clone()
-            done_b.record()
-        with torch.cuda.stream(release_stream):
-            torch.cuda._sleep(100_000_000)
-            gate_b.record()
-        with torch.cuda.stream(stream_b):
-            stream_b.wait_event(gate_b)
-            released_b.record()
-        with torch.cuda.stream(stream_a):
-            replay_after_eager = wrapped(*inputs[0]).clone()
-            done_a.record()
-        # A removed stream handoff lets the next request finish before the
-        # preceding stream's delayed release event.
+        wait_stream = torch.cuda.Stream.wait_stream
+        handoffs = []
+
+        def track_wait_stream(current: torch.cuda.Stream, previous: torch.cuda.Stream) -> None:
+            wait_stream(current, previous)
+            if (current, previous) in ((stream_b, stream_a), (stream_a, stream_b)):
+                handoffs.append((current, previous))
+
+        with patch.object(torch.cuda.Stream, "wait_stream", track_wait_stream):
+            with torch.cuda.stream(stream_a):
+                replay_a = wrapped(*inputs[0]).clone()
+            with torch.cuda.stream(stream_b):
+                eager_b = attention(*inputs[1]).clone()
+            with torch.cuda.stream(stream_a):
+                replay_after_eager = wrapped(*inputs[0]).clone()
+        # Each reuse of the shared scratch queues a device-side wait on its prior stream.
+        assert handoffs == [(stream_b, stream_a), (stream_a, stream_b)]
         torch.cuda.synchronize()
-        assert released_a.elapsed_time(done_b) >= 0
-        assert released_b.elapsed_time(done_a) >= 0
         for actual, reference in (
             (replay_a, references[0]),
             (eager_b, references[1]),
@@ -1074,8 +1068,8 @@ def _logic_ce_first_cause_log_once(rank: int, world_size: int) -> None:
             exchange.prepare()
             return exchange
 
-    inner = VanillaAttention(num_heads=2, head_dim=16)
-    q, k, v = (torch.randn(1, 2, 2 * world_size, 16) for _ in range(3))
+    inner = VanillaAttention(num_heads=8, head_dim=16)
+    q, k, v = (torch.randn(1, 2, 8 * world_size, 16) for _ in range(3))
     with (
         patch.object(logger, "_appeared_keys", set()),
         patch.object(logger, "log", wraps=logger.log) as emitted,

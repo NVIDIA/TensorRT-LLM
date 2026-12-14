@@ -144,13 +144,19 @@ def test_request_waits_for_peer_completion_before_publishing(
     ]
     for thread in threads:
         thread.start()
-    assert rank_zero_waiting.wait(timeout=10)
-    assert handoff_done.is_set()
-    assert executors[0].response_queue.empty()
-    rank_one_may_finish.set()
-    for thread in threads:
-        thread.join(timeout=10)
-        assert not thread.is_alive()
+    ready_to_release = False
+    try:
+        assert rank_zero_waiting.wait(timeout=10)
+        assert handoff_done.is_set()
+        assert executors[0].response_queue.empty()
+        ready_to_release = True
+    finally:
+        rank_one_may_finish.set()
+        if not ready_to_release:
+            barrier.abort()
+        for thread in threads:
+            thread.join(timeout=10)
+    assert all(not thread.is_alive() for thread in threads)
 
     assert len(group_creations) == 2
     assert all(call["backend"] == "gloo" for call in group_creations)
