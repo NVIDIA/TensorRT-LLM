@@ -95,6 +95,7 @@ class _CallHandoff:
         self.abandoned = False
         self.handed_off = False
         self._target_future = target_future
+        self._future_notified = False
 
     def abandon(self) -> bool:
         with self.lock:
@@ -106,14 +107,27 @@ class _CallHandoff:
         with self.lock:
             if self.abandoned:
                 return False
-            if (
-                self._target_future is not None
-                and not self._target_future.set_running_or_notify_cancel()
-            ):
-                self.abandoned = True
-                return False
+            if self._target_future is not None and not self._future_notified:
+                self._future_notified = True
+                if not self._target_future.set_running_or_notify_cancel():
+                    self.abandoned = True
+                    return False
             self.handed_off = True
             return True
+
+    def notify_for_completion(self) -> bool:
+        """Notify target_future once so wait()/as_completed() always wake on cancellation."""
+        with self.lock:
+            if self._target_future is None:
+                return False
+            if not self._future_notified:
+                self._future_notified = True
+                if not self._target_future.set_running_or_notify_cancel():
+                    self.abandoned = True
+                    return False
+                self.handed_off = True
+                return True
+            return self.handed_off
 
 
 class ZmqControlError(ServeEngineZmqError):
@@ -216,9 +230,7 @@ class ZmqControlClient:
         handoff = _CallHandoff(target_future=result)
 
         def complete(response: Future[Message]) -> None:
-            if result.cancelled():
-                return
-            if result.running() or result.set_running_or_notify_cancel():
+            if handoff.notify_for_completion():
                 if (error := response.exception()) is not None:
                     result.set_exception(error)
                 else:
@@ -237,6 +249,7 @@ class ZmqControlClient:
         def on_result_done(future: Future[Message]) -> None:
             if future.cancelled():
                 handoff.abandon()
+                handoff.notify_for_completion()
                 pending.cancel()
 
         result.add_done_callback(on_result_done)

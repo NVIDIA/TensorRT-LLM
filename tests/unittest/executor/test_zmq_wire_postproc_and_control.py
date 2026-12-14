@@ -1422,7 +1422,10 @@ def test_zmq_admin_retains_late_stop_profile_export_failure(
     assert health_calls >= 1
     assert client._late_stop_profile_error == f"{PROFILE_EXPORT_FAILED}: disk full"
 
-    # A cancelled async submit() retry must not consume the retained export failure.
+    # A cancelled async submit() retry must not consume the retained export failure,
+    # and both queued and in-flight cancelled futures must still wake wait()/as_completed().
+    from concurrent.futures import as_completed, wait
+
     cancel_entered = threading.Event()
     cancel_release = threading.Event()
 
@@ -1433,14 +1436,64 @@ def test_zmq_admin_retains_late_stop_profile_export_failure(
     monkeypatch.setattr(worker, "stop_profile", slow_retry_stop)
     cancelled_retry = client.submit(ControlMethod.ADMIN, stop_req, timeout=2.0)
     assert cancel_entered.wait(timeout=2.0)
+    queued_cancelled = client.submit(ControlMethod.HEALTH, control_pb2.HealthRequest(), timeout=2.0)
+    assert queued_cancelled.cancel()
+    done_queued, pending_queued = wait([queued_cancelled], timeout=2.0)
+    assert done_queued == {queued_cancelled} and not pending_queued
+    assert list(as_completed([queued_cancelled], timeout=2.0)) == [queued_cancelled]
+
     assert cancelled_retry.cancel()
     cancel_release.set()
+    done_inflight, pending_inflight = wait([cancelled_retry], timeout=2.0)
+    assert done_inflight == {cancelled_retry} and not pending_inflight
+    assert list(as_completed([cancelled_retry], timeout=2.0)) == [cancelled_retry]
 
     monkeypatch.setattr(worker, "stop_profile", lambda: None)
     with pytest.raises(RequestError, match=f"{PROFILE_EXPORT_FAILED}: disk full"):
         client.call(ControlMethod.ADMIN, stop_req, timeout=2.0)
     # Consumed once reported: subsequent stop succeeds cleanly.
     client.call(ControlMethod.ADMIN, stop_req, timeout=2.0)
+
+    # Cancelling a queued future while the completion thread is blocked inside another
+    # future's done callback must still wake wait() and as_completed() inside that callback.
+    first_release = threading.Event()
+    blocker_release = threading.Event()
+    cb_entered = threading.Event()
+    cb_ok = threading.Event()
+    cb_calls = 0
+
+    def gated_stop_profile() -> None:
+        nonlocal cb_calls
+        cb_calls += 1
+        if cb_calls == 1:
+            first_release.wait(timeout=5.0)
+        elif cb_calls == 2:
+            blocker_release.wait(timeout=5.0)
+
+    monkeypatch.setattr(worker, "stop_profile", gated_stop_profile)
+    first_done = client.submit(ControlMethod.ADMIN, stop_req, timeout=2.0)
+    blocker = client.submit(ControlMethod.ADMIN, stop_req, timeout=2.0)
+    queued_for_cb = client.submit(ControlMethod.HEALTH, control_pb2.HealthRequest(), timeout=2.0)
+
+    def wait_inside_callback(_fut: object) -> None:
+        if threading.current_thread() is not client._completion_thread:
+            return
+        cb_entered.set()
+        done_cb, pending_cb = wait([queued_for_cb], timeout=2.0)
+        if (
+            done_cb == {queued_for_cb}
+            and not pending_cb
+            and list(as_completed([queued_for_cb], timeout=2.0)) == [queued_for_cb]
+        ):
+            cb_ok.set()
+
+    first_done.add_done_callback(wait_inside_callback)
+    first_release.set()
+    assert cb_entered.wait(timeout=2.0)
+    assert queued_for_cb.cancel()
+    assert cb_ok.wait(timeout=2.0)
+    blocker_release.set()
+    blocker.result(timeout=2.0)
 
     # 2. A subsequent successful start_profile supersedes any retained export failure.
     release_second_stop = threading.Event()
