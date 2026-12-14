@@ -409,7 +409,7 @@ def _one_install(
 # --- Install decisions ---
 
 
-BucketEntry = tuple[int, TimeModel, float] | tuple[int, TimeModel, float, float]
+BucketEntry = tuple[int, TimeModel, float, float]
 
 
 class BucketPricing(NamedTuple):
@@ -544,15 +544,14 @@ def evaluate_window_gains(
     buckets: Sequence[BucketEntry],
     geometry: ExpertGeometry,
 ) -> np.ndarray:
-    """Expected gain (ms per decode step) across the ``(index, model, weight[, load_scale])``
+    """Expected gain (ms per decode step) across the ``(index, model, weight, load_scale)``
     buckets a window's forwards ran in; identical to :func:`evaluate_gains` for a single bucket."""
     if len(buckets) == 1:
         return evaluate_gains(load, layout, shares, new_layout, new_shares, buckets[0][1], geometry)
     if not len(load):
         return np.zeros(0)
     gains = np.zeros(len(load))
-    for _, bucket_model, weight, *rest in buckets:
-        scale = rest[0] if rest else 1.0
+    for _, bucket_model, weight, scale in buckets:
         bucket_load = load if scale == 1.0 else load * scale
         gains += weight * evaluate_gains(
             bucket_load, layout, shares, new_layout, new_shares, bucket_model, geometry

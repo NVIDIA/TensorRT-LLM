@@ -921,7 +921,7 @@ def test_decision_process_answers_and_reports_its_failure():
         process.ask(("window", 0))
 
 
-def test_decision_process_framed_deadline_covers_partial_header_and_body():
+def test_decision_process_framed_deadline_covers_partial_header_and_body(monkeypatch) -> None:
     import socket
     import struct
 
@@ -934,29 +934,18 @@ def test_decision_process_framed_deadline_covers_partial_header_and_body():
         proc.process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         return proc, child
 
-    # 1. Partial 2-byte header stalls: poll() would be readable, framed deadline kills immediately.
-    proc1, peer1 = make_pair()
-    try:
-        peer1.sendall(b"\x00\x00")
-        t0 = time.monotonic()
-        with pytest.raises(RuntimeError, match="timed out after 0.15s"):
-            proc1.ask(("window", 0))
-        assert time.monotonic() - t0 < 2.0 and proc1.process.poll() == -signal.SIGKILL
-    finally:
-        peer1.close()
-        proc1.close(kill=True)
-
-    # 2. Complete header (>16 KiB split-send threshold) + partial body stalls -> bounded timeout.
-    proc2, peer2 = make_pair()
-    try:
-        peer2.sendall(struct.pack("!i", 20000) + b"x" * 1024)
-        t0 = time.monotonic()
-        with pytest.raises(RuntimeError, match="timed out after 0.15s"):
-            proc2.ask(("window", 0))
-        assert time.monotonic() - t0 < 2.0 and proc2.process.poll() == -signal.SIGKILL
-    finally:
-        peer2.close()
-        proc2.close(kill=True)
+    # Partial header and complete header + partial body: readability is not a complete frame.
+    for partial in (b"\x00\x00", struct.pack("!i", 20000) + b"x" * 1024):
+        proc, peer = make_pair()
+        try:
+            peer.sendall(partial)
+            t0 = time.monotonic()
+            with pytest.raises(RuntimeError, match="timed out after 0.15s"):
+                proc.ask(("window", 0))
+            assert time.monotonic() - t0 < 2.0 and proc.process.poll() == -signal.SIGKILL
+        finally:
+            peer.close()
+            proc.close(kill=True)
 
     # 3. Partial body followed by peer EOF -> clean exit RuntimeError.
     proc3, peer3 = make_pair(timeout_s=5.0)
@@ -973,16 +962,32 @@ def test_decision_process_framed_deadline_covers_partial_header_and_body():
     stub_rt = object.__new__(rt.AdaptiveRuntime)
     stub_rt.decision = proc4
     stub_rt.leave = threading.Event()
+    reading = threading.Event()
+    recv_into = proc4._conn.recv_into
+
+    def read(buffer: memoryview) -> int:
+        if len(buffer) == 20000 - 256:
+            reading.set()  # Header and body fragment consumed; now waiting for the rest.
+        return recv_into(buffer)
+
+    def cancel() -> None:
+        if reading.wait(2.0):
+            stub_rt.leave.set()
+            proc4.close(timeout=1.0)
+
+    monkeypatch.setattr(proc4._conn, "recv_into", read)
+    closer = threading.Thread(target=cancel)
+    closer.start()
     try:
         peer4.sendall(struct.pack("!i", 20000) + b"x" * 256)
-        timer = threading.Timer(0.05, lambda: (stub_rt.leave.set(), proc4.close(kill=True)))
-        timer.start()
-        with pytest.raises(rt.GatherStopped):
+        with pytest.raises(rt.GatherStopped) as stopped:
             stub_rt._ask_decision(("window", 0))
-        timer.join(2.0)
+        assert reading.is_set() and "process exited" in str(stopped.value.__cause__)
     finally:
         peer4.close()
+        closer.join(2.0)
         proc4.close(kill=True)
+    assert not closer.is_alive()
 
 
 def test_shutdown_agrees_over_the_ep_group_then_stops_the_process_and_the_copies():

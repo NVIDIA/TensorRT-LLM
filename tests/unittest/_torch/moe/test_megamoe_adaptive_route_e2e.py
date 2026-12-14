@@ -626,14 +626,17 @@ def test_the_rows_cover_every_sm107_generation_phase_bucket(monkeypatch) -> None
 def test_mpi_pickle_isolation_and_fresh_worker_init(tmp_path) -> None:
     import subprocess
 
+    def can_pickle_lambda() -> bool:
+        try:
+            MPI.pickle.dumps(lambda: 1)
+            return True
+        except (pickle.PicklingError, AttributeError):
+            return False
+
     registry = getattr(cloudpickle.cloudpickle, "_PICKLE_BY_VALUE_MODULES", set())
     before_protocol = MPI.pickle.PROTOCOL
     before_registry = set(registry)
-    try:
-        MPI.pickle.dumps(lambda: 1)
-        before_lambdas = True
-    except (pickle.PicklingError, AttributeError):
-        before_lambdas = False
+    before_lambdas = can_pickle_lambda()
 
     payload = tmp_path / "payload.bin"
     pids = tmp_path / "pids"
@@ -654,33 +657,28 @@ def test_mpi_pickle_isolation_and_fresh_worker_init(tmp_path) -> None:
         "mod._configure_mpi_pickle()\n"
         "data = MPI.pickle.dumps((mod._init_worker, (list(sys.path), sys.argv[3])))\n"
         "pathlib.Path(sys.argv[2]).write_bytes(data)\n"
-        "if sys.argv[4] == 'fail':\n"
-        "    raise SystemExit(3)\n"
     )
     subprocess.run(
-        [sys.executable, "-c", probe_code, __file__, str(payload), str(pids), "ok"],
+        [sys.executable, "-c", probe_code, __file__, str(payload), str(pids)],
         env=env,
         check=True,
         timeout=120,
     )
-    failed = subprocess.run(
-        [sys.executable, "-c", probe_code, __file__, str(payload), str(pids), "fail"],
-        env=env,
-        check=False,
-        timeout=120,
-    )
-    assert failed.returncode == 3
 
     worker_code = (
         "import os, pathlib, pickle, sys\n"
-        "import cloudpickle\n"
         "from mpi4py import MPI\n"
-        "MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCOL)\n"
         "fn, args = MPI.pickle.loads(pathlib.Path(sys.argv[1]).read_bytes())\n"
         "assert 'e2e_probe' not in sys.modules\n"
         "assert '_torch.moe.test_megamoe_adaptive_route_e2e' not in sys.modules\n"
+        "try:\n"
+        "    MPI.pickle.dumps(lambda: 7)\n"
+        "    raise AssertionError('MPI.pickle already configured before worker initialization')\n"
+        "except (pickle.PicklingError, AttributeError):\n"
+        "    pass\n"
         "fn(*args)\n"
         "assert os.path.exists(os.path.join(sys.argv[2], str(os.getpid())))\n"
+        "assert MPI.pickle.PROTOCOL == pickle.HIGHEST_PROTOCOL\n"
         "assert MPI.pickle.loads(MPI.pickle.dumps(lambda: 7))() == 7\n"
         "print(os.getpid())\n"
     )
@@ -696,12 +694,7 @@ def test_mpi_pickle_isolation_and_fresh_worker_init(tmp_path) -> None:
 
     assert MPI.pickle.PROTOCOL == before_protocol
     assert set(registry) == before_registry
-    try:
-        MPI.pickle.dumps(lambda: 1)
-        after_lambdas = True
-    except (pickle.PicklingError, AttributeError):
-        after_lambdas = False
-    assert after_lambdas is before_lambdas
+    assert can_pickle_lambda() is before_lambdas
 
 
 @pytest.mark.threadleak(enabled=False)

@@ -461,19 +461,15 @@ def _extract_window_launches(
         tail["launch_calls"].astype(np.float64),
         tail["launch_eligible"].astype(np.float64),
     )
-    if (spans > 0.0).any():
-        if (
-            (opens != opens[0]).any()
-            or (spans != spans[0]).any()
-            or (eligibles != eligibles[0]).any()
-            or eligibles[0] <= 0.0
-        ):
-            return [], bounds
-        eligible = float(eligibles[0])
-    elif (forwards == forwards[0, 0]).all():
-        eligible = float(forwards[0, 0])
-    else:
+    if (
+        spans[0] <= 0.0
+        or (opens != opens[0]).any()
+        or (spans != spans[0]).any()
+        or (eligibles != eligibles[0]).any()
+        or eligibles[0] <= 0.0
+    ):
         return [], bounds
+    eligible = float(eligibles[0])
     certified: list[tuple[float, float]] | None = None
     for rank in np.flatnonzero(launched).tolist():
         if not (forwards[rank] == eligible).all():

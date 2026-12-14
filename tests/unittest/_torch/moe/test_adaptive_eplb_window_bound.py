@@ -321,7 +321,7 @@ def test_a_short_window_retires_by_the_rent_to_buy_price():
             launch_rows=((0.0, 128.0), (128.0, 256.0), (256.0, 1024.0)),
         )
         d = make_decider(tm)
-        at = L * (E + 2) + rt.FIELDS.index("launch_rows_min")
+        at = L * (E + 2) + rt.FIELDS.index("launch_open")
         totals = L * (E + 2) + rt.FIELDS.index("remaining")
 
         def step_window(w: int, per_exp: float, reqs: float, fwds: int, left: float, hist: dict):
@@ -332,7 +332,7 @@ def test_a_short_window_retires_by_the_rent_to_buy_price():
             d.stats[:, L * E : L * (E + 1)] = fwds
             d.stats[:, L * (E + 1) : L * (E + 2)] = w - 1
             d.stats[:, totals : totals + 3] = [left * 3.0 * reqs, reqs, 3.0 * reqs]
-            packed = rt.AdaptiveRuntime._launch_range(hist)
+            packed = (d.open_call, fwds, fwds, *rt.AdaptiveRuntime._launch_range(hist))
             d.stats[:, at : at + len(packed)] = packed
             close_call = d.open_call + fwds
             upd = d.decide(w)
@@ -430,6 +430,7 @@ def test_dep4_speculative_burst_outlasts_cold_start_checkpoints():
             stats[:, totals : totals + 3] = [left * 4.5 * reqs, reqs, 4.5 * reqs]
             at = L * (dep4.num_experts + 2) + rt.FIELDS.index("launch_rows_min")
             if with_counts and hist is not None:
+                stats[:, at - 3 : at] = [decider.open_call, forwards, forwards]
                 packed = rt.AdaptiveRuntime._launch_range(hist)
                 stats[:, at : at + len(packed)] = packed
             else:
@@ -758,6 +759,7 @@ def test_attention_tp_records_full_launch_bucket_and_reason_codes():
     totals = L * (E + 2) + rt.FIELDS.index("remaining")
     decider.stats[:, totals : totals + 3] = [24000.0, 240.0, 720.0]
     at = L * (E + 2) + rt.FIELDS.index("launch_rows_min")
+    decider.stats[:, at - 3 : at] = [decider.open_call, 8, 8]
     packed = rt.AdaptiveRuntime._launch_range({float(launched[0]): 8})
     decider.stats[:, at : at + len(packed)] = packed
     upd = decider.decide(0)

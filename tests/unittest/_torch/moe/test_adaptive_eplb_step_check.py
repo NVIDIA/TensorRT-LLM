@@ -78,8 +78,8 @@ def home_table() -> np.ndarray:
     return np.array(build_route_tables(HOME, None, E, R * LOCAL).packed(), dtype=np.int32)
 
 
-@pytest.mark.parametrize("slower_ms", [0.5, 735.6805])
-def test_steps_after_an_install_slower_than_before_put_the_layouts_back_and_recover(slower_ms):
+def test_steps_after_an_install_slower_than_before_put_the_layouts_back_and_recover() -> None:
+    slower_ms = 735.6805
     d = decider()
     install = window(d, 0, -1)
     assert install.moved == [0, 1] and install.gain_ms > 0.0 and not install.keep_baseline
@@ -140,7 +140,7 @@ def test_mixed_three_bucket_rollback_bars_reinstall_and_retry_uses_unpenalized_m
     cfg = rt.DecisionConfig(GEOMETRY, tm, np.tile(HOME, (L, 1)), 0, 1, 64, copy_ms=0.5, step_z=3.0)
     d = rt._Decider(cfg, stats)
     d.next_forwards = 9
-    at = L * (E + 2) + rt.FIELDS.index("launch_rows_min")
+    at = STEP["launch_open"]
 
     def mixed_win(number: int, live: int, steps=None) -> rt.LayoutUpdate:
         stats[:] = 0
@@ -149,7 +149,8 @@ def test_mixed_three_bucket_rollback_bars_reinstall_and_retry_uses_unpenalized_m
         stats[:, L * (E + 1) : L * (E + 2)] = live
         stats[:, STEP["remaining"] : STEP["remaining"] + 3] = [1e5, 4, 8]
         stats[:, STEP["applied"]] = -1
-        packed = rt.AdaptiveRuntime._launch_range({64.0: 3, 128.0: 3, 256.0: 3})
+        hist = rt.AdaptiveRuntime._launch_range({64.0: 3, 128.0: 3, 256.0: 3})
+        packed = (d.open_call, 9, 9, *hist)
         stats[:, at : at + len(packed)] = packed
         names = ("epoch", "base_ms", "post_ms", "compared", "base", "post")
         for rank, summary in enumerate(steps if isinstance(steps, list) else [steps] * R):

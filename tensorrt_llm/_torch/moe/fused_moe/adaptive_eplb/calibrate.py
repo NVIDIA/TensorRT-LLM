@@ -195,6 +195,8 @@ def write_cache(path: Path | str, text: str) -> str | None:
 
 def _fit_state(path: Path) -> tuple[str, str | None]:
     """``("absent" | "valid" | "corrupt" | "unreadable", reason)`` of a calibration file path."""
+    from .balancer import _calibration_buckets
+
     try:
         if path.is_symlink():
             return "unreadable", f"{path} is a symlink"
@@ -202,14 +204,19 @@ def _fit_state(path: Path) -> tuple[str, str | None]:
             return "absent", None
         if not path.is_file():
             return "unreadable", f"{path} is not a regular file"
-        path.read_text()
+        text = path.read_text()
+        doc = json.loads(text)
+        keys = {"schema", "version", "identity", "measurement", "rates", "buckets"}
+        if not isinstance(doc, dict) or set(doc) != keys or type(doc["version"]) is not int:
+            return "corrupt", None
+        _calibration_buckets(text, path, doc["identity"], [b["tokens"] for b in doc["buckets"]])
     except FileNotFoundError:
         return "absent", None
-    except UnicodeDecodeError:
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return "corrupt", None
     except OSError as error:
         return "unreadable", f"{path} is not readable ({type(error).__name__}: {error})"
-    return ("valid", None) if _cache_entry(path, False) else ("corrupt", None)
+    return "valid", None
 
 
 def publish_cache(
@@ -218,9 +225,8 @@ def publish_cache(
     times: dict,
     keep: int = CACHE_MAX_ENTRIES,
 ) -> tuple[str | None, list[str]]:
-    """Publish ``times`` (``.times.json``) and optional ``text`` (``path``) atomically as a pair
-    under :func:`cache_lock`, preserving an existing valid or unreadable fit and returning
-    ``(warning_reason, eviction_failures)``."""
+    """Publish the replay before the optional fit under :func:`cache_lock`, preserving
+    an existing valid or unreadable fit. Return ``(warning_reason, eviction_failures)``."""
     if isinstance(path, str):
         return (path if text is not None else None), []
     replay = path.with_suffix(".times.json")
@@ -256,25 +262,14 @@ def publish_cache(
         return None, evict(path, keep)
 
 
-def _cache_entry(path: Path, times: bool) -> bool:
-    """Recognize the on-disk model or replay layout before counting or unlinking it."""
-    from .balancer import _calibration_buckets
-
+def _is_replay(path: Path) -> bool:
+    """Recognize a replay before counting or unlinking it."""
     try:
         if path.is_symlink() or not path.is_file():
             return False
-        text = path.read_text()
-        doc = json.loads(text)
+        doc = json.loads(path.read_text())
         if not isinstance(doc, dict) or not doc:
             return False
-        if not times:
-            if set(doc) != {"schema", "version", "identity", "measurement", "rates", "buckets"}:
-                return False
-            tokens = [b["tokens"] for b in doc["buckets"]]
-            # The loader's check, which raises on what it refuses; a bucket it reads as untrusted
-            # (a nonpositive fitted scale) still makes an entry the loader takes.
-            _calibration_buckets(text, path, doc["identity"], tokens)
-            return type(doc["version"]) is int
         for token, row in doc.items():
             if not re.fullmatch(r"[1-9][0-9]*", token) or set(row) != {"model_us", "us"}:
                 return False
@@ -314,19 +309,18 @@ def evict(written: Path, keep: int) -> list[str]:
             times = bool(name and name[2])  # alone: one beside its calibration goes with it
             if not name or path == written or name[1] == own_stem:
                 continue
-            if times and _fit_state(path.with_name(f"{name[1]}.json"))[0] in (
-                "valid",
-                "unreadable",
-            ):
+            if times:
+                state, _ = _fit_state(path.with_name(f"{name[1]}.json"))
+                if state in ("valid", "unreadable") or not _is_replay(path):
+                    continue
+            elif _fit_state(path)[0] != "valid":
                 continue
             try:
-                if not _cache_entry(path, times):
-                    continue
                 stamp = _file_stamp(path)
                 replay_stamp = None
                 if not times:
                     replay = path.with_suffix(".times.json")
-                    if _cache_entry(replay, True):
+                    if _is_replay(replay):
                         replay_stamp = _file_stamp(replay)
                 entries.append((stamp[1], path.name, path, stamp, replay_stamp))
             except (OSError, ValueError):  # gone, or not ours
