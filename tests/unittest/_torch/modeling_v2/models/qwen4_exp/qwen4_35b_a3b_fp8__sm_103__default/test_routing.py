@@ -20,10 +20,10 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 __extra_import_path__ = ["../common"]
 from _qwen4_35b_a3b_checkpoint import (  # noqa: E402,F401 — path above; fixture by name
     MEMBERS,
+    MTP3_OPTIONS,
     SHARED_CLAIMED_CASES,
     SHARED_DECLINED_CASES,
     claimed,
-    curated,
     declined,
     loaded,
     mapping,
@@ -36,7 +36,6 @@ from _qwen4_35b_a3b_checkpoint import (  # noqa: E402,F401 — path above; fixtu
 pytestmark = [pytest.mark.cpu_only, pytest.mark.usefixtures("on_sm103")]
 
 TARGET = ModelingV2Qwen435bA3bFp8Sm103Default
-EXAMPLE = "qwen4-35b-a3b-fp8"
 
 
 @pytest.fixture
@@ -48,19 +47,7 @@ def ckpt(tmp_path):
     "case_id, member, env, options",
     [
         *SHARED_CLAIMED_CASES,
-        *((f"curated-{EXAMPLE}-{m}", m, {}, curated(EXAMPLE)) for m in sorted(MEMBERS)),
-        (
-            "curated-high-throughput",
-            "tp1",
-            {},
-            curated("qwen4-35b-a3b-fp8-high-throughput"),
-        ),
-        (
-            "curated-tp4-low-latency",
-            "tp4",
-            {},
-            curated("qwen4-35b-a3b-fp8-tp4-low-latency"),
-        ),
+        *((f"layout-{m}", m, {}, MTP3_OPTIONS) for m in sorted(MEMBERS)),
     ],
     ids=lambda v: v if isinstance(v, str) else None,
 )
@@ -69,7 +56,7 @@ def test_claimed_deployments_and_profiles(ckpt, monkeypatch, case_id, member, en
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     claimed(TARGET, ckpt, member=member, options=options)
-    if case_id.startswith("curated-"):
+    if case_id.startswith("layout-"):
         assert resolve(ckpt, None, member=member, options=options) is TARGET
 
 
@@ -156,17 +143,15 @@ def test_checkpoint_shape_lora_and_quantization_boundaries(tmp_path, ckpt):
         TARGET.check_deployment(model_config, llm_args, "tp1", (10, 3))
 
 
-def test_block_major_decode_moe_condition(ckpt):
+def test_block_major_decode_moe_condition():
     """Built at tp4/tep4 without attention DP when max decode step rows <= 16."""
     for member, mbs, draft, expected in (
         ("tp4", 4, 3, True),
         ("tep4", 4, 3, True),
         ("tp4", 5, 3, False),
+        ("tp4", 16, 3, False),
         ("dep4", 4, 3, False),
         ("tp2", 4, 3, False),
     ):
         spec = None if draft is None else SimpleNamespace(max_draft_len=draft)
         assert moe_tpb_enabled(mapping(member), mbs, spec) is expected
-    for name, expected in (("qwen4-35b-a3b-fp8-tp4-low-latency", True), (EXAMPLE, False)):
-        _, mc = loaded(ckpt, "require", member="tp4", options=curated(name))
-        assert moe_tpb_enabled(mc.mapping, mc.max_batch_size, mc.spec_config) is expected

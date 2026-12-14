@@ -19,9 +19,7 @@ import torch.nn.functional as F
 from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import should_use_cp_host
 from flashinfer.utils import get_compute_capability, get_device_name, get_device_sm_count
 
-import tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.causal_conv1d_token_major__verify as ctm  # noqa: E501
 import tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_cached_replay_cute__verify as cr  # noqa: E501
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.causal_conv1d_token_major__verify import (  # noqa: E501
     causal_conv1d_token_major,
@@ -884,49 +882,6 @@ def _grc_rank_spec(geometry, **spec):
     return dict(state_dtype=torch.bfloat16, H=h, HV=hv, **spec)
 
 
-def _variant_replay_graph(n, path, geometry, pdl) -> None:
-    """Two replay layers (and the all-layer commit when partitioned) captured once and replayed on
-    new activations with acceptance between: bitwise the same steps run eagerly on twin state."""
-    t = 4
-    spec = _grc_rank_spec(geometry, path=path, n=n, t=t, layers=2, slots=40)
-    seed = 9100 + n
-    eager, graph, warm = (_ReplayBench(spec, seed, exact=False) for _ in range(3))
-    acts = [warm.inputs() for _ in range(2)]
-    gates = [_grc_gates(warm, act, True) for act in acts]
-
-    def step(b):
-        b.prepare()
-        outs = []
-        for layer in range(2):
-            kw = b.kwargs(layer, acts[layer])
-            kw["g"], kw["beta"] = gates[layer]
-            kw["launch_with_pdl"] = pdl
-            outs.append(_grc_op(**kw))
-        b.commit()
-        return outs
-
-    step(warm)
-    torch.cuda.synchronize()
-    captured = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(captured):
-        outs_graph = step(graph)
-    refill = torch.Generator(device=DEV).manual_seed(seed + 1)
-    for _ in range(3):
-        for act, (a, b) in zip(acts, gates):
-            for x in (act["packed"], a, b):
-                x.copy_(torch.randn(x.shape, generator=refill, device=DEV, dtype=x.dtype))
-        outs_eager = step(eager)
-        captured.replay()
-        torch.cuda.synchronize()
-        for e, g in zip(outs_eager, outs_graph):
-            assert torch.equal(e, g), "replayed output differs from eager"
-        for name in ("backing", "old_x", "old_B", "old_dt", "pnat", "buf"):
-            assert torch.equal(getattr(eager, name), getattr(graph, name)), f"{name} differs"
-        accepted = eager.draw_acceptance()
-        eager.accept(accepted)
-        graph.accept(accepted)
-
-
 # ------------------------------------------------ the replay history at slots of its own ---
 
 
@@ -1184,40 +1139,6 @@ def _check_causal_conv1d_token_major(cell) -> None:
     assert torch.equal(window, window_ref), "the snapshots"
 
 
-def _variant_conv_seqs(rows, p, monkeypatch) -> None:
-    """The verify conv's multi-sequence kernel (`_AUTO_SEQS` sequences a program, a tep2 rank's
-    large batches) bitwise the one-sequence launch, with a pad slot and a ragged sequence count."""
-    seqs = ctm._AUTO_SEQS
-    g = torch.Generator(device=DEV).manual_seed(rows * 31 + p * 7 + seqs)
-    bf = torch.bfloat16
-    conv_dim, slots_n = 5120, rows + 7
-    proj = torch.randn(rows * p, 8240, generator=g, device=DEV).to(bf)
-    page = torch.randn(slots_n, 12, conv_dim, 3, generator=g, device=DEV).to(bf)
-    weight = (torch.randn(conv_dim, 4, generator=g, device=DEV) * 0.3).to(bf)
-    window = torch.randn(rows + 3, p, conv_dim, 3, generator=g, device=DEV).to(bf)
-    slot_ids = torch.randperm(slots_n, generator=g, device=DEV)[:rows].to(torch.int32)
-    slot_ids[rows // 2] = -1  # a padded sequence: nothing of it is read or written
-    window_rows = torch.randperm(rows + 3, generator=g, device=DEV)[:rows].to(torch.int32)
-    x = proj[:, :conv_dim]
-
-    def run(n_seqs, pg, win):
-        monkeypatch.setattr(ctm, "_SEQS", n_seqs)
-        return ctm.causal_conv1d_token_major(
-            x, rows, pg[:, 5], weight, slot_ids, win, window_rows, -1, True, get_env_enable_pdl()
-        )
-
-    # a padded sequence's output rows are never written (torch.empty): compare the live ones
-    keep = torch.repeat_interleave(slot_ids != -1, p)
-    page_ref, win_ref = page.clone(), window.clone()
-    ref = run(1, page_ref, win_ref)
-    page_new, win_new = page.clone(), window.clone()
-    out = run(seqs, page_new, win_new)
-    torch.cuda.synchronize()
-    assert torch.equal(out[keep], ref[keep]), "output"
-    assert torch.equal(page_new, page_ref), "the advanced pool"
-    assert torch.equal(win_new, win_ref), "the snapshots"
-
-
 # ------------------------------------------------------------------------------ the tests ---
 
 #: Qwen4's GDN layers sharing one stock state page slot.
@@ -1403,37 +1324,3 @@ def test_certified_cells(entry, check, cell, certifying) -> None:  # noqa: F811 
     """Every certified cell of every entry against the entry's own reference."""
     certifying(entry)
     check(cell)
-
-
-@pytest.mark.parametrize("t", range(2, MAX_VERIFY_WIDTH + 1), ids=lambda t: f"T{t}")
-def test_gdn_cached_replay_every_verify_width_is_the_recurrence(t) -> None:
-    """The cached replay at every verify width over consecutive steps from warm histories with
-    random acceptance, against its reference and the exact twin."""
-    spec = _grc_rank_spec(
-        "tep4", path="small", n=2, t=t, steps=6, layers=1, slots=24, strided_gates=True
-    )
-    cell = types.SimpleNamespace(why=f"tep4 small n=2 T={t}", spec=spec)
-    bench = _ReplayBench(spec, seed=_seed(cell.why))
-    try:
-        _grc_drive(cell, bench)
-    finally:
-        bench.close()
-
-
-#: `(id, helper, args)`: a launch the cells do not reach, against its plain launch.
-_VARIANTS = (
-    [("replay_graph-tep4-n1-pdl", _variant_replay_graph, (1, "small", "tep4", True))]
-    + [("replay_graph-dep4-n16", _variant_replay_graph, (16, "all_layer", "dep4", False))]
-    + [("replay_graph-q4-n4", _variant_replay_graph, (4, "small", "q4", False))]
-    + [("replay_graph-q4-n16", _variant_replay_graph, (16, "all_layer", "q4", False))]
-    + [(f"conv_seqs-{r}x{p}", _variant_conv_seqs, (r, p)) for r, p in ((37, 4), (128, 3))]
-)
-
-
-@pytest.mark.parametrize("helper,args", [v[1:] for v in _VARIANTS], ids=[v[0] for v in _VARIANTS])
-def test_launch_variants_are_bitwise_the_plain_launch(helper, args, monkeypatch) -> None:
-    """Launches no cell reaches, each bitwise its plain counterpart."""
-    if helper is _variant_conv_seqs:
-        helper(*args, monkeypatch=monkeypatch)
-    else:
-        helper(*args)

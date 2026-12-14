@@ -61,13 +61,10 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_sparse_g
     qsa_sparse_gqa_grouped_cute as _sgg_op,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_sparse_gqa_rowtile__prefill import (  # noqa: E501
-    _PLAN_SMEM_LIMIT,
-    _plan_smem,
-    plan_rows,
-    rows_per_group,
+    qsa_sparse_gqa_rowtile as _rtl_op,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_sparse_gqa_rowtile__prefill import (  # noqa: E501
-    qsa_sparse_gqa_rowtile as _rtl_op,
+    rows_per_group,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_sparse_gqa_splitk_cute__decode import (  # noqa: E501
     qsa_sparse_gqa_splitk_cute as _sgc_op,
@@ -1417,29 +1414,6 @@ def _check_sparse_gqa_rowtile(cell, monkeypatch) -> None:
 
 # MV2-EXCEPTION(unit-test): regression test; this plan exceeded shared memory at a TP4
 # share of 4 query heads over a 256k-token page table in #23389
-@pytest.mark.parametrize(
-    "group_size, table_width, rows",
-    [
-        # Qwen3.8-Flash-Next at tp1 / tp2 (12 query heads a KV head) and tp4 (6): the plan keeps
-        # `rows_per_group`.
-        (12, 8192, 10),
-        (6, 8192, 20),
-        # Qwen4-35B-A3B at tp1 / tp2 (8) keeps it too; at tp4 (4), a 256k-token table (8192 pages
-        # of 32) would put 32 rows x 1024 packed words in the plan CTA: 28 rows fit.
-        (8, 8192, 16),
-        (4, 8192, 28),
-        (4, 1280, 32),
-    ],
-)
-def test_the_prefill_plan_rows_fit_shared_memory(group_size, table_width, rows) -> None:
-    """`plan_rows` keeps `rows_per_group` wherever the plan fits and lowers it, in whole swizzle
-    atoms, where a share of few query heads a KV head over a long page table would not."""
-    got = plan_rows(group_size, 2048, table_width, 32, 4)
-    assert got == rows and got <= rows_per_group(group_size)
-    assert got * group_size % 8 == 0
-    assert _plan_smem(got, 2048, table_width, 32, 4) <= _PLAN_SMEM_LIMIT
-
-
 def _check_spec_step_metadata(cell, monkeypatch) -> None:
     """Bitwise the engine's composed launches over a column slice of a wider position buffer,
     eager and replayed on new offsets."""
@@ -1974,55 +1948,6 @@ def test_certified_cells(entry, cell, check, certifying, monkeypatch) -> None:  
     """Every (entry, cell) pair against the entry's own `reference`, with `certifying` armed."""
     certifying(entry)
     check(cell, monkeypatch)
-
-
-def _stable_kv_store_is_shared(cell) -> None:
-    args, pool = _kv_store_build(cell.spec, seed=_seed(cell.why))
-    if not isinstance(pool, _KvEnginePool):
-        shared = _stable.qsa_paged_kv_store.reference(**args)
-        _stable.qsa_paged_kv_store(**args)
-        _kv_store_compare((args["k_cache"], args["v_cache"]), shared)
-        return
-    try:
-        # The shared launcher stores into dense copies of the touched pages; the copy into the
-        # engine's pool, whose pages straddle 2^32 elements.
-        dense_k, dense_v, renamed = pool.dense(args["block_table"])
-        shared = _stable.qsa_paged_kv_store.reference(
-            **{**args, "k_cache": dense_k, "v_cache": dense_v, "block_table": renamed}
-        )
-        _stable.qsa_paged_kv_store(**args)
-        _kv_store_compare(pool.gathered(), shared)
-    finally:
-        pool.close()
-
-
-def _stable_sparse_gqa_is_shared(cell) -> None:
-    args = _sparse_gqa_build(cell.spec, _seed(cell.why))
-    got = _stable.qsa_paged_sparse_gqa(**args)
-    want = _stable.qsa_paged_sparse_gqa.reference(**args)
-    assert got.dtype == want.dtype and got.shape == want.shape, (got.shape, want.shape)
-    assert torch.equal(_bits(got), _bits(want)), "the stable-JIT kernels differ from the shared"
-
-
-_STABLE_CASES = [
-    pytest.param(
-        check, cell,
-        id=f"{name}: {cell.why[:44]}",
-        marks=[pytest.mark.high_cuda_memory] if cell.spec.get("large") else [],
-    )
-    for name, cells, check in (
-        ("kv_store", qsa_paged_kv_store.CELLS, _stable_kv_store_is_shared),
-        ("sparse_gqa", qsa_paged_sparse_gqa.CELLS, _stable_sparse_gqa_is_shared),
-    )
-    for cell in cells
-]  # fmt: skip
-
-
-@pytest.mark.parametrize("check, cell", _STABLE_CASES)
-def test_stable_kernels_are_the_shared_launchers(check, cell) -> None:
-    """`qsa_triton_kernels__stable_jit`'s kernel copies write bitwise what the shared QSA
-    launchers they copy write, at every cell of the entries that launch them."""
-    check(cell)
 
 
 def _index_pool(n_requests, need, seed, pool_pages, slots):

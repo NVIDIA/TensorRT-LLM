@@ -23,7 +23,6 @@ from _qwen4_35b_a3b_checkpoint import (  # noqa: E402,F401 — path above; fixtu
     SHARED_CLAIMED_CASES,
     SHARED_DECLINED_CASES,
     claimed,
-    curated,
     declined,
     loaded,
     mtp_options,
@@ -35,7 +34,6 @@ from _qwen4_35b_a3b_checkpoint import (  # noqa: E402,F401 — path above; fixtu
 pytestmark = [pytest.mark.cpu_only, pytest.mark.usefixtures("on_sm103")]
 
 TARGET = ModelingV2Qwen435bA3bBf16Sm103Default
-EXAMPLE = "qwen4-35b-a3b-bf16"
 _ROPE = CONFIG["text_config"]["rope_parameters"]
 
 
@@ -48,7 +46,7 @@ def ckpt(tmp_path):
     "case_id, member, env, options",
     [
         *SHARED_CLAIMED_CASES,
-        *((f"example-{m}", m, {}, curated(EXAMPLE)) for m in sorted(MEMBERS)),
+        *((f"layout-{m}", m, {}, MTP3_OPTIONS) for m in sorted(MEMBERS)),
     ],
     ids=lambda v: v if isinstance(v, str) else None,
 )
@@ -57,7 +55,7 @@ def test_claimed_deployments_and_profiles(ckpt, monkeypatch, case_id, member, en
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     claimed(TARGET, ckpt, member=member, options=options)
-    if case_id.startswith("example-"):
+    if case_id.startswith("layout-"):
         assert resolve(ckpt, None, member=member, options=options) is TARGET
 
 

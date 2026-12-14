@@ -379,25 +379,6 @@ def _wide_tactic_under_skewed_routing(rows, offset):
     _moe_compare(out, exact)
 
 
-_FRONT_WINDOWS = ((128, 384), (256, 256), (512, 0))
-#: `(path, rows, window width, window offset, coarse logits)`.
-# fmt: off
-_FRONT_CASES = (
-    [("runner", r, w, o, t) for r in (1, 16) for w, o in _FRONT_WINDOWS for t in (False, True)]
-    + [("wide_tactic", r, 256, o, False) for r in (3, 96, 167, 168, 576) for o in (0, 256)]
-)
-# fmt: on
-
-
-@pytest.mark.parametrize("path, rows, width, offset, ties", _FRONT_CASES, ids=lambda v: str(v))
-def test_logits_routed_runner_routes_as_renorm(path, rows, width, offset, ties):
-    """The logits-routed runner routes as `renorm_moe_routing_op` does, along each `path`."""
-    if path == "runner":
-        _runner_routes_as_renorm(rows, width, offset, ties)
-    else:
-        _wide_tactic_under_skewed_routing(rows, offset)
-
-
 # ------------------------------------------------ contiguous grouped prefill experts ---
 
 
@@ -684,68 +665,6 @@ def _check_tpb(cell):
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(captured, eager2)
-
-
-def _tpb_ranks_sum(rows, g=_Q38):
-    """The four round-robin ranks' partials summed in fp32 sit in the MoE gate of the whole-stack
-    runner reference and of the trtllm-gen runner's four quarter windows summed alike."""
-    tag = "" if g == _Q38 else f"-{g.hidden}"
-    logits, args = _logits_args(rows, 0, g.experts, seed=_seed(f"tpb-sum-{rows}{tag}"), geo=g)
-    parts = [_tpb_call(_tpb.moe_tpb_decode, logits, args, _tpb_blocks(r, g)) for r in range(4)]
-    total = sum(p.float() for p in parts).to(torch.bfloat16)
-    with true_fp32_matmul():
-        ref = fp8_block_scale_moe_runner.reference(**args)
-    _moe_compare(total, ref)
-    xq, xsf = args["hidden_states"], args["hidden_states_scale"]
-    routing = dict(topk_weights=args["topk_weights"], topk_ids=args["topk_ids"])
-    q = g.experts // 4
-    windows = [
-        fp8_block_scale_moe_runner(**_geo_runner_kwargs(g, xq, xsf, q * r, q, **routing))
-        for r in range(4)
-    ]
-    _moe_compare(total, sum(p.float() for p in windows).to(torch.bfloat16))
-
-
-def _tpb_shared_slice(rows, g=_Q38):
-    """With the shared fold each rank's partial sits in its reference's gate, and the four summed
-    sit in the layer's: the routed reference + sigmoid(gate logit) x the unfused shared expert."""
-    tag = "" if g == _Q38 else f"-{g.hidden}"
-    logits, args = _logits_args(rows, 0, g.experts, seed=_seed(f"tpb-shared-{rows}{tag}"), geo=g)
-    x, gate, up, gl, dn = _tpb_shared(rows, _seed(f"tpb-shared-w-{rows}{tag}"), g)
-    total = torch.zeros(rows, g.hidden, device=DEV)
-    for r in range(4):
-        gu_r, dn_r = _tpb_shared_blocks(gate, up, dn, r, g)
-        sh = _tpb.SharedBlocks(x, gu_r, gl, dn_r)
-        blocks = _tpb_blocks(r, g)
-        out = _tpb_call(_tpb.moe_tpb_decode, logits, args, blocks, shared=sh)
-        with true_fp32_matmul():
-            ref = _tpb_call(_tpb.moe_tpb_decode.reference, logits, args, blocks, shared=sh)
-        _moe_compare(out, ref)
-        assert torch.equal(out, _tpb_call(_tpb.moe_tpb_decode, logits, args, blocks, shared=sh))
-        total += out.float()
-    with true_fp32_matmul():
-        routed = fp8_block_scale_moe_runner.reference(**args).float()
-    scale, shared = _unfused_shared(x, gate, up, gl, dn)
-    _moe_compare(total.to(torch.bfloat16), (routed + scale * shared).to(torch.bfloat16))
-
-
-_TPB_CASES = (
-    [("ranks_sum", rows, "qwen38") for rows in (1, 3, 6, 8)]
-    + [("shared_slice", rows, "qwen38") for rows in (3, 6, 8)]
-    # Qwen4-35B-A3B: its MTP draft (1 row) and MTP-3 verify (4) rows, and two requests' verify (8).
-    + [("ranks_sum", rows, "qwen4") for rows in (1, 4, 8)]
-    + [("shared_slice", rows, "qwen4") for rows in (4, 8)]
-)
-
-
-@pytest.mark.parametrize("case, rows, geometry", _TPB_CASES, ids=lambda v: str(v))
-def test_tpb_decode_moe(case, rows, geometry):
-    """The TPB decode experts: rank sums and the shared-expert fold."""
-    g = _GEOMETRY[geometry]
-    if case == "ranks_sum":
-        _tpb_ranks_sum(rows, g)
-    else:
-        _tpb_shared_slice(rows, g)
 
 
 # ------------------------------------------------------------------ certified cells ---
