@@ -4,9 +4,9 @@
 
 Mistral-Large-4 (mistral-common Tekken v15) writes a call as the control tokens
 ``[TOOL_CALLS]`` and ``[ARGS]`` around the function name, followed by the JSON arguments.
-Parallel calls repeat the block, and nothing closes the last one but the end of sequence::
+Parallel calls repeat the block, and nothing closes the last one but the end of the output::
 
-    optional content[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}[TOOL_CALLS]...</s>
+    optional content[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}[TOOL_CALLS]...
 
 The rules follow vLLM's Mistral parser for v11+ tokenizers
 (``vllm/parser/mistral.py``):
@@ -19,10 +19,9 @@ The rules follow vLLM's Mistral parser for v11+ tokenizers
   complete are returned as their stripped raw text, and missing ones as ``{}``.
 
 The control tokens reach the parser only while the request keeps special tokens in its
-decoded text (``needs_raw_special_tokens``), which also keeps the end-of-sequence
-``</s>``; the parser drops it. Tekken encodes the text ``</s>`` as ordinary tokens that
-decode to the same string, so only a ``</s>`` that ends the output is the end of sequence;
-one with text after it (an HTML strikethrough, a Llama-2 prompt in code) is kept as text.
+decoded text (``needs_raw_special_tokens``). The serving extension sets ``omit_chat_eos``,
+so the end-of-sequence token is dropped by id before detokenization, and a ``</s>`` the
+model wrote as text is ordinary content or arguments here.
 
 Streaming returns each name once it is complete and then the arguments as they arrive,
 and yields exactly the calls the one-shot parse finds, however the text is split.
@@ -39,7 +38,6 @@ from .core_types import StreamingParseResult, StructureInfo, ToolCallItem, _GetI
 
 TOOL_CALLS = "[TOOL_CALLS]"
 ARGS = "[ARGS]"
-EOS = "</s>"
 
 _CONTENT, _NAME, _ARGUMENTS, _END = "content", "name", "arguments", "end"
 _DECODER = json.JSONDecoder()
@@ -125,17 +123,12 @@ class MistralLarge4ToolParser(BaseToolParser):
         self._state = _CONTENT
         self._held_space = ""
         self._arguments = _Arguments()
-        # Drop a final </s>. The serving glue clears this when the reasoning parser ran
-        # first and already dropped it, so a literal </s> just before it is kept.
-        self.drop_final_eos = True
 
     def has_tool_call(self, text: str) -> bool:
         return TOOL_CALLS in text
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
-        parser = MistralLarge4ToolParser()
-        parser.drop_final_eos = self.drop_final_eos
-        result = parser._feed(text, final=True)
+        result = MistralLarge4ToolParser()._feed(text, final=True)
         calls: List[ToolCallItem] = []
         for item in result.calls:
             if item.name is None:
@@ -168,8 +161,6 @@ class MistralLarge4ToolParser(BaseToolParser):
 
     def _feed(self, text: str, final: bool) -> StreamingParseResult:
         self._buffer += text
-        if final and self.drop_final_eos and self._buffer.endswith(EOS):
-            self._buffer = self._buffer[: -len(EOS)]
         content: List[str] = []
         calls: List[ToolCallItem] = []
         while self._step(content, calls, final):
@@ -186,7 +177,7 @@ class MistralLarge4ToolParser(BaseToolParser):
         if self._state == _CONTENT:
             index = buffer.find(TOOL_CALLS)
             if index == -1:
-                keep = 0 if final else self._held_back(buffer)
+                keep = 0 if final else self._ends_with_partial_token(buffer, TOOL_CALLS)
                 self._content(buffer[: len(buffer) - keep], content)
                 self._buffer = buffer[len(buffer) - keep :]
                 if final:
@@ -219,12 +210,12 @@ class MistralLarge4ToolParser(BaseToolParser):
                 self._state = _ARGUMENTS
             else:
                 self._close_call(calls)
-                self._buffer = buffer[index + len(TOOL_CALLS) :]
+                self._buffer = buffer[index + len(marker) :]
             return True
 
         index = buffer.find(TOOL_CALLS)
         if index == -1:
-            keep = 0 if final else self._held_back(buffer)
+            keep = 0 if final else self._ends_with_partial_token(buffer, TOOL_CALLS)
             self._arguments.feed(buffer[: len(buffer) - keep])
             self._buffer = buffer[len(buffer) - keep :]
             if final:
@@ -241,19 +232,6 @@ class MistralLarge4ToolParser(BaseToolParser):
         self._close_call(calls)
         self._state = _NAME
         return True
-
-    def _held_back(self, buffer: str) -> int:
-        """How much of the buffer end to hold while more text can arrive.
-
-        That is a possible start of ``[TOOL_CALLS]`` or ``</s>``, or a whole ``</s>``, which
-        is the end of sequence only if nothing follows it.
-        """
-        if buffer.endswith(EOS):
-            return len(EOS)
-        return max(
-            self._ends_with_partial_token(buffer, TOOL_CALLS),
-            self._ends_with_partial_token(buffer, EOS),
-        )
 
     def _content(self, text: str, content: List[str]) -> None:
         """Pass content on, holding back trailing whitespace a call would strip."""

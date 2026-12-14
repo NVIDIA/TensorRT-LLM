@@ -62,6 +62,10 @@ class MistralLarge4ServingExtension(MistralNativeServingExtension):
     # The ids mistral-common writes and checks when a client sends the calls back.
     tool_call_id_type = "mistral"
 
+    # The parsers need special tokens kept in the text; drop the end-of-sequence token by
+    # id so a ``</s>`` the model writes as text reaches the client.
+    omit_chat_eos = True
+
     # mistral-common renders the chats from tekken.json.
     ignores_server_chat_template = True
 
