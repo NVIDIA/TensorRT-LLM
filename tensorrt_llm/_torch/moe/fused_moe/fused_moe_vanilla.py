@@ -92,13 +92,6 @@ class VanillaMoE(nn.ModuleList):
                 MoERejectReason.TOPOLOGY_UNSUPPORTED,
                 f"VanillaMoE has no smart-router path (moe_cluster_size="
                 f"{d.cluster_size})")
-        moe_group_size = d.tp_size * d.ep_size
-        if moe_group_size > d.parallel_size:
-            return _reject(
-                MoERejectReason.TOPOLOGY_UNSUPPORTED,
-                "VanillaMoE reduces outputs only within the TP group "
-                f"(size {d.parallel_size}), but moe_tp_size={d.tp_size} and "
-                f"moe_ep_size={d.ep_size} span {moe_group_size} ranks")
         # Uniform partitioning only. ``MoE._compute_ep_partition`` would hand a
         # non-divisible count a ceil/floor split that this backend's local
         # expert range does not implement, so it would produce wrong ranges

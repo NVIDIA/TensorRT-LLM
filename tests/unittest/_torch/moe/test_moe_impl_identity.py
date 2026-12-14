@@ -3134,20 +3134,28 @@ def test_cutlass_and_vanilla_requests_carry_no_fallback(backend):
     assert set(request.candidates) == BACKEND_FAMILY[backend]
 
 
-@pytest.mark.parametrize("ep_size", [1, 2])
-def test_vanilla_requires_all_expert_shards_in_the_tp_group(ep_size: int) -> None:
-    """Both expert sharding and expert placement must fit the reduction group."""
+@pytest.mark.parametrize(
+    ("backend", "ep_size"), [("VANILLA", 1), ("VANILLA", 2), ("CUTLASS", 1), ("AUTO", 1)]
+)
+def test_moe_requires_all_expert_shards_in_the_tp_group(backend: str, ep_size: int) -> None:
+    """Neither a requested backend nor a fallback may leave expert outputs unreduced."""
     ulysses = Mapping(world_size=2, tp_size=1, cp_size=2, moe_ep_size=ep_size)
     tp = Mapping(world_size=2, tp_size=2, moe_ep_size=ep_size)
-    with override_moe_environment(MoEEnvironment(sm=100)):
+    # AUTO prefers TRTLLM for Kimi Linear, which falls back to CUTLASS on SM90.
+    preferred = ModelConfig.resolve_moe_backend(backend, "KimiLinearForCausalLM")
+    with override_moe_environment(MoEEnvironment(sm=90)):
         ulysses_report = resolve_moe_impl(
-            ModelConfig(mapping=ulysses, moe_backend="VANILLA"), num_experts=2
+            ModelConfig(mapping=ulysses, moe_backend=preferred), num_experts=2
         )
-        tp_report = resolve_moe_impl(ModelConfig(mapping=tp, moe_backend="VANILLA"), num_experts=2)
+        tp_report = resolve_moe_impl(ModelConfig(mapping=tp, moe_backend=preferred), num_experts=2)
 
     assert ulysses_report.winner is None
-    assert ulysses_report.rejected[-1].reason is MoERejectReason.TOPOLOGY_UNSUPPORTED
-    assert tp_report.winner == "VanillaMoE"
+    assert {r.reason for r in ulysses_report.rejected} == {MoERejectReason.TOPOLOGY_UNSUPPORTED}
+    assert tp_report.degraded is (backend == "AUTO")
+    if backend == "VANILLA":
+        assert tp_report.winner == "VanillaMoE"
+    else:
+        assert impl_class_for(tp_report) is TrtllmCutlassUnquantizedImpl
 
 
 def test_a_class_without_an_identity_publishes_no_format():
@@ -3849,13 +3857,7 @@ def test_cutlass_communication_selection(monkeypatch, is_oss, method, force_sour
     monkeypatch.delenv("TRTLLM_FORCE_COMM_METHOD", raising=False)
     if force_source == "env" and method is not None:
         monkeypatch.setenv("TRTLLM_FORCE_COMM_METHOD", method)
-    mapping = SimpleNamespace(
-        enable_attention_dp=True,
-        dp_size=2,
-        moe_tp_size=1,
-        moe_ep_size=2,
-        has_cp_helix=lambda: False,
-    )
+    mapping = Mapping(world_size=2, tp_size=2, moe_ep_size=2, enable_attention_dp=True)
     config = SimpleNamespace(
         mapping=mapping,
         pretrained_config=SimpleNamespace(hidden_size=128),

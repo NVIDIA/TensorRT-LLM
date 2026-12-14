@@ -1031,7 +1031,21 @@ def resolve_moe_impl(
     # Ask all candidates so the report lists alternatives.
     rejected = []
     eligible: List[MoEImplClass] = []
+    # The layer combines expert outputs within the model's TP group. A wider
+    # expert group would leave partial results even after a backend fallback.
+    moe_group_size = deployment.tp_size * deployment.ep_size * deployment.cluster_size
     for candidate in request.candidates:
+        if moe_group_size > deployment.parallel_size:
+            rejected.append(
+                MoERejection(
+                    _legacy_backend_name(candidate),
+                    MoERejectReason.TOPOLOGY_UNSUPPORTED,
+                    f"MoE spans {moe_group_size} ranks but the TP group covers only "
+                    f"{deployment.parallel_size}. Use a mapping with all expert ranks "
+                    "in the same TP group.",
+                )
+            )
+            continue
         if (
             deployment.eplb_mode == "per_layer_dynamic"
             and not candidate.capabilities.supports_per_layer_dynamic_eplb
