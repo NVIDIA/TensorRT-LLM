@@ -646,20 +646,25 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         {
             origTotal += cacheTierQuota(config.cacheTiers[lv]);
         }
-        size_t remaining = totalReadBytes;
-        for (size_t idx = 0; idx < gpuReadLevels.size(); ++idx)
+        // Reserve one allocation granule per compressed level first when budget permits, so no level rounds down
+        // to zero and silently inflates aggregate GPU memory when structural minimums are enforced later.
+        size_t const numRead = gpuReadLevels.size();
+        size_t const basePerLevel = (totalReadBytes >= gpuGranularity * numRead) ? gpuGranularity : 0;
+        size_t const extraBudget = totalReadBytes - basePerLevel * numRead;
+        size_t remainingExtra = extraBudget;
+        for (size_t idx = 0; idx < numRead; ++idx)
         {
             CacheLevel const lv = gpuReadLevels[idx];
             size_t const orig = cacheTierQuota(config.cacheTiers[lv]);
-            size_t share = (idx + 1 == gpuReadLevels.size())
-                ? remaining
-                : (origTotal > 0 ? roundDown(static_cast<size_t>(static_cast<double>(totalReadBytes)
+            size_t extra = (idx + 1 == numRead)
+                ? remainingExtra
+                : (origTotal > 0 ? roundDown(static_cast<size_t>(static_cast<double>(extraBudget)
                                                  * (static_cast<double>(orig) / static_cast<double>(origTotal))),
                        gpuGranularity)
                                  : 0);
-            share = std::min(share, remaining);
-            readInPlaceQuotas[lv] = share;
-            remaining -= share;
+            extra = std::min(extra, remainingExtra);
+            readInPlaceQuotas[lv] = basePerLevel + extra;
+            remainingExtra -= extra;
         }
     };
     if (!gpuReadLevels.empty())
@@ -778,9 +783,10 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             size_t const beforeCost = minQuotaForLevel(slotSizeLists, gpuGranularity, gpuSlotCounts, hotSecondBudget);
             size_t const cappedCost = minQuotaForLevel(slotSizeLists, gpuGranularity, capped, hotSecondBudget);
             size_t const wholeAligned = roundDown(whole.quota, gpuGranularity);
+            // Always apply the logical slot cap; redistribute physical bytes whenever at least one granule is freed.
+            gpuSlotCounts = std::move(capped);
             if (cappedCost < beforeCost && cappedCost < wholeAligned)
             {
-                gpuSlotCounts = std::move(capped);
                 std::get<GpuCacheTierConfig>(hotTierConfig).quota = cappedCost;
                 distributeReadQuota(wholeAligned - cappedCost);
             }
@@ -3813,8 +3819,12 @@ std::optional<CacheLevel> StorageManager::_routeFallThrough(
             auto const layerGroupTarget = layerGroupPressureTarget(level, lifeCycle);
             for (auto iter = pages.begin(); iter != pages.end();)
             {
-                auto const target
-                    = (*iter)->pressureTarget().has_value() ? (*iter)->pressureTarget() : layerGroupTarget;
+                // Keep routing consistent with isEvictable(): ignore a stale page target that is no longer legal
+                // from `level` so the lifecycle's own pressure target still applies.
+                auto const pageTarget = (*iter)->pressureTarget();
+                auto const target = (pageTarget.has_value() && mTransitions.pressureMay(level, *pageTarget))
+                    ? pageTarget
+                    : layerGroupTarget;
                 if ((*iter)->cacheLevel == level && target.has_value() && *target != *successor
                     && mTransitions.pressureMay(level, *target))
                 {

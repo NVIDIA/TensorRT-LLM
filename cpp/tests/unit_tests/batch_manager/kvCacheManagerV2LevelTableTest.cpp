@@ -1530,7 +1530,7 @@ TEST(KvCacheManagerV2TransitionTest, LevelQuotaPolicyAndMaxHistorySlotsValidatio
     KVCacheManagerConfig cfg;
     cfg.tokensPerBlock = 32;
     cfg.cacheTiers = {GpuCacheTierConfig{16UL << 20}, HostCacheTierConfig{16UL << 20}};
-    cfg.layers = {AttentionLayerConfig{LayerId{0}, {BufferConfig{Role::kKey, 1024}}}};
+    cfg.layers = {AttentionLayerConfig{LayerId{0}, {BufferConfig{DataRole{"key"}, 1024}}}};
     EXPECT_EQ(cfg.levelQuotaPolicy, LevelQuotaPolicy::kFixed);
     EXPECT_NO_THROW(cfg.validate());
 

@@ -2500,8 +2500,16 @@ void KvCache::_appendBeams(BeamIndex oldBeamWidth, BeamIndex newBeamWidth)
         auto const& sourceBeamBlock = block.pages[kDefaultBeamIndex];
         for (LifeCycleId lc{0}; lc < numLc; ++lc)
         {
-            if (blockPageGetPage(sourceBeamBlock[lc]))
+            if (auto const sourcePage = blockPageGetPage(sourceBeamBlock[lc]))
+            {
+                if (sourcePage->cacheLevel != kHotLevel)
+                {
+                    throw LogicError(
+                        "Changing beam_width while uncommitted incoming pages reside at a compressed GPU level is "
+                        "not supported");
+                }
                 slotCounts[lc] += numNewBeams;
+            }
         }
     }
 
@@ -3529,13 +3537,13 @@ void KvCache::_setupForReuse(BlockRadixTree::ReuseMatch const& match, bool claim
                     auto const sr = getStaleRange(allLc[checkLc], effectiveMatch.numTokens, mTokensPerBlock);
                     for (BlockOrdinal ord{0}; ord < sr.beg && valid; ++ord)
                     {
-                        valid = effectiveMatch.blocks.at(ord)->storage.at(checkLc) != nullptr;
+                        valid = effectiveMatch.blocks.at(ord)->pageCoverage(checkLc) >= mTokensPerBlock;
                     }
                     if (reusePolicy(allLc[checkLc]) != ReusePolicy::SINK_REQUIRED_ONLY)
                     {
                         for (BlockOrdinal ord = sr.end; ord < fullReusedEnd && valid; ++ord)
                         {
-                            valid = effectiveMatch.blocks.at(ord)->storage.at(checkLc) != nullptr;
+                            valid = effectiveMatch.blocks.at(ord)->pageCoverage(checkLc) >= mTokensPerBlock;
                         }
                     }
                 }
@@ -4345,37 +4353,13 @@ std::vector<std::vector<BlockTransferStatus>> KvCache::_transferBlocks(std::vect
     }
 
     // 2. Every request gives up its lock on the pages of its candidate blocks, as suspend() does for every page.
-    //    `released[request]` is what it locks again in step 5.
+    //    `released[request]` is what it locks again in step 5. Install the recovery guard before the first unlock
+    //    so any exception during unlock or migration restores every released lock.
     std::vector<std::vector<BatchedLockTarget>> released(caches.size());
-    for (size_t request = 0; request < caches.size(); ++request)
+    for (auto const& entry : entries)
     {
-        KvCache& cache = *caches[request];
-        std::optional<decltype(cache.recordEventScope())> scope;
-        for (auto const& entry : entries)
-        {
-            if (entry.request != request)
-            {
-                continue;
-            }
-            for (size_t i = 0; i < entry.pending.size(); ++i)
-            {
-                if (entry.lockedByCaller[i] == 0)
-                {
-                    continue;
-                }
-                if (!scope.has_value())
-                {
-                    scope.emplace(cache.recordEventScope());
-                }
-                auto const& target = entry.pending[i];
-                auto holder = target.page->hold();
-                cache.mBlocks[target.ordinal].pages[target.beamIndex][target.lifeCycle] = std::move(holder);
-                released[request].push_back(target);
-            }
-        }
+        released[entry.request].reserve(released[entry.request].size() + entry.pending.size());
     }
-    // Whatever happens from here on, every request gets its locks back: at the destination for a page that moved,
-    // where it was for one that did not.
     auto const relock = [&]()
     {
         for (size_t request = 0; request < caches.size(); ++request)
@@ -4399,6 +4383,33 @@ std::vector<std::vector<BlockTransferStatus>> KvCache::_transferBlocks(std::vect
     std::vector<size_t> itemEntry;
     try
     {
+        for (size_t request = 0; request < caches.size(); ++request)
+        {
+            KvCache& cache = *caches[request];
+            std::optional<decltype(cache.recordEventScope())> scope;
+            for (auto const& entry : entries)
+            {
+                if (entry.request != request)
+                {
+                    continue;
+                }
+                for (size_t i = 0; i < entry.pending.size(); ++i)
+                {
+                    if (entry.lockedByCaller[i] == 0)
+                    {
+                        continue;
+                    }
+                    if (!scope.has_value())
+                    {
+                        scope.emplace(cache.recordEventScope());
+                    }
+                    auto const& target = entry.pending[i];
+                    auto holder = target.page->hold();
+                    cache.mBlocks[target.ordinal].pages[target.beamIndex][target.lifeCycle] = std::move(holder);
+                    released[request].push_back(target);
+                }
+            }
+        }
         // 3. A page that is still locked is locked by a request outside the call, or by one of the call that did
         //    not name the block: the block stays.
         for (size_t e = 0; e < entries.size(); ++e)
@@ -4639,10 +4650,11 @@ bool KvCache::resizeWithIncomingBlocks(std::optional<int> capacity, std::optiona
         {
             continue;
         }
-        if (lcs.isSsm(lc) || !storage.isReadInPlaceLifeCycle(lc))
+        if (lcs.isSsm(lc) || !storage.isReadInPlaceLifeCycle(*inPlaceLevel, lc))
         {
             throw std::invalid_argument("resizeWithIncomingBlocks: layer group " + std::to_string(lc.value())
-                + " is not read at the read-in-place level, so no page of it can arrive there");
+                + " is not read at cache level " + std::to_string(inPlaceLevel->value())
+                + ", so no page of it can arrive there");
         }
         for (size_t i = 0; i < blocks.size(); ++i)
         {
@@ -4725,16 +4737,31 @@ bool KvCache::resizeWithIncomingBlocks(std::optional<int> capacity, std::optiona
     auto [migrationRecorder, dropRecorder] = _migrationRecorders();
     TypedVec<LifeCycleId, std::vector<Slot>> inPlaceSlots(numLc);
     TypedVec<LifeCycleId, std::vector<Slot>> hotSlots(numLc);
-    auto const rollBack = [&]()
+    auto const releaseUnconsumedSlots = [&]()
     {
         for (LifeCycleId lc{0}; lc < numLc; ++lc)
         {
             for (auto& slot : inPlaceSlots[lc])
             {
-                storage.releaseSlot(lc, *inPlaceLevel, std::move(slot));
+                if (slot.hasValidSlot())
+                {
+                    storage.releaseSlot(lc, *inPlaceLevel, std::move(slot));
+                }
             }
             inPlaceSlots[lc].clear();
+            for (auto& slot : hotSlots[lc])
+            {
+                if (slot.hasValidSlot())
+                {
+                    storage.releaseSlot(lc, kHotLevel, std::move(slot));
+                }
+            }
+            hotSlots[lc].clear();
         }
+    };
+    auto const rollBack = [&]()
+    {
+        releaseUnconsumedSlots();
         _lockHeldBlocks(backupHolders);
     };
     try
@@ -4755,6 +4782,23 @@ bool KvCache::resizeWithIncomingBlocks(std::optional<int> capacity, std::optiona
         rollBack();
         throw;
     }
+
+    // Keep all allocated slots and stale backups guarded until publication completes cleanly.
+    bool committedState = false;
+    auto postAllocGuard = FuncGuard(
+        [&]()
+        {
+            if (committedState)
+            {
+                return;
+            }
+            if (mBlocks.size() > oldNumBlocks)
+            {
+                mBlocks.resize(oldNumBlocks);
+                _resizePageIndexBuffers(oldNumBlocks);
+            }
+            rollBack();
+        });
 
     // The request's own work, and the peer's write (which the caller orders after an event recorded on the cache
     // stream), start after whatever used a recycled slot before.
@@ -4802,36 +4846,43 @@ bool KvCache::resizeWithIncomingBlocks(std::optional<int> capacity, std::optiona
             }
             bool const incoming = isNamed(lc, ordinal);
             auto& slots = incoming ? inPlaceSlots[lc] : hotSlots[lc];
-            auto slot = std::move(slots.back());
-            slots.pop_back();
             auto page = slab.makeShared<UncommittedPage>(
                 *this, ordinal, lc, incoming ? *inPlaceLevel : kHotLevel, kDefaultBeamIndex);
             page->incoming = incoming;
-            page->setSlot(slot);
+            page->setSlot(slots.back());
+            slots.pop_back();
             sb.pages[kDefaultBeamIndex][lc]
                 = page->lock(*this, kDefaultBeamIndex, ordinal, lc, /*skipWait=*/true, &slab);
         }
         mBlocks.push_back(std::move(sb));
     }
 
-    // 5. The named blocks that existed: the hot page goes (its slot is free once the work queued on the cache
-    //    stream is done) and a reserved page takes its place.
+    // 5. The named blocks that existed: stage every replacement page before discarding any hot page.
     if (!exchanges.empty())
     {
-        auto scope = recordEventScope();
-        bool cutsPartialMatch = false;
+        std::vector<SharedPtr<UncommittedPage>> replacements;
+        replacements.reserve(exchanges.size());
         for (auto const& exchange : exchanges)
         {
-            auto& blockPage = mBlocks[exchange.ordinal].pages[kDefaultBeamIndex][exchange.lifeCycle];
-            SharedPtr<Page> hotPage = std::get<SharedPageLock>(blockPage).unlock();
-            blockPage = std::monostate{};
-            auto slot = std::move(inPlaceSlots[exchange.lifeCycle].back());
-            inPlaceSlots[exchange.lifeCycle].pop_back();
+            auto const& blockPage = mBlocks[exchange.ordinal].pages[kDefaultBeamIndex][exchange.lifeCycle];
+            auto const& hotPage = *std::get<SharedPageLock>(blockPage).page();
             auto page = makeShared<UncommittedPage>(
                 *this, exchange.ordinal, exchange.lifeCycle, *inPlaceLevel, kDefaultBeamIndex);
             page->incoming = true;
-            page->inheritRetention(*hotPage);
-            page->setSlot(slot);
+            page->inheritRetention(hotPage);
+            replacements.push_back(std::move(page));
+        }
+        auto scope = recordEventScope();
+        bool cutsPartialMatch = false;
+        for (size_t i = 0; i < exchanges.size(); ++i)
+        {
+            auto const& exchange = exchanges[i];
+            auto& blockPage = mBlocks[exchange.ordinal].pages[kDefaultBeamIndex][exchange.lifeCycle];
+            SharedPtr<Page> hotPage = std::get<SharedPageLock>(blockPage).unlock();
+            blockPage = std::monostate{};
+            auto& page = replacements[i];
+            page->setSlot(inPlaceSlots[exchange.lifeCycle].back());
+            inPlaceSlots[exchange.lifeCycle].pop_back();
             hotPage.reset();
             blockPage = page->lock(*this, kDefaultBeamIndex, exchange.ordinal, exchange.lifeCycle, /*skipWait=*/true);
             cutsPartialMatch = cutsPartialMatch || exchange.ordinal == BlockOrdinal{mNumCommittedBlocks};
@@ -4847,6 +4898,8 @@ bool KvCache::resizeWithIncomingBlocks(std::optional<int> capacity, std::optiona
     }
     TLLM_CHECK_DEBUG(std::all_of(hotSlots.begin(), hotSlots.end(), [](auto const& slots) { return slots.empty(); })
         && std::all_of(inPlaceSlots.begin(), inPlaceSlots.end(), [](auto const& slots) { return slots.empty(); }));
+
+    committedState = true;
 
     for (auto const& backup : backupHolders)
     {
