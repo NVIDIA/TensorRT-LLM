@@ -575,19 +575,19 @@
     "D212": 1,
     "D415": 1
   },
-  "tensorrt_llm/serve/tool_parser/base_tool_parser.py": {
+  "tensorrt_llm/serve/parsers/tool/base_tool_parser.py": {
     "D200": 1,
     "D205": 2,
     "D212": 6,
     "D301": 1
   },
-  "tensorrt_llm/serve/tool_parser/qwen3_tool_parser.py": {
+  "tensorrt_llm/serve/parsers/tool/qwen3_tool_parser.py": {
     "D200": 1,
     "D205": 1,
     "D212": 4,
     "D301": 1
   },
-  "tensorrt_llm/serve/tool_parser/utils.py": {
+  "tensorrt_llm/serve/parsers/tool/utils.py": {
     "D212": 1
   },
   "tensorrt_llm/tokenizer/tokenizer.py": {

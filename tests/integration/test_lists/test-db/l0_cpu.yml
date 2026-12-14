@@ -329,6 +329,7 @@ l0_cpu:
   - unittest/llmapi/test_llm_quant.py
   - unittest/llmapi/test_llm_telemetry.py
   - unittest/llmapi/test_llm_utils.py
+  - unittest/llmapi/test_name_registry.py
   - unittest/llmapi/test_mpi_session.py ISOLATION
   - unittest/llmapi/test_mpi_server_lifecycle.py
   - unittest/llmapi/test_mpi_launcher_shutdown.py

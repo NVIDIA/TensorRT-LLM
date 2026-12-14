@@ -26,33 +26,36 @@ import pytest
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.serve.openai_protocol import (ChatCompletionToolsParam,
                                                 FunctionDefinition)
+from tensorrt_llm.serve.parsers.tool.base_tool_parser import (
+    _MAX_FINISH_PASSES, BaseToolParser)
+from tensorrt_llm.serve.parsers.tool.core_types import (StreamingParseResult,
+                                                        StructureInfo)
+from tensorrt_llm.serve.parsers.tool.deepseekv3_parser import DeepSeekV3Parser
+from tensorrt_llm.serve.parsers.tool.deepseekv4_parser import DeepSeekV4Parser
+from tensorrt_llm.serve.parsers.tool.deepseekv31_parser import DeepSeekV31Parser
+from tensorrt_llm.serve.parsers.tool.deepseekv32_parser import DeepSeekV32Parser
+from tensorrt_llm.serve.parsers.tool.deepseekv41_parser import DeepSeekV41Parser
+from tensorrt_llm.serve.parsers.tool.gemma4_parser import Gemma4ToolParser
+from tensorrt_llm.serve.parsers.tool.glm4_parser import Glm4ToolParser
+from tensorrt_llm.serve.parsers.tool.glm47_parser import Glm47ToolParser
+from tensorrt_llm.serve.parsers.tool.kimi_k2_tool_parser import KimiK2ToolParser
+from tensorrt_llm.serve.parsers.tool.kimi_k3_tool_parser import KimiK3ToolParser
+from tensorrt_llm.serve.parsers.tool.minimax_m2_parser import \
+    MiniMaxM2ToolParser
+from tensorrt_llm.serve.parsers.tool.minimax_m3_parser import \
+    MiniMaxM3ToolParser
+from tensorrt_llm.serve.parsers.tool.poolside_v1_parser import \
+    PoolsideV1ToolParser
+from tensorrt_llm.serve.parsers.tool.qwen3_coder_parser import \
+    Qwen3CoderToolParser
+from tensorrt_llm.serve.parsers.tool.qwen3_tool_parser import Qwen3ToolParser
+from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
+    ToolParserFactory
 from tensorrt_llm.serve.postprocess_handlers import (ChatPostprocArgs,
                                                      forced_tool_arguments_end)
-from tensorrt_llm.serve.tool_parser.base_tool_parser import (_MAX_FINISH_PASSES,
-                                                             BaseToolParser)
-from tensorrt_llm.serve.tool_parser.core_types import (StreamingParseResult,
-                                                       StructureInfo)
-from tensorrt_llm.serve.tool_parser.deepseekv3_parser import DeepSeekV3Parser
-from tensorrt_llm.serve.tool_parser.deepseekv4_parser import DeepSeekV4Parser
-from tensorrt_llm.serve.tool_parser.deepseekv31_parser import DeepSeekV31Parser
-from tensorrt_llm.serve.tool_parser.deepseekv32_parser import DeepSeekV32Parser
-from tensorrt_llm.serve.tool_parser.deepseekv41_parser import DeepSeekV41Parser
-from tensorrt_llm.serve.tool_parser.gemma4_parser import Gemma4ToolParser
-from tensorrt_llm.serve.tool_parser.glm4_parser import Glm4ToolParser
-from tensorrt_llm.serve.tool_parser.glm47_parser import Glm47ToolParser
-from tensorrt_llm.serve.tool_parser.kimi_k2_tool_parser import KimiK2ToolParser
-from tensorrt_llm.serve.tool_parser.kimi_k3_tool_parser import KimiK3ToolParser
-from tensorrt_llm.serve.tool_parser.minimax_m2_parser import MiniMaxM2ToolParser
-from tensorrt_llm.serve.tool_parser.minimax_m3_parser import MiniMaxM3ToolParser
-from tensorrt_llm.serve.tool_parser.poolside_v1_parser import \
-    PoolsideV1ToolParser
-from tensorrt_llm.serve.tool_parser.qwen3_coder_parser import \
-    Qwen3CoderToolParser
-from tensorrt_llm.serve.tool_parser.qwen3_tool_parser import Qwen3ToolParser
-from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
 from tensorrt_llm.tokenizer.deepseek_v32.encoding import encode_messages
 
-from tensorrt_llm.serve.tool_parser.gemma4_parser import (  # isort: skip
+from tensorrt_llm.serve.parsers.tool.gemma4_parser import (  # isort: skip
     BOT_TOKEN, CALL_PREFIX, EOT_TOKEN, STRING_DELIM, _extract_tool_calls,
     _find_matching_brace, _parse_gemma4_args, _parse_gemma4_array,
     _parse_gemma4_value,
@@ -371,7 +374,7 @@ class TestBaseToolParser:
         parser = ConcreteToolParser()
         parser._buffer = "[TOOL_"
 
-        with patch("tensorrt_llm.serve.tool_parser.base_tool_parser.logger"
+        with patch("tensorrt_llm.serve.parsers.tool.base_tool_parser.logger"
                    ) as mock_logger:
             result = parser.finish(sample_tools)
 
@@ -397,7 +400,7 @@ class TestBaseToolParser:
 
         parser = NeverConvergingParser()
 
-        with patch("tensorrt_llm.serve.tool_parser.base_tool_parser.logger"
+        with patch("tensorrt_llm.serve.parsers.tool.base_tool_parser.logger"
                    ) as mock_logger:
             parser.finish(sample_tools)
 
@@ -2915,7 +2918,7 @@ class TestQwen3CoderToolParser(BaseToolParserTestClass):
         )
         body = ("\n<function=f>\n<parameter=a>\n1\n</parameter>\n"
                 "<parameter=b>\nnever closed\n" + function_end)
-        logger_path = "tensorrt_llm.serve.tool_parser.qwen3_coder_parser.logger"
+        logger_path = "tensorrt_llm.serve.parsers.tool.qwen3_coder_parser.logger"
 
         with patch(logger_path) as mock_logger:
             whole = parser.detect_and_parse(
@@ -4734,13 +4737,13 @@ class TestGlm47ToolParserFactory:
 
     def test_glm47_registered(self):
         """Test that glm47 parser is registered in factory."""
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
         assert "glm47" in ToolParserFactory.parsers
 
     def test_create_glm47_parser(self):
         """Test creating glm47 parser via factory."""
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
         parser = ToolParserFactory.create_tool_parser("glm47")
         assert isinstance(parser, Glm47ToolParser)
@@ -5019,23 +5022,23 @@ class TestPoolsideV1ToolParserFactory:
     """Test that Poolside v1 parser is registered in the factory."""
 
     def test_poolside_v1_registered(self):
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
         assert "poolside_v1" in ToolParserFactory.parsers
 
     def test_create_poolside_v1_parser(self):
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
         parser = ToolParserFactory.create_tool_parser("poolside_v1")
         assert isinstance(parser, PoolsideV1ToolParser)
 
     def test_laguna_model_type_mapping(self):
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             MODEL_TYPE_TO_TOOL_PARSER
         assert MODEL_TYPE_TO_TOOL_PARSER["laguna"] == "poolside_v1"
 
     def test_auto_detect_laguna(self, tmp_path):
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             resolve_auto_tool_parser
         model_dir = tmp_path / "Laguna"
         model_dir.mkdir()
@@ -5056,7 +5059,7 @@ class TestNemotronShortcutToolParserFactory:
     @pytest.mark.parametrize("model_type", ["nemotron4", "nemotron4_text"])
     def test_auto_detect_nemotron_shortcut(self, tmp_path, model_type):
         """Both Shortcut checkpoint types select the same parser."""
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             resolve_auto_tool_parser
         (tmp_path / "config.json").write_text(
             json.dumps({"model_type": model_type}))
@@ -5475,7 +5478,7 @@ class TestMiniMaxM2ToolParser:
 
     def test_parse_param_value_string_not_coerced(self):
         """Test that string-typed params are not coerced by json.loads."""
-        from tensorrt_llm.serve.tool_parser.minimax_m2_parser import \
+        from tensorrt_llm.serve.parsers.tool.minimax_m2_parser import \
             _parse_param_value
 
         # Values that json.loads would coerce if not short-circuited.
@@ -5962,13 +5965,13 @@ class TestGemma4ToolParser(BaseToolParserTestClass):
         }
 
     def test_factory_creates_gemma4_parser(self):
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
         p = ToolParserFactory.create_tool_parser("gemma4")
         assert isinstance(p, Gemma4ToolParser)
 
     def test_model_type_mapping(self):
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             MODEL_TYPE_TO_TOOL_PARSER
         assert MODEL_TYPE_TO_TOOL_PARSER.get("gemma4") == "gemma4"
         assert MODEL_TYPE_TO_TOOL_PARSER.get("gemma4_text") == "gemma4"
@@ -5984,13 +5987,13 @@ class TestToolParserFactory:
 
     def test_minimax_m2_registered(self):
         """Test that minimax_m2 parser is registered in factory."""
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
         assert "minimax_m2" in ToolParserFactory.parsers
 
     def test_create_minimax_m2_parser(self):
         """Test creating minimax_m2 parser via factory."""
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
         parser = ToolParserFactory.create_tool_parser("minimax_m2")
         assert isinstance(parser, MiniMaxM2ToolParser)
@@ -6344,7 +6347,7 @@ class TestBuildForcedToolCallDecoding:
         from tensorrt_llm.sampling_params import GuidedDecodingParams
         from tensorrt_llm.serve.openai_server import \
             _build_forced_tool_call_decoding
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
 
         tools = _make_tools(("get_weather", _SCHEMA_LOCATION),
@@ -6689,7 +6692,7 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
         """Parse ``text`` whole; return its calls and the warnings it logged."""
         from unittest.mock import patch
 
-        with patch("tensorrt_llm.serve.tool_parser.kimi_k3_tool_parser.logger"
+        with patch("tensorrt_llm.serve.parsers.tool.kimi_k3_tool_parser.logger"
                    ) as mock_logger:
             result = KimiK3ToolParser().detect_and_parse(text, tools)
         calls = [(call.tool_index, call.name, call.parameters)
@@ -7257,7 +7260,7 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
         """A call read without its close tags is logged with the tags it lacks."""
         log = Mock()
         monkeypatch.setattr(
-            "tensorrt_llm.serve.tool_parser.kimi_k3_tool_parser.logger", log)
+            "tensorrt_llm.serve.parsers.tool.kimi_k3_tool_parser.logger", log)
 
         result = parser.detect_and_parse(
             self.BOT + self.WEATHER + self.LOCATION_LA + self.EOT, sample_tools)
@@ -8140,7 +8143,7 @@ class TestParserExtractsForcedToolCalls:
         assert _parser_extracts_forced_tool_calls("kimi_k3") is True
         # Guard the premise: K3 has no structural-tag support, so without the
         # routing above it would be rejected outright.
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
         assert ToolParserFactory.parsers["kimi_k3"]().supports_structural_tag(
         ) is False
@@ -8270,16 +8273,14 @@ class TestUnparsedToolCallWarning:
     @pytest.fixture(autouse=True)
     def _register_parser(self) -> Iterator[None]:
         """Register the markup-only parsers with the factory for each test."""
-        from unittest.mock import patch
+        from tensorrt_llm.serve.parsers.tool import TOOL_PARSERS
 
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
-            ToolParserFactory
-
-        with patch.dict(
-                ToolParserFactory.parsers, {
-                    self._PARSER_NAME: self._MarkupOnlyParser,
-                    self._OTHER_PARSER_NAME: self._MarkupOnlyParser,
-                }):
+        with TOOL_PARSERS.isolated({
+                self._PARSER_NAME:
+                self._MarkupOnlyParser,
+                self._OTHER_PARSER_NAME:
+                self._MarkupOnlyParser,
+        }):
             yield
 
     @staticmethod
@@ -8295,7 +8296,7 @@ class TestUnparsedToolCallWarning:
         """Patch the logger the warning helper writes to."""
         from unittest.mock import patch
 
-        return patch("tensorrt_llm.serve.tool_parser.base_tool_parser.logger")
+        return patch("tensorrt_llm.serve.parsers.tool.base_tool_parser.logger")
 
     def test_chat_non_streaming_warns_and_names_parser(self) -> None:
         """Chat, non-streaming: one warning that names the parser and the flag."""

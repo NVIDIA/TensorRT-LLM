@@ -26,6 +26,10 @@ Name files and symbols here, never line numbers.
 - Request and response models: a new field needs a row in
   `tests/unittest/api_stability/references/trtllm_serve_api.yaml`.
   Check: `tests/unittest/api_stability/test_serve_api.py`.
+- Register tool parsers under `serve/parsers/tool/` using
+  `@register_tool_parser("<name>", model_types=(...))`. Add the module to
+  `_BUILTIN_MODULES` in CLI order. The registry supplies choices and auto detection.
+  See `tests/unittest/serve/parsers/tool/test_tool_parser_registry.py`.
 - Routes: every server configuration's routes (path, method, route class, and the order of
   routes that can match the same request) are pinned in
   `tests/unittest/api_stability/references/trtllm_serve_routes.yaml`. A route change
@@ -84,6 +88,7 @@ Name files and symbols here, never line numbers.
 
 ## Checklists
 
+- Test parser streaming across chunk boundaries, multiple calls and truncated streams.
 - Endpoint: package under `serve/api/`; `RouterSpec` in `ROUTERS`; regenerate the route
   snapshot (API review); multi-GPU list entry if it runs on the disaggregated path; CPU test
   registered in `tests/integration/test_lists/test-db/l0_cpu.yml`.

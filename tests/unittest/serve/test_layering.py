@@ -38,6 +38,16 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 CONTRACTS = (
     Contract(
+        name="tool parsers do not depend on request handlers",
+        importers=("tensorrt_llm.serve.parsers",),
+        forbidden=(
+            "tensorrt_llm.serve.openai_server",
+            "tensorrt_llm.serve.postprocess_handlers",
+            "tensorrt_llm.serve.responses_utils",
+        ),
+        fix="Keep request handling outside the parser package.",
+    ),
+    Contract(
         name="render core has no HTTP or executor dependency",
         importers=(
             "tensorrt_llm.serve.render.chat",

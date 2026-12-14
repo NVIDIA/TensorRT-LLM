@@ -57,10 +57,10 @@ from .openai_protocol import (ChatCompletionLogProbs,
                               ResponsesResponse, SpeculativeDecodingStats,
                               StreamOptions, ToolCall, UsageInfo,
                               to_disaggregated_params)
-from .tool_parser.base_tool_parser import (BaseToolParser,
-                                           warn_if_tool_call_unparsed)
-from .tool_parser.core_types import StreamingParseResult, ToolCallItem
-from .tool_parser.tool_parser_factory import ToolParserFactory
+from .parsers.tool.base_tool_parser import (BaseToolParser,
+                                            warn_if_tool_call_unparsed)
+from .parsers.tool.core_types import StreamingParseResult, ToolCallItem
+from .parsers.tool.tool_parser_factory import ToolParserFactory
 
 # yapf: enable
 

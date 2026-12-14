@@ -974,12 +974,11 @@ class TestOpenAIChatIntegration:
     def test_required_uses_parser_capabilities(
         self, required_chat_client, monkeypatch, reasoning_parser
     ):
+        from tensorrt_llm.serve.parsers.tool import TOOL_PARSERS
+        from tensorrt_llm.serve.parsers.tool.qwen3_coder_parser import Qwen3CoderToolParser
         from tensorrt_llm.serve.render import chat as render_chat_module
-        from tensorrt_llm.serve.tool_parser.qwen3_coder_parser import Qwen3CoderToolParser
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
 
         client, server, rendered = required_chat_client
-        monkeypatch.setitem(ToolParserFactory.parsers, "custom_xml", Qwen3CoderToolParser)
         server.tool_parser = "CUSTOM_XML"
         server.generator.args.reasoning_parser = reasoning_parser
 
@@ -987,7 +986,8 @@ class TestOpenAIChatIntegration:
             return "<assistant></think>\n"
 
         monkeypatch.setattr(render_chat_module, "async_apply_chat_template", render_prompt)
-        response = client.post("/v1/chat/completions", json=self.required_body())
+        with TOOL_PARSERS.isolated({"custom_xml": Qwen3CoderToolParser}):
+            response = client.post("/v1/chat/completions", json=self.required_body())
         assert response.status_code == 200, response.text
         assert rendered["generation"]["sampling_params"].guided_decoding is not None
         args = server._create_chat_response.call_args.args[1].postproc_args

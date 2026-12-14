@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 
     from tensorrt_llm.sampling_params import GuidedDecodingParams
     from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest
-    from tensorrt_llm.serve.tool_parser.base_tool_parser import BaseToolParser
+    from tensorrt_llm.serve.parsers.tool.base_tool_parser import BaseToolParser
 
 
 # "template": the chat template asks for a tool call; "grammar": a mandatory

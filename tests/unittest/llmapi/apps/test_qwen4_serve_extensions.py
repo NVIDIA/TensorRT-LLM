@@ -40,16 +40,16 @@ from tensorrt_llm.serve.openai_protocol import (
     _response_format_to_guided_decoding_params,
 )
 from tensorrt_llm.serve.openai_server import _configure_parser_special_token_decoding
+from tensorrt_llm.serve.parsers.tool.qwen3_coder_parser import Qwen3CoderToolParser, Qwen4ToolParser
+from tensorrt_llm.serve.parsers.tool.tool_parser_factory import (
+    ToolParserFactory,
+    resolve_auto_tool_parser,
+)
 from tensorrt_llm.serve.render import RenderResources, prepare_chat_request
 from tensorrt_llm.serve.resource_governor import _chat_route_request
 from tensorrt_llm.serve.serving_extensions import (
     get_serving_extension,
     structured_output_format_for,
-)
-from tensorrt_llm.serve.tool_parser.qwen3_coder_parser import Qwen3CoderToolParser, Qwen4ToolParser
-from tensorrt_llm.serve.tool_parser.tool_parser_factory import (
-    ToolParserFactory,
-    resolve_auto_tool_parser,
 )
 
 pytestmark = pytest.mark.cpu_only

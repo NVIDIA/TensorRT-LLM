@@ -85,15 +85,16 @@ from tensorrt_llm.serve.openai_protocol import (
     StreamingResponsesResponse, UCompletionRequest, UCompletionResponse,
     _response_format_text_config_to_guided_decoding_params,
     to_disaggregated_params)
+from tensorrt_llm.serve.parsers.tool.base_tool_parser import (
+    BaseToolParser, warn_if_tool_call_unparsed)
+from tensorrt_llm.serve.parsers.tool.core_types import ToolCallItem
+from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
+    ToolParserFactory
 from tensorrt_llm.serve.render import (RenderResources,
                                        prefer_native_ids_for_chat,
                                        render_conversation_with_media)
 from tensorrt_llm.serve.responses_web_search import is_web_search_tool
 from tensorrt_llm.serve.serving_extensions import normalize_reasoning_effort
-from tensorrt_llm.serve.tool_parser.base_tool_parser import (
-    BaseToolParser, warn_if_tool_call_unparsed)
-from tensorrt_llm.serve.tool_parser.core_types import ToolCallItem
-from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
 from tensorrt_llm.serve.web_search import load_web_search_config
 from tensorrt_llm.tokenizer.deepseek_v4 import DeepseekV4Tokenizer
 from tensorrt_llm.tokenizer.deepseek_v32 import DeepseekV32Tokenizer

@@ -33,9 +33,9 @@ from tensorrt_llm.serve.openai_protocol import (
     ResponseFormat,
     _response_format_to_guided_decoding_params,
 )
+from tensorrt_llm.serve.parsers.tool.qwen3_coder_parser import Qwen3CoderToolParser
+from tensorrt_llm.serve.parsers.tool.tool_parser_factory import resolve_auto_tool_parser
 from tensorrt_llm.serve.serving_extensions import get_serving_extension, normalize_reasoning_effort
-from tensorrt_llm.serve.tool_parser.qwen3_coder_parser import Qwen3CoderToolParser
-from tensorrt_llm.serve.tool_parser.tool_parser_factory import resolve_auto_tool_parser
 
 pytestmark = pytest.mark.cpu_only
 

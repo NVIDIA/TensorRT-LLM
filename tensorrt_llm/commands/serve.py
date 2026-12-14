@@ -92,9 +92,8 @@ from tensorrt_llm.serve.middleware.user_middleware import \
 from tensorrt_llm.serve.multi_frontend import (LAUNCHER_UDS_ENV,
                                                LAUNCHER_UDS_NAME,
                                                MultiFrontendServing)
-from tensorrt_llm.serve.tool_parser import ToolParserFactory
-from tensorrt_llm.serve.tool_parser.tool_parser_factory import (
-    MODEL_TYPE_TO_TOOL_PARSER, resolve_auto_tool_parser)
+from tensorrt_llm.serve.parsers.tool.registry import (TOOL_PARSERS,
+                                                      resolve_auto_tool_parser)
 from tensorrt_llm.serve.visual_gen_utils import check_path_response_policy
 from tensorrt_llm.tools.importlib_utils import import_custom_module_from_dir
 from tensorrt_llm.usage import TerminalOutcome, apply_usage_session_config
@@ -1492,8 +1491,7 @@ def launch_visual_gen_server(
                   "Use 'auto' to automatically select based on the model.",
                   status="prototype")
 @stability_option("--tool_parser",
-                  type=click.Choice(["auto"] +
-                                    list(ToolParserFactory.parsers.keys())),
+                  type=click.Choice(["auto"] + TOOL_PARSERS.names()),
                   default=None,
                   help="Specify the parser for tool models. "
                   "Use 'auto' to automatically select based on the model.",
@@ -1934,13 +1932,12 @@ def serve(
     if tool_parser == "auto":
         resolved = resolve_auto_tool_parser(model)
         if resolved is None:
-            supported_model_types = ", ".join(
-                sorted(MODEL_TYPE_TO_TOOL_PARSER.keys()))
+            supported_model_types = ", ".join(TOOL_PARSERS.model_types())
             raise click.BadParameter(
                 f"Cannot auto-detect tool parser for model '{model}'. "
                 f"Supported model types for auto-detection: {supported_model_types}. "
                 f"Please specify a parser explicitly: "
-                f"{list(ToolParserFactory.parsers.keys())}",
+                f"{TOOL_PARSERS.names()}",
                 param_hint="--tool_parser")
         logger.info(f"Auto-detected tool parser: {resolved}")
         tool_parser = resolved

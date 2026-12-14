@@ -140,6 +140,8 @@ from tensorrt_llm.serve.openai_protocol import (
     ensure_request_chat_template_allowed, to_llm_conversation_params,
     to_llm_disaggregated_params)
 from tensorrt_llm.serve.openai_video_routes import _VideoRoutesMixin
+from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
+    ToolParserFactory
 from tensorrt_llm.serve.perf_metrics import (PerfMetricsJsonlWriter,
                                              _input_processing_context,
                                              build_request_metrics_record)
@@ -187,7 +189,6 @@ from tensorrt_llm.serve.serving_extensions import (get_serving_extension,
                                                    load_builtin_extensions)
 from tensorrt_llm.serve.tokenization_owners import (TokenizationOwners,
                                                     start_tokenization_owners)
-from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
 from tensorrt_llm.serve.visual_gen_metrics import (
     build_visual_gen_server_timings, build_visual_gen_timing_headers)
 from tensorrt_llm.serve.visual_gen_utils import (check_path_response_policy,
@@ -317,8 +318,8 @@ def _configure_parser_special_token_decoding(
         if tool_parser_cls and getattr(tool_parser_cls,
                                        'needs_raw_special_tokens', False):
             sampling_params.skip_special_tokens = False
-            needs_compact_special_tokens |= tool_parser_name.lower(
-            ) == "kimi_k3"
+            needs_compact_special_tokens |= bool(
+                getattr(tool_parser_cls, "needs_compact_special_tokens", False))
 
     if needs_compact_special_tokens:
         # K3 XTML places ordinary-text tag names directly between special

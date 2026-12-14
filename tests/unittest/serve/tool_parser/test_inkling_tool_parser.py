@@ -44,8 +44,8 @@ from tensorrt_llm.llmapi.reasoning.inkling import (
 )
 from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
 from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam, FunctionDefinition
-from tensorrt_llm.serve.tool_parser.core_types import ToolCallItem
-from tensorrt_llm.serve.tool_parser.tool_parser_factory import (
+from tensorrt_llm.serve.parsers.tool.core_types import ToolCallItem
+from tensorrt_llm.serve.parsers.tool.tool_parser_factory import (
     ToolParserFactory,
     resolve_auto_tool_parser,
 )

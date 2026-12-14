@@ -96,11 +96,11 @@ def check_identity(rows: Sequence[ShimRow]) -> List[str]:
 
 _IMPORT_WARNING = re.compile(
     r"^(?P<module>[A-Za-z0-9_.]+) has moved to (?P<location>[A-Za-z0-9_.]+) "
-    r"and will be removed in (?P<release>\S+?)\.$"
+    r"and will be removed in (?P<release>.+?)\.$"
 )
 _READ_WARNING = re.compile(
     r"^(?P<module>[A-Za-z0-9_.]+)\.(?P<name>[A-Za-z0-9_]+) has moved to "
-    r"(?P<location>[A-Za-z0-9_.]+) and will be removed in (?P<release>\S+?)\.$"
+    r"(?P<location>[A-Za-z0-9_.]+) and will be removed in (?P<release>.+?)\.$"
 )
 
 

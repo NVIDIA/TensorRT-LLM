@@ -37,13 +37,13 @@ from tensorrt_llm.serve.openai_protocol import (
     StreamOptions,
     _response_format_to_guided_decoding_params,
 )
-from tensorrt_llm.serve.serving_extensions import apply_model_chat_extensions
-from tensorrt_llm.serve.tool_parser.kimi_k3_tool_parser import (
+from tensorrt_llm.serve.parsers.tool.kimi_k3_tool_parser import (
     KimiK3ToolParser,
     _escape_attr,
     _parse_attrs,
     _unescape_attr,
 )
+from tensorrt_llm.serve.serving_extensions import apply_model_chat_extensions
 
 # The L0 CPU stage invokes registered files with `-m cpu_only`; without this
 # marker every test is deselected and pytest exits with code 5.
