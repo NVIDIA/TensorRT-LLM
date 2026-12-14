@@ -126,5 +126,6 @@ def test_qwen2_process_reward_token_scores(monkeypatch):
     )
     changed_first_score = changed_output[0]
     changed_second_score = changed_output[1]
+    assert torch.isfinite(changed_first_score).all()
     assert not torch.allclose(first_score[-1], changed_first_score[-1], atol=1e-2, rtol=2e-3)
     torch.testing.assert_close(second_score, changed_second_score, atol=1e-2, rtol=2e-3)
