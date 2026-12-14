@@ -19,7 +19,12 @@ from tensorrt_llm._torch.speculative.utils import (
     update_draft_len,
 )
 from tensorrt_llm.executor.base_worker import BaseWorker
-from tensorrt_llm.llmapi import DraftTargetDecodingConfig, KvCacheConfig, NGramDecodingConfig
+from tensorrt_llm.llmapi import (
+    CudaGraphConfig,
+    DraftTargetDecodingConfig,
+    KvCacheConfig,
+    NGramDecodingConfig,
+)
 from tensorrt_llm.llmapi.llm_args import PARDDecodingConfig
 
 
@@ -114,7 +119,7 @@ def test_correctness_across_batch_sizes(
             backend="pytorch",
             attn_backend="TRTLLM",
             disable_overlap_scheduler=True,
-            cuda_graph_config=None,
+            cuda_graph_config=CudaGraphConfig(batch_sizes=[1, 4, 8]),
             max_batch_size=max_batch_size,
             kv_cache_config=kv_cache_config,
             max_seq_len=128,

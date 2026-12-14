@@ -134,7 +134,7 @@ def test_qwen3_draft_target_rejection():
             backend="pytorch",
             attn_backend="TRTLLM",
             disable_overlap_scheduler=True,
-            cuda_graph_config=None,
+            cuda_graph_config=CudaGraphConfig(batch_sizes=[1, 2]),
             max_batch_size=2,
             kv_cache_config=KvCacheConfig(enable_block_reuse=False, max_tokens=2048),
             max_num_tokens=1024,
