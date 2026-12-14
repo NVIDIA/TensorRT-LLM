@@ -158,16 +158,34 @@ class ServingExtension:
 
         Mutates ``request`` in place, deriving chat-template kwargs from
         request-level fields. The default passes a ``reasoning_effort`` the
-        client set through :meth:`normalize_reasoning_effort` and stores the
-        result as ``chat_template_kwargs["reasoning_effort"]``, the key chat
-        templates and custom tokenizers read an effort from (Responses and
-        Messages pass theirs the same way). One already in
-        ``chat_template_kwargs`` wins without normalization; a normalized
-        result of ``None``, empty, or ``"none"`` (which asks for no reasoning
-        rather than for a level) is not passed. An extension that maps the
-        field onto its model's own controls overrides this without calling it;
-        other overrides call it.
+        client set (or one the server injected into ``chat_template_kwargs`` and
+        listed in ``injected_chat_template_kwargs``, such as Anthropic
+        ``output_config.effort``) through :meth:`normalize_reasoning_effort` and
+        stores the result as ``chat_template_kwargs["reasoning_effort"]``, the
+        key chat templates and custom tokenizers read an effort from. One
+        written directly by the client in ``chat_template_kwargs`` wins without
+        normalization; a normalized result of ``None``, empty, or ``"none"``
+        (which asks for no reasoning rather than for a level) is omitted. An
+        extension that maps the field onto its model's own controls overrides
+        this without calling it; other overrides call it.
         """
+        kwargs = request.chat_template_kwargs or {}
+        injected = list(request.injected_chat_template_kwargs or ())
+        if "reasoning_effort" in kwargs:
+            if "reasoning_effort" not in injected:
+                return
+            effort = kwargs["reasoning_effort"]
+            if not isinstance(effort, str):
+                return
+            normalized = self.normalize_reasoning_effort(effort.lower())
+            if not isinstance(normalized, str) or not normalized or normalized == "none":
+                updated = {k: v for k, v in kwargs.items() if k != "reasoning_effort"}
+                request.chat_template_kwargs = updated or None
+                remaining = [k for k in injected if k != "reasoning_effort"]
+                request.injected_chat_template_kwargs = remaining or None
+            else:
+                request.chat_template_kwargs = {**kwargs, "reasoning_effort": normalized}
+            return
         # The field defaults to Harmony's LOW, so only an effort the client set counts.
         if "reasoning_effort" not in request.model_fields_set:
             return
@@ -175,19 +193,13 @@ class ServingExtension:
         if not isinstance(effort, str):
             return
         # Harmony's ReasoningEffort values are capitalized; templates compare lower-case names.
-        effort = effort.lower()
-        kwargs = request.chat_template_kwargs or {}
-        if "reasoning_effort" in kwargs:
-            return
-        effort = self.normalize_reasoning_effort(effort)
+        effort = self.normalize_reasoning_effort(effort.lower())
         if not isinstance(effort, str) or not effort or effort == "none":
             return
         request.chat_template_kwargs = {**kwargs, "reasoning_effort": effort}
         # Derived from an API field, so the unused-kwargs guard must not reject it
         # for a template that does not read it.
-        request.injected_chat_template_kwargs = sorted(
-            {*(request.injected_chat_template_kwargs or ()), "reasoning_effort"}
-        )
+        request.injected_chat_template_kwargs = sorted({*injected, "reasoning_effort"})
 
     def apply_chat_extensions_with_resources(self, request, res: Any) -> None:
         """Like :meth:`apply_chat_extensions`, with render resources ``res`` when needed."""

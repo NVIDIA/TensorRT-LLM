@@ -1720,15 +1720,30 @@ class ChatCompletionRequest(OpenAIBaseModel):
         messages = data.get("messages")
         if not isinstance(messages, list):
             return data
-        for message in messages:
+        copied_messages = None
+        for msg_idx, message in enumerate(messages):
             if not isinstance(message, dict):
                 continue
             tool_calls = message.get("tool_calls")
             if not isinstance(tool_calls, list):
                 continue
-            for call in tool_calls:
-                if isinstance(call, dict):
-                    call.pop("index", None)
+            copied_calls = None
+            for call_idx, call in enumerate(tool_calls):
+                if isinstance(call, dict) and "index" in call:
+                    if copied_calls is None:
+                        copied_calls = list(tool_calls)
+                    copied_calls[call_idx] = {
+                        k: v
+                        for k, v in call.items() if k != "index"
+                    }
+            if copied_calls is not None:
+                if copied_messages is None:
+                    copied_messages = list(messages)
+                copied_messages[msg_idx] = {
+                    **message, "tool_calls": copied_calls
+                }
+        if copied_messages is not None:
+            return {**data, "messages": copied_messages}
         return data
 
     @field_validator("messages", mode="wrap")

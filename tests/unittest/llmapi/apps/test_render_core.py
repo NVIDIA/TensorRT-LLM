@@ -1079,6 +1079,34 @@ class TestRequestedReasoningEffort:
         assert req_explicit.injected_chat_template_kwargs is None
         assert ext_explicit.seen == []
 
+        # Server-injected chat_template_kwargs (e.g. Anthropic output_config.effort)
+        # is normalized in place and dropped if normalize_reasoning_effort returns None.
+        ext_injected = NormalizingExtension()
+        req_injected = chat_request(
+            chat_template_kwargs={"reasoning_effort": "none"},
+            injected_chat_template_kwargs=["reasoning_effort"],
+        )
+        rendered_injected = render_chat(
+            req_injected, resources(tokenizer, extension=ext_injected), tokenize=False
+        ).text
+        assert rendered_injected.startswith("Reasoning Effort: Low|")
+        assert req_injected.chat_template_kwargs == {"reasoning_effort": "low"}
+        assert req_injected.injected_chat_template_kwargs == ["reasoning_effort"]
+        assert ext_injected.seen == ["none"]
+
+        ext_injected_drop = NormalizingExtension()
+        req_injected_drop = chat_request(
+            chat_template_kwargs={"reasoning_effort": "low"},
+            injected_chat_template_kwargs=["reasoning_effort"],
+        )
+        rendered_injected_drop = render_chat(
+            req_injected_drop, resources(tokenizer, extension=ext_injected_drop), tokenize=False
+        ).text
+        assert rendered_injected_drop.startswith("Reasoning Effort: Max|")
+        assert req_injected_drop.chat_template_kwargs is None
+        assert req_injected_drop.injected_chat_template_kwargs is None
+        assert ext_injected_drop.seen == ["low"]
+
 
 class TestFingerprint:
     @pytest.mark.parametrize("model_type", [None, ""])

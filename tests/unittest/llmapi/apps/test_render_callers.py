@@ -507,7 +507,9 @@ class TestRouterWriteBack:
                 {"role": "tool", "tool_call_id": "c1", "content": "ok"},
             ]
 
-        request = chat_request(messages=turn({**call, "index": 0}))
+        replayed_call = {**call, "index": 0}
+        request = chat_request(messages=turn(replayed_call))
+        assert replayed_call["index"] == 0
 
         ids = router._tokenize(request)[0]
 
@@ -537,6 +539,30 @@ class TestRouterWriteBack:
             on_worker = render_chat(sent, resources(effort_tokenizer))
             assert on_worker.text.startswith("Reasoning Effort: High|")
             assert on_worker.token_ids == routed
+
+            # A non-idempotent normalize_reasoning_effort must still produce identical
+            # tokens on router and worker (both top-level and server-injected kwargs).
+            from tensorrt_llm.serve.serving_extensions import ServingExtension
+
+            class _NonIdempotentExt(ServingExtension):
+                def normalize_reasoning_effort(self, effort: str):
+                    return {"none": "low", "low": None}.get(effort, effort)
+
+            ext = _NonIdempotentExt()
+            built._render_resources = lambda model: resources(effort_tokenizer, extension=ext)
+            for req in (
+                chat_request(reasoning_effort="none"),
+                chat_request(
+                    chat_template_kwargs={"reasoning_effort": "none"},
+                    injected_chat_template_kwargs=["reasoning_effort"],
+                ),
+            ):
+                routed_norm = built._tokenize(req)[0]
+                assert req.prompt_token_ids is None
+                forwarded = ChatCompletionRequest(**req.model_dump(mode="json", exclude_unset=True))
+                worker_norm = render_chat(forwarded, resources(effort_tokenizer, extension=ext))
+                assert worker_norm.text.startswith("Reasoning Effort: Low|")
+                assert worker_norm.token_ids == routed_norm
         finally:
             built._test_patcher.stop()
 
