@@ -1,0 +1,61 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Tokens]
+//
+// Token sequences, contiguous token spans, half-open token ranges, and KV-block disambiguated
+// tokens.
+//
+// Note: Vocabulary token identifiers always use `sfixed32` (32-bit fixed-width signed little-endian
+// encoding) so packed repeated fields can be viewed or copied directly as contiguous `int32` arrays
+// without varint decoding.
+
+syntax = "proto3";
+
+package trtllm.engine.type.v2;
+
+// Ordered sequence of vocabulary token identifiers (used for stop sequences, bad-word sequences,
+// and rewritten prompts).
+message TokenSequence {
+  // Vocabulary token identifiers in sequence order.
+  repeated sfixed32 tokens = 1;
+}
+
+// Contiguous span of tokens `[start_position, start_position + token_length)`.
+message TokenSpan {
+  // Zero-based inclusive start token index in the target sequence.
+  uint32 start_position = 1;
+
+  // Number of tokens covered by this span.
+  uint32 token_length = 2;
+}
+
+// Half-open interval `[begin, end)` over zero-based token positions.
+//
+// Valid intervals satisfy `begin <= end`; an empty interval has `begin == end`. The coordinate
+// space (prompt-aligned, generation-aligned, or full-sequence) is specified by the enclosing
+// message.
+message TokenRange {
+  // Inclusive start token index (zero-based).
+  uint32 begin = 1;
+
+  // Exclusive end token index (zero-based); must be greater than or equal to `begin`.
+  uint32 end = 2;
+}
+
+// Disambiguated token entry stored within a cached KV block.
+message UniqueToken {
+  // Token identity: either a vocabulary token ID or a digest-valued multimodal token identifier
+  // (for example a SHA-256 digest under KV cache manager V2).
+  oneof token {
+    // Vocabulary token identifier.
+    sfixed32 token_id = 1;
+
+    // Variable-width binary digest identifying a multimodal token.
+    bytes token_id_bytes = 2;
+  }
+
+  // Auxiliary disambiguating identifier separating identical `token_id` values produced by distinct
+  // multimodal placeholders, adapters, or context scopes; set to `0` for plain text tokens.
+  uint64 extra_id = 3;
+}

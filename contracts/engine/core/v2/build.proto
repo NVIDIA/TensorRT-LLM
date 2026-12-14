@@ -1,0 +1,31 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Build Information]
+//
+// Structured release version and build provenance of an engine or host binary.
+
+syntax = "proto3";
+
+package trtllm.engine.core.v2;
+
+import "engine/core/v2/extension.proto";
+import "engine/type/v2/version.proto";
+
+// Structured release version and build provenance of an engine or host binary.
+message BuildVersion {
+  // Structured semantic release version of the component.
+  trtllm.engine.type.v2.SemanticVersion version = 1;
+
+  // Source-control commit identifier (for example a Git commit SHA), treated as an opaque string.
+  string revision = 2;
+
+  // Build or distribution label (for example a container tag or pre-release identifier), treated as
+  // an opaque display string.
+  string build_label = 3;
+
+  // [#extension-category: trtllm.engine.diagnostics]
+  // Optional component-specific build metadata payloads (compiler toolchain, target GPU
+  // architectures, or build flags).
+  repeated TypedExtensionConfig metadata = 4;
+}

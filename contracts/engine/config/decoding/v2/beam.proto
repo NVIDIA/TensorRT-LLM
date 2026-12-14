@@ -1,0 +1,76 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Beam Search]
+//
+// Beam search decoding configuration (`BeamSearchConfig`) and optional `BeamCapabilities`
+// extension.
+
+syntax = "proto3";
+
+package trtllm.engine.config.decoding.v2;
+
+import "engine/type/v2/domain.proto";
+
+// [#extension: trtllm.engine.sampling]
+// Beam search decoding configuration attached to `SamplingConfig.extensions`.
+//
+// Presence of `BeamSearchConfig` (at most one entry per request) activates beam search decoding
+// (even when `beam_width == 1` and `beam_width_array` is empty). Requires `BeamCapabilities` in
+// `EngineCapabilities.custom_capabilities`. When attached, `SamplingConfig.num_sequences` must be
+// `0` or `1`.
+message BeamSearchConfig {
+  // Number of active beams (`>= 1`). Validated against `BeamCapabilities.beam_width`.
+  uint32 beam_width = 1;
+
+  // Number of completed beams returned to the caller (`1 <= num_return_beams <= beam_width`;
+  // `0` or `> beam_width` fails with `ERROR_CODE_INVALID_ARGUMENT`); unset defaults to
+  // `beam_width`.
+  optional uint32 num_return_beams = 2;
+
+  // Optional per-step dynamic beam width schedule (non-decreasing, each element in
+  // `[1, BeamCapabilities.max_beam_width]`, with the final element held constant for subsequent
+  // steps beyond `len(beam_width_array)`). Active output slots `seq` remain in `[0, current_width)`
+  // with `Frame.replace_from` signaling beam rewrites. Empty disables dynamic width scheduling.
+  // Gated by `BeamCapabilities.width_array`.
+  repeated uint32 beam_width_array = 3;
+
+  // Exponential length penalty applied to sequence scores. Validated against
+  // `BeamCapabilities.length_penalty`.
+  optional float length_penalty = 4;
+
+  // Beam termination policy (`0` = do not stop early, `1` = stop once `beam_width` candidates
+  // complete, negative = never stop before `max_tokens`). Validated against
+  // `BeamCapabilities.early_stopping`.
+  optional int32 early_stopping = 5;
+
+  // Diversity penalty rate encouraging distinct prefixes across beams. Validated against
+  // `BeamCapabilities.diversity_rate`.
+  optional float diversity_rate = 6;
+}
+
+// [#extension: trtllm.engine.capability]
+// Optional capability payload advertised in `EngineCapabilities.custom_capabilities` by engines
+// that support `BeamSearchConfig`.
+//
+// Absence of `BeamCapabilities` indicates beam search is unsupported.
+message BeamCapabilities {
+  // Maximum configured beam width (`<= 1` when beam search is unavailable).
+  uint32 max_beam_width = 1;
+
+  // Exact accepted domain of `BeamSearchConfig.beam_width` (for example discrete `{max_beam_width}`
+  // on engines compiled for a fixed beam width).
+  trtllm.engine.type.v2.Uint32Domain beam_width = 2;
+
+  // Whether `BeamSearchConfig.beam_width_array` is supported.
+  bool width_array = 3;
+
+  // Accepted domain of `BeamSearchConfig.length_penalty`.
+  trtllm.engine.type.v2.FloatDomain length_penalty = 4;
+
+  // Accepted domain of `BeamSearchConfig.early_stopping`.
+  trtllm.engine.type.v2.Int32Domain early_stopping = 5;
+
+  // Accepted domain of `BeamSearchConfig.diversity_rate`.
+  trtllm.engine.type.v2.FloatDomain diversity_rate = 6;
+}

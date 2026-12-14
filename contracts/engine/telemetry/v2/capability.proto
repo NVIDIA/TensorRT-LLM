@@ -1,0 +1,82 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Telemetry Capabilities]
+//
+// Optional capability descriptors for performance metrics (`MetricsCapabilities`), distributed
+// tracing (`TraceCapabilities`), and prefix KV cache event publication (`KvEventsCapabilities`)
+// advertised via `EngineCapabilities.custom_capabilities`.
+
+syntax = "proto3";
+
+package trtllm.engine.telemetry.v2;
+
+import "engine/telemetry/v2/kv_events.proto";
+
+// [#extension: trtllm.engine.capability]
+// Optional capability payload advertised in `EngineCapabilities.custom_capabilities` describing
+// per-request performance metrics and engine iteration telemetry support.
+message MetricsCapabilities {
+  // Supports per-request `RequestTiming` (`MetricsSelection.perf_timing`).
+  bool perf_timing = 1;
+
+  // Supports per-step `TimeBreakdown` (`MetricsSelection.time_breakdown`).
+  bool time_breakdown = 2;
+
+  // Supports decoding iteration and speculative decoding counters
+  // (`MetricsSelection.decoding_stats`).
+  bool decoding_stats = 3;
+
+  // `true` when server configuration forces `RequestTiming` onto every terminal row regardless of
+  // `MetricsSelection.perf_timing`.
+  bool forced_perf_timing = 4;
+
+  // Whether engine `IterationStats` collection is enabled (`ControlService.GetIterationStats` and
+  // session pushes).
+  bool iteration_stats = 5;
+
+  // Ring-buffer capacity for retained `IterationStats` records.
+  uint32 iteration_stats_max_records = 6;
+
+  // Whether `IterationStats.request_stats` per-request breakdowns are populated.
+  bool request_iteration_stats = 7;
+}
+
+// [#extension: trtllm.engine.capability]
+// Optional capability payload advertised in `EngineCapabilities.custom_capabilities` describing
+// distributed tracing span emission.
+message TraceCapabilities {
+  // Informational indicator that the host/engine emits child OpenTelemetry spans parented to
+  // `InferenceRequest.trace`.
+  bool emits_engine_spans = 1;
+}
+
+// [#extension: trtllm.engine.capability]
+// Optional capability payload advertised in `EngineCapabilities.custom_capabilities` describing
+// KV cache event streaming, polling, and direct side-channel publication.
+message KvEventsCapabilities {
+  // Delivery mechanisms supported for `KvEventBatch` streams and polls.
+  enum DeliveryMode {
+    // KV cache events are disabled.
+    NONE = 0;
+
+    // Server-streaming `ControlService.SubscribeKvEvents` only.
+    PUSH = 1;
+
+    // Unary polling `ControlService.GetKvEvents` only.
+    PULL = 2;
+
+    // Both `ControlService.SubscribeKvEvents` push streaming and `ControlService.GetKvEvents`
+    // unary polling.
+    BOTH = 3;
+  }
+
+  // Supported `ControlService` KV event retrieval modes.
+  DeliveryMode mode = 1;
+
+  // Maximum events retained in the engine ring buffer (`0` indicates disabled).
+  uint32 max_buffer_events = 2;
+
+  // Optional direct engine event publication side channels.
+  repeated KvEventSourceInfo side_channels = 3;
+}

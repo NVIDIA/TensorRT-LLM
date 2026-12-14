@@ -1,0 +1,164 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Request Submission]
+//
+// Per-request generation input (`InferenceRequest`) and batch submission acknowledgments
+// (`SubmitAck`, `RejectedRequest`).
+//
+// Note: `InferenceRequest` sits on the per-request submission hot path. Fields are ordered from
+// core per-request parameters (`1..6`), to optional feature configurations (`7..13`), to
+// observability and host hints (`14..16`), reserving `17..39` for future hot-path additions while
+// rare or architecture-specific payloads (such as `EncoderInput`) attach via
+// `InferenceRequest.extensions`.
+
+syntax = "proto3";
+
+package trtllm.engine.inference.v2;
+
+import "engine/config/decoding/v2/sampling.proto";
+import "engine/config/decoding/v2/stop.proto";
+import "engine/config/kv_cache/v2/kv_cache.proto";
+import "engine/config/lora/v2/lora.proto";
+import "engine/config/output/v2/output.proto";
+import "engine/config/scheduling/v2/scheduling.proto";
+import "engine/core/v2/error.proto";
+import "engine/core/v2/extension.proto";
+import "engine/disagg/v2/handoff.proto";
+import "engine/telemetry/v2/tracing.proto";
+
+// [#extension: trtllm.engine.request]
+// Optional `InferenceRequest.extensions` payload supplying encoder input tokens for
+// encoder-decoder architectures. Capability: `ModelCapabilities.is_encoder_decoder`.
+message EncoderInput {
+  // Encoder input token IDs in sequence order.
+  repeated sfixed32 tokens = 1;
+}
+
+// Single generation request submitted inside `SubmitBatch.requests`.
+//
+// Every parameter is scoped strictly to this individual request; there are no batch-wide defaults.
+message InferenceRequest {
+  // --- Core fields ---
+
+  // Session-scoped routing handle assigned by the client (required, must be non-zero `>= 1`).
+  // Must be strictly unique across the entire lifetime of the session (never reused after
+  // `ROW_FLAG_REQUEST_DONE` or `SubmitAck.rejected` so asynchronous blob releases cannot collide
+  // with later requests).
+  uint64 handle = 1;
+
+  // Tokenized input prompt (required, non-empty). Contains unexpanded placeholder tokens for
+  // `MediaModeInput` and expanded tokens for `PreprocessedModeInput`. On a generation-only
+  // disaggregated request (`disagg.generation`), carries `KvHandoff.expanded_prompt_tokens` when
+  // present, otherwise the original prompt tokens.
+  repeated sfixed32 prompt_tokens = 2;
+
+  // Required stopping criteria (`StopConfig.end_token_id` must be populated).
+  trtllm.engine.config.decoding.v2.StopConfig stop = 3;
+
+  // Sampling and logit penalty parameters; unset uses engine defaults.
+  trtllm.engine.config.decoding.v2.SamplingConfig sampling = 4;
+
+  // Logprobs, output tensors, and per-request metrics selections; unset emits tokens only.
+  trtllm.engine.config.output.v2.OutputConfig output = 5;
+
+  // When `true`, incremental output rows are emitted at `ModelCapabilities.stream_interval`; when
+  // `false`, output is withheld until sequence termination (emitted as one row per sequence
+  // whenever it fits within `SessionLimits.max_frame_bytes`, or split across consecutive
+  // continuation rows emitted back-to-back at termination with `ROW_FLAG_SEQ_FINAL` only on the
+  // final row when tokens, logprobs, `PromptLogprobs`, or `TimeBreakdown` exceed
+  // `max_frame_bytes`).
+  bool streaming = 6;
+
+  // --- Optional feature configurations ---
+
+  // [#extension-category: trtllm.engine.multimodal.input]
+  // Optional multimodal input pipeline payload (`MediaModeInput` or `PreprocessedModeInput`);
+  // unset for text-only requests. Capability: `MultimodalCapabilities`.
+  trtllm.engine.core.v2.TypedExtensionConfig multimodal = 7;
+
+  // [#extension-category: trtllm.engine.guided_decoding.constraint]
+  // Optional structured grammar constraint (such as `JsonSchemaConstraint`, `RegexConstraint`,
+  // `GbnfGrammarConstraint`, `LarkGrammarConstraint`, `ChoiceConstraint`, or
+  // `XGrammarConstraint`); unset disables guided decoding. Capability:
+  // `GuidedDecodingCapabilities`.
+  trtllm.engine.core.v2.TypedExtensionConfig guided = 8;
+
+  // [#extension-category: trtllm.engine.logits_processor]
+  // Ordered list of batched logits processors activated for this request (such as
+  // `NamedLogitsProcessor` for runtime-registered processors, or dedicated compiled processor
+  // schemas advertised under `trtllm.engine.logits_processor`). Capability:
+  // `LogitsProcessorCapabilities`.
+  repeated trtllm.engine.core.v2.TypedExtensionConfig logits_processors = 9;
+
+  // Optional LoRA adapter selection; unset runs the base model weights. Capability:
+  // `LoraCapabilities`.
+  trtllm.engine.config.lora.v2.LoraReference lora = 10;
+
+  // Optional KV cache isolation salt, retention policy, and KV hints. Capability:
+  // `KvCacheCapabilities`.
+  trtllm.engine.config.kv_cache.v2.KvCachePolicy kv_cache = 11;
+
+  // Optional priority, DP rank targeting, queue-wait age, and agent/conversation affinity hints.
+  // Capability: `SchedulingCapabilities`.
+  trtllm.engine.config.scheduling.v2.SchedulingConfig scheduling = 12;
+
+  // Optional disaggregated serving parameters. When unset, the request runs as
+  // `EXECUTION_PHASE_AGGREGATED`; when populated, the `DisaggRequestParams.params` branch selects
+  // `EXECUTION_PHASE_CONTEXT_ONLY` (`context`) or `EXECUTION_PHASE_GENERATION_ONLY` (`generation`).
+  // Capability: `DisaggCapabilities`.
+  trtllm.engine.disagg.v2.DisaggRequestParams disagg = 13;
+
+  // --- Observability and runtime hints ---
+
+  // Optional client-assigned correlation identifier (`<= 128` UTF-8 bytes, treated as an atomic
+  // string) for logs, traces, and operator diagnostics; never used for protocol routing or
+  // deduplication.
+  string request_id = 14;
+
+  // Optional W3C Trace Context propagation headers. Capability: `TracingCapabilities`.
+  trtllm.engine.telemetry.v2.W3cTraceContext trace = 15;
+
+  // Co-located client steady-clock arrival timestamp in nanoseconds so host `RequestTiming` can
+  // account for client queueing and IPC serialization latency on the same machine.
+  optional uint64 arrival_monotonic_ns = 16;
+
+  // --- Extensions ---
+
+  // [#extension-category: trtllm.engine.request]
+  // Optional or architecture-specific request payloads (such as `EncoderInput`). Capability:
+  // `EngineCapabilities.supported_extensions`.
+  repeated trtllm.engine.core.v2.TypedExtensionConfig extensions = 40;
+
+  // Reserved for future built-in hot-path request fields.
+  reserved 17 to 39;
+}
+
+// Rejection record for one `InferenceRequest` inside `SubmitAck.rejected`.
+message RejectedRequest {
+  // Zero-based index into the corresponding `SubmitBatch.requests` slice.
+  uint32 batch_index = 1;
+
+  // `InferenceRequest.handle` of the rejected entry (`SubmitBatch.requests[batch_index].handle`);
+  // `0` when the rejected request left `handle` unset or zero.
+  uint64 handle = 2;
+
+  // Structured rejection cause. The rejected submission never emits any `Frame` output rows (for
+  // `ERROR_CODE_DUPLICATE_HANDLE`, the previously accepted request owning that handle continues
+  // unaffected).
+  trtllm.engine.core.v2.ErrorDetail error = 3;
+}
+
+// Batch submission acknowledgment corresponding one-to-one in arrival order with `SubmitBatch`.
+//
+// Ordering guarantee: `SubmitAck` semantically precedes every output row for any `handle` in its
+// `SubmitBatch`. When an output `Frame` is pending, the host piggybacks `SubmitAck` in
+// `Frame.acks`; otherwise it transmits `ServerMessage.submit_ack` immediately.
+message SubmitAck {
+  // 1-based ordinal of the `SubmitBatch` within the session (increments by `1` per batch).
+  uint64 batch_seq = 1;
+
+  // Requests rejected prior to admission; every request in the batch absent from `rejected` was
+  // accepted into the engine.
+  repeated RejectedRequest rejected = 2;
+}

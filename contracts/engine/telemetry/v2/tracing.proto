@@ -1,0 +1,20 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Tracing]
+//
+// W3C Trace Context distributed tracing propagation headers attached to inference requests.
+
+syntax = "proto3";
+
+package trtllm.engine.telemetry.v2;
+
+// W3C Trace Context propagation headers (`https://www.w3.org/TR/trace-context/`).
+message W3cTraceContext {
+  // Standard W3C `traceparent` header value (version, trace-id, parent-id, trace-flags), parsed
+  // externally by OpenTelemetry-compliant W3C propagators.
+  string traceparent = 1;
+
+  // Optional W3C `tracestate` header value carrying vendor-specific trace key-value pairs.
+  string tracestate = 2;
+}

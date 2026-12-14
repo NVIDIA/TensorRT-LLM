@@ -1,0 +1,249 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Session Service]
+//
+// Bidirectional multiplexed inference session stream (`SessionService`).
+//
+// Session lifecycle and invariants:
+//
+// * Each serving frontend opens one `SessionService.Stream` per engine host; the stream serves as
+//   the routing scope for all request `handle` values within that session.
+// * **Opening handshake**: the first `ClientMessage` must be `open` (`SessionOpen`) and the first
+//   `ServerMessage` must be `accepted` (`SessionAccepted`). Major-version mismatches close the
+//   stream with gRPC `FAILED_PRECONDITION`; any other message before `open` closes the stream with
+//   gRPC `INVALID_ARGUMENT`.
+// * **Fault isolation**: single-request errors never close the session. Pre-admission rejections
+//   are reported in `SubmitAck.rejected`, and post-admission runtime errors emit terminal
+//   `FINISH_REASON_ERROR` rows inside `Frame`.
+// * **Stream teardown**: a session closes only on protocol violation (`INVALID_ARGUMENT`), host
+//   drain completion or fatal engine death (preceded by terminal rows and a `SessionNotice`), or
+//   slow-consumer hard watermark / stall timeout (`RESOURCE_EXHAUSTED` with
+//   `ERROR_CODE_SLOW_CONSUMER`).
+// * **Client disconnect cleanup**: when the client cancels or disconnects the stream, the host
+//   cancels all in-flight session requests, reclaims session blobs, and automatically releases any
+//   undelivered context handoffs still queued in the host outbox.
+
+syntax = "proto3";
+
+package trtllm.engine.service.session.v2;
+
+import "engine/capability/v2/capability.proto";
+import "engine/config/lora/v2/lora.proto";
+import "engine/core/v2/execution.proto";
+import "engine/core/v2/extension.proto";
+import "engine/inference/v2/output.proto";
+import "engine/inference/v2/request.proto";
+import "engine/inference/v2/session.proto";
+import "engine/telemetry/v2/iteration_stats.proto";
+import "engine/type/v2/version.proto";
+
+// Initial client-to-host handshake frame (`ClientMessage.open`).
+message SessionOpen {
+  // Highest protocol version (`major.minor`) supported by the client (`major` must equal `2`).
+  trtllm.engine.type.v2.ProtocolVersion version = 1;
+
+  // Human-readable client identifier (hostname, PID, worker role) for logs and monitoring only;
+  // never parsed or used for routing.
+  string client_label = 2;
+
+  // Client delivery and telemetry subscription preferences.
+  trtllm.engine.inference.v2.SessionPreferences preferences = 3;
+
+  // [#extension-category: trtllm.engine.session.open]
+  // Optional handshake extensions.
+  repeated trtllm.engine.core.v2.TypedExtensionConfig extensions = 4;
+}
+
+// Initial host-to-client handshake reply (`ServerMessage.accepted`).
+message SessionAccepted {
+  // Negotiated protocol version in effect for this session (`major = 2`,
+  // `minor = min(client.minor, host.minor)`).
+  trtllm.engine.type.v2.ProtocolVersion version = 1;
+
+  // Host-unique session identifier assigned to this stream.
+  uint64 session_id = 2;
+
+  // Complete host capability snapshot filtered to the negotiated `version`.
+  trtllm.engine.capability.v2.EngineCapabilities capabilities = 3;
+
+  // Framing bounds, admission limits, and backpressure watermarks in effect for this session.
+  trtllm.engine.inference.v2.SessionLimits limits = 4;
+
+  // Host monotonic steady-clock timestamp at handshake (nanoseconds; same-machine diagnostics
+  // only).
+  uint64 host_monotonic_ns = 5;
+
+  // [#extension-category: trtllm.engine.session.accepted]
+  // Optional handshake reply extensions.
+  repeated trtllm.engine.core.v2.TypedExtensionConfig extensions = 6;
+}
+
+// Batch of generation requests submitted on the session (`ClientMessage.submit_batch`).
+//
+// Bounded by `SessionLimits.max_submit_batch_size` and `SessionLimits.max_submit_batch_bytes`. A
+// single batch may mix `EXECUTION_PHASE_AGGREGATED`, `EXECUTION_PHASE_CONTEXT_ONLY`, and
+// `EXECUTION_PHASE_GENERATION_ONLY` requests; handles must be distinct.
+message SubmitBatch {
+  // Ordered requests in this batch.
+  repeated trtllm.engine.inference.v2.InferenceRequest requests = 1;
+
+  // Piggybacked flow-control watermark: highest `Frame.frame_seq` decoded and dispatched by the
+  // client (`0` when no frames have been consumed yet).
+  uint64 consumed_frame_seq = 2;
+}
+
+// Single request cancellation directive inside `CancelBatch.items`.
+message CancelItem {
+  // Session `handle` of the target request.
+  uint64 handle = 1;
+
+  // Client cancellation reason (`CANCEL_REASON_CLIENT_DISCONNECTED`, `CANCEL_REASON_STOP_STRING`,
+  // `CANCEL_REASON_POSTPROC_TERMINATE`, `CANCEL_REASON_DEADLINE_EXCEEDED`, or
+  // `CANCEL_REASON_SHUTDOWN`).
+  trtllm.engine.core.v2.CancelReason reason = 2;
+}
+
+// Explicit list of request handles to cancel in `CancelBatch`.
+message CancelItemList {
+  // Individual request handles to cancel.
+  repeated CancelItem items = 1;
+}
+
+// Session-wide cancellation target in `CancelBatch`.
+message CancelAll {
+  // Cancellation reason applied to every currently in-flight request on this session.
+  trtllm.engine.core.v2.CancelReason reason = 1;
+}
+
+// Asynchronous, idempotent batch cancellation (`ClientMessage.cancel_batch`).
+//
+// Requires no separate acknowledgment: accepted in-flight requests emit their terminal
+// `ROW_FLAG_SEQ_FINAL` rows, while unknown, completed, or already `FINISH_REASON_CONTEXT_DONE`
+// handles are ignored without side effects.
+message CancelBatch {
+  // Cancellation scope: explicit handle list or all in-flight requests on the session.
+  oneof target {
+    // Explicit per-handle cancellations.
+    CancelItemList items = 1;
+
+    // Cancel every currently in-flight request on this session.
+    CancelAll all = 2;
+  }
+
+  // Piggybacked flow-control watermark (`0` when no frames have been consumed yet).
+  uint64 consumed_frame_seq = 3;
+}
+
+// Standalone flow-control progress report (`ClientMessage.progress`) sent when no `SubmitBatch` or
+// `CancelBatch` is immediately outgoing and unacknowledged frames reach the count threshold
+// (`SessionLimits.progress_interval_frames`), the byte threshold
+// (`min(SessionLimits.soft_unconsumed_bytes / 4, SessionLimits.merge_unconsumed_bytes / 2)`), or
+// the timer threshold (`SessionLimits.progress_interval`).
+//
+// Monotonicity rules (applying to `consumed_frame_seq` on `SubmitBatch`, `CancelBatch`, and
+// `ConsumptionProgress`): hosts track `consumed_frame_seq` as a monotonic high-water mark, ignoring
+// stale values smaller than the previously observed watermark and rejecting values exceeding the
+// highest `Frame.frame_seq` emitted so far on this session.
+message ConsumptionProgress {
+  // Highest `Frame.frame_seq` decoded and dispatched by the client.
+  uint64 consumed_frame_seq = 1;
+}
+
+// [#extension: trtllm.engine.session.notice]
+// `SessionNotice.payload` indicating the host has entered drain mode: new submissions are rejected
+// with `ERROR_CODE_DRAINING` while in-flight requests and active KV handoffs finish normally.
+message DrainingNotice {}
+
+// [#extension: trtllm.engine.session.notice]
+// `SessionNotice.payload` indicating fatal engine termination: terminal `ERROR_CODE_ENGINE_DEAD`
+// rows have already been emitted for all in-flight requests, and the host closes the stream
+// immediately after this notice.
+message EngineDeadNotice {}
+
+// [#extension: trtllm.engine.session.notice]
+// `SessionNotice.payload` carrying a full updated `EngineCapabilities` snapshot when static
+// capabilities change at runtime (excluding incremental LoRA residency updates, which use
+// non-barrier `LoraSetDelta`).
+message CapabilitiesChangedNotice {
+  // Complete updated engine capability snapshot.
+  trtllm.engine.capability.v2.EngineCapabilities capabilities = 1;
+}
+
+// Session-wide barrier notification flushing frame coalescing before and after emission.
+message SessionNotice {
+  // [#extension-category: trtllm.engine.session.notice]
+  // Concrete barrier notification payload (`DrainingNotice`, `EngineDeadNotice`,
+  // `CapabilitiesChangedNotice`, or a custom notice extension).
+  trtllm.engine.core.v2.TypedExtensionConfig payload = 1;
+
+  // Human-readable log message (never parsed by clients).
+  string message = 2;
+}
+
+// Client-to-host bidirectional stream envelope.
+//
+// Note: `ClientMessage` wraps every upstream batch and flow-control message on the hot path and
+// reserves `10..19` for future fast-path upstream variants.
+message ClientMessage {
+  // Upstream frame payload; exactly one branch must be populated.
+  oneof payload {
+    // Session opening handshake (must be the first message sent, exactly once).
+    SessionOpen open = 1;
+
+    // Batch of generation requests.
+    SubmitBatch submit_batch = 2;
+
+    // Batch of request cancellations.
+    CancelBatch cancel_batch = 3;
+
+    // Standalone frame consumption progress report.
+    ConsumptionProgress progress = 4;
+  }
+
+  // Reserved for future hot-path upstream stream variants.
+  reserved 10 to 19;
+}
+
+// Host-to-client bidirectional stream envelope.
+//
+// Note: `ServerMessage` wraps every downstream iteration `Frame` on the hot path and reserves
+// `10..19` for future fast-path downstream variants.
+message ServerMessage {
+  // Downstream frame payload; exactly one branch must be populated.
+  oneof payload {
+    // Session handshake acceptance (must be the first message sent, exactly once).
+    SessionAccepted accepted = 1;
+
+    // Columnar output frame (preferentially piggybacks pending `acks`, `iteration_stats`, and
+    // `lora_set_deltas`).
+    trtllm.engine.inference.v2.Frame frame = 2;
+
+    // Standalone `SubmitAck` emitted when no output `Frame` is immediately pending.
+    trtllm.engine.inference.v2.SubmitAck submit_ack = 3;
+
+    // Session-level barrier notification.
+    SessionNotice notice = 4;
+
+    // Standalone `IterationStats` push when no output `Frame` is immediately pending (only on the
+    // single subscribed session).
+    trtllm.engine.telemetry.v2.IterationStats iteration_stats = 5;
+
+    // Standalone non-barrier LoRA residency delta when no output `Frame` is immediately pending.
+    trtllm.engine.config.lora.v2.LoraSetDelta lora_set_delta = 6;
+  }
+
+  // Reserved for future hot-path downstream stream variants.
+  reserved 10 to 19;
+}
+
+// Stateful bidirectional session streaming service between serving frontends and an engine host.
+service SessionService {
+  // Open and run a multiplexed inference session stream.
+  //
+  // If the client exceeds `SessionLimits.hard_unconsumed_bytes` or `SessionLimits.stall_timeout`,
+  // the host cancels the session's in-flight requests and terminates the stream with gRPC
+  // `RESOURCE_EXHAUSTED` carrying an `ErrorDetail` (`code = ERROR_CODE_SLOW_CONSUMER`) in trailing
+  // status details.
+  rpc Stream(stream ClientMessage) returns (stream ServerMessage);
+}

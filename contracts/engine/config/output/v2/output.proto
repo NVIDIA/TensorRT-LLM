@@ -1,0 +1,218 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Outputs]
+//
+// Per-request optional output configuration (`OutputConfig`), log-probability modes and
+// capabilities (`LogprobsMode`, `LogprobsCapabilities`), performance/decoding metrics switches
+// (`MetricsSelection`), and large output tensor selection (`TensorOutputSelection`,
+// `OutputTensorCapabilities`).
+
+syntax = "proto3";
+
+package trtllm.engine.config.output.v2;
+
+import "engine/core/v2/extension.proto";
+import "engine/type/v2/tensor.proto";
+
+// Logit source from which log-probabilities are evaluated.
+enum LogprobsMode {
+  // Unset; uses the engine default (`LOGPROBS_MODE_RAW`).
+  LOGPROBS_MODE_UNSPECIFIED = 0;
+
+  // Log-probabilities computed directly from raw pre-sampling model logits.
+  LOGPROBS_MODE_RAW = 1;
+
+  // Log-probabilities computed after sampling transforms (temperature, top-k, top-p, penalties).
+  LOGPROBS_MODE_PROCESSED = 2;
+}
+
+// Selection of large model tensors to emit alongside token outputs (`OutputConfig.tensors`).
+//
+// Requires `OutputTensorCapabilities` in `EngineCapabilities.custom_capabilities` advertising
+// support for each requested tensor category.
+message TensorOutputSelection {
+  // Emit prompt-aligned `OUTPUT_TENSOR_KIND_CONTEXT_LOGITS` on `PromptInfo.tensors`. Gated by
+  // `OutputTensorCapabilities.context_logits`.
+  bool context_logits = 1;
+
+  // Emit generation-aligned `OUTPUT_TENSOR_KIND_GENERATION_LOGITS` (on `FinalInfo.tensors` when
+  // non-streaming, or as incremental slices in `RowExtra.tensors` when streaming). Gated by
+  // `OutputTensorCapabilities.generation_logits`.
+  bool generation_logits = 2;
+
+  // Emit encoder hidden states `OUTPUT_TENSOR_KIND_ENCODER_OUTPUT` on `PromptInfo.tensors`. Gated
+  // by `OutputTensorCapabilities.encoder_output`.
+  bool encoder_output = 3;
+
+  // Emit MoE expert routing decisions `OUTPUT_TENSOR_KIND_ROUTED_EXPERTS`. Gated by
+  // `OutputTensorCapabilities.routed_experts`.
+  bool routed_experts = 4;
+
+  // Registered names of prompt-aligned `OUTPUT_TENSOR_KIND_ADDITIONAL_CONTEXT` tensors to emit;
+  // each name must appear in `OutputTensorCapabilities.additional_outputs` with
+  // `AdditionalOutputSpec.CONTEXT`.
+  repeated string additional_context_outputs = 5;
+
+  // Registered names of generation-aligned `OUTPUT_TENSOR_KIND_ADDITIONAL_GENERATION` tensors to
+  // emit; each name must appear in `OutputTensorCapabilities.additional_outputs` with
+  // `AdditionalOutputSpec.GENERATION`.
+  repeated string additional_generation_outputs = 6;
+}
+
+// Per-request telemetry and performance timing switches (`OutputConfig.metrics`).
+//
+// Requires `MetricsCapabilities` in `EngineCapabilities.custom_capabilities` for each enabled flag.
+message MetricsSelection {
+  // Populate `RequestTiming` on terminal rows (and `StepMetrics.timing` when streaming). May also
+  // be forced on server-wide via `MetricsCapabilities.forced_perf_timing`.
+  bool perf_timing = 1;
+
+  // Populate fine-grained per-step `TimeBreakdown` on terminal rows. Gated by
+  // `MetricsCapabilities.time_breakdown`.
+  bool time_breakdown = 2;
+
+  // Populate `Frame.decoding_iter` and `SpeculativeDecodingStats`. Gated by
+  // `MetricsCapabilities.decoding_stats`.
+  bool decoding_stats = 3;
+}
+
+// Per-request optional output configuration (`InferenceRequest.output`).
+message OutputConfig {
+  // Generation logprobs top-k count:
+  //
+  // * Unset: generation logprobs disabled.
+  // * `0`: return only the sampled token's logprob.
+  // * `k > 0`: return up to `k` highest-probability candidates per generated token.
+  //
+  // Bounded by `LogprobsCapabilities.max_top_k`.
+  optional uint32 generation_logprobs_top_k = 1;
+
+  // Compute 1-based full-vocabulary rank for sampled generation tokens (`unset` defaults to `true`
+  // when generation logprobs are requested). Gated by `LogprobsCapabilities.rank`.
+  optional bool generation_logprob_rank = 2;
+
+  // Prompt logprobs top-k count:
+  //
+  // * Unset: prompt logprobs disabled.
+  // * `0`: return only evaluated target prompt token logprobs.
+  // * `k > 0`: also return up to `k` top candidates per prompt position.
+  //
+  // Gated by `LogprobsCapabilities.prompt`.
+  optional uint32 prompt_logprobs_top_k = 3;
+
+  // Compute 1-based full-vocabulary rank for prompt logprobs (`unset` inherits the effective
+  // `generation_logprob_rank`, which defaults to `true`). Gated by `LogprobsCapabilities.rank`.
+  optional bool prompt_logprob_rank = 4;
+
+  // Whether requested logprobs are evaluated before or after sampling transforms. Non-zero values
+  // must appear in `LogprobsCapabilities.modes`.
+  LogprobsMode logprobs_mode = 5;
+
+  // Optional large output tensor selections (requires `OutputTensorCapabilities`).
+  TensorOutputSelection tensors = 6;
+
+  // Optional per-request performance and decoding metrics selections (requires
+  // `MetricsCapabilities`).
+  MetricsSelection metrics = 7;
+
+  // [#extension-category: trtllm.engine.output.config]
+  // Pluggable output selection extensions.
+  repeated trtllm.engine.core.v2.TypedExtensionConfig extensions = 8;
+}
+
+// Prompt log-probabilities support (`OutputConfig.prompt_logprobs_top_k`).
+message PromptLogprobsCapability {
+  // Behavior of prompt log-probabilities when prompt blocks hit the prefix KV cache.
+  enum CachedPrefixPolicy {
+    // Unspecified policy.
+    UNSPECIFIED = 0;
+
+    // Prefix cache reuse is bypassed whenever `OutputConfig.prompt_logprobs_top_k` is set so full
+    // `[0, prompt_len)` logprobs are always computed.
+    BYPASS_REUSE = 1;
+
+    // Only non-cached suffix positions are evaluated and returned starting at
+    // `PromptLogprobs.start` (cached positions are omitted rather than padded with `NaN`).
+    PARTIAL = 2;
+  }
+
+  // Whether prompt logprobs are supported.
+  bool supported = 1;
+
+  // Maximum top-k candidates per prompt token (`0` allows target prompt token logprobs only).
+  uint32 max_top_k = 2;
+
+  // Prefix-cache interaction policy when prompt logprobs are requested.
+  CachedPrefixPolicy cached_prefix_policy = 3;
+}
+
+// Generation and prompt log-probabilities capabilities (`EngineCapabilities.logprobs`).
+message LogprobsCapabilities {
+  // Maximum generation logprobs `top_k`:
+  //
+  // * Unset: generation logprobs are unsupported.
+  // * `0`: only the sampled token's logprob is supported.
+  // * `k > 0`: up to `k` top candidates per generated token are supported.
+  optional uint32 max_top_k = 1;
+
+  // Whether 1-based vocabulary ranks (`generation_logprob_rank` and `prompt_logprob_rank`) are
+  // supported.
+  bool rank = 2;
+
+  // Prompt logprobs capability details.
+  PromptLogprobsCapability prompt = 3;
+
+  // Supported `OutputConfig.logprobs_mode` values.
+  repeated LogprobsMode modes = 4;
+}
+
+// Registration of one named model-specific additional output tensor.
+message AdditionalOutputSpec {
+  // Sequence axis along which a named additional output tensor is aligned.
+  enum Axis {
+    // Unspecified axis.
+    UNSPECIFIED = 0;
+
+    // Prompt-aligned tensor delivered on `PromptInfo.tensors`
+    // (`OUTPUT_TENSOR_KIND_ADDITIONAL_CONTEXT`).
+    CONTEXT = 1;
+
+    // Generation-aligned tensor delivered on `FinalInfo.tensors` or streaming `RowExtra.tensors`
+    // (`OUTPUT_TENSOR_KIND_ADDITIONAL_GENERATION`).
+    GENERATION = 2;
+  }
+
+  // Registered tensor identifier, treated as an atomic name.
+  string name = 1;
+
+  // Alignment axis (`AdditionalOutputSpec.CONTEXT` or `AdditionalOutputSpec.GENERATION`).
+  Axis axis = 2;
+
+  // Element data type of the emitted tensor.
+  trtllm.engine.type.v2.DataType dtype = 3;
+}
+
+// [#extension: trtllm.engine.capability]
+// Optional capability payload advertised in `EngineCapabilities.custom_capabilities` by engines
+// that support returning large model output tensors.
+message OutputTensorCapabilities {
+  // Supports `TensorOutputSelection.context_logits`.
+  bool context_logits = 1;
+
+  // Supports `TensorOutputSelection.generation_logits`.
+  bool generation_logits = 2;
+
+  // Supports `TensorOutputSelection.encoder_output`.
+  bool encoder_output = 3;
+
+  // Supports `TensorOutputSelection.routed_experts`.
+  bool routed_experts = 4;
+
+  // Whether `OUTPUT_TENSOR_KIND_ROUTED_EXPERTS` can stream per-step slices (when `false`,
+  // delivered once on `ROW_FLAG_SEQ_FINAL`).
+  bool routed_experts_streaming = 5;
+
+  // Registered named additional output tensors.
+  repeated AdditionalOutputSpec additional_outputs = 6;
+}

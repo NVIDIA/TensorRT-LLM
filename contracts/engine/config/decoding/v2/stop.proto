@@ -1,0 +1,77 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Stopping]
+//
+// Sequence termination and token suppression criteria (`StopConfig`) and their baseline capability
+// declaration (`StopCapabilities`).
+
+syntax = "proto3";
+
+package trtllm.engine.config.decoding.v2;
+
+import "engine/type/v2/domain.proto";
+import "engine/type/v2/token.proto";
+
+// Sequence termination and token suppression criteria (`InferenceRequest.stop`).
+//
+// Note: Text-level detokenization, stop-string suffix trimming, and prompt truncation are frontend
+// responsibilities; the engine operates strictly on token IDs and `TokenSequence` values. When
+// multiple stopping criteria (`end_token_id`, `stop_sequences`, `max_tokens`) are satisfied on the
+// same generated token (after `min_tokens`), the engine may report any satisfied `FinishReason`
+// (no fixed tie-breaking precedence is mandated).
+message StopConfig {
+  // Maximum number of output tokens to generate (`>= 1`, including the first token in disaggregated
+  // serving). When unset, the engine derives the remaining budget from `ModelCapabilities.max_seq_len`
+  // (failing with `ERROR_CODE_CONTEXT_TOO_LONG` if non-positive). Values above the derived limit
+  // are clamped and reported via `PromptInfo.max_tokens_clamped`.
+  optional uint32 max_tokens = 1;
+
+  // Minimum number of generated tokens before `end_token_id` or `stop_sequences` can end the
+  // sequence. Validated against `StopCapabilities.min_tokens`.
+  optional uint32 min_tokens = 2;
+
+  // Required end-of-sequence token ID. Sampling `end_token_id` while `ignore_eos` is `false` ends
+  // generation with `FINISH_REASON_END_ID` and includes `end_token_id` as the final output token.
+  optional sfixed32 end_token_id = 3;
+
+  // Padding token ID; unset defaults to `end_token_id`.
+  optional sfixed32 pad_token_id = 4;
+
+  // When `true`, `end_token_id` does not stop generation (`stop_sequences` remain active if
+  // populated).
+  bool ignore_eos = 5;
+
+  // Token-level stop sequences. Matching any entry ends generation with
+  // `FINISH_REASON_STOP_SEQUENCE` and reports the smallest matching index in `Frame.stop_index`
+  // without trimming matched tokens. Bounded by `StopCapabilities.max_sequences` and
+  // `StopCapabilities.max_sequence_len`.
+  repeated trtllm.engine.type.v2.TokenSequence stop_sequences = 6;
+
+  // Prohibited token sequences suppressed during decoding. Gated by
+  // `StopCapabilities.bad_sequences`.
+  repeated trtllm.engine.type.v2.TokenSequence bad_sequences = 7;
+}
+
+// Stop-sequence and bad-word limits for `StopConfig` (`EngineCapabilities.stop`).
+message StopCapabilities {
+  // Accepted domain of `StopConfig.min_tokens`.
+  trtllm.engine.type.v2.Uint32Domain min_tokens = 1;
+
+  // Maximum number of `StopConfig.stop_sequences` entries (`0` indicates stop sequences are
+  // unsupported).
+  uint32 max_sequences = 2;
+
+  // Maximum token length of each individual stop sequence.
+  uint32 max_sequence_len = 3;
+
+  // Whether `StopConfig.bad_sequences` is supported.
+  bool bad_sequences = 4;
+
+  // Maximum number of `bad_sequences` entries (`0` inherits `max_sequences` or unconstrained).
+  uint32 max_bad_sequences = 5;
+
+  // Maximum token length of each bad-word sequence (`0` inherits `max_sequence_len` or
+  // unconstrained).
+  uint32 max_bad_sequence_len = 6;
+}

@@ -1,0 +1,150 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Engine Load]
+//
+// Point-in-time queue depth, KV block occupancy, per-DP-rank load, and disaggregated handoff
+// state-machine counters (`EngineLoadSnapshot`).
+
+syntax = "proto3";
+
+package trtllm.engine.telemetry.v2;
+
+import "engine/core/v2/extension.proto";
+import "google/protobuf/timestamp.proto";
+
+// Instantaneous load and KV occupancy of a single attention data-parallel (DP) rank.
+message DpRankLoad {
+  // Zero-based attention DP rank index.
+  uint32 dp_rank = 1;
+
+  // Actively executing requests on this rank.
+  uint32 running_requests = 2;
+
+  // Waiting requests queued on this rank.
+  uint32 queued_requests = 3;
+
+  // Primary GPU KV cache blocks currently in use on this rank.
+  uint32 kv_blocks_used = 4;
+
+  // Total primary GPU KV cache blocks on this rank.
+  uint32 kv_blocks_total = 5;
+
+  // Token load across actively executing requests on this rank.
+  uint64 running_tokens = 6;
+
+  // Token load across queued requests on this rank.
+  uint64 waiting_tokens = 7;
+
+  // Wall-clock UTC timestamp when this DP rank sample was captured; unset if unavailable.
+  google.protobuf.Timestamp sampled_at = 8;
+}
+
+// Cumulative and active state-machine counters for disaggregated serving handoffs.
+message DisaggLoadCounters {
+  // Cumulative accepted `EXECUTION_PHASE_AGGREGATED` requests.
+  uint64 accepted_aggregated = 1;
+
+  // Cumulative accepted `EXECUTION_PHASE_CONTEXT_ONLY` requests.
+  uint64 accepted_context_only = 2;
+
+  // Cumulative accepted `EXECUTION_PHASE_GENERATION_ONLY` requests.
+  uint64 accepted_generation_only = 3;
+
+  // Cumulative `FINISH_REASON_CONTEXT_DONE` rows emitted by the context engine.
+  uint64 context_done_emitted = 4;
+
+  // Currently live handoff reservations holding context KV blocks (`CREATED`, `CLAIMED`, or
+  // `TRANSFERRING`); graceful drain completes only once this reaches `0`.
+  uint32 active_handoffs = 5;
+
+  // Cumulative handoffs reclaimed due to TTL expiration.
+  uint64 expired_handoffs = 6;
+
+  // Cumulative handoffs explicitly freed via `ControlService.ReleaseHandoffs`.
+  uint64 released_handoffs = 7;
+
+  // Cumulative handoffs automatically released by the host because the session disconnected before
+  // their `FINISH_REASON_CONTEXT_DONE` rows were flushed.
+  uint64 released_undelivered_handoffs = 8;
+
+  // Cumulative running context requests cancelled via a `ControlService.ReleaseHandoffs`
+  // pending-cancellation tombstone before creating a handoff.
+  uint64 pending_cancelled_handoffs = 9;
+
+  // Cumulative handoffs successfully consumed by generation peers.
+  uint64 consumed_handoffs = 10;
+
+  // Cumulative handoffs terminated due to KV transfer error or timeout.
+  uint64 failed_handoffs = 11;
+
+  // Cumulative firings of the host-side `DisaggCapabilities.gen_max_wait` generation watchdog.
+  uint64 gen_watchdog_fired = 12;
+}
+
+// Point-in-time load snapshot of the host and underlying engine returned by
+// `ControlService.GetLoad`.
+message EngineLoadSnapshot {
+  // --- Request & session occupancy ---
+
+  // Actively executing requests in the engine.
+  uint32 running_requests = 1;
+
+  // Queued requests waiting for engine scheduling.
+  uint32 queued_requests = 2;
+
+  // Total in-flight request handles summed across all open sessions on the host.
+  uint32 inflight_handles = 3;
+
+  // --- KV cache occupancy ---
+
+  // Primary GPU KV cache blocks currently in use.
+  uint32 kv_blocks_used = 4;
+
+  // Total primary GPU KV cache blocks.
+  uint32 kv_blocks_total = 5;
+
+  // Free blocks in the primary GPU KV cache pool at sampling time; unset if unavailable.
+  optional uint32 kv_blocks_free = 6;
+
+  // Secondary host DRAM KV cache blocks currently in use.
+  uint32 kv_blocks_host_used = 7;
+
+  // Total secondary host DRAM KV cache blocks.
+  uint32 kv_blocks_host_total = 8;
+
+  // --- Token & batch load ---
+
+  // Total tokens across running requests.
+  uint64 running_tokens = 9;
+
+  // Total tokens across waiting requests.
+  uint64 waiting_tokens = 10;
+
+  // Active prefill batch size in the most recent iteration.
+  uint32 prefill_batch_size = 11;
+
+  // Active decode batch size in the most recent iteration.
+  uint32 decode_batch_size = 12;
+
+  // --- Breakdowns & sampling metadata ---
+
+  // Disaggregated serving counters; populated when disaggregation is enabled.
+  DisaggLoadCounters disagg = 13;
+
+  // Per-rank load breakdown when attention DP is enabled.
+  repeated DpRankLoad per_dp_rank = 14;
+
+  // Cumulative engine output rows dropped by the host because no live session/handle route
+  // remained (for example late engine output after watchdog termination).
+  uint64 dropped_rows = 15;
+
+  // Wall-clock UTC timestamp when this load snapshot was captured; unset if unavailable.
+  google.protobuf.Timestamp sampled_at = 16;
+
+  // --- Extensions ---
+
+  // [#extension-category: trtllm.engine.telemetry.load]
+  // Pluggable load telemetry extensions.
+  repeated trtllm.engine.core.v2.TypedExtensionConfig extensions = 17;
+}

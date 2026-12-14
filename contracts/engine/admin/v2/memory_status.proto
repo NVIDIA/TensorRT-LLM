@@ -1,0 +1,95 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: GPU Memory Status]
+//
+// Runtime GPU memory parking (sleep/wakeup) subsystem tags and admission lifecycle state
+// (`AdminService.Sleep`, `AdminService.Wakeup`, `AdminService.GetMemoryStatus`).
+
+syntax = "proto3";
+
+package trtllm.engine.admin.v2;
+
+// Engine GPU memory subsystem tag targeted by `AdminService.Sleep` and `AdminService.Wakeup`.
+enum ExecutorMemoryTag {
+  // Unspecified memory tag.
+  EXECUTOR_MEMORY_TAG_UNSPECIFIED = 0;
+
+  // Main target model execution engine and weights.
+  EXECUTOR_MEMORY_TAG_MODEL_ENGINE_MAIN = 1;
+
+  // Speculative draft model execution engine and weights.
+  EXECUTOR_MEMORY_TAG_MODEL_ENGINE_DRAFT = 2;
+
+  // Main model weights storage.
+  EXECUTOR_MEMORY_TAG_MODEL_WEIGHTS_MAIN = 3;
+
+  // Speculative draft model weights storage.
+  EXECUTOR_MEMORY_TAG_MODEL_WEIGHTS_DRAFT = 4;
+
+  // Primary GPU KV cache pools.
+  EXECUTOR_MEMORY_TAG_KV_CACHE = 5;
+
+  // Token sampler workspace and state.
+  EXECUTOR_MEMORY_TAG_SAMPLER = 6;
+
+  // Speculative drafter workspace.
+  EXECUTOR_MEMORY_TAG_DRAFTER = 7;
+
+  // Guided decoding grammar masks and state.
+  EXECUTOR_MEMORY_TAG_GUIDED_DECODER = 8;
+
+  // Speculative decoding resource manager buffers.
+  EXECUTOR_MEMORY_TAG_SPEC_RESOURCES = 9;
+
+  // Dynamic model workspace created during execution.
+  EXECUTOR_MEMORY_TAG_MODEL_EXTRA = 10;
+
+  // Auxiliary executor runtime buffers.
+  EXECUTOR_MEMORY_TAG_EXTRA_RESOURCES = 11;
+}
+
+// Admission lifecycle state of runtime GPU memory management (`AdminService.GetMemoryStatus`).
+enum RuntimeMemoryState {
+  // Unspecified state.
+  RUNTIME_MEMORY_STATE_UNSPECIFIED = 0;
+
+  // All required GPU memory is resident and normal inference is active.
+  RUNTIME_MEMORY_STATE_RUNNING = 1;
+
+  // Draining and releasing GPU physical memory pages (`AdminService.Sleep` in progress).
+  RUNTIME_MEMORY_STATE_PARKING = 2;
+
+  // Selected GPU memory tags are parked/released (`AdminService.Sleep` completed).
+  RUNTIME_MEMORY_STATE_PARKED = 3;
+
+  // Restoring physical memory mappings and weights (`AdminService.Wakeup` in progress).
+  RUNTIME_MEMORY_STATE_WAKING = 4;
+
+  // Terminal failure during memory transition or weight reload; admission is permanently closed.
+  RUNTIME_MEMORY_STATE_FAILED = 5;
+}
+
+// Operation category responsible when `RuntimeMemoryState` enters `RUNTIME_MEMORY_STATE_FAILED`.
+enum RuntimeMemoryFailureReason {
+  // No terminal failure recorded.
+  RUNTIME_MEMORY_FAILURE_REASON_NONE = 0;
+
+  // Weight reload or checkpoint restoration failed.
+  RUNTIME_MEMORY_FAILURE_REASON_CHECKPOINT = 1;
+
+  // Virtual-memory sleep or wakeup transition failed.
+  RUNTIME_MEMORY_FAILURE_REASON_SLEEP_WAKEUP = 2;
+}
+
+// Current runtime memory parking status returned by `AdminService.GetMemoryStatus`.
+message RuntimeMemoryStatus {
+  // Current memory lifecycle state.
+  RuntimeMemoryState state = 1;
+
+  // Memory subsystem tags whose GPU physical pages remain released.
+  repeated ExecutorMemoryTag parked_tags = 2;
+
+  // Terminal failure category when `state` is `RUNTIME_MEMORY_STATE_FAILED`.
+  RuntimeMemoryFailureReason failure_reason = 3;
+}
