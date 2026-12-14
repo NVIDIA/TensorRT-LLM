@@ -338,12 +338,21 @@ class _EncodeRollbackJournal:
                 store.remove_cuda_ipc(sid, keepalive, handle=h)
             elif hasattr(store, "untrack_cuda_ipc"):
                 store.untrack_cuda_ipc(sid, keepalive, handle=h)
-        for callback in reversed(self.on_rollback):
-            callback()
-        self.shm.clear()
-        self.blobs.clear()
-        self.cuda_ipc.clear()
-        self.on_rollback.clear()
+        first_exc: BaseException | None = None
+        try:
+            for callback in reversed(self.on_rollback):
+                try:
+                    callback()
+                except Exception as exc:
+                    if first_exc is None:
+                        first_exc = exc
+        finally:
+            self.shm.clear()
+            self.blobs.clear()
+            self.cuda_ipc.clear()
+            self.on_rollback.clear()
+        if first_exc is not None:
+            raise first_exc
 
     def extend(self, other: _EncodeRollbackJournal) -> None:
         self.shm.extend(other.shm)
@@ -1383,8 +1392,7 @@ def _is_multimodal_tensor(value: object) -> bool:
     if isinstance(value, (RawTensor, pb.common_pb2.TensorRef)):
         return True
     torch_tensor = getattr(sys.modules.get("torch"), "Tensor", ())
-    ndarray = getattr(sys.modules.get("numpy"), "ndarray", ())
-    return isinstance(value, torch_tensor) or isinstance(value, ndarray)
+    return isinstance(value, torch_tensor)
 
 
 def _encode_model_input(
@@ -1605,18 +1613,31 @@ def _encode_legacy_multimodal_inputs(
             return
         from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 
+        failed_exc: Exception | None = None
         for orig_dict, tensor in reversed(handles):
             try:
                 rebuilt_dict = SharedTensorContainer.from_tensor(tensor).dump_to_dict()
-            except (RuntimeError, ValueError, TypeError, OSError):
+            except Exception as exc:
+                if failed_exc is None:
+                    failed_exc = exc
                 continue
             orig_dict.clear()
             orig_dict.update(rebuilt_dict)
         handles.clear()
+        if failed_exc is not None:
+            err = StrictProtoWireError(
+                f"Failed to restore shared tensor handle on serve_engine.v1 rollback: {failed_exc}"
+            )
+            err._unrecoverable_export = True
+            raise err from failed_exc
 
     restorable_cpu_handles: list[tuple[dict[str, object], object]] = []
+    resolved_handles: dict[int, object] = {}
 
     def _resolve_shared_tensor_dict(obj: Mapping[str, object]) -> object:
+        obj_id = id(obj)
+        if obj_id in resolved_handles:
+            return resolved_handles[obj_id]
         from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
         from tensorrt_llm._torch.shared_tensor.shared_tensor import (
             _SharedTensorRebuildMethodRegistry,
@@ -1629,13 +1650,23 @@ def _encode_legacy_multimodal_inputs(
         is_cpu = method_key == _SharedTensorRebuildMethodRegistry.REBUILD_CPU and isinstance(
             obj, dict
         )
+        consumed_cpu = False
         try:
             container = SharedTensorContainer.from_dict(dict(obj))
+            if is_cpu:
+                # from_dict() has consumed the one-shot CPU handle; clear in place so error
+                # cleanup cannot double-release it if get_local_view() fails.
+                consumed_cpu = True
+                obj.clear()
             tensor = container.get_local_view()
-        except RuntimeError as exc:
-            raise StrictProtoWireError(
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            err = StrictProtoWireError(
                 f"Cannot resolve shared tensor handle on serve_engine.v1 wire: {exc}"
-            ) from exc
+            )
+            if consumed_cpu:
+                err._unrecoverable_export = True
+            raise err from exc
+        resolved_handles[obj_id] = tensor
         if is_local:
             restorable_local_handles.append((int(obj["local_token"]), tensor))
         elif is_cpu:
@@ -1744,7 +1775,7 @@ def _encode_legacy_multimodal_inputs(
                 ):
                     raise TypeError(f"model_input key {k!r} under {prefix!r} has no path form")
                 path = f"{prefix}.{k}" if prefix else str(k)
-                if _is_shared_tensor_dict(v):
+                if id(v) in resolved_handles or _is_shared_tensor_dict(v):
                     _append_model_input(path, _resolve_shared_tensor_dict(v))
                 elif isinstance(v, Mapping):
                     _flatten_model_inputs(path, v)
@@ -1752,7 +1783,7 @@ def _encode_legacy_multimodal_inputs(
                     _append_model_input(path, v)
 
     def _append_model_input(path: str, value: object) -> None:
-        if _is_shared_tensor_dict(value):
+        if id(value) in resolved_handles or _is_shared_tensor_dict(value):
             value = _resolve_shared_tensor_dict(value)
         if (
             isinstance(value, list)
@@ -2417,12 +2448,15 @@ def _decode_multimodal(
 ) -> Optional[dict[str, object]]:
     if msg.mode == pb.request_pb2.MULTIMODAL_MODE_NONE:
         return None
+    mode_name = {
+        pb.request_pb2.MULTIMODAL_MODE_MEDIA: "media",
+        pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED: "preprocessed",
+        pb.request_pb2.MULTIMODAL_MODE_EMBEDDINGS: "embeddings",
+    }.get(msg.mode)
+    if mode_name is None:
+        raise ValueError(f"Unsupported multimodal mode: {msg.mode}")
     res: dict[str, object] = {
-        "mode": {
-            pb.request_pb2.MULTIMODAL_MODE_MEDIA: "media",
-            pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED: "preprocessed",
-            pb.request_pb2.MULTIMODAL_MODE_EMBEDDINGS: "embeddings",
-        }[msg.mode],
+        "mode": mode_name,
         "io_options": wc.typed_extension_to_dict(msg.io_options)
         if msg.HasField("io_options")
         else {},

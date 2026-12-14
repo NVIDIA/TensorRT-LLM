@@ -862,6 +862,7 @@ def test_worker_publishes_context_done_and_frontend_adopts_handoff() -> None:
 
 def test_auto_worker_falls_back_for_malformed_results() -> None:
     from tensorrt_llm.executor.zmq_wire.worker_bridge import (
+        get_global_wire_stats,
         reset_global_wire_stats,
         worker_publish_responses,
     )
@@ -870,6 +871,7 @@ def test_auto_worker_falls_back_for_malformed_results() -> None:
     reset_global_wire_stats()
     lane = _CapQueue(key)
     worker = _fake_worker(result_queue=lane)
+    worker._wire_external_tensor_result_clients = {2}
     batch = [
         _EngineResponse(1, 1, _context_result()),
         _EngineResponse(
@@ -879,6 +881,7 @@ def test_auto_worker_falls_back_for_malformed_results() -> None:
     # auto: the whole batch takes the pickle path before any state changes.
     assert worker_publish_responses(worker, batch, mode="auto") is False
     assert lane.sent == [] and worker.popped == []
+    assert get_global_wire_stats()["pickle_fallbacks"] == 1
     reset_global_wire_stats()
 
 
@@ -2959,8 +2962,15 @@ def test_encode_multimodal_preserves_local_shared_tensor_handles_and_wraps_cuda_
         mm_mix.to_tensor("multimodal_data")
         assert torch.equal(mm_mix.multimodal_data["image"]["pixel_values"], src_cpu2)
 
-        # 4c. A legacy encode materializes REBUILD_CPU. Rolling back re-exports the tensor.
-        from tensorrt_llm.executor.zmq_wire.codec import capture_encode_rollback
+        # 4c. A legacy encode materializes REBUILD_CPU. Rolling back through proxy_send_request
+        # when request_sender declines the frame re-exports the tensor back to a usable handle.
+        class _DecliningSender:
+            def __init__(self) -> None:
+                self.received: list[object] = []
+
+            def send(self, frame: object, **_kwargs: object) -> bool:
+                self.received.append(frame)
+                return False
 
         src_cpu3 = torch.arange(16, dtype=torch.float32).reshape(4, 4)
         mm_closed = MultimodalParams(multimodal_data={"image": {"pixel_values": src_cpu3.clone()}})
@@ -2970,9 +2980,18 @@ def test_encode_multimodal_preserves_local_shared_tensor_handles_and_wraps_cuda_
             sampling_params=SamplingParams(max_tokens=4),
             multimodal_params=mm_closed,
         ).set_id(1108)
-        with capture_encode_rollback() as journal:
-            encode_generation_requests([req_closed], legacy_multimodal=True)
-        journal.rollback()
+        declining_sender = _DecliningSender()
+        assert (
+            proxy_send_request(
+                q_dummy,
+                req_closed,
+                mode="auto",
+                request_sender=declining_sender,
+                peer_protocol_minor=2,
+            )
+            is False
+        )
+        assert len(declining_sender.received) == 1
         mm_closed.to_tensor("multimodal_data")
         assert torch.equal(mm_closed.multimodal_data["image"]["pixel_values"], src_cpu3)
 

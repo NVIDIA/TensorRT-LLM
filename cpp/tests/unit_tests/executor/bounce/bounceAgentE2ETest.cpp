@@ -424,9 +424,8 @@ TEST(BounceAgentE2E, MultiAgentManySendersToOneReceiver)
     }
 }
 
-// setScatterOrderStream racing shutdown(): it holds the agent's shared lock across its bounce-state check and
-// the transport call, so it never reads a transport shutdown() is destroying; after shutdown it reports bounce
-// gone.
+// setScatterOrderStream racing shutdown(): it holds the agent's lifecycle lock across its bounce-state check and
+// the transport call, shared before shutdown intent and exclusive afterward. After teardown it reports bounce gone.
 TEST(BounceAgentE2E, OrderStreamCallsRaceShutdown)
 {
     if (!hasCuda())

@@ -949,6 +949,8 @@ class BaseWorker(GenerationExecutor):
             enqueued = True
         finally:
             if not enqueued:
+                if request.multimodal_params is not None:
+                    request.multimodal_params.release_handles()
                 self._results.pop(client_id, None)
                 if origins is not None:
                     origins.pop(client_id, None)

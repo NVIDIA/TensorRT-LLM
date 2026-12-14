@@ -32,7 +32,6 @@ from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.trtllm_bf16 import TrtllmTrtll
 from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from tensorrt_llm._torch.pyexecutor._util import get_kv_cache_manager_cls
 from tensorrt_llm._torch.pyexecutor.config_utils import (
-    MambaKVCacheParams,
     extract_mamba_kv_cache_params,
     get_kimi_linear_layer_masks,
     get_qwen3_hybrid_layer_masks,
@@ -50,6 +49,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import (
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
     MambaHybridCacheManagerV2,
     MixedMambaHybridCacheManager,
+    resolve_mamba_state_layout,
 )
 from tensorrt_llm._torch.pyexecutor.model_loader import (
     ModelLoader,
@@ -1159,6 +1159,31 @@ class Runner:
             "NVFP4": tensorrt_llm.bindings.DataType.NVFP4,
             None: torch_dtype_to_binding(config.torch_dtype),
         }[model_config.quant_config.kv_cache_quant_algo]
+
+        def _resolve_benchmark_state_layout(
+            *,
+            mamba_layer_mask: list[bool],
+            layer_mask: list[bool],
+            layout_spec_config,
+            conv_state_layout: Literal["x_b_c", "q_k_v"],
+        ):
+            recurrent_state_spec = model_config.get_recurrent_state_spec()
+            if recurrent_state_spec is None:
+                raise ValueError(
+                    f"Model config {type(config).__name__} "
+                    f"(architectures={getattr(config, 'architectures', None)!r}) "
+                    "does not declare a recurrent state spec"
+                )
+            return resolve_mamba_state_layout(
+                recurrent_state_spec,
+                mapping,
+                mamba_layer_mask=mamba_layer_mask,
+                full_attention_layer_mask=layer_mask,
+                max_batch_size=max_batch_size,
+                spec_config=layout_spec_config,
+                conv_state_layout=conv_state_layout,
+            )
+
         # Hybrids below also carry MLA fields, but only some of their layers
         # are MLA, so the pure-MLA route must exclude them.
         if is_mla(config) and not is_hybrid_linear(config):
@@ -1186,11 +1211,6 @@ class Runner:
             # Needs its own branch: neither pure-MLA nor pure-mamba fits. KDA
             # recurrent/conv state goes on the mamba side and the MLA latent cache
             # on the paged-KV side. Mirrors `_util._create_kv_cache_manager`.
-            # spec_config=None: it only feeds `num_draft_layers`, and the masks
-            # below come from `layer_indices` instead.
-            mamba_params = extract_mamba_kv_cache_params(
-                config, spec_config=None, quant_config=model_config.quant_config
-            )
             # Dimensions live on the inner config for a composite checkpoint.
             text_config = unwrap_kimi_text_config(config)
             full_layer_mask, full_mamba_layer_mask = get_kimi_linear_layer_masks(config)
@@ -1203,9 +1223,14 @@ class Runner:
                 for i in range(text_config.num_hidden_layers)
             ]
             if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
-                kv_cache_manager = kv_cache_manager_cls(
-                    mamba_params=mamba_params,
+                state_layout = _resolve_benchmark_state_layout(
                     mamba_layer_mask=mamba_layer_mask,
+                    layer_mask=layer_mask,
+                    layout_spec_config=spec_config,
+                    conv_state_layout="q_k_v",
+                )
+                kv_cache_manager = kv_cache_manager_cls(
+                    state_layout=state_layout,
                     kv_cache_config=kv_cache_config,
                     kv_cache_type=tensorrt_llm.bindings.internal.batch_manager.CacheType.SELFKONLY,
                     layer_mask=layer_mask,
@@ -1220,6 +1245,9 @@ class Runner:
                     conv_state_layout="q_k_v",
                 )
             else:
+                # spec_config=None: it only feeds `num_draft_layers`, and the masks
+                # above come from `layer_indices` instead.
+                mamba_params = extract_mamba_kv_cache_params(model_config, spec_config=None)
                 kimi_extra_kwargs = {}
                 if spec_config is not None and issubclass(
                     kv_cache_manager_cls, MixedMambaHybridCacheManager
@@ -1275,21 +1303,14 @@ class Runner:
             num_mamba_layers = sum(mamba_layer_mask)
             num_layers = sum(layer_mask)
             if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
-                mamba_params = MambaKVCacheParams(
-                    state_size=config.ssm_state_size,
-                    conv_kernel=config.conv_kernel,
-                    num_heads=config.mamba_num_heads,
-                    n_groups=config.n_groups,
-                    head_dim=config.mamba_head_dim,
+                state_layout = _resolve_benchmark_state_layout(
                     mamba_layer_mask=mamba_layer_mask,
-                    target_full_attention_layer_mask=layer_mask,
-                    num_mamba_layers=num_mamba_layers,
-                    num_draft_layers=0,
-                    dtype=config.torch_dtype,
-                    mamba_ssm_cache_dtype=model_config.quant_config.mamba_ssm_cache_dtype,
+                    layer_mask=layer_mask,
+                    layout_spec_config=None,
+                    conv_state_layout="x_b_c",
                 )
                 kv_cache_manager = kv_cache_manager_cls(
-                    mamba_params=mamba_params,
+                    state_layout=state_layout,
                     kv_cache_config=kv_cache_config,
                     kv_cache_type=tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
                     layer_mask=layer_mask,
@@ -1340,21 +1361,14 @@ class Runner:
             num_mamba_layers = sum(mamba_layer_mask)
             num_layers = sum(layer_mask)
             if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
-                mamba_params = MambaKVCacheParams(
-                    state_size=config.linear_key_head_dim,
-                    conv_kernel=config.linear_conv_kernel_dim,
-                    num_heads=config.linear_num_value_heads,
-                    n_groups=config.linear_num_key_heads,
-                    head_dim=config.linear_value_head_dim,
+                state_layout = _resolve_benchmark_state_layout(
                     mamba_layer_mask=mamba_layer_mask,
-                    target_full_attention_layer_mask=layer_mask,
-                    num_mamba_layers=num_mamba_layers,
-                    num_draft_layers=0,
-                    dtype=config.torch_dtype,
-                    mamba_ssm_cache_dtype=model_config.quant_config.mamba_ssm_cache_dtype,
+                    layer_mask=layer_mask,
+                    layout_spec_config=None,
+                    conv_state_layout="q_k_v",
                 )
                 kv_cache_manager = kv_cache_manager_cls(
-                    mamba_params=mamba_params,
+                    state_layout=state_layout,
                     kv_cache_config=kv_cache_config,
                     kv_cache_type=tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
                     layer_mask=layer_mask,

@@ -56,6 +56,7 @@ from tensorrt_llm.executor.zmq_wire.disagg_codec import (
     unsupported_request_reason,
 )
 from tensorrt_llm.executor.zmq_wire.tensor_handles import (
+    is_external_tensor_handle,
     is_local_tensor_handle,
     release_external_tensor_handle,
     request_tensor_handles,
@@ -596,15 +597,24 @@ def proxy_send_request(
                 )
                 if h is not None
             )
-        handles.extend(unmaterializable_handles)
-        handles.extend(h for h in request_tensor_handles(request) if not is_local_tensor_handle(h))
+        seen_handle_ids: set[int] = set()
+        for h in unmaterializable_handles:
+            if id(h) not in seen_handle_ids:
+                seen_handle_ids.add(id(h))
+                handles.append(h)
+        for h in request_tensor_handles(request):
+            if not is_local_tensor_handle(h) and id(h) not in seen_handle_ids:
+                seen_handle_ids.add(id(h))
+                handles.append(h)
     export_lock = threading.Lock() if handles else None
 
     def _release_exports() -> None:
         if export_lock is not None:
             with export_lock:
                 while handles:
-                    release_external_tensor_handle(handles.pop())
+                    handle = handles.pop()
+                    if is_external_tensor_handle(handle):
+                        release_external_tensor_handle(handle)
 
     if mode == "off":
         return False
@@ -666,10 +676,19 @@ def proxy_send_request(
                 return False
 
             if legacy_multimodal and handles:
-                raise StrictProtoWireError(
-                    f"Request {request.id} uses multimodal features that require protocol v1.3 "
-                    f"(engine supports v1.{peer_protocol_minor})"
-                )
+                from tensorrt_llm._torch.shared_tensor import _SharedTensorRebuildMethodRegistry
+
+                if unmaterializable_handles or any(
+                    not (
+                        isinstance(h, Mapping)
+                        and h.get("method_key") == _SharedTensorRebuildMethodRegistry.REBUILD_CPU
+                    )
+                    for h in handles
+                ):
+                    raise StrictProtoWireError(
+                        f"Request {request.id} uses multimodal features that require protocol v1.3 "
+                        f"(engine supports v1.{peer_protocol_minor})"
+                    )
             dense_size = dense_embedding_bias_size(request.sampling_params)
             if (
                 dense_size is not None
@@ -685,6 +704,12 @@ def proxy_send_request(
                     strict=strict,
                     legacy_multimodal=legacy_multimodal,
                 )
+            legacy_materialized_cpu = bool(legacy_multimodal and handles)
+            if legacy_materialized_cpu and export_lock is not None:
+                # Legacy v1.2 encoding already materialized CPU handles (with rollback registered
+                # in rb_journal); drop them from handles so _release_exports cannot double-release.
+                with export_lock:
+                    handles.clear()
             shm_locs = shm_locations_in(cmsg)
             req_handle: int | None = None
             if shm_locs and cmsg.submit_batch.requests:
@@ -699,7 +724,16 @@ def proxy_send_request(
             cleaned = False
             cleanup_lock = threading.Lock()
 
-            def _cleanup_on_unsent() -> None:
+            def _release_restored_legacy_handles() -> None:
+                if not legacy_materialized_cpu:
+                    return
+                seen_restored: set[int] = set()
+                for restored in request_tensor_handles(request):
+                    if id(restored) not in seen_restored:
+                        seen_restored.add(id(restored))
+                        release_external_tensor_handle(restored)
+
+            def _cleanup_on_unsent(*, release_restored: bool = False) -> None:
                 nonlocal cleaned
                 with cleanup_lock:
                     if cleaned:
@@ -709,10 +743,22 @@ def proxy_send_request(
                     _clear_pending_shm_handle(state_key, req_handle)
                 if shm_locs:
                     unlink_untracked_shm(shm_locs)
-                rb_journal.rollback()
+                try:
+                    rb_journal.rollback()
+                except StrictProtoWireError as exc:
+                    if getattr(exc, "_unrecoverable_export", False):
+                        _release_restored_legacy_handles()
+                        if not release_restored:
+                            raise
+                        return
+                    raise
+                if release_restored:
+                    _release_restored_legacy_handles()
 
             def _cleanup_on_drop() -> None:
-                _cleanup_on_unsent()
+                # Asynchronous drop happens after proxy_send_request already returned True,
+                # so neither strict nor auto mode will fall back to pickle; reclaim restored handles.
+                _cleanup_on_unsent(release_restored=True)
                 _release_exports()
 
             sent = 0
@@ -752,7 +798,7 @@ def proxy_send_request(
                 # response for the handle arrives, or until engine death / session reset.
                 if sent == 0:
                     original_request._wire_generated_only = False
-                    _cleanup_on_unsent()
+                    _cleanup_on_unsent(release_restored=strict)
             if sent == 0:
                 if strict:
                     _release_exports()
@@ -794,10 +840,11 @@ def proxy_send_request(
             )
         _bump_stat("pickle_fallbacks")
         return False
-    except StrictProtoWireError:
+    except StrictProtoWireError as exc:
         # Includes UnsupportedCallableError (a Python logits processor) and
-        # DisaggNotSupportedError: fields the contract cannot carry.
-        if strict:
+        # DisaggNotSupportedError: fields the contract cannot carry. If a one-shot export
+        # was already consumed before failing, pickle fallback is impossible even in auto mode.
+        if strict or getattr(exc, "_unrecoverable_export", False):
             _release_exports()
             raise
         _bump_stat("pickle_fallbacks")

@@ -391,6 +391,7 @@ def test_vlm_processed_inputs_preserve_nested_pod_types() -> None:
             "tags": ["a", "b"],
             "mixed": [2**53 + 1, 0.5, None, {"inner": (torch.arange(2), {})}],
             "float_list": [0.5, 1.0],
+            "transport_cfg": {"transport": "nixl", "enabled": True},
             "empty": {},
         },
         "mrope_config": {"position_deltas": None},
@@ -541,7 +542,11 @@ def test_result_requires_frontend_opt_in_and_releases_rejected_export(
 def test_strict_send_reclaims_exports_on_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
     released = _record_releases(monkeypatch)
     handle = SharedTensorContainer.from_tensor(torch.ones(2)).dump_to_dict()
-    req = _request(MultimodalParams(multimodal_data={"image": {"pixels": handle}}))
+    req = _request(
+        dp=DisaggregatedParams(
+            request_type="generation_only", multimodal_embedding_handles=[handle]
+        )
+    )
     queue = _Queue()
     with pytest.raises(StrictProtoWireError, match="require protocol v1.3"):
         proxy_send_request(queue, req, mode="strict", peer_protocol_minor=2)
@@ -551,7 +556,11 @@ def test_strict_send_reclaims_exports_on_rejection(monkeypatch: pytest.MonkeyPat
 
 def test_auto_downgrade_preserves_exports_for_pickle(monkeypatch: pytest.MonkeyPatch) -> None:
     handle = SharedTensorContainer.from_tensor(torch.ones(2)).dump_to_dict()
-    req = _request(MultimodalParams(multimodal_data={"image": {"pixels": handle}}))
+    req = _request(
+        dp=DisaggregatedParams(
+            request_type="generation_only", multimodal_embedding_handles=[handle]
+        )
+    )
     released = _record_releases(monkeypatch)
     queue = _Queue()
     assert not proxy_send_request(queue, req, mode="auto", peer_protocol_minor=2)
@@ -565,23 +574,36 @@ def test_auto_downgrade_preserves_exports_for_pickle(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.parametrize("mode", ["off", "auto", "strict"])
-def test_ipc_submit_rejects_and_releases_local_handle(mode: str) -> None:
+def test_ipc_submit_rejects_and_releases_local_handle(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     tensor = torch.ones(3)
     handle = SharedTensorContainer.from_tensor(tensor, local=True).dump_to_dict()
+    cpu_embed = SharedTensorContainer.from_tensor(torch.zeros(2)).dump_to_dict()
+    released = _record_releases(monkeypatch) if mode == "strict" else None
     req = _request(
-        dp=DisaggregatedParams(request_type="context_only", mrope_position_ids_handle=handle)
+        dp=DisaggregatedParams(
+            request_type="context_only",
+            mrope_position_ids_handle=handle,
+            multimodal_embedding_handles=[cpu_embed],
+        )
     )
     queue = _Queue()
     if mode == "strict":
         with pytest.raises(StrictProtoWireError, match="across processes"):
             proxy_send_request(queue, req, mode=mode)
         assert queue.sent == []
-        with pytest.raises(RuntimeError, match="missing from same-process registry"):
-            SharedTensorContainer.from_dict(handle).get_local_view()
+        assert released is not None
+        assert (
+            len([e for e in released if e.get("storage_handle") == cpu_embed["storage_handle"]])
+            == 1
+        )
+        assert len([e for e in released if e.get("local_token") == handle["local_token"]]) == 1
     else:
         assert proxy_send_request(queue, req, mode=mode) is False
         assert queue.sent == []
         assert SharedTensorContainer.from_dict(handle).get_local_view() is tensor
+        SharedTensorContainer.release_dict(cpu_embed)
         reset_global_wire_stats()
 
 
@@ -711,8 +733,10 @@ def test_malformed_multimodal_request_does_not_abort_batch(
 
 def test_expired_result_is_isolated_and_reclaims_exports(monkeypatch: pytest.MonkeyPatch) -> None:
     released = _record_releases(monkeypatch)
+    now_ms = [1_700_000_000_000]
+    monkeypatch.setattr(time, "time_ns", lambda: now_ms[0] * 1_000_000)
     handle = SharedTensorContainer.from_tensor(torch.ones(2)).dump_to_dict()
-    handle["expires_at_unix_ms"] = time.time_ns() // 1_000_000 + 10000
+    handle["expires_at_unix_ms"] = now_ms[0] + 10000
     results = [
         ZmqStepResponse(
             89,
@@ -724,7 +748,7 @@ def test_expired_result_is_isolated_and_reclaims_exports(monkeypatch: pytest.Mon
         ZmqStepResponse(90, 90, result=ZmqStepResult(output_token_ids=[[41]], is_final=True)),
     ]
     frame = encode_step_responses(results, frame_seq=7)
-    monkeypatch.setattr(time, "time_ns", lambda: handle["expires_at_unix_ms"] * 1_000_000)
+    now_ms[0] = handle["expires_at_unix_ms"]
     rejected, sibling = decode_step_frame(frame)
     assert rejected.has_error() and "has expired" in rejected.error_msg
     assert sibling.result.output_token_ids == [[41]]
@@ -745,6 +769,14 @@ def test_repeated_embedding_index_materializes_once_even_in_tuples() -> None:
     first, (second,) = rebuilt.multimodal_params.embeddings
     assert first is second
     torch.testing.assert_close(first, tensor)
+    # Re-exporting locally on a verified-only instance keeps provenance for to_tensor/release_handles.
+    rebuilt.multimodal_params.to_handle("multimodal_data")
+    rebuilt.multimodal_params.to_tensor("multimodal_data")
+    torch.testing.assert_close(rebuilt.multimodal_params.embeddings[0], tensor)
+    rebuilt.multimodal_params.to_handle("multimodal_data")
+    rebuilt.multimodal_params.release_handles()
+    assert rebuilt.multimodal_params.embeddings == [None, (None,)]
+    rebuilt.multimodal_params.multimodal_data["multimodal_embedding"] = [tensor, (tensor,)]
     rebuilt.multimodal_params.to_device("multimodal_data", "meta")
     first, (second,) = rebuilt.multimodal_params.embeddings
     assert first.device.type == second.device.type == "meta"
@@ -752,19 +784,273 @@ def test_repeated_embedding_index_materializes_once_even_in_tuples() -> None:
 
 def test_embedding_expiry_is_rechecked_at_materialization(monkeypatch: pytest.MonkeyPatch) -> None:
     released = _record_releases(monkeypatch)
+    now_ms = [1_700_000_000_000]
+    monkeypatch.setattr(time, "time_ns", lambda: now_ms[0] * 1_000_000)
+    valid = SharedTensorContainer.from_tensor(torch.full((2,), 3.0)).dump_to_dict()
     handle = SharedTensorContainer.from_tensor(torch.ones(2)).dump_to_dict()
     other = SharedTensorContainer.from_tensor(torch.zeros(2)).dump_to_dict()
-    handle["expires_at_unix_ms"] = time.time_ns() // 1_000_000 + 10000
+    handle["expires_at_unix_ms"] = now_ms[0] + 10000
     rebuilt, _ = _round_trip(
         _request(
-            MultimodalParams(multimodal_data={"multimodal_embedding": (handle, other, handle)})
+            MultimodalParams(
+                multimodal_data={"multimodal_embedding": (valid, handle, other, valid, handle)}
+            )
         )
     )
-    monkeypatch.setattr(time, "time_ns", lambda: handle["expires_at_unix_ms"] * 1_000_000)
+    now_ms[0] = handle["expires_at_unix_ms"]
     with pytest.raises(RuntimeError, match="has expired"):
         rebuilt.multimodal_params.to_tensor("multimodal_data")
     assert {entry["storage_handle"] for entry in released} == {
         handle["storage_handle"],
         other["storage_handle"],
     }
+    assert valid["storage_handle"] not in {entry["storage_handle"] for entry in released}
     assert len(released) == 2
+
+
+def test_cuda_uuid_failure_precedes_reduce_tensor(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    import torch.multiprocessing.reductions as reductions
+
+    reduced: list[object] = []
+    monkeypatch.setattr(reductions, "reduce_tensor", lambda t: reduced.append(t))
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev: (_ for _ in ()).throw(RuntimeError("cuda props failed")),
+    )
+    fake_cuda_tensor = types.SimpleNamespace(is_cuda=True, device=torch.device("cpu"))
+    with pytest.raises(RuntimeError, match="cuda props failed"):
+        SharedTensorContainer.from_tensor(fake_cuda_tensor)
+    assert reduced == []
+
+
+def test_unknown_multimodal_mode_isolated_as_request_error() -> None:
+    bad = _request(MultimodalParams(multimodal_data={"image": {"x": [1]}}), request_id=301)
+    good = _request(request_id=302)
+    msg = encode_generation_requests([bad, good])
+    msg.submit_batch.requests[0].mm.mode = 99
+    queue = _Queue()
+    raw = pack_raw_frame(ChannelTag.CLIENT_MESSAGE, 0, msg.SerializeToString(), queue.hmac_key)
+    rejected, sibling = worker_decode_raw_frame(raw, queue.hmac_key)
+    assert isinstance(rejected, ErrorResponse)
+    assert "Unsupported multimodal mode" in rejected.error_msg
+    assert isinstance(sibling, GenerationRequest) and sibling.id == good.id
+
+
+def test_v1_3_numpy_model_input_falls_back_in_auto_and_rejects_in_strict() -> None:
+    import numpy as np
+
+    req = _request(
+        MultimodalParams(multimodal_data={"image": {"extra": np.array([1, 2], dtype=np.int32)}})
+    )
+    queue = _Queue()
+    reset_global_wire_stats()
+    assert proxy_send_request(queue, req, mode="auto") is False
+    assert get_global_wire_stats()["pickle_fallbacks"] == 1
+    with pytest.raises(StrictProtoWireError):
+        proxy_send_request(queue, req, mode="strict")
+    reset_global_wire_stats()
+
+
+def test_v1_2_peer_accepts_preprocessed_cpu_handle_in_strict_mode() -> None:
+    src = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    mm = MultimodalParams(multimodal_data={"image": {"pixel_values": src.clone()}})
+    mm.to_handle("multimodal_data")
+    # Alias the same CPU handle across two paths to verify legacy materialization consumes it once.
+    handle = mm.multimodal_data["image"]["pixel_values"]
+    mm.multimodal_data["image"]["pixel_values_alias"] = handle
+    req = _request(mm, request_id=401)
+    queue = _Queue()
+    assert proxy_send_request(queue, req, mode="strict", peer_protocol_minor=2) is True
+    (raw,) = queue.sent
+    (rebuilt,) = worker_decode_raw_frame(raw, queue.hmac_key)
+    assert isinstance(rebuilt, GenerationRequest)
+    torch.testing.assert_close(
+        rebuilt.multimodal_params.multimodal_data["image"]["pixel_values"], src
+    )
+    torch.testing.assert_close(
+        rebuilt.multimodal_params.multimodal_data["image"]["pixel_values_alias"], src
+    )
+
+
+def test_v1_2_strict_declined_send_reclaims_reexported_cpu_handles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _DecliningSender:
+        def send(self, _frame: object, **_kwargs: object) -> bool:
+            return False
+
+    released = _record_releases(monkeypatch)
+    src = torch.arange(4, dtype=torch.float32)
+    mm = MultimodalParams(multimodal_data={"image": {"pixel_values": src.clone()}})
+    mm.to_handle("multimodal_data")
+    req = _request(mm, request_id=501)
+    queue = _Queue()
+    assert (
+        proxy_send_request(
+            queue,
+            req,
+            mode="strict",
+            request_sender=_DecliningSender(),
+            peer_protocol_minor=2,
+        )
+        is False
+    )
+    assert len(released) == 1
+
+
+def test_get_local_view_failure_does_not_double_release_consumed_handle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    released = _record_releases(monkeypatch)
+    consumed = SharedTensorContainer.from_tensor(torch.ones(2)).dump_to_dict()
+    untouched = SharedTensorContainer.from_tensor(torch.zeros(2)).dump_to_dict()
+    orig_from_dict = SharedTensorContainer.from_dict
+
+    def _failing_view(d: dict) -> SharedTensorContainer:
+        c = orig_from_dict(d)
+        if d.get("storage_handle") == consumed["storage_handle"]:
+            c.get_local_view = lambda: (_ for _ in ()).throw(RuntimeError("bad view"))
+        return c
+
+    monkeypatch.setattr(SharedTensorContainer, "from_dict", staticmethod(_failing_view))
+    mm = MultimodalParams(multimodal_data={"multimodal_embedding": [consumed, untouched]})
+    with pytest.raises(RuntimeError, match="bad view"):
+        mm.to_tensor("multimodal_data")
+    assert {entry["storage_handle"] for entry in released} == {untouched["storage_handle"]}
+    assert len(released) == 1
+
+
+def test_v1_2_async_on_drop_reclaims_reexported_cpu_handles_in_auto_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _AsyncDropSender:
+        def __init__(self) -> None:
+            self.on_drop = None
+
+        def send(self, _frame: object, *, on_drop=None, **_kwargs: object) -> bool:
+            self.on_drop = on_drop
+            return True
+
+    released = _record_releases(monkeypatch)
+    src = torch.arange(4, dtype=torch.float32)
+    mm = MultimodalParams(multimodal_data={"image": {"pixel_values": src.clone()}})
+    mm.to_handle("multimodal_data")
+    req = _request(mm, request_id=502)
+    sender = _AsyncDropSender()
+    queue = _Queue()
+    assert (
+        proxy_send_request(queue, req, mode="auto", request_sender=sender, peer_protocol_minor=2)
+        is True
+    )
+    assert sender.on_drop is not None
+    assert released == []
+    sender.on_drop()
+    assert len(released) == 1
+
+
+@pytest.mark.parametrize("mode", ["strict", "auto"])
+def test_v1_2_legacy_get_local_view_failure_does_not_double_release_consumed_handle(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    released = _record_releases(monkeypatch)
+    consumed = SharedTensorContainer.from_tensor(torch.ones(2)).dump_to_dict()
+    untouched = SharedTensorContainer.from_tensor(torch.zeros(2)).dump_to_dict()
+    consumed_key = consumed["storage_handle"]
+    untouched_key = untouched["storage_handle"]
+    orig_from_dict = SharedTensorContainer.from_dict
+
+    def _failing_view(d: dict) -> SharedTensorContainer:
+        c = orig_from_dict(d)
+        if d.get("storage_handle") == consumed_key:
+            c.get_local_view = lambda: (_ for _ in ()).throw(RuntimeError("bad legacy view"))
+        return c
+
+    monkeypatch.setattr(SharedTensorContainer, "from_dict", staticmethod(_failing_view))
+    req = _request(
+        MultimodalParams(multimodal_data={"image": {"a": consumed, "b": untouched}}),
+        request_id=503,
+    )
+    queue = _Queue()
+    with pytest.raises(StrictProtoWireError, match="bad legacy view"):
+        proxy_send_request(queue, req, mode=mode, peer_protocol_minor=2)
+    assert {entry["storage_handle"] for entry in released} == {untouched_key}
+    assert len(released) == 1
+
+
+@pytest.mark.parametrize("exc_cls", [RuntimeError, KeyError])
+def test_v1_2_auto_rollback_reexport_failure_blocks_pickle_and_releases_siblings(
+    exc_cls: type[Exception], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _DecliningSender:
+        def send(self, _frame: object, **_kwargs: object) -> bool:
+            return False
+
+    released = _record_releases(monkeypatch)
+    h1 = SharedTensorContainer.from_tensor(torch.ones(2)).dump_to_dict()
+    h2 = SharedTensorContainer.from_tensor(torch.zeros(2)).dump_to_dict()
+    h3 = SharedTensorContainer.from_tensor(torch.full((2,), 2.0)).dump_to_dict()
+    orig_from_tensor = SharedTensorContainer.from_tensor
+    calls = [0]
+
+    def _fail_middle_reexport(tensor: torch.Tensor, **kwargs: object) -> SharedTensorContainer:
+        calls[0] += 1
+        if calls[0] == 2:
+            raise exc_cls("reexport failed")
+        return orig_from_tensor(tensor, **kwargs)
+
+    monkeypatch.setattr(SharedTensorContainer, "from_tensor", staticmethod(_fail_middle_reexport))
+    req = _request(
+        MultimodalParams(multimodal_data={"image": {"a": h1, "b": h2, "c": h3}}),
+        request_id=504,
+    )
+    queue = _Queue()
+    with pytest.raises(StrictProtoWireError, match="reexport failed"):
+        proxy_send_request(
+            queue,
+            req,
+            mode="auto",
+            request_sender=_DecliningSender(),
+            peer_protocol_minor=2,
+        )
+    assert calls[0] == 3
+    assert len(released) == 2
+
+
+def test_base_worker_submit_failure_releases_unopened_multimodal_handles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.executor.base_worker import BaseWorker
+
+    released = _record_releases(monkeypatch)
+    handle = SharedTensorContainer.from_tensor(torch.ones(2)).dump_to_dict()
+    req = _request(
+        MultimodalParams(multimodal_data={"multimodal_embedding": [handle]}), request_id=601
+    )
+
+    class _FakeWorker(BaseWorker):
+        enable_postprocess_parallel = False
+
+        def _handle_background_error(self) -> None:
+            return None
+
+    worker = _FakeWorker.__new__(_FakeWorker)
+    worker.doing_shutdown = True
+    worker.start = lambda: None
+    worker.rank = 0
+    worker.proxy_holds_results = True
+    worker.postproc_queues = None
+    worker._get_logprob_params = lambda _req: None
+    worker._results = {}
+    worker._client_id_to_request_id = {}
+    worker._wire_request_origins = {}
+    worker._wire_external_tensor_result_clients = set()
+    worker._get_next_client_id = lambda: 601
+    worker._enqueue_request = lambda _req: (_ for _ in ()).throw(
+        ValueError("prompt exceeds max_seq_len")
+    )
+    with pytest.raises(ValueError, match="max_seq_len"):
+        worker.submit(req)
+    assert released == [handle]

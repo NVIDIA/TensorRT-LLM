@@ -397,12 +397,14 @@ class SharedTensorContainer:
                 "local_token": token,
                 "producer_pid": os.getpid()
             })
+        device_uuid = (str(
+            torch.cuda.get_device_properties(tensor.device).uuid)
+                       if tensor.is_cuda else None)
         rebuild_method, tensor_handle = reductions.reduce_tensor(tensor)
         method_key = _SharedTensorRebuildMethodRegistry.register(rebuild_method)
         container = cls(method_key, tensor_handle)
         if method_key == _SharedTensorRebuildMethodRegistry.REBUILD_CUDA:
-            container._device_uuid = str(
-                torch.cuda.get_device_properties(tensor.device).uuid)
+            container._device_uuid = device_uuid
         return container
 
     @classmethod
@@ -425,7 +427,6 @@ class SharedTensorContainer:
         _check_handle_host(tensor_info)
         expiry = tensor_info.get("expires_at_unix_ms")
         if expiry is not None and expiry <= time.time_ns() // 1_000_000:
-            cls.release_dict(tensor_info)
             raise ValueError("External tensor handle has expired")
         method_key = tensor_info['method_key']
         if method_key == _SharedTensorRebuildMethodRegistry.REBUILD_LOCAL:

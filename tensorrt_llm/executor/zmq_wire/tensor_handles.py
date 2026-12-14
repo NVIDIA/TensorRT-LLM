@@ -457,7 +457,8 @@ def is_external_tensor_handle(value: object) -> bool:
         isinstance(value, Mapping)
         and (
             ("method_key" in value and ("storage_handle" in value or "local_token" in value))
-            or value.get("transport") in ("nixl", "shm_or_blob")
+            or (value.get("transport") == "nixl" and _NIXL_FIELDS.issubset(value))
+            or (value.get("transport") == "shm_or_blob" and _BLOB_FIELDS.issubset(value))
         )
     )
 

@@ -1182,22 +1182,30 @@ class MultimodalParams:
             return tuple(values) if type(input_data) is tuple else values
 
         if isinstance(input_data, dict):
-            if operation in ("to_tensor", "release_handles"
+            if operation in ("to_tensor", "detach_handles", "release_handles"
                              ) and self._is_shared_tensor_dict(input_data):
+                key = id(input_data)
+                if operation == "detach_handles":
+                    seen = kwargs["seen"]
+                    if key not in seen:
+                        seen.add(key)
+                        kwargs["detached"].append(input_data)
+                    return None
                 from tensorrt_llm._torch.shared_tensor import \
                     SharedTensorContainer
 
                 # References to one embedding index alias a single one-shot export.
                 resolved = kwargs["resolved"]
-                key = id(input_data)
                 if key not in resolved:
-                    resolved[key] = None
                     try:
                         if operation == "release_handles":
+                            resolved[key] = None
                             SharedTensorContainer.release_dict(input_data)
                         else:
-                            resolved[key] = SharedTensorContainer.from_dict(
-                                input_data).get_local_view()
+                            container = SharedTensorContainer.from_dict(
+                                input_data)
+                            resolved[key] = None
+                            resolved[key] = container.get_local_view()
                     except (KeyError, OSError, RuntimeError, TypeError,
                             ValueError) as exc:
                         if operation == "release_handles" and kwargs.get(
@@ -1225,8 +1233,13 @@ class MultimodalParams:
                     # Import here to avoid circular imports
                     from tensorrt_llm._torch.shared_tensor import \
                         SharedTensorContainer
-                    return SharedTensorContainer.from_tensor(
+                    handle_dict = SharedTensorContainer.from_tensor(
                         input_data).dump_to_dict()
+                    if self._require_verified_handles:
+                        from tensorrt_llm.executor.zmq_wire.tensor_handles import \
+                            VerifiedTensorHandle
+                        return VerifiedTensorHandle(handle_dict)
+                    return handle_dict
                 except Exception as e:
                     raise RuntimeError(
                         f"Failed to convert tensor to shared tensor: {e}")
@@ -1250,10 +1263,25 @@ class MultimodalParams:
         # For any other type, return as-is
         return input_data
 
+    def _detach_handles(self) -> list[dict[str, Any]]:
+        """Detach and return all shared-tensor handle dicts from ``multimodal_data``."""
+        detached: list[dict[str, Any]] = []
+        self.multimodal_data = self._apply_tensor_operation(
+            self.multimodal_data,
+            "detach_handles",
+            detached=detached,
+            seen=set())
+        return detached
+
     def release_handles(self) -> None:
         """Reclaim exports when preprocessed inputs will not be submitted."""
-        self.multimodal_data = self._apply_tensor_operation(
-            self.multimodal_data, "release_handles", resolved={})
+        from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+
+        for handle in self._detach_handles():
+            try:
+                SharedTensorContainer.release_dict(handle)
+            except Exception as error:
+                logger.error(f"Failed to release multimodal handle: {error}")
 
     def to_handle(self, element: str) -> None:
         """Move specified multimodal data element to shared tensor.
