@@ -1606,8 +1606,8 @@ class AutoTuner:
 
         # If it's tuning mode and cache hit, return the best runner and tactic to avoid redundant profiling.
         if self.is_tuning_mode and is_cache_hit:
-            self._prime_cached_tactics(custom_op, runners, tuning_config,
-                                       inputs, **kwargs)
+            self._prime_cached_tactics_timed(custom_op, runners, tuning_config,
+                                             inputs, **kwargs)
             return (runners[best_runner_id], best_tactic)
 
         # PP rank does not have cache hit, so we try to receive the cache from the previous rank
@@ -1726,8 +1726,8 @@ class AutoTuner:
 
         self._maybe_sync_cache_data(tuning_config.distributed_tuning_strategy,
                                     custom_op)
-        self._prime_cached_tactics(custom_op, runners, tuning_config, inputs,
-                                   **kwargs)
+        self._prime_cached_tactics_timed(custom_op, runners, tuning_config,
+                                         inputs, **kwargs)
 
         # If failed profiling tactics occurs, log the error.
         if new_tuning_failure_occurred:
@@ -2050,7 +2050,6 @@ class AutoTuner:
             tensors = self._prepare_input_tensors(profile, inputs)
             if tuning_config.inputs_pre_hook is not None:
                 tensors = tuning_config.inputs_pre_hook(tensors)
-            prime_start = time.perf_counter()
             try:
                 with nvtx_range(f"{custom_op} prime tactic {tactic}"):
                     if "do_preparation" in inspect.signature(
@@ -2061,9 +2060,6 @@ class AutoTuner:
                                **kwargs)
                     runner(tensors, tactic=tactic, **kwargs)
                 self._primed_cached_tactics.add(key)
-                self.stats.primed_op_seconds[custom_op] = (
-                    self.stats.primed_op_seconds.get(custom_op, 0.0) +
-                    time.perf_counter() - prime_start)
             except Exception as e:
                 try:
                     torch.cuda.synchronize()
@@ -2073,6 +2069,24 @@ class AutoTuner:
                     f"[Autotuner] Priming cached tactic failed for custom_op={custom_op}, "
                     f"runner={type(runner).__name__}, tactic={tactic}, "
                     f"shapes={profile.get_opt_shapes()}. Error: {e}")
+
+    def _prime_cached_tactics_timed(
+        self,
+        custom_op: str,
+        runners: List[TunableRunner],
+        tuning_config: TuningConfig,
+        inputs: List[torch.Tensor],
+        **kwargs,
+    ) -> None:
+        """Run :meth:`_prime_cached_tactics` and record host time when tactics were primed."""
+        before = len(self._primed_cached_tactics)
+        prime_start = time.perf_counter()
+        self._prime_cached_tactics(custom_op, runners, tuning_config, inputs,
+                                   **kwargs)
+        if len(self._primed_cached_tactics) > before:
+            self.stats.primed_op_seconds[custom_op] = (
+                self.stats.primed_op_seconds.get(custom_op, 0.0) +
+                time.perf_counter() - prime_start)
 
     def _profile_runners(
         self,

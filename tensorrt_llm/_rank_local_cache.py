@@ -18,7 +18,7 @@ Multi-node launches sharing ``TRTLLM_CACHE_DIR`` on a network filesystem can rac
 concurrent Triton/Inductor cache writes and observe truncated JSON/cubin files. When opted in
 with ``TLLM_RANK_LOCAL_CACHE=1``, this overrides both ``TRITON_CACHE_DIR`` and
 ``TORCHINDUCTOR_CACHE_DIR`` with per-rank node-local ``0700`` directories under
-``${TLLM_RANK_LOCAL_CACHE_BASE:-<tmp>/trtllm_rank_cache_<uid>}/<namespace>/<rank>/{triton,inductor}``,
+``${TLLM_RANK_LOCAL_CACHE_BASE:-/tmp/trtllm_rank_cache_<uid>}/<namespace>/<rank>/{triton,inductor}``,
 seeds validated settled entries from the shared Triton cache (or ``TLLM_RANK_LOCAL_CACHE_SEED``;
 ``=0`` disables), lets local rank 0 (or any unranked process that creates a tree) write-once
 publish new entries back, and prunes finished trees once all their process locks are released.
@@ -39,7 +39,6 @@ import socket
 import stat
 import struct
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -77,6 +76,9 @@ YOUNG = "young"
 INCOMPLETE = "incomplete"
 INVALID = "invalid"
 
+# This node's local disk, matching tensorrt_llm/_jit_share.py's _DEFAULT_ROOT.
+_DEFAULT_ROOT = "/tmp"  # nosec B108 - node-local, used through a directory of this user alone
+
 _publisher_thread: threading.Thread | None = None
 # Held flock file descriptors keeping this process's cache tree live until process exit.
 _held_locks: list[int] = []
@@ -84,7 +86,7 @@ _held_locks: list[int] = []
 
 def default_base_dir() -> str:
     """Per-user default node-local root so accounts on a shared host never collide."""
-    return os.path.join(tempfile.gettempdir(), f"trtllm_rank_cache_{os.getuid()}")
+    return os.path.join(_DEFAULT_ROOT, f"trtllm_rank_cache_{os.getuid()}")
 
 
 def enabled(env: Mapping[str, str] | None = None) -> bool:
@@ -237,22 +239,37 @@ def _ensure_private_tree(base: str, *parts: str) -> str:
     return cur
 
 
+def _is_exec_mount(path: str) -> bool:
+    """True if ``path`` lies on a mount that allows loading executable shared libraries."""
+    st_noexec = getattr(os, "ST_NOEXEC", 0)
+    if not st_noexec:
+        return True
+    try:
+        return not (os.statvfs(path).f_flag & st_noexec)
+    except OSError:
+        return False
+
+
 def _inherited_tree_valid(root: str) -> bool:
     """True if every directory level from base through triton/inductor and the marker are valid here."""
     ns_dir = os.path.dirname(root)
     base_dir = os.path.dirname(ns_dir)
     if not base_dir or base_dir == ns_dir or ns_dir == root:
         return False
-    return all(
-        _is_private_dir(p)
-        for p in (
-            base_dir,
-            ns_dir,
-            root,
-            os.path.join(root, "triton"),
-            os.path.join(root, "inductor"),
+    return (
+        all(
+            _is_private_dir(p)
+            for p in (
+                base_dir,
+                ns_dir,
+                root,
+                os.path.join(root, "triton"),
+                os.path.join(root, "inductor"),
+            )
         )
-    ) and _is_owned_marker(os.path.join(root, _MARKER_FILE))
+        and _is_exec_mount(base_dir)
+        and _is_owned_marker(os.path.join(root, _MARKER_FILE))
+    )
 
 
 @contextlib.contextmanager
@@ -353,6 +370,7 @@ def _collect_dead_trees(base: str, keep_root: str | None = None) -> list[str]:
             rank_names = os.listdir(ns_path)
         except OSError:
             continue
+        moved = False
         for rname in rank_names:
             if rname.startswith("."):
                 continue
@@ -367,13 +385,12 @@ def _collect_dead_trees(base: str, keep_root: str | None = None) -> list[str]:
             try:
                 os.rename(tree, aside)
                 aside_dirs.append(aside)
+                moved = True
             except OSError:
                 continue
-        try:
-            if not os.listdir(ns_path):
-                os.rmdir(ns_path)
-        except OSError:
-            pass
+        if moved:
+            with contextlib.suppress(OSError):
+                os.rmdir(ns_path)  # ENOTEMPTY while another tree remains
     return aside_dirs
 
 
@@ -773,6 +790,8 @@ def setup() -> None:
         raw_base = os.environ.get(BASE_ENV)
         base = os.path.abspath(os.path.expanduser(raw_base)) if raw_base else default_base_dir()
         _ensure_private_tree(base)
+        if not _is_exec_mount(base):
+            raise PermissionError(f"{base} is mounted noexec; Triton cannot load its modules there")
         with _base_lock(base):
             root = _ensure_private_tree(base, namespace, name)
             triton_dir = _ensure_private_tree(root, "triton")

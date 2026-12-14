@@ -305,10 +305,11 @@ forwarded to dynamically spawned MPI workers.
 
 Set `TLLM_RANK_LOCAL_CACHE=1` before importing TensorRT-LLM to isolate
 `TRITON_CACHE_DIR` and `TORCHINDUCTOR_CACHE_DIR` per rank on node-local disk
-(default `<tmp>/trtllm_rank_cache_<uid>`, override with
-`TLLM_RANK_LOCAL_CACHE_BASE`, which must be node-local, owned by the user,
+(default `/tmp/trtllm_rank_cache_<uid>`; to use a node-local per-job `TMPDIR`,
+point `TLLM_RANK_LOCAL_CACHE_BASE` at a dedicated subdirectory such as
+`$TMPDIR/trtllm_rank_cache`). The base must be node-local, owned by the user,
 not group- or world-writable, on an executable mount, and under trusted parent
-directories; otherwise the process keeps the shared caches). Unlike the
+directories; otherwise the process keeps the shared caches. Unlike the
 defaults table above, this opt-in overrides individually configured
 `TRITON_CACHE_DIR` and `TORCHINDUCTOR_CACHE_DIR` values. Each new tree starts
 with an empty Inductor cache and, when `TRITON_CACHE_DIR` or

@@ -400,9 +400,9 @@ def test_default_base_is_uid_scoped_0700_and_rejects_untrusted_or_inherited_tree
     mods, monkeypatch, tmp_path
 ):
     rlc, _ = mods
-    assert rlc.default_base_dir() == os.path.join(
-        tempfile.gettempdir(), f"trtllm_rank_cache_{os.getuid()}"
-    )
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    assert rlc.default_base_dir() == os.path.join("/tmp", f"trtllm_rank_cache_{os.getuid()}")
     stub_pubs = []
     monkeypatch.setattr(rlc, "_start_publisher", lambda *a, **k: stub_pubs.append((a, k)))
 
@@ -464,6 +464,26 @@ def test_default_base_is_uid_scoped_0700_and_rejects_untrusted_or_inherited_tree
     assert (os.lstat(fresh_base).st_mode & 0o777) == 0o700
     assert "TLLM_RANK_LOCAL_CACHE_DIR" in os.environ
     assert len(stub_pubs) == 1
+
+
+def test_noexec_base_is_refused(mods, monkeypatch, tmp_path):
+    rlc, _ = mods
+    base = tmp_path / "noexec_base"
+    shared_triton = str(tmp_path / "shared_triton")
+    monkeypatch.setenv("TLLM_RANK_LOCAL_CACHE", "1")
+    monkeypatch.setenv("TLLM_RANK_LOCAL_CACHE_BASE", str(base))
+    monkeypatch.setenv("TRITON_CACHE_DIR", shared_triton)
+    real_statvfs = os.statvfs
+    st_noexec = getattr(os, "ST_NOEXEC", 8)
+    monkeypatch.setattr(rlc.os, "ST_NOEXEC", st_noexec, raising=False)
+    monkeypatch.setattr(
+        rlc.os,
+        "statvfs",
+        lambda path: type("_Vfs", (), {"f_flag": real_statvfs(path).f_flag | st_noexec})(),
+    )
+    rlc.setup()
+    assert "TLLM_RANK_LOCAL_CACHE_DIR" not in os.environ
+    assert os.environ["TRITON_CACHE_DIR"] == shared_triton
 
 
 def test_spawned_mpi_workers_and_launcher_stripped_helpers(mods, monkeypatch, tmp_path):
@@ -544,6 +564,8 @@ def test_prune_dead_trees_removes_exited_and_keeps_live_and_unmarked(mods, tmp_p
     unmarked = base / "user_dir" / "keep"
     unmarked.mkdir(parents=True)
     (unmarked / "note.txt").write_text("keep")
+    user_empty = base / "user_empty"
+    user_empty.mkdir()
 
     ready = tmp_path / "ready"
     holder_code = (
@@ -551,7 +573,9 @@ def test_prune_dead_trees_removes_exited_and_keeps_live_and_unmarked(mods, tmp_p
         "sys.path.insert(0, sys.argv[1]); "
         "rlc = importlib.import_module(sys.argv[2]); "
         "rlc.setup(); "
-        "open(sys.argv[3], 'w').write(os.environ['TLLM_RANK_LOCAL_CACHE_DIR']); "
+        "tmp = sys.argv[3] + '.tmp'; "
+        "open(tmp, 'w').write(os.environ['TLLM_RANK_LOCAL_CACHE_DIR']); "
+        "os.rename(tmp, sys.argv[3]); "
         "time.sleep(60)"
     )
     pkg_parent = str(Path(rlc.__file__).resolve().parents[1])
@@ -587,6 +611,7 @@ def test_prune_dead_trees_removes_exited_and_keeps_live_and_unmarked(mods, tmp_p
     assert not child_tree.exists()
     assert not (base / "55.1").exists()
     assert (unmarked / "note.txt").is_file()
+    assert user_empty.is_dir()
 
 
 def test_setup_seed_options_invalid_seed_and_unwritable_base(mods, monkeypatch, tmp_path):
