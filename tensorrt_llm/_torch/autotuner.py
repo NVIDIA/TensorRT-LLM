@@ -620,6 +620,9 @@ class AutoTunerStatistics:
         failed_profiling_count (Dict[str, int]): Number of failed profiling attempts per operation
         tuned_op_profiled_configs (Dict[str, int]): Profiled configurations per operation
         tuned_op_time_cost (Dict[str, float]): Time cost per operation
+        tuned_op_tactic_runs (Dict[str, int]): Attempted tactic runs per operation (timed, single-pair, and failed)
+        tuned_op_first_call_seconds (Dict[str, float]): Host time of each tactic's first call (JIT compile) per operation
+        primed_op_seconds (Dict[str, float]): Host time spent priming cached tactics per operation (inclusive inside tuned_op_time_cost on a miss, standalone on a cache hit)
     """
     cache_misses: int = 0
     cache_miss_config_collection: Dict[str,
@@ -629,9 +632,6 @@ class AutoTunerStatistics:
                                                     default_factory=dict)
     tuned_op_profiled_configs: Dict[str, int] = field(default_factory=dict)
     tuned_op_time_cost: Dict[str, float] = field(default_factory=dict)
-    # Startup accounting: timed tactic runs, first-call host time (JIT compile),
-    # and time spent priming cached tactics (inclusive inside tuned_op_time_cost
-    # on a miss, standalone on a cache-hit prime).
     tuned_op_tactic_runs: Dict[str, int] = field(default_factory=dict)
     tuned_op_first_call_seconds: Dict[str, float] = field(default_factory=dict)
     primed_op_seconds: Dict[str, float] = field(default_factory=dict)
@@ -655,20 +655,26 @@ class AutoTunerStatistics:
         """
         base = since or {}
 
-        def _delta(cur: Dict[str, Any], key: str) -> Dict[str, Any]:
+        def _delta_int(cur: Dict[str, int], key: str) -> Dict[str, int]:
             prev = base.get(key, {})
-            out = {}
-            for op, val in cur.items():
-                diff = val - prev.get(op, 0)
-                if diff > 0:
-                    out[op] = diff
-            return out
+            return {
+                op: int(val - prev.get(op, 0))
+                for op, val in cur.items() if val - prev.get(op, 0) > 0
+            }
 
-        profiles = _delta(self.tuned_op_profiled_configs, "profiles")
-        time_cost = _delta(self.tuned_op_time_cost, "time_cost")
-        tactic_runs = _delta(self.tuned_op_tactic_runs, "tactic_runs")
-        first_calls = _delta(self.tuned_op_first_call_seconds, "first_calls")
-        primed = _delta(self.primed_op_seconds, "primed")
+        def _delta_float(cur: Dict[str, float], key: str) -> Dict[str, float]:
+            prev = base.get(key, {})
+            return {
+                op: val - prev.get(op, 0.0)
+                for op, val in cur.items() if val - prev.get(op, 0.0) > 0.0
+            }
+
+        profiles = _delta_int(self.tuned_op_profiled_configs, "profiles")
+        time_cost = _delta_float(self.tuned_op_time_cost, "time_cost")
+        tactic_runs = _delta_int(self.tuned_op_tactic_runs, "tactic_runs")
+        first_calls = _delta_float(self.tuned_op_first_call_seconds,
+                                   "first_calls")
+        primed = _delta_float(self.primed_op_seconds, "primed")
 
         # On a cache miss, tuned_op_time_cost already includes miss-path priming;
         # use max(time_cost, primed) so miss-path priming is not double-counted.
@@ -687,7 +693,7 @@ class AutoTunerStatistics:
             f"primed={primed.get(op, 0.0):.1f}s)" for op in ops
         ]
         return (
-            f"tuning {total:.1f}s over {len(time_cost)} ops, "
+            f"tuning {total:.1f}s over {len(ops)} ops, "
             f"{sum(profiles.values())} profiles, "
             f"{sum(tactic_runs.values())} tactic runs, "
             f"first calls {first_total:.1f}s, priming {primed_total:.1f}s | " +
@@ -3142,7 +3148,7 @@ class AutoTuner:
         """Return ``(size, index)`` of this rank's tuning group.
 
         The group is the TP group. Helix and Ulysses CP ranks run the same SPMD
-        forward on equal row shares, so both add the CP ranks to the tuning
+        forward on the same shapes, so both add the CP ranks to the tuning
         group. The index matches the TP-major, CP-minor order of
         ``Distributed.tp_cp_allgather``, which merges the results.
         """

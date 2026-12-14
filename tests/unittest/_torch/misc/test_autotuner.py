@@ -2706,7 +2706,7 @@ def test_autotuner_statistics_summary_and_choose_one_deltas(monkeypatch):
         },
     )
     summary = stats.summary()
-    assert "tuning 14.0s over 2 ops, 3 profiles, 8 tactic runs, first calls 2.0s, priming 12.0s" in summary
+    assert "tuning 14.0s over 3 ops, 3 profiles, 8 tactic runs, first calls 2.0s, priming 12.0s" in summary
     assert summary.index("op_slow=") < summary.index(
         "op_cache_hit=") < summary.index("op_mid=")
 
@@ -2724,6 +2724,11 @@ def test_autotuner_statistics_summary_and_choose_one_deltas(monkeypatch):
                 raise RuntimeError("boom")
             return inputs[0]
 
+    # Obtain singleton before patching logger.debug so its _debug_logger is not bound to the mock.
+    tuner = AutoTuner.get()
+    tuner.clear_cache()
+    tuner.reset_statistics()
+
     info_logs, debug_logs = [], []
     monkeypatch.setattr(autotuner.logger, "info", info_logs.append)
     monkeypatch.setattr(autotuner.logger, "debug", debug_logs.append)
@@ -2734,9 +2739,6 @@ def test_autotuner_statistics_summary_and_choose_one_deltas(monkeypatch):
         raising=False,
     )
 
-    tuner = AutoTuner.get()
-    tuner.clear_cache()
-    tuner.reset_statistics()
     x = [torch.zeros(4)]
     cfg = TuningConfig()
 
@@ -2754,7 +2756,7 @@ def test_autotuner_statistics_summary_and_choose_one_deltas(monkeypatch):
     assert len(info_summaries) == 1
     assert "test_op_ok=" in info_summaries[0]
 
-    # A subsequent quiet=True context with no new tuning logs at DEBUG with 0-delta (no stale repeat).
+    # Subsequent quiet=True context with no new tuning logs at DEBUG with 0-delta (no stale repeat).
     info_logs.clear()
     debug_logs.clear()
     with autotune(tune_mode=True, quiet=True):
@@ -2764,6 +2766,16 @@ def test_autotuner_statistics_summary_and_choose_one_deltas(monkeypatch):
     assert len(quiet_summaries) == 1
     assert "tuning 0.0s over 0 ops, 0 profiles, 0 tactic runs" in quiet_summaries[
         0]
+
+    # Positive delta after a non-zero baseline reports only the newly tuned op.
+    info_logs.clear()
+    with autotune(tune_mode=True, quiet=False):
+        tuner.choose_one("test_op_second", [_SingleRunner()], cfg, x)
+    delta_summaries = [m for m in info_logs if "[Autotuner] Summary:" in m]
+    assert len(delta_summaries) == 1
+    assert "over 1 ops, 1 profiles, 1 tactic runs" in delta_summaries[0]
+    assert "test_op_second=" in delta_summaries[0]
+    assert "test_op_ok=" not in delta_summaries[0]
 
 
 @pytest.mark.parametrize("num_tactics", [0, 1, 3, 15, 16, 17])

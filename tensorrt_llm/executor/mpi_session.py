@@ -703,18 +703,8 @@ class MpiPoolSession(MpiSession):
         # Strip the parent's private rank-local cache markers/paths so each
         # spawned MPI worker initializes its own private cache directory and
         # seeds from the original shared Triton path rather than the parent's.
-        if rank_local_root := env.pop("TLLM_RANK_LOCAL_CACHE_DIR", None):
-            env.pop("TLLM_RANK_LOCAL_CACHE_IDENTITY", None)
-            orig_triton = env.pop("TLLM_RANK_LOCAL_CACHE_SHARED_TRITON", "")
-            if env.get("TRITON_CACHE_DIR") == os.path.join(
-                    rank_local_root, "triton"):
-                if orig_triton:
-                    env["TRITON_CACHE_DIR"] = orig_triton
-                else:
-                    env.pop("TRITON_CACHE_DIR", None)
-            if env.get("TORCHINDUCTOR_CACHE_DIR") == os.path.join(
-                    rank_local_root, "inductor"):
-                env.pop("TORCHINDUCTOR_CACHE_DIR", None)
+        from tensorrt_llm._rank_local_cache import strip_inherited_env
+        strip_inherited_env(env)
         workspace_managed = env.get(_FLASHINFER_WORKSPACE_MANAGED_ENV) == "1"
         env.update(self._env_overrides)
         explicit_workspace_override = (_FLASHINFER_WORKSPACE_ENV

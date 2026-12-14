@@ -299,18 +299,28 @@ killed while it writes an entry leaves a `.tmp.<pid>.<hex>` file, which the cach
 and which can be deleted.
 
 The directories are created by their respective consumers when needed.
-TensorRT-LLM does not add cache locking or cleanup; per-rank isolation is
-enabled only for the exceptions described below. The
-configured values are forwarded to dynamically spawned MPI workers.
+TensorRT-LLM does not add cache locking or cleanup, except for the per-rank
+and JIT-share isolation mechanisms described below. The configured values are
+forwarded to dynamically spawned MPI workers.
 
 Set `TLLM_RANK_LOCAL_CACHE=1` before importing TensorRT-LLM to isolate
 `TRITON_CACHE_DIR` and `TORCHINDUCTOR_CACHE_DIR` per rank on node-local disk
-(default `/tmp/trtllm_rank_cache_<uid>`, override with
-`TLLM_RANK_LOCAL_CACHE_BASE`). Unlike the defaults table above, this opt-in
-overrides individually configured `TRITON_CACHE_DIR` and
-`TORCHINDUCTOR_CACHE_DIR` values and uses the prior Triton cache path as a
-read-only seed (`TLLM_RANK_LOCAL_CACHE_SEED=<dir>|0`) and write-once publish
-target for local rank 0.
+(default `<tmp>/trtllm_rank_cache_<uid>`, override with
+`TLLM_RANK_LOCAL_CACHE_BASE`, which must be node-local, owned by the user,
+not group- or world-writable, on an executable mount, and under trusted parent
+directories; otherwise the process keeps the shared caches). Unlike the
+defaults table above, this opt-in overrides individually configured
+`TRITON_CACHE_DIR` and `TORCHINDUCTOR_CACHE_DIR` values. Each new tree starts
+with an empty Inductor cache and, when `TRITON_CACHE_DIR` or
+`TRTLLM_CACHE_DIR` is set, seeds settled validated entries from that shared
+Triton path (up to 300 s; override with `TLLM_RANK_LOCAL_CACHE_SEED=<abs_dir>`,
+`1` for default, or `0` to disable) while local rank 0 (or any unranked process
+creating a tree) write-once publishes newly compiled entries back every 60 s
+for 45 minutes. Same-rank helpers without launcher variables adopt their
+parent's verified local tree without re-copying; under Ray, workers on the
+driver's node adopt its tree while workers on remote nodes build checked local
+trees of their own. Active trees hold per-process file locks and are pruned on
+later startups once all their processes have exited.
 
 Configuring `TRTLLM_DG_CACHE_DIR`, either directly or through
 `TRTLLM_CACHE_DIR`, also defaults `TRTLLM_DG_JIT_DUMP_CUBIN` to `1` so its
