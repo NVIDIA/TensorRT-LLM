@@ -15,37 +15,39 @@
 
 """CUDA handoff from the producer stream to the MP4 writer."""
 
-import shutil
+import sys
 import threading
+import wave
 from pathlib import Path
 
 import pytest
 import torch
 
 from tensorrt_llm._torch.visual_gen.stream_encode import StreamingMp4Encoder
-from tensorrt_llm.media.encoding import save_videos
 
 
-@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="requires the ffmpeg CLI")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_streamed_cuda_chunks_and_audio_match_cpu_encode(tmp_path: Path, monkeypatch) -> None:
+def test_streamed_cuda_chunks_and_audio_reach_writer(monkeypatch) -> None:
     rng = torch.Generator().manual_seed(17)
     frames = torch.randint(256, (8, 32, 32, 3), dtype=torch.uint8, generator=rng)
-    audio = torch.rand(1, 2, 4096, generator=rng) * 2 - 1
-    frame_rate, sample_rate = 24.0, 24000
-    (reference,) = save_videos(
-        frames[None],
-        [str(tmp_path / "reference")],
-        audios=audio,
-        frame_rate=frame_rate,
-        audio_sample_rate=sample_rate,
-        format="mp4",
-    )
+    audio = torch.randint(-32768, 32768, (1, 2, 8000), dtype=torch.int16, generator=rng)
+    encoder = StreamingMp4Encoder(len(frames), 24.0, 24000)
 
-    encoder = StreamingMp4Encoder(len(frames), frame_rate, sample_rate)
+    # Keep the real writer, pipe and WAV handoff. Capture its RGB input before compression.
+    def capture_command(width, height, frame_rate, audio_path, output_path):
+        assert (width, height, frame_rate) == (32, 32, 24.0)
+        assert Path(audio_path).is_file()
+        return [
+            sys.executable,
+            "-c",
+            "import sys; from pathlib import Path; Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())",
+            output_path,
+        ]
+
+    monkeypatch.setattr(encoder._encoder, "command", capture_command)
     producer = torch.cuda.Stream()
     # Small copies can finish before the writer runs even with the wrong event.
-    # Observe the real handoffs as well as their encoded output.
+    # Observe the real handoffs as well as the bytes delivered to the writer.
     recorded = []
     waited = []
     record = torch.cuda.Event.record
@@ -76,6 +78,9 @@ def test_streamed_cuda_chunks_and_audio_match_cpu_encode(tmp_path: Path, monkeyp
         assert len(recorded) == 3  # Audio and both frame chunks.
         assert all(stream == producer for _, stream in recorded)
         assert [id(event) for event, _ in recorded] == [id(event) for event in waited]
-        assert Path(streamed).read_bytes() == Path(reference).read_bytes()
+        assert Path(streamed).read_bytes() == frames.numpy().tobytes()
+        with wave.open(str(Path(encoder.directory) / "audio.wav"), "rb") as wav:
+            assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (2, 2, 24000)
+            assert wav.readframes(wav.getnframes()) == audio[0].T.contiguous().numpy().tobytes()
     finally:
         encoder.discard()
