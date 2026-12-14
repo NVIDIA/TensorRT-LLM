@@ -79,15 +79,16 @@ def _layer_norm_fwd_1pass_kernel(
     # Map the program id to the row of X and Y it should compute.
     row = tl.program_id(0)
     group = tl.program_id(1)
-    X += row * stride_x_row + group * N
-    Y += row * stride_y_row + group * N
+    # int64: row * stride_row can exceed INT32_MAX for a long prefill, as for Z.
+    X += tl.cast(row, tl.int64) * stride_x_row + group * N
+    Y += tl.cast(row, tl.int64) * stride_y_row + group * N
     if HAS_Z:
         # Cast to int64 to avoid overflow: row * stride_z_row can exceed INT32_MAX
         # when Z is a non-contiguous slice (e.g., 131071 * 22656 = 2,969,544,576)
         Z += tl.cast(row, tl.int64) * stride_z_row + group * N
     if not IS_RMS_NORM:
-        Mean += group * M
-    Rstd += group * M
+        Mean += tl.cast(group, tl.int64) * M
+    Rstd += tl.cast(group, tl.int64) * M
     W += group * N
     if HAS_BIAS:
         B += group * N
