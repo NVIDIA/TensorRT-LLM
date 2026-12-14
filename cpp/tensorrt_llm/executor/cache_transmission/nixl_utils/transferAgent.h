@@ -114,7 +114,8 @@ public:
     NixlTransferAgent(BaseAgentConfig const& config);
     ~NixlTransferAgent();
 
-    /// Synchronously release NIXL agent / UCX / prog_thread. Idempotent.
+    /// Close public admission, then synchronously release NIXL agent / UCX / prog_thread.
+    /// Concurrent and repeated calls wait for teardown and are idempotent.
     void shutdown() noexcept;
 
     void registerMemory(RegisterDescs const& descs) override;
@@ -167,6 +168,14 @@ public:
     {
         return mBounce != nullptr;
     }
+
+    /// Enqueue bounce receive scatters on the CUDA stream `stream` (a cudaStream_t passed as an
+    /// integer handle; 0 restores the private copy streams), so each scatter runs between the model
+    /// forwards queued on that stream instead of concurrently with them. Returns whether the stream is
+    /// now in effect: false when bounce is inactive, the scatter_on_order_stream knob is off, or the
+    /// stream belongs to another device. After shutdown is requested, waits for exclusive lifecycle access
+    /// and reports the live receiver's result or false after transport removal, not transfer retirement.
+    bool setScatterOrderStream(std::uintptr_t stream);
 
     [[nodiscard]] bool peerSupportsBounce(std::string const& name) const;
 
@@ -252,11 +261,12 @@ private:
     uint32_t mNumWorkers{1};
     std::optional<int> mNumaNode{std::nullopt};
     std::atomic<std::size_t> mLastSubmittedDescCount{0};
-    std::atomic<bool> mShutdown{false};
+    std::atomic<bool> mShutdown{false}; //!< Admission is closed; only !mRawAgent under mLock proves teardown complete.
 
     /// Serializes (a) wrapper-map mutations vs reads and (b) drain-on-shutdown.
     /// Writers (register/deregister/load/invalidate/shutdown) take unique_lock;
-    /// readers (submit / getLocalAgentDesc / checkRemoteDescs / etc.) take shared_lock.
+    /// public readers check mShutdown before shared_lock and recheck while locked.
+    /// Stream setters use unique_lock after intent; capability queries can refuse without locking.
     mutable std::shared_mutex mLock;
 
     /// Local VMM region info (from registerMemory). Keyed by local virtual address.

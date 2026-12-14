@@ -79,6 +79,7 @@ stress:
 
 accuracy:
   model_name: deepseek-ai/DeepSeek-V4.1-Flash
-  quant_algo: MIXED_PRECISION
+  ref_accuracy: 91.96
+  threshold: 90.05
   scores_filter: exact_match,flexible-extract
   min_acceptance_length: 3.0

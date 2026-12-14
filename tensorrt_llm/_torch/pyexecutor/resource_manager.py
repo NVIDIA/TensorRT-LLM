@@ -179,6 +179,15 @@ def is_context_only_kv_cache(
     return kv_cache_manager is not None and kv_cache_manager.is_context_only_cache is True
 
 
+def cache_keeps_recurrent_state(kv_cache_manager: object) -> bool:
+    """Whether a cache manager, or a cache manager class, keeps recurrent (conv/SSM) state.
+
+    The manager answers for the model and not for its rank: a hybrid manager
+    whose rank holds no recurrent layer still answers ``True``.
+    """
+    return getattr(kv_cache_manager, "keeps_recurrent_state", False) is True
+
+
 def compute_page_count(token_count: int, tokens_per_page: int) -> int:
     return (token_count + tokens_per_page) // tokens_per_page
 
@@ -253,7 +262,8 @@ class BaseResourceManager(ABC):
     is_context_only_cache: bool = False
     # True on the cache manager of a model with recurrent (conv/SSM) layers, on
     # every rank, including a pipeline rank that holds none of them; ask
-    # ``has_state_layers()`` for this rank's layout.
+    # ``has_state_layers()`` for this rank's layout (see
+    # ``cache_keeps_recurrent_state``).
     keeps_recurrent_state: bool = False
 
     @abstractmethod

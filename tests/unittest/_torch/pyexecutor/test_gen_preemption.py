@@ -403,7 +403,7 @@ def drafter(kind, num_slots=4):
         meta = object.__new__(dflash.DFlashSpecMetadata)
         meta._batch_indices_buffer = DeviceCopyBuffer(torch.zeros(num_slots, dtype=torch.int))
         meta.batch_indices_cuda = meta._batch_indices_buffer.tensor
-        meta._dflash_worker = worker
+        setattr(meta, "_dflash_worker", worker)
         meta.host_position_ids = torch.zeros(num_slots, dtype=torch.long)
         meta.seq_lens = [1] * num_slots
     else:
@@ -423,7 +423,7 @@ def drafter(kind, num_slots=4):
 
     def prepare(ids, paused=()):
         meta.request_ids, meta.num_generations = list(ids), len(ids)
-        meta.paused_in_place_ids = frozenset(paused)
+        setattr(meta, "paused_in_place_ids", frozenset(paused))
         with patch(f"tensorrt_llm._torch.speculative.{kind}.prefer_pinned", return_value=False):
             meta.prepare()
 

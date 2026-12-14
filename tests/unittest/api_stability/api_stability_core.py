@@ -7,6 +7,7 @@ import inspect
 import os
 import pathlib
 from collections.abc import Mapping
+# pyrefly: ignore [missing-module-attribute]
 from dataclasses import _HAS_DEFAULT_FACTORY_CLASS, dataclass, fields
 from pprint import pprint
 from types import MethodType, NoneType
