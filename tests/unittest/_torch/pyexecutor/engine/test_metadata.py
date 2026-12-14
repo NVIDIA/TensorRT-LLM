@@ -549,3 +549,54 @@ def test_build_feature_attention_metadata_rejections(monkeypatch: pytest.MonkeyP
                 max_draft_len=3,
             )
         )
+
+
+def test_build_feature_attention_metadata_attaches_recurrent_state_via_keeps_recurrent_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
+    from tensorrt_llm._torch.attention.metadata import base as metadata_base
+    from tensorrt_llm._torch.attention.metadata.recurrent import RecurrentStateMetadata
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
+        BaseMambaCacheManager,
+    )
+
+    class _RecurrentManager:
+        keeps_recurrent_state = True
+
+    manager = _RecurrentManager()
+    assert not isinstance(manager, BaseMambaCacheManager)
+
+    captured: dict[str, Any] = {}
+    sentinel_metadata = object()
+    sentinel_mamba_cls = type("_FakeMambaMetadata", (), {})
+
+    def _fake_build_metadata(metadata_types: list[type], engine_inputs: Any) -> Any:
+        captured["metadata_types"] = list(metadata_types)
+        captured["engine_inputs"] = engine_inputs
+        return sentinel_metadata
+
+    monkeypatch.setattr(metadata_base, "build_metadata", _fake_build_metadata)
+
+    model_config = SimpleNamespace(
+        pretrained_config=SimpleNamespace(is_encoder_decoder=False),
+        sparse_attention_config=None,
+        enable_flash_mla=False,
+        is_generation=True,
+    )
+    result = build_feature_attention_metadata(
+        model_config,
+        max_batch_size=2,
+        max_num_tokens=16,
+        max_beam_width=1,
+        attention_backend=TrtllmAttention,
+        attention_runtime_features=AttentionRuntimeFeatures(),
+        mapping=Mapping(world_size=1),
+        kv_cache_manager=manager,
+        draft_kv_cache_manager=None,
+        spec_config=None,
+        mamba_metadata_cls=sentinel_mamba_cls,
+    )
+    assert result is sentinel_metadata
+    assert RecurrentStateMetadata in captured["metadata_types"]
+    assert captured["engine_inputs"].mamba_metadata_cls is sentinel_mamba_cls

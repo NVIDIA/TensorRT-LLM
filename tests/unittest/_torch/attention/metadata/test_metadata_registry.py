@@ -323,6 +323,130 @@ def test_draft_cache_manager_compatibility_guards(
         assert draft is not None
         expected_mgr = draft_mgr if draft_mode == "separate" else target_mgr
         assert draft.draft_set.kv_cache_manager is expected_mgr
+        if draft_cls is SharedKVCacheLinearDraftMetadata:
+            assert draft.draft_set.fmha_plan_caches is core.fmha_plan_caches
+            sentinel = object()
+            core.fmha_plan_caches["sentinel"] = sentinel
+            assert draft.draft_set.fmha_plan_caches["sentinel"] is sentinel
+
+
+def test_core_metadata_two_stage_length_preparation(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_cpu_core_allocations(monkeypatch)
+    kv_mgr = _fake_kv_manager()
+    kv_mgr.copy_batch_block_offsets = lambda *args, **kwargs: None
+    cfg = _dummy_inputs(
+        max_num_requests=4,
+        max_num_tokens=16,
+        max_num_sequences=4,
+        kv_cache_manager=kv_mgr,
+    )
+    core = build_metadata([TrtllmCoreMetadata], cfg)
+
+    step = _dummy_inputs(
+        seq_lens=torch.tensor([3, 2, 2], dtype=torch.int),
+        num_contexts=1,
+        request_ids=[1, 2, 3],
+        prompt_lens=[4, 5, 7],
+        kv_cache_params=KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[1, 5, 7]),
+        stage_host=True,
+    )
+    core.prepare_all(step)
+    assert core.base_kv_lens_cuda[:3].tolist() == [4, 7, 9]
+    assert core.kv_lens_cuda_runtime.tolist() == [4, 7, 9]
+    kv_ptr = core.kv_lens_cuda.data_ptr()
+    seq_ptr = core.seq_lens_cuda.data_ptr()
+
+    offsets = torch.tensor([-2, -1], dtype=torch.int32)
+    step_derived = _dummy_inputs(
+        seq_lens=step.seq_lens,
+        num_contexts=1,
+        request_ids=[1, 2, 3],
+        prompt_lens=[4, 5, 7],
+        kv_cache_params=step.kv_cache_params,
+        kv_lens_offsets=offsets,
+        stage_host=False,
+    )
+    # Two stage_host=False passes with negative offsets must not accumulate.
+    core.prepare_all(step_derived)
+    assert core.kv_lens_cuda_runtime.tolist() == [4, 5, 8]
+    assert core.kv_lens_cuda.data_ptr() == kv_ptr
+    assert core.seq_lens_cuda.data_ptr() == seq_ptr
+
+    core.prepare_all(step_derived)
+    assert core.kv_lens_cuda_runtime.tolist() == [4, 5, 8]
+    assert core.kv_lens_cuda.data_ptr() == kv_ptr
+    assert core.seq_lens_cuda.data_ptr() == seq_ptr
+
+    # No-offset control restores the staged base lengths.
+    step_no_offset = _dummy_inputs(
+        seq_lens=step.seq_lens,
+        num_contexts=1,
+        request_ids=[1, 2, 3],
+        prompt_lens=[4, 5, 7],
+        kv_cache_params=step.kv_cache_params,
+        kv_lens_offsets=None,
+        stage_host=False,
+    )
+    core.prepare_all(step_no_offset)
+    assert core.kv_lens_cuda_runtime.tolist() == [4, 7, 9]
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_max_blocks"),
+    [
+        ("non_spec", 2),
+        ("draft_kv_cache_manager", None),
+        ("max_draft_tokens", None),
+        ("is_spec_decoding_enabled", None),
+        ("num_extra_kv_tokens", None),
+        ("has_speculative_draft_tokens", None),
+        ("zero_tokens_per_block", None),
+    ],
+)
+def test_core_metadata_copy_batch_block_offsets_max_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    expected_max_blocks: int | None,
+) -> None:
+    _patch_cpu_core_allocations(monkeypatch)
+    seen_max_blocks: list[int | None] = []
+    kv_mgr = _fake_kv_manager()
+    if case == "zero_tokens_per_block":
+        kv_mgr.tokens_per_block = 0
+
+    def record_copy(*args, max_blocks=None, **kwargs) -> None:
+        seen_max_blocks.append(max_blocks)
+
+    kv_mgr.copy_batch_block_offsets = record_copy
+    cfg = _dummy_inputs(
+        max_num_requests=2,
+        max_num_tokens=8,
+        max_num_sequences=2,
+        kv_cache_manager=kv_mgr,
+        draft_kv_cache_manager=_fake_kv_manager() if case == "draft_kv_cache_manager" else None,
+        max_draft_tokens=2 if case == "max_draft_tokens" else 0,
+        runtime_features=AttentionRuntimeFeatures(
+            has_speculative_draft_tokens=(case == "has_speculative_draft_tokens")
+        ),
+    )
+    core = build_metadata([TrtllmCoreMetadata], cfg)
+    if case == "is_spec_decoding_enabled":
+        core.is_spec_decoding_enabled = True
+
+    step = _dummy_inputs(
+        seq_lens=torch.tensor([4], dtype=torch.int),
+        num_contexts=1,
+        request_ids=[1],
+        prompt_lens=[20],
+        kv_cache_params=KVCacheParams(
+            use_cache=True,
+            num_cached_tokens_per_seq=[16],
+            num_extra_kv_tokens=2 if case == "num_extra_kv_tokens" else 0,
+        ),
+        stage_host=True,
+    )
+    core.prepare_all(step)
+    assert seen_max_blocks == [expected_max_blocks]
 
 
 @pytest.mark.parametrize(

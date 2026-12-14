@@ -404,6 +404,54 @@ class TestEagerWorkspaceEngine(unittest.TestCase):
         self.freeze()
         self.assertIsNone(self.engine._eager_workspace_reclaimer)
 
+    def test_core_metadata_reclamation_eligibility_and_workspace_replacement(self) -> None:
+        from tensorrt_llm._torch.attention.metadata.base import _Registry
+        from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+        from tensorrt_llm._torch.attention.metadata.draft.base import DraftMetadata
+
+        def _make_core(*, with_draft: bool) -> TrtllmCoreMetadata:
+            core = object.__new__(TrtllmCoreMetadata)
+            object.__setattr__(core, "_registry", _Registry())
+            core.workspace = torch.empty(4096, dtype=torch.int8)
+            core.workspace_reclaimable = True
+            core.is_cuda_graph = False
+            core.context_plan = None
+            object.__setattr__(
+                core,
+                "get_metadata",
+                lambda cls: object() if (with_draft and cls is DraftMetadata) else None,
+            )
+            return core
+
+        core_without_draft = _make_core(with_draft=False)
+        self.warmup._metadata.attn_metadata = core_without_draft
+        with patch.dict(os.environ, {"TRTLLM_RECLAIM_WORKSPACE": "1"}):
+            self.freeze()
+        self.reclaimer_class.assert_called_once_with(core_without_draft)
+        self.assertIs(self.engine._eager_workspace_reclaimer, self.reclaimer_class.return_value)
+
+        core_with_draft = _make_core(with_draft=True)
+        self.warmup._metadata.attn_metadata = core_with_draft
+        with patch.dict(os.environ, {"TRTLLM_RECLAIM_WORKSPACE": "1"}):
+            self.freeze()
+        self.assertIsNone(self.engine._eager_workspace_reclaimer)
+
+        with (
+            patch("torch.cuda.is_current_stream_capturing", return_value=False),
+            patch("torch.cuda.current_device", return_value=0),
+            patch("torch.cuda.current_stream", return_value=object()),
+            patch.object(torch.Tensor, "record_stream"),
+        ):
+            reclaimer = EagerWorkspaceReclaimer(core_without_draft)
+            with reclaimer.forward(core_without_draft):
+                core_without_draft.workspace.resize_(16384)
+            old_workspace = core_without_draft.workspace
+            for _ in range(3):
+                with reclaimer.forward(core_without_draft):
+                    core_without_draft.workspace.resize_(8192)
+            self.assertIsNot(core_without_draft.workspace, old_workspace)
+            self.assertEqual(core_without_draft.workspace.untyped_storage().nbytes(), 8192)
+
 
 if __name__ == "__main__":
     unittest.main()

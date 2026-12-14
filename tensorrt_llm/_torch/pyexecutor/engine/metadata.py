@@ -248,9 +248,6 @@ def build_feature_attention_metadata(
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.locality_domain import (
         locality_domain_forkjoin_enabled,
     )
-    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
-        BaseMambaCacheManager,
-    )
     from tensorrt_llm._utils import get_sm_version, is_sm_100f
 
     is_deepseek_v4 = issubclass(attention_backend, DeepseekV4TrtllmAttention)
@@ -325,7 +322,7 @@ def build_feature_attention_metadata(
         metadata_types.append(MiniMaxM3MsaMetadata)
     else:
         metadata_types.append(SparseMetadata)
-    is_hybrid = isinstance(kv_cache_manager, BaseMambaCacheManager)
+    is_hybrid = bool(getattr(kv_cache_manager, "keeps_recurrent_state", False))
     if is_hybrid:
         metadata_types.append(RecurrentStateMetadata)
     max_draft_tokens = 0
