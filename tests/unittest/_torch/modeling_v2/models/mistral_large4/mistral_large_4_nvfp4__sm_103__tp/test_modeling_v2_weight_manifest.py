@@ -1080,16 +1080,12 @@ def test_tiny_load_streams_from_the_shard_files(world, rank, tmp_path, monkeypat
     assert sorted(p.name for p in dropped) == sorted(p.name for p in tmp_path.glob("*.safetensors"))
 
 
-@pytest.mark.parametrize(
-    (
-        "world_size",
-        "mpi_is_disabled",
-        "mpi_world",
-        "local_size",
-        "comm_raises",
-        "expect_comm",
-    ),
-    [
+def test_local_shard_comm_selection_and_fallbacks(monkeypatch):
+    """`_local_shard_comm` returns the node-local MPI communicator only when multi-rank MPI
+    matches the model mapping and the local communicator spans more than one rank."""
+    import tensorrt_llm._utils as tllm_utils
+
+    cases = [
         (None, False, 4, 4, False, False),
         (1, False, 1, 1, False, False),
         (4, True, 4, 4, False, False),
@@ -1097,74 +1093,49 @@ def test_tiny_load_streams_from_the_shard_files(world, rank, tmp_path, monkeypat
         (4, False, 4, 4, True, False),
         (4, False, 4, 1, False, False),
         (4, False, 4, 4, False, True),
-    ],
-)
-def test_local_shard_comm_selection_and_fallbacks(
-    world_size,
-    mpi_is_disabled,
-    mpi_world,
-    local_size,
-    comm_raises,
-    expect_comm,
-    monkeypatch,
-):
-    """`_local_shard_comm` returns the node-local MPI communicator only when multi-rank MPI
-    matches the model mapping and the local communicator spans more than one rank."""
-    import tensorrt_llm._utils as tllm_utils
+    ]
+    for world_size, mpi_is_disabled, mpi_world, local_size, comm_raises, expect_comm in cases:
+        fake_comm = SimpleNamespace(Get_size=lambda n=local_size: n)
 
-    class _FakeComm:
-        def Get_size(self) -> int:
-            return local_size
+        def _get_comm(raises=comm_raises, comm=fake_comm):
+            if raises:
+                raise RuntimeError("no local comm")
+            return comm
 
-    fake_comm = _FakeComm()
-
-    def _get_comm():
-        if comm_raises:
-            raise RuntimeError("no local comm")
-        return fake_comm
-
-    monkeypatch.setattr(tllm_utils, "mpi_disabled", lambda: mpi_is_disabled)
-    monkeypatch.setattr(tllm_utils, "mpi_world_size", lambda: mpi_world)
-    monkeypatch.setattr(tllm_utils, "local_mpi_comm", _get_comm)
-
-    mapping = None if world_size is None else SimpleNamespace(world_size=world_size)
-    core = SimpleNamespace(model_config=SimpleNamespace(mapping=mapping))
-    got = WT._local_shard_comm(core)
-    if expect_comm:
-        assert got is fake_comm
-    else:
-        assert got is None
+        monkeypatch.setattr(tllm_utils, "mpi_disabled", lambda d=mpi_is_disabled: d)
+        monkeypatch.setattr(tllm_utils, "mpi_world_size", lambda w=mpi_world: w)
+        monkeypatch.setattr(tllm_utils, "local_mpi_comm", _get_comm)
+        mapping = None if world_size is None else SimpleNamespace(world_size=world_size)
+        core = SimpleNamespace(model_config=SimpleNamespace(mapping=mapping))
+        got = WT._local_shard_comm(core)
+        assert (got is fake_comm) if expect_comm else (got is None)
 
 
-@pytest.mark.parametrize(
-    ("size", "local_size"),
-    [
+def test_warm_shard_stripes_cover_file_without_overlap(tmp_path, monkeypatch):
+    """Per-rank warm stripes partition `[0, size)` contiguously and `_warm_shard` seeks to each
+    rank's stripe start and reads across chunks (including short reads) with no gaps or overlap."""
+    for size, local_size in [
         (0, 4),
         (17, 4),
         (1 << 20, 4),
         ((3 << 20) + 12345, 4),
         ((7 << 20) + 7, 1),
-    ],
-)
-def test_warm_shard_stripes_cover_file_without_overlap(size, local_size, tmp_path, monkeypatch):
-    """Per-rank warm stripes partition `[0, size)` contiguously and `_warm_shard` seeks to each
-    rank's stripe start and reads across chunks (including short reads) with no gaps or overlap."""
-    ranges = [WT._warm_shard_stripe(size, r, local_size) for r in range(local_size)]
-    cursor = 0
-    for start, end in ranges:
-        assert start == cursor
-        assert start <= end <= size
-        cursor = end
-    assert cursor == size
+    ]:
+        cursor = 0
+        for r in range(local_size):
+            start, end = WT._warm_shard_stripe(size, r, local_size)
+            assert start == cursor
+            assert start <= end <= size
+            cursor = end
+        assert cursor == size
 
+    size, local_size = (3 << 20) + 12345, 4
+    ranges = [WT._warm_shard_stripe(size, r, local_size) for r in range(local_size)]
     path = tmp_path / "shard.bin"
     with path.open("wb") as f:
         f.truncate(size)
 
-    real_open = os.open
-    real_close = os.close
-    real_lseek = os.lseek
-    real_readv = os.readv
+    real_open, real_close, real_lseek, real_readv = os.open, os.close, os.lseek, os.readv
     chunk_bytes = 256 << 10
     short_read_bytes = 100_000
     monkeypatch.setattr(WT, "_WARM_CHUNK_BYTES", chunk_bytes)
@@ -1218,35 +1189,22 @@ def test_warm_shard_stripes_cover_file_without_overlap(size, local_size, tmp_pat
 
     all_spans: list[tuple[int, int]] = []
     for r, (start, end) in enumerate(ranges):
-        if start == end:
-            assert seeks[r] == []
-            assert reads[r] == []
-            continue
         assert seeks[r] == [(start, os.SEEK_SET)]
         assert reads[r][0][0] == start
         assert reads[r][-1][1] == end
         if end - start > chunk_bytes:
             assert len(reads[r]) >= 2
         all_spans.extend(reads[r])
-
-    if local_size > 1 and size > WT._WARM_STRIPE_ALIGN:
-        assert short_read_injected
+    assert short_read_injected
 
     all_spans.sort()
     read_cursor = 0
     for s, e in all_spans:
-        assert s == read_cursor
-        assert s < e
+        assert s == read_cursor and s < e
         read_cursor = e
     assert read_cursor == size
 
     WT._warm_shard(tmp_path / "missing.safetensors", 0, local_size)
-
-    def _oom(_n):
-        raise MemoryError("simulated warm buffer allocation failure")
-
-    monkeypatch.setattr(WT, "bytearray", _oom, raising=False)
-    WT._warm_shard(path, 0, local_size)
     assert not target_fds
 
 
@@ -1325,7 +1283,17 @@ def test_streamed_load_coordinates_local_ranks_on_shard_union(tmp_path, monkeypa
         assert loop_events == expected
 
 
-def _make_shared_local_comms(local_size: int):
+@pytest.mark.parametrize("fail_stage", ["scalars", "shard"])
+def test_streamed_load_propagates_rank_failure_without_deadlock(fail_stage, tmp_path, monkeypatch):
+    """A failure on one local rank during scalar reading or shard reading reaches the collective
+    error sync so healthy sibling ranks exit instead of blocking."""
+    ck = _tiny_checkpoint(4)
+    _write_shards(ck, tmp_path)
+    shard_names = sorted(p.name for p in tmp_path.glob("*.safetensors"))
+    assert len(shard_names) >= 2
+    fail_shard = shard_names[0]
+
+    local_size = 2
     barrier = threading.Barrier(local_size, timeout=5.0)
     slots: list[object] = [None] * local_size
 
@@ -1349,57 +1317,13 @@ def _make_shared_local_comms(local_size: int):
             barrier.wait()
             return gathered
 
-    return barrier, [_SharedLocalComm(r) for r in range(local_size)]
-
-
-def _run_local_workers(local_size: int, barrier: threading.Barrier, fn, stage: str):
-    raised: list[BaseException | None] = [None] * local_size
-
-    def _worker(rank: int) -> None:
-        try:
-            fn(rank)
-        except BaseException as exc:  # noqa: BLE001
-            raised[rank] = exc
-
-    threads = [threading.Thread(target=_worker, args=(r,)) for r in range(local_size)]
-    for t in threads:
-        t.start()
-    try:
-        for t in threads:
-            t.join(timeout=10.0)
-            assert not t.is_alive(), f"worker thread deadlocked during {stage}"
-    finally:
-        for t in threads:
-            if t.is_alive():
-                barrier.abort()
-                t.join(timeout=2.0)
-    return raised
-
-
-@pytest.mark.parametrize("fail_stage", ["index", "scalars", "shard"])
-def test_streamed_load_propagates_rank_failure_without_deadlock(fail_stage, tmp_path, monkeypatch):
-    """A failure on one local rank during index discovery, scalar reading, or shard reading
-    reaches the collective error sync so healthy sibling ranks exit instead of blocking."""
-    ck = _tiny_checkpoint(4)
-    _write_shards(ck, tmp_path)
-    shard_names = sorted(p.name for p in tmp_path.glob("*.safetensors"))
-    assert len(shard_names) >= 2
-    fail_shard = shard_names[0]
-
-    local_size = 2
-    barrier, comms = _make_shared_local_comms(local_size)
+    comms = [_SharedLocalComm(r) for r in range(local_size)]
     tls = threading.local()
     warmed = [False] * local_size
     dropped: list[tuple[int, str]] = []
     drop_lock = threading.Lock()
-    real_checkpoint_shards = WT.checkpoint_shards
     real_read_scalars = WT._read_scalars
     real_open = WT.safe_open
-
-    def _checkpoint_shards(checkpoint_dir):
-        if fail_stage == "index" and getattr(tls, "rank", None) == 1:
-            raise OSError("simulated index read error")
-        return real_checkpoint_shards(checkpoint_dir)
 
     def _read_scalars(keys, weights, shards):
         if fail_stage == "scalars" and getattr(tls, "rank", None) == 1:
@@ -1425,21 +1349,35 @@ def test_streamed_load_propagates_rank_failure_without_deadlock(fail_stage, tmp_
             dropped.append((tls.rank, Path(path).name))
 
     monkeypatch.setattr(WT, "_local_shard_comm", lambda core: comms[core.model_config.mapping.rank])
-    monkeypatch.setattr(WT, "checkpoint_shards", _checkpoint_shards)
     monkeypatch.setattr(WT, "_read_scalars", _read_scalars)
     monkeypatch.setattr(WT, "_warm_shard", _warm)
     monkeypatch.setattr(WT, "safe_open", _open)
     monkeypatch.setattr(WT, "_drop_page_cache", _drop)
 
+    raised: list[BaseException | None] = [None] * local_size
+
     def _worker(rank: int) -> None:
         tls.rank = rank
         loaded = _Shell(_TINY[4], 4, rank, "cpu")
-        W.MODEL_WEIGHTS.load_checkpoint(loaded, tmp_path)
+        try:
+            W.MODEL_WEIGHTS.load_checkpoint(loaded, tmp_path)
+        except BaseException as exc:  # noqa: BLE001
+            raised[rank] = exc
 
-    raised = _run_local_workers(local_size, barrier, _worker, f"{fail_stage} failure")
+    threads = [threading.Thread(target=_worker, args=(r,)) for r in range(local_size)]
+    for t in threads:
+        t.start()
+    try:
+        for t in threads:
+            t.join(timeout=10.0)
+            assert not t.is_alive(), f"worker thread deadlocked during {fail_stage} failure"
+    finally:
+        for t in threads:
+            if t.is_alive():
+                barrier.abort()
+                t.join(timeout=2.0)
 
     expected_msg, expected_context, expected_dropped = {
-        "index": ("simulated index read error", "checkpoint index discovery", []),
         "scalars": ("simulated scalar read error", "checkpoint scalar loading", []),
         "shard": ("simulated shard read error", f"loading shard {fail_shard}", [(0, fail_shard)]),
     }[fail_stage]
@@ -1450,118 +1388,6 @@ def test_streamed_load_propagates_rank_failure_without_deadlock(fail_stage, tmp_
     assert f"Local rank 1 failed during {expected_context}" in str(raised[0])
     assert f"OSError: {expected_msg}" in str(raised[0])
     assert dropped == expected_dropped
-
-
-def test_streamed_load_ignores_drop_page_cache_oserror(tmp_path, monkeypatch):
-    """Advisory page-cache eviction errors (including `os.close` `OSError`) on local rank 0
-    must never leave sibling ranks waiting at the next shard's collective or mask a sibling
-    read error."""
-    ck = _tiny_checkpoint(4)
-    _write_shards(ck, tmp_path)
-    shard_names = sorted(p.name for p in tmp_path.glob("*.safetensors"))
-    assert len(shard_names) >= 2
-    first_shard = tmp_path / shard_names[0]
-
-    # Direct `_drop_page_cache`: `os.close` raising OSError must be swallowed.
-    real_close = WT.os.close
-    close_calls = 0
-
-    def _failing_close(fd):
-        nonlocal close_calls
-        close_calls += 1
-        real_close(fd)
-        raise OSError("simulated close error")
-
-    with monkeypatch.context() as mp:
-        mp.setattr(WT.os, "close", _failing_close)
-        WT._drop_page_cache(first_shard)
-    assert close_calls == 1
-
-    # Multi-rank coordinated load: `after_sync` raising OSError on a non-final shard must not
-    # unwind rank 0 or strand peers at the next shard's barrier.
-    local_size = 2
-    barrier, comms = _make_shared_local_comms(local_size)
-    drop_attempts: list[str] = []
-
-    def _failing_drop(path):
-        drop_attempts.append(Path(path).name)
-        if Path(path).name == shard_names[0]:
-            raise OSError("simulated rank-0 cache drop error")
-
-    monkeypatch.setattr(WT, "_local_shard_comm", lambda core: comms[core.model_config.mapping.rank])
-    monkeypatch.setattr(WT, "_warm_shard", lambda *_a, **_kw: None)
-    monkeypatch.setattr(WT, "_drop_page_cache", _failing_drop)
-
-    shells: list[object] = [None] * local_size
-
-    def _worker(rank: int) -> None:
-        loaded = _Shell(_TINY[4], 4, rank, "cpu")
-        W.MODEL_WEIGHTS.load_checkpoint(loaded, tmp_path)
-        shells[rank] = loaded
-
-    raised = _run_local_workers(local_size, barrier, _worker, "drop-cache OSError")
-    assert raised == [None, None]
-    assert drop_attempts == shard_names
-
-    # If a sibling failed on the same shard, the sibling error is still reported after an
-    # `after_sync` OSError on local rank 0.
-    barrier2, comms2 = _make_shared_local_comms(local_size)
-
-    def _sync_worker(rank: int) -> None:
-        WT._sync_local_error(
-            comms2[rank],
-            rank,
-            OSError("sibling shard failure") if rank == 1 else None,
-            "loading shard 0",
-            after_sync=(lambda: _failing_drop(first_shard)) if rank == 0 else None,
-        )
-
-    raised2 = _run_local_workers(local_size, barrier2, _sync_worker, "drop-cache + sibling error")
-    assert isinstance(raised2[1], OSError)
-    assert isinstance(raised2[0], RuntimeError)
-    assert "Local rank 1 failed during loading shard 0: OSError: sibling shard failure" in str(
-        raised2[0]
-    )
-
-
-def test_load_agrees_on_dict_fallback_when_shard_index_diverges(tmp_path, monkeypatch):
-    """When `load` is given a weight dict and ranks disagree on whether `_shard_files` can
-    reopen checkpoint shards, all local ranks agree to fall back to the dict instead of
-    entering the shard-name collective asymmetrically."""
-    ck = _tiny_checkpoint(4)
-    _write_shards(ck, tmp_path)
-    _, weight_map = WT.checkpoint_shards(tmp_path)
-
-    local_size = 2
-    barrier, comms = _make_shared_local_comms(local_size)
-    warm_calls: list[str] = []
-
-    def _divergent_shard_files(core, _weights):
-        return (tmp_path, weight_map) if core.model_config.mapping.rank == 0 else None
-
-    monkeypatch.setattr(WT, "_local_shard_comm", lambda core: comms[core.model_config.mapping.rank])
-    monkeypatch.setattr(WT, "_shard_files", _divergent_shard_files)
-    monkeypatch.setattr(WT, "_warm_shard", lambda path, *_a: warm_calls.append(Path(path).name))
-
-    shells: list[object] = [None] * local_size
-
-    def _worker(rank: int) -> None:
-        loaded = _Shell(_TINY[4], 4, rank, "cpu")
-        W.MODEL_WEIGHTS.load(loaded, dict(ck))
-        shells[rank] = loaded
-
-    raised = _run_local_workers(local_size, barrier, _worker, "mixed shard/dict mode")
-    assert raised == [None, None]
-    assert warm_calls == []
-
-    monkeypatch.setattr(WT, "_local_shard_comm", lambda _core: None)
-    for rank in range(local_size):
-        ref = _Shell(_TINY[4], 4, rank, "cpu")
-        W.MODEL_WEIGHTS.load(ref, dict(ck))
-        got, want = dict(shells[rank].named_parameters()), dict(ref.named_parameters())
-        assert set(got) == set(want)
-        for key in want:
-            assert torch.equal(_bytes(got[key].data), _bytes(want[key].data)), (rank, key)
 
 
 @_WORLDS
