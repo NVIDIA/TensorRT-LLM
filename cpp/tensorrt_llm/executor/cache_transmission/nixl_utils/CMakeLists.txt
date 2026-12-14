@@ -23,6 +23,18 @@ endif()
 
 add_subdirectory(bounce)
 
+add_library(tllm_executor_postxfer_fabric STATIC EXCLUDE_FROM_ALL
+            postXferFabric.cpp)
+add_library(tllm::executor_postxfer_fabric ALIAS tllm_executor_postxfer_fabric)
+target_include_directories(tllm_executor_postxfer_fabric
+                           PUBLIC ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(tllm_executor_postxfer_fabric
+                      PUBLIC tllm::executor_transfer_agent Threads::Threads)
+target_compile_features(tllm_executor_postxfer_fabric PUBLIC cxx_std_20)
+target_compile_options(tllm_executor_postxfer_fabric PRIVATE -Wno-error)
+set_target_properties(tllm_executor_postxfer_fabric
+                      PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 # ============================================================================
 # NIXL Wrapper Library
 # ============================================================================
@@ -45,6 +57,7 @@ if(NIXL_ROOT)
     PRIVATE NIXL::nixl
             tllm::common_environment
             tllm::executor_transfer_agent
+            tllm::executor_postxfer_fabric
             tllm::kv_cache_legacy
             tllm::runtime_distributed
             tllm::common_cuda

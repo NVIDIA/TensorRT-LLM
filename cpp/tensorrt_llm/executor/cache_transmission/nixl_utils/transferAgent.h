@@ -33,6 +33,8 @@
 namespace tensorrt_llm::executor::kv_cache
 {
 
+class PostXferFabricTransport;
+
 namespace bounce
 {
 // Pimpl holding the bounce v2 transport + its arena/exec pool/control channel. The full definition
@@ -209,6 +211,22 @@ public:
         return out;
     }
 
+    /// Whether the opt-in PostXfer Fabric D2D fast path is active on this agent.
+    [[nodiscard]] bool isFabricD2dEnabled() const noexcept;
+
+    /// Whether the PostXfer Fabric D2D copy stream is proven quiescent (always true when disabled).
+    [[nodiscard]] bool isFabricD2dQuiesced() const noexcept;
+
+    /// Whether remote peer `name` has published imported fabric regions ready for D2D writes.
+    [[nodiscard]] bool peerSupportsFabricD2d(std::string const& name) const;
+
+    /// Whether asynchronous fabric import for remote peer `name` failed for its latest descriptor.
+    [[nodiscard]] bool peerFabricD2dFailed(std::string const& name) const;
+
+    [[nodiscard]] std::uint64_t getFabricD2dSubmitCount() const noexcept;
+    [[nodiscard]] std::uint64_t getFabricD2dFallbackCount() const noexcept;
+    [[nodiscard]] std::uint64_t getFabricD2dBytes() const noexcept;
+
     /// Effective NIXL progress thread event-wait delay in microseconds (nixlAgentConfig::pthrDelay).
     [[nodiscard]] uint64_t getProgressThreadDelayUs() const noexcept
     {
@@ -283,6 +301,14 @@ private:
     /// unless enabled & built; when null the agent behaves exactly as before. See the design overview
     /// at the top of bounce/BounceTransport.h.
     std::unique_ptr<bounce::NixlBounceState> mBounce;
+
+    /// Opt-in PostXfer Fabric D2D transport (CacheTransceiverConfig.enable_fabric_d2d_transfer).
+    /// Created in the constructor; null when disabled, combined with agentBufferSizeMb > 0,
+    /// or when runtime fabric probe, primary-context retain, or copy-stream creation fails.
+    std::shared_ptr<PostXferFabricTransport> mPostXferFabric;
+
+    /// Initialize the PostXfer Fabric D2D transport during agent construction when enabled.
+    void maybeInitPostXferFabric(bool enableFabricD2dTransfer, size_t agentBufferSizeMb);
 
     /// Lazily create the bounce transport (ctor, before any metadata exchange) when enabled.
     /// @param agentBufferSizeMb bounce buffer size in MiB from BaseAgentConfig; 0 keeps bounce disabled.

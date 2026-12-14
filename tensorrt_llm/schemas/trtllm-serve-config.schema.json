@@ -663,6 +663,27 @@
     },
     "CacheTransceiverConfig": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "enable_fabric_d2d_transfer": {
+                "const": true
+              }
+            },
+            "required": [
+              "enable_fabric_d2d_transfer"
+            ]
+          },
+          "then": {
+            "properties": {
+              "kv_cache_bounce_size_mb": {
+                "const": 0
+              }
+            }
+          }
+        }
+      ],
       "description": "Configuration for the cache transceiver.",
       "properties": {
         "agent_bounce_buffer_enable": {
@@ -707,6 +728,12 @@
           "default": null,
           "description": "The communication backend type to use for the cache transceiver.",
           "title": "Backend"
+        },
+        "enable_fabric_d2d_transfer": {
+          "default": false,
+          "description": "Enable the opt-in MNNVL Fabric batched D2D KV transfer fast path (cuMemcpyBatchAsync with CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE) in the C++ NIXL transfer agent. Default False preserves standard NIXL behavior. Requires the Python transceiver with the C++ NIXL agent and UCX agent recovery on both peers (TRTLLM_NIXL_KVCACHE_BACKEND=UCX; MPI with MPI_THREAD_MULTIPLE for world_size > 1). Rejected with kv_cache_bounce_size_mb > 0 and under PACT lifecycle enforcement. Only notification-free VRAM-to-VRAM writes between VMM-backed pools (including unified DSpark draft KV pools) within one NVLink/MNNVL fabric domain qualify; all other transfers and probe/export/import failures automatically fall back to standard NIXL. Ignored with a warning by the C++ transceiver and the pure-Python NIXL agent.",
+          "title": "Enable Fabric D2D Transfer",
+          "type": "boolean"
         },
         "enable_nixl_numa_affinity": {
           "default": false,

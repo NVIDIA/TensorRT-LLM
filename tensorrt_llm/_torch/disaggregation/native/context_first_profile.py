@@ -124,6 +124,7 @@ def supports_context_first_bf16(
         and config.kv_transfer_timeout_ms is not None
         and config.kv_transfer_timeout_ms > 0
         and config.kv_cache_bounce_size_mb == 0
+        and not config.enable_fabric_d2d_transfer
         and not config.enable_pipelined_transfer
         and not use_pure_python_transfer_agent()
         and os.getenv("TRTLLM_NIXL_KVCACHE_BACKEND", "UCX") == "UCX"
