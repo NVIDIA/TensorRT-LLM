@@ -6851,6 +6851,7 @@ class TestAdpBalanceExcludesPadDummies:
 
 def _make_pp_relay_executor(*, pp_size: int, is_last_pp_rank: bool) -> PyExecutor:
     executor = make_partial_executor(
+        max_beam_width=2,
         dist=Mock(
             spec=Distributed,
             pp_size=pp_size,
@@ -6880,6 +6881,40 @@ def _make_pp_relay_executor(*, pp_size: int, is_last_pp_rank: bool) -> PyExecuto
     executor.send_handles = [object() for _ in range(pp_size)]
     executor.wait_on_pp_send_handles = Mock()
     return executor
+
+
+@pytest.mark.parametrize(("tp_size", "cp_size", "attention_dp"), [(2, 1, False), (1, 2, True)])
+def test_pp_single_beam_relay_does_not_add_collectives(
+    tp_size: int, cp_size: int, attention_dp: bool
+) -> None:
+    executor = _make_pp_relay_executor(pp_size=2, is_last_pp_rank=False)
+    executor.max_beam_width = 1
+    executor.enable_attention_dp = attention_dp
+    executor.dist.tp_size = tp_size
+    executor.dist.cp_size = cp_size
+    executor.dist.tp_cp_allgather.return_value = [None, None]
+    executor.dist.cp_allgather.return_value = [None, None]
+    request = LlmRequest(
+        request_id=7,
+        input_tokens=[1, 2],
+        max_new_tokens=4,
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+    )
+    executor.active_requests = [request]
+    scheduled = ScheduledRequests()
+    scheduled.generation_requests = [request]
+    sample_state = SampleState(requests=[request])
+
+    executor._handle_executed_batch(
+        BatchStatePP(scheduled_requests=scheduled, sample_state=sample_state)
+    )
+
+    executor._update_requests.assert_called_once_with(sample_state)
+    executor._handle_errors.assert_not_called()
+    executor.dist.tp_cp_allgather.assert_not_called()
+    executor.dist.cp_allgather.assert_not_called()
+    assert executor.active_requests == [request]
 
 
 def test_sampler_error_reaches_each_pp_rank_without_partial_results():
@@ -6942,14 +6977,14 @@ def test_pp_relay_outcome_agrees_before_the_next_shared_schedule(
                 request_id=7,
                 input_tokens=[1, 2],
                 max_new_tokens=4,
-                sampling_config=SamplingConfig(),
+                sampling_config=SamplingConfig(2),
                 is_streaming=False,
             )
             sibling = LlmRequest(
                 request_id=8,
                 input_tokens=[3],
                 max_new_tokens=4,
-                sampling_config=SamplingConfig(),
+                sampling_config=SamplingConfig(2),
                 is_streaming=False,
             )
             executor.active_requests = [request, sibling]
@@ -7007,7 +7042,7 @@ def test_pp_relay_error_preserves_nonfinal_prefill_progress(kv_manager_v2: bool)
         request_id=8,
         input_tokens=[1, 2, 3, 4, 5, 6],
         max_new_tokens=4,
-        sampling_config=SamplingConfig(),
+        sampling_config=SamplingConfig(2),
         is_streaming=False,
     )
     prompt.context_current_position = 2
@@ -7016,7 +7051,7 @@ def test_pp_relay_error_preserves_nonfinal_prefill_progress(kv_manager_v2: bool)
         request_id=7,
         input_tokens=[1],
         max_new_tokens=4,
-        sampling_config=SamplingConfig(),
+        sampling_config=SamplingConfig(2),
         is_streaming=False,
     )
     decode.state = LlmRequestState.GENERATION_IN_PROGRESS

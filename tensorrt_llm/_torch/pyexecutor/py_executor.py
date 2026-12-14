@@ -6538,13 +6538,14 @@ class PyExecutor:
                 scheduled_requests = executed_batch.scheduled_requests
                 resource_batch = scheduled_requests
                 relay_errors = [executed_batch.relay_error]
-                if not self.enable_attention_dp and (self.dist.tp_size > 1
-                                                     or self.dist.cp_size > 1):
-                    relay_errors = self.dist.tp_cp_allgather(
-                        executed_batch.relay_error, small_payload=True)
-                elif self.dist.cp_size > 1:
-                    relay_errors = self.dist.cp_allgather(
-                        executed_batch.relay_error, small_payload=True)
+                if (self.dist.tp_size > 1
+                        or self.dist.cp_size > 1) and self.max_beam_width > 1:
+                    if not self.enable_attention_dp:
+                        relay_errors = self.dist.tp_cp_allgather(
+                            executed_batch.relay_error, small_payload=True)
+                    elif self.dist.cp_size > 1:
+                        relay_errors = self.dist.cp_allgather(
+                            executed_batch.relay_error, small_payload=True)
                 relay_error = next(
                     (error for error in relay_errors if error is not None),
                     None)
