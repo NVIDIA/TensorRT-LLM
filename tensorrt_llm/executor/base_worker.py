@@ -24,6 +24,7 @@ import traceback
 import uuid
 import weakref
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Lock, RLock
@@ -62,10 +63,6 @@ from .ipc import IpcQueue
 from .logprobs import (LogProbsResult, compute_prompt_logprobs,
                        prompt_logprobs_from_reduced, reduce_prompt_logprobs)
 from .request import GenerationRequest, LoRARequest, PostprocParams
-from .shm_postproc_relay import (RelayLaneFaultError, RelayOversizeFrameError,
-                                 ShmProxyQueue, handle_relay_dead,
-                                 handle_relay_lane_fault, handle_relay_oversize,
-                                 retry_pending_relay_errors)
 from .startup_checks import no_visible_gpu_error
 from .utils import (ErrorResponse, PackedResponses, PostprocWorkerConfig,
                     RequestError, RequestRejectedError, ResponseWrapper,
@@ -1087,7 +1084,15 @@ class BaseWorker(GenerationExecutor):
                 if external_tensor_clients is not None:
                     external_tensor_clients.discard(client_id)
         # request_id returned from backend is necessary for the abort_request method.
-        self._client_id_to_request_id[client_id] = request_id
+        lock = getattr(self, "_results_lock", None) or nullcontext()
+        refused = getattr(self, "_refused_client_ids", None)
+        with lock:
+            if refused is not None and client_id in refused:
+                self._client_id_to_request_id[client_id] = request_id
+                self.abort_request(client_id)
+                self._pop_result(client_id)
+            elif client_id in self._results:
+                self._client_id_to_request_id[client_id] = request_id
 
         self._handle_background_error()
 
@@ -1996,7 +2001,8 @@ class BaseWorker(GenerationExecutor):
 
     def _pop_result(self, client_id: int) -> Optional[GenerationResult]:
         """Retire the result and return it, or None if another path already retired it."""
-        with self._results_lock:
+        lock = getattr(self, "_results_lock", None) or nullcontext()
+        with lock:
             result = self._results.pop(client_id, None)
             self._client_id_to_request_id.pop(client_id, None)
             if origins := getattr(self, "_wire_request_origins", None):
@@ -2009,6 +2015,22 @@ class BaseWorker(GenerationExecutor):
 
             clear_client_wire_state(self, client_id)
         return result
+
+    def _retire_and_abort_client(self, client_id: int) -> bool:
+        """Atomically refuse, abort, and pop an active request under ``_results_lock``."""
+        lock = getattr(self, "_results_lock", None) or nullcontext()
+        with lock:
+            if client_id not in self._results:
+                return False
+            if (refused := getattr(self, "_refused_client_ids",
+                                   None)) is not None:
+                refused.add(client_id)
+            try:
+                self.abort_request(client_id)
+            except (RuntimeError, ValueError, OSError) as err:
+                logger.warning(f"Failed aborting client_id {client_id}: {err}")
+            self._pop_result(client_id)
+            return True
 
     def __enter__(self):
         return self
@@ -2361,46 +2383,19 @@ class AwaitResponseHelper:
 
         if postproc_batches:
             pp_queues = self.worker.postproc_queues
-            relay = (pp_queues[0].relay if pp_queues
-                     and isinstance(pp_queues[0], ShmProxyQueue) else None)
-            relay_dead = False
-            for wid, batch in enumerate(postproc_batches):
-                if not batch:
-                    continue
-                try:
-                    pp_queues[wid].put(batch)
-                except RelayOversizeFrameError as exc:
-                    handle_relay_oversize(self.worker, relay, wid,
-                                          exc.failed_requests, rsp_batch,
-                                          exc.lane_routed_requests)
-                except RelayLaneFaultError as exc:
-                    batch_pairs = [
-                        (inp.rsp.client_id, getattr(inp.rsp, "request_id", -1))
-                        for inp in batch if hasattr(inp, "rsp")
-                        and getattr(inp.rsp, "client_id", None) is not None
-                    ]
-                    handle_relay_lane_fault(
-                        self.worker, relay, wid,
-                        (*batch_pairs, *exc.failed_requests), rsp_batch)
-                except RuntimeError as exc:
-                    if relay is None:
-                        raise
-                    relay_dead = True
-                    handle_relay_dead(self.worker, relay,
-                                      postproc_batches[wid:], exc, rsp_batch)
-                    break
-            if relay is not None and not relay_dead:
-                retry_pending_relay_errors(self.worker, relay)
-                if (rc := relay.is_child_dead()) is not None:
-                    handle_relay_dead(
-                        self.worker, relay, (),
-                        RuntimeError(
-                            f"shm_postproc_relay child exited unexpectedly (rc={rc})"
-                        ), rsp_batch)
-                else:
-                    for wid, failed_reqs in relay.poll_new_faults():
-                        handle_relay_lane_fault(self.worker, relay, wid,
-                                                failed_reqs, rsp_batch)
+            relay = (getattr(pp_queues[0], "relay", None)
+                     if pp_queues else None)
+            if relay is not None:
+                relay.dispatch_batches(
+                    self.worker,
+                    postproc_batches,
+                    rsp_batch,
+                    release_response=release_undelivered_response,
+                )
+            else:
+                for wid, batch in enumerate(postproc_batches):
+                    if batch:
+                        pp_queues[wid].put(batch)
 
         if rsp_batch:
             if (lanes := self.worker.frontend_result_queues) is not None:
@@ -2569,6 +2564,7 @@ def _send_rsp_to_postproc(
         postproc_batches: Optional[List[List["PostprocWorker.Input"]]]):
     """Shard a raw response to the postproc workers (batched or direct put)."""
     result = worker._results.get(response.client_id, None)
+    sampling_params = None
     if result is None and isinstance(response, ErrorResponse):
         # The error of a request that registered no result, such as one its
         # submit rejected: the postproc worker passes an ErrorResponse through
@@ -2592,7 +2588,23 @@ def _send_rsp_to_postproc(
     # Bucketing is used instead of random dispatching because the
     # incremental detokenization during postprocessing relies on the
     # prior CompletionOutput of a given request.
-    pid = response.client_id % worker.postproc_config.num_postprocess_workers
+    n_workers = worker.postproc_config.num_postprocess_workers
+    pp_queues = worker.postproc_queues
+    relay = getattr(pp_queues[0], "relay", None) if pp_queues else None
+    if relay is not None:
+        if result is not None:
+            stored_lane = getattr(result, "_postproc_lane", None)
+            if stored_lane is not None:
+                pid = stored_lane
+            elif sampling_params is not None:
+                pid = relay.pick_lane(response.client_id)
+                result._postproc_lane = pid
+            else:
+                pid = response.client_id % n_workers
+        else:
+            pid = relay.pick_lane(response.client_id)
+    else:
+        pid = response.client_id % n_workers
 
     if postproc_batches is None:
         worker.postproc_queues[pid].put(inp)

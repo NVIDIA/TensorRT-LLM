@@ -22,7 +22,7 @@
 namespace tensorrt_llm::nanobind::shm_ring
 {
 
-/// Register the POSIX SHM SPSC ring buffer bindings (ShmRing) on module `m`.
+//! Register the POSIX SHM SPSC ring buffer bindings (ShmRing) on module `m`.
 void initBindings(::nanobind::module_& m);
 
 } // namespace tensorrt_llm::nanobind::shm_ring

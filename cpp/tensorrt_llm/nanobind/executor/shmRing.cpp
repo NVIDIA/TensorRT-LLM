@@ -55,7 +55,21 @@ namespace
 
 constexpr uint32_t kShmMagic = 0x54525348U, kShmVersion = 1U, kRecPadKind = 0xFFFFFFFFU, kMaxLanes = 64U;
 constexpr size_t kHeaderBytes = 4096U, kMinCap = 1024U * 1024U, kMaxCap = 2ULL * 1024U * 1024U * 1024U;
+constexpr size_t kAlignMask = size_t{7U}, kMinNameLen = size_t{2U};
 constexpr auto kAcq = std::memory_order_acquire, kRel = std::memory_order_release, kSeq = std::memory_order_seq_cst;
+constexpr int kWaitSpinLimit = 200;
+constexpr int kMaxWaitSliceMs = 50;
+constexpr int kMsPerSec = 1000;
+constexpr long kNsPerMs = 1'000'000L;
+constexpr int64_t kUsPerMs = 1000;
+constexpr int64_t kUsRoundUp = 999;
+constexpr int kDefaultPushTimeoutMs = 5000;
+constexpr int kDefaultPopMaxItems = 64;
+constexpr int kDefaultPopTimeoutMs = 5;
+constexpr size_t kDefaultPopMaxBytes = size_t{2U} * 1024U * 1024U;
+#if defined(__linux__)
+constexpr mode_t kShmOpenMode = 0600;
+#endif
 
 struct alignas(64) ShmHeader
 {
@@ -93,7 +107,7 @@ inline void futexOp(std::atomic<uint32_t>& seq, int op, uint32_t val, int ms = 0
 
     struct timespec ts
     {
-        ms / 1000, static_cast<long>(ms % 1000) * 1'000'000L
+        ms / kMsPerSec, static_cast<long>(ms % kMsPerSec) * kNsPerMs
     };
 
     syscall(SYS_futex, reinterpret_cast<uint32_t*>(&seq), op, val, op == FUTEX_WAIT ? &ts : nullptr, nullptr, 0);
@@ -108,26 +122,28 @@ inline void cpuRelax() noexcept
 #endif
 }
 
+//! Lock-free POSIX /dev/shm SPSC ring buffer with futex wakeups and per-lane fault/ack atomics.
 class ShmRing
 {
 public:
+    //! Open or create a POSIX SHM ring. `capacityBytes > 0` creates the writer; `0` attaches the reader.
     ShmRing(std::string const& name, size_t capacityBytes)
         : mName(name)
         , mIsWriter(capacityBytes > 0U)
         , mOwnerPid(::getpid())
     {
-        if (name.size() < 2U || name[0] != '/' || name.find('/', 1U) != std::string::npos
+        if (name.size() < kMinNameLen || name[0] != '/' || name.find('/', 1U) != std::string::npos
             || (mIsWriter && (capacityBytes < kMinCap || capacityBytes > kMaxCap)))
         {
             throw std::invalid_argument("Invalid ShmRing name or capacity");
         }
-        mFd = shm_open(mName.c_str(), mIsWriter ? (O_CREAT | O_EXCL | O_RDWR) : O_RDWR, 0600);
+        mFd = shm_open(mName.c_str(), mIsWriter ? (O_CREAT | O_EXCL | O_RDWR) : O_RDWR, kShmOpenMode);
         if (mFd < 0)
         {
-            throw std::runtime_error("shm_open failed: " + std::string(std::strerror(errno)));
+            throw std::runtime_error("ShmRing: shm_open(" + mName + ") failed: " + std::string(std::strerror(errno)));
         }
         mCreated = mIsWriter;
-        auto fail = [this](char const* msg)
+        auto fail = [this](std::string const& msg)
         {
             closeRing(mCreated);
             throw std::runtime_error(msg);
@@ -135,22 +151,26 @@ public:
         struct stat st;
         if (mIsWriter)
         {
-            mTotalSize = kHeaderBytes + ((capacityBytes + 7U) & ~size_t{7U});
-            int rc = 0;
-            while ((rc = ftruncate(mFd, static_cast<off_t>(mTotalSize))) != 0 && errno == EINTR)
+            mTotalSize = kHeaderBytes + ((capacityBytes + kAlignMask) & ~kAlignMask);
+            int rc = ftruncate(mFd, static_cast<off_t>(mTotalSize));
+            while (rc != 0 && errno == EINTR)
             {
+                rc = ftruncate(mFd, static_cast<off_t>(mTotalSize));
             }
             if (rc != 0)
             {
-                fail("ShmRing: ftruncate failed");
+                fail("ShmRing: ftruncate(" + std::to_string(mTotalSize)
+                    + " bytes) failed: " + std::string(std::strerror(errno)));
             }
-            int alloc = 0;
-            while ((alloc = posix_fallocate(mFd, 0, static_cast<off_t>(mTotalSize))) == EINTR)
+            int alloc = posix_fallocate(mFd, 0, static_cast<off_t>(mTotalSize));
+            while (alloc == EINTR)
             {
+                alloc = posix_fallocate(mFd, 0, static_cast<off_t>(mTotalSize));
             }
             if (alloc != 0)
             {
-                fail("ShmRing: posix_fallocate failed");
+                fail("ShmRing: posix_fallocate(" + std::to_string(mTotalSize)
+                    + " bytes) failed: " + std::string(std::strerror(alloc)));
             }
         }
         else if (fstat(mFd, &st) != 0 || st.st_size < static_cast<off_t>(kHeaderBytes + kMinCap))
@@ -164,7 +184,8 @@ public:
         void* const mapped = mmap(nullptr, mTotalSize, PROT_READ | PROT_WRITE, MAP_SHARED, mFd, 0);
         if (mapped == MAP_FAILED)
         {
-            fail("ShmRing: mmap failed");
+            fail(
+                "ShmRing: mmap(" + std::to_string(mTotalSize) + " bytes) failed: " + std::string(std::strerror(errno)));
         }
         mBase = static_cast<uint8_t*>(mapped);
         mData = mBase + kHeaderBytes;
@@ -177,7 +198,7 @@ public:
             mHdr->magic.store(kShmMagic, kRel);
         }
         else if (mHdr->magic.load(kAcq) != kShmMagic || mHdr->version != kShmVersion || mCap < kMinCap
-            || mCap > mTotalSize - kHeaderBytes || (mCap & 7U) != 0U)
+            || mCap > mTotalSize - kHeaderBytes || (mCap & kAlignMask) != 0U)
         {
             fail("ShmRing: invalid ring header");
         }
@@ -191,6 +212,7 @@ public:
     ShmRing(ShmRing const&) = delete;
     ShmRing& operator=(ShmRing const&) = delete;
 
+    //! Unlink the named /dev/shm entry once from the owning process.
     void unlinkShm() noexcept
     {
         if (!mUnlinked && !mName.empty() && ::getpid() == mOwnerPid)
@@ -200,6 +222,8 @@ public:
         }
     }
 
+    //! Close the ring mapping and fd. In a forked child (`!isOwner`), detaches local resources
+    //! immediately without waiting for inherited parent operations or modifying shared atomics.
     void closeRing(bool unlinkFlag) noexcept
     {
         mClosing.store(true, kRel);
@@ -209,7 +233,7 @@ public:
             futexOp(mHdr->notifySeq, FUTEX_WAKE, 1U);
             futexOp(mHdr->spaceSeq, FUTEX_WAKE, 1U);
         }
-        if (mActiveOps.load(kAcq) > 0)
+        if (isOwner && mActiveOps.load(kAcq) > 0)
         {
             std::optional<nb::gil_scoped_release> nogil;
             if (PyGILState_Check() != 0)
@@ -245,6 +269,7 @@ public:
         }
     }
 
+    //! Push one framed payload into the ring, waiting up to `timeoutMs` for space with the GIL released.
     bool pushFrame(uint32_t wid, uint32_t kind, nb::handle dataObj, uint64_t seq, int timeoutMs)
     {
         Py_buffer view{};
@@ -254,10 +279,11 @@ public:
         }
         std::unique_ptr<Py_buffer, decltype(&PyBuffer_Release)> guard(&view, &PyBuffer_Release);
         size_t const len = static_cast<size_t>(view.len);
-        size_t const recBytes = (sizeof(RecordHdr) + len + 7U) & ~size_t{7U};
+        size_t const recBytes = (sizeof(RecordHdr) + len + kAlignMask) & ~kAlignMask;
         if (len > std::numeric_limits<uint32_t>::max() || recBytes + sizeof(RecordHdr) >= mCap)
         {
-            throw std::invalid_argument("ShmRing frame exceeds ring capacity");
+            throw std::invalid_argument("ShmRing frame (" + std::to_string(len) + " bytes) exceeds ring capacity ("
+                + std::to_string(mCap) + " bytes)");
         }
         auto opGuard = enterOp();
         if (!mIsWriter || mClosing.load(kAcq) || mHdr == nullptr)
@@ -276,11 +302,12 @@ public:
             bool waiting = false, ok = false;
             for (int spins = 0; !closed(); ++spins)
             {
-                if ((ok = (mCap - (wp - mHdr->readPos.load(kAcq)) >= need)))
+                ok = (mCap - (wp - mHdr->readPos.load(kAcq)) >= need);
+                if (ok)
                 {
                     break;
                 }
-                int waitMs = 50;
+                int waitMs = kMaxWaitSliceMs;
                 if (timeoutMs >= 0)
                 {
                     auto const remUs
@@ -290,9 +317,9 @@ public:
                     {
                         break;
                     }
-                    waitMs = static_cast<int>(std::min<int64_t>((remUs + 999) / 1000, 50));
+                    waitMs = static_cast<int>(std::min<int64_t>((remUs + kUsRoundUp) / kUsPerMs, kMaxWaitSliceMs));
                 }
-                if (spins <= 200)
+                if (spins <= kWaitSpinLimit)
                 {
                     cpuRelax();
                     continue;
@@ -303,7 +330,12 @@ public:
                     waiting = true;
                 }
                 uint32_t const s = mHdr->spaceSeq.load(kAcq);
-                if (closed() || (ok = (mCap - (wp - mHdr->readPos.load(kSeq)) >= need)))
+                if (closed())
+                {
+                    break;
+                }
+                ok = (mCap - (wp - mHdr->readPos.load(kSeq)) >= need);
+                if (ok)
                 {
                     break;
                 }
@@ -349,6 +381,7 @@ public:
         return true;
     }
 
+    //! Pop up to `maxItems` frames (capped by `maxBytes`), waiting up to `timeoutMs` when empty.
     nb::list popBatch(int maxItems, int timeoutMs, size_t maxBytes)
     {
         nb::list res;
@@ -386,8 +419,9 @@ public:
                 break;
             }
             std::memcpy(&rh, mData + off, sizeof(RecordHdr));
-            size_t const step
-                = (rh.kind == kRecPadKind) ? size_t{rh.len} : ((sizeof(RecordHdr) + size_t{rh.len} + 7U) & ~size_t{7U});
+            size_t const step = (rh.kind == kRecPadKind)
+                ? size_t{rh.len}
+                : ((sizeof(RecordHdr) + size_t{rh.len} + kAlignMask) & ~kAlignMask);
             if (step == 0U || step > maxAvail)
             {
                 corrupt = true;
@@ -417,6 +451,7 @@ public:
         return res;
     }
 
+    //! Return the mapped shared-memory header pointer, or nullptr when closed.
     ShmHeader* hdr() const noexcept
     {
         return mHdr;
@@ -454,9 +489,9 @@ void initBindings(nb::module_& m)
     nb::class_<ShmRing>(m, "ShmRing")
         .def(nb::init<std::string const&, size_t>(), nb::arg("name"), nb::arg("capacity_bytes") = size_t{0U})
         .def("push_frame", &ShmRing::pushFrame, nb::arg("wid"), nb::arg("kind"), nb::arg("data"),
-            nb::arg("seq") = uint64_t{0U}, nb::arg("timeout_ms") = 5000)
-        .def("pop_batch", &ShmRing::popBatch, nb::arg("max_items") = 64, nb::arg("timeout_ms") = 5,
-            nb::arg("max_bytes") = size_t{2U * 1024U * 1024U})
+            nb::arg("seq") = uint64_t{0U}, nb::arg("timeout_ms") = kDefaultPushTimeoutMs)
+        .def("pop_batch", &ShmRing::popBatch, nb::arg("max_items") = kDefaultPopMaxItems,
+            nb::arg("timeout_ms") = kDefaultPopTimeoutMs, nb::arg("max_bytes") = kDefaultPopMaxBytes)
         .def("unlink_shm", &ShmRing::unlinkShm)
         .def("close", &ShmRing::closeRing, nb::arg("unlink_shm") = false)
         .def("is_writer_waiting",

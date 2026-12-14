@@ -9,6 +9,7 @@ consumed.
 """
 
 import base64
+import collections
 import gc
 from functools import partial
 from pathlib import Path
@@ -111,6 +112,87 @@ def _drop_at_rpc_proxy(response):
     proxy.handle_responses([[response]])
 
 
+def _make_relay_drop(exc_factory):
+    def _drop(response):
+        from tensorrt_llm.executor.shm_postproc_relay import ShmPostprocRelay, ShmProxyQueue
+
+        relay = object.__new__(ShmPostprocRelay)
+        relay._num_workers = 1
+        relay._cap_bytes = 1024 * 1024
+        relay._proxy_addrs = None
+        relay._faulted = set()
+        relay._logged_faulted = set()
+        relay._reported_cids = set()
+        relay._pending_err_buckets = {}
+        relay._in_flight = [collections.deque()]
+        relay._recent_terminals = [collections.deque(maxlen=256)]
+        relay._res = SimpleNamespace(
+            closed=False,
+            proc=None,
+            writer=SimpleNamespace(faulted_mask=lambda: 0, lane_ack_seq=lambda _: 0),
+        )
+
+        class _FailingQueue(ShmProxyQueue):
+            def put(self, batch):
+                raise exc_factory(batch)
+
+        q = _FailingQueue(relay, 0, ("ipc:///tmp/unused", None))
+        relay._queues = [q]
+        res_stub = SimpleNamespace(
+            _params_transmitted=True,
+            _streaming=False,
+            _logprob_params=None,
+            sampling_params=SimpleNamespace(return_perf_metrics=False),
+            clear_logprob_params=lambda: None,
+        )
+        sent = []
+        errors = Queue()
+        worker = SimpleNamespace(
+            enable_postprocess_parallel=True,
+            postproc_config=SimpleNamespace(num_postprocess_workers=1),
+            postproc_queues=[q],
+            frontend_result_queues=None,
+            result_queue=SimpleNamespace(put=sent.extend),
+            _refused_client_ids=set(),
+            _results={CLIENT_ID: res_stub},
+            _client_id_to_request_id={CLIENT_ID: CLIENT_ID},
+            _error_queue=errors,
+            _fatal_error=None,
+            _has_background_error=lambda: False,
+            abort_request=lambda _: None,
+            _pop_result=lambda cid: None,
+        )
+        worker._set_fatal_error = lambda err: setattr(worker, "_fatal_error", err)
+        AwaitResponseHelper(worker).handle_for_ipc_batched([response])
+        assert any(isinstance(r, ErrorResponse) and r.client_id == CLIENT_ID for r in sent)
+
+    return _drop
+
+
+def _relay_lane_fault_drop(response):
+    from tensorrt_llm.executor.shm_postproc_relay import RelayLaneFaultError
+
+    _make_relay_drop(lambda batch: RelayLaneFaultError(0, (), undelivered_inputs=batch))(response)
+
+
+def _relay_dead_drop(response):
+    from tensorrt_llm.executor.shm_postproc_relay import RelayFatalError
+
+    _make_relay_drop(lambda batch: RelayFatalError("relay dead", undelivered_inputs=batch))(
+        response
+    )
+
+
+def _relay_oversize_drop(response):
+    from tensorrt_llm.executor.shm_postproc_relay import RelayOversizeFrameError
+
+    _make_relay_drop(
+        lambda batch: RelayOversizeFrameError(
+            0, [(CLIENT_ID, CLIENT_ID)], (), undelivered_inputs=batch, frame_bytes=2 * 1024 * 1024
+        )
+    )(response)
+
+
 @pytest.mark.parametrize(
     "drop",
     [
@@ -119,6 +201,9 @@ def _drop_at_rpc_proxy(response):
         _drop_at_proxy,
         partial(_drop_at_proxy, after_sentinel=True),
         _drop_at_rpc_proxy,
+        _relay_lane_fault_drop,
+        _relay_dead_drop,
+        _relay_oversize_drop,
     ],
     ids=[
         "refused_at_worker",
@@ -126,6 +211,9 @@ def _drop_at_rpc_proxy(response):
         "late_at_proxy",
         "after_sentinel_at_proxy",
         "unknown_at_rpc_proxy",
+        "relay_faulted_lane",
+        "relay_dead",
+        "relay_oversize_singleton",
     ],
 )
 def test_a_dropped_response_releases_its_exports(drop):
