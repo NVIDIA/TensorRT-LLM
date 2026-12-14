@@ -442,7 +442,7 @@ def test_uint8_patches_require_vision_normalization() -> None:
 def test_video_frame_limit(processor: ShortcutInputProcessor) -> None:
     frames = [Image.new("RGB", (4, 4))] * 65
     with pytest.raises(ValueError, match="at most 64 frames"):
-        processor.get_num_tokens_per_video(video=frames, video_metadata={"fps": 2})
+        processor._video_layout(frames, {"fps": 2})
 
 
 def test_pruning_rate_changes_the_cache_fingerprint(processor: ShortcutInputProcessor) -> None:
@@ -2115,10 +2115,8 @@ def test_temporal_video_input_processor_and_evs(processor: ShortcutInputProcesso
         SamplingParams(add_special_tokens=False),
     )
     meta_p = extra_p["multimodal_data"][MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
-    unpruned_count = unpruned.get_num_tokens_per_video(
-        video=big_frames, video_metadata={"fps": 2.0}
-    )
-    pruned_count = pruned.get_num_tokens_per_video(video=big_frames, video_metadata={"fps": 2.0})
+    unpruned_count = unpruned._video_layout(big_frames, {"fps": 2.0})[-1]
+    pruned_count = pruned._video_layout(big_frames, {"fps": 2.0})[-1]
     assert unpruned_count == 12
     assert pruned_count == 8
     assert ids_p.count(1) == meta_p.output_embedding_lengths[0] == pruned_count
