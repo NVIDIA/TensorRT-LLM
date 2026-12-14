@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 version: 0.0.1
 l0_a100:
 - condition:
@@ -151,10 +153,8 @@ l0_a100:
     - disaggregated/test_disaggregated.py::test_disaggregated_ngram
     - disaggregated/test_disaggregated.py::test_disaggregated_sa
     - disaggregated/test_disaggregated.py::test_disaggregated_chat_completion_tool_calls
-    - disaggregated/test_workers.py::test_workers_conditional_disaggregation
-    - disaggregated/test_workers.py::test_workers_kv_cache_events
+    - disaggregated/test_workers.py::test_workers_qwen_1p1d
     - disaggregated/test_workers.py::test_workers_kv_cache_aware_router
-    - disaggregated/test_workers.py::test_workers_kv_cache_aware_router_eviction
     - disaggregated/test_disaggregated_single_gpu.py::test_arbitrary_kv_cache_transfer[False-Qwen3-0.6B]
     - disaggregated/test_disaggregated_single_gpu.py::test_arbitrary_kv_cache_transfer_missing_blocks[False-Qwen3-0.6B]
     - test_e2e.py::test_openai_chat_multimodal_example ISOLATION

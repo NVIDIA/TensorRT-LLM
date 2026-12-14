@@ -18,6 +18,10 @@ pytest -sv disaggregated/test_server_start_timeout.py
 """
 
 import asyncio
+import os
+import signal
+import subprocess
+import sys
 import time
 from unittest.mock import MagicMock
 
@@ -128,12 +132,14 @@ def test_wait_for_disagg_server_ready_fails_fast_on_exited_process(monkeypatch) 
 
 
 def test_terminate_kills_process_group(monkeypatch) -> None:
-    """terminate() kills and waits on the leader before session-tree cleanup."""
+    """Signal all workers before waiting and checking for stragglers."""
     events: list[tuple] = []
     proc = MagicMock()
     proc.pid = 4242
     proc.kill.side_effect = lambda: events.append(("kill",))
     proc.wait.side_effect = lambda timeout=None: events.append(("wait", timeout))
+    other = MagicMock(pid=4243)
+    other.kill.side_effect = lambda: events.append(("kill_other",))
     log_file = MagicMock()
     log_file.close.side_effect = lambda: events.append(("close",))
 
@@ -141,18 +147,66 @@ def test_terminate_kills_process_group(monkeypatch) -> None:
         events.append(("cleanup", process, has_session))
 
     monkeypatch.setattr(disagg_test_utils, "cleanup_process_tree", _cleanup)
+    monkeypatch.setattr(
+        disagg_test_utils, "_stop_session_children", lambda ids: events.append(("children", ids))
+    )
     wrapper = ProcessWrapper(proc, log_file=log_file)
 
-    terminate(wrapper)
+    terminate(wrapper, None, ProcessWrapper(other))
 
     assert wrapper.process is None
     assert wrapper.log_file is None
     assert events == [
         ("kill",),
+        ("kill_other",),
+        ("children", {4242, 4243}),
         ("wait", 10),
         ("cleanup", proc, True),
         ("close",),
+        ("cleanup", other, True),
     ]
+
+
+def test_terminate_reaps_workers_when_session_lookup_fails(monkeypatch) -> None:
+    proc = MagicMock(pid=4242)
+    log_file = MagicMock()
+    wrapper = ProcessWrapper(proc, log_file=log_file)
+    cleanup = MagicMock()
+    monkeypatch.setattr(
+        disagg_test_utils, "_stop_session_children", MagicMock(side_effect=PermissionError)
+    )
+    monkeypatch.setattr(disagg_test_utils, "cleanup_process_tree", cleanup)
+
+    terminate(wrapper)
+
+    proc.wait.assert_called_once_with(timeout=10)
+    cleanup.assert_called_once_with(proc, has_session=True)
+    log_file.close.assert_called_once_with()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux session cleanup")
+def test_stop_session_children_across_process_groups() -> None:
+    """A worker in a separate process group still belongs to the launcher's session."""
+    child = "import os, time; os.setpgrp(); print(os.getpid(), flush=True); time.sleep(10)"
+    leader = """
+import subprocess
+import sys
+result = subprocess.run([sys.executable, "-c", sys.argv[1]])
+print(result.returncode, flush=True)
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", leader, child],
+        start_new_session=True,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        assert proc.stdout is not None
+        child_pid = int(proc.stdout.readline())
+        assert os.getpgid(child_pid) == child_pid
+        assert os.getsid(child_pid) == proc.pid
+        disagg_test_utils._stop_session_children({proc.pid})
+        assert proc.wait(timeout=5) == 0
+        assert int(proc.stdout.readline()) == -signal.SIGKILL
 
 
 def _patch_fake_clock(monkeypatch) -> list[float]:

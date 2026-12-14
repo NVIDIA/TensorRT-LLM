@@ -20,6 +20,7 @@ import os
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import traceback
@@ -30,6 +31,7 @@ from typing import Any
 
 import aiohttp
 import openai
+import psutil
 import pytest
 import requests
 import yaml
@@ -372,7 +374,7 @@ async def _poll_disagg_server(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        await asyncio.sleep(min(3, remaining))
+        await asyncio.sleep(min(0.5, remaining))
     raise TimeoutError(f"Timeout after {timeout}s waiting for disagg server on port {port}")
 
 
@@ -505,44 +507,72 @@ def tail(file_path, n):
         return ""
 
 
-def terminate(*args, show_log_lines=30):
+def _stop_session_children(session_ids: set[int]) -> None:
+    """Stop MPI descendants even when they have changed process groups."""
+    if sys.platform != "linux" or not session_ids:
+        return
+    from defs.trt_test_alternative import list_process_sid
+
+    children = []
+    for sid in session_ids - {os.getsid(0)}:
+        for pid in list_process_sid(sid):
+            if pid == sid:
+                continue
+            try:
+                child = psutil.Process(pid)
+                if os.getsid(pid) == sid:
+                    child.kill()
+                    children.append(child)
+            except (psutil.NoSuchProcess, ProcessLookupError):
+                continue
+            except (psutil.AccessDenied, PermissionError) as exc:
+                logger.warning(f"Cannot stop worker descendant {pid}: {exc}")
+    # Share a single deadline before the per-worker cleanup checks for stragglers.
+    psutil.wait_procs(children, timeout=2)
+
+
+def terminate(*args: ProcessWrapper | None, show_log_lines: int = 30) -> None:
     """Terminate processes and show their logs.
 
     Args:
         *args: ProcessWrapper instances to terminate
         show_log_lines: Number of log lines to show for debugging
     """
-    for arg in args:
-        if arg and isinstance(arg, ProcessWrapper):
-            try:
-                # Print log tail for debugging
-                if arg.log_path and os.path.exists(arg.log_path):
-                    print(f"-------------{arg.log_path}---------------")
-                    try:
-                        print(tail(arg.log_path, show_log_lines))
-                    except Exception as e:
-                        print(f"Failed to read log: {e}")
-            except Exception as e:
-                print(f"Failed to tail {arg.log_path}: {e}")
+    workers = [arg for arg in args if isinstance(arg, ProcessWrapper)]
+    session_ids = set()
+    for worker in workers:
+        if worker.process is None:
+            continue
+        print(f"Killing process {worker.process.pid}")
+        try:
+            worker.process.kill()
+            session_ids.add(worker.process.pid)
+        except OSError as exc:
+            logger.warning(f"Cannot stop worker {worker.process.pid}: {exc}")
+    try:
+        _stop_session_children(session_ids)
+    except (OSError, psutil.Error) as exc:
+        logger.warning(f"Falling back to per-worker cleanup: {exc}")
 
-            if arg.process:
-                pid = arg.process.pid
-                print(f"Killing process {pid}")
-                try:
-                    # Stop the session leader first so healthy teardowns do not
-                    # hit cleanup_process_tree's leftover-process grace sleep,
-                    # then reap any remaining descendants in its session.
-                    arg.process.kill()
-                    arg.process.wait(timeout=10)
-                    cleanup_process_tree(arg.process, has_session=True)
-                    arg.process = None
-                    if arg.log_file:
-                        arg.log_file.close()
-                        arg.log_file = None
-                except Exception as e:
-                    print(f"Failed to terminate process {pid}: {e}")
-            else:
-                print(f"Process is None on port {arg.port}")
+    for worker in workers:
+        if worker.log_path and os.path.exists(worker.log_path):
+            print(f"-------------{worker.log_path}---------------")
+            print(tail(worker.log_path, show_log_lines))
+
+        if worker.process is not None:
+            proc = worker.process
+            try:
+                proc.wait(timeout=10)
+                worker.process = None
+                cleanup_process_tree(proc, has_session=True)
+            except (OSError, subprocess.TimeoutExpired, psutil.Error) as exc:
+                logger.warning(f"Failed to terminate process {proc.pid}: {exc}")
+        if worker.log_file is not None:
+            try:
+                worker.log_file.close()
+                worker.log_file = None
+            except OSError as exc:
+                logger.warning(f"Failed to close worker log: {exc}")
 
 
 def request_completion(model_name, prompt, port):
