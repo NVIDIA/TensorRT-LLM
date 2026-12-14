@@ -458,6 +458,27 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
             processed["vision_normalization"] = normalization
         return processed
 
+    def split_mm_item_fields(
+        self,
+        modality: str,
+        fields: TypingMapping[str, torch.Tensor],
+        num_items: int,
+    ) -> Optional[Sequence[TypingMapping[str, torch.Tensor]]]:
+        if modality != "image":
+            return None
+        # The image step gives the grid and the patches of each image by
+        # itself: an image owns one grid and that grid's patches, which are
+        # kept as they ship.
+        grids = fields["image_grid_thw"]
+        patches = fields["pixel_values"].split(grids.prod(dim=1).tolist())
+        return [
+            {
+                "pixel_values": pixels.to(self.dtype) if pixels.is_floating_point() else pixels,
+                "image_grid_thw": grids[index : index + 1],
+            }
+            for index, pixels in enumerate(patches)
+        ]
+
     def _get_vision_normalization(
         self, mm_data: dict[str, Any], mm_processor_kwargs: dict[str, Any]
     ) -> dict[str, VisionNormalization]:

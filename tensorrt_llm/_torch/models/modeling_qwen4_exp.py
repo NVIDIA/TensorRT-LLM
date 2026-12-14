@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 from ..._errors import UnsupportedError
 from ...inputs import (
+    BaseMultimodalInputProcessor,
     ContentFormat,
     ExtraProcessedInputs,
     MultimodalPlaceholderMetadata,
@@ -1396,6 +1397,10 @@ def _has_media_items(value: Any) -> bool:
 
 class Qwen4ExpInputProcessor(Qwen3VLInputProcessorBase):
     """Qwen3-VL input processor with compatibility shims and native input_ids multimodal support."""
+
+    # Not checked with the multimodal preprocessor cache, so its items are
+    # not cached: restore the default of the base.
+    split_mm_item_fields = BaseMultimodalInputProcessor.split_mm_item_fields
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
