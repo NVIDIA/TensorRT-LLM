@@ -9,6 +9,7 @@ and ``native``. The native cases need the helper library
 without it.
 """
 
+import _ctypes
 import ctypes
 import ctypes.util
 import errno
@@ -287,7 +288,7 @@ def test_publish_wakes_a_parked_waiter_once(make_group, futex_calls, impl) -> No
 
 def _holds_the_gil(function) -> bool:
     """Whether ctypes calls ``function`` with the GIL held, as it does a ``ctypes.PyDLL`` function."""
-    return bool(function._flags_ & ctypes._FUNCFLAG_PYTHONAPI)
+    return bool(function._flags_ & _ctypes.FUNCFLAG_PYTHONAPI)
 
 
 @needs_node_wake

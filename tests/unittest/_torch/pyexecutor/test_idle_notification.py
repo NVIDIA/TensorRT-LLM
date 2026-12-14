@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any, Callable, cast
 from unittest.mock import Mock, patch
 
 import pytest
@@ -2952,6 +2953,8 @@ def _followers_line(info) -> str:
 
 class _FakeNodeGroup:
     """Stands in for NodeWakeGroup; records every call in ``operations``."""
+
+    impl: str  # NodeWakeGroup's implementation, which a case sets
 
     def __init__(self, operations: list, name: str = "trtllm-wake-" + "0" * 32, nonce: int = 7):
         self.name = name
@@ -6577,7 +6580,9 @@ def test_two_ranks_on_one_host_take_their_own_cards_addresses(monkeypatch, shape
         result = runtime.prepare_idle_notification(executor)
         assert isinstance(result, IdleNotificationRuntime)
         assert (result._address, result._card, result._gpu_pci) == (address, card, gpu)
-        assert runtime.remote_wake.topology_calls == [(gpu, {"local_ip": None, "devices": None})]
+        assert cast(Any, runtime.remote_wake).topology_calls == [
+            (gpu, {"local_ip": None, "devices": None})
+        ]
         # Its own card, and nothing fell back: DEBUG.
         assert _address_lines(log) == [
             (
@@ -6661,7 +6666,7 @@ def test_an_address_map_entry_wins_only_on_a_card_the_rule_admits_for_the_rank(
     assert isinstance(result, IdleNotificationRuntime)
     assert result._address == address
     # NIQL's GID preference follows a well-formed entry.
-    options = runtime.remote_wake.topology_calls[0][1]
+    options = cast(Any, runtime.remote_wake).topology_calls[0][1]
     assert options["local_ip"] == (entry if isinstance(entry, str) else None)
     # A refused entry is a fallback, logged at INFO with its reason; an honoured one at DEBUG.
     assert _address_lines(log) == [
@@ -7274,6 +7279,10 @@ class _EgressLib:
     ``result``, the source address and the device the route leaves through. The same query with
     a bound source (``niql_remote_egress_route_from``) is recorded with that source. Its earlier
     form, ``niql_remote_egress_tcp``, answers the source alone."""
+
+    # NIQL's card rules (niql_remote_path_rules, niql_remote_netdev_rules), which a case sets.
+    path_rules: Callable[..., int]
+    netdev_rules: Callable[..., int]
 
     def __init__(
         self, result: int = 0, source: bytes = b"10.0.0.7", device: bytes = b"rail0"
