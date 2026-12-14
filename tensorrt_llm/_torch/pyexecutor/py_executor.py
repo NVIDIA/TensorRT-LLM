@@ -15234,13 +15234,7 @@ class PyExecutor:
                 self.kv_cache_manager.update_forward_resources(
                     scheduled_requests,
                     wait_for_input_copy=self._wait_for_model_engine_input_copy)
-                oom_borrower = getattr(self, "_oom_kv_borrower", None)
-                if oom_borrower is not None and not self.is_warmup:
-                    had_borrow = self.kv_cache_manager.has_borrowed_gpu_memory()
-                    gen_before = self.kv_cache_manager.pool_generation
-                    oom_borrower.restore()
-                    if had_borrow or self.kv_cache_manager.pool_generation != gen_before:
-                        self._kv_cache_capacity = self._read_kv_cache_capacity()
+                self._restore_oom_borrowed_kv_cache()
 
             self._kv_connector_wait_for_save()
             if route_capture is not None:
@@ -15279,7 +15273,20 @@ class PyExecutor:
                 # no peers and retains its unsafe executor until process exit.
                 self._kv_connector_fail(error_msg)
             self._handle_errors(error_msg)
+            if self._is_kv_manager_v2:
+                self._restore_oom_borrowed_kv_cache()
             return None
+
+    def _restore_oom_borrowed_kv_cache(self) -> None:
+        """Best-effort restore of OOM-borrowed KV quota and refresh cached capacity."""
+        oom_borrower = getattr(self, "_oom_kv_borrower", None)
+        if oom_borrower is None or self.is_warmup:
+            return
+        had_borrow = self.kv_cache_manager.has_borrowed_gpu_memory()
+        gen_before = self.kv_cache_manager.pool_generation
+        oom_borrower.restore()
+        if had_borrow or self.kv_cache_manager.pool_generation != gen_before:
+            self._kv_cache_capacity = self._read_kv_cache_capacity()
 
     def _update_generation_requests_that_will_complete_next_iteration(
             self, generation_requests: list[LlmRequest]):

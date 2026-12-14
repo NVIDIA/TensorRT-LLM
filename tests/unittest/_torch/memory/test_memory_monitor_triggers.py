@@ -1883,13 +1883,28 @@ def test_oom_kv_borrow_records_recovered_oom_and_restores(armed, monkeypatch):
         assert orig_storage.nbytes() >= 128
         oom_kv_borrow.restore_borrowed_kv_cache()
 
-        # Disagg/connector/sleeping/lockstep-parallel managers refuse borrowing; ADP allows TP>1.
+        # Disagg/connector/sleeping/draft/estimating/shared/lockstep-parallel managers refuse
+        # borrowing; capacity-only connectors and ADP TP>1 allow it.
         kv_mgr.is_disagg = True
         assert not kv_mgr.can_borrow_gpu_memory_for_oom()
         kv_mgr.is_disagg = False
         kv_mgr._sleep_restore_mode = "discard"
         assert not kv_mgr.can_borrow_gpu_memory_for_oom()
         kv_mgr._sleep_restore_mode = None
+        kv_mgr.is_draft = True
+        assert not kv_mgr.can_borrow_gpu_memory_for_oom()
+        kv_mgr.is_draft = False
+        kv_mgr.is_estimating_kv_cache = True
+        assert not kv_mgr.can_borrow_gpu_memory_for_oom()
+        kv_mgr.is_estimating_kv_cache = False
+        kv_mgr._sharing = object()
+        assert not kv_mgr.can_borrow_gpu_memory_for_oom()
+        kv_mgr._sharing = None
+        kv_mgr.kv_connector_manager = types.SimpleNamespace(capacity_only=False)
+        assert not kv_mgr.can_borrow_gpu_memory_for_oom()
+        kv_mgr.kv_connector_manager = types.SimpleNamespace(capacity_only=True)
+        assert kv_mgr.can_borrow_gpu_memory_for_oom()
+        kv_mgr.kv_connector_manager = None
 
         kv_mgr.mapping = types.SimpleNamespace(
             tp_size=2, pp_size=1, cp_size=1, enable_attention_dp=False
@@ -1944,10 +1959,22 @@ def test_oom_kv_borrow_records_recovered_oom_and_restores(armed, monkeypatch):
             assert impl_a.quota == 2 * GIB
         finally:
             oom_kv_borrow.unregister_kv_cache_borrower(borrower_b)
-        # After B shuts down/unregisters, A's scoped borrowing still works and fallback restores.
+        # After B shuts down/unregisters, A's scoped borrowing still borrows and restores,
+        # and the fallback registry reverts to `borrower`.
         assert oom_kv_borrow.get_active_kv_borrower() is borrower
+        attempts_a[0] = 0
+        mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 16 * MB)
         with oom_kv_borrow.use_kv_cache_borrower(borrower_a):
             assert oom_kv_borrow.get_active_kv_borrower() is borrower_a
+            assert (
+                oom_kv_borrow.alloc_with_oom_kv_borrow(
+                    _alloc_a, 1 << 30, site="Buffers.get_buffer:exec_a_after_b_shutdown", device=0
+                )
+                == "ok-a"
+            )
+        assert impl_a.quota < 2 * GIB
+        assert borrower_a.restore() > 0
+        assert impl_a.quota == 2 * GIB
 
         # Unmonitored executor passing its own non-owning monitor_owner must NOT publish under the
         # monitored executor's armed reporter or consume its report slot.
