@@ -658,11 +658,13 @@ def test_decode_binds_context_hashes_without_a_layout():
                                   multimodal_positions=[1, 5],
                                   multimodal_lengths=[2, 1])
 
-    def submit(params, prepared=True):
-        inputs = ids
-        if prepared:
-            mm_input = MultimodalInput(local, **spans)
-            inputs = PreprocessedInputs(ids, MultimodalParams(mm_input))
+    def decode_prepared():
+        mm_input = MultimodalInput(local, **spans)
+        return PreprocessedInputs(ids, MultimodalParams(mm_input))
+
+    def submit(params, prepared=True, inputs=None):
+        if inputs is None:
+            inputs = decode_prepared() if prepared else ids
         with patch.object(RequestOutput, "_from_generation_result"):
             llm.generate_async(inputs, sampling, disaggregated_params=params)
         call = llm._executor.generate_async.call_args
@@ -695,6 +697,25 @@ def test_decode_binds_context_hashes_without_a_layout():
     assert first.multimodal_run_positions is None
     assert first.multimodal_hashes != second.multimodal_hashes
     assert not any(digest in context for digest in first.multimodal_hashes)
+    # Prepared from token ids with the handoff, the items hold that digest on
+    # spans copied from the handoff. Submitting the result does not compare
+    # the copy with its source and bind the context hashes: two prompts that
+    # differ in the text between the runs would share the media blocks.
+    first, second = (submit(handoff,
+                            inputs=llm.preprocess(prompt,
+                                                  disaggregated_params=handoff))
+                     for prompt in (ids, [1, 7, 4, 7, 3, 7]))
+    assert first.multimodal_run_positions is None
+    assert first.multimodal_hashes != second.multimodal_hashes
+    assert not any(
+        digest in context
+        for digest in first.multimodal_hashes + second.multimodal_hashes)
+    # Prepared with the handoff from decode's own spans and runs, the result
+    # keeps the context hashes when it is submitted.
+    verified = llm.preprocess(decode_prepared(), disaggregated_params=handoff)
+    bound = submit(handoff, inputs=verified)
+    assert bound.multimodal_hashes == context
+    assert bound.multimodal_run_positions == [1, 3, 5]
     # Without spans on either side nothing can be keyed.
     assert submit(unverified, prepared=False) is None
     # Spans that differ are rejected, with block reuse on or off.
