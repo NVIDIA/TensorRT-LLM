@@ -335,7 +335,12 @@ l0_b300:
   - unittest/_torch/attention/sparse/msa/test_msa_proxy_split.py
   - unittest/_torch/attention/sparse/test_cute_dsl_gvr_topk_decode.py TIMEOUT (120)
   - unittest/_torch/attention/sparse/test_cute_dsl_gvr_topk_tiers.py
-  - unittest/_torch/attention/sparse/csa2
+  # CSA2 (DeepSeek-V4.1 sparse attention) runs apart from the aggregate above, in three entries:
+  # its PrimTS producer and backend files compile many CuTe DSL kernels (about 30 and 20 minutes
+  # cold on B200).
+  - unittest/_torch/attention/sparse/csa2 --ignore=unittest/_torch/attention/sparse/csa2/test_backend.py --ignore=unittest/_torch/attention/sparse/csa2/test_prims_ts_fp8_producer.py
+  - unittest/_torch/attention/sparse/csa2/test_backend.py
+  - unittest/_torch/attention/sparse/csa2/test_prims_ts_fp8_producer.py
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4[moe_tactic=trtllm_gen-mtp_nextn=0-fp8kv=True-attention_dp=False-cuda_graph=True-overlap_scheduler=True-torch_compile=False]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4_mla[unchunked] TIMEOUT (30)
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4_mla[chunked] TIMEOUT (30)

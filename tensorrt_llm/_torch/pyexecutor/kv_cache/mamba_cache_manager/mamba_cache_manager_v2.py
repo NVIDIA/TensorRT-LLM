@@ -15,11 +15,11 @@
 
 from __future__ import annotations
 
-import math
 import sys
 from dataclasses import replace
 from typing import (
     TYPE_CHECKING,
+    Any,
     Dict,
     Iterable,
     List,
@@ -27,7 +27,6 @@ from typing import (
     Optional,
     Sequence,
     Tuple,
-    Union,
     cast,
 )
 
@@ -85,15 +84,17 @@ from .common import (
     MambaState,
     MambaStateLayout,
     _estimate_mamba_hybrid_cache_cost,
-    _get_num_cuda_graph_padding_dummy_slots,
     _mamba_effective_tp_size,
     _mamba_regular_snapshot_interval,
     _mamba_snapshot_rule_counts,
+    _num_reserved_dummy_slots,
     _PrefixReuseDiagnostics,
+    _resolve_layout_from_base_planes,
 )
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+    from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
     from tensorrt_llm.sampling_params import SamplingParams
@@ -208,28 +209,58 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     def __init__(
         self,
         *,
-        mamba_params: MambaKVCacheParams,
+        mamba_params: MambaKVCacheParams | None = None,
+        state_layout: MambaStateLayout | None = None,
         kv_cache_config: KvCacheConfig,
         kv_cache_type: CacheTypeCpp,
-        num_kv_heads: Union[int, List[Optional[int]]],
-        head_dim: Union[int, List[int]],
+        num_kv_heads: int | list[int | None],
+        head_dim: int | list[int],
         tokens_per_block: int,
         max_seq_len: int,
         max_batch_size: int,
         mapping: Mapping,
         dtype: DataType = DataType.HALF,
-        spec_config: Optional["DecodingBaseConfig"] = None,
-        mamba_layer_mask: Optional[List[bool]] = None,
-        layer_mask: Optional[List[bool]] = None,
+        spec_config: DecodingBaseConfig | None = None,
+        mamba_layer_mask: list[bool] | None = None,
+        layer_mask: list[bool] | None = None,
         is_estimating_kv_cache: bool = False,
         is_draft: bool = False,
-        conv_state_layout: Literal["x_b_c", "q_k_v"] = "x_b_c",
+        conv_state_layout: Literal["x_b_c", "q_k_v"] | None = None,
         conv_section_widths: Optional[List[int]] = None,
-        **kwargs,
+        **kwargs: Any,
     ) -> None:
-        """See the class docstring."""
-        if conv_state_layout not in ("x_b_c", "q_k_v"):
-            raise ValueError(f"Unsupported convolution state layout: {conv_state_layout!r}")
+        """Initialize the hybrid V2 cache manager.
+
+        Args:
+            mamba_params: Legacy recurrent geometry parameters. Mutually exclusive with
+                ``state_layout``. When ``mamba_layer_mask`` is ``None``, target masks come from
+                ``mamba_params`` (with ``layer_mask`` defaulting to
+                ``mamba_params.target_full_attention_layer_mask``).
+            state_layout: Pre-resolved rank-local recurrent layout from
+                :func:`resolve_mamba_state_layout`. Mutually exclusive with ``mamba_params``.
+                When ``layer_mask`` is omitted, defaults to ``state_layout.attention_layer_mask``
+                if present; otherwise ``layer_mask`` is required.
+            conv_state_layout: Convolution channel section order (``"x_b_c"`` or ``"q_k_v"``).
+                When ``None``, uses ``state_layout.conv_state_layout`` if set, else ``"x_b_c"``.
+            conv_section_widths: Optional explicit global convolution section widths. Each section
+                must be positive, divide evenly over the effective TP size, and sum to the global
+                convolution width.
+        """
+        if (state_layout is None) == (mamba_params is None):
+            raise ValueError(
+                "MambaHybridCacheManagerV2 requires exactly one of 'state_layout' or 'mamba_params'"
+            )
+        resolved_conv_layout: Literal["x_b_c", "q_k_v"]
+        if conv_state_layout is None:
+            resolved_conv_layout = (
+                state_layout.conv_state_layout
+                if state_layout is not None and state_layout.conv_state_layout is not None
+                else "x_b_c"
+            )
+        else:
+            resolved_conv_layout = conv_state_layout
+        if resolved_conv_layout not in ("x_b_c", "q_k_v"):
+            raise ValueError(f"Unsupported convolution state layout: {resolved_conv_layout!r}")
         if "model_type" in kwargs:
             # The V1 managers select the conv-state layout by model_type; this
             # class takes it explicitly. Silently absorbing model_type here
@@ -245,7 +276,32 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 f"{type(self).__name__} describes its layers itself; layer_specs "
                 "are accepted only by a manager that appends a drafter's layers"
             )
-        if mamba_layer_mask is None:
+        if state_layout is not None:
+            if state_layout.mapping != mapping:
+                raise ValueError(
+                    "state_layout.mapping must match mapping passed to MambaHybridCacheManagerV2"
+                )
+            if _mamba_effective_tp_size(state_layout.mapping) != _mamba_effective_tp_size(mapping):
+                raise ValueError(
+                    "state_layout.mapping and mapping must have the same mamba effective TP size"
+                )
+            if state_layout.max_batch_size != max_batch_size:
+                raise ValueError(
+                    f"state_layout.max_batch_size ({state_layout.max_batch_size}) must match "
+                    f"max_batch_size ({max_batch_size})"
+                )
+            if mamba_layer_mask is not None and tuple(mamba_layer_mask) != state_layout.layer_mask:
+                raise ValueError("mamba_layer_mask does not match state_layout.layer_mask")
+            resolved_mamba_mask = list(state_layout.layer_mask)
+            if layer_mask is not None:
+                resolved_layer_mask = list(layer_mask)
+            elif state_layout.attention_layer_mask is not None:
+                resolved_layer_mask = list(state_layout.attention_layer_mask)
+            else:
+                raise ValueError(
+                    "layer_mask is required when state_layout does not carry attention_layer_mask"
+                )
+        elif mamba_layer_mask is None:
             resolved_mamba_mask = list(mamba_params.mamba_layer_mask)
             resolved_layer_mask = (
                 list(mamba_params.target_full_attention_layer_mask)
@@ -293,22 +349,27 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         self._page_pruned_tokens_total = 0
         self._branch_snapshots_taken_total = 0
         self._branch_snapshots_skipped_total: Dict[str, int] = {}
-        num_cuda_graph_padding_dummy_slots = _get_num_cuda_graph_padding_dummy_slots(
-            spec_config, max_batch_size
+        num_reserved_index_slots = kwargs.pop("num_reserved_index_slots", 0)
+        layout_reserved_slots = (
+            max(0, state_layout.state_index_capacity - state_layout.max_batch_size)
+            if state_layout is not None
+            else 0
         )
         # Every reserved index slot holds a dummy request, which needs a recurrent
-        # state: reserve the larger of this manager's dummies and the caller's count.
-        self._num_reserved_dummy_slots = max(
-            num_cuda_graph_padding_dummy_slots + int(mapping.enable_attention_dp),
-            kwargs.pop("num_reserved_index_slots", 0),
+        # state: reserve the largest of this manager's dummies, the layout's
+        # pre-resolved reservation, and the caller's explicit count.
+        self._num_reserved_dummy_slots = _num_reserved_dummy_slots(
+            spec_config,
+            max_batch_size,
+            mapping,
+            max(num_reserved_index_slots, layout_reserved_slots),
         )
-        self.ssm_state_dtype = (
-            mamba_params.mamba_ssm_cache_dtype
-            if mamba_params.mamba_ssm_cache_dtype is not None
-            else mamba_params.dtype
+        # Only the explicit counts hold at every batch size; the padding dummies
+        # the layout capacity also covers are recomputed per batch size.
+        self._min_reserved_dummy_slots = max(
+            num_reserved_index_slots,
+            state_layout.num_reserved_index_slots if state_layout is not None else 0,
         )
-        self.conv_state_dtype = mamba_params.dtype
-        self._global_n_groups = mamba_params.n_groups
 
         self.pp_layers, _ = get_pp_layers(
             num_combined_layers,
@@ -322,99 +383,140 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         self.local_num_mamba_layers = len(self.mamba_pp_layers)
         self._bind_appended_layers()
 
-        if self.local_num_mamba_layers > 0:
-            tp_size = _mamba_effective_tp_size(mapping)
-            d_inner = mamba_params.head_dim * mamba_params.num_heads
-            grouped_state_dim = mamba_params.n_groups * mamba_params.state_size
-            conv_dim = d_inner + 2 * grouped_state_dim
-            nheads = mamba_params.num_heads
-            assert nheads % tp_size == 0, "mamba_num_heads must be divisible by tp_size"
-            assert conv_dim % tp_size == 0, "conv_dim must be divisible by tp_size"
-            if kwargs.get("is_disagg", False) and grouped_state_dim % tp_size != 0:
+        if self.local_num_mamba_layers == 0:
+            logger.info("No local mamba layers for this rank, skipping mamba state views")
+        if state_layout is not None:
+            if tuple(self.mamba_pp_layers) != state_layout.mamba_pp_layers:
                 raise ValueError(
-                    "Disaggregated Mamba transfer requires each convolution "
-                    "state section to be divisible by tp_size"
+                    f"state_layout.mamba_pp_layers ({state_layout.mamba_pp_layers}) does not "
+                    f"match local recurrent layers ({tuple(self.mamba_pp_layers)})"
                 )
-            self._n_groups_per_rank = mamba_params.n_groups // tp_size
-            d_inner_local = d_inner // tp_size
-            grouped_state_dim_local = grouped_state_dim // tp_size
-            conv_dim = conv_dim // tp_size
-            nheads = nheads // tp_size
-            self.conv_state_shape = [conv_dim, mamba_params.conv_kernel - 1]
-            ssm_state_pool_geometry = mamba_params.ssm_state_pool_geometry
-            self.ssm_state_pool_geometry = ssm_state_pool_geometry
+            if self.local_num_mamba_layers > 0:
+                if not state_layout.conv_state_shape or not state_layout.ssm_state_shape:
+                    raise ValueError(
+                        "state_layout must carry conv_state_shape and ssm_state_shape when "
+                        "this rank holds recurrent layers"
+                    )
+                if kwargs.get("is_disagg", False) and (
+                    not state_layout.conv_section_dims
+                    or sum(state_layout.conv_section_dims) != state_layout.conv_state_shape[0]
+                ):
+                    raise ValueError(
+                        "Disaggregated Mamba transfer requires each convolution "
+                        "state section to be divisible by tp_size"
+                    )
+                if len(state_layout.conv_section_dims) == 3 and conv_section_widths is None:
+                    expected_equal = (
+                        state_layout.conv_section_dims[1] == state_layout.conv_section_dims[2]
+                        if resolved_conv_layout == "x_b_c"
+                        else state_layout.conv_section_dims[0] == state_layout.conv_section_dims[1]
+                    )
+                    if not expected_equal:
+                        raise ValueError(
+                            f"state_layout.conv_section_dims {state_layout.conv_section_dims} "
+                            f"does not match conv_state_layout={resolved_conv_layout!r}"
+                        )
             if (
-                ssm_state_pool_geometry is not None
-                and ssm_state_pool_geometry.dtype != self.ssm_state_dtype
+                state_layout.conv_state_layout is not None
+                and state_layout.conv_state_layout != resolved_conv_layout
             ):
-                raise ValueError("SSM state geometry dtype differs from the cache dtype")
-            if self.ssm_state_dtype == torch.int8 and ssm_state_pool_geometry is None:
-                raise ValueError("An int8 SSM pool requires target-declared state-pool geometry")
-            state_shape = (
-                ssm_state_pool_geometry.shape
-                if ssm_state_pool_geometry is not None
-                else (mamba_params.head_dim, mamba_params.state_size)
-            )
-            self.ssm_state_shape = [nheads, *state_shape]
-            if self.ssm_state_dtype == torch.int8 and (
-                spec_config is not None
-                or kwargs.get("is_disagg", False)
-                or conv_state_layout != "q_k_v"
-            ):
-                raise NotImplementedError(
-                    "mamba_ssm_cache_dtype=int8 supports only Gated-DeltaNet models without "
-                    "speculative decoding or disaggregated serving"
+                raise ValueError(
+                    f"state_layout.conv_state_layout ({state_layout.conv_state_layout!r}) "
+                    f"does not match conv_state_layout ({resolved_conv_layout!r})"
                 )
-            # TP-mismatch disaggregated transfers split the flat convolution
-            # state at the semantic boundaries selected by the layout.
-            if conv_section_widths is not None:
-                if sum(conv_section_widths) != conv_dim * tp_size or any(
+            resolved_section_dims = state_layout.conv_section_dims
+            if conv_section_widths is not None and self.local_num_mamba_layers > 0:
+                tp_size = _mamba_effective_tp_size(mapping)
+                global_conv_width = state_layout.conv_state_shape[0] * tp_size
+                if sum(conv_section_widths) != global_conv_width or any(
                     width <= 0 or width % tp_size for width in conv_section_widths
                 ):
                     raise ValueError(
                         "Convolution sections must cover the global width and divide over TP"
                     )
-                self.conv_section_dims = [width // tp_size for width in conv_section_widths]
-            elif conv_state_layout == "x_b_c":
-                self.conv_section_dims = [
-                    d_inner_local,
-                    grouped_state_dim_local,
-                    grouped_state_dim_local,
-                ]
-            else:
-                self.conv_section_dims = [
-                    grouped_state_dim_local,
-                    grouped_state_dim_local,
-                    d_inner_local,
-                ]
-            self.ssm_bytes = math.prod(self.ssm_state_shape) * self.ssm_state_dtype.itemsize
-            self.conv_bytes = math.prod(self.conv_state_shape) * self.conv_state_dtype.itemsize
+                expected_sections = tuple(width // tp_size for width in conv_section_widths)
+                if resolved_section_dims and resolved_section_dims != expected_sections:
+                    raise ValueError(
+                        f"state_layout.conv_section_dims ({resolved_section_dims}) does not match "
+                        f"conv_section_widths ({conv_section_widths})"
+                    )
+                resolved_section_dims = expected_sections
+            self._state_layout = replace(
+                state_layout,
+                layer_mask=tuple(self._mamba_layer_mask),
+                attention_layer_mask=tuple(full_attention_layer_mask),
+                pp_layers=tuple(self.pp_layers),
+                mamba_pp_layers=tuple(self.mamba_pp_layers),
+                state_index_capacity=(max_batch_size + self._num_reserved_dummy_slots),
+                num_reserved_index_slots=self._min_reserved_dummy_slots,
+                slot_capacity=None,
+                spec_config=spec_config,
+                conv_section_dims=resolved_section_dims,
+                conv_state_layout=(
+                    None if conv_section_widths is not None else resolved_conv_layout
+                ),
+            )
         else:
-            logger.info("No local mamba layers for this rank, skipping mamba state views")
-            self._n_groups_per_rank = 0
-            self.conv_state_shape = []
-            self.ssm_state_shape = []
-            self.conv_section_dims = []
-            self.ssm_bytes = 0
-            self.conv_bytes = 0
+            from tensorrt_llm._torch.recurrent_state_spec import _mamba_base_planes
 
-        self._state_layout = MambaStateLayout(
-            layer_mask=tuple(self._mamba_layer_mask),
-            pp_layers=tuple(self.pp_layers),
-            mamba_pp_layers=tuple(self.mamba_pp_layers),
-            mapping=mapping,
-            conv_state_shape=tuple(self.conv_state_shape),
-            ssm_state_shape=tuple(self.ssm_state_shape),
-            conv_state_dtype=self.conv_state_dtype,
-            ssm_state_dtype=self.ssm_state_dtype,
-            n_groups_per_rank=self._n_groups_per_rank,
-            max_batch_size=max_batch_size,
-            state_index_capacity=(max_batch_size + self._num_reserved_dummy_slots),
-            slot_capacity=None,
-            spec_config=spec_config,
-            conv_section_dims=tuple(self.conv_section_dims),
-            conv_state_layout=conv_state_layout,
+            if conv_section_widths is not None:
+                tp_size = _mamba_effective_tp_size(mapping)
+                if self.local_num_mamba_layers > 0 and (
+                    not conv_section_widths
+                    or any(width <= 0 or width % tp_size for width in conv_section_widths)
+                ):
+                    raise ValueError(
+                        "Convolution sections must cover the global width and divide over TP"
+                    )
+                conv_sections: Literal["x_b_c", "q_k_v"] | tuple[int, ...] = tuple(
+                    conv_section_widths
+                )
+            else:
+                conv_sections = resolved_conv_layout
+            conv_plane, ssm_plane = _mamba_base_planes(mamba_params, conv_sections)
+            self._state_layout = _resolve_layout_from_base_planes(
+                conv_plane,
+                ssm_plane,
+                mapping,
+                mamba_layer_mask=resolved_mamba_mask,
+                full_attention_layer_mask=full_attention_layer_mask,
+                max_batch_size=max_batch_size,
+                spec_config=spec_config,
+                num_reserved_index_slots=num_reserved_index_slots,
+                conv_state_layout=(
+                    None if conv_section_widths is not None else resolved_conv_layout
+                ),
+                is_disagg=kwargs.get("is_disagg", False),
+                pp_layers=self.pp_layers,
+                mamba_pp_layers=self.mamba_pp_layers,
+            )
+
+        self.conv_state_dtype = self._state_layout.conv_state_dtype
+        self.ssm_state_dtype = self._state_layout.ssm_state_dtype
+        self.ssm_state_encoding = self._state_layout.ssm_state_encoding
+        if self.local_num_mamba_layers > 0:
+            if self.ssm_state_dtype == torch.int8 and self.ssm_state_encoding is None:
+                raise ValueError("An int8 SSM pool requires a target-declared state encoding")
+            if self.ssm_state_encoding is not None and (
+                spec_config is not None
+                or kwargs.get("is_disagg", False)
+                or resolved_conv_layout != "q_k_v"
+            ):
+                raise NotImplementedError(
+                    "Encoded SSM state storage (e.g. mamba_ssm_cache_dtype=int8) supports only "
+                    "Gated-DeltaNet models without speculative decoding or disaggregated serving"
+                )
+        self._n_groups_per_rank = self._state_layout.n_groups_per_rank
+        self._global_n_groups = (
+            self._state_layout.global_n_groups
+            if self._state_layout.global_n_groups is not None
+            else self._n_groups_per_rank * _mamba_effective_tp_size(mapping)
         )
+        self.conv_state_shape = list(self._state_layout.conv_state_shape)
+        self.ssm_state_shape = list(self._state_layout.ssm_state_shape)
+        self.conv_section_dims = list(self._state_layout.conv_section_dims)
+        self.ssm_bytes = self._state_layout.ssm_bytes
+        self.conv_bytes = self._state_layout.conv_bytes
         self._speculative_state: MambaState | None = self._initialize_spec_state()
         if isinstance(num_kv_heads, int):
             per_layer_kv_heads = [num_kv_heads] * total_layers
@@ -436,7 +538,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             if block_reuse_policy == BlockReusePolicy.ALL_REUSABLE:
                 # SSM reuse is valid only at explicit snapshot boundaries.
                 kv_cache_config.block_reuse_config = block_reuse_config.model_copy(
-                    update={"policy": BlockReusePolicy.PER_REQUEST.value}
+                    update={"policy": str(BlockReusePolicy.PER_REQUEST)}
                 )
         self._attention_cache_layout_policy = None
         kv_cache_config = self._configure_attention_cache_layout(
@@ -557,17 +659,17 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     @override
     def get_cache_size_per_token(
         cls,
-        model_config,
+        model_config: ModelConfig,
         mapping: Mapping,
         *,
         max_batch_size: int,
         kv_cache_config: KvCacheConfig,
-        num_layers: Optional[int] = None,
+        num_layers: int | None = None,
         tokens_per_block: int = 32,
-        max_seq_len: Optional[int] = None,
+        max_seq_len: int | None = None,
         draft_scratch_tokens: int = 0,
-        **kwargs,
-    ):
+        **kwargs: Any,
+    ) -> tuple[int, int]:
         """Return the (bytes per token, fixed bytes) estimate of a manager not yet built.
 
         ``draft_scratch_tokens`` is the capacity each request holds beyond its
@@ -575,9 +677,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         layers are charged for it here, and the subclass charges its draft layers.
         """
         spec_config = kwargs.get("spec_config")
-        num_reserved_dummy_slots = _get_num_cuda_graph_padding_dummy_slots(
-            spec_config, max_batch_size
-        ) + int(mapping.enable_attention_dp)
+        num_reserved_dummy_slots = _num_reserved_dummy_slots(spec_config, max_batch_size, mapping)
         attention_slope_override, attention_intercept, attention_page_bytes_override = (
             cls._estimate_attention_cache_cost(
                 model_config,
@@ -1059,8 +1159,9 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             while low + 1 < high:
                 mid = (low + high) // 2
                 self.max_batch_size = mid
-                dummy_slots = _get_num_cuda_graph_padding_dummy_slots(self.spec_config, mid)
-                self._num_reserved_dummy_slots = dummy_slots + int(self.mapping.enable_attention_dp)
+                self._num_reserved_dummy_slots = _num_reserved_dummy_slots(
+                    self.spec_config, mid, self.mapping, self._min_reserved_dummy_slots
+                )
                 if self._minimum_live_gpu_quota() <= gpu_quota:
                     low = mid
                 else:
