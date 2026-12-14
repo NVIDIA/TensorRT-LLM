@@ -392,6 +392,15 @@ TEST(CacheFormatterValidationTest, CacheSenderPropagatesCompatibilityFailureForR
     connManager.pushSerializedRequest(300, serializeRequestInfo(300, mismatchedPeerState, false));
 
     ASSERT_EQ(sendFuture.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-    EXPECT_THROW(sendFuture.get(), std::exception);
+    try
+    {
+        sendFuture.get();
+        FAIL() << "Expected compatibility exception";
+    }
+    catch (std::exception const& err)
+    {
+        EXPECT_NE(std::string(err.what()).find("does not currently support these cacheState"), std::string::npos)
+            << err.what();
+    }
     connManager.stop();
 }

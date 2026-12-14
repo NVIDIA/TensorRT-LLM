@@ -478,8 +478,9 @@ TEST_P(AgentCommTest, AgentConnectionManagerPropagatesPostDecodeError)
                 (void) connectionManager1->recvConnectionAndRequestInfo(recvRequestInfo, terminateFlag);
                 return false;
             }
-            catch (std::exception const&)
+            catch (std::exception const& err)
             {
+                EXPECT_NE(std::string(err.what()).find("negative connection index"), std::string::npos) << err.what();
                 return true;
             }
         });

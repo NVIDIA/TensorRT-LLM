@@ -866,7 +866,7 @@ private:
                 }
                 catch (UndecodablePeerRequestInfo const& err)
                 {
-                    TLLM_LOG_WARNING("Rejecting invalid peer RequestInfo: %s", err.what());
+                    TLLM_LOG_WARNING("Discarding undecodable peer RequestInfo (no reply sent): %s", err.what());
                     continue;
                 }
                 if (!requestInfo.has_value() || mTerminate || !mManager->isRunning())

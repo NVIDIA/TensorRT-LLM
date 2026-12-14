@@ -711,6 +711,10 @@ class BaseWorker(GenerationExecutor):
                         context_phase_params = request.disaggregated_params.get_context_phase_params(
                         )
                     except RuntimeError as e:
+                        first_line = str(e).partition("\n")[0]
+                        logger.warning(
+                            f"Request {request.id}: invalid disaggregated_params: "
+                            f"{first_line}")
                         raise RequestError(
                             "Invalid disaggregated_params") from e
                     if (request.prompt_embeds is not None

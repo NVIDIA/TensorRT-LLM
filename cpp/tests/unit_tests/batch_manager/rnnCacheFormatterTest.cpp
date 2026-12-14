@@ -874,27 +874,30 @@ TEST_F(HybridModelCounterpartsTest, AsymmetricContextPPGreaterThanGenPP)
 
 TEST_F(RnnTargetIRanksTest, ParallelConfigValidation)
 {
-    auto makeKvState = [](SizeType32 tp, SizeType32 pp, SizeType32 cp, bool enableAttentionDP, int dpRank, int dpSize)
+    auto makeKvState = [](SizeType32 tp, SizeType32 pp, SizeType32 cp, bool enableAttentionDP, int dpRank, int dpSize,
+                           SizeType32 nbKvHeads = 4)
     {
-        return texec::kv_cache::CacheState{/*nbAttentionLayers=*/2, /*nbKvHeads=*/4, /*sizePerHead=*/64,
+        return texec::kv_cache::CacheState{/*nbAttentionLayers=*/2, nbKvHeads, /*sizePerHead=*/64,
             /*tokensPerBlock=*/16, tp, pp, cp, std::vector<SizeType32>{2}, tensorrt_llm::DataType::kFLOAT,
             texec::kv_cache::CacheState::AttentionType::kDEFAULT, /*kvFactor=*/2, enableAttentionDP, dpRank, dpSize};
     };
 
-    auto validSelf = makeKvState(2, 1, 1, true, 0, 2);
-    auto validPeer = makeKvState(2, 1, 1, true, 1, 2);
-    auto validDpOff = makeKvState(2, 1, 1, false, 0, 0);
+    auto const valid = makeKvState(2, 1, 1, true, 0, 2);
+    auto const validAlt = makeKvState(2, 1, 1, true, 1, 2);
+    auto const validDpOff = makeKvState(2, 1, 1, false, 0, 0);
 
-    auto targetInfo = texec::kv_cache::targetIRanks(validPeer, validSelf, 0);
+    auto const targetInfo = texec::kv_cache::targetIRanks(validAlt, valid, 0);
     EXPECT_EQ(targetInfo.mDomainTPSize, 1);
-    EXPECT_TRUE(tbm::cache_formatter_utils::needSendCache(validSelf, validPeer, 0, targetInfo));
+    EXPECT_TRUE(tbm::cache_formatter_utils::needSendCache(valid, validAlt, 0, targetInfo));
     EXPECT_EQ(texec::kv_cache::targetIRanks(validDpOff, validDpOff, 0).mDomainTPSize, 1);
 
-    auto dpZeroPeer = makeKvState(2, 1, 1, true, 0, 0);
-    auto dpNegPeer = makeKvState(2, 1, 1, true, 0, -1);
-    auto dpGtTpPeer = makeKvState(2, 1, 1, true, 0, 4);
-    auto tpZeroPeer = makeKvState(0, 1, 1, false, 0, 0);
-    auto tpCpOverflowPeer = makeKvState(65536, 1, 65536, false, 0, 0);
+    auto const dpZero = makeKvState(2, 1, 1, true, 0, 0);
+    auto const dpNeg = makeKvState(2, 1, 1, true, 0, -1);
+    auto const dpGtTp = makeKvState(2, 1, 1, true, 0, 4);
+    auto const tpZero = makeKvState(0, 1, 1, false, 0, 0);
+    auto const ppZero = makeKvState(2, 0, 1, false, 0, 0);
+    auto const tpCpOverflow = makeKvState(65536, 1, 65536, false, 0, 0);
+    auto const tpCpPpOverflow = makeKvState(65536, 65536, 1, false, 0, 0);
 
     auto expectThrowContains = [](auto&& fn, std::string const& expectedSubstr)
     {
@@ -909,27 +912,87 @@ TEST_F(RnnTargetIRanksTest, ParallelConfigValidation)
         }
     };
 
-    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(dpZeroPeer, validSelf, 0); },
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(dpZero, valid, 0); },
         "DPsize must be positive when attention DP is enabled");
-    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(validSelf, dpZeroPeer, 0); },
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(valid, dpZero, 0); },
         "DPsize must be positive when attention DP is enabled");
-    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(dpNegPeer, validSelf, 0); },
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(dpNeg, valid, 0); },
         "DPsize must be positive when attention DP is enabled");
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(dpGtTp, valid, 0); }, "divisible by DPsize");
     expectThrowContains(
-        [&]() { (void) texec::kv_cache::targetIRanks(dpGtTpPeer, validSelf, 0); }, "divisible by DPsize");
-    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(tpZeroPeer, validSelf, 0); },
-        "tensorParallelism must be positive");
+        [&]() { (void) texec::kv_cache::targetIRanks(tpZero, valid, 0); }, "tensorParallelism must be positive");
     expectThrowContains(
-        [&]() { (void) texec::kv_cache::targetIRanks(tpCpOverflowPeer, validSelf, 0); }, "overflows SizeType32");
-    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(validPeer, validSelf, -1); }, "Invalid selfRank");
-    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(validPeer, validSelf, 8); }, "Invalid selfPPRank");
+        [&]() { (void) texec::kv_cache::targetIRanks(ppZero, valid, 0); }, "pipelineParallelism must be positive");
+    expectThrowContains(
+        [&]() { (void) texec::kv_cache::targetIRanks(tpCpOverflow, valid, 0); }, "overflows SizeType32");
+    expectThrowContains(
+        [&]() { (void) texec::kv_cache::targetIRanks(tpCpPpOverflow, valid, 0); }, "overflows SizeType32");
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(validAlt, valid, -1); }, "Invalid selfRank");
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(validAlt, valid, 8); }, "Invalid selfPPRank");
 
-    expectThrowContains([&]()
-        { (void) tbm::cache_formatter_utils::needSendCache(dpZeroPeer, validPeer, 0, targetInfo); },
+    auto const noOverlapPeer = texec::kv_cache::CacheState{2, 4, 64, 16, 2, 1, 1, std::vector<SizeType32>{0},
+        tensorrt_llm::DataType::kFLOAT, texec::kv_cache::CacheState::AttentionType::kDEFAULT, 2, false, 0, 0};
+    expectThrowContains(
+        [&]() { (void) texec::kv_cache::targetIRanks(noOverlapPeer, validDpOff, 0); }, "No overlapping peer PP ranks");
+
+    auto const zeroHeadState = makeKvState(2, 1, 1, false, 0, 0, /*nbKvHeads=*/0);
+    expectThrowContains(
+        [&]() { (void) texec::kv_cache::targetIRanks(zeroHeadState, validDpOff, 0); }, "Invalid KV head counts");
+    expectThrowContains(
+        [&]() { (void) texec::kv_cache::targetIRanks(validDpOff, zeroHeadState, 0); }, "Invalid KV head counts");
+    expectThrowContains(
+        [&]() { (void) texec::kv_cache::targetIRanks(zeroHeadState, zeroHeadState, 0); }, "Invalid KV head counts");
+
+    auto const overflowHeadState = makeKvState(4, 1, 1, false, 0, 0, /*nbKvHeads=*/1 << 30);
+    expectThrowContains(
+        [&]() { (void) texec::kv_cache::targetIRanks(overflowHeadState, validDpOff, 0); }, "Invalid KV head counts");
+    expectThrowContains(
+        [&]() { (void) texec::kv_cache::targetIRanks(validDpOff, overflowHeadState, 0); }, "Invalid KV head counts");
+
+    auto const supportedDupPeer = makeKvState(4, 1, 1, false, 0, 0);
+    auto const supportedDupTarget = texec::kv_cache::targetIRanks(supportedDupPeer, validDpOff, 0);
+    EXPECT_EQ(supportedDupTarget.mDomainTPSize, 2);
+    EXPECT_EQ(supportedDupTarget.mPeerDupHeadFactor, 2);
+
+    auto const singleRankFourHeads = makeKvState(1, 1, 1, false, 0, 0, /*nbKvHeads=*/4);
+    auto const partialDupPeer = makeKvState(4, 1, 1, false, 0, 0, /*nbKvHeads=*/2);
+    auto const partialDupTarget = texec::kv_cache::targetIRanks(partialDupPeer, singleRankFourHeads, 0);
+    EXPECT_EQ(partialDupTarget.mDomainTPSize, 4);
+    EXPECT_EQ(partialDupTarget.mPeerDupHeadFactor, 2);
+
+    auto const excessHeadPeer = makeKvState(2, 1, 1, false, 0, 0, /*nbKvHeads=*/8);
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(excessHeadPeer, validDpOff, 0); },
+        "Invalid KV head duplication factor");
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(validDpOff, excessHeadPeer, 0); },
+        "Invalid KV head duplication factor");
+
+    auto const nonDividingDupPeer = makeKvState(4, 1, 1, false, 0, 0, /*nbKvHeads=*/3);
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(nonDividingDupPeer, singleRankFourHeads, 0); },
+        "Invalid KV head duplication factor");
+
+    auto const equalTpMismatchedHeads = makeKvState(2, 1, 1, false, 0, 0, /*nbKvHeads=*/6);
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(equalTpMismatchedHeads, validDpOff, 0); },
+        "Invalid KV head partition");
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(validDpOff, equalTpMismatchedHeads, 0); },
+        "Invalid KV head partition");
+
+    auto const singleRankThreeHeads = makeKvState(1, 1, 1, false, 0, 0, /*nbKvHeads=*/3);
+    auto const singleHeadTp4Peer = makeKvState(4, 1, 1, false, 0, 0, /*nbKvHeads=*/1);
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(singleHeadTp4Peer, singleRankThreeHeads, 0); },
+        "Invalid KV head partition");
+
+    auto const singleRankFiveHeads = makeKvState(1, 1, 1, false, 0, 0, /*nbKvHeads=*/5);
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(partialDupPeer, singleRankFiveHeads, 0); },
+        "Invalid KV head partition");
+
+    expectThrowContains([&]() { (void) tbm::cache_formatter_utils::needSendCache(dpZero, validAlt, 0, targetInfo); },
         "DPsize must be positive when attention DP is enabled");
-    expectThrowContains([&]()
-        { (void) tbm::cache_formatter_utils::needSendCache(validSelf, dpZeroPeer, 0, targetInfo); },
+    expectThrowContains([&]() { (void) tbm::cache_formatter_utils::needSendCache(valid, dpZero, 0, targetInfo); },
         "DPsize must be positive when attention DP is enabled");
+    auto const dupTarget = texec::kv_cache::targetIRanks(validDpOff, supportedDupPeer, 0);
+    expectThrowContains([&]()
+        { (void) tbm::cache_formatter_utils::needSendCache(supportedDupPeer, validDpOff, -1, dupTarget); },
+        "Invalid selfIdx");
 
     auto validRnn = makeRnnCacheState(/*numLayers=*/4, /*tp=*/2, /*pp=*/1, {4});
     auto invalidRnn = texec::kv_cache::CacheState{/*nbAttentionLayers=*/0, /*nbKvHeads=*/1, /*sizePerHead=*/64,
@@ -938,6 +1001,12 @@ TEST_F(RnnTargetIRanksTest, ParallelConfigValidation)
         /*enableAttentionDP=*/true, /*DPrank=*/0, /*DPsize=*/0};
     invalidRnn.setRnnConfig(validRnn.getRnnModelConfig(), validRnn.getRnnCacheState().mLayerNumPerPP,
         validRnn.getConvStateDataType(), validRnn.getSsmStateDataType());
+
+    auto const validRnnTp4 = makeRnnCacheState(/*numLayers=*/4, /*tp=*/4, /*pp=*/1, {4});
+    auto const rnnTarget = texec::kv_cache::targetIRanksForRnn(validRnnTp4, validRnn, 0);
+    EXPECT_EQ(rnnTarget.mDomainTPSize, 2);
+    EXPECT_EQ(rnnTarget.mDupHeadFactor, 1);
+    EXPECT_EQ(rnnTarget.mPeerDupHeadFactor, 1);
 
     EXPECT_TRUE(tbm::rnn_cache_routing::inquireSupport(validRnn, validRnn));
     EXPECT_FALSE(tbm::rnn_cache_routing::inquireSupport(validRnn, invalidRnn));

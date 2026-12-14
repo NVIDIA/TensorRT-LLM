@@ -452,29 +452,30 @@ def test_enqueue_request_wraps_lora_load_error():
 
 
 @pytest.mark.cpu_only
-def test_submit_invalid_disaggregated_params_delivers_error_via_postproc():
+def test_submit_invalid_disaggregated_params_delivers_error_via_postproc(
+) -> None:
 
     class _FakeEngine:
         kv_cache_transceiver = object()
         is_generation_model = True
 
-        def __init__(self):
-            self.enqueued = []
+        def __init__(self) -> None:
+            self.enqueued: list[tuple[int, object]] = []
 
-        def enqueue_request(self, executor_request):
+        def enqueue_request(self, executor_request: object) -> int:
             req_id = 100 + len(self.enqueued)
             self.enqueued.append((req_id, executor_request))
             return req_id
 
-        def can_enqueue_requests(self):
+        def can_enqueue_requests(self) -> bool:
             return False
 
-        def shutdown(self):
+        def shutdown(self) -> None:
             pass
 
     class _TestWorker(BaseWorker):
 
-        def start(self):
+        def start(self) -> None:
             pass
 
     worker = _TestWorker(postproc_worker_config=PostprocWorkerConfig(
@@ -529,6 +530,22 @@ def test_submit_invalid_disaggregated_params_delivers_error_via_postproc():
         assert isinstance(err_inp.rsp, ErrorResponse)
         assert str(err_inp.rsp.error_msg) == "Invalid disaggregated_params"
         assert err_inp.sampling_params is None
+
+        empty_cause = RuntimeError()
+        empty_err_params = DisaggregatedParams(request_type="generation_only",
+                                               ctx_request_id=3)
+        empty_err_params_mock = MagicMock(wraps=empty_err_params)
+        empty_err_params_mock.get_context_phase_params.side_effect = empty_cause
+        empty_err_request = GenerationRequest(
+            prompt_token_ids=[7, 8],
+            sampling_params=SamplingParams(max_tokens=1),
+            disaggregated_params=empty_err_params_mock,
+        ).set_id(3)
+        with pytest.raises(RequestError) as empty_exc_info:
+            worker.submit(empty_err_request)
+        assert str(empty_exc_info.value) == "Invalid disaggregated_params"
+        assert empty_exc_info.value.__cause__ is empty_cause
+        assert empty_err_request.id not in worker._results
 
         valid_inp = by_client_id[valid_request.id]
         assert isinstance(valid_inp, PostprocWorker.Input)
