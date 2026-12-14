@@ -336,7 +336,7 @@ def match_unified_pools(
                 if peer_pool.layer_group_id == peer_lg_id
                 and self_layer_set & set(_pool_global_layer_ids(peer_pool))
             ]
-            if unmatched and not is_state:
+            if unmatched:
                 raise ValueError(
                     "match_unified_pools: pool view "
                     f"(lg={self_pool.layer_group_id}, pool={self_pool.pool_idx}, "

@@ -501,7 +501,7 @@ def test_rank_info_carries_the_kv_layout_on_the_wire():
     layout = _gqa_side(4, 1)[0]
     ri = _wire(_ri("ctx", 0, 4, layout))
     assert ri.kv_layout == layout
-    assert ri.protocol_version == 5
+    assert ri.protocol_version == 7
 
 
 def test_gqa_hnd_reshards_both_directions():
