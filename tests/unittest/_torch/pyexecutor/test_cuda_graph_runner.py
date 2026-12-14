@@ -41,6 +41,7 @@ from tensorrt_llm.bindings import SamplingConfig
 from tensorrt_llm.llmapi.llm_args import (
     BaseSparseAttentionConfig,
     DeepSeekSparseAttentionConfig,
+    EncodeExtraInputSpec,
     SeqLenAwareSparseAttentionConfig,
 )
 from tensorrt_llm.mapping import Mapping
@@ -454,6 +455,28 @@ def test_multi_item_capture_rejects_unsupported_warmup_outputs() -> None:
             assert key not in runner.graph_metadata
             assert key not in runner.graph_outputs
         graph.assert_not_called()
+
+
+def test_multi_item_upload_waits_before_overwriting_host_shadow() -> None:
+    runner = EncoderCUDAGraphRunner.__new__(EncoderCUDAGraphRunner)
+    runner.extra_input_specs = [
+        EncodeExtraInputSpec(name="bias", shape=("batch_size",), dtype="float32")
+    ]
+    shadow = torch.zeros(1)
+    runner.shared_static_tensors_cpu = {"bias": shadow}
+    runner.shared_static_tensors = {"bias": torch.empty_like(shadow)}
+    event = Mock()
+    event.query.side_effect = [True, False]
+    observed = []
+    event.synchronize.side_effect = lambda: observed.append(shadow.item())
+    runner._extra_input_h2d_events = {"bias": event}
+
+    for bias in (1.0, 2.0):
+        runner._stage_extra_inputs((1, 4, 4), {"bias": torch.tensor([bias])})
+
+    assert observed == [1.0]
+    assert event.record.call_count == 2
+    assert shadow.item() == 2.0
 
 
 def test_feature_encoder_capture_keys_are_reachable() -> None:
