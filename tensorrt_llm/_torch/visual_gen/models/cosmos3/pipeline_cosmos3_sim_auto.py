@@ -37,7 +37,7 @@ import torch
 
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline import ExtraParamSchema
-from tensorrt_llm._torch.visual_gen.pipeline_registry import register_pipeline
+from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent, register_pipeline
 from tensorrt_llm._torch.visual_gen.utils import synchronize_media_prepare_status
 from tensorrt_llm.logger import logger
 
@@ -117,6 +117,10 @@ def check_sim_auto_request(request: Cosmos3MultiviewRequest, config: Cosmos3SimA
     doc="Cosmos3 causal multiview (camera-rig) world models, generated chunk by chunk.",
 )
 class Cosmos3SimAutoPipeline(Cosmos3MultiviewPipeline):
+    # A rollout runs up to six graph keys at 30 fps (chunk 0, the first chunk's denoise and
+    # memory-write forwards, the steady-state pair, the clipped last chunk); keep them all.
+    MAX_CUDA_GRAPHS = 8
+
     def __init__(self, pipeline_config) -> None:
         super().__init__(pipeline_config)
         if self.transformer.sim_auto is None:
@@ -134,19 +138,6 @@ class Cosmos3SimAutoPipeline(Cosmos3MultiviewPipeline):
     @property
     def sim_auto(self) -> Cosmos3SimAutoConfig:
         return self.transformer.sim_auto
-
-    def _setup_cuda_graphs(self) -> None:
-        if self.pipeline_config.cuda_graph.enable:
-            raise NotImplementedError(
-                "Cosmos3SimAutoPipeline does not support CUDA graphs; disable "
-                "cuda_graph_config.enable."
-            )
-
-    def torch_compile(self) -> None:
-        if self.pipeline_config.extra_attrs.get("enable_torch_compile", False):
-            raise NotImplementedError(
-                "Cosmos3SimAutoPipeline runs eager; unset pipeline_config enable_torch_compile."
-            )
 
     @property
     def extra_param_specs(self) -> Dict[str, ExtraParamSchema]:
@@ -332,6 +323,9 @@ class Cosmos3SimAutoPipeline(Cosmos3MultiviewPipeline):
             timestep=torch.tensor([config.sigmas[0]], dtype=torch.float32, device=self.device),
             dtype=self.dtype,
             offload_context=self.offloader.context_if_requested,
+            # CUDA graphs read the memory in place: keep its buffers for the next rollout.
+            reuse_buffers=PipelineComponent.TRANSFORMER.value
+            in getattr(self, "_cuda_graph_runners", {}),
         )
         latent = target_x0.float().clone()
         chunks = causal_chunks(frames_per_view, config.frames_per_chunk)

@@ -124,7 +124,7 @@ See `examples/visual_gen/configs/`:
 - [cosmos3-super-4gpu-hopper.yaml](../../configs/cosmos3-super-4gpu-hopper.yaml) — 4 Hopper GPUs (H200), tensor parallel + Ulysses + parallel VAE to reduce per-GPU memory use
 - `cosmos3-t2i-1gpu.yaml` — 1 GPU, text-to-image deployments (base or distilled): warms the deployed 1024×1024 single-frame shape instead of the omni video shape.
 - `cosmos3-nano-transfer-auto-1gpu.yaml` (1 GPU), `cosmos3-nano-transfer-auto-fa4-compile-1gpu.yaml` (1 GPU, experimental torch.compile), `cosmos3-nano-transfer-auto-4gpu.yaml` (4 GPU, CFG 2 x Ulysses 2) — multiview transfer (`nvidia/Cosmos3-Nano-Transfer-Auto`); see [Multiview transfer](#multiview-transfer-cosmos3_multiviewpy) and [Measuring multiview performance](#measuring-multiview-performance).
-- `cosmos3-nano-sim-auto-1gpu.yaml` (1 GPU) — multiview causal generation (`nvidia/Cosmos3-Nano-Sim-Auto`); see [Multiview causal generation](#multiview-causal-generation-cosmos3-nano-sim-auto).
+- `cosmos3-nano-sim-auto-1gpu.yaml` (1 GPU), `cosmos3-nano-sim-auto-compile-1gpu.yaml` (1 GPU, experimental torch.compile) — multiview causal generation (`nvidia/Cosmos3-Nano-Sim-Auto`); see [Multiview causal generation](#multiview-causal-generation-cosmos3-nano-sim-auto).
 
 Example prompts live under `prompts/` (mirroring `cosmos3-internal/inputs/omni`).
 
@@ -477,7 +477,34 @@ python cosmos3_multiview.py --model /path/to/Cosmos3-Nano-Sim-Auto \
     --output_dir sim_auto_output
 ```
 
-The Cosmos3-Nano-Sim-Auto pipeline runs eager, on 1 GPU or with Ulysses parallelism
+The Cosmos3-Nano-Sim-Auto pipeline runs on 1 GPU or with Ulysses parallelism
 (`parallel_config.ulysses_size: 2`; every rank keeps its own attention heads of the rolling
-memory). It rejects CFG parallelism (there is no unconditional branch), CUDA graphs and
-torch.compile (`pipeline_config` `enable_torch_compile`).
+memory). It rejects CFG parallelism (there is no unconditional branch). The validated path is
+eager (`cosmos3-nano-sim-auto-1gpu.yaml`). CUDA graphs (`cuda_graph_config.enable: true`) and
+torch.compile (`cosmos3-nano-sim-auto-compile-1gpu.yaml`) are experimental. CUDA graphs are keyed
+on a chunk's layout, not its position, so every chunk after the second replays the same two
+graphs (its denoising steps and its memory write); they give the eager output bit for bit.
+torch.compile does not: the causal rollout carries the compiled kernels' bf16 differences from
+chunk to chunk, as it does the differences between two attention backends.
+
+Measured on B200 GPUs (3 cameras, 480p, outside CI; 1 GPU unless stated): denoising time of a repeated request (mean
+of runs 2 and 3), the first request of that size (which also captures the graphs or compiles;
+torch.compile from a warm compile cache, about 26 s cold), and video PSNR per camera against
+eager with the same attention backend:
+
+| 1 GPU | denoise, 21 frames | denoise, 93 frames | first request, 21 frames | PSNR vs eager, 21 / 93 frames |
+|---|---|---|---|---|
+| `VANILLA` eager | 1.96 s | 10.27 s | 2.4 s | — |
+| `VANILLA` CUDA graphs | 1.90 s | 10.11 s | 6.0 s | bitwise / bitwise |
+| `VANILLA` torch.compile | 1.40 s | 7.59 s | 9.7 s | 32.2-33.3 dB / 19.0-22.8 dB |
+| `VANILLA` torch.compile + CUDA graphs | 1.39 s | 7.55 s | 11.6 s | same as torch.compile |
+| `FA4` eager | 1.31 s | 6.45 s | 8.6 s | — |
+| `FA4` CUDA graphs | 1.27 s | 6.31 s | 10.5 s | bitwise / bitwise |
+| `VANILLA` eager, 2 GPUs (Ulysses 2) | 1.26 s | 6.42 s | — | — |
+| `VANILLA` CUDA graphs, 2 GPUs (Ulysses 2) | 1.19 s | 6.28 s | — | bitwise / bitwise |
+
+The torch.compile differences are of the size of the differences between two attention backends
+(`VANILLA` vs `FA4` eager: 32.7-34.5 dB / 20.0-23.6 dB), and with the reference's first latent
+frame substituted, compiled and eager outputs are equally close to the reference implementation
+(21 frames: 31.9-34.7 dB compiled, 32.7-35.5 dB eager; 93 frames: 18.9-22.8 dB compiled,
+19.3-22.5 dB eager).
