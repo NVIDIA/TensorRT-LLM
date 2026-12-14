@@ -21,6 +21,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import Mock
 
 import pytest
@@ -1869,7 +1870,7 @@ def two_hosts(monkeypatch):
                 group.close()
         assert _open_fds() == opened["before"], "the setup left descriptors open"
         assert [group.closed for group in wake_groups] == [1] * len(wake_groups)
-        made = opened["world"].groups
+        made = cast(_World, opened["world"]).groups
         assert [group.frees for group in made] == [1] * len(made), "a member group was not freed"
 
     yield SimpleNamespace(
@@ -2517,7 +2518,10 @@ def test_one_rank_paces_on_progress_with_timed_admission_and_the_wait_cap(
 def test_the_group_pace_rings_on_request_queue_puts_only_while_its_group_is_up(monkeypatch, formed):
     """A rank whose group stays inactive (a rank opted out, or a setup step failed) keeps a queue
     that rings nothing. A formed group's puts ring the doorbell until the group ends."""
-    from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
+    from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
+        ExecutorRequestQueue,
+        _RingingQueue,
+    )
 
     group = SimpleNamespace(close=Mock())
     monkeypatch.setattr(
@@ -2544,7 +2548,7 @@ def test_the_group_pace_rings_on_request_queue_puts_only_while_its_group_is_up(m
     requests.enqueue_cancel_request(2)
     assert rings == ([1] if formed else [])
     assert group.close.call_count == (1 if formed else 0)
-    assert requests.request_queue.ring is None
+    assert cast(_RingingQueue, requests.request_queue).ring is None
 
 
 @pytest.mark.parametrize(

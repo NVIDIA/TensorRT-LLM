@@ -4672,6 +4672,7 @@ class _CleanupStub:
     shutdown notification and PP-handle wait happen."""
 
     _executor_events = None
+    _pacing_owner: object  # the pacing owner a case sets
 
     def __init__(self, pp_handles_raise=False):
         self._response_channel = ResponseChannel()
