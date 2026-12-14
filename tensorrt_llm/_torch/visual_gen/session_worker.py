@@ -135,9 +135,10 @@ class SessionWorker:
         the completion barrier or close."""
         what = f"session {req.request_id} open"
         pipeline_state, outcome, error = None, None, None
+        pipeline = self.executor.pipeline
+        ce_uses_before = getattr(pipeline, "ulysses_ce_use_count", 0)
         try:
             with torch.inference_mode():
-                pipeline = self.executor.pipeline
                 pipeline_state, outcome = pipeline.run_session_call(
                     pipeline.open_session, req, slot, capture=True
                 )
@@ -145,10 +146,16 @@ class SessionWorker:
             self._fail_rank(what, e)
             raise
         except Exception as e:
+            self._fail_if_ce_used(what, e, ce_uses_before)
             logger.error(f"Worker {self.executor.device_id}: {what} failed: {e}")
             logger.error(traceback.format_exc())
             error = e
-        error = self._finalize_advance(outcome, error, what)
+        error = self._finalize_advance(
+            outcome,
+            error,
+            what,
+            ce_used=getattr(pipeline, "ulysses_ce_use_count", 0) != ce_uses_before,
+        )
         if error is None:
             return pipeline_state, outcome
         # Every rank closes, with or without a state, so every rank takes part
@@ -169,9 +176,10 @@ class SessionWorker:
         knows the step failed. An unrecoverable CE exchange exits this rank
         before the completion barrier."""
         outcome, error = None, None
+        pipeline = self.executor.pipeline
+        ce_uses_before = getattr(pipeline, "ulysses_ce_use_count", 0)
         try:
             with torch.inference_mode():
-                pipeline = self.executor.pipeline
                 outcome = pipeline.run_session_call(
                     pipeline.advance,
                     pipeline_state,
@@ -184,10 +192,16 @@ class SessionWorker:
             self._fail_rank(what, e)
             raise
         except Exception as e:
+            self._fail_if_ce_used(what, e, ce_uses_before)
             logger.error(f"Worker {self.executor.device_id}: {what} failed: {e}")
             logger.error(traceback.format_exc())
             error = e
-        error = self._finalize_advance(outcome, error, what)
+        error = self._finalize_advance(
+            outcome,
+            error,
+            what,
+            ce_used=getattr(pipeline, "ulysses_ce_use_count", 0) != ce_uses_before,
+        )
         if error is None:
             return outcome
         raise error
@@ -199,24 +213,36 @@ class SessionWorker:
         failed close is logged; the model instance goes on serving unless CE
         communication became unrecoverable."""
         error = None
+        pipeline = self.executor.pipeline
+        ce_uses_before = getattr(pipeline, "ulysses_ce_use_count", 0)
         if pipeline_state is not None:
             try:
                 with torch.inference_mode():
-                    pipeline = self.executor.pipeline
                     pipeline.run_session_call(pipeline.close_session, pipeline_state, capture=False)
             except CeTransportUnrecoverableError as e:
                 self._fail_rank(f"{what} close", e)
                 raise
             except Exception as e:
+                self._fail_if_ce_used(f"{what} close", e, ce_uses_before)
                 logger.error(f"Worker {self.executor.device_id}: {what}: close failed: {e}")
                 logger.error(traceback.format_exc())
                 error = e
-        agreed = self._finalize_advance(None, error, f"{what} close")
+        agreed = self._finalize_advance(
+            None,
+            error,
+            f"{what} close",
+            ce_used=getattr(pipeline, "ulysses_ce_use_count", 0) != ce_uses_before,
+        )
         if agreed is not None and agreed is not error:
             logger.error(f"Worker {self.executor.device_id}: {agreed}")
 
     def _finalize_advance(
-        self, outcome: Optional[AdvanceResult], error: Optional[Exception], what: str
+        self,
+        outcome: Optional[AdvanceResult],
+        error: Optional[Exception],
+        what: str,
+        *,
+        ce_used: bool = False,
     ) -> Optional[Exception]:
         """Wait for this rank's writes, then agree with every rank whether the
         step succeeded. ``error`` is what this rank's pipeline call raised, if it
@@ -236,6 +262,12 @@ class SessionWorker:
             try:
                 outcome.event.synchronize()
             except Exception as e:
+                if ce_used:
+                    fatal = CeTransportUnrecoverableError(
+                        f"{what}: device work failed after Ulysses CE; restart the process group."
+                    )
+                    self._fail_rank(what, fatal)
+                    raise fatal from e
                 logger.error(f"Worker {self.executor.device_id}: {what}: device work failed: {e}")
                 logger.error(traceback.format_exc())
                 error = e
@@ -261,6 +293,14 @@ class SessionWorker:
         if error is None and int(status.item()) != 0:
             return RuntimeError(f"{what} failed on another rank")
         return error
+
+    def _fail_if_ce_used(self, what: str, exc: Exception, ce_uses_before: int) -> None:
+        if getattr(self.executor.pipeline, "ulysses_ce_use_count", 0) != ce_uses_before:
+            fatal = CeTransportUnrecoverableError(
+                f"{what} failed after Ulysses CE began; restart the process group."
+            )
+            self._fail_rank(what, fatal)
+            raise fatal from exc
 
     def _fail_rank(self, what: str, exc: BaseException) -> None:
         """This rank is out of step with its peers: they did not agree on a

@@ -15,6 +15,7 @@ from pydantic import ValidationError
 import tensorrt_llm._torch.visual_gen.cuda_graph_runner as graph_runner_module
 import tensorrt_llm._torch.visual_gen.pipeline as pipeline_module
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunner, CUDAGraphRunnerConfig
+from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
 from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.visual_gen.args import CompilationConfig, VisualGenArgs
@@ -128,6 +129,90 @@ def test_ce_context_reuses_one_exchange_per_group_and_pipeline(
     first.close()
     exchange.close.assert_called_once_with()
     second.get_exchange(group, "auto").close.assert_not_called()
+
+
+@pytest.mark.cpu_only
+def test_ce_use_count_includes_acquire_and_managed_graph_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.visual_gen.ulysses_ce_context import HeadChunkedUlysses
+
+    exchange = object.__new__(HeadChunkedUlysses)
+    exchange._prepared = True
+    exchange._closed = False
+    exchange._captured = False
+    exchange._last_stream = None
+    exchange.size = 2
+    exchange.ce_use_count = 0
+    exchange.unavailable_reason = None
+    exchange.transport = SimpleNamespace(
+        interrupted=False,
+        can_start_boundary=True,
+        pool=SimpleNamespace(reserved=True, slot_nbytes=1024, channels=3),
+    )
+    monkeypatch.setattr(exchange, "_handoff_stream", lambda: None)
+    q = torch.empty((1, 2, 2, 4), dtype=torch.bfloat16)
+
+    assert exchange.acquire(q, (1,), capturing=False) is exchange.transport
+    assert exchange.ce_use_count == 1
+    exchange.finish(capturing=True)
+    exchange.before_graph_replay()
+    assert exchange.ce_use_count == 2
+
+
+@pytest.mark.cpu_only
+def test_ce_stream_handoff_cuda_failure_is_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.visual_gen.ulysses_ce_context import HeadChunkedUlysses
+
+    exchange = object.__new__(HeadChunkedUlysses)
+    exchange.device = torch.device("cpu")
+    exchange._last_stream = None
+
+    def fail_current_stream(*_: object) -> None:
+        raise RuntimeError("deferred CUDA trap")
+
+    monkeypatch.setattr(torch.cuda, "current_stream", fail_current_stream)
+    with pytest.raises(CeTransportUnrecoverableError, match="restart the process group") as error:
+        exchange._handoff_stream()
+    assert isinstance(error.value.__cause__, RuntimeError)
+
+
+@pytest.mark.cpu_only
+def test_ulysses_ce_pre_boundary_oom_is_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib
+    import sys
+    from types import ModuleType
+
+    ce_module = importlib.import_module(
+        "tensorrt_llm._torch.visual_gen.parallel.ulysses_ce_exchange"
+    )
+    cuda = ModuleType("cuda")
+    bindings = ModuleType("cuda.bindings")
+    bindings.runtime = ModuleType("cuda.bindings.runtime")
+    cuda.bindings = bindings
+    monkeypatch.setitem(sys.modules, "cuda", cuda)
+    monkeypatch.setitem(sys.modules, "cuda.bindings", bindings)
+    monkeypatch.setattr(ce_module.torch.cuda, "current_stream", lambda *_: object())
+
+    def out_of_memory(_: torch.Tensor) -> torch.Tensor:
+        raise torch.OutOfMemoryError("head-contiguous allocation failed")
+
+    monkeypatch.setattr(ce_module, "_head_contiguous", out_of_memory)
+    pool = SimpleNamespace(
+        world_size=2,
+        rank=0,
+        device=torch.device("cpu"),
+        reserved=True,
+        slot_nbytes=128,
+        channels=3,
+        peer_slot=lambda *_: torch.empty(128, dtype=torch.uint8),
+    )
+    transport = SimpleNamespace(pool=pool, peers=(1,), interrupted=False, recover=MagicMock())
+    q = torch.empty((1, 2, 4, 2), dtype=torch.bfloat16)
+    with pytest.raises(CeTransportUnrecoverableError, match="restart the process group") as error:
+        ce_module.ulysses_ce_exchange(transport, q, q, q, (2,), lambda **_: q, heads_first=False)
+    assert isinstance(error.value.__cause__, torch.OutOfMemoryError)
+    transport.recover.assert_not_called()
 
 
 @pytest.mark.cpu_only
@@ -338,6 +423,41 @@ def test_request_scopes_nccl_window_outputs(monkeypatch):
 
     assert pipeline.run_inference(object()) is output
     assert events == [("begin", anchor), ("escape", output), ("end",)]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("session", [False, True])
+@pytest.mark.parametrize("ce_used", [False, True])
+def test_pipeline_retires_group_when_deferred_error_follows_ce(
+    session: bool, ce_used: bool
+) -> None:
+    pipeline = object.__new__(BasePipeline)
+    pipeline._is_warmup = True
+    pipeline._profiler = MagicMock()
+    pipeline._nccl_window_tensor_scope_anchor = lambda: None
+    context = pipeline_module._PipelineUlyssesCEContext(torch.device("cpu"))
+    exchange = SimpleNamespace(ce_use_count=0)
+    context._exchanges[object()] = exchange
+    pipeline._ulysses_ce_context = context
+
+    def fail_after_attention(*args: object) -> None:
+        exchange.ce_use_count += int(ce_used)
+        raise RuntimeError("deferred CUDA failure at output timing")
+
+    if not session:
+        pipeline.infer = fail_after_attention
+
+    def call() -> object:
+        if session:
+            return pipeline.run_session_call(fail_after_attention, capture=False)
+        return pipeline.run_inference(object())
+
+    expected = CeTransportUnrecoverableError if ce_used else RuntimeError
+    match = "restart the process group" if ce_used else "deferred CUDA"
+    with pytest.raises(expected, match=match) as error:
+        call()
+    if ce_used:
+        assert isinstance(error.value.__cause__, RuntimeError)
 
 
 def test_transformer_blocks_receive_nccl_window_scopes(monkeypatch):

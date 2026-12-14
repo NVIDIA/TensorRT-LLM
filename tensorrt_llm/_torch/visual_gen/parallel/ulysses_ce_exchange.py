@@ -14,7 +14,6 @@
 # limitations under the License.
 """Copy-engine exchange of Ulysses head groups on a prepared, reserved transport."""
 
-import traceback
 from collections.abc import Callable
 from itertools import accumulate
 from types import ModuleType
@@ -23,7 +22,6 @@ from typing import Any
 import torch
 
 from tensorrt_llm._utils import CUASSERT
-from tensorrt_llm.logger import logger
 
 from .ce_transport import CeTransport, CeTransportUnrecoverableError
 
@@ -79,6 +77,32 @@ def ulysses_ce_exchange(
     heads_first: bool,
     **kwargs: Any,
 ) -> torch.Tensor:
+    """Run a CE exchange; any exception after acquisition requires group retirement."""
+    try:
+        return _ulysses_ce_exchange(
+            transport, q, k, v, groups, attention_fn, heads_first=heads_first, **kwargs
+        )
+    except CeTransportUnrecoverableError:
+        raise
+    except Exception as exc:
+        # A peer may already be waiting on this rank's flag. A local recovery
+        # collective could deadlock if another rank reached the completion fence.
+        raise CeTransportUnrecoverableError(
+            "Ulysses CE exchange failed after acquisition; restart the process group."
+        ) from exc
+
+
+def _ulysses_ce_exchange(
+    transport: CeTransport,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    groups: tuple[int, ...],
+    attention_fn: Callable[..., torch.Tensor],
+    *,
+    heads_first: bool,
+    **kwargs: Any,
+) -> torch.Tensor:
     """Exchange BF16 ``[B, S_local, H, D]`` Q/K/V and attend by head group.
 
     The caller supplies an already prepared and reserved ``transport`` and matching
@@ -113,7 +137,6 @@ def ulysses_ce_exchange(
 
     offsets = tuple(accumulate(groups, initial=0))
     output_offset = 3 * local_heads * plane_size
-    capturing = torch.cuda.is_current_stream_capturing()
     compute = torch.cuda.current_stream(transport.pool.device)
     call_kwargs = dict(kwargs, batch_size=batch, seq_len=sequence, seq_len_kv=sequence)
     # Every group's Q/K/V is already in its consumer's full-sequence layout.
@@ -168,50 +191,24 @@ def ulysses_ce_exchange(
         copy_to(rank)
 
     expected = ((src, ch) for ch in range(2 * len(groups)) for src in transport.peers)
-    try:
-        with transport.boundary(expected=expected):
-            published = send_input(0)
-            for g in range(len(groups)):
-                following = send_input(g + 1) if g + 1 < len(groups) else ()
-                transport.wait_many((src, 2 * g) for src in transport.peers)
-                # FMHA may occupy every SM. Publish this group's Q/K/V to every peer
-                # before starting it, so a peer's input signal cannot sit behind our FMHA.
-                for event in published:
-                    compute.wait_event(event)
-                published = following
-                qkv = group_input(rank, g)
-                if heads_first:
-                    qkv = qkv.transpose(2, 3)
-                qg, kg, vg = qkv.unbind(0)
-                out = attention_fn(q=qg, k=kg, v=vg, **call_kwargs)
-                send_output(g, out.transpose(1, 2) if heads_first else out)
-            # All returned head groups share one consumer: the final copy out of scratch.
-            transport.wait_many(
-                (src, 2 * g + 1) for g in range(len(groups)) for src in transport.peers
-            )
-            # Releasing the slot lets the next invocation overwrite it.
-            output = outputs[rank].clone()
-    except Exception as exc:
-        if not transport.interrupted:
-            raise
-        if capturing:
-            raise CeTransportUnrecoverableError(
-                "Ulysses graph capture failed. Restart the process group."
-            ) from exc
-        # A peer may have reached the completion fence already. Report the original
-        # failure before recovery, which then waits until the process-group deadline.
-        logger.error(f"Rank {rank} interrupted its Ulysses exchange:\n{traceback.format_exc()}")
-        try:
-            recovered = transport.recover()
-        except Exception as recovery_exc:
-            raise CeTransportUnrecoverableError(
-                "Ulysses exchange recovery failed. Restart the process group."
-            ) from recovery_exc
-        if not recovered:
-            raise CeTransportUnrecoverableError(
-                "Ulysses exchange could not recover. Restart the process group."
-            ) from exc
-        # A cached graph can replay directly on another stream after the exception.
-        compute.synchronize()
-        raise
+    with transport.boundary(expected=expected):
+        published = send_input(0)
+        for g in range(len(groups)):
+            following = send_input(g + 1) if g + 1 < len(groups) else ()
+            transport.wait_many((src, 2 * g) for src in transport.peers)
+            # FMHA may occupy every SM. Publish this group's Q/K/V to every peer
+            # before starting it, so a peer's input signal cannot sit behind our FMHA.
+            for event in published:
+                compute.wait_event(event)
+            published = following
+            qkv = group_input(rank, g)
+            if heads_first:
+                qkv = qkv.transpose(2, 3)
+            qg, kg, vg = qkv.unbind(0)
+            out = attention_fn(q=qg, k=kg, v=vg, **call_kwargs)
+            send_output(g, out.transpose(1, 2) if heads_first else out)
+        # All returned head groups share one consumer: the final copy out of scratch.
+        transport.wait_many((src, 2 * g + 1) for g in range(len(groups)) for src in transport.peers)
+        # Releasing the slot lets the next invocation overwrite it.
+        output = outputs[rank].clone()
     return output

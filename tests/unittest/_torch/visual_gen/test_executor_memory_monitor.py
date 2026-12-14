@@ -135,6 +135,35 @@ def test_unrecoverable_ce_failure_exits_worker_after_error_response() -> None:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("failure_stage", ["inference", "handoff"])
+def test_deferred_error_after_ce_retires_worker(failure_stage: str) -> None:
+    from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
+
+    monitor = MagicMock()
+    executor = _executor(monitor)
+    executor.in_client_process = False
+    executor.pipeline.ulysses_ce_use_count = 0
+
+    def run_inference(_: object) -> object:
+        executor.pipeline.ulysses_ce_use_count += 1
+        if failure_stage == "inference":
+            raise RuntimeError("deferred CUDA failure")
+        return SimpleNamespace(to_handle=MagicMock(side_effect=RuntimeError("CUDA handoff failed")))
+
+    executor.pipeline.run_inference = run_inference
+    request = SimpleNamespace(
+        request_id=7, batch_info=None, params=SimpleNamespace(extra_params=None)
+    )
+
+    with pytest.raises(CeTransportUnrecoverableError, match="restart the process group"):
+        executor.process_request(request)
+
+    response = executor.response_queue.get_nowait()
+    assert response.request_id == 7 and "restart the process group" in response.error_msg
+    monitor.report_error.assert_not_called()
+
+
+@pytest.mark.cpu_only
 def test_loading_registers_the_pipeline_then_arms(monkeypatch):
     """The load runs inside the monitor's startup, names the weights, then arms."""
     events = []

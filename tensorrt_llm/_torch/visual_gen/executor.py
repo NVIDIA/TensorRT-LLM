@@ -718,6 +718,7 @@ class DiffusionExecutor:
         """Run one pipeline call and respond to every original request."""
         request_ids = req.batch_info.request_ids if req.batch_info else (req.request_id,)
         pending_request_ids = deque(request_ids)
+        ce_uses_before = getattr(self.pipeline, "ulysses_ce_use_count", 0)
         log_cuda_memory = _cuda_memory_logging_enabled()
         if log_cuda_memory:
             self._reset_cuda_peak_memory_stats()
@@ -763,6 +764,8 @@ class DiffusionExecutor:
                     try:
                         request_output.to_handle(local=self.in_client_process)
                     except Exception as e:
+                        if getattr(self.pipeline, "ulysses_ce_use_count", 0) != ce_uses_before:
+                            raise
                         logger.error(f"Worker {self.device_id}: Output handoff failed: {e}")
                         response = DiffusionResponse(
                             request_id=request_id,
@@ -778,6 +781,14 @@ class DiffusionExecutor:
                     self.response_queue.put(response)
                     pending_request_ids.popleft()
         except Exception as e:
+            original_error = e
+            if (
+                not isinstance(e, CeTransportUnrecoverableError)
+                and getattr(self.pipeline, "ulysses_ce_use_count", 0) != ce_uses_before
+            ):
+                e = CeTransportUnrecoverableError(
+                    f"Request failed after Ulysses CE began: {e}; restart the process group."
+                )
             if log_cuda_memory:
                 self._log_cuda_peak_memory(req.request_id)
             logger.error(f"Worker {self.device_id}: Error: {e}")
@@ -794,6 +805,8 @@ class DiffusionExecutor:
             if isinstance(e, CeTransportUnrecoverableError):
                 # A live rank cannot safely reuse this group. Exiting the worker
                 # makes the coordinator retire its peers before another request.
+                if e is not original_error:
+                    raise e from original_error
                 raise
             # After the error response is queued: the report takes a while.
             self.memory_monitor.report_error(e)

@@ -77,12 +77,18 @@ class HeadChunkedUlysses:
         self._closed = False
         self._captured = False
         self._last_stream: torch.cuda.Stream | None = None
+        self.ce_use_count = 0
 
     def _handoff_stream(self) -> None:
         """Order this use of the shared CE scratch after its previous stream."""
-        compute = torch.cuda.current_stream(self.device)
-        if self._last_stream is not None and compute != self._last_stream:
-            compute.wait_stream(self._last_stream)
+        try:
+            compute = torch.cuda.current_stream(self.device)
+            if self._last_stream is not None and compute != self._last_stream:
+                compute.wait_stream(self._last_stream)
+        except Exception as exc:
+            raise CeTransportUnrecoverableError(
+                "Ulysses CE stream handoff failed; restart the process group."
+            ) from exc
         self._last_stream = compute
 
     def before_graph_replay(self) -> None:
@@ -100,6 +106,8 @@ class HeadChunkedUlysses:
                 "restart the process group before graph replay."
             )
         self._handoff_stream()
+        if self._captured:
+            self.ce_use_count += 1
 
     def _decline(self, reason: str) -> None:
         self.unavailable_reason = self.unavailable_reason or reason
@@ -234,6 +242,7 @@ class HeadChunkedUlysses:
                 self.close()
                 return None
         self.unavailable_reason = None
+        self.ce_use_count += 1
         return self.transport
 
     def finish(self, *, capturing: bool) -> None:

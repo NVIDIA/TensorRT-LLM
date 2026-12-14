@@ -47,6 +47,7 @@ from tensorrt_llm._torch.visual_gen import slot_pool as slot_pool_module
 from tensorrt_llm._torch.visual_gen import streaming_executor as streaming_module
 from tensorrt_llm._torch.visual_gen.batching import DynamicBatchScheduler, request_batch_key
 from tensorrt_llm._torch.visual_gen.executor import DiffusionRequest, DiffusionResponse
+from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
 from tensorrt_llm._torch.visual_gen.pipeline import (
     AdvanceResult,
     BasePipeline,
@@ -54,7 +55,6 @@ from tensorrt_llm._torch.visual_gen.pipeline import (
     SessionInputSpec,
     SessionStreamSpec,
 )
-from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
 from tensorrt_llm._torch.visual_gen.session_channel import SessionChannel
 from tensorrt_llm._torch.visual_gen.session_protocol import (
     ControlType,
@@ -2109,12 +2109,14 @@ def rank_exits(monkeypatch):
 
 
 @pytest.mark.parametrize("phase", ["open", "advance", "close"])
-def test_unrecoverable_ce_exits_before_session_agreement(monkeypatch, rank_exits, phase):
+def test_unrecoverable_ce_exits_before_session_agreement(
+    monkeypatch: pytest.MonkeyPatch, rank_exits: list[tuple[str, BaseException]], phase: str
+) -> None:
     pipe = CountingPipeline(initial=False)
     worker = _make_executor(pipe, rank=0, world_size=2).session_worker
     failure = CeTransportUnrecoverableError("interrupted CE exchange")
 
-    def fail_call(*args, **kwargs):
+    def fail_call(*args: object, **kwargs: object) -> None:
         raise failure
 
     monkeypatch.setattr(pipe, "run_session_call", fail_call)
@@ -2133,6 +2135,60 @@ def test_unrecoverable_ce_exits_before_session_agreement(monkeypatch, rank_exits
 
     assert len(rank_exits) == 1
     assert rank_exits[0][1] is failure
+
+
+@pytest.mark.parametrize("phase", ["open", "advance", "close"])
+def test_session_deferred_error_after_ce_exits_before_agreement(
+    monkeypatch: pytest.MonkeyPatch, rank_exits: list[tuple[str, BaseException]], phase: str
+) -> None:
+    pipe = CountingPipeline(initial=False)
+    pipe.ulysses_ce_use_count = 0
+    worker = _make_executor(pipe, rank=0, world_size=2).session_worker
+
+    def fail_after_ce(*args: object, **kwargs: object) -> None:
+        pipe.ulysses_ce_use_count += 1
+        raise RuntimeError("deferred CUDA failure")
+
+    monkeypatch.setattr(pipe, "run_session_call", fail_after_ce)
+    monkeypatch.setattr(
+        worker,
+        "_finalize_advance",
+        lambda *args, **kwargs: pytest.fail("deferred CE error reached session agreement"),
+    )
+    with pytest.raises(_RankWouldExit):
+        if phase == "open":
+            worker._open_pipeline(_session_request(), None)
+        elif phase == "advance":
+            worker._advance_pipeline(object(), {}, None, "session advance")
+        else:
+            worker._close_pipeline(object(), "session")
+
+    assert len(rank_exits) == 1
+    assert isinstance(rank_exits[0][1], CeTransportUnrecoverableError)
+
+
+def test_session_completion_event_error_after_ce_exits_before_agreement(
+    monkeypatch: pytest.MonkeyPatch, rank_exits: list[tuple[str, BaseException]]
+) -> None:
+    class FailingEvent:
+        def synchronize(self) -> None:
+            raise RuntimeError("CUDA trap")
+
+    pipe = CountingPipeline(initial=False)
+    worker = _make_executor(pipe, rank=0, world_size=2).session_worker
+    monkeypatch.setattr(
+        session_worker_module.dist,
+        "all_reduce",
+        lambda *args, **kwargs: pytest.fail("deferred CE error reached session agreement"),
+    )
+
+    with pytest.raises(_RankWouldExit):
+        worker._finalize_advance(
+            AdvanceResult(event=FailingEvent()), None, "session advance", ce_used=True
+        )
+
+    assert len(rank_exits) == 1
+    assert isinstance(rank_exits[0][1], CeTransportUnrecoverableError)
 
 
 @pytest.fixture

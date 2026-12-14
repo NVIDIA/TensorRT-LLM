@@ -367,6 +367,11 @@ class _PipelineUlyssesCEContext:
     def needs_eager_warmup(self) -> bool:
         return any(exchange.transport is not None for exchange in self._exchanges.values())
 
+    @property
+    def ce_use_count(self) -> int:
+        """Count CE uses, including graph replays, since this pipeline was created."""
+        return sum(exchange.ce_use_count for exchange in self._exchanges.values())
+
     def prepare(self) -> None:
         for exchange in self._exchanges.values():
             exchange.prepare()
@@ -472,6 +477,11 @@ class BasePipeline(nn.Module):
         """Run model-specific inference within shared request profiler boundaries."""
         return self._run_scoped(self.infer, req)
 
+    @property
+    def ulysses_ce_use_count(self) -> int:
+        context = getattr(self, "_ulysses_ce_context", None)
+        return context.ce_use_count if isinstance(context, _PipelineUlyssesCEContext) else 0
+
     def run_session_call(
         self, hook: Callable[..., Any], *args: Any, keep: Any = None, capture: bool
     ) -> Any:
@@ -490,6 +500,7 @@ class BasePipeline(nn.Module):
             contextlib.nullcontext() if self._is_warmup else self._profiler.request_scope()
         )
         held = []
+        ce_uses_before = getattr(self, "ulysses_ce_use_count", 0)
         if not capture:
             for runner in getattr(self, "_cuda_graph_runners", {}).values():
                 held.append((runner, runner.allow_capture))
@@ -505,6 +516,15 @@ class BasePipeline(nn.Module):
                     if keep is not None:
                         scope.escape(keep)
                     return result
+        except Exception as exc:
+            if getattr(self, "ulysses_ce_use_count", 0) != ce_uses_before:
+                from .parallel.ce_transport import CeTransportUnrecoverableError
+
+                if not isinstance(exc, CeTransportUnrecoverableError):
+                    raise CeTransportUnrecoverableError(
+                        "A pipeline call failed after Ulysses CE began; restart the process group."
+                    ) from exc
+            raise
         finally:
             # Restored first, so closing block capture below is not undone.
             for runner, allowed in held:
