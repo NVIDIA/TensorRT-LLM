@@ -40,7 +40,7 @@ from tensorrt_llm.llmapi.llm_args import NGramDecodingConfig
 from tensorrt_llm.sampling_params import EmbeddingBias, SamplingParams
 
 from .llm_test_utils import (check_logits_processor, global_kvcache_config,
-                             llm_check_output, prompts, run_llm_abort_request,
+                             prompts, run_llm_abort_request,
                              sampling_params_for_aborting_request,
                              tinyllama_logits_processor_test_harness)
 from .model_paths import llama_model_path
@@ -73,10 +73,6 @@ def _shared_llm(warm_up_params: Optional[SamplingParams] = None,
         yield llm
 
 
-def _biased_word_id(tokenizer) -> int:
-    return tokenizer.encode("Z", add_special_tokens=False)[-1]
-
-
 @force_ampere
 def test_tinyllama_logits_processor_chunked_prefill():
     """Check the logits processor with chunked prefill, on an LLM of its own.
@@ -88,17 +84,8 @@ def test_tinyllama_logits_processor_chunked_prefill():
                                             enable_chunked_prefill=True)
 
 
-def _abort_request_max_beam_width(sampling_params: SamplingParams) -> int:
-    """Beam width an LLM needs to serve these abort-request sampling params."""
-    if not sampling_params.use_beam_search:
-        return 1
-    if sampling_params.best_of is None:
-        return sampling_params.n
-    return sampling_params.best_of
-
-
 _ABORT_REQUEST_BEAM_WIDTHS = {
-    _abort_request_max_beam_width(sp)
+    sp.best_of
     for sp in sampling_params_for_aborting_request if sp.use_beam_search
 }
 # The beam-search cases share one LLM, so they must need the same beam width.
@@ -361,7 +348,7 @@ class TestSharedLlm:
             self, llm: LLM, sparse: bool):
         """Test embedding bias application in TorchSampler."""
         tokenizer = AutoTokenizer.from_pretrained(llama_model_path)
-        biased_word_id = _biased_word_id(tokenizer)
+        biased_word_id = tokenizer.encode("Z", add_special_tokens=False)[-1]
         if sparse:
             embedding_bias = ((biased_word_id,
                                torch.finfo(torch.float32).max), )
@@ -379,11 +366,12 @@ class TestSharedLlm:
         # The biased token's decoded text (e.g. with or without a leading
         # space) is tokenizer-specific, so derive the expected repeated-token
         # output rather than hardcoding a particular tokenizer's rendering.
-        expected_output = tokenizer.decode([biased_word_id] * max_tokens)
-
-        llm_check_output(llm,
-                         prompts, [expected_output],
-                         sampling_params=sampling_params)
+        expected_token_ids = [biased_word_id] * max_tokens
+        expected_output = tokenizer.decode(expected_token_ids)
+        result, = llm.generate(prompts, sampling_params=sampling_params)
+        output = result.outputs[0]
+        assert output.token_ids == expected_token_ids, output
+        assert output.text == expected_output, output
 
 
 _MIN_TOKENS_LLM_KWARGS = dict(max_batch_size=2, max_num_tokens=2048)
