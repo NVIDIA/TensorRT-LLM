@@ -49,7 +49,10 @@ from tensorrt_llm.llmapi.engine_client._error_policy import (
     PUBLIC_INTERNAL_ERROR_MESSAGE,
 )
 from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
-from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+from tensorrt_llm.llmapi.engine_client.grpc.capabilities import (
+    CapabilityCache,
+    LocalTokenizerFingerprint,
+)
 from tensorrt_llm.llmapi.engine_client.grpc.control import (
     ControlClient,
     iteration_stats_proto_to_native,
@@ -1046,28 +1049,40 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             )
 
     async def _verify_session_tokenizer(self) -> None:
-        checked = await asyncio.to_thread(self._verify_tokenizer_fingerprint)
-        # A capabilities notice may have replaced the snapshot while hashing the files.
-        if checked is not None and checked != self._capabilities.capabilities.tokenizer:
-            raise EngineStartupError("Engine tokenizer changed during fingerprint verification")
+        """Compute local tokenizer fingerprint off the event loop and compare with live caps."""
+        if not self._check_fingerprint or self._tokenizer is None:
+            return
+        if not self._capabilities.has_tokenizer_fingerprint(
+            verify_files=self._verify_tokenizer_files
+        ):
+            return
+        local_fp = await asyncio.to_thread(self._compute_local_tokenizer_fingerprint)
+        if local_fp is None:
+            return
+        # Compare against the latest capability snapshot so equivalent refreshes (e.g. reordered
+        # EOS IDs or updated file hashes in memory-only mode) pass while real mismatches fail.
+        self._capabilities.verify_local_tokenizer_fingerprint(
+            local_fp,
+            strict=True,
+            verify_files=self._verify_tokenizer_files,
+        )
 
-    def _verify_tokenizer_fingerprint(self) -> pb.capabilities_pb2.TokenizerFingerprint | None:
-        """Check the local tokenizer against the engine's CAP-02 fingerprint.
+    def _compute_local_tokenizer_fingerprint(self) -> LocalTokenizerFingerprint | None:
+        """Compute the local CAP-02 tokenizer fingerprint without touching event-loop state.
 
         Without local tokenizer files (``verify_tokenizer_files=False``) only the
-        in-memory fields (vocab size, EOS and BOS ids) are compared.
+        in-memory fields (vocab size, EOS and BOS ids) are collected.
         """
-        if not self._check_fingerprint or self._tokenizer is None:
+        if self._tokenizer is None:
             return None
-        snapshot = self._capabilities.capabilities
-        CapabilityCache(snapshot).check_tokenizer_fingerprint(
+        return CapabilityCache.fingerprint_local_tokenizer(
             self._tokenizer,
             self._hf_model_dir or None,
             tokenizer_dir=self._tokenizer_dir or None,
+            strict=True,
             verify_files=self._verify_tokenizer_files,
             generation_eos_token_ids=self._generation_eos_token_ids,
         )
-        return snapshot.tokenizer
 
     def _build_request_mapper(self) -> None:
         return_perf_metrics_default = self._return_perf_metrics_default()
@@ -1120,7 +1135,10 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             await asyncio.sleep(min(0.1, remaining))
 
     async def _on_session_reconnected(self) -> None:
-        # The reader can already push new stats while GetInfo or verification yields.
+        # Reset per-session stats state immediately because the reader can already push new rows
+        # while GetInfo or verification yields. Without a protocol-level engine/stats epoch ID,
+        # reconnect conservatively isolates sessions (same-engine reconnects may re-read retained
+        # ring records or drop an in-flight timed-out batch from the prior session).
         self._last_iter_seen_by_rank.clear()
         self._last_load_stat_key = None
         self._pending_stats_deque = deque()
@@ -2523,8 +2541,9 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             since_iter: int | None = None
             seen = self._last_iter_seen_by_rank
             dp_size = self._capabilities.parallelism.attention_dp_size
-            # A single cursor must not skip early records from ranks we have yet to see.
-            if dp_size in (None, 1) and len(seen) == 1 and None in seen:
+            # A single cursor must not skip early records from ranks we have yet to see, while a
+            # rank-unset stream (no attention DP or aggregated over ranks) advances as one stream.
+            if len(seen) == 1 and None in seen:
                 since_iter = seen[None]
             elif dp_size and len(seen) >= dp_size and all(rank in seen for rank in range(dp_size)):
                 since_iter = min(seen.values())

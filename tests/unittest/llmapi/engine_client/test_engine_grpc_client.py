@@ -12,10 +12,11 @@ import json
 import struct
 import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable
 from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TypeVar
 
 import grpc
 import pytest
@@ -28,6 +29,7 @@ from tensorrt_llm.conversation_params import ConversationParams
 from tensorrt_llm.llmapi.engine_client.grpc import frame_decoder as frame_decoder_mod
 from tensorrt_llm.llmapi.engine_client.grpc.capabilities import (
     CapabilityCache,
+    LocalTokenizerFingerprint,
     check_param_domain,
     compare_tokenizer_fingerprint,
     compute_local_tokenizer_fingerprint,
@@ -284,25 +286,25 @@ def test_tokenizer_fingerprint_and_param_domains(tmp_path: Path) -> None:
     from unittest.mock import patch
 
     with patch.object(Path, "is_file", side_effect=AssertionError("unexpected file probe")):
-        proxy._verify_tokenizer_fingerprint()
+        asyncio.run(proxy._verify_session_tokenizer())
     caps_files_only.tokenizer.eos_token_ids.append(9)
     with pytest.raises(EngineStartupError, match="eos_token_ids"):
-        proxy._verify_tokenizer_fingerprint()
+        asyncio.run(proxy._verify_session_tokenizer())
 
     # Combine the tokenizer's 2 with the cached generation EOS without probing either directory.
     proxy._generation_eos_token_ids = (9,)
     with patch.object(Path, "is_file", side_effect=AssertionError("unexpected file probe")):
-        proxy._verify_tokenizer_fingerprint()
+        asyncio.run(proxy._verify_session_tokenizer())
     proxy._generation_eos_token_ids = (7,)
     with pytest.raises(EngineStartupError, match="eos_token_ids"):
-        proxy._verify_tokenizer_fingerprint()
+        asyncio.run(proxy._verify_session_tokenizer())
     proxy._generation_eos_token_ids = ()
     proxy._capabilities = CapabilityCache(caps_bad)
     with pytest.raises(EngineStartupError, match="vocab_size"):
-        proxy._verify_tokenizer_fingerprint()
+        asyncio.run(proxy._verify_session_tokenizer())
     proxy._tokenizer = SimpleNamespace(vocab_size="invalid")
     with pytest.raises(EngineStartupError, match="cannot fingerprint"):
-        proxy._verify_tokenizer_fingerprint()
+        asyncio.run(proxy._verify_session_tokenizer())
 
     vocab_only = SimpleNamespace(get_vocab=lambda: {"a": 0, "b": 1})
     assert compute_local_tokenizer_fingerprint(vocab_only).vocab_size == 2
@@ -922,6 +924,8 @@ def test_frame_decoder_tokens_logprobs_and_prompt_logprobs() -> None:
 
 def test_native_iteration_stats_include_disaggregated_request_and_rank_metrics() -> None:
     """Preserve per-request transfer units and expose rank observations at the top level."""
+    from tensorrt_llm.executor.zmq_wire.control_stats import iteration_stats_from_native
+
     observations = {
         "kvTransferOutcomes": {"success": 1, "error": 2, "timeout": 3},
         "conversationActivity": {"10m": {"unique": 4, "complete": 1}},
@@ -940,6 +944,31 @@ def test_native_iteration_stats_include_disaggregated_request_and_rank_metrics()
     assert "kvCacheIterationStats" not in row
     for key, value in observations.items():
         assert row[key] == value
+
+    # Engines following stats.proto pack untyped top-level metrics into native_extra_json.
+    wire_stat = iteration_stats_from_native({"iter": 1, **observations, "unlistedExtra": 9})
+    assert wire_stat.HasField("native_extra_json") and not wire_stat.HasField("kv_iter_stats_json")
+    wire_row = iteration_stats_proto_to_native(wire_stat)
+    for key, value in observations.items():
+        assert wire_row[key] == value
+    assert "unlistedExtra" not in wire_row
+
+    # kv_iter_stats_json takes precedence over native_extra_json on overlapping keys; malformed
+    # or non-object native_extra_json payloads are ignored cleanly.
+    merged_stat = pb.stats_pb2.IterationStats(
+        iter=2,
+        kv_iter_stats_json=json.dumps({"kvTransferOutcomes": {"success": 9}}).encode(),
+        native_extra_json=json.dumps(observations).encode(),
+    )
+    merged_row = iteration_stats_proto_to_native(merged_stat)
+    assert merged_row["kvTransferOutcomes"] == {"success": 9}
+    assert merged_row["conversationActivity"] == observations["conversationActivity"]
+    for bad_extra in (b"7", b"\xff"):
+        bad_row = iteration_stats_proto_to_native(
+            pb.stats_pb2.IterationStats(iter=3, native_extra_json=bad_extra)
+        )
+        assert bad_row["iter"] == 3
+        assert "kvTransferOutcomes" not in bad_row
 
 
 def test_session_and_control_client_roundtrip_batching_cancel_and_stats() -> None:
@@ -2074,15 +2103,27 @@ def test_grpc_proxy_edge_cases_and_contracts(
             assert full_batch[-1]["iter"] == 1124
             assert proxy.get_stats(0) == []
 
-            # A zero-timeout poll must deliver already-pushed stats on the first call.
+            # Zero-timeout async polls use the same 0.25 s cross-thread grace as get_stats(0)
+            # and deliver all pushed stats without dropping rows.
             async def _check_aget_zero_no_drop() -> None:
                 seen_iters: list[int] = []
-                for it in range(2000, 2020):
-                    buffered_stats.append(pb.stats_pb2.IterationStats(iter=it))
-                    entries = [e async for e in proxy.aget_stats(timeout=0)]
-                    if it == 2000:
-                        assert [e["iter"] for e in entries] == [it]
-                    seen_iters.extend(int(e["iter"]) for e in entries)
+                wait_timeouts: list[float | None] = []
+                orig_wait_for = asyncio.wait_for
+
+                _T = TypeVar("_T")
+
+                async def _spy_wait_for(aw: Awaitable[_T], timeout: float | None = None) -> _T:
+                    wait_timeouts.append(timeout)
+                    return await orig_wait_for(aw, timeout=timeout)
+
+                with monkeypatch.context() as mp:
+                    mp.setattr(asyncio, "wait_for", _spy_wait_for)
+                    for it in range(2000, 2020):
+                        buffered_stats.append(pb.stats_pb2.IterationStats(iter=it))
+                        entries = [e async for e in proxy.aget_stats(timeout=0)]
+                        seen_iters.extend(int(e["iter"]) for e in entries)
+                assert len(wait_timeouts) == 20
+                assert all(t == pytest.approx(0.25) for t in wait_timeouts)
                 deadline_a = time.monotonic() + 2.0
                 while len(seen_iters) < 20 and time.monotonic() < deadline_a:
                     more = proxy.get_stats(0)
@@ -2221,6 +2262,38 @@ def test_grpc_proxy_edge_cases_and_contracts(
             next_skew = proxy.get_stats(timeout=1.0)
             assert [int(e["iter"]) for e in next_skew] == [1250]
             assert skew_cursors == [None, None, 12]
+
+            # Aggregated (rank-unset) stats from an attention-DP engine advance as a single stream.
+            proxy._last_iter_seen_by_rank.clear()
+            proxy._capabilities.update(
+                _make_sched_caps(
+                    parallel=pb.capabilities_pb2.ParallelCapabilities(
+                        attention_dp_enabled=True, attention_dp_size=4
+                    )
+                )
+            )
+            agg_cursors: list[int | None] = []
+            agg_stats = [pb.stats_pb2.IterationStats(iter=50)]
+
+            async def _agg_get_iter_stats(
+                *,
+                since_iter: int | None = None,
+                timeout: float | None = None,
+            ) -> object:
+                del timeout
+                agg_cursors.append(since_iter)
+                return SimpleNamespace(
+                    stats=[s for s in agg_stats if since_iter is None or int(s.iter) > since_iter]
+                )
+
+            proxy._control = SimpleNamespace(
+                get_iteration_stats=_agg_get_iter_stats,
+                get_load=_rec_get_load,
+            )
+            assert [e["iter"] for e in proxy.get_stats(timeout=1.0)] == [50]
+            agg_stats.append(pb.stats_pb2.IterationStats(iter=51))
+            assert [e["iter"] for e in proxy.get_stats(timeout=1.0)] == [51]
+            assert agg_cursors == [None, 50]
         finally:
             proxy._session = None
             proxy._control = None
@@ -3757,45 +3830,59 @@ def test_grpc_proxy_engine_lost_overflow_perf_gating_and_cleanup() -> None:
     stale._last_load_stat_key = None
     loop_thread = threading.current_thread()
 
-    def _close_during_check() -> None:
+    stale._tokenizer = _DummyTokenizer()
+    stale._capabilities.update(_make_caps())
+    stale._capabilities.capabilities.tokenizer.eos_token_ids.append(2)
+
+    def _close_during_check() -> LocalTokenizerFingerprint | None:
         assert threading.current_thread() is not loop_thread
         stale._closing = True
+        return compute_local_tokenizer_fingerprint(_DummyTokenizer())
 
-    stale._verify_tokenizer_fingerprint = _close_during_check
+    stale._compute_local_tokenizer_fingerprint = _close_during_check
     stale._build_request_mapper = lambda: pytest.fail("rebuilding mapper during shutdown")
     asyncio.run(stale._on_session_reconnected())
     assert stale._server_info_cache is None
     assert stale._closing
 
-    async def _change_during_verification(change_eos: bool) -> None:
+    async def _change_during_verification(mode: str) -> None:
         p = _make_proxy()
         p._tokenizer = _DummyTokenizer()
+        p._verify_tokenizer_files = False
+        p._generation_eos_token_ids = (9,)
         p._last_iter_seen_by_rank = {0: 100}
-        p._capabilities.update(_make_caps())
-        p._capabilities.capabilities.tokenizer.eos_token_ids.append(2)
+        caps_init = _make_caps()
+        caps_init.tokenizer.eos_token_ids.extend([2, 9])
+        caps_init.tokenizer.files_sha256 = b"\x01" * 32
+        p._capabilities.update(caps_init)
         loop = asyncio.get_running_loop()
+        orig_compute = p._compute_local_tokenizer_fingerprint
 
         def _update() -> None:
             caps = _make_caps()
-            caps.tokenizer.eos_token_ids.append(9 if change_eos else 2)
+            if mode == "reordered_and_hash":
+                caps.tokenizer.eos_token_ids.extend([9, 2])
+                caps.tokenizer.files_sha256 = b"\x02" * 32
+            else:
+                caps.tokenizer.eos_token_ids.extend([2, 7])
             p._capabilities.update(caps)
             p._collect_new_iteration_stats([pb.stats_pb2.IterationStats(iter=1, rank=0)])
 
-        def _check() -> pb.capabilities_pb2.TokenizerFingerprint:
-            checked = p._capabilities.capabilities.tokenizer
+        def _compute_and_refresh() -> LocalTokenizerFingerprint | None:
+            local_fp = orig_compute()
             loop.call_soon_threadsafe(_update)
-            return checked
+            return local_fp
 
-        p._verify_tokenizer_fingerprint = _check
-        if change_eos:
-            with pytest.raises(EngineStartupError, match="tokenizer changed"):
+        p._compute_local_tokenizer_fingerprint = _compute_and_refresh
+        if mode == "mismatch":
+            with pytest.raises(EngineStartupError, match="eos_token_ids"):
                 await p._on_session_reconnected()
         else:
             await p._on_session_reconnected()
         assert p._last_iter_seen_by_rank == {0: 1}
 
-    asyncio.run(_change_during_verification(False))
-    asyncio.run(_change_during_verification(True))
+    asyncio.run(_change_during_verification("reordered_and_hash"))
+    asyncio.run(_change_during_verification("mismatch"))
 
     # A decode failure drops the fragment state of every sequence of that request.
     leaking = _make_proxy()
@@ -5097,8 +5184,8 @@ def test_session_cancel_unsent_multiple_sequences(use_sink: bool) -> None:
     async def _run() -> None:
         received: list[wire_codec.FrameRow] = []
 
-        def _sink(frame_seq: int, rows: list[wire_codec.FrameRow]) -> None:
-            received.extend(rows)
+        def _sink(frame_seq: int, frame_rows: list[wire_codec.FrameRow]) -> None:
+            received.extend(frame_rows)
 
         async with grpc.aio.insecure_channel("127.0.0.1:1") as channel:
             session = SessionClient(channel, frame_sink=_sink if use_sink else None)

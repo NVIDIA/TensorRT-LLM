@@ -77,6 +77,17 @@ def _kv_cache_stats_to_dict(kv: ProtoMessage) -> dict[str, int | float]:
     }
 
 
+def _decode_json_object(raw: bytes) -> dict[str, object] | None:
+    """Decode a UTF-8 JSON object payload, returning None on malformed or non-dict values."""
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def _unix_seconds_to_iso(seconds: float) -> str:
     """Convert Unix epoch seconds to UTC ISO-8601 string, falling back to now on overflow/error."""
     try:
@@ -167,17 +178,20 @@ def iteration_stats_proto_to_native(stat: ProtoMessage) -> dict[str, object]:
         out["rank"] = rank_val
         out["attentionDpRank"] = rank_val
     if stat.HasField("kv_iter_stats_json") and stat.kv_iter_stats_json:
-        try:
-            parsed = json.loads(stat.kv_iter_stats_json.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            parsed = None
-        if isinstance(parsed, dict) and parsed:
+        parsed = _decode_json_object(stat.kv_iter_stats_json)
+        if parsed:
             if any(k in _KV_ITER_STATS_KEY_SET for k in parsed):
                 for k in _KV_ITER_STATS_KEYS:
                     if k in parsed:
                         out[k] = parsed[k]
             elif all(isinstance(v, dict) for v in parsed.values()):
                 out["kvCacheIterationStats"] = parsed
+    if stat.HasField("native_extra_json") and stat.native_extra_json:
+        extras = _decode_json_object(stat.native_extra_json)
+        if extras:
+            for k in _KV_ITER_STATS_KEYS:
+                if k in extras:
+                    out.setdefault(k, extras[k])
     if stat.request_stats:
         req_list: list[dict[str, object]] = []
         for rs in stat.request_stats:

@@ -428,10 +428,12 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
             ),
             guided=pb.capabilities_pb2.GuidedDecodingCapabilities(kinds=[]),
             metrics=pb.capabilities_pb2.MetricsCapabilities(perf=True, iteration_stats=True),
+            tokenizer=pb.capabilities_pb2.TokenizerFingerprint(
+                vocab_size=32,
+                eos_token_ids=list(json.loads(sys.argv[5])) or [2],
+                bos_token_id=1,
+            ),
         )
-        tokenizer_eos = json.loads(sys.argv[5])
-        if tokenizer_eos:
-            caps.tokenizer.eos_token_ids.extend(tokenizer_eos)
         return caps
 
     def _make_limits():
@@ -1292,6 +1294,7 @@ def test_grpc_proxy_e2e_against_external_custom_engine(
         GenerationRequest,
         PostprocWorkerConfig,
     )
+    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import LocalTokenizerFingerprint
     from tensorrt_llm.llmapi.engine_client.grpc.errors import EngineUnsupportedError
     from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
     from tensorrt_llm.llmapi.llm import RequestOutput
@@ -1299,17 +1302,21 @@ def test_grpc_proxy_e2e_against_external_custom_engine(
 
     tok = _SimpleChatTokenizer()
 
-    verify = GenerationExecutorGrpcProxy._verify_tokenizer_fingerprint
+    compute_fp = GenerationExecutorGrpcProxy._compute_local_tokenizer_fingerprint
+    checked_threads: list[bool] = []
 
     def _check_thread(
         client: GenerationExecutorGrpcProxy,
-    ) -> pb.capabilities_pb2.TokenizerFingerprint | None:
+    ) -> LocalTokenizerFingerprint | None:
         from threading import current_thread
 
         assert current_thread() is not client._thread
-        return verify(client)
+        checked_threads.append(True)
+        return compute_fp(client)
 
-    monkeypatch.setattr(GenerationExecutorGrpcProxy, "_verify_tokenizer_fingerprint", _check_thread)
+    monkeypatch.setattr(
+        GenerationExecutorGrpcProxy, "_compute_local_tokenizer_fingerprint", _check_thread
+    )
     with _spawn_external_custom_engine(tmp_path) as (endpoint, state_file):
         # Verify GenerationExecutor.create() dispatches on TLLM_ENGINE_ENDPOINT and rejects
         # postproc workers.
@@ -1325,6 +1332,7 @@ def test_grpc_proxy_e2e_against_external_custom_engine(
             is_llm_executor=True,
         )
         assert isinstance(created, GenerationExecutorGrpcProxy)
+        assert checked_threads == [True]
         created.shutdown()
         monkeypatch.delenv("TLLM_ENGINE_ENDPOINT", raising=False)
 

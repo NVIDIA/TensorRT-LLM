@@ -424,6 +424,64 @@ class CapabilityCache:
         """Replace cached Capabilities snapshot (on handshake, GetInfo, or CAPABILITIES_CHANGED)."""
         self._caps = cast("pb.capabilities_pb2.Capabilities", capabilities)
 
+    def has_tokenizer_fingerprint(self, *, verify_files: bool = True) -> bool:
+        """Return whether the cached engine snapshot contains any tokenizer field to verify."""
+        caps = self._caps
+        if not caps.HasField("tokenizer"):
+            return False
+        eng_fp = caps.tokenizer
+        return bool(
+            eng_fp.vocab_size
+            or eng_fp.eos_token_ids
+            or (verify_files and eng_fp.files_sha256)
+            or eng_fp.HasField("bos_token_id")
+        )
+
+    @staticmethod
+    def fingerprint_local_tokenizer(
+        tokenizer: object,
+        model_dir: str | os.PathLike[str] | None = None,
+        *,
+        tokenizer_dir: str | os.PathLike[str] | None = None,
+        strict: bool = True,
+        verify_files: bool = True,
+        generation_eos_token_ids: tuple[int, ...] = (),
+    ) -> LocalTokenizerFingerprint | None:
+        """Compute local CAP-02 tokenizer fingerprint with optional file-hashing disabled."""
+        try:
+            return compute_local_tokenizer_fingerprint(
+                tokenizer,
+                model_dir if verify_files else None,
+                tokenizer_dir=tokenizer_dir if verify_files else None,
+                generation_eos_token_ids=() if verify_files else generation_eos_token_ids,
+            )
+        except (NotImplementedError, OSError, TypeError, ValueError) as exc:
+            if strict:
+                raise EngineStartupError(
+                    f"Tokenizer fingerprint check failed: cannot fingerprint local tokenizer: {exc}"
+                ) from exc
+            return None
+
+    def verify_local_tokenizer_fingerprint(
+        self,
+        local_fp: LocalTokenizerFingerprint,
+        *,
+        strict: bool = True,
+        verify_files: bool = True,
+    ) -> list[FingerprintMismatch]:
+        """Compare a precomputed local fingerprint against the current cached engine snapshot."""
+        if not self.has_tokenizer_fingerprint(verify_files=verify_files):
+            return []
+        mismatches = compare_tokenizer_fingerprint(local_fp, self._caps.tokenizer)
+        if not verify_files:
+            mismatches = [m for m in mismatches if m.item != "files_sha256"]
+        if mismatches and strict:
+            detail = "; ".join(str(m) for m in mismatches)
+            raise EngineStartupError(
+                f"Tokenizer fingerprint mismatch with engine {self.engine_name!r}: {detail}"
+            )
+        return mismatches
+
     def check_tokenizer_fingerprint(
         self,
         tokenizer: object,
@@ -439,39 +497,23 @@ class CapabilityCache:
         With ``verify_files=False``, include the loaded generation config's EOS IDs without
         reading either directory. Strict checks raise EngineStartupError on errors or mismatches.
         """
-        caps = self._caps
-        if not caps.HasField("tokenizer"):
+        if not self.has_tokenizer_fingerprint(verify_files=verify_files):
             return []
-        eng_fp = caps.tokenizer
-        if (
-            not eng_fp.vocab_size
-            and not eng_fp.eos_token_ids
-            and not (verify_files and eng_fp.files_sha256)
-            and not eng_fp.HasField("bos_token_id")
-        ):
+        local_fp = self.fingerprint_local_tokenizer(
+            tokenizer,
+            model_dir,
+            tokenizer_dir=tokenizer_dir,
+            strict=strict,
+            verify_files=verify_files,
+            generation_eos_token_ids=generation_eos_token_ids,
+        )
+        if local_fp is None:
             return []
-        try:
-            local_fp = compute_local_tokenizer_fingerprint(
-                tokenizer,
-                model_dir if verify_files else None,
-                tokenizer_dir=tokenizer_dir if verify_files else None,
-                generation_eos_token_ids=() if verify_files else generation_eos_token_ids,
-            )
-        except (NotImplementedError, OSError, TypeError, ValueError) as exc:
-            if strict:
-                raise EngineStartupError(
-                    f"Tokenizer fingerprint check failed: cannot fingerprint local tokenizer: {exc}"
-                ) from exc
-            return []
-        mismatches = compare_tokenizer_fingerprint(local_fp, eng_fp)
-        if not verify_files:
-            mismatches = [m for m in mismatches if m.item != "files_sha256"]
-        if mismatches and strict:
-            detail = "; ".join(str(m) for m in mismatches)
-            raise EngineStartupError(
-                f"Tokenizer fingerprint mismatch with engine {self.engine_name!r}: {detail}"
-            )
-        return mismatches
+        return self.verify_local_tokenizer_fingerprint(
+            local_fp,
+            strict=strict,
+            verify_files=verify_files,
+        )
 
     def validate_request(self, req: ProtoMessage, *, max_request_bytes: int = 0) -> None:
         """Synchronous pre-submit capability and domain validation.
