@@ -48,6 +48,7 @@ from tensorrt_llm._torch.disaggregation.orchestration.cancellation import (
     ReceiveCancellation,
     ReceiveCancellationVote,
 )
+from tensorrt_llm._torch.disaggregation.profiler import _ProfiledKvCacheTransceiver
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm.bindings import LlmRequestState
 from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
@@ -89,11 +90,15 @@ def _v2_owner() -> KvCacheTransceiverV2:
     return owner
 
 
-def _wrap(backend: KvCacheTransceiver, monkeypatch: pytest.MonkeyPatch) -> KvCacheTransceiver:
+def _wrap(
+    backend: KvCacheTransceiver, monkeypatch: pytest.MonkeyPatch
+) -> _ProfiledKvCacheTransceiver:
     select_regions(monkeypatch, "kv")
     wrap = getattr(factory, "_maybe_profile_kv_cache_transceiver", None)
     assert callable(wrap), "KV factory lacks opt-in observational wrapping"
-    return wrap(backend, "NIXL", SimpleNamespace(rank=3))
+    wrapper = wrap(backend, "NIXL", SimpleNamespace(rank=3))
+    assert isinstance(wrapper, _ProfiledKvCacheTransceiver)
+    return wrapper
 
 
 @pytest.fixture
@@ -1680,6 +1685,7 @@ def test_factory_profiled_bridge_rejection_releases_coordinator_claim(
         None,
         CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON"),
     )
+    assert isinstance(wrapped, _ProfiledKvCacheTransceiver)
     harness.coordinator._transceiver = wrapped
     request = TransferRequest(1, prompt_len=128, py_kv_send_session_retired=False)
     harness.active.append(request)
@@ -1891,6 +1897,7 @@ def test_factory_wrapper_context_manager_preserves_shutdown_and_body_error(
         Mock(),
         CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON"),
     )
+    assert isinstance(wrapper, _ProfiledKvCacheTransceiver)
     wrapper_shutdown = Mock(wraps=wrapper.shutdown)
     backend_shutdown = Mock(wraps=backend.shutdown)
     monkeypatch.setattr(wrapper, "shutdown", wrapper_shutdown)
