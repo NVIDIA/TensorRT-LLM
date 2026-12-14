@@ -21,7 +21,7 @@ import traceback
 import uuid
 from http import HTTPStatus
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional, Union
+from typing import TYPE_CHECKING, Optional, Union, cast
 
 from fastapi import Request
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -41,8 +41,11 @@ from tensorrt_llm.serve.visual_gen_utils import VIDEO_STORE
 if TYPE_CHECKING:
     # Type-only: importing tensorrt_llm.visual_gen at runtime would pull the
     # whole visual_gen tree into every LLM serving process.
+    from tensorrt_llm._utils import AdjustedSteadyClock
+    from tensorrt_llm.llmapi import MultimodalEncoder
+    from tensorrt_llm.llmapi.llm import LLM
     from tensorrt_llm.visual_gen.params import VisualGenParams
-    from tensorrt_llm.visual_gen.visual_gen import VisualGenResult
+    from tensorrt_llm.visual_gen.visual_gen import VisualGen, VisualGenResult
 
 
 def _video_content_type(suffix: str) -> str:
@@ -289,6 +292,12 @@ class _VideoRoutesMixin:
     ``self.create_error_response``.
     """
 
+    generator: Union[LLM, MultimodalEncoder, VisualGen]
+    media_storage_path: Path
+    video_gen_tasks: dict[str, asyncio.Task[None]]
+    model: str
+    _adjusted_steady_clock: AdjustedSteadyClock
+
     async def openai_video_generation_sync(self, raw_request: Request) -> Response:
         """Synchronous video generation endpoint.
 
@@ -302,6 +311,8 @@ class _VideoRoutesMixin:
         request_received = raw_request.state.server_arrival_time
         # Prefixes this request's output files (``{video_id}_{i}``).
         video_id = f"video_{uuid.uuid4().hex}"
+        # The video routes are registered only for a VisualGen generator.
+        generator = cast("VisualGen", self.generator)
         result = None
         try:
             # ValueError here is the client's fault and returns 400; anything
@@ -314,7 +325,7 @@ class _VideoRoutesMixin:
                     return path_error
                 params = await self._parse_visual_gen_params(request)
                 request_format = _resolve_tensor_only_format(
-                    request.format, params.extra_params, self.generator.extra_param_specs
+                    request.format, params.extra_params, generator.extra_param_specs
                 )
                 resolved_encoder_fmt = _preflight_encoder_format(request_format)
                 params._accepts_encoded_mp4 = resolved_encoder_fmt == "mp4"
@@ -324,7 +335,7 @@ class _VideoRoutesMixin:
                 sync_video_start = time.perf_counter()
                 # Awaited, not fire-and-forget: bad media / bad params must
                 # surface as a 400 rather than a failed job.
-                result = await _submit_video(self.generator, request.prompt, params)
+                result = await _submit_video(generator, request.prompt, params)
                 _release_references(params)
                 output = await result.get()
             except ValidationError as exc:
@@ -551,6 +562,8 @@ class _VideoRoutesMixin:
         request_received = raw_request.state.server_arrival_time
         # Prefixes this request's output files and keys its VIDEO_STORE entry.
         video_id = f"video_{uuid.uuid4().hex}"
+        # The video routes are registered only for a VisualGen generator.
+        generator = cast("VisualGen", self.generator)
         try:
             # Parse request based on content-type
             request = await self._parse_video_generation_request(raw_request)
@@ -568,12 +581,12 @@ class _VideoRoutesMixin:
 
             validate_visual_gen_params(
                 params,
-                declared_defaults=self.generator.executor.default_generation_params,
-                extra_param_specs=self.generator.executor.extra_param_specs,
-                ref_slot_specs=self.generator.executor.ref_slot_specs,
+                declared_defaults=generator.executor.default_generation_params,
+                extra_param_specs=generator.executor.extra_param_specs,
+                ref_slot_specs=generator.executor.ref_slot_specs,
             )
             request_format = _resolve_tensor_only_format(
-                request.format, params.extra_params, self.generator.extra_param_specs
+                request.format, params.extra_params, generator.extra_param_specs
             )
             params._accepts_encoded_mp4 = _preflight_encoder_format(request_format) == "mp4"
             logger.info(
@@ -582,7 +595,7 @@ class _VideoRoutesMixin:
 
             # Awaited before the 202, so bad media / unknown extra_params are a
             # 400 rather than a queued job that later fails.
-            result = await _submit_video(self.generator, request.prompt, params)
+            result = await _submit_video(generator, request.prompt, params)
             _release_references(params)
 
             # Persist the queued job before scheduling the background task so
