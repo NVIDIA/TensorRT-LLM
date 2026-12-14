@@ -409,6 +409,7 @@ def test_pool_bytes_for_is_what_the_pool_takes():
     cache = make_cache(8, spec)
     try:
         taken = torch.cuda.memory_allocated() - before
+        assert cache.pool_bytes == taken
         assert taken == PagedRolloutKVCache.pool_bytes_for(
             spec,
             num_layers=NUM_LAYERS,

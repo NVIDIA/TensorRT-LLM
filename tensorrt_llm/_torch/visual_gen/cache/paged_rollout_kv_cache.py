@@ -366,6 +366,13 @@ class PagedRolloutKVCache(RolloutKVCacheInterface):
         """Whether the pool is gone for good; a closed cache may still be reopened."""
         return self._pool is None
 
+    @property
+    def pool_bytes(self) -> int:
+        """Bytes in the K/V pool, excluding per-spec metadata; zero after shutdown."""
+        if self._pool is None:
+            return 0
+        return self._pool.numel() * self._pool.element_size()
+
     def open(self, spec: RolloutSpec, *, pin_tokens: int = 0) -> "PagedRolloutKVCache":
         """Start a rollout of ``spec``; the sequence starts empty and its first ``pin_tokens``
         committed tokens become the fixed region, seen by every causal block and never evicted.
