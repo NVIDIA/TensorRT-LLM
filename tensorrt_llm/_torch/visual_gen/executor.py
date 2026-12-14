@@ -68,13 +68,16 @@ _start_coordinator_watchdog = start_coordinator_watchdog
 
 
 @contextmanager
-def _request_completion_rendezvous(executor: "DiffusionExecutor") -> Iterator[None]:
+def _request_completion_rendezvous(
+    executor: "DiffusionExecutor", ce_uses_before: int
+) -> Iterator[None]:
     """Agree on CE request completion before rank 0 publishes an output handle."""
     world_size = getattr(executor, "world_size", 1)
+    context = getattr(executor.pipeline, "_ulysses_ce_context", None)
     if (
         not isinstance(world_size, int)
         or world_size < 2
-        or getattr(executor.pipeline, "_ulysses_ce_context", None) is None
+        or not getattr(context, "has_live_transport", False)
     ):
         yield
         return
@@ -90,7 +93,10 @@ def _request_completion_rendezvous(executor: "DiffusionExecutor") -> Iterator[No
             ) from e
 
     def agree(failed: bool) -> None:
-        status = torch.tensor([int(failed)], dtype=torch.int32)
+        # A prepared auto plan can still take NCCL for this request. A peer
+        # failure retires the group only when some rank actually began CE.
+        ce_used = getattr(executor.pipeline, "ulysses_ce_use_count", 0) != ce_uses_before
+        status = torch.tensor([int(failed), int(ce_used)], dtype=torch.int32)
         try:
             if failed:
                 dist.set_timeout(timedelta(seconds=REQUEST_FAILURE_TIMEOUT), group)
@@ -103,10 +109,14 @@ def _request_completion_rendezvous(executor: "DiffusionExecutor") -> Iterator[No
             raise CeTransportUnrecoverableError(
                 "Ulysses CE request completion agreement failed; restart the process group."
             ) from e
-        if not failed and int(status.item()) != 0:
-            raise CeTransportUnrecoverableError(
-                "Ulysses CE request failed on another rank; restart the process group."
-            )
+        failed_ranks, ce_uses = status.tolist()
+        if failed_ranks:
+            if ce_uses:
+                raise CeTransportUnrecoverableError(
+                    "Ulysses CE request failed on this or another rank; restart the process group."
+                )
+            if not failed:
+                raise RuntimeError("Ulysses request failed on another rank")
 
     try:
         yield
@@ -780,7 +790,7 @@ class DiffusionExecutor:
             self._reset_cuda_peak_memory_stats()
         try:
             responses: List[DiffusionResponse] = []
-            with _request_completion_rendezvous(self):
+            with _request_completion_rendezvous(self, ce_uses_before):
                 self._merge_defaults(req)
                 # Include request preparation in executor-side generation latency.
                 # Model-specific preparation runs before the warmup lookup so it

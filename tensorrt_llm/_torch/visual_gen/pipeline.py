@@ -364,8 +364,12 @@ class _PipelineUlyssesCEContext:
         return exchange
 
     @property
-    def needs_eager_warmup(self) -> bool:
+    def has_live_transport(self) -> bool:
         return any(exchange.transport is not None for exchange in self._exchanges.values())
+
+    @property
+    def needs_eager_warmup(self) -> bool:
+        return self.has_live_transport
 
     @property
     def ce_use_count(self) -> int:

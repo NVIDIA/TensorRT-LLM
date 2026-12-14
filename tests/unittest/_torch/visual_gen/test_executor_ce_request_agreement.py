@@ -29,9 +29,9 @@ from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnre
 pytestmark = pytest.mark.cpu_only
 
 
-@pytest.mark.parametrize("fail_after_gather", [False, True])
-def test_ce_request_waits_for_peer_postprocessing_before_publishing(
-    monkeypatch: pytest.MonkeyPatch, fail_after_gather: bool
+@pytest.mark.parametrize("failure_stage", ["none", "before_ce", "after_ce"])
+def test_request_waits_for_peer_completion_before_publishing(
+    monkeypatch: pytest.MonkeyPatch, failure_stage: str
 ) -> None:
     """Rank 0 cannot publish an IPC handle while rank 1 may still fail."""
     rank_one_may_finish = threading.Event()
@@ -39,7 +39,7 @@ def test_ce_request_waits_for_peer_postprocessing_before_publishing(
     handoff_done = threading.Event()
     barrier = threading.Barrier(2)
     status_lock = threading.Lock()
-    statuses: dict[int, int] = {}
+    statuses: dict[str, torch.Tensor] = {}
     status_group = object()
     group_creations = []
     set_timeouts = []
@@ -50,12 +50,13 @@ def test_ce_request_waits_for_peer_postprocessing_before_publishing(
 
     def all_reduce(status: torch.Tensor, *, group: object) -> None:
         assert group is status_group
+        assert status.shape == (2,)
         if threading.current_thread().name == "rank0":
             rank_zero_waiting.set()
         with status_lock:
-            statuses[threading.get_ident()] = int(status.item())
+            statuses[threading.current_thread().name] = status.clone()
         barrier.wait(timeout=10)
-        status.fill_(sum(statuses.values()))
+        status.copy_(torch.stack(list(statuses.values())).sum(dim=0))
         barrier.wait(timeout=10)
 
     monkeypatch.setattr(executor_module.dist, "new_group", new_group)
@@ -78,7 +79,7 @@ def test_ce_request_waits_for_peer_postprocessing_before_publishing(
         executor.response_queue = queue.Queue()
         executor.memory_monitor = SimpleNamespace(report_error=lambda _: None)
         pipeline = SimpleNamespace(
-            _ulysses_ce_context=object(),
+            _ulysses_ce_context=SimpleNamespace(has_live_transport=True),
             ulysses_ce_use_count=0,
             default_generation_params={},
             extra_param_specs={},
@@ -91,9 +92,10 @@ def test_ce_request_waits_for_peer_postprocessing_before_publishing(
         def run_inference(_):
             if rank == 1:
                 assert rank_one_may_finish.wait(timeout=10)
-            pipeline.ulysses_ce_use_count += 1
-            if rank == 1 and fail_after_gather:
-                raise RuntimeError("post-gather VAE processing failed")
+            if failure_stage != "before_ce":
+                pipeline.ulysses_ce_use_count += 1
+            if rank == 1 and failure_stage != "none":
+                raise RuntimeError("peer inference failed")
 
             def to_handle(*, local: bool) -> None:
                 assert not local
@@ -134,21 +136,48 @@ def test_ce_request_waits_for_peer_postprocessing_before_publishing(
     assert len(group_creations) == 2
     assert all(call["backend"] == "gloo" for call in group_creations)
     assert all(call["timeout"] == executor_module.default_pg_timeout for call in group_creations)
+    ce_used = int(failure_stage != "before_ce")
+    assert statuses["rank0"].tolist() == [0, ce_used]
+    assert statuses["rank1"].tolist() == [int(failure_stage != "none"), ce_used]
     response = executors[0].response_queue.get_nowait()
     assert executors[0].response_queue.empty()
-    if fail_after_gather:
+    if failure_stage != "none":
         assert set_timeouts == [
             (timedelta(seconds=executor_module.REQUEST_FAILURE_TIMEOUT), status_group),
             (executor_module.default_pg_timeout, status_group),
         ]
-        assert all(isinstance(errors[rank], CeTransportUnrecoverableError) for rank in (0, 1))
         assert response.output is None
         assert "another rank" in response.error_msg
+        if failure_stage == "after_ce":
+            assert all(isinstance(errors[rank], CeTransportUnrecoverableError) for rank in (0, 1))
+        else:
+            assert errors == {}
+            assert response.error_type == "server"
     else:
         assert set_timeouts == []
         assert errors == {}
         assert response.error_msg is None
         assert response.output is not None
+
+
+def test_ce_request_skips_status_group_without_live_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executor = SimpleNamespace(
+        world_size=2,
+        pipeline=SimpleNamespace(
+            _ulysses_ce_context=SimpleNamespace(has_live_transport=False),
+            ulysses_ce_use_count=0,
+        ),
+    )
+    monkeypatch.setattr(
+        executor_module.dist,
+        "new_group",
+        lambda **_: pytest.fail("Gloo status group created without a live CE transport"),
+    )
+
+    with executor_module._request_completion_rendezvous(executor, 0):
+        pass
 
 
 def test_ce_request_group_creation_failure_is_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -159,7 +188,7 @@ def test_ce_request_group_creation_failure_is_terminal(monkeypatch: pytest.Monke
     executor._request_status_group = None
     executor.response_queue = queue.Queue()
     executor.pipeline = SimpleNamespace(
-        _ulysses_ce_context=object(),
+        _ulysses_ce_context=SimpleNamespace(has_live_transport=True),
         ulysses_ce_use_count=0,
         classify_request_failure=lambda _: "server",
     )
