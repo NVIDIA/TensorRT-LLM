@@ -4084,9 +4084,16 @@ def test_sm103_mhc_coef_v2(monkeypatch: pytest.MonkeyPatch) -> None:
 
     # Nine tiles need 36 work items, so only the smaller grid loops. The last warp is partial.
     m = 1025
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
     module = _build_mhc(V41_REAL_HIDDEN_SIZE, single_pass=True)
+    assert module._tc_kernel(511) is tc
+    assert module._tc_kernel(512) is v2
     assert module._tc_kernel(m) is v2
+    assert module._tc_kernel(2048) is v2
     assert module._tc_kernel(2049) is tc
+    with monkeypatch.context() as guard:
+        guard.setenv("FORCE_DETERMINISTIC", "1")
+        assert module._tc_kernel(m) is tc
     with monkeypatch.context() as guard:
         guard.setattr(torch.cuda, "get_device_capability", lambda *args: (10, 0))
         assert module._tc_kernel(m) is tc
@@ -4124,15 +4131,32 @@ def test_sm103_mhc_coef_v2(monkeypatch: pytest.MonkeyPatch) -> None:
 
     tuner = AutoTuner()
     monkeypatch.setattr(AutoTuner, "_instance", tuner)
-    with autotune(skip_dynamic_tuning_buckets=True):
-        module.lagged_coefficients(residual)
+    # The decoder tunes without multi-stream, then warms and captures split boundaries.
+    with with_multi_stream(False), autotune():
+        module.tune_split_coefficients(2048)
     entries = tuner.profiling_cache.get_specific_custom_op("mhc_coef_tc_v2::max_ctas")
-    assert entries and all(tactic in (32, 64) for _, tactic, _ in entries.values())
+    assert {key[3][0][0] for key in entries} == {1152, 1536, 2048}
+    assert all(tactic in (32, 64) for _, tactic, _ in entries.values())
 
+    # Force a non-default cache hit. Both caps produce identical coefficients, so checking
+    # the outputs alone cannot distinguish a hit from the 64-CTA fallback.
+    key = next(key for key in entries if key[3][0][0] == 1152)
+    tuner.profiling_cache[key] = (0, 32, entries[key][2])
+    launches = []
+    launch = v2.mhc_coefficients_tc_v2
+
+    def record_launch(*args, **kwargs):
+        launches.append(kwargs["max_ctas"])
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(v2, "mhc_coefficients_tc_v2", record_launch)
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        assert module.coefficient_kernel_ready(m)
-        outputs = module.lagged_coefficients(residual, release_after_wait=True)
+    with with_multi_stream(True):
+        module.lagged_coefficients(residual)
+        with torch.cuda.graph(graph):
+            assert module.coefficient_kernel_ready(m)
+            outputs = module.lagged_coefficients(residual, release_after_wait=True)
+    assert launches == [32, 32]
     for _ in range(2):
         residual.normal_()
         graph.replay()

@@ -683,6 +683,28 @@ class mHC(nn.Module):
                 return v2
         return tc
 
+    def tune_split_coefficients(self, max_tokens: int) -> None:
+        """Profile the grid caps during native warmup, before multi-stream graph capture."""
+        if self._coeff_counters is None or self.replicated:
+            return
+        from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
+
+        rows = v2.SINGLE_GRID_ROWS + 1
+        if (
+            max_tokens < rows
+            or self._tc_kernel(rows) is not v2
+            or not self.coefficient_kernel_ready(rows)
+        ):
+            return
+        # Visit every bucket even when a partially loaded cache hits on the first one.
+        sample = torch.zeros(
+            (v2.TUNING_BUCKETS[-1], self.mult, self.hidden_size),
+            dtype=torch.bfloat16,
+            device=self.fn.device,
+        )
+        for rows in v2.TUNING_BUCKETS:
+            self.lagged_coefficients(sample[:rows])
+
     def coefficient_kernel_ready(self, num_tokens: int) -> bool:
         """Whether :meth:`lagged_coefficients` can run the CuTe DSL coefficient kernel of
         ``num_tokens`` rows now."""

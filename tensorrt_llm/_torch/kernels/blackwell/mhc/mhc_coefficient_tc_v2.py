@@ -180,14 +180,15 @@ def mhc_coefficients_tc_v2(
 
 
 # Four slices per tile. Both grids are identical through eight tiles.
-_SINGLE_GRID_ROWS = 32 // tc.SLICES * tc.TILE
+SINGLE_GRID_ROWS = 32 // tc.SLICES * tc.TILE
+TUNING_BUCKETS = (1152, 1536, 2048)
 _OP = "mhc_coef_tc_v2::max_ctas"
 _TUNING = TuningConfig(
     dynamic_tensor_specs=(
         DynamicTensorSpec(
             input_idx=0,
             dim_idx=0,
-            gen_tuning_buckets=(1152, 1536, 2048),
+            gen_tuning_buckets=TUNING_BUCKETS,
             map_to_tuning_buckets=lambda m: 1152 if m <= 1152 else 1536 if m <= 1536 else 2048,
         ),
     ),
@@ -250,7 +251,7 @@ def mhc_coefficients_tc(
     counters: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Choose a grid for the current split boundary. Never profile inside a CUDA graph."""
-    if residual.shape[0] <= _SINGLE_GRID_ROWS:
+    if residual.shape[0] <= SINGLE_GRID_ROWS:
         return mhc_coefficients_tc_v2(
             residual,
             weight,
