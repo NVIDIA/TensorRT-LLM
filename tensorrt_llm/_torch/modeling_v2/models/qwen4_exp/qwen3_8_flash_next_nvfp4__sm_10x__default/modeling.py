@@ -4022,7 +4022,8 @@ class PrefillTarget:
             _store_kv(core, kv, k_dst, v_dst, req_idx, logical, block_table, tokens_per_block)
             q_index = _index_query(core, index_scratch[:num_tokens])
             # The step's context rows come first, consecutive rows of a request, and score as
-            # query tiles; its generation rows, one a request, score row by row. Each part
+            # query tiles; its generation rows, `predicted_tokens_per_seq` a request, score row
+            # by row. Each part
             # selects into its own rows.
             num_ctx = step.attn["num_ctx_tokens"]
             parts = [(0, num_ctx, True)]
