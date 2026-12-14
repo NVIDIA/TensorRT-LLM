@@ -26,6 +26,7 @@ from ..utils import (Fp4QuantizedTensor, get_model_extra_attrs,
 from .backends import (AttentionForwardArgs, AttentionMetadata,
                        FlashInferAttentionMetadata, TrtllmAttentionMetadata)
 from .backends.fmha.gqa_decode import GqaDecodeSetup, KvAppendPlan
+from .backends.fmha.registry import FmhaCls
 from .backends.interface import (AttentionMask, CustomAttentionMask,
                                  PositionalEmbeddingParams,
                                  PredefinedAttentionMask)
@@ -566,6 +567,7 @@ class Attention(nn.Module):
         context_fmha_head_dim_per_stage_kv: int = 0,
         context_last_rows_only: bool = False,
         register_to_config: bool = True,
+        fmha_libs: list[str | FmhaCls] | None = None,
     ):
         """
         Initialize the Attention module.
@@ -595,6 +597,7 @@ class Attention(nn.Module):
             register_to_config (bool): Register the layer in ``config.extra_attrs["attn_layers"]``, which the custom-op
                 path (torch.compile, breakable CUDA graph) uses to find it with the decoder's metadata. Encoder towers
                 that run with their own metadata pass False.
+            fmha_libs: Ordered FMHA names or classes for the TRTLLM backend. None uses the default candidates.
         """
         super().__init__()
         self.layer_idx = layer_idx
@@ -832,6 +835,8 @@ class Attention(nn.Module):
             logger.info_once(f"Using sparse attention: {algo} {cfg_dump}",
                              key="sparse_attention_config")
 
+        self._lora_enabled = register_to_config and getattr(
+            config, "lora_config", None) is not None
         if self.sparse_attn_hooks is not None:
             self.sparse_attn_hooks.initialize(self)
 
@@ -888,6 +893,7 @@ class Attention(nn.Module):
             context_fmha_head_dim_per_stage_kv=
             context_fmha_head_dim_per_stage_kv,
             context_last_rows_only=context_last_rows_only,
+            fmha_libs=fmha_libs,
         )
         self.cache_context_plan = cache_context_plan
         # (_use_quantize_output(), FP4 KV cache) once the weights are loaded, with cache_context_plan.

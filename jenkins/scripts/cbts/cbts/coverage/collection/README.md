@@ -14,6 +14,37 @@ number of distinct functions entered rather than with lines executed.
 `COLLECTION.md` describes the data model and its blind spots; `../selection/SELECTION.md`
 covers how the consumer uses the result.
 
+## Report output
+
+With `--out-dir`, `pystart-report` writes only a small `cbts_report/index.html` summary by default.
+The normal `cbts_pystart_report.tar.gz` still contains the SQLite DB and that summary once each.
+Keep both members and their paths: the selector reads `cbts_touchmap.sqlite`; trt_jenkins reads
+the index for web publication, and forest reads it for coverage history. The publisher generates
+its own per-file pages from SQLite, so those pages need not be generated in L0 too.
+
+Both trt_jenkins and forest parse these lines as plain text after stripping HTML tags:
+
+- `N tests · M product files touched · K data files merged.` gives the test, touched-file,
+  and merged data-file counts.
+- `coverage rate: files A/B (P%), functions C/D (Q%)` gives the covered and total counts
+  for files and functions. Keep the percentages in the line; trt_jenkins also stores them.
+  The reporter emits this line when `--source-root` is set, as it is for the final Jenkins archive.
+
+Full HTML remains available on demand:
+
+```bash
+PYTHONPATH=jenkins/scripts/cbts python3 -m cbts.command coverage collection pystart-report \
+  --glob='.cbtscov.*.sqlite' --out-sqlite=cbts_touchmap.sqlite \
+  --out-dir=cbts_report --source-root=. --full-html
+```
+
+The post-merge coverage stage retains its ten-minute timeout; early architecture uploads retain
+their fifteen-minute timeout. AI analysis remains parallel: its HTTP request runs on the agent
+through `sh`, with a 15-second connection timeout and a 540-second total request timeout inside
+the existing ten-minute AI stage budget. Normal PR CI can test the reporter, but collection is
+gated on a `PostMerge` job name. An end-to-end Jenkins check needs a dedicated replay/job using
+the PR code and retained coverage inputs.
+
 ## Files
 
 This package (`cbts.coverage.collection`) holds the library code; the two files Python's `site`
@@ -31,7 +62,7 @@ machinery / pytest actually load by bare name live outside the `cbts` package, i
 | `hooks.py` | Explicit callback registry the bootstrap installs into when active, so peers (the pool patch, the pytest plugin) can call back without importing the guest-injected `sitecustomize` module. |
 | `import_watch.py` | The generic meta-path import-completion watcher (run a callback once a named module finishes executing), used by the bootstrap to install the pool patch as `mpi4py.futures` finishes importing, and to patch `_sync_set_data` as `mpi4py.futures._lib` finishes importing. |
 | `process_roles.py` | Generic launch-target detection: opts pip/cmake/ninja/Ray-infra subtrees out of instrumentation, and identifies an `mpi4py.futures` pool worker so only that process type defers activation. |
-| `../../command/coverage/collection/pystart_report.py` | The CLI (`cbts.command coverage collection pystart-report`): unions compact databases and emits `--out-sqlite` (the selector artifact), `--out-dir` (a split HTML report) and `--out-json` (the full `test -> [file::qualname]` map). |
+| `../../command/coverage/collection/pystart_report.py` | The CLI (`cbts.command coverage collection pystart-report`): unions compact databases and emits `--out-sqlite` (the selector artifact), `--out-dir` (a summary; add `--full-html` for per-file pages) and `--out-json` (the full `test -> [file::qualname]` map). |
 | `coveragerc.template`, `make_coveragerc.sh` | The runtime rcfile: `[run] source`, `include` and `data_file`, with `@...@` placeholders substituted into `$JOB_WORKSPACE/.coveragerc`. |
 
 The default scope covers library Python from both the installed wheel and checkout, all Python
@@ -255,14 +286,13 @@ Per-process `.cbtscov.<stage>.<host>.X<rand>.pid<N>.sqlite` files ride back insi
 product paths away from the publish-artifacts guardword scanner, which byte-matches raw files and
 does not recurse into archives.
 
-On post-merge runs, `L0_MergeRequest.groovy` uploads SQLite-only x86 and SBSA tarballs once their
-single-GPU stages finish; the coverage selector requires both and merges their compact databases.
-Those early architecture checkpoints contain single-GPU coverage only and remain the selector's
-inputs. Multi-GPU coverage is preserved in each stage's result archive. The later Test Coverage
-stage merges all collected single-GPU and multi-GPU files through `pystart_report.py` and uploads
+On post-merge runs, `L0_MergeRequest.groovy` uploads SQLite-only x86 and SBSA checkpoints once their
+single-GPU stages finish. The selector reads the final combined artifact rather than those early
+checkpoints. The later Test Coverage stage merges all collected single-GPU and multi-GPU files
+through `pystart_report.py` and uploads
 `cbts_pystart_report.tar.gz`, holding `cbts_touchmap.sqlite` (the indexed selector artifact, with a
-`meta` table carrying the coverage rate) and `cbts_report/` (the split HTML report; open
-`cbts_report/index.html` after extracting).
+`meta` table carrying the coverage rate) and `cbts_report/index.html` (the summary). Add
+`--full-html` to also generate the split HTML report.
 
 For a coverage-rate report, pass the checkout as `--source-root`. The report reads include patterns
 from the same template as the collector, so its denominator covers the same library, examples,

@@ -6,6 +6,7 @@ import functools
 import uuid
 from collections.abc import Sequence
 from contextlib import ExitStack
+from unittest.mock import Mock
 from urllib.parse import urlsplit
 
 import pytest
@@ -29,6 +30,7 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import (
     CSA2CacheRole,
 )
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout
+from tensorrt_llm._torch.disaggregation.native import transfer as transfer_module
 from tensorrt_llm._torch.disaggregation.native.transfer import PeerIncompatibleError, RankInfoServer
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheLayerOwner,
@@ -265,11 +267,12 @@ def test_csa2_shared_draft_kv_handoff(monkeypatch, ctx_tp, gen_tp):
 
 
 @pytest.mark.timeout(120)
-def test_csa2_draft_handoff_requires_gen_restart_after_same_endpoint_rollout(
+def test_csa2_draft_handoff_recovers_after_same_endpoint_rollout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An incompatible reply remains cached until a fresh generation worker validates CTX."""
     monkeypatch.setenv("TRTLLM_V41_DECODER_BOUNDED_REPLAY", "0")
+    recheck_delay_s = 120.0
+    monkeypatch.setattr(transfer_module, "_PEER_INCOMPATIBILITY_RECHECK_S", recheck_delay_s)
     layout = CSA2Layout((0, 2, 2, 1, 1, 1), (1, 3), (1, 3, 4), candidate_source_layer_id=3)
     config = CacheTransceiverConfig(
         backend="NIXL", transceiver_runtime="PYTHON", max_tokens_in_buffer=512
@@ -296,7 +299,7 @@ def test_csa2_draft_handoff_requires_gen_restart_after_same_endpoint_rollout(
             return manager, tc
 
         _, incompatible_ctx = start(0)
-        _, gen = start(3)
+        target, gen = start(3)
         endpoint = get_ctx_info_endpoint(incompatible_ctx)
         assert endpoint
         gen_req = make_request(1, LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY)
@@ -322,12 +325,15 @@ def test_csa2_draft_handoff_requires_gen_restart_after_same_endpoint_rollout(
         )
         assert sender.rank_info_server_endpoint == endpoint
 
-        with pytest.raises(PeerIncompatibleError, match="restart this generation worker") as cached:
+        with pytest.raises(PeerIncompatibleError) as cached:
             gen._transfer_worker.prepare_rank_info(gen_req)
         assert str(cached.value) == str(first.value)
 
-        gen.shutdown()
-        target, fresh_gen = start(3)
+        real_time = transfer_module.time
+        clock = Mock(wraps=real_time)
+        clock.monotonic.side_effect = lambda: real_time.monotonic() + recheck_delay_s
+        monkeypatch.setattr(transfer_module, "time", clock)
+        gen._transfer_worker.prepare_rank_info(gen_req)
         ctx_req = make_request(0, LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY)
         ctx_req.py_disaggregated_params = DisaggregatedParams(
             disagg_request_id=gen_req.py_disaggregated_params.disagg_request_id
@@ -347,10 +353,10 @@ def test_csa2_draft_handoff_requires_gen_restart_after_same_endpoint_rollout(
         for stage, layer in enumerate(source.draft_layer_ids, start=1):
             source.get_buffers(layer, kv_layout="HND").fill_(stage)
 
-        fresh_gen.request_and_receive_async(gen_req)
+        gen.request_and_receive_async(gen_req)
         ctx.respond_and_send_async(ctx_req)
         ctx.check_context_transfer_status(None, mark_complete=True)
-        result = fresh_gen.check_gen_transfer_status(None)
+        result = gen.check_gen_transfer_status(None)
         assert result.completed_request_ids == [gen_req.py_disaggregated_params.disagg_request_id]
         _verify([prompt_len], [source], [target], 1, 1, 1, 1, False, False, [0], [1])
         assert len(source.draft_layer_ids) == 3

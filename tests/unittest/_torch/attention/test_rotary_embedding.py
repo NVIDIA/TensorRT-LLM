@@ -319,6 +319,38 @@ class TestFromConfigDuplicateData:
         assert rp.dim == 64
 
 
+@pytest.mark.cpu_only
+class TestFromConfigPerLayerType:
+    """RopeParams.from_config on Gemma 3, whose rope_parameters is keyed by
+    layer type on transformers 5.x and flat on 4.x."""
+
+    @staticmethod
+    def _gemma3_4b_text_config():
+        from transformers import Gemma3TextConfig
+
+        # Text config of google/gemma-3-4b-it, as written in its config.json.
+        return Gemma3TextConfig(
+            hidden_size=2560,
+            num_attention_heads=8,
+            num_key_value_heads=4,
+            head_dim=256,
+            num_hidden_layers=34,
+            max_position_embeddings=131072,
+            rope_theta=1000000.0,
+            rope_local_base_freq=10000.0,
+            rope_scaling={
+                "rope_type": "linear",
+                "factor": 8.0
+            },
+        )
+
+    def test_full_attention_keeps_linear_scaling(self):
+        rp = RopeParams.from_config(self._gemma3_4b_text_config())
+        assert rp.theta == 1000000.0
+        assert rp.scale_type == RotaryScalingType.linear
+        assert rp.scale == 8.0
+
+
 class TestUnfusedRopeOwnership:
     """With rope_fusion=False the Python rotary module owns RoPE; the backend
     must receive no position-embedding params. yarn is not listed in

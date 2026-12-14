@@ -83,11 +83,11 @@ from .modeling_multimodal_mixin import (EncoderGroup, MultimodalModelMixin,
                                         encode_multimodal_by_groups,
                                         make_multimodal_encoder_model_config)
 from .modeling_multimodal_utils import (
-    _install_processor_output_validation_filter, find_input_mm_embeds,
-    fuse_input_embeds, get_attached_multimodal_embeddings)
+    _install_processor_output_validation_filter, apply_prompt_embeds_overlay,
+    find_input_mm_embeds, fuse_input_embeds, get_attached_multimodal_embeddings)
 from .modeling_utils import (ModelConfig, QuantConfig, _load_weights_impl,
-                             filter_weights, register_auto_model,
-                             register_vision_encoder)
+                             filter_weights, prompt_embeds_unsupported_reason,
+                             register_auto_model, register_vision_encoder)
 
 PAD_INDEX = -100  # NOTE: refer to https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen2_5_vl/modular_qwen2_5_vl.py#L269
 
@@ -445,7 +445,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                          **kwargs)
         self._dtype = self._config.torch_dtype
         self._tokenizer = tokenizer if tokenizer is not None else AutoTokenizer.from_pretrained(
-            model_path)
+            model_path, trust_remote_code=trust_remote_code)
         # The text-only path tokenizes with special tokens and the cache
         # without, so their ids match only for a tokenizer that adds none.
         self._init_tokenization_cache(
@@ -1781,7 +1781,12 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
 
         processed_inputs = self._preprocess(text_prompt, mm_data,
                                             mm_processor_kwargs)
+        return self._package_processed_inputs(processed_inputs)
 
+    def _package_processed_inputs(
+        self,
+        processed_inputs: Dict[str, Any],
+    ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
         multimodal_data = {}
         pixel_values = processed_inputs.get('pixel_values', None)
         if pixel_values is not None:
@@ -1809,7 +1814,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             multimodal_data[modality]["vision_normalization"] = normalization
 
         # Computed from the fused ids so the vision spans get their per-axis
-        # coordinates; the text-only path above returns before reaching here.
+        # coordinates.
         mrope_config = self.get_mrope_config(
             processed_inputs['input_ids'],
             processed_inputs.get('image_grid_thw', None),
@@ -1818,9 +1823,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             processed_inputs.get('second_per_grid_ts', None))
         multimodal_data["mrope_config"] = mrope_config
 
-        fused_input_ids = processed_inputs['input_ids'][0]
-        if mm_data:
-            fused_input_ids = self._postprocess(fused_input_ids)
+        fused_input_ids = self._postprocess(processed_inputs['input_ids'][0])
 
         return fused_input_ids.to(torch.int32).tolist(), {
             "multimodal_data": multimodal_data,
@@ -2732,6 +2735,14 @@ def _check_prompt_mrope_positions_fit_table(request: "LlmRequest",
 
 
 class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
+
+    # mRoPE positions of prompt-embedding rows are text positions.
+    supports_prompt_embeds = True
+
+    def prompt_embeds_config_unsupported_reason(self) -> Optional[str]:
+        """Refuse what the language model refuses."""
+        return prompt_embeds_unsupported_reason(self.llm)
+
     supported_encoder_attention_backends = {
         "vision": frozenset({"VANILLA", "TRTLLM", "FLASHINFER"})
     }
@@ -2990,6 +3001,7 @@ class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
                 mrope_delta_read_seq_slots=kwargs.get(
                     "mrope_delta_read_seq_slots"))
 
+        raw_input_ids = input_ids
         input_ids, input_embeds = fuse_input_embeds(
             self.llm.model.embed_tokens,
             input_ids,
@@ -2998,6 +3010,12 @@ class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
             mm_token_indices=kwargs.get("mm_token_indices"),
             text_token_indices=kwargs.get("text_token_indices"),
         )
+        prompt_embeds_overlay = kwargs.get("prompt_embeds_overlay")
+        if prompt_embeds_overlay is not None:
+            input_embeds = apply_prompt_embeds_overlay(
+                self.llm.model.embed_tokens, raw_input_ids, input_embeds,
+                prompt_embeds_overlay)
+            input_ids = None
         output_prob = self.llm.forward(
             attn_metadata=attn_metadata,
             input_ids=input_ids,

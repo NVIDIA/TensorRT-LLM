@@ -1,8 +1,8 @@
 {
   "_meta": {
     "generated_by": "scripts/legacy_utils.py lint-update-violations",
-    "total_violations": 2042,
-    "total_files": 218
+    "total_files": 215,
+    "total_violations": 1844
   },
   ".github/scripts/label_community_user.py": {
     "D212": 1
@@ -276,7 +276,7 @@
   },
   "tensorrt_llm/commands/serve.py": {
     "D202": 2,
-    "D212": 2,
+    "D212": 1,
     "D415": 5
   },
   "tensorrt_llm/evaluate/lm_eval.py": {
@@ -288,22 +288,13 @@
     "D202": 1,
     "D212": 1
   },
-  "tensorrt_llm/executor/__init__.py": {
-    "F405": 12
-  },
   "tensorrt_llm/executor/base_worker.py": {
     "D200": 1,
-    "D202": 2,
+    "D202": 1,
     "D210": 7,
     "D212": 1,
     "D300": 4,
-    "D415": 2
-  },
-  "tensorrt_llm/executor/executor.py": {
-    "D205": 3,
-    "D210": 1,
-    "D410": 3,
-    "D411": 3
+    "D415": 1
   },
   "tensorrt_llm/executor/ipc.py": {
     "D202": 2,
@@ -313,36 +304,15 @@
     "D300": 4,
     "D415": 1
   },
-  "tensorrt_llm/executor/postproc_worker.py": {
+  "tensorrt_llm/executor/mpi_session.py": {
     "D200": 1,
-    "D202": 1,
     "D205": 1,
-    "D210": 5,
-    "D212": 2,
-    "D300": 7
-  },
-  "tensorrt_llm/llmapi/engine_client/proxy.py": {
-    "D202": 1,
-    "D205": 1,
-    "D208": 3,
-    "D212": 1,
-    "E722": 1
-  },
-  "tensorrt_llm/executor/ray/executor.py": {
-    "D205": 1,
-    "D212": 2,
-    "E712": 1
+    "D415": 1
   },
   "tensorrt_llm/executor/request.py": {
     "D200": 1,
-    "D210": 2,
-    "D212": 1,
-    "D300": 1
-  },
-  "tensorrt_llm/executor/result.py": {
-    "D200": 3,
-    "D205": 1,
-    "F402": 1
+    "D210": 1,
+    "D212": 1
   },
   "tensorrt_llm/executor/rpc/rpc_client.py": {
     "D200": 1,
@@ -363,10 +333,6 @@
     "D200": 1,
     "D210": 1,
     "D212": 3
-  },
-  "tensorrt_llm/executor/rpc_proxy.py": {
-    "D205": 1,
-    "D415": 1
   },
   "tensorrt_llm/executor/rpc_worker.py": {
     "D212": 1
@@ -397,11 +363,38 @@
   },
   "tensorrt_llm/llmapi/disagg_utils.py": {
     "D205": 1,
-    "D210": 1,
     "D212": 1,
-    "D403": 1,
-    "D415": 1,
     "F822": 2
+  },
+  "tensorrt_llm/llmapi/engine_client/executor.py": {
+    "D205": 3,
+    "D210": 1,
+    "D410": 3,
+    "D411": 3
+  },
+  "tensorrt_llm/llmapi/engine_client/postproc_worker.py": {
+    "D200": 1,
+    "D202": 1,
+    "D205": 1,
+    "D210": 4,
+    "D212": 2,
+    "D300": 6
+  },
+  "tensorrt_llm/llmapi/engine_client/proxy.py": {
+    "D202": 1,
+    "E722": 1
+  },
+  "tensorrt_llm/llmapi/engine_client/ray_executor.py": {
+    "D205": 1,
+    "D212": 2
+  },
+  "tensorrt_llm/llmapi/engine_client/result.py": {
+    "D200": 3,
+    "F402": 1
+  },
+  "tensorrt_llm/llmapi/engine_client/rpc_proxy.py": {
+    "D205": 1,
+    "D415": 1
   },
   "tensorrt_llm/llmapi/llm.py": {
     "D200": 2,
@@ -422,11 +415,6 @@
     "D205": 2,
     "D410": 1,
     "D411": 1
-  },
-  "tensorrt_llm/llmapi/mpi_session.py": {
-    "D200": 1,
-    "D205": 1,
-    "D415": 1
   },
   "tensorrt_llm/llmapi/reasoning_parser.py": {
     "D205": 4,
@@ -544,10 +532,11 @@
   },
   "tensorrt_llm/serve/openai_disagg_server.py": {
     "D210": 1,
-    "F811": 1
+    "F811": 1,
+    "F821": 2
   },
   "tensorrt_llm/serve/openai_server.py": {
-    "F821": 3
+    "F821": 4
   },
   "tensorrt_llm/serve/responses_utils.py": {
     "D200": 2,
@@ -620,13 +609,7 @@
     "D415": 11
   },
   "tests/integration/defs/accuracy/test_disaggregated_serving.py": {
-    "D212": 1,
-    "F601": 1
-  },
-  "tests/integration/defs/accuracy/test_llm_api_pytorch.py": {
-    "D212": 1,
-    "D300": 3,
-    "D415": 3
+    "D212": 1
   },
   "tests/integration/defs/common.py": {
     "D200": 1,
@@ -640,15 +623,15 @@
   },
   "tests/integration/defs/conftest.py": {
     "D200": 3,
-    "D202": 9,
-    "D205": 3,
+    "D202": 4,
+    "D205": 2,
     "D209": 1,
-    "D212": 5,
+    "D212": 4,
     "D214": 1,
-    "D300": 91,
-    "D403": 51,
-    "D415": 91,
-    "E722": 2,
+    "D300": 33,
+    "D403": 22,
+    "D415": 33,
+    "E722": 1,
     "E741": 1
   },
   "tests/integration/defs/cpp/conftest.py": {
@@ -665,9 +648,6 @@
   },
   "tests/integration/defs/disaggregated/test_disaggregated_etcd.py": {
     "D415": 1
-  },
-  "tests/integration/defs/disaggregated/test_disaggregated_single_gpu.py": {
-    "D205": 1
   },
   "tests/integration/defs/examples/serve/test_serve.py": {
     "D205": 1,
@@ -908,10 +888,6 @@
   "tests/unittest/llmapi/test_additional_model_outputs.py": {
     "F811": 1
   },
-  "tests/unittest/llmapi/test_executor.py": {
-    "D205": 3,
-    "D209": 2
-  },
   "tests/unittest/llmapi/test_llm.py": {
     "D205": 1,
     "D209": 1,
@@ -921,7 +897,7 @@
   },
   "tests/unittest/llmapi/test_llm_args.py": {
     "D200": 1,
-    "E712": 19
+    "E712": 17
   },
   "tests/unittest/llmapi/test_llm_pytorch.py": {
     "F811": 1,
@@ -934,8 +910,7 @@
   "tests/unittest/llmapi/test_mpi_session.py": {
     "D200": 1,
     "D212": 1,
-    "D415": 2,
-    "E402": 4
+    "D415": 2
   },
   "tests/unittest/llmapi/test_serialization.py": {
     "E721": 1

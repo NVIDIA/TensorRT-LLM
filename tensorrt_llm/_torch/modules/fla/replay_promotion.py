@@ -7,7 +7,21 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+# Avoid per-step JIT recompilation from varying batch sizes, bookkeeping strides, or unaligned
+# per-request slices; keep state pointers, strides, and `count` specialized for vectorized copy.
+@triton.jit(
+    do_not_specialize=["num_gens", "replay_pnat_stride", "replay_cache_buf_idx_stride"],
+    do_not_specialize_on_alignment=[
+        "src_idx_ptr",
+        "accepted_position_source_ptr",
+        "num_accepted_tokens_ptr",
+        "blk_ptr",
+        "replay_idx_ptr",
+        "replay_pnat_ptr",
+        "replay_cache_buf_idx_ptr",
+        "dummy_request_mask_ptr",
+    ],
+)
 def _promote_conv_and_advance_replay_kernel(
     src_ptr,
     dst_ptr,

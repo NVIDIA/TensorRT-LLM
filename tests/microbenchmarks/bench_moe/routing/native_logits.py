@@ -50,6 +50,7 @@ _NATIVE_PROJECTION_CAPABILITIES: Dict[str, str] = {
     "MiniMaxM3MoeRoutingMethod": "exact_ids",
     "MuseSparkOpenRoutingMethod": "exact_ids",
     "DeepSeekV3MoeRoutingMethod": "projected_or_exact",
+    "ErgoRoutingMethod": "projected_or_exact",
     "DeepSeekV4MoeRoutingMethod": "exact_ids",
     "SparseMixerMoeRoutingMethod": "unsupported",
 }

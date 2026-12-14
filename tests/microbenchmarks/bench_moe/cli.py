@@ -517,7 +517,10 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Write an Excel workbook with all candidate rows, per-workload sheets, "
-            "best configs, and status summaries. Defaults to <output_file>.analysis.xlsx."
+            "best configs, and status summaries. Defaults to the --output_file path with "
+            "its final extension replaced by .analysis.xlsx (for example, report.json "
+            "becomes report.analysis.xlsx). Without --output_file, a workbook is written "
+            "only when this option is set."
         ),
     )
     output_group.add_argument(

@@ -587,6 +587,8 @@ class Mapping(MappingBase):
     - [3, 7]
     """
 
+    moe_ep_group: list[int]
+
     def __new__(cls, *args, **kwargs):
         if mpi_disabled():
             return super().__new__(DeviceMeshTopology)

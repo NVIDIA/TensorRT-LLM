@@ -363,11 +363,11 @@ async def test_coordinator_renew_replaces_reservation_timer():
 
     await coordinator.select("generation", {}, 123, None)
     reservation_key = ("generation", 123)
-    original_reservation = coordinator._reservation_tasks[reservation_key]
+    original_reservation = coordinator._reservation_deadlines[reservation_key]
 
     await coordinator.renew("generation", 123)
 
-    assert coordinator._reservation_tasks[reservation_key] is not original_reservation
+    assert coordinator._reservation_deadlines[reservation_key][0] > original_reservation[0]
     await coordinator.finish("generation", 123)
     assert coordinator._reservation_tasks == {}
 
@@ -1109,10 +1109,12 @@ def test_coordinator_uds_backlog_is_capped_by_somaxconn(monkeypatch, somaxconn, 
     ("keep_alive_kwargs", "expected_timeout"),
     [({}, 10), ({"keep_alive_timeout": 3600}, 3600)],
 )
+@pytest.mark.parametrize("uds", ["/tmp/coord.sock", None])
+@pytest.mark.parametrize("debug_enabled", [False, True])
 async def test_coordinator_keep_alive_timeout_is_passed_to_uvicorn(
-    monkeypatch, keep_alive_kwargs, expected_timeout
+    monkeypatch, keep_alive_kwargs, expected_timeout, uds, debug_enabled
 ):
-    """Both coordinator listeners honor the configured keep-alive timeout."""
+    """All coordinator listeners honor keep-alive timeout and debug-only access logs."""
     from tensorrt_llm.serve import coordinator_server
 
     server = object.__new__(CoordinatorServer)
@@ -1123,12 +1125,14 @@ async def test_coordinator_keep_alive_timeout_is_passed_to_uvicorn(
     uvicorn_server = SimpleNamespace(serve=AsyncMock())
     monkeypatch.setattr(coordinator_server.uvicorn, "Config", config_factory)
     monkeypatch.setattr(coordinator_server.uvicorn, "Server", Mock(return_value=uvicorn_server))
+    monkeypatch.setattr(coordinator_server.logger, "is_debug_enabled", lambda: debug_enabled)
 
-    await server("localhost", 8332, uds="/tmp/coord.sock", **keep_alive_kwargs)
+    await server("localhost", 8332, uds=uds, **keep_alive_kwargs)
 
-    assert config_factory.call_count == 2  # UDS (hot path) + TCP (health)
+    assert config_factory.call_count == (2 if uds else 1)
     for call in config_factory.call_args_list:
         assert call.kwargs["timeout_keep_alive"] == expected_timeout
+        assert call.kwargs["access_log"] is debug_enabled
 
 
 @pytest.mark.asyncio
