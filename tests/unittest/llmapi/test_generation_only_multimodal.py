@@ -822,7 +822,9 @@ def test_rejected_generation_only_media_is_not_exported(llm, monkeypatch, entry)
 
     exported, released = [], []
     monkeypatch.setattr(MultimodalParams, "to_handle", lambda self, element: exported.append(self))
-    monkeypatch.setattr(MultimodalParams, "release_handles", released.append)
+    monkeypatch.setattr(
+        MultimodalParams, "_detach_handles", lambda self: released.append(self) or []
+    )
     llm.input_processor = MediaProcessor()
     disagg = DisaggregatedParams(
         request_type="generation_only", schedule_style=DisaggScheduleStyle.GENERATION_FIRST
@@ -842,12 +844,13 @@ def test_rejected_generation_only_media_is_not_exported(llm, monkeypatch, entry)
     llm.args.kv_cache_config.enable_block_reuse = False
     submitted = run()
     assert len(exported) == 1 and submitted is exported[0]
-    # Inputs prepared without the request's parameters stay the caller's.
+    # Inputs prepared without the request's parameters are rejected at
+    # submission, and generate_async() releases the exports they carry.
     llm.args.kv_cache_config.enable_block_reuse = True
     prepared = llm.preprocess("describe")
     with pytest.raises(ValueError, match="KV reuse requires cache identity"):
         submit(llm, prepared, disagg)
-    assert exported[-1] is prepared.multimodal_params and released == []
+    assert exported[-1] is prepared.multimodal_params and released == [exported[-1]]
 
 
 @pytest.mark.parametrize("path", ["llm_api", "grpc"])
