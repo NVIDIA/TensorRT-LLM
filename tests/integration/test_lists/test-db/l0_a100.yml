@@ -107,6 +107,7 @@ l0_a100:
     - unittest/_torch/models/checkpoints
     - unittest/_torch/models/test_qwen3_next_moe_quant.py
     - unittest/_torch/models/test_qwen3_next_eager_fusion.py
+    - unittest/_torch/modules/test_gptq_quantization.py
     - unittest/_torch/weight_sharing
     - unittest/others/test_cache_transceiver_precheck_config.py
     - unittest/others/test_cuda_architecture_check.py

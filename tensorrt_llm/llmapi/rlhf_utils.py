@@ -6,7 +6,7 @@ import gc
 import os
 import pickletools  # nosec B403
 import sys
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 from torch.multiprocessing.reductions import rebuild_cuda_tensor
@@ -15,6 +15,10 @@ from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import BaseMoeLoadBalan
 from tensorrt_llm._torch.utils import get_device_uuid
 from tensorrt_llm.executor.ray.utils import control_action_decorator
 from tensorrt_llm.logger import logger
+from tensorrt_llm.quantization import QuantAlgo
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
 _REBUILD_CUDA_TENSOR_TOKEN = object()
 _TENSOR_CLASS_TOKEN = object()
@@ -351,6 +355,10 @@ class WorkerExtension:
         >>> llm._collective_rpc("update_weights", args=(ipc_handles,))
     """
 
+    if TYPE_CHECKING:
+        # Ray injects this extension into the worker that owns the executor.
+        engine: PyExecutor
+
     @staticmethod
     def _refit_modules(model: torch.nn.Module):
         """Yield each module once, skipping torch.compile wrappers.
@@ -443,10 +451,17 @@ class WorkerExtension:
                         Each ``tensor_handle`` is a ``(func, args)`` pair.
 
         Raises:
-            ValueError: If the current device's UUID is not found in ``ipc_handles`` or a
-                        serialized handle payload is malformed or fails validation.
+            ValueError: If the model uses GPTQ, the current device's UUID is not found
+                        in ``ipc_handles``, or a serialized handle payload fails validation.
             Exception: Re-raises any exception encountered during weight update.
         """
+        # Refuse partial refits before unwrapping the model or writing any
+        # unquantized layers. A per-Linear check is too late for a mixed bucket.
+        model_config = getattr(self.engine.model_engine.model, "model_config", None)
+        quant_config = getattr(model_config, "quant_config", None)
+        if getattr(quant_config, "quant_algo", None) == QuantAlgo.W4A16_GPTQ:
+            raise ValueError("GPTQ does not support partial weight loading")
+
         try:
             if not hasattr(self.engine.model_engine.model, "first_pre_reload_weights"):
                 self.begin_weight_update()

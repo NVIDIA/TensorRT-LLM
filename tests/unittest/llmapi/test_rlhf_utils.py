@@ -29,6 +29,7 @@ from torch.multiprocessing.reductions import rebuild_cuda_tensor, shared_cache
 
 from tensorrt_llm.llmapi import rlhf_utils
 from tensorrt_llm.llmapi.rlhf_utils import WorkerExtension
+from tensorrt_llm.quantization import QuantAlgo
 
 pytestmark = pytest.mark.cpu_only
 
@@ -250,6 +251,23 @@ def _make_worker_extension(device_id: int = 0) -> tuple[WorkerExtension, nn.Modu
         resource_manager=object(),
     )
     return extension, model, model_loader
+
+
+def test_gptq_update_rejected_before_refit() -> None:
+    """A partial update must not unwrap the model or touch earlier unquantized layers."""
+    extension, model, loader = _make_worker_extension()
+    model.model_config = SimpleNamespace(
+        quant_config=SimpleNamespace(quant_algo=QuantAlgo.W4A16_GPTQ)
+    )
+    model.pre_reload_weights = MagicMock(side_effect=AssertionError("refit started"))
+    with pytest.raises(ValueError, match="GPTQ does not support partial weight loading"):
+        extension.update_weights({})
+    extension.engine.model_engine.unwrap_compiled_model_for_refit.assert_not_called()
+    model.pre_reload_weights.assert_not_called()
+    loader.begin_update_weights.assert_not_called()
+    loader.reload.assert_not_called()
+    loader.abort_update_weights.assert_not_called()
+    assert not hasattr(model, "first_pre_reload_weights")
 
 
 def _refit_with_nonfinite_check_off(extension: WorkerExtension) -> None:
