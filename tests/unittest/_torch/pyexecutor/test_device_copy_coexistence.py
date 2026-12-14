@@ -258,6 +258,7 @@ def test_spec_batch_slot_ids_coexistence(monkeypatch, use_copier):
     meta._populate_request_rng_state = lambda *a, **kw: None
     meta._populate_penalty_params = lambda reqs: None
     meta._populate_watermark_params = lambda reqs: None
+    meta._populate_logprob_params = lambda: None
     meta.is_all_greedy_sample = True
 
     meta.populate_sampling_params_for_one_model([SimpleNamespace(), SimpleNamespace()])
