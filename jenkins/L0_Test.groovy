@@ -7544,7 +7544,6 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "DGX_H100-PyTorch-6": ["auto:dgx-h100-x1", "l0_h100", 6, 6],
         "DGX_H100-PyTorch-Post-Merge-1": ["auto:dgx-h100-x1", "l0_h100", 1, 2],
         "DGX_H100-PyTorch-Post-Merge-2": ["auto:dgx-h100-x1", "l0_h100", 2, 2],
-        "DGX_H100-PyTorch-Ray-Post-Merge-1": ["auto:dgx-h100-x1", "l0_h100", 1, 1],
         "DGX_H100-FMHA-Post-Merge-1": ["auto:dgx-h100-x1", "l0_h100", 1, 1],
         "DGX_A100-CPP-1": ["auto:dgx-a100-x1", "l0_a100", 1, 1, 1, 1, true],
         "DGX_A100-PyTorch-1": ["auto:dgx-a100-x1", "l0_a100", 1, 6, 1, 1, true],

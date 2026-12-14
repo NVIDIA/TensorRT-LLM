@@ -187,7 +187,7 @@ def run_generate(
 @skip_pre_hopper
 @pytest.mark.parametrize(
     "model_dir",
-    ["Qwen3/Qwen3-8B"],
+    ["Qwen3/Qwen3-0.6B", "Qwen3/Qwen3-8B"],
 )
 def test_llm_update_weights(model_dir):
     """End to end ``update_weights`` into a dummy-initialized LLM, checked against HF.
