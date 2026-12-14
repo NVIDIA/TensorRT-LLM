@@ -23,6 +23,7 @@ from .oom_kv_borrow import (
     resize_tensor_with_oom_kv_borrow,
     restore_borrowed_kv_cache,
     unregister_kv_cache_borrower,
+    use_kv_cache_borrower,
 )
 
 __all__ = [
@@ -36,4 +37,5 @@ __all__ = [
     "resize_tensor_with_oom_kv_borrow",
     "restore_borrowed_kv_cache",
     "unregister_kv_cache_borrower",
+    "use_kv_cache_borrower",
 ]
