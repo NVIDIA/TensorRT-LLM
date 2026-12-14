@@ -7,10 +7,20 @@ Restructures verify/index key layouts to cut indexer HBM reads: sharing one bloc
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: All sparse-indexer models (`sparse_idx`).
+- **Governing Hardware Principle & Dimensions**: Cuts index-K bandwidth 2x (`NVFP4`) or 4x (`kpool=4`), splits verify tokens sharing a request block table (`split_rows`), or shards TP keys. (*Tracked dimensions*: `Index-K Precision`, `Pooling (kpool=4)`, `M`)
+- **Eligibility Condition**: All sparse-indexer targets (`sparse_idx`).
 - **Eligible (Architecture / Config Conditions)**: **7/13** Models (**37/49** Targets)
   - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **5/13** Models (**16/49** Targets) — **71.4%** of eligible models / **43.2%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 16 (5) | 16 (5) | 16 (5) | 16 (5) | 16 (5) |
+
+- **Stratified by Architecture**: `SM100`: **4/8** | `SM103`: **7/18** | `SM107`: **7/21** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard per-token FP8 index-K without `kpool` / `split_rows` / TP shard (**21**)
 
 ## Target Adoption & Active Shape Ranges
 

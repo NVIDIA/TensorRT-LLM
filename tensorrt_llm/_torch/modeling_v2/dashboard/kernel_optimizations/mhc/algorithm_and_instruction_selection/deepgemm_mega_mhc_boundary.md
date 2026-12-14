@@ -7,10 +7,22 @@ Executes lagged post-mapping, Sinkhorn normalization, pre-mapping collapse, and 
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Combines post-map, Sinkhorn, pre-map collapse, and RMSNorm inside one DeepGEMM mega-kernel compiled per K bucket on SM100/103. (*Tracked dimensions*: `M`, `K` (Warmup Buckets), `mHC Residual`, `Arch`)
 - **Eligibility Condition**: Models with 4-stream Sinkhorn mHC residual mixing (`mhc`) on SM100/SM103.
 - **Eligible (Architecture / Config Conditions)**: **3/13** Models (**9/49** Targets)
   - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **1/13** Models (**3/49** Targets) — **33.3%** of eligible models / **33.3%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 3 (1) | 3 (1) | 3 (1) | 3 (1) | 3 (1) |
+
+- **Stratified by Architecture**: `SM100`: **0/6** | `SM103`: **3/7** | `SM107`: **0/2** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: `glm5_next` (4) & `qwen4_exp` (2): use CUDA-core/CuTe DSL mHC (`mhc_fused_hc`, `mhc_gemm_sqrsum`, `hcAllreduceInjectNorm`) (**6**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - Requires `hc_mega_boundary.prime()` per K bucket at warmup; decodes above `SMALL_M_ROWS` switch to MXFP8 path.
 
 ## Target Adoption & Active Shape Ranges
 

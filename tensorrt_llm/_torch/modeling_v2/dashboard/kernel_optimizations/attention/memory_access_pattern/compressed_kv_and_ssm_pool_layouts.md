@@ -7,10 +7,16 @@ Repacks KV, index-K, or recurrent state pools into low-bitwidth or cross-layer s
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: All targets managing paged KV, sparse index-K, or recurrent SSM/Conv state pools.
+- **Governing Hardware Principle & Dimensions**: Stores KV/Index-K/GDN states in FP4, `Q8KV4`, or `int16`-in-`int8` pools and shards cold pages across TP ranks, slashing attention HBM read bandwidth by 2x–4x across all `M` and `SeqLen`. (*Tracked dimensions*: `SeqLen`, `KV Dtype (FP4/Q8KV4/NoPE)`, `Cache Bandwidth`)
+- **Eligibility Condition**: All model targets maintaining paged KV caches or recurrent SSM/GDN state pools.
 - **Eligible (Architecture / Config Conditions)**: **13/13** Models (**49/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
-- **Adopted (Actually Used)**: **6/13** Models (**20/49** Targets) — **46.2%** of eligible models / **40.8%** of eligible targets
+- **Adopted (Actually Used)**: **6/13** Models (**25/49** Targets) — **46.2%** of eligible models / **51.0%** of eligible targets
+
+- **Stratified by Architecture**: `SM100`: **0/12** | `SM103`: **9/22** | `SM107`: **15/26** | `SM120`: **1/1**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard FP8/BF16 KV & SSM pools (`beam`, `deepseek_v3`, `glm5_next`, `glm_moe_dsa`, `gpt_oss`, `inkling2`, `qwen4_exp`, etc.) (**24**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `deepseek_v41`: `_WINDOW_ROWS = 128`, `_PAGED_MAX_ROWS = 4096`; `mistral_large4`: NoPE layers `>= 35`.
 
 ## Target Adoption & Active Shape Ranges
 

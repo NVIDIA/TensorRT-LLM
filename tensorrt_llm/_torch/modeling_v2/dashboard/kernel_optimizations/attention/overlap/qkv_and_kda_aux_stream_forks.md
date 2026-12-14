@@ -7,10 +7,22 @@ Runs independent attention/KDA projections, `w_uk` absorption, or batch-2 draft 
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: All models/targets capable of multi-stream CUDA graph / projection overlap (`sm10x` / `sm120`).
+- **Governing Hardware Principle & Dimensions**: Runs independent attention branches (`QKV` vs. `indexer_q/k`, `in_proj_qkvz` vs. `in_proj_ba`, MLA gate side-stream) in parallel on `aux_stream` when `M` under-fills GPU SMs. (*Tracked dimensions*: `M`, `Dual Branch Independence`, `Arch`)
+- **Eligibility Condition**: All targets with parallelizable QKV/indexer or linear-attention gate branches.
 - **Eligible (Architecture / Config Conditions)**: **13/13** Models (**49/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
-- **Adopted (Actually Used)**: **5/13** Models (**26/49** Targets) — **38.5%** of eligible models / **53.1%** of eligible targets
+- **Adopted (Actually Used)**: **5/13** Models (**27/49** Targets) — **38.5%** of eligible models / **55.1%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 27 (5) | 27 (5) | 26 (4) | 18 (2) | 12 (2) |
+
+- **Stratified by Architecture**: `SM100`: **5/12** | `SM103`: **7/22** | `SM107`: **19/26** | `SM120`: **1/1**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Single-stream serialized projections or packed `qkva+indexer` single-GEMM launch (**22**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `kimi_k3_vl`: `_MULTISTREAM_MAX_ROWS = 128`; `glm5_next/nvfp4_tp4`: `kMlaForkMaxTokens = 64`; `qwen3_5`: `_BA_FORK_MIN_ROWS = 2048` in prefill.
 
 ## Target Adoption & Active Shape Ranges
 

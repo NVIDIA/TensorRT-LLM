@@ -7,10 +7,14 @@ Precomputes sinusoidal RoPE tables, mixed-precision GDN/attention weight layouts
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: All models applying RoPE, quantized KV recipes, or packed QKV producer tables.
+- **Governing Hardware Principle & Dimensions**: Materializes FP32 `cos`/`sin` RoPE tables, packed `q_b`/`k_b` producer constants, and scale/recipe tensors once at load (`M`-invariant). (*Tracked dimensions*: `Static Init` (`M`-invariant precomputation))
+- **Eligibility Condition**: All targets.
 - **Eligible (Architecture / Config Conditions)**: **13/13** Models (**49/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **3/13** Models (**13/49** Targets) — **23.1%** of eligible models / **26.5%** of eligible targets
+
+- **Stratified by Architecture**: `SM100`: **1/12** | `SM103`: **2/22** | `SM107`: **9/26** | `SM120`: **1/1**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Dynamic per-step RoPE table indexing inside `catalog/attention` / FlashInfer ops (**36**)
 
 ## Target Adoption & Active Shape Ranges
 

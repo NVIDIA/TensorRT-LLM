@@ -7,10 +7,22 @@ Launches AttnRes/residual+RMSNorm boundaries with PDL prologues and issues `grid
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Fires `griddepcontrol.launch_dependents()` before residual/norm completion so downstream QKV/MoE GEMMs start weight TMA early at low `M`. (*Tracked dimensions*: `M`, `Arch`)
 - **Eligibility Condition**: All PDL-capable targets executing residual add + RMSNorm / AttnRes / mHC boundaries.
 - **Eligible (Architecture / Config Conditions)**: **13/13** Models (**49/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **6/13** Models (**17/49** Targets) — **46.2%** of eligible models / **34.7%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 16 (6) | 15 (5) | 7 (4) | 3 (2) | 1 (1) |
+
+- **Stratified by Architecture**: `SM100`: **1/12** | `SM103`: **3/22** | `SM107`: **13/26** | `SM120`: **1/1**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard PDL-enabled `catalog/norm` / `mHC` kernels without early trigger (**32**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `glm5_next/nvfp4_tp4`: `mhc_et_used()` enables staged early trigger strictly at `T <= 4`.
 
 ## Target Adoption & Active Shape Ranges
 

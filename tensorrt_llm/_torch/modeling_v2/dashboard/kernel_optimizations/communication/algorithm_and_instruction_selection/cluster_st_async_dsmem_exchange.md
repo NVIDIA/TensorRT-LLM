@@ -7,9 +7,22 @@ Uses inline PTX `mapa.shared::cluster.u32` and `st.async.shared::cluster.mbarrie
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: SM100/103/107 Blackwell/Rubin targets executing multi-CTA cluster kernels (split-K GEMV/attention, multi-CTA router/HC/AttnRes reductions) (`!sm120`).
+- **Governing Hardware Principle & Dimensions**: Pushes split-K / attention / router / RMS partials directly into cluster peer SMEM via `st.async` + `mbarrier.complete_tx` without HBM round-trips or `barrier.cluster` stalls. (*Tracked dimensions*: `M` (SMEM Capacity), `Cluster Split`, `Arch`)
+- **Eligibility Condition**: SM100/103/107 Blackwell/Rubin targets executing multi-CTA cluster kernels (`!sm120`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**48/49** Targets)
+  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **4/13** Models (**13/49** Targets) — **33.3%** of eligible models / **27.1%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 12 (3) | 11 (3) | 6 (2) | 1 (1) | 0 |
+
+- **Stratified by Architecture**: `SM100`: **2/12** | `SM103`: **4/22** | `SM107`: **9/26** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard DSMEM store + `barrier.cluster` or HBM split-K reduction (**35**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - Consumers must use `mbarrier.test_wait` polling (acquire at cluster scope) rather than `try_wait`, which can wake late on remote `st.async` completion.
 
 ## Target Adoption & Active Shape Ranges
 

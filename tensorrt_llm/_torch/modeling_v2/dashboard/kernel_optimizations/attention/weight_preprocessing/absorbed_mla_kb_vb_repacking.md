@@ -7,10 +7,13 @@ Splits and transposes `kv_b_proj` weights at `load_weights` / `post_load_weights
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: All MLA models (`mla`).
+- **Governing Hardware Principle & Dimensions**: Splits, transposes, and aligns `kv_b_proj` into contiguous `k_b` (`W_UK`) and `v_b` (`W_UV`) slices once at load so decode runs MQA without runtime transposes (`M`-invariant). (*Tracked dimensions*: `MLA Architecture` (`M`-invariant load-time transform))
+- **Eligibility Condition**: All MLA model targets (`mla`).
 - **Eligible (Architecture / Config Conditions)**: **7/13** Models (**32/49** Targets)
   - *Eligible breakdown*: `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `kimi_k3_vl` (7), `mistral_large4` (6)
 - **Adopted (Actually Used)**: **7/13** Models (**32/49** Targets) — **100.0%** of eligible models / **100.0%** of eligible targets
+
+- **Stratified by Architecture**: `SM100`: **9/9** | `SM103`: **15/15** | `SM107`: **15/15** | `SM120`: **0/0**
 
 ## Target Adoption & Active Shape Ranges
 

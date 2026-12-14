@@ -7,10 +7,23 @@ Overlaps collective communication with producer GEMM/MoE epilogues (`AR_PUSH`), 
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Overlaps network writes with GEMM/MoE epilogues (`O(M * TP)` wire traffic) and guards Lamport collectives against deadlock via `"output_safe"` PDL release. (*Tracked dimensions*: `M`, `Parallelism (Attn-TP>1 / Helix)`, `Arch`)
 - **Eligibility Condition**: Multi-rank TP or Helix CP collective targets (`tp_gt1` or `helix`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**37/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (1), `glm5_next` (4), `glm_moe_dsa` (3), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (5), `kimi_k3_vl` (5), `minimax_m3` (9), `mistral_large4` (4), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **6/13** Models (**23/49** Targets) — **50.0%** of eligible models / **62.2%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 23 (6) | 19 (5) | 10 (2) | 5 (2) | 4 (1) |
+
+- **Stratified by Architecture**: `SM100`: **3/12** | `SM103`: **7/18** | `SM107`: **14/19** | `SM120`: **0/0**
+- **Stratified by Parallelism**: `Attn-TP>1`: **19/33** | `DEP/ADP`: **0/0** | `Helix-CP`: **4/4**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard post-GEMM AllReduce without producer push (**14**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `mistral_large4/kernels/_lamport.py`: requires `"output_safe"` instead of `"entry"` PDL release on Lamport collectives to prevent cross-rank deadlock.
 
 ## Target Adoption & Active Shape Ranges
 

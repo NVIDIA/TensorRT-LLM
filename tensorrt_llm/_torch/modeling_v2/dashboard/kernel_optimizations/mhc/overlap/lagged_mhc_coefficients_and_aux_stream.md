@@ -7,10 +7,20 @@ Computes Sinkhorn/pre/post hyper-connection mixing coefficients concurrently on 
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Computes Sinkhorn/pre/post mixing scalars concurrently on `aux_stream` while attention/Engram runs on main stream at small `M`. (*Tracked dimensions*: `M`, `mHC Residual`, `Stream Overlap`)
 - **Eligibility Condition**: Models with 4-stream hyper-connection residual mixing (`mhc`).
 - **Eligible (Architecture / Config Conditions)**: **3/13** Models (**9/49** Targets)
   - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **2/13** Models (**4/49** Targets) — **66.7%** of eligible models / **44.4%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 4 (2) | 4 (2) | 2 (1) | 0 | 0 |
+
+- **Stratified by Architecture**: `SM100`: **2/6** | `SM103`: **4/7** | `SM107`: **2/2** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: `deepseek_v41/dep2` (context) & `glm5_next` (4): use mega/fused single-stream mHC boundaries (**5**)
 
 ## Target Adoption & Active Shape Ranges
 

@@ -7,10 +7,22 @@ Lags sublayer *i-1* post-mapping into sublayer *i* Sinkhorn + pre-mapping + RMSN
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Lags layer `i-1` post-map into layer `i` Sinkhorn + pre-map + RMSNorm in 1 kernel so 4 residual streams `[T, 4, H]` are read/written once per sublayer boundary. (*Tracked dimensions*: `M`, `mHC Residual (4 streams)`)
 - **Eligibility Condition**: Models with 4-stream hyper-connection boundaries (`mhc`).
 - **Eligible (Architecture / Config Conditions)**: **3/13** Models (**9/49** Targets)
   - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **3/13** Models (**7/49** Targets) — **100.0%** of eligible models / **77.8%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 7 (3) | 7 (3) | 7 (3) | 7 (3) | 6 (3) |
+
+- **Stratified by Architecture**: `SM100`: **4/6** | `SM103`: **7/7** | `SM107`: **2/2** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: `glm5_next` SM100 default targets: execute separate Python/Triton HC steps (**2**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `glm5_next/nvfp4_tp4` caps `kFusedHcMaxTokens = 256` inside `step.cpp`.
 
 ## Target Adoption & Active Shape Ranges
 

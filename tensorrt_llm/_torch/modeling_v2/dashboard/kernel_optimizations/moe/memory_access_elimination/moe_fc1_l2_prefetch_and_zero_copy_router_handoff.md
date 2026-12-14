@@ -7,10 +7,21 @@ Prefetches routed-expert FC1 weights into L2 cache ahead of grouped GEMMs, or pa
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Prefetches routed-expert FC1 weights into L2 before grouped GEMM (`M <= 64`) or passes NVFP4/router buffers directly without copies. (*Tracked dimensions*: `M`, `Expert Weight Bytes / L2`, `Arch`)
 - **Eligibility Condition**: All MoE models (`moe`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**48/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **2/13** Models (**6/49** Targets) — **16.7%** of eligible models / **12.5%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 4 (2) | 3 (2) | 2 (2) | 1 (1) | 2 (1) |
+
+- **Stratified by Architecture**: `SM100`: **0/12** | `SM103`: **2/22** | `SM107`: **4/26** | `SM120`: **0/0**
+- **Stratified by Parallelism**: `DEP/EP-All`: **2/17** | `TP/TEP`: **4/26** | `Helix/Ctx`: **0/5**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard on-demand TMA expert loads & explicit buffer routing (**42**)
 
 ## Target Adoption & Active Shape Ranges
 

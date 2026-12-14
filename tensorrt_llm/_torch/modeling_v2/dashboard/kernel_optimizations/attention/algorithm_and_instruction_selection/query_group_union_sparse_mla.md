@@ -7,10 +7,22 @@ Computes sparse MLA decode across the union of Top-K selections of a request's v
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: Sparse-indexer MLA decode targets with multi-token speculative verification (`mla` + `sparse_idx` + `spec_dec` + `has_decode`).
+- **Governing Hardware Principle & Dimensions**: Takes the union of selected KV pages across MTP verify tokens of the same request so 1 KV read feeds all `1 + draft_len` query tokens in one Tensor Core tile. (*Tracked dimensions*: `M` (`Verify DraftLen > 1`), `Sparse Indexer`, `Heads`)
+- **Eligibility Condition**: Sparse-MLA targets supporting speculative MTP verify (`mla` & `sparse_idx` & `has_decode`).
 - **Eligible (Architecture / Config Conditions)**: **5/13** Models (**23/49** Targets)
   - *Eligible breakdown*: `deepseek_v41` (2), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `mistral_large4` (6)
 - **Adopted (Actually Used)**: **2/13** Models (**2/49** Targets) — **40.0%** of eligible models / **8.7%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 2 (2) | 2 (2) | 1 (1) | 0 | 0 |
+
+- **Stratified by Architecture**: `SM100`: **1/6** | `SM103`: **2/13** | `SM107`: **0/10** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Per-token independent sparse MLA gather (`TRTLLM-Gen` / `FlashMLA` / `csa2`) (**21**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `glm_moe_dsa/tep4`: `M <= 64` for `MTP 1..6` (`H=16, topk=2048`); `glm5_next/nvfp4_tp4`: `dt <= 8`, cluster decode `T <= 12`.
 
 ## Target Adoption & Active Shape Ranges
 

@@ -7,10 +7,20 @@ Reuses Top-K selections across ADP ranks on common long prefill chunks or across
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: Sparse-indexer models (`sparse_idx`) with shared-prefix ADP chunks or speculative draft reuse.
+- **Governing Hardware Principle & Dimensions**: Avoids recomputing identical Top-K selections across ADP prefill ranks or across consecutive draft steps. (*Tracked dimensions*: `M`, `Parallelism (ADP)`, `Speculative Step`)
+- **Eligibility Condition**: All sparse-indexer targets (`sparse_idx`).
 - **Eligible (Architecture / Config Conditions)**: **7/13** Models (**37/49** Targets)
   - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **3/13** Models (**6/49** Targets) — **42.9%** of eligible models / **16.2%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 4 (2) | 3 (2) | 2 (1) | 4 (2) | 2 (1) |
+
+- **Stratified by Architecture**: `SM100`: **2/8** | `SM103`: **3/18** | `SM107`: **5/21** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Independent per-rank and per-step Top-K selection (**31**)
 
 ## Target Adoption & Active Shape Ranges
 

@@ -7,10 +7,22 @@ Folds `v_b` up-projection inside sparse MLA decode, merges per-step indexer/KV m
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: MLA / sparse MLA targets (`mla`).
+- **Governing Hardware Principle & Dimensions**: Fuses `v_b` latent expansion into `o_proj`, eliminates intermediate per-step Python metadata ops, or compresses index-owner states in 1 launch. (*Tracked dimensions*: `M`, `MLA Absorbed O-Proj`)
+- **Eligibility Condition**: MLA model targets (`mla`).
 - **Eligible (Architecture / Config Conditions)**: **7/13** Models (**32/49** Targets)
   - *Eligible breakdown*: `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `kimi_k3_vl` (7), `mistral_large4` (6)
 - **Adopted (Actually Used)**: **3/13** Models (**7/49** Targets) — **42.9%** of eligible models / **21.9%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 7 (3) | 7 (3) | 6 (2) | 4 (2) | 1 (1) |
+
+- **Stratified by Architecture**: `SM100`: **0/9** | `SM103`: **3/15** | `SM107`: **4/15** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Separate `v_b` BMM (`bmm_out`) + host Python metadata prep (**25**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `glm_moe_dsa/ll`: `LATENT_MAX_TOKENS = 22`; `deepseek_v41`: `_PAGED_MAX_ROWS = 4096`.
 
 ## Target Adoption & Active Shape Ranges
 

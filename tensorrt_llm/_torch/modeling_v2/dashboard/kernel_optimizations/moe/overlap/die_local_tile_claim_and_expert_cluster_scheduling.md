@@ -7,10 +7,21 @@ Uses warp-level die-local tile claims on dual-die GPUs (SM107) and device-bound 
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Warp-level die-local tile claim steals local-die expert work first on SM107 (`2` HBM stacks), or balances clustered MoE tiles across SMs on device. (*Tracked dimensions*: `Arch (SM107 Dual-Die)`, `M`, `E / Active Experts`)
 - **Eligibility Condition**: SM107 dual-die MoE targets (`sm107` & `moe`) or persistent clustered MoE targets (`moe`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**48/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **3/13** Models (**7/49** Targets) — **25.0%** of eligible models / **14.6%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 7 (3) | 7 (3) | 6 (3) | 1 (1) | 1 (1) |
+
+- **Stratified by Architecture**: `SM100`: **1/12** | `SM103`: **3/22** | `SM107`: **5/26** | `SM120`: **0/0**
+- **Stratified by Parallelism**: `DEP/EP-All`: **1/17** | `TP/TEP`: **3/26** | `Helix/Ctx`: **3/5**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard static persistent tile scheduling or hardware CTA work distribution (note `minimax_m3` uses `local_moe` split-N pools) (**41**)
 
 ## Target Adoption & Active Shape Ranges
 

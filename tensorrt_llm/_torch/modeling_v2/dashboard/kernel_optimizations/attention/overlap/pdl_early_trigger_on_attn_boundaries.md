@@ -7,10 +7,22 @@ Releases `griddepcontrol.launch_dependents()` early on attention RMSNorms (`q_a`
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: All Blackwell/Rubin/SM120 targets supporting CUDA PDL (`sm_100`/`103`/`107`/`120`).
+- **Governing Hardware Principle & Dimensions**: Signals downstream attention/GEMM/Top-K kernels immediately after final norm/RoPE/index-K row store so static weights prefetch before the kernel exits. (*Tracked dimensions*: `M`, `Arch`)
+- **Eligibility Condition**: All PDL-capable targets (`sm_100`/`103`/`107`/`120`).
 - **Eligible (Architecture / Config Conditions)**: **13/13** Models (**49/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **6/13** Models (**18/49** Targets) — **46.2%** of eligible models / **36.7%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 18 (6) | 16 (5) | 5 (2) | 0 | 0 |
+
+- **Stratified by Architecture**: `SM100`: **2/12** | `SM103`: **3/22** | `SM107`: **16/26** | `SM120`: **0/1**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard `catalog/attention` / `flashinfer` launches without custom early triggers (**31**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `glm5_next/nvfp4_tp4`: `kEarlyTriggerMaxTokens = 4`; `kimi_k31`: `M <= 32`; `minimax_m3_1/dep`: `idx_pdl` prefetches 6 index-K pages before PDL wait.
 
 ## Target Adoption & Active Shape Ranges
 

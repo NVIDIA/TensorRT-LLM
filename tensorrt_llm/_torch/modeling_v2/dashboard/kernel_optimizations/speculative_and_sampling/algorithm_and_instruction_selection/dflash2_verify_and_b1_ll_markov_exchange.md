@@ -7,10 +7,20 @@ Executes DFlash2 candidate tree selection and verification via dedicated CuTe DS
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: Block-drafter targets running DFlash2 or DSpark Markov chains (`dflash_dspark`).
+- **Governing Hardware Principle & Dimensions**: Performs block-parallel verify/acceptance over `draft_len = 3..7` tokens (`DFlash2`) or keeps `B=1` intra-block Markov exchanges in registers/flags (`DSpark`). (*Tracked dimensions*: `M` (`B x draft_len`), `Draft Family (DFlash2 / DSpark)`, `Arch`)
+- **Eligibility Condition**: Targets supporting DFlash2 or DSpark block speculative decoding (`kimi_k31`, `kimi_k3_vl`, `minimax_m3_1`, `deepseek_v41`, `mistral_large4`).
 - **Eligible (Architecture / Config Conditions)**: **5/13** Models (**28/49** Targets)
   - *Eligible breakdown*: `deepseek_v41` (3), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (6), `mistral_large4` (6)
 - **Adopted (Actually Used)**: **2/13** Models (**9/49** Targets) — **40.0%** of eligible models / **32.1%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 9 (2) | 7 (1) | 7 (1) | 7 (1) | 0 |
+
+- **Stratified by Architecture**: `SM100`: **2/4** | `SM103`: **4/10** | `SM107`: **7/18** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard Eagle3 / MTP draft & verify or stock `SpecWorker` (`deepseek_v41`, `mistral_large4`, `kimi_k3_vl`, `minimax_m3_1` other 4) (**19**)
 
 ## Target Adoption & Active Shape Ranges
 

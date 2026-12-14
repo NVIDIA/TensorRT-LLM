@@ -7,10 +7,23 @@ Selects between one-shot Lamport, two-shot Lamport, 8-CTA multicast clusters (`m
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: One-shot multicast writes scale as `O(M * TP)` wire traffic (`M <= 32..3072`); past crossover payload bytes, two-shot ReduceScatter+AllGather (`O(M)`) or stock NCCL takes over. (*Tracked dimensions*: `M` (Payload Bytes = `M * H`), `Parallelism (TP / Helix)`, `Arch`)
 - **Eligibility Condition**: Multi-rank TP or CP collective targets (`tp_gt1` or `helix`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**37/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (1), `glm5_next` (4), `glm_moe_dsa` (3), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (5), `kimi_k3_vl` (5), `minimax_m3` (9), `mistral_large4` (4), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **6/13** Models (**24/49** Targets) — **50.0%** of eligible models / **64.9%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 23 (6) | 23 (6) | 13 (4) | 7 (3) | 7 (4) |
+
+- **Stratified by Architecture**: `SM100`: **4/12** | `SM103`: **8/18** | `SM107`: **14/19** | `SM120`: **0/0**
+- **Stratified by Parallelism**: `Attn-TP>1`: **20/33** | `DEP/ADP`: **0/0** | `Helix-CP`: **4/4**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard `catalog/comm/allreduce` / `mnnvl_allreduce` (`beam`, `deepseek_v3`, `gpt_oss`, `inkling2`, `qwen4_exp`, `glm5_next` defaults, etc.) (**13**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - Observed one-shot -> two-shot thresholds: `M > 64` (`glm_moe_dsa/tep4`), `M > 512` (`glm5_next/fp8_tp4`), `M > 3072` (`mistral_large4`, stock above `32768`).
 
 ## Target Adoption & Active Shape Ranges
 

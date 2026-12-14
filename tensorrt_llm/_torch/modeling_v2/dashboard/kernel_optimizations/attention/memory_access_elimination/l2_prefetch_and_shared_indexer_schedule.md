@@ -7,17 +7,41 @@ Boosts L2 cache hit rate on paged KV / index-K reads and computes DeepGEMM/spars
 
 ## Eligibility & Adoption Statistics
 
-### Item 1: Index-K / Attention Weight L2 Prefetch
+### Item 1: Index-K / KDA Weight L2 Prefetch (`idx_pdl.py` / `k3_l2_prefetch`)
 
-- **Eligibility Condition**: Decode/prefill targets reading paged index-K or dense/KDA projection weights (`sparse_idx` or `kda`).
-- **Eligible (Architecture / Config Conditions)**: **8/13** Models (**44/49** Targets)
-- **Adopted (Actually Used)**: **3/13** Models (**4/49** Targets) — **37.5%** of eligible models / **9.1%** of eligible targets (`minimax_m3_1/dep` [1], `glm_moe_dsa/sm_103__tp8` [1], `kimi_k3_vl/helix8` [2])
+- **Governing Hardware Principle & Dimensions**: Prefetches sparse index-K pages or KDA weights into L2 ahead of PDL wait at low `M`. (*Tracked dimensions*: `M` (`<= 16..48`), `L2 Footprint`, `Arch`)
+- **Eligibility Condition**: SM100/103/107 decode targets (`!sm120` & `has_decode`).
+- **Eligible (Architecture / Config Conditions)**: **12/13** Models (**44/49** Targets)
+  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (2), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (9), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **3/13** Models (**4/49** Targets) — **25.0%** of eligible models / **9.1%** of eligible targets
 
-### Item 2: Shared Cross-Layer Indexer Schedule (`csa2_consumer_schedule`)
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
 
-- **Eligibility Condition**: Multi-layer sparse-indexer models (`sparse_idx`).
-- **Eligible (Architecture / Config Conditions)**: **7/13** Models (**37/49** Targets) — `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
-- **Adopted (Actually Used)**: **1/13** Models (**3/49** Targets) — **14.3%** of eligible models / **8.1%** of eligible targets (`deepseek_v41` all 3 targets)
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 4 (3) | 3 (2) | 0 | 0 | 0 |
+
+- **Stratified by Architecture**: `SM100`: **0/12** | `SM103`: **1/21** | `SM107`: **3/23** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard on-demand cache/weight fetches (**40**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `kimi_k3_vl`: `_KDA_L2_PREFETCH_MAX_ROWS = 16`.
+
+### Item 2: Shared Cross-Layer Sparse Indexer Schedule (`csa2_consumer_schedule`)
+
+- **Governing Hardware Principle & Dimensions**: Computes sparse index-K consumer metadata once per layer group and broadcasts to all sharing layers. (*Tracked dimensions*: `Sparse Indexer`, `Cross-Layer Sharing`, `M`)
+- **Eligibility Condition**: Sparse-indexer targets supporting cross-layer KV/index sharing (`sparse_idx`).
+- **Eligible (Architecture / Config Conditions)**: **7/13** Models (**37/49** Targets)
+  - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **1/13** Models (**3/49** Targets) — **14.3%** of eligible models / **8.1%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 3 (1) | 3 (1) | 3 (1) | 3 (1) | 3 (1) |
+
+- **Stratified by Architecture**: `SM100`: **0/8** | `SM103`: **3/18** | `SM107`: **0/21** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Per-layer independent indexer schedule (**34**)
 
 ## Target Adoption & Active Shape Ranges
 

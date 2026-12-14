@@ -7,10 +7,21 @@ Eliminates separate dispatch/combine barriers or attention reduction passes by f
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Folds EP combine into MoE FC2 epilogues or fuses Helix KV-fold + V-proj + A2A + LSE merge to eliminate intermediate HBM buffers and barriers. (*Tracked dimensions*: `M`, `Parallelism (EP/DEP/Helix)`, `Arch`)
 - **Eligibility Condition**: EP/DEP, Helix CP, or Engram peer-exchange collective targets (`dep` or `helix` or `f == deepseek_v41`).
 - **Eligible (Architecture / Config Conditions)**: **10/13** Models (**22/49** Targets)
   - *Eligible breakdown*: `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (1), `glm_moe_dsa` (1), `gpt_oss` (1), `kimi_k31` (5), `kimi_k3_vl` (4), `minimax_m3` (2), `mistral_large4` (2), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **5/13** Models (**11/49** Targets) — **50.0%** of eligible models / **50.0%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 11 (5) | 11 (5) | 7 (5) | 6 (4) | 1 (1) |
+
+- **Stratified by Architecture**: `SM100`: **0/7** | `SM103`: **3/11** | `SM107`: **8/14** | `SM120`: **0/0**
+- **Stratified by Parallelism**: `Attn-TP>1`: **1/8** | `DEP/ADP`: **6/10** | `Helix-CP`: **4/4**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Separate `NVLinkOneSided` A2A + `CUTEDSL` MoE / standard `HelixAllToAllNative` (**11**)
 
 ## Target Adoption & Active Shape Ranges
 

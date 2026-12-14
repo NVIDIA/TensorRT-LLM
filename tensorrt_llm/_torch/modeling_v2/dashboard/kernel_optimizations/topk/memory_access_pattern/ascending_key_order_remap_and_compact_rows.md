@@ -7,10 +7,20 @@ Reorders selected Top-K positions into ascending key order (pushing `-1` padding
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: Sparse-indexer MLA models selecting physical KV token/pool rows (`mla` & `sparse_idx`).
+- **Governing Hardware Principle & Dimensions**: Sorts selected physical KV page IDs ascending for coalesced HBM bursts (`dsa_topk_order_remap`) or packs `kpool` tokens into contiguous sparse buffers. (*Tracked dimensions*: `M`, `K_select`, `KV Cache Locality`)
+- **Eligibility Condition**: Large-K (`512/2048`) MLA sparse-indexer targets (`mla` & `sparse_idx`).
 - **Eligible (Architecture / Config Conditions)**: **5/13** Models (**24/49** Targets)
   - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `mistral_large4` (6)
 - **Adopted (Actually Used)**: **3/13** Models (**11/49** Targets) — **60.0%** of eligible models / **45.8%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 11 (3) | 10 (3) | 10 (3) | 10 (3) | 3 (2) |
+
+- **Stratified by Architecture**: `SM100`: **4/6** | `SM103`: **7/14** | `SM107`: **6/10** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Direct unsorted Top-K page table indices (`deepseek_v41`, `mistral_large4`, `glm_moe_dsa/tp8+ht`) (**13**)
 
 ## Target Adoption & Active Shape Ranges
 

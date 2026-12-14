@@ -7,10 +7,22 @@ Applies specialized recurrent/attention algorithms: mixed FP32/BF16 64x64 `akk_i
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: Models with linear attention (`kda` / `gdn`), `index_rope_dim=0` DSA (`kimi_k31`), or log-scale SSMax (`mistral_large4`).
+- **Governing Hardware Principle & Dimensions**: Splits long-sequence KDA prefill into segment-parallel chunks when `heads/rank` are few, runs 64x64 triangular inversion, or selects SM120 XQA when `shared_prefix >= 8`. (*Tracked dimensions*: `M` / `SeqLen`, `Attn Family (KDA/GDN/GQA)`, `Heads/Rank`, `Arch`)
+- **Eligibility Condition**: Hybrid KDA/GDN or SSMax/GQA targets (`kda` or `gdn` or `mistral_large4`).
 - **Eligible (Architecture / Config Conditions)**: **6/13** Models (**27/49** Targets)
   - *Eligible breakdown*: `glm5_next` (4), `kimi_k31` (7), `kimi_k3_vl` (7), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **5/13** Models (**18/49** Targets) — **83.3%** of eligible models / **66.7%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 16 (4) | 16 (4) | 16 (4) | 18 (5) | 18 (5) |
+
+- **Stratified by Architecture**: `SM100`: **6/10** | `SM103`: **9/11** | `SM107`: **10/15** | `SM120`: **1/1**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: `glm5_next` (4) & `kimi_k3_vl` SM107 (5): use engine `fla.ops.kda` / ULL `kda/ull` defaults (**9**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `qwen3_5`: `_XQA_SHARED_PREFIX_MIN_BATCH = 8`; `qwen4_exp/nvfp4`: QSA rowtile triggers at `M >= 2048` (`> 256` NVFP4).
 
 ## Target Adoption & Active Shape Ranges
 

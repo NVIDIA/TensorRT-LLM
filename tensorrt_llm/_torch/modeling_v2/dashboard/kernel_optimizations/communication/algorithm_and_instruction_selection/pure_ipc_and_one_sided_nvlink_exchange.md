@@ -7,10 +7,23 @@ Eliminates `torch.distributed` / NCCL collective overhead via direct MPI/custom 
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Bypasses `torch.distributed`/NCCL via direct `IpcMemory` handles or one-sided NVLink symmetric writes across sparse active rows/tokens. (*Tracked dimensions*: `Parallelism (EP/CP/SP-2Rank)`, `M`, `Payload Size`)
 - **Eligibility Condition**: Multi-rank targets supporting pure IPC rings, NVLink one-sided EP A2A, Helix CP, or peer-memory exchange (`multi_rank`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**47/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **4/13** Models (**11/49** Targets) — **33.3%** of eligible models / **23.4%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 9 (4) | 9 (4) | 8 (3) | 4 (2) | 4 (2) |
+
+- **Stratified by Architecture**: `SM100`: **0/12** | `SM103`: **3/22** | `SM107`: **8/25** | `SM120`: **0/0**
+- **Stratified by Parallelism**: `Attn-TP>1`: **3/33** | `DEP/ADP`: **4/10** | `Helix-CP`: **4/4**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard `torch.distributed` / NCCL / `NVLinkOneSided` runtime collectives (**36**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `minimax_m3_1` `tp2ctx_ipc` engages at SP prefill `M = 4097..16384`; `deepseek_v41` Engram peer exchange caps at `M <= 2048`.
 
 ## Target Adoption & Active Shape Ranges
 

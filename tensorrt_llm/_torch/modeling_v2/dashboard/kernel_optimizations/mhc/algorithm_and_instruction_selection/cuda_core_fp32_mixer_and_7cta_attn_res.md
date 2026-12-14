@@ -7,10 +7,22 @@ Selects FP32 CUDA-core FMAs for tall-skinny 4-stream mHC mixers, 7-CTA clusters 
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Uses FP32 CUDA-core FMAs for narrow `[T, 4]` mHC mixers, 7-CTA `7x1024` clusters or persistent grids for AttnRes, and 1-row/CTA Gemma RMSNorm. (*Tracked dimensions*: `M`, `H (Hidden/Stream Width)`, `Residual Family`)
 - **Eligibility Condition**: Models with mHC (`mhc`), AttnRes (`attn_res`), or Gemma RMSNorm (`gemma_norm`).
 - **Eligible (Architecture / Config Conditions)**: **7/13** Models (**30/49** Targets)
   - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (6), `qwen3_5` (1), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **5/13** Models (**14/49** Targets) — **71.4%** of eligible models / **46.7%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 14 (5) | 11 (5) | 8 (5) | 7 (5) | 7 (5) |
+
+- **Stratified by Architecture**: `SM100`: **3/10** | `SM103`: **5/11** | `SM107`: **10/18** | `SM120`: **1/1**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: `deepseek_v41` (3), `glm5_next` NVFP4 (3), `kimi_k3_vl/sm_100` (2), `kimi_k31` defaults (2), `minimax_m3_1` (6): use DeepGEMM Mega-mHC, C++ `StepProgram`, `k3_sandwich`, or `spAddNormq` (**16**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `kimi_k31`: `rubin_attn_res_persistent_x` activates across `33 <= M <= 4096` (`k <= 8`), chunked up to `16384`.
 
 ## Target Adoption & Active Shape Ranges
 

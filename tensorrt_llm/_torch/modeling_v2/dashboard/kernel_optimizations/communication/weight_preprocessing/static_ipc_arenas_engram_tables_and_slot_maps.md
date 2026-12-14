@@ -7,10 +7,15 @@ Pre-allocates symmetric NVLink/multicast arenas and exchanges IPC handles once a
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Exchanges IPC/MNNVL handles, binds norm weights, and builds Engram prime-hash buckets once at init (`M`-invariant). (*Tracked dimensions*: `Multi-Rank Setup`, `Static Init` (`M`-invariant))
 - **Eligibility Condition**: Multi-rank collective targets (`multi_rank`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**47/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **6/13** Models (**27/49** Targets) — **50.0%** of eligible models / **57.4%** of eligible targets
+
+- **Stratified by Architecture**: `SM100`: **2/12** | `SM103`: **13/22** | `SM107`: **14/25** | `SM120`: **0/0**
+- **Stratified by Parallelism**: `Attn-TP>1`: **20/33** | `DEP/ADP`: **6/10** | `Helix-CP`: **1/4**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Runtime-managed `MnnvlWorkspace` / `torch.distributed` handles (**20**)
 
 ## Target Adoption & Active Shape Ranges
 

@@ -7,10 +7,21 @@ Gathers sharded `[M, V/TP]` BF16 logits directly into coalesced `[M, V]` FP32 fu
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Gathers `[M, V/TP]` BF16 logits directly into coalesced `[M, V]` FP32 buffers over multicast NVLink, avoiding an intermediate BF16 gather buffer + separate cast. (*Tracked dimensions*: `M`, `N (Vocab Width)`, `Parallelism (TP/ADP)`)
 - **Eligibility Condition**: Multi-rank TP or ADP collective targets (`multi_rank`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**47/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **4/13** Models (**14/49** Targets) — **33.3%** of eligible models / **29.8%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 14 (4) | 14 (4) | 7 (3) | 0 | 0 |
+
+- **Stratified by Architecture**: `SM100`: **1/12** | `SM103`: **6/22** | `SM107`: **9/25** | `SM120`: **0/0**
+- **Stratified by Parallelism**: `Attn-TP>1`: **12/33** | `DEP/ADP`: **1/10** | `Helix-CP`: **1/4**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard `catalog/comm/allgather` + `logits.float()`, or vocab-sharded argmax/sample skipping gather (**33**)
 
 ## Target Adoption & Active Shape Ranges
 

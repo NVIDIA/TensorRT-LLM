@@ -7,10 +7,23 @@ Runs persistent CuTe DSL MegaMoE (`MEGAMOE_CUTEDSL`) over NVLink symmetric memor
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Overlaps NVLink symmetric-memory token dispatch, grouped MMA, and combine inside one persistent kernel using `st_relaxed_sys_b64` across `DEP` ranks. (*Tracked dimensions*: `Parallelism (DEP)`, `M`, `Arch`)
 - **Eligibility Condition**: Attention-DP + EP MoE generation targets (`moe` & `dep` & `has_decode`).
 - **Eligible (Architecture / Config Conditions)**: **10/13** Models (**15/49** Targets)
   - *Eligible breakdown*: `deepseek_v3` (1), `deepseek_v41` (1), `glm5_next` (1), `glm_moe_dsa` (1), `gpt_oss` (1), `kimi_k31` (4), `kimi_k3_vl` (1), `minimax_m3` (1), `mistral_large4` (2), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **5/13** Models (**6/49** Targets) — **50.0%** of eligible models / **40.0%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 6 (5) | 6 (5) | 6 (5) | 5 (4) | 1 (1) |
+
+- **Stratified by Architecture**: `SM100`: **0/7** | `SM103`: **2/9** | `SM107`: **4/9** | `SM120`: **0/0**
+- **Stratified by Parallelism**: `DEP/EP-All`: **6/15** | `TP/TEP`: **0/0** | `Helix/Ctx`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Separate `NVLinkOneSided` A2A + `CUTEDSL` / TRTLLM-Gen grouped MoE (`deepseek_v3`, `gpt_oss`, `qwen4_exp`, `mistral_large4/dep`, defaults) (**9**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `glm_moe_dsa/ht`: splits `GenphaseTokenComm` ahead of `block_scaled_swap_ab_mega_moe_kernel_gen_specialized` (`_DIRECT_STAGE_MAX_TOKENS=64`, deferred reduce buckets `64/128/192`).
 
 ## Target Adoption & Active Shape Ranges
 

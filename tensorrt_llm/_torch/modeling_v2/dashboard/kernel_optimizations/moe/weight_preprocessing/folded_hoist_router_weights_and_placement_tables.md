@@ -7,10 +7,15 @@ Folds post-attention RMSNorm weights together with hoisted MoE router weights, o
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Folds post-norm weights with hoisted routers (`tp4c1`) or builds static/online EPLB expert-to-slot mappings to balance `EP` skew. (*Tracked dimensions*: `Parallelism (EP / Hoist)`, `E (Experts)` (`M`-invariant))
 - **Eligibility Condition**: MoE targets using hoisted routers or EP load-balanced expert placement (`moe`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**48/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **4/13** Models (**4/49** Targets) — **33.3%** of eligible models / **8.3%** of eligible targets
+
+- **Stratified by Architecture**: `SM100`: **1/12** | `SM103`: **3/22** | `SM107`: **1/26** | `SM120`: **0/0**
+- **Stratified by Parallelism**: `DEP/EP-All`: **3/17** | `TP/TEP`: **1/26** | `Helix/Ctx`: **0/5**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Identity expert-to-slot mapping without EPLB or router weight folding (**44**)
 
 ## Target Adoption & Active Shape Ranges
 

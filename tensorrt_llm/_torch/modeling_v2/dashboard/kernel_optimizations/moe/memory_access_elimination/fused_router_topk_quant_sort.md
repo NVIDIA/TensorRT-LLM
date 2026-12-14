@@ -7,10 +7,23 @@ Eliminates intermediate router-logit and quantized-activation round-trips by com
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Eliminates intermediate `[M, E]` logit and `[M, H]` quantized activation HBM writes by fusing sigmoid/bias/top-k, `moe_sort`, and NVFP4/MXFP8 quantization in one launch. (*Tracked dimensions*: `M`, `E (Num Experts)`, `Top-K`, `Quant Precision`)
 - **Eligibility Condition**: All MoE models (`moe`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**48/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **6/13** Models (**24/49** Targets) — **50.0%** of eligible models / **50.0%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 23 (6) | 22 (5) | 19 (5) | 8 (4) | 3 (3) |
+
+- **Stratified by Architecture**: `SM100`: **5/12** | `SM103`: **8/22** | `SM107`: **17/26** | `SM120`: **0/0**
+- **Stratified by Parallelism**: `DEP/EP-All`: **9/17** | `TP/TEP`: **10/26** | `Helix/Ctx`: **5/5**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Separate `router_gemm` + `noaux_tc_op` + `fp4_quantize` / `mxfp8_quantize` (`beam`, `deepseek_v3`, `gpt_oss`, `inkling2`, `mistral_large4`, `glm_moe_dsa/tep4+tp8`, `glm5_next`, etc.) (**24**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `minimax_m3_1/dep`: skips router fusion to use zero-copy `router_operand` directly; `glm_moe_dsa/ht`: direct staging runs `M <= 64`.
 
 ## Target Adoption & Active Shape Ranges
 

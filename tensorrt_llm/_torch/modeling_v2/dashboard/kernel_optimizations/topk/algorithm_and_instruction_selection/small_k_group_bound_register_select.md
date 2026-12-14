@@ -7,10 +7,22 @@ Selects ascending Top-16 block indices using a 384-thread CTA (`12` warps, multi
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: Block-sparse attention models with small block Top-K (`K = 16` blocks: `minimax_m3` & `qwen4_exp`).
+- **Governing Hardware Principle & Dimensions**: When `K_select = 16` is tiny and score blocks `<= 9216`, each thread holds 4–24 scores in registers and prunes via 16-group upper bounds in 1 launch (zero Radix passes). (*Tracked dimensions*: `K_select (= 16)`, `Block Count (129..9216)`, `M`)
+- **Eligibility Condition**: Small-K (`K=16` block-level) sparse-indexer targets (`minimax_m3`, `qwen4_exp`).
 - **Eligible (Architecture / Config Conditions)**: **2/13** Models (**13/49** Targets)
   - *Eligible breakdown*: `minimax_m3` (11), `qwen4_exp` (2)
-- **Adopted (Actually Used)**: **1/13** Models (**7/49** Targets) — **50.0%** of eligible models / **53.8%** of eligible targets
+- **Adopted (Actually Used)**: **1/13** Models (**9/49** Targets) — **50.0%** of eligible models / **69.2%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 7 (1) | 5 (1) | 5 (1) | 2 (1) | 2 (1) |
+
+- **Stratified by Architecture**: `SM100`: **0/2** | `SM103`: **0/4** | `SM107`: **9/11** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: `minimax_m3` SM103 targets & `qwen4_exp` (uses `K=2048` QSA): fallback / large-K Radix Top-K (**4**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - Covers `blocks = 129..9216` (`4/11/24` items/thread); `FSEL_MAX_ROWS = 8` (`48` on `tp2`).
 
 ## Target Adoption & Active Shape Ranges
 

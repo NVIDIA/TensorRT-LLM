@@ -7,10 +7,20 @@ Forks candidate-block publication onto a parallel stream concurrently with Top-K
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: All sparse-indexer models (`sparse_idx`).
+- **Governing Hardware Principle & Dimensions**: Moves paged-MQA schedule/metadata building and `block_max32` candidate publication off the critical attention path onto a secondary stream. (*Tracked dimensions*: `M`, `Stream Overlap`, `Arch`)
+- **Eligibility Condition**: All sparse-indexer targets (`sparse_idx`).
 - **Eligible (Architecture / Config Conditions)**: **7/13** Models (**37/49** Targets)
   - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **3/13** Models (**11/49** Targets) — **42.9%** of eligible models / **29.7%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 11 (3) | 11 (3) | 10 (2) | 10 (2) | 5 (2) |
+
+- **Stratified by Architecture**: `SM100`: **2/8** | `SM103`: **8/18** | `SM107`: **5/21** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Synchronous metadata & Top-K launch on main stream (**26**)
 
 ## Target Adoption & Active Shape Ranges
 

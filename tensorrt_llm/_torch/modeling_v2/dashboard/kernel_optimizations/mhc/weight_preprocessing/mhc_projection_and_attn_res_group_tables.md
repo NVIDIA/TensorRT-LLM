@@ -7,10 +7,14 @@ Packs `phi_pre`/`phi_post`/`phi_res` projection tensors and biases, builds AttnR
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Pre-packs `phi_pre`/`phi_post`/`phi_res` mixer weights, AttnRes snapshot group index tables, or hoist post-norm weights once at model load (`M`-invariant). (*Tracked dimensions*: `Residual Mechanism` (`M`-invariant init setup))
 - **Eligibility Condition**: Models with mHC mixers, AttnRes layer groups, or folded hoist post-norms (`mhc` or `attn_res` or `minimax_m3_1/tp4`).
 - **Eligible (Architecture / Config Conditions)**: **6/13** Models (**24/49** Targets)
   - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (1), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **5/13** Models (**20/49** Targets) — **83.3%** of eligible models / **83.3%** of eligible targets
+
+- **Stratified by Architecture**: `SM100`: **6/10** | `SM103`: **9/11** | `SM107`: **11/13** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: `qwen4_exp` & `glm5_next` SM100 defaults: build HC weights lazily in Python layers (**4**)
 
 ## Target Adoption & Active Shape Ranges
 

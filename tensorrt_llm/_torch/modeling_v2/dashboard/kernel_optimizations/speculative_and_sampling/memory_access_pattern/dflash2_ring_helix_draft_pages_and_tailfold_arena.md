@@ -7,10 +7,20 @@ Stores drafter context latents in sliding-window rings inside unified KV manager
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: Standalone block-drafter targets managing draft KV pools or zero-copy layer-0 draft buffers (`dflash_dspark`).
+- **Governing Hardware Principle & Dimensions**: Maintains rotating draft rings (`DFlash2`), speculative Helix KV pages, and zero-copy draft-step arenas (`TAILFOLD` / `MEMCPY86K`) to eliminate host/D2D page prep. (*Tracked dimensions*: `M` (`draft_len <= 7`), `Draft Family`, `Parallelism (Helix)`)
+- **Eligibility Condition**: Targets supporting DFlash2/DSpark/Helix speculative state management.
 - **Eligible (Architecture / Config Conditions)**: **5/13** Models (**28/49** Targets)
   - *Eligible breakdown*: `deepseek_v41` (3), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (6), `mistral_large4` (6)
 - **Adopted (Actually Used)**: **3/13** Models (**12/49** Targets) — **60.0%** of eligible models / **42.9%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 12 (3) | 10 (2) | 7 (1) | 7 (1) | 0 |
+
+- **Stratified by Architecture**: `SM100`: **2/4** | `SM103`: **4/10** | `SM107`: **10/18** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard engine `SpecWorker` draft KV page table copies (**16**)
 
 ## Target Adoption & Active Shape Ranges
 

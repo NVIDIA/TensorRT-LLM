@@ -7,10 +7,22 @@ Runs multi-step Markov draft loops in a single launch, fuses Eagle3 hidden-state
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: Speculative targets running Eagle3, DSpark Markov chains, or DFlash2 conv drafters (`spec_dec`).
-- **Eligible (Architecture / Config Conditions)**: **9/13** Models (**44/49** Targets)
-  - *Eligible breakdown*: `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
-- **Adopted (Actually Used)**: **3/13** Models (**12/49** Targets) — **33.3%** of eligible models / **27.3%** of eligible targets
+- **Governing Hardware Principle & Dimensions**: Collapses sequential verify/accept/draft-input or Eagle3 `embed+fc_norm+concat` steps into single launches so small draft tensors stay on chip. (*Tracked dimensions*: `M` (`B x draft_len <= 16`), `Draft Architecture`)
+- **Eligibility Condition**: Speculative decoding targets (`has_spec`).
+- **Eligible (Architecture / Config Conditions)**: **9/13** Models (**45/49** Targets)
+  - *Eligible breakdown*: `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **3/13** Models (**12/49** Targets) — **33.3%** of eligible models / **26.7%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 11 (3) | 7 (2) | 0 | 0 | 1 (1) |
+
+- **Stratified by Architecture**: `SM100`: **2/11** | `SM103`: **1/19** | `SM107`: **9/26** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Separate `embed` / `fc_norm` / `accept` / `draft` Python kernels (**33**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `minimax_m3_1/tp2`: `MARKOV16` runs up to `M <= 16`; `kimi_k3_vl` DSpark Markov runs up to `M <= 16`.
 
 ## Target Adoption & Active Shape Ranges
 

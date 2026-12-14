@@ -7,10 +7,22 @@ Uses 16-CTA clusters (LC2 / CTM / packed FP4 CuTe DSL) to parallelize KV block r
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: SM100/SM107 decode targets running MLA or block-sparse decode (`has_decode` + (`mla` or `sparse_idx`) on SM100/SM107).
-- **Eligible (Architecture / Config Conditions)**: **8/13** Models (**30/49** Targets)
-  - *Eligible breakdown*: `deepseek_v3` (1), `glm5_next` (4), `glm_moe_dsa` (2), `kimi_k31` (5), `kimi_k3_vl` (6), `minimax_m3` (7), `mistral_large4` (3), `qwen4_exp` (2)
-- **Adopted (Actually Used)**: **2/13** Models (**10/49** Targets) — **25.0%** of eligible models / **33.3%** of eligible targets
+- **Governing Hardware Principle & Dimensions**: Binds a 16-CTA cluster across `kv_len` blocks with cluster DSMEM partial LSE merge so tiny `M` with `kv_heads=1` still saturates SMs. (*Tracked dimensions*: `M` (`<= 16..128`), `KV Heads`, `Cluster Split`, `Arch`)
+- **Eligibility Condition**: Blackwell/Rubin sparse attention decode targets (`has_decode` & `(mla or sparse_idx)` & `!sm120`).
+- **Eligible (Architecture / Config Conditions)**: **8/13** Models (**39/49** Targets)
+  - *Eligible breakdown*: `deepseek_v3` (1), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (9), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **2/13** Models (**11/49** Targets) — **25.0%** of eligible models / **28.2%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 11 (2) | 11 (2) | 6 (1) | 6 (1) | 0 |
+
+- **Stratified by Architecture**: `SM100`: **2/11** | `SM103`: **0/16** | `SM107`: **9/23** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard TRTLLM-Gen / FlashMLA / PrimTS split-K decode (**28**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `minimax_m3`: `N1_MAX_ROWS=128`, `blocks <= 9216`; `kimi_k3_vl`: `_Q_FUSED_MAX_TOKENS=16`.
 
 ## Target Adoption & Active Shape Ranges
 

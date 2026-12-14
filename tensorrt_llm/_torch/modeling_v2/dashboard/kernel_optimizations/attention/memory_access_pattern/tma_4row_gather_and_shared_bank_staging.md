@@ -7,10 +7,20 @@ Stages sparse KV rows using Blackwell 4-row TMA gathers or bank-conflict-free sh
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: Sparse MLA models reading paged latent caches (`mla` + `sparse_idx` on SM100/103/107).
+- **Governing Hardware Principle & Dimensions**: Issues 4-row TMA descriptor gathers during `H=96` decode (`top_k=2048`) or stages sparse KV rows bank-conflict-free in SMEM for prefill. (*Tracked dimensions*: `M` (`Decode` vs `Prefill`), `H (Heads)`, `Arch`)
+- **Eligibility Condition**: Blackwell/Rubin sparse MLA targets (`mla` & `sparse_idx` & `!sm120`).
 - **Eligible (Architecture / Config Conditions)**: **5/13** Models (**24/49** Targets)
   - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `mistral_large4` (6)
 - **Adopted (Actually Used)**: **2/13** Models (**3/49** Targets) — **40.0%** of eligible models / **12.5%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 1 (1) | 1 (1) | 1 (1) | 2 (1) | 2 (1) |
+
+- **Stratified by Architecture**: `SM100`: **0/6** | `SM103`: **3/14** | `SM107`: **0/10** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard `FlashMLA` / `TRTLLM-Gen` / `cp.async` paged KV staging (**21**)
 
 ## Target Adoption & Active Shape Ranges
 

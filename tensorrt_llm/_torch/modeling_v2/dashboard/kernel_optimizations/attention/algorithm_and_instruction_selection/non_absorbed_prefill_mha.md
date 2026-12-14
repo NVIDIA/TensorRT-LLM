@@ -7,10 +7,20 @@ Executes context/prefill attention in non-absorbed multi-head form (`d=256` or e
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: MLA models (`mla`, non-absorbed context MHA `d=256`/FP8 KV vs. absorbed decode).
+- **Governing Hardware Principle & Dimensions**: Projects full `[k_nope; k_rope]` / `[v]` during compute-bound context prefill (`d=128/256` Tensor Core MHA) while staying weight-absorbed in memory-bound decode. (*Tracked dimensions*: `M` (`Prefill > 512`), `MLA Attention`, `Heads/Rank`)
+- **Eligibility Condition**: MLA model targets with context prefill (`mla`).
 - **Eligible (Architecture / Config Conditions)**: **7/13** Models (**32/49** Targets)
   - *Eligible breakdown*: `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `kimi_k3_vl` (7), `mistral_large4` (6)
 - **Adopted (Actually Used)**: **3/13** Models (**12/49** Targets) — **42.9%** of eligible models / **37.5%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 0 | 0 | 0 | 12 (3) | 12 (3) |
+
+- **Stratified by Architecture**: `SM100`: **0/9** | `SM103`: **4/15** | `SM107`: **8/15** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Engine TRTLLM-Gen / FlashInfer / FlashMLA context MHA backends (`deepseek_v3`, `deepseek_v41`, `glm5_next`, `kimi_k31`, etc.) (**20**)
 
 ## Target Adoption & Active Shape Ranges
 

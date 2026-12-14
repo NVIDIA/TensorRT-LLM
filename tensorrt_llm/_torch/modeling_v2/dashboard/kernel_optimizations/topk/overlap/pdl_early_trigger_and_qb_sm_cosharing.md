@@ -7,10 +7,22 @@ Triggers `griddepcontrol.launch_dependents()` mid-kernel right after reading row
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: Sparse-indexer decode targets on SM100/103/107 (`sparse_idx` & `has_decode`).
-- **Eligible (Architecture / Config Conditions)**: **7/13** Models (**34/49** Targets)
-  - *Eligible breakdown*: `deepseek_v41` (2), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `minimax_m3` (9), `mistral_large4` (6), `qwen4_exp` (2)
-- **Adopted (Actually Used)**: **2/13** Models (**7/49** Targets) — **28.6%** of eligible models / **20.6%** of eligible targets
+- **Governing Hardware Principle & Dimensions**: Fires `launch_dependents()` mid-Top-K (`early_trigger`) or queues Top-K alongside `q_b` (`beside_topk`) to fill leftover SMs at `M <= 8`. (*Tracked dimensions*: `M` (`<= 8..48`), `SM Sharing`, `Arch`)
+- **Eligibility Condition**: Sparse-indexer targets with decode (`sparse_idx` & `!t.endswith('ctx')`).
+- **Eligible (Architecture / Config Conditions)**: **7/13** Models (**35/49** Targets)
+  - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `minimax_m3` (9), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **2/13** Models (**7/49** Targets) — **28.6%** of eligible models / **20.0%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 7 (2) | 0 | 0 | 0 | 0 |
+
+- **Stratified by Architecture**: `SM100`: **0/8** | `SM103`: **0/18** | `SM107`: **7/19** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Serialized `Top-K -> MLA` without SM co-sharing or mid-kernel early trigger (**28**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `minimax_m3`: `SELECT_LONG_TRIGGER_MAX_ROWS = 8`; `glm_moe_dsa/ll`: `M <= 8` beside `q_b` (`18 CTAs`).
 
 ## Target Adoption & Active Shape Ranges
 

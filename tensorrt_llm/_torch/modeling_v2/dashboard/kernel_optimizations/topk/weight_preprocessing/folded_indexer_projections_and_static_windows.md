@@ -7,10 +7,14 @@ Pre-folds indexer projections (`wk`/`weights_proj`/`wq_b`) into adjacent MLA mat
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: All sparse-indexer models (`sparse_idx`).
+- **Governing Hardware Principle & Dimensions**: Packs indexer projections alongside MLA/KV weights (`kv_a+wk+wp`), builds static SWA window tables, and precomputes `init/local` forced block masks at load (`M`-invariant). (*Tracked dimensions*: `Static Config / Load-Time` (`M`-invariant))
+- **Eligibility Condition**: All sparse-indexer targets (`sparse_idx`).
 - **Eligible (Architecture / Config Conditions)**: **7/13** Models (**37/49** Targets)
   - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **4/13** Models (**24/49** Targets) — **57.1%** of eligible models / **64.9%** of eligible targets
+
+- **Stratified by Architecture**: `SM100`: **2/8** | `SM103`: **11/18** | `SM107`: **15/21** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Dynamic per-step projection & window index construction (**13**)
 
 ## Target Adoption & Active Shape Ranges
 

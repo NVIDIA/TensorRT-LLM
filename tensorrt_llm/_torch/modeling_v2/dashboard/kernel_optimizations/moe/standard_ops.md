@@ -1,9 +1,11 @@
 <!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# MoE — Standard & Reusable Ops
+# MoE — Standard Ops & Consolidation Candidates
 
-## Existing `catalog/moe/` & Engine Standard Ops
+Uses the [MoE Dashboard](README.md) to separate `moe/` optimizations into existing `catalog/` / engine ops, high-ROI **Standalone `OpWrapper`** candidates, and model/topology-coupled paths kept outside `catalog/`.
+
+## 1. Existing `catalog/moe/` & Engine Standard Ops
 
 | Op / Backend | File | Behavior & Contract | Primary Adopters |
 |---|---|---|---|
@@ -14,9 +16,15 @@
 | `MEGAMOE_CUTEDSL` | `_torch/moe/` (`TrtllmCutedslMegaMoe`) | Single-pass A2A + FC1 + activation + FC2 + combine | `deepseek_v41/dep`, `kimi_k31` (`mxfp4_dep`, `dep16`), `kimi_k3_vl/dep16`, `glm_moe_dsa/ht`, `minimax_m3_1/dep` |
 | `CUTEDSL` grouped MoE | `_torch/moe/` (`gather_grouped_gemm_act_fusion` + `grouped_gemm_finalize`) | Separate CuTe DSL FC1-act and FC2-finalize kernels | `deepseek_v41/dep2`, `kimi_k31`, `kimi_k3_vl`, `glm_moe_dsa`, `qwen4_exp` |
 
-## High-ROI Consolidation Candidates (Currently Duplicated Across Families)
+## 2. Proposed `catalog/` Standalone Ops (`OpWrapper` Candidates)
 
-- **Fused Router + Top-K + Quantization (+ `moe_sort`)**: `kimi_k31` (`moe_prologue.py`, `rubin_route_tail.py`, `noaux_tc_mxfp8_quant.py`), `kimi_k3_vl` (`k3_route_quant_ag.py`), `deepseek_v41` (`dsv4_route_nvfp4_quant.py`), `glm_moe_dsa` (`glmNoAuxTcFp4Quant`, `glmMoeFusedRouter`), `minimax_m3` (`m3_router_gemv_fp4.py`, `m3_router_tc.py`), `qwen4_exp` (`moe_front_router_quant__decode.py`).
-- **Small-M Persistent Single-Launch MoE (`FC1 + Act + FC2` or Router+Experts)**: `kimi_k31` (`rubin_fc12.py`), `kimi_k3_vl` (`fc12_kernel.py`, `k3_moe_kernel.py`), `minimax_m3` (`m3_moe_engine.py`, `m3_moe16_engine.py`, `local_moe/`), `glm5_next` (`decode_moe.py`), `glm_moe_dsa` (`routed_moe/kernel.py`).
-- **Rubin SM107 Dual-Die / uGPU Locality & Tile Claim**: `kimi_k31` (`rubin_die_locality.py`, `rubin_fc12_claim.py`), `kimi_k3_vl` (`die_locality.py`, `fc12.py`), `minimax_m3` (`local_moe/local_plan.py`, `tp4c1/.../expert_shards.py`).
-- **Sparse/Selective Output Zeroing before `scatter_add`**: `kimi_k31` (`rubin_moe_zero_rows.py`, `rubin_moe_output_memset.py`), `glm_moe_dsa` (`moe_frontend_zero.py`, `cute_dsl_moe_zero.py`).
+| Proposed `catalog/` Op | Target Spectrum (`M`, `Parallelism`, `Arch`) | Dashboard Evidence | Currently Duplicated Implementations |
+|---|---|---|---|
+| `catalog/moe/fused_router_topk_quant` | `M = 1..256+`, NVFP4/MXFP8/FP8 (`sigmoid+bias+top-k+sort+quant`) | **23/48** Targets (**6** Models) | `kimi_k31` (`moe_prologue`, `rubin_route_tail`, `noaux_tc_mxfp8_quant`), `kimi_k3_vl` (`k3_route_quant`), `deepseek_v41` (`dsv4_route_nvfp4_quant`), `glm_moe_dsa` (`glmNoAuxTcFp4Quant`), `minimax_m3` (`m3_router_tc`/`gemv_fp4`), `qwen4_exp` (`moe_front_router_quant`) |
+| `catalog/moe/small_m_persistent_fc12_moe` | `M <= 8..64`, SM100/103/107 persistent single-launch `FC1+Act+FC2` | **24/44** Targets (**6** Models) | `kimi_k31` (`rubin_fc12`), `kimi_k3_vl` (`fc12_kernel`, `k3_moe_kernel`), `minimax_m3` (`m3_moe_engine`, `m3_moe16_engine`), `glm5_next` (`decode_moe`), `glm_moe_dsa` (`routed_moe`), `qwen4_exp` (`moe_tpb_decode`) |
+| `catalog/moe/rubin_dual_die_expert_sharding` | `SM107` dual-die alternating/split-N placement & tile claim | **9/25** SM107 Targets (**3** Models) | `kimi_k31` (`rubin_die_locality`, `rubin_fc12_claim`), `kimi_k3_vl` (`die_locality`, `fc12`), `minimax_m3` (`local_moe`, `tp4c1/expert_shards`) |
+| `catalog/moe/selective_moe_zero_rows` | Active-row zeroing prior to `scatter_add` (`M = 1..8192`) | **4/48** Targets (**2** Models) | `kimi_k31` (`rubin_moe_zero_rows`, `rubin_moe_output_memset`), `glm_moe_dsa` (`moe_frontend_zero`, `cute_dsl_moe_zero`) |
+
+## 3. Intentionally Kept Outside `catalog/` (Model-Specific or Fusion-Boundary Paths)
+
+- **Architecture / Topology-Bound Fusions**: `moe_front` (8/14 Latent MoE targets), `tp4c1` `o_proj`-hoisted router (`TP4WC_HOIST_ROWS=8`), `Green Context 184/28 SM` split (`minimax_m3_1/dep` `65..128` rows), `Deferred Top-K Reduce`, `pad_mask` CUDA graph padding skip, `megamoe_shared_expert` tile packing, and static MegaMoE EPLB slot rewrites.

@@ -7,10 +7,22 @@ Replaces or supplements DeepGEMM MQA scoring with custom Blackwell CuTe DSL, UMM
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: All sparse-indexer models (`sparse_idx`).
+- **Governing Hardware Principle & Dimensions**: Splits query-row / page scoring across `tcgen05` UMMA tiles and injects causal-max metadata or `split_rows` to saturate SMs across both decode and context. (*Tracked dimensions*: `M`, `KV Width (C)`, `Score Quant (FP8/FP4)`)
+- **Eligibility Condition**: Models with a Sparse Indexer (`sparse_idx`).
 - **Eligible (Architecture / Config Conditions)**: **7/13** Models (**37/49** Targets)
   - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **6/13** Models (**27/49** Targets) — **85.7%** of eligible models / **73.0%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 27 (6) | 27 (6) | 27 (6) | 27 (6) | 27 (6) |
+
+- **Stratified by Architecture**: `SM100`: **6/8** | `SM103`: **15/18** | `SM107`: **16/21** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: `deep_gemm` `fp8_paged_mqa_logits` / `fp8_mqa_logits` (`mistral_large4` [6], `glm5_next` defaults [2], `glm_moe_dsa` SM107 [2]) (**10**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `qwen4_exp`: CuTe scorer kicks in at `rows >= 8 * rpr` (`_INDEX_SCORES_CUTE_MIN_GROUPS=8`); `deepseek_v41`: `_TILE_ELEMS_CAP = 1<<28`.
 
 ## Target Adoption & Active Shape Ranges
 

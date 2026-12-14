@@ -7,10 +7,22 @@ Parallelizes Top-2048 indexer selection across TP or Helix CP ranks when context
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: Sparse-indexer targets with key-sharded KV across TP or Helix CP ranks (`sparse_idx` & (`tp_gt1` or `helix`)).
+- **Governing Hardware Principle & Dimensions**: Shards candidate KV scores across TP/Helix ranks and runs local threshold pruning + MNNVL histogram Top-K without gathering full `[M, C]` scores to every rank. (*Tracked dimensions*: `Parallelism (TP/Helix)`, `M` (`<= 8..25`), `K_select=2048`)
+- **Eligibility Condition**: Multi-rank TP or Helix sparse-indexer targets (`sparse_idx` & `(tp_gt1 or helix)`).
 - **Eligible (Architecture / Config Conditions)**: **7/13** Models (**28/49** Targets)
   - *Eligible breakdown*: `deepseek_v41` (1), `glm5_next` (4), `glm_moe_dsa` (3), `kimi_k31` (5), `minimax_m3` (9), `mistral_large4` (4), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **2/13** Models (**4/49** Targets) — **28.6%** of eligible models / **14.3%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 4 (2) | 3 (2) | 1 (1) | 0 | 0 |
+
+- **Stratified by Architecture**: `SM100`: **0/8** | `SM103`: **2/14** | `SM107`: **2/16** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Replicated KV keys across Attention-TP/DEP (allgather queries/scores or local Top-K) (**24**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `glm_moe_dsa/ll`: `_TK_BYTES = 8 * 2048 * 4` (`M <= 8`); `kimi_k31`: `M <= 25` (`sm_103__tep`) / `_DSA_MAX_ATOM_N=256` (`helix8`).
 
 ## Target Adoption & Active Shape Ranges
 

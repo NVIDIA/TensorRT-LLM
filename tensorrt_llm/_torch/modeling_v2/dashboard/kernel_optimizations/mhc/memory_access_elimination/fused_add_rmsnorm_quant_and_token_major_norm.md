@@ -9,15 +9,37 @@ Fuses residual add + RMSNorm/Gemma-RMSNorm with NVFP4/MXFP8 quantization, or eva
 
 ### Item 1: Fused Residual Add + RMSNorm + Quantization (`MXFP8` / `NVFP4`)
 
+- **Governing Hardware Principle & Dimensions**: Eliminates `[M, H]` BF16 write+read between residual/RMSNorm boundary and downstream block-scaled GEMMs. (*Tracked dimensions*: `M`, `Quant Precision`, `Arch`)
 - **Eligibility Condition**: Targets feeding quantized `MXFP8` (`1x32`) or `NVFP4` (`1x16`) activations from residual/norm boundaries.
 - **Eligible (Architecture / Config Conditions)**: **10/13** Models (**36/49** Targets)
-- **Adopted (Actually Used)**: **3/13** Models (**6/49** Targets) — **30.0%** of eligible models / **16.7%** of eligible targets (`minimax_m3` [`m3_1` `tp2`/`tp4`/`tp8`/`dep2ctx`], `qwen3_5`, `glm_moe_dsa/low_latency`; plus `deepseek_v41` / `qwen4_exp` via mHC boundary fusion)
+  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (3), `glm_moe_dsa` (4), `inkling2` (1), `kimi_k31` (4), `kimi_k3_vl` (7), `minimax_m3` (11), `qwen3_5` (1)
+- **Adopted (Actually Used)**: **3/13** Models (**7/49** Targets) — **30.0%** of eligible models / **19.4%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 5 (2) | 5 (2) | 3 (3) | 2 (2) | 3 (3) |
+
+- **Stratified by Architecture**: `SM100`: **0/7** | `SM103`: **1/12** | `SM107`: **5/20** | `SM120`: **1/1**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: `deepseek_v41` fuses inside `hc_mega_boundary` (**3**); Remaining targets run `m3_mc_allreduce_norm` / `AttnRes+MXFP8` or separate `catalog/norm` + `fp4_quantize`/`mxfp8_quantize` (**26**)
 
 ### Item 2: Token-Major Gated RMSNorm (`[tokens, heads, N]` without Transpose)
 
+- **Governing Hardware Principle & Dimensions**: Evaluates gated RMSNorm directly on `[M, heads, D]` KDA/GDN outputs, eliminating transpose and scratch copies across all `M`. (*Tracked dimensions*: `M`, `Linear Attn (KDA / GDN)`)
 - **Eligibility Condition**: Hybrid linear-attention models (`kda` or `gdn`) applying per-head gated RMSNorm (`kimi_k31`, `kimi_k3_vl`, `glm5_next`, `qwen3_5`, `qwen4_exp`).
-- **Eligible (Architecture / Config Conditions)**: **5/13** Models (**21/49** Targets) — `glm5_next` (4), `kimi_k31` (7), `kimi_k3_vl` (7), `qwen3_5` (1), `qwen4_exp` (2)
-- **Adopted (Actually Used)**: **4/13** Models (**11/49** Targets) — **80.0%** of eligible models / **52.4%** of eligible targets (`kimi_k31` 7, `glm5_next/fp8_tp4` 1, `qwen3_5` 1, `qwen4_exp` 2)
+- **Eligible (Architecture / Config Conditions)**: **5/13** Models (**21/49** Targets)
+  - *Eligible breakdown*: `glm5_next` (4), `kimi_k31` (7), `kimi_k3_vl` (7), `qwen3_5` (1), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **4/13** Models (**11/49** Targets) — **80.0%** of eligible models / **52.4%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 11 (4) | 11 (4) | 11 (4) | 11 (4) | 11 (4) |
+
+- **Stratified by Architecture**: `SM100`: **5/10** | `SM103`: **7/8** | `SM107`: **7/12** | `SM120`: **1/1**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: `kimi_k3_vl` & `glm5_next` NVFP4: fold gated norm into KDA verify/decode kernels or run FLA `RMSNormGated` (**10**)
 
 ## Target Adoption & Active Shape Ranges
 

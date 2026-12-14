@@ -7,10 +7,23 @@ Avoids gathering `[M, vocab]` across TP ranks by picking local `(value, index)` 
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: Decode targets with vocab-sharded `lm_head` or speculative verification (`has_decode`).
+- **Governing Hardware Principle & Dimensions**: Reduces `[M, V/TP]` to 8-byte `(max_val, argmax)` or Gumbel-max per rank first, eliminating `[M, V]` full-vocab AllGather before sampling (`M <= 48`). (*Tracked dimensions*: `M`, `Vocab Sharding (TP-Sharded vs Full)`)
+- **Eligibility Condition**: Decode targets (`has_decode`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**44/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (2), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (9), `mistral_large4` (6), `qwen4_exp` (2)
-- **Adopted (Actually Used)**: **4/13** Models (**18/49** Targets) — **33.3%** of eligible models / **40.9%** of eligible targets
+- **Adopted (Actually Used)**: **4/13** Models (**17/49** Targets) — **33.3%** of eligible models / **38.6%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 17 (4) | 16 (3) | 8 (3) | 0 | 0 |
+
+- **Stratified by Architecture**: `SM100`: **2/12** | `SM103`: **7/21** | `SM107`: **11/23** | `SM120`: **0/0**
+- **Stratified by Vocab Sharding**: `TP-Sharded Vocab`: **13/32** | `Replicated Vocab (DEP/Helix/TP1)`: **4/12**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Full `[M, V]` AllGather + stock `torch.argmax` / FlashInfer Top-P sampling (**27**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `minimax_m3`: `SHARD_ACCEPT` / `SAMPLED_ACCEPT` capped at `M <= 48`; `glm5_next/nvfp4_tp4`: `head <= 1`.
 
 ## Target Adoption & Active Shape Ranges
 

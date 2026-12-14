@@ -7,10 +7,23 @@ Moves MoE routing earlier onto the `o_proj` grid, overlaps shared-expert CTAs as
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Co-schedules MoE router CTAs inside `o_proj` grid or turns shared-expert CTAs into pipeline triggers so routed MoE enters without router tail latency. (*Tracked dimensions*: `M`, `Parallelism (TP)`, `Shared/Router Proximity`)
 - **Eligibility Condition**: MoE models with an attention-TP/shared-expert stage ahead of MoE (`moe` & `shared_exp` & `has_decode`).
 - **Eligible (Architecture / Config Conditions)**: **8/13** Models (**35/49** Targets)
   - *Eligible breakdown*: `deepseek_v3` (1), `deepseek_v41` (2), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (9), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **2/13** Models (**3/49** Targets) — **25.0%** of eligible models / **8.6%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 3 (2) | 1 (1) | 0 | 0 | 0 |
+
+- **Stratified by Architecture**: `SM100`: **0/11** | `SM103`: **1/15** | `SM107`: **2/20** | `SM120`: **0/0**
+- **Stratified by Parallelism**: `DEP/EP-All`: **0/12** | `TP/TEP`: **3/19** | `Helix/Ctx`: **0/4**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard sequential `o_proj -> norm -> router -> MoE` pipeline (**32**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `minimax_m3_1/tp4`: router hoist requires exact `TP4WC_HOIST_ROWS = 8` arena staging and `router_exchange` multicast slots.
 
 ## Target Adoption & Active Shape Ranges
 

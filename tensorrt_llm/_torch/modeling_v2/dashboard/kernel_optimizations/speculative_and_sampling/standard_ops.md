@@ -1,19 +1,25 @@
 <!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Speculative & Sampling — Standard & Reusable Ops
+# Speculative & Sampling — Standard Ops & Consolidation Candidates
 
-## Existing Shared Engine Ops (`_torch/speculative/` & FlashInfer)
+Uses the [Speculative & Sampling Dashboard](README.md) to separate shared engine ops, proposed standalone `OpWrapper` additions, and model-coupled draft/step graphs kept outside `catalog/`.
 
-- **Engine `SpecWorker` & `flashinfer.sampling` chains**: baseline verify/draft sampling (`flashinfer_compute_probs_from_logits`, `flashinfer_sample_from_logits`), Eagle3/MTP/DFlash/DSpark worker skeletons, and strict acceptance (`strict_accept`).
+## 1. Existing Shared Engine Ops (`_torch/speculative/` & FlashInfer)
 
-## High-ROI Consolidation Candidates (Currently Duplicated Across Families)
+| Op / Module | Location | Behavior & Contract | Primary Adopters |
+|---|---|---|---|
+| `flashinfer.sampling` | `flashinfer` (`compute_probs_from_logits`, `sample_from_logits`) | Standard softmax + Top-P/Top-K sampling | `deepseek_v3`, `deepseek_v41`, `mistral_large4`, `glm_moe_dsa` |
+| `SpecWorker` / `strict_accept` | `_torch/speculative/` | Baseline Eagle3 / MTP / DFlash2 / DSpark worker skeletons | All 9 speculative model families |
 
-- **Multi-CTA Softmax, Deterministic Top-P, and Chain Rejection Sampling**:
-  - `minimax_m3` (`m31_softmax_mc.py`, `m31_softmax_pathb.py`, `m31_topp_det.py`, `m31_chain_spec_mc.py`, `samplingFromProbsMcFiSm107.cu`) and `kimi_k31` (`fused_compute_probs_split.py`, `topp_probs_cluster.py`, `fused_sample_from_logits.py`) independently rewrite FlashInfer's sampling pipeline into multi-CTA / persistent CUDA & CuTe DSL kernels.
-- **Vocab-Parallel Greedy Argmax / Sampled Verify (Without Full Vocab AllGather)**:
-  - `kimi_k31` (`vocab_parallel_argmax.py`, `vocab_parallel_sample.py`), `minimax_m3` (`m3_shard_accept.py`, `m3_sampled_accept.py`), `glm_moe_dsa` (`sampler_argmax_v154880_fp32.py`, `cute_dsl_argmax.py`).
-- **One-Launch DSpark Markov-Chain Draft Loop**:
-  - `kimi_k3_vl` (`k3_dspark_markov_chain.py`, `k3_markov_kernel.py`) and `minimax_m3` (`dspark_markov_chain_kernel.py`, `m31_markov16.py`) implement the same greedy/Gumbel intra-block Markov chain over vocab-sharded logits.
-- **Strict Acceptance & Next-Step Input Folding**:
-  - `kimi_k31` (`strict_accept.py`), `minimax_m3` (`strict_accept.py`, `m3_fold_tail.py`), `kimi_k3_vl` (`k3_spec_accept_kernel.py`).
+## 2. Proposed `catalog/` Standalone Ops (`OpWrapper` Candidates)
+
+| Proposed `catalog/` Op | Target Spectrum (`M`, `Vocab Sharding`, `Arch`) | Dashboard Evidence | Currently Duplicated Implementations |
+|---|---|---|---|
+| `catalog/sampling/multi_cta_softmax_and_det_topp` | `M = 1..448`, multi-CTA split softmax + deterministic Top-P | **9/40** Decode Targets (**2** Models) | `minimax_m3` (`m31_softmax_mc`, `m31_softmax_pathb`, `m31_topp_det`, `samplingFromProbsMcFiSm107.cu`), `kimi_k31` (`fused_compute_probs_split`, `topp_probs_cluster`) |
+| `catalog/sampling/vocab_parallel_argmax_and_sample` | `M = 1..48`, TP-sharded `lm_head` greedy/Gumbel verify (avoids `[M, V]` AllGather) | **18/44** Decode Targets (**4** Models) | `kimi_k31` (`vocab_parallel_argmax`, `vocab_parallel_sample`), `minimax_m3` (`m3_shard_accept`, `m3_sampled_accept`), `glm_moe_dsa` (`sampler_argmax_v154880_fp32`, `cute_dsl_argmax`), `glm5_next` |
+| `catalog/speculative/strict_accept_and_step_fold` | Strict speculative accept + next-step offset update | **10/38** Spec Targets (**3** Models) | `kimi_k31` (`strict_accept`), `minimax_m3` (`strict_accept`, `m3_fold_tail`), `kimi_k3_vl` (`k3_spec_accept_kernel`) |
+
+## 3. Intentionally Kept Outside `catalog/` (Model-Specific or Fusion-Boundary Paths)
+
+- `dflash2` sliding rings/tree verify (`kimi_k31`), `dspark` Markov chain & `tailfork`/`tailfold` (`kimi_k3_vl` / `minimax_m3`), `Glm5NextMtpStep` C++ `StepProgram` in-forward loop, and `m31_capture_fork` / `12-bit draft head`.

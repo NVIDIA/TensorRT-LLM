@@ -7,10 +7,20 @@ Eliminates intermediate HBM reads/writes between QKV projection, per-head QK RMS
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: All attention models performing QK-norm/RoPE/KV-append before FMHA/indexer.
+- **Governing Hardware Principle & Dimensions**: Eliminates `[M, H, D]` intermediate HBM writes between QKV projection and attention by chaining QK-RMSNorm, RoPE, FP8/NVFP4 quantization, and paged KV store. (*Tracked dimensions*: `M`, `Attn Family`, `KV Cache Dtype`)
+- **Eligibility Condition**: All attention targets.
 - **Eligible (Architecture / Config Conditions)**: **13/13** Models (**49/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen3_5` (1), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **9/13** Models (**40/49** Targets) — **69.2%** of eligible models / **81.6%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 40 (9) | 40 (9) | 33 (8) | 33 (8) | 33 (8) |
+
+- **Stratified by Architecture**: `SM100`: **8/12** | `SM103`: **15/22** | `SM107`: **26/26** | `SM120`: **1/1**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Target-custom MLA/CSA2 or `glm5_next` (`beam`, `inkling2`, `deepseek_v41`, `glm5_next`) (**9**)
 
 ## Target Adoption & Active Shape Ranges
 

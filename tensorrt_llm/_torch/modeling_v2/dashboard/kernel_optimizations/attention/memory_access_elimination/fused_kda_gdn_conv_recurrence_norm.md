@@ -7,10 +7,22 @@ Fuses causal short convolution (`width=4`), SiLU, gated delta recurrence state u
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: Hybrid linear-attention (`kda` or `gdn`) or ShortConv (`inkling2`) models.
+- **Governing Hardware Principle & Dimensions**: Fuses causal conv1d state update, KDA/GDN delta-rule state recurrence, and gated RMSNorm into 1 launch so tiny state `[B, H, D, D]` stays in registers/SMEM. (*Tracked dimensions*: `M`, `Linear Attn (KDA vs GDN)`)
+- **Eligibility Condition**: Hybrid linear-attention models (`kda` or `gdn` or `inkling2`).
 - **Eligible (Architecture / Config Conditions)**: **6/13** Models (**22/49** Targets)
   - *Eligible breakdown*: `glm5_next` (4), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `qwen3_5` (1), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **5/13** Models (**19/49** Targets) — **83.3%** of eligible models / **86.4%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 19 (5) | 19 (5) | 19 (5) | 19 (5) | 19 (5) |
+
+- **Stratified by Architecture**: `SM100`: **8/10** | `SM103`: **8/9** | `SM107`: **12/12** | `SM120`: **1/1**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: `inkling2` (1) & `glm5_next` defaults (2): separate `causal_conv1d_update` + FLA KDA + `RMSNormGated` (**3**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `qwen3_5`: `_GDN_CONV_FUSED_MAX_ROWS = 3`; `qwen4_exp`: fused `in_proj+conv` verify `rows <= 16` (NVFP4) / `<= 8` (FP8).
 
 ## Target Adoption & Active Shape Ranges
 

@@ -7,10 +7,21 @@ Combines layer-group softmax attention-residual mixing with incoming residual ad
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Merges layer-group softmax attention-residual mixing with residual add, TP MNNVL/Lamport all-reduce or MoE tail, RMSNorm, and MXFP8 epilogue. (*Tracked dimensions*: `M`, `Snapshot Depth`, `Parallelism (TP vs EP)`)
 - **Eligibility Condition**: Models with Attention Residuals (`attn_res`).
 - **Eligible (Architecture / Config Conditions)**: **2/13** Models (**14/49** Targets)
   - *Eligible breakdown*: `kimi_k31` (7), `kimi_k3_vl` (7)
 - **Adopted (Actually Used)**: **2/13** Models (**14/49** Targets) — **100.0%** of eligible models / **100.0%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 14 (2) | 14 (2) | 14 (2) | 14 (2) | 14 (2) |
+
+- **Stratified by Architecture**: `SM100`: **4/4** | `SM103`: **4/4** | `SM107`: **10/10** | `SM120`: **0/0**
+- **Observed Hardware Constraints & Measured Caveats**:
+  - Fused Lamport/MoE variants (`_FUSED_ATTN_RES_MAX_TOKENS=32`) target decode; persistent grid spans `33..4096` (`_X_MAX_ROWS=4096`), chunked up to `16384`.
 
 ## Target Adoption & Active Shape Ranges
 

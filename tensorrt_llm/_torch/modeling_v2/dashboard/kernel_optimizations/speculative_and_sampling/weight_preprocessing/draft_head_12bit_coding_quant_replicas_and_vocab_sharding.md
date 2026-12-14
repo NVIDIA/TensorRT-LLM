@@ -7,10 +7,15 @@ Packs BF16 draft heads into 12-bit lossless fragments, generates MXFP8/NVFP4 dra
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: All speculative decoding targets (`spec_dec`).
-- **Eligible (Architecture / Config Conditions)**: **9/13** Models (**44/49** Targets)
-  - *Eligible breakdown*: `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
-- **Adopted (Actually Used)**: **5/13** Models (**30/49** Targets) — **55.6%** of eligible models / **68.2%** of eligible targets
+- **Governing Hardware Principle & Dimensions**: Compresses or quantizes draft-head weights (`12-bit`, `MXFP8`, `NVFP4`), pre-shards `[vocab/tp, H]`, and packs MTP `eh_proj` weights once at load (`M`-invariant). (*Tracked dimensions*: `Vocab Width (N)`, `Draft Weight Format` (`M`-invariant load-time))
+- **Eligibility Condition**: Speculative decoding targets (`has_spec`).
+- **Eligible (Architecture / Config Conditions)**: **9/13** Models (**45/49** Targets)
+  - *Eligible breakdown*: `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **5/13** Models (**30/49** Targets) — **55.6%** of eligible models / **66.7%** of eligible targets
+
+- **Stratified by Architecture**: `SM100`: **8/11** | `SM103`: **10/19** | `SM107`: **18/26** | `SM120`: **0/0**
+- **Stratified by Vocab Sharding**: `TP-Sharded Vocab`: **21/30** | `Replicated Vocab (DEP/Helix/TP1)`: **9/15**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard BF16 draft-head loading (`deepseek_v3`, `deepseek_v41`, `mistral_large4`, etc.) (**15**)
 
 ## Target Adoption & Active Shape Ranges
 

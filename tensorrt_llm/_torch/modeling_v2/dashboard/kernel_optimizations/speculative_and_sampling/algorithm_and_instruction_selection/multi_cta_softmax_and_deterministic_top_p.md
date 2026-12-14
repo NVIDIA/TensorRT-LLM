@@ -7,10 +7,22 @@ Splits softmax, top-p renormalization, and rejection sampling across multiple CT
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: Speculative decode targets supporting sampled verification (`spec_dec` & `has_decode`).
-- **Eligible (Architecture / Config Conditions)**: **9/13** Models (**40/49** Targets)
-  - *Eligible breakdown*: `deepseek_v3` (1), `deepseek_v41` (2), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `kimi_k3_vl` (5), `minimax_m3` (9), `mistral_large4` (6), `qwen4_exp` (2)
-- **Adopted (Actually Used)**: **2/13** Models (**9/49** Targets) — **22.2%** of eligible models / **22.5%** of eligible targets
+- **Governing Hardware Principle & Dimensions**: Distributes large `[M, V]` softmax/Top-P across multiple CTAs per row (`pathb` for `129..448` rows, `split` for `33..96`) with deterministic FP32 prefix sums. (*Tracked dimensions*: `M` (`Verify Rows`), `Vocab Size`, `Arch`)
+- **Eligibility Condition**: All speculative/sampling decode targets (`has_decode`).
+- **Eligible (Architecture / Config Conditions)**: **12/13** Models (**44/49** Targets)
+  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (2), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (9), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **2/13** Models (**9/49** Targets) — **16.7%** of eligible models / **20.5%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 9 (2) | 9 (2) | 7 (2) | 3 (2) | 0 |
+
+- **Stratified by Architecture**: `SM100`: **0/12** | `SM103`: **2/21** | `SM107`: **7/23** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard `flashinfer.sampling` (`compute_probs_from_logits` / `sample_from_logits`) (**35**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `minimax_m3_1/tp2`: `softmax_pathb` covers `129..448` rows; `kimi_k31`: `fused_compute_probs_split` handles `33..96` verify rows (`32`-row chunks).
 
 ## Target Adoption & Active Shape Ranges
 

@@ -7,10 +7,22 @@ Routes `K=2048` / `K=512` Top-K across self-sampling GVR (deterministic or heuri
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: Sparse-indexer models with large Top-K (`K = 512` pools or `2048` tokens: `deepseek_v41`, `glm5_next`, `glm_moe_dsa`, `kimi_k31`, `mistral_large4`, `qwen4_exp`).
+- **Governing Hardware Principle & Dimensions**: When `C` is large and row stride is 16B-aligned, single-pass Self-Sampling GVR avoids 4-pass Radix global histogram traffic; mis-aligned or shorter widths stay on 4-pass Radix. (*Tracked dimensions*: `K_select (512/2048)`, `C (SeqLen Width)`, `M`)
+- **Eligibility Condition**: Large-K (`512/2048`) sparse-indexer targets (`sparse_idx` & `f != minimax_m3`).
 - **Eligible (Architecture / Config Conditions)**: **6/13** Models (**26/49** Targets)
   - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `mistral_large4` (6), `qwen4_exp` (2)
-- **Adopted (Actually Used)**: **6/13** Models (**23/49** Targets) — **100.0%** of eligible models / **88.5%** of eligible targets
+- **Adopted (Actually Used)**: **6/13** Models (**25/49** Targets) — **100.0%** of eligible models / **96.2%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 23 (5) | 22 (5) | 22 (5) | 16 (5) | 8 (4) |
+
+- **Stratified by Architecture**: `SM100`: **8/8** | `SM103`: **16/16** | `SM107`: **11/12** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: `glm_moe_dsa/ll` (`glmDsaHistTopK`): distributed TP histogram Top-K; `minimax_m3` uses `K=16` group-bound register select (**1**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `glm_moe_dsa/tep4`: GVR activates above `_DEC_TOPK_GVR_ABOVE = 16384` (single-block `<= 8192`); `qwen4_exp` splits prefill at `M >= 256`/`1024`.
 
 ## Target Adoption & Active Shape Ranges
 

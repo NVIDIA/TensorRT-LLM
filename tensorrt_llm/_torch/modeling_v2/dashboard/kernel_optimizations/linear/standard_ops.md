@@ -1,13 +1,12 @@
 <!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Linear — Standard Ops, Consolidation Candidates & Device Plugins
+# Linear — Standard Ops & Consolidation Candidates
 
-Uses the [Linear Dashboard](README.md) (`Boundary Scope`, `Adopted / Eligible`, and `(M, K, N)` matrices) to separate `linear/` optimizations into:
+Uses the [Linear Dashboard](README.md) (`Adopted / Eligible` and `(M, K, N)` matrices) to separate `linear/` optimizations into:
 1. Existing `catalog/` standard ops;
 2. High-ROI **Standalone `OpWrapper`** candidates to promote into `catalog/`;
-3. **Device-Side Primitives & Epilogue/Prologue Plugins** (`@triton.jit` / `@cute.jit` / `.cuh`) that compose onto compatible GEMM/Norm mainloop hooks without breaking fusion boundaries;
-4. Model/hardware-contract-specific paths kept in `models/`.
+3. Model-specific / fusion-coupled paths kept outside `catalog/` (leaving device-side fusion boundaries to model/Agent design).
 
 ## 1. Existing `catalog/` Standard Ops
 
@@ -34,20 +33,9 @@ Standard tensor-to-tensor operations currently duplicated across `>= 3` model fa
 | `catalog/gemm/w4a16_gemv_and_marlin` | `M = 1..64` W4A16/W8A16 weight-streaming GEMV + Marlin (skips activation quantization) | **10/38** Targets (**3** Models) | `qwen3_5` (`nvfp4_w4a16_gemv`, `marlin_nvfp4_w4a16`, `_small_n_gemv`), `qwen4_exp` (`nvfp4_gemv`, `fp8_gemv`), `kimi_k3_vl` (`k3_head_gemv_kernel`) |
 | `catalog/gemm/dense_persistent_gemm` | Mid/Large-`M` & `Wide-N >= 12288` Persistent CuTe DSL & deterministic pinned `cublaslt_mm` | Complements `cublas_mm` at high `M` / `Wide-N` | `glm_moe_dsa` (`dense_gemm_persistent`, `dense_blockscaled_gemm_persistent`), `deepseek_v41` (`_dense`), `minimax_m3` (`m31_mxfp8_cublaslt`, `m31_agg_prefill_cublaslt`) |
 
-## 3. Proposed `catalog/` Device-Side Primitives & Epilogue/Prologue Plugins
+## 3. Intentionally Kept Outside `catalog/` (Model-Specific or Fusion-Boundary Paths)
 
-Building blocks (`@triton.jit`, `@cute.jit` Epilogue Mixins/Roles, `.cuh` inline PTX) that must remain fused inside a host/mainloop kernel rather than being split into standalone `OpWrapper` launches. Each plugin declares its **Mainloop / Host Contract** so only compatible mainloops attach it:
+Tracked in the dashboard for cross-model visibility, while leaving epilogue/fusion design decisions to each model/Agent:
 
-| Proposed Plugin / Primitive | Dashboard Evidence | Existing Reference Prototypes | Required Mainloop / Host Kernel Contract |
-|---|---|---|---|
-| **Bit-Exact Epilogue Quant Helpers** (`_nvfp4_triton`, `_mxfp8_epilogue`) | **27/49** Targets (**7** Models) | `qwen3_5` (`_nvfp4_triton.py`: `128x4` NVFP4 inline PTX), `kimi_k31` (`rubin_mxfp8_epilogue.py`: `R128c4` UE8M0 inline PTX), `glm_moe_dsa` (`self_attn_prefill_act_quant_mxf8.py`) | Host kernel holds BF16/FP32 `1x16` or `1x32` register tile in row-contiguous order prior to final HBM store; selects `128x4`/`R128c4` (Dense) vs. `LINEAR` (MoE). |
-| **Direct Peer `AR_PUSH` Epilogue Mixin** (Lamport multicast store + `-0.0` sanitize) | **18/37** Targets (**5** Models); active `M <= 8..192` | `minimax_m3` (`lamport_push_gemm.py`, `m3_mx_gemv_kernel.py` `PO_EARLY_PARITY \| PO_VEC16`), `kimi_k31` (`bf16_ar_push_gemm.py`), `kimi_k3_vl` (`k3_fp8w_lowm_gemm_push.py`) | Compatible `tcgen05` Swap-AB Split-K or Persistent mainloop (e.g., FlashInfer `dense_bf16_gemm_sm100_splitk`, `dense_blockscaled_gemm_sm100`, or `m3_mx_gemv` with `split <= 4` reduced to 1 owner CTA), loading Lamport call parity before `"output_safe"` PDL release. |
-| **Intra-Cluster `st.async` + PDL Pre-Wait + L2 Prefetch Primitives** | `PDL` **29/49** (**8** Models); `st.async` **13/49** (**4** Models); `L2 PF` **12/49** (**4** Models) | `minimax_m3` (`m3_mx_gemv_kernel.py` `_mapa_u32` / `_st_async_v4`), `kimi_k31` (`rubin_router_exact.py`, `rubin_l2_prefetch.py`), `kimi_k3_vl` (`k3_ctm_gemv_kernel.py`), `glm_moe_dsa` (`_swapped_dense_gemm_pdl_chain.py`), `qwen4_exp` (`mid_rows_mm.py`) | Cluster-launch kernel (`split > 1`) with aligned SMEM mailboxes for `st.async.shared::cluster.mbarrier::complete_tx::bytes`; PDL-enabled launch issuing static-weight TMA (`EVICT_FIRST`) prior to `griddepcontrol.wait`. |
-| **`gate\|up` + `SwiGLU/SiTU` Paired Epilogue Template** | **5/49** Targets (**4** Models) across `M = 1..>512` | `qwen3_5` (`nvfp4_gate_up_swiglu_nvfp4.py`), `kimi_k3_vl` (`ull/splitk_situ.py`), `glm_moe_dsa` (`cute_dsl_shared_gate_up_swiglu.py`, `cute_dsl_dense_up_swiglu_mxf8.py`), `minimax_m3` (`dspark_draft_mlp.py`) | Load-time interleaved `[gate, up]` weight rows matching the mainloop's TMEM/register accumulator pairing (`(gate_i, up_i)` in the same thread/subtile) + optional trailing `Bit-Exact Epilogue Quant`. |
-
-## 4. Intentionally Kept Model-Specific (Outside `catalog/`)
-
-Tracked in the dashboard for cross-model visibility, but bound to specific model contracts, checkpoint provenance, or physical die constraints:
-
-- **Algebraic / Dual-Source & Cross-Op Sandwiches**: `split_acc` (3/13 Targets, `[RMSNorm(latent) | act]` BF16 linear homogeneity), `qkvFrontSm107` / `k3_sandwich` (11–19/44 Targets, bound to attention head counts / `x_slab` / `PR_ON`), `o_proj` router CTA co-scheduling (`TP4WC_HOIST_ROWS=8`).
-- **Checkpoint / Hardware-Specific Formats**: `m31_mxfp8_recover` (6/49, exact BF16-from-MXFP8 dequantization recovery), `lossless_12bit_lm_head` (6/44, BF16 `lm_head` round-trip verified at `M <= 8`), `ugpu_die_locality` (4/26, SM107 dual-100-SM domains), `host_resident_fd_shared_tables` (5/47, Engram/PLE host-memory `memfd` sharing belongs in runtime/weights infrastructure rather than `catalog/gemm/`).
+- **Prologue/Epilogue & Cross-Op Fusions**: `Epilogue Pre-Quant` (`SLOT` / Norm+Quant), `AR_PUSH` GEMM epilogue, `gate|up + SwiGLU/SiTU`, `split_acc` (3/13), `qkvFrontSm107` / `k3_sandwich` (11–19/44), `o_proj` router co-scheduling (`TP4WC_HOIST_ROWS=8`).
+- **Checkpoint / Hardware-Specific Formats**: `m31_mxfp8_recover` (6/49), `lossless_12bit_lm_head` (6/44), `ugpu_die_locality` (4/26, SM107 dual-100-SM domains), `host_resident_fd_shared_tables` (5/47, Engram/PLE host-memory `memfd` sharing).

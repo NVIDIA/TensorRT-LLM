@@ -7,10 +7,15 @@ Pre-packs routed experts, MXFP8 shared experts, and `SFA_BULK` scale images into
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Pre-packs routed experts, MXFP8 shared experts, and `SFA_BULK` scale images at load time to match grouped MMA/TMA layouts (`M`-invariant). (*Tracked dimensions*: `Backend Layout`, `Arch` (`M`-invariant load-time transform))
 - **Eligibility Condition**: All MoE models (`moe`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**48/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **5/13** Models (**16/49** Targets) — **41.7%** of eligible models / **33.3%** of eligible targets
+
+- **Stratified by Architecture**: `SM100`: **1/12** | `SM103`: **5/22** | `SM107`: **12/26** | `SM120`: **0/0**
+- **Stratified by Parallelism**: `DEP/EP-All`: **4/17** | `TP/TEP`: **8/26** | `Helix/Ctx`: **4/5**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Handled by `_torch/moe` runner weight preprocessing (**32**)
 
 ## Target Adoption & Active Shape Ranges
 

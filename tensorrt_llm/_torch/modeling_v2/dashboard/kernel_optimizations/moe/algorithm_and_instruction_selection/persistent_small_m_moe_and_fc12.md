@@ -7,10 +7,23 @@ Executes small-batch MoE (`FC1 + activation + FC2`, and often routing, shared ex
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Holds intermediate `[M, I]` expert activations inside SMEM/TMEM (`M <= 8..16` or `<= 64` for FC12) while streaming expert weights once across FC1+Act+FC2. (*Tracked dimensions*: `M`, `Weight Streaming (TP/EP)`, `Arch`)
 - **Eligibility Condition**: All MoE decode targets on SM100/103/107 (`moe` & `has_decode` & `!sm120`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**44/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (2), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (9), `mistral_large4` (6), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **6/13** Models (**21/49** Targets) — **50.0%** of eligible models / **47.7%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 21 (6) | 12 (5) | 9 (3) | 0 | 0 |
+
+- **Stratified by Architecture**: `SM100`: **6/12** | `SM103`: **7/21** | `SM107`: **14/23** | `SM120`: **0/0**
+- **Stratified by Parallelism**: `DEP/EP-All`: **2/15** | `TP/TEP`: **15/25** | `Helix/Ctx`: **4/4**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: `MEGAMOE_CUTEDSL` DEP targets (`deepseek_v41/dep`, `kimi_k31` dep x2, `kimi_k3_vl/dep16`, `glm_moe_dsa/ht`, `minimax_m3_1/dep`) (**6**); Stock TRTLLM-Gen / `CUTEDSL` grouped MoE runners (`beam`, `deepseek_v3`, `gpt_oss`, `inkling2`, `mistral_large4`, `glm_moe_dsa/tep4`, `kimi_k31/sm_103` defaults, etc.) (**17**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `minimax_m3`: `m3_moe_engine` runs `M <= 8`; `m3_moe16_engine` extends to `M = 9..13` on `tp4` / `sm_103_tp4`; `glm5_next/fp8_tp4` `decode_moe` caps at `M <= 4`.
 
 ## Target Adoption & Active Shape Ranges
 

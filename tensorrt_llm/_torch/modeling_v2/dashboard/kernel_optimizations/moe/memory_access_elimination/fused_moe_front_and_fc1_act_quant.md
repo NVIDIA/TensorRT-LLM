@@ -9,15 +9,43 @@ Fuses MoE latent projection + routing + shared `gate_up` (`moe_front`) or FC1 to
 
 ### Item 1: Fused MoE Front (`moe_front`: `[router; latent_down]` + AG + Routing + Shared `gate_up + SiTU`)
 
+- **Governing Hardware Principle & Dimensions**: Packs `[router; latent_down]` projections, all-gather, routing, and shared `gate_up + SiTU` ahead of expert dispatch for Latent MoE layers (`kimi_k31` / `kimi_k3_vl`). (*Tracked dimensions*: `M`, `Latent MoE Architecture`, `Arch`)
 - **Eligibility Condition**: Latent MoE models with a shared expert (`latent_moe` & `shared_exp`: `kimi_k31`, `kimi_k3_vl`).
-- **Eligible (Architecture / Config Conditions)**: **2/13** Models (**14/49** Targets) — `kimi_k31` (7), `kimi_k3_vl` (7)
-- **Adopted (Actually Used)**: **2/13** Models (**8/49** Targets) — **100.0%** of eligible models / **57.1%** of eligible targets (`kimi_k31` `sm_103__tep`/`tep8` [2], `kimi_k3_vl` `sm_100` x2 + `helix8` x2 + `helix16` [5], plus `kimi_k31/helix8` route/shared ops)
+- **Eligible (Architecture / Config Conditions)**: **2/13** Models (**14/49** Targets)
+  - *Eligible breakdown*: `kimi_k31` (7), `kimi_k3_vl` (7)
+- **Adopted (Actually Used)**: **2/13** Models (**7/49** Targets) — **100.0%** of eligible models / **50.0%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 7 (2) | 1 (1) | 0 | 0 | 0 |
+
+- **Stratified by Architecture**: `SM100`: **2/4** | `SM103`: **1/4** | `SM107`: **4/10** | `SM120`: **0/0**
+- **Stratified by Parallelism**: `DEP/EP-All`: **0/5** | `TP/TEP`: **4/4** | `Helix/Ctx`: **3/5**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Separate `latent_down` GEMM + `route_quant` + shared `gate_up` (`kimi_k31` other 5 targets + `kimi_k3_vl` `dep16`/`tp1`) (**7**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - Capped at `M <= 32` (`_K31_FRONT_FOLD_MAX_ROWS=32` on SM103 `tep`) and `M <= 16` (`_MOE_ULL_FRONT_MAX_M=16` on SM107 `tep8`).
 
 ### Item 2: Fused MoE FC1 (`gather + grouped GEMM + SwiGLU/SiTU + requant`)
 
+- **Governing Hardware Principle & Dimensions**: Fuses token gather, FC1 grouped GEMM, SwiGLU/SiTU, and NVFP4/MXFP8 requantization into 1 launch so unquantized intermediate `[M * topk, 2*I]` never hits HBM. (*Tracked dimensions*: `M`, `Quant Precision`, `Backend (CUTEDSL vs MegaMoE)`)
 - **Eligibility Condition**: All MoE models (`moe`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**48/49** Targets)
-- **Adopted (Actually Used)**: **4/13** Models (**10/49** Targets) — **33.3%** of eligible models / **20.8%** of eligible targets via standalone FC1 fusion (`kimi_k31`, `kimi_k3_vl`, `glm_moe_dsa/sm_103__tep4`, `qwen4_exp/nvfp4`; plus **6** additional DEP targets via `MEGAMOE_CUTEDSL`)
+  - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **4/13** Models (**10/49** Targets) — **33.3%** of eligible models / **20.8%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 9 (3) | 9 (3) | 3 (2) | 1 (1) | 2 (2) |
+
+- **Stratified by Architecture**: `SM100`: **3/12** | `SM103`: **3/22** | `SM107`: **6/26** | `SM120`: **0/0**
+- **Stratified by Parallelism**: `DEP/EP-All`: **1/17** | `TP/TEP`: **5/26** | `Helix/Ctx`: **4/5**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: `MEGAMOE_CUTEDSL` / `FC12` single-kernel engines or stock `CUTEDSL` / TRTLLM-Gen FC1 runners (**38**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `qwen4_exp/nvfp4`: `cute_dsl_nvfp4_gather_grouped_gemm_act_fusion` active in prefill `4096..16384`; `glm_moe_dsa/tep4` splits decode `<= 64` and prefill `65..8192`.
 
 ## Target Adoption & Active Shape Ranges
 

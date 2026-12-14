@@ -7,10 +7,14 @@ Concatenates separate checkpoint projection weights (`kv_a_proj_with_mqa + wk + 
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: MLA + sparse-indexer or KDA models with co-located input projections (`mla` & (`sparse_idx` or `kda`)).
+- **Governing Hardware Principle & Dimensions**: Concatenates co-located attention/indexer/KDA weights (`kv_a + wk + wp`, `q_b + wq_b`, `[q,k,v,g]`) or folds `q_a` norm `gamma` into `q_b` once at load (`M`-invariant). (*Tracked dimensions*: `MLA / Indexer / KDA Packing` (`M`-invariant load-time transform))
+- **Eligibility Condition**: Models combining MLA+Indexer or KDA packed input projections (`deepseek_v41`, `glm5_next`, `glm_moe_dsa`, `kimi_k31`, `kimi_k3_vl`, `mistral_large4`).
 - **Eligible (Architecture / Config Conditions)**: **6/13** Models (**31/49** Targets)
   - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `kimi_k3_vl` (7), `mistral_large4` (6)
 - **Adopted (Actually Used)**: **3/13** Models (**12/49** Targets) — **50.0%** of eligible models / **38.7%** of eligible targets
+
+- **Stratified by Architecture**: `SM100`: **2/8** | `SM103`: **4/14** | `SM107`: **6/15** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Separate attention and indexer projection tensors (`deepseek_v41`, `glm5_next`, `mistral_large4`, `kimi_k31` Rubin, etc.) (**19**)
 
 ## Target Adoption & Active Shape Ranges
 

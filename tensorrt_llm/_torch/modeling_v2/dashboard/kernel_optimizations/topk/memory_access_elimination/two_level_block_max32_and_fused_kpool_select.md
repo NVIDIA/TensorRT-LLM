@@ -7,10 +7,20 @@ Eliminates full-score-matrix scans or multi-kernel Top-K -> expand -> compact la
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: All sparse-indexer models (`sparse_idx`).
+- **Governing Hardware Principle & Dimensions**: Fuses score reduction (`block_max32`), Radix/Group-Bound Top-K, forced SWA/init windows, `kpool` expansion, and key-table remapping to avoid writing `[M, C]` intermediates. (*Tracked dimensions*: `M`, `K_select`, `Boundary Fusion`)
+- **Eligibility Condition**: All sparse-indexer targets (`sparse_idx`).
 - **Eligible (Architecture / Config Conditions)**: **7/13** Models (**37/49** Targets)
   - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
-- **Adopted (Actually Used)**: **7/13** Models (**33/49** Targets) — **100.0%** of eligible models / **89.2%** of eligible targets
+- **Adopted (Actually Used)**: **7/13** Models (**35/49** Targets) — **100.0%** of eligible models / **94.6%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 33 (6) | 33 (6) | 32 (6) | 26 (6) | 10 (5) |
+
+- **Stratified by Architecture**: `SM100`: **8/8** | `SM103`: **18/18** | `SM107`: **19/21** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard standalone `cute_dsl_indexer_topk_decode` without fused expand/remap (`glm_moe_dsa` SM107) (**2**)
 
 ## Target Adoption & Active Shape Ranges
 

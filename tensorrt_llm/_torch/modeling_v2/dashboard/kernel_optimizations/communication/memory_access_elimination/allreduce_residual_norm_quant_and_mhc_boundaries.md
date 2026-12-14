@@ -7,10 +7,21 @@ Merges TP/SP all-reduce collectives (including `AR_PUSH` direct peer writes and 
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Eliminates `[M, H]` global HBM writes across TP/SP AllReduce, residual add, RMSNorm/mHC/AttnRes, and downstream quantization. (*Tracked dimensions*: `M`, `Parallelism`, `Residual Type`)
 - **Eligibility Condition**: Multi-rank collective targets (`multi_rank`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**47/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **10/13** Models (**36/49** Targets) — **83.3%** of eligible models / **76.6%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 35 (9) | 35 (9) | 20 (8) | 13 (7) | 13 (7) |
+
+- **Stratified by Architecture**: `SM100`: **7/12** | `SM103`: **14/22** | `SM107`: **21/25** | `SM120`: **0/0**
+- **Stratified by Parallelism**: `Attn-TP>1`: **26/33** | `DEP/ADP`: **6/10** | `Helix-CP`: **4/4**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Context/default targets without AR+norm boundary fusion (`beam`, `inkling2`, `deepseek_v41/dep2`, `glm5_next` defaults, `kimi_k31` defaults, `mistral_large4/dep`, `qwen4_exp/nvfp4`) (**11**)
 
 ## Target Adoption & Active Shape Ranges
 

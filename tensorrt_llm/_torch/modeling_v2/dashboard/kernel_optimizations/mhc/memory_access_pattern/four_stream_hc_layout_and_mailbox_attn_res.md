@@ -7,10 +7,20 @@ Aligns 4-stream hyper-connection buffers for vectorized collapse/expand, partiti
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Contiguous `[T, 4, H]` vectorization for mHC streams, `7 x 1024` CTA slicing (`H=7168`), and direct Lamport mailbox consumption in AttnRes. (*Tracked dimensions*: `M`, `Stream Count (4 / Snapshots)`, `H`)
 - **Eligibility Condition**: Models with multi-stream residual mixing (`mhc` or `attn_res`).
 - **Eligible (Architecture / Config Conditions)**: **5/13** Models (**23/49** Targets)
   - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `kimi_k31` (7), `kimi_k3_vl` (7), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **5/13** Models (**11/49** Targets) — **100.0%** of eligible models / **47.8%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 11 (5) | 10 (4) | 9 (3) | 9 (3) | 8 (3) |
+
+- **Stratified by Architecture**: `SM100`: **6/10** | `SM103`: **8/11** | `SM107`: **3/12** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Remaining `kimi_k31` & `kimi_k3_vl` targets: use standard snapshot list / HBM AttnRes buffers (**12**)
 
 ## Target Adoption & Active Shape Ranges
 

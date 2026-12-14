@@ -7,10 +7,23 @@ Places routed experts alternatingly across SM107 Rubin dual-die HBM stacks or sh
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Alternates experts across SM107's two HBM stacks or splits expert `N` columns into die-local pools (`local_plan`) so SMs read expert weights from local die memory. (*Tracked dimensions*: `Arch (SM107 Dual-Die)`, `E / N_expert`, `M`)
 - **Eligibility Condition**: SM107 Rubin dual-die MoE targets (`sm107` & `moe`).
 - **Eligible (Architecture / Config Conditions)**: **6/13** Models (**26/49** Targets)
   - *Eligible breakdown*: `glm_moe_dsa` (2), `kimi_k31` (5), `kimi_k3_vl` (5), `minimax_m3` (9), `mistral_large4` (3), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **3/13** Models (**10/49** Targets) — **50.0%** of eligible models / **38.5%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 10 (3) | 7 (2) | 7 (2) | 1 (1) | 0 |
+
+- **Stratified by Architecture**: `SM100`: **0/4** | `SM103`: **0/4** | `SM107`: **10/26** | `SM120`: **0/0**
+- **Stratified by Parallelism**: `DEP/EP-All`: **2/10** | `TP/TEP`: **4/11** | `Helix/Ctx`: **4/5**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Single-pool expert allocation relying on hardware crossbar (`glm_moe_dsa` SM107, `mistral_large4` SM107, `minimax_m3` M3 SM107, `kimi_k3_vl/tp1`, etc.) (**16**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `minimax_m3_1`: split-N die-local `local_moe` pools apply at `M <= 8` (`TP2WC_DIE_LOCAL_ROWS = 8`, `TP4WC_HOIST_ROWS = 8`).
 
 ## Target Adoption & Active Shape Ranges
 

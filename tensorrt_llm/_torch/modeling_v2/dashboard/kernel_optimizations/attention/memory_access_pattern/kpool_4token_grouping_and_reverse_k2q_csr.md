@@ -7,10 +7,20 @@ Organizes sparse indexer keys into 4-token pooled states (`kpool`) or ahead-of-t
 
 ## Eligibility & Adoption Statistics
 
-- **Eligibility Condition**: Sparse-attention / indexer models (`sparse_idx`).
+- **Governing Hardware Principle & Dimensions**: Groups 4 consecutive KV tokens under 1 shared index-K representative (`kpool=4`, 4x smaller index pool) or builds reverse `k2q` CSR in context sparse attention. (*Tracked dimensions*: `M` (`Prefill` vs `Decode`), `Sparse Indexer`, `SeqLen`)
+- **Eligibility Condition**: Sparse-MLA/indexer targets (`sparse_idx`).
 - **Eligible (Architecture / Config Conditions)**: **7/13** Models (**37/49** Targets)
   - *Eligible breakdown*: `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **2/13** Models (**15/49** Targets) — **28.6%** of eligible models / **40.5%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 4 (1) | 4 (1) | 4 (1) | 15 (2) | 15 (2) |
+
+- **Stratified by Architecture**: `SM100`: **4/8** | `SM103`: **4/18** | `SM107`: **9/21** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: 1-token index granularity (`deepseek_v41`, `glm_moe_dsa`, `kimi_k31`, `mistral_large4`, `qwen4_exp`) (**22**)
 
 ## Target Adoption & Active Shape Ranges
 

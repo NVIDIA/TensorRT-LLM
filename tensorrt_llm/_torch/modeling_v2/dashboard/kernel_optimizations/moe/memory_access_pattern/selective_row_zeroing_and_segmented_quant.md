@@ -7,10 +7,21 @@ Zeroes only active rank/expert output slices prior to `scatter_add` (rather than
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Zeros only active rank/token rows before `scatter_add` (avoiding full-tensor `memset`) or assigns disjoint CTA row segments for contention-free prefill quant. (*Tracked dimensions*: `M`, `Parallelism (EP)`, `Arch`)
 - **Eligibility Condition**: All MoE models using `scatter_add` expert outputs or quantized prefill MoE (`moe`).
 - **Eligible (Architecture / Config Conditions)**: **12/13** Models (**48/49** Targets)
   - *Eligible breakdown*: `beam` (1), `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `gpt_oss` (1), `inkling2` (1), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `mistral_large4` (6), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **2/13** Models (**4/49** Targets) — **16.7%** of eligible models / **8.3%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 4 (2) | 4 (2) | 4 (2) | 2 (2) | 1 (1) |
+
+- **Stratified by Architecture**: `SM100`: **0/12** | `SM103`: **1/22** | `SM107`: **3/26** | `SM120`: **0/0**
+- **Stratified by Parallelism**: `DEP/EP-All`: **1/17** | `TP/TEP`: **2/26** | `Helix/Ctx`: **1/5**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard `torch.zeros_like` output initialization or atomic `scatter_add` without selective row mask (**44**)
 
 ## Target Adoption & Active Shape Ranges
 

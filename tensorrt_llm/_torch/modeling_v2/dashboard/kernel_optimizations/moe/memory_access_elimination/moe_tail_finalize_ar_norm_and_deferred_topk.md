@@ -7,10 +7,23 @@ Folds routed expert Top-K finalize, shared expert addition, TP/EP collective red
 
 ## Eligibility & Adoption Statistics
 
+- **Governing Hardware Principle & Dimensions**: Fuses routed Top-K finalize, shared expert addition, collective reduction (`TP` AllReduce / `DEP` deferred reduce), and next-layer RMSNorm (+ pre-quant) into one tail boundary. (*Tracked dimensions*: `M`, `Shared Expert`, `Parallelism (TP vs DEP)`)
 - **Eligibility Condition**: MoE models with shared-expert add + collective/norm tail (`moe` & `shared_exp`).
 - **Eligible (Architecture / Config Conditions)**: **8/13** Models (**39/49** Targets)
   - *Eligible breakdown*: `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (11), `qwen4_exp` (2)
 - **Adopted (Actually Used)**: **5/13** Models (**23/49** Targets) — **62.5%** of eligible models / **59.0%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 23 (5) | 21 (5) | 9 (3) | 4 (3) | 2 (1) |
+
+- **Stratified by Architecture**: `SM100`: **4/11** | `SM103`: **6/16** | `SM107`: **17/23** | `SM120`: **0/0**
+- **Stratified by Parallelism**: `DEP/EP-All`: **5/14** | `TP/TEP`: **14/20** | `Helix/Ctx`: **4/5**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Separate MoE finalize + `catalog/comm/allreduce` + `RMSNorm` / `mHC` boundary (`deepseek_v3`, `deepseek_v41`, `glm5_next`, `glm_moe_dsa/tep4`, context targets) (**16**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - `minimax_m3_1/dep` & `glm_moe_dsa/ht`: defer Top-K sum into the next layer's `fused_add_rmsnorm`; `kimi_k31` ULL tail caps at `M <= 32`.
 
 ## Target Adoption & Active Shape Ranges
 

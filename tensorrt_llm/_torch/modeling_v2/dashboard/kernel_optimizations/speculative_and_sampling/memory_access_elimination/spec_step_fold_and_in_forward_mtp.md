@@ -7,17 +7,41 @@ Eliminates inter-step host/kernel round-trips by folding sampler scatter + next-
 
 ## Eligibility & Adoption Statistics
 
-### Item 1: `spec_step_fold` Tail Fusion (Inside `SpecWorker`)
+### Item 1: `spec_step_fold` Speculative Tail / Overlap-Fixup Folding
 
-- **Eligibility Condition**: Speculative decode targets using an external `SpecWorker` with CUDA graph capture (`spec_dec` & `has_decode` & non-fused).
-- **Eligible (Architecture / Config Conditions)**: **9/13** Models (**38/49** Targets)
-- **Adopted (Actually Used)**: **2/13** Models (**10/49** Targets) — **22.2%** of eligible models / **26.3%** of eligible targets (`minimax_m3` 9 + `kimi_k3_vl/helix16` 1)
+- **Governing Hardware Principle & Dimensions**: Folds speculative step book-keeping (`lm_head` -> verify -> accept -> next draft slice) into a single fused tail epilogue. (*Tracked dimensions*: `M` (`<= 32..48`), `Draft Tail Boundary`)
+- **Eligibility Condition**: Speculative decoding targets with fused verify-accept-next-step tails (`has_spec` & `!t.endswith('ctx')`).
+- **Eligible (Architecture / Config Conditions)**: **9/13** Models (**43/49** Targets)
+  - *Eligible breakdown*: `deepseek_v3` (1), `deepseek_v41` (3), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `kimi_k3_vl` (7), `minimax_m3` (9), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **2/13** Models (**10/49** Targets) — **22.2%** of eligible models / **23.3%** of eligible targets
 
-### Item 2: Fused In-Forward Speculative Decoding (`spec_worker = None`)
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
 
-- **Eligibility Condition**: One-model speculative decode targets whose draft head/layers can execute inside `ModelCore.forward` (`spec_dec` & `has_decode`).
-- **Eligible (Architecture / Config Conditions)**: **9/13** Models (**40/49** Targets)
-- **Adopted (Actually Used)**: **1/13** Models (**2/49** Targets) — **11.1%** of eligible models / **5.0%** of eligible targets (`glm5_next` `nvfp4_tp4` & `default_mtp_fused`)
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 10 (2) | 10 (2) | 8 (2) | 0 | 0 |
+
+- **Stratified by Architecture**: `SM100`: **0/11** | `SM103`: **2/19** | `SM107`: **8/24** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard Python `SpecWorker` post-step updates (**33**)
+
+### Item 2: In-Forward Verify+Accept+Draft Loop (`Glm5NextMtpStep` inside C++ `StepProgram`)
+
+- **Governing Hardware Principle & Dimensions**: Moves the entire target verify + accept + MTP draft loop inside one C++ `StepProgram` graph step, removing Python host control between target and draft. (*Tracked dimensions*: `M` (`dt <= 8`), `Host Overhead Elimination`)
+- **Eligibility Condition**: Decode speculative targets with lightweight MTP layers (`has_spec` & `has_decode`).
+- **Eligible (Architecture / Config Conditions)**: **9/13** Models (**41/49** Targets)
+  - *Eligible breakdown*: `deepseek_v3` (1), `deepseek_v41` (2), `glm5_next` (4), `glm_moe_dsa` (4), `kimi_k31` (7), `kimi_k3_vl` (6), `minimax_m3` (9), `mistral_large4` (6), `qwen4_exp` (2)
+- **Adopted (Actually Used)**: **1/13** Models (**2/49** Targets) — **11.1%** of eligible models / **4.9%** of eligible targets
+
+**Observed Adoption by `M` Regime** (`Targets (Models)`):
+
+| `M = 1..8` | `M = 9..32` | `M = 33..64` | `M = 65..512` | `M > 512` |
+|---|---|---|---|---|
+| 2 (1) | 0 | 0 | 0 | 0 |
+
+- **Stratified by Architecture**: `SM100`: **2/11** | `SM103`: **1/18** | `SM107`: **0/23** | `SM120`: **0/0**
+- **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard Python/engine `SpecWorker` scheduling between target and draft passes (**39**)
+- **Observed Hardware Constraints & Measured Caveats**:
+  - Active up to linear `3`-draft MTP (`dt <= 8`) inside `step.cpp`.
 
 ## Target Adoption & Active Shape Ranges
 
